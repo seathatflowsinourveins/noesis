@@ -6,21 +6,22 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=sota
-WorkingDirectory=/mnt/z/noesis
+WorkingDirectory=~
 Environment=WSL_DISTRO_NAME=Noesis-SOTA
-Environment=TIER0_REPO_ROOT=/mnt/z/noesis
-Environment=TIER0_DATA_ROOT=/mnt/z/sota-data
 Environment=PYTHONDONTWRITEBYTECODE=1
 Nice=15
 IOSchedulingClass=idle
 CPUQuota=50%
 MemoryMax=512M
 TimeoutStartSec=120
-ExecStartPre=/usr/bin/bash -c 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && test "$(sha256sum /mnt/z/noesis/src/tier0_sota/risk.py | cut -d" " -f1)" = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"'
-ExecStart=/usr/bin/bash -lc 'export PATH="$HOME/noesis/.venv/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" TIER0_STATE_ROOT="$HOME/tier0-sota-state" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/age.txt" && (/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh || /usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh --reconcile)'
-ExecStartPost=-/usr/bin/rm -rf /mnt/z/noesis/.ruff_cache /mnt/z/noesis/.hypothesis /mnt/z/noesis/.pytest_cache
+# Native deployment defaults to the service user's checkout ($HOME/noesis).
+# A legacy Disk-Z host must place its TIER0_REPO_ROOT=/mnt/z/noesis site
+# drop-in before installing or starting this unit.
+ExecStartPre=/usr/bin/bash -eu -c 'cd -- "$${TIER0_REPO_ROOT:-$$HOME/noesis}"; hits="$$(ss -Htan "( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )")"; test -z "$$hits"; echo "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847  src/tier0_sota/risk.py" | sha256sum --check --status'
+ExecStart=/usr/bin/bash -eu -c 'cd -- "$${TIER0_REPO_ROOT:-$$HOME/noesis}"; export PATH="$$HOME/.local/share/mise/shims:$$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; /usr/bin/bash scripts/preflight_resume.sh || exec /usr/bin/bash scripts/preflight_resume.sh --reconcile'
+ExecStartPost=-/usr/bin/bash -ec 'cd -- "$${TIER0_REPO_ROOT:-$$HOME/noesis}"; rm -rf -- .ruff_cache .hypothesis .pytest_cache'
 ExecStartPost=-/usr/bin/bash -c 'd="/tmp/pytest-of-$$(id -un)"; [ -d "$$d" ] || exit 0; cur="$$(readlink -f "$$d/pytest-current" 2>/dev/null || true)"; n=0; if pgrep -u "$$(id -u)" -f "bin/[p]ytest|-m [p]ytest" >/dev/null 2>&1; then find "$$d" -xdev -mindepth 1 -maxdepth 1 -type d -name "garbage-*" -mmin +30 -print0; else find "$$d" -xdev -mindepth 1 -maxdepth 1 -type d -name "garbage-*" -mmin +10 -print0; fi | { while IFS= read -r -d "" p; do [ -e "$$p/.lock" ] || [ -e "$$p.lock" ] && continue; mts_json="$$(findmnt --json --list -o TARGET 2>/dev/null)" || continue; if ! /usr/bin/python3 -c "import json, os, sys; data = json.load(sys.stdin); fs = data[sys.argv[2]]; (isinstance(fs, list) and bool(fs)) or sys.exit(2); sep = os.sep; cands = {sys.argv[1], os.path.realpath(sys.argv[1])}; raw_t = [e[sys.argv[3]] for e in fs]; all(isinstance(t, str) and bool(t) for t in raw_t) or sys.exit(2); targets = {q for t in raw_t for q in (t, os.path.realpath(t))}; sys.exit(1 if any(t.rstrip(sep) == c.rstrip(sep) or t.startswith(c.rstrip(sep) + sep) for c in cands for t in targets) else 0)" "$$p" "filesystems" "target" <<< "$$mts_json" >/dev/null 2>&1; then continue; fi; chmod -R u+w "$$p" 2>/dev/null || true; rm -rf --one-file-system -- "$$p" 2>/dev/null && n=$$((n+1)) || true; done; echo "pytest_garbage_pruned=$$n"; }; find "$$d" -xdev -mindepth 1 -maxdepth 1 -type d -name "pytest-[0-9]*" -print0 | { m=0; while IFS= read -r -d "" p; do [ -n "$$cur" ] && [ "$$p" = "$$cur" ] && continue; m=$$((m+1)); done; echo "pytest_numbered_retained=$$m"; }'
 ExecStartPost=-/usr/bin/docker image prune -f --filter "until=168h"
 ExecStartPost=-/usr/bin/docker builder prune -f --reserved-space=10GB
 ExecStartPost=-/usr/bin/bash -lc 'cbm="$HOME/.local/bin/codebase-memory-mcp"; if [ -x "$cbm" ]; then for k in ui_enabled watcher_enabled auto_watch; do val="$("$cbm" config get "$k" 2>/dev/null | tail -n 1 | tr -d "[:space:]")"; [ "$val" = "false" ] || "$cbm" config set "$k" false; done; fi'
-ExecStartPost=-/usr/bin/bash -c 'for wt in /mnt/z/workspaces/noesis/* /mnt/z/workspaces/noesis-* /mnt/z/noesis-wt-*; do [ -d "$$wt" ] || continue; active=0; for p in /proc/[0-9]*; do cwd="$$(readlink -f "$$p/cwd" 2>/dev/null || true)"; case "$$cwd" in "$$wt"|"$$wt"/*) active=1; break ;; esac; if [ -r "$$p/cmdline" ] && grep -Faq "$$wt" "$$p/cmdline" 2>/dev/null; then active=1; break; fi; done; [ "$$active" -eq 0 ] && rm -rf "$$wt/.pytest_cache" "$$wt/.ruff_cache" "$$wt/.hypothesis"; done'
+ExecStartPost=-/usr/bin/bash -c 'repo="$${TIER0_REPO_ROOT:-$$HOME/noesis}"; [ "$$repo" = /mnt/z/noesis ] || exit 0; parent="$$(dirname -- "$$repo")"; for wt in "$$parent"/workspaces/noesis/* "$$parent"/workspaces/noesis-* "$$parent"/noesis-wt-*; do [ -d "$$wt" ] || continue; active=0; for p in /proc/[0-9]*; do cwd="$$(readlink -f "$$p/cwd" 2>/dev/null || true)"; case "$$cwd" in "$$wt"|"$$wt"/*) active=1; break ;; esac; if [ -r "$$p/cmdline" ] && grep -Faq "$$wt" "$$p/cmdline" 2>/dev/null; then active=1; break; fi; done; [ "$$active" -eq 0 ] && rm -rf "$$wt/.pytest_cache" "$$wt/.ruff_cache" "$$wt/.hypothesis"; done'

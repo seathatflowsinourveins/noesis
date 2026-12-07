@@ -15,6 +15,18 @@ paths = [
   '''(?:^|/)\.gitleaks\.toml$''',
 ]
 
+[[rules.allowlists]]
+description = "Allow fixed upstream OCI container user home path /home/ibgateway/x-scripts/ (never a host user)."
+condition = "AND"
+paths = [
+  '''(?:^|/)docker/compose\.ibkr-paper\.yml$''',
+  '''(?:^|/)tests/test_grand_reset_kit\.py$''',
+]
+regexTarget = "match"
+regexes = [
+  '''^/home/ibgateway/$''',
+]
+
 [[rules]]
 id = "tier0-broker-account-id"
 description = "Disallow broker account IDs or API key prefixes inside repository files."

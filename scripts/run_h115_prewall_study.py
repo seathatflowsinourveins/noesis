@@ -122,8 +122,8 @@ MAX_H115_LONG_ARMS = 6
 MAX_H115_SHORT_ARMS = 6
 MAX_H115_ARMS = MAX_H115_LONG_ARMS + MAX_H115_SHORT_ARMS
 
-DEFAULT_DOSSIER_PATH = Path("/mnt/z/sota-data/manifests/h115_prewall_dossier.json")
-DEFAULT_PREREG_SNAPSHOT_PATH = Path("/mnt/z/sota-data/manifests/prewall_h115_prereg.json")
+DEFAULT_DOSSIER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "h115_prewall_dossier.json"
+DEFAULT_PREREG_SNAPSHOT_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_h115_prereg.json"
 DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-h115-falsification"
 

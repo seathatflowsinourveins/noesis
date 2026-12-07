@@ -42,14 +42,14 @@ import pytest
 import yaml
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
-from alpaca.trading.enums import OrderSide, OrderStatus, TimeInForce
+from alpaca.trading.enums import OrderSide, OrderStatus, OrderType, TimeInForce
 from alpaca.trading.requests import StopOrderRequest
 from pydantic import ValidationError
 from scripts import build_persymbol_e2e_manifest as persymbol_mod
 from scripts import nautilus_mcp_server as mcp_mod
 from scripts import refresh_live_tier1_telemetry as telemetry_mod
 from scripts import run_multi_runtime_convergence as convergence_mod
-from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim, SimSession
 
 from tier0_sota import engine, risk
 from tier0_sota.live import execution, merit, paper_farm, performance
@@ -179,6 +179,18 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(dict(payload), indent=2) + "\n", encoding="utf-8")
     return path
+
+
+def _pinned_clock(instant: datetime) -> type[datetime]:
+    """Return a `datetime` subclass whose `now()` reads `instant`, never the wall clock."""
+
+    class _PinnedClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> _PinnedClock:
+            moment = instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
+            return cls.combine(moment.date(), moment.timetz())
+
+    return _PinnedClock
 
 
 def _build_synthetic_ecosystem_root(root: Path, *, now_utc: datetime | None = None) -> Path:
@@ -1232,6 +1244,7 @@ def test_tier1_f5_mcp_stage_semi_auto_preset_forces_qty1_and_unconfirmed(tmp_pat
         side="BUY",
         session="OVERNIGHT",
         qty=1,
+        payload={"limit_collar_bps": 50},
         staged_path=str(staged_file),
         venue="ALPACA",
         venue_profile="ALPACA_PAPER_1000",
@@ -1241,7 +1254,187 @@ def test_tier1_f5_mcp_stage_semi_auto_preset_forces_qty1_and_unconfirmed(tmp_pat
     assert res["semi_auto_confirmed"] is False
     assert res["paper_only"] is True
     assert res["live_execution_enabled"] is False
+    assert res["protective_order_mechanism"] == "SUPERVISED_STOP_COLLARED_DAY_LIMIT"
+    assert res["broker_entry_order"]["time_in_force"] == "DAY"
+    assert res["broker_entry_order"]["extended_hours"] is True
     assert staged_file.is_file()
+    assert staged_file.with_name("tv_half_auto_audit.duckdb").is_file()
+
+
+def test_tier1_f5_four_session_preset_reload_captures_real_sim_requests(tmp_path: Path) -> None:
+    """Persist & reload minimal and v1 presets across 4 sessions and verify real sim requests."""
+    from decimal import ROUND_CEILING, ROUND_FLOOR
+
+    from tests.alpaca_sim import FaultInjectingAlpacaSim
+
+    from tier0_sota.live import paper_farm as pf
+
+    wl = _write_json(tmp_path / "watchlist.json", {"entries": [{"symbol": "SOXL"}]})
+    post_cutover_ts = datetime(2026, 12, 7, 2, 5, 0, tzinfo=UTC)  # Dec 6 21:05 ET
+
+    for sess in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"):
+        is_ext = sess != "RTH"
+        prof = engine.SESSION_PROTECTION_24X5[sess]
+        collar_bps = float(prof.limit_collar_pct * Decimal("10000"))
+
+        minimal_staged = tmp_path / f"minimal_{sess.lower()}" / "staged_tv_presets.json"
+        v1_staged = tmp_path / f"v1_{sess.lower()}" / "staged_tv_presets.json"
+
+        sim_min = FaultInjectingAlpacaSim(paper=True)
+        sim_v1 = FaultInjectingAlpacaSim(paper=True)
+
+        min_payload: dict[str, Any] = {
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": sess,
+            "trigger_price": 40.03,
+            "natr_pct": 0.015,
+            "ts_utc_ms": int(post_cutover_ts.timestamp() * 1000),
+        }
+        if is_ext:
+            min_payload["limit_collar_bps"] = collar_bps
+        min_res = mcp_mod.stage_semi_auto_order_preset(
+            payload=min_payload,
+            staged_path=str(minimal_staged),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+        )
+        v1_res = mcp_mod.stage_semi_auto_order_preset(
+            payload=_sample_tv_alert(
+                symbol="SOXL",
+                side="BUY",
+                session=sess,
+                order_type=prof.order_mode,
+                trigger_price="40.03",
+                stop_price="39.63",
+                limit_collar_bps=int(collar_bps),
+                ts_utc=post_cutover_ts,
+            ),
+            staged_path=str(v1_staged),
+            watchlist_path=str(wl),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            live_intake=False,
+        )
+        assert min_res["ok"] is True and v1_res["ok"] is True
+        # Zero dispatch from staging
+        assert sim_min.calls("submit_order") == []
+        assert sim_v1.calls("submit_order") == []
+
+        for label, disk_path, sim in (
+            ("minimal", minimal_staged, sim_min),
+            ("v1", v1_staged, sim_v1),
+        ):
+            reloaded = json.loads(disk_path.read_text(encoding="utf-8"))["presets"][0]
+            assert reloaded["qty"] == 1
+            assert reloaded["semi_auto_confirmed"] is False
+            assert reloaded["session"] == sess
+            assert reloaded["order_type"] == prof.order_mode
+            assert reloaded["limit_collar_bps"] == pytest.approx(collar_bps)
+            audit_rec = bridge.load_tv_staged_preset_audit_record(
+                disk_path.with_name("tv_half_auto_audit.duckdb"), reloaded["alert_id"]
+            )
+            assert audit_rec is not None
+            assert audit_rec["qty"] == 1 and audit_rec["semi_auto_confirmed"] is False
+            assert audit_rec["broker_entry_order"] is not None
+
+            if sess == "OVERNIGHT":
+                sim.set_asset("SOXL", attributes=("overnight_tradable",))
+            sim.set_session(sess)
+            lane = pf.AlpacaPaperLane(
+                "ALPACA_PA1", tmp_path / f"lane_{label}_{sess}", sim, pf.CrossLaneSymbolLock()
+            )
+            ref_d = Decimal(str(reloaded["trigger_price"]))
+            entry = lane.submit_guarded_entry(
+                symbol=reloaded["symbol"],
+                side="LONG",
+                ref_price=ref_d,
+                session=sess,
+                max_qty=reloaded["qty"],
+                overnight_tradable=(sess == "OVERNIGHT"),
+                natr_pct=Decimal("0.015"),
+                client_order_id=f"noesis-{label}-{sess.lower()}-entry",
+            )
+            assert entry is not None
+            entry_calls = sim.calls("submit_order")
+            assert len(entry_calls) == 1
+            req_payload = entry_calls[0].payload
+            assert req_payload["type"] == "limit"
+            assert Decimal(str(req_payload["qty"])) == Decimal("1")
+            assert "trail_price" not in req_payload and "trail_percent" not in req_payload
+
+            if is_ext:
+                assert req_payload["time_in_force"] == "day"
+                assert req_payload["extended_hours"] is True
+                assert req_payload.get("order_class") in (None, "simple")
+                assert "stop_loss" not in req_payload and "stop_price" not in req_payload
+                assert entry["protective_stop_mode"] == "COLLARED_STOP_LIMIT_SUPERVISED"
+                stop_d = Decimal(str(entry["stop_price"]))
+                # Independent Decimal expectation: the collar floor rounded down to the cent, as
+                # on main (at most one tick below the floor).
+                raw_floor = stop_d * (Decimal("1") - prof.limit_collar_pct)
+                independent_exit_lim = raw_floor.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+                assert Decimal(str(entry["stop_limit_price"])) == independent_exit_lim
+                assert raw_floor - Decimal("0.01") < independent_exit_lim <= raw_floor
+                assert Decimal(str(entry["stop_limit_price"])) < stop_d
+
+                # Fill the entry on the simulator and trigger supervised stop breach.
+                sim.set_price(reloaded["symbol"], Decimal(str(entry["limit_price"])))
+                exit_res = lane.trigger_supervised_stop(
+                    entry["broker_order_id"],
+                    trigger_px=stop_d,
+                    natr_pct=Decimal("0.015"),
+                )
+                assert exit_res is not None
+                exit_calls = sim.calls("submit_order")
+                assert len(exit_calls) == 2
+                exit_payload = exit_calls[1].payload
+                assert exit_payload["type"] == "limit"
+                assert exit_payload["side"] == "sell"
+                assert exit_payload["time_in_force"] == "day"
+                assert exit_payload["extended_hours"] is True
+                assert Decimal(str(exit_payload["limit_price"])) == independent_exit_lim
+                assert "stop_price" not in exit_payload
+                assert "trail_price" not in exit_payload and "trail_percent" not in exit_payload
+            else:
+                assert req_payload["time_in_force"] == "gtc"
+                assert req_payload["extended_hours"] is False
+                assert req_payload["order_class"] == "oto"
+                assert "stop_loss" in req_payload
+                assert entry["protective_stop_mode"] == "NATIVE_OTO_STOP"
+                assert entry["stop_limit_price"] is None
+
+    # A SHORT exit buys at the collar ceiling rounded up to the cent (PRE_MARKET, simulator).
+    sim_short = FaultInjectingAlpacaSim(paper=True)
+    sim_short.set_session("PRE_MARKET")
+    lane_short = pf.AlpacaPaperLane(
+        "ALPACA_PA1", tmp_path / "lane_short_pre", sim_short, pf.CrossLaneSymbolLock()
+    )
+    short_entry = lane_short.submit_guarded_entry(
+        symbol="SOXL",
+        side="SHORT",
+        ref_price=Decimal("40.03"),
+        session="PRE_MARKET",
+        max_qty=1,
+        natr_pct=Decimal("0.015"),
+        client_order_id="noesis-short-pre-entry",
+    )
+    assert short_entry is not None
+    short_stop_d = Decimal(str(short_entry["stop_price"]))
+    raw_ceiling = short_stop_d * Decimal("1.0035")
+    independent_buy_lim = raw_ceiling.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+    assert Decimal(str(short_entry["stop_limit_price"])) == independent_buy_lim
+    assert raw_ceiling <= independent_buy_lim < raw_ceiling + Decimal("0.01")
+    sim_short.set_price("SOXL", Decimal(str(short_entry["limit_price"])))
+    short_exit = lane_short.trigger_supervised_stop(
+        short_entry["broker_order_id"],
+        trigger_px=short_stop_d,
+        natr_pct=Decimal("0.015"),
+    )
+    assert short_exit is not None
+    short_exit_payload = sim_short.calls("submit_order")[1].payload
+    assert short_exit_payload["side"] == "buy"
+    assert Decimal(str(short_exit_payload["limit_price"])) == independent_buy_lim
 
 
 def test_tier1_f5_bridge_ingest_stdin_cli_persists_json_duckdb_and_parquet(tmp_path: Path) -> None:
@@ -2559,13 +2752,19 @@ def test_tier3_f3_f6_overnight_synthetic_coverage_reconciled_by_mcp_tool() -> No
     assert res["unprotected_shares_count"] == 0
 
 
-def test_tier3_f3_f6_mcp_live_tier_status_synthetic_precedence_over_stale_observer() -> None:
+def test_tier3_f3_f6_mcp_live_tier_status_synthetic_precedence_over_stale_observer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     data_root = Path(os.environ["TIER0_DATA_ROOT"])
-    now_utc = datetime.now(UTC).replace(second=0, microsecond=0)
-    _build_synthetic_ecosystem_root(data_root, now_utc=now_utc)
+    # Sunday 22:01 ET. The fixture stages the 22:00 ET bar, a whole-minute close in an open XNYS
+    # OVERNIGHT session whatever the wall clock reads, and the tool measures its 60 s freshness
+    # window from the same pinned instant.
+    fixed_now = datetime(2026, 11, 30, 3, 1, 0, tzinfo=UTC)
+    monkeypatch.setattr(mcp_mod, "datetime", _pinned_clock(fixed_now))
+    _build_synthetic_ecosystem_root(data_root, now_utc=fixed_now)
     obs_path = data_root / "manifests" / "live_account_tier1_telemetry_manifest.json"
     obs_doc = json.loads(obs_path.read_text("utf-8"))
-    obs_doc["generated_at_utc"] = (now_utc - timedelta(seconds=30)).isoformat()
+    obs_doc["generated_at_utc"] = (fixed_now - timedelta(seconds=30)).isoformat()
     obs_doc["live_protected_shares_count"] = 0
     obs_doc["live_unprotected_shares_count"] = 1
     obs_doc["all_live_shares_protected"] = False
@@ -2575,7 +2774,7 @@ def test_tier3_f3_f6_mcp_live_tier_status_synthetic_precedence_over_stale_observ
 
     cov_path = data_root / "live" / "manifests" / "lossless_coverage_manifest.json"
     cov_doc = json.loads(cov_path.read_text("utf-8"))
-    cov_doc["generated_at_utc"] = now_utc.isoformat()
+    cov_doc["generated_at_utc"] = fixed_now.isoformat()
     cov_doc["complete"] = True
     cov_doc["unprotected_shares_count"] = 0
     cov_doc["all_shares_protected"] = True
@@ -2586,7 +2785,52 @@ def test_tier3_f3_f6_mcp_live_tier_status_synthetic_precedence_over_stale_observ
         pytest.skip("Awaiting M2 nautilus_mcp_server synthetic precedence PR merge")
     assert res["ok"] is True
     assert res["unprotected_shares_count"] == 0
+    assert res["unprotected_shares_source"] == "lossless_coverage"
     assert res["native_resting_unprotected_shares"] == 1
+
+
+def test_tier3_f3_f6_synthetic_precedence_holds_on_closed_xnys_weekend_wall_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control: a closed XNYS weekend on the wall clock leaves the pinned fixture unaffected.
+
+    Friday 22:39 ET is after the 24/5 week has ended. A fixture that derived its bar from that
+    wall clock staged the 22:38 ET bar, which the bridge refuses.
+    """
+    closed_wall = datetime(2026, 12, 5, 3, 39, 0, tzinfo=UTC)
+    assert engine.classify_us_equity_session_et(int(closed_wall.timestamp()) * 10**9) == "CLOSED"
+    # Every module on the fixture's path reads this wall clock, this test module included.
+    wall_clock = _pinned_clock(closed_wall)
+    for module in (sys.modules[__name__], bridge, mcp_mod):
+        monkeypatch.setattr(module, "datetime", wall_clock)
+
+    test_tier3_f3_f6_mcp_live_tier_status_synthetic_precedence_over_stale_observer(monkeypatch)
+
+    staged = bridge.stage_tv_alert_preset(
+        _sample_tv_alert(ts_utc=datetime(2026, 11, 30, 3, 0, 0, tzinfo=UTC)),  # Sunday 22:00 ET
+        staged_path=tmp_path / "tv_sota_pack" / "staged_tv_presets.json",
+        watchlist_path=_write_json(tmp_path / "movers.json", {"entries": [{"symbol": "SOXL"}]}),
+        venue="ALPACA",
+        live_intake=False,
+    )
+    assert staged["symbol"] == "SOXL"
+    assert staged["session"] == "OVERNIGHT"
+
+
+def test_tier3_f3_f6_preview_stage_rejects_closed_xnys_weekend_overnight_bar(
+    tmp_path: Path,
+) -> None:
+    """Negative control: the Friday 22:38 ET bar is still refused by the production bridge."""
+    staged_path = tmp_path / "tv_sota_pack" / "staged_tv_presets.json"
+    with pytest.raises(ValueError, match=r"^Cannot stage an OVERNIGHT bar while XNYS was closed$"):
+        bridge.stage_tv_alert_preset(
+            _sample_tv_alert(ts_utc=datetime(2026, 12, 5, 3, 38, 0, tzinfo=UTC)),
+            staged_path=staged_path,
+            watchlist_path=_write_json(tmp_path / "movers.json", {"entries": [{"symbol": "SOXL"}]}),
+            venue="ALPACA",
+            live_intake=False,
+        )
+    assert not staged_path.exists()
 
 
 def test_tier3_f2_f7_live_execution_disabled_blocks_historical_owner_adopted_scanner_bypass(
@@ -2915,6 +3159,135 @@ def test_tier3_f5_f7_tv_stage_to_duckdb_refuses_live_intake_and_keeps_qty1_uncon
     ) as con:
         rows = con.execute("SELECT qty, semi_auto_confirmed FROM tv_staged_presets").fetchall()
         assert rows == [(1, False)]
+
+
+def test_tier3_f5_f7_four_session_adversarial_staging_and_post_dec6_source_policy(
+    tmp_path: Path,
+) -> None:
+    """Adversarial E2E parity across minimal/v1 staging, post-Dec 6 source policy & RTH trailing."""
+    from tests.alpaca_sim import FaultInjectingAlpacaSim
+
+    wl = _write_json(tmp_path / "movers.json", {"entries": [{"symbol": "SOXL"}]})
+    staged_dir = tmp_path / "tv_sota_pack"
+
+    # 1. Fail-closed rejections across minimal and v1 inputs
+    for bad_min in (
+        {"symbol": "SOXL", "side": "BUY", "session": "PRE_MARKET"},
+        {"symbol": "SOXL", "side": "BUY", "session": "PRE_MARKET", "limit_collar_bps": None},
+        {"symbol": "SOXL", "side": "BUY", "session": "PRE_MARKET", "limit_collar_bps": 0},
+        {"symbol": "SOXL", "side": "BUY", "session": "AFTER_HOURS", "limit_collar_bps": 0},
+        {"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "limit_collar_bps": 0},
+        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "order_type": "STOP_LIMIT"},
+        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "type": "market"},
+        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "order_class": "SIMPLE"},
+        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "time_in_force": "day"},
+        {"symbol": "SOXL", "side": "BUY", "session": "RTH", "trail_price": 0.50},
+        {
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": "OVERNIGHT",
+            "limit_collar_bps": 50,
+            "time_in_force": "gtc",
+        },
+        {
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": "OVERNIGHT",
+            "limit_collar_bps": 50,
+            "extended_hours": False,
+            "time_in_force": "ioc",
+        },
+        {
+            "symbol": "SOXL",
+            "side": "BUY",
+            "session": "OVERNIGHT",
+            "limit_collar_bps": 50,
+            "qty": 0.5,
+        },
+        {"symbol": "SOXL", "side": "BUY", "session": "OVERNIGHT", "limit_collar_bps": 50, "qty": 2},
+        {"symbol": "SOXL", "side": "SELL", "session": "OVERNIGHT", "limit_collar_bps": 50},
+        {
+            "symbol": "PENNY",
+            "side": "BUY",
+            "session": "RTH",
+            "trigger_price": 0.5432,
+            "natr_pct": 0.015,
+        },
+    ):
+        rej = mcp_mod.stage_semi_auto_order_preset(
+            payload=bad_min,
+            staged_path=str(staged_dir / "should_not_exist.json"),
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+        )
+        assert rej["ok"] is False and rej["semi_auto_confirmed"] is False
+    assert not (staged_dir / "should_not_exist.json").exists()
+
+    # 2. Post-Dec 6 21:05 ET OVERNIGHT v1 stages to JSON + DuckDB with SIP/BOATS source policy
+    post_dec6 = datetime(2026, 12, 7, 2, 5, 0, tzinfo=UTC)  # Dec 6 21:05 ET
+    staged_v1 = staged_dir / "staged_tv_presets.json"
+    ok_ovn = mcp_mod.stage_semi_auto_order_preset(
+        payload=_sample_tv_alert(session="OVERNIGHT", ts_utc=post_dec6),
+        staged_path=str(staged_v1),
+        watchlist_path=str(wl),
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        live_intake=False,
+    )
+    assert ok_ovn["ok"] is True
+    assert ok_ovn["execution_mechanism"] == "SYNTHETIC_SIP_23X5_COLLARED_LIMIT"
+    assert ok_ovn["protective_order_mechanism"] == "SUPERVISED_STOP_COLLARED_DAY_LIMIT"
+    assert ok_ovn["broker_entry_order"]["extended_hours"] is True
+    assert ok_ovn["broker_entry_order"]["time_in_force"] == "DAY"
+    assert ok_ovn["market_data_source_policy"]["scheduled_primary_feed"] == "alpaca_sip"
+    assert ok_ovn["market_data_source_policy"]["fallback_feed"] == "alpaca_boats"
+    assert ok_ovn["market_data_source_policy"]["observed_data_source"] == "unknown"
+    assert ok_ovn["market_data_source_policy"]["active_market_data_source"] == "unknown"
+    assert ok_ovn["market_data_source_policy"]["post_cutover_sip_23x5_active"] is True
+
+    with duckdb.connect(str(staged_dir / "tv_half_auto_audit.duckdb"), read_only=True) as con:
+        rows = con.execute(
+            "SELECT symbol, session, order_type, limit_collar_bps, qty, semi_auto_confirmed "
+            "FROM tv_staged_presets"
+        ).fetchall()
+        assert rows == [("SOXL", "OVERNIGHT", "STOP_LIMIT", 50.0, 1, False)]
+
+    # 3. Optional native RTH trailing helper works on simulator while zero/sub-quantum fails
+    with pytest.raises(ValueError, match="strictly positive"):
+        bridge.build_validated_alpaca_rth_trailing_stop_request(
+            symbol="SOXL",
+            qty=1,
+            side="LONG",
+            trail_price=0,
+            ref_price="40.00",
+            client_order_id="noesis-zero-trail",
+        )
+    with pytest.raises(ValueError, match="Quantized trail_percent"):
+        bridge.build_validated_alpaca_rth_trailing_stop_request(
+            symbol="SOXL",
+            qty=1,
+            side="LONG",
+            trail_percent="0.001",
+            client_order_id="noesis-subquantum-trail",
+        )
+
+    sim = FaultInjectingAlpacaSim(paper=True)
+    sim.set_session("RTH")
+    sim.open_position("SOXL", 1, "40.00")
+    req = bridge.build_validated_alpaca_rth_trailing_stop_request(
+        symbol="SOXL",
+        qty=1,
+        side="LONG",
+        trail_price="0.40",
+        ref_price="40.00",
+        time_in_force="DAY",
+        client_order_id="noesis-rth-trail-ok",
+    )
+    order = sim.submit_order(req)
+    assert str(getattr(order.type, "value", order.type)) == "trailing_stop"
+    assert order.extended_hours is False
+    assert str(getattr(order.time_in_force, "value", order.time_in_force)) == "day"
+    assert Decimal(str(order.trail_price)) == Decimal("0.4")
 
 
 def test_tier3_f6_f7_merit_two_key_promotion_gates_live_autonomous_entry(
@@ -3352,3 +3725,997 @@ def test_live_ecosystem_strict_post_resolution_acceptance() -> None:
     assert proc.returncode == 0, proc.stderr
     mcp_tier = json.loads(proc.stdout)
     _assert_strict_post_resolution_acceptance(LIVE_DATA_ROOT, t1, mcp_tier)
+
+
+def test_r3_f4_failed_duckdb_commit_does_not_publish_active_json_and_retry_reconciles(
+    tmp_path: Path,
+) -> None:
+    """F4: Failed DuckDB write never publishes active JSON; interrupted JSON retry reconciles."""
+    staged_p = tmp_path / "staged_tv_presets.json"
+    db_p = tmp_path / "tv_half_auto_audit.duckdb"
+    # Write invalid garbage bytes to DuckDB path so open_bounded_duckdb fails cleanly.
+    db_p.write_bytes(b"NOT_A_VALID_DUCKDB_DATABASE_FILE_CONTENT")
+
+    res = mcp_mod.stage_semi_auto_order_preset(
+        payload={"symbol": "SOXL", "side": "BUY", "session": "RTH"},
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+    )
+    assert res["ok"] is False
+    assert not staged_p.exists()
+
+    # Now start clean, commit once, remove JSON to simulate post-DuckDB crash, then retry.
+    db_p.unlink()
+    first = mcp_mod.stage_semi_auto_order_preset(
+        payload={"symbol": "SOXL", "side": "BUY", "session": "RTH", "ts_utc_ms": 1763481600000},
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+    )
+    assert first["ok"] is True
+    aid = first["alert_id"]
+    staged_p.unlink()
+
+    retry = mcp_mod.stage_semi_auto_order_preset(
+        payload={"symbol": "SOXL", "side": "BUY", "session": "RTH", "ts_utc_ms": 1763481600000},
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        staged_path=str(staged_p),
+    )
+    assert retry["ok"] is True
+    assert retry["alert_id"] == aid
+    doc = json.loads(staged_p.read_text(encoding="utf-8"))
+    assert len(doc["presets"]) == 1
+    assert aid in doc["preset_contracts_by_alert_id"]
+    audit = bridge.load_tv_staged_preset_audit_record(db_p, aid)
+    assert audit is not None
+    assert audit["alert_id"] == aid
+
+
+def test_r3_f5_concurrent_prune_and_stage_preserves_new_ticket_and_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5: Prune acquires _staged_file_lock, prevents lost tickets, and retains contract map."""
+    import threading
+    import time as _time
+
+    staged_p = tmp_path / "staged_tv_presets.json"
+    wl_p = _write_json(tmp_path / "wl.json", {"entries": [{"symbol": "SOXL"}, {"symbol": "NVDA"}]})
+    now_utc = datetime(2026, 11, 18, 16, 5, 0, tzinfo=UTC)  # RTH 11:05 ET
+    now_ms = int(now_utc.timestamp() * 1000)
+
+    def _v1_alert(sym: str, sess: str, ts_ms: int) -> dict[str, Any]:
+        is_ext = sess != "RTH"
+        return {
+            "schema_version": "tier0.tv-alert.v1",
+            "symbol": sym,
+            "ts_utc_ms": ts_ms,
+            "bar_confirmed": True,
+            "side": "BUY",
+            "qty": 1,
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "session": sess,
+            "order_type": "STOP_LIMIT" if is_ext else "STOP_MARKET",
+            "trigger_price": 100.0,
+            "stop_price": 98.5,
+            "limit_collar_bps": 35.0 if is_ext else 0.0,
+            "trailing_schedule": "baseline",
+            "natr_pct": 0.02,
+            "auto_reverse": True,
+            "auto_reentry": True,
+            "reentry_cooldown_secs": 60,
+            "strategy_id": "SignalExecutionStrategy",
+            "semi_auto_confirmed": False,
+        }
+
+    keep_a = bridge.stage_tv_alert_preset(
+        _v1_alert("SOXL", "RTH", now_ms),
+        staged_path=staged_p,
+        watchlist_path=wl_p,
+        venue="ALPACA",
+    )
+    expired_x = bridge.stage_tv_alert_preset(
+        _v1_alert("SOXL", "PRE_MARKET", now_ms - 3_600_000),
+        staged_path=staged_p,
+        watchlist_path=wl_p,
+        venue="ALPACA",
+    )
+
+    prune_entered = threading.Event()
+    orig_collect = bridge._collect_executed_tv_alert_ids
+
+    def _delayed_collect(manifest_dir: Path) -> set[str]:
+        prune_entered.set()
+        _time.sleep(0.20)
+        return orig_collect(manifest_dir)
+
+    monkeypatch.setattr(bridge, "_collect_executed_tv_alert_ids", _delayed_collect)
+
+    errors: list[Exception] = []
+    staged_b_holder: dict[str, Any] = {}
+
+    def _run_prune() -> None:
+        try:
+            bridge.prune_and_archive_staged_presets(
+                staged_path=staged_p, now_utc=now_utc, active_session="RTH"
+            )
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def _run_stage_b() -> None:
+        try:
+            assert prune_entered.wait(timeout=5.0)
+            staged_b_holder["preset"] = bridge.stage_tv_alert_preset(
+                _v1_alert("NVDA", "RTH", now_ms),
+                staged_path=staged_p,
+                watchlist_path=wl_p,
+                venue="ALPACA",
+            )
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run_prune)
+    t2 = threading.Thread(target=_run_stage_b)
+    t1.start()
+    t2.start()
+    t1.join(timeout=15.0)
+    t2.join(timeout=15.0)
+    assert not errors
+    aid_b = staged_b_holder["preset"]["alert_id"]
+
+    doc = json.loads(staged_p.read_text(encoding="utf-8"))
+    ids = {p["alert_id"] for p in doc["presets"]}
+    assert ids == {keep_a["alert_id"], aid_b}
+    assert expired_x["alert_id"] not in ids
+    assert set(doc["preset_contracts_by_alert_id"].keys()) == {keep_a["alert_id"], aid_b}
+
+    # Single-threaded prune also preserves preset_contracts_by_alert_id for retained tickets.
+    monkeypatch.setattr(bridge, "_collect_executed_tv_alert_ids", orig_collect)
+    prune2 = bridge.prune_and_archive_staged_presets(
+        staged_path=staged_p, now_utc=now_utc, active_session="RTH", always_write=True
+    )
+    assert prune2["kept_count"] == 2
+    doc2 = json.loads(staged_p.read_text(encoding="utf-8"))
+    assert set(doc2["preset_contracts_by_alert_id"].keys()) == {keep_a["alert_id"], aid_b}
+
+
+def test_r3_f8_post_cutover_overnight_live_quote_uses_sip_primary_and_boats_fallback(
+    tmp_path: Path,
+) -> None:
+    """F8: Post-Dec 6 21:05 ET live quote sources SIP primary, falls back to BOATS, persists obs."""
+    from alpaca.data.enums import DataFeed
+
+    wl = _write_json(
+        tmp_path / "movers_f8.json", {"entries": [{"symbol": "SOXL", "natr_pct": 0.015}]}
+    )
+    # 2026-12-06 21:05:00 EST == 2026-12-07 02:05:00 UTC (post-cutover overnight, outside 20-21 ET)
+    post_utc = datetime(2026, 12, 7, 2, 5, 0, tzinfo=UTC)
+    sip_ts = post_utc - timedelta(seconds=2)
+    boats_ts = post_utc - timedelta(seconds=3)
+
+    class _DualFeedClient:
+        def __init__(self, *, fail_sip: bool = False) -> None:
+            self.fail_sip = fail_sip
+            self.feeds_requested: list[Any] = []
+
+        def get_stock_latest_quote(self, req: Any) -> dict[str, Any]:
+            feed = getattr(req, "feed", None)
+            self.feeds_requested.append(feed)
+            if feed == DataFeed.SIP:
+                if self.fail_sip:
+                    raise RuntimeError("SIP feed unavailable")
+                return {"SOXL": SimpleNamespace(bid_price=59.99, ask_price=60.01, timestamp=sip_ts)}
+            return {"SOXL": SimpleNamespace(bid_price=39.99, ask_price=40.01, timestamp=boats_ts)}
+
+    # Case 1: Post-cutover healthy SIP primary (60.01) beats BOATS (40.01).
+    staged_sip = tmp_path / "staged_sip.json"
+    sip_client = _DualFeedClient(fail_sip=False)
+    res_sip = bridge.stage_symbol_from_live_quote(
+        "SOXL",
+        staged_path=staged_sip,
+        watchlist_path=wl,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        data_client=sip_client,
+        now_utc=post_utc,
+    )
+    assert res_sip["feed"] == "sip"
+    assert res_sip["preset"]["trigger_price"] == pytest.approx(60.01)
+    assert res_sip["preset"]["data_source"] == "alpaca_sip"
+    assert sip_client.feeds_requested == [DataFeed.SIP]
+    sip_pol = res_sip["preset"]["market_data_source_policy"]
+    assert sip_pol["scheduled_primary_feed"] == "alpaca_sip"
+    assert sip_pol["fallback_feed"] == "alpaca_boats"
+    assert sip_pol["observed_data_source"] == "alpaca_sip"
+    assert sip_pol["active_market_data_source"] == "alpaca_sip"
+    assert sip_pol["observed_data_ts_utc_ms"] == int(sip_ts.timestamp() * 1000)
+
+    # Persisted JSON, contract map, and DuckDB agree on observed SIP source & timestamp.
+    doc_sip = json.loads(staged_sip.read_text(encoding="utf-8"))
+    aid_sip = res_sip["alert_id"]
+    assert doc_sip["preset_contracts_by_alert_id"][aid_sip]["market_data_source_policy"] == sip_pol
+    audit_sip = bridge.load_tv_staged_preset_audit_record(
+        tmp_path / "tv_half_auto_audit.duckdb", aid_sip
+    )
+    assert audit_sip is not None
+    assert audit_sip["market_data_source_policy"] == sip_pol
+
+    # Case 2: SIP failure triggers explicit BOATS fallback (40.01) with observed BOATS provenance.
+    staged_fb = tmp_path / "staged_boats_fb.json"
+    fb_client = _DualFeedClient(fail_sip=True)
+    res_fb = bridge.stage_symbol_from_live_quote(
+        "SOXL",
+        staged_path=staged_fb,
+        watchlist_path=wl,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        data_client=fb_client,
+        now_utc=post_utc,
+    )
+    assert res_fb["feed"] == "boats"
+    assert res_fb["preset"]["trigger_price"] == pytest.approx(40.01)
+    assert res_fb["preset"]["data_source"] == "alpaca_boats"
+    assert fb_client.feeds_requested == [DataFeed.SIP, DataFeed.BOATS]
+    fb_pol = res_fb["preset"]["market_data_source_policy"]
+    assert fb_pol["scheduled_primary_feed"] == "alpaca_sip"
+    assert fb_pol["fallback_feed"] == "alpaca_boats"
+    assert fb_pol["observed_data_source"] == "alpaca_boats"
+    assert fb_pol["active_market_data_source"] == "alpaca_boats"
+    assert fb_pol["observed_data_ts_utc_ms"] == int(boats_ts.timestamp() * 1000)
+
+    # Case 3: Post-cutover 20:00-21:00 ET dark window uses BOATS primary directly.
+    dark_utc = datetime(2026, 12, 7, 1, 30, 0, tzinfo=UTC)  # 2026-12-06 20:30:00 EST
+    dark_boats_ts = dark_utc - timedelta(seconds=2)
+
+    class _DarkWindowClient:
+        def __init__(self) -> None:
+            self.feeds_requested: list[Any] = []
+
+        def get_stock_latest_quote(self, req: Any) -> dict[str, Any]:
+            feed = getattr(req, "feed", None)
+            self.feeds_requested.append(feed)
+            return {
+                "SOXL": SimpleNamespace(bid_price=39.99, ask_price=40.01, timestamp=dark_boats_ts)
+            }
+
+    dark_client = _DarkWindowClient()
+    res_dark = bridge.stage_symbol_from_live_quote(
+        "SOXL",
+        staged_path=tmp_path / "staged_dark.json",
+        watchlist_path=wl,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        data_client=dark_client,
+        now_utc=dark_utc,
+    )
+    assert res_dark["feed"] == "boats"
+    assert dark_client.feeds_requested[0] == DataFeed.BOATS
+    assert res_dark["preset"]["market_data_source_policy"]["observed_data_source"] == "alpaca_boats"
+    assert res_dark["preset"]["market_data_source_policy"]["observed_data_ts_utc_ms"] == int(
+        dark_boats_ts.timestamp() * 1000
+    )
+
+    # P2-8: SIP-only response must NOT emit a bogus BOATS-vs-SIP premium.
+    assert res_sip["quote"]["boats_vs_sip_delta_usd"] is None
+    assert res_sip["quote"]["boats_vs_sip_delta_bps"] is None
+
+    # P1-2: Persisted quote-backed v1 tickets (both SIP primary and BOATS fallback) replay cleanly
+    # through both validate_tv_alert_payload and public MCP stage_semi_auto_order_preset, while
+    # tampered policies still fail closed.
+    for staged_file, expected_obs_src, expected_obs_ts in (
+        (staged_sip, "alpaca_sip", int(sip_ts.timestamp() * 1000)),
+        (staged_fb, "alpaca_boats", int(boats_ts.timestamp() * 1000)),
+    ):
+        row0 = json.loads(staged_file.read_text(encoding="utf-8"))["presets"][0]
+        replayed_val = bridge.validate_tv_alert_payload(row0, venue="ALPACA")
+        assert replayed_val["market_data_source_policy"]["observed_data_source"] == expected_obs_src
+        assert (
+            replayed_val["market_data_source_policy"]["observed_data_ts_utc_ms"] == expected_obs_ts
+        )
+
+        replay_out = tmp_path / f"replay_{expected_obs_src}.json"
+        mcp_replay = mcp_mod.stage_semi_auto_order_preset(
+            payload=row0,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            staged_path=str(replay_out),
+            watchlist_path=str(wl),
+        )
+        assert mcp_replay["ok"] is True
+        assert mcp_replay["alert_id"] == row0["alert_id"]
+        assert mcp_replay["market_data_source_policy"]["observed_data_source"] == expected_obs_src
+        assert mcp_replay["market_data_source_policy"]["observed_data_ts_utc_ms"] == expected_obs_ts
+
+        # Tampering scheduled policy or forging observed feed mismatch still fails closed.
+        tampered_sched = dict(row0)
+        tampered_sched["market_data_source_policy"] = {
+            **row0["market_data_source_policy"],
+            "scheduled_primary_feed": "alpaca_boats",
+        }
+        with pytest.raises(ValueError, match="Contradictory market_data_source_policy"):
+            bridge.validate_tv_alert_payload(tampered_sched, venue="ALPACA")
+
+        tampered_active = dict(row0)
+        tampered_active["market_data_source_policy"] = {
+            **row0["market_data_source_policy"],
+            "active_market_data_source": "unknown",
+        }
+        with pytest.raises(ValueError, match="Contradictory market_data_source_policy"):
+            bridge.validate_tv_alert_payload(tampered_active, venue="ALPACA")
+
+        # The observation is rebuilt only when the row is self-consistent: its declared
+        # data_source is the observed feed, the timestamp is an integer and its alert_id is the
+        # digest of its own fields. (A consistent edit of the row is not detectable from the row
+        # alone; the observation is audit metadata that no order path reads.)
+        other_feed = "alpaca_boats" if expected_obs_src == "alpaca_sip" else "alpaca_sip"
+        for forged_policy in (
+            {"observed_data_source": other_feed, "active_market_data_source": other_feed},
+            {"observed_data_ts_utc_ms": str(expected_obs_ts)},
+            {"observed_data_ts_utc_ms": None},
+        ):
+            forged = dict(row0)
+            forged["market_data_source_policy"] = {
+                **row0["market_data_source_policy"],
+                **forged_policy,
+            }
+            with pytest.raises(ValueError, match="Contradictory market_data_source_policy"):
+                bridge.validate_tv_alert_payload(forged, venue="ALPACA")
+        for forged_row in (
+            {**row0, "data_source": "tradingview_pine_v6"},
+            {**row0, "alert_id": "0" * 16},  # not the digest of this row's own fields
+        ):
+            with pytest.raises(ValueError, match="Contradictory market_data_source_policy"):
+                bridge.validate_tv_alert_payload(forged_row, venue="ALPACA")
+
+    # A quote-backed row routed to IBKR observes the same Alpaca feed and replays as well.
+    staged_ibkr = tmp_path / "staged_ibkr.json"
+    res_ibkr = bridge.stage_symbol_from_live_quote(
+        "SOXL",
+        staged_path=staged_ibkr,
+        watchlist_path=wl,
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        data_client=_DualFeedClient(fail_sip=False),
+        now_utc=post_utc,
+    )
+    assert res_ibkr["preset"]["market_data_source_policy"]["observed_data_source"] == "alpaca_sip"
+    row_ibkr = json.loads(staged_ibkr.read_text(encoding="utf-8"))["presets"][0]
+    replay_ibkr = bridge.validate_tv_alert_payload(row_ibkr, venue="IBKR")
+    assert replay_ibkr["alert_id"] == row_ibkr["alert_id"]
+    assert replay_ibkr["market_data_source_policy"] == row_ibkr["market_data_source_policy"]
+    mcp_ibkr = mcp_mod.stage_semi_auto_order_preset(
+        payload=row_ibkr,
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        staged_path=str(tmp_path / "replay_ibkr.json"),
+        watchlist_path=str(wl),
+    )
+    assert mcp_ibkr["ok"] is True and mcp_ibkr["alert_id"] == row_ibkr["alert_id"]
+
+
+_R4_NO_FCNTL_CHILD_PREAMBLE = """
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from tier0_sota.live import paper_farm  # warm the lazy imports before the handshake
+from tier0_sota.tv import bridge
+
+assert Path(bridge.__file__).resolve().is_relative_to(Path({src!r})), bridge.__file__
+bridge._fcntl = None  # the branch a platform without fcntl (Windows) takes
+"""
+
+
+def test_r4_p1_3_two_os_processes_prune_and_stage_without_fcntl(tmp_path: Path) -> None:
+    """P1-3: with no fcntl, a prune in one OS process cannot drop a ticket another one stages.
+
+    The pruner pauses inside its critical section, after it read its snapshot, until the writer
+    is staging NVDA. Unlocked, the writer finishes during that pause and the prune then
+    rewrites the file without NVDA.
+    """
+    staged_p = tmp_path / "staged_tv_presets.json"
+    wl_p = _write_json(tmp_path / "wl.json", {"entries": [{"symbol": "SOXL"}, {"symbol": "NVDA"}]})
+    holding, attempt, done = (tmp_path / f"{n}.marker" for n in ("holding", "attempt", "done"))
+    now_utc = datetime(2026, 11, 18, 16, 5, 0, tzinfo=UTC)
+    now_ms = int(now_utc.timestamp() * 1000)
+
+    def _mk_alert(sym: str, sess: str, ts_ms: int) -> dict[str, Any]:
+        is_ext = sess != "RTH"
+        return {
+            "schema_version": "tier0.tv-alert.v1",
+            "symbol": sym,
+            "ts_utc_ms": ts_ms,
+            "bar_confirmed": True,
+            "side": "BUY",
+            "qty": 1,
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "session": sess,
+            "order_type": "STOP_LIMIT" if is_ext else "STOP_MARKET",
+            "trigger_price": 100.0,
+            "stop_price": 98.5,
+            "limit_collar_bps": 35.0 if is_ext else 0.0,
+            "trailing_schedule": "baseline",
+            "natr_pct": 0.02,
+            "auto_reverse": True,
+            "auto_reentry": True,
+            "reentry_cooldown_secs": 60,
+            "strategy_id": "SignalExecutionStrategy",
+            "semi_auto_confirmed": False,
+        }
+
+    keep_soxl = bridge.stage_tv_alert_preset(
+        _mk_alert("SOXL", "RTH", now_ms),
+        staged_path=staged_p,
+        watchlist_path=wl_p,
+        venue="ALPACA",
+    )
+    expired = bridge.stage_tv_alert_preset(
+        _mk_alert("SOXL", "PRE_MARKET", now_ms - 3_600_000),
+        staged_path=staged_p,
+        watchlist_path=wl_p,
+        venue="ALPACA",
+    )
+
+    preamble = _R4_NO_FCNTL_CHILD_PREAMBLE.format(src=str(REPO_ROOT / "src"))
+    pruner_code = f"""{preamble}
+orig_collect = bridge._collect_executed_tv_alert_ids
+
+def _paused_collect(manifest_dir):
+    # Runs inside the lock, right after the prune read its snapshot of the staged JSON.
+    Path({str(holding)!r}).write_text("holding", encoding="utf-8")
+    deadline = time.monotonic() + 30.0
+    while not Path({str(attempt)!r}).exists():
+        assert time.monotonic() < deadline, "writer never started"
+        time.sleep(0.01)
+    hold_until = time.monotonic() + 2.0
+    while time.monotonic() < hold_until and not Path({str(done)!r}).exists():
+        time.sleep(0.01)
+    print("WRITER_DONE_DURING_HOLD=" + str(Path({str(done)!r}).exists()), flush=True)
+    return orig_collect(manifest_dir)
+
+bridge._collect_executed_tv_alert_ids = _paused_collect
+res = bridge.prune_and_archive_staged_presets(
+    staged_path=Path({str(staged_p)!r}),
+    now_utc=datetime(2026, 11, 18, 16, 5, 0, tzinfo=UTC),
+    active_session="RTH",
+)
+assert res["ok"] is True
+"""
+    writer_code = f"""{preamble}
+alert = {_mk_alert("NVDA", "RTH", now_ms)!r}
+bridge.validate_tv_alert_payload(alert, venue="ALPACA")  # warm: staging below is then fast
+deadline = time.monotonic() + 30.0
+while not Path({str(holding)!r}).exists():
+    assert time.monotonic() < deadline, "pruner never took the lock"
+    time.sleep(0.01)
+Path({str(attempt)!r}).write_text("attempt", encoding="utf-8")
+res = bridge.stage_tv_alert_preset(
+    alert,
+    staged_path=Path({str(staged_p)!r}),
+    watchlist_path=Path({str(wl_p)!r}),
+    venue="ALPACA",
+)
+Path({str(done)!r}).write_text(res["alert_id"], encoding="utf-8")
+print(res["alert_id"], flush=True)
+"""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"TIER0_MANIFEST_DIR", "TIER0_MARKET_DATA_ROOT"}
+    }
+    env.update(PYTHONPATH=str(REPO_ROOT / "src"), TIER0_DATA_ROOT=str(tmp_path / "data-root"))
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", code],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for code in (pruner_code, writer_code)
+    ]
+    try:
+        (out_p, err_p), (out_w, err_w) = (proc.communicate(timeout=90.0) for proc in procs)
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    both = f"pruner: {out_p} {err_p} | writer: {out_w} {err_w}"
+    assert (procs[0].returncode, procs[1].returncode) == (0, 0), both
+    # The writer was staging for the whole pause and could not finish: it waited for the lock.
+    assert "WRITER_DONE_DURING_HOLD=False" in out_p, out_p
+    nvda_aid = out_w.strip().splitlines()[-1]
+
+    doc = json.loads(staged_p.read_text(encoding="utf-8"))
+    ids = {p["alert_id"] for p in doc["presets"]}
+    assert ids == {keep_soxl["alert_id"], nvda_aid}
+    assert expired["alert_id"] not in ids
+    assert set(doc["preset_contracts_by_alert_id"].keys()) == {keep_soxl["alert_id"], nvda_aid}
+
+
+def test_r4_p1_3_lock_without_fcntl_raises_instead_of_running_unlocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-3: without fcntl the staged lock is still an OS lock, and a held one is never bypassed."""
+    fcntl = pytest.importorskip("fcntl")  # this test holds the lock from a second descriptor
+    staged_p = tmp_path / "staged_tv_presets.json"
+    lock_file = tmp_path / ".staged_tv_presets.json.lock"
+    monkeypatch.setattr(bridge, "_fcntl", None)
+    with bridge._staged_file_lock(staged_p):
+        with bridge._staged_file_lock(staged_p):  # reentrant on the same thread
+            pass
+        # While it is held, a second descriptor (what another process opens) is refused.
+        with lock_file.open("a+", encoding="utf-8") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    # Released. Now someone else holds it: the caller raises and its body never runs.
+    entered = False
+    with lock_file.open("a+", encoding="utf-8") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        with pytest.raises(BlockingIOError), bridge._staged_file_lock(staged_p, attempts=2):
+            entered = True
+    assert entered is False
+    with bridge._staged_file_lock(staged_p, attempts=2):
+        entered = True
+    assert entered is True
+
+
+def test_r4_p1_5_delayed_quote_response_samples_freshness_at_response_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-5: Freshness clock is sampled per response so slow quotes expire and fallbacks pass."""
+    from alpaca.data.enums import DataFeed
+
+    wl = _write_json(
+        tmp_path / "movers_p15.json", {"entries": [{"symbol": "SOXL", "natr_pct": 0.015}]}
+    )
+
+    class _ControlledDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> _ControlledDatetime:
+            cur = clock_state["now"]
+            return cur if tz is None else cls.fromtimestamp(cur.timestamp(), tz=tz)
+
+    base_utc = _ControlledDatetime(2026, 12, 7, 2, 5, 0, tzinfo=UTC)  # 21:05 ET OVERNIGHT
+    clock_state: dict[str, _ControlledDatetime] = {"now": base_utc}
+
+    monkeypatch.setattr(bridge, "datetime", _ControlledDatetime)
+
+    # Case A: Quote is 59s old at request start, but response takes 5s -> 64s old -> MUST reject.
+    class _SlowStaleClient:
+        def get_stock_latest_quote(self, req: Any) -> dict[str, Any]:
+            nxt = clock_state["now"] + timedelta(seconds=5)
+            clock_state["now"] = _ControlledDatetime.fromtimestamp(nxt.timestamp(), tz=UTC)
+            q_ts = base_utc - timedelta(seconds=59)
+            return {
+                "SOXL": SimpleNamespace(
+                    bid_price=59.99,
+                    ask_price=60.01,
+                    timestamp=_ControlledDatetime.fromtimestamp(q_ts.timestamp(), tz=UTC),
+                )
+            }
+
+    clock_state["now"] = base_utc
+    with pytest.raises(ValueError, match="Stale or future quote"):
+        bridge.fetch_live_quote_stage_inputs(
+            "SOXL",
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            watchlist_path=wl,
+            data_client=_SlowStaleClient(),
+            now_utc=None,
+            max_quote_age_secs=60.0,
+        )
+
+    # Case B: SIP times out after 5s, then BOATS returns a brand-new quote at T+5s -> MUST pass.
+    class _SlowSipThenFreshBoatsClient:
+        def get_stock_latest_quote(self, req: Any) -> dict[str, Any]:
+            feed = getattr(req, "feed", None)
+            if feed == DataFeed.SIP:
+                nxt = clock_state["now"] + timedelta(seconds=5)
+                clock_state["now"] = _ControlledDatetime.fromtimestamp(nxt.timestamp(), tz=UTC)
+                raise TimeoutError("SIP request timed out after 5s")
+            fresh_ts = clock_state["now"]
+            return {"SOXL": SimpleNamespace(bid_price=39.99, ask_price=40.01, timestamp=fresh_ts)}
+
+    clock_state["now"] = base_utc
+    res = bridge.fetch_live_quote_stage_inputs(
+        "SOXL",
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        watchlist_path=wl,
+        data_client=_SlowSipThenFreshBoatsClient(),
+        now_utc=None,
+        max_quote_age_secs=60.0,
+    )
+    assert res["feed"] == "boats"
+    assert res["observed_data_source"] == "alpaca_boats"
+    assert res["observed_data_ts_utc_ms"] == int(
+        (base_utc + timedelta(seconds=5)).timestamp() * 1000
+    )
+    assert res["quote"]["age_secs"] == pytest.approx(0.0)
+
+    # The operator's confirm path (--resolve-symbol) reads its own clock first. It must not hand
+    # that reading down as if it were injected: both cases hold through it as well.
+    clock_state["now"] = base_utc
+    with pytest.raises(ValueError, match="Stale or future quote"):
+        bridge.resolve_or_stage_symbol_alert(
+            "SOXL",
+            staged_path=tmp_path / "resolve_stale" / "staged_tv_presets.json",
+            watchlist_path=wl,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            refresh_quote=True,
+            data_client=_SlowStaleClient(),
+            now_utc=None,
+        )
+    assert not (tmp_path / "resolve_stale" / "staged_tv_presets.json").exists()
+
+    clock_state["now"] = base_utc
+    resolved = bridge.resolve_or_stage_symbol_alert(
+        "SOXL",
+        staged_path=tmp_path / "resolve_fresh" / "staged_tv_presets.json",
+        watchlist_path=wl,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        refresh_quote=True,
+        data_client=_SlowSipThenFreshBoatsClient(),
+        now_utc=None,
+    )
+    assert resolved["reused"] is False and resolved["feed"] == "boats"
+    assert resolved["quote"]["age_secs"] == pytest.approx(0.0)
+    assert resolved["preset"]["market_data_source_policy"]["observed_data_ts_utc_ms"] == int(
+        (base_utc + timedelta(seconds=5)).timestamp() * 1000
+    )
+
+
+def test_r5_p1_5_quote_age_and_session_are_rechecked_at_return(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-5: the quote is still fresh, in the same session, when the stage inputs return.
+
+    On the dark-window and pre-cutover overnight routes an informational SIP read follows the
+    BOATS quote. A 55 s old BOATS quote passed its check one second in (56 s); the SIP read then
+    took 20 s, so the quote was 76 s old at return while the result reported 56 s.
+    """
+    wl = _write_json(
+        tmp_path / "movers_r5_p15.json", {"entries": [{"symbol": "ZZSYN", "natr_pct": 0.015}]}
+    )
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> _Clock:
+            cur = clock["now"]
+            return cur if tz is None else cls.fromtimestamp(cur.timestamp(), tz=tz)
+
+    def at(moment: datetime) -> _Clock:
+        return _Clock.fromtimestamp(moment.timestamp(), tz=UTC)
+
+    clock: dict[str, _Clock] = {}
+    monkeypatch.setattr(bridge, "datetime", _Clock)
+
+    class _Feeds:
+        """A latest-quote client whose responses each take a set time on the controlled clock."""
+
+        def __init__(
+            self, quote_ts: datetime, *, primary_secs: float, sip_secs: float, sip: str
+        ) -> None:
+            self.quote_ts, self.primary_secs, self.sip_secs, self.sip = (
+                quote_ts,
+                primary_secs,
+                sip_secs,
+                sip,
+            )
+            self.calls: list[str] = []
+
+        def get_stock_latest_quote(self, req: Any) -> dict[str, Any]:
+            first = not self.calls
+            self.calls.append(str(req.feed.value))
+            took = self.primary_secs if first else self.sip_secs
+            clock["now"] = at(clock["now"] + timedelta(seconds=took))
+            if first:
+                return {
+                    "ZZSYN": SimpleNamespace(
+                        bid_price=30.00, ask_price=30.02, timestamp=at(self.quote_ts)
+                    )
+                }
+            if self.sip == "timeout":
+                raise TimeoutError("SIP reference read timed out")
+            if self.sip == "error":
+                raise ConnectionError("SIP reference read failed")
+            return {
+                "ZZSYN": SimpleNamespace(bid_price=29.99, ask_price=30.01, timestamp=clock["now"])
+            }
+
+    def fetch(start: datetime, feeds: _Feeds) -> dict[str, Any]:
+        clock["now"] = at(start)
+        return bridge.fetch_live_quote_stage_inputs(
+            "ZZSYN",
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            watchlist_path=wl,
+            data_client=feeds,
+            now_utc=None,
+            max_quote_age_secs=60.0,
+        )
+
+    dark = datetime(2026, 12, 7, 1, 15, 0, tzinfo=UTC)  # Sunday 20:15 ET, SIP dark window
+    pre_cutover = datetime(2026, 12, 3, 2, 15, 0, tzinfo=UTC)  # Wednesday 21:15 ET, before 12-06
+    for start in (dark, pre_cutover):
+        assert engine.classify_us_equity_session_et(int(start.timestamp()) * 10**9) == "OVERNIGHT"
+
+    # A 55 s old BOATS quote, 1 s to arrive, then a 20 s SIP read: 76 s old at return. Refused
+    # whether that read times out, fails, or returns a valid ordinary quote.
+    for start in (dark, pre_cutover):
+        for sip in ("timeout", "error", "quote"):
+            feeds = _Feeds(start - timedelta(seconds=55), primary_secs=1, sip_secs=20, sip=sip)
+            with pytest.raises(
+                ValueError, match=r"Stale or future quote \(age_secs=76\.00s, max=60\.0s\)"
+            ):
+                fetch(start, feeds)
+            assert feeds.calls == ["boats", "sip"]
+
+    # A 30 s old quote is still fresh after the same delay. Its age is stated as of the return
+    # (51 s, not 31 s); the venue, source and SIP reference fields are unchanged.
+    for start in (dark, pre_cutover):
+        for sip in ("timeout", "error", "quote"):
+            quote_ts = start - timedelta(seconds=30)
+            feeds = _Feeds(quote_ts, primary_secs=1, sip_secs=20, sip=sip)
+            res = fetch(start, feeds)
+            assert feeds.calls == ["boats", "sip"]
+            assert res["quote"]["age_secs"] == pytest.approx(51.0)
+            assert (res["venue"], res["venue_profile"]) == ("ALPACA", "ALPACA_PAPER_1000")
+            assert (res["session"], res["feed"]) == ("OVERNIGHT", "boats")
+            assert res["observed_data_source"] == res["payload"]["data_source"] == "alpaca_boats"
+            assert res["observed_data_ts_utc_ms"] == int(quote_ts.timestamp() * 1000)
+            assert res["quote"]["timestamp_utc_ms"] == res["observed_data_ts_utc_ms"]
+            assert res["payload"]["ts_utc_ms"] == int(start.timestamp() * 1000)
+            assert res["payload"]["trigger_price"] == res["quote"]["entry_ref"] == 30.02
+            if sip == "quote":
+                assert res["quote"]["sip_reference_price"] == 30.0
+                assert res["quote"]["boats_vs_sip_delta_usd"] == pytest.approx(0.02)
+                assert res["quote"]["boats_vs_sip_delta_bps"] == pytest.approx(6.67)
+            else:
+                assert res["quote"]["sip_reference_price"] is None
+                assert res["quote"]["boats_vs_sip_delta_usd"] is None
+                assert res["quote"]["boats_vs_sip_delta_bps"] is None
+
+    # The session can end while the read is out. 03:59:50 ET is OVERNIGHT; the result would
+    # come back at 04:00:11 ET, in PRE_MARKET, still labelled OVERNIGHT.
+    roll = datetime(2026, 12, 3, 8, 59, 50, tzinfo=UTC)
+    for sip in ("timeout", "quote"):
+        feeds = _Feeds(roll, primary_secs=1, sip_secs=20, sip=sip)
+        with pytest.raises(ValueError, match="session changed from OVERNIGHT to PRE_MARKET"):
+            fetch(roll, feeds)
+        assert feeds.calls == ["boats", "sip"]
+    # The same holds for an ordinary single-feed quote: a valid SIP quote that takes from
+    # 15:59:50 ET to 16:00:10 ET belongs to AFTER_HOURS, not to the RTH it was asked in.
+    close = datetime(2026, 12, 2, 20, 59, 50, tzinfo=UTC)
+    feeds = _Feeds(close + timedelta(seconds=19), primary_secs=20, sip_secs=0, sip="quote")
+    with pytest.raises(ValueError, match="session changed from RTH to AFTER_HOURS"):
+        fetch(close, feeds)
+    assert feeds.calls == ["sip"]
+    # An ordinary quote that returns within its session is taken as before.
+    feeds = _Feeds(close - timedelta(seconds=3), primary_secs=2, sip_secs=0, sip="quote")
+    res = fetch(close - timedelta(seconds=5), feeds)
+    assert feeds.calls == ["sip"]
+    assert (res["session"], res["feed"]) == ("RTH", "sip")
+    assert res["observed_data_source"] == "alpaca_sip"
+    assert res["quote"]["age_secs"] == pytest.approx(0.0)
+
+    # The operator's confirm path stages nothing for a quote that went stale during the read.
+    stale_path = tmp_path / "resolve_r5_stale" / "staged_tv_presets.json"
+    clock["now"] = at(dark)
+    with pytest.raises(ValueError, match=r"Stale or future quote \(age_secs=76\.00s"):
+        bridge.resolve_or_stage_symbol_alert(
+            "ZZSYN",
+            staged_path=stale_path,
+            watchlist_path=wl,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            refresh_quote=True,
+            data_client=_Feeds(
+                dark - timedelta(seconds=55), primary_secs=1, sip_secs=20, sip="timeout"
+            ),
+            now_utc=None,
+        )
+    assert not stale_path.exists()
+    fresh_path = tmp_path / "resolve_r5_fresh" / "staged_tv_presets.json"
+    clock["now"] = at(dark)
+    resolved = bridge.resolve_or_stage_symbol_alert(
+        "ZZSYN",
+        staged_path=fresh_path,
+        watchlist_path=wl,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        refresh_quote=True,
+        data_client=_Feeds(
+            dark - timedelta(seconds=30), primary_secs=1, sip_secs=20, sip="timeout"
+        ),
+        now_utc=None,
+    )
+    assert resolved["reused"] is False and resolved["feed"] == "boats"
+    assert resolved["quote"]["age_secs"] == pytest.approx(51.0)
+    policy = resolved["preset"]["market_data_source_policy"]
+    assert policy["observed_data_source"] == "alpaca_boats"
+    assert policy["observed_data_ts_utc_ms"] == int(
+        (dark - timedelta(seconds=30)).timestamp() * 1000
+    )
+
+
+def test_r4_p2_6_r_lock_ladder_follows_accepted_stop_and_keeps_profile_default() -> None:
+    """P2-6: an explicit stop moves the +1R/+2R/+3R locks; the profile stop leaves them alone."""
+    # Parity with the paper_farm builder: re-syncing each session to its own profile stop is a
+    # no-op, so the bridge ladder cannot drift from the published presets.
+    checked = 0
+    for side in ("LONG", "SHORT"):
+        for ref in ("0.8512", "1.01", "5.03", "40.03", "100.00", "612.37"):
+            for natr in ("0.004", "0.015", "0.035", "0.12"):
+                built = paper_farm.build_symbol_24x5_session_presets(
+                    symbol="SOXL", side=side, ref_price=Decimal(ref), natr_pct=Decimal(natr)
+                )
+                _, profiles = engine.select_pooled_trailing_schedule(Decimal(natr))
+                for sess, published in built.items():
+                    prof = engine.get_session_protection_profile(sess, profiles)
+                    synced = bridge.sync_active_session_stop_and_collar(
+                        {sess: dict(published)},
+                        session=sess,
+                        route_side=side,
+                        stop_price=Decimal(str(published["initial_stop_price"])),
+                        limit_collar_pct=prof.limit_collar_pct,
+                    )
+                    assert synced == published, (side, ref, natr, sess)
+                    checked += 1
+    assert checked == 2 * 6 * 4 * 4
+
+    # R3 counterexample: $40.03 PRE_MARKET, 35 bps. BUY limit $40.17 with accepted stop $39.91
+    # is $0.26 of risk; SELL limit $39.89 with accepted stop $40.15 is $0.26 of risk.
+    _, profiles = engine.select_pooled_trailing_schedule(Decimal("0.015"))
+    prof = engine.get_session_protection_profile("PRE_MARKET", profiles)
+    for side, stop, entry_limit, locks in (
+        ("LONG", "39.91", 40.17, (40.29, 40.53, 40.79)),
+        ("SHORT", "40.15", 39.89, (39.77, 39.53, 39.27)),
+    ):
+        built = paper_farm.build_symbol_24x5_session_presets(
+            symbol="SOXL", side=side, ref_price=Decimal("40.03"), natr_pct=Decimal("0.015")
+        )
+        before = dict(built["PRE_MARKET"])
+        assert before["entry_limit_price"] == pytest.approx(entry_limit)
+        after = bridge.sync_active_session_stop_and_collar(
+            built,
+            session="PRE_MARKET",
+            route_side=side,
+            stop_price=Decimal(stop),
+            limit_collar_pct=prof.limit_collar_pct,
+        )
+        assert (after["lock_at_1r"], after["lock_at_2r"], after["lock_at_3r"]) == pytest.approx(
+            locks
+        )
+        assert after["lock_at_2r"] != pytest.approx(before["lock_at_2r"])
+        assert after["initial_stop_price"] == pytest.approx(float(stop))
+        # Everything that does not depend on the stop is untouched.
+        stop_fields = {
+            "initial_stop_price",
+            "stop_limit_price",
+            "lock_at_1r",
+            "lock_at_2r",
+            "lock_at_3r",
+        }
+        assert {k: v for k, v in after.items() if k not in stop_fields} == {
+            k: v for k, v in before.items() if k not in stop_fields
+        }
+
+
+@pytest.mark.parametrize(
+    ("side", "session", "breach", "limit"),
+    [
+        ("LONG", "OVERNIGHT", "1.52", "1.51"),  # 1.52 x (1 - 50 bps) = 1.5124
+        ("SHORT", "PRE_MARKET", "1.58", "1.59"),  # 1.58 x (1 + 35 bps) = 1.58553
+    ],
+)
+def test_r5_dx1_exit_ladder_first_rung_keeps_the_retained_outward_rounding(
+    tmp_path: Path, side: str, session: SimSession, breach: str, limit: str
+) -> None:
+    """D-X1 (owner option C): the unchanged exit ladder prices its first rung as on main.
+
+    The collar bound is rounded away from the print, a LONG sell down and a SHORT buy up, so
+    the limit is at most one tick past the stated collar.
+    """
+    long = side == "LONG"
+    sim = FaultInjectingAlpacaSim(paper=False, session=session, auto_fill=False)
+    sim.set_asset("ZZSYN", attributes=["overnight_tradable"])
+    sim.open_position("ZZSYN", 1 if long else -1, "1.55")
+    sim.set_price("ZZSYN", "1.55")
+    farm = paper_farm.AlpacaLiveVenueCoordinator(tmp_path / "live", trading_client=sim)
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session=session)
+
+    print_px = Decimal(breach)
+    assert print_px < guard.stop if long else print_px > guard.stop
+    sim.set_price("ZZSYN", breach)
+    guard.last_exit_check = 0.0
+    stamp = datetime(2026, 12, 2, 15, 0, tzinfo=UTC)
+    assert execution.drive_guard_price(guard, print_px, session, trade_ts=stamp) is True
+
+    assert guard.protection_fault_code is None
+    (exit_order,) = [
+        order
+        for order in sim.inspect_orders("all", "ZZSYN")
+        if str(order.client_order_id).startswith("exit-")
+    ]
+    assert exit_order.side is (OrderSide.SELL if long else OrderSide.BUY)
+    assert Decimal(str(exit_order.limit_price)) == Decimal(limit)
+
+
+@pytest.mark.parametrize("cover", ["owner_stop", "harness_stop"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_r5_rth_two_tick_market_exit_survives_a_subminimum_quote(
+    tmp_path: Path, side: str, cover: str
+) -> None:
+    """An RTH flatten still exits at market when the print is a fake quote below $0.0001.
+
+    The first tick cancels the working stop and the second sends the market order. The ladder
+    prices a limit before it reaches the RTH branch, which never uses one. The retained collar
+    helper answers $0.0001 there, not an error, so the cancel is always followed by the exit.
+    """
+    long = side == "LONG"
+    exit_side = OrderSide.SELL if long else OrderSide.BUY
+    sim = FaultInjectingAlpacaSim(paper=False, session="RTH", auto_fill=False)
+    sim.set_price("ZZSYN", "100")
+    sim.open_position("ZZSYN", 1 if long else -1, "100")
+    if cover == "owner_stop":
+        sim.submit_order(
+            StopOrderRequest(
+                symbol="ZZSYN",
+                qty=1,
+                side=exit_side,
+                time_in_force=TimeInForce.GTC,
+                stop_price=99.0 if long else 101.0,
+            )
+        )
+    farm = paper_farm.AlpacaLiveVenueCoordinator(tmp_path / "live", trading_client=sim)
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    guards = {guard.symbol: guard}
+    (working,) = sim.inspect_orders("open", "ZZSYN")
+    assert working.stop_price is not None and working.side is exit_side
+    assert str(guard.child.id) == str(working.id)
+    assert str(working.client_order_id).startswith("stop-") is (cover == "harness_stop")
+
+    # The flatten request comes from the regime policy, as it does under the supervisor: on a
+    # live lane the flip has to stand for the minimum number of spaced scan generations.
+    scan = datetime(2026, 12, 2, 15, 0, tzinfo=UTC)
+    actions: list[str] = []
+    for generation in range(engine.REGIME_FLIP_MIN_GENERATIONS):
+        assert not guard.reverse_flatten
+        actions = execution.apply_regime_flip_policy(
+            guards,
+            market_regime=-1 if long else 1,
+            rows={},
+            session="RTH",
+            generation_utc=scan + timedelta(seconds=generation * engine.REGIME_FLIP_MIN_SECONDS),
+        )
+    assert actions == ["ZZSYN:REGIME_FLIP_FLATTEN"] and guard.reverse_flatten
+
+    fake = Decimal("0.00005")
+    sim.reset_call_log()
+    guard.last_exit_check = 0.0
+    assert execution.drive_guard_price(guard, fake, "RTH", trade_ts=scan) is True
+    assert [call.name for call in sim.calls(kind="mutating")] == ["cancel_order_by_id"]
+    assert sim.inspect_orders("open", "ZZSYN") == []
+    assert guard.triggered and guard.protection_fault_code is None
+
+    guard.last_exit_check = 0.0
+    tick_two = scan + timedelta(seconds=2)
+    assert execution.drive_guard_price(guard, fake, "RTH", trade_ts=tick_two) is True
+    assert guard.protection_fault_code is None and guard.protection_fault_count == 0
+    assert [call.name for call in sim.calls(kind="mutating")] == [
+        "cancel_order_by_id",
+        "submit_order",
+    ]
+    (exit_order,) = sim.inspect_orders("open", "ZZSYN")
+    assert exit_order.type is OrderType.MARKET and exit_order.side is exit_side
+    assert exit_order.time_in_force is TimeInForce.DAY
+    assert Decimal(str(exit_order.qty)) == 1 and exit_order.limit_price is None
+    assert str(exit_order.client_order_id).startswith("exit-")

@@ -59,6 +59,7 @@ from tier0_sota.live.performance import aggregate_paper_farm_performance
 from tier0_sota.live.scanner import (
     DEFAULT_PIN_SYMBOLS,
     ExtremeMoverScanner,
+    ObserverCycle,
     build_live_lane_preset_bundle,
 )
 from tier0_sota.tv.tickets import refresh_tickets_from_paths
@@ -1618,12 +1619,21 @@ def _observe_cycle_lock(
 
 
 def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[str, Any]:
+    activated = datetime.now(UTC)
+    started = time.monotonic()
     verify_paper_environment()
     manifest_dir.mkdir(parents=True, exist_ok=True)
     # Serialize concurrent --observe cycles via a dedicated POSIX flock while holding
     # paper_farm_runner.duckdb ONLY around refresh_accounts() so execution reconciliation
     # is never starved during whole-market scanning or performance aggregation.
     with _observe_cycle_lock(manifest_dir / ".paper_farm_observe_cycle.lock"):
+        movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
+        ranking_path = manifest_dir / "grand_market_ranking_manifest.json"
+        observer = ObserverCycle(
+            activated,
+            started,
+            [_read_json_dict(path).get("generated_at_utc") for path in (movers_path, ranking_path)],
+        )
         farm = PaperFarmCoordinator(manifest_dir)
         now = datetime.now(UTC)
         session = engine.classify_us_equity_session_et(int(now.timestamp() * 1e9))
@@ -1631,18 +1641,37 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
         # and Alpaca account refresh while preserving fail-closed PermissionError propagation.
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ibkr-health") as ibkr_pool:
             ibkr_future = ibkr_pool.submit(ibkr_health, farm.ibkr)
-            scanner = ExtremeMoverScanner.from_env(pin_symbols=pins)
-            with open_bounded_duckdb(
-                manifest_dir / "paper_farm_runner.duckdb",
-                lock_attempts=30,
-                lock_retry_base_sec=0.1,
-            ):
-                refresh_accounts(farm, now, session, data_client=scanner.data_client)
-            movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
-            scan = scanner.scan(
-                top_k=top_k,
-                output_path=movers_path,
-            )
+            scanner = ExtremeMoverScanner.from_env(pin_symbols=pins, observer=observer)
+            # These lanes and their sessions are owned by this one read-only invocation.
+            for lane in farm.lanes.values():
+                observer.mount(lane.trading_client)
+            try:
+                with open_bounded_duckdb(
+                    manifest_dir / "paper_farm_runner.duckdb",
+                    lock_attempts=30,
+                    lock_retry_base_sec=0.1,
+                ):
+                    observer.call(
+                        "account_refresh",
+                        5.0,
+                        lambda: refresh_accounts(
+                            farm, now, session, data_client=scanner.data_client
+                        ),
+                    )
+                scan = scanner.scan(top_k=top_k, output_path=movers_path)
+            except Exception as exc:
+                # Retain each failed interval across subsequent successful replacements.
+                failure = {
+                    **observer.evidence(),
+                    "status": "UNAVAILABLE",
+                    "error": type(exc).__name__,
+                    "failed_at_utc": datetime.now(UTC).isoformat(),
+                }
+                with (manifest_dir / "observer_failed_intervals.jsonl").open(
+                    "a", encoding="utf-8"
+                ) as log:
+                    log.write(json.dumps(failure) + "\n")
+                raise
             reachable = ibkr_future.result()
         from tier0_sota.live.execution import cost_calibration_allows_entry
 
@@ -1671,11 +1700,15 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             os.environ.get("TIER0_OTLP_METRICS_URL", "http://127.0.0.1:4318/v1/metrics").strip()
             or None
         )
+        expected_genai_sha = (
+            os.environ.get("TIER0_GENAI_EXPECTED_CONTENT_SHA256", "").strip().lower() or None
+        )
         prom_path = manifest_dir / "paper_farm_metrics.prom"
         perf = aggregate_paper_farm_performance(
             manifest_dir,
             prom_output_path=prom_path,
             otlp_endpoint=otlp_url,
+            genai_expected_content_sha256=expected_genai_sha,
         )
         tv_meta = perf.get("tv_half_auto") or {}
         venue_handles = coord.get("venue_order_handles") or {}
@@ -1685,6 +1718,7 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             "session": session,
             "paper_only": True,
             "live_execution_enabled": False,
+            "observer": {**observer.evidence(), "generated_at_utc": scan.get("generated_at_utc")},
             "accounts_authenticated": len(farm.lanes) + (1 if ibkr_ready else 0),
             "ibkr_tcp_reachable": reachable,
             "ibkr_gateway_ready": ibkr_ready,

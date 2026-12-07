@@ -1193,8 +1193,12 @@ def test_t2_f5_05_guard_preserves_working_stop_on_broker_422_reject(
 # ---------------------------------------------------------------------------
 
 
-def test_t2_f6_01_banned_library_and_self_invention_ast_check() -> None:
-    """AST scan across src/tier0_sota and tests/e2e_extreme_mover finds zero banned imports."""
+def _banned_ast_imports(path: Path, source: str) -> list[str]:
+    allowed = (
+        "from requests import Response",
+        "from requests.adapters import HTTPAdapter",
+        "from requests.exceptions import RequestException, Timeout",
+    )
     banned = {
         "yfinance",
         "backtrader",
@@ -1214,23 +1218,37 @@ def test_t2_f6_01_banned_library_and_self_invention_ast_check() -> None:
         "aiohttp",
         "ib_async",
     }
+    violations: list[str] = []
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top in banned:
+                    violations.append(f"{path}:{node.lineno}:{top}")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top = node.module.split(".")[0]
+            if (
+                path == _helpers.REPO_ROOT / "src/tier0_sota/live/scanner.py"
+                and node.level == 0
+                and top == "requests"
+                and ast.get_source_segment(source, node) in allowed
+            ):
+                continue
+            if top in banned:
+                violations.append(f"{path}:{node.lineno}:{top}")
+    return violations
+
+
+def test_t2_f6_01_banned_library_and_self_invention_ast_check() -> None:
+    """AST scan across src/tier0_sota and tests/e2e_extreme_mover finds zero banned imports."""
     roots = [
         *(_helpers.REPO_ROOT / "src" / "tier0_sota").rglob("*.py"),
         *(_helpers.REPO_ROOT / "tests" / "e2e_extreme_mover").rglob("*.py"),
     ]
-    violations: list[str] = []
-    for path in roots:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    top = alias.name.split(".")[0]
-                    if top in banned:
-                        violations.append(f"{path}:{node.lineno}:{top}")
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                top = node.module.split(".")[0]
-                if top in banned:
-                    violations.append(f"{path}:{node.lineno}:{top}")
+    violations = [
+        hit for path in roots for hit in _banned_ast_imports(path, path.read_text(encoding="utf-8"))
+    ]
     assert violations == []
 
 
@@ -1424,3 +1442,23 @@ def test_t2_f6_05_anti_stub_zero_fake_passing_across_f1_to_f5() -> None:
     )
     assert healthy_dec.entry_allowed is True and healthy_dec.sized_shares > 0
     assert tripped_dec.entry_allowed is False and tripped_dec.sized_shares == 0
+
+
+def test_observer_ast_import_controls() -> None:
+    scanner = _helpers.REPO_ROOT / "src/tier0_sota/live/scanner.py"
+    forms = (
+        "from requests import Response",
+        "from requests.adapters import HTTPAdapter",
+        "from requests.exceptions import RequestException, Timeout",
+    )
+    for line in forms:
+        assert not _banned_ast_imports(scanner, line)
+        for other in ("src/tier0_sota/live/other.py", "tests/e2e_extreme_mover/scanner.py"):
+            assert _banned_ast_imports(_helpers.REPO_ROOT / other, line)
+    for line in (
+        "import requests",
+        "from requests import Response, Session",
+        "from requests.adapters import HTTPAdapter as Adapter",
+        "import httpx",
+    ):
+        assert _banned_ast_imports(scanner, line)

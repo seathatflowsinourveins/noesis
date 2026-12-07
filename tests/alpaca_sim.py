@@ -843,6 +843,12 @@ class FaultInjectingAlpacaSim(TradingClient):
     # table. A scratch run can assign it on the class and edit no file.
     default_wash_trade_model: ClassVar[WashTradeModel] = "documented"
 
+    @classmethod
+    def for_live_branch(cls, **kwargs: Any) -> FaultInjectingAlpacaSim:
+        """Build an offline, zero-socket simulator modelling Alpaca's live-account branch."""
+        kwargs.pop("paper", None)
+        return cls(paper=False, **kwargs)
+
     def __init__(
         self,
         *,

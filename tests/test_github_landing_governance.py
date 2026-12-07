@@ -1838,6 +1838,7 @@ def test_scheduled_drift_audit_and_release_verification_parity() -> None:
         "docker/Dockerfile.research",
         "docker/Dockerfile.sandbox",
         "docker/Dockerfile.xerj",
+        "docker/Dockerfile.ibkr-paper",
     ):
         assert f"docker buildx build --check -f {df} ." in drift_runs
     assert "uv tree --frozen --outdated" in drift_runs
@@ -1951,6 +1952,7 @@ def test_lock_proof_catches_downgrades_and_matches_ci(tmp_path: Path) -> None:
         "docker/Dockerfile.research",
         "docker/Dockerfile.sandbox",
         "docker/Dockerfile.xerj",
+        "docker/Dockerfile.ibkr-paper",
     ):
         assert f"docker buildx build --check -f {df} ." in pr_runs
     (lock_step,) = [
@@ -2051,9 +2053,20 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
             "docker/Dockerfile.research",
             "docker/Dockerfile.sandbox",
             "docker/Dockerfile.xerj",
+            "docker/Dockerfile.ibkr-paper",
         ):
             assert dockerfile in body, (os_name, dockerfile)
+        assert "tier0-sota-ibkr-paper" in body, os_name
         assert "DOCKER_PROOF_OK=1" in body, os_name
+
+    audit_body = _extract_just_os_recipe(just_text, "docker-audit", "unix")
+    for dockerfile in (
+        "docker/Dockerfile.research",
+        "docker/Dockerfile.sandbox",
+        "docker/Dockerfile.xerj",
+        "docker/Dockerfile.ibkr-paper",
+    ):
+        assert f"docker buildx build --check -f {dockerfile} ." in audit_body, dockerfile
 
     prod_body = _extract_just_os_recipe(just_text, "prod-sync", "unix")
     assert "set -euo pipefail" in prod_body
@@ -2073,14 +2086,54 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert 'mise -C "$repo" install --locked' in prod_body
     assert 'docker compose -p docker -f "$repo/docker/compose.sota.yml" build mlflow' in prod_body
     assert "compose\\.ibkr-paper\\.yml" in prod_body
+    assert "Dockerfile\\.ibkr-paper" in prod_body
+    assert (
+        'docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" build ibkr-paper'
+        in prod_body
+    )
+    assert (
+        'TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" '
+        'docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" '
+        "up -d --wait --wait-timeout 60" in prod_body
+    )
+    assert "IBKR_PAPER_ENV_FILE" in prod_body
+    ibkr_up_body = _extract_just_os_recipe(just_text, "ibkr-up", "unix")
+    assert (
+        'TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" '
+        "docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml "
+        "up -d --wait --wait-timeout 60" in ibkr_up_body
+    )
+    assert "IBKR_PAPER_ENV_FILE" in ibkr_up_body
+    for bad_up_flag in ("--pull", "--no-build", "--build"):
+        assert bad_up_flag not in ibkr_up_body, (bad_up_flag, ibkr_up_body)
+    ibkr_compose_doc = yaml.safe_load(
+        (REPO_ROOT / "docker" / "compose.ibkr-paper.yml").read_text(encoding="utf-8")
+    )
+    ibkr_compose_svc = ibkr_compose_doc["services"]["ibkr-paper"]
+    assert "env_file" not in ibkr_compose_svc
+    assert ibkr_compose_svc["environment"].get("TWS_USERID") == "${TWS_USERID:-}"
+    assert ibkr_compose_svc["environment"].get("TWS_PASSWORD") == "${TWS_PASSWORD:-}"
+    assert ibkr_compose_svc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+    assert ibkr_compose_svc.get("pull_policy") == "never"
+    assert ibkr_compose_svc.get("build") == {
+        "context": ".",
+        "dockerfile": "Dockerfile.ibkr-paper",
+    }
     assert "tier0-live-tier1-telemetry.service" in prod_body
     assert "tier0-live-tier1-telemetry.timer" in prod_body
     assert (REPO_ROOT / ".dockerignore").is_file()
     bake_hcl = (REPO_ROOT / "docker" / "docker-bake.hcl").read_text(encoding="utf-8")
     assert 'variable "TAG"' in bake_hcl
-    for target_name in ("research", "sandbox", "xerj"):
+    assert 'targets = ["research", "sandbox", "xerj", "ibkr-paper"]' in bake_hcl
+    for target_name in ("research", "sandbox", "xerj", "ibkr-paper"):
         assert f'target "{target_name}"' in bake_hcl
-    for df_name in ("Dockerfile.research", "Dockerfile.sandbox", "Dockerfile.xerj"):
+    assert 'dockerfile = "docker/Dockerfile.ibkr-paper"' in bake_hcl
+    for df_name in (
+        "Dockerfile.research",
+        "Dockerfile.sandbox",
+        "Dockerfile.xerj",
+        "Dockerfile.ibkr-paper",
+    ):
         df_text = (REPO_ROOT / "docker" / df_name).read_text(encoding="utf-8")
         assert "org.opencontainers.image." in df_text, df_name
     research_df = (REPO_ROOT / "docker" / "Dockerfile.research").read_text(encoding="utf-8")
@@ -2106,17 +2159,15 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert "tier0-workstation-sota-guard.service" in prod_body
     assert "systemctl daemon-reload" in prod_body
     assert 'systemd_dir="/etc/systemd/system"' in prod_body
+    assert 'canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"' in prod_body
+    assert '[[ "$repo_real" != "/mnt/z/noesis"' not in prod_body
     assert "TIER0_SYSTEMD_UNIT_DIR" not in prod_body
     assert "sudo -n true" not in prod_body
     assert "s5-panel-chain" not in prod_body
 
     preflight_sh = (REPO_ROOT / "scripts" / "preflight_resume.sh").read_text(encoding="utf-8")
-    assert "--profile alerting up -d --wait --wait-timeout" in preflight_sh
-    assert "for _attempt in 1 2 3;" in preflight_sh
-    assert "TIER0_TAILSCALE_HOST" in preflight_sh
-    assert "TIER0_TAILSCALE_SHORT" in preflight_sh
-    assert "TIER0_TAILSCALE_IP" in preflight_sh
-    assert ".ts.net" not in preflight_sh
+    assert "config --services" in preflight_sh
+    assert " up -d " not in preflight_sh
 
 
 def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) -> None:
@@ -2187,6 +2238,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log_file = tmp_path / "calls.log"
+    ibkr_env_log = tmp_path / "ibkr_docker_env.jsonl"
     fail_count_file = tmp_path / "docker_up_fail_remaining"
     pgrep_rc_file = tmp_path / "pgrep_rc"
     reload_fail_file = tmp_path / "daemon_reload_fail_remaining"
@@ -2262,6 +2314,16 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         f'printf "docker HOST=%s SHORT=%s IP=%s %s\\n" '
         f'"${{TIER0_TAILSCALE_HOST:-}}" "${{TIER0_TAILSCALE_SHORT:-}}" "${{TIER0_TAILSCALE_IP:-}}" '
         f'"$*" >> "{log_file}"\n'
+        f'if [[ "$*" == *"ibkr-paper"* ]]; then\n'
+        f"  {sys.executable} -c 'import json, os, sys; "
+        f'open(sys.argv[1], "a", encoding="utf-8").write(json.dumps({{'
+        f'"argv": sys.argv[2:], '
+        f'"TIER0_DATA_ROOT": os.environ.get("TIER0_DATA_ROOT"), '
+        f'"TWS_USERID": os.environ.get("TWS_USERID"), '
+        f'"TWS_PASSWORD": os.environ.get("TWS_PASSWORD"), '
+        f'"env_keys": sorted(os.environ.keys())'
+        f'}}) + "\\n")\' "{ibkr_env_log}" "$@"\n'
+        f"fi\n"
         f'if [[ "$*" == *" up "* ]]; then\n'
         f'  rem="$(cat "{fail_count_file}")"\n'
         f'  if [[ "$rem" -gt 0 ]]; then\n'
@@ -2414,7 +2476,9 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     def render_systemd_fixture_script() -> Path:
         raw = render_script(prod_repo, "apply").read_text(encoding="utf-8")
         assert 'systemd_dir="/etc/systemd/system"' in raw
-        assert '[[ "$repo_real" != "/mnt/z/noesis"' in raw
+        canon_line = 'canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"'
+        assert canon_line in raw
+        assert '[[ "$repo_real" != "/mnt/z/noesis"' not in raw
         origin_rx = (
             r"^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$"
         )
@@ -2422,8 +2486,8 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         patched = (
             raw.replace('systemd_dir="/etc/systemd/system"', f'systemd_dir="{systemd_out_dir}"', 1)
             .replace(
-                '[[ "$repo_real" != "/mnt/z/noesis"',
-                f'[[ "$repo_real" != "{prod_repo.resolve()}"',
+                canon_line,
+                f'canonical_native_repo="{prod_repo.resolve()}"',
                 1,
             )
             .replace(origin_rx, f"^{re.escape(str(origin))}$", 1)
@@ -2444,6 +2508,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         "HOME": str(fake_home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
+        "IBKR_PAPER_ENV_FILE": str(tmp_path / "absent-ib-gateway-paper.env"),
     }
     fixture_script = render_systemd_fixture_script()
     res_e1 = subprocess.run(
@@ -2756,6 +2821,539 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert tearsheets_up_indices[0] < tearsheets_rm_indices[0] < tearsheets_up_indices[1], calls_f
     assert "HOST=demo.example.ts.net SHORT=demo IP=100.64.0.9" in calls_f[tearsheets_rm_indices[0]]
 
+    # Scenario G1: docker/Dockerfile.ibkr-paper-only change builds ibkr-paper BEFORE up -d
+    # and does NOT emit the manual Sandbox/XERJ notice.
+    (seed / "docker" / "Dockerfile.ibkr-paper").write_text("FROM scratch\n# v1\n", encoding="utf-8")
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "ibkr-paper dockerfile only")
+    git(seed, "push", "origin", "main")
+
+    log_file.write_text("", encoding="utf-8")
+    fail_count_file.write_text("0\n", encoding="utf-8")
+    res_g1 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_g1.returncode == 0, res_g1.stdout + res_g1.stderr
+    assert "PROD_SYNC_OK=1" in res_g1.stdout
+    assert (
+        "Sandbox/XERJ Dockerfiles or non-system/removed systemd units changed" not in res_g1.stdout
+    )
+    calls_g1 = log_file.read_text(encoding="utf-8").splitlines()
+    ibkr_build_indices = [
+        idx
+        for idx, c in enumerate(calls_g1)
+        if f"compose -p ibkr-paper -f {prod_repo}/docker/compose.ibkr-paper.yml build ibkr-paper"
+        in c
+    ]
+    ibkr_up_indices = [
+        idx
+        for idx, c in enumerate(calls_g1)
+        if f"compose -p ibkr-paper -f {prod_repo}/docker/compose.ibkr-paper.yml "
+        "up -d --wait --wait-timeout 60" in c
+    ]
+    assert len(ibkr_build_indices) == 1, calls_g1
+    assert len(ibkr_up_indices) == 1, calls_g1
+    assert ibkr_build_indices[0] < ibkr_up_indices[0], calls_g1
+
+    # Scenario G2: docker/compose.ibkr-paper.yml-only change with absent IBKR_PAPER_ENV_FILE
+    # runs up -d WITHOUT rebuilding image and passes empty TWS_USERID="" / TWS_PASSWORD="".
+    (seed / "docker" / "compose.ibkr-paper.yml").write_text("services: {}\n", encoding="utf-8")
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "ibkr-paper compose only")
+    git(seed, "push", "origin", "main")
+
+    log_file.write_text("", encoding="utf-8")
+    ibkr_env_log.write_text("", encoding="utf-8")
+    fail_count_file.write_text("0\n", encoding="utf-8")
+    res_g2 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_g2.returncode == 0, res_g2.stdout + res_g2.stderr
+    assert "PROD_SYNC_OK=1" in res_g2.stdout
+    calls_g2 = log_file.read_text(encoding="utf-8").splitlines()
+    assert not any("build ibkr-paper" in c for c in calls_g2), calls_g2
+    g2_ibkr_ups = [
+        c
+        for c in calls_g2
+        if f"compose -p ibkr-paper -f {prod_repo}/docker/compose.ibkr-paper.yml "
+        "up -d --wait --wait-timeout 60" in c
+    ]
+    assert len(g2_ibkr_ups) == 1, calls_g2
+    for bad_up_flag in ("--pull", "--no-build", "--build"):
+        assert bad_up_flag not in g2_ibkr_ups[0], (bad_up_flag, g2_ibkr_ups[0])
+    g2_env_records = [
+        json.loads(line) for line in ibkr_env_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(g2_env_records) == 1, g2_env_records
+    assert g2_env_records[0]["TWS_USERID"] == ""
+    assert g2_env_records[0]["TWS_PASSWORD"] == ""
+
+    # Scenario G3: Benign extra key in IBKR_PAPER_ENV_FILE fails closed BEFORE calling docker
+    # compose and never leaks secret values to stderr or stdout.
+    (seed / "docker" / "compose.ibkr-paper.yml").write_text(
+        "services: {} # cred-gate\n", encoding="utf-8"
+    )
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "ibkr-paper compose cred gate")
+    git(seed, "push", "origin", "main")
+
+    bad_ibkr_env = tmp_path / "prod-sync-bad-ibkr.env"
+    bad_ibkr_env.write_text(
+        "TWS_USERID=u\nTWS_PASSWORD=prod_secret_p_600\nHARMLESS_EXTRA_KEY=1\n",
+        encoding="utf-8",
+    )
+    log_file.write_text("", encoding="utf-8")
+    ibkr_env_log.write_text("", encoding="utf-8")
+    res_g3 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env={**env_e, "IBKR_PAPER_ENV_FILE": str(bad_ibkr_env)},
+        capture_output=True,
+        text=True,
+    )
+    assert res_g3.returncode != 0
+    assert "PROD_SYNC_OK=1" not in res_g3.stdout
+    assert "only TWS_USERID and TWS_PASSWORD are permitted" in res_g3.stderr
+    assert "HARMLESS_EXTRA_KEY" in res_g3.stderr
+    assert "prod_secret_p_600" not in res_g3.stderr
+    assert "prod_secret_p_600" not in res_g3.stdout
+    assert not any("ibkr-paper" in c for c in log_file.read_text(encoding="utf-8").splitlines())
+    assert ibkr_env_log.read_text(encoding="utf-8") == ""
+
+    # Scenario G4: Fixing IBKR_PAPER_ENV_FILE to a valid 2-key literal '$' file replays the
+    # deferred compose.ibkr-paper.yml diff and passes exact literal values with zero extra keys.
+    good_ibkr_env = tmp_path / "prod-sync-good-ibkr.env"
+    good_ibkr_env.write_text(
+        "# valid 2-key creds\nTWS_USERID=syn$User600\r\nTWS_PASSWORD=p$ss$600!\n",
+        encoding="utf-8",
+    )
+    log_file.write_text("", encoding="utf-8")
+    ibkr_env_log.write_text("", encoding="utf-8")
+    res_g4 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env={
+            **env_e,
+            "IBKR_PAPER_ENV_FILE": str(good_ibkr_env),
+            "User600": "LEAKED_USER",
+            "ss": "LEAKED_SS",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res_g4.returncode == 0, res_g4.stdout + res_g4.stderr
+    assert "PROD_SYNC_OK=1" in res_g4.stdout
+    g4_env_records = [
+        json.loads(line) for line in ibkr_env_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(g4_env_records) == 1, g4_env_records
+    assert g4_env_records[0].get("TWS_USERID") == "syn$User600"
+    assert g4_env_records[0].get("TWS_PASSWORD") == "p$ss$600!"
+    for unexpected_key in (
+        "HARMLESS_EXTRA_KEY",
+        "ibkr_tws_userid",
+        "ibkr_tws_password",
+        "raw_line",
+        "k",
+        "v",
+    ):
+        assert unexpected_key not in g4_env_records[0]["env_keys"]
+
+    # Scenario G5: Relative TIER0_DATA_ROOT (without IBKR_PAPER_ENV_FILE) is normalized once via
+    # realpath -m so validation, default credential lookup, build, and docker compose up all use
+    # the exact canonical absolute host path (strictly NOT resolved under <checkout>/docker/).
+    (seed / "docker" / "Dockerfile.ibkr-paper").write_text(
+        "FROM scratch\n# rel-data-root\n", encoding="utf-8"
+    )
+    (seed / "docker" / "compose.ibkr-paper.yml").write_text(
+        "services: {} # rel-data-root\n", encoding="utf-8"
+    )
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "ibkr-paper relative TIER0_DATA_ROOT")
+    git(seed, "push", "origin", "main")
+
+    rel_prod_data = tmp_path / "rel-prod-data"
+    rel_prod_data.mkdir(parents=True, exist_ok=True)
+    expected_abs_prod_root = rel_prod_data.resolve()
+    (rel_prod_data / "ib-gateway-paper.env").write_text(
+        "# rel prod 2-key creds\nTWS_USERID=syn$User600\r\nTWS_PASSWORD=p$ss$600!\n",
+        encoding="utf-8",
+    )
+    log_file.write_text("", encoding="utf-8")
+    ibkr_env_log.write_text("", encoding="utf-8")
+    env_g5 = {k: v for k, v in env_e.items() if k != "IBKR_PAPER_ENV_FILE"}
+    env_g5.update(
+        {
+            "TIER0_DATA_ROOT": "./rel-prod-data",
+            "User600": "LEAKED_USER",
+            "ss": "LEAKED_SS",
+        }
+    )
+    res_g5 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        cwd=tmp_path,
+        env=env_g5,
+        capture_output=True,
+        text=True,
+    )
+    assert res_g5.returncode == 0, res_g5.stdout + res_g5.stderr
+    assert "PROD_SYNC_OK=1" in res_g5.stdout
+    g5_env_records = [
+        json.loads(line) for line in ibkr_env_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(g5_env_records) == 2, g5_env_records
+    assert g5_env_records[0]["argv"][-2:] == ["build", "ibkr-paper"]
+    assert "up" in g5_env_records[1]["argv"]
+    for rec in g5_env_records:
+        rec_root = rec.get("TIER0_DATA_ROOT")
+        assert isinstance(rec_root, str)
+        assert Path(rec_root).is_absolute(), rec_root
+        assert rec_root == str(expected_abs_prod_root)
+    assert g5_env_records[1].get("TWS_USERID") == "syn$User600"
+    assert g5_env_records[1].get("TWS_PASSWORD") == "p$ss$600!"
+    captured_prod_data_root = str(g5_env_records[1]["TIER0_DATA_ROOT"])
+    for unexpected_key in (
+        "HARMLESS_EXTRA_KEY",
+        "ibkr_tws_userid",
+        "ibkr_tws_password",
+        "raw_line",
+        "k",
+        "v",
+    ):
+        assert unexpected_key not in g5_env_records[1]["env_keys"]
+
+    real_docker = shutil.which("docker")
+    if real_docker is not None:
+        compose_ver = subprocess.run(
+            [real_docker, "compose", "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if compose_ver.returncode == 0:
+            compose_path = REPO_ROOT / "docker" / "compose.ibkr-paper.yml"
+            cfg_proc = subprocess.run(
+                [real_docker, "compose", "-f", str(compose_path), "config", "--format", "json"],
+                cwd=REPO_ROOT,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "HOME": str(fake_home),
+                    "TIER0_DATA_ROOT": captured_prod_data_root,
+                    "TWS_USERID": str(g5_env_records[1]["TWS_USERID"]),
+                    "TWS_PASSWORD": str(g5_env_records[1]["TWS_PASSWORD"]),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert cfg_proc.returncode == 0, cfg_proc.stderr or cfg_proc.stdout
+            cfg_doc = json.loads(cfg_proc.stdout)
+            ibkr_vols = cfg_doc["services"]["ibkr-paper"]["volumes"]
+            settings_vols = [
+                v for v in ibkr_vols if v.get("target") == "/var/lib/ibgateway-settings"
+            ]
+            assert len(settings_vols) == 1, ibkr_vols
+            vol_source = str(settings_vols[0]["source"])
+            assert vol_source == str(expected_abs_prod_root / "ib-gateway-paper")
+            assert not Path(vol_source).is_relative_to(REPO_ROOT / "docker")
+
+
+def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> None:
+    """Offline whole-recipe prod-sync apply controls with unmodified canonical-path,
+    trusted-origin regex, and ext4 mountinfo guards (Item 569 / PR #271)."""
+    if os.name == "nt":
+        return
+    bash_exe = shutil.which("bash")
+    real_git = shutil.which("git")
+    assert bash_exe is not None and real_git is not None
+
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    prod_template = _extract_just_os_recipe(just_text, "prod-sync", "unix")
+    assert 'systemd_dir="/etc/systemd/system"' in prod_template
+    assert 'canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"' in prod_template
+    assert (
+        r"^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$"
+        in prod_template
+    )
+
+    def git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run([real_git, *args], cwd=cwd, capture_output=True, text=True)
+        assert proc.returncode == 0, (args, proc.stdout, proc.stderr)
+        return proc.stdout.strip()
+
+    # Build local bare origin + seed repository with real risk.py and tracked systemd units.
+    origin_bare = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin_bare))
+    git(tmp_path, "clone", str(origin_bare), str(seed))
+    git(seed, "config", "user.email", "test@example.com")
+    git(seed, "config", "user.name", "Test")
+    (seed / "src" / "tier0_sota").mkdir(parents=True)
+    (seed / "docker" / "systemd").mkdir(parents=True)
+    (seed / "scripts").mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / "src" / "tier0_sota" / "risk.py", seed / "src/tier0_sota/risk.py")
+    (seed / "docker" / "compose.sota.yml").write_text("services: {}\n", encoding="utf-8")
+    preflight_stub = seed / "scripts" / "preflight_resume.sh"
+    preflight_stub.write_text("#!/usr/bin/env bash\necho PREFLIGHT_STUB_OK\n", encoding="utf-8")
+    preflight_stub.chmod(0o755)
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "commit A: base")
+    git(seed, "push", "-u", "origin", "main")
+    sha_a = git(seed, "rev-parse", "HEAD")
+
+    guard_v1 = "[Unit]\nDescription=Guard V1\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n"
+    timer_v1 = "[Unit]\nDescription=Timer V1\n[Timer]\nOnCalendar=hourly\n"
+    user_unit_v1 = "[Unit]\nDescription=User Unit\n[Service]\nExecStart=/usr/bin/true\n"
+    (seed / "docker" / "systemd" / "tier0-workstation-sota-guard.service").write_text(
+        guard_v1, encoding="utf-8"
+    )
+    (seed / "docker" / "systemd" / "tier0-early-mover-compound.timer").write_text(
+        timer_v1, encoding="utf-8"
+    )
+    (seed / "docker" / "systemd" / "tier0-marimo-workbench.service").write_text(
+        user_unit_v1, encoding="utf-8"
+    )
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "commit B: tracked system and user units")
+    git(seed, "push", "origin", "main")
+    sha_b = git(seed, "rev-parse", "HEAD")
+    assert sha_b != sha_a
+
+    # Shims: redirect ONLY `git -C <repo> fetch --quiet origin main` to the local bare repo
+    # so `git remote get-url origin` returns the exact configured URL against the unmodified
+    # prod-sync trusted-origin regex; block any /etc/* write in sudo as defense-in-depth.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "calls.log"
+
+    def write_shim(name: str, body: str) -> None:
+        p = bin_dir / name
+        p.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    write_shim("ss", "exit 0")
+    write_shim("sleep", "exit 0")
+    write_shim("pgrep", "exit 1")
+    write_shim("curl", f'printf "curl %s\\n" "$*" >> "{log_file}"')
+    write_shim("mise", f'printf "mise %s\\n" "$*" >> "{log_file}"')
+    write_shim("uv", f'printf "uv %s\\n" "$*" >> "{log_file}"')
+    write_shim("docker", f'printf "docker %s\\n" "$*" >> "{log_file}"')
+    write_shim(
+        "git",
+        f'if [[ "${{1:-}}" == "-C" && "${{3:-}}" == "fetch" && "${{4:-}}" == "--quiet" '
+        f'&& "${{5:-}}" == "origin" && "${{6:-}}" == "main" ]]; then\n'
+        f'  exec "{real_git}" -C "$2" fetch --quiet "{origin_bare}" '
+        f'"refs/heads/main:refs/remotes/origin/main"\n'
+        f"fi\n"
+        f'exec "{real_git}" "$@"',
+    )
+    write_shim(
+        "sudo",
+        'if [[ "${1:-}" == "-n" ]]; then shift; fi\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == /etc/* ]]; then\n'
+        '    echo "REFUSED_REAL_ETC=$arg" >&2\n'
+        "    exit 99\n"
+        "  fi\n"
+        "done\n"
+        'exec "$@"',
+    )
+    write_shim(
+        "systemctl",
+        f'if [[ "${{1:-}}" == "is-active" ]]; then exit 0; fi\n'
+        f'if [[ "${{1:-}}" == "show" ]]; then echo "no"; exit 0; fi\n'
+        f'printf "systemctl %s\\n" "$*" >> "{log_file}"',
+    )
+
+    def clone_at_a(target: Path, origin_url: str) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        git(tmp_path, "clone", "-b", "main", str(origin_bare), str(target))
+        git(target, "reset", "--hard", sha_a)
+        git(target, "update-ref", "refs/remotes/origin/main", sha_a)
+        git(target, "remote", "set-url", "origin", origin_url)
+
+    def run_isolated_prod_sync(
+        *,
+        label: str,
+        home_dir: Path,
+        repo_dir: Path,
+        systemd_out_dir: Path,
+        mountinfo_path: Path,
+    ) -> subprocess.CompletedProcess[str]:
+        # Only redirect systemd_dir to an isolated disposable directory; canonical path check,
+        # trusted origin regex, and ext4 mountinfo checks remain 100% unmodified from justfile.
+        rendered = (
+            prod_template.replace("{{repo}}", str(repo_dir))
+            .replace("{{mode}}", "apply")
+            .replace('systemd_dir="/etc/systemd/system"', f'systemd_dir="{systemd_out_dir}"', 1)
+        )
+        script_path = tmp_path / f"prod_sync_{label}.sh"
+        script_path.write_text(rendered + "\n", encoding="utf-8")
+        log_file.write_text("", encoding="utf-8")
+        env = {
+            "HOME": str(home_dir),
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "TIER0_MOUNTINFO_PATH": str(mountinfo_path),
+            "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
+        }
+        return subprocess.run([bash_exe, str(script_path)], env=env, capture_output=True, text=True)
+
+    trusted_https = "https://github.com/seathatflowsinourveins/noesis.git"
+    trusted_ssh = "git@github.com:seathatflowsinourveins/noesis.git"
+
+    # Build fixtures for all 4 positive/adverse cases.
+    pos_home = tmp_path / "home-pos"
+    pos_repo = pos_home / "noesis"
+    pos_units = tmp_path / "units-pos"
+    pos_units.mkdir()
+    clone_at_a(pos_repo, trusted_https)
+
+    wrong_home = tmp_path / "home-wrong-root"
+    wrong_home.mkdir()
+    wrong_repo = tmp_path / "wrong-root" / "noesis"
+    wrong_units = tmp_path / "units-wrong-root"
+    wrong_units.mkdir()
+    clone_at_a(wrong_repo, trusted_https)
+
+    fork_home = tmp_path / "home-untrusted-origin"
+    fork_repo = fork_home / "noesis"
+    fork_units = tmp_path / "units-untrusted-origin"
+    fork_units.mkdir()
+    clone_at_a(fork_repo, "https://github.com/untrusted-fork/noesis.git")
+
+    spoof_home = tmp_path / "home-spoofed-origin"
+    spoof_repo = spoof_home / "noesis"
+    spoof_units = tmp_path / "units-spoofed-origin"
+    spoof_units.mkdir()
+    clone_at_a(spoof_repo, "https://github.com/seathatflowsinourveins/noesis-fork.git")
+
+    ninep_home = tmp_path / "home-9p"
+    ninep_repo = ninep_home / "noesis"
+    ninep_units = tmp_path / "units-9p"
+    ninep_units.mkdir()
+    clone_at_a(ninep_repo, trusted_https)
+
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n"
+        "45 22 0:39 / /mnt/z rw,noatime - 9p drvfs rw\n"
+        f"46 22 0:39 / {ninep_repo.resolve()} rw,noatime - 9p drvfs rw\n",
+        encoding="utf-8",
+    )
+
+    # 1. Positive (HTTPS): canonical ext4 checkout + trusted origin -> rc=0 & isolated install.
+    res_pos = run_isolated_prod_sync(
+        label="pos_https",
+        home_dir=pos_home,
+        repo_dir=pos_repo,
+        systemd_out_dir=pos_units,
+        mountinfo_path=mountinfo,
+    )
+    assert res_pos.returncode == 0, res_pos.stdout + res_pos.stderr
+    assert "PROD_SYNC_OK=1" in res_pos.stdout
+    assert "PREFLIGHT_STUB_OK" in res_pos.stdout
+    assert "REFUSED_REAL_ETC" not in res_pos.stderr
+    installed_guard = pos_units / "tier0-workstation-sota-guard.service"
+    installed_timer = pos_units / "tier0-early-mover-compound.timer"
+    assert installed_guard.is_file() and installed_guard.read_text(encoding="utf-8") == guard_v1
+    assert stat.S_IMODE(installed_guard.stat().st_mode) == 0o644
+    assert installed_timer.is_file() and installed_timer.read_text(encoding="utf-8") == timer_v1
+    assert not (pos_units / "tier0-marimo-workbench.service").exists()
+    pos_calls = log_file.read_text(encoding="utf-8").splitlines()
+    assert "systemctl daemon-reload" in pos_calls, pos_calls
+    assert "systemctl enable --now tier0-early-mover-compound.timer" in pos_calls, pos_calls
+    assert not any("ibkr-paper" in c for c in pos_calls), pos_calls
+    assert (pos_home / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
+        encoding="utf-8"
+    ).strip() == sha_b
+
+    # 1b. Positive (SSH): canonical native ext4 checkout + trusted SSH origin -> rc=0.
+    guard_v2 = "[Unit]\nDescription=Guard V2\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n"
+    (seed / "docker" / "systemd" / "tier0-workstation-sota-guard.service").write_text(
+        guard_v2, encoding="utf-8"
+    )
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "commit C: update guard unit")
+    git(seed, "push", "origin", "main")
+    sha_c = git(seed, "rev-parse", "HEAD")
+    git(pos_repo, "remote", "set-url", "origin", trusted_ssh)
+    res_pos_ssh = run_isolated_prod_sync(
+        label="pos_ssh",
+        home_dir=pos_home,
+        repo_dir=pos_repo,
+        systemd_out_dir=pos_units,
+        mountinfo_path=mountinfo,
+    )
+    assert res_pos_ssh.returncode == 0, res_pos_ssh.stdout + res_pos_ssh.stderr
+    assert "PROD_SYNC_OK=1" in res_pos_ssh.stdout
+    assert installed_guard.read_text(encoding="utf-8") == guard_v2
+    assert (pos_home / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
+        encoding="utf-8"
+    ).strip() == sha_c
+
+    # 2. Adverse: non-canonical wrong-root checkout on ext4 + trusted origin -> rc=1 fail-closed.
+    res_wrong = run_isolated_prod_sync(
+        label="adv_wrong_root",
+        home_dir=wrong_home,
+        repo_dir=wrong_repo,
+        systemd_out_dir=wrong_units,
+        mountinfo_path=mountinfo,
+    )
+    assert res_wrong.returncode == 1, res_wrong.stdout + res_wrong.stderr
+    assert "refusing to sync /etc/systemd/system from non-canonical checkout" in res_wrong.stderr
+    assert "PROD_SYNC_OK=1" not in res_wrong.stdout
+    assert "REFUSED_REAL_ETC" not in res_wrong.stderr
+    assert list(wrong_units.iterdir()) == []
+    assert log_file.read_text(encoding="utf-8").strip() == ""
+    assert (wrong_home / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
+        encoding="utf-8"
+    ).strip() == sha_a
+
+    # 3. Adverse: canonical checkout + untrusted/fork & spoofed origins -> rc=1 fail-closed.
+    for label, h_dir, r_dir, u_dir in (
+        ("adv_untrusted_fork", fork_home, fork_repo, fork_units),
+        ("adv_spoofed_origin", spoof_home, spoof_repo, spoof_units),
+    ):
+        res_bad_origin = run_isolated_prod_sync(
+            label=label,
+            home_dir=h_dir,
+            repo_dir=r_dir,
+            systemd_out_dir=u_dir,
+            mountinfo_path=mountinfo,
+        )
+        assert res_bad_origin.returncode == 1, res_bad_origin.stdout + res_bad_origin.stderr
+        assert "refusing to sync /etc/systemd/system from non-canonical checkout" in (
+            res_bad_origin.stderr
+        )
+        assert "PROD_SYNC_OK=1" not in res_bad_origin.stdout
+        assert "REFUSED_REAL_ETC" not in res_bad_origin.stderr
+        assert list(u_dir.iterdir()) == []
+        assert log_file.read_text(encoding="utf-8").strip() == ""
+        assert (h_dir / "tier0-sota-state" / "prod_sync_last_applied_sha").read_text(
+            encoding="utf-8"
+        ).strip() == sha_a
+
+    # 4. Adverse: canonical checkout + trusted origin on 9p filesystem -> rc=1 fail-closed early.
+    res_9p = run_isolated_prod_sync(
+        label="adv_9p_mount",
+        home_dir=ninep_home,
+        repo_dir=ninep_repo,
+        systemd_out_dir=ninep_units,
+        mountinfo_path=mountinfo,
+    )
+    assert res_9p.returncode == 1, res_9p.stdout + res_9p.stderr
+    assert "FAIL-CLOSED" in res_9p.stderr and "9p" in res_9p.stderr
+    assert "PROD_SYNC_OK=1" not in res_9p.stdout
+    assert "REFUSED_REAL_ETC" not in res_9p.stderr
+    assert git(ninep_repo, "rev-parse", "HEAD") == sha_a
+    assert list(ninep_units.iterdir()) == []
+    assert log_file.read_text(encoding="utf-8").strip() == ""
+    assert not (ninep_home / "tier0-sota-state" / "prod_sync_last_applied_sha").exists()
+
 
 def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -> None:
     """Offline proof for preflight_resume.sh 100755 mode, bash guard ExecStart, systemd-analyze
@@ -2784,8 +3382,8 @@ def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -
     # 2. Workstation guard invokes bash explicitly for primary & --reconcile fallback (no 126).
     guard_path = REPO_ROOT / "docker" / "systemd" / "tier0-workstation-sota-guard.service"
     guard_text = guard_path.read_text(encoding="utf-8")
-    assert "/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh" in guard_text
-    assert "/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh --reconcile" in guard_text
+    assert "/usr/bin/bash scripts/preflight_resume.sh" in guard_text
+    assert "/usr/bin/bash scripts/preflight_resume.sh --reconcile" in guard_text
     assert "(/mnt/z/noesis/scripts/preflight_resume.sh" not in guard_text
     assert "|| /mnt/z/noesis/scripts/preflight_resume.sh" not in guard_text
 
@@ -3114,26 +3712,25 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
 
     fw_audit = _extract_just_os_recipe(just, "sota-frameworks-audit", "unix")
     for token in (
-        "omx doctor",
-        "omc doctor --team-routing --json",
         "ultrafast_mode",
         "repo_claude_skills",
-        "omx_doctor_failed",
+        "orca_runtime_not_ready",
+        "agy_cli_settings_missing",
     ):
         assert token in fw_audit, f"sota-frameworks-audit missing {token!r}"
+    for retired in ("omx doctor", "omc doctor", "omx_plugin_cache_present"):
+        assert retired not in fw_audit, f"sota-frameworks-audit still references {retired!r}"
 
 
-def test_framework_audit_checks_omx_doctor_summary(tmp_path: Path) -> None:
-    """OMX 0.22.29 prints the number of failures even when doctor exits zero."""
+def test_framework_audit_runs_without_omc_or_omx(tmp_path: Path) -> None:
+    """sota-frameworks-audit checks Orca, Codex features, AGY, and skills with no OMC/OMX CLIs."""
     just = shutil.which("just")
     if just is None or os.name == "nt":
         return
     for name, body in {
         "orca-ide": """echo '{"result":{"runtime":{"state":"ready"}}}'""",
-        "codex": "printf '%s\\n' 'fast_mode stable false' 'ultrafast_mode stable false' "
-        "'multi_agent_v2 stable true' 'memories stable true' 'goals stable true'",
-        "omc": """echo '{"missing":[]}'""",
-        "omx": """case "$1" in doctor) echo "$SUMMARY";; list) echo '{}';; *) echo OMX;; esac""",
+        "codex": 'printf \'%s\\n\' "fast_mode stable false" "ultrafast_mode stable $ULTRAFAST" '
+        '"multi_agent_v2 stable true" "memories stable true" "goals stable true"',
         "agy": """case "$1" in --version) echo 1.5.20;; *) echo '[{"name":"astral"}]';; esac""",
     }.items():
         stub = tmp_path / name
@@ -3156,17 +3753,13 @@ def test_framework_audit_checks_omx_doctor_summary(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    for summary, expected_rc in (
-        ("Results: 20 passed, 3 warnings, 0 failed", 0),
-        ("Results: 20 passed, 2 warnings, 1 failed", 1),
-        ("no summary", 1),
-    ):
+    for ultrafast, expected_rc in (("false", 0), ("true", 1)):
         env = {
             **os.environ,
             "HOME": str(fake_home),
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
             "ORCA_CLI_COMMAND": str(tmp_path / "orca-ide"),
-            "SUMMARY": summary,
+            "ULTRAFAST": ultrafast,
         }
         proc = subprocess.run(  # noqa: S603
             [just, "sota-frameworks-audit"],
@@ -3176,7 +3769,11 @@ def test_framework_audit_checks_omx_doctor_summary(tmp_path: Path) -> None:
             text=True,
         )
         assert proc.returncode == expected_rc, proc.stderr or proc.stdout
-        assert json.loads(proc.stdout)["ok"] is (expected_rc == 0)
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is (expected_rc == 0)
+        assert "omx" not in payload
+        assert "omc" not in payload
+        assert "omx_plugin_cache_present" not in payload
 
 
 def test_pr_ship_refuses_production_checkout(tmp_path: Path) -> None:

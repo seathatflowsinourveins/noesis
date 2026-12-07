@@ -136,15 +136,52 @@ def test_layers_l0_to_l10_and_spdx_firewall() -> None:
 
     ast_rules_text = (REPO_ROOT / "rules" / "zero_self_invention.yml").read_text(encoding="utf-8")
     rule_ids = re.findall(r"(?m)^id:\s*(\S+)", ast_rules_text)
-    assert len(rule_ids) == 27 and len(set(rule_ids)) == 27
-    assert "no-handbuilt-plotly-chart" in rule_ids
-    assert {
-        "no-custom-dashboard-client",
-        "no-custom-dashboard-widget",
-        "no-custom-dashboard-markdown",
-    } <= set(rule_ids)
-    assert "no-broker-mutation-outside-lane-choke-point" in rule_ids
-    assert "single-live-broker-client-site" in rule_ids
+    assert _matches_rule_inventory(rule_ids)
+
+
+EXPECTED_RULE_IDS = {
+    "no-banned-library-import",
+    "no-live-broker-endpoint",
+    "no-custom-dashboard-server",
+    "no-raw-http-broker-polling",
+    "observer-sdk-transport-only",
+    "no-float-cast-in-risk",
+    "no-yahoo-chart-api",
+    "no-nonliteral-dynamic-import",
+    "no-nonliteral-dynamic-import-kwarg",
+    "no-nonliteral-dynamic-import-alias",
+    "no-nonliteral-getattr-dynamic-import",
+    "no-nonliteral-getattr-alias-dynamic-import",
+    "no-banned-exec-eval-literal",
+    "no-aliased-exec-eval",
+    "no-nonliteral-exec-eval",
+    "no-risk-engine-bypass",
+    "no-self-built-trading-engine-class",
+    "no-hardcoded-live-execution-true",
+    "no-custom-shadow-engine-wrapper-class",
+    "no-llm-on-execution-hot-path",
+    "no-raw-http-socket-in-src",
+    "no-polling-sleep-loop-in-src",
+    "no-handbuilt-plotly-chart",
+    "no-custom-dashboard-client",
+    "no-custom-dashboard-widget",
+    "no-custom-dashboard-markdown",
+    "no-broker-mutation-outside-lane-choke-point",
+    "single-live-broker-client-site",
+}
+
+
+def _matches_rule_inventory(ids: list[str]) -> bool:
+    return len(ids) == 28 and set(ids) == EXPECTED_RULE_IDS
+
+
+def test_rule_inventory_rejects_missing_duplicate_and_substitute() -> None:
+    ids = sorted(EXPECTED_RULE_IDS)
+    assert _matches_rule_inventory(ids)
+    assert not _matches_rule_inventory(ids[1:])
+    assert not _matches_rule_inventory([*ids, ids[0]])
+    assert not _matches_rule_inventory([*ids[1:], ids[1]])
+    assert not _matches_rule_inventory([*ids[1:], "unexpected-rule"])
 
 
 def test_zero_hooks_and_native_uv_mcp_parity_across_5_configs() -> None:
@@ -1383,10 +1420,10 @@ def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
     """ADR pin-table pyproject.toml specs & locked versions must match pyproject/uv.lock."""
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
-    lock_vers = {
-        pkg["name"].lower().replace("_", "-"): str(pkg["version"])
-        for pkg in lock.get("package", [])
-    }
+    # A package locked in two conflict forks (`[tool.uv] conflicts`) has one entry per version.
+    lock_vers: dict[str, set[str]] = {}
+    for pkg in lock.get("package", []):
+        lock_vers.setdefault(pkg["name"].lower().replace("_", "-"), set()).add(str(pkg["version"]))
 
     declared_specs: set[str] = set(pyproject["project"]["dependencies"])
     for extra_specs in pyproject["project"].get("optional-dependencies", {}).values():
@@ -1417,10 +1454,10 @@ def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
             norm = pkg_raw.lower().replace("_", "-")
             if norm in lock_vers and re.fullmatch(r"[0-9][0-9A-Za-z.\-]+", ver_raw):
                 checked_versions += 1
-                if ver_raw != lock_vers[norm]:
+                if ver_raw not in lock_vers[norm]:
                     mismatches.append(
                         f"{adr_path.name}:{lineno} {pkg_raw} "
-                        f"adr={ver_raw} != uv.lock={lock_vers[norm]}"
+                        f"adr={ver_raw} not in uv.lock={sorted(lock_vers[norm])}"
                     )
 
     assert checked_specs >= 15, f"Expected >= 15 ADR pyproject specs, checked {checked_specs}"
@@ -1568,3 +1605,178 @@ def test_wave13_adr0044_and_sota_grand_ranking_metadata() -> None:
     assert w13["unprotected_shares_count"] == 0
     assert w13["zero_cdp_9223"] is True
     assert w13["zero_tou_scrapers"] is True
+
+
+def test_finos_skill_local_adaptation_and_retention_boundaries() -> None:
+    """Verify FINOS local-adaptation metadata, <=1024 descriptions, and retained skills."""
+    from scripts.sync_manifest import (
+        SKILL_DESCRIPTION_MAX_CHARS,
+        _parse_skill_frontmatter_and_body,
+        verify_skills_lock,
+    )
+
+    skills_lock = json.loads((REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json").read_text(encoding="utf-8"))
+    verify_skills_lock(REPO_ROOT, skills_lock)
+
+    by_skill = {entry["skill"]: entry for entry in skills_lock["skills"]}
+    finos = by_skill["finos-administer-via-cli"]
+    assert finos["origin"] == "UPSTREAM_LOCAL_ADAPTATION"
+    assert finos["upstream_repo"] == "https://github.com/openbq-org/finos-workspace"
+    assert finos["commit_sha"] == "a0047d50d97c8db901eb802a224da890866dafba"
+    assert finos["source_rel_path"] == ".agents/skills/administer-via-cli/SKILL.md"
+
+    adaptation = finos["local_adaptation"]
+    assert adaptation["kind"] == "frontmatter_only"
+    assert adaptation["adapted_fields"] == ["description", "name"]
+    assert adaptation["body_preserved"] is True
+    assert (
+        adaptation["upstream_skill_sha256"]
+        == "f22513faacc532fb53efd0c9789d1c83ff8b963a86002ccf3c48839690749fef"
+    )
+    assert (
+        adaptation["upstream_body_sha256"]
+        == "e39ae0b791e39bdc69f7419abb91d0a5defaa1364ecace9031484b0ea3f5b485"
+    )
+    assert adaptation["upstream_description_chars"] == 1170
+
+    fm, body = _parse_skill_frontmatter_and_body(
+        REPO_ROOT / ".claude/skills/finos-administer-via-cli/SKILL.md",
+        "finos-administer-via-cli",
+    )
+    desc = str(fm["description"])
+    assert len(desc) <= SKILL_DESCRIPTION_MAX_CHARS
+    assert adaptation["local_description_chars"] == len(desc)
+    assert hashlib.sha256(body.encode("utf-8")).hexdigest() == adaptation["upstream_body_sha256"]
+
+    # Cloudflare security-audit remains pinned and retained at c1c8a8c1.
+    sec = by_skill["security-audit"]
+    assert sec["origin"] == "UPSTREAM_VERBATIM"
+    assert sec["upstream_repo"] == "https://github.com/cloudflare/security-audit-skill"
+    assert sec["commit_sha"] == "c1c8a8c1471069fb0e188eeaff69b8e8db6564a8"
+
+    # Cross-client boundary skills remain locked in .claude/skills (zero unsafe consolidation).
+    for retained in ("orca-cli", "orchestration", "verification-before-completion"):
+        assert retained in by_skill
+        assert (REPO_ROOT / ".claude/skills" / retained / "SKILL.md").is_file()
+
+
+def test_verify_skills_lock_local_adaptation_fail_closed(tmp_path: pathlib.Path) -> None:
+    """Ensure verify_skills_lock enforces <=1024 descriptions and truthful adaptation metadata."""
+    from scripts.sync_manifest import (
+        SKILL_DESCRIPTION_MAX_CHARS,
+        _compute_skill_digests,
+        compute_skills_lock_sha256,
+        verify_skills_lock,
+    )
+
+    body = "\n# Upstream Skill Body\n\nPreserved verbatim.\n"
+    body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    upstream_raw = f"---\nname: raw-demo\ndescription: {'x' * 1150}\n---\n{body}"
+    upstream_sha = hashlib.sha256(upstream_raw.encode("utf-8")).hexdigest()
+
+    def _build_case(
+        *,
+        description: str = "Shortened compliant description.",
+        body_text: str = body,
+        origin: str = "UPSTREAM_LOCAL_ADAPTATION",
+        commit_sha: str = "a0047d50d97c8db901eb802a224da890866dafba",
+        adaptation_override: dict[str, object] | None = None,
+        omit_adaptation: bool = False,
+    ) -> dict[str, object]:
+        skill_dir = tmp_path / ".claude" / "skills" / "demo-skill"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        skill_md = skill_dir / "SKILL.md"
+        skill_md.write_text(
+            f"---\nname: demo-skill\ndescription: '{description}'\n---\n{body_text}",
+            encoding="utf-8",
+        )
+        dir_sha, skill_sha = _compute_skill_digests(skill_dir)
+        assert skill_sha is not None
+        entry: dict[str, object] = {
+            "skill": "demo-skill",
+            "origin": origin,
+            "upstream_repo": "https://github.com/example/upstream-skills",
+            "commit_sha": commit_sha,
+            "license": "Apache-2.0",
+            "source_rel_path": "skills/raw-demo/SKILL.md",
+            "keywords": ["demo"],
+            "skill_sha256": skill_sha,
+            "dir_sha256": dir_sha,
+        }
+        if not omit_adaptation:
+            adaptation: dict[str, object] = {
+                "kind": "frontmatter_only",
+                "adapted_fields": ["description", "name"],
+                "body_preserved": True,
+                "reason": "Shorten description to <=1024 chars.",
+                "upstream_skill_sha256": upstream_sha,
+                "upstream_body_sha256": body_sha,
+                "upstream_description_chars": 1150,
+                "local_description_chars": len(description),
+            }
+            if adaptation_override is not None:
+                adaptation.update(adaptation_override)
+            entry["local_adaptation"] = adaptation
+        skills = [entry]
+        return {
+            "schema": "tier0.upstream-skills-lock.v1",
+            "skills_count": 1,
+            "skills": skills,
+            "lock_sha256": compute_skills_lock_sha256(skills),
+        }
+
+    # Valid local adaptation passes.
+    verify_skills_lock(tmp_path, _build_case())
+
+    # Description exceeding 1024 chars fails closed.
+    overlong = "a" * (SKILL_DESCRIPTION_MAX_CHARS + 1)
+    with pytest.raises(ValueError, match="exceeds 1024 chars"):
+        verify_skills_lock(tmp_path, _build_case(description=overlong))
+
+    # UPSTREAM_LOCAL_ADAPTATION without local_adaptation metadata fails closed.
+    with pytest.raises(ValueError, match="requires local_adaptation object"):
+        verify_skills_lock(tmp_path, _build_case(omit_adaptation=True))
+
+    # UPSTREAM_VERBATIM carrying local_adaptation metadata fails closed.
+    with pytest.raises(ValueError, match="only permitted for UPSTREAM_LOCAL_ADAPTATION"):
+        verify_skills_lock(tmp_path, _build_case(origin="UPSTREAM_VERBATIM"))
+
+    # Drifted markdown body fails closed even when skill/dir/lock digests are recomputed.
+    with pytest.raises(ValueError, match="local_adaptation body drift"):
+        verify_skills_lock(tmp_path, _build_case(body_text=body + "\nExtra line.\n"))
+
+    # Falsified local_description_chars fails closed.
+    with pytest.raises(ValueError, match="local_description_chars mismatch"):
+        verify_skills_lock(
+            tmp_path,
+            _build_case(adaptation_override={"local_description_chars": 1}),
+        )
+
+    # Disallowed adapted_fields fails closed.
+    with pytest.raises(ValueError, match="Invalid local_adaptation.adapted_fields"):
+        verify_skills_lock(tmp_path, _build_case(adaptation_override={"adapted_fields": ["body"]}))
+
+    # body_preserved=False fails closed.
+    with pytest.raises(ValueError, match="body_preserved must be true"):
+        verify_skills_lock(tmp_path, _build_case(adaptation_override={"body_preserved": False}))
+
+    # Identical upstream_skill_sha256 and adapted skill_sha256 fails closed.
+    case_same = _build_case()
+    skills_list = case_same["skills"]
+    assert isinstance(skills_list, list)
+    first_skill = skills_list[0]
+    assert isinstance(first_skill, dict)
+    same_skill_sha = first_skill["skill_sha256"]
+    with pytest.raises(ValueError, match="must differ from adapted skill_sha256"):
+        verify_skills_lock(
+            tmp_path,
+            _build_case(adaptation_override={"upstream_skill_sha256": same_skill_sha}),
+        )
+
+    # Non-pinned local commit_sha under UPSTREAM_LOCAL_ADAPTATION fails closed.
+    with pytest.raises(ValueError, match="requires pinned upstream provenance"):
+        verify_skills_lock(tmp_path, _build_case(commit_sha="local"))
+
+    # Unsupported origin fails closed.
+    with pytest.raises(ValueError, match="Unsupported origin"):
+        verify_skills_lock(tmp_path, _build_case(origin="FORGED_ORIGIN", omit_adaptation=True))

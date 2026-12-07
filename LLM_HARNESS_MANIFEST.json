@@ -12,6 +12,7 @@
     ],
     "opencode_agents_md_discovery": "native",
     "agy_skills_config": ".agents/skills.json",
+    "agy_non_authoritative_companion_rule": ".agents/rules/project-charter.md",
     "orca_config": "orca.yaml",
     "philosophy_manifest": "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
     "architecture_manifest": "ARCHITECTURE_MANIFEST.json",
@@ -92,7 +93,7 @@
     "archive_script_path": "scripts/archive_worktree_env.sh",
     "official_upstream_orca_hooks_only": true,
     "zero_self_invented_hooks": true,
-    "hooks_policy": "Preserve official user-scope upstream native hooks/plugins in $HOME (Orca ~/.orca/agent-hooks/*, OMC oh-my-claude-sisyphus@5.8.9, OMX oh-my-codex@0.22.29, OpenCode V2 orca-opencode-status.js, Pi orca-agent-status.ts, AGY ~/.gemini/config/hooks.json) while keeping superpowers disabled and zero custom repo runtime hooks.",
+    "hooks_policy": "Preserve official user-scope upstream native hooks/plugins in $HOME (Orca ~/.orca/agent-hooks/*, OpenCode V2 orca-opencode-status.js, Pi orca-agent-status.ts, AGY ~/.gemini/config/hooks.json) while keeping superpowers disabled and zero custom repo runtime hooks.",
     "governance_spine_agent": "tier0-grand-central",
     "governance_spine_skills": [
       "orca-cli",
@@ -249,7 +250,7 @@
     "superpowers_disabled": true,
     "clean_legacy_hooks_script": "scripts/grand_reset/clean_legacy_hooks.sh",
     "orca": {
-      "version": "1.4.285",
+      "version": "1.4.288",
       "hook_root": "~/.orca/agent-hooks",
       "claude_hooks_count": 16,
       "codex_hooks_count": 9,
@@ -257,26 +258,6 @@
       "antigravity_hooks_count": 5,
       "opencode_plugin_path": "~/.config/opencode/plugins/orca-opencode-status.js",
       "pi_extension_path": "~/.pi/agent/extensions/orca-agent-status.ts"
-    },
-    "omc": {
-      "package": "oh-my-claude-sisyphus",
-      "version": "5.8.9",
-      "plugin_id": "oh-my-claudecode@omc",
-      "scope": "user",
-      "repo_artifacts_banned": [
-        ".claude/CLAUDE.md",
-        ".claude/rules",
-        ".omc"
-      ]
-    },
-    "omx": {
-      "package": "oh-my-codex",
-      "version": "0.22.29",
-      "plugin_id": "oh-my-codex@oh-my-codex-local",
-      "scope": "user",
-      "repo_artifacts_banned": [
-        ".codex/hooks.json"
-      ]
     },
     "omp": {
       "version": "19.3.0",
@@ -309,7 +290,7 @@
   "cross_session_messaging": {
     "tier1_cross_runtime": {
       "runtime": "orca",
-      "version": "1.4.285",
+      "version": "1.4.288",
       "endpoint": "127.0.0.1:6768",
       "cli": "orca orchestration",
       "primitives": [
@@ -338,13 +319,11 @@
         "agent_teams_env": "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
         "subagent_model": "opus",
         "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
-        "teams_dir": "~/.claude/teams",
-        "omc_team_cli": "omc team"
+        "teams_dir": "~/.claude/teams"
       },
       "codex": {
         "version": "0.172.0",
-        "feature": "multi_agent_v2",
-        "omx_team_cli": "omx team"
+        "feature": "multi_agent_v2"
       },
       "antigravity": {
         "mechanism": "/swarm",
@@ -592,7 +571,7 @@
         "Z:\\sota-data\\manifests\\tv_sota_pack\\LIVE_HALF_AUTO_ORDER_TICKETS.md",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_order_presets.json",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\TV_ORDER_PRESET_CARDS.md",
-        "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_tv_watchlists_live.txt",
+        "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_tv_movers_first_live.txt",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\finos_tv_cockpit.json",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_compounding_manifest.json",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\staged_scan_presets.json",
@@ -858,14 +837,14 @@
         "model": "claude-fable-5-2",
         "ci_banked_fallback": "opus",
         "effort": "xhigh",
-        "framework": "oh-my-claudecode@5.8.9"
+        "framework": "claude-code@2.1.333"
       },
       "codex": {
         "model": "gpt-6.2-astra",
         "effort": "xhigh",
         "service_tier": "default",
         "speed_opt_in": "per invocation",
-        "framework": "oh-my-codex@0.22.29"
+        "framework": "codex@0.172.0"
       },
       "opencode": {
         "model": "omniroute/auto/best-coding",
@@ -890,7 +869,7 @@
         "orchestrator_executor": "gemini-4-hydrogen (high)"
       },
       "orca": {
-        "version": "1.4.285",
+        "version": "1.4.288",
         "wsl_serve_profile": "~/.config/orca",
         "wsl_gui_retired": true
       }

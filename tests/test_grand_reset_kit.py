@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
+import http.client
+import http.server
 import importlib.util
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import tomllib
-from pathlib import Path
-from typing import Any
+import urllib.error
+import urllib.request
+from pathlib import Path, PurePosixPath
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -34,6 +41,40 @@ BANNED_IMPORT_RE = re.compile(
 LIVE_ENABLE_RE = re.compile(r"live_execution_enabled\s*[:=]\s*(?:true|True|1)\b")
 ISOLATED_CLI_SPEC_RE = re.compile(r"--(?:from|with)[ =](\S+)")
 EXACT_PYPI_PIN_RE = re.compile(r"[A-Za-z0-9._-]+==\d+(?:\.\d+)+")
+
+
+def _resolve_pwsh_exe() -> str | None:
+    """Return a working pwsh binary, handling unconfigured mise shims without mutating $HOME."""
+    candidates: list[str] = []
+    which_pwsh = shutil.which("pwsh")
+    if which_pwsh is not None:
+        candidates.append(which_pwsh)
+    mise_install_roots = [
+        Path.home() / ".local" / "share" / "mise" / "installs" / "aqua-power-shell-power-shell",
+    ]
+    if which_pwsh is not None:
+        mise_install_roots.append(
+            Path(which_pwsh).resolve().parent.parent / "installs" / "aqua-power-shell-power-shell"
+        )
+    for root in mise_install_roots:
+        if root.is_dir():
+            for bin_path in sorted(root.glob("*/pwsh"), reverse=True):
+                if bin_path.is_file() and os.access(bin_path, os.X_OK):
+                    candidates.append(str(bin_path))
+    seen: set[str] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        probe = subprocess.run(  # noqa: S603
+            [cand, "-NoProfile", "-Command", "1"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode == 0:
+            return cand
+    return None
 
 
 def test_zero_self_invented_hooks_and_native_uv_mcps() -> None:
@@ -198,7 +239,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         assert "${TIER0_REPO_ROOT:-..}:/workspace:ro" in services[ro_svc].get("volumes", []), ro_svc
     assert services["dagster-code-server"]["mem_limit"] == "4g"
     assert (
-        "${TIER0_DATA_ROOT:-/mnt/z/sota-data}/nautilus-catalog:/mnt/z/sota-data/nautilus-catalog"
+        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/nautilus-catalog:/mnt/z/sota-data/nautilus-catalog"
         in services["dagster-code-server"]["volumes"]
     )
     for hardened_name, hardened_svc in services.items():
@@ -209,7 +250,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         assert hardened_svc.get("stop_grace_period") == "30s", hardened_name
     assert "alertmanager_data:/alertmanager" in services["alertmanager"].get("volumes", [])
     assert (
-        "${TIER0_DATA_ROOT:-/mnt/z/sota-data}/live/manifests:/mnt/z/sota-data/live/manifests:ro"
+        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/live/manifests:/mnt/z/sota-data/live/manifests:ro"
         in services["telemetry-exporter"].get("volumes", [])
     )
 
@@ -346,6 +387,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     )
 
     for rel in (
+        "docker/Dockerfile.ibkr-paper",
         "docker/Dockerfile.research",
         "docker/Dockerfile.sandbox",
         "docker/Dockerfile.xerj",
@@ -431,7 +473,7 @@ def test_grand_reset_scripts_ps1_ast_dryrun_and_wsl_safety() -> None:
     }
     assert {p.name for p in ps1_files} == expected_ps1
 
-    pwsh_exe = shutil.which("pwsh")
+    pwsh_exe = _resolve_pwsh_exe()
     if os.name == "nt":
         assert pwsh_exe is not None
     if pwsh_exe is not None:
@@ -550,7 +592,7 @@ def test_verify_grand_reset_legacy_regex_behavior(tmp_path: Path) -> None:
         "merit.py lowercase prose must not trigger $LegacyRegex"
     )
 
-    pwsh_exe = shutil.which("pwsh")
+    pwsh_exe = _resolve_pwsh_exe()
     if os.name == "nt":
         assert pwsh_exe is not None
     if pwsh_exe is not None:
@@ -627,7 +669,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     for forbidden in ("wsl --shutdown", "Restart-Computer", "Stop-Computer"):
         assert forbidden not in ps1_txt
 
-    pwsh_exe = shutil.which("pwsh")
+    pwsh_exe = _resolve_pwsh_exe()
     if os.name == "nt":
         assert pwsh_exe is not None
     if pwsh_exe is not None:
@@ -698,7 +740,9 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         assert tok in marimo_unit, f"tier0-marimo-workbench.service missing {tok!r}"
     assert "--token-password-file" not in marimo_unit
     assert "marimo_token" not in marimo_unit
-    assert "/mnt/z/noesis/docker/marimo/scratchpad.py" in marimo_unit
+    assert "WorkingDirectory=%h/noesis/docker/marimo" in marimo_unit
+    assert '"$${TIER0_REPO_ROOT:-$$HOME/noesis}/docker/marimo/scratchpad.py"' in marimo_unit
+    assert "/mnt/z/" not in marimo_unit
     assert "tier0_sota_workbench.py" not in marimo_unit
     assert "--with altair" not in marimo_unit
     assert "User=" not in marimo_unit
@@ -1564,12 +1608,12 @@ def test_orca_account_failover_wsl2_safety_and_error_redaction(
     with pytest.raises(RuntimeError) as exc_info:
         failover._run_orca_json(["account", "list"])
     err_msg = str(exc_info.value)
+    assert err_msg == "orca_cli_failed exit_code=1"
     assert "my_secret_xyz" not in err_msg
     assert "bob.jones@example.com" not in err_msg
-    assert "bo***@example.com" in err_msg
-    assert "[REDACTED]" in err_msg
+    assert "bo***@example.com" not in err_msg
 
-    # Structured JSON error responses must emit only allowlisted metadata + exit code.
+    # Structured JSON error responses must emit only safe machine codes + exit_code (no message).
     json_not_ok = json.dumps(
         {
             "ok": False,
@@ -1590,10 +1634,10 @@ def test_orca_account_failover_wsl2_safety_and_error_redaction(
     with pytest.raises(RuntimeError) as json_exc:
         failover._run_orca_json(["account", "list"])
     json_err_msg = str(json_exc.value)
-    assert "exit=0" in json_err_msg
+    assert "exit_code=0" in json_err_msg
     assert "error=rate_limited" in json_err_msg
     assert "code=429" in json_err_msg
-    assert "ca***@example.com" in json_err_msg
+    assert "ca***@example.com" not in json_err_msg
     assert "carol.test@example.com" not in json_err_msg
     assert quoted_tok not in json_err_msg
     assert "SENSITIVE_EXTRA_BLOB_42" not in json_err_msg
@@ -1790,10 +1834,14 @@ def test_agy_mcp_payload_matches_repo_servers() -> None:
     assert "bash" not in payload and not re.search(r"\b[A-Za-z]:[\\/]", payload)
     assert "$AgyMcpPayload = [ordered]@{ mcpServers = $CleanMcpServers }" in ps1
     assert '$AgyMcpTarget = Join-Path $AgyConfigDir "mcp_config.json"' in ps1
-    # the payload is written to that target
+    # the payload is written to that target via fail-closed ConvertTo-JsonStrict + write-if-changed
+    assert (
+        "$AgyMcpContent = ConvertTo-JsonStrict -InputObject $AgyMcpPayload "
+        "-TargetPath $AgyMcpTarget" in ps1
+    )
     assert re.search(
-        r"(?m)^Write-Utf8NoBom -Path \$AgyMcpTarget "
-        r"-Content \(\(\$AgyMcpPayload \| ConvertTo-Json\b",
+        r"(?m)^(?:\[void\]\()?Write-Utf8NoBomIfChanged -Path \$AgyMcpTarget "
+        r"-Content \$AgyMcpContent\)?$",
         ps1,
     )
 
@@ -1865,11 +1913,23 @@ def test_grand_reset_writes_agy_skills_json_with_repo_path() -> None:
         assert payload is not None, script
         fields = dict(re.findall(r"(?m)^\s*(\w+)\s*=\s*(\S+)\s*$", payload.group(1)))
         assert fields == {"path": "$SkillsSourceSlash", "include_only": f"${spine_var}"}, script
-        assert re.search(
-            r"\$AgySkillsConfigTarget,?\s+(?:-Content\s+)?\(\(\$agySkillsPayload \| ConvertTo-Json",
-            text,
-            re.IGNORECASE,
-        ), script
+        if script.startswith("02_"):
+            assert (
+                "$AgySkillsContent = ConvertTo-JsonStrict -InputObject $AgySkillsPayload "
+                "-TargetPath $AgySkillsConfigTarget" in text
+            )
+            assert re.search(
+                r"(?m)^(?:\[void\]\()?Write-Utf8NoBomIfChanged -Path \$AgySkillsConfigTarget "
+                r"-Content \$AgySkillsContent\)?$",
+                text,
+            ), script
+        else:
+            assert re.search(
+                r"\$AgySkillsConfigTarget,?\s+(?:-Content\s+)?"
+                r"\(\(\$agySkillsPayload \| ConvertTo-Json",
+                text,
+                re.IGNORECASE,
+            ), script
 
     bootstrap = (reset_dir / "01_wsl_bootstrap.sh").read_text(encoding="utf-8")
     assert 'REPO_ROOT="${1:-${TIER0_REPO_ROOT:-/mnt/z/noesis}}"' in bootstrap
@@ -2346,7 +2406,7 @@ def test_test_report_recipe_pins_allure_versions() -> None:
 
 
 def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path) -> None:
-    """Verify clean_legacy_hooks.sh strips stale legacy hooks & preserves Orca/OMC/OMX."""
+    """Verify clean_legacy_hooks.sh strips legacy & OMC/OMX residue, preserving Orca/native."""
     script_path = REPO_ROOT / "scripts" / "grand_reset" / "clean_legacy_hooks.sh"
     assert script_path.is_file(), f"Missing {script_path}"
     raw_bytes = script_path.read_bytes()
@@ -2377,7 +2437,7 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     legacy_dir.mkdir(parents=True)
     (legacy_dir / "stale.txt").write_text("legacy", encoding="utf-8")
 
-    # Clean user-scope upstream OMC & OMX cache dirs MUST be preserved.
+    # Retired legacy OMC & OMX cache dirs MUST be cleaned alongside openai-codex.
     omc_cache_dir = (
         fake_home / ".claude" / "plugins" / "cache" / "omc" / "oh-my-claudecode" / "5.8.9"
     )
@@ -2388,6 +2448,23 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     )
     omx_cache_dir.mkdir(parents=True)
     (omx_cache_dir / "hooks.json").write_text("{}", encoding="utf-8")
+    omc_cfg_dir = fake_home / ".config" / "omc"
+    omc_cfg_dir.mkdir(parents=True)
+    (omc_cfg_dir / "state.json").write_text("{}", encoding="utf-8")
+    claude_omc_cfg_dir = fake_home / ".config" / "claude-omc"
+    claude_omc_cfg_dir.mkdir(parents=True)
+    (claude_omc_cfg_dir / "state.json").write_text("{}", encoding="utf-8")
+    omx_user_cache_dir = fake_home / ".cache" / "oh-my-codex"
+    omx_user_cache_dir.mkdir(parents=True)
+    (omx_user_cache_dir / "state.json").write_text("{}", encoding="utf-8")
+
+    # Native omp & Orca directories MUST be strictly preserved.
+    omp_cfg_file = fake_home / ".omp" / "agent" / "config.json"
+    omp_cfg_file.parent.mkdir(parents=True)
+    omp_cfg_file.write_text('{"omp": true}\n', encoding="utf-8")
+    orca_hook_file = fake_home / ".orca" / "agent-hooks" / "claude-stop.sh"
+    orca_hook_file.parent.mkdir(parents=True)
+    orca_hook_file.write_text("#!/usr/bin/env sh\n", encoding="utf-8")
 
     legacy_slug = "tier0" + "-quant"
     claude_cfg = {
@@ -2396,7 +2473,10 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
         "enabledPlugins": {
             "codex@openai-codex": True,
             "oh-my-claudecode@omc": True,
+            "oh-my-claude-sisyphus@omc": True,
+            "oh-my-codex@oh-my-codex-local": True,
             "my-safe-plugin": True,
+            "oh-my-pi@omp": True,
         },
         "hooks": {
             "Stop": [
@@ -2460,7 +2540,8 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     agy_hooks_cfg = {
         "orca-status": {
             "PreInvocation": [
-                {"type": "command", "command": f"/bin/sh {orca_root}/antigravity-hook.sh"}
+                {"type": "command", "command": f"/bin/sh {orca_root}/antigravity-hook.sh"},
+                {"type": "command", "command": f"/bin/sh {fake_home}/bin/agy-native-check.sh"},
             ]
         }
     }
@@ -2468,6 +2549,7 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
         "hooks": {
             "Stop": [
                 {"type": "command", "command": f"{orca_root}/codex-stop.sh"},
+                {"type": "command", "command": f"{fake_home}/bin/codex-native-audit.sh"},
                 {
                     "type": "command",
                     "command": (
@@ -2499,7 +2581,7 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     codex_path.write_text(json.dumps(codex_hooks, indent=2) + "\n", encoding="utf-8")
     opencode_path.write_text(json.dumps(opencode_v1, indent=2) + "\n", encoding="utf-8")
 
-    # 1. --dry-run must detect all legacy items without mutating any file or directory.
+    # 1. --dry-run must detect all legacy items (including retired OMC/OMX) without mutating files.
     dry = subprocess.run(
         [bash_exe, str(script_path), "--dry-run", "--home", str(fake_home)],
         capture_output=True,
@@ -2509,14 +2591,22 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     assert dry.returncode == 0, f"--dry-run failed: {dry.stderr}\n{dry.stdout}"
     assert "CLEAN_LEGACY_HOOKS_OK=1 mode=dry-run" in dry.stdout
     assert "files_changed=4" in dry.stdout
+    assert "legacy_entries_found=14" in dry.stdout
     assert "orca_hooks_preserved=4" in dry.stdout
-    assert "upstream_omc_omx_preserved=3" in dry.stdout
-    assert "dirs_found=1" in dry.stdout
+    assert "dirs_found=6" in dry.stdout
+    assert "upstream_omc_omx_preserved" not in dry.stdout
     assert legacy_dir.is_dir()
+    assert omc_cache_dir.is_dir()
+    assert omx_cache_dir.is_dir()
+    assert omc_cfg_dir.is_dir()
+    assert claude_omc_cfg_dir.is_dir()
+    assert omx_user_cache_dir.is_dir()
+    assert omp_cfg_file.is_file()
+    assert orca_hook_file.is_file()
     assert json.loads(claude_path.read_text(encoding="utf-8")) == claude_cfg
 
-    # 2. --apply must surgically strip legacy items, migrate OpenCode V2, create backups,
-    #    and strictly preserve all official Orca + clean user-scope OMC/OMX hooks.
+    # 2. --apply must surgically strip legacy & retired OMC/OMX residue, migrate OpenCode V2,
+    #    create backups, and strictly preserve official Orca + native/non-legacy user hooks + omp.
     applied = subprocess.run(
         [bash_exe, str(script_path), "--apply", "--home", str(fake_home)],
         capture_output=True,
@@ -2526,25 +2616,30 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     assert applied.returncode == 0, f"--apply failed: {applied.stderr}\n{applied.stdout}"
     assert "CLEAN_LEGACY_HOOKS_OK=1 mode=apply" in applied.stdout
     assert "files_changed=4" in applied.stdout
+    assert "legacy_entries_found=14" in applied.stdout
     assert "orca_hooks_preserved=4" in applied.stdout
-    assert "upstream_omc_omx_preserved=3" in applied.stdout
-    assert "dirs_found=1" in applied.stdout
+    assert "dirs_found=6" in applied.stdout
+    assert "upstream_omc_omx_preserved" not in applied.stdout
     assert not legacy_dir.exists()
-    assert (omc_cache_dir / "hooks.json").is_file()
-    assert (omx_cache_dir / "hooks.json").is_file()
+    assert not (fake_home / ".claude" / "plugins" / "cache" / "omc").exists()
+    assert not (fake_home / ".codex" / "plugins" / "cache" / "oh-my-codex-local").exists()
+    assert not omc_cfg_dir.exists()
+    assert not claude_omc_cfg_dir.exists()
+    assert not omx_user_cache_dir.exists()
+    assert omp_cfg_file.is_file()
+    assert orca_hook_file.is_file()
 
     cleaned_claude = json.loads(claude_path.read_text(encoding="utf-8"))
     assert cleaned_claude["model"] == "opus"
     assert cleaned_claude["statusLine"] == {"type": "command", "command": "echo ok"}
     assert cleaned_claude["enabledPlugins"] == {
-        "oh-my-claudecode@omc": True,
         "my-safe-plugin": True,
+        "oh-my-pi@omp": True,
     }
     stop_hooks = cleaned_claude["hooks"]["Stop"][0]["hooks"]
-    assert len(stop_hooks) == 3
+    assert len(stop_hooks) == 2
     assert ".orca/agent-hooks/claude-stop.sh" in stop_hooks[0]["command"]
-    assert "oh-my-claudecode/5.8.9/hooks/run.mjs" in stop_hooks[1]["command"]
-    assert "tier0-quant-falsification-check" in stop_hooks[2]["command"]
+    assert "tier0-quant-falsification-check" in stop_hooks[1]["command"]
 
     cleaned_gemini = json.loads(gemini_path.read_text(encoding="utf-8"))
     gem_hooks = cleaned_gemini["hooks"]["SessionEnd"][0]["hooks"]
@@ -2555,7 +2650,7 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     cleaned_codex = json.loads(codex_path.read_text(encoding="utf-8"))
     assert len(cleaned_codex["hooks"]["Stop"]) == 2
     assert ".orca/agent-hooks/codex-stop.sh" in cleaned_codex["hooks"]["Stop"][0]["command"]
-    assert "oh-my-codex/0.22.29/hooks/stop.mjs" in cleaned_codex["hooks"]["Stop"][1]["command"]
+    assert "codex-native-audit.sh" in cleaned_codex["hooks"]["Stop"][1]["command"]
 
     cleaned_oc = json.loads(opencode_path.read_text(encoding="utf-8"))
     assert cleaned_oc["plugins"] == []
@@ -2577,7 +2672,917 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     assert "files_changed=0 legacy_entries_found=0 orca_hooks_preserved=4 dirs_found=0" in (
         second.stdout
     )
-    assert "upstream_omc_omx_preserved=3" in second.stdout
+    assert "upstream_omc_omx_preserved" not in second.stdout
+
+
+def test_grand_reset_powershell_omc_omx_removal_and_verification(tmp_path: Path) -> None:
+    """Verify PowerShell setup/verify scripts purge OMC/OMX while preserving Orca/native/omp."""
+    setup_ps1 = REPO_ROOT / "scripts" / "grand_reset" / "02_runtimes_agy_orca_setup.ps1"
+    verify_ps1 = REPO_ROOT / "scripts" / "grand_reset" / "verify_grand_reset.ps1"
+    setup_txt = setup_ps1.read_text(encoding="utf-8")
+    verify_txt = verify_ps1.read_text(encoding="utf-8")
+
+    # 1. Static / contract checks across both PowerShell scripts.
+    for label, txt in (
+        ("02_runtimes_agy_orca_setup.ps1", setup_txt),
+        ("verify_grand_reset.ps1", verify_txt),
+    ):
+        for required in (
+            "oh-my-claudecode",
+            "oh-my-claude-sisyphus",
+            "oh-my-codex",
+            "oh-my-codex-local",
+            "codex@openai-codex",
+            "claude-omc",
+            "enabledPlugins",
+            ".orca",
+            "agent-hooks",
+        ):
+            assert required in txt, f"{label} missing retired OMC/OMX or Orca token {required!r}"
+        assert "oh-my-pi" not in txt or "oh-my-pi (.omp" in txt, (
+            f"{label} must never target oh-my-pi/omp for removal"
+        )
+        assert '(Join-Path $HomeDir ".omp")' not in txt
+        assert '(Join-Path $ProfileRoot ".omp")' not in txt
+
+    for fn in (
+        "function Test-IsLegacyUserHookCommand",
+        "function Test-IsLegacyPluginKey",
+        "function Invoke-ScrubClaudeSettingsLegacyHooks",
+    ):
+        assert fn in setup_txt, f"02_runtimes_agy_orca_setup.ps1 missing {fn}"
+    assert "function Test-UserLegacyHooksClean" in verify_txt
+    assert "$LegacyHookCaches" in setup_txt
+    assert "$LegacyPluginKeyPattern" in setup_txt
+    assert "$UserLegacyPluginKeyRx" in verify_txt
+
+    pwsh_exe = _resolve_pwsh_exe()
+    if os.name == "nt":
+        assert pwsh_exe is not None
+    if pwsh_exe is None:
+        return
+
+    # 2. Live pwsh AST extraction + end-to-end execution in tmp_path fake home.
+    fake_home = tmp_path / "ps_fake_home"
+    (fake_home / ".claude").mkdir(parents=True)
+    (fake_home / ".gemini" / "config").mkdir(parents=True)
+    (fake_home / ".codex").mkdir(parents=True)
+
+    retired_dirs = [
+        fake_home / ".claude" / "plugins" / "cache" / "openai-codex",
+        fake_home / ".claude" / "plugins" / "cache" / "omc",
+        fake_home / ".codex" / "plugins" / "cache" / "oh-my-codex-local",
+        fake_home / ".config" / "omc",
+        fake_home / ".config" / "claude-omc",
+        fake_home / ".cache" / "oh-my-codex",
+    ]
+    for rdir in retired_dirs:
+        rdir.mkdir(parents=True)
+        (rdir / "residue.txt").write_text("retired", encoding="utf-8")
+
+    omp_cfg_file = fake_home / ".omp" / "agent" / "config.json"
+    omp_cfg_file.parent.mkdir(parents=True)
+    omp_cfg_file.write_text('{"omp": true}\n', encoding="utf-8")
+    orca_hook_file = fake_home / ".orca" / "agent-hooks" / "claude-stop.sh"
+    orca_hook_file.parent.mkdir(parents=True)
+    orca_hook_file.write_text("#!/usr/bin/env sh\n", encoding="utf-8")
+
+    orca_root = f"{fake_home}/.orca/agent-hooks"
+    claude_cfg = {
+        "model": "opus",
+        "enabledPlugins": {
+            "codex@openai-codex": True,
+            "oh-my-claudecode@omc": True,
+            "oh-my-claude-sisyphus@omc": True,
+            "oh-my-codex@oh-my-codex-local": True,
+            "my-safe-plugin": True,
+            "oh-my-pi@omp": True,
+        },
+        "hooks": {
+            "Stop": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"sh {orca_root}/claude-stop.sh orca-agent-hook-form=2",
+                        },
+                        {
+                            "type": "command",
+                            "command": (
+                                f"node {fake_home}/.claude/plugins/cache/omc/"
+                                "oh-my-claudecode/5.8.9/hooks/run.mjs"
+                            ),
+                        },
+                        {
+                            "type": "command",
+                            "command": "node /opt/oh-my-claude-sisyphus/hook.mjs",
+                        },
+                        {
+                            "type": "command",
+                            "command": f"python3 {fake_home}/scripts/harness_directive_hook.py",
+                        },
+                        {
+                            "type": "command",
+                            "command": "echo tier0-quant-falsification-check",
+                        },
+                        {
+                            "type": "command",
+                            "command": "/usr/local/bin/rtk-rewrite.sh",
+                        },
+                    ],
+                }
+            ]
+        },
+    }
+    codex_cfg = {
+        "hooks": {
+            "Stop": [
+                {"type": "command", "command": f"{orca_root}/codex-stop.sh"},
+                {"type": "command", "command": f"{fake_home}/bin/codex-native-audit.sh"},
+                {
+                    "type": "command",
+                    "command": (
+                        f"node {fake_home}/.codex/plugins/cache/oh-my-codex-local/"
+                        "oh-my-codex/0.22.29/hooks/stop.mjs"
+                    ),
+                },
+                {"type": "command", "command": "/usr/local/bin/rtk hook"},
+            ]
+        }
+    }
+    agy_hooks_cfg = {
+        "orca-status": {
+            "PreInvocation": [
+                {"type": "command", "command": f"/bin/sh {orca_root}/antigravity-hook.sh"},
+                {"type": "command", "command": f"/bin/sh {fake_home}/bin/agy-native-check.sh"},
+                {
+                    "type": "command",
+                    "command": "node /tmp/oh-my-claudecode/hooks/pre.mjs",
+                },
+            ]
+        }
+    }
+    gemini_cfg = {
+        "hooks": {
+            "SessionEnd": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f'ORCA_AGENT_HOOK_ROOT="{orca_root}" sh hook.sh',
+                        },
+                        {
+                            "type": "command",
+                            "command": "echo gemini-native-session-end",
+                        },
+                        {
+                            "type": "command",
+                            "command": "node /tmp/oh-my-codex/hooks/end.mjs",
+                        },
+                    ]
+                }
+            ]
+        }
+    }
+
+    claude_path = fake_home / ".claude" / "settings.json"
+    codex_path = fake_home / ".codex" / "hooks.json"
+    agy_hooks_path = fake_home / ".gemini" / "config" / "hooks.json"
+    gemini_path = fake_home / ".gemini" / "settings.json"
+
+    claude_orig_text = json.dumps(claude_cfg, indent=2) + "\n"
+    claude_path.write_text(claude_orig_text, encoding="utf-8")
+    codex_path.write_text(json.dumps(codex_cfg, indent=2) + "\n", encoding="utf-8")
+    agy_hooks_path.write_text(json.dumps(agy_hooks_cfg, indent=2) + "\n", encoding="utf-8")
+    gemini_path.write_text(json.dumps(gemini_cfg, indent=2) + "\n", encoding="utf-8")
+
+    harness_ps1 = tmp_path / "run_ps_omc_omx_test.ps1"
+    harness_ps1.write_text(
+        "\n".join(
+            [
+                "Set-StrictMode -Version Latest",
+                "$ErrorActionPreference = 'Stop'",
+                "$ns = 'System.Management.Automation.Language'",
+                "$parser = [System.Management.Automation.Language.Parser]",
+                "$tok = $null; $err = $null",
+                f"$setupAst = $parser::ParseFile('{setup_ps1}', [ref]$tok, [ref]$err)",
+                "if ($err.Count -gt 0) { throw ('02 parse errors: ' + ($err | Out-String)) }",
+                "$tok2 = $null; $err2 = $null",
+                f"$verifyAst = $parser::ParseFile('{verify_ps1}', [ref]$tok2, [ref]$err2)",
+                "if ($err2.Count -gt 0) { throw ('verify parse errors: ' + ($err2 | Out-String)) }",
+                "function Load-AstAssign($ast, [string]$varName) {",
+                '    $t = [type]"$ns.AssignmentStatementAst"',
+                "    $node = $ast.FindAll({ param($n) ($n -is $t) -and",
+                "        ($n.Left.Extent.Text -eq $varName) }, $true) | Select-Object -First 1",
+                '    if ($null -eq $node) { throw "Missing assignment $varName" }',
+                "    return $node.Extent.Text",
+                "}",
+                "function Load-AstFunc($ast, [string]$fnName) {",
+                '    $t = [type]"$ns.FunctionDefinitionAst"',
+                "    $node = $ast.FindAll({ param($n) ($n -is $t) -and",
+                "        ($n.Name -eq $fnName) }, $true) | Select-Object -First 1",
+                '    if ($null -eq $node) { throw "Missing function $fnName" }',
+                "    return $node.Extent.Text",
+                "}",
+                f"$HomeDir = '{fake_home}'",
+                "$ClaudeDir = Join-Path $HomeDir '.claude'",
+                "$CodexDir = Join-Path $HomeDir '.codex'",
+                "$AgyDir = Join-Path $HomeDir '.gemini'",
+                "$AgyConfigDir = Join-Path $AgyDir 'config'",
+                "$Timestamp = '20261206T000000Z'",
+                "$setupVars = @(",
+                "    '$LegacyHookCaches', '$OrcaHookPattern',",
+                "    '$LegacyHookPattern', '$LegacyPluginKeyPattern'",
+                ")",
+                "foreach ($v in $setupVars) { Invoke-Expression (Load-AstAssign $setupAst $v) }",
+                "$setupFns = @(",
+                "    'Get-HookEntryCommandText', 'Test-IsLegacyUserHookCommand',",
+                "    'Test-IsLegacyPluginKey', 'Invoke-ScrubClaudeSettingsLegacyHooks',",
+                "    'Save-BackupIfExists', 'Write-Utf8NoBom'",
+                ")",
+                "foreach ($f in $setupFns) { Invoke-Expression (Load-AstFunc $setupAst $f) }",
+                "$verifyVars = @(",
+                "    '$OrcaHookAllowRx', '$UserLegacyHookRx', '$UserLegacyPluginKeyRx'",
+                ")",
+                "foreach ($v in $verifyVars) { Invoke-Expression (Load-AstAssign $verifyAst $v) }",
+                "$verifyFns = @('Get-VerifyHookCommandText', 'Test-UserLegacyHooksClean')",
+                "foreach ($f in $verifyFns) { Invoke-Expression (Load-AstFunc $verifyAst $f) }",
+                "$claudeFile = Join-Path $ClaudeDir 'settings.json'",
+                "$codexFile = Join-Path $CodexDir 'hooks.json'",
+                "$agyFile = Join-Path $AgyConfigDir 'hooks.json'",
+                "$geminiFile = Join-Path $AgyDir 'settings.json'",
+                "$scrub = Get-Command Invoke-ScrubClaudeSettingsLegacyHooks",
+                "$verifyBefore = Test-UserLegacyHooksClean -ProfileRoot $HomeDir",
+                "$dryClaude = & $scrub -SettingsPath $claudeFile -CheckOnly",
+                "$claudeAfterDry = Get-Content -LiteralPath $claudeFile -Raw -Encoding UTF8",
+                "$applyClaude = & $scrub -SettingsPath $claudeFile",
+                "$applyCodex = & $scrub -SettingsPath $codexFile -IsDedicatedHooksFile",
+                "$applyAgy = & $scrub -SettingsPath $agyFile -IsDedicatedHooksFile",
+                "$applyGemini = & $scrub -SettingsPath $geminiFile",
+                "$removedDirs = 0",
+                "foreach ($legacyPath in $LegacyHookCaches) {",
+                "    if (Test-Path -LiteralPath $legacyPath) {",
+                "        Remove-Item -LiteralPath $legacyPath -Recurse -Force",
+                "        $removedDirs++",
+                "    }",
+                "}",
+                "$verifyAfter = Test-UserLegacyHooksClean -ProfileRoot $HomeDir",
+                "$secondClaude = & $scrub -SettingsPath $claudeFile",
+                "$secondCodex = & $scrub -SettingsPath $codexFile -IsDedicatedHooksFile",
+                "$bakFile = Join-Path $ClaudeDir 'settings.json.bak-grand-reset-20261206T000000Z'",
+                "$bakContent = Get-Content -LiteralPath $bakFile -Raw -Encoding UTF8",
+                "[ordered]@{",
+                "    verifyBefore = $verifyBefore",
+                "    dryClaude = $dryClaude",
+                "    dryUnchanged = ($claudeAfterDry -eq $bakContent)",
+                "    applyClaude = $applyClaude",
+                "    applyCodex = $applyCodex",
+                "    applyAgy = $applyAgy",
+                "    applyGemini = $applyGemini",
+                "    removedDirs = $removedDirs",
+                "    verifyAfter = $verifyAfter",
+                "    secondClaude = $secondClaude",
+                "    secondCodex = $secondCodex",
+                "} | ConvertTo-Json -Depth 10 -Compress",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(  # noqa: S603
+        [pwsh_exe, "-NoProfile", "-File", str(harness_ps1)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"pwsh failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    res = json.loads(proc.stdout)
+
+    # Before cleanup: verify_grand_reset.ps1 must flag hooks, plugin keys, and cache dirs.
+    assert res["verifyBefore"]["Clean"] is False
+    assert res["verifyBefore"]["LegacyHookHits"] == 8
+    assert res["verifyBefore"]["LegacyPluginHits"] == 4
+    assert res["verifyBefore"]["LegacyCacheHits"] == 6
+    assert res["verifyBefore"]["TotalLegacyHits"] == 18
+    assert res["verifyBefore"]["OrcaHooksPreserved"] == 4
+
+    # CheckOnly dry-run must detect Claude hooks + plugin keys without mutating the file.
+    assert res["dryClaude"]["Changed"] is True
+    assert res["dryClaude"]["LegacyFound"] == 8
+    assert res["dryClaude"]["LegacyPluginsFound"] == 4
+    assert res["dryClaude"]["OrcaPreserved"] == 1
+    assert res["dryUnchanged"] is True
+
+    # Apply scrub must clean all 4 user configs and remove all 6 retired OMC/OMX cache dirs.
+    assert res["applyClaude"]["LegacyFound"] == 8
+    assert res["applyClaude"]["LegacyPluginsFound"] == 4
+    assert res["applyCodex"]["LegacyFound"] == 2
+    assert res["applyAgy"]["LegacyFound"] == 1
+    assert res["applyGemini"]["LegacyFound"] == 1
+    assert res["removedDirs"] == 6
+
+    # After cleanup: verify_grand_reset.ps1 must pass with 0 legacy hits and 4 Orca hooks preserved.
+    assert res["verifyAfter"]["Clean"] is True
+    assert res["verifyAfter"]["LegacyHookHits"] == 0
+    assert res["verifyAfter"]["LegacyPluginHits"] == 0
+    assert res["verifyAfter"]["LegacyCacheHits"] == 0
+    assert res["verifyAfter"]["TotalLegacyHits"] == 0
+    assert res["verifyAfter"]["OrcaHooksPreserved"] == 4
+
+    # Second scrub must be idempotent.
+    assert res["secondClaude"]["Changed"] is False
+    assert res["secondClaude"]["LegacyFound"] == 0
+    assert res["secondCodex"]["Changed"] is False
+    assert res["secondCodex"]["LegacyFound"] == 0
+
+    # Disk checks: retired cache dirs gone, omp/Orca intact, native hooks & safe plugins preserved.
+    for rdir in retired_dirs:
+        assert not rdir.exists(), f"Retired cache dir not removed: {rdir}"
+    assert omp_cfg_file.is_file()
+    assert orca_hook_file.is_file()
+    assert (fake_home / ".claude" / "settings.json.bak-grand-reset-20261206T000000Z").is_file()
+
+    cleaned_claude = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert cleaned_claude["model"] == "opus"
+    assert cleaned_claude["enabledPlugins"] == {
+        "my-safe-plugin": True,
+        "oh-my-pi@omp": True,
+    }
+    stop_hooks = cleaned_claude["hooks"]["Stop"][0]["hooks"]
+    assert len(stop_hooks) == 2
+    assert ".orca/agent-hooks/claude-stop.sh" in stop_hooks[0]["command"]
+    assert "tier0-quant-falsification-check" in stop_hooks[1]["command"]
+
+    cleaned_codex = json.loads(codex_path.read_text(encoding="utf-8"))
+    assert len(cleaned_codex["hooks"]["Stop"]) == 2
+    assert ".orca/agent-hooks/codex-stop.sh" in cleaned_codex["hooks"]["Stop"][0]["command"]
+    assert "codex-native-audit.sh" in cleaned_codex["hooks"]["Stop"][1]["command"]
+
+    cleaned_agy = json.loads(agy_hooks_path.read_text(encoding="utf-8"))
+    assert len(cleaned_agy["orca-status"]["PreInvocation"]) == 2
+    assert "antigravity-hook.sh" in cleaned_agy["orca-status"]["PreInvocation"][0]["command"]
+    assert "agy-native-check.sh" in cleaned_agy["orca-status"]["PreInvocation"][1]["command"]
+
+    cleaned_gemini = json.loads(gemini_path.read_text(encoding="utf-8"))
+    gem_hooks = cleaned_gemini["hooks"]["SessionEnd"][0]["hooks"]
+    assert len(gem_hooks) == 2
+    assert "ORCA_AGENT_HOOK_ROOT" in gem_hooks[0]["command"]
+    assert "gemini-native-session-end" in gem_hooks[1]["command"]
+
+    for cfg_file in (claude_path, codex_path, agy_hooks_path, gemini_path):
+        body = cfg_file.read_text(encoding="utf-8")
+        for retired_tok in (
+            "oh-my-claudecode",
+            "oh-my-claude-sisyphus",
+            "oh-my-codex",
+            "codex@openai-codex",
+            "harness_directive_hook",
+            "rtk-rewrite",
+        ):
+            assert retired_tok not in body, f"{cfg_file} still contains {retired_tok!r}"
+
+
+def test_full_powershell_setup_and_bash_ordinary_entry_parity(tmp_path: Path) -> None:
+    """Verify full 02_runtimes_agy_orca_setup.ps1 vs clean_legacy_hooks.sh parity."""
+    setup_ps1 = REPO_ROOT / "scripts" / "grand_reset" / "02_runtimes_agy_orca_setup.ps1"
+    verify_ps1 = REPO_ROOT / "scripts" / "grand_reset" / "verify_grand_reset.ps1"
+    clean_sh = REPO_ROOT / "scripts" / "grand_reset" / "clean_legacy_hooks.sh"
+
+    pwsh_exe = _resolve_pwsh_exe()
+    if os.name == "nt":
+        assert pwsh_exe is not None
+    bash_exe = shutil.which("bash")
+    run_bash = os.name != "nt" and bash_exe is not None
+    if pwsh_exe is None and not run_bash:
+        pytest.skip("Neither pwsh nor bash available")
+
+    retired_rel_dirs = (
+        ".claude/plugins/cache/openai-codex",
+        ".claude/plugins/cache/omc",
+        ".codex/plugins/cache/oh-my-codex-local",
+        ".config/omc",
+        ".config/claude-omc",
+        ".cache/oh-my-codex",
+    )
+    profile_rel_paths = (
+        ".claude/settings.json",
+        ".codex/hooks.json",
+        ".gemini/config/hooks.json",
+        ".gemini/settings.json",
+    )
+    native_rel_files = (
+        ".omp/agent/config.json",
+        ".orca/agent-hooks/claude-stop.sh",
+        ".pi/agent/settings.json",
+        ".config/opencode/opencode.json",
+    )
+
+    def _build_nested_obj(depth: int, leaf: str) -> dict[str, Any]:
+        node: Any = leaf
+        for level in range(depth, 0, -1):
+            node = {f"level_{level}": node}
+        return cast(dict[str, Any], node)
+
+    deep_user_obj = _build_nested_obj(14, "preserved-depth-14-leaf")
+
+    def _seed_home(home: Path) -> dict[str, bytes]:
+        (home / ".claude").mkdir(parents=True)
+        (home / ".codex").mkdir(parents=True)
+        (home / ".gemini" / "config").mkdir(parents=True)
+        (home / ".omp" / "agent").mkdir(parents=True)
+        (home / ".orca" / "agent-hooks").mkdir(parents=True)
+        (home / ".pi" / "agent").mkdir(parents=True)
+        (home / ".config" / "opencode").mkdir(parents=True)
+
+        for rel in retired_rel_dirs:
+            rdir = home / rel
+            rdir.mkdir(parents=True, exist_ok=True)
+            (rdir / "residue.txt").write_text("retired\n", encoding="utf-8")
+
+        (home / ".omp" / "agent" / "config.json").write_text('{"omp": true}\n', encoding="utf-8")
+        (home / ".orca" / "agent-hooks" / "claude-stop.sh").write_text(
+            "#!/usr/bin/env sh\n", encoding="utf-8"
+        )
+        (home / ".pi" / "agent" / "settings.json").write_text(
+            '{"piNative": true}\n', encoding="utf-8"
+        )
+        (home / ".config" / "opencode" / "opencode.json").write_text(
+            json.dumps(
+                {
+                    "$schema": "https://opencode.ai/config.json",
+                    "plugins": [],
+                    "model": "omniroute/auto/best-coding",
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        orca_root = f"{home}/.orca/agent-hooks"
+        claude_cfg = {
+            "model": "opus",
+            "statusLine": {"type": "command", "command": "echo ok"},
+            "enabledPlugins": {
+                "codex@openai-codex": True,
+                "oh-my-claudecode@omc": True,
+                "oh-my-claude-sisyphus@omc": True,
+                "oh-my-codex@oh-my-codex-local": True,
+                "safe@test": True,
+                "oh-my-pi@omp": True,
+            },
+            "hooks": {
+                "Stop": [
+                    {
+                        "matcher": "",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": f"sh {orca_root}/claude-stop.sh orca-agent-hook-form=2",
+                            },
+                            {
+                                "type": "command",
+                                "command": (
+                                    f"node {home}/.claude/plugins/cache/omc/"
+                                    "oh-my-claudecode/5.8.9/hooks/run.mjs"
+                                ),
+                            },
+                            {
+                                "type": "command",
+                                "command": "node /opt/oh-my-claude-sisyphus/hook.mjs",
+                            },
+                            {
+                                "type": "command",
+                                "command": f"python3 {home}/scripts/harness_directive_hook.py",
+                            },
+                            {
+                                "type": "command",
+                                "command": "echo tier0-quant-falsification-check",
+                            },
+                            {
+                                "type": "command",
+                                "command": "/usr/local/bin/rtk-rewrite.sh",
+                            },
+                        ],
+                    }
+                ]
+            },
+        }
+        codex_cfg = {
+            "hooks": {
+                "Stop": [
+                    {"type": "command", "command": f"{orca_root}/codex-stop.sh"},
+                    {"type": "command", "command": f"{home}/bin/codex-native-audit.sh"},
+                    {
+                        "type": "command",
+                        "command": (
+                            f"node {home}/.codex/plugins/cache/oh-my-codex-local/"
+                            "oh-my-codex/0.22.29/hooks/stop.mjs"
+                        ),
+                    },
+                    {"type": "command", "command": "/usr/local/bin/rtk hook"},
+                ]
+            }
+        }
+        agy_hooks_cfg = {
+            "orca-status": {
+                "PreInvocation": [
+                    {"type": "command", "command": f"/bin/sh {orca_root}/antigravity-hook.sh"},
+                    {"type": "command", "command": f"/bin/sh {home}/bin/agy-native-check.sh"},
+                    {"type": "command", "command": "node /tmp/oh-my-claudecode/hooks/pre.mjs"},
+                ]
+            }
+        }
+        gemini_cfg = {
+            "theme": "dark",
+            "userMeta": {"owner": "parity-check", "deepNest": deep_user_obj},
+            "enabledPlugins": {
+                "codex@openai-codex": True,
+                "oh-my-claudecode@omc": True,
+                "oh-my-claude-sisyphus@omc": True,
+                "oh-my-codex@oh-my-codex-local": True,
+                "safe@test": True,
+                "oh-my-pi@omp": True,
+            },
+            "hooks": {
+                "SessionEnd": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": f'ORCA_AGENT_HOOK_ROOT="{orca_root}" sh hook.sh',
+                            },
+                            {
+                                "type": "command",
+                                "command": "echo gemini-native-session-end",
+                            },
+                            {
+                                "type": "command",
+                                "command": "node /tmp/oh-my-codex/hooks/end.mjs",
+                            },
+                            {
+                                "type": "command",
+                                "command": f"python3 {home}/scripts/harness_directive_hook.py",
+                            },
+                        ]
+                    }
+                ]
+            },
+        }
+
+        originals: dict[str, bytes] = {}
+        for rel, payload in (
+            (".claude/settings.json", claude_cfg),
+            (".codex/hooks.json", codex_cfg),
+            (".gemini/config/hooks.json", agy_hooks_cfg),
+            (".gemini/settings.json", gemini_cfg),
+        ):
+            target = home / rel
+            raw = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            target.write_bytes(raw)
+            originals[rel] = raw
+        return originals
+
+    def _snapshot_files(root: Path, *, exclude_backups: bool = False) -> dict[str, bytes]:
+        snap: dict[str, bytes] = {}
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if exclude_backups and ".bak-" in path.name:
+                continue
+            snap[rel] = path.read_bytes()
+        return snap
+
+    def _assert_cleaned_profiles(
+        home: Path,
+        originals: dict[str, bytes],
+        *,
+        bak_glob_prefix: str,
+        expect_gemini_repo_merge: bool,
+    ) -> None:
+        for rel in retired_rel_dirs:
+            assert not (home / rel).exists(), f"Retired dir still exists: {rel}"
+
+        cleaned_claude = json.loads((home / ".claude/settings.json").read_text(encoding="utf-8"))
+        assert cleaned_claude["model"] == "opus"
+        assert cleaned_claude["statusLine"] == {"type": "command", "command": "echo ok"}
+        assert cleaned_claude["enabledPlugins"] == {"safe@test": True, "oh-my-pi@omp": True}
+        claude_hooks = cleaned_claude["hooks"]["Stop"][0]["hooks"]
+        assert len(claude_hooks) == 2
+        assert ".orca/agent-hooks/claude-stop.sh" in claude_hooks[0]["command"]
+        assert "tier0-quant-falsification-check" in claude_hooks[1]["command"]
+
+        cleaned_codex = json.loads((home / ".codex/hooks.json").read_text(encoding="utf-8"))
+        assert len(cleaned_codex["hooks"]["Stop"]) == 2
+        assert ".orca/agent-hooks/codex-stop.sh" in cleaned_codex["hooks"]["Stop"][0]["command"]
+        assert "codex-native-audit.sh" in cleaned_codex["hooks"]["Stop"][1]["command"]
+
+        cleaned_agy = json.loads((home / ".gemini/config/hooks.json").read_text(encoding="utf-8"))
+        agy_list = cleaned_agy["orca-status"]["PreInvocation"]
+        assert len(agy_list) == 2
+        assert "antigravity-hook.sh" in agy_list[0]["command"]
+        assert "agy-native-check.sh" in agy_list[1]["command"]
+
+        cleaned_gemini = json.loads((home / ".gemini/settings.json").read_text(encoding="utf-8"))
+        assert cleaned_gemini["theme"] == "dark"
+        assert cleaned_gemini["userMeta"] == {
+            "owner": "parity-check",
+            "deepNest": deep_user_obj,
+        }
+        assert cleaned_gemini["enabledPlugins"] == {"safe@test": True, "oh-my-pi@omp": True}
+        gem_hooks = cleaned_gemini["hooks"]["SessionEnd"][0]["hooks"]
+        assert len(gem_hooks) == 2
+        assert "ORCA_AGENT_HOOK_ROOT" in gem_hooks[0]["command"]
+        assert "gemini-native-session-end" in gem_hooks[1]["command"]
+        if expect_gemini_repo_merge:
+            assert cleaned_gemini["context"] == {"fileName": ["AGENTS.md", "GEMINI.md"]}
+            assert set(cleaned_gemini["mcpServers"]) == {
+                "codebase-memory",
+                "xerj",
+                "nautilus-engine",
+                "edgartools",
+            }
+
+        for rel in profile_rel_paths:
+            body = (home / rel).read_text(encoding="utf-8")
+            for retired_tok in (
+                "oh-my-claudecode",
+                "oh-my-claude-sisyphus",
+                "oh-my-codex",
+                "codex@openai-codex",
+                "harness_directive_hook",
+                "rtk-rewrite",
+                "/rtk hook",
+            ):
+                assert retired_tok not in body, f"{rel} still contains {retired_tok!r}"
+            target = home / rel
+            baks = sorted(target.parent.glob(f"{target.name}.{bak_glob_prefix}*"))
+            assert len(baks) == 1, f"Expected exactly 1 backup for {rel}, got {baks}"
+            assert baks[0].read_bytes() == originals[rel], f"Backup bytes mismatch for {rel}"
+
+    checked_homes: list[Path] = []
+
+    if run_bash:
+        assert bash_exe is not None
+        bash_home = tmp_path / "bash_home"
+        bash_originals = _seed_home(bash_home)
+        bash_before_dry = _snapshot_files(bash_home)
+        bash_native_before = {rel: (bash_home / rel).read_bytes() for rel in native_rel_files}
+
+        dry_bash = subprocess.run(  # noqa: S603
+            [bash_exe, str(clean_sh), "--dry-run", "--home", str(bash_home)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry_bash.returncode == 0, dry_bash.stdout + dry_bash.stderr
+        assert "CLEAN_LEGACY_HOOKS_OK=1 mode=dry-run" in dry_bash.stdout
+        assert "files_changed=4" in dry_bash.stdout
+        assert "orca_hooks_preserved=4" in dry_bash.stdout
+        assert "dirs_found=6" in dry_bash.stdout
+        assert _snapshot_files(bash_home) == bash_before_dry
+
+        apply_bash_1 = subprocess.run(  # noqa: S603
+            [bash_exe, str(clean_sh), "--apply", "--home", str(bash_home)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert apply_bash_1.returncode == 0, apply_bash_1.stdout + apply_bash_1.stderr
+        assert "CLEAN_LEGACY_HOOKS_OK=1 mode=apply" in apply_bash_1.stdout
+        _assert_cleaned_profiles(
+            bash_home,
+            bash_originals,
+            bak_glob_prefix="bak-clean-legacy-hooks-",
+            expect_gemini_repo_merge=False,
+        )
+        for rel, orig_bytes in bash_native_before.items():
+            assert (bash_home / rel).read_bytes() == orig_bytes
+
+        bash_after_1_all = _snapshot_files(bash_home, exclude_backups=False)
+        apply_bash_2 = subprocess.run(  # noqa: S603
+            [bash_exe, str(clean_sh), "--apply", "--home", str(bash_home)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert apply_bash_2.returncode == 0, apply_bash_2.stdout + apply_bash_2.stderr
+        assert "files_changed=0 legacy_entries_found=0 orca_hooks_preserved=4 dirs_found=0" in (
+            apply_bash_2.stdout
+        )
+        assert _snapshot_files(bash_home, exclude_backups=False) == bash_after_1_all
+        checked_homes.append(bash_home)
+
+    if pwsh_exe is not None:
+        ps_home = tmp_path / "ps_home"
+        ps_originals = _seed_home(ps_home)
+        ps_before_dry = _snapshot_files(ps_home)
+        ps_native_before = {rel: (ps_home / rel).read_bytes() for rel in native_rel_files}
+
+        ps_env = {k: v for k, v in os.environ.items() if k != "EDGAR_IDENTITY"}
+        ps_runner = tmp_path / "run_full_setup_02.ps1"
+        ps_runner.write_text(
+            "\n".join(
+                [
+                    "param([switch]$DryRun)",
+                    "Set-StrictMode -Version Latest",
+                    "$ErrorActionPreference = 'Stop'",
+                    "function Get-NetTCPConnection { @() }",
+                    "function orca {",
+                    "    param([Parameter(ValueFromRemainingArguments=$true)]$Args)",
+                    '    \'{"ok":true,"result":{"totalCount":0}}\'',
+                    "}",
+                    (
+                        f"& '{setup_ps1}' -RepoRoot '{REPO_ROOT}' "
+                        f"-HomeDir '{ps_home}' -SkipSkillsSync -DryRun:$DryRun"
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        dry_ps = subprocess.run(  # noqa: S603
+            [pwsh_exe, "-NoProfile", "-File", str(ps_runner), "-DryRun"],
+            env=ps_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert dry_ps.returncode == 0, dry_ps.stdout + dry_ps.stderr
+        assert "[DRY-RUN]" in dry_ps.stdout
+        assert "legacy=17" in dry_ps.stdout, dry_ps.stdout
+        assert "orca_preserved=4" in dry_ps.stdout, dry_ps.stdout
+        assert str(ps_home / ".gemini" / "settings.json") in dry_ps.stdout, dry_ps.stdout
+        assert _snapshot_files(ps_home) == ps_before_dry
+
+        apply_ps_1 = subprocess.run(  # noqa: S603
+            [pwsh_exe, "-NoProfile", "-File", str(ps_runner)],
+            env=ps_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert apply_ps_1.returncode == 0, apply_ps_1.stdout + apply_ps_1.stderr
+        assert "[GRAND-RESET 02 OK]" in apply_ps_1.stdout
+        assert "PurgedLegacy=23" in apply_ps_1.stdout, apply_ps_1.stdout
+        assert "WARNING:" not in (apply_ps_1.stdout + apply_ps_1.stderr), (
+            apply_ps_1.stdout + apply_ps_1.stderr
+        )
+        assert "truncated" not in (apply_ps_1.stdout + apply_ps_1.stderr).lower(), (
+            apply_ps_1.stdout + apply_ps_1.stderr
+        )
+        _assert_cleaned_profiles(
+            ps_home,
+            ps_originals,
+            bak_glob_prefix="bak-grand-reset-",
+            expect_gemini_repo_merge=True,
+        )
+        for rel, orig_bytes in ps_native_before.items():
+            assert (ps_home / rel).read_bytes() == orig_bytes
+
+        # P3-1: Full-home snapshot (active files AND backup file set + mtimes) must be a
+        # 100% byte-and-file-set no-op on repeat apply (zero extra .bak-* files).
+        ps_after_1_all = _snapshot_files(ps_home, exclude_backups=False)
+        ps_after_1_mtimes = {rel: (ps_home / rel).stat().st_mtime_ns for rel in ps_after_1_all}
+        ps_baks_after_1 = sorted(
+            p.relative_to(ps_home).as_posix() for p in ps_home.rglob("*.bak-grand-reset-*")
+        )
+        assert len(ps_baks_after_1) == 4, ps_baks_after_1
+
+        apply_ps_2 = subprocess.run(  # noqa: S603
+            [pwsh_exe, "-NoProfile", "-File", str(ps_runner)],
+            env=ps_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert apply_ps_2.returncode == 0, apply_ps_2.stdout + apply_ps_2.stderr
+        assert "[GRAND-RESET 02 OK]" in apply_ps_2.stdout
+        assert "PurgedLegacy=0" in apply_ps_2.stdout, apply_ps_2.stdout
+        assert "WARNING:" not in (apply_ps_2.stdout + apply_ps_2.stderr), (
+            apply_ps_2.stdout + apply_ps_2.stderr
+        )
+        ps_after_2_all = _snapshot_files(ps_home, exclude_backups=False)
+        second_all_identical = ps_after_2_all == ps_after_1_all
+        assert second_all_identical is True, (
+            set(ps_after_2_all) ^ set(ps_after_1_all),
+            [k for k in ps_after_1_all if ps_after_2_all.get(k) != ps_after_1_all[k]],
+        )
+        ps_after_2_mtimes = {rel: (ps_home / rel).stat().st_mtime_ns for rel in ps_after_2_all}
+        assert ps_after_2_mtimes == ps_after_1_mtimes
+        ps_baks_after_2 = sorted(
+            p.relative_to(ps_home).as_posix() for p in ps_home.rglob("*.bak-grand-reset-*")
+        )
+        assert ps_baks_after_2 == ps_baks_after_1
+        gemini_baks = list((ps_home / ".gemini").glob("settings.json.bak-grand-reset-*"))
+        assert len(gemini_baks) == 1, gemini_baks
+        checked_homes.append(ps_home)
+
+        # P2-2 fail-closed negative control: nesting deeper than 100 throws before overwriting.
+        over_depth_home = tmp_path / "ps_over_depth_home"
+        (over_depth_home / ".gemini").mkdir(parents=True)
+        over_depth_target = over_depth_home / ".gemini" / "settings.json"
+        over_depth_payload = {
+            "theme": "dark",
+            "tooDeep": _build_nested_obj(105, "over-100-leaf"),
+        }
+        over_depth_raw = (json.dumps(over_depth_payload) + "\n").encode("utf-8")
+        over_depth_target.write_bytes(over_depth_raw)
+        over_depth_runner = tmp_path / "run_over_depth_setup_02.ps1"
+        over_depth_runner.write_text(
+            "\n".join(
+                [
+                    "Set-StrictMode -Version Latest",
+                    "$ErrorActionPreference = 'Stop'",
+                    "function Get-NetTCPConnection { @() }",
+                    "function orca {",
+                    "    param([Parameter(ValueFromRemainingArguments=$true)]$Args)",
+                    '    \'{"ok":true,"result":{"totalCount":0}}\'',
+                    "}",
+                    (
+                        f"& '{setup_ps1}' -RepoRoot '{REPO_ROOT}' "
+                        f"-HomeDir '{over_depth_home}' -SkipSkillsSync"
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        over_depth_proc = subprocess.run(  # noqa: S603
+            [pwsh_exe, "-NoProfile", "-File", str(over_depth_runner)],
+            env=ps_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert over_depth_proc.returncode != 0, over_depth_proc.stdout + over_depth_proc.stderr
+        assert "truncated at depth 100" in (over_depth_proc.stdout + over_depth_proc.stderr)
+        assert over_depth_target.read_bytes() == over_depth_raw
+
+        # Verify verify_grand_reset.ps1 reports clean on both cleaned homes.
+        verify_harness = tmp_path / "run_verify_clean.ps1"
+        homes_ps_array = ", ".join(f"'{h}'" for h in checked_homes)
+        verify_harness.write_text(
+            "\n".join(
+                [
+                    "Set-StrictMode -Version Latest",
+                    "$ErrorActionPreference = 'Stop'",
+                    "$ns = 'System.Management.Automation.Language'",
+                    "$parser = [System.Management.Automation.Language.Parser]",
+                    "$tok = $null; $err = $null",
+                    f"$verifyAst = $parser::ParseFile('{verify_ps1}', [ref]$tok, [ref]$err)",
+                    "if ($err.Count -gt 0) { throw ($err | Out-String) }",
+                    "function Load-AstAssign($ast, [string]$varName) {",
+                    '    $t = [type]"$ns.AssignmentStatementAst"',
+                    "    $node = $ast.FindAll({ param($n) ($n -is $t) -and",
+                    "        ($n.Left.Extent.Text -eq $varName) }, $true) | Select-Object -First 1",
+                    '    if ($null -eq $node) { throw "Missing assignment $varName" }',
+                    "    return $node.Extent.Text",
+                    "}",
+                    "function Load-AstFunc($ast, [string]$fnName) {",
+                    '    $t = [type]"$ns.FunctionDefinitionAst"',
+                    "    $node = $ast.FindAll({ param($n) ($n -is $t) -and",
+                    "        ($n.Name -eq $fnName) }, $true) | Select-Object -First 1",
+                    '    if ($null -eq $node) { throw "Missing function $fnName" }',
+                    "    return $node.Extent.Text",
+                    "}",
+                    "$vVars = @('$OrcaHookAllowRx', '$UserLegacyHookRx', '$UserLegacyPluginKeyRx')",
+                    "foreach ($v in $vVars) {",
+                    "    Invoke-Expression (Load-AstAssign $verifyAst $v)",
+                    "}",
+                    "foreach ($f in @('Get-VerifyHookCommandText', 'Test-UserLegacyHooksClean')) {",
+                    "    Invoke-Expression (Load-AstFunc $verifyAst $f)",
+                    "}",
+                    "$out = [ordered]@{}",
+                    f"foreach ($h in @({homes_ps_array})) {{",
+                    "    $out[$h] = Test-UserLegacyHooksClean -ProfileRoot $h",
+                    "}",
+                    "$out | ConvertTo-Json -Depth 10 -Compress",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ver_proc = subprocess.run(  # noqa: S603
+            [pwsh_exe, "-NoProfile", "-File", str(verify_harness)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ver_proc.returncode == 0, ver_proc.stdout + ver_proc.stderr
+        ver_res = json.loads(ver_proc.stdout)
+        for home in checked_homes:
+            home_res = ver_res[str(home)]
+            assert home_res["Clean"] is True, (home, home_res)
+            assert home_res["LegacyHookHits"] == 0, (home, home_res)
+            assert home_res["LegacyPluginHits"] == 0, (home, home_res)
+            assert home_res["LegacyCacheHits"] == 0, (home, home_res)
+            assert home_res["TotalLegacyHits"] == 0, (home, home_res)
+            assert home_res["OrcaHooksPreserved"] == 4, (home, home_res)
 
 
 def test_adr0029_live_tier_recipes_and_release_script() -> None:
@@ -2951,6 +3956,715 @@ def test_ibkr_up_and_prod_sync_fail_closed_novnc_2fa_recipes() -> None:
         assert tv_url_tuple in parsed_urls, os_name
         assert alpaca_url_tuple in parsed_urls, os_name
         assert finos_url_tuple in parsed_urls, os_name
+
+
+def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
+    """Verify loopback-only passwordless x11vnc X_SCRIPTS, noVNC unit, and zero embedded creds."""
+    import shlex
+    from urllib.parse import urlparse
+
+    compose_path = REPO_ROOT / "docker" / "compose.ibkr-paper.yml"
+    compose_raw = compose_path.read_text(encoding="utf-8")
+    compose_doc = yaml.safe_load(compose_raw)
+    assert isinstance(compose_doc, dict)
+    assert compose_doc.get("name") == "ibkr-paper"
+
+    svc = compose_doc["services"]["ibkr-paper"]
+    env = svc["environment"]
+    assert isinstance(env, dict)
+
+    # Passwordless loopback-only x11vnc via upstream X_SCRIPTS; pin VNC_SERVER_PASSWORD and
+    # VNC_SERVER_PASSWORD_FILE to "" so env_file can never re-enable passworded x11vnc or read
+    # arbitrary container files.
+    assert env.get("VNC_SERVER_PASSWORD") == ""
+    assert env.get("VNC_SERVER_PASSWORD_FILE") == ""
+    assert env.get("X_SCRIPTS") == "x-scripts"
+    assert "paper4002" not in compose_raw
+    assert "IBKR_VNC_PASSWORD" not in compose_raw
+    for bad_secret in ("sk-", "PK", "AKIA", "AGE-SECRET-KEY-", "-----BEGIN"):
+        assert bad_secret not in compose_raw
+
+    # Local Openbox-enabled build derived from pinned upstream digest; service-level env_file is
+    # omitted so zero unlisted or process-level keys can ever enter the container environment.
+    # Pin pull_policy: never so cold hosts skip registry pull and build locally from Dockerfile,
+    # while warm hosts reuse the cached local tag without unnecessary rebuilds; prod-sync builds
+    # explicitly on Dockerfile change.
+    assert svc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+    assert svc.get("pull_policy") == "never"
+    assert svc.get("pull_policy") not in {None, "build", "always", "missing"}
+    assert svc.get("build") == {"context": ".", "dockerfile": "Dockerfile.ibkr-paper"}
+    assert "env_file" not in svc, "compose.ibkr-paper.yml must omit service-level env_file"
+    for operator_hint in (
+        "IBKR_PAPER_ENV_FILE",
+        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/ib-gateway-paper.env",
+        "KEY=value",
+        "no surrounding quotes",
+        "no inline '#' comments",
+        "no trailing spaces",
+        "no 'export ' prefix",
+    ):
+        assert operator_hint in compose_raw, f"compose.ibkr-paper.yml missing {operator_hint!r}"
+
+    # Documented optional credential file host path must live strictly outside every volume mount.
+    volumes = svc.get("volumes", [])
+    assert volumes, "ibkr-paper must declare its persisted settings volume"
+    synthetic_data_root = "/srv/tier0-synthetic/sota-data"
+    mount_sources: list[PurePosixPath] = []
+    for vol in volumes:
+        if isinstance(vol, str):
+            mount_src = vol.rsplit(":", 1)[0]
+        elif isinstance(vol, dict) and "source" in vol:
+            mount_src = str(vol["source"])
+        else:
+            raise AssertionError(f"Unsupported volume entry in compose.ibkr-paper.yml: {vol!r}")
+        mount_src = mount_src.replace("${TIER0_DATA_ROOT:-${HOME}/sota-data}", synthetic_data_root)
+        mount_sources.append(PurePosixPath(posixpath.normpath(mount_src)))
+    default_env_path = PurePosixPath(f"{synthetic_data_root}/ib-gateway-paper.env")
+    for mount_src in mount_sources:
+        assert default_env_path != mount_src, (
+            f"default env file {default_env_path} equals mount source {mount_src}"
+        )
+        assert not default_env_path.is_relative_to(mount_src), (
+            f"default env file {default_env_path} must not sit inside mounted volume {mount_src}"
+        )
+
+    # Paper-only trading mode and interactive broker/2FA login controls preserved with zero creds.
+    # Pin EVERY upstream startup, mode, IBC config/template, script-hook, tunnel, and
+    # VNC/password-file control variable so nothing can bypass paper-only templating
+    # (e.g. CUSTOM_CONFIG=yes) or launch a live gateway/TWS.
+    # Interpolate ONLY TWS_USERID and TWS_PASSWORD via Compose `${VAR:-}` defaults.
+    pinned_control_env = {
+        "TRADING_MODE": "paper",
+        "DUAL_MODE": "no",
+        "CUSTOM_CONFIG": "no",
+        "GATEWAY_OR_TWS": "gateway",
+        "IBC_COMMAND": "gateway",
+        "HOME": "/home/ibgateway",
+        "IB_GATEWAY_VERSION": "10.53.1b",
+        "TWS_MAJOR_VRSN": "10.53.1b",
+        "IBC_PATH": "/home/ibgateway/ibc",
+        "IBC_INI": "/home/ibgateway/ibc/config.ini",
+        "IBC_INI_TMPL": "/home/ibgateway/ibc/config.ini.tmpl",
+        "TWS_PATH": "/home/ibgateway/Jts",
+        "TWS_INI": "jts.ini",
+        "TWS_INI_TMPL": "jts.ini.tmpl",
+        "SCRIPT_PATH": "/home/ibgateway/scripts",
+        "START_SCRIPTS": "",
+        "IBC_SCRIPTS": "",
+        "SSH_TUNNEL": "",
+        "VNC_SERVER_PASSWORD": "",
+        "VNC_SERVER_PASSWORD_FILE": "",
+        "TWS_PASSWORD_FILE": "",
+        "X_SCRIPTS": "x-scripts",
+    }
+    for key, expected_val in pinned_control_env.items():
+        assert env.get(key) == expected_val, (
+            f"compose.ibkr-paper.yml must pin {key}={expected_val!r}, got {env.get(key)!r}"
+        )
+    assert env.get("TWS_USERID") == "${TWS_USERID:-}"
+    assert env.get("TWS_PASSWORD") == "${TWS_PASSWORD:-}"
+    interpolated_keys = {k for k, v in env.items() if isinstance(v, str) and "${" in v}
+    assert interpolated_keys == {"TWS_USERID", "TWS_PASSWORD"}, interpolated_keys
+    assert env.get("RELOGIN_AFTER_TWOFA_TIMEOUT") == "yes"
+    assert env.get("TWOFA_TIMEOUT_ACTION") == "restart"
+    assert str(env.get("TWOFA_EXIT_INTERVAL")) == "60"
+    assert env.get("AUTO_RESTART_TIME") == "11:59 PM"
+    assert env.get("EXISTING_SESSION_DETECTED_ACTION") == "primary"
+
+    # Inline Compose config mounts /home/ibgateway/x-scripts/10-x11vnc-nopw.sh (Openbox + -nopw).
+    svc_configs = svc.get("configs", [])
+    assert isinstance(svc_configs, list)
+    nopw_mounts = [
+        cfg
+        for cfg in svc_configs
+        if isinstance(cfg, dict) and cfg.get("source") == "ibkr_paper_x11vnc_nopw"
+    ]
+    assert len(nopw_mounts) == 1
+    assert nopw_mounts[0].get("target") == "/home/ibgateway/x-scripts/10-x11vnc-nopw.sh"
+    assert str(nopw_mounts[0].get("mode")) in {"0o555", "365"}
+
+    top_configs = compose_doc.get("configs", {})
+    assert isinstance(top_configs, dict)
+    script_content = top_configs["ibkr_paper_x11vnc_nopw"]["content"]
+    assert isinstance(script_content, str)
+    assert script_content.startswith("#!/usr/bin/env bash\n")
+    assert "set -euo pipefail" in script_content
+    assert "pgrep -x openbox" in script_content
+    assert 'DISPLAY="$${DISPLAY:-:1}" openbox >/tmp/openbox.log 2>&1 &' in script_content
+    assert script_content.index("openbox") < script_content.index("exec x11vnc ")
+
+    exec_lines = [
+        line.strip()
+        for line in script_content.splitlines()
+        if line.strip().startswith("exec x11vnc ")
+    ]
+    assert len(exec_lines) == 1, f"Expected one exec x11vnc line, got: {exec_lines!r}"
+    x11vnc_tokens = shlex.split(exec_lines[0])
+    assert x11vnc_tokens[:2] == ["exec", "x11vnc"]
+    for flag in (
+        "-noxdamage",
+        "-xkb",
+        "-nopw",
+        "-no6",
+        "-noipv6",
+        "-forever",
+        "-shared",
+        "-bg",
+    ):
+        assert flag in x11vnc_tokens, f"Missing x11vnc flag {flag!r} in {x11vnc_tokens!r}"
+    assert x11vnc_tokens[x11vnc_tokens.index("-rfbport") + 1] == "5900"
+    assert x11vnc_tokens[x11vnc_tokens.index("-rfbportv6") + 1] == "-1"
+    assert x11vnc_tokens[x11vnc_tokens.index("-display") + 1] == "$${DISPLAY:-:1}"
+    for forbidden_flag in (
+        "-capslock",
+        "-ncache_cr",
+        "-passwd",
+        "-passwdfile",
+        "-rfbauth",
+        "-unixpw",
+        "-storepasswd",
+    ):
+        assert forbidden_flag not in x11vnc_tokens
+
+    # Host port bindings stay strictly loopback 127.0.0.1:4002 & 127.0.0.1:5900 (zero live ports).
+    ports = svc.get("ports", [])
+    assert ports == ["127.0.0.1:4002:4004", "127.0.0.1:5900:5900"]
+    forbidden_ports = (*LIVE_PORTS, "9223")
+    for port_spec in ports:
+        spec_str = str(port_spec)
+        assert spec_str.startswith("127.0.0.1:"), spec_str
+        assert not spec_str.startswith(("0.0.0.0:", "[::]:", ":::")), spec_str
+        for segment in spec_str.split(":"):
+            assert segment not in forbidden_ports, f"Forbidden port {segment} in {spec_str}"
+    hc_cmd = " ".join(str(x) for x in svc["healthcheck"]["test"])
+    assert "pgrep -x openbox" in hc_cmd
+    assert "pgrep -x x11vnc" in hc_cmd
+
+    # Systemd user unit binds strictly 127.0.0.1:6080 -> 127.0.0.1:5900 with zero credentials.
+    novnc_unit_path = REPO_ROOT / "docker" / "systemd" / "ibkr-paper-novnc.service"
+    novnc_raw_bytes = novnc_unit_path.read_bytes()
+    assert b"\r\n" not in novnc_raw_bytes
+    novnc_text = novnc_raw_bytes.decode("utf-8")
+    exec_start_lines = [
+        line.split("=", 1)[1].strip()
+        for line in novnc_text.splitlines()
+        if line.startswith("ExecStart=")
+    ]
+    assert len(exec_start_lines) == 1
+    assert (
+        "/usr/bin/websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900"
+        in exec_start_lines[0]
+    )
+    for bad_bind in ("0.0.0.0", "[::]", ":::"):  # noqa: S104 - assert loopback-only binding
+        assert bad_bind not in novnc_text
+    exec_pre_lines = [
+        line.split("=", 1)[1].strip()
+        for line in novnc_text.splitlines()
+        if line.startswith("ExecStartPre=")
+    ]
+    assert len(exec_pre_lines) == 1
+    for port in forbidden_ports:
+        assert port in exec_pre_lines[0], f"ibkr-paper-novnc.service missing {port} guard"
+    for bad_cred in (
+        "paper4002",
+        "VNC_SERVER_PASSWORD",
+        "IBKR_VNC_PASSWORD",
+        "TWS_USERID",
+        "TWS_PASSWORD",
+        "password=",
+        "passwd",
+        "sk-",
+        "AKIA",
+        "-----BEGIN",
+    ):
+        assert bad_cred not in novnc_text
+
+    # Justfile noVNC URLs stay strictly loopback 127.0.0.1:6080 with zero embedded credentials.
+    just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    assert "paper4002" not in just_txt
+    assert "VNC_SERVER_PASSWORD" not in just_txt
+    assert "IBKR_VNC_PASSWORD" not in just_txt
+    novnc_urls = [
+        urlparse(tok) for tok in re.findall(r"https?://[^\s'\"`]+", just_txt) if ":6080" in tok
+    ]
+    assert novnc_urls, "Expected at least one 127.0.0.1:6080 noVNC URL in justfile"
+    for parsed in novnc_urls:
+        assert parsed.scheme == "http", parsed
+        assert parsed.netloc == "127.0.0.1:6080", parsed
+        assert parsed.username is None and parsed.password is None, parsed
+        assert parsed.path == "/vnc.html", parsed
+        assert parsed.query in {"", "autoconnect=true"}, parsed
+        assert "password=" not in parsed.query.lower(), parsed
+
+
+def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) -> None:
+    """Verify Dockerfile.ibkr-paper pinning and optional env_file precedence via docker compose."""
+    df_path = REPO_ROOT / "docker" / "Dockerfile.ibkr-paper"
+    df_bytes = df_path.read_bytes()
+    assert b"\r\n" not in df_bytes, "docker/Dockerfile.ibkr-paper must use LF line endings"
+    df_text = df_bytes.decode("utf-8")
+
+    expected_base = (
+        "ghcr.io/gnzsnz/ib-gateway:10.53.1b"
+        "@sha256:88c0ea5289518544f50b46af5f121f9d438c0af2d62572b9fc79c2a4f489512b"
+    )
+    non_comment_lines = [
+        line.strip()
+        for line in df_text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    from_lines = [line for line in non_comment_lines if line.upper().startswith("FROM ")]
+    assert from_lines == [f"FROM {expected_base}"]
+    assert non_comment_lines[-1] == "USER ibgateway"
+
+    for required_token in (
+        'org.opencontainers.image.title="tier0-sota-ibkr-paper"',
+        "org.opencontainers.image.description=",
+        'org.opencontainers.image.source="https://github.com/seathatflowsinourveins/noesis"',
+        'org.opencontainers.image.licenses="Apache-2.0"',
+        "USER root",
+        "DEBIAN_FRONTEND=noninteractive",
+        "apt-get update",
+        "apt-get install -y --no-install-recommends",
+        "openbox=3.6.1-12ubuntu3",
+        "rm -rf /var/lib/apt/lists/*",
+    ):
+        assert required_token in df_text, f"Dockerfile.ibkr-paper missing {required_token!r}"
+    assert df_text.index("USER root") < df_text.index("openbox=3.6.1-12ubuntu3")
+    assert df_text.index("openbox=3.6.1-12ubuntu3") < df_text.index("USER ibgateway")
+
+    docker_exe = shutil.which("docker")
+    if docker_exe is None:
+        pytest.skip("docker CLI unavailable on PATH")
+    compose_ver = subprocess.run(
+        [docker_exe, "compose", "version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if compose_ver.returncode != 0:
+        pytest.skip("docker compose plugin unavailable")
+
+    compose_path = REPO_ROOT / "docker" / "compose.ibkr-paper.yml"
+    compose_doc = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    allowed_env_keys = set(compose_doc["services"]["ibkr-paper"]["environment"].keys())
+    assert "env_file" not in compose_doc["services"]["ibkr-paper"]
+
+    expected_pinned_control_env = {
+        "TRADING_MODE": "paper",
+        "DUAL_MODE": "no",
+        "CUSTOM_CONFIG": "no",
+        "GATEWAY_OR_TWS": "gateway",
+        "IBC_COMMAND": "gateway",
+        "HOME": "/home/ibgateway",
+        "IB_GATEWAY_VERSION": "10.53.1b",
+        "TWS_MAJOR_VRSN": "10.53.1b",
+        "IBC_PATH": "/home/ibgateway/ibc",
+        "IBC_INI": "/home/ibgateway/ibc/config.ini",
+        "IBC_INI_TMPL": "/home/ibgateway/ibc/config.ini.tmpl",
+        "TWS_PATH": "/home/ibgateway/Jts",
+        "TWS_INI": "jts.ini",
+        "TWS_INI_TMPL": "jts.ini.tmpl",
+        "SCRIPT_PATH": "/home/ibgateway/scripts",
+        "START_SCRIPTS": "",
+        "IBC_SCRIPTS": "",
+        "SSH_TUNNEL": "",
+        "VNC_SERVER_PASSWORD": "",
+        "VNC_SERVER_PASSWORD_FILE": "",
+        "TWS_PASSWORD_FILE": "",
+        "X_SCRIPTS": "x-scripts",
+    }
+    extra_excluded_keys = {
+        "HARMLESS_EXTRA_KEY": "benign",
+        "LC_ALL": "C",
+        "BASH_ENV": "/tmp/evil",  # noqa: S108
+        "LD_PRELOAD": "/tmp/evil.so",  # noqa: S108
+    }
+    scrubbed_keys = (
+        set(expected_pinned_control_env) | {"TWS_USERID", "TWS_PASSWORD"} | set(extra_excluded_keys)
+    )
+    sub_env = {key: val for key, val in os.environ.items() if key not in scrubbed_keys}
+    sub_env["RAW_TEST"] = "LEAKED"
+    sub_env["WORD"] = "LEAKED_WORD"
+
+    def _assert_upstream_run_sh_dual_predicate_false(rendered_env: dict[str, Any]) -> None:
+        """Prove upstream run.sh:135-161 dual/live selection predicate evaluates false."""
+        trading_mode = str(rendered_env.get("TRADING_MODE", ""))
+        dual_mode = str(rendered_env.get("DUAL_MODE", ""))
+        assert trading_mode == "paper"
+        assert dual_mode == "no"
+        assert not (trading_mode == "both" or dual_mode == "yes")
+        bash_exe = shutil.which("bash")
+        if bash_exe is not None and not bash_exe.lower().endswith("\\system32\\bash.exe"):
+            pred = subprocess.run(
+                [
+                    bash_exe,
+                    "-c",
+                    '[[ "${TRADING_MODE}" == "both" || "${DUAL_MODE}" == "yes" ]]',
+                ],
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "TRADING_MODE": trading_mode,
+                    "DUAL_MODE": dual_mode,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert pred.returncode == 1, (
+                f"Expected run.sh dual/live predicate false (rc=1), got rc={pred.returncode}"
+            )
+
+    def _assert_pinned_controls_and_pull_policy(rendered_doc: dict[str, Any]) -> None:
+        svc_doc = rendered_doc["services"]["ibkr-paper"]
+        assert "env_file" not in svc_doc
+        assert svc_doc.get("pull_policy") == "never"
+        assert svc_doc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+        assert svc_doc.get("build", {}).get("dockerfile") == "Dockerfile.ibkr-paper"
+        rendered_env = svc_doc["environment"]
+        assert set(rendered_env.keys()) == allowed_env_keys, (
+            set(rendered_env.keys()) ^ allowed_env_keys
+        )
+        for excluded_key in extra_excluded_keys:
+            assert excluded_key not in rendered_env, (
+                f"Unlisted key {excluded_key!r} leaked into ibkr-paper environment"
+            )
+        for key, expected_val in expected_pinned_control_env.items():
+            assert rendered_env.get(key) == expected_val, (
+                f"Rendered compose env {key}={rendered_env.get(key)!r} != {expected_val!r}"
+            )
+        _assert_upstream_run_sh_dual_predicate_false(rendered_env)
+
+    # (a) Absent credentials (attended noVNC login) -> TWS_USERID/TWS_PASSWORD render empty "",
+    #     env_file absent, pull_policy=never, all controls pinned, rc=0.
+    absent_proc = subprocess.run(
+        [docker_exe, "compose", "-f", str(compose_path), "config", "--format", "json"],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert absent_proc.returncode == 0, absent_proc.stderr or absent_proc.stdout
+    absent_doc = json.loads(absent_proc.stdout)
+    absent_env = absent_doc["services"]["ibkr-paper"]["environment"]
+    assert absent_env.get("TWS_USERID") == ""
+    assert absent_env.get("TWS_PASSWORD") == ""
+    _assert_pinned_controls_and_pull_policy(absent_doc)
+
+    # (b) Ordinary Compose boundary: extra benign/process-level keys (HARMLESS_EXTRA_KEY, LC_ALL,
+    #     BASH_ENV, LD_PRELOAD) and adversarial control overrides via --env-file OR process env
+    #     are 100% excluded/pinned, while literal '$' credentials via process env are preserved.
+    adversarial_overrides = {
+        "CUSTOM_CONFIG": "yes",
+        "IBC_INI": "/tmp/live.ini",  # noqa: S108
+        "IBC_INI_TMPL": "/tmp/live.tmpl",  # noqa: S108
+        "IBC_PATH": "/tmp/evil",  # noqa: S108
+        "GATEWAY_OR_TWS": "tws",
+        "IBC_COMMAND": "tws",
+        "HOME": "/tmp/evil-home",  # noqa: S108
+        "IB_GATEWAY_VERSION": "9.99.9z",
+        "TWS_MAJOR_VRSN": "9.99.9z",
+        "TWS_PATH": "/tmp/evil-jts",  # noqa: S108
+        "TWS_INI": "evil.ini",
+        "TWS_INI_TMPL": "evil.tmpl",
+        "SCRIPT_PATH": "/tmp/evil-scripts",  # noqa: S108
+        "START_SCRIPTS": "evil",
+        "IBC_SCRIPTS": "evil",
+        "SSH_TUNNEL": "yes",
+        "VNC_SERVER_PASSWORD": "secret",
+        "VNC_SERVER_PASSWORD_FILE": "/etc/passwd",
+        "TWS_PASSWORD_FILE": "/etc/passwd",
+        "X_SCRIPTS": "evil-x",
+    }
+
+    # (b1) Via process env: literal '$' credentials preserved verbatim, extra & adversarial keys
+    #      completely excluded/pinned across both TRADING_MODE=both and TRADING_MODE=live.
+    for synthetic_uid, synthetic_tok in (
+        ("syn$User600", "p$ss$600!"),
+        ("user$RAW_TEST", "p$$w$WORD"),
+    ):
+        for attempted_mode in ("both", "live"):
+            proc_env = {
+                **sub_env,
+                **extra_excluded_keys,
+                **adversarial_overrides,
+                "TRADING_MODE": attempted_mode,
+                "DUAL_MODE": "yes",
+                "TWS_USERID": synthetic_uid,
+                "TWS_PASSWORD": synthetic_tok,
+            }
+            present_proc = subprocess.run(
+                [docker_exe, "compose", "-f", str(compose_path), "config", "--format", "json"],
+                env=proc_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert present_proc.returncode == 0, present_proc.stderr or present_proc.stdout
+            present_doc = json.loads(present_proc.stdout)
+            present_env = present_doc["services"]["ibkr-paper"]["environment"]
+            # Docker Compose `config --format json` escapes every literal `$` as `$$` for
+            # round-trip safety; comparing against `.replace("$", "$$")` proves literal `$`
+            # preservation without shell expansion or `$$` collapse.
+            assert present_env.get("TWS_USERID") == synthetic_uid.replace("$", "$$")
+            assert present_env.get("TWS_PASSWORD") == synthetic_tok.replace("$", "$$")
+            assert str(present_env.get("TWS_USERID")).replace("$$", "$") == synthetic_uid
+            assert str(present_env.get("TWS_PASSWORD")).replace("$$", "$") == synthetic_tok
+            assert "LEAKED" not in str(present_env.get("TWS_USERID"))
+            assert "LEAKED" not in str(present_env.get("TWS_PASSWORD"))
+            _assert_pinned_controls_and_pull_policy(present_doc)
+
+    # (b2) Via Compose CLI `--env-file`: extra keys (HARMLESS_EXTRA_KEY, LC_ALL, BASH_ENV,
+    #      LD_PRELOAD) and adversarial overrides stay 100% excluded/pinned at Compose boundary.
+    disposable_env = tmp_path / "synthetic-compose-cli.env"
+    for attempted_mode in ("both", "live"):
+        disposable_env.write_text(
+            "\n".join(
+                [
+                    "TWS_USERID=envfile_user",
+                    "TWS_PASSWORD=envfile_pass",
+                    f"TRADING_MODE={attempted_mode}",
+                    "DUAL_MODE=yes",
+                    *(f"{k}={v}" for k, v in extra_excluded_keys.items()),
+                    *(f"{k}={v}" for k, v in adversarial_overrides.items()),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        cli_env_proc = subprocess.run(
+            [
+                docker_exe,
+                "compose",
+                "--env-file",
+                str(disposable_env),
+                "-f",
+                str(compose_path),
+                "config",
+                "--format",
+                "json",
+            ],
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cli_env_proc.returncode == 0, cli_env_proc.stderr or cli_env_proc.stdout
+        cli_env_doc = json.loads(cli_env_proc.stdout)
+        cli_env = cli_env_doc["services"]["ibkr-paper"]["environment"]
+        assert cli_env.get("TWS_USERID") == "envfile_user"
+        assert cli_env.get("TWS_PASSWORD") == "envfile_pass"
+        _assert_pinned_controls_and_pull_policy(cli_env_doc)
+
+
+def test_ibkr_up_two_key_optional_credential_loader_contract(tmp_path: Path) -> None:
+    """Verify justfile `ibkr-up` fail-closed 2-key credential loader across all 3 boundary cases."""
+    if os.name == "nt":
+        return
+    bash_exe = shutil.which("bash")
+    assert bash_exe is not None
+
+    import textwrap
+
+    just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    ibkr_up_body = textwrap.dedent(_just_recipe_bodies(just_txt, "ibkr-up")["unix"]).lstrip("\n")
+    script_path = tmp_path / "ibkr_up_recipe.sh"
+    # Replace just's escaped Go-template literal '{{ "{{.State.Status}}" }}' with the runtime value.
+    rendered_script = ibkr_up_body.replace('{{ "{{.State.Status}}" }}', "{{.State.Status}}")
+    script_path.write_text(rendered_script + "\n", encoding="utf-8")
+
+    syntax = subprocess.run([bash_exe, "-n", str(script_path)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+    shellcheck_exe = shutil.which("shellcheck")
+    if shellcheck_exe is not None:
+        sc = subprocess.run([shellcheck_exe, str(script_path)], capture_output=True, text=True)
+        assert sc.returncode == 0, sc.stdout + sc.stderr
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker_log = tmp_path / "docker_calls.jsonl"
+    (bin_dir / "ss").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (bin_dir / "ss").chmod(0o755)
+    (bin_dir / "docker").write_text(
+        f"#!/usr/bin/env bash\n"
+        f"{sys.executable} -c 'import json, os, sys; "
+        f'open(sys.argv[1], "a", encoding="utf-8").write(json.dumps({{'
+        f'"argv": sys.argv[2:], '
+        f'"TIER0_DATA_ROOT": os.environ.get("TIER0_DATA_ROOT"), '
+        f'"TWS_USERID": os.environ.get("TWS_USERID"), '
+        f'"TWS_PASSWORD": os.environ.get("TWS_PASSWORD"), '
+        f'"env_keys": sorted(os.environ.keys())'
+        f'}}) + "\\n")\' "{docker_log}" "$@"\n'
+        f"exit 0\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "docker").chmod(0o755)
+
+    fake_home = tmp_path / "home"
+    fake_data = tmp_path / "sota-data"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    fake_data.mkdir(parents=True, exist_ok=True)
+
+    def _run_ibkr_up(env_file_path: Path) -> subprocess.CompletedProcess[str]:
+        docker_log.write_text("", encoding="utf-8")
+        run_env = {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "HOME": str(fake_home),
+            "TIER0_DATA_ROOT": str(fake_data),
+            "IBKR_PAPER_ENV_FILE": str(env_file_path),
+            "User600": "LEAKED_USER",
+            "ss": "LEAKED_SS",
+        }
+        return subprocess.run(
+            [bash_exe, str(script_path)],
+            cwd=REPO_ROOT,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Benign extra key rejected fail-closed BEFORE calling docker compose (zero secret leak).
+    bad_env = tmp_path / "bad-extra-key.env"
+    bad_env.write_text(
+        "TWS_USERID=u\nTWS_PASSWORD=super_secret_p_600\nHARMLESS_EXTRA_KEY=1\n",
+        encoding="utf-8",
+    )
+    res_bad = _run_ibkr_up(bad_env)
+    assert res_bad.returncode != 0
+    assert "only TWS_USERID and TWS_PASSWORD are permitted" in res_bad.stderr
+    assert "HARMLESS_EXTRA_KEY" in res_bad.stderr
+    assert "super_secret_p_600" not in res_bad.stderr
+    assert "super_secret_p_600" not in res_bad.stdout
+    assert docker_log.read_text(encoding="utf-8") == ""
+
+    # Malformed non-KEY=value line also rejected fail-closed without leaking line contents.
+    malformed_env = tmp_path / "malformed.env"
+    malformed_env.write_text("unsplit_secret_token_600\n", encoding="utf-8")
+    res_malformed = _run_ibkr_up(malformed_env)
+    assert res_malformed.returncode != 0
+    assert "unsplit_secret_token_600" not in res_malformed.stderr
+    assert "unsplit_secret_token_600" not in res_malformed.stdout
+    assert docker_log.read_text(encoding="utf-8") == ""
+
+    # 2. Present valid 2-key literal '$' file -> passes exact literal values, exports no extra key.
+    good_env = tmp_path / "good-two-key.env"
+    good_env.write_text(
+        "# paper credentials\n\nTWS_USERID=syn$User600\r\nTWS_PASSWORD=p$ss$600!\n",
+        encoding="utf-8",
+    )
+    res_good = _run_ibkr_up(good_env)
+    assert res_good.returncode == 0, res_good.stdout + res_good.stderr
+    good_calls = [json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()]
+    assert len(good_calls) == 1, good_calls
+    assert good_calls[0]["argv"] == [
+        "compose",
+        "-p",
+        "ibkr-paper",
+        "-f",
+        "docker/compose.ibkr-paper.yml",
+        "up",
+        "-d",
+        "--wait",
+        "--wait-timeout",
+        "60",
+    ]
+    assert good_calls[0].get("TWS_USERID") == "syn$User600"
+    assert good_calls[0].get("TWS_PASSWORD") == "p$ss$600!"
+    for unexpected_key in (
+        "HARMLESS_EXTRA_KEY",
+        "ibkr_tws_userid",
+        "ibkr_tws_password",
+        "raw_line",
+        "k",
+        "v",
+    ):
+        assert unexpected_key not in good_calls[0]["env_keys"]
+
+    # 3. Absent file -> calls docker compose cleanly with empty TWS_USERID="" and TWS_PASSWORD="".
+    absent_env = tmp_path / "absent-ibkr.env"
+    assert not absent_env.exists()
+    res_absent = _run_ibkr_up(absent_env)
+    assert res_absent.returncode == 0, res_absent.stdout + res_absent.stderr
+    absent_calls = [
+        json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(absent_calls) == 1, absent_calls
+    assert absent_calls[0]["TWS_USERID"] == ""
+    assert absent_calls[0]["TWS_PASSWORD"] == ""
+
+    # 4. Relative TIER0_DATA_ROOT (without IBKR_PAPER_ENV_FILE) is normalized once via realpath -m
+    #    so default credential lookup, mount validation, and docker compose bind mount all resolve
+    #    to the exact canonical absolute host path (strictly NOT under <checkout>/docker/).
+    rel_work = tmp_path / "rel-work"
+    (rel_work / "docker").mkdir(parents=True, exist_ok=True)
+    rel_data = rel_work / "rel-ibkr-data"
+    rel_data.mkdir(parents=True, exist_ok=True)
+    expected_abs_root = rel_data.resolve()
+    (rel_data / "ib-gateway-paper.env").write_text(
+        "# rel paper credentials\n\nTWS_USERID=syn$User600\r\nTWS_PASSWORD=p$ss$600!\n",
+        encoding="utf-8",
+    )
+    docker_log.write_text("", encoding="utf-8")
+    rel_env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HOME": str(fake_home),
+        "TIER0_DATA_ROOT": "./rel-ibkr-data",
+        "User600": "LEAKED_USER",
+        "ss": "LEAKED_SS",
+    }
+    res_rel = subprocess.run(
+        [bash_exe, str(script_path)],
+        cwd=rel_work,
+        env=rel_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_rel.returncode == 0, res_rel.stdout + res_rel.stderr
+    rel_calls = [json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()]
+    assert len(rel_calls) == 1, rel_calls
+    assert rel_calls[0].get("TWS_USERID") == "syn$User600"
+    assert rel_calls[0].get("TWS_PASSWORD") == "p$ss$600!"
+    captured_data_root = rel_calls[0].get("TIER0_DATA_ROOT")
+    assert isinstance(captured_data_root, str)
+    assert Path(captured_data_root).is_absolute(), captured_data_root
+    assert captured_data_root == str(expected_abs_root)
+
+    real_docker = shutil.which("docker")
+    if real_docker is not None:
+        compose_ver = subprocess.run(
+            [real_docker, "compose", "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if compose_ver.returncode == 0:
+            compose_path = REPO_ROOT / "docker" / "compose.ibkr-paper.yml"
+            cfg_proc = subprocess.run(
+                [real_docker, "compose", "-f", str(compose_path), "config", "--format", "json"],
+                cwd=REPO_ROOT,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "HOME": str(fake_home),
+                    "TIER0_DATA_ROOT": captured_data_root,
+                    "TWS_USERID": str(rel_calls[0]["TWS_USERID"]),
+                    "TWS_PASSWORD": str(rel_calls[0]["TWS_PASSWORD"]),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert cfg_proc.returncode == 0, cfg_proc.stderr or cfg_proc.stdout
+            cfg_doc = json.loads(cfg_proc.stdout)
+            ibkr_vols = cfg_doc["services"]["ibkr-paper"]["volumes"]
+            settings_vols = [
+                v for v in ibkr_vols if v.get("target") == "/var/lib/ibgateway-settings"
+            ]
+            assert len(settings_vols) == 1, ibkr_vols
+            vol_source = str(settings_vols[0]["source"])
+            assert vol_source == str(expected_abs_root / "ib-gateway-paper")
+            assert not Path(vol_source).is_relative_to(REPO_ROOT / "docker")
 
 
 def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
@@ -4142,3 +5856,5011 @@ def test_check_sh_and_precommit_worktree_venv_and_thread_cap_parity(tmp_path: Pa
             res_wsl_ext_ag.stdout.strip()
             == "WSLEXT-ast-grep:scan --config sgconfig.yml --threads 2"
         )
+
+
+class _FakeOmniRouteHttpResponse:
+    def __init__(
+        self,
+        body: bytes,
+        status: int = 200,
+        headers: dict[str, Any] | None = None,
+    ) -> None:
+        self._body = body
+        self._offset = 0
+        self.status = status
+        if headers is not None:
+            self.headers = headers
+
+    def read(self, amt: int = -1) -> bytes:
+        if self._offset >= len(self._body):
+            return b""
+        if amt is not None and amt >= 0:
+            chunk = self._body[self._offset : self._offset + amt]
+            self._offset += len(chunk)
+            return chunk
+        chunk = self._body[self._offset :]
+        self._offset = len(self._body)
+        return chunk
+
+    def __enter__(self) -> _FakeOmniRouteHttpResponse:
+        return self
+
+    def __exit__(self, *_args: Any) -> bool:
+        return False
+
+
+def _build_codex_pre_reset_payload() -> dict[str, Any]:
+    """Synthetic Codex snapshot mirroring long-horizon Pro active vs sooner-resetting alternates."""
+    return {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "codex-pro-late",
+                "accounts": [
+                    {
+                        "id": "codex-pro-late",
+                        "email": "pro.owner@example.com",
+                        "providerAccountId": "prov-pro",
+                    },
+                    {
+                        "id": "codex-soonest",
+                        "email": "soonest@example.com",
+                        "providerAccountId": "prov-soonest",
+                    },
+                    {
+                        "id": "codex-mid",
+                        "email": "mid@example.com",
+                        "providerAccountId": "prov-mid",
+                    },
+                ],
+                "systemDefault": {
+                    "hasAuth": True,
+                    "email": "sys.codex@example.com",
+                    "providerAccountId": "prov-sys",
+                },
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "planType": "pro",
+                    "weekly": {
+                        "usedPercent": 3,
+                        "resetsAt": 1796847457000,
+                        "resetDescription": "Wed 3:17 PM",
+                    },
+                    "rateLimitResetCredits": {
+                        "availableCount": 2,
+                        "totalEarnedCount": 0,
+                        "nextExpiresAt": 1797105956458,
+                    },
+                    "extraUsage": {
+                        "balance": 51059.83,
+                        "unit": "credits",
+                        "unlimited": False,
+                        "enabled": True,
+                        "disabledReason": None,
+                        "resetsAt": None,
+                    },
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "codex-soonest",
+                        "rateLimits": {
+                            "status": "ok",
+                            "planType": "prolite",
+                            "weekly": {
+                                "usedPercent": 61,
+                                "resetsAt": 1796791538000,
+                                "resetDescription": "Tue 11:45 PM",
+                            },
+                            "rateLimitResetCredits": {
+                                "availableCount": 2,
+                                "totalEarnedCount": 0,
+                                "nextExpiresAt": 1797114153063,
+                            },
+                        },
+                    },
+                    {
+                        "accountId": "codex-mid",
+                        "rateLimits": {
+                            "status": "ok",
+                            "planType": "prolite",
+                            "weekly": {
+                                "usedPercent": 12,
+                                "resetsAt": 1796847243000,
+                                "resetDescription": "Wed 3:14 PM",
+                            },
+                            "rateLimitResetCredits": {
+                                "availableCount": 1,
+                                "totalEarnedCount": 0,
+                                "nextExpiresAt": 1798265508604,
+                            },
+                        },
+                    },
+                    {
+                        "accountId": "codex-system-default",
+                        "rateLimits": {
+                            "status": "ok",
+                            "planType": "free",
+                            "session": {
+                                "usedPercent": 9,
+                                "resetsAt": 1798687519000,
+                                "resetDescription": "Wed 10:25 PM",
+                            },
+                            "rateLimitResetCredits": {
+                                "availableCount": 2,
+                                "totalEarnedCount": 0,
+                                "credits": [
+                                    {"status": "available", "expiresAt": 1797113931825},
+                                    {"status": "available", "expiresAt": 1798264236803},
+                                ],
+                            },
+                        },
+                    },
+                ],
+            },
+        },
+    }
+
+
+def _build_claude_stale_and_exhausted_payload() -> dict[str, Any]:
+    """Synthetic Claude snapshot with healthy active, exhausted alternates, and stale tokens."""
+    return {
+        "ok": True,
+        "result": {
+            "claude": {
+                "activeAccountId": "claude-active-ok",
+                "accounts": [
+                    {
+                        "id": "claude-active-ok",
+                        "email": "active.claude@example.com",
+                        "organizationUuid": "org-active",
+                    },
+                    {
+                        "id": "claude-exhausted",
+                        "email": "exhausted.claude@example.com",
+                        "organizationUuid": "org-exhausted",
+                    },
+                    {
+                        "id": "ab4272d8-stale",
+                        "email": "stale.one@example.com",
+                        "organizationUuid": "org-stale-1",
+                    },
+                    {
+                        "id": "f178506a-stale",
+                        "email": "stale.two@example.com",
+                        "organizationUuid": "org-stale-2",
+                    },
+                ],
+                "systemDefaultEmail": "sys.claude@example.com",
+                "systemDefaultOrganizationUuid": "org-sys",
+            },
+            "rateLimits": {
+                "claude": {
+                    "status": "ok",
+                    "planType": "max_20x",
+                    "weekly": {
+                        "usedPercent": 28,
+                        "resetsAt": 1796785200187,
+                        "resetDescription": "Tue 10:00 PM",
+                    },
+                    "fableWeekly": {
+                        "usedPercent": 34,
+                        "resetsAt": 1796785200187,
+                        "resetDescription": "Tue 10:00 PM",
+                    },
+                    "extraUsage": None,
+                },
+                "inactiveClaudeAccounts": [
+                    {
+                        "accountId": "claude-exhausted",
+                        "rateLimits": {
+                            "status": "ok",
+                            "planType": "max_20x",
+                            "weekly": {
+                                "usedPercent": 100,
+                                "resetsAt": 1796630399512,
+                                "resetDescription": "Mon 2:59 AM",
+                            },
+                            "extraUsage": {
+                                "balance": None,
+                                "unit": "currency",
+                                "currencyCode": "USD",
+                                "enabled": False,
+                                "disabledReason": "out_of_credits",
+                                "spent": 0,
+                                "spendLimit": 700,
+                                "spentPercent": 0,
+                            },
+                        },
+                    },
+                    {
+                        "accountId": "ab4272d8-stale",
+                        "rateLimits": {
+                            "status": "error",
+                            "usageMetadata": {"failureKind": "stale-token"},
+                        },
+                    },
+                    {
+                        "accountId": "f178506a-stale",
+                        "rateLimits": {
+                            "status": "error",
+                            "usageMetadata": {"failureKind": "stale-token"},
+                        },
+                    },
+                    {
+                        "accountId": "claude-system-default",
+                        "rateLimits": {
+                            "status": "ok",
+                            "planType": "max_20x",
+                            "weekly": {
+                                "usedPercent": 90,
+                                "resetsAt": 1796738399714,
+                                "resetDescription": "Tue 8:59 AM",
+                            },
+                        },
+                    },
+                ],
+            },
+        },
+    }
+
+
+# Fixed deterministic evaluation clock strictly before all Dec 2026 fixture reset deadlines.
+_FIXED_DEC_2026_NOW_MS = 1_796_500_000_000
+
+
+def _clear_gateway_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for env_key in (
+        "BIFROST_BASE_URL",
+        "NOESIS_GATEWAY_BASE_URL",
+        "GATEWAY_BASE_URL",
+        "OMNIROUTE_BASE_URL",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+
+def test_pre_reset_drain_rotates_to_soonest_resetting_healthy_account() -> None:
+    from scripts import orca_account_failover as failover
+
+    payload = _build_codex_pre_reset_payload()
+    assert failover.DEFAULT_THRESHOLD_PCT == 82.0
+    assert failover.DEFAULT_STRATEGY == "pre-reset-drain"
+
+    decision = failover.evaluate_agent_failover(payload, "codex", now_ms=_FIXED_DEC_2026_NOW_MS)
+    assert decision["strategy"] == "pre-reset-drain"
+    assert decision["threshold_pct"] == 82.0
+    assert decision["needs_switch"] is True
+    assert decision["switch_reason"] == "pre_reset_drain"
+    assert decision["recommended_target"] == "codex-soonest"
+    assert decision["healthy_alternates_count"] == 3
+    assert decision["pinned_worker_warning"]["may_have_pinned_workers"] is True
+    assert decision["pinned_worker_warning"]["previous_account_id"] == "codex-pro-late"
+    assert decision["pinned_worker_warning"]["target_account_id"] == "codex-soonest"
+    assert decision["pinned_worker_warning"]["applied"] is False
+
+    # Under lowest-usage, healthy active 3% account is kept without pre-reset churn.
+    lowest_keep = failover.evaluate_agent_failover(
+        payload, "codex", strategy="lowest-usage", now_ms=_FIXED_DEC_2026_NOW_MS
+    )
+    assert lowest_keep["strategy"] == "lowest-usage"
+    assert lowest_keep["needs_switch"] is False
+    assert lowest_keep["switch_reason"] is None
+    assert lowest_keep["recommended_target"] is None
+    assert lowest_keep["pinned_worker_warning"]["may_have_pinned_workers"] is False
+
+    # When active crosses the 82% watermark, pre-reset-drain vs lowest-usage pick differently.
+    payload_high = json.loads(json.dumps(payload))
+    payload_high["result"]["rateLimits"]["codex"]["weekly"]["usedPercent"] = 82.0
+    dec_pre_reset = failover.evaluate_agent_failover(
+        payload_high, "codex", strategy="pre-reset-drain", now_ms=_FIXED_DEC_2026_NOW_MS
+    )
+    assert dec_pre_reset["needs_switch"] is True
+    assert dec_pre_reset["switch_reason"] == "watermark_threshold"
+    assert dec_pre_reset["recommended_target"] == "codex-soonest"
+
+    dec_lowest = failover.evaluate_agent_failover(
+        payload_high, "codex", strategy="lowest-usage", now_ms=_FIXED_DEC_2026_NOW_MS
+    )
+    assert dec_lowest["needs_switch"] is True
+    assert dec_lowest["switch_reason"] == "watermark_threshold"
+    assert dec_lowest["recommended_target"] == "codex-mid"
+
+
+def test_pre_reset_drain_null_resets_at_and_deterministic_tie_breaking() -> None:
+    from scripts import orca_account_failover as failover
+
+    payload = {
+        "ok": True,
+        "result": {
+            "claude": {
+                "activeAccountId": "acc-over",
+                "accounts": [
+                    {"id": "acc-over", "email": "over@example.com", "organizationUuid": "o0"},
+                    {"id": "acc-no-reset", "email": "nr@example.com", "organizationUuid": "o1"},
+                    {"id": "acc-tie-b", "email": "tb@example.com", "organizationUuid": "o2"},
+                    {"id": "acc-tie-a", "email": "ta@example.com", "organizationUuid": "o3"},
+                    {"id": "acc-iso-soon", "email": "iso@example.com", "organizationUuid": "o4"},
+                ],
+            },
+            "rateLimits": {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 85}},
+                "inactiveClaudeAccounts": [
+                    {
+                        "accountId": "acc-no-reset",
+                        "rateLimits": {"status": "ok", "weekly": {"usedPercent": 1}},
+                    },
+                    {
+                        "accountId": "acc-tie-b",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 20, "resetsAt": 1796800000000},
+                        },
+                    },
+                    {
+                        "accountId": "acc-tie-a",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 20, "resetsAt": 1796800000000},
+                        },
+                    },
+                    {
+                        "accountId": "acc-iso-soon",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {
+                                "usedPercent": 70,
+                                "resetsAt": "2026-12-08T12:00:00Z",
+                            },
+                        },
+                    },
+                ],
+            },
+        },
+    }
+    dec = failover.evaluate_agent_failover(
+        payload, "claude", strategy="pre-reset-drain", now_ms=_FIXED_DEC_2026_NOW_MS
+    )
+    assert dec["recommended_target"] == "acc-iso-soon"
+
+    # Removing acc-iso-soon breaks the identical resetsAt & usage tie cleanly to acc-tie-a.
+    payload["result"]["claude"]["accounts"] = [
+        acc for acc in payload["result"]["claude"]["accounts"] if acc["id"] != "acc-iso-soon"
+    ]
+    dec_tie = failover.evaluate_agent_failover(
+        payload, "claude", strategy="pre-reset-drain", now_ms=_FIXED_DEC_2026_NOW_MS
+    )
+    assert dec_tie["recommended_target"] == "acc-tie-a"
+
+    # Removing both known-reset accounts falls back cleanly to unknown resetsAt (acc-no-reset).
+    payload["result"]["claude"]["accounts"] = [
+        acc
+        for acc in payload["result"]["claude"]["accounts"]
+        if acc["id"] not in {"acc-tie-a", "acc-tie-b"}
+    ]
+    dec_unknown = failover.evaluate_agent_failover(
+        payload, "claude", strategy="pre-reset-drain", now_ms=_FIXED_DEC_2026_NOW_MS
+    )
+    assert dec_unknown["recommended_target"] == "acc-no-reset"
+
+
+def test_watermark_threshold_override_and_fail_closed_validation() -> None:
+    from scripts import orca_account_failover as failover
+
+    payload = _build_claude_stale_and_exhausted_payload()
+    payload["result"]["rateLimits"]["claude"]["weekly"]["usedPercent"] = 81.9
+
+    dec_below = failover.evaluate_agent_failover(payload, "claude", now_ms=_FIXED_DEC_2026_NOW_MS)
+    assert dec_below["needs_switch"] is False
+    assert dec_below["healthy_alternates_count"] == 0
+
+    payload["result"]["rateLimits"]["claude"]["weekly"]["usedPercent"] = 82.0
+    dec_at = failover.evaluate_agent_failover(payload, "claude", now_ms=_FIXED_DEC_2026_NOW_MS)
+    assert dec_at["needs_switch"] is True
+    assert dec_at["switch_reason"] == "watermark_threshold"
+    assert dec_at["recommended_target"] is None
+
+    payload["result"]["rateLimits"]["claude"]["weekly"]["usedPercent"] = 85.0
+    dec_override = failover.evaluate_agent_failover(
+        payload, "claude", threshold_pct=90.0, now_ms=_FIXED_DEC_2026_NOW_MS
+    )
+    assert dec_override["needs_switch"] is False
+    assert dec_override["threshold_pct"] == 90.0
+
+    with pytest.raises(ValueError, match="Unsupported failover strategy"):
+        failover.evaluate_agent_failover(
+            payload, "claude", strategy="random-guess", now_ms=_FIXED_DEC_2026_NOW_MS
+        )
+    for bad_thresh in (0.0, -10.0, 100.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="threshold_pct"):
+            failover.evaluate_agent_failover(
+                payload, "claude", threshold_pct=bad_thresh, now_ms=_FIXED_DEC_2026_NOW_MS
+            )
+
+
+def test_stale_token_reset_credits_extra_usage_and_pinned_worker_telemetry() -> None:
+    from scripts import orca_account_failover as failover
+
+    claude_payload = _build_claude_stale_and_exhausted_payload()
+    claude_dec = failover.evaluate_agent_failover(
+        claude_payload, "claude", now_ms=_FIXED_DEC_2026_NOW_MS
+    )
+    assert claude_dec["needs_switch"] is False
+    assert claude_dec["stale_accounts_count"] == 2
+    assert {s["account_id"] for s in claude_dec["stale_accounts"]} == {
+        "ab4272d8-stale",
+        "f178506a-stale",
+    }
+    assert all(s["failure_kind"] == "stale-token" for s in claude_dec["stale_accounts"])
+    assert claude_dec["extra_usage_summary"]["enabled_accounts_count"] == 0
+    assert claude_dec["extra_usage_summary"]["accounts_reporting"] == 1
+    assert claude_dec["extra_usage_summary"]["by_account"][0]["disabled_reason"] == "out_of_credits"
+    assert claude_dec["extra_usage_summary"]["by_account"][0]["spend_limit"] == 700.0
+
+    active_stale_payload = json.loads(json.dumps(claude_payload))
+    active_stale_payload["result"]["rateLimits"]["claude"] = {
+        "status": "error",
+        "usageMetadata": {"failureKind": "stale-token"},
+    }
+    active_stale_payload["result"]["rateLimits"]["inactiveClaudeAccounts"][3]["rateLimits"][
+        "weekly"
+    ]["usedPercent"] = 25
+    dec_stale_active = failover.evaluate_agent_failover(
+        active_stale_payload, "claude", now_ms=_FIXED_DEC_2026_NOW_MS
+    )
+    assert dec_stale_active["needs_switch"] is True
+    assert dec_stale_active["switch_reason"] == "stale_token"
+    assert dec_stale_active["recommended_target"] == "system"
+    assert dec_stale_active["stale_accounts_count"] == 3
+
+    codex_payload = _build_codex_pre_reset_payload()
+    codex_dec = failover.evaluate_agent_failover(
+        codex_payload, "codex", now_ms=_FIXED_DEC_2026_NOW_MS
+    )
+    credits_summary = codex_dec["reset_credits_summary"]
+    assert credits_summary["total_available_count"] == 7
+    assert credits_summary["accounts_with_credits"] == 4
+    assert credits_summary["next_expires_at_ms"] == 1797105956458
+    assert credits_summary["next_expires_at_utc"] is not None
+    extra_summary = codex_dec["extra_usage_summary"]
+    assert extra_summary["enabled_accounts_count"] == 1
+    assert extra_summary["by_account"][0]["balance"] == pytest.approx(51059.83)
+    assert extra_summary["by_account"][0]["unit"] == "credits"
+
+
+def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playground_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    _clear_gateway_env(monkeypatch)
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:20129"
+    assert failover.probe_gateway_health is failover.probe_bifrost_health
+
+    def _forbid_open(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("transport must not be invoked for non-loopback host")
+
+    monkeypatch.setattr(failover, "_gateway_open", _forbid_open)
+    for probe_fn in (failover.probe_bifrost_health, failover.probe_omniroute_health):
+        refused = probe_fn("https://remote.example:20129")
+        assert refused["reachable"] is False
+        assert refused["healthy"] is False
+        assert refused["base_url"] == "<refused>"
+        assert refused["error"] == "non_loopback_base_url_refused"
+        assert refused["provider_model_counts"] == {}
+        assert refused["banked_anthropic_ready"] is False
+        assert refused["banked_openai_ready"] is False
+        assert refused["local_ollama_ready"] is False
+        assert refused["local_vllm_ready"] is False
+        assert refused["sota_combos_present"] == []
+        assert refused["playground_only"] is False
+
+    # Bifrost :20129 with local Ollama/vLLM + banked API-key models (no combo rows needed).
+    bifrost_body = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "anthropic/claude-fable-5-2", "owned_by": "anthropic"},
+                {"id": "openai/gpt-6.2-astra", "owned_by": "openai"},
+                {"id": "ollama/qwen3-coder", "owned_by": "ollama"},
+                {"id": "vllm/deepseek-r1", "owned_by": "vllm"},
+            ],
+        }
+    ).encode("utf-8")
+    health_ok_body = json.dumps({"status": "ok"}).encode("utf-8")
+
+    def _bifrost_mock_open(req: Any, *, timeout: float = 3.0) -> _FakeOmniRouteHttpResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeOmniRouteHttpResponse(health_ok_body, status=200)
+        return _FakeOmniRouteHttpResponse(bifrost_body, status=200)
+
+    monkeypatch.setattr(failover, "_gateway_open", _bifrost_mock_open)
+    res_bifrost = failover.probe_bifrost_health("http://127.0.0.1:20129")
+    assert res_bifrost["gateway_kind"] == "bifrost"
+    assert res_bifrost["reachable"] is True
+    assert res_bifrost["health_endpoint_ok"] is True
+    assert res_bifrost["healthy"] is True
+    assert res_bifrost["consumer_oauth_proxying_allowed"] is False
+    assert res_bifrost["banked_anthropic_ready"] is True
+    assert res_bifrost["banked_openai_ready"] is True
+    assert res_bifrost["local_ollama_ready"] is True
+    assert res_bifrost["local_vllm_ready"] is True
+    assert res_bifrost["verified_paid_providers"] == ["anthropic", "openai"]
+    assert res_bifrost["local_self_hosted_providers"] == ["ollama", "vllm"]
+    assert res_bifrost["eligible_providers"] == ["anthropic", "ollama", "openai", "vllm"]
+    assert res_bifrost["warnings"] == []
+
+    # Backwards-compatible probe_omniroute_health alias preserves allowlisted combo parsing.
+    full_body = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "auto/best-coding", "owned_by": "combo"},
+                {"id": "noesis/coding-sota", "owned_by": "combo"},
+                {"id": "noesis/anthropic-cached-1h", "owned_by": "combo"},
+                {"id": "noesis/openai-cached-24h", "owned_by": "combo"},
+                {"id": "noesis/cross-family-eval", "owned_by": "combo"},
+                {"id": "anthropic/claude-fable-5-2", "owned_by": "anthropic"},
+                {"id": "openai/gpt-6.2-astra", "owned_by": "openai"},
+            ],
+        }
+    ).encode("utf-8")
+    monkeypatch.setattr(
+        failover,
+        "_gateway_open",
+        lambda _req, *, timeout=3.0: _FakeOmniRouteHttpResponse(full_body, status=200),
+    )
+    res_full = failover.probe_omniroute_health("http://127.0.0.1:20129")
+    assert res_full["healthy"] is True
+    assert res_full["banked_anthropic_ready"] is True
+    assert res_full["banked_openai_ready"] is True
+    assert res_full["sota_combos_present"] == [
+        "auto/best-coding",
+        "noesis/anthropic-cached-1h",
+        "noesis/coding-sota",
+        "noesis/cross-family-eval",
+        "noesis/openai-cached-24h",
+    ]
+    assert res_full["noesis_combos_present"] == [
+        "noesis/anthropic-cached-1h",
+        "noesis/coding-sota",
+        "noesis/cross-family-eval",
+        "noesis/openai-cached-24h",
+    ]
+    assert res_full["warnings"] == []
+
+    playground_only_body = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "auto/best-free", "owned_by": "combo"},
+                {"id": "aihorde/2DN", "owned_by": "aihorde"},
+                {"id": "ddgw/gpt-5.4-mini", "owned_by": "duckduckgo-web"},
+                {"id": "cfp/zai-org/glm-5.2", "owned_by": "cloudflare-playground"},
+            ],
+        }
+    ).encode("utf-8")
+
+    def _pg_mock_open(req: Any, *, timeout: float = 3.0) -> _FakeOmniRouteHttpResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeOmniRouteHttpResponse(health_ok_body, status=200)
+        return _FakeOmniRouteHttpResponse(playground_only_body, status=200)
+
+    monkeypatch.setattr(failover, "_gateway_open", _pg_mock_open)
+    res_pg = failover.probe_bifrost_health("http://127.0.0.1:20129")
+    assert res_pg["reachable"] is True
+    assert res_pg["playground_only"] is True
+    assert res_pg["healthy"] is False
+    assert any("only_free_playground_providers_remaining" in w for w in res_pg["warnings"])
+
+    fake_secret = "-".join(["sk", "synthetic", "REDACTED987654321"])
+
+    def _err_open(_req: Any, *, timeout: float = 3.0) -> Any:
+        raise urllib.error.URLError(f"refused with {fake_secret}")
+
+    monkeypatch.setattr(failover, "_gateway_open", _err_open)
+    res_err = failover.probe_bifrost_health("http://127.0.0.1:20129")
+    assert res_err["reachable"] is False
+    assert res_err["error"] == "connection_failed"
+    assert fake_secret not in res_err["error"]
+
+
+def test_select_sota_route_for_task_tier_quality_guards_and_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    _clear_gateway_env(monkeypatch)
+    expected_primary = {
+        "trading-engine": ("native-orca", "orca-native/claude-codex", "bifrost/anthropic-api"),
+        "backtest-falsification": (
+            "native-orca",
+            "orca-native/codex-claude",
+            "bifrost/openai-api",
+        ),
+        "live-protection": ("native-orca", "orca-native/claude", "bifrost/anthropic-api"),
+        "adr-architecture": ("native-orca", "orca-native/claude-agy", "bifrost/anthropic-api"),
+        "cross-family-eval": (
+            "bifrost-gateway",
+            "bifrost/cross-family-api",
+            "bifrost/cross-family-api",
+        ),
+        "routine-eval": ("bifrost-gateway", "bifrost/ollama-vllm", "bifrost/ollama-vllm"),
+    }
+    forbidden_playground = {"aihorde", "duckduckgo-web", "cloudflare-playground"}
+
+    for tier, (exp_plane, exp_primary, exp_gw_route) in expected_primary.items():
+        policy = failover.select_sota_route_for_task_tier(tier)
+        assert policy["tier"] == tier
+        assert policy["primary_plane"] == exp_plane
+        assert policy["primary_route"] == exp_primary
+        assert policy["gateway_plane"] == "bifrost"
+        assert policy["gateway_default_url"] == "http://127.0.0.1:20129"
+        assert policy["gateway_route"] == exp_gw_route
+        assert policy["routing_mode"] == "fill-first"
+        assert policy["allow_playground_fallback"] is False
+        assert policy["allow_consumer_oauth_proxy"] is False
+        assert forbidden_playground.issubset(set(policy["forbidden_providers"]))
+        all_routes = [
+            policy["primary_route"],
+            policy["gateway_route"],
+            *policy["fallback_routes"],
+        ]
+        for route in all_routes:
+            assert all(pg not in route for pg in forbidden_playground)
+
+    copy_a = failover.select_sota_route_for_task_tier("trading-engine")
+    copy_a["fallback_routes"].append("mutated")
+    copy_b = failover.select_sota_route_for_task_tier("trading-engine")
+    assert "mutated" not in copy_b["fallback_routes"]
+
+    for bad_tier in (
+        "",
+        "   ",
+        "Trading-Engine",
+        "TRADING-ENGINE",
+        "  trading-engine  ",
+        "trading-engine ",
+        "free-playground",
+        "unknown-tier",
+        "aihorde",
+    ):
+        with pytest.raises(ValueError):
+            failover.select_sota_route_for_task_tier(bad_tier)
+    with pytest.raises(ValueError):
+        failover.select_sota_route_for_task_tier(cast(Any, None))
+
+
+def test_cli_pre_reset_apply_and_human_summary_telemetry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    _clear_gateway_env(monkeypatch)
+    monkeypatch.setattr(failover.time, "time", lambda: _FIXED_DEC_2026_NOW_MS / 1000.0)
+    combined_payload = _build_claude_stale_and_exhausted_payload()
+    codex_part = _build_codex_pre_reset_payload()["result"]
+    combined_payload["result"]["codex"] = codex_part["codex"]
+    combined_payload["result"]["rateLimits"]["codex"] = codex_part["rateLimits"]["codex"]
+    combined_payload["result"]["rateLimits"]["inactiveCodexAccounts"] = codex_part["rateLimits"][
+        "inactiveCodexAccounts"
+    ]
+
+    orca_calls: list[list[str]] = []
+    probed_urls: list[str] = []
+
+    def _fake_orca(args: list[str]) -> dict[str, Any]:
+        orca_calls.append(list(args))
+        if args == ["account", "list"]:
+            return combined_payload
+        if args[:2] == ["account", "select"]:
+            return {"ok": True}
+        raise AssertionError(f"Unexpected orca args: {args}")
+
+    def _fake_bifrost(url: str) -> dict[str, Any]:
+        probed_urls.append(url)
+        return {
+            "gateway_kind": "bifrost",
+            "base_url": url,
+            "reachable": True,
+            "health_endpoint_ok": True,
+            "healthy": True,
+            "total_models": 12,
+            "combo_count": 0,
+            "combos": [],
+            "default_coding_combo_available": False,
+            "provider_model_counts": {"ollama": 8, "openai": 4},
+            "banked_anthropic_ready": False,
+            "banked_openai_ready": True,
+            "local_ollama_ready": True,
+            "local_vllm_ready": False,
+            "sota_combos_present": [],
+            "noesis_combos_present": [],
+            "playground_only": False,
+            "warnings": ["banked_anthropic_provider_not_loaded: missing"],
+            "latency_ms": 3.1,
+            "error": None,
+        }
+
+    monkeypatch.setattr(failover, "_run_orca_json", _fake_orca)
+    monkeypatch.setattr(failover, "probe_bifrost_health", _fake_bifrost)
+
+    manifest_out = tmp_path / "failover_report.json"
+    rc = failover.main(
+        [
+            "--agent",
+            "all",
+            "--apply",
+            "--manifest",
+            str(manifest_out),
+        ]
+    )
+    assert rc == 0
+    assert probed_urls == ["http://127.0.0.1:20129"]
+    assert ["account", "select", "--agent", "codex", "--account", "codex-soonest"] in orca_calls
+    out = capsys.readouterr().out
+    assert "strategy=pre-reset-drain" in out
+    assert "[stale-token] claude:" in out
+    assert "ab4272d8-stale" in out
+    assert "f178506a-stale" in out
+    assert "[pinned-workers-warning] codex:" in out
+    assert "applied=True" in out
+    assert "[gateway] kind=bifrost base=http://127.0.0.1:20129" in out
+    assert "banked_anthropic=False" in out
+    assert "local_ollama=True" in out
+    assert "[gateway-warning] banked_anthropic_provider_not_loaded: missing" in out
+
+    written = json.loads(manifest_out.read_text(encoding="utf-8"))
+    assert written["threshold_pct"] == 82.0
+    assert written["strategy"] == "pre-reset-drain"
+    assert len(written["stale_accounts"]) == 2
+    assert written["reset_credits_total_available"] == 7
+    assert written["pinned_workers_affected_agents"] == ["codex"]
+    assert written["agents"]["codex"]["switched"] is True
+    assert written["agents"]["codex"]["pinned_worker_warning"]["applied"] is True
+    assert written["agents"]["claude"]["switched"] is False
+    assert written["gateway"]["gateway_kind"] == "bifrost"
+    assert written["omniroute"]["base_url"] == "http://127.0.0.1:20129"
+
+    orca_calls.clear()
+    rc_json = failover.main(
+        [
+            "--agent",
+            "codex",
+            "--strategy",
+            "lowest-usage",
+            "--no-gateway",
+            "--json",
+            "--manifest",
+            "",
+        ]
+    )
+    assert rc_json == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["strategy"] == "lowest-usage"
+    assert parsed["agents"]["codex"]["needs_switch"] is False
+    assert parsed["pinned_workers_affected_agents"] == []
+    assert "gateway" not in parsed
+
+    # Legacy CLI flags (--omniroute-url, --no-omniroute) remain accepted aliases.
+    probed_urls.clear()
+    rc_legacy_flag = failover.main(
+        [
+            "--agent",
+            "codex",
+            "--omniroute-url",
+            "http://127.0.0.1:8081",
+            "--json",
+            "--manifest",
+            "",
+        ]
+    )
+    assert rc_legacy_flag == 0
+    assert probed_urls == ["http://127.0.0.1:8081"]
+    capsys.readouterr()
+
+    rc_legacy_no = failover.main(["--agent", "codex", "--no-omniroute", "--json", "--manifest", ""])
+    assert rc_legacy_no == 0
+    assert "gateway" not in json.loads(capsys.readouterr().out)
+
+
+def _start_loopback_http_server(
+    handler_cls: type[http.server.BaseHTTPRequestHandler],
+) -> tuple[http.server.ThreadingHTTPServer, str, threading.Thread]:
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return (server, f"http://127.0.0.1:{port}", thread)
+
+
+def test_p1_1_finite_bounded_usage_and_monthly_bucket_saturation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = 1_800_000_000_000
+    soon_ms = now_ms + 3_600_000
+    bad_usages: list[tuple[str, dict[str, Any]]] = [
+        ("neg", {"status": "ok", "weekly": {"usedPercent": -1.0, "resetsAt": soon_ms}}),
+        ("over100", {"status": "ok", "weekly": {"usedPercent": 100.5, "resetsAt": soon_ms}}),
+        ("nan", {"status": "ok", "weekly": {"usedPercent": float("nan"), "resetsAt": soon_ms}}),
+        ("pinf", {"status": "ok", "weekly": {"usedPercent": float("inf"), "resetsAt": soon_ms}}),
+        ("ninf", {"status": "ok", "weekly": {"usedPercent": float("-inf"), "resetsAt": soon_ms}}),
+        ("bool_t", {"status": "ok", "weekly": {"usedPercent": True, "resetsAt": soon_ms}}),
+        ("bool_f", {"status": "ok", "weekly": {"usedPercent": False, "resetsAt": soon_ms}}),
+        ("str", {"status": "ok", "weekly": {"usedPercent": "15", "resetsAt": soon_ms}}),
+        ("none", {"status": "ok", "weekly": {"usedPercent": None, "resetsAt": soon_ms}}),
+        ("absent_pct", {"status": "ok", "weekly": {"resetsAt": soon_ms}}),
+        ("empty_rl", {"status": "ok"}),
+        (
+            "mixed_nan_bucket",
+            {
+                "status": "ok",
+                "weekly": {"usedPercent": 10, "resetsAt": soon_ms},
+                "session": {"usedPercent": float("nan")},
+            },
+        ),
+    ]
+
+    for case_name, bad_rl in bad_usages:
+        payload = {
+            "ok": True,
+            "result": {
+                "codex": {
+                    "activeAccountId": "acc-active",
+                    "accounts": [
+                        {"id": "acc-active", "email": "act@example.com", "providerAccountId": "p1"},
+                        {"id": "acc-bad", "email": "bad@example.com", "providerAccountId": "p2"},
+                    ],
+                },
+                "rateLimits": {
+                    "codex": {
+                        "status": "ok",
+                        "weekly": {"usedPercent": 90, "resetsAt": now_ms + 86_400_000},
+                    },
+                    "inactiveCodexAccounts": [{"accountId": "acc-bad", "rateLimits": bad_rl}],
+                },
+            },
+        }
+        dec = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+        assert dec["healthy_alternates_count"] == 0, f"case {case_name} marked healthy"
+        assert dec["recommended_target"] is None, f"case {case_name} selected invalid alt"
+
+        # Under proactive drain with healthy active, invalid alternate must never trigger select.
+        payload["result"]["rateLimits"]["codex"]["weekly"]["usedPercent"] = 10
+        dec_drain = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+        assert dec_drain["needs_switch"] is False, f"case {case_name} triggered proactive drain"
+        assert dec_drain["recommended_target"] is None
+
+    # Verify apply=True does NOT invoke account select when only alternate has NaN usage.
+    select_calls: list[list[str]] = []
+    nan_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-active",
+                "accounts": [
+                    {"id": "acc-active", "email": "act@example.com", "providerAccountId": "p1"},
+                    {"id": "acc-nan", "email": "nan@example.com", "providerAccountId": "p2"},
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "weekly": {"usedPercent": 10, "resetsAt": now_ms + 86_400_000},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-nan",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": float("nan"), "resetsAt": soon_ms},
+                        },
+                    }
+                ],
+            },
+        },
+    }
+
+    def _fake_orca(args: list[str]) -> dict[str, Any]:
+        if args == ["account", "list"]:
+            return nan_payload
+        select_calls.append(list(args))
+        return {"ok": True}
+
+    monkeypatch.setattr(failover, "_run_orca_json", _fake_orca)
+    rep = failover.run_failover_check(
+        agents=["codex"],
+        apply=True,
+        probe_omniroute=False,
+        now_ms=now_ms,
+    )
+    assert select_calls == []
+    assert rep["agents"]["codex"]["switched"] is False
+
+    # Monthly-only 100% bucket MUST count toward saturation (both active and alternate).
+    monthly_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-monthly-full",
+                "accounts": [
+                    {
+                        "id": "acc-monthly-full",
+                        "email": "m1@example.com",
+                        "providerAccountId": "m1",
+                    },
+                    {
+                        "id": "acc-monthly-alt-full",
+                        "email": "m2@example.com",
+                        "providerAccountId": "m2",
+                    },
+                    {
+                        "id": "acc-monthly-ok",
+                        "email": "m3@example.com",
+                        "providerAccountId": "m3",
+                    },
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "monthly": {"usedPercent": 100, "resetsAt": soon_ms},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-monthly-alt-full",
+                        "rateLimits": {
+                            "status": "ok",
+                            "monthly": {"usedPercent": 100, "resetsAt": now_ms + 600_000},
+                        },
+                    },
+                    {
+                        "accountId": "acc-monthly-ok",
+                        "rateLimits": {
+                            "status": "ok",
+                            "monthly": {"usedPercent": 20, "resetsAt": now_ms + 7_200_000},
+                        },
+                    },
+                ],
+            },
+        },
+    }
+    dec_monthly = failover.evaluate_agent_failover(monthly_payload, "codex", now_ms=now_ms)
+    assert dec_monthly["needs_switch"] is True
+    assert dec_monthly["switch_reason"] == "watermark_threshold"
+    assert dec_monthly["active_monthly_used_pct"] == 100.0
+    assert dec_monthly["healthy_alternates_count"] == 1
+    assert dec_monthly["recommended_target"] == "acc-monthly-ok"
+
+
+def test_p1_2_single_clock_future_reset_windows_and_snapshot_staleness() -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = 1_800_000_000_000
+    yesterday_ms = now_ms - 86_400_000
+    soon_future_ms = now_ms + 7_200_000
+    later_future_ms = now_ms + 86_400_000
+    thirty_days_ago_ms = now_ms - 30 * 86_400_000
+    fresh_ms = now_ms - 300_000
+
+    # Expired past reset MUST NEVER beat a trustworthy future reset window.
+    payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-later",
+                "accounts": [
+                    {"id": "acc-later", "email": "later@example.com", "providerAccountId": "p1"},
+                    {"id": "acc-past", "email": "past@example.com", "providerAccountId": "p2"},
+                    {"id": "acc-soon", "email": "soon@example.com", "providerAccountId": "p3"},
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "updatedAt": fresh_ms,
+                    "weekly": {"usedPercent": 10, "resetsAt": later_future_ms},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-past",
+                        "rateLimits": {
+                            "status": "ok",
+                            "updatedAt": fresh_ms,
+                            "weekly": {"usedPercent": 5, "resetsAt": yesterday_ms},
+                        },
+                    },
+                    {
+                        "accountId": "acc-soon",
+                        "rateLimits": {
+                            "status": "ok",
+                            "updatedAt": fresh_ms,
+                            "weekly": {"usedPercent": 40, "resetsAt": soon_future_ms},
+                        },
+                    },
+                ],
+            },
+        },
+    }
+    dec = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+    assert dec["evaluated_at_ms"] == now_ms
+    assert dec["needs_switch"] is True
+    assert dec["switch_reason"] == "pre_reset_drain"
+    assert dec["recommended_target"] == "acc-soon"
+
+    # If the only alternate has an expired reset window, proactive drain MUST NOT trigger.
+    payload["result"]["codex"]["accounts"] = [
+        acc for acc in payload["result"]["codex"]["accounts"] if acc["id"] != "acc-soon"
+    ]
+    dec_past_only = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+    assert dec_past_only["needs_switch"] is False
+    assert dec_past_only["recommended_target"] is None
+    assert dec_past_only["needs_refresh"] is True
+
+    # 30-day-old stale updatedAt on alternate marks it stale/ineligible and needing refresh.
+    stale_alt_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-active",
+                "accounts": [
+                    {"id": "acc-active", "email": "act@example.com", "providerAccountId": "p1"},
+                    {"id": "acc-stale", "email": "stale@example.com", "providerAccountId": "p2"},
+                    {"id": "acc-bad-ts", "email": "badts@example.com", "providerAccountId": "p3"},
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "updatedAt": fresh_ms,
+                    "weekly": {"usedPercent": 90, "resetsAt": later_future_ms},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-stale",
+                        "rateLimits": {
+                            "status": "ok",
+                            "updatedAt": thirty_days_ago_ms,
+                            "weekly": {"usedPercent": 5, "resetsAt": soon_future_ms},
+                        },
+                    },
+                    {
+                        "accountId": "acc-bad-ts",
+                        "rateLimits": {
+                            "status": "ok",
+                            "updatedAt": float("nan"),
+                            "weekly": {"usedPercent": 5, "resetsAt": soon_future_ms},
+                        },
+                    },
+                ],
+            },
+        },
+    }
+    dec_stale = failover.evaluate_agent_failover(stale_alt_payload, "codex", now_ms=now_ms)
+    assert dec_stale["healthy_alternates_count"] == 0
+    assert dec_stale["recommended_target"] is None
+    assert dec_stale["needs_refresh"] is True
+    assert dec_stale["stale_snapshots_count"] == 2
+
+    # 30-day-old stale active snapshot withholds watermark mutation until refreshed.
+    stale_active_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-active",
+                "accounts": [
+                    {"id": "acc-active", "email": "act@example.com", "providerAccountId": "p1"},
+                    {"id": "acc-fresh", "email": "fresh@example.com", "providerAccountId": "p2"},
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "updatedAt": thirty_days_ago_ms,
+                    "weekly": {"usedPercent": 92, "resetsAt": later_future_ms},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-fresh",
+                        "rateLimits": {
+                            "status": "ok",
+                            "updatedAt": fresh_ms,
+                            "weekly": {"usedPercent": 10, "resetsAt": soon_future_ms},
+                        },
+                    }
+                ],
+            },
+        },
+    }
+    dec_stale_act = failover.evaluate_agent_failover(stale_active_payload, "codex", now_ms=now_ms)
+    assert dec_stale_act["needs_refresh"] is True
+    assert dec_stale_act["needs_switch"] is False
+    assert dec_stale_act["recommended_target"] is None
+
+
+def test_p1_3_reconcile_account_and_rate_limit_health_and_delegated_refresh() -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = 1_800_000_000_000
+    soon_ms = now_ms + 3_600_000
+
+    # Contradictory alternates (status="ok" + failureKind / error / needs_reauth / bad authStatus)
+    # MUST all be rejected in favor of the genuinely healthy alternate.
+    contradictory_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-active",
+                "accounts": [
+                    {"id": "acc-active", "email": "act@example.com", "providerAccountId": "p0"},
+                    {"id": "alt-fk", "email": "fk@example.com", "providerAccountId": "p1"},
+                    {"id": "alt-err", "email": "err@example.com", "providerAccountId": "p2"},
+                    {
+                        "id": "alt-reauth",
+                        "email": "reauth@example.com",
+                        "providerAccountId": "p3",
+                        "needs_reauth": True,
+                    },
+                    {
+                        "id": "alt-auth-status",
+                        "email": "authst@example.com",
+                        "providerAccountId": "p4",
+                        "authStatus": "expired",
+                    },
+                    {
+                        "id": "alt-delegated",
+                        "email": "del@example.com",
+                        "providerAccountId": "p5",
+                    },
+                    {"id": "alt-clean", "email": "clean@example.com", "providerAccountId": "p6"},
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "error",
+                    "usageMetadata": {"failureKind": "delegated-refresh-required"},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "alt-fk",
+                        "rateLimits": {
+                            "status": "ok",
+                            "usageMetadata": {"failureKind": "stale-token"},
+                            "weekly": {"usedPercent": 1, "resetsAt": soon_ms},
+                        },
+                    },
+                    {
+                        "accountId": "alt-err",
+                        "rateLimits": {
+                            "status": "ok",
+                            "error": "token verification failed",
+                            "weekly": {"usedPercent": 1, "resetsAt": soon_ms},
+                        },
+                    },
+                    {
+                        "accountId": "alt-reauth",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 1, "resetsAt": soon_ms},
+                        },
+                    },
+                    {
+                        "accountId": "alt-auth-status",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 1, "resetsAt": soon_ms},
+                        },
+                    },
+                    {
+                        "accountId": "alt-delegated",
+                        "rateLimits": {
+                            "status": "error",
+                            "usageMetadata": {"failureKind": "delegated-refresh-required"},
+                        },
+                    },
+                    {
+                        "accountId": "alt-clean",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 22, "resetsAt": now_ms + 7_200_000},
+                        },
+                    },
+                ],
+            },
+        },
+    }
+    dec = failover.evaluate_agent_failover(contradictory_payload, "codex", now_ms=now_ms)
+    assert dec["needs_switch"] is True
+    assert dec["switch_reason"] == "delegated_refresh_required"
+    assert dec["recommended_target"] == "alt-clean"
+    assert dec["healthy_alternates_count"] == 1
+
+    stale_by_id = {entry["account_id"]: entry for entry in dec["stale_accounts"]}
+    assert "acc-active" in stale_by_id
+    assert stale_by_id["acc-active"]["failure_kind"] == "delegated-refresh-required"
+    assert stale_by_id["acc-active"]["recovery_action"] == "codex_cli_refresh_or_reauth"
+    assert "alt-fk" in stale_by_id
+    assert "alt-reauth" in stale_by_id
+    assert "alt-auth-status" in stale_by_id
+    assert "alt-delegated" in stale_by_id
+    assert "alt-clean" not in stale_by_id
+
+
+def test_p1_4_loopback_probe_refuses_redirects_and_disables_env_proxies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    # Verify opener explicitly disables proxies (no active ProxyHandler) and installs
+    # _NoRedirectHandler.
+    opener = failover._build_omniroute_opener()
+    opener_handlers: list[Any] = list(getattr(opener, "handlers", []))
+    proxy_handlers = [h for h in opener_handlers if isinstance(h, urllib.request.ProxyHandler)]
+    assert all(h.proxies == {} for h in proxy_handlers)
+    assert not any(getattr(h, "proxies", None) for h in opener_handlers)
+    redirect_handlers = [
+        h for h in opener_handlers if isinstance(h, urllib.request.HTTPRedirectHandler)
+    ]
+    assert len(redirect_handlers) == 1
+    assert isinstance(redirect_handlers[0], failover._NoRedirectHandler)
+
+    def _make_redirect_handler(
+        status_code: int, req_log: list[str]
+    ) -> type[http.server.BaseHTTPRequestHandler]:
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                req_log.append(self.path)
+                self.send_response(status_code)
+                self.send_header("Location", "http://192.0.2.1/off-loopback-canary")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return None
+
+        return _RedirectHandler
+
+    # Real loopback server returning 301/302/303/307/308 with off-loopback Location.
+    for redirect_code in (301, 302, 303, 307, 308):
+        seen_requests: list[str] = []
+        srv, base_url, thread = _start_loopback_http_server(
+            _make_redirect_handler(redirect_code, seen_requests)
+        )
+        try:
+            res = failover.probe_omniroute_health(base_url, timeout_s=2.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2.0)
+
+        assert len(seen_requests) == 1, f"status {redirect_code} followed redirect"
+        assert res["reachable"] is True
+        assert res["healthy"] is False
+        assert res["http_status"] == redirect_code
+        assert res["error"] == "redirect_refused"
+        serialized = json.dumps(res)
+        assert "192.0.2.1" not in serialized
+        assert "off-loopback-canary" not in serialized
+
+    # Verify env proxies (HTTP_PROXY/http_proxy/ALL_PROXY) are ignored on real loopback probe.
+    ok_payload = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "auto/best-coding", "owned_by": "combo"},
+                {"id": "anthropic/claude-opus", "owned_by": "anthropic"},
+            ],
+        }
+    ).encode("utf-8")
+
+    class _OkHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(ok_payload)))
+            self.end_headers()
+            self.wfile.write(ok_payload)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    srv_ok, base_ok, thread_ok = _start_loopback_http_server(_OkHandler)
+    try:
+        res_ok = failover.probe_omniroute_health(base_ok, timeout_s=2.0)
+    finally:
+        srv_ok.shutdown()
+        srv_ok.server_close()
+        thread_ok.join(timeout=2.0)
+
+    assert res_ok["reachable"] is True
+    assert res_ok["healthy"] is True
+    assert res_ok["http_status"] == 200
+
+
+def test_p1_5_refused_url_components_and_zero_raw_url_echo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    def _forbid_open(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("network I/O must not occur for refused URLs")
+
+    monkeypatch.setattr(failover.urllib.request, "urlopen", _forbid_open)
+    monkeypatch.setattr(failover, "_gateway_open", _forbid_open)
+    monkeypatch.setattr(failover, "_omniroute_open", _forbid_open)
+
+    canary_user = "_".join(["usr", "canary", "9911"])
+    canary_cred_val = "_".join(["val", "canary", "8822"])
+    canary_q = "_".join(["q", "canary", "7733"])
+    canary_frag = "_".join(["frag", "canary", "6644"])
+    refused_cases = [
+        (f"http://{canary_user}:{canary_cred_val}@127.0.0.1:20128", "refused_url_components"),
+        (f"http://127.0.0.1:20128?api_key={canary_q}", "refused_url_components"),
+        (f"http://127.0.0.1:20128#{canary_frag}", "refused_url_components"),
+        (f"http://127.0.0.1:20128/secret/{canary_q}", "refused_url_components"),
+        (f"https://evil.example:20128?k={canary_q}", "refused_url_components"),
+        ("https://remote-secret-host.example:20128", "non_loopback_base_url_refused"),
+        ("file:///etc/passwd", "non_loopback_base_url_refused"),
+    ]
+    for raw_url, expected_err in refused_cases:
+        res = failover.probe_omniroute_health(raw_url)
+        assert res["reachable"] is False
+        assert res["healthy"] is False
+        assert res["base_url"] == "<refused>"
+        assert res["error"] == expected_err
+        dumped = json.dumps(res)
+        for canary in (canary_user, canary_cred_val, canary_q, canary_frag, "remote-secret-host"):
+            assert canary not in dumped
+
+    # Verify CLI (both human and JSON) and written manifest never echo refused raw URL.
+    monkeypatch.setattr(
+        failover,
+        "_run_orca_json",
+        lambda _args: {
+            "ok": True,
+            "result": {
+                "codex": {
+                    "activeAccountId": "c1",
+                    "accounts": [{"id": "c1", "email": "ok@example.com"}],
+                },
+                "rateLimits": {"codex": {"status": "ok", "weekly": {"usedPercent": 10}}},
+            },
+        },
+    )
+    bad_cli_url = (
+        f"http://{canary_user}:{canary_cred_val}@127.0.0.1:20128?api_key={canary_q}#{canary_frag}"
+    )
+    manifest_file = tmp_path / "refused_url_manifest.json"
+    rc_human = failover.main(
+        ["--agent", "codex", "--omniroute-url", bad_cli_url, "--manifest", str(manifest_file)]
+    )
+    assert rc_human == 0
+    human_out = capsys.readouterr().out
+    manifest_text = manifest_file.read_text(encoding="utf-8")
+
+    rc_json = failover.main(
+        ["--agent", "codex", "--omniroute-url", bad_cli_url, "--json", "--manifest", ""]
+    )
+    assert rc_json == 0
+    json_out = capsys.readouterr().out
+
+    for output_blob in (human_out, json_out, manifest_text):
+        assert "<refused>" in output_blob
+        for canary in (canary_user, canary_cred_val, canary_q, canary_frag):
+            assert canary not in output_blob
+
+
+def test_p1_6_zero_untrusted_reset_description_and_catalog_canary_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    email_canary = "canary.leak@secret-domain.example"
+    key_canary = "-".join(["sk", "synthetic", "CANARY9988776655"])
+    lower_key_canary = "-".join(["sk", "synthetic", "canary9988776655"])
+    reset_ts_ms = 1_800_003_600_000
+
+    payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "c1",
+                "accounts": [{"id": "c1", "email": "safe@example.com", "providerAccountId": "p1"}],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "weekly": {
+                        "usedPercent": 20,
+                        "resetsAt": reset_ts_ms,
+                        "resetDescription": f"Resets soon {email_canary} {key_canary}",
+                    },
+                }
+            },
+        },
+    }
+    catalog_body = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "auto/best-coding", "owned_by": "combo"},
+                {"id": f"noesis/{lower_key_canary}", "owned_by": "combo"},
+                {"id": f"auto/evil-{key_canary}", "owned_by": "combo"},
+                {"id": "anthropic/claude-opus", "owned_by": "anthropic"},
+                {"id": "weird/model", "owned_by": f"bad_owner_{key_canary}"},
+            ],
+        }
+    ).encode("utf-8")
+
+    _clear_gateway_env(monkeypatch)
+    monkeypatch.setattr(failover.time, "time", lambda: 1_800_000_000.0)
+    monkeypatch.setattr(failover, "_run_orca_json", lambda _args: payload)
+    health_ok_body = json.dumps({"status": "ok"}).encode("utf-8")
+
+    def _p1_6_mock_open(req: Any, *, timeout: float = 3.0) -> _FakeOmniRouteHttpResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeOmniRouteHttpResponse(health_ok_body, status=200)
+        return _FakeOmniRouteHttpResponse(catalog_body, status=200)
+
+    monkeypatch.setattr(failover, "_gateway_open", _p1_6_mock_open)
+
+    manifest_path = tmp_path / "p1_6_manifest.json"
+    rc_human = failover.main(["--agent", "codex", "--manifest", str(manifest_path)])
+    assert rc_human == 0
+    human_out = capsys.readouterr().out
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+
+    rc_json = failover.main(["--agent", "codex", "--json", "--manifest", ""])
+    assert rc_json == 0
+    json_out = capsys.readouterr().out
+    parsed = json.loads(json_out)
+
+    expected_iso = failover._format_utc_ms(reset_ts_ms)
+    assert parsed["agents"]["codex"]["active_resets_at_utc"] == expected_iso
+    assert parsed["agents"]["codex"]["active_reset_description"] == expected_iso
+    assert parsed["omniroute"]["combos"] == ["auto/best-coding"]
+    assert parsed["omniroute"]["sota_combos_present"] == ["auto/best-coding"]
+    assert parsed["omniroute"]["rejected_combo_ids_count"] == 2
+    assert parsed["omniroute"]["provider_model_counts"].get("invalid_owner") == 1
+
+    for blob in (human_out, json_out, manifest_text):
+        for canary in (email_canary, key_canary, lower_key_canary, "secret-domain.example"):
+            assert canary not in blob
+
+
+def test_p1_7_strip_child_stderr_and_http_error_headers_from_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    bearer_canary = "_".join(["opaque", "bearer", "val", "4455"])
+    apikey_canary = "_".join(["opaque", "xapi", "val", "6677"])
+    cookie_canary = "_".join(["opaque", "sess", "val", "8899"])
+    header_leak_blob = (
+        f"Authorization: Bearer {bearer_canary}\n"
+        f"X-API-Key: {apikey_canary}\n"
+        f"Cookie: session={cookie_canary}"
+    )
+
+    fake_cli = Path(sys.executable)
+    monkeypatch.setattr(failover, "_resolve_orca_executable", lambda: str(fake_cli))
+    monkeypatch.setattr(
+        failover.subprocess,
+        "run",
+        lambda cmd, *_a, **_kw: subprocess.CompletedProcess(
+            args=cmd, returncode=7, stdout="", stderr=header_leak_blob
+        ),
+    )
+    rc_err = failover.main(["--agent", "codex", "--no-omniroute", "--manifest", ""])
+    assert rc_err == 1
+    captured = capsys.readouterr()
+    assert "ORCA_ACCOUNT_FAILOVER_ERR: orca_cli_failed exit_code=7" in captured.err
+    for canary in (bearer_canary, apikey_canary, cookie_canary, "Authorization", "X-API-Key"):
+        assert canary not in captured.err
+        assert canary not in captured.out
+
+    # Real loopback HTTP 401/500 with sensitive headers in response body must not leak.
+    class _AuthErrHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = header_leak_blob.encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv, base_url, thread = _start_loopback_http_server(_AuthErrHandler)
+    try:
+        res_401 = failover.probe_omniroute_health(base_url, timeout_s=2.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+
+    assert res_401["reachable"] is True
+    assert res_401["healthy"] is False
+    assert res_401["http_status"] == 401
+    assert res_401["error"] == "http_status_401"
+    dumped = json.dumps(res_401)
+    for canary in (bearer_canary, apikey_canary, cookie_canary, "Authorization", "X-API-Key"):
+        assert canary not in dumped
+
+
+def test_p1_8_verified_paid_provider_and_conflicting_owner_model_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    def _probe_with(data_rows: list[Any]) -> dict[str, Any]:
+        body = json.dumps({"object": "list", "data": data_rows}).encode("utf-8")
+        monkeypatch.setattr(
+            failover,
+            "_gateway_open",
+            lambda _req, *, timeout=3.0: _FakeOmniRouteHttpResponse(body, status=200),
+        )
+        return failover.probe_omniroute_health("http://127.0.0.1:20128")
+
+    # 1. Combo-only catalog (no backing provider) MUST be unhealthy.
+    combo_only = _probe_with([{"id": "auto/best-free", "owned_by": "combo"}])
+    assert combo_only["healthy"] is False
+    assert combo_only["verified_paid_providers"] == []
+    assert combo_only["availability_scope"] == "catalog_only"
+    assert any("no_verified_paid_provider" in w for w in combo_only["warnings"])
+
+    # 2. Free provider + combo + empty dict {} MUST stay unhealthy and ignore empty dict.
+    free_plus_empty = _probe_with(
+        [
+            {"id": "auto/best-free", "owned_by": "combo"},
+            {"id": "aihorde/2DN", "owned_by": "aihorde"},
+            {},
+        ]
+    )
+    assert free_plus_empty["healthy"] is False
+    assert free_plus_empty["playground_only"] is True
+    assert free_plus_empty["invalid_model_rows"] == 1
+    assert free_plus_empty["total_models"] == 2
+
+    # 3. Conflicting free-owned rows with paid-looking model IDs MUST be rejected.
+    conflicting = _probe_with(
+        [
+            {"id": "auto/best-coding", "owned_by": "combo"},
+            {"id": "anthropic/claude-opus-4-6", "owned_by": "aihorde"},
+            {"id": "openai/gpt-5.4", "owned_by": "duckduckgo-web"},
+            {"id": "codex/gpt-5.4", "owned_by": "cloudflare-playground"},
+        ]
+    )
+    assert conflicting["healthy"] is False
+    assert conflicting["conflicting_model_rows"] == 3
+    assert conflicting["banked_anthropic_ready"] is False
+    assert conflicting["banked_openai_ready"] is False
+    assert conflicting["verified_paid_providers"] == []
+    assert any("conflicting_model_rows_rejected" in w for w in conflicting["warnings"])
+
+
+def test_p1_9_strict_finite_json_and_catalog_shape_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    def _probe_raw(raw_bytes: bytes) -> dict[str, Any]:
+        monkeypatch.setattr(
+            failover,
+            "_gateway_open",
+            lambda _req, *, timeout=3.0: _FakeOmniRouteHttpResponse(raw_bytes, status=200),
+        )
+        return failover.probe_omniroute_health("http://127.0.0.1:20128")
+
+    # Non-finite JSON constants (NaN / Infinity / -Infinity) rejected cleanly.
+    for bad_json in (
+        b'{"object":"list","data":[{"id":NaN,"owned_by":"anthropic"}]}',
+        b'{"object":"list","data":[{"id":"anthropic/m","score":Infinity}]}',
+        b'{"object":"list","data":[{"id":"anthropic/m","score":-Infinity}]}',
+    ):
+        res_nf = _probe_raw(bad_json)
+        assert res_nf["reachable"] is True
+        assert res_nf["healthy"] is False
+        assert res_nf["error"] == "invalid_json_non_finite"
+
+    # Object-valued data: {}, missing data, and non-dict top-level rejected cleanly.
+    for bad_shape in (
+        b'{"object":"list","data":{}}',
+        b'{"object":"list"}',
+        b'[{"id":"auto/best-coding","owned_by":"combo"}]',
+    ):
+        res_shape = _probe_raw(bad_shape)
+        assert res_shape["reachable"] is True
+        assert res_shape["healthy"] is False
+        assert res_shape["error"] == "invalid_catalog_shape"
+
+    # Non-dict and empty-dict rows excluded from total_models and counted in invalid_model_rows.
+    mixed_rows = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "auto/best-coding", "owned_by": "combo"},
+                {"id": "anthropic/claude-opus", "owned_by": "anthropic"},
+                {},
+                "not-a-dict",
+                123,
+                {"id": "", "owned_by": "openai"},
+                {"id": 456, "owned_by": "openai"},
+            ],
+        }
+    ).encode("utf-8")
+    res_mixed = _probe_raw(mixed_rows)
+    assert res_mixed["healthy"] is True
+    assert res_mixed["total_models"] == 2
+    assert res_mixed["invalid_model_rows"] == 5
+    assert res_mixed["banked_anthropic_ready"] is True
+    assert res_mixed["banked_openai_ready"] is False
+
+
+def test_p1_10_strict_reset_credits_and_extra_usage_boolean_validation() -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = 1_800_000_000_000
+    payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-malformed",
+                "accounts": [
+                    {"id": "acc-malformed", "email": "m@example.com", "providerAccountId": "p1"},
+                    {"id": "acc-valid", "email": "v@example.com", "providerAccountId": "p2"},
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "weekly": {"usedPercent": 15, "resetsAt": now_ms + 86_400_000},
+                    "rateLimitResetCredits": {
+                        "availableCount": "not-a-number",
+                        "totalEarnedCount": float("inf"),
+                        "nextExpiresAt": "bad-date",
+                    },
+                    "extraUsage": {
+                        "enabled": "false",
+                        "unlimited": "true",
+                        "balance": float("nan"),
+                        "spent": -5,
+                    },
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-valid",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 20, "resetsAt": now_ms + 172_800_000},
+                            "rateLimitResetCredits": {
+                                "availableCount": 3,
+                                "totalEarnedCount": 5,
+                                "nextExpiresAt": now_ms + 90_000_000,
+                            },
+                            "extraUsage": {
+                                "enabled": False,
+                                "unlimited": False,
+                                "balance": 100.0,
+                                "unit": "credits",
+                            },
+                        },
+                    }
+                ],
+            },
+        },
+    }
+    dec = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+    malformed_cand = next(c for c in dec["candidates"] if c["account_id"] == "acc-malformed")
+
+    # Credits: malformed fields emit typed diagnostics, NOT coerced to 0, excluded from aggregate.
+    credits_cand = malformed_cand["rate_limit_reset_credits"]
+    assert credits_cand["valid"] is False
+    assert credits_cand["available_count"] is None
+    assert credits_cand["total_earned_count"] is None
+    assert set(credits_cand["invalid_fields"]) >= {
+        "availableCount",
+        "totalEarnedCount",
+        "nextExpiresAt",
+    }
+    credits_sum = dec["reset_credits_summary"]
+    assert credits_sum["total_available_count"] == 3
+    assert credits_sum["accounts_with_credits"] == 1
+    assert len(credits_sum["by_account"]) == 1
+    assert credits_sum["invalid_accounts_count"] == 1
+    assert credits_sum["invalid_accounts"][0]["account_id"] == "acc-malformed"
+
+    # Extra usage: string "false" NEVER enables extraUsage; excluded from aggregates.
+    extra_cand = malformed_cand["extra_usage"]
+    assert extra_cand["valid"] is False
+    assert extra_cand["enabled"] is None
+    assert extra_cand["unlimited"] is None
+    assert set(extra_cand["invalid_fields"]) >= {"enabled", "unlimited", "balance", "spent"}
+    extra_sum = dec["extra_usage_summary"]
+    assert extra_sum["enabled_accounts_count"] == 0
+    assert extra_sum["accounts_reporting"] == 1
+    assert extra_sum["invalid_accounts_count"] == 1
+    assert extra_sum["invalid_accounts"][0]["account_id"] == "acc-malformed"
+
+
+def test_p2_1_to_5_size_cap_http_status_ipv6_v1_cache_and_strict_tiers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    # P2-1: Real loopback response padded > 2 MiB fails cleanly with response_too_large.
+    oversized_body = (
+        b'{"object":"list","data":[{"id":"auto/best-coding","owned_by":"combo"}],'
+        b'"pad":"' + (b"x" * (failover.MAX_OMNIROUTE_RESPONSE_BYTES + 1024)) + b'"}'
+    )
+
+    class _LargeHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(oversized_body)))
+            self.end_headers()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(oversized_body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv_lg, url_lg, thread_lg = _start_loopback_http_server(_LargeHandler)
+    try:
+        res_lg = failover.probe_omniroute_health(url_lg, timeout_s=3.0)
+    finally:
+        srv_lg.shutdown()
+        srv_lg.server_close()
+        thread_lg.join(timeout=2.0)
+    assert res_lg["reachable"] is True
+    assert res_lg["healthy"] is False
+    assert res_lg["error"] == "response_too_large"
+
+    def _make_status_handler(status_code: int) -> type[http.server.BaseHTTPRequestHandler]:
+        class _ErrStatusHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(status_code)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return None
+
+        return _ErrStatusHandler
+
+    # P2-2: Real loopback HTTP 401/403/500 report reachable=True, healthy=False, http_status=code.
+    for err_code in (401, 403, 500):
+        srv_e, url_e, thread_e = _start_loopback_http_server(_make_status_handler(err_code))
+        try:
+            res_e = failover.probe_omniroute_health(url_e, timeout_s=2.0)
+        finally:
+            srv_e.shutdown()
+            srv_e.server_close()
+            thread_e.join(timeout=2.0)
+        assert res_e["reachable"] is True
+        assert res_e["healthy"] is False
+        assert res_e["http_status"] == err_code
+        assert res_e["error"] == f"http_status_{err_code}"
+
+    # P2-3: Malformed bracketed IPv6 and bad/out-of-range ports fail inside controlled boundary
+    # without aborting run_failover_check.
+    for bad_url in (
+        "http://[::1",
+        "http://[::1]:bad",
+        "http://[::1]:",
+        "http://127.0.0.1:abc",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+        "http://127.0.0.1:",
+    ):
+        res_bad = failover.probe_omniroute_health(bad_url)
+        assert res_bad["reachable"] is False
+        assert res_bad["healthy"] is False
+        assert res_bad["base_url"] == "<refused>"
+        assert res_bad["error"] == "invalid_base_url"
+
+    monkeypatch.setattr(
+        failover,
+        "_run_orca_json",
+        lambda _args: {
+            "ok": True,
+            "result": {
+                "codex": {
+                    "activeAccountId": "c1",
+                    "accounts": [{"id": "c1", "email": "ok@example.com"}],
+                },
+                "rateLimits": {"codex": {"status": "ok", "weekly": {"usedPercent": 10}}},
+            },
+        },
+    )
+    rep_ipv6_bad = failover.run_failover_check(
+        agents=["codex"],
+        probe_omniroute=True,
+        omniroute_base_url="http://[::1",
+    )
+    assert rep_ipv6_bad["agents"]["codex"]["active_account_id"] == "c1"
+    assert rep_ipv6_bad["omniroute"]["error"] == "invalid_base_url"
+    assert rep_ipv6_bad["omniroute"]["base_url"] == "<refused>"
+
+    # P2-4: Legacy v1 cache replay preserves 95.0% threshold & labels absent strategy legacy.
+    legacy_manifest = tmp_path / "legacy_v1_manifest.json"
+    legacy_manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.orca-account-failover.v1",
+                "generated_at_utc": "2026-04-01T00:00:00+00:00",
+                "threshold_pct": 95.0,
+                "include_fable": True,
+                "agents": {
+                    "codex": {
+                        "agent": "codex",
+                        "active_account_id": "legacy-acc",
+                        "active_status": "ok",
+                        "needs_switch": False,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _missing_orca(_args: list[str]) -> dict[str, Any]:
+        raise FileNotFoundError("orca-ide not found")
+
+    monkeypatch.setattr(failover, "_run_orca_json", _missing_orca)
+    replayed = failover.run_failover_check(
+        agents=["codex"],
+        apply=False,
+        manifest_path=legacy_manifest,
+        probe_omniroute=False,
+    )
+    assert replayed["source"] == "cached_manifest_readonly"
+    assert replayed["threshold_pct"] == 95.0
+    assert replayed["strategy"] == "legacy"
+    assert replayed["include_fable"] is True
+
+    # P2-5: Strict canonical lowercase tier spelling contract.
+    assert failover.select_sota_route_for_task_tier("trading-engine")["tier"] == "trading-engine"
+    for rejected_tier in (
+        "Trading-Engine",
+        "trading-engine ",
+        " trading-engine",
+        "LIVE-PROTECTION",
+    ):
+        with pytest.raises(ValueError):
+            failover.select_sota_route_for_task_tier(rejected_tier)
+
+
+def test_bifrost_20129_health_and_models_loopback_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_gateway_env(monkeypatch)
+    fresh_unset = _load_script_module(
+        "orca_account_failover_unset_env", "scripts/orca_account_failover.py"
+    )
+    assert fresh_unset.DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:20129"
+    assert fresh_unset.DEFAULT_GATEWAY_BASE_URL == "http://127.0.0.1:20129"
+    assert fresh_unset.DEFAULT_OMNIROUTE_BASE_URL == "http://127.0.0.1:20129"
+    assert fresh_unset._resolve_default_gateway_base_url() == "http://127.0.0.1:20129"
+
+    from scripts import orca_account_failover as failover
+
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:20129"
+
+    # Supported env overrides: BIFROST_BASE_URL and legacy OMNIROUTE_BASE_URL fallback.
+    monkeypatch.setenv("BIFROST_BASE_URL", "http://127.0.0.1:8123")
+    fresh_bifrost_env = _load_script_module(
+        "orca_account_failover_bifrost_env", "scripts/orca_account_failover.py"
+    )
+    assert fresh_bifrost_env.DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:8123"
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:8123"
+    assert (
+        failover.select_sota_route_for_task_tier("trading-engine")["gateway_default_url"]
+        == "http://127.0.0.1:8123"
+    )
+
+    _clear_gateway_env(monkeypatch)
+    monkeypatch.setenv("OMNIROUTE_BASE_URL", "http://127.0.0.1:8123")
+    fresh_omni_env = _load_script_module(
+        "orca_account_failover_omni_env", "scripts/orca_account_failover.py"
+    )
+    assert fresh_omni_env.DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:8123"
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:8123"
+    assert (
+        failover.select_sota_route_for_task_tier("trading-engine")["gateway_default_url"]
+        == "http://127.0.0.1:8123"
+    )
+    _clear_gateway_env(monkeypatch)
+
+    # 1. Healthy Bifrost loopback server serving /health and /v1/models (API-key + Ollama/vLLM).
+    seen_ok: list[str] = []
+    ok_health = json.dumps({"status": "ok"}).encode("utf-8")
+    ok_models = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "anthropic/claude-opus-4-6", "owned_by": "anthropic"},
+                {"id": "openai/gpt-5.4", "owned_by": "openai"},
+                {"id": "ollama/qwen3-coder", "owned_by": "ollama"},
+                {"id": "vllm/deepseek-r1", "owned_by": "vllm"},
+            ],
+        }
+    ).encode("utf-8")
+
+    class _BifrostOkHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_ok.append(self.path)
+            body = ok_health if self.path == "/health" else ok_models
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv, base_url, thread = _start_loopback_http_server(_BifrostOkHandler)
+    try:
+        res_ok = failover.probe_bifrost_health(base_url, timeout_s=2.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+
+    assert seen_ok == ["/health", "/v1/models"]
+    assert res_ok["gateway_kind"] == "bifrost"
+    assert res_ok["reachable"] is True
+    assert res_ok["health_endpoint_ok"] is True
+    assert res_ok["health_http_status"] == 200
+    assert res_ok["healthy"] is True
+    assert res_ok["consumer_oauth_proxying_allowed"] is False
+    assert res_ok["banked_anthropic_ready"] is True
+    assert res_ok["banked_openai_ready"] is True
+    assert res_ok["local_ollama_ready"] is True
+    assert res_ok["local_vllm_ready"] is True
+    assert res_ok["warnings"] == []
+
+    # 2. Unhealthy /health JSON fails closed even when /v1/models has valid providers.
+    bad_health = json.dumps({"status": "unhealthy"}).encode("utf-8")
+
+    class _BifrostUnhealthyHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = bad_health if self.path == "/health" else ok_models
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv_u, url_u, thread_u = _start_loopback_http_server(_BifrostUnhealthyHandler)
+    try:
+        res_u = failover.probe_gateway_health(url_u, timeout_s=2.0)
+    finally:
+        srv_u.shutdown()
+        srv_u.server_close()
+        thread_u.join(timeout=2.0)
+
+    assert res_u["reachable"] is True
+    assert res_u["health_endpoint_ok"] is False
+    assert res_u["healthy"] is False
+    assert any("gateway_health_endpoint_unhealthy" in w for w in res_u["warnings"])
+
+    # 3. Redirect on /health is refused immediately with zero follow-up and zero /v1/models hit.
+    seen_redir: list[str] = []
+
+    class _BifrostRedirHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_redir.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", "http://192.0.2.99/bifrost-redirect-canary")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv_r, url_r, thread_r = _start_loopback_http_server(_BifrostRedirHandler)
+    try:
+        res_r = failover.probe_bifrost_health(url_r, timeout_s=2.0)
+    finally:
+        srv_r.shutdown()
+        srv_r.server_close()
+        thread_r.join(timeout=2.0)
+
+    assert seen_redir == ["/health"]
+    assert res_r["reachable"] is True
+    assert res_r["healthy"] is False
+    assert res_r["http_status"] == 302
+    assert res_r["error"] == "redirect_refused"
+    assert "bifrost-redirect-canary" not in json.dumps(res_r)
+
+    # 4. Non-finite JSON on /health is rejected cleanly.
+    class _BifrostNanHealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b'{"status":"ok","uptime":NaN}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv_n, url_n, thread_n = _start_loopback_http_server(_BifrostNanHealthHandler)
+    try:
+        res_n = failover.probe_bifrost_health(url_n, timeout_s=2.0)
+    finally:
+        srv_n.shutdown()
+        srv_n.server_close()
+        thread_n.join(timeout=2.0)
+
+    assert res_n["reachable"] is True
+    assert res_n["healthy"] is False
+    assert res_n["error"] == "invalid_json_non_finite"
+
+
+def test_r3_p1_1_weekly_missing_usage_with_monthly_usage_never_wins_proactive_drain() -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = 1_800_000_000_000
+    near_reset_ms = now_ms + 1_800_000
+    later_reset_ms = now_ms + 86_400_000
+
+    for case_name, weekly_bucket in (
+        ("absent_used_percent", {"resetsAt": near_reset_ms}),
+        ("none_used_percent", {"usedPercent": None, "resetsAt": near_reset_ms}),
+        ("nan_used_percent", {"usedPercent": float("nan"), "resetsAt": near_reset_ms}),
+    ):
+        payload = {
+            "ok": True,
+            "result": {
+                "codex": {
+                    "activeAccountId": "acc-active",
+                    "accounts": [
+                        {"id": "acc-active", "email": "act@example.com", "providerAccountId": "p1"},
+                        {"id": "acc-alt", "email": "alt@example.com", "providerAccountId": "p2"},
+                    ],
+                },
+                "rateLimits": {
+                    "codex": {
+                        "status": "ok",
+                        "weekly": {"usedPercent": 15, "resetsAt": later_reset_ms},
+                    },
+                    "inactiveCodexAccounts": [
+                        {
+                            "accountId": "acc-alt",
+                            "rateLimits": {
+                                "status": "ok",
+                                "weekly": weekly_bucket,
+                                "monthly": {"usedPercent": 1},
+                            },
+                        }
+                    ],
+                },
+            },
+        }
+        dec = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+        alt_cand = next(c for c in dec["candidates"] if c["account_id"] == "acc-alt")
+        assert alt_cand["future_resets_at_ms"] is None, f"{case_name} leaked weekly resetsAt"
+        assert alt_cand["reset_bucket"] is None, f"{case_name} accepted weekly reset_bucket"
+        assert alt_cand["healthy"] is False, f"{case_name} marked incomplete weekly bucket healthy"
+        assert dec["healthy_alternates_count"] == 0, f"{case_name} counted unhealthy alt"
+        assert dec["needs_switch"] is False, f"{case_name} triggered proactive drain"
+        assert dec["recommended_target"] is None
+
+
+def test_r3_p1_2_stale_bucket_timestamp_never_masked_by_fresh_account_updated_at() -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = 1_800_000_000_000
+    today_ms = now_ms - 60_000
+    thirty_days_ago_ms = now_ms - 30 * 86_400_000
+    soon_ms = now_ms + 3_600_000
+    later_ms = now_ms + 86_400_000
+
+    # Codex R2 fixture: weekly usage bucket stamped 30 days ago while account metadata was updated
+    # today MUST set needs_refresh=True, snapshot_stale=True, healthy=False, and be excluded.
+    stale_rl: dict[str, Any] = {
+        "status": "ok",
+        "weekly": {
+            "usedPercent": 5,
+            "resetsAt": soon_ms,
+            "updatedAt": thirty_days_ago_ms,
+        },
+    }
+    payload: dict[str, Any] = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-active",
+                "accounts": [
+                    {
+                        "id": "acc-active",
+                        "email": "act@example.com",
+                        "providerAccountId": "p1",
+                        "updatedAt": today_ms,
+                    },
+                    {
+                        "id": "acc-stale-bucket",
+                        "email": "stale@example.com",
+                        "providerAccountId": "p2",
+                        "updatedAt": today_ms,
+                    },
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "updatedAt": today_ms,
+                    "weekly": {"usedPercent": 15, "resetsAt": later_ms, "updatedAt": today_ms},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-stale-bucket",
+                        "rateLimits": stale_rl,
+                    }
+                ],
+            },
+        },
+    }
+    dec = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+    alt = next(c for c in dec["candidates"] if c["account_id"] == "acc-stale-bucket")
+    assert alt["snapshot_stale"] is True
+    assert alt["needs_refresh"] is True
+    assert alt["healthy"] is False
+    assert "snapshot_expired" in alt["telemetry_issues"]
+    assert dec["needs_refresh"] is True
+    assert dec["healthy_alternates_count"] == 0
+    assert dec["needs_switch"] is False
+    assert dec["recommended_target"] is None
+
+    # Even when rateLimits.updatedAt is also today, a 30d-stale weekly bucket STILL fails closed.
+    stale_rl["updatedAt"] = today_ms
+    dec_rl_fresh = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+    assert dec_rl_fresh["needs_refresh"] is True
+    assert dec_rl_fresh["healthy_alternates_count"] == 0
+    assert dec_rl_fresh["recommended_target"] is None
+
+
+def test_r3_p1_3_wrapper_negative_markers_not_erased_by_nested_null_or_ok() -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = 1_800_000_000_000
+    soon_ms = now_ms + 3_600_000
+    later_ms = now_ms + 86_400_000
+
+    cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
+        (
+            "wrapper_error_nested_null",
+            {"error": "upstream refresh failed"},
+            {"status": "ok", "error": None, "weekly": {"usedPercent": 5, "resetsAt": soon_ms}},
+        ),
+        (
+            "wrapper_fk_nested_null",
+            {"failureKind": "stale-token"},
+            {
+                "status": "ok",
+                "failureKind": None,
+                "weekly": {"usedPercent": 5, "resetsAt": soon_ms},
+            },
+        ),
+        (
+            "wrapper_status_error_nested_ok",
+            {"status": "error"},
+            {"status": "ok", "weekly": {"usedPercent": 5, "resetsAt": soon_ms}},
+        ),
+        (
+            "wrapper_reauth_true_nested_false",
+            {"needsReauth": True},
+            {
+                "status": "ok",
+                "needsReauth": False,
+                "weekly": {"usedPercent": 5, "resetsAt": soon_ms},
+            },
+        ),
+        (
+            "wrapper_auth_expired_nested_ok",
+            {"authStatus": "expired"},
+            {
+                "status": "ok",
+                "authStatus": "ok",
+                "weekly": {"usedPercent": 5, "resetsAt": soon_ms},
+            },
+        ),
+    ]
+
+    for case_name, wrapper_fields, nested_rl in cases:
+        payload = {
+            "ok": True,
+            "result": {
+                "codex": {
+                    "activeAccountId": "acc-active",
+                    "accounts": [
+                        {"id": "acc-active", "email": "act@example.com", "providerAccountId": "p1"},
+                        {"id": "acc-alt", "email": "alt@example.com", "providerAccountId": "p2"},
+                    ],
+                },
+                "rateLimits": {
+                    "codex": {
+                        "status": "ok",
+                        "weekly": {"usedPercent": 15, "resetsAt": later_ms},
+                    },
+                    "inactiveCodexAccounts": [
+                        {
+                            "accountId": "acc-alt",
+                            **wrapper_fields,
+                            "rateLimits": nested_rl,
+                        }
+                    ],
+                },
+            },
+        }
+        dec = failover.evaluate_agent_failover(payload, "codex", now_ms=now_ms)
+        assert dec["healthy_alternates_count"] == 0, f"{case_name} marked unhealthy wrapper healthy"
+        assert dec["needs_switch"] is False, f"{case_name} recommended unhealthy wrapper"
+        assert dec["recommended_target"] is None
+
+
+def test_r3_p1_4_dedicated_opener_used_unconditionally_ignoring_monkeypatched_urlopen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    urlopen_calls: list[Any] = []
+
+    def _trap_urlopen(*args: Any, **kwargs: Any) -> Any:
+        urlopen_calls.append((args, kwargs))
+        raise AssertionError("global urllib.request.urlopen must NEVER be called by gateway probe")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _trap_urlopen)
+    monkeypatch.setattr(failover.urllib.request, "urlopen", _trap_urlopen)
+
+    ok_health = json.dumps({"status": "ok"}).encode("utf-8")
+    ok_models = json.dumps(
+        {"object": "list", "data": [{"id": "openai/gpt-5.4", "owned_by": "openai"}]}
+    ).encode("utf-8")
+
+    class _OkHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = ok_health if self.path == "/health" else ok_models
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv, base_url, thread = _start_loopback_http_server(_OkHandler)
+    try:
+        res = failover.probe_bifrost_health(base_url, timeout_s=2.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+
+    assert urlopen_calls == []
+    assert res["reachable"] is True
+    assert res["healthy"] is True
+
+    # Redirect must also still be refused by the dedicated opener even when urlopen is patched.
+    class _RedirHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", "http://192.0.2.1/off-loopback")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv_r, url_r, thread_r = _start_loopback_http_server(_RedirHandler)
+    try:
+        res_r = failover.probe_bifrost_health(url_r, timeout_s=2.0)
+    finally:
+        srv_r.shutdown()
+        srv_r.server_close()
+        thread_r.join(timeout=2.0)
+
+    assert urlopen_calls == []
+    assert res_r["error"] == "redirect_refused"
+    assert res_r["healthy"] is False
+
+
+def test_r3_p1_5_v1_manifest_replay_rebuilds_reset_descriptions_and_strips_canaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    email_canary = "replay.leak@secret-v1.example"
+    key_canary = "-".join(["sk", "synthetic", "REPLAYCANARY123456"])
+    valid_ts_ms = 1_800_003_600_000
+    expected_iso = failover._format_utc_ms(valid_ts_ms)
+
+    poisoned_v1 = tmp_path / "poisoned_v1_manifest.json"
+    poisoned_v1.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.orca-account-failover.v1",
+                "generated_at_utc": "2026-04-01T00:00:00+00:00",
+                "threshold_pct": 82.0,
+                "strategy": "pre-reset-drain",
+                "include_fable": False,
+                "agents": {
+                    "codex": {
+                        "agent": "codex",
+                        "active_account_id": "c1",
+                        "active_label": "safe@example.com",
+                        "active_status": "ok",
+                        "active_resets_at_ms": valid_ts_ms,
+                        "active_resets_at_utc": expected_iso,
+                        "active_reset_description": f"Cached {email_canary} {key_canary}",
+                        "activeResetDescription": f"Camel {email_canary} {key_canary}",
+                        "resetDescription": f"Legacy {email_canary} {key_canary}",
+                        "needs_switch": False,
+                        "candidates": [
+                            {
+                                "account_id": "c1",
+                                "label": "safe@example.com",
+                                "resets_at_ms": valid_ts_ms,
+                                "resets_at_utc": expected_iso,
+                                "reset_description": f"Cand1 {email_canary} {key_canary}",
+                                "resetDescription": f"Cand1Camel {email_canary} {key_canary}",
+                            },
+                            {
+                                "account_id": "c2",
+                                "label": "ok***@example.com",
+                                "resets_at_ms": None,
+                                "reset_description": f"NoTs {email_canary} {key_canary}",
+                            },
+                        ],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _missing_orca(_args: list[str]) -> dict[str, Any]:
+        raise FileNotFoundError("orca-ide unavailable")
+
+    monkeypatch.setattr(failover, "_run_orca_json", _missing_orca)
+    rc_json = failover.main(
+        [
+            "--agent",
+            "codex",
+            "--no-gateway",
+            "--json",
+            "--manifest",
+            str(poisoned_v1),
+        ]
+    )
+    assert rc_json == 0
+    json_out = capsys.readouterr().out
+    parsed = json.loads(json_out)
+
+    assert parsed["source"] == "cached_manifest_readonly"
+    codex_dec = parsed["agents"]["codex"]
+    assert codex_dec["active_reset_description"] == expected_iso
+    assert codex_dec["activeResetDescription"] == expected_iso
+    assert codex_dec["resetDescription"] == expected_iso
+    assert codex_dec["candidates"][0]["reset_description"] == expected_iso
+    assert codex_dec["candidates"][0]["resetDescription"] == expected_iso
+    assert codex_dec["candidates"][1]["reset_description"] is None
+    assert codex_dec["candidates"][1]["label"] == "ok***@example.com"
+    for canary in (email_canary, key_canary, "secret-v1.example"):
+        assert canary not in json_out
+
+
+def test_r3_p1_6_and_p1_7_positive_owner_attribution_no_native_login_and_strict_model_object(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    health_ok = json.dumps({"status": "ok"}).encode("utf-8")
+
+    def _probe_bifrost(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        body = json.dumps({"object": "list", "data": rows}).encode("utf-8")
+
+        def _mock_open(req: Any, *, timeout: float = 3.0) -> _FakeOmniRouteHttpResponse:
+            if req.full_url.endswith("/health"):
+                return _FakeOmniRouteHttpResponse(health_ok, status=200)
+            return _FakeOmniRouteHttpResponse(body, status=200)
+
+        monkeypatch.setattr(failover, "_gateway_open", _mock_open)
+        return failover.probe_bifrost_health("http://127.0.0.1:8080")
+
+    # P1-6a: Missing owned_by with openai/anthropic/ollama/vllm ID prefix MUST NOT infer readiness.
+    no_owner = _probe_bifrost(
+        [
+            {"id": "openai/gpt-5"},
+            {"id": "anthropic/claude-opus-4-6"},
+            {"id": "ollama/qwen3-coder"},
+            {"id": "vllm/deepseek-r1"},
+        ]
+    )
+    assert no_owner["banked_openai_ready"] is False
+    assert no_owner["banked_anthropic_ready"] is False
+    assert no_owner["local_ollama_ready"] is False
+    assert no_owner["local_vllm_ready"] is False
+    assert no_owner["verified_paid_providers"] == []
+    assert no_owner["local_self_hosted_providers"] == []
+    assert no_owner["eligible_providers"] == []
+    assert no_owner["healthy"] is False
+
+    # P1-6b: Codex-only (and other native login/OAuth) catalogs MUST NOT set verified_paid_providers
+    # or healthy=True.
+    for native_owner in ("codex", "codex-app-server", "claude", "agy", "devin-cli-agentic"):
+        native_only = _probe_bifrost([{"id": f"{native_owner}/model-1", "owned_by": native_owner}])
+        assert native_only["verified_paid_providers"] == [], f"{native_owner} leaked into paid"
+        assert native_only["eligible_providers"] == []
+        assert native_only["healthy"] is False
+        assert any(
+            "native_login_identity_excluded_from_gateway" in w for w in native_only["warnings"]
+        )
+
+    # P1-7: Explicit non-model object discriminator MUST be rejected before counting or classifying.
+    non_model = _probe_bifrost(
+        [
+            {"id": "openai/gpt-5", "owned_by": "openai", "object": "file"},
+            {"id": "anthropic/claude-opus", "owned_by": "anthropic", "object": "list"},
+            {"id": "openai/gpt-5.1", "owned_by": "openai", "object": ""},
+            {"id": "openai/gpt-5.2", "owned_by": "openai", "object": 42},
+            {"id": "openai/gpt-5.3", "owned_by": "openai", "object": "MODEL"},
+        ]
+    )
+    assert non_model["total_models"] == 0
+    assert non_model["invalid_model_rows"] == 5
+    assert non_model["banked_openai_ready"] is False
+    assert non_model["banked_anthropic_ready"] is False
+    assert non_model["verified_paid_providers"] == []
+    assert non_model["healthy"] is False
+
+    # Explicit object="model" IS accepted.
+    valid_model = _probe_bifrost([{"id": "openai/gpt-5", "owned_by": "openai", "object": "model"}])
+    assert valid_model["total_models"] == 1
+    assert valid_model["invalid_model_rows"] == 0
+    assert valid_model["banked_openai_ready"] is True
+    assert valid_model["verified_paid_providers"] == ["openai"]
+    assert valid_model["healthy"] is True
+
+
+def test_r3_p1_8_http_protocol_errors_caught_and_never_abort_native_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    secret_body = b"sk-synthetic-SECRETFRAGMENT999"
+    orca_calls: list[list[str]] = []
+
+    def _fake_orca(args: list[str]) -> dict[str, Any]:
+        orca_calls.append(list(args))
+        return {
+            "ok": True,
+            "result": {
+                "codex": {
+                    "activeAccountId": "c1",
+                    "accounts": [{"id": "c1", "email": "ok@example.com"}],
+                },
+                "rateLimits": {"codex": {"status": "ok", "weekly": {"usedPercent": 10}}},
+            },
+        }
+
+    monkeypatch.setattr(failover, "_run_orca_json", _fake_orca)
+
+    for exc_obj, expected_err in (
+        (http.client.IncompleteRead(secret_body, 128), "incomplete_read"),
+        (http.client.BadStatusLine("HTTP/1.1 500 SECRET"), "http_protocol_error"),
+    ):
+        orca_calls.clear()
+
+        def _raise_http(_req: Any, *, timeout: float = 3.0, _e: Exception = exc_obj) -> Any:
+            raise _e
+
+        monkeypatch.setattr(failover, "_gateway_open", _raise_http)
+        rep = failover.run_failover_check(
+            agents=["codex"],
+            probe_gateway=True,
+            gateway_base_url="http://127.0.0.1:8080",
+            now_ms=_FIXED_DEC_2026_NOW_MS,
+        )
+        assert orca_calls == [["account", "list"]]
+        assert rep["agents"]["codex"]["active_account_id"] == "c1"
+        assert rep["gateway"]["reachable"] is True
+        assert rep["gateway"]["healthy"] is False
+        assert rep["gateway"]["error"] == expected_err
+        assert "SECRETFRAGMENT999" not in json.dumps(rep)
+        assert "SECRET" not in json.dumps(rep)
+
+
+def test_r3_p2_1_to_4_sized_reads_positive_health_env_fallback_and_sanitized_route_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    # P2-1: No-arg .read() response MUST be rejected with ZERO bytes read (no unbounded fallback).
+    class _NoArgReader:
+        status = 200
+
+        def __init__(self) -> None:
+            self.bytes_read = 0
+
+        def read(self) -> bytes:
+            data = b"x" * 32
+            self.bytes_read += len(data)
+            return data
+
+        def __enter__(self) -> _NoArgReader:
+            return self
+
+        def __exit__(self, *_args: Any) -> bool:
+            return False
+
+    reader_direct = _NoArgReader()
+    with pytest.raises(failover._UnsupportedBoundedReadError):
+        failover._read_bounded_bytes(reader_direct, 8)
+    assert reader_direct.bytes_read == 0
+
+    reader_probe = _NoArgReader()
+    monkeypatch.setattr(failover, "_gateway_open", lambda _req, *, timeout=3.0: reader_probe)
+    res_noarg = failover.probe_omniroute_health("http://127.0.0.1:8080")
+    assert reader_probe.bytes_read == 0
+    assert res_noarg["reachable"] is True
+    assert res_noarg["healthy"] is False
+    assert res_noarg["error"] == "bounded_read_unsupported"
+
+    # P2-2: HTTP 200 /health MUST require positive health body; starting/empty/unknown fail closed.
+    valid_models = json.dumps(
+        {"object": "list", "data": [{"id": "openai/gpt-5.4", "owned_by": "openai"}]}
+    ).encode("utf-8")
+
+    def _probe_health_body(health_body: bytes) -> dict[str, Any]:
+        def _open(req: Any, *, timeout: float = 3.0) -> _FakeOmniRouteHttpResponse:
+            if req.full_url.endswith("/health"):
+                return _FakeOmniRouteHttpResponse(health_body, status=200)
+            return _FakeOmniRouteHttpResponse(valid_models, status=200)
+
+        monkeypatch.setattr(failover, "_gateway_open", _open)
+        return failover.probe_bifrost_health("http://127.0.0.1:8080")
+
+    for bad_body in (
+        b"",
+        b"   ",
+        b'{"status":"starting"}',
+        b'{"status":"degraded"}',
+        b'{"status":"unhealthy"}',
+        b"{}",
+        b"starting",
+        b"<html>ok</html>",
+    ):
+        res_h = _probe_health_body(bad_body)
+        assert res_h["health_endpoint_ok"] is False, f"body {bad_body!r} marked ok"
+        assert res_h["healthy"] is False, f"body {bad_body!r} marked healthy"
+        assert any("gateway_health_endpoint_unhealthy" in w for w in res_h["warnings"])
+
+    for good_body in (
+        b'{"status":"ok"}',
+        b'{"status":"healthy"}',
+        b'{"status":"READY"}',
+        b'{"ok":true}',
+        b'{"healthy":true}',
+        b"ok",
+        b"healthy",
+    ):
+        res_ok = _probe_health_body(good_body)
+        assert res_ok["health_endpoint_ok"] is True, f"body {good_body!r} rejected"
+        assert res_ok["healthy"] is True, f"body {good_body!r} unhealthy"
+
+    # P2-3: Strict env fallback precedence:
+    # CLI > BIFROST > NOESIS_GATEWAY > GATEWAY > OMNIROUTE > :20129.
+    _clear_gateway_env(monkeypatch)
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:20129"
+    monkeypatch.setenv("OMNIROUTE_BASE_URL", "http://127.0.0.1:8123")
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:8123"
+    monkeypatch.setenv("GATEWAY_BASE_URL", "http://127.0.0.1:8124")
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:8124"
+    monkeypatch.setenv("NOESIS_GATEWAY_BASE_URL", "http://127.0.0.1:8125")
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:8125"
+    monkeypatch.setenv("BIFROST_BASE_URL", "http://127.0.0.1:8126")
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:8126"
+
+    # Verify CLI respects OMNIROUTE_BASE_URL fallback when Bifrost/Gateway env vars are unset.
+    _clear_gateway_env(monkeypatch)
+    monkeypatch.setenv("OMNIROUTE_BASE_URL", "http://127.0.0.1:8123")
+    seen_urls: list[str] = []
+
+    def _capture_bifrost(url: str) -> dict[str, Any]:
+        seen_urls.append(url)
+        return failover._gateway_error_report(
+            base_url=url, reachable=False, latency_ms=None, error="connection_failed"
+        )
+
+    monkeypatch.setattr(failover, "probe_bifrost_health", _capture_bifrost)
+    monkeypatch.setattr(
+        failover,
+        "_run_orca_json",
+        lambda _args: {
+            "ok": True,
+            "result": {
+                "codex": {
+                    "activeAccountId": "c1",
+                    "accounts": [{"id": "c1", "email": "ok@example.com"}],
+                },
+                "rateLimits": {"codex": {"status": "ok", "weekly": {"usedPercent": 10}}},
+            },
+        },
+    )
+    rc_omni_env = failover.main(["--agent", "codex", "--json", "--manifest", ""])
+    assert rc_omni_env == 0
+    assert seen_urls == ["http://127.0.0.1:8123"]
+
+    # P2-4: select_sota_route_for_task_tier normalizes loopback origin and returns <refused> for
+    # unvalidated / userinfo / query / off-loopback env URLs.
+    _clear_gateway_env(monkeypatch)
+    canary_pw = "_".join(["pw", "canary", "5544"])
+    canary_q = "_".join(["q", "canary", "3322"])
+    monkeypatch.setenv(
+        "BIFROST_BASE_URL",
+        f"http://admin:{canary_pw}@127.0.0.1:8080?token={canary_q}",
+    )
+    pol_refused = failover.select_sota_route_for_task_tier("trading-engine")
+    assert pol_refused["gateway_default_url"] == "<refused>"
+    dumped_pol = json.dumps(pol_refused)
+    assert canary_pw not in dumped_pol
+    assert canary_q not in dumped_pol
+
+    monkeypatch.setenv("BIFROST_BASE_URL", "http://127.0.0.1:8123/")
+    pol_norm = failover.select_sota_route_for_task_tier("trading-engine")
+    assert pol_norm["gateway_default_url"] == "http://127.0.0.1:8123"
+    _clear_gateway_env(monkeypatch)
+
+
+# --- PR #247 R4: Codex R3 closure (WSL Bifrost :20129, P1-1, P1-2, P1-3, P2) ---
+
+
+def test_r4_wsl_bifrost_20129_default_port_loopback_contract_unset_env_and_override(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wsl_default = "http://127.0.0.1:20129"
+    override = "http://127.0.0.1:8123"
+
+    # Unset-env isolation: passes even when the outer process exports BIFROST_BASE_URL.
+    _clear_gateway_env(monkeypatch)
+    fresh = _load_script_module("orca_account_failover_r4_port", "scripts/orca_account_failover.py")
+    for default_attr in (
+        "_LITERAL_DEFAULT_BIFROST_BASE_URL",
+        "DEFAULT_BIFROST_BASE_URL",
+        "DEFAULT_GATEWAY_BASE_URL",
+        "DEFAULT_OMNIROUTE_BASE_URL",
+    ):
+        assert getattr(fresh, default_attr) == wsl_default, default_attr
+    assert fresh._resolve_default_gateway_base_url() == wsl_default
+    route = fresh.select_sota_route_for_task_tier("trading-engine")
+    assert route["gateway_default_url"] == wsl_default
+
+    # The WSL default must not collide with Optuna Dashboard :8080 or the OmniRoute daemon port.
+    source = (REPO_ROOT / "scripts" / "orca_account_failover.py").read_text(encoding="utf-8")
+    assert ":8080" not in source
+    assert ":20128" not in source
+
+    with pytest.raises(SystemExit) as help_exit:
+        fresh.main(["--help"])
+    assert help_exit.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert f"OMNIROUTE_BASE_URL -> {wsl_default}" in help_text
+    assert "Bifrost :20129" in help_text
+
+    probed: list[str] = []
+
+    def _capture_probe(url: str) -> dict[str, Any]:
+        probed.append(url)
+        return fresh._gateway_error_report(
+            base_url=url, reachable=False, latency_ms=None, error="connection_failed"
+        )
+
+    monkeypatch.setattr(fresh, "probe_bifrost_health", _capture_probe)
+    monkeypatch.setattr(
+        fresh,
+        "_run_orca_json",
+        lambda _args: {
+            "ok": True,
+            "result": {
+                "codex": {
+                    "activeAccountId": "c1",
+                    "accounts": [{"id": "c1", "email": "ok@example.com"}],
+                },
+                "rateLimits": {"codex": {"status": "ok", "weekly": {"usedPercent": 10}}},
+            },
+        },
+    )
+    cli_args = ["--agent", "codex", "--json", "--manifest", ""]
+    assert fresh.main(cli_args) == 0
+    assert probed == [wsl_default]
+    assert json.loads(capsys.readouterr().out)["gateway"]["base_url"] == wsl_default
+
+    # BIFROST_BASE_URL overrides the literal default, and outranks every legacy env fallback.
+    monkeypatch.setenv("OMNIROUTE_BASE_URL", "http://127.0.0.1:8124")
+    monkeypatch.setenv("BIFROST_BASE_URL", override)
+    overridden = _load_script_module(
+        "orca_account_failover_r4_port_override", "scripts/orca_account_failover.py"
+    )
+    assert overridden.DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:8123"
+    assert overridden._LITERAL_DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:20129"
+    assert fresh._resolve_default_gateway_base_url() == override
+    probed.clear()
+    assert fresh.main(cli_args) == 0
+    assert probed == [override]
+    capsys.readouterr()
+
+    # An explicit CLI URL still wins over BIFROST_BASE_URL.
+    probed.clear()
+    assert fresh.main([*cli_args, "--gateway-url", "http://127.0.0.1:8125"]) == 0
+    assert probed == ["http://127.0.0.1:8125"]
+    capsys.readouterr()
+    _clear_gateway_env(monkeypatch)
+    assert fresh._resolve_default_gateway_base_url() == wsl_default
+
+
+def _r4_codex_sooner_alternate_payload(
+    now_ms: int,
+    *,
+    wrapper_fields: dict[str, Any] | None = None,
+    nested_fields: dict[str, Any] | None = None,
+    account_fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Healthy active ``first`` plus an inactive ``second`` that resets sooner."""
+    return {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "first",
+                "accounts": [
+                    {"id": "first", "email": "first@example.com", "providerAccountId": "p1"},
+                    {
+                        "id": "second",
+                        "email": "second@example.com",
+                        "providerAccountId": "p2",
+                        **(account_fields or {}),
+                    },
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "weekly": {"usedPercent": 15, "resetsAt": now_ms + 86_400_000},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "second",
+                        **(wrapper_fields or {}),
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 5, "resetsAt": now_ms + 3_600_000},
+                            **(nested_fields or {}),
+                        },
+                    }
+                ],
+            },
+        },
+    }
+
+
+def _r4_nest(path: tuple[str, ...], value: Any) -> dict[str, Any]:
+    doc: Any = value
+    for key in reversed(path):
+        doc = {key: doc}
+    return cast(dict[str, Any], doc)
+
+
+def test_r4_p1_1_populated_malformed_failure_kind_at_any_source_excludes_alternate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+
+    # Control: without a failure marker the sooner-resetting alternate IS the drain target, so
+    # every rejection below is caused by the malformed marker alone.
+    control = failover.evaluate_agent_failover(
+        _r4_codex_sooner_alternate_payload(now_ms), "codex", now_ms=now_ms
+    )
+    assert control["needs_switch"] is True
+    assert control["switch_reason"] == "pre_reset_drain"
+    assert control["recommended_target"] == "second"
+
+    marker_sites: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("wrapper_fields", ("failureKind",)),
+        ("wrapper_fields", ("failure_kind",)),
+        ("wrapper_fields", ("usageMetadata", "failureKind")),
+        ("wrapper_fields", ("usageMetadata", "failure_kind")),
+        ("nested_fields", ("failureKind",)),
+        ("nested_fields", ("failure_kind",)),
+        ("nested_fields", ("usageMetadata", "failureKind")),
+        ("nested_fields", ("usageMetadata", "failure_kind")),
+        ("account_fields", ("failureKind",)),
+        ("account_fields", ("failure_kind",)),
+        ("account_fields", ("usageMetadata", "failureKind")),
+        ("account_fields", ("usageMetadata", "failure_kind")),
+    )
+    malformed_values: tuple[Any, ...] = (
+        {"code": "stale-token"},
+        ["stale-token"],
+        {},
+        [],
+        7,
+        0,
+        1.5,
+        True,
+        False,
+        "",
+        "   ",
+        "\t\n",
+        "stale token with spaces",
+    )
+
+    def _evaluate(**fields: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        dec = failover.evaluate_agent_failover(
+            _r4_codex_sooner_alternate_payload(now_ms, **fields), "codex", now_ms=now_ms
+        )
+        alt = next(c for c in dec["candidates"] if c["account_id"] == "second")
+        return dec, alt
+
+    def _assert_alternate_rejected(dec: dict[str, Any], alt: dict[str, Any], ctx: str) -> None:
+        assert alt["failure_kind"] == "invalid_failure_kind", ctx
+        assert alt["healthy"] is False, ctx
+        assert "invalid_failure_kind" in alt["telemetry_issues"], ctx
+        assert dec["healthy_alternates_count"] == 0, ctx
+        assert dec["needs_switch"] is False, ctx
+        assert dec["switch_reason"] is None, ctx
+        assert dec["recommended_target"] is None, ctx
+
+    for slot, path in marker_sites:
+        # An explicit null is "not populated": the alternate stays eligible.
+        null_dec, null_alt = _evaluate(**{slot: _r4_nest(path, None)})
+        assert null_alt["failure_kind"] == "", f"{slot}:{path} null"
+        assert null_dec["recommended_target"] == "second", f"{slot}:{path} null"
+        for value in malformed_values:
+            dec, alt = _evaluate(**{slot: _r4_nest(path, value)})
+            _assert_alternate_rejected(dec, alt, f"{slot}:{'.'.join(path)}={value!r}")
+
+    # Codex R3 P1-1 exact case: structured usageMetadata.failureKind on the sooner alternate.
+    structured = {"usageMetadata": {"failureKind": {"code": "stale-token"}}}
+    exact_dec, exact_alt = _evaluate(nested_fields=structured)
+    _assert_alternate_rejected(exact_dec, exact_alt, "codex_r3_exact")
+    assert exact_alt["is_stale_token"] is False
+    assert "stale-token" not in json.dumps(exact_alt)
+
+    # A valid marker at one source never hides a malformed marker at another source.
+    mixed_dec, mixed_alt = _evaluate(
+        wrapper_fields={"failureKind": "rate-limited"}, nested_fields=structured
+    )
+    _assert_alternate_rejected(mixed_dec, mixed_alt, "valid_wrapper_plus_structured_nested")
+
+    # A null wrapper marker never erases a populated blank nested marker during the merge.
+    erased_dec, erased_alt = _evaluate(
+        wrapper_fields={"usageMetadata": {"failureKind": None}},
+        nested_fields={"usageMetadata": {"failureKind": ""}},
+    )
+    _assert_alternate_rejected(erased_dec, erased_alt, "null_wrapper_meta_plus_blank_nested_meta")
+
+    # --apply never selects the malformed alternate: only the read-only account list call runs.
+    orca_calls: list[list[str]] = []
+    exact_payload = _r4_codex_sooner_alternate_payload(now_ms, nested_fields=structured)
+
+    def _fake_orca(args: list[str]) -> dict[str, Any]:
+        orca_calls.append(list(args))
+        return exact_payload
+
+    monkeypatch.setattr(failover, "_run_orca_json", _fake_orca)
+    applied = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    assert orca_calls == [["account", "list"]]
+    assert applied["agents"]["codex"]["switched"] is False
+    assert applied["agents"]["codex"]["recommended_target"] is None
+
+    # Antigravity shares the parser: nested and flat rate-limit rows both fail closed.
+    def _agy_payload(second_row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "result": {
+                "antigravity": {
+                    "activeAccountId": "agy-first",
+                    "accounts": [
+                        {"id": "agy-first", "email": "agy1@example.com"},
+                        {"id": "agy-second", "email": "agy2@example.com"},
+                    ],
+                },
+                "rateLimits": {
+                    "antigravityAccounts": [
+                        {
+                            "accountId": "agy-first",
+                            "rateLimits": {
+                                "status": "ok",
+                                "weekly": {"usedPercent": 15, "resetsAt": now_ms + 86_400_000},
+                            },
+                        },
+                        {"accountId": "agy-second", **second_row},
+                    ]
+                },
+            },
+        }
+
+    agy_usage: dict[str, Any] = {
+        "status": "ok",
+        "weekly": {"usedPercent": 5, "resetsAt": now_ms + 3_600_000},
+    }
+    agy_control = failover.evaluate_antigravity_health(
+        _agy_payload({"rateLimits": agy_usage}), now_ms=now_ms
+    )
+    assert agy_control["recommended_target"] == "agy-second"
+    agy_flat_control = failover.evaluate_antigravity_health(
+        _agy_payload(dict(agy_usage)), now_ms=now_ms
+    )
+    assert agy_flat_control["recommended_target"] == "agy-second"
+    for agy_case, second_row in (
+        ("nested", {"rateLimits": {**agy_usage, **structured}}),
+        ("flat", {**agy_usage, **structured}),
+    ):
+        agy_dec = failover.evaluate_antigravity_health(_agy_payload(second_row), now_ms=now_ms)
+        agy_alt = next(c for c in agy_dec["candidates"] if c["account_id"] == "agy-second")
+        _assert_alternate_rejected(agy_dec, agy_alt, f"antigravity_{agy_case}")
+
+
+def _legacy_535c7eb_antigravity_v1_manifest(
+    *,
+    key_label: str,
+    stale_label: str,
+    raw_plan_type: str,
+    raw_unit: str,
+) -> dict[str, Any]:
+    """Manifest exactly as the historical 535c7eb v1 writer stored two Antigravity accounts.
+
+    That writer masked only ``@`` emails, so an account ``label`` without one was copied verbatim
+    into ``active_label``, the candidate, ``stale_accounts`` and BOTH ``by_account`` summaries;
+    ``plan_type`` and extra-usage ``unit`` were copied raw as well.
+    """
+    credits_ms = 1_800_090_000_000
+    credits_utc = "2027-01-16T09:00:00+00:00"
+    resets_ms = 1_800_003_600_000
+    resets_utc = "2027-01-15T09:00:00+00:00"
+    stale_entry = {
+        "account_id": "agy-legacy-2",
+        "label": stale_label,
+        "status": "error",
+        "failure_kind": "stale-token",
+    }
+    return {
+        "schema_version": "tier0.orca-account-failover.v1",
+        "generated_at_utc": "2026-04-01T00:00:00+00:00",
+        "apply_requested": False,
+        "threshold_pct": 82.0,
+        "strategy": "pre-reset-drain",
+        "include_fable": False,
+        "stale_accounts": [{"agent": "antigravity", **stale_entry}],
+        "reset_credits_total_available": 1,
+        "pinned_workers_affected_agents": [],
+        "agents": {
+            "antigravity": {
+                "agent": "antigravity",
+                "strategy": "pre-reset-drain",
+                "threshold_pct": 82.0,
+                "active_account_id": "agy-legacy-1",
+                "active_label": key_label,
+                "active_status": "ok",
+                "active_session_used_pct": None,
+                "active_weekly_used_pct": 12.0,
+                "active_fable_weekly_used_pct": None,
+                "active_resets_at_ms": resets_ms,
+                "active_resets_at_utc": resets_utc,
+                "active_reset_description": None,
+                "chat_uses_agy": False,
+                "chat_agy_signed_out": False,
+                "needs_switch": False,
+                "switch_reason": None,
+                "recommended_target": None,
+                "healthy_alternates_count": 0,
+                "stale_accounts": [dict(stale_entry)],
+                "stale_accounts_count": 1,
+                "reset_credits_summary": {
+                    "total_available_count": 1,
+                    "accounts_with_credits": 1,
+                    "next_expires_at_ms": credits_ms,
+                    "next_expires_at_utc": credits_utc,
+                    "by_account": [
+                        {
+                            "account_id": "agy-legacy-1",
+                            "label": key_label,
+                            "available_count": 1,
+                            "next_expires_at_ms": credits_ms,
+                            "next_expires_at_utc": credits_utc,
+                        }
+                    ],
+                },
+                "extra_usage_summary": {
+                    "enabled_accounts_count": 1,
+                    "accounts_reporting": 2,
+                    "by_account": [
+                        {
+                            "account_id": "agy-legacy-1",
+                            "label": key_label,
+                            "enabled": True,
+                            "balance": 5.0,
+                            "unit": "credits",
+                            "currency_code": "USD",
+                            "disabled_reason": None,
+                            "spent": 1.0,
+                            "spend_limit": 10.0,
+                        },
+                        {
+                            "account_id": "agy-legacy-2",
+                            "label": stale_label,
+                            "enabled": False,
+                            "balance": None,
+                            "unit": raw_unit,
+                            "currency_code": None,
+                            "disabled_reason": None,
+                            "spent": None,
+                            "spend_limit": None,
+                        },
+                    ],
+                },
+                "pinned_worker_warning": {
+                    "may_have_pinned_workers": False,
+                    "previous_account_id": "agy-legacy-1",
+                    "target_account_id": None,
+                    "applied": False,
+                    "reason": None,
+                },
+                "candidates": [
+                    {
+                        "account_id": "agy-legacy-1",
+                        "label": key_label,
+                        "plan_type": "pro",
+                        "status": "ok",
+                        "failure_kind": "",
+                        "is_stale_token": False,
+                        "session_used_pct": None,
+                        "weekly_used_pct": 12.0,
+                        "fable_weekly_used_pct": None,
+                        "resets_at_ms": resets_ms,
+                        "resets_at_utc": resets_utc,
+                        "reset_description": None,
+                        "reset_bucket": "weekly",
+                        "rate_limit_reset_credits": {
+                            "available_count": 1,
+                            "total_earned_count": 1,
+                            "next_expires_at_ms": credits_ms,
+                            "next_expires_at_utc": credits_utc,
+                        },
+                        "extra_usage": {
+                            "enabled": True,
+                            "balance": 5.0,
+                            "unit": "credits",
+                            "currency_code": "USD",
+                            "unlimited": False,
+                            "disabled_reason": None,
+                            "spent": 1.0,
+                            "spend_limit": 10.0,
+                            "spent_percent": None,
+                            "resets_at_ms": None,
+                            "resets_at_utc": None,
+                        },
+                        "is_active": True,
+                        "needs_switch": False,
+                        "healthy": True,
+                    },
+                    {
+                        "account_id": "agy-legacy-2",
+                        "label": stale_label,
+                        "plan_type": raw_plan_type,
+                        "status": "error",
+                        "failure_kind": "stale-token",
+                        "is_stale_token": True,
+                        "session_used_pct": None,
+                        "weekly_used_pct": None,
+                        "fable_weekly_used_pct": None,
+                        "resets_at_ms": None,
+                        "resets_at_utc": None,
+                        "reset_description": None,
+                        "reset_bucket": None,
+                        "rate_limit_reset_credits": None,
+                        "extra_usage": {
+                            "enabled": False,
+                            "balance": None,
+                            "unit": raw_unit,
+                            "currency_code": None,
+                            "unlimited": False,
+                            "disabled_reason": None,
+                            "spent": None,
+                            "spend_limit": None,
+                            "spent_percent": None,
+                            "resets_at_ms": None,
+                            "resets_at_utc": None,
+                        },
+                        "is_active": False,
+                        "needs_switch": True,
+                        "healthy": False,
+                    },
+                ],
+                "switched": False,
+                "switch_result": None,
+            }
+        },
+    }
+
+
+def test_r4_p1_2_legacy_535c7eb_v1_replay_scrubs_by_account_labels_in_both_summaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    key_label = "-".join(["sk", "synthetic", "LEGACYLABELCANARY2468"])
+    stale_label = " ".join(["Shared", "Seat", "STALELABELCANARY1357"])
+    raw_plan_type = "-".join(["sk", "synthetic", "PLANTYPECANARY8642"])
+    raw_unit = " ".join(["credits", "UNITCANARY9753"])
+    canaries = (
+        key_label,
+        "LEGACYLABELCANARY2468",
+        "STALELABELCANARY1357",
+        "PLANTYPECANARY8642",
+        "UNITCANARY9753",
+    )
+
+    manifest_path = tmp_path / "legacy_535c7eb_v1_manifest.json"
+    legacy_text = (
+        json.dumps(
+            _legacy_535c7eb_antigravity_v1_manifest(
+                key_label=key_label,
+                stale_label=stale_label,
+                raw_plan_type=raw_plan_type,
+                raw_unit=raw_unit,
+            ),
+            indent=2,
+        )
+        + "\n"
+    )
+    manifest_path.write_text(legacy_text, encoding="utf-8")
+    # The fixture really carries the label at every legacy leak site, twice per summary pair.
+    assert legacy_text.count(key_label) == 4
+    assert legacy_text.count(stale_label) == 4
+
+    def _missing_orca(_args: list[str]) -> dict[str, Any]:
+        raise FileNotFoundError("orca-ide unavailable")
+
+    monkeypatch.setattr(failover, "_run_orca_json", _missing_orca)
+    replay_args = ["--agent", "antigravity", "--no-gateway", "--manifest", str(manifest_path)]
+
+    # Missing-CLI --json replay.
+    assert failover.main([*replay_args, "--json"]) == 0
+    json_capture = capsys.readouterr()
+    parsed = json.loads(json_capture.out)
+    assert parsed["source"] == "cached_manifest_readonly"
+    dec = parsed["agents"]["antigravity"]
+    credit_rows = dec["reset_credits_summary"]["by_account"]
+    extra_rows = dec["extra_usage_summary"]["by_account"]
+    assert credit_rows[0]["label"] == ""
+    assert extra_rows[0]["label"] == ""
+    assert extra_rows[1]["label"] == ""
+    assert dec["active_label"] == ""
+    assert [cand["label"] for cand in dec["candidates"]] == ["", ""]
+    assert dec["stale_accounts"][0]["label"] == ""
+    assert parsed["stale_accounts"][0]["label"] == ""
+    # Legacy raw enum-like strings get the live enum policy; safe values survive untouched.
+    assert dec["candidates"][1]["plan_type"] == ""
+    assert dec["candidates"][1]["extra_usage"]["unit"] is None
+    assert extra_rows[1]["unit"] is None
+    assert dec["candidates"][0]["plan_type"] == "pro"
+    assert dec["candidates"][1]["failure_kind"] == "stale-token"
+    assert dec["stale_accounts"][0]["failure_kind"] == "stale-token"
+    assert dec["active_status"] == "ok"
+    assert credit_rows[0]["account_id"] == "agy-legacy-1"
+    assert credit_rows[0]["available_count"] == 1
+    assert credit_rows[0]["next_expires_at_ms"] == 1_800_090_000_000
+    assert credit_rows[0]["next_expires_at_utc"] == "2027-01-16T09:00:00+00:00"
+    assert dec["reset_credits_summary"]["total_available_count"] == 1
+    assert extra_rows[0]["enabled"] is True
+    assert extra_rows[0]["unit"] == "credits"
+    assert extra_rows[0]["currency_code"] == "USD"
+    assert extra_rows[0]["balance"] == 5.0
+    assert dec["extra_usage_summary"]["enabled_accounts_count"] == 1
+    for canary in canaries:
+        assert canary not in json_capture.out
+        assert canary not in json_capture.err
+
+    # Missing-CLI human replay.
+    assert failover.main(replay_args) == 0
+    human_capture = capsys.readouterr()
+    assert "[antigravity]" in human_capture.out
+    assert "source=cached_manifest_readonly(2026-04-01T00:00:00+00:00)" in human_capture.out
+    assert "active=agy-legacy-1 ()" in human_capture.out
+    assert "reset_credits=1 extra_enabled=1" in human_capture.out
+    assert "[stale-token] antigravity: agy-legacy-2()" in human_capture.out
+    for canary in canaries:
+        assert canary not in human_capture.out
+        assert canary not in human_capture.err
+
+    # Replay is read-only: the legacy manifest on disk is never rewritten.
+    assert manifest_path.read_text(encoding="utf-8") == legacy_text
+
+    # The same label policy holds for every cached summary collection and nesting depth, keeps a
+    # raw email masked exactly like active/candidate labels, and never mutates its input.
+    poisoned: dict[str, Any] = {
+        "active_label": key_label,
+        "reset_credits_summary": {
+            "label": key_label,
+            "by_account": [
+                {
+                    "account_id": "a1",
+                    "label": key_label,
+                    "description": stale_label,
+                    "nested": {"label": key_label, "rows": [{"label": stale_label}]},
+                },
+                key_label,
+            ],
+            "invalid_accounts": [
+                {"account_id": "a1", "label": key_label, "invalid_fields": ["availableCount"]},
+                [stale_label],
+            ],
+        },
+        "extra_usage_summary": {
+            "by_account": [
+                {
+                    "account_id": "a1",
+                    "label": "legacy.owner@example.com",
+                    "unit": raw_unit,
+                    "currency_code": "USD",
+                    "disabled_reason": raw_plan_type,
+                    "resetDescription": stale_label,
+                }
+            ],
+            "invalid_accounts": [{"account_id": "a1", "label": stale_label}],
+        },
+        "stale_snapshots": [{"account_id": "a1", "label": key_label, "updated_at_utc": raw_unit}],
+        "stale_accounts": [
+            {"account_id": "a1", "label": stale_label, "status": raw_plan_type},
+            stale_label,
+        ],
+        "candidates": [
+            {"account_id": "a1", "label": key_label, "status": raw_unit, "failure_kind": raw_unit}
+        ],
+    }
+    poisoned_snapshot = json.dumps(poisoned, sort_keys=True)
+    cleaned = failover._sanitize_cached_agent_decision(poisoned)
+    cleaned_text = json.dumps(cleaned)
+    for canary in canaries:
+        assert canary not in cleaned_text
+    assert "legacy.owner@example.com" not in cleaned_text
+    assert json.dumps(poisoned, sort_keys=True) == poisoned_snapshot
+    cleaned_credits = cleaned["reset_credits_summary"]
+    assert cleaned_credits["label"] == ""
+    assert len(cleaned_credits["by_account"]) == 1
+    assert cleaned_credits["by_account"][0]["label"] == ""
+    assert cleaned_credits["by_account"][0]["description"] is None
+    assert cleaned_credits["by_account"][0]["nested"] == {"label": "", "rows": [{"label": ""}]}
+    assert cleaned_credits["invalid_accounts"] == [
+        {"account_id": "a1", "label": "", "invalid_fields": ["availableCount"]}
+    ]
+    cleaned_extra_row = cleaned["extra_usage_summary"]["by_account"][0]
+    assert cleaned_extra_row["label"] == "le***@example.com"
+    assert cleaned_extra_row["unit"] is None
+    assert cleaned_extra_row["currency_code"] == "USD"
+    assert cleaned_extra_row["disabled_reason"] is None
+    assert cleaned_extra_row["resetDescription"] is None
+    assert cleaned["extra_usage_summary"]["invalid_accounts"][0]["label"] == ""
+    assert cleaned["stale_snapshots"] == [
+        {"account_id": "a1", "label": "", "updated_at_utc": None, "updated_at_ms": None}
+    ]
+    assert cleaned["stale_accounts"] == [{"account_id": "a1", "label": "", "status": "unknown"}]
+    assert cleaned["candidates"][0]["status"] == "unknown"
+    assert cleaned["candidates"][0]["failure_kind"] == "invalid_failure_kind"
+    assert cleaned["active_label"] == ""
+
+
+def test_r4_p1_3_short_fixed_length_body_is_incomplete_read_and_never_certifies_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    assert failover.MAX_GATEWAY_RESPONSE_BYTES == 2 * 1024 * 1024
+    cap = failover.MAX_GATEWAY_RESPONSE_BYTES
+
+    ok_health = json.dumps({"status": "ok"}).encode("utf-8")
+    models_80 = json.dumps(
+        {"object": "list", "data": [{"id": "openai/gpt-5.4-truncated", "owned_by": "openai"}]},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    # 80 bytes of complete, decodable JSON that would certify a paid provider if accepted.
+    assert len(models_80) == 80
+    assert json.loads(models_80)["data"][0]["owned_by"] == "openai"
+
+    def _with_loopback_server(
+        *,
+        health_advertised: int,
+        models_advertised: int,
+        action: Any,
+    ) -> tuple[Any, list[str]]:
+        seen_paths: list[str] = []
+
+        class _FixedLengthHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen_paths.append(self.path)
+                if self.path == "/health":
+                    body, advertised = ok_health, health_advertised
+                else:
+                    body, advertised = models_80, models_advertised
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(advertised))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                self.close_connection = True
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return None
+
+        srv, base_url, thread = _start_loopback_http_server(_FixedLengthHandler)
+        try:
+            return action(base_url), seen_paths
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2.0)
+
+    # Control: the very same 80 bytes with honest framing DO certify the gateway.
+    honest, honest_paths = _with_loopback_server(
+        health_advertised=len(ok_health),
+        models_advertised=80,
+        action=lambda url: failover.probe_bifrost_health(url, timeout_s=2.0),
+    )
+    assert honest_paths == ["/health", "/v1/models"]
+    assert honest["healthy"] is True
+    assert honest["verified_paid_providers"] == ["openai"]
+    assert honest["error"] is None
+
+    # Codex R3 P1-3: Content-Length 88 on /v1/models, 80 bytes sent, connection closed.
+    short_models, short_models_paths = _with_loopback_server(
+        health_advertised=len(ok_health),
+        models_advertised=88,
+        action=lambda url: failover.probe_bifrost_health(url, timeout_s=2.0),
+    )
+    assert short_models_paths == ["/health", "/v1/models"]
+    assert short_models["reachable"] is True
+    assert short_models["healthy"] is False
+    assert short_models["error"] == "incomplete_read"
+    assert short_models["http_status"] == 200
+    assert short_models["health_endpoint_ok"] is True
+    assert short_models["verified_paid_providers"] == []
+    assert short_models["eligible_providers"] == []
+    assert short_models["banked_openai_ready"] is False
+    assert short_models["total_models"] == 0
+
+    # The same framing check guards /health, and a truncated /health stops before /v1/models.
+    short_health, short_health_paths = _with_loopback_server(
+        health_advertised=len(ok_health) + 8,
+        models_advertised=80,
+        action=lambda url: failover.probe_bifrost_health(url, timeout_s=2.0),
+    )
+    assert short_health_paths == ["/health"]
+    assert short_health["reachable"] is True
+    assert short_health["healthy"] is False
+    assert short_health["error"] == "incomplete_read"
+    assert short_health["health_endpoint_ok"] is False
+    assert short_health["verified_paid_providers"] == []
+
+    # Native failover still completes cleanly while the truncated gateway is reported unhealthy.
+    now_ms = _FIXED_DEC_2026_NOW_MS
+    orca_calls: list[list[str]] = []
+    native_payload = _r4_codex_sooner_alternate_payload(now_ms)
+
+    def _fake_orca(args: list[str]) -> dict[str, Any]:
+        orca_calls.append(list(args))
+        return native_payload
+
+    monkeypatch.setattr(failover, "_run_orca_json", _fake_orca)
+    report, report_paths = _with_loopback_server(
+        health_advertised=len(ok_health),
+        models_advertised=88,
+        action=lambda url: failover.run_failover_check(
+            agents=["codex"], probe_gateway=True, gateway_base_url=url, now_ms=now_ms
+        ),
+    )
+    assert report_paths == ["/health", "/v1/models"]
+    assert orca_calls == [["account", "list"]]
+    assert report["gateway"]["reachable"] is True
+    assert report["gateway"]["healthy"] is False
+    assert report["gateway"]["error"] == "incomplete_read"
+    assert report["gateway"]["verified_paid_providers"] == []
+    assert report["omniroute"] == report["gateway"]
+    native = report["agents"]["codex"]
+    assert native["active_account_id"] == "first"
+    assert native["active_status"] == "ok"
+    assert native["needs_switch"] is True
+    assert native["switch_reason"] == "pre_reset_drain"
+    assert native["recommended_target"] == "second"
+    assert native["switched"] is False
+
+    # Header-level framing matrix through the private transport seam.
+    class _DribbleResponse(_FakeOmniRouteHttpResponse):
+        """Returns at most 7 bytes per sized read, like a slow socket."""
+
+        def __init__(self, body: bytes, headers: Any) -> None:
+            super().__init__(body, status=200, headers=headers)
+            self.read_sizes: list[int] = []
+
+        def read(self, amt: int = -1) -> bytes:
+            self.read_sizes.append(amt)
+            return super().read(min(amt, 7) if amt >= 0 else amt)
+
+    opened: list[_DribbleResponse] = []
+
+    def _probe_models_framing(headers: Any, body: bytes = models_80) -> dict[str, Any]:
+        opened.clear()
+
+        def _open(req: Any, *, timeout: float = 3.0) -> _FakeOmniRouteHttpResponse:
+            if req.full_url.endswith("/health"):
+                return _FakeOmniRouteHttpResponse(ok_health, status=200)
+            resp = _DribbleResponse(body, headers)
+            opened.append(resp)
+            return resp
+
+        monkeypatch.setattr(failover, "_gateway_open", _open)
+        return failover.probe_bifrost_health("http://127.0.0.1:20129")
+
+    def _http_message(*content_lengths: str) -> http.client.HTTPMessage:
+        msg = http.client.HTTPMessage()
+        for value in content_lengths:
+            msg.add_header("Content-Length", value)
+        return msg
+
+    # Complete bodies are assembled across many short sized reads, each bounded by the cap.
+    for good_headers in (
+        {"Content-Length": "80"},
+        {"content-length": 80},
+        {"Content-Length": "80, 80"},
+        _http_message("80"),
+        _http_message("80", "80"),
+        {},
+    ):
+        res_good = _probe_models_framing(good_headers)
+        assert res_good["healthy"] is True, f"{good_headers!r} rejected"
+        assert res_good["verified_paid_providers"] == ["openai"]
+        assert len(opened) == 1
+        assert len(opened[0].read_sizes) > 2
+        assert all(0 < size <= cap + 1 for size in opened[0].read_sizes)
+
+    for short_headers in ({"Content-Length": "88"}, {"content-length": 81}, _http_message("88")):
+        res_short = _probe_models_framing(short_headers)
+        assert res_short["reachable"] is True
+        assert res_short["healthy"] is False
+        assert res_short["error"] == "incomplete_read", f"{short_headers!r}"
+        assert res_short["verified_paid_providers"] == []
+
+    for bad_headers in (
+        _http_message("80", "88"),
+        {"Content-Length": "80, 88"},
+        {"Content-Length": "80,"},
+        {"Content-Length": ["80", "88"]},
+        {"Content-Length": "abc"},
+        {"Content-Length": "-1"},
+        {"Content-Length": "+80"},
+        {"Content-Length": "80.0"},
+        {"Content-Length": "0x50"},
+        {"Content-Length": "8_0"},
+        {"Content-Length": ""},
+        {"Content-Length": "٨٠"},
+        {"Content-Length": -80},
+        {"Content-Length": True},
+        {"Content-Length": 80.0},
+        {"Content-Length": "9" * 20},
+        {"Content-Length": "9" * 5000},
+        {"Content-Length": "80", "Transfer-Encoding": "chunked"},
+    ):
+        res_bad = _probe_models_framing(bad_headers)
+        assert res_bad["reachable"] is True, f"{bad_headers!r}"
+        assert res_bad["healthy"] is False, f"{bad_headers!r}"
+        assert res_bad["error"] == "http_protocol_error", f"{bad_headers!r}"
+        assert res_bad["verified_paid_providers"] == []
+        assert opened[0].read_sizes == [], f"{bad_headers!r} read a body despite bad framing"
+
+    # A declared length above the 2 MiB cap is refused before a single body byte is read.
+    res_over = _probe_models_framing({"Content-Length": str(cap + 1)})
+    assert res_over["reachable"] is True
+    assert res_over["healthy"] is False
+    assert res_over["error"] == "response_too_large"
+    assert opened[0].read_sizes == []
+
+    # An undeclared oversized body still stops at cap + 1 bytes through sized reads only.
+    oversized = _FakeOmniRouteHttpResponse(b"x" * (cap + 64), status=200)
+    assert failover._read_bounded_bytes(oversized, cap) == (b"", True)
+    assert oversized._offset == cap + 1
+    with pytest.raises(http.client.IncompleteRead):
+        failover._read_bounded_bytes(
+            _FakeOmniRouteHttpResponse(models_80, headers={"Content-Length": "88"}), cap
+        )
+
+
+def test_r4_p2_explicit_null_object_discriminator_rejected_omitted_object_still_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    health_ok = json.dumps({"status": "ok"}).encode("utf-8")
+
+    def _probe_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
+        body = json.dumps(catalog).encode("utf-8")
+
+        def _mock_open(req: Any, *, timeout: float = 3.0) -> _FakeOmniRouteHttpResponse:
+            if req.full_url.endswith("/health"):
+                return _FakeOmniRouteHttpResponse(health_ok, status=200)
+            return _FakeOmniRouteHttpResponse(body, status=200)
+
+        monkeypatch.setattr(failover, "_gateway_open", _mock_open)
+        return failover.probe_bifrost_health("http://127.0.0.1:20129")
+
+    paid_row = {"id": "openai/gpt-5.4", "owned_by": "openai"}
+
+    # Explicit null on a paid-owner model row: rejected before counting or certifying.
+    null_row = _probe_catalog({"object": "list", "data": [{**paid_row, "object": None}]})
+    assert null_row["reachable"] is True
+    assert null_row["total_models"] == 0
+    assert null_row["invalid_model_rows"] == 1
+    assert null_row["healthy"] is False
+    assert null_row["verified_paid_providers"] == []
+    assert null_row["eligible_providers"] == []
+    assert null_row["banked_openai_ready"] is False
+    assert null_row["provider_model_counts"] == {}
+
+    # Explicit null on the top-level catalog envelope: rejected cleanly as an invalid shape.
+    null_envelope = _probe_catalog({"object": None, "data": [paid_row]})
+    assert null_envelope["reachable"] is True
+    assert null_envelope["healthy"] is False
+    assert null_envelope["error"] == "invalid_catalog_shape"
+    assert null_envelope["total_models"] == 0
+    assert null_envelope["verified_paid_providers"] == []
+
+    # Omitted discriminators stay compatible on the envelope, on the row, and on both.
+    for compat_catalog in (
+        {"object": "list", "data": [paid_row]},
+        {"data": [{**paid_row, "object": "model"}]},
+        {"data": [paid_row]},
+    ):
+        compat = _probe_catalog(compat_catalog)
+        assert compat["error"] is None, f"{compat_catalog!r}"
+        assert compat["total_models"] == 1, f"{compat_catalog!r}"
+        assert compat["invalid_model_rows"] == 0, f"{compat_catalog!r}"
+        assert compat["healthy"] is True, f"{compat_catalog!r}"
+        assert compat["verified_paid_providers"] == ["openai"], f"{compat_catalog!r}"
+
+    # A null row never poisons or hides a valid sibling row.
+    mixed = _probe_catalog(
+        {
+            "object": "list",
+            "data": [
+                {"id": "anthropic/claude-opus-4-6", "owned_by": "anthropic", "object": None},
+                paid_row,
+            ],
+        }
+    )
+    assert mixed["total_models"] == 1
+    assert mixed["invalid_model_rows"] == 1
+    assert mixed["verified_paid_providers"] == ["openai"]
+    assert mixed["banked_anthropic_ready"] is False
+    assert mixed["healthy"] is True
+
+
+def _install_synthetic_orca_cli_adapter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    list_payload: dict[str, Any],
+    name: str = "fake_orca_cli.py",
+) -> Path:
+    """Write a native-CLI test double that serves list/select JSON and logs exact argv calls."""
+    payload_file = tmp_path / f"{name}.list.json"
+    calls_log = tmp_path / f"{name}.calls.jsonl"
+    payload_file.write_text(json.dumps(list_payload), encoding="utf-8")
+    calls_log.unlink(missing_ok=True)
+
+    stub = tmp_path / name
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"payload_path = Path({str(payload_file)!r})\n"
+        f"log_path = Path({str(calls_log)!r})\n"
+        "argv = sys.argv[1:]\n"
+        "with log_path.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(argv) + '\\n')\n"
+        "if argv[:2] == ['account', 'list']:\n"
+        "    print(payload_path.read_text(encoding='utf-8'))\n"
+        "    raise SystemExit(0)\n"
+        "if argv[:2] == ['account', 'select']:\n"
+        "    print(json.dumps({'ok': True, 'result': {'selected': True}}))\n"
+        "    raise SystemExit(0)\n"
+        "print(json.dumps({'ok': False, 'error': 'unexpected_command'}))\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    monkeypatch.setenv("ORCA_CLI_COMMAND", str(stub))
+    return calls_log
+
+
+def _read_recorded_cli_calls(calls_log: Path) -> list[list[str]]:
+    if not calls_log.is_file():
+        return []
+    return [
+        cast(list[str], json.loads(line))
+        for line in calls_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _r5_codex_reset_boundary_payload(
+    now_ms: int,
+    *,
+    active_rl: dict[str, Any],
+    alt_rl: dict[str, Any] | None = None,
+    alt_resets_at_ms: int | None = None,
+) -> dict[str, Any]:
+    effective_alt_rl = (
+        dict(alt_rl)
+        if alt_rl is not None
+        else {
+            "status": "ok",
+            "updatedAt": now_ms - 30_000,
+            "weekly": {
+                "usedPercent": 10,
+                "resetsAt": (
+                    alt_resets_at_ms if alt_resets_at_ms is not None else now_ms + 10 * 86_400_000
+                ),
+            },
+        }
+    )
+    return {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "first",
+                "accounts": [
+                    {"id": "first", "email": "first@example.com", "providerAccountId": "p1"},
+                    {"id": "second", "email": "second@example.com", "providerAccountId": "p2"},
+                ],
+            },
+            "rateLimits": {
+                "codex": dict(active_rl),
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "second",
+                        "rateLimits": effective_alt_rl,
+                    }
+                ],
+            },
+        },
+    }
+
+
+def test_r5_p1_sentinel_367_expired_weekly_withholds_select_and_requires_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Sentinel 367 e4195: 84% weekly (-90s sample, -60s reset) must keep active & skip select."""
+    import time
+
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+    # Test both pre-reset-drain (even with a sooner-resetting healthy alternate!) and lowest-usage.
+    for strategy, alt_reset_ms in (
+        ("pre-reset-drain", now_ms + 3_600_000),
+        ("pre-reset-drain", now_ms + 10 * 86_400_000),
+        ("lowest-usage", now_ms + 3_600_000),
+    ):
+        payload = _r5_codex_reset_boundary_payload(
+            now_ms,
+            active_rl={
+                "status": "ok",
+                "updatedAt": now_ms - 90_000,
+                "weekly": {
+                    "usedPercent": 84,
+                    "resetsAt": now_ms - 60_000,
+                },
+            },
+            alt_resets_at_ms=alt_reset_ms,
+        )
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path,
+            monkeypatch,
+            list_payload=payload,
+            name=f"orca_sentinel_{strategy}_{alt_reset_ms}.py",
+        )
+        manifest_path = tmp_path / f"manifest_{strategy}_{alt_reset_ms}.json"
+        report = failover.run_failover_check(
+            agents=["codex"],
+            apply=True,
+            manifest_path=manifest_path,
+            probe_gateway=False,
+            strategy=strategy,
+            now_ms=now_ms,
+        )
+        dec = report["agents"]["codex"]
+        active_cand = next(c for c in dec["candidates"] if c["account_id"] == "first")
+        alt_cand = next(c for c in dec["candidates"] if c["account_id"] == "second")
+
+        assert active_cand["reset_window_expired"] is True
+        assert active_cand["needs_refresh"] is True
+        assert active_cand["needs_switch"] is False
+        assert "expired_reset_window" in active_cand["telemetry_issues"]
+        assert alt_cand["healthy"] is True
+        assert dec["healthy_alternates_count"] == 1
+        assert dec["needs_refresh"] is True
+        assert dec["needs_switch"] is False
+        assert dec["switch_reason"] is None
+        assert dec["recommended_target"] is None
+        assert dec["switched"] is False
+        assert dec["switch_result"] is None
+        assert dec["pinned_worker_warning"]["may_have_pinned_workers"] is False
+        assert _read_recorded_cli_calls(calls_log) == [["account", "list", "--json"]]
+
+    # End-to-end CLI main() entry point in --apply mode (JSON + human output) via native CLI double.
+    wall_now_ms = round(time.time() * 1000.0)
+    cli_payload = _r5_codex_reset_boundary_payload(
+        wall_now_ms,
+        active_rl={
+            "status": "ok",
+            "updatedAt": wall_now_ms - 90_000,
+            "weekly": {
+                "usedPercent": 84,
+                "resetsAt": wall_now_ms - 60_000,
+            },
+        },
+        alt_resets_at_ms=wall_now_ms + 3_600_000,
+    )
+    cli_calls_log = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=cli_payload, name="orca_sentinel_main.py"
+    )
+    cli_manifest = tmp_path / "cli_sentinel_manifest.json"
+    rc_json = failover.main(
+        [
+            "--agent",
+            "codex",
+            "--apply",
+            "--no-gateway",
+            "--json",
+            "--manifest",
+            str(cli_manifest),
+        ]
+    )
+    assert rc_json == 0
+    json_out = json.loads(capsys.readouterr().out)
+    cli_dec = json_out["agents"]["codex"]
+    assert cli_dec["needs_refresh"] is True
+    assert cli_dec["needs_switch"] is False
+    assert cli_dec["switch_reason"] is None
+    assert cli_dec["recommended_target"] is None
+    assert cli_dec["switched"] is False
+    assert _read_recorded_cli_calls(cli_calls_log) == [["account", "list", "--json"]]
+
+    cli_calls_log.unlink()
+    rc_human = failover.main(
+        [
+            "--agent",
+            "codex",
+            "--apply",
+            "--no-gateway",
+            "--manifest",
+            str(cli_manifest),
+        ]
+    )
+    assert rc_human == 0
+    human_out = capsys.readouterr().out
+    assert "action=KEEP" in human_out
+    assert "SWITCHED->" not in human_out
+    assert "RECOMMEND->" not in human_out
+    assert _read_recorded_cli_calls(cli_calls_log) == [["account", "list", "--json"]]
+
+
+def test_r5_p1_reset_boundary_exact_at_and_just_after_withhold_same_old_sample(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the same -90s 84% sample, exact-at-reset and just-after-reset withhold selection."""
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+    old_obs_ms = now_ms - 90_000
+
+    for label, resets_at_ms in (
+        ("exact_at_reset", now_ms),
+        ("just_after_1ms", now_ms - 1),
+        ("just_after_1s", now_ms - 1_000),
+        ("sentinel_60s_after", now_ms - 60_000),
+    ):
+        payload = _r5_codex_reset_boundary_payload(
+            now_ms,
+            active_rl={
+                "status": "ok",
+                "updatedAt": old_obs_ms,
+                "weekly": {
+                    "usedPercent": 84,
+                    "resetsAt": resets_at_ms,
+                },
+            },
+            alt_resets_at_ms=now_ms + 3_600_000,
+        )
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_boundary_{label}.py"
+        )
+        report = failover.run_failover_check(
+            agents=["codex"],
+            apply=True,
+            probe_gateway=False,
+            now_ms=now_ms,
+        )
+        dec = report["agents"]["codex"]
+        active_cand = next(c for c in dec["candidates"] if c["account_id"] == "first")
+        assert active_cand["reset_window_expired"] is True, label
+        assert active_cand["needs_refresh"] is True, label
+        assert dec["needs_refresh"] is True, label
+        assert dec["needs_switch"] is False, label
+        assert dec["switch_reason"] is None, label
+        assert dec["recommended_target"] is None, label
+        assert dec["switched"] is False, label
+        assert dec["healthy_alternates_count"] == 1, label
+        assert _read_recorded_cli_calls(calls_log) == [["account", "list", "--json"]], label
+
+
+def test_r5_p1_per_bucket_expired_watermark_withheld_and_no_pre_reset_drain_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Per-bucket validity withholds expired buckets, blocks pre-reset leak, keeps eligibility."""
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+
+    # 1. Expired weekly 84% + fresh current-period session at 81.9% (<82% threshold) -> KEEP.
+    sub_threshold_session = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "ok",
+            "weekly": {
+                "usedPercent": 84,
+                "resetsAt": now_ms - 60_000,
+                "updatedAt": now_ms - 90_000,
+            },
+            "session": {
+                "usedPercent": 81.9,
+                "resetsAt": now_ms + 3_600_000,
+                "updatedAt": now_ms - 15_000,
+            },
+        },
+        alt_resets_at_ms=now_ms + 3_600_000,
+    )
+    calls_sub = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=sub_threshold_session, name="orca_sub_session.py"
+    )
+    rep_sub = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_sub = rep_sub["agents"]["codex"]
+    assert dec_sub["needs_refresh"] is True
+    assert dec_sub["needs_switch"] is False
+    assert dec_sub["switch_reason"] is None
+    assert dec_sub["recommended_target"] is None
+    assert dec_sub["switched"] is False
+    assert _read_recorded_cli_calls(calls_sub) == [["account", "list", "--json"]]
+
+    # 2. Fresh future low weekly (20%) + expired high session (84%) -> per-bucket expiry catches
+    #    session, sets reset_window_expired/needs_refresh, and withholds select.
+    expired_session_only = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "ok",
+            "weekly": {
+                "usedPercent": 20,
+                "resetsAt": now_ms + 7 * 86_400_000,
+                "updatedAt": now_ms - 15_000,
+            },
+            "session": {
+                "usedPercent": 84,
+                "resetsAt": now_ms - 60_000,
+                "updatedAt": now_ms - 90_000,
+            },
+        },
+        alt_resets_at_ms=now_ms + 10 * 86_400_000,
+    )
+    calls_exp_sess = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=expired_session_only, name="orca_exp_sess.py"
+    )
+    rep_exp_sess = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_exp_sess = rep_exp_sess["agents"]["codex"]
+    act_exp_sess = next(c for c in dec_exp_sess["candidates"] if c["account_id"] == "first")
+    assert act_exp_sess["reset_window_expired"] is True
+    assert "expired_reset_window" in act_exp_sess["telemetry_issues"]
+    assert dec_exp_sess["needs_refresh"] is True
+    assert dec_exp_sess["needs_switch"] is False
+    assert dec_exp_sess["switch_reason"] is None
+    assert dec_exp_sess["recommended_target"] is None
+    assert dec_exp_sess["switched"] is False
+    assert _read_recorded_cli_calls(calls_exp_sess) == [["account", "list", "--json"]]
+
+    # 3. Expired low weekly (4%) with sooner-resetting healthy alternate MUST NOT trigger
+    #    pre_reset_drain before the expired active window is refreshed.
+    expired_low_active = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "ok",
+            "updatedAt": now_ms - 90_000,
+            "weekly": {
+                "usedPercent": 4,
+                "resetsAt": now_ms - 60_000,
+            },
+        },
+        alt_resets_at_ms=now_ms + 3_600_000,
+    )
+    calls_low = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=expired_low_active, name="orca_exp_low.py"
+    )
+    rep_low = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_low = rep_low["agents"]["codex"]
+    assert dec_low["needs_refresh"] is True
+    assert dec_low["needs_switch"] is False
+    assert dec_low["switch_reason"] is None
+    assert dec_low["recommended_target"] is None
+    assert dec_low["switched"] is False
+    assert _read_recorded_cli_calls(calls_low) == [["account", "list", "--json"]]
+
+    # 4. 30d-stale + expired weekly paired with an independently fresh high session (84%) STILL
+    #    triggers watermark_threshold from the fresh session bucket.
+    stale_weekly_fresh_session = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "ok",
+            "weekly": {
+                "usedPercent": 84,
+                "resetsAt": now_ms - 60_000,
+                "updatedAt": now_ms - 30 * 86_400_000,
+            },
+            "session": {
+                "usedPercent": 84,
+                "resetsAt": now_ms + 3_600_000,
+                "updatedAt": now_ms - 15_000,
+            },
+        },
+        alt_resets_at_ms=now_ms + 10 * 86_400_000,
+    )
+    calls_stale_mix = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=stale_weekly_fresh_session, name="orca_stale_mix.py"
+    )
+    rep_stale_mix = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_stale_mix = rep_stale_mix["agents"]["codex"]
+    assert dec_stale_mix["needs_refresh"] is True
+    assert dec_stale_mix["needs_switch"] is True
+    assert dec_stale_mix["switch_reason"] == "watermark_threshold"
+    assert dec_stale_mix["recommended_target"] == "second"
+    assert dec_stale_mix["switched"] is True
+    assert _read_recorded_cli_calls(calls_stale_mix) == [
+        ["account", "list", "--json"],
+        ["account", "select", "--agent", "codex", "--account", "second", "--json"],
+    ]
+
+    # 5. Eligibility preserved: an alternate whose only observation is an expired 84% weekly bucket
+    #    stays healthy=False and is never selected when active genuinely fails.
+    expired_over_alt = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "error",
+            "usageMetadata": {"failureKind": "rate-limited"},
+        },
+        alt_rl={
+            "status": "ok",
+            "updatedAt": now_ms - 90_000,
+            "weekly": {
+                "usedPercent": 84,
+                "resetsAt": now_ms - 60_000,
+            },
+        },
+    )
+    calls_alt_exp = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=expired_over_alt, name="orca_alt_exp.py"
+    )
+    rep_alt_exp = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_alt_exp = rep_alt_exp["agents"]["codex"]
+    alt_cand = next(c for c in dec_alt_exp["candidates"] if c["account_id"] == "second")
+    assert alt_cand["healthy"] is False
+    assert alt_cand["reset_window_expired"] is True
+    assert dec_alt_exp["healthy_alternates_count"] == 0
+    assert dec_alt_exp["needs_switch"] is True
+    assert dec_alt_exp["switch_reason"] == "rate_limited"
+    assert dec_alt_exp["recommended_target"] is None
+    assert dec_alt_exp["switched"] is False
+    assert _read_recorded_cli_calls(calls_alt_exp) == [["account", "list", "--json"]]
+
+
+def test_r5_p1_control_just_before_reset_current_period_high_and_post_reset_4pct(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Controls: pre-reset & current-period >=82% switch; post-reset 4% & 81.9% keep active."""
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+    old_obs_ms = now_ms - 90_000
+
+    # 1. Just before reset (+1s and +1ms) with the exact same -90s 84% observation -> SWITCH.
+    for label, resets_at_ms in (
+        ("just_before_1s", now_ms + 1_000),
+        ("just_before_1ms", now_ms + 1),
+    ):
+        payload = _r5_codex_reset_boundary_payload(
+            now_ms,
+            active_rl={
+                "status": "ok",
+                "updatedAt": old_obs_ms,
+                "weekly": {"usedPercent": 84, "resetsAt": resets_at_ms},
+            },
+            alt_resets_at_ms=now_ms + 10 * 86_400_000,
+        )
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_{label}.py"
+        )
+        rep = failover.run_failover_check(
+            agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+        )
+        dec = rep["agents"]["codex"]
+        active_cand = next(c for c in dec["candidates"] if c["account_id"] == "first")
+        assert active_cand["reset_window_expired"] is False, label
+        assert dec["needs_refresh"] is False, label
+        assert dec["needs_switch"] is True, label
+        assert dec["switch_reason"] == "watermark_threshold", label
+        assert dec["recommended_target"] == "second", label
+        assert dec["switched"] is True, label
+        assert _read_recorded_cli_calls(calls_log) == [
+            ["account", "list", "--json"],
+            ["account", "select", "--agent", "codex", "--account", "second", "--json"],
+        ], label
+
+    # 2. Fresh post-reset 4% reading -> KEEP active account, no refresh, list-only.
+    post_reset_4 = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "ok",
+            "updatedAt": now_ms - 5_000,
+            "weekly": {"usedPercent": 4, "resetsAt": now_ms + 7 * 86_400_000},
+        },
+        alt_resets_at_ms=now_ms + 10 * 86_400_000,
+    )
+    calls_4 = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=post_reset_4, name="orca_post_reset_4.py"
+    )
+    rep_4 = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_4 = rep_4["agents"]["codex"]
+    assert dec_4["needs_refresh"] is False
+    assert dec_4["needs_switch"] is False
+    assert dec_4["switch_reason"] is None
+    assert dec_4["recommended_target"] is None
+    assert dec_4["switched"] is False
+    assert _read_recorded_cli_calls(calls_4) == [["account", "list", "--json"]]
+
+    # 3. Current-period high observations (84% and exact 82.0% threshold) -> SWITCH; 81.9% -> KEEP.
+    for pct, expect_switch in ((84.0, True), (82.0, True), (81.9, False)):
+        payload = _r5_codex_reset_boundary_payload(
+            now_ms,
+            active_rl={
+                "status": "ok",
+                "updatedAt": now_ms - 30_000,
+                "weekly": {"usedPercent": pct, "resetsAt": now_ms + 7 * 86_400_000},
+            },
+            alt_resets_at_ms=now_ms + 10 * 86_400_000,
+        )
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_curr_{pct}.py"
+        )
+        rep = failover.run_failover_check(
+            agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+        )
+        dec = rep["agents"]["codex"]
+        assert dec["needs_refresh"] is False, pct
+        assert dec["needs_switch"] is expect_switch, pct
+        assert dec["switch_reason"] == ("watermark_threshold" if expect_switch else None), pct
+        assert dec["recommended_target"] == ("second" if expect_switch else None), pct
+        assert dec["switched"] is expect_switch, pct
+        expected_calls = (
+            [
+                ["account", "list", "--json"],
+                ["account", "select", "--agent", "codex", "--account", "second", "--json"],
+            ]
+            if expect_switch
+            else [["account", "list", "--json"]]
+        )
+        assert _read_recorded_cli_calls(calls_log) == expected_calls, pct
+
+
+def test_r5_p1_control_independent_fresh_other_bucket_threshold_still_switches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Control: expired weekly 84% does not suppress an independently fresh >=82% session bucket."""
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+    for session_pct in (82.0, 84.0):
+        payload = _r5_codex_reset_boundary_payload(
+            now_ms,
+            active_rl={
+                "status": "ok",
+                "weekly": {
+                    "usedPercent": 84,
+                    "resetsAt": now_ms - 60_000,
+                    "updatedAt": now_ms - 90_000,
+                },
+                "session": {
+                    "usedPercent": session_pct,
+                    "resetsAt": now_ms + 3_600_000,
+                    "updatedAt": now_ms - 15_000,
+                },
+            },
+            alt_resets_at_ms=now_ms + 10 * 86_400_000,
+        )
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_other_bucket_{session_pct}.py"
+        )
+        rep = failover.run_failover_check(
+            agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+        )
+        dec = rep["agents"]["codex"]
+        active_cand = next(c for c in dec["candidates"] if c["account_id"] == "first")
+        assert active_cand["reset_window_expired"] is True, session_pct
+        assert dec["needs_refresh"] is True, session_pct
+        assert dec["needs_switch"] is True, session_pct
+        assert dec["switch_reason"] == "watermark_threshold", session_pct
+        assert dec["recommended_target"] == "second", session_pct
+        assert dec["switched"] is True, session_pct
+        assert _read_recorded_cli_calls(calls_log) == [
+            ["account", "list", "--json"],
+            ["account", "select", "--agent", "codex", "--account", "second", "--json"],
+        ], session_pct
+
+
+def test_r5_p1_control_explicit_provider_failure_telemetry_still_switches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Control: explicit provider-declared failure telemetry still switches to healthy alt."""
+    from scripts import orca_account_failover as failover
+
+    now_ms = _FIXED_DEC_2026_NOW_MS
+
+    for failure_kind, expected_reason in (
+        ("rate-limited", "rate_limited"),
+        ("stale-token", "stale_token"),
+        ("delegated-refresh-required", "delegated_refresh_required"),
+    ):
+        # Synthetic payload through the real CLI adapter carrying both an expired weekly bucket
+        # and explicit provider-declared failure telemetry in its supported production shape.
+        payload = _r5_codex_reset_boundary_payload(
+            now_ms,
+            active_rl={
+                "status": "error",
+                "updatedAt": now_ms - 90_000,
+                "usageMetadata": {"failureKind": failure_kind},
+                "weekly": {
+                    "usedPercent": 84,
+                    "resetsAt": now_ms - 60_000,
+                },
+            },
+            alt_resets_at_ms=now_ms + 10 * 86_400_000,
+        )
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_fail_{failure_kind}.py"
+        )
+        rep = failover.run_failover_check(
+            agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+        )
+        dec = rep["agents"]["codex"]
+        assert dec["needs_refresh"] is True, failure_kind
+        assert dec["needs_switch"] is True, failure_kind
+        assert dec["switch_reason"] == expected_reason, failure_kind
+        assert dec["recommended_target"] == "second", failure_kind
+        assert dec["switched"] is True, failure_kind
+        assert dec["switch_result"] == {"target_account_id": "second", "ok": True}, failure_kind
+        assert _read_recorded_cli_calls(calls_log) == [
+            ["account", "list", "--json"],
+            ["account", "select", "--agent", "codex", "--account", "second", "--json"],
+        ], failure_kind
+
+    # Without any healthy eligible alternate, explicit failure records the reason and never selects.
+    no_healthy_alt_payload = _r5_codex_reset_boundary_payload(
+        now_ms,
+        active_rl={
+            "status": "error",
+            "usageMetadata": {"failureKind": "rate-limited"},
+        },
+        alt_rl={
+            "status": "ok",
+            "updatedAt": now_ms - 30_000,
+            "weekly": {"usedPercent": 95, "resetsAt": now_ms + 10 * 86_400_000},
+        },
+    )
+    calls_no_alt = _install_synthetic_orca_cli_adapter(
+        tmp_path, monkeypatch, list_payload=no_healthy_alt_payload, name="orca_fail_no_alt.py"
+    )
+    rep_no_alt = failover.run_failover_check(
+        agents=["codex"], apply=True, probe_gateway=False, now_ms=now_ms
+    )
+    dec_no_alt = rep_no_alt["agents"]["codex"]
+    assert dec_no_alt["needs_switch"] is True
+    assert dec_no_alt["switch_reason"] == "rate_limited"
+    assert dec_no_alt["healthy_alternates_count"] == 0
+    assert dec_no_alt["recommended_target"] is None
+    assert dec_no_alt["switched"] is False
+    assert _read_recorded_cli_calls(calls_no_alt) == [["account", "list", "--json"]]
+
+
+_S379_NOW_MS = _FIXED_DEC_2026_NOW_MS
+_S379_HOUR_MS = 3_600_000
+_S379_DAY_MS = 86_400_000
+_S379_CAPTURED_AT_MS = _S379_NOW_MS - 72 * _S379_HOUR_MS
+_S379_FRESH_MS = _S379_NOW_MS - 1_000
+_S379_LIST_CALL = ["account", "list", "--json"]
+_S379_SELECT_CALL = ["account", "select", "--agent", "codex", "--account", "second", "--json"]
+_S379_SWITCH = (True, True, "watermark_threshold", "second")
+_S379_HOLD = (True, False, None, None)
+
+_S379_UNDATED_WEEKLY_84: dict[str, Any] = {
+    "usedPercent": 84,
+    "resetsAt": _S379_NOW_MS + _S379_DAY_MS,
+}
+_S379_OLD_SESSION_RESET_ELAPSED: dict[str, Any] = {
+    "usedPercent": 4,
+    "resetsAt": _S379_CAPTURED_AT_MS + _S379_HOUR_MS,
+    "updatedAt": _S379_CAPTURED_AT_MS,
+}
+_S379_OLD_SESSION_RESET_AHEAD: dict[str, Any] = {
+    "usedPercent": 4,
+    "resetsAt": _S379_NOW_MS + _S379_HOUR_MS,
+    "updatedAt": _S379_CAPTURED_AT_MS,
+}
+_S379_RATE_LIMITED: dict[str, Any] = {
+    "status": "error",
+    "usageMetadata": {"failureKind": "rate-limited"},
+}
+
+
+def _s379_partial_quota_payload(
+    *,
+    weekly: dict[str, Any],
+    session: dict[str, Any],
+    active_extra: dict[str, Any] | None = None,
+    account_extra: dict[str, Any] | None = None,
+    rate_root_extra: dict[str, Any] | None = None,
+    alt_resets_at_ms: int = _S379_NOW_MS + 10 * _S379_DAY_MS,
+    with_alternate: bool = True,
+) -> dict[str, Any]:
+    """Codex list payload: partial active telemetry plus a freshly observed healthy alternate."""
+    payload = _r5_codex_reset_boundary_payload(
+        _S379_NOW_MS,
+        active_rl={
+            "status": "ok",
+            "weekly": dict(weekly),
+            "session": dict(session),
+            **(active_extra or {}),
+        },
+        alt_rl={
+            "status": "ok",
+            "updatedAt": _S379_FRESH_MS,
+            "weekly": {"usedPercent": 10, "resetsAt": alt_resets_at_ms},
+        },
+    )
+    result = payload["result"]
+    result["codex"]["accounts"][0].update(account_extra or {})
+    result["rateLimits"].update(rate_root_extra or {})
+    if not with_alternate:
+        result["codex"]["accounts"].pop()
+        result["rateLimits"]["inactiveCodexAccounts"].clear()
+    return payload
+
+
+def _s379_observe_all_paths(
+    failover: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    payload: dict[str, Any],
+    strategy: str,
+) -> tuple[
+    list[tuple[str, dict[str, Any], list[list[str]]]],
+    dict[str, tuple[str, list[list[str]]]],
+]:
+    """Drive the evaluator, run_failover_check and CLI main (dry-run and apply) at a fixed clock.
+
+    Returns ``(path, codex decision, recorded native argv calls)`` per JSON path, and the human
+    CLI output with its recorded calls per mode. Every native call goes to the synthetic adapter.
+    """
+    now_ms = _S379_NOW_MS
+    monkeypatch.setattr(failover.time, "time", lambda: now_ms / 1000.0)
+    observed: list[tuple[str, dict[str, Any], list[list[str]]]] = [
+        (
+            "evaluate",
+            failover.evaluate_agent_failover(payload, "codex", strategy=strategy, now_ms=now_ms),
+            [],
+        )
+    ]
+    human: dict[str, tuple[str, list[list[str]]]] = {}
+    for apply in (False, True):
+        mode = "apply" if apply else "dry_run"
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_s379_check_{mode}.py"
+        )
+        report = failover.run_failover_check(
+            agents=["codex"],
+            apply=apply,
+            manifest_path=tmp_path / f"s379_check_{mode}.json",
+            probe_gateway=False,
+            strategy=strategy,
+            now_ms=now_ms,
+        )
+        observed.append(
+            (f"check_{mode}", report["agents"]["codex"], _read_recorded_cli_calls(calls_log))
+        )
+
+        argv = ["--agent", "codex", "--no-gateway", "--strategy", strategy]
+        argv += ["--manifest", str(tmp_path / f"s379_main_{mode}.json")]
+        if apply:
+            argv.append("--apply")
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_s379_main_{mode}.py"
+        )
+        capsys.readouterr()
+        assert failover.main([*argv, "--json"]) == 0
+        json_run = capsys.readouterr()
+        assert json_run.err == ""
+        doc = json.loads(json_run.out)
+        assert doc["evaluated_at_ms"] == now_ms
+        assert doc["apply_requested"] is apply
+        observed.append(
+            (f"main_{mode}", doc["agents"]["codex"], _read_recorded_cli_calls(calls_log))
+        )
+
+        calls_log = _install_synthetic_orca_cli_adapter(
+            tmp_path, monkeypatch, list_payload=payload, name=f"orca_s379_human_{mode}.py"
+        )
+        assert failover.main(argv) == 0
+        human_run = capsys.readouterr()
+        assert human_run.err == ""
+        human[mode] = (human_run.out, _read_recorded_cli_calls(calls_log))
+    return observed, human
+
+
+def _s379_assert_all_paths(
+    observed: list[tuple[str, dict[str, Any], list[list[str]]]],
+    human: dict[str, tuple[str, list[list[str]]]],
+    *,
+    expect: tuple[bool, bool, str | None, str | None],
+) -> None:
+    """Every path agrees on the decision; only an applied positive decision selects, once."""
+    needs_refresh, needs_switch, switch_reason, target = expect
+    list_only = [_S379_LIST_CALL]
+    list_then_select = [_S379_LIST_CALL, _S379_SELECT_CALL]
+    for path, dec, calls in observed:
+        assert dec["needs_refresh"] is needs_refresh, path
+        assert dec["needs_switch"] is needs_switch, path
+        assert dec["switch_reason"] == switch_reason, path
+        assert dec["recommended_target"] == target, path
+        expect_select = path.endswith("apply") and target is not None
+        assert dec["switched"] is expect_select, path
+        assert dec["switch_result"] == (
+            {"target_account_id": "second", "ok": True} if expect_select else None
+        ), path
+        if path == "evaluate":
+            assert calls == [], path
+        else:
+            assert calls == (list_then_select if expect_select else list_only), path
+
+    reason_suffix = f" reason={switch_reason}" if switch_reason else ""
+    dry_out, dry_calls = human["dry_run"]
+    apply_out, apply_calls = human["apply"]
+    assert dry_calls == list_only
+    assert "SWITCHED->" not in dry_out
+    if target is None:
+        assert apply_calls == list_only
+        for out in (dry_out, apply_out):
+            assert f"action=KEEP{reason_suffix}" in out
+            assert "SWITCHED->" not in out
+            assert "RECOMMEND->" not in out
+    else:
+        assert apply_calls == list_then_select
+        assert f"action=RECOMMEND->{target}{reason_suffix}" in dry_out
+        assert f"action=SWITCHED->{target}{reason_suffix}" in apply_out
+
+
+@pytest.mark.parametrize(
+    ("strategy", "alt_resets_at_ms"),
+    [
+        pytest.param("pre-reset-drain", _S379_NOW_MS + _S379_HOUR_MS, id="drain_sooner_alt"),
+        pytest.param("lowest-usage", _S379_NOW_MS + 10 * _S379_DAY_MS, id="lowest_usage"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("shape", "expect_reset_window_expired"),
+    [
+        pytest.param(
+            {"weekly": _S379_UNDATED_WEEKLY_84, "session": _S379_OLD_SESSION_RESET_ELAPSED},
+            True,
+            id="session_reset_elapsed",
+        ),
+        pytest.param(
+            {"weekly": _S379_UNDATED_WEEKLY_84, "session": _S379_OLD_SESSION_RESET_AHEAD},
+            False,
+            id="both_resets_ahead",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": {
+                    "monthly": {
+                        "usedPercent": 10,
+                        "resetsAt": _S379_NOW_MS + 20 * _S379_DAY_MS,
+                        "updatedAt": _S379_FRESH_MS,
+                    }
+                },
+            },
+            False,
+            id="fresh_sibling_bucket_timestamp",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "account_extra": {"updatedAt": _S379_FRESH_MS},
+            },
+            False,
+            id="fresh_account_metadata_timestamp",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "rate_root_extra": {"updatedAt": _S379_FRESH_MS},
+            },
+            False,
+            id="fresh_root_metadata_timestamp",
+        ),
+        pytest.param(
+            {
+                "weekly": {
+                    "usedPercent": 4,
+                    "resetsAt": _S379_NOW_MS + _S379_DAY_MS,
+                    "updatedAt": _S379_CAPTURED_AT_MS,
+                },
+                "session": {"usedPercent": 84, "resetsAt": _S379_NOW_MS + _S379_HOUR_MS},
+            },
+            False,
+            id="mirrored_undated_high_session",
+        ),
+    ],
+)
+def test_r6_p1_sentinel_379_known_old_snapshot_undated_high_bucket_holds_for_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    shape: dict[str, Any],
+    expect_reset_window_expired: bool,
+    strategy: str,
+    alt_resets_at_ms: int,
+) -> None:
+    """Sentinel 379 e4544: a 72h-old snapshot cannot promote an undated 84% bucket to a select.
+
+    The only observation time is on a sibling bucket and is three times the 24h maximum age, so
+    the high bucket needs a refresh. A fresh sibling-bucket timestamp, or fresh account/root
+    metadata, does not date the high bucket either.
+    """
+    from scripts import orca_account_failover as failover
+
+    assert failover.DEFAULT_MAX_SNAPSHOT_AGE_S == 86_400.0
+    payload = _s379_partial_quota_payload(**shape, alt_resets_at_ms=alt_resets_at_ms)
+    observed, human = _s379_observe_all_paths(
+        failover, tmp_path, monkeypatch, capsys, payload=payload, strategy=strategy
+    )
+    _s379_assert_all_paths(observed, human, expect=_S379_HOLD)
+    for path, dec, _calls in observed:
+        active_cand = next(c for c in dec["candidates"] if c["account_id"] == "first")
+        alt_cand = next(c for c in dec["candidates"] if c["account_id"] == "second")
+        assert active_cand["snapshot_stale"] is True, path
+        assert active_cand["needs_refresh"] is True, path
+        assert active_cand["needs_switch"] is False, path
+        assert active_cand["healthy"] is False, path
+        assert "snapshot_expired" in active_cand["telemetry_issues"], path
+        assert active_cand["reset_window_expired"] is expect_reset_window_expired, path
+        assert (
+            "expired_reset_window" in active_cand["telemetry_issues"]
+        ) is expect_reset_window_expired, path
+        assert alt_cand["healthy"] is True, path
+        assert alt_cand["needs_refresh"] is False, path
+        assert dec["healthy_alternates_count"] == 1, path
+        assert dec["pinned_worker_warning"]["may_have_pinned_workers"] is False, path
+
+
+@pytest.mark.parametrize(
+    ("shape", "expect"),
+    [
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_ELAPSED,
+                "active_extra": {"updatedAt": _S379_CAPTURED_AT_MS},
+            },
+            _S379_HOLD,
+            id="stale_shared_timestamp_session_reset_elapsed",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": {"updatedAt": _S379_CAPTURED_AT_MS},
+            },
+            _S379_HOLD,
+            id="stale_shared_timestamp_both_resets_ahead",
+        ),
+        pytest.param(
+            {
+                "weekly": {**_S379_UNDATED_WEEKLY_84, "updatedAt": _S379_FRESH_MS},
+                "session": _S379_OLD_SESSION_RESET_ELAPSED,
+            },
+            _S379_SWITCH,
+            id="fresh_weekly_timestamp_session_reset_elapsed",
+        ),
+        pytest.param(
+            {
+                "weekly": {**_S379_UNDATED_WEEKLY_84, "updatedAt": _S379_FRESH_MS},
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+            },
+            _S379_SWITCH,
+            id="fresh_weekly_timestamp_both_resets_ahead",
+        ),
+        pytest.param(
+            {
+                "weekly": {
+                    **_S379_UNDATED_WEEKLY_84,
+                    "usedPercent": 82.0,
+                    "updatedAt": _S379_FRESH_MS,
+                },
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+            },
+            _S379_SWITCH,
+            id="fresh_weekly_timestamp_at_82",
+        ),
+        pytest.param(
+            {
+                "weekly": {
+                    **_S379_UNDATED_WEEKLY_84,
+                    "usedPercent": 81.9,
+                    "updatedAt": _S379_FRESH_MS,
+                },
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+            },
+            _S379_HOLD,
+            id="fresh_weekly_timestamp_below_82",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_ELAPSED,
+                "active_extra": {"updatedAt": _S379_FRESH_MS},
+            },
+            _S379_SWITCH,
+            id="fresh_shared_timestamp_session_reset_elapsed",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": {"updatedAt": _S379_FRESH_MS},
+            },
+            _S379_SWITCH,
+            id="fresh_shared_timestamp_both_resets_ahead",
+        ),
+        pytest.param(
+            {
+                "weekly": {**_S379_UNDATED_WEEKLY_84, "usedPercent": 82.0},
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": {"updatedAt": _S379_FRESH_MS},
+            },
+            _S379_SWITCH,
+            id="fresh_shared_timestamp_at_82",
+        ),
+        pytest.param(
+            {
+                "weekly": {**_S379_UNDATED_WEEKLY_84, "usedPercent": 81.9},
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": {"updatedAt": _S379_FRESH_MS},
+            },
+            _S379_HOLD,
+            id="fresh_shared_timestamp_below_82",
+        ),
+        pytest.param(
+            {
+                "weekly": {
+                    "usedPercent": 4,
+                    "resetsAt": _S379_NOW_MS + _S379_DAY_MS,
+                    "updatedAt": _S379_CAPTURED_AT_MS,
+                },
+                "session": {
+                    "usedPercent": 84,
+                    "resetsAt": _S379_NOW_MS + _S379_HOUR_MS,
+                    "updatedAt": _S379_FRESH_MS,
+                },
+            },
+            _S379_SWITCH,
+            id="mirrored_fresh_dated_high_session",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": {
+                    "usedPercent": 4,
+                    "resetsAt": _S379_NOW_MS + _S379_HOUR_MS,
+                    "updatedAt": _S379_FRESH_MS,
+                },
+            },
+            (False, True, "watermark_threshold", "second"),
+            id="no_old_timestamp_fresh_sibling_only",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": {"usedPercent": 4, "resetsAt": _S379_NOW_MS + _S379_HOUR_MS},
+            },
+            (False, True, "watermark_threshold", "second"),
+            id="no_timestamp_anywhere",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": _S379_RATE_LIMITED,
+            },
+            (True, True, "rate_limited", "second"),
+            id="native_failure_with_alternate",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": {**_S379_RATE_LIMITED, "updatedAt": _S379_FRESH_MS},
+            },
+            (True, True, "rate_limited", "second"),
+            id="native_failure_fresh_shared_timestamp_with_alternate",
+        ),
+        pytest.param(
+            {
+                "weekly": _S379_UNDATED_WEEKLY_84,
+                "session": _S379_OLD_SESSION_RESET_AHEAD,
+                "active_extra": _S379_RATE_LIMITED,
+                "with_alternate": False,
+            },
+            (True, True, "rate_limited", None),
+            id="native_failure_without_alternate",
+        ),
+    ],
+)
+def test_r6_p1_sentinel_379_controls_dated_buckets_and_native_failures_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    shape: dict[str, Any],
+    expect: tuple[bool, bool, str | None, str | None],
+) -> None:
+    """Controls around the Sentinel 379 hold: every row keeps the frozen-head decision.
+
+    A stale shared timestamp holds. A fresh timestamp on the high bucket, or a fresh shared
+    usage timestamp covering it, still permits the threshold switch at and above 82%. With no
+    old timestamp anywhere an undated bucket is still read as current. An explicit native
+    failure switches when an alternate exists and never selects without one.
+    """
+    from scripts import orca_account_failover as failover
+
+    payload = _s379_partial_quota_payload(**shape)
+    observed, human = _s379_observe_all_paths(
+        failover, tmp_path, monkeypatch, capsys, payload=payload, strategy="pre-reset-drain"
+    )
+    _s379_assert_all_paths(observed, human, expect=expect)
+
+
+def test_active_storage_mountinfo_controls_docker_up_and_prod_sync(tmp_path: Path) -> None:
+    """Paired docker-up / docker-restart / ibkr-up / prod-sync mountinfo controls (Sentinel 590).
+
+    Proves:
+    (a) valid ext4 passes exit 0 (including sibling-prefix 9p mount & native nested tmpfs),
+    (b) redirected manifests root rejects exit 1 (symlink & mountinfo 9p),
+    (c) redirected source/docker Compose config dir rejects exit 1 (symlink & mountinfo 9p),
+    (d) nested manifests/paper_farm_ui 9p mount (and arbitrary nested cifs/symlink) rejects exit 1,
+    (e) redirected state/dagster_home rejects exit 1 (symlink & mountinfo 9p).
+    """
+    if os.name == "nt":
+        pytest.skip("POSIX mountinfo storage guards apply to Linux/WSL2 recipes")
+
+    just_exe = shutil.which("just")
+    mise_bin = shutil.which("mise")
+    if just_exe and "mise/shims" in just_exe and mise_bin:
+        which_proc = subprocess.run(  # noqa: S603
+            [mise_bin, "which", "just"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if which_proc.returncode == 0 and which_proc.stdout.strip():
+            just_exe = which_proc.stdout.strip()
+    git_exe = shutil.which("git")
+    assert just_exe is not None, "just executable is required"
+    assert git_exe is not None, "git executable is required"
+
+    shim_bin = tmp_path / "shim-bin"
+    shim_bin.mkdir()
+    docker_log = tmp_path / "docker.log"
+    docker_shim = shim_bin / "docker"
+    docker_shim.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "DOCKER_OK:%s\\n" "${{TIER0_DATA_ROOT:-}}" >> "{docker_log}"\n',
+        encoding="utf-8",
+    )
+    docker_shim.chmod(0o755)
+    ss_shim = shim_bin / "ss"
+    ss_shim.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    ss_shim.chmod(0o755)
+
+    def _git(cwd: Path, *args: str) -> str:
+        res = subprocess.run(  # noqa: S603
+            [git_exe, *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"git {args}: {res.stdout}\n{res.stderr}"
+        return res.stdout.strip()
+
+    origin_bare = tmp_path / "origin.git"
+    seed_repo = tmp_path / "seed"
+    source_ext4 = tmp_path / "source-ext4"
+    source_docker_sym = tmp_path / "source-docker-sym"
+    source_docker_mnt = tmp_path / "source-docker-mnt"
+
+    _git(tmp_path, "init", "--bare", "-b", "main", str(origin_bare))
+    _git(tmp_path, "clone", str(origin_bare), str(seed_repo))
+    _git(seed_repo, "config", "user.email", "test@example.com")
+    _git(seed_repo, "config", "user.name", "Test")
+    (seed_repo / "src" / "tier0_sota").mkdir(parents=True)
+    shutil.copyfile(
+        REPO_ROOT / "src" / "tier0_sota" / "risk.py",
+        seed_repo / "src" / "tier0_sota" / "risk.py",
+    )
+    (seed_repo / "docker").mkdir(parents=True)
+    (seed_repo / "docker" / "compose.sota.yml").write_text("services: {}\n", encoding="utf-8")
+    (seed_repo / "marker.txt").write_text("commit-A\n", encoding="utf-8")
+    _git(seed_repo, "add", ".")
+    _git(seed_repo, "commit", "-m", "commit A")
+    _git(seed_repo, "push", "-u", "origin", "main")
+    sha_a = _git(seed_repo, "rev-parse", "HEAD")
+
+    _git(tmp_path, "clone", "-b", "main", str(origin_bare), str(source_ext4))
+    _git(tmp_path, "clone", "-b", "main", str(origin_bare), str(source_docker_sym))
+    _git(tmp_path, "clone", "-b", "main", str(origin_bare), str(source_docker_mnt))
+    shutil.rmtree(source_docker_sym / "docker")
+    (source_docker_sym / "docker").symlink_to("/mnt/z/noesis/docker")
+
+    # Advance origin/main to commit B so any bypassed prod-sync guard would fetch/advance HEAD.
+    (seed_repo / "marker.txt").write_text("commit-B\n", encoding="utf-8")
+    _git(seed_repo, "add", "marker.txt")
+    _git(seed_repo, "commit", "-m", "commit B")
+    _git(seed_repo, "push", "origin", "main")
+    sha_b = _git(seed_repo, "rev-parse", "HEAD")
+    assert sha_b != sha_a
+
+    valid_data = tmp_path / "data-ext4"
+    (valid_data / "manifests" / "paper_farm_ui").mkdir(parents=True)
+    valid_state = tmp_path / "state-ext4"
+    (valid_state / "dagster_home").mkdir(parents=True)
+    valid_home = tmp_path / "home-ext4"
+    valid_home.mkdir()
+
+    # Symlink-redirected fixture trees
+    sym_manifests_data = tmp_path / "data-sym-manifests"
+    sym_manifests_data.mkdir()
+    (sym_manifests_data / "manifests").symlink_to("/mnt/z/sota-data/manifests")
+
+    sym_ui_data = tmp_path / "data-sym-ui"
+    (sym_ui_data / "manifests").mkdir(parents=True)
+    (sym_ui_data / "manifests" / "paper_farm_ui").symlink_to(
+        "/mnt/z/sota-data/manifests/paper_farm_ui"
+    )
+
+    sym_dagster_state = tmp_path / "state-sym-dagster"
+    sym_dagster_state.mkdir()
+    (sym_dagster_state / "dagster_home").symlink_to("/mnt/z/tier0-sota-state/dagster_home")
+
+    # Mountinfo-redirected fixture trees (pure directories whose mountinfo entries are non-native)
+    mnt_manifests_data = tmp_path / "data-mnt-manifests"
+    (mnt_manifests_data / "manifests").mkdir(parents=True)
+
+    mnt_ui_data = tmp_path / "data-mnt-ui"
+    (mnt_ui_data / "manifests" / "paper_farm_ui").mkdir(parents=True)
+
+    mnt_cifs_data = tmp_path / "data-mnt-cifs"
+    (mnt_cifs_data / "manifests" / "custom_nested_cifs").mkdir(parents=True)
+
+    mnt_dagster_state = tmp_path / "state-mnt-dagster"
+    (mnt_dagster_state / "dagster_home").mkdir(parents=True)
+
+    mountinfo_path = tmp_path / "mountinfo"
+    mountinfo_path.write_text(
+        "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n"
+        "45 22 0:39 / /mnt/z rw,noatime - 9p drvfs rw\n"
+        # Sibling prefix & native nested tmpfs must NOT false-reject valid_data.
+        f"46 22 0:39 / {valid_data}-cold-mirror rw,noatime - 9p drvfs rw\n"
+        f"47 22 0:40 / {valid_data}/manifests/ephemeral_tmpfs rw,noatime - tmpfs tmpfs rw\n"
+        # Non-native nested / redirected mounts.
+        f"48 22 0:39 / {mnt_manifests_data}/manifests rw,noatime - 9p drvfs rw\n"
+        f"49 22 0:39 / {source_docker_mnt}/docker rw,noatime - 9p drvfs rw\n"
+        f"50 22 0:39 / {mnt_ui_data}/manifests/paper_farm_ui rw,noatime - 9p drvfs rw\n"
+        f"51 22 0:41 / {mnt_cifs_data}/manifests/custom_nested_cifs "
+        "rw,noatime - cifs //nas/share rw\n"
+        f"52 22 0:39 / {mnt_dagster_state}/dagster_home rw,noatime - 9p drvfs rw\n",
+        encoding="utf-8",
+    )
+
+    base_env = {
+        "PATH": f"{shim_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(valid_home),
+        "TIER0_REPO_ROOT": str(source_ext4),
+        "TIER0_STATE_ROOT": str(valid_state),
+        "TIER0_DATA_ROOT": str(valid_data),
+        "TIER0_MOUNTINFO_PATH": str(mountinfo_path),
+    }
+
+    def _run_just(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            [just_exe, "--no-dotenv", *args],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # (a) Valid ext4 passes exit 0 across docker-up, docker-restart, ibkr-up, and prod-sync dry-run.
+    for compose_args in (["docker-up"], ["docker-restart", "dagster-webserver"], ["ibkr-up"]):
+        docker_log.unlink(missing_ok=True)
+        ok_proc = _run_just(compose_args, base_env)
+        assert ok_proc.returncode == 0, f"{compose_args}: {ok_proc.stdout}\n{ok_proc.stderr}"
+        assert docker_log.is_file() and f"DOCKER_OK:{valid_data}" in docker_log.read_text("utf-8")
+
+    ok_sync = _run_just(["prod-sync", str(source_ext4), "dry-run"], base_env)
+    assert ok_sync.returncode == 0, ok_sync.stdout + ok_sync.stderr
+    assert "PROD_SYNC_DRY_RUN_OK=1" in ok_sync.stdout
+    assert _git(source_ext4, "rev-parse", "HEAD") == sha_a
+    assert not (valid_state / "prod_sync_last_applied_sha").exists()
+
+    # (b)-(e) Redirected / nested non-native mounts reject exit 1 across compose & prod-sync.
+    rejected_controls: tuple[tuple[str, Path, dict[str, str], bool], ...] = (
+        (
+            "b_redirected_manifests_symlink",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(sym_manifests_data)},
+            False,
+        ),
+        (
+            "b_redirected_manifests_mount",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(mnt_manifests_data)},
+            True,
+        ),
+        (
+            "c_redirected_source_docker_symlink",
+            source_docker_sym,
+            {**base_env, "TIER0_REPO_ROOT": str(source_docker_sym)},
+            True,
+        ),
+        (
+            "c_redirected_source_docker_mount",
+            source_docker_mnt,
+            {**base_env, "TIER0_REPO_ROOT": str(source_docker_mnt)},
+            True,
+        ),
+        (
+            "d_nested_paper_farm_ui_9p_mount",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(mnt_ui_data)},
+            True,
+        ),
+        (
+            "d_nested_paper_farm_ui_symlink",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(sym_ui_data)},
+            True,
+        ),
+        (
+            "d_nested_arbitrary_cifs_mount",
+            source_ext4,
+            {**base_env, "TIER0_DATA_ROOT": str(mnt_cifs_data)},
+            True,
+        ),
+        (
+            "e_redirected_dagster_home_symlink",
+            source_ext4,
+            {**base_env, "TIER0_STATE_ROOT": str(sym_dagster_state)},
+            False,
+        ),
+        (
+            "e_redirected_dagster_home_mount",
+            source_ext4,
+            {**base_env, "TIER0_STATE_ROOT": str(mnt_dagster_state)},
+            False,
+        ),
+    )
+
+    for label, sync_repo, bad_env, check_ibkr in rejected_controls:
+        compose_targets: list[list[str]] = [
+            ["docker-up"],
+            ["docker-restart", "dagster-webserver"],
+        ]
+        if check_ibkr:
+            compose_targets.append(["ibkr-up"])
+        for recipe_args in compose_targets:
+            docker_log.unlink(missing_ok=True)
+            bad_proc = _run_just(recipe_args, bad_env)
+            assert bad_proc.returncode == 1, f"{recipe_args} accepted {label}: {bad_proc.stderr}"
+            assert "FAIL-CLOSED" in bad_proc.stderr, f"{recipe_args} {label}: {bad_proc.stderr}"
+            assert not docker_log.exists(), f"{recipe_args} invoked docker for {label}"
+
+        for mode in ("dry-run", "apply"):
+            bad_sync = _run_just(["prod-sync", str(sync_repo), mode], bad_env)
+            assert bad_sync.returncode == 1, f"prod-sync {mode} accepted {label}: {bad_sync.stderr}"
+            assert "PROD_SYNC_DRY_RUN_OK=1" not in bad_sync.stdout
+            assert "FAIL-CLOSED" in bad_sync.stderr, f"prod-sync {mode} {label}: {bad_sync.stderr}"
+            assert _git(sync_repo, "rev-parse", "HEAD") == sha_a
+            state_dir = Path(bad_env["TIER0_STATE_ROOT"])
+            assert not (state_dir / "prod_sync_last_applied_sha").exists()
+        if sync_repo in (source_docker_sym, source_docker_mnt):
+            # Confirm git fetch never ran on rejected source/docker repos.
+            assert _git(sync_repo, "rev-parse", "origin/main") == sha_a

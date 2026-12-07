@@ -158,11 +158,8 @@ tv_pine_ci() {
 }
 
 tv_watchlist_payload() {
-  local payload="${TIER0_PACK_DIR}/tv_watchlist_sync_payload.json"
-  if [[ ! -f "$payload" ]]; then
-    tv_tickets "${1:-ALPACA}" >/dev/null
-  fi
-  cat "$payload"
+  printf "%s\n" "Use the display publisher's private watchlist and sync payload with their matching receipts." >&2
+  return 1
 }
 
 tv_sync_pine() {
@@ -213,7 +210,7 @@ _tv_copy_named_watchlist() {
 }
 
 tv_copy_watchlist() {
-  _tv_copy_named_watchlist "tier0_sota_tv_watchlists_live.txt" "watchlist" "$@"
+  tv_watchlist_payload "$@"
 }
 
 tv_copy_landscape_watchlist() {
@@ -950,7 +947,7 @@ tv_land() {
   printf '[TV-LAND] 3-Click TradingView Landing Checklist (display-only, qty=1, semi_auto_confirmed=false):\n'
   printf '  1. Pine Editor Ctrl+V -> Save (tier0_omni_sota_24x5.pine is on clipboard; NOT the watchlist path)\n'
   printf '  2. tv_copy_regime -> Macro pane (tier0_market_regime.pine into Pane 1)\n'
-  printf '  3. tv_copy_watchlist -> copies Windows Z:\\... path -> Watchlist ... Import list... -> Ctrl+V -> Open\n'
+  printf '  3. Obtain the private governed display pair and verify both receipts before import.\n'
   printf '  4. Optional: tv_copy_strategy | tv_copy_darkpool | tv_presets | tv_handles | tv_ingest_clip | tv_stage | tv_confirm_paper <alert_id> --dry-run\n'
 }
 

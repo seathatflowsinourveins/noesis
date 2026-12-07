@@ -1,0 +1,62 @@
+{
+  "schema_version": "tier0.tv-bridge-audit-status.v1",
+  "ok": true,
+  "read_only": true,
+  "broker_calls": 0,
+  "paper_only": true,
+  "live_execution_enabled": false,
+  "observed_at_utc": "2026-12-01T15:02:00.000000+00:00",
+  "source_class": "ORIGINAL_SYNTHETIC",
+  "unavailable_reason": null,
+  "store_present": true,
+  "store_location": "PACK_DIR",
+  "second_store_present": false,
+  "parquet_snapshot_present": false,
+  "tables_present": {
+    "tv_staged_presets": true,
+    "tv_staged_preset_contracts": true
+  },
+  "column_count": 30,
+  "rows_total": 13,
+  "rows_by_status": {
+    "ACTIVE_STAGED": 12,
+    "EXECUTED_ARCHIVED": 0,
+    "LEGACY_PRUNED": 0,
+    "EXPIRED_SESSION": 0,
+    "unset": 0,
+    "other": 1
+  },
+  "rows_by_source": {
+    "tv_bridge": 12,
+    "tv_bridge_prune": 0,
+    "mcp_minimal": 0,
+    "scanner_tickets": 0,
+    "scanner_early_ignition": 0,
+    "unset": 0,
+    "other": 1
+  },
+  "rows_by_input_form": {
+    "tv_alert_v1": 1,
+    "minimal": 4,
+    "unset": 0,
+    "other": 3
+  },
+  "rows_without_contract": 5,
+  "contract_schema_versions": {
+    "tier0.staged-preset-contract.v1": 5,
+    "unset": 0,
+    "other": 3
+  },
+  "staged_at_utc_min": "2026-12-01T15:00:40.000000+00:00",
+  "staged_at_utc_max": "2026-12-01T15:00:49.500000+00:00",
+  "staged_at_utc_unusable": 11,
+  "contracts_updated_at_utc_max": "2026-12-01T15:01:30.000000+00:00",
+  "invariant_violations": {
+    "semi_auto_confirmed_not_false": 0,
+    "qty_not_one": 0
+  },
+  "release_identity": "86dedbe534f616da5f9aeabb2d9feef311e8cf026a1da6f6c18439d84063eb11",
+  "release_identity_reason": null,
+  "receipt_status": "UNAVAILABLE",
+  "receipt_status_reason": "NO_RECEIPT_SOURCE"
+}

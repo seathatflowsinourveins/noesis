@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -17,12 +18,14 @@ import duckdb
 import polars as pl
 import pytest
 from alpaca.common.exceptions import APIError
+from alpaca.data.enums import DataFeed
 from alpaca.trading.enums import OrderClass
 from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
 
+from tier0_sota import engine
 from tier0_sota.live import (
     ALPACA_LANE_PROFILES,
     DEFAULT_PIN_SYMBOLS,
@@ -70,6 +73,43 @@ from tier0_sota.live.scanner import (
     build_live_lane_preset_bundle,
 )
 from tier0_sota.risk import MAX_STOP_LOSS_PCT
+
+# Legitimate pre-cutover OVERNIGHT BOATS instant: Thu 2026-12-03 22:00 ET.
+_PRE_CUTOVER_OVERNIGHT_BOATS_UTC = datetime(2026, 12, 4, 3, 0, 0, tzinfo=UTC)
+
+
+def _utc_ns(moment: datetime) -> int:
+    utc = moment.astimezone(UTC)
+    return (
+        int((utc - datetime(1970, 1, 1, tzinfo=UTC)).total_seconds()) * 1_000_000_000
+        + utc.microsecond * 1_000
+    )
+
+
+class _AnchoredDateTimeMeta(type):
+    def __instancecheck__(cls, obj: object) -> bool:
+        return isinstance(obj, datetime)
+
+
+def _anchor_execution_clock(monkeypatch: pytest.MonkeyPatch, fixed_now: datetime) -> None:
+    """Anchor ``execution`` wall-clock reads to ``fixed_now`` without stubbing feed selection."""
+    utc_now = fixed_now.astimezone(UTC)
+    fixed_ns = _utc_ns(utc_now)
+    fixed_s = utc_now.timestamp()
+
+    class _AnchoredDateTime(datetime, metaclass=_AnchoredDateTimeMeta):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return utc_now.astimezone(tz) if tz is not None else utc_now.replace(tzinfo=None)
+
+    clock = SimpleNamespace(
+        time_ns=lambda: fixed_ns,
+        time=lambda: fixed_s,
+        monotonic=time.monotonic,
+        sleep=time.sleep,
+    )
+    monkeypatch.setattr(execution, "time", clock)
+    monkeypatch.setattr(execution, "datetime", _AnchoredDateTime)
 
 
 def _make_bar(open_px: float, close_px: float, vol: float) -> SimpleNamespace:
@@ -1184,7 +1224,9 @@ def test_sync_broker_fills_idempotent_with_sip_quotes_and_29col_duckdb(tmp_path:
 
 
 def test_overnight_rejects_symbol_without_overnight_tradable(tmp_path: Path, monkeypatch) -> None:
+    fixed_now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
     stop = threading.Event()
+    asset_lookups: list[str] = []
 
     class Broker(_FakeTradingClient):
         def __init__(self) -> None:
@@ -1209,6 +1251,7 @@ def test_overnight_rejects_symbol_without_overnight_tradable(tmp_path: Path, mon
             return []
 
         def get_asset(self, symbol):
+            asset_lookups.append(symbol)
             return SimpleNamespace(tradable=True, attributes=[])
 
     brokers = {acct: Broker() for acct in ALPACA_LANE_PROFILES}
@@ -1228,9 +1271,7 @@ def test_overnight_rejects_symbol_without_overnight_tradable(tmp_path: Path, mon
             assert self.subscribed.wait(15)
             if self.feed.value == "boats":
                 asyncio.run(
-                    self.callback(
-                        SimpleNamespace(symbol="NVDA", price=100, timestamp=datetime.now(UTC))
-                    )
+                    self.callback(SimpleNamespace(symbol="NVDA", price=100, timestamp=fixed_now))
                 )
                 stop.set()
             assert stop.wait(15)
@@ -1238,7 +1279,7 @@ def test_overnight_rejects_symbol_without_overnight_tradable(tmp_path: Path, mon
         def stop(self) -> None:
             stop.set()
 
-    now = datetime.now(UTC).isoformat()
+    now = fixed_now.isoformat()
     (tmp_path / "live_whole_market_movers_manifest.json").write_text(
         json.dumps(
             {
@@ -1268,8 +1309,9 @@ def test_overnight_rejects_symbol_without_overnight_tradable(tmp_path: Path, mon
         "from_env",
         lambda: SimpleNamespace(data_client=SimpleNamespace()),
     )
-    monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _: "OVERNIGHT")
+    _anchor_execution_clock(monkeypatch, fixed_now)
     execution.run_execution(tmp_path, stop=stop)
+    assert "NVDA" in asset_lookups
     assert all(len(b.orders) == 0 for b in brokers.values())
 
 
@@ -2183,6 +2225,7 @@ def test_inverse_hedge_soxs_sqqq_carries_prior_close_and_borrow_rate_through_exe
     assert routed[0]["account"] == "ALPACA_PA3"
 
     # 2. Verify full execution.run_execution path preserves SOXS prior_close & annual_borrow_rate.
+    fixed_now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
     exec_dir = tmp_path / "exec_inv"
     exec_dir.mkdir()
     stop = threading.Event()
@@ -2226,11 +2269,7 @@ def test_inverse_hedge_soxs_sqqq_carries_prior_close_and_borrow_rate_through_exe
 
     class _Quotes:
         def get_stock_latest_quote(self, request):
-            return {
-                "SOXS": SimpleNamespace(
-                    bid_price=57.10, ask_price=57.18, timestamp=datetime.now(UTC)
-                )
-            }
+            return {"SOXS": SimpleNamespace(bid_price=57.10, ask_price=57.18, timestamp=fixed_now)}
 
     class _Stream:
         def __init__(self, *args, feed) -> None:
@@ -2246,9 +2285,7 @@ def test_inverse_hedge_soxs_sqqq_carries_prior_close_and_borrow_rate_through_exe
             assert self.subscribed.wait(15)
             if self.feed.value == "boats":
                 asyncio.run(
-                    self.callback(
-                        SimpleNamespace(symbol="SOXS", price=57.15, timestamp=datetime.now(UTC))
-                    )
+                    self.callback(SimpleNamespace(symbol="SOXS", price=57.15, timestamp=fixed_now))
                 )
                 stop.set()
             assert stop.wait(15)
@@ -2256,7 +2293,7 @@ def test_inverse_hedge_soxs_sqqq_carries_prior_close_and_borrow_rate_through_exe
         def stop(self) -> None:
             stop.set()
 
-    now = datetime.now(UTC).isoformat()
+    now = fixed_now.isoformat()
     (exec_dir / "live_whole_market_movers_manifest.json").write_text(
         json.dumps(
             {
@@ -2288,7 +2325,7 @@ def test_inverse_hedge_soxs_sqqq_carries_prior_close_and_borrow_rate_through_exe
     monkeypatch.setattr(
         execution.ExtremeMoverScanner, "from_env", lambda: SimpleNamespace(data_client=_Quotes())
     )
-    monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _: "OVERNIGHT")
+    _anchor_execution_clock(monkeypatch, fixed_now)
     execution.run_execution(exec_dir, stop=stop)
 
     assert len(brokers["ALPACA_PA3"].orders) == 1
@@ -2770,7 +2807,7 @@ def test_confirmed_tv_preset_paper_multi_situation_24x5_and_fail_closed(
         side="BUY",
         session="RTH",
         trigger_price=100.0,
-        stop_price=98.0,
+        stop_price=98.10,
         natr_pct=0.035,
         trailing_schedule="wide_natr_adaptive",
         order_type="STOP_MARKET",
@@ -2928,7 +2965,7 @@ def test_confirmed_tv_preset_paper_multi_situation_24x5_and_fail_closed(
         side="BUY",
         session="RTH",
         trigger_price=100.0,
-        stop_price=98.0,
+        stop_price=98.10,
         natr_pct=0.035,
         trailing_schedule="wide_natr_adaptive",
         order_type="STOP_MARKET",
@@ -3383,27 +3420,35 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     pack_dir = manifests_dir / "tv_sota_pack"
     pack_dir.mkdir(parents=True, exist_ok=True)
 
-    (manifests_dir / "paper_farm_live_performance_manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "tier0.paper-farm-live-performance.v1",
-                "paper_only": True,
-                "live_execution_enabled": False,
-                "summary": {"combined_equity_usd": 500_000.0},
-                "per_lane": {"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
-                "tv_half_auto": {
-                    "active_session": "OVERNIGHT",
-                    "tickets_count": 2,
-                    "ready_tickets_count": 1,
-                    "standby_presets_count": 4,
-                    "staged_presets_total": 3,
-                    "duckdb_audit_rows": 12,
-                    "unusual_vol_count": 3,
-                    "darkpool_hits_count": 2,
-                    "darkpool_trf_covered_count": 5,
-                },
-            }
-        ),
+    import hashlib
+
+    from tier0_sota.live.performance import compute_paper_farm_performance_payload_sha256
+
+    perf_doc: dict[str, Any] = {
+        "schema_version": "tier0.paper-farm-live-performance.v1",
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "summary": {"combined_equity_usd": 500_000.0},
+        "per_lane": {"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        "tv_half_auto": {
+            "active_session": "OVERNIGHT",
+            "tickets_count": 2,
+            "ready_tickets_count": 1,
+            "standby_presets_count": 4,
+            "staged_presets_total": 3,
+            "duckdb_audit_rows": 12,
+            "unusual_vol_count": 3,
+            "darkpool_hits_count": 2,
+            "darkpool_trf_covered_count": 5,
+        },
+    }
+    perf_doc["payload_sha256"] = compute_paper_farm_performance_payload_sha256(perf_doc)
+    perf_path = manifests_dir / "paper_farm_live_performance_manifest.json"
+    perf_path.write_text(json.dumps(perf_doc), encoding="utf-8")
+    perf_sha = hashlib.sha256(perf_path.read_bytes()).hexdigest()
+    (manifests_dir / "paper_farm_live_performance_manifest.json.sha256").write_text(
+        f"{perf_sha}  {perf_path.name}\n",
         encoding="utf-8",
     )
     (manifests_dir / "paper_farm_execution_status.json").write_text(
@@ -3466,6 +3511,11 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     assert len(asset_names) == 14
     snap = paper_farm_performance_snapshot()
     assert isinstance(snap, dict)
+    assert snap["present"] is True
+    assert snap["valid"] is True
+    assert snap["canonical_payload_integrity_verified"] is True
+    assert snap["raw_producer_witness_verified"] is True
+    assert snap["witness_status"] == "matched"
     tv_snap = snap["tv_half_auto"]
     assert isinstance(tv_snap, dict)
     assert tv_snap["darkpool_hits_count"] == 2
@@ -3506,6 +3556,7 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
             "symbol": "NVDA",
             "side": "BUY",
             "session": "OVERNIGHT",
+            "limit_collar_bps": 50,
             "darkpool_trf_ratio": 0.44,
             "vol_buildup_ratio": 2.3,
             "unusual_volume_buildup": True,
@@ -3954,7 +4005,20 @@ def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(
         with pytest.raises(ValueError):
             runner.main()
 
-    obs_clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
+    from requests import Request, Response, Session
+    from requests.adapters import HTTPAdapter
+    from requests.hooks import dispatch_hook
+
+    from tier0_sota.live.scanner import ObserverDeadlineHTTPAdapter
+
+    class _ObserveBroker(_FakeTradingClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self._session = Session()
+
+    obs_clients = {acct: _ObserveBroker() for acct in ALPACA_LANE_PROFILES}
+    no_outbound = mock.Mock(side_effect=AssertionError("Unexpected observer HTTP request"))
+    monkeypatch.setattr(HTTPAdapter, "send", no_outbound)
     monkeypatch.setattr(runner, "verify_paper_environment", lambda: None)
     monkeypatch.setattr(
         runner,
@@ -3992,6 +4056,20 @@ def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(
         ["runner", "--observe", "--manifest-dir", str(obs_dir), "--alpaca-rpm", "1000"],
     )
     runner.main()
+    for broker in obs_clients.values():
+        session = broker._session
+        adapter = session.get_adapter("https://fixture.invalid")
+        assert isinstance(adapter, ObserverDeadlineHTTPAdapter)
+        assert session.get_adapter("http://fixture.invalid") is adapter
+        assert adapter.cycle._check_response in session.hooks["response"]
+        response = Response()
+        response.status_code = 200
+        response.request = session.prepare_request(
+            Request("GET", "https://fixture.invalid/v2/account")
+        )
+        assert dispatch_hook("response", session.hooks, response) is response
+        session.close()
+    no_outbound.assert_not_called()
     obs_out = json.loads(capsys.readouterr().out)
     assert obs_out["combined_max_rpm"] == 6000
     assert obs_out["paper_only"] is True and obs_out["live_execution_enabled"] is False
@@ -4176,7 +4254,7 @@ def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(
         side="BUY",
         session="RTH",
         trigger_price=125.00,
-        stop_price=122.50,
+        stop_price=122.60,
         natr_pct=0.035,
         trailing_schedule="wide_natr_adaptive",
         order_type="STOP_MARKET",
@@ -5299,7 +5377,7 @@ def test_per_symbol_24x5_presets_zero_latency_tv_adoption_and_1000rpm_autorevers
         side="BUY",
         session="RTH",
         trigger_price=140.00,
-        stop_price=137.20,
+        stop_price=137.30,
         natr_pct=0.025,
         trailing_schedule="baseline",
         order_type="STOP_MARKET",
@@ -11494,3 +11572,334 @@ def test_wave12_p0_scanner_disarmer_and_tier3_monotonic_clamp() -> None:
     assert res_low["admitted"] is False
     assert res_low["decisive_setup_mode"] == "DISARMED_FALSE_ALARM"
     assert "SCORE_BELOW_65" in res_low["disarm_reasons"]
+
+
+@pytest.mark.parametrize(
+    ("label", "fixed_now", "expected_dark", "expected_feed", "wrong_feed"),
+    [
+        (
+            "pre_cutover_2026_12_03_2200_et",
+            datetime(2026, 12, 4, 3, 0, 0, tzinfo=UTC),
+            False,
+            DataFeed.BOATS,
+            DataFeed.SIP,
+        ),
+        (
+            "dark_window_2026_12_06_2000_et",
+            datetime(2026, 12, 7, 1, 0, 0, tzinfo=UTC),
+            True,
+            DataFeed.BOATS,
+            DataFeed.SIP,
+        ),
+        (
+            "dark_window_2026_12_06_2030_et",
+            datetime(2026, 12, 7, 1, 30, 0, tzinfo=UTC),
+            True,
+            DataFeed.BOATS,
+            DataFeed.SIP,
+        ),
+        (
+            "dark_window_2026_12_06_2059_et",
+            datetime(2026, 12, 7, 1, 59, 0, tzinfo=UTC),
+            True,
+            DataFeed.BOATS,
+            DataFeed.SIP,
+        ),
+        (
+            "post_cutover_sip_2026_12_06_2100_et",
+            datetime(2026, 12, 7, 2, 0, 0, tzinfo=UTC),
+            False,
+            DataFeed.SIP,
+            DataFeed.BOATS,
+        ),
+        (
+            "post_cutover_sip_2026_12_07_0100_et",
+            datetime(2026, 12, 7, 6, 0, 0, tzinfo=UTC),
+            False,
+            DataFeed.SIP,
+            DataFeed.BOATS,
+        ),
+    ],
+    ids=lambda val: val if isinstance(val, str) else None,
+)
+def test_run_execution_sip_23x5_cutover_feed_selection_regimes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    fixed_now: datetime,
+    expected_dark: bool,
+    expected_feed: DataFeed,
+    wrong_feed: DataFeed,
+) -> None:
+    """run_execution enforces real pre-cutover, dark-window BOATS, and post-cutover SIP 23x5."""
+    del label
+    ts_ns = _utc_ns(fixed_now)
+    assert engine.classify_us_equity_session_et(ts_ns) == "OVERNIGHT"
+    assert engine.is_sip_dark_boats_overnight_window_et(ts_ns) is expected_dark
+    assert execution.resolve_session_market_feed("OVERNIGHT", ts_ns) == expected_feed
+
+    exec_dir = tmp_path / "exec_regime"
+    exec_dir.mkdir()
+    stop = threading.Event()
+    wrong_delivered = threading.Event()
+
+    class _OvernightBroker(_FakeTradingClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.identity = uuid4()
+
+        def get_account(self):
+            return SimpleNamespace(
+                id=self.identity,
+                status=SimpleNamespace(value="ACTIVE"),
+                account_blocked=False,
+                trading_blocked=False,
+                trade_suspended_by_user=False,
+                equity="100000",
+                last_equity="100000",
+            )
+
+        def get_all_positions(self):
+            return []
+
+        def get_orders(self, request):
+            return []
+
+        def get_asset(self, symbol):
+            return SimpleNamespace(tradable=True, attributes=["overnight_tradable"])
+
+        def get_order_by_id(self, order_id, *args):
+            return SimpleNamespace(
+                id=order_id,
+                legs=[],
+                status=SimpleNamespace(value="new"),
+                filled_qty="0",
+                filled_avg_price=None,
+            )
+
+    brokers = {acct: _OvernightBroker() for acct in ALPACA_LANE_PROFILES}
+    farm = PaperFarmCoordinator(exec_dir, alpaca_clients=brokers)
+
+    class _RecordingQuotes:
+        def __init__(self) -> None:
+            self.requested_feeds: list[DataFeed] = []
+
+        def get_stock_latest_quote(self, request):
+            self.requested_feeds.append(request.feed)
+            return {"SOXS": SimpleNamespace(bid_price=57.10, ask_price=57.18, timestamp=fixed_now)}
+
+    quotes = _RecordingQuotes()
+
+    class _RegimeStream:
+        def __init__(self, *args, feed: DataFeed) -> None:
+            self.feed = feed
+            self.subscribed = threading.Event()
+            self.callback: Any = None
+
+        def subscribe_trades(self, callback, *symbols) -> None:
+            self.callback = callback
+            if "SOXS" in symbols:
+                self.subscribed.set()
+
+        def run(self) -> None:
+            assert self.subscribed.wait(15)
+            if stop.is_set():
+                return
+            if self.feed == wrong_feed:
+                asyncio.run(
+                    self.callback(SimpleNamespace(symbol="SOXS", price=57.15, timestamp=fixed_now))
+                )
+                assert brokers["ALPACA_PA3"].orders == []
+                assert quotes.requested_feeds == []
+                wrong_delivered.set()
+            elif self.feed == expected_feed:
+                assert wrong_delivered.wait(15)
+                if not stop.is_set():
+                    asyncio.run(
+                        self.callback(
+                            SimpleNamespace(symbol="SOXS", price=57.15, timestamp=fixed_now)
+                        )
+                    )
+                    stop.set()
+            assert stop.wait(15)
+
+        def stop(self) -> None:
+            stop.set()
+            wrong_delivered.set()
+            self.subscribed.set()
+
+    now_iso = fixed_now.isoformat()
+    (exec_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_iso,
+                "macro_regime": {"regime": -1},
+                "entries": [
+                    {
+                        "symbol": "SOXS",
+                        "extreme_mover_eligible": True,
+                        "side": "BUY",
+                        "session": "OVERNIGHT",
+                        **MOVER_ADMISSION_EVIDENCE,
+                        "bar_close_utc": now_iso,
+                        "natr_pct": 0.024,
+                        "rvol_normalized": 3.5,
+                        "last_price": 57.15,
+                        "prior_close": 52.20,
+                        "annual_borrow_rate": INVERSE_ETF_ANNUAL_EXPENSE_RATES["SOXS"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _: farm)
+    monkeypatch.setattr(execution, "StockDataStream", _RegimeStream)
+    monkeypatch.setattr(
+        execution.ExtremeMoverScanner, "from_env", lambda: SimpleNamespace(data_client=quotes)
+    )
+    _anchor_execution_clock(monkeypatch, fixed_now)
+    execution.run_execution(exec_dir, stop=stop)
+
+    assert len(brokers["ALPACA_PA3"].orders) == 1
+    assert quotes.requested_feeds == [expected_feed]
+    status_doc = json.loads(
+        (exec_dir / "paper_farm_execution_status.json").read_text(encoding="utf-8")
+    )
+    assert status_doc["active_session"] == "OVERNIGHT"
+    assert list(status_doc["last_trade_utc"]) == [expected_feed.value]
+
+
+@pytest.mark.parametrize(
+    ("label", "fixed_now"),
+    [
+        ("sunday_2026_12_06_0015_et", datetime(2026, 12, 6, 5, 15, 0, tzinfo=UTC)),
+        ("sunday_2026_12_06_1959_et", datetime(2026, 12, 7, 0, 59, 0, tzinfo=UTC)),
+    ],
+    ids=lambda val: val if isinstance(val, str) else None,
+)
+def test_run_execution_sip_23x5_sunday_closed_windows_block_both_feeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str, fixed_now: datetime
+) -> None:
+    """Actual Sunday CLOSED windows on 2026-12-06 reject both BOATS and SIP prints."""
+    del label
+    ts_ns = _utc_ns(fixed_now)
+    assert engine.classify_us_equity_session_et(ts_ns) == "CLOSED"
+    assert engine.is_sip_dark_boats_overnight_window_et(ts_ns) is False
+
+    exec_dir = tmp_path / "exec_closed"
+    exec_dir.mkdir()
+    stop = threading.Event()
+    delivered_lock = threading.Lock()
+    delivered_feeds: set[DataFeed] = set()
+
+    class _ClosedBroker(_FakeTradingClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.identity = uuid4()
+
+        def get_account(self):
+            return SimpleNamespace(
+                id=self.identity,
+                status=SimpleNamespace(value="ACTIVE"),
+                account_blocked=False,
+                trading_blocked=False,
+                trade_suspended_by_user=False,
+                equity="100000",
+                last_equity="100000",
+            )
+
+        def get_all_positions(self):
+            return []
+
+        def get_orders(self, request):
+            return []
+
+        def get_asset(self, symbol):
+            return SimpleNamespace(tradable=True, attributes=["overnight_tradable"])
+
+    brokers = {acct: _ClosedBroker() for acct in ALPACA_LANE_PROFILES}
+    farm = PaperFarmCoordinator(exec_dir, alpaca_clients=brokers)
+
+    class _RecordingQuotes:
+        def __init__(self) -> None:
+            self.requested_feeds: list[DataFeed] = []
+
+        def get_stock_latest_quote(self, request):
+            self.requested_feeds.append(request.feed)
+            return {"SOXS": SimpleNamespace(bid_price=57.10, ask_price=57.18, timestamp=fixed_now)}
+
+    quotes = _RecordingQuotes()
+
+    class _ClosedStream:
+        def __init__(self, *args, feed: DataFeed) -> None:
+            self.feed = feed
+            self.subscribed = threading.Event()
+            self.callback: Any = None
+
+        def subscribe_trades(self, callback, *symbols) -> None:
+            self.callback = callback
+            if "SPY" in symbols:
+                self.subscribed.set()
+
+        def run(self) -> None:
+            assert self.subscribed.wait(15)
+            if not stop.is_set():
+                asyncio.run(
+                    self.callback(SimpleNamespace(symbol="SOXS", price=57.15, timestamp=fixed_now))
+                )
+                with delivered_lock:
+                    delivered_feeds.add(self.feed)
+                    if delivered_feeds == {DataFeed.BOATS, DataFeed.SIP}:
+                        stop.set()
+            assert stop.wait(15)
+
+        def stop(self) -> None:
+            stop.set()
+            self.subscribed.set()
+
+    now_iso = fixed_now.isoformat()
+    (exec_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_iso,
+                "macro_regime": {"regime": -1},
+                "entries": [
+                    {
+                        "symbol": "SOXS",
+                        "extreme_mover_eligible": True,
+                        "side": "BUY",
+                        "session": "OVERNIGHT",
+                        **MOVER_ADMISSION_EVIDENCE,
+                        "bar_close_utc": now_iso,
+                        "natr_pct": 0.024,
+                        "rvol_normalized": 3.5,
+                        "last_price": 57.15,
+                        "prior_close": 52.20,
+                        "annual_borrow_rate": INVERSE_ETF_ANNUAL_EXPENSE_RATES["SOXS"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _: farm)
+    monkeypatch.setattr(execution, "StockDataStream", _ClosedStream)
+    monkeypatch.setattr(
+        execution.ExtremeMoverScanner, "from_env", lambda: SimpleNamespace(data_client=quotes)
+    )
+    _anchor_execution_clock(monkeypatch, fixed_now)
+    execution.run_execution(exec_dir, stop=stop)
+
+    assert delivered_feeds == {DataFeed.BOATS, DataFeed.SIP}
+    assert all(len(b.orders) == 0 for b in brokers.values())
+    assert quotes.requested_feeds == []
+    status_doc = json.loads(
+        (exec_dir / "paper_farm_execution_status.json").read_text(encoding="utf-8")
+    )
+    assert status_doc["active_session"] == "CLOSED"
+    assert status_doc["last_trade_utc"] == {}

@@ -1,0 +1,7 @@
+Read the state as of its stated cutoff. Use only minutes attributable to the named fictional issuer that were available by that cutoff. If the record is missing, late, contradictory, from another issuer, or only a news claim, choose cannot_tell. Choose yes for an approval and no for an explicit rejection.
+
+Question and ordered options
+{{question}}
+
+State
+{{state}}

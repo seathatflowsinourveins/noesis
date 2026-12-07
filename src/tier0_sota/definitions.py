@@ -152,7 +152,7 @@ def _evaluate_upstream_watch_triggers(*, today_utc: date | None = None) -> dict[
 
 
 def _resolve_data_root() -> Path:
-    default_root = r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data"
+    default_root = r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data")
     return Path(os.environ.get("TIER0_DATA_ROOT", "").strip() or default_root)
 
 
@@ -260,30 +260,247 @@ def _summarize_tv_half_auto(
     }
 
 
+_DEFAULT_PAPER_PERF_MAX_AGE_SECONDS = 900.0
+_MAX_PAPER_PERF_FUTURE_SKEW_SECONDS = 60.0
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _paper_perf_max_age_seconds() -> float:
+    raw = os.environ.get("TIER0_PAPER_PERF_MAX_AGE_SECONDS", "").strip()
+    if not raw:
+        return _DEFAULT_PAPER_PERF_MAX_AGE_SECONDS
+    try:
+        val = float(raw)
+    except ValueError:
+        return 0.0
+    if not (val >= 0.0) or val == float("inf"):
+        return 0.0
+    return val
+
+
+def _parse_utc_iso_timestamp(raw: object) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _read_companion_sha256(witness_path: Path) -> tuple[bool, str | None]:
+    if not witness_path.exists() and not witness_path.is_symlink():
+        return False, None
+    if not witness_path.is_file():
+        return True, None
+    try:
+        first_token = witness_path.read_text(encoding="utf-8").strip().split()[0].lower()
+    except (OSError, IndexError, UnicodeDecodeError):
+        return True, None
+    return True, first_token if _SHA256_HEX_RE.fullmatch(first_token) else None
+
+
 @asset
 def paper_farm_performance_snapshot() -> dict[str, object]:
     """Read fail-closed Paper Farm performance manifest without touching live brokers."""
+    from tier0_sota.live.performance import (
+        PAPER_FARM_PERFORMANCE_DIGEST_FIELD,
+        PAPER_FARM_PERFORMANCE_SCHEMA_VERSION,
+        compute_paper_farm_performance_payload_sha256,
+    )
+
     manifests_dir = _resolve_data_root() / "manifests"
     manifest_path = manifests_dir / "paper_farm_live_performance_manifest.json"
     if not manifest_path.is_file():
-        return {"present": False, "paper_only": True, "live_execution_enabled": False}
-    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    summary = payload.get("summary") or {}
-    per_lane = payload.get("per_lane") or {}
-    combined_equity_usd = (
-        summary.get("combined_equity_usd", payload.get("combined_equity_usd"))
-        if isinstance(summary, dict)
-        else payload.get("combined_equity_usd")
+        return {
+            "present": False,
+            "valid": False,
+            "status": "missing",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": None,
+            "content_sha256": None,
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
+        }
+    try:
+        raw_bytes = manifest_path.read_bytes()
+    except OSError:
+        return {
+            "present": False,
+            "valid": False,
+            "status": "missing",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": None,
+            "content_sha256": None,
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
+        }
+    content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {
+            "present": False,
+            "valid": False,
+            "status": "invalid_json",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": None,
+            "content_sha256": content_sha256,
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
+        }
+    if not isinstance(payload, dict) or len(payload) == 0:
+        return {
+            "present": False,
+            "valid": False,
+            "status": "empty",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": None,
+            "content_sha256": content_sha256,
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
+        }
+
+    raw_ts = payload.get("generated_at_utc")
+    ts_str = raw_ts.strip() if isinstance(raw_ts, str) and raw_ts.strip() else None
+
+    schema_ver = payload.get("schema_version")
+    summary = payload.get("summary")
+    per_lane = payload.get("per_lane")
+    if (
+        schema_ver != PAPER_FARM_PERFORMANCE_SCHEMA_VERSION
+        or not isinstance(summary, dict)
+        or not isinstance(per_lane, dict)
+        or payload.get("paper_only") is not True
+        or payload.get("live_execution_enabled") is not False
+    ):
+        return {
+            "present": False,
+            "valid": False,
+            "status": "legacy",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": ts_str,
+            "content_sha256": content_sha256,
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
+        }
+
+    parsed_ts = _parse_utc_iso_timestamp(ts_str)
+    max_age_s = _paper_perf_max_age_seconds()
+    if parsed_ts is None:
+        return {
+            "present": False,
+            "valid": False,
+            "status": "stale",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": ts_str,
+            "content_sha256": content_sha256,
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
+        }
+    age_seconds = (datetime.now(UTC) - parsed_ts).total_seconds()
+    if age_seconds > max_age_s or age_seconds < -_MAX_PAPER_PERF_FUTURE_SKEW_SECONDS:
+        return {
+            "present": False,
+            "valid": False,
+            "status": "stale",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": ts_str,
+            "content_sha256": content_sha256,
+            "age_seconds": round(age_seconds, 3),
+            "canonical_payload_integrity_verified": False,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
+        }
+
+    stored_payload_sha = payload.get(PAPER_FARM_PERFORMANCE_DIGEST_FIELD)
+    try:
+        computed_payload_sha = compute_paper_farm_performance_payload_sha256(payload)
+    except (TypeError, ValueError):
+        computed_payload_sha = ""
+    canonical_ok = (
+        isinstance(stored_payload_sha, str)
+        and bool(_SHA256_HEX_RE.fullmatch(stored_payload_sha.strip().lower()))
+        and stored_payload_sha.strip().lower() == computed_payload_sha
     )
-    accounts_count = (
-        len(per_lane)
-        if isinstance(per_lane, dict) and per_lane
-        else len(payload.get("accounts", {}))
+    witness_present, witness_sha = _read_companion_sha256(
+        manifest_path.with_name(f"{manifest_path.name}.sha256")
     )
+    expected_env_sha = os.environ.get("TIER0_PAPER_PERF_EXPECTED_SHA256", "").strip().lower()
+    env_witness_present = bool(expected_env_sha)
+
+    witness_status: Literal["matched", "mismatch", "missing"]
+    if not witness_present and not env_witness_present:
+        witness_status = "missing"
+    else:
+        companion_ok = (not witness_present) or (witness_sha == content_sha256)
+        env_ok = (not env_witness_present) or (
+            bool(_SHA256_HEX_RE.fullmatch(expected_env_sha)) and expected_env_sha == content_sha256
+        )
+        witness_status = "matched" if (companion_ok and env_ok) else "mismatch"
+    raw_witness_ok = witness_status == "matched"
+
+    if not canonical_ok or witness_status == "mismatch":
+        return {
+            "present": False,
+            "valid": False,
+            "status": "digest_mismatch",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": ts_str,
+            "content_sha256": content_sha256,
+            "canonical_payload_integrity_verified": canonical_ok,
+            "raw_producer_witness_verified": raw_witness_ok,
+            "witness_status": witness_status,
+        }
+
+    if witness_status == "missing":
+        return {
+            "present": False,
+            "valid": False,
+            "status": "missing_witness",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": ts_str,
+            "content_sha256": content_sha256,
+            "canonical_payload_integrity_verified": canonical_ok,
+            "raw_producer_witness_verified": False,
+            "witness_status": "missing",
+        }
+
+    combined_equity_usd = summary.get("combined_equity_usd", payload.get("combined_equity_usd"))
+    accounts_count = len(per_lane)
     return {
         "present": True,
-        "paper_only": bool(payload.get("paper_only", True)),
-        "live_execution_enabled": bool(payload.get("live_execution_enabled", False)),
+        "valid": True,
+        "status": "valid",
+        "schema_version": PAPER_FARM_PERFORMANCE_SCHEMA_VERSION,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "generated_at_utc": ts_str,
+        "content_sha256": content_sha256,
+        "payload_sha256": computed_payload_sha,
+        "canonical_payload_integrity_verified": True,
+        "raw_producer_witness_verified": True,
+        "witness_status": "matched",
         "combined_equity_usd": combined_equity_usd,
         "accounts_count": accounts_count,
         "tv_half_auto": _summarize_tv_half_auto(manifests_dir, payload),
@@ -1326,7 +1543,9 @@ def _dossier_verdict(dossier: dict[str, Any]) -> str | None:
 )
 def unified_sota_backtest_manifest() -> dict[str, object]:
     """Emit unified upstream-native pre-wall backtest manifest across Nautilus, QC LEAN & TV."""
-    from tier0_sota.discovery import DISCOVERY_WALL_ISO
+    from tier0_sota import provenance as prov
+    from tier0_sota import research as res
+    from tier0_sota.discovery import DISCOVERY_WALL_ISO, DISCOVERY_WALL_UTC_NS
     from tier0_sota.live.merit import CONVICTION_DOSSIER_FILE
 
     data_root = _resolve_data_root()
@@ -1376,19 +1595,121 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
     qc_report_path = tearsheet_dir / "qc_lean_prewall_report.html"
     qc_summary = (sota_native.get("engine_reports") or {}).get("quantconnect_lean") or {}
     risk_rep = risk_kernel_sha256_attestation()
-    risk_match = bool(isinstance(risk_rep, dict) and risk_rep.get("sha256_match") is True)
+    raw_measured_sha = risk_rep.get("sha256") if isinstance(risk_rep, dict) else None
+    if not isinstance(raw_measured_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", raw_measured_sha):
+        raise ValueError(
+            f"risk_kernel_sha256_attestation returned invalid sha256: {raw_measured_sha!r}"
+        )
+    measured_risk_sha = raw_measured_sha
+    risk_match = bool(
+        isinstance(risk_rep, dict)
+        and risk_rep.get("sha256_match") is True
+        and measured_risk_sha == EXPECTED_RISK_SHA256
+    )
 
     mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
-    payload: dict[str, Any] = _sanitize_no_home_leaks(
+    offline = os.environ.get("TIER0_DAGSTER_OFFLINE", "0").strip() == "1"
+    now_utc = datetime.now(UTC)
+    generated_at_ns = int(now_utc.timestamp() * 1_000_000_000)
+    fit_start_ns = int(datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC).timestamp()) * 1_000_000_000
+    fit_end_ns = (
+        int(datetime(2026, 10, 1, 23, 59, 59, tzinfo=UTC).timestamp()) * 1_000_000_000 + 999_999_999
+    )
+    holdout_start_ns = int(datetime(2026, 10, 2, 0, 0, 0, tzinfo=UTC).timestamp()) * 1_000_000_000
+    holdout_end_ns = int(DISCOVERY_WALL_UTC_NS)
+    git_commit, _ = prov.detect_git_provenance()
+    n_trials_cumulative = prov.read_trial_ledger_cumulative_k(
+        manifests_dir / prov.DEFAULT_TRIAL_LEDGER_FILENAME,
+        floor_k=0,
+    )
+    study_id_raw = sim_cov.get("compounding_run_id")
+    study_id = (
+        str(study_id_raw).strip()
+        if isinstance(study_id_raw, str) and study_id_raw.strip()
+        else "dagster_unified_sota_backtest"
+    )
+    dataset_digest = prov.compute_dataset_digest(
+        metadata={
+            "study_id": study_id,
+            "hypotheses": list(hypotheses.keys()),
+            "sim_cov_present": bool(sim_cov),
+            "tv_v4_present": bool(tv_v4),
+            "conviction_present": bool(conviction),
+            "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+        },
+        extra_parts=(prov.UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA,),
+    )
+    cost_table_sha256 = prov.CANONICAL_COST_TABLE_4BPS_SHA256
+    universe_sha256 = prov.compute_canonical_sha256(
         {
-            "schema_version": "tier0.unified-sota-backtest-manifest.v1",
-            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "hypotheses": sorted(hypotheses.keys()),
+            "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+        }
+    )
+    raw_payload: dict[str, Any] = _sanitize_no_home_leaks(
+        {
+            "schema_version": prov.UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA,
+            "study_id": study_id,
+            "git_commit": git_commit,
+            "risk_kernel_sha256": measured_risk_sha,
+            "prereg_sha256": None,
+            "dataset_digest": dataset_digest,
+            "catalog_snapshot_sha256": None,
+            "cost_table_sha256": cost_table_sha256,
+            "split_config": prov.SplitConfigV2.model_validate(
+                {
+                    "prewall_cutoff": DISCOVERY_WALL_ISO,
+                    "cpcv_n_folds": res.CPCV_N_FOLDS,
+                    "cpcv_n_test_folds": res.CPCV_N_TEST_FOLDS,
+                    "cpcv_oos_paths": 21,
+                    "cpcv_min_samples": res.cpcv_min_samples(),
+                    "tuning_window": "2024-01-01..2026-10-01",
+                    "holdout_window": "2026-10-02..2026-10-15",
+                }
+            ).model_dump(mode="json"),
+            "n_trials_cumulative": int(n_trials_cumulative),
+            "window": "FIT",
+            "synthetic": True,
+            "promotion_eligible": False,
+            "run_seq": 1,
+            "generated_at_ns": generated_at_ns,
+            "producer_id": "dagster:tier0_sota.definitions.unified_sota_backtest_manifest",
+            "universe_sha256": universe_sha256,
+            "universe_selected_at_ns": fit_end_ns,
+            "parent_manifest_sha256": None,
+            "fit_start_ns": fit_start_ns,
+            "fit_end_ns": fit_end_ns,
+            "holdout_start_ns": holdout_start_ns,
+            "holdout_end_ns": holdout_end_ns,
+            "wall_ns": holdout_end_ns,
+            "max_input_ts_ns": fit_end_ns,
+            "max_label_end_ns": fit_end_ns,
+            "mtf_asof_lag_ns": 60_000_000_000,
+            "holdout_rows_accessed": 0,
+            "post_wall_rows_accessed": 0,
+            "live_execution_enabled": False,
+            "offline_attestation": {
+                "mlflow_endpoint_contacted": False,
+                "xerj_endpoint_contacted": False,
+                "network_isolated": bool(offline),
+            },
+            "thresholds": prov.ManifestV2Thresholds.model_validate(
+                {
+                    "gate1_min_l1_fills": res.MIN_CPCV_SAMPLES,
+                    "cpcv_min_samples": res.cpcv_min_samples(),
+                    "hlz_t_hurdle": float(res.hlz_t_hurdle(max(1, n_trials_cumulative))),
+                }
+            ).model_dump(mode="json"),
+            "joint_spa": prov.JointSpaV2(
+                cost_1x=prov.JointSpaBlockV2(),
+                cost_2x=prov.JointSpaBlockV2(),
+            ).model_dump(mode="json", by_alias=True),
+            "legs": {},
+            "generated_at_utc": now_utc.isoformat(),
             "zero_custom_html_js": True,
             "zero_crypto": True,
             "paper_only": True,
-            "live_execution_enabled": False,
             "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
-            "risk_kernel_sha256": EXPECTED_RISK_SHA256,
             "risk_kernel_sha256_match": risk_match,
             "conviction_leverage_dossier": {
                 "present": bool(conviction),
@@ -1432,12 +1753,16 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
     )
 
     out_path = manifests_dir / "unified_sota_backtest_manifest.json"
-    _write_json_atomic(out_path, payload, sort_keys=False)  # retain numeric hypothesis order
+    # Validate fail-closed & seal manifest_sha256 atomically before emission; retain numeric order.
+    payload = prov.build_unified_sota_backtest_manifest_v2(
+        raw_payload,
+        output_path=out_path,
+        sort_keys=False,
+    )
 
     mlflow_logged = False
     mlflow_run_id: str | None = None
     mlflow_error: str | None = None
-    offline = os.environ.get("TIER0_DAGSTER_OFFLINE", "0").strip() == "1"
     if not offline:
         try:
             import mlflow
@@ -1448,13 +1773,14 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
                 mlflow_run_id = str(active_run.info.run_id)
                 mlflow.set_tags(
                     {
-                        "schema_version": "tier0.unified-sota-backtest-manifest.v1",
+                        "schema_version": prov.UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA,
                         "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
                         "zero_crypto": "true",
                         "zero_custom_html_js": "true",
                         "paper_only": "true",
                         "live_execution_enabled": "false",
-                        "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+                        "risk_kernel_sha256": measured_risk_sha,
+                        "manifest_sha256": str(payload["manifest_sha256"]),
                     }
                 )
                 emp_bt = (payload.get("nautilus_v2") or {}).get("empirical_backtest") or {}
@@ -1485,6 +1811,7 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
 
     return {
         "schema_version": payload["schema_version"],
+        "manifest_sha256": payload["manifest_sha256"],
         "manifest_path": str(out_path),
         "generated_at_utc": payload["generated_at_utc"],
         "risk_kernel_sha256_match": payload["risk_kernel_sha256_match"],

@@ -53,7 +53,9 @@ PRESERVED_PROVENANCE_KEYS = (
 
 def _default_data_root() -> Path:
     raw = os.environ.get("TIER0_DATA_ROOT", "").strip()
-    return Path(raw) if raw else Path("/mnt/z/sota-data")
+    if raw:
+        return Path(raw)
+    return Path(r"Z:\sota-data") if os.name == "nt" else Path.home() / "sota-data"
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:

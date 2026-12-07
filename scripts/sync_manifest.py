@@ -1358,8 +1358,131 @@ def compute_skills_lock_sha256(skills: list[dict[str, Any]]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+SKILL_DESCRIPTION_MAX_CHARS = 1024
+_ALLOWED_SKILL_ORIGINS = frozenset(
+    {
+        "UPSTREAM_VERBATIM",
+        "UPSTREAM_LOCAL_ADAPTATION",
+        "ORCA_BUILTIN",
+        "TIER0_GOVERNANCE_DIRECTIVE",
+    }
+)
+_ALLOWED_LOCAL_ADAPTATION_FIELDS = frozenset({"description", "name"})
+_SKILL_FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n(.*)", re.S)
+_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _parse_skill_frontmatter_and_body(skill_md: Path, name: str) -> tuple[dict[str, Any], str]:
+    """Parse YAML frontmatter and exact markdown body of a SKILL.md file."""
+    raw = skill_md.read_text(encoding="utf-8")
+    match = _SKILL_FRONTMATTER_RE.match(raw)
+    if match is None:
+        raise ValueError(f"Missing YAML frontmatter in SKILL.md for {name}")
+    try:
+        frontmatter = yaml.safe_load(match.group(1))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML frontmatter in SKILL.md for {name}: {exc}") from exc
+    if not isinstance(frontmatter, dict):
+        raise ValueError(f"Frontmatter must be a YAML mapping for {name}")
+    return frontmatter, match.group(2)
+
+
+def _validate_local_adaptation(
+    entry: dict[str, Any],
+    *,
+    name: str,
+    actual_skill_sha: str,
+    description_len: int,
+    body: str,
+) -> None:
+    """Validate truthful local-adaptation metadata without falsifying upstream provenance."""
+    origin = entry.get("origin")
+    adaptation = entry.get("local_adaptation")
+    if origin != "UPSTREAM_LOCAL_ADAPTATION":
+        if adaptation is not None:
+            raise ValueError(
+                "local_adaptation metadata is only permitted for "
+                f"UPSTREAM_LOCAL_ADAPTATION ({name})"
+            )
+        return
+
+    upstream_repo = entry.get("upstream_repo")
+    commit_sha = entry.get("commit_sha")
+    source_rel_path = entry.get("source_rel_path")
+    if (
+        not isinstance(upstream_repo, str)
+        or not upstream_repo.startswith(("https://", "http://"))
+        or not isinstance(commit_sha, str)
+        or not _HEX_COMMIT_SHA_RE.match(commit_sha)
+        or not isinstance(source_rel_path, str)
+        or not source_rel_path.strip()
+    ):
+        raise ValueError(f"UPSTREAM_LOCAL_ADAPTATION requires pinned upstream provenance ({name})")
+
+    if not isinstance(adaptation, dict):
+        raise ValueError(f"UPSTREAM_LOCAL_ADAPTATION requires local_adaptation object ({name})")
+    if adaptation.get("kind") != "frontmatter_only":
+        raise ValueError(f"Unsupported local_adaptation.kind {adaptation.get('kind')!r} for {name}")
+    if adaptation.get("body_preserved") is not True:
+        raise ValueError(f"local_adaptation.body_preserved must be true for {name}")
+
+    adapted_fields = adaptation.get("adapted_fields")
+    if (
+        not isinstance(adapted_fields, list)
+        or not adapted_fields
+        or not all(isinstance(f, str) for f in adapted_fields)
+        or len(set(adapted_fields)) != len(adapted_fields)
+        or not set(adapted_fields).issubset(_ALLOWED_LOCAL_ADAPTATION_FIELDS)
+    ):
+        raise ValueError(f"Invalid local_adaptation.adapted_fields for {name}: {adapted_fields!r}")
+
+    reason = adaptation.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError(f"local_adaptation.reason must be a non-empty string for {name}")
+
+    upstream_skill_sha = adaptation.get("upstream_skill_sha256")
+    if not isinstance(upstream_skill_sha, str) or not _HEX_SHA256_RE.match(upstream_skill_sha):
+        raise ValueError(f"Invalid local_adaptation.upstream_skill_sha256 for {name}")
+    if upstream_skill_sha == actual_skill_sha:
+        raise ValueError(
+            f"local_adaptation.upstream_skill_sha256 must differ from adapted skill_sha256 ({name})"
+        )
+
+    upstream_body_sha = adaptation.get("upstream_body_sha256")
+    if not isinstance(upstream_body_sha, str) or not _HEX_SHA256_RE.match(upstream_body_sha):
+        raise ValueError(f"Invalid local_adaptation.upstream_body_sha256 for {name}")
+    actual_body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    if actual_body_sha != upstream_body_sha:
+        raise ValueError(
+            f"local_adaptation body drift for {name}: {actual_body_sha} != {upstream_body_sha}"
+        )
+
+    if "description" in adapted_fields:
+        local_desc_chars = adaptation.get("local_description_chars")
+        upstream_desc_chars = adaptation.get("upstream_description_chars")
+        if (
+            isinstance(local_desc_chars, bool)
+            or not isinstance(local_desc_chars, int)
+            or local_desc_chars != description_len
+            or local_desc_chars > SKILL_DESCRIPTION_MAX_CHARS
+        ):
+            raise ValueError(
+                f"local_adaptation.local_description_chars mismatch for {name}: "
+                f"{local_desc_chars!r} != {description_len}"
+            )
+        if (
+            isinstance(upstream_desc_chars, bool)
+            or not isinstance(upstream_desc_chars, int)
+            or upstream_desc_chars <= 0
+        ):
+            raise ValueError(
+                f"local_adaptation.upstream_description_chars must be a positive int for {name}"
+            )
+
+
 def verify_skills_lock(repo_root: Path, skills_lock: dict[str, Any]) -> None:
-    """Verify skill_sha256, dir_sha256, and top-level lock_sha256 against .claude/skills."""
+    """Verify digests, frontmatter bounds, local-adaptation provenance, and lock_sha256."""
     skills = skills_lock.get("skills")
     if not isinstance(skills, list) or len(skills) != int(skills_lock.get("skills_count", -1)):
         raise ValueError("UPSTREAM_SKILLS_LOCK.json skills list length mismatch")
@@ -1367,6 +1490,9 @@ def verify_skills_lock(repo_root: Path, skills_lock: dict[str, Any]) -> None:
 
     def _verify_one(entry: dict[str, Any]) -> None:
         name = str(entry["skill"])
+        origin = entry.get("origin")
+        if origin not in _ALLOWED_SKILL_ORIGINS:
+            raise ValueError(f"Unsupported origin {origin!r} for locked skill: {name}")
         skill_dir = skills_dir / name
         if not skill_dir.is_dir():
             raise ValueError(f"Missing SKILL.md for locked skill: {name}")
@@ -1377,6 +1503,27 @@ def verify_skills_lock(repo_root: Path, skills_lock: dict[str, Any]) -> None:
             raise ValueError(f"skill_sha256 mismatch for {name}")
         if entry.get("dir_sha256") != actual_dir_sha:
             raise ValueError(f"dir_sha256 mismatch for {name}")
+
+        frontmatter, body = _parse_skill_frontmatter_and_body(skill_dir / "SKILL.md", name)
+        if frontmatter.get("name") != name:
+            raise ValueError(
+                f"SKILL.md frontmatter name mismatch for {name}: {frontmatter.get('name')!r}"
+            )
+        description = frontmatter.get("description")
+        if not isinstance(description, str) or not description.strip():
+            raise ValueError(f"Missing non-empty SKILL.md description for {name}")
+        if len(description) > SKILL_DESCRIPTION_MAX_CHARS:
+            raise ValueError(
+                f"SKILL.md description for {name} exceeds {SKILL_DESCRIPTION_MAX_CHARS} chars "
+                f"({len(description)})"
+            )
+        _validate_local_adaptation(
+            entry,
+            name=name,
+            actual_skill_sha=actual_skill_sha,
+            description_len=len(description),
+            body=body,
+        )
 
     workers = min(8, max(1, len(skills)))
     if workers == 1:
@@ -2567,7 +2714,7 @@ def build_llm_harness_manifest(
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\LIVE_HALF_AUTO_ORDER_TICKETS.md",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_order_presets.json",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\TV_ORDER_PRESET_CARDS.md",
-                "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_tv_watchlists_live.txt",
+                "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_tv_movers_first_live.txt",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\finos_tv_cockpit.json",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_compounding_manifest.json",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\staged_scan_presets.json",
@@ -2691,6 +2838,7 @@ def build_llm_harness_manifest(
             "gemini_context_file_names": list(gemini_cfg.get("context", {}).get("fileName", [])),
             "opencode_agents_md_discovery": "native",
             "agy_skills_config": ".agents/skills.json",
+            "agy_non_authoritative_companion_rule": ".agents/rules/project-charter.md",
             "orca_config": "orca.yaml",
             "philosophy_manifest": "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
             "architecture_manifest": "ARCHITECTURE_MANIFEST.json",
@@ -2743,8 +2891,7 @@ def build_llm_harness_manifest(
             "zero_self_invented_hooks": zero_hooks,
             "hooks_policy": (
                 "Preserve official user-scope upstream native hooks/plugins in $HOME "
-                "(Orca ~/.orca/agent-hooks/*, OMC oh-my-claude-sisyphus@5.8.9, "
-                "OMX oh-my-codex@0.22.29, OpenCode V2 orca-opencode-status.js, "
+                "(Orca ~/.orca/agent-hooks/*, OpenCode V2 orca-opencode-status.js, "
                 "Pi orca-agent-status.ts, AGY ~/.gemini/config/hooks.json) while keeping "
                 "superpowers disabled and zero custom repo runtime hooks."
             ),
@@ -2766,7 +2913,7 @@ def build_llm_harness_manifest(
             "superpowers_disabled": True,
             "clean_legacy_hooks_script": "scripts/grand_reset/clean_legacy_hooks.sh",
             "orca": {
-                "version": "1.4.285",
+                "version": "1.4.288",
                 "hook_root": "~/.orca/agent-hooks",
                 "claude_hooks_count": 16,
                 "codex_hooks_count": 9,
@@ -2774,20 +2921,6 @@ def build_llm_harness_manifest(
                 "antigravity_hooks_count": 5,
                 "opencode_plugin_path": "~/.config/opencode/plugins/orca-opencode-status.js",
                 "pi_extension_path": "~/.pi/agent/extensions/orca-agent-status.ts",
-            },
-            "omc": {
-                "package": "oh-my-claude-sisyphus",
-                "version": "5.8.9",
-                "plugin_id": "oh-my-claudecode@omc",
-                "scope": "user",
-                "repo_artifacts_banned": [".claude/CLAUDE.md", ".claude/rules", ".omc"],
-            },
-            "omx": {
-                "package": "oh-my-codex",
-                "version": "0.22.29",
-                "plugin_id": "oh-my-codex@oh-my-codex-local",
-                "scope": "user",
-                "repo_artifacts_banned": [".codex/hooks.json"],
             },
             "omp": {
                 "version": "19.3.0",
@@ -2818,7 +2951,7 @@ def build_llm_harness_manifest(
         "cross_session_messaging": {
             "tier1_cross_runtime": {
                 "runtime": "orca",
-                "version": "1.4.285",
+                "version": "1.4.288",
                 "endpoint": "127.0.0.1:6768",
                 "cli": "orca orchestration",
                 "primitives": [
@@ -2848,12 +2981,10 @@ def build_llm_harness_manifest(
                     "subagent_model": claude_cfg["env"]["CLAUDE_CODE_SUBAGENT_MODEL"],
                     "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
                     "teams_dir": "~/.claude/teams",
-                    "omc_team_cli": "omc team",
                 },
                 "codex": {
                     "version": "0.172.0",
                     "feature": "multi_agent_v2",
-                    "omx_team_cli": "omx team",
                 },
                 "antigravity": {
                     "mechanism": "/swarm",
@@ -2984,14 +3115,14 @@ def build_llm_harness_manifest(
                     "model": "claude-fable-5-2",
                     "ci_banked_fallback": "opus",
                     "effort": "xhigh",
-                    "framework": "oh-my-claudecode@5.8.9",
+                    "framework": "claude-code@2.1.333",
                 },
                 "codex": {
                     "model": "gpt-6.2-astra",
                     "effort": "xhigh",
                     "service_tier": codex_cfg["service_tier"],
                     "speed_opt_in": "per invocation",
-                    "framework": "oh-my-codex@0.22.29",
+                    "framework": "codex@0.172.0",
                 },
                 "opencode": {
                     "model": "omniroute/auto/best-coding",
@@ -3016,7 +3147,7 @@ def build_llm_harness_manifest(
                     "orchestrator_executor": "gemini-4-hydrogen (high)",
                 },
                 "orca": {
-                    "version": "1.4.285",
+                    "version": "1.4.288",
                     "wsl_serve_profile": "~/.config/orca",
                     "wsl_gui_retired": True,
                 },

@@ -771,14 +771,18 @@ def test_caddy_sse_flush_compose_digests_and_systemd_ops_hardening() -> None:
     guard_text = (
         REPO_ROOT / "docker" / "systemd" / "tier0-workstation-sota-guard.service"
     ).read_text(encoding="utf-8")
-    assert "/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh" in guard_text
-    assert "/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh --reconcile" in guard_text
+    assert "/usr/bin/bash scripts/preflight_resume.sh" in guard_text
+    assert "/usr/bin/bash scripts/preflight_resume.sh --reconcile" in guard_text
 
     loop_text = (REPO_ROOT / "docker" / "systemd" / "tier0-compounding-loop.service").read_text(
         encoding="utf-8"
     )
     assert "ExecStartPost=-" in loop_text
-    assert "scripts/build_persymbol_e2e_manifest.py --data-root /mnt/z/sota-data" in loop_text
+    expected_post_cmd = (
+        "scripts/build_persymbol_e2e_manifest.py "
+        '--data-root "$${TIER0_DATA_ROOT:-$$HOME/sota-data}"'
+    )
+    assert expected_post_cmd in loop_text
 
 
 def test_persymbol_manifest_hydrates_h114_and_append_only_indicator_profiles(

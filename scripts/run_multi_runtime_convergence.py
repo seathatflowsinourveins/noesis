@@ -61,7 +61,7 @@ FORBIDDEN_LIVE_PORTS: tuple[int, ...] = (4001, 7496, 8798, 8796)
 DEFAULT_PROC_NET_PATHS: tuple[Path, ...] = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
 _DEFAULT_DATA_ROOT = Path(
     os.environ.get("TIER0_DATA_ROOT", "").strip()
-    or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+    or (r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data"))
 )
 DEFAULT_OUTPUT_PATH = _DEFAULT_DATA_ROOT / "manifests" / "multi_runtime_convergence_status.json"
 FORBIDDEN_SECONDARY_ARTIFACTS: tuple[str, ...] = (
@@ -172,14 +172,9 @@ def _probe_user_scope_harnesses(
     """Check user-scope enhanced harnesses, skill counts & official Orca hooks (no secrets)."""
     home = home_dir or Path.home()
     return {
-        "omc": _probe_cli_version("omc"),
-        "omx": _probe_cli_version("omx"),
         "repo_skills_count": _count_skill_dirs(repo_root / ".claude" / "skills"),
         "user_claude_skills_count": _count_skill_dirs(home / ".claude" / "skills"),
         "user_codex_skills_count": _count_skill_dirs(home / ".codex" / "skills"),
-        "omx_plugin_cache_present": (
-            home / ".codex" / "plugins" / "cache" / "oh-my-codex-local"
-        ).is_dir(),
         "official_hook_artifacts_present": {
             "orca_agent_hooks_dir": (home / ".orca" / "agent-hooks").is_dir(),
             "opencode_orca_plugin": (
@@ -1124,7 +1119,149 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Emit full JSON report to stdout",
     )
+    parser.add_argument(
+        "--drain-preflight",
+        default="",
+        help="Run read-only Git open-handle drain preflight on the given repo/worktree path",
+    )
+    parser.add_argument(
+        "--drain-proc-root",
+        default="/proc",
+        help="Procfs root for --drain-preflight (default: /proc)",
+    )
+    parser.add_argument(
+        "--verify-narrow-mise-trust",
+        default="",
+        help="Verify that an existing canonical path satisfies narrow mise trust guardrails (RO)",
+    )
+    parser.add_argument(
+        "--verify-operational-data-root",
+        default="",
+        help="Verify that an active operational data root resolves to native ext4 (never 9p/drvfs)",
+    )
+    parser.add_argument(
+        "--prepare-r4-mirror-rsync",
+        nargs=2,
+        metavar=("SRC", "DST"),
+        default=None,
+        help="Validate and emit read-only Item 495 R4 ext4->9p rsync argv (never executes)",
+    )
+    parser.add_argument(
+        "--mirror-public",
+        action="store_true",
+        help="Use additive public R4 rsync flags (without --delete) for --prepare-r4-mirror-rsync",
+    )
+    parser.add_argument(
+        "--mountinfo-path",
+        default="",
+        help="Override /proc/self/mountinfo path for offline filesystem validation",
+    )
     args = parser.parse_args(argv)
+
+    eff_mountinfo = Path(
+        args.mountinfo_path
+        or os.environ.get("TIER0_MOUNTINFO_PATH", "").strip()
+        or "/proc/self/mountinfo"
+    )
+
+    if args.drain_preflight:
+        from tier0_sota.live.workflow_manifest import inspect_git_open_handles_readonly
+
+        drain_report = inspect_git_open_handles_readonly(
+            args.drain_preflight, proc_root=Path(args.drain_proc_root)
+        )
+        print(json.dumps(drain_report, indent=2, sort_keys=True))
+        return 0 if drain_report["drain_safe"] else 1
+
+    if args.verify_narrow_mise_trust:
+        from tier0_sota.live.workflow_manifest import (
+            validate_narrow_mise_trust_path,
+            verify_risk_kernel_sha256,
+        )
+
+        risk_sha = verify_risk_kernel_sha256()
+        ok, reason = validate_narrow_mise_trust_path(
+            args.verify_narrow_mise_trust,
+            require_exists=True,
+        )
+        print(
+            json.dumps(
+                {
+                    "ok": ok,
+                    "reason": reason,
+                    "target": args.verify_narrow_mise_trust,
+                    "require_exists": True,
+                    "risk_kernel_sha256": risk_sha,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0 if ok else 1
+
+    if args.verify_operational_data_root:
+        from tier0_sota.live.workflow_manifest import (
+            validate_operational_data_root_filesystem,
+            verify_risk_kernel_sha256,
+        )
+
+        risk_sha = verify_risk_kernel_sha256()
+        fs_report = validate_operational_data_root_filesystem(
+            args.verify_operational_data_root,
+            mountinfo_path=eff_mountinfo,
+        )
+        fs_report["risk_kernel_sha256"] = risk_sha
+        print(json.dumps(fs_report, indent=2, sort_keys=True))
+        return 0 if fs_report["ok"] else 1
+
+    if args.prepare_r4_mirror_rsync is not None:
+        from tier0_sota.live.workflow_manifest import (
+            build_ext4_to_9p_rsync_args,
+            validate_ext4_to_9p_rsync_flags,
+            verify_risk_kernel_sha256,
+        )
+
+        risk_sha = verify_risk_kernel_sha256()
+        src_arg, dst_arg = args.prepare_r4_mirror_rsync
+        mirrored = not args.mirror_public
+        try:
+            argv_out = build_ext4_to_9p_rsync_args(
+                src_arg,
+                dst_arg,
+                mirrored=mirrored,
+                verify_filesystems=True,
+                mountinfo_path=eff_mountinfo,
+            )
+            flags_ok, flag_errors = validate_ext4_to_9p_rsync_flags(
+                argv_out[1 : argv_out.index("--")],
+                mirrored=mirrored,
+            )
+            payload = {
+                "ok": flags_ok,
+                "read_only": True,
+                "executed": False,
+                "mirrored": mirrored,
+                "argv": argv_out,
+                "flag_errors": flag_errors,
+                "risk_kernel_sha256": risk_sha,
+            }
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return 0 if flags_ok else 1
+        except ValueError as exc:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "read_only": True,
+                        "executed": False,
+                        "error": str(exc),
+                        "risk_kernel_sha256": risk_sha,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 1
 
     out_path = Path(args.output) if args.output else None
     report = run_convergence_audit(

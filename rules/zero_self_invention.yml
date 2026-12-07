@@ -37,6 +37,11 @@ rule:
     - { kind: identifier, regex: '^(?:HTTPServer|ThreadingHTTPServer|BaseHTTPRequestHandler|SimpleHTTPRequestHandler|HTMLResponse)$' }
     - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:fastapi|starlette|flask|dash|gradio|nicegui|panel|bokeh|uvicorn|quart|sanic|tornado|http\.server)(?:\..*)?$', stopBy: end } }]
 files: [src/**/*.py, scripts/**/*.py]
+# Official OpenBB V5+ JSON/WS backend (:6900) and read-only FINOS terminal data router
+# packaged into src/tier0_sota/ (Item 631); zero HTMLResponse or custom dashboard HTML/JS.
+ignores:
+  - src/tier0_sota/openbb_backend/main.py
+  - src/tier0_sota/terminal/router.py
 ---
 id: no-raw-http-broker-polling
 language: python
@@ -48,6 +53,42 @@ rule:
     - { kind: import_from_statement, regex: '^from\s+(?:requests|httpx|aiohttp|ib_async)\b' }
     - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:requests|httpx|aiohttp|ib_async)(?:\..*)?$', stopBy: end } }]
 files: [src/**/*.py, scripts/**/*.py]
+ignores: [src/tier0_sota/live/scanner.py]
+---
+id: observer-sdk-transport-only
+language: python
+severity: error
+message: The scanner may only mount the Requests timeout adapter on official Alpaca read sessions.
+files: [src/tier0_sota/live/scanner.py]
+rule:
+  any:
+    - { kind: import_statement, regex: '\b(?:requests|httpx|aiohttp|ib_async)\b' }
+    - all:
+        - { kind: import_from_statement, regex: '^from\s+(?:requests|httpx|aiohttp|ib_async)\b' }
+        - not:
+            regex: '^from requests(?: import Response|\.adapters import HTTPAdapter|\.exceptions import RequestException, Timeout)$'
+    - all:
+        - { kind: call, regex: '(?:import_module|__import__)' }
+        - { has: { kind: string_content, regex: '^(?:requests|httpx|aiohttp|ib_async)(?:\..*)?$', stopBy: end } }
+    - all:
+        - kind: attribute
+        - any:
+            - { has: { field: attribute, regex: '^request$' } }
+            - regex: '(^|\.)(?:requests|httpx|aiohttp|_?session)\.(?:get|post|put|patch|delete|head|options)$'
+    - all:
+        - kind: attribute
+        - { has: { field: attribute, regex: '^send$' } }
+        - not:
+            all:
+              - pattern: super().send
+              - inside:
+                  kind: function_definition
+                  has: { field: name, regex: '^send$' }
+                  inside:
+                    kind: class_definition
+                    has: { field: name, regex: '^ObserverDeadlineHTTPAdapter$' }
+                    stopBy: end
+                  stopBy: end
 ---
 id: no-float-cast-in-risk
 language: python
@@ -172,6 +213,10 @@ rule:
     - { kind: import_from_statement, regex: '^from\s+(?:urllib\.request|http\.client|socket|websockets)\b|^from\s+urllib\s+import\s+.*\brequest\b|^from\s+http\s+import\s+.*\bclient\b' }
     - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:urllib\.request|http\.client|socket|websockets)(?:\..*)?$', stopBy: end } }]
 files: [src/tier0_sota/**/*.py]
+# Official OpenBB backend loopback portal-health probes moved from docker/openbb-backend/ (Item 631).
+ignores:
+  - src/tier0_sota/openbb_backend/main.py
+  - src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py
 ---
 id: no-polling-sleep-loop-in-src
 language: python

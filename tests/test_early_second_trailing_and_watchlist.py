@@ -21,6 +21,7 @@ import pytest
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
+from tests.tv_pack_fixtures import refresh_with_payload
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -719,7 +720,7 @@ def test_tv_watchlist_7_field_ranking_and_legacy_order_preservation(tmp_path: Pa
     movers_path.write_text(json.dumps(movers), encoding="utf-8")
     out_dir = tmp_path / "manifests" / "tv_sota_pack"
 
-    doc = tv_tix.refresh_tickets_from_paths(
+    doc, sync_payload = refresh_with_payload(
         movers_path=movers_path,
         out_dir=out_dir,
         venue="ALPACA",
@@ -743,10 +744,6 @@ def test_tv_watchlist_7_field_ranking_and_legacy_order_preservation(tmp_path: Pa
     sym_lines = [ln for ln in wl_txt.splitlines() if ln.strip() and not ln.startswith("###")]
     assert all(":" in ln for ln in sym_lines)
     assert wl_txt.index("NASDAQ:MRNA") < wl_txt.index("NASDAQ:SLGL")
-
-    sync_payload = json.loads(
-        (out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8")
-    )
     assert sync_payload["zero_cdp"] is True
     assert sync_payload["qty"] == 1
     assert sync_payload["semi_auto_confirmed"] is False
@@ -803,7 +800,7 @@ def test_submit_confirmed_tv_preset_and_mcp_surfacing(
         "session": "RTH",
         "order_type": "STOP_MARKET",
         "trigger_price": 150.0,
-        "stop_price": 147.0,
+        "stop_price": 147.10,
         "limit_collar_bps": 0.0,
         "trailing_schedule": "tight_near_lossless",
         "natr_pct": 0.015,

@@ -411,15 +411,102 @@ docker-up:
       [[ -r "$HOME/.profile" ]] || return 0
       sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
     }
-    ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
-    ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
-    ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
-    ts_host="${ts_host:-localhost}"
-    ts_short="${ts_short:-${ts_host%%.*}}"
-    ts_ip="${ts_ip:-127.0.0.1}"
-    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" \
-      TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
-      TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+    if [[ -f "scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
+      _ts_out="$(python3 scripts/resolve_tailnet_host.py --format lines)"
+      mapfile -t _ts_resolved <<<"$_ts_out"
+      ts_host="${_ts_resolved[0]}"
+      ts_short="${_ts_resolved[1]}"
+      ts_ip="${_ts_resolved[2]}"
+    else
+      ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+      ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+      ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+      ts_host="${ts_host:-localhost}"
+      ts_short="${ts_short:-${ts_host%%.*}}"
+      ts_ip="${ts_ip:-127.0.0.1}"
+    fi
+    validate_native_data_root() {
+      local label="$1"
+      local target="$2"
+      local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+      if [[ ! -r "$mountinfo" ]]; then
+        echo "FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
+        return 1
+      fi
+      local resolved
+      resolved="$(realpath -m -- "$target")"
+      local check_out check_status check_fs check_path
+      check_out="$(awk -v t="$resolved" '
+        function is_native(fs) {
+          return (fs == "ext4" || fs == "xfs" || fs == "btrfs" || fs == "tmpfs" || fs == "overlay")
+        }
+        BEGIN {
+          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          best_len = 0
+          best_fs = ""
+        }
+        {
+          sep = index($0, " - ")
+          if (sep == 0) next
+          split(substr($0, 1, sep - 1), lf, " ")
+          split(substr($0, sep + 3), rf, " ")
+          mp = lf[5]
+          gsub(/\\040/, " ", mp)
+          if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
+          fs = tolower(rf[1])
+          if (mp == "/" || t == mp || index(t, mp "/") == 1) {
+            if (length(mp) >= best_len) { best_len = length(mp); best_fs = fs }
+          }
+          if (t != "/" && index(mp, t "/") == 1) {
+            child_fs[mp] = fs
+          }
+        }
+        END {
+          if (!is_native(best_fs)) {
+            printf "ROOT\t%s\t%s\n", (best_fs == "" ? "unknown" : best_fs), t
+            exit 0
+          }
+          for (c in child_fs) {
+            if (!is_native(child_fs[c])) {
+              printf "CHILD\t%s\t%s\n", (child_fs[c] == "" ? "unknown" : child_fs[c]), c
+              exit 0
+            }
+          }
+          printf "OK\t%s\t%s\n", best_fs, t
+        }
+      ' "$mountinfo")"
+      IFS=$'\t' read -r check_status check_fs check_path <<< "$check_out"
+      case "$check_status" in
+        OK) return 0 ;;
+        CHILD)
+          echo "FAIL-CLOSED: active ${label} contains non-native child mount '${check_fs:-unknown}' at ${check_path:-$resolved} (under ${resolved})" >&2
+          return 1
+          ;;
+        *)
+          echo "FAIL-CLOSED: active ${label} must reside on native ext4, got '${check_fs:-unknown}' (${check_path:-$resolved})" >&2
+          return 1
+          ;;
+      esac
+    }
+    repo_root="${TIER0_REPO_ROOT:-$PWD}"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
+    validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
+    validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
+    if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
+      validate_native_data_root "COMPOSE_DOCKER_DIR" "${PWD}/docker"
+    fi
+    validate_native_data_root "TIER0_STATE_ROOT" "$state_root"
+    for state_sub in dagster_home mlflow mlflow-assistant inspect-logs zensical-site zensical-cache xerj-data; do
+      validate_native_data_root "TIER0_STATE_ROOT/${state_sub}" "${state_root}/${state_sub}"
+    done
+    validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
+    for data_sub in manifests manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
+      validate_native_data_root "TIER0_DATA_ROOT/${data_sub}" "${data_root}/${data_sub}"
+    done
+    TIER0_REPO_ROOT="$repo_root" \
+      TIER0_DATA_ROOT="$data_root" \
+      TIER0_STATE_ROOT="$state_root" \
       TIER0_TAILSCALE_HOST="$ts_host" \
       TIER0_TAILSCALE_SHORT="$ts_short" \
       TIER0_TAILSCALE_IP="$ts_ip" \
@@ -432,12 +519,12 @@ docker-up:
 
 # Start L14 profile-gated Prometheus Alertmanager (:9093) for 24/5 alert routing (-p docker --profile alerting)
 alerting-up:
-    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d alertmanager'" } else { "TIER0_REPO_ROOT=\"${TIER0_REPO_ROOT:-$PWD}\" TIER0_DATA_ROOT=\"${TIER0_DATA_ROOT:-/mnt/z/sota-data}\" TIER0_STATE_ROOT=\"${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}\" docker compose -p docker -f docker/compose.sota.yml --profile alerting up -d alertmanager" } }}
+    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d alertmanager'" } else { "TIER0_REPO_ROOT=\"${TIER0_REPO_ROOT:-$PWD}\" TIER0_DATA_ROOT=\"${TIER0_DATA_ROOT:-$HOME/sota-data}\" TIER0_STATE_ROOT=\"${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}\" docker compose -p docker -f docker/compose.sota.yml --profile alerting up -d alertmanager" } }}
 
 # Stop hosted SOTA research stack (-p docker across all profiles)
 [unix]
 docker-down:
-    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" docker compose -p docker -f docker/compose.sota.yml --profile '*' down
+    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" docker compose -p docker -f docker/compose.sota.yml --profile '*' down
 
 # Stop hosted SOTA research stack (-p docker across all profiles)
 [windows]
@@ -447,7 +534,7 @@ docker-down:
 # Build custom Docker images for SOTA research stack via Buildx Bake
 [unix]
 docker-build *args:
-    COMPOSE_BAKE=true TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" docker compose -p docker -f docker/compose.sota.yml build {{args}}
+    COMPOSE_BAKE=true TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" docker compose -p docker -f docker/compose.sota.yml build {{args}}
 
 # Build custom Docker images for SOTA research stack via Buildx Bake
 [windows]
@@ -569,15 +656,102 @@ docker-restart svc:
       [[ -r "$HOME/.profile" ]] || return 0
       sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
     }
-    ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
-    ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
-    ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
-    ts_host="${ts_host:-localhost}"
-    ts_short="${ts_short:-${ts_host%%.*}}"
-    ts_ip="${ts_ip:-127.0.0.1}"
-    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" \
-      TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
-      TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+    if [[ -f "scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
+      _ts_out="$(python3 scripts/resolve_tailnet_host.py --format lines)"
+      mapfile -t _ts_resolved <<<"$_ts_out"
+      ts_host="${_ts_resolved[0]}"
+      ts_short="${_ts_resolved[1]}"
+      ts_ip="${_ts_resolved[2]}"
+    else
+      ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+      ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+      ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+      ts_host="${ts_host:-localhost}"
+      ts_short="${ts_short:-${ts_host%%.*}}"
+      ts_ip="${ts_ip:-127.0.0.1}"
+    fi
+    validate_native_data_root() {
+      local label="$1"
+      local target="$2"
+      local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+      if [[ ! -r "$mountinfo" ]]; then
+        echo "FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
+        return 1
+      fi
+      local resolved
+      resolved="$(realpath -m -- "$target")"
+      local check_out check_status check_fs check_path
+      check_out="$(awk -v t="$resolved" '
+        function is_native(fs) {
+          return (fs == "ext4" || fs == "xfs" || fs == "btrfs" || fs == "tmpfs" || fs == "overlay")
+        }
+        BEGIN {
+          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          best_len = 0
+          best_fs = ""
+        }
+        {
+          sep = index($0, " - ")
+          if (sep == 0) next
+          split(substr($0, 1, sep - 1), lf, " ")
+          split(substr($0, sep + 3), rf, " ")
+          mp = lf[5]
+          gsub(/\\040/, " ", mp)
+          if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
+          fs = tolower(rf[1])
+          if (mp == "/" || t == mp || index(t, mp "/") == 1) {
+            if (length(mp) >= best_len) { best_len = length(mp); best_fs = fs }
+          }
+          if (t != "/" && index(mp, t "/") == 1) {
+            child_fs[mp] = fs
+          }
+        }
+        END {
+          if (!is_native(best_fs)) {
+            printf "ROOT\t%s\t%s\n", (best_fs == "" ? "unknown" : best_fs), t
+            exit 0
+          }
+          for (c in child_fs) {
+            if (!is_native(child_fs[c])) {
+              printf "CHILD\t%s\t%s\n", (child_fs[c] == "" ? "unknown" : child_fs[c]), c
+              exit 0
+            }
+          }
+          printf "OK\t%s\t%s\n", best_fs, t
+        }
+      ' "$mountinfo")"
+      IFS=$'\t' read -r check_status check_fs check_path <<< "$check_out"
+      case "$check_status" in
+        OK) return 0 ;;
+        CHILD)
+          echo "FAIL-CLOSED: active ${label} contains non-native child mount '${check_fs:-unknown}' at ${check_path:-$resolved} (under ${resolved})" >&2
+          return 1
+          ;;
+        *)
+          echo "FAIL-CLOSED: active ${label} must reside on native ext4, got '${check_fs:-unknown}' (${check_path:-$resolved})" >&2
+          return 1
+          ;;
+      esac
+    }
+    repo_root="${TIER0_REPO_ROOT:-$PWD}"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
+    validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
+    validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
+    if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
+      validate_native_data_root "COMPOSE_DOCKER_DIR" "${PWD}/docker"
+    fi
+    validate_native_data_root "TIER0_STATE_ROOT" "$state_root"
+    for state_sub in dagster_home mlflow mlflow-assistant inspect-logs zensical-site zensical-cache xerj-data; do
+      validate_native_data_root "TIER0_STATE_ROOT/${state_sub}" "${state_root}/${state_sub}"
+    done
+    validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
+    for data_sub in manifests manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks; do
+      validate_native_data_root "TIER0_DATA_ROOT/${data_sub}" "${data_root}/${data_sub}"
+    done
+    TIER0_REPO_ROOT="$repo_root" \
+      TIER0_DATA_ROOT="$data_root" \
+      TIER0_STATE_ROOT="$state_root" \
       TIER0_TAILSCALE_HOST="$ts_host" \
       TIER0_TAILSCALE_SHORT="$ts_short" \
       TIER0_TAILSCALE_IP="$ts_ip" \
@@ -598,7 +772,108 @@ ibkr-up:
       echo "ibkr-up FAIL: forbidden live IBKR or CDP port listening (4001/7496/8798/8796/9223)" >&2
       exit 1
     fi
-    if ! docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60; then
+    validate_native_data_root() {
+      local label="$1"
+      local target="$2"
+      local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+      if [[ ! -r "$mountinfo" ]]; then
+        echo "ibkr-up FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
+        return 1
+      fi
+      local resolved
+      resolved="$(realpath -m -- "$target")"
+      local check_out check_status check_fs check_path
+      check_out="$(awk -v t="$resolved" '
+        function is_native(fs) {
+          return (fs == "ext4" || fs == "xfs" || fs == "btrfs" || fs == "tmpfs" || fs == "overlay")
+        }
+        BEGIN {
+          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          best_len = 0
+          best_fs = ""
+        }
+        {
+          sep = index($0, " - ")
+          if (sep == 0) next
+          split(substr($0, 1, sep - 1), lf, " ")
+          split(substr($0, sep + 3), rf, " ")
+          mp = lf[5]
+          gsub(/\\040/, " ", mp)
+          if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
+          fs = tolower(rf[1])
+          if (mp == "/" || t == mp || index(t, mp "/") == 1) {
+            if (length(mp) >= best_len) { best_len = length(mp); best_fs = fs }
+          }
+          if (t != "/" && index(mp, t "/") == 1) {
+            child_fs[mp] = fs
+          }
+        }
+        END {
+          if (!is_native(best_fs)) {
+            printf "ROOT\t%s\t%s\n", (best_fs == "" ? "unknown" : best_fs), t
+            exit 0
+          }
+          for (c in child_fs) {
+            if (!is_native(child_fs[c])) {
+              printf "CHILD\t%s\t%s\n", (child_fs[c] == "" ? "unknown" : child_fs[c]), c
+              exit 0
+            }
+          }
+          printf "OK\t%s\t%s\n", best_fs, t
+        }
+      ' "$mountinfo")"
+      IFS=$'\t' read -r check_status check_fs check_path <<< "$check_out"
+      case "$check_status" in
+        OK) return 0 ;;
+        CHILD)
+          echo "ibkr-up FAIL-CLOSED: active ${label} contains non-native child mount '${check_fs:-unknown}' at ${check_path:-$resolved} (under ${resolved})" >&2
+          return 1
+          ;;
+        *)
+          echo "ibkr-up FAIL-CLOSED: active ${label} must reside on native ext4, got '${check_fs:-unknown}' (${check_path:-$resolved})" >&2
+          return 1
+          ;;
+      esac
+    }
+    repo_root="${TIER0_REPO_ROOT:-$PWD}"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    data_root="$(realpath -m -- "$data_root")"
+    validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
+    validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
+    if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
+      validate_native_data_root "COMPOSE_DOCKER_DIR" "${PWD}/docker"
+    fi
+    validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
+    validate_native_data_root "TIER0_DATA_ROOT/ib-gateway-paper" "${data_root}/ib-gateway-paper"
+    validate_native_data_root "TIER0_DATA_ROOT/manifests/paper_farm_ui" "${data_root}/manifests/paper_farm_ui"
+    ibkr_env_file="${IBKR_PAPER_ENV_FILE:-${data_root}/ib-gateway-paper.env}"
+    ibkr_tws_userid="${TWS_USERID:-}"
+    ibkr_tws_password="${TWS_PASSWORD:-}"
+    if [[ ( -e "$ibkr_env_file" || -L "$ibkr_env_file" ) && ! -f "$ibkr_env_file" ]]; then
+      echo "ibkr credential file FAIL: ${ibkr_env_file} exists but is not a regular file" >&2
+      exit 1
+    fi
+    if [[ -f "$ibkr_env_file" ]]; then
+      while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+        raw_line="${raw_line%$'\r'}"
+        [[ -z "${raw_line//[[:space:]]/}" || "$raw_line" == \#* ]] && continue
+        if [[ "$raw_line" != *=* ]]; then
+          echo "ibkr credential file FAIL: malformed line (expected KEY=value) in ${ibkr_env_file}" >&2
+          exit 1
+        fi
+        k="${raw_line%%=*}"
+        v="${raw_line#*=}"
+        case "$k" in
+          TWS_USERID) ibkr_tws_userid="$v" ;;
+          TWS_PASSWORD) ibkr_tws_password="$v" ;;
+          *)
+            echo "ibkr credential file FAIL: only TWS_USERID and TWS_PASSWORD are permitted (rejected key: ${k})" >&2
+            exit 1
+            ;;
+        esac
+      done < "$ibkr_env_file"
+    fi
+    if ! TIER0_DATA_ROOT="$data_root" TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60; then
       novnc_url="http://127.0.0.1:6080/vnc.html?autoconnect=true"
       ibkr_state="$(docker inspect -f '{{ "{{.State.Status}}" }}' ibkr-paper 2>/dev/null || echo "missing")"
       if [[ "$ibkr_state" == "running" ]]; then
@@ -648,16 +923,33 @@ ibkr-ps:
 ibkr-ps:
     wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just ibkr-ps'; exit $LASTEXITCODE
 
-# Start off-repo FINOS Workspace (-p workspace-local)
+# Start off-repo FINOS Workspace (-p workspace-local) with Tailscale host/CORS overlay
 [unix]
 finos-up:
     #!/usr/bin/env bash
     set -euo pipefail
     finos_dir="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/finos-workspace/local"
     [[ -f "${finos_dir}/compose.yaml" ]] || { echo "finos-up FAIL: missing ${finos_dir}/compose.yaml" >&2; exit 1; }
+    if [[ -f "${PWD}/docker/finos/compose.tailnet.yml" ]]; then
+      repo_root="$PWD"
+    else
+      repo_root="${TIER0_REPO_ROOT:-$PWD}"
+    fi
+    ts_host="${TIER0_TAILSCALE_HOST:-localhost}"
+    finos_cors='["http://localhost:3000","http://localhost:1420","http://127.0.0.1:3000","http://127.0.0.1:1420"]'
+    if [[ -f "${repo_root}/scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
+      _ts_out="$(python3 "${repo_root}/scripts/resolve_tailnet_host.py" --format lines)"
+      mapfile -t _ts_resolved <<<"$_ts_out"
+      ts_host="${_ts_resolved[0]}"
+      finos_cors="${_ts_resolved[3]}"
+    fi
     finos_args=(-p workspace-local -f "${finos_dir}/compose.yaml")
     [[ -f "${finos_dir}/compose.loopback.yaml" ]] && finos_args+=(-f "${finos_dir}/compose.loopback.yaml")
-    docker compose "${finos_args[@]}" up -d --wait --wait-timeout 90
+    [[ -f "${repo_root}/docker/finos/compose.tailnet.yml" ]] && finos_args+=(-f "${repo_root}/docker/finos/compose.tailnet.yml")
+    TIER0_REPO_ROOT="$repo_root" \
+      TIER0_TAILSCALE_HOST="$ts_host" \
+      TIER0_FINOS_BACKEND_CORS_ORIGINS="$finos_cors" \
+      docker compose "${finos_args[@]}" up -d --wait --wait-timeout 90
 
 # Start off-repo FINOS Workspace (-p workspace-local)
 [windows]
@@ -691,6 +983,7 @@ docker-audit:
     docker buildx build --check -f docker/Dockerfile.research .
     docker buildx build --check -f docker/Dockerfile.sandbox .
     docker buildx build --check -f docker/Dockerfile.xerj .
+    docker buildx build --check -f docker/Dockerfile.ibkr-paper .
     if command -v trivy >/dev/null 2>&1; then
       trivy config --severity HIGH,CRITICAL --exit-code 1 docker/
     fi
@@ -811,25 +1104,103 @@ docker-proof tag="pr-proof": compose-config
     docker build -f docker/Dockerfile.research -t "tier0-sota-research:${tag}" .
     docker build -f docker/Dockerfile.sandbox -t "tier0-sota-aideml-sandbox:${tag}" .
     docker build -f docker/Dockerfile.xerj -t "tier0-sota-xerj:${tag}" .
-    echo "DOCKER_PROOF_OK=1 tag=${tag} images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj"
+    docker build -f docker/Dockerfile.ibkr-paper -t "tier0-sota-ibkr-paper:${tag}" .
+    echo "DOCKER_PROOF_OK=1 tag=${tag} images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj,tier0-sota-ibkr-paper"
 
 # Build custom Dockerfiles under disposable test tag (never :latest) + validate Compose configs (ADR-0032 container proof)
 [windows]
 docker-proof tag="pr-proof": compose-config
-    $ErrorActionPreference = 'Stop'; $tag = '{{tag}}'; if ([string]::IsNullOrWhiteSpace($tag) -or $tag -eq 'latest' -or $tag -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "docker-proof FAIL: tag must be a non-latest valid Docker tag (got: '$tag')" }; docker build -f docker/Dockerfile.research -t "tier0-sota-research:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.sandbox -t "tier0-sota-aideml-sandbox:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.xerj -t "tier0-sota-xerj:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Host "DOCKER_PROOF_OK=1 tag=$tag images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj"
+    $ErrorActionPreference = 'Stop'; $tag = '{{tag}}'; if ([string]::IsNullOrWhiteSpace($tag) -or $tag -eq 'latest' -or $tag -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "docker-proof FAIL: tag must be a non-latest valid Docker tag (got: '$tag')" }; docker build -f docker/Dockerfile.research -t "tier0-sota-research:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.sandbox -t "tier0-sota-aideml-sandbox:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.xerj -t "tier0-sota-xerj:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.ibkr-paper -t "tier0-sota-ibkr-paper:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Host "DOCKER_PROOF_OK=1 tag=$tag images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj,tier0-sota-ibkr-paper"
 
 # Safely fast-forward production checkout on main, verify risk.py SHA-256, sync lockfiles/services & run preflight
 [unix]
-prod-sync repo="/mnt/z/noesis" mode="apply":
+prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesis')) mode="apply":
     #!/usr/bin/env bash
     set -euo pipefail
     repo="{{repo}}"
+    repo="${repo:-${TIER0_REPO_ROOT:-$HOME/noesis}}"
     mode="{{mode}}"
     expected_risk_sha="ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
     if [[ "$mode" != "apply" && "$mode" != "dry-run" ]]; then
       echo "prod-sync FAIL: mode must be 'apply' or 'dry-run' (got: '${mode}')" >&2
       exit 2
     fi
+    validate_prod_sync_data_root() {
+      local label="$1"
+      local target="$2"
+      local mountinfo="${TIER0_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+      if [[ ! -r "$mountinfo" ]]; then
+        echo "prod-sync FAIL-CLOSED: mountinfo unreadable ($mountinfo)" >&2
+        return 1
+      fi
+      local resolved
+      resolved="$(realpath -m -- "$target")"
+      local check_out check_status check_fs check_path
+      check_out="$(awk -v t="$resolved" '
+        function is_native(fs) {
+          return (fs == "ext4" || fs == "xfs" || fs == "btrfs" || fs == "tmpfs" || fs == "overlay")
+        }
+        BEGIN {
+          if (t != "/" && substr(t, length(t), 1) == "/") t = substr(t, 1, length(t) - 1)
+          best_len = 0
+          best_fs = ""
+        }
+        {
+          sep = index($0, " - ")
+          if (sep == 0) next
+          split(substr($0, 1, sep - 1), lf, " ")
+          split(substr($0, sep + 3), rf, " ")
+          mp = lf[5]
+          gsub(/\\040/, " ", mp)
+          if (mp != "/" && substr(mp, length(mp), 1) == "/") mp = substr(mp, 1, length(mp) - 1)
+          fs = tolower(rf[1])
+          if (mp == "/" || t == mp || index(t, mp "/") == 1) {
+            if (length(mp) >= best_len) { best_len = length(mp); best_fs = fs }
+          }
+          if (t != "/" && index(mp, t "/") == 1) {
+            child_fs[mp] = fs
+          }
+        }
+        END {
+          if (!is_native(best_fs)) {
+            printf "ROOT\t%s\t%s\n", (best_fs == "" ? "unknown" : best_fs), t
+            exit 0
+          }
+          for (c in child_fs) {
+            if (!is_native(child_fs[c])) {
+              printf "CHILD\t%s\t%s\n", (child_fs[c] == "" ? "unknown" : child_fs[c]), c
+              exit 0
+            }
+          }
+          printf "OK\t%s\t%s\n", best_fs, t
+        }
+      ' "$mountinfo")"
+      IFS=$'\t' read -r check_status check_fs check_path <<< "$check_out"
+      case "$check_status" in
+        OK) return 0 ;;
+        CHILD)
+          echo "prod-sync FAIL-CLOSED: active ${label} contains non-native child mount '${check_fs:-unknown}' at ${check_path:-$resolved} (under ${resolved})" >&2
+          return 1
+          ;;
+        *)
+          echo "prod-sync FAIL-CLOSED: active ${label} must reside on native ext4, got '${check_fs:-unknown}' (${check_path:-$resolved})" >&2
+          return 1
+          ;;
+      esac
+    }
+    prod_data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    prod_data_root="$(realpath -m -- "$prod_data_root")"
+    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
+    validate_prod_sync_data_root "TIER0_REPO_ROOT" "$repo"
+    validate_prod_sync_data_root "TIER0_REPO_ROOT/docker" "${repo}/docker"
+    validate_prod_sync_data_root "TIER0_STATE_ROOT" "$state_root"
+    for prod_state_sub in dagster_home mlflow mlflow-assistant inspect-logs zensical-site zensical-cache xerj-data; do
+      validate_prod_sync_data_root "TIER0_STATE_ROOT/${prod_state_sub}" "${state_root}/${prod_state_sub}"
+    done
+    validate_prod_sync_data_root "TIER0_DATA_ROOT" "$prod_data_root"
+    for prod_data_sub in manifests manifests/paper_farm_ui prewall-lake nautilus-catalog duckdb live/manifests hosted-research-frameworks ib-gateway-paper; do
+      validate_prod_sync_data_root "TIER0_DATA_ROOT/${prod_data_sub}" "${prod_data_root}/${prod_data_sub}"
+    done
     ss_out="$(ss -lntH)"
     if printf '%s\n' "$ss_out" | grep -Eq ':(4001|7496|8798|8796|9223)\b'; then
       echo "prod-sync FAIL: forbidden live broker or CDP port is listening (4001/7496/8798/8796/9223)" >&2
@@ -860,7 +1231,6 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       echo "prod-sync FAIL: incoming origin/main risk.py SHA-256 mismatch (${incoming_risk_sha})" >&2
       exit 1
     fi
-    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
     last_applied_file="${state_root}/prod_sync_last_applied_sha"
     diff_base="$before"
     if [[ -r "$last_applied_file" ]]; then
@@ -905,21 +1275,29 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       [[ -r "$HOME/.profile" ]] || return 0
       sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
     }
-    ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
-    ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
-    ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
-    ts_host="${ts_host:-localhost}"
-    if [[ -z "$ts_short" ]]; then
-      ts_short="${ts_host%%.*}"
+    if [[ -f "$repo/scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
+      _ts_out="$(python3 "$repo/scripts/resolve_tailnet_host.py" --format lines)"
+      mapfile -t _ts_resolved <<<"$_ts_out"
+      ts_host="${_ts_resolved[0]}"
+      ts_short="${_ts_resolved[1]}"
+      ts_ip="${_ts_resolved[2]}"
+    else
+      ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+      ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+      ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+      ts_host="${ts_host:-localhost}"
+      if [[ -z "$ts_short" ]]; then
+        ts_short="${ts_host%%.*}"
+      fi
+      ts_ip="${ts_ip:-127.0.0.1}"
     fi
-    ts_ip="${ts_ip:-127.0.0.1}"
     compose_up_wait() {
       local max_attempts="${TIER0_PROD_SYNC_MAX_ATTEMPTS:-5}"
       local retry_sleep="${TIER0_PROD_SYNC_RETRY_SLEEP:-10}"
       local attempt=1
       while true; do
         if TIER0_REPO_ROOT="$repo" \
-           TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
+           TIER0_DATA_ROOT="$prod_data_root" \
            TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
            TIER0_TAILSCALE_HOST="$ts_host" \
            TIER0_TAILSCALE_SHORT="$ts_short" \
@@ -932,7 +1310,7 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
         fi
         if [[ "${1:-}" == "--force-recreate" && "$#" -ge 2 ]]; then
           TIER0_REPO_ROOT="$repo" \
-            TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
+            TIER0_DATA_ROOT="$prod_data_root" \
             TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
             TIER0_TAILSCALE_HOST="$ts_host" \
             TIER0_TAILSCALE_SHORT="$ts_short" \
@@ -953,7 +1331,7 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
     research_rebuilt=0
     if printf '%s\n' "$changed" | grep -Eq '^(pyproject\.toml|uv\.lock|docker/Dockerfile\.research)$'; then
       TIER0_REPO_ROOT="$repo" \
-        TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
+        TIER0_DATA_ROOT="$prod_data_root" \
         TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
         docker compose -p docker -f "$repo/docker/compose.sota.yml" build mlflow
       research_rebuilt=1
@@ -971,10 +1349,40 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
     if [[ "$research_rebuilt" -eq 1 ]] || printf '%s\n' "$changed" | grep -Eq '^docker/compose\.sota\.yml$'; then
       compose_up_wait
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/compose\.ibkr-paper\.yml$'; then
+    if printf '%s\n' "$changed" | grep -Eq '^docker/compose\.ibkr-paper\.yml$|^docker/Dockerfile\.ibkr-paper$'; then
+      ibkr_env_file="${IBKR_PAPER_ENV_FILE:-${prod_data_root}/ib-gateway-paper.env}"
+      ibkr_tws_userid="${TWS_USERID:-}"
+      ibkr_tws_password="${TWS_PASSWORD:-}"
+      if [[ ( -e "$ibkr_env_file" || -L "$ibkr_env_file" ) && ! -f "$ibkr_env_file" ]]; then
+        echo "ibkr credential file FAIL: ${ibkr_env_file} exists but is not a regular file" >&2
+        exit 1
+      fi
+      if [[ -f "$ibkr_env_file" ]]; then
+        while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+          raw_line="${raw_line%$'\r'}"
+          [[ -z "${raw_line//[[:space:]]/}" || "$raw_line" == \#* ]] && continue
+          if [[ "$raw_line" != *=* ]]; then
+            echo "ibkr credential file FAIL: malformed line (expected KEY=value) in ${ibkr_env_file}" >&2
+            exit 1
+          fi
+          k="${raw_line%%=*}"
+          v="${raw_line#*=}"
+          case "$k" in
+            TWS_USERID) ibkr_tws_userid="$v" ;;
+            TWS_PASSWORD) ibkr_tws_password="$v" ;;
+            *)
+              echo "ibkr credential file FAIL: only TWS_USERID and TWS_PASSWORD are permitted (rejected key: ${k})" >&2
+              exit 1
+              ;;
+          esac
+        done < "$ibkr_env_file"
+      fi
+      if printf '%s\n' "$changed" | grep -Eq '^docker/Dockerfile\.ibkr-paper$'; then
+        TIER0_DATA_ROOT="$prod_data_root" docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" build ibkr-paper
+      fi
       ibkr_attempt=1
       while true; do
-        if docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
+        if TIER0_DATA_ROOT="$prod_data_root" TWS_USERID="$ibkr_tws_userid" TWS_PASSWORD="$ibkr_tws_password" docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
           break
         fi
         if [[ "$ibkr_attempt" -ge 3 ]]; then
@@ -1084,10 +1492,14 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       fi
     done
     if [[ "${#tracked_units[@]}" -gt 0 ]] && command -v systemctl >/dev/null 2>&1; then
-      repo_real="$(realpath -m "$repo")"
+      repo_real="$(realpath -m -- "$repo")"
+      canonical_native_repo=""
+      if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+        canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"
+      fi
       origin_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
-      if [[ "$repo_real" != "/mnt/z/noesis" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
-        echo "prod-sync FAIL: refusing to sync /etc/systemd/system from non-canonical checkout (${repo_real}) or origin (${origin_url})" >&2
+      if [[ -z "$canonical_native_repo" || "$repo_real" != "$canonical_native_repo" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
+        echo "prod-sync FAIL: refusing to sync /etc/systemd/system from non-canonical checkout (${repo_real}; expected ${canonical_native_repo:-unset}) or origin (${origin_url})" >&2
         exit 1
       fi
       for unit in "${tracked_units[@]}"; do
@@ -1312,12 +1724,12 @@ eod-audit-wsl:
     gitleaks git --redact --config .gitleaks.toml --log-opts="-m --since=24.hours.ago HEAD" .
     zizmor --offline --persona=pedantic .github/workflows
 
-# Run read-only Noesis WSL2 remote & Orca v1.4.281 readiness doctor (11/11 checks, ADR-0034)
+# Run read-only Noesis WSL2 remote & Orca readiness doctor (11/11 checks, ADR-0034)
 [unix]
 orca-doctor *args:
     bash scripts/remote/noesis_remote_doctor.sh {{args}}
 
-# Run read-only Noesis WSL2 remote & Orca v1.4.281 readiness doctor via WSL2 Noesis-SOTA (11/11 checks, ADR-0034)
+# Run read-only Noesis WSL2 remote & Orca readiness doctor via WSL2 Noesis-SOTA (11/11 checks, ADR-0034)
 [windows]
 orca-doctor *args:
     wsl.exe -d Noesis-SOTA -- bash -lc 'cd /mnt/z/noesis && bash scripts/remote/noesis_remote_doctor.sh {{args}}'
@@ -2022,135 +2434,6 @@ sota-tracking-manifest *args:
     {{uv_run}} python scripts/build_sota_tracking_manifest.py @args
     exit $LASTEXITCODE
 
-# Launch a non-interactive oh-my-codex (OMX) worker pinned to canonical SOTA gpt-6.2-astra at normal speed (ADR-0033)
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-omx-exec prompt effort="high" *args:
-    prompt="$1"
-    effort="$2"
-    shift 2
-    case "$effort" in
-      low|medium|high|xhigh) ;;
-      *)
-        echo "omx-exec FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)" >&2
-        exit 2
-        ;;
-    esac
-    prev_flag=""
-    for arg in "$@"; do
-      case "$arg" in
-        --dangerously-bypass-approvals-and-sandbox|--madmax|--madmax-spark|--yolo|*danger-full-access*)
-          echo "omx-exec FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)" >&2
-          exit 2
-          ;;
-        -m|--model|--model=*)
-          echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
-          exit 2
-          ;;
-        -m*)
-          echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
-          exit 2
-          ;;
-      esac
-      if [[ "$prev_flag" == "-c" || "$prev_flag" == "--config" ]] && [[ "$arg" =~ ^model[[:space:]]*= ]]; then
-        echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
-        exit 2
-      fi
-      if [[ "$arg" =~ ^(-c|--config)=model[[:space:]]*= ]]; then
-        echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
-        exit 2
-      fi
-      prev_flag="$arg"
-    done
-    if ! command -v omx >/dev/null 2>&1; then
-      echo "omx-exec FAIL: omx CLI not found on PATH" >&2
-      exit 127
-    fi
-    if ! ss_out="$(ss -lntH 2>&1)"; then
-      echo "omx-exec FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
-      echo "omx-exec FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"; then
-      echo "omx-exec FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
-      exit 1
-    fi
-    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
-    sandbox_args=()
-    has_sandbox=0
-    for arg in "$@"; do
-      case "$arg" in
-        --sandbox|-s|-s*|--sandbox=*) has_sandbox=1 ;;
-      esac
-    done
-    if [[ "$has_sandbox" -eq 0 ]]; then
-      sandbox_args=(--sandbox workspace-write)
-    fi
-    exec omx exec -c 'model="gpt-6.2-astra"' -c 'service_tier="default"' --disable fast_mode --disable ultrafast_mode -c "model_reasoning_effort=\"${effort}\"" ${sandbox_args[@]+"${sandbox_args[@]}"} "$@" -- "$prompt"
-
-# Launch a non-interactive oh-my-codex (OMX) worker pinned to canonical SOTA gpt-6.2-astra at normal speed (ADR-0033)
-[positional-arguments]
-[script("pwsh", "-NoProfile", "-File")]
-[extension(".ps1")]
-[windows]
-omx-exec prompt effort="high" *args:
-    $ErrorActionPreference = 'Stop'
-    $PSNativeCommandArgumentPassing = 'Standard'
-    if ($args.Count -lt 1) {
-        [Console]::Error.WriteLine('omx-exec FAIL: prompt is required')
-        exit 2
-    }
-    $prompt = [string]$args[0]
-    $effort = if ($args.Count -gt 1) { [string]$args[1] } else { 'high' }
-    if ($effort -notin @('low', 'medium', 'high', 'xhigh')) {
-        [Console]::Error.WriteLine("omx-exec FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)")
-        exit 2
-    }
-    $extraArgs = if ($args.Count -gt 2) { @($args[2..($args.Count - 1)]) } else { @() }
-    $prevFlag = ''
-    foreach ($arg in $extraArgs) {
-        $s = [string]$arg
-        if ($s -in @('--dangerously-bypass-approvals-and-sandbox', '--madmax', '--madmax-spark', '--yolo') -or $s -like '*danger-full-access*') {
-            [Console]::Error.WriteLine("omx-exec FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)")
-            exit 2
-        }
-        if ($s -in @('-m', '--model') -or $s -like '--model=*' -or ($s.StartsWith('-m') -and $s.Length -gt 2)) {
-            [Console]::Error.WriteLine("omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'")
-            exit 2
-        }
-        if (($prevFlag -in @('-c', '--config') -and $s -match '^model\s*=') -or $s -match '^(-c|--config)=model\s*=') {
-            [Console]::Error.WriteLine("omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'")
-            exit 2
-        }
-        $prevFlag = $s
-    }
-    $cmdInfo = Get-Command omx.exe -ErrorAction SilentlyContinue
-    if (-not $cmdInfo) { $cmdInfo = Get-Command omx.ps1 -ErrorAction SilentlyContinue }
-    if (-not $cmdInfo) { $cmdInfo = Get-Command omx -ErrorAction SilentlyContinue }
-    $cmdExt = if ($cmdInfo -and $cmdInfo.Source) { [IO.Path]::GetExtension($cmdInfo.Source).ToLowerInvariant() } else { '' }
-    if (-not $cmdInfo -or $cmdExt -in @('.cmd', '.bat') -or $cmdInfo.CommandType -notin @('Application', 'ExternalScript')) {
-        [Console]::Error.WriteLine("omx-exec FAIL: Refusing missing or cmd.exe shim launcher: $($cmdInfo.Source)")
-        exit 127
-    }
-    $badPorts = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(4001, 7496, 8798, 8796, 9223) })
-    if ($badPorts.Count -gt 0) {
-        [Console]::Error.WriteLine('omx-exec FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)')
-        exit 1
-    }
-    if (-not $env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES = '4' }
-    $hasSandbox = $false
-    foreach ($arg in $extraArgs) {
-        $s = [string]$arg
-        if ($s -eq '--sandbox' -or $s -like '--sandbox=*' -or $s -like '-s*') { $hasSandbox = $true }
-    }
-    $sandboxArgs = if (-not $hasSandbox) { @('--sandbox', 'workspace-write') } else { @() }
-    & $cmdInfo.Source exec -c 'model="gpt-6.2-astra"' -c 'service_tier="default"' --disable fast_mode --disable ultrafast_mode -c "model_reasoning_effort=`"$effort`"" @sandboxArgs @extraArgs '--' $prompt
-    exit $LASTEXITCODE
-
 # Launch a non-interactive normal-speed OpenAI Codex worker (ADR-0033)
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
@@ -2250,212 +2533,6 @@ codex-worker prompt effort="medium" *args:
     }
     $sandboxArgs = if (-not $hasSandbox) { @('--sandbox', 'workspace-write') } else { @() }
     & $cmdInfo.Source exec -c 'service_tier="default"' --disable fast_mode --disable ultrafast_mode -c "model_reasoning_effort=`"$effort`"" @sandboxArgs @extraArgs '--' $prompt
-    exit $LASTEXITCODE
-
-# Launch an oh-my-codex (OMX) multi-worker team with ADR-0033 worker bounds
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-omx-team spec task *args:
-    spec="$1"
-    task="$2"
-    shift 2
-    if [[ ! "$spec" =~ ^[1-9][0-9]*(:[A-Za-z][A-Za-z0-9-]*)?$ ]]; then
-      echo "omx-team FAIL: invalid spec '$spec' (expected N or N:agent-type)" >&2
-      exit 2
-    fi
-    for arg in "$@"; do
-      case "$arg" in
-        --dangerously-bypass-approvals-and-sandbox|--madmax|--madmax-spark|--yolo|*danger-full-access*)
-          echo "omx-team FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)" >&2
-          exit 2
-          ;;
-      esac
-    done
-    if [[ "${OMX_TEAM_WORKER_LAUNCH_ARGS:-}" =~ --dangerously-bypass-approvals-and-sandbox|--madmax|--yolo|danger-full-access|(^|[[:space:]])[\"\']?--[\"\']?([[:space:]]|$) ]]; then
-      echo "omx-team FAIL: refusing forbidden bypass/full-access/delimiter flag in OMX_TEAM_WORKER_LAUNCH_ARGS (ADR-0033)" >&2
-      exit 2
-    fi
-    if ! command -v omx >/dev/null 2>&1; then
-      echo "omx-team FAIL: omx CLI not found on PATH" >&2
-      exit 127
-    fi
-    if ! ss_out="$(ss -lntH 2>&1)"; then
-      echo "omx-team FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
-      echo "omx-team FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"; then
-      echo "omx-team FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
-      exit 1
-    fi
-    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
-    launch_args="${OMX_TEAM_WORKER_LAUNCH_ARGS:-}"
-    if [[ ! "$launch_args" =~ (^|[[:space:]])[\"\']?(--sandbox|-s)[\"\']?([[:space:]]|=|$)|sandbox_mode[[:space:]]*= ]]; then
-      launch_args="${launch_args:+${launch_args} }--sandbox workspace-write"
-    fi
-    if [[ ! "$launch_args" =~ (^|[[:space:]])[\"\']?(--ask-for-approval|-a)[\"\']?([[:space:]]|=|$)|approval_policy[[:space:]]*= ]]; then
-      launch_args="${launch_args:+${launch_args} }--ask-for-approval on-request"
-    fi
-    export OMX_TEAM_WORKER_LAUNCH_ARGS="$launch_args"
-    exec omx team "$spec" "$task" "$@"
-
-# Launch an oh-my-codex (OMX) multi-worker team with ADR-0033 worker bounds
-[positional-arguments]
-[script("pwsh", "-NoProfile", "-File")]
-[extension(".ps1")]
-[windows]
-omx-team spec task *args:
-    $ErrorActionPreference = 'Stop'
-    $PSNativeCommandArgumentPassing = 'Standard'
-    if ($args.Count -lt 2) {
-        [Console]::Error.WriteLine('omx-team FAIL: spec and task are required')
-        exit 2
-    }
-    $spec = [string]$args[0]
-    if ($spec -notmatch '^[1-9][0-9]*(:[A-Za-z][A-Za-z0-9-]*)?$') {
-        [Console]::Error.WriteLine("omx-team FAIL: invalid spec '$spec' (expected N or N:agent-type)")
-        exit 2
-    }
-    $task = [string]$args[1]
-    $extraArgs = if ($args.Count -gt 2) { @($args[2..($args.Count - 1)]) } else { @() }
-    foreach ($arg in $extraArgs) {
-        $s = [string]$arg
-        if ($s -in @('--dangerously-bypass-approvals-and-sandbox', '--madmax', '--madmax-spark', '--yolo') -or $s -like '*danger-full-access*') {
-            [Console]::Error.WriteLine("omx-team FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)")
-            exit 2
-        }
-    }
-    if ($env:OMX_TEAM_WORKER_LAUNCH_ARGS -and $env:OMX_TEAM_WORKER_LAUNCH_ARGS -match '--dangerously-bypass-approvals-and-sandbox|--madmax|--yolo|danger-full-access|(?:^|\s)["'']?--["'']?(?:\s|$)') {
-        [Console]::Error.WriteLine('omx-team FAIL: refusing forbidden bypass/full-access/delimiter flag in OMX_TEAM_WORKER_LAUNCH_ARGS (ADR-0033)')
-        exit 2
-    }
-    $cmdInfo = Get-Command omx.exe -ErrorAction SilentlyContinue
-    if (-not $cmdInfo) { $cmdInfo = Get-Command omx.ps1 -ErrorAction SilentlyContinue }
-    if (-not $cmdInfo) { $cmdInfo = Get-Command omx -ErrorAction SilentlyContinue }
-    $cmdExt = if ($cmdInfo -and $cmdInfo.Source) { [IO.Path]::GetExtension($cmdInfo.Source).ToLowerInvariant() } else { '' }
-    if (-not $cmdInfo -or $cmdExt -in @('.cmd', '.bat') -or $cmdInfo.CommandType -notin @('Application', 'ExternalScript')) {
-        [Console]::Error.WriteLine("omx-team FAIL: Refusing missing or cmd.exe shim launcher: $($cmdInfo.Source)")
-        exit 127
-    }
-    $badPorts = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(4001, 7496, 8798, 8796, 9223) })
-    if ($badPorts.Count -gt 0) {
-        [Console]::Error.WriteLine('omx-team FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)')
-        exit 1
-    }
-    if (-not $env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES = '4' }
-    $launchArgs = [string]$env:OMX_TEAM_WORKER_LAUNCH_ARGS
-    if ($launchArgs -notmatch '(?:^|\s)["'']?(?:--sandbox|-s)["'']?(?:\s|=|$)|sandbox_mode\s*=') {
-        $launchArgs = if ($launchArgs) { "$launchArgs --sandbox workspace-write" } else { '--sandbox workspace-write' }
-    }
-    if ($launchArgs -notmatch '(?:^|\s)["'']?(?:--ask-for-approval|-a)["'']?(?:\s|=|$)|approval_policy\s*=') {
-        $launchArgs = if ($launchArgs) { "$launchArgs --ask-for-approval on-request" } else { '--ask-for-approval on-request' }
-    }
-    $env:OMX_TEAM_WORKER_LAUNCH_ARGS = $launchArgs
-    & $cmdInfo.Source team $spec $task @extraArgs
-    exit $LASTEXITCODE
-
-# Inspect oh-my-codex (OMX) active team status and team doctor diagnostics
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-omx-status *args:
-    if ! command -v omx >/dev/null 2>&1; then
-      echo "omx-status FAIL: omx CLI not found on PATH" >&2
-      exit 127
-    fi
-    if [[ "$#" -gt 0 ]]; then
-      exec omx team status "$@"
-    else
-      rc=0
-      omx team status || rc=$?
-      omx doctor --team || { doc_rc=$?; if [[ "$rc" -eq 0 ]]; then rc="$doc_rc"; fi; }
-      exit "$rc"
-    fi
-
-# Inspect oh-my-codex (OMX) active team status and team doctor diagnostics
-[positional-arguments]
-[script("pwsh", "-NoProfile", "-File")]
-[extension(".ps1")]
-[windows]
-omx-status *args:
-    $ErrorActionPreference = 'Stop'
-    $PSNativeCommandArgumentPassing = 'Standard'
-    $cmdInfo = Get-Command omx.exe -ErrorAction SilentlyContinue
-    if (-not $cmdInfo) { $cmdInfo = Get-Command omx.ps1 -ErrorAction SilentlyContinue }
-    if (-not $cmdInfo) { $cmdInfo = Get-Command omx -ErrorAction SilentlyContinue }
-    $cmdExt = if ($cmdInfo -and $cmdInfo.Source) { [IO.Path]::GetExtension($cmdInfo.Source).ToLowerInvariant() } else { '' }
-    if (-not $cmdInfo -or $cmdExt -in @('.cmd', '.bat') -or $cmdInfo.CommandType -notin @('Application', 'ExternalScript')) {
-        [Console]::Error.WriteLine("omx-status FAIL: Refusing missing or cmd.exe shim launcher: $($cmdInfo.Source)")
-        exit 127
-    }
-    if ($args.Count -gt 0) {
-        & $cmdInfo.Source team status @args
-        exit $LASTEXITCODE
-    } else {
-        $rc = 0
-        & $cmdInfo.Source team status
-        if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
-        & $cmdInfo.Source doctor --team
-        if ($LASTEXITCODE -ne 0 -and $rc -eq 0) { $rc = $LASTEXITCODE }
-        exit $rc
-    }
-
-# Launch oh-my-claudecode (OMC) split-pane tmux interop with Claude Code + Codex (ADR-0033)
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-omc-interop *args:
-    for cli in omc claude codex; do
-      if ! command -v "$cli" >/dev/null 2>&1; then
-        echo "omc-interop FAIL: $cli CLI not found on PATH" >&2
-        exit 127
-      fi
-    done
-    if ! ss_out="$(ss -lntH 2>&1)"; then
-      echo "omc-interop FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
-      echo "omc-interop FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"; then
-      echo "omc-interop FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
-      exit 1
-    fi
-    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
-    exec omc interop "$@"
-
-# Launch oh-my-claudecode (OMC) split-pane tmux interop with Claude Code + Codex (ADR-0033)
-[positional-arguments]
-[script("pwsh", "-NoProfile", "-File")]
-[extension(".ps1")]
-[windows]
-omc-interop *args:
-    $ErrorActionPreference = 'Stop'
-    $PSNativeCommandArgumentPassing = 'Standard'
-    foreach ($cli in @('omc', 'claude', 'codex')) {
-        $probe = Get-Command "$cli.exe" -ErrorAction SilentlyContinue
-        if (-not $probe -and $cli -eq 'omc') { $probe = Get-Command "$cli.ps1" -ErrorAction SilentlyContinue }
-        if (-not $probe) { $probe = Get-Command $cli -ErrorAction SilentlyContinue }
-        $probeExt = if ($probe -and $probe.Source) { [IO.Path]::GetExtension($probe.Source).ToLowerInvariant() } else { '' }
-        if (-not $probe -or $probeExt -in @('.cmd', '.bat') -or $probe.CommandType -notin @('Application', 'ExternalScript') -or ($cli -ne 'omc' -and $probeExt -eq '.ps1')) {
-            [Console]::Error.WriteLine("omc-interop FAIL: Refusing missing or unsupported launcher for ${cli}: $($probe.Source)")
-            exit 127
-        }
-        if ($cli -eq 'omc') { $omcExe = $probe.Source }
-    }
-    $badPorts = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(4001, 7496, 8798, 8796, 9223) })
-    if ($badPorts.Count -gt 0) {
-        [Console]::Error.WriteLine('omc-interop FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)')
-        exit 1
-    }
-    if (-not $env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES = '4' }
-    & $omcExe interop @args
     exit $LASTEXITCODE
 
 # Run a read-only cross-family OpenAI Codex conformance review (`--sandbox read-only --strict-config`, disabling edgartools egress, ADR-0033)
@@ -3032,7 +3109,7 @@ pr-review-full base="origin/main":
     done
     exit "$rc"
 
-# Read-only Orca 1.4.281 fleet inspection across worktrees, runs, workers, automations, accounts & memory
+# Read-only Orca 1.4.288 fleet inspection across worktrees, runs, workers, automations, accounts & memory
 [script("bash", "-euo", "pipefail")]
 [unix]
 orca-fleet-status:
@@ -3415,7 +3492,7 @@ agy-acp *args:
     fi
     exec agy acp --stdio --sandbox --process-per-session ${extra_args[@]+"${extra_args[@]}"}
 
-# Run local diagnostics across SOTA frameworks: Orca 1.4.281, Codex, OMX 0.22.29, OMC 5.8.9 & skill roots
+# Run local diagnostics across SOTA frameworks: Orca 1.4.288, Codex, AGY & skill roots
 [script("bash", "-euo", "pipefail")]
 [unix]
 sota-frameworks-audit:
@@ -3428,26 +3505,16 @@ sota-frameworks-audit:
     orca_status_json="$("$orca_bin" status --json)"
     codex_ver="$(codex --version)"
     codex_features="$(codex features list)"
-    omx_ver="$(omx --version)"
-    omx_list_json="$(omx list --json)"
-    set +e
-    omx_doc_out="$(omx doctor 2>&1)"
-    omx_doc_rc=$?
-    set -e
-    omc_ver="$(omc --version)"
-    omc_routing_json="$(omc doctor --team-routing --json)"
     set +e
     agy_ver="$(agy --version 2>/dev/null)"
     agy_ver_rc=$?
     agy_plugins_json="$(agy plugin list --json 2>/dev/null)"
     agy_plugins_rc=$?
     set -e
-    ORCA_STATUS_JSON="$orca_status_json" CODEX_VER="$codex_ver" CODEX_FEATURES="$codex_features" OMX_VER="$omx_ver" OMX_LIST_JSON="$omx_list_json" OMX_DOC_OUT="$omx_doc_out" OMX_DOC_RC="$omx_doc_rc" OMC_VER="$omc_ver" OMC_ROUTING_JSON="$omc_routing_json" AGY_VER="$agy_ver" AGY_VER_RC="$agy_ver_rc" AGY_PLUGINS_JSON="$agy_plugins_json" AGY_PLUGINS_RC="$agy_plugins_rc" {{uv_run}} python -c '
-    import json, os, pathlib, re, sys
+    ORCA_STATUS_JSON="$orca_status_json" CODEX_VER="$codex_ver" CODEX_FEATURES="$codex_features" AGY_VER="$agy_ver" AGY_VER_RC="$agy_ver_rc" AGY_PLUGINS_JSON="$agy_plugins_json" AGY_PLUGINS_RC="$agy_plugins_rc" {{uv_run}} python -c '
+    import json, os, pathlib, sys
     home = pathlib.Path.home()
     orca = json.loads(os.environ["ORCA_STATUS_JSON"]).get("result", {})
-    omx_list = json.loads(os.environ["OMX_LIST_JSON"])
-    omc_route = json.loads(os.environ["OMC_ROUTING_JSON"])
     feat_lines = os.environ["CODEX_FEATURES"].splitlines()
     feat_map = {}
     for line in feat_lines:
@@ -3463,8 +3530,6 @@ sota-frameworks-audit:
         ("user_codex_skills", home / ".codex/skills"),
     ):
         skill_counts[label] = len(list(root.glob("*/SKILL.md"))) if root.is_dir() else 0
-    omx_doc_rc = int(os.environ["OMX_DOC_RC"])
-    omx_doc_match = re.search(r"^Results: (\d+ passed, \d+ warnings?, (\d+) failed)$", os.environ["OMX_DOC_OUT"], re.MULTILINE)
     agy_ver_raw = os.environ.get("AGY_VER", "").strip()
     agy_ver_rc = int(os.environ["AGY_VER_RC"])
     agy_plugins_rc = int(os.environ["AGY_PLUGINS_RC"])
@@ -3540,15 +3605,6 @@ sota-frameworks-audit:
         errors.append("orca_runtime_not_ready")
     if drifted_features:
         errors.append(f"codex_feature_drift:{drifted_features}")
-    if omx_doc_rc != 0:
-        errors.append(f"omx_doctor_failed:exit={omx_doc_rc}")
-    elif not omx_doc_match:
-        errors.append("omx_doctor_missing_summary")
-    elif int(omx_doc_match[2]):
-        errors.append(f"omx_doctor_failed:{omx_doc_match[1]}")
-    if omc_route.get("missing"):
-        missing_cli = omc_route.get("missing")
-        errors.append(f"omc_team_routing_missing:{missing_cli}")
     if skill_counts["repo_claude_skills"] == 0:
         errors.append("repo_claude_skills_empty")
     if agy_ver_rc != 0 or not agy_ver_raw:
@@ -3578,14 +3634,6 @@ sota-frameworks-audit:
         "ok": not errors,
         "orca": {"appVersion": orca.get("runtime", {}).get("appVersion"), "state": orca.get("runtime", {}).get("state")},
         "codex": {"version": os.environ["CODEX_VER"].strip(), "features": {k: feat_map.get(k) for k in expected_features}},
-        "omx": {
-            "version": os.environ["OMX_VER"].splitlines()[0].strip(),
-            "doctor_rc": omx_doc_rc,
-            "doctor_results": omx_doc_match.group(1).strip() if omx_doc_match else "unknown",
-            "skills_total": len(omx_list.get("skills", [])),
-            "agents_total": len(omx_list.get("agents", [])),
-        },
-        "omc": {"version": os.environ["OMC_VER"].strip(), "routing_missing": omc_route.get("missing", [])},
         "agy": {
             "version": agy_ver_raw if agy_ver_rc == 0 else None,
             "plugin_list_rc": agy_plugins_rc,
@@ -3604,7 +3652,6 @@ sota-frameworks-audit:
             "repo_agents_skills_json_present": agy_repo_skills_ok,
         },
         "skills": skill_counts,
-        "omx_plugin_cache_present": (home / ".codex/plugins/cache/oh-my-codex-local").is_dir(),
         "errors": errors,
     }
     print(json.dumps(out, indent=2))
@@ -3720,7 +3767,7 @@ compound-early-movers *args:
 [unix]
 compounding-loop-once *args:
     test -z "$(ss -lntH | grep -E ':(4001|7496|8798|8796)\b' || true)"
-    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python scripts/run_nonstop_compounding_loop.py --once {{args}}
+    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python scripts/run_nonstop_compounding_loop.py --once {{args}}
 
 # Run one fail-closed paper-only non-stop compounding cycle (systemd/Dagster single-tick entrypoint)
 [windows]
@@ -3733,7 +3780,7 @@ compounding-loop-status:
     @echo "=== systemd timers ==="
     @systemctl is-active tier0-compounding-loop.timer tier0-paper-farm-observe.timer || true
     @echo "=== nonstop_compounding_loop_status.json ==="
-    @cat "${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests/nonstop_compounding_loop_status.json"
+    @cat "${TIER0_DATA_ROOT:-$HOME/sota-data}/manifests/nonstop_compounding_loop_status.json"
 
 # Inspect latest non-stop compounding loop manifest
 [windows]
@@ -3755,7 +3802,7 @@ scan *args:
 # Run whole-market Alpaca SIP extreme-mover scanner via fnox paper profile (graceful CI skip if unauthenticated)
 [unix]
 scan:
-    if [[ ! -x .venv/bin/python && ( -x "$HOME/noesis/.venv/bin/python" || -f .venv/Scripts/python.exe ) ]]; then export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv}"; fi; key_file="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}"; data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"; py_code="from pathlib import Path; from tier0_sota.live.scanner import scan_extreme_movers; out = Path('${data_root}') / 'manifests' / 'live_whole_market_movers_manifest.json'; doc = scan_extreme_movers(top_k=15, output_path=out); print('SCAN_OK', doc['ranked_count'], doc['macro_regime'])"; if command -v fnox >/dev/null 2>&1 && [[ -f "$key_file" ]]; then FNOX_AGE_KEY_FILE="$key_file" fnox exec --profile paper -- uv run --no-sync python -c "$py_code"; elif [[ -n "${ALPACA_PA1_API_KEY:-}" || -n "${APCA_API_KEY_ID:-}" ]]; then uv run --no-sync python -c "$py_code"; else echo "[SKIP] live SIP scan: configure fnox age key (~/.config/fnox/age.txt) or ALPACA_PA1_API_KEY/APCA_API_KEY_ID"; fi
+    if [[ ! -x .venv/bin/python && ( -x "$HOME/noesis/.venv/bin/python" || -f .venv/Scripts/python.exe ) ]]; then export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv}"; fi; key_file="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}"; data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"; py_code="from pathlib import Path; from tier0_sota.live.scanner import scan_extreme_movers; out = Path('${data_root}') / 'manifests' / 'live_whole_market_movers_manifest.json'; doc = scan_extreme_movers(top_k=15, output_path=out); print('SCAN_OK', doc['ranked_count'], doc['macro_regime'])"; if command -v fnox >/dev/null 2>&1 && [[ -f "$key_file" ]]; then FNOX_AGE_KEY_FILE="$key_file" fnox exec --profile paper -- uv run --no-sync python -c "$py_code"; elif [[ -n "${ALPACA_PA1_API_KEY:-}" || -n "${APCA_API_KEY_ID:-}" ]]; then uv run --no-sync python -c "$py_code"; else echo "[SKIP] live SIP scan: configure fnox age key (~/.config/fnox/age.txt) or ALPACA_PA1_API_KEY/APCA_API_KEY_ID"; fi
 
 # Authenticate every Paper Farm observation with the encrypted paper profile.
 [windows]
@@ -3765,7 +3812,7 @@ paper-farm *args:
 [unix]
 paper-farm *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
-    ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
+    ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
 
 # Run deterministic offline ADR-0040 pre-wall playback, auto-leverage & FaultInjectingAlpacaSim E2E proof
 e2e-sim *args:
@@ -3775,7 +3822,7 @@ e2e-sim *args:
 [unix]
 e2e-paper symbol="NVDA" max_qty="1" account="auto":
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
-    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -B scripts/run_adr0040_real_order_e2e.py --mode paper-live --account "{{account}}" --symbol "{{symbol}}" --max-qty "{{max_qty}}" --refresh-workflow-manifest
+    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -B scripts/run_adr0040_real_order_e2e.py --mode paper-live --account "{{account}}" --symbol "{{symbol}}" --max-qty "{{max_qty}}" --refresh-workflow-manifest
 
 # Run 24x5 session-aware ADR-0040 real Alpaca Paper E2E via encrypted fnox paper profile (zero live/CDP ports)
 [windows]
@@ -4006,7 +4053,7 @@ open-orca-wsl *args:
     fi
     if [[ "${ORCA_ALLOW_RETIRED_WSLG_GUI:-0}" != "1" ]]; then
       echo "open-orca-wsl FAIL: WSLg orca-wsl-gui ($gui_profile, orca-wsl-gui.service) is retired and masked (ADR-0034; 0.0.0.0:6771 closed)." >&2
-      echo "Use native Windows Orca (v1.4.285) paired to headless WSL orca-serve at 127.0.0.1:6768." >&2
+      echo "Use native Windows Orca (v1.4.288) paired to headless WSL orca-serve at 127.0.0.1:6768." >&2
       echo "For emergency non-serve recovery only, re-run with ORCA_ALLOW_RETIRED_WSLG_GUI=1." >&2
       exit 1
     fi

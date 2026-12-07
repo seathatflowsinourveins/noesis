@@ -1,0 +1,55 @@
+name: T4 public synthetic Promptfoo controls
+
+on:
+  pull_request:
+    paths:
+      - 'evals/t4_promptfoo/**'
+      - '.github/workflows/t4-promptfoo.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'evals/t4_promptfoo/**'
+      - '.github/workflows/t4-promptfoo.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: t4-public-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  public-replay:
+    name: Public T4 fixture replay
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Grade public synthetic outputs with networking disabled
+        env:
+          PROMPTFOO_IMAGE: ghcr.io/promptfoo/promptfoo@sha256:e8b7d4e72b78e6b1d7903a22715f624d2cd2d08be06a69e5b2b64a3b0929bc66 # 0.126.0
+        run: |
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --tmpfs /tmp:rw,nosuid,nodev --env HOME=/tmp \
+            --env PROMPTFOO_DISABLE_TELEMETRY=1 --env PROMPTFOO_DISABLE_UPDATE=1 \
+            --env PROMPTFOO_CONFIG_DIR=/tmp/promptfoo \
+            --volume "$GITHUB_WORKSPACE/evals/t4_promptfoo:/suite:ro" --workdir /suite \
+            --entrypoint /bin/sh "$PROMPTFOO_IMAGE" -ec '
+              test "$(promptfoo --version)" = "0.126.0"
+              node --test grade.test.cjs
+              T4_RUN_STARTED_AT=$(node -p "Date.now()")
+              export T4_RUN_STARTED_AT
+              promptfoo eval -c solver-inputs.cjs --no-share --no-write --no-cache --no-table --max-concurrency 1 -o /tmp/inputs.json
+              promptfoo eval -c promptfooconfig.cjs --no-share --no-write --no-cache --no-table --max-concurrency 1 -o /tmp/results.json
+              node verify-results.cjs /tmp/inputs.json /tmp/results.json
+              T4_RESULTS_DIR=/tmp node --test verify-results.test.cjs
+            '
