@@ -5892,3 +5892,1583 @@ def test_codex_r6_p1_2_c1_qualified_key_inference_and_key_body_disagreement_reje
         res_stage = verify_protection_observation_receipt(tampered, as_of_utc=as_of)
         assert res_stage["accepted"] is False, bad_key
         assert "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY" in res_stage["reasons"], bad_key
+
+
+# =============================================================================
+# SENTINEL-REVIEW Opposite-Family Codex R7 P1 Regression & Control Suite
+# =============================================================================
+
+
+def _r7_positive_scanner_and_pre_elig() -> tuple[dict[str, Any], dict[str, Any]]:
+    scanner = {"NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}}
+    pre_elig = {
+        "ALPACA_LIVE1:NVDA": {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "read_at_utc": "2026-12-03T00:50:00+00:00",  # 19:50 ET
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": False,
+        }
+    }
+    return scanner, pre_elig
+
+
+def _r7_make_symlink_dotdot_hardlink_layout(
+    tmp_path: Path,
+    *,
+    stop_id: str = "stop-r7-a1-1",
+) -> tuple[Path, Path, Path, Path]:
+    """Create a/mount -> b/child, hardlinked a/lane.duckdb & b/lane.duckdb, plus unmatched DB."""
+    import os
+
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_b_child = dir_b / "child"
+    dir_a.mkdir()
+    dir_b_child.mkdir(parents=True)
+    (dir_a / "mount").symlink_to(dir_b_child)
+
+    a_lane = dir_a / "lane.duckdb"
+    b_lane = dir_b / "lane.duckdb"
+    _create_decisions_duckdb(a_lane, [], supervised_stops=[], wire_orders=[])
+    os.link(a_lane, b_lane)
+    alias_path = dir_a / "mount" / ".." / "lane.duckdb"
+
+    trig_ts = (_BASE_TS + timedelta(seconds=12)).isoformat()
+    unmatched_db = tmp_path / "unmatched_replacement.duckdb"
+    _create_decisions_duckdb(
+        unmatched_db,
+        [],
+        supervised_stops=[(trig_ts, "ALPACA_LIVE1", "NVDA", "OVERNIGHT", "TRIGGERED", stop_id)],
+        wire_orders=[],
+    )
+    return a_lane, alias_path, b_lane, unmatched_db
+
+
+def test_codex_r7_p1_1_a1_symlink_dotdot_rotation_regroups_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row A1 (Finding 1 regression).
+
+    Unrepaired failure: _lexical_pathname collapses a/mount/../lane.duckdb onto
+    a/lane.duckdb so the second name is dropped from watched_aliases; replacing
+    b/lane.duckdb mid-read goes unseen and C7 + certification falsely PASS.
+    """
+    import os
+
+    a_lane, alias_path, b_lane, unmatched_db = _r7_make_symlink_dotdot_hardlink_layout(
+        tmp_path, stop_id="stop-r7-a1-1"
+    )
+    swapped = [False]
+    orig_read_bytes = Path.read_bytes
+
+    def _replace_on_first_read(self: Path) -> bytes:
+        if not swapped[0] and self.resolve() == a_lane.resolve():
+            swapped[0] = True
+            os.replace(unmatched_db, b_lane)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _replace_on_first_read)
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+        decisions_db_paths=(a_lane, alias_path),
+    )
+    assert swapped[0] is True
+    assert receipt["checks"]["C7"]["status"] == "UNVERIFIED"
+    assert receipt["certification_verdict"] != "PASS"
+    sources = receipt["origin_sources"]["duckdb"]
+    unmatched = receipt["checks"]["C7"]["details"]["unmatched_triggered_exits"]
+    assert (len(sources) == 2 and len(unmatched) == 1) or any(
+        s.get("status") == "UNVERIFIED" for s in sources
+    )
+
+
+def test_codex_r7_p1_1_a2_symlink_dotdot_reverse_order_rotation_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row A2 (Finding 1 regression): reverse argument order, replacing the second name's file.
+
+    Unrepaired failure: _lexical_pathname drops a/lane.duckdb as a duplicate of
+    a/mount/../lane.duckdb, so replacing a/lane.duckdb mid-read gives C7 PASS.
+    """
+    import os
+
+    a_lane, alias_path, b_lane, unmatched_db = _r7_make_symlink_dotdot_hardlink_layout(
+        tmp_path, stop_id="stop-r7-a2-1"
+    )
+    swapped = [False]
+    orig_read_bytes = Path.read_bytes
+
+    def _replace_second(self: Path) -> bytes:
+        if not swapped[0] and self.resolve() == b_lane.resolve():
+            swapped[0] = True
+            os.replace(unmatched_db, a_lane)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _replace_second)
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+        decisions_db_paths=(alias_path, a_lane),
+    )
+    assert swapped[0] is True
+    assert receipt["checks"]["C7"]["status"] == "UNVERIFIED"
+    assert receipt["certification_verdict"] != "PASS"
+    sources = receipt["origin_sources"]["duckdb"]
+    unmatched = receipt["checks"]["C7"]["details"]["unmatched_triggered_exits"]
+    assert (len(sources) == 2 and len(unmatched) == 1) or any(
+        s.get("status") == "UNVERIFIED" for s in sources
+    )
+
+
+def test_codex_r7_p1_1_a3_symlink_dotdot_detached_wal_sidecar_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row A3 (Finding 1 regression): detached WAL appears beside b/link.duckdb mid-read.
+
+    Unrepaired failure: _lexical_pathname collapses a/mount/../link.duckdb(.wal) onto
+    a/link.duckdb(.wal), so b/link.duckdb.wal goes unwatched and C7 falsely PASSES.
+    """
+    import shutil
+
+    real_dir = tmp_path / "real"
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_b_child = dir_b / "child"
+    alt_dir = tmp_path / "alt"
+    real_dir.mkdir()
+    dir_a.mkdir()
+    dir_b_child.mkdir(parents=True)
+    alt_dir.mkdir()
+    (dir_a / "mount").symlink_to(dir_b_child)
+
+    real_db = real_dir / "lane.duckdb"
+    _create_decisions_duckdb(real_db, [], supervised_stops=[], wire_orders=[])
+    assert not Path(f"{real_db}.wal").exists()
+
+    alt_db = alt_dir / "lane.duckdb"
+    shutil.copy2(real_db, alt_db)
+    trig_ts = (_BASE_TS + timedelta(seconds=12)).isoformat()
+    conn_alt = duckdb.connect(str(alt_db), config={"wal_autocheckpoint": "1GB"})
+    try:
+        conn_alt.execute(
+            "INSERT INTO paper_supervised_stops VALUES (?, ?, ?, ?, ?)",
+            [trig_ts, "ALPACA_LIVE1", "NVDA", "OVERNIGHT", "TRIGGERED"],
+        )
+        wal_bytes = Path(f"{alt_db}.wal").read_bytes()
+    finally:
+        conn_alt.close()
+
+    a_link = dir_a / "link.duckdb"
+    b_link = dir_b / "link.duckdb"
+    a_link.symlink_to(real_db)
+    b_link.symlink_to(real_db)
+    alias_link = dir_a / "mount" / ".." / "link.duckdb"
+    detached_wal = Path(f"{b_link}.wal")
+
+    injected = [False]
+    orig_read_bytes = Path.read_bytes
+
+    def _inject_wal(self: Path) -> bytes:
+        if not injected[0] and self.resolve() == real_db.resolve():
+            injected[0] = True
+            detached_wal.write_bytes(wal_bytes)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _inject_wal)
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+        decisions_db_paths=(a_link, alias_link),
+    )
+    assert injected[0] is True
+    assert receipt["checks"]["C7"]["status"] == "UNVERIFIED"
+    assert receipt["certification_verdict"] != "PASS"
+
+
+def test_codex_r7_p1_1_a4_symlink_dotdot_stable_control_passes_counted_once(
+    tmp_path: Path,
+) -> None:
+    """Row A4 (Finding 1 control): A1 layout with no replacement passes and counts ledger once."""
+    a_lane, alias_path, _b_lane, _unmatched_db = _r7_make_symlink_dotdot_hardlink_layout(
+        tmp_path, stop_id="stop-r7-a4-unused"
+    )
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+        decisions_db_paths=(a_lane, alias_path),
+    )
+    assert receipt["checks"]["C7"]["status"] == "PASS"
+    assert receipt["certification_verdict"] == "PASS"
+    assert len(receipt["origin_sources"]["duckdb"]) == 1
+
+
+def test_codex_r7_p1_1_a6_extract_trigger_latency_events_symlink_dotdot_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row A6 (Finding 1 regression): second loader path _resolve_duckdb_table_pairs (Path inputs).
+
+    Unrepaired failure: _extract_duckdb_trigger_latency_events drops a/mount/../lane.duckdb
+    and returns zero events instead of capturing the replacing ledger's unmatched trigger.
+    """
+    import os
+
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    a_lane, alias_path, b_lane, unmatched_db = _r7_make_symlink_dotdot_hardlink_layout(
+        tmp_path, stop_id="stop-r7-a6-1"
+    )
+    swapped = [False]
+    orig_read_bytes = Path.read_bytes
+
+    def _replace_on_first_read(self: Path) -> bytes:
+        if not swapped[0] and self.resolve() == a_lane.resolve():
+            swapped[0] = True
+            os.replace(unmatched_db, b_lane)
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _replace_on_first_read)
+    events = sampler_mod._extract_duckdb_trigger_latency_events(
+        (a_lane, alias_path),
+        window_start_utc=_BASE_TS,
+        window_end_utc=_BASE_TS + timedelta(seconds=20),
+    )
+    assert swapped[0] is True
+    assert len(events) == 1
+    assert events[0]["account"] == "ALPACA_LIVE1"
+    assert events[0]["symbol"] == "NVDA"
+    assert events[0]["exit_lifecycle_state"] == "unknown"
+
+
+def _r7_make_verifier_receipt_with_extra_record(
+    extra_key: str,
+    extra_rec: dict[str, Any],
+) -> dict[str, Any]:
+    import copy
+
+    base = _build_certified_positive_receipt()
+    doc = copy.deepcopy(base)
+    doc["checks"]["C1"]["details"]["pre_handover_1945_2000_records"][extra_key] = extra_rec
+    doc["receipt_sha256"] = canonical_receipt_sha256(doc)
+    return doc
+
+
+def test_codex_r7_p1_2_b1_unqualified_key_symbol_disagreement_halt_rejected() -> None:
+    """Row B1 (Finding 2 regression): key NVDA, body account ALPACA_LIVE1, symbol AMD, halted.
+
+    Unrepaired failure: lines 1109-1116 skip the record on both producer and verifier,
+    yielding C1 PASS / certification PASS and verifier accepted=True.
+    """
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    pre_elig["NVDA"] = {
+        "account": "ALPACA_LIVE1",
+        "symbol": "AMD",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+    }
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    pre_recs = receipt["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    assert "ALPACA_LIVE1:NVDA" in pre_recs
+    assert receipt["checks"]["C1"]["status"] == "UNVERIFIED"
+    assert receipt["certification_verdict"] != "PASS"
+
+    tampered = _r7_make_verifier_receipt_with_extra_record("NVDA", dict(pre_recs["NVDA"]))
+    res = verify_protection_observation_receipt(tampered, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is False
+    assert "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY" in res["reasons"]
+
+
+def test_codex_r7_p1_2_b2_cross_account_symbol_key_disagreement_halt_rejected() -> None:
+    """Row B2 (Finding 2 regression): key ALPACA_LIVE2:NVDA, body ALPACA_LIVE1/AMD, halted.
+
+    Unrepaired failure: neither body test nor key test binds the record, yielding C1 PASS
+    and verifier accepted=True.
+    """
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    pre_elig["ALPACA_LIVE2:NVDA"] = {
+        "account": "ALPACA_LIVE1",
+        "symbol": "AMD",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+    }
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    pre_recs = receipt["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    assert "ALPACA_LIVE1:NVDA" in pre_recs
+    assert receipt["checks"]["C1"]["status"] == "UNVERIFIED"
+    assert receipt["certification_verdict"] != "PASS"
+
+    tampered = _r7_make_verifier_receipt_with_extra_record(
+        "ALPACA_LIVE2:NVDA", dict(pre_recs["ALPACA_LIVE2:NVDA"])
+    )
+    res = verify_protection_observation_receipt(tampered, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is False
+    assert "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY" in res["reasons"]
+
+
+def test_codex_r7_p1_2_b3_held_account_other_symbol_key_body_held_symbol_halt_rejected() -> None:
+    """Row B3 (Finding 2 regression): key ALPACA_LIVE1:AMD, body ALPACA_LIVE2/NVDA, halted.
+
+    Unrepaired failure: neither body test nor key test binds the record, yielding C1 PASS
+    and verifier accepted=True.
+    """
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    pre_elig["ALPACA_LIVE1:AMD"] = {
+        "account": "ALPACA_LIVE2",
+        "symbol": "NVDA",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+    }
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    pre_recs = receipt["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    assert "ALPACA_LIVE1:NVDA" in pre_recs
+    assert receipt["checks"]["C1"]["status"] == "UNVERIFIED"
+    assert receipt["certification_verdict"] != "PASS"
+
+    tampered = _r7_make_verifier_receipt_with_extra_record(
+        "ALPACA_LIVE1:AMD", dict(pre_recs["ALPACA_LIVE1:AMD"])
+    )
+    res = verify_protection_observation_receipt(tampered, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is False
+    assert "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY" in res["reasons"]
+
+
+def test_codex_r7_p1_2_k1_single_eligible_control_passes() -> None:
+    """Row K1 (Finding 2 control): ALPACA_LIVE1:NVDA eligible at 19:50 alone."""
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert (
+        "ALPACA_LIVE1:NVDA" in receipt["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    )
+    assert receipt["checks"]["C1"]["status"] == "PASS"
+    assert receipt["certification_verdict"] == "PASS"
+
+    certified = dict(receipt)
+    certified["stage_manifest_protection_gate_passed"] = True
+    certified["receipt_sha256"] = canonical_receipt_sha256(certified)
+    res = verify_protection_observation_receipt(certified, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is True
+    assert res["reasons"] == []
+
+
+def test_codex_r7_p1_2_k2_matching_symbol_later_halt_control_rejected() -> None:
+    """Row K2 (Finding 2 fail-closed control): B1 with body symbol set to NVDA."""
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    pre_elig["NVDA"] = {
+        "account": "ALPACA_LIVE1",
+        "symbol": "NVDA",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+    }
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    pre_recs = receipt["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    assert "ALPACA_LIVE1:NVDA" in pre_recs
+    assert receipt["checks"]["C1"]["status"] == "UNVERIFIED"
+    assert receipt["certification_verdict"] != "PASS"
+
+    tampered = _r7_make_verifier_receipt_with_extra_record("NVDA", dict(pre_recs["NVDA"]))
+    res = verify_protection_observation_receipt(tampered, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is False
+    assert "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY" in res["reasons"]
+
+
+def test_codex_r7_p1_2_k4_trimmed_case_and_inferred_qualified_key_controls_pass() -> None:
+    """Row K4 (Finding 2 control): trimmed lower-case symbol key & omitted body fields."""
+    scanner, _ = _r7_positive_scanner_and_pre_elig()
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    as_of = "2026-12-03T01:05:00+00:00"
+
+    # (i) Key with surrounding spaces and lower-case symbol
+    pre_spaced = {
+        "  ALPACA_LIVE1:nvda  ": {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "read_at_utc": "2026-12-03T00:50:00+00:00",
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": False,
+        }
+    }
+    r1, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_spaced,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert (
+        "  ALPACA_LIVE1:nvda  " in r1["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    )
+    assert r1["checks"]["C1"]["status"] == "PASS"
+    assert r1["certification_verdict"] == "PASS"
+    c1 = dict(r1)
+    c1["stage_manifest_protection_gate_passed"] = True
+    c1["receipt_sha256"] = canonical_receipt_sha256(c1)
+    assert verify_protection_observation_receipt(c1, as_of_utc=as_of)["accepted"] is True
+
+    # (ii) Qualified key whose body omits account and symbol
+    pre_omitted = {
+        "ALPACA_LIVE1:NVDA": {
+            "read_at_utc": "2026-12-03T00:50:00+00:00",
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": False,
+        }
+    }
+    r2, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_omitted,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert "ALPACA_LIVE1:NVDA" in r2["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    assert r2["checks"]["C1"]["status"] == "PASS"
+    assert r2["certification_verdict"] == "PASS"
+    c2 = dict(r2)
+    c2["stage_manifest_protection_gate_passed"] = True
+    c2["receipt_sha256"] = canonical_receipt_sha256(c2)
+    assert verify_protection_observation_receipt(c2, as_of_utc=as_of)["accepted"] is True
+
+
+def test_codex_r7_p1_2_k5_other_symbol_halt_control_does_not_bind() -> None:
+    """Row K5 (Finding 2 control against binding too much): halted AMD on same account."""
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    pre_elig["AMD"] = {
+        "account": "ALPACA_LIVE1",
+        "symbol": "AMD",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+    }
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    pre_recs = receipt["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    assert "ALPACA_LIVE1:NVDA" in pre_recs
+    assert receipt["checks"]["C1"]["status"] == "PASS"
+    assert receipt["certification_verdict"] == "PASS"
+
+    certified = _r7_make_verifier_receipt_with_extra_record("AMD", dict(pre_recs["AMD"]))
+    res = verify_protection_observation_receipt(certified, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is True
+    assert res["reasons"] == []
+
+
+def test_codex_r7_p1_2_k6_qualified_key_body_symbol_disagreement_control_rejected() -> None:
+    """Row K6 (Finding 2 control): eligible under NVDA + halted ALPACA_LIVE1:NVDA w/ body AMD."""
+    import copy
+
+    scanner, _ = _r7_positive_scanner_and_pre_elig()
+    pre_elig = {
+        "NVDA": {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "read_at_utc": "2026-12-03T00:50:00+00:00",
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": False,
+        },
+        "ALPACA_LIVE1:NVDA": {
+            "account": "ALPACA_LIVE1",
+            "symbol": "AMD",
+            "read_at_utc": "2026-12-03T00:58:00+00:00",
+            "tradable": True,
+            "overnight_tradable": True,
+            "overnight_halted": True,
+        },
+    }
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    pre_recs = receipt["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    assert "NVDA" in pre_recs
+    assert pre_recs["NVDA"]["verified"] is True
+    assert receipt["checks"]["C1"]["status"] == "UNVERIFIED"
+    assert receipt["certification_verdict"] != "PASS"
+
+    base = _build_certified_positive_receipt()
+    tampered = copy.deepcopy(base)
+    tampered["checks"]["C1"]["details"]["pre_handover_1945_2000_records"] = copy.deepcopy(pre_recs)
+    tampered["receipt_sha256"] = canonical_receipt_sha256(tampered)
+    res = verify_protection_observation_receipt(tampered, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is False
+    assert "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY" in res["reasons"]
+
+
+def test_codex_r7_p1_2_k9_separate_account_qualified_key_halt_control_does_not_bind() -> None:
+    """Row K9 (Admission stamp item 5 control): halted ALPACA_LIVE2:NVDA does not touch position."""
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    pre_elig["ALPACA_LIVE2:NVDA"] = {
+        "account": "ALPACA_LIVE2",
+        "symbol": "NVDA",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+    }
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    pre_recs = receipt["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    assert "ALPACA_LIVE1:NVDA" in pre_recs
+    assert receipt["checks"]["C1"]["status"] == "PASS"
+    assert receipt["certification_verdict"] == "PASS"
+
+    certified = _r7_make_verifier_receipt_with_extra_record(
+        "ALPACA_LIVE2:NVDA", dict(pre_recs["ALPACA_LIVE2:NVDA"])
+    )
+    res = verify_protection_observation_receipt(certified, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is True
+    assert res["reasons"] == []
+
+
+def test_codex_r7_p1_2_k10_separate_account_unqualified_key_halt_control_does_not_bind() -> None:
+    """Row K10 (Admission stamp item 5 control): halted key NVDA w/ body ALPACA_LIVE2 ignored."""
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    pre_elig["NVDA"] = {
+        "account": "ALPACA_LIVE2",
+        "symbol": "NVDA",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+    }
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    pre_recs = receipt["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    assert "ALPACA_LIVE1:NVDA" in pre_recs
+    assert receipt["checks"]["C1"]["status"] == "PASS"
+    assert receipt["certification_verdict"] == "PASS"
+
+    certified = _r7_make_verifier_receipt_with_extra_record("NVDA", dict(pre_recs["NVDA"]))
+    res = verify_protection_observation_receipt(certified, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is True
+    assert res["reasons"] == []
+
+
+def _r7_write_synthetic_trace_and_cov(tmp_path: Path) -> tuple[Path, Path]:
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    trace_file = tmp_path / "trace.jsonl"
+    trace_file.write_text(
+        "\n".join(json.dumps(s, sort_keys=True) for s in samples) + "\n",
+        encoding="utf-8",
+    )
+    cov_file = tmp_path / "synthetic_coverage.json"
+    cov_file.write_text(json.dumps(samples[0]["coverage"]), encoding="utf-8")
+    return trace_file, cov_file
+
+
+def test_codex_r7_p1_3_c1_duplicate_eligibility_member_rejected_by_loader_and_cli(
+    tmp_path: Path,
+) -> None:
+    """Row C1 (Finding 3 regression): duplicate ALPACA_LIVE1:NVDA in eligibility JSON.
+
+    Unrepaired failure: _load_origin_map_file uses plain json.loads keeping the last
+    eligible member, returning no error and writing a receipt with C1 PASS.
+    """
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    trace_file, cov_file = _r7_write_synthetic_trace_and_cov(tmp_path)
+    elig_file = tmp_path / "dup_elig.json"
+    elig_bytes = (
+        b"{\n"
+        b'  "ALPACA_LIVE1:NVDA": {\n'
+        b'    "account": "ALPACA_LIVE1", "symbol": "NVDA",\n'
+        b'    "read_at_utc": "2026-12-03T00:58:00+00:00",\n'
+        b'    "tradable": true, "overnight_tradable": true, "overnight_halted": true\n'
+        b"  },\n"
+        b'  "ALPACA_LIVE1:NVDA": {\n'
+        b'    "account": "ALPACA_LIVE1", "symbol": "NVDA",\n'
+        b'    "read_at_utc": "2026-12-03T00:50:00+00:00",\n'
+        b'    "tradable": true, "overnight_tradable": true, "overnight_halted": false\n'
+        b"  }\n"
+        b"}\n"
+    )
+    elig_file.write_bytes(elig_bytes)
+
+    with pytest.raises(ValueError) as exc_loader:
+        sampler_mod._load_origin_map_file(elig_file)
+    assert str(elig_file) in str(exc_loader.value)
+    assert "ALPACA_LIVE1:NVDA" in str(exc_loader.value)
+
+    receipt_path = tmp_path / "receipt_should_not_exist.json"
+    with pytest.raises(ValueError) as exc_cli:
+        main(
+            [
+                "--replay-jsonl",
+                str(trace_file),
+                "--coverage-path",
+                str(cov_file),
+                "--interval-sec",
+                "5",
+                "--pre-handover-eligibility-json",
+                str(elig_file),
+                "--receipt-path",
+                str(receipt_path),
+                "--require-overnight-window",
+            ]
+        )
+    assert str(elig_file) in str(exc_cli.value)
+    assert "ALPACA_LIVE1:NVDA" in str(exc_cli.value)
+    assert not receipt_path.exists()
+
+
+def test_codex_r7_p1_3_c2_duplicate_receipt_pre_handover_member_rejected_by_verifier(
+    tmp_path: Path,
+) -> None:
+    """Row C2 (Finding 3 regression): duplicate pre_handover_1945_2000_records key in receipt file.
+
+    Unrepaired failure: verify_protection_observation_receipt decodes with plain json.loads
+    so the last (eligible) member wins and the valid-digest receipt is accepted.
+    """
+    base = _build_certified_positive_receipt()
+    raw_json = json.dumps(base, sort_keys=True)
+    halted_member = (
+        '"ALPACA_LIVE1:NVDA": '
+        + json.dumps(
+            {
+                "account": "ALPACA_LIVE1",
+                "symbol": "NVDA",
+                "read_at_utc": "2026-12-03T00:58:00+00:00",
+                "read_at_ny_date": "2026-12-02",
+                "in_1945_2000_et": True,
+                "date_matches_handover": True,
+                "tradable": True,
+                "overnight_tradable": True,
+                "overnight_halted": True,
+                "verified": False,
+            },
+            sort_keys=True,
+        )
+        + ", "
+    )
+    anchor = '"pre_handover_1945_2000_records": {"ALPACA_LIVE1:NVDA":'
+    assert anchor in raw_json
+    dup_json = raw_json.replace(
+        anchor,
+        f'"pre_handover_1945_2000_records": {{{halted_member}"ALPACA_LIVE1:NVDA":',
+        1,
+    )
+    receipt_file = tmp_path / "dup_pre_receipt.json"
+    receipt_file.write_bytes(dup_json.encode("utf-8"))
+
+    res = verify_protection_observation_receipt(receipt_file, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is False
+    assert "RECEIPT_UNREADABLE" in res["reasons"]
+
+
+def test_codex_r7_p1_3_c3_duplicate_receipt_stage_flag_rejected_by_verifier(
+    tmp_path: Path,
+) -> None:
+    """Row C3 (Finding 3 regression): duplicate stage_manifest_protection_gate_passed in receipt.
+
+    Unrepaired failure: plain json.loads keeps the second (true) value and accepts the receipt.
+    """
+    base = _build_certified_positive_receipt()
+    raw_json = json.dumps(base, sort_keys=True)
+    anchor = '"stage_manifest_protection_gate_passed": true'
+    assert anchor in raw_json
+    dup_json = raw_json.replace(
+        anchor,
+        '"stage_manifest_protection_gate_passed": false, '
+        '"stage_manifest_protection_gate_passed": true',
+        1,
+    )
+    receipt_file = tmp_path / "dup_stage_flag_receipt.json"
+    receipt_file.write_bytes(dup_json.encode("utf-8"))
+
+    res = verify_protection_observation_receipt(receipt_file, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is False
+    assert "RECEIPT_UNREADABLE" in res["reasons"]
+
+
+def test_codex_r7_p1_3_c4_duplicate_origin_map_member_rejected_by_loader_and_cli(
+    tmp_path: Path,
+) -> None:
+    """Row C4 (Finding 3 regression): duplicate NVDA member in origin-map JSON.
+
+    Unrepaired failure: plain json.loads keeps the second (scanner) entry without error.
+    """
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    trace_file, cov_file = _r7_write_synthetic_trace_and_cov(tmp_path)
+    origin_file = tmp_path / "dup_origin.json"
+    origin_file.write_bytes(
+        b"{\n"
+        b'  "NVDA": {"origin": "UNKNOWN_EXTERNAL", "entry_authority": "MANUAL"},\n'
+        b'  "NVDA": {"origin": "TREND_ALIGNED_LONG", "entry_authority": "AUTONOMOUS"}\n'
+        b"}\n"
+    )
+
+    with pytest.raises(ValueError) as exc_loader:
+        sampler_mod._load_origin_map_file(origin_file)
+    assert str(origin_file) in str(exc_loader.value)
+    assert "NVDA" in str(exc_loader.value)
+
+    receipt_path = tmp_path / "origin_receipt_should_not_exist.json"
+    with pytest.raises(ValueError) as exc_cli:
+        main(
+            [
+                "--replay-jsonl",
+                str(trace_file),
+                "--coverage-path",
+                str(cov_file),
+                "--interval-sec",
+                "5",
+                "--origin-map-json",
+                str(origin_file),
+                "--receipt-path",
+                str(receipt_path),
+            ]
+        )
+    assert str(origin_file) in str(exc_cli.value)
+    assert "NVDA" in str(exc_cli.value)
+    assert not receipt_path.exists()
+
+
+def test_codex_r7_p1_3_c5_duplicate_coverage_member_unreadable_in_snapshot_and_window(
+    tmp_path: Path,
+) -> None:
+    """Row C5 (Finding 3 regression): coverage JSON repeats share_protection_table.
+
+    Unrepaired failure: _read_json_snapshot returns ok=True keeping the second clean table,
+    and run_observation_window records coverage_read_ok=True.
+    """
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    unprotected_row = _make_row(
+        synthetically_supervised_shares=0,
+        unprotected_shares_count=1,
+        unprotected_reason="NO_GUARD",
+        mode="UNPROTECTED:NO_GUARD",
+    )
+    clean_row = _make_row()
+    clean_cov = _make_coverage(generated_at=_BASE_TS, session="OVERNIGHT", rows=[clean_row])
+    base_fields = {
+        k: v
+        for k, v in clean_cov.items()
+        if k
+        not in {
+            "share_protection_table",
+            "unprotected_shares_count",
+            "synthetically_supervised_shares",
+            "all_shares_protected",
+        }
+    }
+    raw_parts = [f"{json.dumps(k)}: {json.dumps(v)}" for k, v in sorted(base_fields.items())]
+    # First copy: unprotected row with matching totals; second copy: clean row with matching totals
+    raw_parts.extend(
+        [
+            f'"share_protection_table": {json.dumps([unprotected_row])}',
+            '"unprotected_shares_count": 1',
+            '"synthetically_supervised_shares": 0',
+            '"all_shares_protected": false',
+            f'"share_protection_table": {json.dumps([clean_row])}',
+            '"unprotected_shares_count": 0',
+            '"synthetically_supervised_shares": 1',
+            '"all_shares_protected": true',
+        ]
+    )
+    cov_file = tmp_path / "dup_coverage.json"
+    cov_file.write_bytes(("{" + ", ".join(raw_parts) + "}\n").encode("utf-8"))
+
+    snap = sampler_mod._read_json_snapshot(cov_file, attempts=1, retry_delay_sec=0.0)
+    assert snap["ok"] is False
+
+    out_jsonl = tmp_path / "window.jsonl"
+    receipt = run_observation_window(
+        SamplerConfig(
+            coverage_path=cov_file,
+            out_jsonl=out_jsonl,
+            interval_sec=5.0,
+            max_samples=1,
+        ),
+        clock_utc=lambda: _BASE_TS,
+        clock_mono=lambda: 100.0,
+        wait_fn=lambda _s: None,
+    )
+    assert receipt["collection_status"] == "COLLECTION_FAILED"
+    assert receipt["certification_verdict"] != "PASS"
+    sample_lines = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines()]
+    assert sample_lines[0]["coverage_read_ok"] is False
+    assert sample_lines[0]["coverage_error"] is not None
+
+
+def test_codex_r7_p1_3_c6_duplicate_replay_trace_line_member_rejected(tmp_path: Path) -> None:
+    """Row C6 (Finding 3 regression): replay JSONL line 3 contains a repeated member.
+
+    Unrepaired failure: evaluate_jsonl_trace calls plain json.loads and keeps the last member.
+    """
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    assert len(samples) == 5
+    anchor = '"record_type": "sample"'
+    lines: list[str] = []
+    for idx, sample in enumerate(samples):
+        line = json.dumps(sample, sort_keys=True)
+        if idx == 2:
+            assert line.count(anchor) == 1
+            line = line.replace(
+                anchor, '"record_type": "gap_transition", "record_type": "sample"', 1
+            )
+        lines.append(line)
+    trace_file = tmp_path / "dup_trace.jsonl"
+    trace_file.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+
+    with pytest.raises(ValueError) as exc_info:
+        evaluate_jsonl_trace(trace_file, interval_sec=5.0)
+    assert not isinstance(exc_info.value, json.JSONDecodeError)
+    err_msg = str(exc_info.value)
+    prefix = f"{trace_file}:"
+    assert err_msg.startswith(prefix)
+    rest = err_msg[len(prefix) :]
+    assert rest.split(":", 1)[0] == "3"
+    assert "duplicate JSON member 'record_type'" in rest
+
+
+def test_codex_r7_p1_3_k7_unique_eligibility_files_control_behavior_preserved(
+    tmp_path: Path,
+) -> None:
+    """Row K7 (Finding 3 control): single eligible -> C1 PASS; two distinct keys -> UNVERIFIED."""
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    scanner, _ = _r7_positive_scanner_and_pre_elig()
+
+    single_file = tmp_path / "single_elig.json"
+    single_file.write_bytes(
+        b"{\n"
+        b'  "ALPACA_LIVE1:NVDA": {\n'
+        b'    "account": "ALPACA_LIVE1", "symbol": "NVDA",\n'
+        b'    "read_at_utc": "2026-12-03T00:50:00+00:00",\n'
+        b'    "tradable": true, "overnight_tradable": true, "overnight_halted": false\n'
+        b"  }\n"
+        b"}\n"
+    )
+    loaded_single = sampler_mod._load_origin_map_file(single_file)
+    r_single, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=loaded_single,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert r_single["checks"]["C1"]["status"] == "PASS"
+
+    two_keys_file = tmp_path / "two_keys_elig.json"
+    two_keys_file.write_bytes(
+        b"{\n"
+        b'  "ALPACA_LIVE1:NVDA": {\n'
+        b'    "account": "ALPACA_LIVE1", "symbol": "NVDA",\n'
+        b'    "read_at_utc": "2026-12-03T00:50:00+00:00",\n'
+        b'    "tradable": true, "overnight_tradable": true, "overnight_halted": false\n'
+        b"  },\n"
+        b'  "NVDA": {\n'
+        b'    "account": "ALPACA_LIVE1", "symbol": "NVDA",\n'
+        b'    "read_at_utc": "2026-12-03T00:58:00+00:00",\n'
+        b'    "tradable": true, "overnight_tradable": true, "overnight_halted": true\n'
+        b"  }\n"
+        b"}\n"
+    )
+    loaded_two = sampler_mod._load_origin_map_file(two_keys_file)
+    assert loaded_two is not None and len(loaded_two) == 2
+    r_two, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=loaded_two,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert r_two["checks"]["C1"]["status"] == "UNVERIFIED"
+
+
+def test_codex_r7_p1_3_k8_same_key_in_different_objects_and_case_space_variants_allowed(
+    tmp_path: Path,
+) -> None:
+    """Row K8 (Finding 3 control): same key in distinct objects & case/space variants allowed."""
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    variants_file = tmp_path / "variants.json"
+    variants_file.write_bytes(
+        b"{\n"
+        b'  "NVDA": {"account": "ALPACA_LIVE1", "origin": "TREND_ALIGNED_LONG"},\n'
+        b'  "nvda": {"account": "ALPACA_LIVE1", "origin": "TREND_ALIGNED_LONG"},\n'
+        b'  " NVDA ": {"account": "ALPACA_LIVE1", "origin": "TREND_ALIGNED_LONG"}\n'
+        b"}\n"
+    )
+    loaded = sampler_mod._load_origin_map_file(variants_file)
+    assert loaded is not None
+    assert set(loaded.keys()) == {"NVDA", "nvda", " NVDA "}
+    assert all(loaded[k]["account"] == "ALPACA_LIVE1" for k in ("NVDA", "nvda", " NVDA "))
+
+    base = _build_certified_positive_receipt()
+    receipt_file = tmp_path / "positive_receipt.json"
+    write_receipt_atomic(receipt_file, base)
+    res = verify_protection_observation_receipt(receipt_file, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is True
+    assert res["reasons"] == []
+
+
+def _r8_triggered_stop(symbol: str) -> tuple[str, str, str, str, str]:
+    return (
+        (_BASE_TS + timedelta(seconds=12)).isoformat(),
+        "ALPACA_LIVE1",
+        symbol,
+        "OVERNIGHT",
+        "TRIGGERED",
+    )
+
+
+def test_codex_r8_a7_extract_trigger_missing_dotdot_fails_closed(tmp_path: Path) -> None:
+    """Row A7 (Correction 1 regression): missing/../ path fails closed on pass 3, never []."""
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    l1_dir = tmp_path / "l1"
+    l1_dir.mkdir()
+    ledger1 = _create_decisions_duckdb(
+        l1_dir / "ledger1.duckdb",
+        [],
+        supervised_stops=[],
+        wire_orders=[],
+    )
+    a_dir = tmp_path / "a"
+    a_dir.mkdir()
+    _create_decisions_duckdb(
+        a_dir / "lane.duckdb",
+        [],
+        supervised_stops=[_r8_triggered_stop("NVDA")],
+        wire_orders=[],
+    )
+    bad_path = a_dir / "missing" / ".." / "lane.duckdb"
+    assert not (a_dir / "missing").exists()
+
+    with pytest.raises(RuntimeError) as ei:
+        sampler_mod._extract_duckdb_trigger_latency_events(
+            (ledger1, bad_path),
+            window_start_utc=_BASE_TS,
+            window_end_utc=_BASE_TS + timedelta(seconds=20),
+        )
+    assert type(ei.value) is sampler_mod._DuckdbSnapshotReadError
+    err_msg = str(ei.value)
+    assert str(bad_path) in err_msg
+    assert "missing/../lane.duckdb" in err_msg
+    assert "DUCKDB_ALIAS_INODE_DIVERGED" in err_msg
+
+
+def test_codex_r8_a8_extract_trigger_symlink_detached_wal_fails_closed(tmp_path: Path) -> None:
+    """Row A8 (Correction 1 regression): symlink with rogue detached WAL fails closed on pass 1."""
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    l1_dir = tmp_path / "l1"
+    l1_dir.mkdir()
+    ledger1 = _create_decisions_duckdb(
+        l1_dir / "ledger1.duckdb",
+        [],
+        supervised_stops=[_r8_triggered_stop("AMD")],
+        wire_orders=[],
+    )
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    real_db = _create_decisions_duckdb(
+        real_dir / "lane.duckdb",
+        [],
+        supervised_stops=[_r8_triggered_stop("NVDA")],
+        wire_orders=[],
+    )
+    x_dir = tmp_path / "x"
+    x_dir.mkdir()
+    link_db = x_dir / "link.duckdb"
+    link_db.symlink_to(real_db)
+    (x_dir / "link.duckdb.wal").write_bytes(b"ROGUE-DETACHED-WAL")
+
+    with pytest.raises(RuntimeError) as ei:
+        sampler_mod._extract_duckdb_trigger_latency_events(
+            (ledger1, link_db),
+            window_start_utc=_BASE_TS,
+            window_end_utc=_BASE_TS + timedelta(seconds=20),
+        )
+    assert type(ei.value) is sampler_mod._DuckdbSnapshotReadError
+    err_msg = str(ei.value)
+    assert str(link_db) in err_msg
+    assert "AMBIGUOUS_DUCKDB_WAL_SIDECAR" in err_msg
+
+
+def test_codex_r8_a9_extractors_absent_duckdb_fails_closed(tmp_path: Path) -> None:
+    """Row A9 (Correction 1 regression): absent DuckDB fails closed in both extractors."""
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    l1_dir = tmp_path / "l1"
+    l1_dir.mkdir()
+    ledger1 = _create_decisions_duckdb(
+        l1_dir / "ledger1.duckdb",
+        [],
+        supervised_stops=[_r8_triggered_stop("AMD")],
+        wire_orders=[
+            (
+                (_BASE_TS + timedelta(seconds=13)).isoformat(),
+                "ALPACA_LIVE1",
+                "wire-r8-a9-1",
+                "NVDA",
+                "STOP_LIMIT_SUPERVISED_EXIT",
+                "accepted",
+            )
+        ],
+    )
+    absent_db = tmp_path / "absent.duckdb"
+    assert not absent_db.exists()
+
+    with pytest.raises(RuntimeError) as ei_trig:
+        sampler_mod._extract_duckdb_trigger_latency_events(
+            (ledger1, absent_db),
+            window_start_utc=_BASE_TS,
+            window_end_utc=_BASE_TS + timedelta(seconds=20),
+        )
+    assert type(ei_trig.value) is sampler_mod._DuckdbSnapshotReadError
+    assert str(absent_db) in str(ei_trig.value)
+    assert "DuckDB file not found" in str(ei_trig.value)
+
+    with pytest.raises(RuntimeError) as ei_wire:
+        sampler_mod._extract_duckdb_wire_exit_orders(
+            (ledger1, absent_db),
+            window_start_utc=_BASE_TS,
+            window_end_utc=_BASE_TS + timedelta(seconds=20),
+        )
+    assert type(ei_wire.value) is sampler_mod._DuckdbSnapshotReadError
+    assert str(absent_db) in str(ei_wire.value)
+    assert "DuckDB file not found" in str(ei_wire.value)
+
+
+def test_codex_r8_k11_extract_trigger_two_clean_ledgers_control(tmp_path: Path) -> None:
+    """Row K11 (Correction 1 control): two clean ledgers yield both events without error."""
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    l1_dir = tmp_path / "l1"
+    l1_dir.mkdir()
+    ledger1 = _create_decisions_duckdb(
+        l1_dir / "ledger1.duckdb",
+        [],
+        supervised_stops=[_r8_triggered_stop("NVDA")],
+        wire_orders=[],
+    )
+    l2_dir = tmp_path / "l2"
+    l2_dir.mkdir()
+    ledger2 = _create_decisions_duckdb(
+        l2_dir / "ledger2.duckdb",
+        [],
+        supervised_stops=[_r8_triggered_stop("AMD")],
+        wire_orders=[],
+    )
+    events = sampler_mod._extract_duckdb_trigger_latency_events(
+        (ledger1, ledger2),
+        window_start_utc=_BASE_TS,
+        window_end_utc=_BASE_TS + timedelta(seconds=20),
+    )
+    assert len(events) == 2
+    assert {ev["symbol"] for ev in events} == {"NVDA", "AMD"}
+
+
+def test_codex_r8_k12_extract_trigger_two_empty_ledgers_control(tmp_path: Path) -> None:
+    """Row K12 (Correction 1 control): two clean empty ledgers return [] without error."""
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    l1_dir = tmp_path / "l1"
+    l1_dir.mkdir()
+    ledger1 = _create_decisions_duckdb(
+        l1_dir / "ledger1.duckdb",
+        [],
+        supervised_stops=[],
+        wire_orders=[],
+    )
+    l2_dir = tmp_path / "l2"
+    l2_dir.mkdir()
+    ledger2 = _create_decisions_duckdb(
+        l2_dir / "ledger2.duckdb",
+        [],
+        supervised_stops=[],
+        wire_orders=[],
+    )
+    events = sampler_mod._extract_duckdb_trigger_latency_events(
+        (ledger1, ledger2),
+        window_start_utc=_BASE_TS,
+        window_end_utc=_BASE_TS + timedelta(seconds=20),
+    )
+    assert events == []
+
+
+def test_codex_r8_k13_extract_trigger_unrelated_table_db_control(tmp_path: Path) -> None:
+    """Row K13 (Correction 1 control): clean DB with none of the three tables returns AMD event."""
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    l1_dir = tmp_path / "l1"
+    l1_dir.mkdir()
+    ledger1 = _create_decisions_duckdb(
+        l1_dir / "ledger1.duckdb",
+        [],
+        supervised_stops=[_r8_triggered_stop("AMD")],
+        wire_orders=[],
+    )
+    l2_dir = tmp_path / "l2"
+    l2_dir.mkdir()
+    other_db = l2_dir / "unrelated.duckdb"
+    conn = duckdb.connect(str(other_db))
+    try:
+        conn.execute("CREATE TABLE unrelated_notes (id INTEGER, label VARCHAR)")
+        conn.execute("INSERT INTO unrelated_notes VALUES (1, 'ok')")
+    finally:
+        conn.close()
+
+    events = sampler_mod._extract_duckdb_trigger_latency_events(
+        (ledger1, other_db),
+        window_start_utc=_BASE_TS,
+        window_end_utc=_BASE_TS + timedelta(seconds=20),
+    )
+    assert len(events) == 1
+    assert events[0]["symbol"] == "AMD"
+
+
+def test_codex_r8_k14_evaluate_samples_missing_dotdot_control(tmp_path: Path) -> None:
+    """Row K14 (Correction 1 control): ordinary evaluate_samples path unchanged on A7 ledgers."""
+    l1_dir = tmp_path / "l1"
+    l1_dir.mkdir()
+    ledger1 = _create_decisions_duckdb(
+        l1_dir / "ledger1.duckdb",
+        [],
+        supervised_stops=[],
+        wire_orders=[],
+    )
+    a_dir = tmp_path / "a"
+    a_dir.mkdir()
+    _create_decisions_duckdb(
+        a_dir / "lane.duckdb",
+        [],
+        supervised_stops=[_r8_triggered_stop("NVDA")],
+        wire_orders=[],
+    )
+    bad_path = a_dir / "missing" / ".." / "lane.duckdb"
+    assert not (a_dir / "missing").exists()
+
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+        decisions_db_paths=(ledger1, bad_path),
+    )
+    assert len(receipt["origin_sources"]["duckdb"]) == 2
+    second = receipt["origin_sources"]["duckdb"][1]
+    assert second["status"] == "UNVERIFIED"
+    assert second["ok"] is False
+    assert str(second["error"]).startswith("DUCKDB_ALIAS_INODE_DIVERGED")
+    assert receipt["checks"]["C7"]["status"] == "UNVERIFIED"
+    assert receipt["checks"]["C7"]["reasons"] == ["DUCKDB_SNAPSHOT_COPY_UNVERIFIED"]
+    assert receipt["certification_verdict"] == "UNVERIFIED"
+    assert receipt["checks"]["C7"]["details"]["unmatched_triggered_exits"] == []
+
+
+def test_codex_r8_c6b_duplicate_replay_trace_line5_member_rejected(tmp_path: Path) -> None:
+    """Row C6B (Correction 2 control): repeated record_type member on line 5 pins line 5."""
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    assert len(samples) == 5
+    anchor = '"record_type": "sample"'
+    lines: list[str] = []
+    for idx, sample in enumerate(samples):
+        line = json.dumps(sample, sort_keys=True)
+        if idx == 4:
+            assert line.count(anchor) == 1
+            line = line.replace(
+                anchor, '"record_type": "gap_transition", "record_type": "sample"', 1
+            )
+        lines.append(line)
+    trace_file = tmp_path / "dup_trace_line5.jsonl"
+    trace_file.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+
+    with pytest.raises(ValueError) as exc_info:
+        evaluate_jsonl_trace(trace_file, interval_sec=5.0)
+    assert not isinstance(exc_info.value, json.JSONDecodeError)
+    err_msg = str(exc_info.value)
+    prefix = f"{trace_file}:"
+    assert err_msg.startswith(prefix)
+    rest = err_msg[len(prefix) :]
+    assert rest.split(":", 1)[0] == "5"
+    assert "duplicate JSON member 'record_type'" in rest
+
+
+def _r8_assert_arm2_duplicate_text(text: str, member: str) -> None:
+    import re
+
+    assert member in text
+    found = re.findall(r"line \d+ column \d+ \(char \d+\)", text)
+    assert found == []
+    assert "position unavailable" in text
+
+
+def test_codex_r8_d1_duplicate_coverage_snapshot_no_fake_position(tmp_path: Path) -> None:
+    """Row D1 (Correction 3 regression): duplicate coverage member never reports char 0."""
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    cov_text = json.dumps(
+        _make_coverage(generated_at=_BASE_TS, session="OVERNIGHT", rows=[_make_row()]),
+        indent=2,
+        sort_keys=True,
+    )
+    anchor = '"symbol": "NVDA"'
+    assert cov_text.count(anchor) == 1
+    dup_text = cov_text.replace(anchor, '"symbol": "AMD", "symbol": "NVDA"', 1)
+    cov_path = tmp_path / "d1_dup_coverage.json"
+    cov_path.write_text(dup_text, encoding="utf-8")
+
+    snap = sampler_mod._read_json_snapshot(cov_path, attempts=1, retry_delay_sec=0.0)
+    assert snap["ok"] is False
+    assert isinstance(snap["error"], str)
+    _r8_assert_arm2_duplicate_text(snap["error"], "symbol")
+
+
+def test_codex_r8_d2_duplicate_coverage_window_and_receipt_no_fake_position(
+    tmp_path: Path,
+) -> None:
+    """Row D2 (Correction 3 regression): window JSONL and C2 receipt error never report char 0."""
+    cov_text = json.dumps(
+        _make_coverage(generated_at=_BASE_TS, session="OVERNIGHT", rows=[_make_row()]),
+        indent=2,
+        sort_keys=True,
+    )
+    anchor = '"symbol": "NVDA"'
+    assert cov_text.count(anchor) == 1
+    dup_text = cov_text.replace(anchor, '"symbol": "AMD", "symbol": "NVDA"', 1)
+    cov_path = tmp_path / "d2_dup_coverage.json"
+    cov_path.write_text(dup_text, encoding="utf-8")
+    out_jsonl = tmp_path / "d2_window.jsonl"
+    receipt_path = tmp_path / "receipt.json"
+
+    receipt = run_observation_window(
+        SamplerConfig(
+            coverage_path=cov_path,
+            out_jsonl=out_jsonl,
+            receipt_path=receipt_path,
+            interval_sec=5.0,
+            max_samples=1,
+        ),
+        clock_utc=lambda: _BASE_TS,
+        clock_mono=lambda: 100.0,
+        wait_fn=lambda _s: None,
+    )
+    sample0 = json.loads(out_jsonl.read_text(encoding="utf-8").splitlines()[0])
+    assert sample0["coverage_read_ok"] is False
+    c2_failures = [
+        f
+        for f in receipt["checks"]["C2"]["details"]["failures"]
+        if f.get("code") == "COVERAGE_READ_ERROR"
+    ]
+    assert len(c2_failures) >= 1
+    disk_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    disk_c2 = [
+        f
+        for f in disk_receipt["checks"]["C2"]["details"]["failures"]
+        if f.get("code") == "COVERAGE_READ_ERROR"
+    ]
+    assert len(disk_c2) >= 1
+    for text in (sample0["coverage_error"], c2_failures[0]["detail"], disk_c2[0]["detail"]):
+        assert isinstance(text, str)
+        _r8_assert_arm2_duplicate_text(text, "symbol")
+
+
+def test_codex_r8_d3_duplicate_status_window_and_receipt_no_fake_position(
+    tmp_path: Path,
+) -> None:
+    """Row D3 (Correction 3 regression): duplicate status member never reports char 0."""
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    cov_path = tmp_path / "d3_clean_coverage.json"
+    cov_path.write_text(json.dumps(samples[0]["coverage"]), encoding="utf-8")
+
+    status_text = json.dumps(samples[0]["status"], indent=2, sort_keys=True)
+    anchor = '"reconcile_faults": 0'
+    assert status_text.count(anchor) == 1
+    dup_status = status_text.replace(anchor, '"reconcile_faults": 1, "reconcile_faults": 0', 1)
+    status_path = tmp_path / "d3_dup_status.json"
+    status_path.write_text(dup_status, encoding="utf-8")
+
+    out_jsonl = tmp_path / "d3_window.jsonl"
+    receipt_path = tmp_path / "receipt.json"
+    receipt = run_observation_window(
+        SamplerConfig(
+            coverage_path=cov_path,
+            status_path=status_path,
+            out_jsonl=out_jsonl,
+            receipt_path=receipt_path,
+            interval_sec=5.0,
+            max_samples=1,
+        ),
+        clock_utc=lambda: _BASE_TS,
+        clock_mono=lambda: 100.0,
+        wait_fn=lambda _s: None,
+    )
+    sample0 = json.loads(out_jsonl.read_text(encoding="utf-8").splitlines()[0])
+    assert sample0["coverage_read_ok"] is True
+    assert sample0["status_read_ok"] is False
+    disk_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    t1 = sample0["status_error"]
+    t2 = receipt["checks"]["C6"]["details"]["status_read_errors"][0]["error"]
+    t3 = disk_receipt["checks"]["C6"]["details"]["status_read_errors"][0]["error"]
+    for text in (t1, t2, t3):
+        assert isinstance(text, str)
+        _r8_assert_arm2_duplicate_text(text, "reconcile_faults")
+
+
+def test_codex_r8_d4_duplicate_receipt_verifier_no_fake_position(tmp_path: Path) -> None:
+    """Row D4 (Correction 3 regression): verifier duplicate receipt error never reports char 0."""
+    receipt_text = json.dumps(_build_certified_positive_receipt(), sort_keys=True, indent=2)
+    anchor = '"stage_manifest_protection_gate_passed": true'
+    assert receipt_text.count(anchor) == 1
+    dup_text = receipt_text.replace(
+        anchor,
+        '"stage_manifest_protection_gate_passed": false, '
+        '"stage_manifest_protection_gate_passed": true',
+        1,
+    )
+    receipt_path = tmp_path / "d4_dup_receipt.json"
+    receipt_path.write_text(dup_text, encoding="utf-8")
+
+    res = verify_protection_observation_receipt(receipt_path, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is False
+    assert res["reasons"] == ["RECEIPT_UNREADABLE"]
+    assert isinstance(res["error"], str)
+    _r8_assert_arm2_duplicate_text(res["error"], "stage_manifest_protection_gate_passed")
+
+
+def test_codex_r8_d5_duplicate_replay_nested_status_cause_no_fake_position(
+    tmp_path: Path,
+) -> None:
+    """Row D5 (Correction 3 regression): line 3 nested duplicate keeps line and honest cause."""
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    assert len(samples) == 5
+    anchor = '"reconcile_faults": 0'
+    lines: list[str] = []
+    for idx, sample in enumerate(samples):
+        line = json.dumps(sample, sort_keys=True)
+        if idx == 2:
+            assert line.count(anchor) == 1
+            line = line.replace(anchor, '"reconcile_faults": 1, "reconcile_faults": 0', 1)
+        lines.append(line)
+    trace_file = tmp_path / "d5_dup_nested_trace.jsonl"
+    trace_file.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+
+    with pytest.raises(ValueError) as exc_info:
+        evaluate_jsonl_trace(trace_file, interval_sec=5.0)
+    assert not isinstance(exc_info.value, json.JSONDecodeError)
+    err_msg = str(exc_info.value)
+    prefix = f"{trace_file}:"
+    assert err_msg.startswith(prefix)
+    rest = err_msg[len(prefix) :]
+    assert rest.split(":", 1)[0] == "3"
+    assert "duplicate JSON member 'reconcile_faults'" in rest
+    assert exc_info.value.__cause__ is not None
+    _r8_assert_arm2_duplicate_text(str(exc_info.value.__cause__), "reconcile_faults")
+
+
+def test_codex_r8_m1_malformed_trailing_comma_coverage_preserves_decoder_error(
+    tmp_path: Path,
+) -> None:
+    """Row M1 (Correction 3 control): trailing comma in coverage keeps JSONDecodeError text."""
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    cov_text = json.dumps(
+        _make_coverage(generated_at=_BASE_TS, session="OVERNIGHT", rows=[_make_row()]),
+        indent=2,
+        sort_keys=True,
+    )
+    before, after = cov_text.rsplit("\n}", 1)
+    malformed = f"{before},\n}}{after}"
+    with pytest.raises(json.JSONDecodeError) as expected_ei:
+        json.loads(malformed)
+    expected_err = f"JSONDecodeError: {expected_ei.value}"
+
+    cov_path = tmp_path / "m1_trailing_comma.json"
+    cov_path.write_text(malformed, encoding="utf-8")
+    snap = sampler_mod._read_json_snapshot(cov_path, attempts=1, retry_delay_sec=0.0)
+    assert snap["ok"] is False
+    assert snap["error"] == expected_err
+
+
+def test_codex_r8_m2_truncated_receipt_verifier_preserves_decoder_error(tmp_path: Path) -> None:
+    """Row M2 (Correction 3 control): truncated receipt keeps exact JSONDecodeError text."""
+    receipt_text = json.dumps(_build_certified_positive_receipt(), sort_keys=True, indent=2)
+    truncated = receipt_text[: len(receipt_text) // 2]
+    with pytest.raises(json.JSONDecodeError) as expected_ei:
+        json.loads(truncated)
+    expected_err = f"JSONDecodeError: {expected_ei.value}"
+
+    receipt_path = tmp_path / "m2_truncated_receipt.json"
+    receipt_path.write_text(truncated, encoding="utf-8")
+    res = verify_protection_observation_receipt(receipt_path, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is False
+    assert res["reasons"] == ["RECEIPT_UNREADABLE"]
+    assert res["error"] == expected_err
+
+
+def test_codex_r8_m3_empty_coverage_and_receipt_preserve_char_zero(tmp_path: Path) -> None:
+    """Row M3 (Correction 3 control): empty coverage and receipt keep true char 0 decoder error."""
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    empty_cov = tmp_path / "m3_empty_coverage.json"
+    empty_cov.write_bytes(b"")
+    snap = sampler_mod._read_json_snapshot(empty_cov, attempts=1, retry_delay_sec=0.0)
+    assert snap["ok"] is False
+    assert snap["error"] == "JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
+
+    empty_receipt = tmp_path / "m3_empty_receipt.json"
+    empty_receipt.write_bytes(b"")
+    res = verify_protection_observation_receipt(
+        empty_receipt, as_of_utc="2026-12-03T01:05:00+00:00"
+    )
+    assert res["accepted"] is False
+    assert res["reasons"] == ["RECEIPT_UNREADABLE"]
+    assert res["error"] == "JSONDecodeError: Expecting value: line 1 column 1 (char 0)"

@@ -280,9 +280,12 @@ def _resolve_db_and_wal_paths(db_path: Path) -> tuple[Path, Path, str | None]:
     return physical_db, physical_wal, None
 
 
-def _lexical_pathname(path: Path) -> str:
-    """Normalize a supplied pathname without following symlinks so symlink aliases stay distinct."""
-    return os.path.normpath(os.path.abspath(os.path.expanduser(str(path))))
+def _supplied_pathname_key(path: Path) -> str:
+    """Return exact supplied pathname text after at most tilde expansion (R7 P1-1).
+
+    Never uses normpath, abspath, resolve, or realpath so symlink/../ aliases stay distinct.
+    """
+    return str(path.expanduser())
 
 
 def _group_duckdb_paths_by_inode(
@@ -315,14 +318,14 @@ def _group_duckdb_paths_by_inode(
         rep_raw, rep_phys, rep_wal, _ = grp[0]
         alias_dbs_tuple = tuple(item[0] for item in grp)
         # Collect ALL candidate WAL paths (existing or not) across every alias in this inode group,
-        # preserving distinct symlink pathnames without collapsing via resolve() (R6 P1-1).
+        # dropping only byte-identical supplied texts (R7 P1-1).
         cand_wals: list[Path] = []
-        seen_cand_lex: set[str] = set()
+        seen_cand_raw: set[str] = set()
         for raw_p, _phys_db, phys_wal, _ in grp:
             for cw in (phys_wal, Path(f"{raw_p.expanduser()}.wal")):
-                lex_cw = _lexical_pathname(cw)
-                if lex_cw not in seen_cand_lex:
-                    seen_cand_lex.add(lex_cw)
+                raw_cw = _supplied_pathname_key(cw)
+                if raw_cw not in seen_cand_raw:
+                    seen_cand_raw.add(raw_cw)
                     cand_wals.append(cw)
         cand_wals_tuple = tuple(cand_wals)
 
@@ -693,6 +696,33 @@ def _read_file_bytes_and_stat(path: Path) -> tuple[bytes, int, int, str]:
     return raw, int(st.st_mtime_ns), int(st.st_size), digest
 
 
+class _DuplicateJsonKeyError(ValueError):
+    """Raised when a JSON object contains a repeated member name at any depth (R7 P1-3)."""
+
+    def __init__(self, key: str, doc: str) -> None:
+        self.duplicate_key = key
+        self.msg = f"Duplicate JSON object member {key!r}"
+        self.doc = doc
+        self.pos: int | None = None
+        self.lineno: int | None = None
+        self.colno: int | None = None
+        super().__init__(f"{self.msg}: position unavailable")
+
+
+def _loads_json_no_duplicate_keys(text: str) -> Any:
+    """Decode JSON strictly rejecting any repeated member name inside any single object."""
+
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in obj:
+                raise _DuplicateJsonKeyError(key, text)
+            obj[key] = value
+        return obj
+
+    return json.loads(text, object_pairs_hook=_pairs_hook)
+
+
 def _read_json_snapshot(
     path: Path,
     *,
@@ -708,8 +738,8 @@ def _read_json_snapshot(
     for idx in range(max(1, attempts)):
         try:
             raw, mtime_ns, size_bytes, sha256_hex = _read_file_bytes_and_stat(path)
-            payload = json.loads(raw.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            payload = _loads_json_no_duplicate_keys(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, _DuplicateJsonKeyError) as exc:
             last_error = f"{type(exc).__name__}: {exc}"
         else:
             if not isinstance(payload, dict):
@@ -777,22 +807,23 @@ def _duckdb_snapshot_tables_with_meta(
             "alias_inode_diverged": False,
             "error": f"DuckDB file not found: {db_path}",
         }
-    # R5 P1-1 & P1-3 / R6 P1-1: Watch EVERY supplied pathname (preserving symlink spellings without
-    # collapsing via resolve()) and EVERY candidate WAL across all aliases.
+    # R5 P1-1 & P1-3 / R6 P1-1 / R7 P1-1: Watch EVERY supplied pathname (dropping only
+    # byte-identical supplied texts after tilde expansion; never normpath/abspath/resolve) and
+    # EVERY candidate WAL across all aliases.
     watched_aliases: list[Path] = []
-    seen_a_lex: set[str] = set()
+    seen_a_raw: set[str] = set()
     for ap in (*alias_db_paths, db_path):
-        lex_ap = _lexical_pathname(ap)
-        if lex_ap not in seen_a_lex:
-            seen_a_lex.add(lex_ap)
+        raw_ap = _supplied_pathname_key(ap)
+        if raw_ap not in seen_a_raw:
+            seen_a_raw.add(raw_ap)
             watched_aliases.append(ap)
 
     watched_wals: list[Path] = []
-    seen_w_lex: set[str] = set()
+    seen_w_raw: set[str] = set()
     for wp in (*candidate_wal_paths, wal_path, resolved_wal, Path(f"{db_path.expanduser()}.wal")):
-        lex_wp = _lexical_pathname(wp)
-        if lex_wp not in seen_w_lex:
-            seen_w_lex.add(lex_wp)
+        raw_wp = _supplied_pathname_key(wp)
+        if raw_wp not in seen_w_raw:
+            seen_w_raw.add(raw_wp)
             watched_wals.append(wp)
 
     last_err: str | None = None
@@ -804,7 +835,7 @@ def _duckdb_snapshot_tables_with_meta(
 
     def _stat_identity(p: Path) -> tuple[int, int, int, int] | None:
         try:
-            st = p.stat()
+            st = p.expanduser().stat()
         except OSError:
             return None
         return int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)
@@ -818,7 +849,7 @@ def _duckdb_snapshot_tables_with_meta(
     def _distinct_existing_wals() -> list[Path]:
         found: list[Path] = []
         for wp in watched_wals:
-            if not wp.is_file():
+            if not wp.expanduser().is_file():
                 continue
             if not any(_paths_collide(wp, prev) for prev in found):
                 found.append(wp)
@@ -829,10 +860,10 @@ def _duckdb_snapshot_tables_with_meta(
     ) -> tuple[str | None, bool]:
         """Revalidate symlink/physical WAL sidecars and shared inode across all watched aliases."""
         for ap in watched_aliases:
-            ap_phys, _, ap_err = _resolve_db_and_wal_paths(ap)
+            _, _, ap_err = _resolve_db_and_wal_paths(ap)
             if ap_err is not None:
                 return ap_err, False
-            ap_stat = _stat_identity(ap_phys)
+            ap_stat = _stat_identity(ap)
             if ref_db_stat is None or ap_stat is None or ap_stat[:2] != ref_db_stat[:2]:
                 return (
                     f"DUCKDB_ALIAS_INODE_DIVERGED: alias {ap} no longer shares inode with "
@@ -1051,11 +1082,14 @@ _EPOCH_FORGED_KEY_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 
-def _parse_pre_handover_identity(raw_key: Any, raw_rec: Mapping[str, Any]) -> tuple[str, str, bool]:
-    """Parse C1 pre-handover record identity once, inferring missing account/symbol independently
-    from a qualified ``ACCOUNT:SYMBOL`` key and flagging key-vs-body disagreement (R6 P1-2).
+def _parse_pre_handover_identity_claims(
+    raw_key: Any, raw_rec: Mapping[str, Any]
+) -> tuple[str, str, bool, frozenset[str], frozenset[str], str, str]:
+    """Parse C1 pre-handover record identity once, returning resolved identity and all claimed
+    accounts and symbols from key and body (R6/R7 P1-2).
 
-    Returns ``(account, symbol, key_body_consistent)``.
+    Returns ``(account, symbol, key_body_consistent, claimed_accounts, claimed_symbols,
+    key_acct, key_sym)``.
     """
     rec_key_s = str(raw_key).strip()
     body_acct = str(raw_rec.get("account") or "").strip()
@@ -1069,14 +1103,21 @@ def _parse_pre_handover_identity(raw_key: Any, raw_rec: Mapping[str, Any]) -> tu
     elif rec_key_s:
         key_sym = rec_key_s.upper()
 
-    consistent = True
-    if key_acct and body_acct and key_acct != body_acct:
-        consistent = False
-    if key_sym and body_sym and key_sym != body_sym:
-        consistent = False
-
+    claimed_accounts = frozenset(a for a in (key_acct, body_acct) if a)
+    claimed_symbols = frozenset(s for s in (key_sym, body_sym) if s)
+    consistent = len(claimed_accounts) <= 1 and len(claimed_symbols) <= 1
     acct = body_acct or key_acct
     sym = body_sym or key_sym
+    return acct, sym, consistent, claimed_accounts, claimed_symbols, key_acct, key_sym
+
+
+def _parse_pre_handover_identity(raw_key: Any, raw_rec: Mapping[str, Any]) -> tuple[str, str, bool]:
+    """Parse C1 pre-handover record identity once, inferring missing account/symbol independently
+    from a qualified ``ACCOUNT:SYMBOL`` key and flagging key-vs-body disagreement (R6/R7 P1-2).
+
+    Returns ``(account, symbol, key_body_consistent)``.
+    """
+    acct, sym, consistent, _, _, _, _ = _parse_pre_handover_identity_claims(raw_key, raw_rec)
     return acct, sym, consistent
 
 
@@ -1089,22 +1130,22 @@ def _evaluate_position_pre_handover_records(
     expected_ny_date: str | None,
 ) -> bool:
     """Bind ALL applicable C1 pre-handover eligibility records to (account, symbol), resolve by
-    timestamp, and fail closed on key-vs-body mismatches, ties, or later halts (R5/R6 P1-2).
+    timestamp, and fail closed on key-vs-body mismatches, ties, or later halts (R5/R6/R7 P1-2).
     """
     bound_entries: list[tuple[datetime, bool, bool]] = []
     for raw_key, pre_entry in pre_records.items():
         if not isinstance(pre_entry, Mapping):
             continue
         rec_key_s = str(raw_key).strip()
-        pre_acct, pre_sym, key_body_consistent = _parse_pre_handover_identity(rec_key_s, pre_entry)
-        key_acct = ""
-        key_sym = ""
-        if ":" in rec_key_s:
-            ka, _, ks = rec_key_s.partition(":")
-            key_acct = ka.strip()
-            key_sym = ks.strip().upper()
-        elif rec_key_s:
-            key_sym = rec_key_s.upper()
+        (
+            pre_acct,
+            pre_sym,
+            key_body_consistent,
+            claimed_accounts,
+            claimed_symbols,
+            key_acct,
+            key_sym,
+        ) = _parse_pre_handover_identity_claims(rec_key_s, pre_entry)
 
         body_matches_target = pre_sym == target_sym and (
             not target_acct or (pre_acct == target_acct if pre_acct else rec_key_s == pos_key)
@@ -1112,7 +1153,10 @@ def _evaluate_position_pre_handover_records(
         key_matches_target = key_sym == target_sym and (
             not target_acct or (key_acct == target_acct if key_acct else rec_key_s == pos_key)
         )
-        if not (body_matches_target or key_matches_target):
+        claims_touch_target = target_sym in claimed_symbols and (
+            not target_acct or target_acct in claimed_accounts
+        )
+        if not (claims_touch_target or body_matches_target or key_matches_target):
             continue
 
         read_ts = _parse_iso_utc(pre_entry.get("read_at_utc"))
@@ -1125,6 +1169,8 @@ def _evaluate_position_pre_handover_records(
         on_handover_date = expected_ny_date is None or read_ny_date == expected_ny_date
         is_valid_eligible = bool(
             key_body_consistent
+            and len(claimed_symbols) == 1
+            and len(claimed_accounts) <= 1
             and body_matches_target
             and pre_entry.get("verified") is True
             and pre_entry.get("tradable") is True
@@ -1317,6 +1363,17 @@ def load_origin_attribution_from_duckdb(
     return by_cid, by_symbol, sources
 
 
+class _DuckdbSnapshotReadError(RuntimeError):
+    """Raised when copy-only DuckDB snapshot reading fails closed on a Path source."""
+
+    def __init__(self, failures: Sequence[tuple[Path, str]]) -> None:
+        self.failures: tuple[tuple[Path, str], ...] = tuple(failures)
+        self.db_path: Path | None = self.failures[0][0] if self.failures else None
+        self.reader_error: str = self.failures[0][1] if self.failures else ""
+        details = "; ".join(f"{path}: {err}" for path, err in self.failures)
+        super().__init__(f"DuckDB snapshot read failed closed: {details}")
+
+
 def _resolve_duckdb_table_pairs(
     sources: Sequence[Path | tuple[Path, dict[str, list[dict[str, Any]]]]],
 ) -> list[tuple[Path, dict[str, list[dict[str, Any]]]]]:
@@ -1334,6 +1391,7 @@ def _resolve_duckdb_table_pairs(
         resolved.append((item_path, tables))
     for regroup_idx in range(3):
         raw_resolved: list[tuple[Path, dict[str, list[dict[str, Any]]]]] = []
+        raw_failures: list[tuple[Path, str]] = []
         raw_seen = list(seen_physical_dbs)
         needs_regroup = False
         for (
@@ -1357,9 +1415,15 @@ def _resolve_duckdb_table_pairs(
             if meta.get("alias_inode_diverged") is True and regroup_idx < 2:
                 needs_regroup = True
                 break
-            if meta["tables"]:
-                raw_resolved.append((db_path, meta["tables"]))
+            tables = meta["tables"]
+            if tables is None:
+                err_text = str(meta.get("error") or f"Failed to read DuckDB snapshot: {db_path}")
+                raw_failures.append((db_path, err_text))
+            else:
+                raw_resolved.append((db_path, tables))
         if not needs_regroup:
+            if raw_failures:
+                raise _DuckdbSnapshotReadError(raw_failures)
             resolved.extend(raw_resolved)
             break
     return resolved
@@ -6837,8 +6901,8 @@ def verify_protection_observation_receipt(
         try:
             raw_bytes = receipt_or_path.read_bytes()
             file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            parsed = _loads_json_no_duplicate_keys(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, _DuplicateJsonKeyError) as exc:
             return {
                 "accepted": False,
                 "reasons": ["RECEIPT_UNREADABLE"],
@@ -7473,7 +7537,12 @@ def evaluate_jsonl_trace(
         stripped = raw_line.strip()
         if not stripped:
             continue
-        parsed = json.loads(stripped)
+        try:
+            parsed = _loads_json_no_duplicate_keys(stripped)
+        except _DuplicateJsonKeyError as exc:
+            raise ValueError(
+                f"{jsonl_path}:{line_no}: duplicate JSON member {exc.duplicate_key!r}"
+            ) from exc
         if not isinstance(parsed, dict):
             raise ValueError(f"{jsonl_path}:{line_no}: expected JSON object")
         rec_type = parsed.get("record_type")
@@ -7799,7 +7868,10 @@ def run_observation_window(
 def _load_origin_map_file(path: Path | None) -> Mapping[str, Mapping[str, Any]] | None:
     if path is None:
         return None
-    parsed = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        parsed = _loads_json_no_duplicate_keys(path.read_text(encoding="utf-8"))
+    except _DuplicateJsonKeyError as exc:
+        raise ValueError(f"{path}: duplicate JSON member {exc.duplicate_key!r}") from exc
     if not isinstance(parsed, Mapping):
         raise ValueError(f"origin-map-json must be a JSON object: {path}")
     return parsed
