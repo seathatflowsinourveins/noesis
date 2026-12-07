@@ -1496,6 +1496,7 @@
     "tests/test_h122_study.py",
     "tests/test_h124_h126_study.py",
     "tests/test_item501_observer_bounded_timeout.py",
+    "tests/test_item667_fit_boundary_and_scanner_truth.py",
     "tests/test_jev_decision_cards.py",
     "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_automation.py",

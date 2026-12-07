@@ -652,3 +652,390 @@ def test_native_ext4_default_data_roots_and_env_override(
     monkeypatch.setenv("TIER0_DATA_ROOT", str(override))
     assert scanner._resolve_scanner_data_root() == override
     assert mcp_srv._resolve_data_root() == override
+
+
+@pytest.mark.parametrize(
+    ("case_name", "payload", "expected_reason_substr"),
+    [
+        (
+            "fallback_9769c83d_oct15_wall",
+            {
+                "schema_version": "tier0.prewall-early-mover-calibration.v1",
+                "prewall_wall_date": "2026-10-15",
+                "calibrated_weights": {"move_weight": 3.8, "rvol_weight": 11.2},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.009},
+            },
+            "post_fit_cutoff",
+        ),
+        (
+            "fallback_missing_cutoff",
+            {
+                "schema_version": "tier0.prewall-early-mover-calibration.v1",
+                "calibrated_weights": {"move_weight": 3.8},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.009},
+            },
+            "invalid_or_missing_cutoff",
+        ),
+        (
+            "fallback_oct09_fit_cutoff_leak",
+            {
+                "schema_version": "tier0.prewall-early-mover-calibration.v1",
+                "prewall_wall_date": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-09",
+                "calibrated_weights": {"move_weight": 3.8},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.009},
+            },
+            "post_fit_cutoff",
+        ),
+        (
+            "fallback_holdout_split_leak",
+            {
+                "schema_version": "tier0.prewall-early-mover-calibration.v1",
+                "prewall_wall_date": "2026-10-01",
+                "prewall_cutoff_iso": "2026-10-01",
+                "sessions": {
+                    "train_start": "2026-09-08",
+                    "train_end": "2026-10-01",
+                    "holdout_start": "2026-10-02",
+                    "holdout_end": "2026-10-15",
+                },
+                "calibrated_weights": {"move_weight": 3.8},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.009},
+            },
+            "split_bound_exceeds_fit_cutoff",
+        ),
+        (
+            "fallback_postwall_nov23_wall",
+            {
+                "schema_version": "tier0.prewall-early-mover-calibration.v1",
+                "prewall_wall_date": "2026-11-23",
+                "calibrated_weights": {"move_weight": 3.8},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.009},
+            },
+            "post_fit_cutoff",
+        ),
+        (
+            "fallback_embedded_postwall_row_date",
+            {
+                "schema_version": "tier0.prewall-early-mover-calibration.v1",
+                "prewall_wall_date": "2026-10-01",
+                "calibrated_weights": {"move_weight": 3.8},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.009},
+                "per_symbol_min_trailing_floor": [
+                    {"symbol": "NVDA", "trade_date": "2026-11-23", "rth_min_trailing_pct": 0.009}
+                ],
+            },
+            "split_bound_exceeds_fit_cutoff",
+        ),
+        (
+            "fallback_quarantined_marker",
+            {
+                "schema_version": "tier0.prewall-early-mover-calibration.v1",
+                "status": "QUARANTINED_9769C83D",
+                "prewall_wall_date": "2026-10-01",
+                "calibrated_weights": {"move_weight": 3.8},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.009},
+            },
+            "quarantined_manifest",
+        ),
+    ],
+)
+def test_prewall_fallback_9769c83d_manifest_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case_name: str,
+    payload: dict[str, Any],
+    expected_reason_substr: str,
+) -> None:
+    """When primary calibration manifest is absent, fallback prewall manifest MUST fail closed."""
+    missing_primary = tmp_path / "historical_extreme_mover_calibration_manifest.json"
+    fallback_path = tmp_path / "prewall_early_mover_calibration_manifest.json"
+    fallback_path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(scanner, "DEFAULT_HISTORICAL_CALIBRATION_MANIFEST", missing_primary)
+    monkeypatch.setattr(scanner, "DEFAULT_PREWALL_CALIBRATION_MANIFEST", fallback_path)
+
+    with caplog.at_level(logging.WARNING):
+        w_cal, trails_cal, meta_cal = scanner.load_extreme_mover_calibration(None)
+        w_pw, meta_pw = scanner.load_prewall_early_mover_weights(None)
+        by_hist, prov = scanner.load_historical_edge_bridge(
+            parquet_path=tmp_path / "missing_summary.parquet",
+            calibration_manifest_path=None,
+        )
+
+    assert meta_cal["manifest_loaded"] is False
+    assert meta_cal["applied_weight_count"] == 0
+    assert w_cal == scanner.DEFAULT_EARLY_MOVER_WEIGHTS
+    assert trails_cal == {}
+    assert expected_reason_substr in str(meta_cal.get("rejected_reason")), case_name
+
+    assert meta_pw["manifest_loaded"] is False
+    assert w_pw == scanner.DEFAULT_EARLY_MOVER_WEIGHTS
+    assert expected_reason_substr in str(meta_pw.get("rejected_reason")), case_name
+
+    assert prov["calibration_loaded"] is False
+    assert by_hist == {}
+    assert expected_reason_substr in str(prov.get("calibration_rejected_reason")), case_name
+    assert any(expected_reason_substr in rec.message for rec in caplog.records)
+
+
+def test_prewall_fallback_9769c83d_manifest_passing_control(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strict-FIT (<= 2026-10-01) fallback prewall manifest loads cleanly across all loaders."""
+    missing_primary = tmp_path / "historical_extreme_mover_calibration_manifest.json"
+    fallback_path = tmp_path / "prewall_early_mover_calibration_manifest.json"
+    fallback_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.prewall-early-mover-calibration.v1",
+                "prewall_wall_date": "2026-10-01",
+                "prewall_cutoff_iso": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
+                "sessions": {
+                    "train_start": "2026-09-14",
+                    "train_end": "2026-09-25",
+                    "holdout_start": "2026-09-28",
+                    "holdout_end": "2026-10-01",
+                },
+                "calibrated_weights": {
+                    "move_weight": 3.4,
+                    "rvol_weight": 11.0,
+                    "lit_iso_weight": 5.5,
+                },
+                "per_symbol_min_trailing_pct": {"NVDA": 0.0085},
+                "per_symbol_indicator_interval_profiles": {
+                    "NVDA": {"category": "PREMARKET_CATALYST_LEADER"}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(scanner, "DEFAULT_HISTORICAL_CALIBRATION_MANIFEST", missing_primary)
+    monkeypatch.setattr(scanner, "DEFAULT_PREWALL_CALIBRATION_MANIFEST", fallback_path)
+
+    w_cal, trails_cal, meta_cal = scanner.load_extreme_mover_calibration(None)
+    assert meta_cal["manifest_loaded"] is True
+    assert meta_cal["source"] == str(fallback_path)
+    assert meta_cal["wall_date"] == "2026-10-01"
+    assert meta_cal["applied_weight_count"] == 3
+    assert w_cal["move_weight"] == pytest.approx(3.4)
+    assert trails_cal == {"NVDA": 0.0085}
+
+    w_pw, meta_pw = scanner.load_prewall_early_mover_weights(None)
+    assert meta_pw["manifest_loaded"] is True
+    assert w_pw["rvol_weight"] == pytest.approx(11.0)
+
+    by_hist, prov = scanner.load_historical_edge_bridge(
+        parquet_path=tmp_path / "missing_summary.parquet",
+        calibration_manifest_path=None,
+    )
+    assert prov["calibration_loaded"] is True
+    assert "calibration_rejected_reason" not in prov
+    assert by_hist["NVDA"]["calibrated_min_trailing_pct"] == pytest.approx(0.0085)
+    assert by_hist["NVDA"]["calibrated_category"] == "PREMARKET_CATALYST_LEADER"
+
+
+def test_research_calibration_builder_strict_fit_excludes_holdout_and_postwall(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """research.py calibration builder enforces FIT <= 2026-10-01 & isolates post-wall audit."""
+    lake = tmp_path / "lake"
+    bars_root = lake / "alpaca-sip" / "raw" / "bars-1min"
+    derived_dir = lake / "derived"
+    derived_dir.mkdir(parents=True, exist_ok=True)
+
+    fit_days = [
+        "2026-09-24",
+        "2026-09-25",
+        "2026-09-28",
+        "2026-09-29",
+        "2026-09-30",
+        "2026-10-01",
+    ]
+    excluded_days = ["2026-10-02", "2026-10-09", "2026-10-15", "2026-11-23"]
+
+    b20_rows: list[dict[str, Any]] = []
+    for d_iso in fit_days:
+        d_dir = bars_root / d_iso
+        d_dir.mkdir(parents=True, exist_ok=True)
+        start_utc = datetime.fromisoformat(f"{d_iso}T12:30:00+00:00")  # 08:30 ET premarket -> RTH
+        rows: list[dict[str, Any]] = []
+        for sym, base_px, surge in (("NVDA", 120.0, True), ("FLAT", 60.0, False)):
+            px = base_px * (1.05 if surge else 1.001)
+            for m in range(120):
+                t_ns = int((start_utc + timedelta(minutes=m)).timestamp()) * 1_000_000_000
+                delta = 0.0015 if surge and m < 75 else (0.0001 if m % 2 == 0 else -0.0001)
+                c = px * (1.0 + delta)
+                rows.append(
+                    {
+                        "symbol": sym,
+                        "t_ns": t_ns,
+                        "o": round(px, 4),
+                        "h": round(max(px, c) * 1.001, 4),
+                        "l": round(min(px, c) * 0.999, 4),
+                        "c": round(c, 4),
+                        "v": 450_000.0 if surge else 30_000.0,
+                    }
+                )
+                px = c
+            b20_rows.append(
+                {
+                    "trade_date": d_iso,
+                    "symbol": sym,
+                    "prev_raw_close": base_px,
+                    "mean_20d_vol": 20_000_000.0,
+                    "mean_20d_dvol": 2_000_000_000.0,
+                }
+            )
+        pl.DataFrame(rows).write_parquet(d_dir / "part-0.parquet")
+
+    # Corrupt Oct 2-15 holdout & post-wall parquet directories: must NEVER be opened.
+    for ex_iso in excluded_days:
+        ex_dir = bars_root / ex_iso
+        ex_dir.mkdir(parents=True, exist_ok=True)
+        (ex_dir / "part-0.parquet").write_bytes(b"CORRUPT_SEALED_HOLDOUT_OR_POSTWALL_PARQUET")
+        b20_rows.append(
+            {
+                "trade_date": ex_iso,
+                "symbol": "NVDA",
+                "prev_raw_close": 120.0,
+                "mean_20d_vol": 20_000_000.0,
+                "mean_20d_dvol": 2_000_000_000.0,
+            }
+        )
+    pl.DataFrame(b20_rows).write_parquet(derived_dir / "df10_daily_20d_baselines.parquet")
+
+    # Synthetic post-wall observational bars (2026-11-23) with a sentinel symbol "PWLEAK" that
+    # MUST stay strictly isolated to `postwall_observational_current_week` and NEVER leak into
+    # `per_symbol_min_trailing_*` or `prewall_early_mover_calibration_manifest.json`.
+    pw_start = datetime.fromisoformat("2026-11-23T13:30:00+00:00")
+    pw_rows: list[dict[str, Any]] = []
+    px_pw = 85.0
+    for m in range(90):
+        t_ns = int((pw_start + timedelta(minutes=m)).timestamp()) * 1_000_000_000
+        c_pw = px_pw * 1.003
+        pw_rows.append(
+            {
+                "symbol": "PWLEAK",
+                "t_ns": t_ns,
+                "o": round(px_pw, 4),
+                "h": round(c_pw * 1.002, 4),
+                "l": round(px_pw * 0.998, 4),
+                "c": round(c_pw, 4),
+                "v": 900_000.0,
+            }
+        )
+        px_pw = c_pw
+    pw_df = pl.DataFrame(pw_rows)
+
+    def _fake_postwall_fetch(
+        _symbols: Any, *, start_et: datetime, end_et: datetime
+    ) -> tuple[pl.DataFrame, dict[str, float], dict[str, float]]:
+        assert start_et.date().isoformat() == "2026-11-23"
+        assert end_et.date().isoformat() == "2026-11-26"
+        return pw_df, {"PWLEAK": 75.0}, {"PWLEAK": 15_000_000.0}
+
+    monkeypatch.setattr(res, "fetch_alpaca_paper_sip_recent_bars", _fake_postwall_fetch)
+
+    m_dir = tmp_path / "manifests"
+    manifest = res.run_historical_extreme_mover_calibration(
+        lake_root=lake,
+        manifest_dir=m_dir,
+        max_sessions=10,
+        universe_per_day=10,
+        n_trials=4,
+        top_k=5,
+        mlflow_tracking_uri=None,
+        include_live_postwall_audit=True,
+    )
+    assert manifest["prewall_wall_date"] == "2026-10-01"
+    assert manifest["prewall_cutoff_iso"] == "2026-10-01"
+    assert manifest["fit_cutoff_iso"] == "2026-10-01"
+    assert manifest["sessions"]["train_end"] <= "2026-10-01"
+    assert manifest["sessions"]["holdout_end"] <= "2026-10-01"
+    assert manifest["postwall_observational_current_week"]["excluded_from_calibration"] is True
+    assert manifest["postwall_observational_current_week"]["n_sessions"] == 1
+    assert any(
+        r["symbol"] == "PWLEAK"
+        for r in manifest["postwall_observational_current_week"]["early_detection_latency_table"]
+    )
+    assert "PWLEAK" not in manifest["per_symbol_min_trailing_pct"]
+    assert all(r["symbol"] != "PWLEAK" for r in manifest["per_symbol_min_trailing_floor"])
+    assert "PWLEAK" not in manifest["per_symbol_indicator_interval_profiles"]
+
+    primary_path = m_dir / "historical_extreme_mover_calibration_manifest.json"
+    compat_path = m_dir / "prewall_early_mover_calibration_manifest.json"
+    assert primary_path.is_file() and compat_path.is_file()
+    compat_doc = json.loads(compat_path.read_text(encoding="utf-8"))
+    assert compat_doc["prewall_wall_date"] == "2026-10-01"
+    assert compat_doc["fit_cutoff_iso"] == "2026-10-01"
+    assert compat_doc["sessions"]["holdout_end"] <= "2026-10-01"
+    assert "PWLEAK" not in compat_doc["per_symbol_min_trailing_pct"]
+
+    for written_path in (primary_path, compat_path):
+        _, _, loaded_meta = scanner.load_extreme_mover_calibration(written_path)
+        assert loaded_meta["manifest_loaded"] is True
+        assert loaded_meta["wall_date"] == "2026-10-01"
+
+    # Negative controls: Oct 2-15 holdout & post-wall cutoffs/rows MUST fail closed.
+    for bad_cutoff in ("2026-10-02", "2026-10-15", "2026-11-23"):
+        with pytest.raises(disc.PreWallViolationError):
+            res.run_historical_extreme_mover_calibration(
+                lake_root=lake,
+                manifest_dir=tmp_path / f"bad_{bad_cutoff}",
+                n_trials=4,
+                mlflow_tracking_uri=None,
+                include_live_postwall_audit=False,
+                fit_cutoff_iso=bad_cutoff,
+            )
+
+    for leaked_date in ("2026-10-09", "2026-11-23"):
+        with pytest.raises(disc.PreWallViolationError):
+            res.compute_per_symbol_min_trailing_table(
+                [
+                    {
+                        "symbol": "NVDA",
+                        "trade_date": leaked_date,
+                        "first_detect_price": 125.0,
+                        "natr_pct_at_detect": 0.015,
+                    }
+                ],
+                fit_cutoff_iso="2026-10-01",
+            )
+
+    # Optuna strict-FIT guard rejects Oct 2-15 holdout rows when fit_cutoff_iso="2026-10-01".
+    tr_df, _, _, _, _ = res.load_prewall_mover_feature_panel(lake_root=lake, max_sessions=10)
+    ho_oct09_start = datetime.fromisoformat("2026-10-09T13:30:00+00:00")
+    ho_oct09_bars = pl.DataFrame(
+        [
+            {
+                "symbol": "NVDA",
+                "t_ns": int((ho_oct09_start + timedelta(minutes=m)).timestamp()) * 1_000_000_000,
+                "o": 120.0 + m * 0.1,
+                "h": 120.2 + m * 0.1,
+                "l": 119.9 + m * 0.1,
+                "c": 120.1 + m * 0.1,
+                "v": 250_000.0,
+            }
+            for m in range(60)
+        ]
+    )
+    ho_oct09_feat = disc.extract_causal_intraday_mover_features(
+        ho_oct09_bars,
+        prior_close_by_sym={"NVDA": 118.0},
+        baseline_vol_by_sym={"NVDA": 20_000_000.0},
+        enforce_prewall=True,
+    )
+    with pytest.raises(disc.PreWallViolationError):
+        res.calibrate_extreme_mover_weights_optuna(
+            tr_df, ho_oct09_feat, n_trials=4, top_k=5, fit_cutoff_iso="2026-10-01"
+        )
+
+    # Rogue Oct 9 bar hidden inside the 2026-10-01 FIT directory MUST fail closed.
+    (bars_root / "2026-10-01" / "part-0.parquet").unlink()
+    ho_oct09_bars.write_parquet(bars_root / "2026-10-01" / "part-0.parquet")
+    with pytest.raises(disc.PreWallViolationError):
+        res.load_prewall_mover_feature_panel(lake_root=lake, max_sessions=10)

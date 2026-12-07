@@ -2794,25 +2794,61 @@ def load_historical_edge_bridge(
     cal_trails: dict[str, float] = {}
     cal_profiles: dict[str, dict[str, Any]] = {}
     cal_loaded = False
+    cal_rejected_reason: str | None = None
+    is_prewall_fallback = (
+        eff_cal == DEFAULT_PREWALL_CALIBRATION_MANIFEST
+        or eff_cal.name == DEFAULT_PREWALL_CALIBRATION_MANIFEST.name
+    )
+    enforce_strict_fit = is_prewall_fallback or calibration_manifest_path is None
     if eff_cal.is_file():
         try:
             cal_doc = json.loads(eff_cal.read_text(encoding="utf-8"))
             if isinstance(cal_doc, Mapping):
-                wall_raw = str(
-                    cal_doc.get("prewall_cutoff_iso") or cal_doc.get("prewall_wall_date") or ""
-                ).strip()
-                if _ISO_DATE_RE.match(wall_raw) and wall_raw <= PREWALL_PIT_WALL_DATE:
-                    cal_trails = _extract_symbol_min_trails(cal_doc)
-                    raw_profs = cal_doc.get("per_symbol_indicator_interval_profiles")
-                    if isinstance(raw_profs, Mapping):
-                        cal_profiles = {
-                            str(k).strip().upper(): dict(v)
-                            for k, v in raw_profs.items()
-                            if isinstance(v, Mapping)
-                        }
-                    cal_loaded = True
+                if enforce_strict_fit:
+                    ok_cal, _, reject_reason = _validate_strict_fit_manifest(
+                        cal_doc,
+                        cutoff_fields=_calibration_cutoff_fields(cal_doc),
+                        require_split_bounds=False,
+                    )
+                    if ok_cal:
+                        cal_trails = _extract_symbol_min_trails(cal_doc)
+                        raw_profs = cal_doc.get("per_symbol_indicator_interval_profiles")
+                        if isinstance(raw_profs, Mapping):
+                            cal_profiles = {
+                                str(k).strip().upper(): dict(v)
+                                for k, v in raw_profs.items()
+                                if isinstance(v, Mapping)
+                            }
+                        cal_loaded = True
+                    else:
+                        cal_rejected_reason = reject_reason or "invalid_or_postwall_date:missing"
+                        logging.getLogger(__name__).warning(
+                            "historical_edge_bridge calibration rejected (%s): path=%s",
+                            cal_rejected_reason,
+                            eff_cal,
+                        )
+                else:
+                    q_marker = _detect_quarantine_marker(cal_doc)
+                    wall_parsed = _parse_strict_iso_date(
+                        cal_doc.get("prewall_cutoff_iso") or cal_doc.get("prewall_wall_date")
+                    )
+                    if q_marker is not None:
+                        cal_rejected_reason = f"quarantined_manifest:{q_marker}"
+                    elif wall_parsed is not None and wall_parsed <= PREWALL_PIT_WALL_DATE:
+                        cal_trails = _extract_symbol_min_trails(cal_doc)
+                        raw_profs = cal_doc.get("per_symbol_indicator_interval_profiles")
+                        if isinstance(raw_profs, Mapping):
+                            cal_profiles = {
+                                str(k).strip().upper(): dict(v)
+                                for k, v in raw_profs.items()
+                                if isinstance(v, Mapping)
+                            }
+                        cal_loaded = True
+                    else:
+                        cal_rejected_reason = f"invalid_or_postwall_date:{wall_parsed or 'missing'}"
         except (OSError, ValueError, TypeError):
             cal_loaded = False
+            cal_rejected_reason = "unreadable_or_invalid_json"
 
     by_sym: dict[str, dict[str, Any]] = {}
     pq_exists = eff_pq.is_file()
@@ -2896,7 +2932,7 @@ def load_historical_edge_bridge(
                 "historical_edge_tier": "CALIBRATED_ONLY",
             }
 
-    provenance = {
+    provenance: dict[str, Any] = {
         "prewall_cutoff_iso": PREWALL_PIT_WALL_DATE,
         "pit_safe": True,
         "source_parquet": str(eff_pq),
@@ -2905,6 +2941,8 @@ def load_historical_edge_bridge(
         "calibration_loaded": cal_loaded,
         "symbols_enriched_count": len(by_sym),
     }
+    if cal_rejected_reason is not None:
+        provenance["calibration_rejected_reason"] = cal_rejected_reason
     return by_sym, provenance
 
 
@@ -4815,6 +4853,65 @@ def _extract_range_dates(raw: Any) -> list[Any]:
     return [raw]
 
 
+def _calibration_cutoff_fields(doc: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
+    """Collect all top-level and nested cutoff/max-date fields for calibration FIT validation."""
+    pit_policy = doc.get("pit_policy")
+    metadata = doc.get("metadata")
+    provenance = doc.get("provenance")
+    return (
+        ("prewall_wall_date", doc.get("prewall_wall_date")),
+        ("prewall_cutoff_iso", doc.get("prewall_cutoff_iso")),
+        ("prewall_cutoff", doc.get("prewall_cutoff")),
+        ("fit_cutoff_iso", doc.get("fit_cutoff_iso")),
+        ("fit_end_iso", doc.get("fit_end_iso")),
+        ("wall_date", doc.get("wall_date")),
+        ("pit_wall_date", doc.get("pit_wall_date")),
+        ("cutoff_iso", doc.get("cutoff_iso")),
+        ("max_date", doc.get("max_date")),
+        ("max_trade_date", doc.get("max_trade_date")),
+        (
+            "pit_policy.wall_date",
+            pit_policy.get("wall_date") if isinstance(pit_policy, Mapping) else None,
+        ),
+        (
+            "pit_policy.prewall_cutoff_iso",
+            pit_policy.get("prewall_cutoff_iso") if isinstance(pit_policy, Mapping) else None,
+        ),
+        (
+            "pit_policy.fit_cutoff_iso",
+            pit_policy.get("fit_cutoff_iso") if isinstance(pit_policy, Mapping) else None,
+        ),
+        (
+            "metadata.wall_date",
+            metadata.get("wall_date") if isinstance(metadata, Mapping) else None,
+        ),
+        (
+            "metadata.prewall_cutoff_iso",
+            metadata.get("prewall_cutoff_iso") if isinstance(metadata, Mapping) else None,
+        ),
+        (
+            "metadata.fit_cutoff_iso",
+            metadata.get("fit_cutoff_iso") if isinstance(metadata, Mapping) else None,
+        ),
+        (
+            "provenance.wall_date",
+            provenance.get("wall_date") if isinstance(provenance, Mapping) else None,
+        ),
+        (
+            "provenance.prewall_wall_date",
+            provenance.get("prewall_wall_date") if isinstance(provenance, Mapping) else None,
+        ),
+        (
+            "provenance.prewall_cutoff_iso",
+            provenance.get("prewall_cutoff_iso") if isinstance(provenance, Mapping) else None,
+        ),
+        (
+            "provenance.fit_cutoff_iso",
+            provenance.get("fit_cutoff_iso") if isinstance(provenance, Mapping) else None,
+        ),
+    )
+
+
 def _validate_strict_fit_manifest(
     doc: Mapping[str, Any],
     *,
@@ -4874,6 +4971,10 @@ def _validate_strict_fit_manifest(
             ("train_days", True, False),
             ("val_days", False, True),
             ("holdout_days", False, True),
+            ("test_days", False, True),
+            ("fit_days", True, False),
+            ("calibration_days", True, False),
+            ("sessions_used", True, False),
             ("purge_gap_days", False, False),
         ):
             if lk in container and container[lk] is not None:
@@ -4890,11 +4991,44 @@ def _validate_strict_fit_manifest(
             ("val_end", False, True),
             ("holdout_start", False, True),
             ("holdout_end", False, True),
+            ("test_start", False, True),
+            ("test_end", False, True),
+            ("fit_start", True, False),
+            ("fit_end", True, False),
+            ("max_date", False, False),
+            ("max_trade_date", False, False),
         ):
             if sk in container and container[sk] is not None:
                 date_items.append((f"{prefix}.{sk}", container[sk]))
                 has_train_bound = has_train_bound or is_train
                 has_val_bound = has_val_bound or is_val
+        for wk in ("fit_window", "calibration_window", "prewall_window", "date_range"):
+            wval = container.get(wk)
+            if wval is not None:
+                for part in _extract_range_dates(wval):
+                    date_items.append((f"{prefix}.{wk}", part))
+
+    # Inspect embedded calibration rows for leaked holdout/post-wall dates.
+    raw_floor = doc.get("per_symbol_min_trailing_floor")
+    if isinstance(raw_floor, Sequence) and not isinstance(raw_floor, (str, bytes)):
+        for idx, row in enumerate(raw_floor):
+            if isinstance(row, Mapping):
+                row_d = row.get("trade_date") or row.get("date")
+                if row_d is not None:
+                    date_items.append((f"per_symbol_min_trailing_floor[{idx}].trade_date", row_d))
+    ho_metrics = doc.get("holdout_metrics")
+    if isinstance(ho_metrics, Mapping):
+        ho_cal = ho_metrics.get("calibrated")
+        if isinstance(ho_cal, Mapping):
+            ho_lat = ho_cal.get("latency_table")
+            if isinstance(ho_lat, Sequence) and not isinstance(ho_lat, (str, bytes)):
+                for idx, row in enumerate(ho_lat):
+                    if isinstance(row, Mapping):
+                        row_d = row.get("trade_date") or row.get("date")
+                        if row_d is not None:
+                            date_items.append(
+                                (f"holdout_metrics.calibrated.latency_table[{idx}]", row_d)
+                            )
 
     prov_obj = doc.get("provenance")
     if isinstance(prov_obj, Mapping):
@@ -4970,25 +5104,9 @@ def load_extreme_mover_calibration(
     if not isinstance(doc, Mapping):
         return weights, symbol_min_trails, meta
 
-    pit_policy = doc.get("pit_policy")
-    metadata = doc.get("metadata")
     ok_bounds, wall_str, reject_reason = _validate_strict_fit_manifest(
         doc,
-        cutoff_fields=(
-            ("prewall_wall_date", doc.get("prewall_wall_date")),
-            ("prewall_cutoff_iso", doc.get("prewall_cutoff_iso")),
-            ("prewall_cutoff", doc.get("prewall_cutoff")),
-            ("wall_date", doc.get("wall_date")),
-            ("pit_wall_date", doc.get("pit_wall_date")),
-            (
-                "pit_policy.wall_date",
-                pit_policy.get("wall_date") if isinstance(pit_policy, Mapping) else None,
-            ),
-            (
-                "metadata.wall_date",
-                metadata.get("wall_date") if isinstance(metadata, Mapping) else None,
-            ),
-        ),
+        cutoff_fields=_calibration_cutoff_fields(doc),
         require_split_bounds=False,
     )
     if not ok_bounds or wall_str is None:
@@ -5104,6 +5222,7 @@ def load_early_mover_tuning_manifest(
         cutoff_fields=(
             ("prewall_cutoff_iso", raw.get("prewall_cutoff_iso")),
             ("prewall_cutoff", raw.get("prewall_cutoff")),
+            ("fit_cutoff_iso", raw.get("fit_cutoff_iso")),
         ),
         require_split_bounds=True,
     )
@@ -5166,7 +5285,7 @@ def load_early_mover_tuning_manifest(
 def load_prewall_early_mover_weights(
     manifest_path: Path | None = None,
 ) -> tuple[dict[str, float], dict[str, Any]]:
-    """Load PIT-validated (<= 2026-10-15) early-detection weights with deterministic fallback."""
+    """Load strict-FIT (<= 2026-10-01) early-detection weights with deterministic fallback."""
     weights, _, meta = load_extreme_mover_calibration(manifest_path)
     return weights, meta
 
@@ -7997,10 +8116,7 @@ class ExtremeMoverScanner:
                         if technicals.get("avwap") is not None
                         else (
                             "SESSION_VWAP_DAILY_BAR"
-                            if (
-                                technicals.get("vwap") is not None
-                                or sm.get("vwap") is not None
-                            )
+                            if (technicals.get("vwap") is not None or sm.get("vwap") is not None)
                             else None
                         )
                     ),
@@ -9903,9 +10019,7 @@ def build_grand_market_ranking(
             "opportunity_quality_score": opp_qual_score,
             "symbol_quality_tier": qual_tier,
             "historical_edge_tier": hist_tier,
-            "historical_win_rate": (
-                round(hist_win_rate, 4) if hist_win_rate is not None else None
-            ),
+            "historical_win_rate": (round(hist_win_rate, 4) if hist_win_rate is not None else None),
             "historical_profit_factor": (
                 round(hist_profit_factor, 4) if hist_profit_factor is not None else None
             ),

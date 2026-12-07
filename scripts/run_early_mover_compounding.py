@@ -1252,8 +1252,7 @@ def run_early_mover_compounding(
         panel["days"], fit_cutoff_iso=eff_cutoff_iso
     )
     panel_days = [
-        _assert_strict_fit_date(d, fit_cutoff_iso=eff_cutoff_iso).isoformat()
-        for d in panel["days"]
+        _assert_strict_fit_date(d, fit_cutoff_iso=eff_cutoff_iso).isoformat() for d in panel["days"]
     ]
     split_window_label = (
         f"{panel_days[0]}..{panel_days[-1]}"

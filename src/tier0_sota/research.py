@@ -72,6 +72,37 @@ def _is_valid_iso_date_le(raw: str, cutoff_iso: str) -> bool:
     return parsed <= cutoff_d
 
 
+def _assert_strict_fit_frame(
+    df: pl.DataFrame,
+    *,
+    cutoff_iso: str,
+    label: str = "frame",
+) -> None:
+    """Fail closed if any timestamp or trade_date row in `df` exceeds strict FIT `cutoff_iso`."""
+    eff_cutoff = _validate_strict_fit_cutoff(cutoff_iso)
+    if df.height == 0:
+        return
+    cutoff_close_ns = disc.et_session_end_close_ns(eff_cutoff)
+    for ts_col in ("t_close_ns", "t_ns"):
+        if ts_col in df.columns:
+            max_val = df.select(pl.col(ts_col).max()).item()
+            if isinstance(max_val, int) and max_val > cutoff_close_ns:
+                raise disc.PreWallViolationError(
+                    f"FIT boundary violation in {label}: max {ts_col}={max_val} > "
+                    f"strict FIT close cutoff {cutoff_close_ns} ({eff_cutoff} 20:00 ET)"
+                )
+    if "trade_date" in df.columns:
+        for td in df["trade_date"].unique().to_list():
+            if td is None:
+                continue
+            td_s = str(td).strip()
+            if not _is_valid_iso_date_le(td_s, eff_cutoff):
+                raise disc.PreWallViolationError(
+                    f"FIT boundary violation in {label}: trade_date={td_s!r} > "
+                    f"strict FIT cutoff {eff_cutoff}"
+                )
+
+
 class CorruptDuckDBEvidence(ValueError):
     """An optional local evidence file is demonstrably malformed."""
 
@@ -2404,9 +2435,7 @@ def run_starred_frontier_landscape_benchmark(
             or audit_doc.get("manifest_status")
             or ""
         ).upper()
-        if not (
-            audit_doc.get("quarantined") is True or "QUARANTINED" in audit_status
-        ):
+        if not (audit_doc.get("quarantined") is True or "QUARANTINED" in audit_status):
             tl = list((audit_doc.get("prewall_benchmark") or {}).get("timeline") or [])
             for row in tl:
                 d_str = str(row.get("date") or "")
@@ -3681,10 +3710,21 @@ def compute_per_symbol_min_trailing_table(
     *,
     venue_profile: str = "ALPACA_PAPER_1000",
     spread_bps: Decimal = Decimal("5"),
+    fit_cutoff_iso: str | None = None,
 ) -> list[dict[str, Any]]:
     """Compute per-symbol, 4-session Decimal non-noise min trailing & indicator specs via engine."""
+    eff_cutoff = _validate_strict_fit_cutoff(fit_cutoff_iso) if fit_cutoff_iso is not None else None
     by_sym: dict[str, Mapping[str, Any]] = {}
     for row in latency_rows:
+        if eff_cutoff is not None:
+            raw_row_date = row.get("trade_date") or row.get("date")
+            if raw_row_date is not None:
+                row_d = str(raw_row_date).strip()
+                if not _is_valid_iso_date_le(row_d, eff_cutoff):
+                    raise disc.PreWallViolationError(
+                        f"Calibration trailing-floor row date {row_d!r} exceeds strict FIT "
+                        f"cutoff {eff_cutoff}"
+                    )
         sym = str(row.get("symbol", "")).strip().upper()
         if not sym:
             continue
@@ -4471,10 +4511,12 @@ def calibrate_extreme_mover_weights_optuna(
     n_trials: int = 24,
     top_k: int = 15,
     seed: int = 42,
+    fit_cutoff_iso: str | None = None,
 ) -> dict[str, Any]:
-    """Calibrate early-mover signal weights via Optuna strictly on pre-wall train split."""
+    """Calibrate early-mover signal weights via Optuna strictly on pre-wall/FIT train split."""
     import optuna
 
+    eff_cutoff = _validate_strict_fit_cutoff(fit_cutoff_iso) if fit_cutoff_iso is not None else None
     if train_features_df.height == 0 or holdout_features_df.height == 0:
         raise ValueError("train_features_df and holdout_features_df must be non-empty")
     tr_max_val = train_features_df.select(pl.col("t_close_ns").max()).item()
@@ -4487,6 +4529,13 @@ def calibrate_extreme_mover_weights_optuna(
     tr_max_ns, ho_min_ns, ho_max_ns = tr_max_val, ho_min_val, ho_max_val
     assert_pre_wall_ns(tr_max_ns)
     assert_pre_wall_ns(ho_max_ns)
+    if eff_cutoff is not None:
+        _assert_strict_fit_frame(
+            train_features_df, cutoff_iso=eff_cutoff, label="train_features_df"
+        )
+        _assert_strict_fit_frame(
+            holdout_features_df, cutoff_iso=eff_cutoff, label="holdout_features_df"
+        )
     if tr_max_ns >= ho_min_ns:
         raise ValueError(
             f"Chronological PIT split violated: train_max={tr_max_ns} >= holdout_min={ho_min_ns}"
@@ -4555,8 +4604,8 @@ def calibrate_extreme_mover_weights_optuna(
         holdout_features_df, weights=best_simplex, score_threshold=best_thr, top_k=top_k
     )
     pbo_rank = _compute_cpcv_pbo(trial_daily_f1_series) if len(trial_daily_f1_series) >= 2 else None
-    return {
-        "prewall_wall_date": disc.DISCOVERY_WALL_ISO,
+    out_cal: dict[str, Any] = {
+        "prewall_wall_date": eff_cutoff if eff_cutoff is not None else disc.DISCOVERY_WALL_ISO,
         "optuna": {
             "n_trials": len(study.trials),
             "complete_trials": complete_trials,
@@ -4586,6 +4635,9 @@ def calibrate_extreme_mover_weights_optuna(
         "holdout_baseline": holdout_base,
         "holdout_calibrated": holdout_cal,
     }
+    if eff_cutoff is not None:
+        out_cal["fit_cutoff_iso"] = eff_cutoff
+    return out_cal
 
 
 def load_prewall_mover_feature_panel(
@@ -4698,6 +4750,7 @@ def load_prewall_mover_feature_panel(
             short_vol_ratio_by_sym=sv_map,
             enforce_prewall=True,
         )
+        _assert_strict_fit_frame(feat_day, cutoff_iso=cutoff_iso, label=f"bars[{day_iso}]")
         if day_iso in holdout_days:
             holdout_parts.append(feat_day)
             holdout_raw_by_day[day_iso] = day_bars
@@ -5253,12 +5306,13 @@ def log_extreme_mover_calibration_to_mlflow(
 
     mlflow.set_tracking_uri(tracking_uri)
     mlflow.set_experiment(experiment_name)
-    with mlflow.start_run(run_name=f"extreme-mover-cal-{disc.DISCOVERY_WALL_ISO}") as run:
+    wall_lbl = str(manifest.get("prewall_wall_date") or STRICT_FIT_CUTOFF_ISO)
+    with mlflow.start_run(run_name=f"extreme-mover-cal-{wall_lbl}") as run:
         opt = manifest.get("optuna", {})
         cal_w = manifest.get("calibrated_simplex_weights", {})
         scan_w = manifest.get("calibrated_scanner_weights", {})
         params: dict[str, Any] = {
-            "prewall_wall_date": manifest.get("prewall_wall_date", disc.DISCOVERY_WALL_ISO),
+            "prewall_wall_date": wall_lbl,
             "n_trials": opt.get("n_trials", 0),
             "score_threshold": manifest.get("calibrated_score_threshold", 0.38),
             "paper_only": True,
@@ -5372,8 +5426,21 @@ def run_historical_extreme_mover_calibration(
             fit_cutoff_iso=cutoff_iso,
         )
     )
+    for split_lbl, split_days in (("train_days", train_days), ("holdout_days", holdout_days)):
+        for d_iso in split_days:
+            if not _is_valid_iso_date_le(str(d_iso), cutoff_iso):
+                raise disc.PreWallViolationError(
+                    f"FIT boundary violation in {split_lbl}: {d_iso!r} > strict FIT cutoff "
+                    f"{cutoff_iso}"
+                )
+    _assert_strict_fit_frame(train_feat, cutoff_iso=cutoff_iso, label="train_feat")
+    _assert_strict_fit_frame(holdout_feat, cutoff_iso=cutoff_iso, label="holdout_feat")
     cal = calibrate_extreme_mover_weights_optuna(
-        train_feat, holdout_feat, n_trials=n_trials, top_k=top_k
+        train_feat,
+        holdout_feat,
+        n_trials=n_trials,
+        top_k=top_k,
+        fit_cutoff_iso=cutoff_iso,
     )
     best_simplex = cal["calibrated_simplex_weights"]
     best_thr = float(cal["calibrated_score_threshold"])
@@ -5393,6 +5460,11 @@ def run_historical_extreme_mover_calibration(
     ][:12]
     for rec in ho_lat:
         d_iso, sym = str(rec["trade_date"]), str(rec["symbol"])
+        if not _is_valid_iso_date_le(d_iso, cutoff_iso):
+            raise disc.PreWallViolationError(
+                f"FIT boundary violation in holdout replay row: {d_iso!r} > strict FIT cutoff "
+                f"{cutoff_iso}"
+            )
         raw_d = holdout_raw.get(d_iso)
         if raw_d is None:
             continue
@@ -5484,6 +5556,8 @@ def run_historical_extreme_mover_calibration(
         "status": "SKIPPED",
         "milestones": [],
     }
+    # Strict FIT (<= 2026-10-01) calibration rows ONLY; post-wall observational audit MUST NEVER
+    # leak into `min_trail_source` / `per_symbol_min_trailing_*` / `scanner_compat`.
     min_trail_source: list[Mapping[str, Any]] = list(
         cal["holdout_calibrated"]["latency_table"][:20]
     )
@@ -5565,7 +5639,6 @@ def run_historical_extreme_mover_calibration(
             "checkpoints_et": obs_eval["checkpoints_et"],
             "early_detection_latency_table": obs_eval["latency_table"],
         }
-        min_trail_source = list(obs_eval["latency_table"]) + min_trail_source
         if nvda_mon_bars is not None and nvda_mon_bars.height > 0:
             nvda_replay = replay_mover_with_nautilus_v2(
                 nvda_mon_bars,
@@ -5580,7 +5653,9 @@ def run_historical_extreme_mover_calibration(
             nvda_replay["trade_date"] = nvda_monday_date
 
     min_trail_table = compute_per_symbol_min_trailing_table(
-        min_trail_source, venue_profile=venue_profile
+        min_trail_source,
+        venue_profile=venue_profile,
+        fit_cutoff_iso=cutoff_iso,
     )
     min_trail_by_sym: dict[str, float] = {
         str(row["symbol"]): float(row["rth_min_trailing_pct"]) for row in min_trail_table
@@ -5668,6 +5743,7 @@ def run_historical_extreme_mover_calibration(
         "paper_only": True,
         "live_execution_enabled": False,
         "risk_kernel_sha256": risk_sha,
+        "sessions": manifest["sessions"],
         "calibrated_weights": cal["calibrated_weights"],
         "calibrated_simplex_weights": best_simplex,
         "calibrated_scanner_weights": cal["calibrated_scanner_weights"],
@@ -5703,6 +5779,7 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--no-mlflow", action="store_true", default=False)
     parser.add_argument("--no-postwall-audit", action="store_true", default=False)
+    parser.add_argument("--fit-cutoff-iso", type=str, default=STRICT_FIT_CUTOFF_ISO)
     args = parser.parse_args(argv)
     doc = run_historical_extreme_mover_calibration(
         lake_root=args.lake_root,
@@ -5714,6 +5791,7 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
         venue_profile=args.venue_profile,
         mlflow_tracking_uri=None if args.no_mlflow else args.mlflow_uri,
         include_live_postwall_audit=not args.no_postwall_audit,
+        fit_cutoff_iso=args.fit_cutoff_iso,
     )
     print(
         json.dumps(
