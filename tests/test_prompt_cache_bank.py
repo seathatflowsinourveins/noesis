@@ -12,7 +12,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
 import dspy
@@ -8048,3 +8048,1896 @@ def test_r7_caller_side_arguments_keep_their_outcome_control(
     reply = make_reply(alias)
     for raw in (reply, json.dumps(reply)):
         assert _r7_kind(_r7_outcome(r7_fit, raw, **arguments(alias, source))) == expected
+
+
+# ---------------------------------------------------------------------------
+# Item 571: OTel GenAI Usage Meters (Item 500 -> Existing Emitter/Collector)
+# ---------------------------------------------------------------------------
+
+
+def _collect_otel_metrics_by_name(
+    reader: Any,
+) -> dict[str, tuple[str, list[Any]]]:
+    data = reader.get_metrics_data()
+    out: dict[str, tuple[str, list[Any]]] = {}
+    if data is None:
+        return out
+    for rm in data.resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                out[metric.name] = (metric.unit, list(metric.data.data_points))
+    return out
+
+
+def test_item571_pinned_otel_genai_semconv_names_and_units_match_installed_package() -> None:
+    """Item 500 OTel GenAI metric names, attributes, models & units match pinned semconv 0.66b2."""
+    import importlib.metadata as importlib_metadata
+
+    from evals.prompt_cache_bank import (
+        ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS,
+        CANONICAL_GENAI_MODELS_BY_PROVIDER,
+        OTEL_ATTR_GEN_AI_OPERATION_NAME,
+        OTEL_ATTR_GEN_AI_PROVIDER_NAME,
+        OTEL_ATTR_GEN_AI_REQUEST_MODEL,
+        OTEL_ATTR_GEN_AI_TOKEN_TYPE,
+        OTEL_GENAI_METRIC_SPECS,
+        OTEL_GENAI_SEMCONV_VERSION,
+        OTEL_METRIC_GEN_AI_CLIENT_OPERATION_DURATION,
+        OTEL_METRIC_GEN_AI_CLIENT_TIME_PER_OUTPUT_CHUNK,
+        OTEL_METRIC_GEN_AI_CLIENT_TIME_TO_FIRST_CHUNK,
+        OTEL_METRIC_GEN_AI_CLIENT_TOKEN_USAGE,
+        OTEL_METRIC_GEN_AI_SERVER_TIME_PER_OUTPUT_TOKEN,
+        OTEL_METRIC_TIER0_GENAI_CACHE_TOKEN_USAGE,
+        OTEL_METRIC_TIER0_GENAI_OBSERVATION_ABSENT,
+        OTEL_METRIC_TIER0_GENAI_RECEIPT_STATUS,
+        OTEL_METRIC_TIER0_GENAI_STREAM_OUTPUT_TOKEN_RATE,
+    )
+    from opentelemetry.semconv._incubating.attributes import gen_ai_attributes as ga
+    from opentelemetry.semconv._incubating.metrics import gen_ai_metrics as gm
+
+    from tier0_sota.live.performance import (
+        _GENAI_ALLOWED_ATTR_KEYS,
+        _GENAI_CANONICAL_MODELS_BY_PROVIDER,
+    )
+    from tier0_sota.live.performance import (
+        OTEL_GENAI_SEMCONV_VERSION as PERF_SEMCONV_VERSION,
+    )
+
+    assert OTEL_GENAI_SEMCONV_VERSION == PERF_SEMCONV_VERSION
+    assert importlib_metadata.version("opentelemetry-semantic-conventions") == (
+        OTEL_GENAI_SEMCONV_VERSION
+    )
+    assert ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS == _GENAI_ALLOWED_ATTR_KEYS
+    assert dict(CANONICAL_GENAI_MODELS_BY_PROVIDER) == _GENAI_CANONICAL_MODELS_BY_PROVIDER
+
+    assert OTEL_METRIC_GEN_AI_CLIENT_TOKEN_USAGE == gm.GEN_AI_CLIENT_TOKEN_USAGE
+    assert OTEL_METRIC_GEN_AI_CLIENT_OPERATION_DURATION == gm.GEN_AI_CLIENT_OPERATION_DURATION
+    assert OTEL_METRIC_GEN_AI_CLIENT_TIME_TO_FIRST_CHUNK == (
+        gm.GEN_AI_CLIENT_OPERATION_TIME_TO_FIRST_CHUNK
+    )
+    assert OTEL_METRIC_GEN_AI_CLIENT_TIME_PER_OUTPUT_CHUNK == (
+        gm.GEN_AI_CLIENT_OPERATION_TIME_PER_OUTPUT_CHUNK
+    )
+    assert OTEL_METRIC_GEN_AI_SERVER_TIME_PER_OUTPUT_TOKEN == gm.GEN_AI_SERVER_TIME_PER_OUTPUT_TOKEN
+
+    assert OTEL_ATTR_GEN_AI_PROVIDER_NAME == ga.GEN_AI_PROVIDER_NAME
+    assert OTEL_ATTR_GEN_AI_OPERATION_NAME == ga.GEN_AI_OPERATION_NAME
+    assert OTEL_ATTR_GEN_AI_REQUEST_MODEL == ga.GEN_AI_REQUEST_MODEL
+    assert OTEL_ATTR_GEN_AI_TOKEN_TYPE == ga.GEN_AI_TOKEN_TYPE
+
+    assert OTEL_GENAI_METRIC_SPECS[OTEL_METRIC_GEN_AI_CLIENT_TOKEN_USAGE]["unit"] == "{token}"
+    assert OTEL_GENAI_METRIC_SPECS[OTEL_METRIC_TIER0_GENAI_CACHE_TOKEN_USAGE]["unit"] == "{token}"
+    assert OTEL_GENAI_METRIC_SPECS[OTEL_METRIC_GEN_AI_CLIENT_OPERATION_DURATION]["unit"] == "s"
+    assert OTEL_GENAI_METRIC_SPECS[OTEL_METRIC_GEN_AI_CLIENT_TIME_TO_FIRST_CHUNK]["unit"] == "s"
+    assert OTEL_GENAI_METRIC_SPECS[OTEL_METRIC_GEN_AI_CLIENT_TIME_PER_OUTPUT_CHUNK]["unit"] == "s"
+    assert OTEL_GENAI_METRIC_SPECS[OTEL_METRIC_GEN_AI_SERVER_TIME_PER_OUTPUT_TOKEN]["unit"] == "s"
+    assert (
+        OTEL_GENAI_METRIC_SPECS[OTEL_METRIC_TIER0_GENAI_STREAM_OUTPUT_TOKEN_RATE]["unit"]
+        == "{token}/s"
+    )
+    assert (
+        OTEL_GENAI_METRIC_SPECS[OTEL_METRIC_TIER0_GENAI_OBSERVATION_ABSENT]["unit"]
+        == "{observation}"
+    )
+    assert OTEL_GENAI_METRIC_SPECS[OTEL_METRIC_TIER0_GENAI_RECEIPT_STATUS]["unit"] == "{receipt}"
+
+
+def test_item571_full_farm_cycle_issuer500_batch_and_single_completion_opus55(
+    tmp_path: Path,
+) -> None:
+    """Ordinary completed provider results -> production receipt -> farm aggregation -> SDK reader.
+
+    Exercises BOTH production completion paths with zero manual receipt assembly:
+    1) Offline issuer-500 batch completion consumer (`ingest_completed_provider_batch_results`)
+       across both synthetic redacted two-window aggregates on real model `claude-opus-5-5`:
+       - Wave 1:    3 successes (1,552 in / 97 out, genuine 0/0 cache, 122.050554s)
+       - Printshop: 1 success   (  512 in / 468 out, genuine 0/0 cache,  96.000082s)
+       Total: 2,064 in / 565 out, genuine 0/0 cache, 218.050636s, batch duration count == 2,
+       exporting `gen_ai.request.model == "claude-opus-5-5"` (NOT `"other"`) even when unpriced.
+    2) Ordinary single completed provider response (`send_anthropic_message` &
+       `send_openai_cached_request` with mocked HTTP transport) writing receipt automatically.
+    3) Distinct `verified_empty` receipt vs direct legacy `record_paper_farm_telemetry({})`.
+    """
+    from evals.prompt_cache_bank import (
+        ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS,
+        GENAI_METER_RECEIPT_SCHEMA,
+        HttpResponse,
+        PromptCacheBankError,
+        build_cached_prefix_blocks,
+        build_openai_cached_request,
+        ingest_completed_provider_batch_results,
+        send_anthropic_message,
+        send_openai_cached_request,
+        write_genai_meter_receipt,
+    )
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import (
+        HistogramDataPoint,
+        InMemoryMetricReader,
+        NumberDataPoint,
+    )
+
+    from tier0_sota.live.performance import (
+        aggregate_paper_farm_performance,
+        record_paper_farm_telemetry,
+    )
+
+    fixed_now = datetime(2026, 12, 6, 8, 5, 0, tzinfo=UTC)
+    issuer_read_ts = datetime(2026, 12, 6, 8, 1, 0, tzinfo=UTC)
+    pub_ts = datetime(2026, 12, 6, 8, 2, 0, tzinfo=UTC)
+
+    # Synthetic redacted two-window provider batch JSONL bytes on actual model `claude-opus-5-5`
+    wave1_jsonl = "\n".join(
+        json.dumps(rec, sort_keys=True)
+        for rec in (
+            {
+                "custom_id": "syn-wave1-1",
+                "result": {
+                    "type": "succeeded",
+                    "message": {
+                        "id": "syn_msg_w1_1",
+                        "model": "claude-opus-5-5",
+                        "usage": {
+                            "input_tokens": 520,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                            "output_tokens": 30,
+                        },
+                    },
+                },
+            },
+            {
+                "custom_id": "syn-wave1-2",
+                "result": {
+                    "type": "succeeded",
+                    "message": {
+                        "id": "syn_msg_w1_2",
+                        "model": "claude-opus-5-5",
+                        "usage": {
+                            "input_tokens": 516,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                            "output_tokens": 33,
+                        },
+                    },
+                },
+            },
+            {
+                "custom_id": "syn-wave1-3",
+                "result": {
+                    "type": "succeeded",
+                    "message": {
+                        "id": "syn_msg_w1_3",
+                        "model": "claude-opus-5-5",
+                        "usage": {
+                            "input_tokens": 516,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                            "output_tokens": 34,
+                        },
+                    },
+                },
+            },
+        )
+    ).encode("utf-8")
+    printshop_jsonl = json.dumps(
+        {
+            "custom_id": "syn-printshop-1",
+            "result": {
+                "type": "succeeded",
+                "message": {
+                    "id": "syn_msg_ps_1",
+                    "model": "claude-opus-5-5",
+                    "usage": {
+                        "input_tokens": 512,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "output_tokens": 468,
+                    },
+                },
+            },
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    wave1_sha = hashlib.sha256(wave1_jsonl).hexdigest()
+    printshop_sha = hashlib.sha256(printshop_jsonl).hexdigest()
+
+    # Failing pre-parse digest control: tampered expected SHA-256 fails closed & writes NO receipt
+    bad_dir = tmp_path / "bad_batch_sha"
+    with pytest.raises(PromptCacheBankError, match="SHA-256 mismatch"):
+        ingest_completed_provider_batch_results(
+            provider="anthropic",
+            batch_windows=[
+                {
+                    "batch_status": {
+                        "id": "syn_batch_bad",
+                        "processing_status": "ended",
+                        "created_at": "2026-12-06T07:55:00.000000Z",
+                        "ended_at": "2026-12-06T07:57:02.050554Z",
+                    },
+                    "raw_results_bytes": wave1_jsonl,
+                    "expected_results_sha256": "f" * 64,
+                }
+            ],
+            manifest_dir=bad_dir,
+            source_generated_at_utc=issuer_read_ts,
+            published_at_utc=pub_ts,
+        )
+    assert not (bad_dir / "genai_otel_meter_receipt.v1.json").exists()
+
+    # Genuine offline issuer-500 batch completion consumer writes receipt automatically
+    manifest_dir = tmp_path / "manifests"
+    receipt_path, written_receipt = ingest_completed_provider_batch_results(
+        provider="anthropic",
+        batch_windows=[
+            {
+                "batch_status": {
+                    "id": "syn_batch_wave1",
+                    "processing_status": "ended",
+                    "created_at": "2026-12-06T07:55:00.000000Z",
+                    "ended_at": "2026-12-06T07:57:02.050554Z",
+                },
+                "raw_results_bytes": wave1_jsonl,
+                "expected_results_sha256": wave1_sha,
+                "cache_ttl": "1h",
+                "workload": "sec_catalyst",
+            },
+            {
+                "batch_status": {
+                    "id": "syn_batch_printshop",
+                    "processing_status": "ended",
+                    "created_at": "2026-12-06T07:58:00.000000Z",
+                    "ended_at": "2026-12-06T07:59:36.000082Z",
+                },
+                "raw_results_bytes": printshop_jsonl,
+                "expected_results_sha256": printshop_sha,
+                "cache_ttl": "1h",
+                "workload": "sec_catalyst",
+            },
+        ],
+        manifest_dir=manifest_dir,
+        source_generated_at_utc=issuer_read_ts,
+        published_at_utc=pub_ts,
+        source_id="item500-prompt-cache-bank",
+        source_kind="provider_batch_meter",
+    )
+    assert receipt_path.is_file()
+    assert written_receipt["schema_version"] == GENAI_METER_RECEIPT_SCHEMA
+    # Three distinct clocks preserved: provider event < issuer read < publication
+    assert written_receipt["provider_event_at_utc"] == "2026-12-06T07:59:36.000082Z"
+    assert written_receipt["source_generated_at_utc"] == "2026-12-06T08:01:00Z"
+    assert written_receipt["published_at_utc"] == "2026-12-06T08:02:00Z"
+    # Measured token usage retained honestly when pricing is absent for `claude-opus-5-5`
+    assert all(
+        obs["token_telemetry"]["usage_measured"] is True
+        and obs["token_telemetry"]["estimated_total_cost_usd"] is None
+        for obs in written_receipt["observations"]
+    )
+
+    # Ordinary farm writer preserves receipt & exports exact `claude-opus-5-5` metrics to SDK
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    try:
+        manifest = aggregate_paper_farm_performance(
+            manifest_dir,
+            output_path=manifest_dir / "paper_farm_live_performance_manifest.json",
+            prom_output_path=manifest_dir / "paper_farm_metrics.prom",
+            meter_provider=provider,
+            now_utc=fixed_now,
+            genai_expected_content_sha256=written_receipt["content_sha256"],
+        )
+        metrics = _collect_otel_metrics_by_name(reader)
+    finally:
+        provider.shutdown()
+
+    assert manifest["genai_telemetry_status"] == "valid"
+    persisted = json.loads(
+        (manifest_dir / "paper_farm_live_performance_manifest.json").read_text(encoding="utf-8")
+    )
+    assert persisted["genai_telemetry"]["content_sha256"] == written_receipt["content_sha256"]
+
+    reader2 = InMemoryMetricReader()
+    provider2 = MeterProvider(metric_readers=[reader2])
+    try:
+        record_paper_farm_telemetry(persisted, meter_provider=provider2, now_utc=fixed_now)
+        metrics2 = _collect_otel_metrics_by_name(reader2)
+    finally:
+        provider2.shutdown()
+
+    for mset in (metrics, metrics2):
+        assert any(
+            isinstance(dp, NumberDataPoint)
+            and (dp.attributes or {}).get("tier0.genai.receipt_status") == "valid"
+            and int(dp.value) == 1
+            for dp in mset["tier0.genai.receipt.status"][1]
+        )
+        assert "tier0.genai.observation.absent" not in mset
+
+        tok_unit, tok_dps = mset["gen_ai.client.token.usage"]
+        assert tok_unit == "{token}"
+        tok_by_type = {}
+        for dp in tok_dps:
+            assert isinstance(dp, HistogramDataPoint)
+            attrs = dict(dp.attributes or {})
+            assert set(attrs.keys()) <= ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS
+            assert attrs["gen_ai.request.model"] == "claude-opus-5-5"
+            assert "syn_batch_wave1" not in str(attrs)
+            assert written_receipt["content_sha256"] not in str(attrs)
+            tok_by_type[str(attrs["gen_ai.token.type"])] = (dp.count, float(dp.sum))
+        assert tok_by_type["input"] == (4, pytest.approx(2064.0))
+        assert tok_by_type["output"] == (4, pytest.approx(565.0))
+
+        cache_by_type = {
+            str((dp.attributes or {})["tier0.genai.cache_token.type"]): (dp.count, float(dp.sum))
+            for dp in mset["tier0.genai.client.cache_token.usage"][1]
+            if isinstance(dp, HistogramDataPoint)
+        }
+        assert cache_by_type["cache_read"] == (4, pytest.approx(0.0))
+        assert cache_by_type["cache_creation"] == (4, pytest.approx(0.0))
+        assert cache_by_type["uncached_input"] == (4, pytest.approx(2064.0))
+
+        d_unit, d_dps = mset["gen_ai.client.operation.duration"]
+        assert d_unit == "s"
+        assert len(d_dps) == 1 and isinstance(d_dps[0], HistogramDataPoint)
+        assert (d_dps[0].attributes or {}).get("gen_ai.request.model") == "claude-opus-5-5"
+        assert d_dps[0].count == 2
+        assert d_dps[0].sum == pytest.approx(218.050636)
+
+    # Single completed response path (send_anthropic_message & send_openai_cached_request)
+    single_anth_dir = tmp_path / "single_anth_manifests"
+    anth_bundle = build_cached_prefix_blocks(
+        model="claude-opus-5-5",
+        system_blocks=["Synthetic deterministic rubric " * 300],
+        dynamic_messages=[{"role": "user", "content": "Evaluate synthetic item."}],
+        ttl="1h",
+        enforce_min_tokens=False,
+    )
+
+    def _mock_anth_transport(
+        _method: str,
+        _url: str,
+        _headers: Mapping[str, str],
+        _body: bytes | None,
+        _timeout: float,
+    ) -> HttpResponse:
+        return HttpResponse(
+            status=200,
+            headers={},
+            body=json.dumps(
+                {
+                    "id": "syn_single_anth_1",
+                    "model": "claude-opus-5-5",
+                    "usage": {
+                        "input_tokens": 180,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 1200,
+                        "output_tokens": 64,
+                    },
+                }
+            ).encode("utf-8"),
+        )
+
+    send_anthropic_message(
+        anth_bundle,
+        api_key="test-key-not-secret",
+        http_transport=_mock_anth_transport,
+        receipt_manifest_dir=single_anth_dir,
+        receipt_workload="dspy_reflect",
+        receipt_source_generated_at_utc=issuer_read_ts,
+        receipt_published_at_utc=pub_ts,
+    )
+    sa_reader = InMemoryMetricReader()
+    sa_provider = MeterProvider(metric_readers=[sa_reader])
+    try:
+        sa_manifest = aggregate_paper_farm_performance(
+            single_anth_dir,
+            output_path=single_anth_dir / "paper_farm_live_performance_manifest.json",
+            meter_provider=sa_provider,
+            now_utc=fixed_now,
+        )
+        sa_metrics = _collect_otel_metrics_by_name(sa_reader)
+    finally:
+        sa_provider.shutdown()
+    assert sa_manifest["genai_telemetry_status"] == "valid"
+    sa_tok = {
+        str((dp.attributes or {})["gen_ai.token.type"]): (
+            str((dp.attributes or {})["gen_ai.request.model"]),
+            float(dp.sum),
+        )
+        for dp in sa_metrics["gen_ai.client.token.usage"][1]
+        if isinstance(dp, HistogramDataPoint)
+    }
+    assert sa_tok["input"] == ("claude-opus-5-5", pytest.approx(1380.0))
+    assert sa_tok["output"] == ("claude-opus-5-5", pytest.approx(64.0))
+
+    single_oai_dir = tmp_path / "single_oai_manifests"
+    oai_req = build_openai_cached_request(
+        model="gpt-5-mini",
+        static_system_prompt="Synthetic verifier rubric " * 300,
+        dynamic_user_content="Verify synthetic item.",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        retention="in_memory",
+        enforce_min_tokens=False,
+    )
+
+    def _mock_oai_transport(
+        _method: str,
+        _url: str,
+        _headers: Mapping[str, str],
+        _body: bytes | None,
+        _timeout: float,
+    ) -> HttpResponse:
+        return HttpResponse(
+            status=200,
+            headers={},
+            body=json.dumps(
+                {
+                    "id": "syn_single_oai_1",
+                    "model": "gpt-5-mini",
+                    "created": int(issuer_read_ts.timestamp()) - 30,
+                    "usage": {
+                        "prompt_tokens": 900,
+                        "prompt_tokens_details": {"cached_tokens": 700},
+                        "completion_tokens": 45,
+                    },
+                }
+            ).encode("utf-8"),
+        )
+
+    send_openai_cached_request(
+        oai_req,
+        api_key="test-key-not-secret",
+        http_transport=_mock_oai_transport,
+        receipt_manifest_dir=single_oai_dir,
+        receipt_workload="sec_catalyst",
+        receipt_source_generated_at_utc=issuer_read_ts,
+        receipt_published_at_utc=pub_ts,
+    )
+    so_reader = InMemoryMetricReader()
+    so_provider = MeterProvider(metric_readers=[so_reader])
+    try:
+        so_manifest = aggregate_paper_farm_performance(
+            single_oai_dir,
+            output_path=single_oai_dir / "paper_farm_live_performance_manifest.json",
+            meter_provider=so_provider,
+            now_utc=fixed_now,
+        )
+        so_metrics = _collect_otel_metrics_by_name(so_reader)
+    finally:
+        so_provider.shutdown()
+    assert so_manifest["genai_telemetry_status"] == "valid"
+    so_tok = {
+        str((dp.attributes or {})["gen_ai.token.type"]): float(dp.sum)
+        for dp in so_metrics["gen_ai.client.token.usage"][1]
+        if isinstance(dp, HistogramDataPoint)
+    }
+    assert so_tok["input"] == pytest.approx(900.0)
+    assert so_tok["output"] == pytest.approx(45.0)
+
+    # P2 #2 paired control: direct legacy `record_paper_farm_telemetry({})` MUST NOT be silent,
+    # whereas `verified_empty` is its own distinct clean status (0 absence points, 0 usage points).
+    leg_reader = InMemoryMetricReader()
+    leg_provider = MeterProvider(metric_readers=[leg_reader])
+    try:
+        record_paper_farm_telemetry({}, meter_provider=leg_provider, now_utc=fixed_now)
+        leg_metrics = _collect_otel_metrics_by_name(leg_reader)
+    finally:
+        leg_provider.shutdown()
+    assert "gen_ai.client.token.usage" not in leg_metrics
+    assert any(
+        isinstance(dp, NumberDataPoint)
+        and (dp.attributes or {}).get("tier0.genai.receipt_status") == "legacy"
+        and int(dp.value) == 1
+        for dp in leg_metrics["tier0.genai.receipt.status"][1]
+    )
+    assert any(
+        isinstance(dp, NumberDataPoint)
+        and (dp.attributes or {}).get("tier0.genai.meter") == "receipt"
+        and (dp.attributes or {}).get("tier0.genai.absent_reason") == "legacy"
+        and int(dp.value) == 1
+        for dp in leg_metrics["tier0.genai.observation.absent"][1]
+    )
+
+    empty_dir = tmp_path / "empty_manifests"
+    write_genai_meter_receipt(
+        empty_dir,
+        [],
+        batch_lifecycles=[],
+        source_generated_at_utc=issuer_read_ts,
+        published_at_utc=pub_ts,
+        max_age_seconds=3600,
+    )
+    e_reader = InMemoryMetricReader()
+    e_provider = MeterProvider(metric_readers=[e_reader])
+    try:
+        e_manifest = aggregate_paper_farm_performance(
+            empty_dir,
+            output_path=empty_dir / "paper_farm_live_performance_manifest.json",
+            meter_provider=e_provider,
+            now_utc=fixed_now,
+        )
+        e_metrics = _collect_otel_metrics_by_name(e_reader)
+    finally:
+        e_provider.shutdown()
+    assert e_manifest["genai_telemetry_status"] == "verified_empty"
+    assert "gen_ai.client.token.usage" not in e_metrics
+    assert "gen_ai.client.operation.duration" not in e_metrics
+    assert "tier0.genai.observation.absent" not in e_metrics
+    assert any(
+        isinstance(dp, NumberDataPoint)
+        and (dp.attributes or {}).get("tier0.genai.receipt_status") == "verified_empty"
+        and int(dp.value) == 1
+        for dp in e_metrics["tier0.genai.receipt.status"][1]
+    )
+
+
+def test_item571_sentinel586_r2_paired_failing_controls_all_five_findings(
+    tmp_path: Path,
+) -> None:
+    """Paired red/green controls for Sentinel 586 R2 (P1 #1-#3, P2 #1-#2) + all 3 R2 repairs."""
+    from evals.prompt_cache_bank import (
+        ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS,
+        GENAI_OTHER_MODEL_BUCKET,
+        build_genai_meter_receipt,
+        build_genai_otel_meter_record,
+        compute_batch_lifecycle_telemetry,
+        compute_streaming_token_rate_telemetry,
+        extract_batch_result_usage,
+        validate_genai_low_cardinality_model,
+        write_genai_meter_receipt,
+    )
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import (
+        HistogramDataPoint,
+        InMemoryMetricReader,
+        NumberDataPoint,
+    )
+
+    from tier0_sota.live.performance import (
+        aggregate_paper_farm_performance,
+        record_genai_otel_metrics,
+    )
+
+    fixed_now = datetime(2026, 12, 6, 8, 5, 0, tzinfo=UTC)
+    fresh_src = datetime(2026, 12, 6, 8, 1, 0, tzinfo=UTC)
+    fresh_pub = datetime(2026, 12, 6, 8, 2, 0, tzinfo=UTC)
+
+    def _emit_receipt(
+        receipt: Any,
+        *,
+        now: datetime = fixed_now,
+        consumer_max_age_seconds: float = 3600.0,
+        expected_source_ids: frozenset[str] | None = None,
+        expected_content_sha256: str | None = None,
+    ) -> tuple[dict[str, Any], dict[str, tuple[str, list[Any]]]]:
+        rdr = InMemoryMetricReader()
+        prov = MeterProvider(metric_readers=[rdr])
+        try:
+            kwargs: dict[str, Any] = {
+                "meter_provider": prov,
+                "now_utc": now,
+                "consumer_max_age_seconds": consumer_max_age_seconds,
+                "expected_content_sha256": expected_content_sha256,
+            }
+            if expected_source_ids is not None:
+                kwargs["expected_source_ids"] = expected_source_ids
+            rep = record_genai_otel_metrics(receipt, **kwargs)
+            m = _collect_otel_metrics_by_name(rdr)
+        finally:
+            prov.shutdown()
+        return rep, m
+
+    base_tok = compute_prompt_cache_telemetry(
+        {
+            "input_tokens": 1552,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 97,
+        },
+        provider="anthropic",
+        model="claude-opus-5-5",
+        is_batch=True,
+        cache_ttl="1h",
+        is_warmup=True,
+        allow_unpriced=True,
+    )
+    assert base_tok.usage_measured is True
+    assert base_tok.estimated_total_cost_usd is None
+    base_rec = build_genai_otel_meter_record(base_tok, workload="sec_catalyst")
+    valid_receipt = build_genai_meter_receipt(
+        [base_rec],
+        source_id="item500-prompt-cache-bank",
+        source_generated_at_utc=fresh_src,
+        published_at_utc=fresh_pub,
+        max_age_seconds=3600,
+    )
+
+    # P1 #2 Control (a): Omitting source clock on writer fails closed; missing on reader -> stale
+    with pytest.raises(ValueError, match="source_generated_at_utc is required"):
+        build_genai_meter_receipt([base_rec], published_at_utc=fresh_pub)
+    with pytest.raises(ValueError, match="source_generated_at_utc is required"):
+        write_genai_meter_receipt(tmp_path / "no_src_clock", [base_rec], published_at_utc=fresh_pub)
+    missing_src_receipt = dict(valid_receipt)
+    missing_src_receipt.pop("source_generated_at_utc", None)
+    rep_no_src, m_no_src = _emit_receipt(missing_src_receipt)
+    assert rep_no_src["receipt_status"] == "stale"
+    assert "gen_ai.client.token.usage" not in m_no_src
+
+    # P1 #2 Control (b): 10-day-old source with receipt TTL edited from 1h to 20d -> stale (0 pts)
+    ten_days_ago = fixed_now - timedelta(days=10)
+    resurrected_receipt = build_genai_meter_receipt(
+        [base_rec],
+        source_generated_at_utc=ten_days_ago,
+        published_at_utc=fresh_pub,
+        max_age_seconds=20 * 86400,  # Receipt attempts to self-extend TTL to 20 days!
+    )
+    rep_res, m_res = _emit_receipt(resurrected_receipt, consumer_max_age_seconds=3600.0)
+    assert rep_res["receipt_status"] == "stale"
+    assert "gen_ai.client.token.usage" not in m_res
+    assert "gen_ai.client.operation.duration" not in m_res
+
+    # P1 #2 Control (c): Changing ONLY source_id to another allowed producer -> digest_mismatch
+    reattributed = dict(valid_receipt)
+    reattributed["source_id"] = "item500-catalyst-eval"  # Allowed producer, tampered metadata!
+    rep_reat, m_reat = _emit_receipt(reattributed)
+    assert rep_reat["receipt_status"] == "digest_mismatch"
+    assert "gen_ai.client.token.usage" not in m_reat
+
+    # Consumer expected producer + expected digest enforcement
+    rep_wrong_prod, m_wrong_prod = _emit_receipt(
+        valid_receipt, expected_source_ids=frozenset({"item500-catalyst-eval"})
+    )
+    assert rep_wrong_prod["receipt_status"] == "identity_mismatch"
+    assert "gen_ai.client.token.usage" not in m_wrong_prod
+
+    rep_wrong_exp_sha, m_wrong_exp_sha = _emit_receipt(
+        valid_receipt, expected_content_sha256="a" * 64
+    )
+    assert rep_wrong_exp_sha["receipt_status"] == "digest_mismatch"
+    assert "gen_ai.client.token.usage" not in m_wrong_exp_sha
+
+    # P2 #1 Exact `+5` control: input_tokens 1557 vs 1552 components -> invalid_observation (0 pts)
+    plus5_obs = base_rec.to_dict()
+    plus5_obs["token_telemetry"] = {
+        **plus5_obs["token_telemetry"],
+        "total_input_tokens": 1557,  # +5 above uncached(1552)+cache_creation(0)+cache_read(0)
+    }
+    plus5_receipt = build_genai_meter_receipt(
+        [plus5_obs],
+        source_generated_at_utc=fresh_src,
+        published_at_utc=fresh_pub,
+        max_age_seconds=3600,
+    )
+    rep_p5, m_p5 = _emit_receipt(plus5_receipt)
+    assert rep_p5["receipt_status"] == "invalid_observation"
+    assert "gen_ai.client.token.usage" not in m_p5
+    assert "tier0.genai.client.cache_token.usage" not in m_p5
+    assert any(
+        isinstance(dp, NumberDataPoint)
+        and (dp.attributes or {}).get("tier0.genai.meter") == "receipt"
+        and (dp.attributes or {}).get("tier0.genai.absent_reason") == "invalid_observation"
+        for dp in m_p5["tier0.genai.observation.absent"][1]
+    )
+
+    # P1 #3 Paired control: unknown/fictional model stays bounded to "other", never raw ID,
+    # while real `claude-opus-5-5` keeps its real label without requiring a pricing entry.
+    assert validate_genai_low_cardinality_model("claude-opus-5-5", provider="anthropic") == (
+        "claude-opus-5-5"
+    )
+    assert validate_genai_low_cardinality_model("acct-123456789") == GENAI_OTHER_MODEL_BUCKET
+    with pytest.raises(ValueError, match="secret/token"):
+        validate_genai_low_cardinality_model("sk-proj-fake-key-123")
+    with pytest.raises(ValueError, match="belongs to provider"):
+        validate_genai_low_cardinality_model("gpt-5-mini", provider="anthropic")
+
+    fictional_tok = compute_prompt_cache_telemetry(
+        {"input_tokens": 100, "output_tokens": 50},
+        provider="anthropic",
+        model="acct-987654321",
+        is_batch=False,
+        cache_ttl="1h",
+        is_warmup=True,
+        allow_unpriced=True,
+    )
+    assert fictional_tok.usage_measured is True and fictional_tok.estimated_total_cost_usd is None
+    rep_fic, m_fic = _emit_receipt(
+        build_genai_meter_receipt(
+            [build_genai_otel_meter_record(fictional_tok)],
+            source_generated_at_utc=fresh_src,
+            published_at_utc=fresh_pub,
+        )
+    )
+    assert rep_fic["receipt_status"] == "valid"
+    for dp in m_fic["gen_ai.client.token.usage"][1]:
+        attrs = dict(dp.attributes or {})
+        assert attrs["gen_ai.request.model"] == GENAI_OTHER_MODEL_BUCKET
+        assert "acct-987654321" not in str(attrs)
+
+    # Missing receipt in ordinary farm aggregation -> unavailable (0 usage points)
+    missing_dir = tmp_path / "no_receipt_manifests"
+    m_rdr = InMemoryMetricReader()
+    m_prov = MeterProvider(metric_readers=[m_rdr])
+    try:
+        unavail_manifest = aggregate_paper_farm_performance(
+            missing_dir,
+            output_path=missing_dir / "paper_farm_live_performance_manifest.json",
+            meter_provider=m_prov,
+            now_utc=fixed_now,
+        )
+        m_unavail = _collect_otel_metrics_by_name(m_rdr)
+    finally:
+        m_prov.shutdown()
+    assert unavail_manifest["genai_telemetry_status"] == "unavailable"
+    assert "gen_ai.client.token.usage" not in m_unavail
+
+    # Passing R2 Repair (a): Absent cache fields stay None & MUST NOT emit 0 on cache histogram
+    anth_absent_usage = extract_batch_result_usage(
+        {
+            "custom_id": "syn-absent-cache-1",
+            "result": {
+                "type": "succeeded",
+                "message": {"usage": {"input_tokens": 300, "output_tokens": 40}},
+            },
+        },
+        provider="anthropic",
+    )
+    anth_absent_tel = compute_prompt_cache_telemetry(
+        anth_absent_usage,
+        provider="anthropic",
+        model="claude-opus-5-5",
+        is_batch=True,
+        cache_ttl="1h",
+        is_warmup=True,
+        allow_unpriced=True,
+    )
+    assert anth_absent_tel.cache_read_input_tokens is None
+    assert anth_absent_tel.cache_creation_input_tokens is None
+    oai_absent_tel = compute_prompt_cache_telemetry(
+        {"prompt_tokens": 400, "completion_tokens": 50},
+        provider="openai",
+        model="gpt-5-mini",
+        is_batch=True,
+        cache_ttl="24h",
+        is_warmup=True,
+    )
+    rep_abs_cache, m_abs_cache = _emit_receipt(
+        build_genai_meter_receipt(
+            [
+                build_genai_otel_meter_record(anth_absent_tel),
+                build_genai_otel_meter_record(oai_absent_tel),
+            ],
+            source_generated_at_utc=fresh_src,
+            published_at_utc=fresh_pub,
+        )
+    )
+    assert rep_abs_cache["receipt_status"] == "valid"
+    cache_types_emitted = {
+        (
+            str((dp.attributes or {})["gen_ai.provider.name"]),
+            str((dp.attributes or {})["tier0.genai.cache_token.type"]),
+        )
+        for dp in m_abs_cache.get("tier0.genai.client.cache_token.usage", ("", []))[1]
+        if isinstance(dp, HistogramDataPoint)
+    }
+    assert ("anthropic", "cache_read") not in cache_types_emitted
+    assert ("anthropic", "cache_creation") not in cache_types_emitted
+    assert ("openai", "cache_read") not in cache_types_emitted
+    assert ("openai", "cache_creation") not in cache_types_emitted
+
+    # Passing R2 Repair (b): Multi-member batch deduplication keeps count == 1 (never N)
+    shared_batch = compute_batch_lifecycle_telemetry(
+        provider="anthropic",
+        model="claude-opus-5-5",
+        batch_status={
+            "id": "syn_batch_dup_check",
+            "processing_status": "ended",
+            "created_at": "2026-12-06T07:55:00Z",
+            "ended_at": "2026-12-06T07:57:02.050554Z",
+        },
+        workload="sec_catalyst",
+    )
+    dup_obs = [
+        build_genai_otel_meter_record(
+            base_tok, workload="sec_catalyst", batch_lifecycle=shared_batch
+        )
+        for _ in range(3)
+    ]
+    rep_dup, m_dup = _emit_receipt(
+        build_genai_meter_receipt(
+            dup_obs,
+            batch_lifecycles=[shared_batch, shared_batch],
+            source_generated_at_utc=fresh_src,
+            published_at_utc=fresh_pub,
+        )
+    )
+    assert rep_dup["receipt_status"] == "valid"
+    dur_dps = m_dup["gen_ai.client.operation.duration"][1]
+    assert len(dur_dps) == 1 and isinstance(dur_dps[0], HistogramDataPoint)
+    assert dur_dps[0].count == 1
+    assert dur_dps[0].sum == pytest.approx(122.050554)
+
+    # Passing R2 Repair (c): Client arrival timing stays client-side (NO server TPOT) &
+    # requires measured first_chunk_output_tokens; explicit server_clock emits server TPOT.
+    stream_tok = compute_prompt_cache_telemetry(
+        {
+            "input_tokens": 120,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 3000,
+            "output_tokens": 105,
+        },
+        provider="anthropic",
+        model="claude-opus-5-5",
+        is_batch=False,
+        cache_ttl="1h",
+        allow_unpriced=True,
+    )
+    missing_first_tok = compute_streaming_token_rate_telemetry(
+        provider="anthropic",
+        model="claude-opus-5-5",
+        observed_output_tokens=105,
+        first_chunk_output_tokens=None,
+        is_stream=True,
+        request_start_at_s=100.0,
+        chunk_timestamps_s=[100.4, 100.9, 101.4, 102.4],
+    )
+    assert missing_first_tok.rate_measured is False
+    assert missing_first_tok.absent_reason == "missing_first_chunk_token_count"
+
+    client_stream = compute_streaming_token_rate_telemetry(
+        provider="anthropic",
+        model="claude-opus-5-5",
+        observed_output_tokens=105,
+        first_chunk_output_tokens=5,
+        is_stream=True,
+        request_start_at_s=100.0,
+        chunk_timestamps_s=[100.4, 100.9, 101.4, 102.4],
+        timing_source="client_arrival",
+    )
+    rep_cs, m_cs = _emit_receipt(
+        build_genai_meter_receipt(
+            [
+                build_genai_otel_meter_record(
+                    stream_tok,
+                    execution_mode="stream",
+                    workload="dspy_reflect",
+                    streaming_rate=client_stream,
+                )
+            ],
+            source_generated_at_utc=fresh_src,
+            published_at_utc=fresh_pub,
+        )
+    )
+    assert rep_cs["receipt_status"] == "valid"
+    assert "gen_ai.server.time_per_output_token" not in m_cs
+    assert m_cs["tier0.genai.stream.output_token_rate"][1][0].sum == pytest.approx(50.0)
+    for m_name, (_, dps) in m_cs.items():
+        if m_name.startswith(("gen_ai.", "tier0.genai.")):
+            for dp in dps:
+                assert set(dict(dp.attributes or {}).keys()) <= ALLOWED_GENAI_OTEL_ATTRIBUTE_KEYS
+
+    server_stream = compute_streaming_token_rate_telemetry(
+        provider="anthropic",
+        model="claude-opus-5-5",
+        observed_output_tokens=105,
+        first_chunk_output_tokens=5,
+        is_stream=True,
+        request_start_at_s=100.0,
+        chunk_timestamps_s=[100.4, 100.9, 101.4, 102.4],
+        timing_source="server_clock",
+        server_time_per_output_token_s=0.018,
+    )
+    rep_ss, m_ss = _emit_receipt(
+        build_genai_meter_receipt(
+            [
+                build_genai_otel_meter_record(
+                    stream_tok,
+                    execution_mode="stream",
+                    workload="dspy_reflect",
+                    streaming_rate=server_stream,
+                )
+            ],
+            source_generated_at_utc=fresh_src,
+            published_at_utc=fresh_pub,
+        )
+    )
+    assert rep_ss["receipt_status"] == "valid"
+    assert m_ss["gen_ai.server.time_per_output_token"][1][0].sum == pytest.approx(0.018)
+
+
+def test_item571_sentinel586_r3_p1_env_sync_completions_accumulate_zero_loss(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 (933adcbd): N >= 2 sequential sync completions via env path accumulate with zero loss."""
+    from evals.prompt_cache_bank import (
+        GENAI_METER_RECEIPT_FILENAME,
+        HttpResponse,
+        build_cached_prefix_blocks,
+        build_openai_cached_request,
+        send_anthropic_message,
+        send_openai_cached_request,
+    )
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader
+
+    from tier0_sota.live.performance import aggregate_paper_farm_performance
+
+    fixed_now = datetime(2026, 12, 6, 9, 5, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 6, 9, 1, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 6, 9, 2, 0, tzinfo=UTC)
+    t3 = datetime(2026, 12, 6, 9, 3, 0, tzinfo=UTC)
+
+    # 1) Anthropic real env-configured sync path: 3 sequential completions before aggregation tick
+    anth_dir = tmp_path / "env_anth_sync"
+    monkeypatch.setenv("TIER0_GENAI_RECEIPT_MANIFEST_DIR", str(anth_dir))
+    anth_bundle = build_cached_prefix_blocks(
+        model="claude-sonnet-5-5",
+        system_blocks=["Synthetic deterministic rubric " * 300],
+        dynamic_messages=[{"role": "user", "content": "Evaluate synthetic item."}],
+        ttl="1h",
+        enforce_min_tokens=False,
+    )
+    anth_payloads = [
+        {
+            "id": "syn_anth_seq_1",
+            "model": "claude-sonnet-5-5",
+            "usage": {
+                "input_tokens": 110,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 900,
+                "output_tokens": 41,
+            },
+        },
+        {
+            "id": "syn_anth_seq_2",
+            "model": "claude-sonnet-5-5",
+            "usage": {
+                "input_tokens": 140,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 1100,
+                "output_tokens": 59,
+            },
+        },
+        {
+            "id": "syn_anth_seq_3",
+            "model": "claude-sonnet-5-5",
+            "usage": {
+                "input_tokens": 250,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 1000,
+                "output_tokens": 75,
+            },
+        },
+    ]
+    anth_calls = iter(anth_payloads)
+
+    def _anth_transport(
+        _method: str,
+        _url: str,
+        _headers: Mapping[str, str],
+        _body: bytes | None,
+        _timeout: float,
+    ) -> HttpResponse:
+        return HttpResponse(
+            status=200,
+            headers={},
+            body=json.dumps(next(anth_calls)).encode("utf-8"),
+        )
+
+    for ts in (t1, t2, t3):
+        send_anthropic_message(
+            anth_bundle,
+            api_key="test-key-not-secret",
+            http_transport=_anth_transport,
+            receipt_workload="dspy_reflect",
+            receipt_source_generated_at_utc=ts,
+            receipt_published_at_utc=ts,
+        )
+
+    anth_receipt_on_disk = json.loads(
+        (anth_dir / GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8")
+    )
+    assert len(anth_receipt_on_disk["observations"]) == 3
+
+    anth_reader = InMemoryMetricReader()
+    anth_provider = MeterProvider(metric_readers=[anth_reader])
+    try:
+        anth_manifest = aggregate_paper_farm_performance(
+            anth_dir,
+            output_path=anth_dir / "paper_farm_live_performance_manifest.json",
+            meter_provider=anth_provider,
+            now_utc=fixed_now,
+        )
+        anth_metrics = _collect_otel_metrics_by_name(anth_reader)
+    finally:
+        anth_provider.shutdown()
+
+    assert anth_manifest["genai_telemetry_status"] == "valid"
+    anth_tok = {
+        str((dp.attributes or {})["gen_ai.token.type"]): (dp.count, float(dp.sum))
+        for dp in anth_metrics["gen_ai.client.token.usage"][1]
+        if isinstance(dp, HistogramDataPoint)
+    }
+    # Expected totals: input = (110+900)+(140+1100)+(250+1000) = 3500; output = 41+59+75 = 175
+    assert anth_tok["input"] == (3, pytest.approx(3500.0))
+    assert anth_tok["output"] == (3, pytest.approx(175.0))
+
+    # 2) OpenAI real env-configured sync path: 2 sequential completions before aggregation tick
+    oai_dir = tmp_path / "env_oai_sync"
+    monkeypatch.setenv("TIER0_GENAI_RECEIPT_MANIFEST_DIR", str(oai_dir))
+    oai_req = build_openai_cached_request(
+        model="gpt-5-mini",
+        static_system_prompt="Synthetic verifier rubric " * 300,
+        dynamic_user_content="Verify synthetic item.",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        retention="in_memory",
+        enforce_min_tokens=False,
+    )
+    oai_payloads = [
+        {
+            "id": "syn_oai_seq_1",
+            "model": "gpt-5.6",
+            "created": int(t1.timestamp()) - 10,
+            "usage": {
+                "prompt_tokens": 600,
+                "prompt_tokens_details": {"cached_tokens": 400},
+                "completion_tokens": 30,
+            },
+        },
+        {
+            "id": "syn_oai_seq_2",
+            "model": "gpt-5.6",
+            "created": int(t2.timestamp()) - 10,
+            "usage": {
+                "prompt_tokens": 950,
+                "prompt_tokens_details": {"cached_tokens": 700},
+                "completion_tokens": 55,
+            },
+        },
+    ]
+    oai_calls = iter(oai_payloads)
+
+    def _oai_transport(
+        _method: str,
+        _url: str,
+        _headers: Mapping[str, str],
+        _body: bytes | None,
+        _timeout: float,
+    ) -> HttpResponse:
+        return HttpResponse(
+            status=200,
+            headers={},
+            body=json.dumps(next(oai_calls)).encode("utf-8"),
+        )
+
+    for ts in (t1, t2):
+        send_openai_cached_request(
+            oai_req,
+            api_key="test-key-not-secret",
+            http_transport=_oai_transport,
+            receipt_workload="sec_catalyst",
+            receipt_source_generated_at_utc=ts,
+            receipt_published_at_utc=ts,
+        )
+
+    oai_receipt_on_disk = json.loads(
+        (oai_dir / GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8")
+    )
+    assert len(oai_receipt_on_disk["observations"]) == 2
+
+    oai_reader = InMemoryMetricReader()
+    oai_provider = MeterProvider(metric_readers=[oai_reader])
+    try:
+        oai_manifest = aggregate_paper_farm_performance(
+            oai_dir,
+            output_path=oai_dir / "paper_farm_live_performance_manifest.json",
+            meter_provider=oai_provider,
+            now_utc=fixed_now,
+        )
+        oai_metrics = _collect_otel_metrics_by_name(oai_reader)
+    finally:
+        oai_provider.shutdown()
+
+    assert oai_manifest["genai_telemetry_status"] == "valid"
+    oai_tok = {
+        str((dp.attributes or {})["gen_ai.token.type"]): (
+            str((dp.attributes or {})["gen_ai.request.model"]),
+            dp.count,
+            float(dp.sum),
+        )
+        for dp in oai_metrics["gen_ai.client.token.usage"][1]
+        if isinstance(dp, HistogramDataPoint)
+    }
+    assert oai_tok["input"] == ("gpt-5.6", 2, pytest.approx(1550.0))
+    assert oai_tok["output"] == ("gpt-5.6", 2, pytest.approx(85.0))
+
+
+def test_item571_sentinel586_r3_p2_1_expected_digest_clock_fail_closed_and_anthropic_no_fabrication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-1 (933adcbd): pinned expected digest in consumers, OpenAI future created fails closed,
+    and Anthropic missing provider event timestamp stays None (never coerced to local clock)."""
+    from evals.prompt_cache_bank import (
+        GENAI_METER_RECEIPT_FILENAME,
+        HttpResponse,
+        PromptCacheBankError,
+        build_cached_prefix_blocks,
+        build_genai_otel_meter_record,
+        build_openai_cached_request,
+        send_anthropic_message,
+        send_openai_cached_request,
+        write_genai_meter_receipt,
+    )
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    from tier0_sota.live import execution, runner
+    from tier0_sota.live.performance import aggregate_paper_farm_performance
+
+    fixed_now = datetime(2026, 12, 6, 10, 5, 0, tzinfo=UTC)
+    issuer_ts = datetime(2026, 12, 6, 10, 1, 0, tzinfo=UTC)
+    pub_ts = datetime(2026, 12, 6, 10, 2, 0, tzinfo=UTC)
+
+    # (a) Pinned TIER0_GENAI_EXPECTED_CONTENT_SHA256 rejects recomputed re-attributed/re-dated
+    pin_dir = tmp_path / "pinned_digest"
+    base_tok = compute_prompt_cache_telemetry(
+        {"input_tokens": 500, "output_tokens": 50},
+        provider="anthropic",
+        model="claude-sonnet-5-5",
+        is_batch=False,
+        cache_ttl="1h",
+        is_warmup=True,
+        allow_unpriced=True,
+    )
+    base_rec = build_genai_otel_meter_record(base_tok, workload="dspy_reflect")
+    _, orig_receipt = write_genai_meter_receipt(
+        pin_dir,
+        [base_rec],
+        source_id="item500-prompt-cache-bank",
+        source_kind="provider_sync_meter",
+        source_generated_at_utc=issuer_ts,
+        published_at_utc=pub_ts,
+        merge_existing=False,
+    )
+    pinned_sha = orig_receipt["content_sha256"]
+    monkeypatch.setenv("TIER0_GENAI_EXPECTED_CONTENT_SHA256", pinned_sha)
+
+    ok_reader = InMemoryMetricReader()
+    ok_provider = MeterProvider(metric_readers=[ok_reader])
+    try:
+        ok_manifest = aggregate_paper_farm_performance(
+            pin_dir,
+            output_path=pin_dir / "paper_farm_live_performance_manifest.json",
+            meter_provider=ok_provider,
+            now_utc=fixed_now,
+        )
+    finally:
+        ok_provider.shutdown()
+    assert ok_manifest["genai_telemetry_status"] == "valid"
+
+    # Recompute a valid-looking re-attributed + re-dated receipt -> pinned consumer MUST fail closed
+    _, forged_receipt = write_genai_meter_receipt(
+        pin_dir,
+        [base_rec],
+        source_id="item500-catalyst-eval",
+        source_kind="provider_sync_meter",
+        source_generated_at_utc=issuer_ts + timedelta(seconds=30),
+        published_at_utc=pub_ts + timedelta(seconds=30),
+        merge_existing=False,
+    )
+    assert forged_receipt["content_sha256"] != pinned_sha
+
+    rej_reader = InMemoryMetricReader()
+    rej_provider = MeterProvider(metric_readers=[rej_reader])
+    try:
+        rej_manifest = aggregate_paper_farm_performance(
+            pin_dir,
+            output_path=pin_dir / "paper_farm_live_performance_manifest.json",
+            meter_provider=rej_provider,
+            now_utc=fixed_now,
+        )
+        rej_metrics = _collect_otel_metrics_by_name(rej_reader)
+    finally:
+        rej_provider.shutdown()
+    assert rej_manifest["genai_telemetry_status"] == "digest_mismatch"
+    assert "gen_ai.client.token.usage" not in rej_metrics
+
+    # Verify runner.run_cycle explicitly forwards TIER0_GENAI_EXPECTED_CONTENT_SHA256
+    captured_runner_kwargs: dict[str, Any] = {}
+    runner_dir = tmp_path / "runner_pin_wiring"
+
+    class _StubScanner:
+        data_client = None
+
+        def scan(self, *, top_k: int, output_path: Path) -> dict[str, Any]:
+            doc = {
+                "generated_at_utc": fixed_now.isoformat(),
+                "ranked_count": 0,
+                "macro_regime": {},
+            }
+            output_path.write_text(json.dumps(doc), encoding="utf-8")
+            return doc
+
+    class _StubFarm:
+        lanes: dict[str, Any] = {}
+
+        class ibkr:  # noqa: N801
+            status_path = runner_dir / "ibkr_missing.json"
+
+    monkeypatch.setattr(runner, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(runner, "PaperFarmCoordinator", lambda _d: _StubFarm())
+    monkeypatch.setattr(runner, "ibkr_health", lambda _i: True)
+    monkeypatch.setattr(
+        runner.ExtremeMoverScanner, "from_env", classmethod(lambda _cls, **_kw: _StubScanner())
+    )
+    monkeypatch.setattr(runner, "refresh_accounts", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner, "build_live_lane_preset_bundle", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        runner,
+        "reconcile_staged_tv_presets_for_engine",
+        lambda *_a, **_kw: {
+            "schema_version": "v1",
+            "staged_alerts_evaluated": 0,
+            "ready_for_operator_confirm_count": 0,
+            "blocked_count": 0,
+            "active_positions_count": 0,
+            "adopted_external_positions_count": 0,
+            "synthetic_offhours_trailed_count": 0,
+            "peak_reverse_armed_count": 0,
+            "rapid_reentry_ready_count": 0,
+            "any_breaker_tripped": False,
+            "venue_order_handles": {"combined_max_rpm": 6000},
+        },
+    )
+    monkeypatch.setattr(
+        runner,
+        "refresh_tickets_from_paths",
+        lambda **_kw: {"staged_count": 0, "standby_presets": []},
+    )
+    monkeypatch.setattr(execution, "cost_calibration_allows_entry", lambda _d: True)
+
+    def _capture_agg(*_a: Any, prom_output_path: Path | None = None, **kw: Any) -> dict[str, Any]:
+        captured_runner_kwargs.update(kw)
+        if prom_output_path is not None:
+            prom_output_path.write_text("# ok\n", encoding="utf-8")
+        return {
+            "generated_at_utc": fixed_now.isoformat(),
+            "summary": {"tca_fills_count": 0},
+            "tv_half_auto": {},
+            "per_lane": {},
+            "paper_live_deployed": False,
+        }
+
+    monkeypatch.setattr(runner, "aggregate_paper_farm_performance", _capture_agg)
+    runner.run_cycle(runner_dir, top_k=5, pins=("SPY",))
+    assert captured_runner_kwargs["genai_expected_content_sha256"] == pinned_sha
+
+    # Verify scripts/run_live_paper_farm.ps1 wires TIER0_GENAI_EXPECTED_CONTENT_SHA256 on both paths
+    ps1_text = (REPO_ROOT / "scripts" / "run_live_paper_farm.ps1").read_text(encoding="utf-8")
+    assert "TIER0_GENAI_EXPECTED_CONTENT_SHA256" in ps1_text
+    assert ps1_text.count("genai_expected_content_sha256=expected_genai_sha") == 2
+
+    monkeypatch.delenv("TIER0_GENAI_EXPECTED_CONTENT_SHA256", raising=False)
+
+    # (b) OpenAI future `created` timestamp fails closed (never silently rewritten to issuer clock)
+    oai_future_dir = tmp_path / "oai_future_created"
+    oai_req = build_openai_cached_request(
+        model="gpt-5-mini",
+        static_system_prompt="Synthetic verifier rubric " * 300,
+        dynamic_user_content="Verify synthetic item.",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        retention="in_memory",
+        enforce_min_tokens=False,
+    )
+
+    def _future_oai_transport(
+        _method: str,
+        _url: str,
+        _headers: Mapping[str, str],
+        _body: bytes | None,
+        _timeout: float,
+    ) -> HttpResponse:
+        return HttpResponse(
+            status=200,
+            headers={},
+            body=json.dumps(
+                {
+                    "id": "syn_oai_future_1",
+                    "model": "gpt-5-mini",
+                    "created": int(issuer_ts.timestamp()) + 120,
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 20},
+                }
+            ).encode("utf-8"),
+        )
+
+    with pytest.raises(PromptCacheBankError, match="exceeds issuer clock"):
+        send_openai_cached_request(
+            oai_req,
+            api_key="test-key-not-secret",
+            http_transport=_future_oai_transport,
+            receipt_manifest_dir=oai_future_dir,
+            receipt_source_generated_at_utc=issuer_ts,
+            receipt_published_at_utc=pub_ts,
+        )
+    assert not (oai_future_dir / GENAI_METER_RECEIPT_FILENAME).exists()
+
+    # (c) Anthropic omitting provider timestamp leaves provider_event_at_utc=None (not local clock)
+    anth_no_ts_dir = tmp_path / "anth_no_provider_ts"
+    anth_bundle = build_cached_prefix_blocks(
+        model="claude-haiku-5-5",
+        system_blocks=["Synthetic deterministic rubric " * 300],
+        dynamic_messages=[{"role": "user", "content": "Evaluate synthetic item."}],
+        ttl="1h",
+        enforce_min_tokens=False,
+    )
+
+    def _anth_no_ts_transport(
+        _method: str,
+        _url: str,
+        _headers: Mapping[str, str],
+        _body: bytes | None,
+        _timeout: float,
+    ) -> HttpResponse:
+        return HttpResponse(
+            status=200,
+            headers={},
+            body=json.dumps(
+                {
+                    "id": "syn_anth_no_ts_1",
+                    "model": "claude-haiku-5-5",
+                    "usage": {
+                        "input_tokens": 210,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 800,
+                        "output_tokens": 33,
+                    },
+                }
+            ).encode("utf-8"),
+        )
+
+    send_anthropic_message(
+        anth_bundle,
+        api_key="test-key-not-secret",
+        http_transport=_anth_no_ts_transport,
+        receipt_manifest_dir=anth_no_ts_dir,
+        receipt_source_generated_at_utc=issuer_ts,
+        receipt_published_at_utc=pub_ts,
+    )
+    anth_receipt = json.loads(
+        (anth_no_ts_dir / GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8")
+    )
+    assert anth_receipt["provider_event_at_utc"] is None
+    assert anth_receipt["source_generated_at_utc"] == "2026-12-06T10:01:00Z"
+    assert anth_receipt["published_at_utc"] == "2026-12-06T10:02:00Z"
+
+
+def test_item571_sentinel586_r3_p2_2_unified_canonical_model_families_producer_and_consumer() -> (
+    None
+):
+    """P2-2 (933adcbd): single shared rule exports real current model families across producer
+    and consumer while rejecting secrets (sk-...) and bucketing fictional IDs to 'other'."""
+    from evals.prompt_cache_bank import (
+        GENAI_OTHER_MODEL_BUCKET,
+        build_genai_meter_receipt,
+        build_genai_otel_meter_record,
+        canonicalize_genai_model_label,
+        validate_genai_low_cardinality_model,
+    )
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader
+
+    from tier0_sota.live.performance import (
+        _canonicalize_genai_model_label,
+        record_genai_otel_metrics,
+    )
+
+    fixed_now = datetime(2026, 12, 6, 11, 5, 0, tzinfo=UTC)
+    fresh_src = datetime(2026, 12, 6, 11, 1, 0, tzinfo=UTC)
+    fresh_pub = datetime(2026, 12, 6, 11, 2, 0, tzinfo=UTC)
+
+    expected_models: list[tuple[Literal["anthropic", "openai"], str]] = [
+        ("anthropic", "claude-opus-5-5"),
+        ("anthropic", "claude-sonnet-5-5"),
+        ("anthropic", "claude-haiku-5-5"),
+        ("anthropic", "claude-fable-5-2"),
+        ("openai", "gpt-5.6"),
+        ("openai", "gpt-5.5"),
+        ("openai", "gpt-4.1"),
+        ("openai", "o3"),
+    ]
+    obs_records = []
+    for prov, model_id in expected_models:
+        assert validate_genai_low_cardinality_model(model_id, provider=prov) == model_id
+        assert canonicalize_genai_model_label(model_id, provider=prov) == (model_id, model_id)
+        assert _canonicalize_genai_model_label(model_id, provider=prov) == (model_id, model_id)
+        raw_usage = (
+            {"input_tokens": 100, "output_tokens": 20}
+            if prov == "anthropic"
+            else {"prompt_tokens": 100, "completion_tokens": 20}
+        )
+        tok = compute_prompt_cache_telemetry(
+            raw_usage,
+            provider=prov,
+            model=model_id,
+            is_batch=False,
+            cache_ttl="1h" if prov == "anthropic" else "24h",
+            is_warmup=True,
+            allow_unpriced=True,
+        )
+        obs_records.append(build_genai_otel_meter_record(tok, workload="cross_family_eval"))
+
+    # Fictional IDs bucket to 'other' in both producer & consumer
+    for prov, fake_id in (
+        ("anthropic", "acct-fictional-999"),
+        ("anthropic", "claude-fictional-9-9"),
+        ("openai", "gpt-99-custom"),
+        ("openai", "my-private-finetune-v1"),
+    ):
+        assert validate_genai_low_cardinality_model(fake_id, provider=prov) == (
+            GENAI_OTHER_MODEL_BUCKET
+        )
+        assert _canonicalize_genai_model_label(fake_id, provider=prov) == (
+            fake_id,
+            GENAI_OTHER_MODEL_BUCKET,
+        )
+
+    fictional_tok = compute_prompt_cache_telemetry(
+        {"prompt_tokens": 77, "completion_tokens": 11},
+        provider="openai",
+        model="gpt-99-custom",
+        is_batch=False,
+        cache_ttl="24h",
+        is_warmup=True,
+        allow_unpriced=True,
+    )
+    obs_records.append(build_genai_otel_meter_record(fictional_tok, workload="cross_family_eval"))
+
+    # Secret-like IDs strictly rejected in both producer & consumer
+    for bad_secret in ("sk-proj-fake-key-123", "sk-ant-api03-fake-secret"):
+        with pytest.raises(ValueError, match="secret/token"):
+            validate_genai_low_cardinality_model(bad_secret)
+        with pytest.raises(ValueError, match="secret/token"):
+            _canonicalize_genai_model_label(bad_secret, provider="openai")
+
+    # Cross-provider mismatches still strictly rejected
+    with pytest.raises(ValueError, match="belongs to provider"):
+        _canonicalize_genai_model_label("gpt-5.6", provider="anthropic")
+    with pytest.raises(ValueError, match="belongs to provider"):
+        _canonicalize_genai_model_label("claude-fable-5-2", provider="openai")
+
+    receipt = build_genai_meter_receipt(
+        obs_records,
+        source_generated_at_utc=fresh_src,
+        published_at_utc=fresh_pub,
+    )
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    try:
+        rep = record_genai_otel_metrics(receipt, meter_provider=provider, now_utc=fixed_now)
+        metrics = _collect_otel_metrics_by_name(reader)
+    finally:
+        provider.shutdown()
+
+    assert rep["receipt_status"] == "valid"
+    exported_models = {
+        str((dp.attributes or {})["gen_ai.request.model"])
+        for dp in metrics["gen_ai.client.token.usage"][1]
+        if isinstance(dp, HistogramDataPoint)
+    }
+    expected_set = {m for _, m in expected_models} | {GENAI_OTHER_MODEL_BUCKET}
+    assert exported_models == expected_set
+
+
+def test_item571_sentinel586_r3_p2_3_deduplicates_unchanged_receipt_across_ticks(
+    tmp_path: Path,
+) -> None:
+    """P2-3 (933adcbd): repeated aggregation ticks on an unchanged receipt emit usage once,
+    never double-counting within TTL, while newly accumulated completions emit exactly once."""
+    from evals.prompt_cache_bank import (
+        HttpResponse,
+        build_cached_prefix_blocks,
+        send_anthropic_message,
+    )
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader
+
+    from tier0_sota.live.performance import aggregate_paper_farm_performance
+
+    t1 = datetime(2026, 12, 6, 12, 1, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 6, 12, 2, 0, tzinfo=UTC)
+    t3 = datetime(2026, 12, 6, 12, 3, 0, tzinfo=UTC)
+    t4 = datetime(2026, 12, 6, 12, 4, 0, tzinfo=UTC)
+
+    mdir = tmp_path / "dedup_ticks"
+    bundle = build_cached_prefix_blocks(
+        model="claude-sonnet-5-5",
+        system_blocks=["Synthetic deterministic rubric " * 300],
+        dynamic_messages=[{"role": "user", "content": "Evaluate synthetic item."}],
+        ttl="1h",
+        enforce_min_tokens=False,
+    )
+    responses = iter(
+        [
+            {
+                "id": "syn_dedup_msg_1",
+                "model": "claude-sonnet-5-5",
+                "usage": {
+                    "input_tokens": 200,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 800,
+                    "output_tokens": 50,
+                },
+            },
+            {
+                "id": "syn_dedup_msg_2",
+                "model": "claude-sonnet-5-5",
+                "usage": {
+                    "input_tokens": 150,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 350,
+                    "output_tokens": 25,
+                },
+            },
+        ]
+    )
+
+    def _transport(
+        _method: str,
+        _url: str,
+        _headers: Mapping[str, str],
+        _body: bytes | None,
+        _timeout: float,
+    ) -> HttpResponse:
+        return HttpResponse(
+            status=200,
+            headers={},
+            body=json.dumps(next(responses)).encode("utf-8"),
+        )
+
+    send_anthropic_message(
+        bundle,
+        api_key="test-key-not-secret",
+        http_transport=_transport,
+        receipt_manifest_dir=mdir,
+        receipt_workload="dspy_reflect",
+        receipt_source_generated_at_utc=t1,
+        receipt_published_at_utc=t1,
+    )
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    try:
+        # Tick 1 + Tick 2 + Tick 3 on the exact same unchanged receipt -> count MUST remain 1!
+        for tick_now in (t1 + timedelta(seconds=10), t2, t3):
+            manifest = aggregate_paper_farm_performance(
+                mdir,
+                output_path=mdir / "paper_farm_live_performance_manifest.json",
+                meter_provider=provider,
+                now_utc=tick_now,
+            )
+            assert manifest["genai_telemetry_status"] == "valid"
+        metrics_after_3 = _collect_otel_metrics_by_name(reader)
+        tok_after_3 = {
+            str((dp.attributes or {})["gen_ai.token.type"]): (dp.count, float(dp.sum))
+            for dp in metrics_after_3["gen_ai.client.token.usage"][1]
+            if isinstance(dp, HistogramDataPoint)
+        }
+        assert tok_after_3["input"] == (1, pytest.approx(1000.0))
+        assert tok_after_3["output"] == (1, pytest.approx(50.0))
+
+        # Completion #2 arrives and accumulates into the receipt; Tick 4 emits ONLY completion #2!
+        send_anthropic_message(
+            bundle,
+            api_key="test-key-not-secret",
+            http_transport=_transport,
+            receipt_manifest_dir=mdir,
+            receipt_workload="dspy_reflect",
+            receipt_source_generated_at_utc=t4,
+            receipt_published_at_utc=t4,
+        )
+        aggregate_paper_farm_performance(
+            mdir,
+            output_path=mdir / "paper_farm_live_performance_manifest.json",
+            meter_provider=provider,
+            now_utc=t4 + timedelta(seconds=5),
+        )
+        metrics_after_4 = _collect_otel_metrics_by_name(reader)
+        tok_after_4 = {
+            str((dp.attributes or {})["gen_ai.token.type"]): (dp.count, float(dp.sum))
+            for dp in metrics_after_4["gen_ai.client.token.usage"][1]
+            if isinstance(dp, HistogramDataPoint)
+        }
+        assert tok_after_4["input"] == (2, pytest.approx(1500.0))
+        assert tok_after_4["output"] == (2, pytest.approx(75.0))
+    finally:
+        provider.shutdown()
+
+    # Persisted state also deduplicates across separate short-lived MeterProviders (e.g. OTLP ticks)
+    state_path = mdir / ".genai_otel_emitted_state.v1.json"
+    r1 = InMemoryMetricReader()
+    p1 = MeterProvider(metric_readers=[r1])
+    try:
+        aggregate_paper_farm_performance(
+            mdir,
+            output_path=mdir / "paper_farm_live_performance_manifest.json",
+            meter_provider=p1,
+            now_utc=t4 + timedelta(seconds=10),
+            genai_dedup_state_path=state_path,
+        )
+        m1 = _collect_otel_metrics_by_name(r1)
+    finally:
+        p1.shutdown()
+    assert state_path.is_file()
+    m1_tok = {
+        str((dp.attributes or {})["gen_ai.token.type"]): (dp.count, float(dp.sum))
+        for dp in m1["gen_ai.client.token.usage"][1]
+        if isinstance(dp, HistogramDataPoint)
+    }
+    assert m1_tok["input"] == (2, pytest.approx(1500.0))
+
+    r2 = InMemoryMetricReader()
+    p2 = MeterProvider(metric_readers=[r2])
+    try:
+        aggregate_paper_farm_performance(
+            mdir,
+            output_path=mdir / "paper_farm_live_performance_manifest.json",
+            meter_provider=p2,
+            now_utc=t4 + timedelta(seconds=20),
+            genai_dedup_state_path=state_path,
+        )
+        m2 = _collect_otel_metrics_by_name(r2)
+    finally:
+        p2.shutdown()
+    assert "gen_ai.client.token.usage" not in m2
+
+
+def test_item571_sentinel586_r3_nit_corrupt_json_classified_as_corrupt_not_legacy(
+    tmp_path: Path,
+) -> None:
+    """Nit (933adcbd): corrupt JSON produces 'corrupt' (corrupt_json), while genuine legacy
+    schema JSON still produces 'legacy' and empty v1 receipt still produces 'verified_empty'."""
+    from evals.prompt_cache_bank import GENAI_METER_RECEIPT_FILENAME, write_genai_meter_receipt
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
+
+    from tier0_sota.live.performance import (
+        aggregate_paper_farm_performance,
+        validate_genai_meter_receipt,
+    )
+
+    fixed_now = datetime(2026, 12, 6, 13, 5, 0, tzinfo=UTC)
+    fresh_ts = datetime(2026, 12, 6, 13, 1, 0, tzinfo=UTC)
+
+    # 1) Corrupt JSON receipt -> status == 'corrupt', reason == 'corrupt_json' (NOT 'legacy')
+    corrupt_dir = tmp_path / "corrupt_json_manifests"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / GENAI_METER_RECEIPT_FILENAME).write_text("{corrupt-json", encoding="utf-8")
+
+    c_reader = InMemoryMetricReader()
+    c_provider = MeterProvider(metric_readers=[c_reader])
+    try:
+        c_manifest = aggregate_paper_farm_performance(
+            corrupt_dir,
+            output_path=corrupt_dir / "paper_farm_live_performance_manifest.json",
+            meter_provider=c_provider,
+            now_utc=fixed_now,
+        )
+        c_metrics = _collect_otel_metrics_by_name(c_reader)
+    finally:
+        c_provider.shutdown()
+
+    assert c_manifest["genai_telemetry_status"] == "corrupt"
+    c_val = validate_genai_meter_receipt(c_manifest["genai_telemetry"], now_utc=fixed_now)
+    assert c_val["status"] == "corrupt"
+    assert c_val["reason"] == "corrupt_json"
+    assert "gen_ai.client.token.usage" not in c_metrics
+    assert any(
+        isinstance(dp, NumberDataPoint)
+        and (dp.attributes or {}).get("tier0.genai.receipt_status") == "corrupt"
+        and int(dp.value) == 1
+        for dp in c_metrics["tier0.genai.receipt.status"][1]
+    )
+    assert any(
+        isinstance(dp, NumberDataPoint)
+        and (dp.attributes or {}).get("tier0.genai.meter") == "receipt"
+        and (dp.attributes or {}).get("tier0.genai.absent_reason") == "corrupt"
+        and int(dp.value) == 1
+        for dp in c_metrics["tier0.genai.observation.absent"][1]
+    )
+
+    # 2) Valid legacy-schema JSON -> still produces 'legacy' (NOT 'corrupt')
+    legacy_dir = tmp_path / "legacy_json_manifests"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / GENAI_METER_RECEIPT_FILENAME).write_text(
+        json.dumps({"schema_version": "tier0.genai-otel-meter-receipt.v0", "observations": []}),
+        encoding="utf-8",
+    )
+    l_reader = InMemoryMetricReader()
+    l_provider = MeterProvider(metric_readers=[l_reader])
+    try:
+        l_manifest = aggregate_paper_farm_performance(
+            legacy_dir,
+            output_path=legacy_dir / "paper_farm_live_performance_manifest.json",
+            meter_provider=l_provider,
+            now_utc=fixed_now,
+        )
+    finally:
+        l_provider.shutdown()
+    assert l_manifest["genai_telemetry_status"] == "legacy"
+
+    # 3) Genuine empty v1 receipt -> still produces 'verified_empty'
+    empty_dir = tmp_path / "empty_v1_manifests"
+    write_genai_meter_receipt(
+        empty_dir,
+        [],
+        batch_lifecycles=[],
+        source_generated_at_utc=fresh_ts,
+        published_at_utc=fresh_ts,
+    )
+    e_manifest = aggregate_paper_farm_performance(
+        empty_dir,
+        output_path=empty_dir / "paper_farm_live_performance_manifest.json",
+        now_utc=fixed_now,
+    )
+    assert e_manifest["genai_telemetry_status"] == "verified_empty"
+
+
+def test_item571_isolated_src_only_performance_import_without_evals_and_cold_import_ssot(
+    tmp_path: Path,
+) -> None:
+    """PR #269 Shard 2/4 regression: `tier0_sota.live.performance` imports and canonicalizes
+    GenAI model labels in an isolated `src/`-only tree with NO `evals/` directory present,
+    while cold-importing `evals.prompt_cache_bank` preserves zero `tier0_sota`/`nautilus_trader`/
+    `prometheus_client` imports and stays bit-for-bit aligned with the pricing/cache tables."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    from evals.prompt_cache_bank import (
+        CANONICAL_GENAI_MODELS_BY_PROVIDER,
+        DEFAULT_ANTHROPIC_PRICING_BY_MODEL,
+        DEFAULT_OPENAI_PRICING_BY_MODEL,
+        MIN_CACHEABLE_TOKENS_BY_MODEL,
+    )
+
+    # SSOT alignment check with pricing & cache-threshold tables in evals.prompt_cache_bank
+    assert (
+        set(DEFAULT_ANTHROPIC_PRICING_BY_MODEL.keys()) | set(MIN_CACHEABLE_TOKENS_BY_MODEL.keys())
+        <= CANONICAL_GENAI_MODELS_BY_PROVIDER["anthropic"]
+    )
+    assert (
+        set(DEFAULT_OPENAI_PRICING_BY_MODEL.keys())
+        <= (CANONICAL_GENAI_MODELS_BY_PROVIDER["openai"])
+    )
+
+    isolated_root = tmp_path / "isolated_src_only"
+    shutil.copytree(
+        REPO_ROOT / "src",
+        isolated_root / "src",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    assert not (isolated_root / "evals").exists()
+
+    iso_script = (
+        "import importlib.util, json, sys\n"
+        "from pathlib import Path\n"
+        "repo_root = Path(sys.argv[1]).resolve()\n"
+        "iso_root = Path(sys.argv[2]).resolve()\n"
+        "iso_src = iso_root / 'src'\n"
+        "sys.path[:] = [\n"
+        "    str(iso_src),\n"
+        "    *[\n"
+        "        p for p in sys.path\n"
+        "        if p and Path(p).resolve() not in {repo_root, repo_root / 'src'}\n"
+        "    ],\n"
+        "]\n"
+        "assert importlib.util.find_spec('evals') is None\n"
+        "import tier0_sota.live.genai_model_labels as labels\n"
+        "import tier0_sota.live.performance as perf\n"
+        "assert Path(perf.__file__).resolve().is_relative_to(iso_src)\n"
+        "assert Path(labels.__file__).resolve().is_relative_to(iso_src)\n"
+        "assert 'evals' not in sys.modules\n"
+        "assert 'evals.prompt_cache_bank' not in sys.modules\n"
+        "canon = perf._canonicalize_genai_model_label\n"
+        "results = {\n"
+        "    'sonnet55': list(canon('claude-sonnet-5-5', provider='anthropic')),\n"
+        "    'gpt56': list(canon('gpt-5.6', provider='openai')),\n"
+        "    'fake_anth': list(canon('claude-fictional-9-9', provider='anthropic')),\n"
+        "    'fake_oai': list(canon('gpt-99-custom', provider='openai')),\n"
+        "}\n"
+        "secret_errors = {}\n"
+        "for key, val, prov in (\n"
+        "    ('sk_oai', 'sk-proj-fake-key-123', 'openai'),\n"
+        "    ('sk_anth', 'sk-ant-api03-fake-secret', 'anthropic'),\n"
+        "):\n"
+        "    try:\n"
+        "        perf._canonicalize_genai_model_label(val, provider=prov)\n"
+        "    except ValueError as exc:\n"
+        "        secret_errors[key] = str(exc)\n"
+        "    else:\n"
+        "        raise AssertionError(f'secret {val!r} was not rejected')\n"
+        "print(json.dumps({'results': results, 'secret_errors': secret_errors}))\n"
+    )
+    iso_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    iso_env["PYTHONPATH"] = str(isolated_root / "src")
+    proc = subprocess.run(
+        [sys.executable, "-c", iso_script, str(REPO_ROOT), str(isolated_root)],
+        cwd=str(isolated_root),
+        env=iso_env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["results"] == {
+        "sonnet55": ["claude-sonnet-5-5", "claude-sonnet-5-5"],
+        "gpt56": ["gpt-5.6", "gpt-5.6"],
+        "fake_anth": ["claude-fictional-9-9", "other"],
+        "fake_oai": ["gpt-99-custom", "other"],
+    }
+    assert "secret/token" in payload["secret_errors"]["sk_oai"]
+    assert "secret/token" in payload["secret_errors"]["sk_anth"]
+
+    # Cold-import invariant: importing evals.prompt_cache_bank loads zero tier0_sota /
+    # nautilus_trader / prometheus_client modules while using the exact same SSOT rules.
+    cold_script = (
+        "import json, sys\n"
+        "import evals.prompt_cache_bank as pcb\n"
+        "forbidden = sorted(\n"
+        "    m for m in sys.modules\n"
+        "    if m == 'tier0_sota' or m.startswith('tier0_sota.')\n"
+        "    or m == 'nautilus_trader' or m.startswith('nautilus_trader.')\n"
+        "    or m == 'prometheus_client' or m.startswith('prometheus_client.')\n"
+        ")\n"
+        "canon = pcb.canonicalize_genai_model_label\n"
+        "print(json.dumps({\n"
+        "    'forbidden': forbidden,\n"
+        "    'sonnet55': list(canon('claude-sonnet-5-5', provider='anthropic')),\n"
+        "    'gpt56': list(canon('gpt-5.6', provider='openai')),\n"
+        "    'fake': list(canon('gpt-99-custom', provider='openai')),\n"
+        "}))\n"
+    )
+    cold_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    cold_env["PYTHONPATH"] = str(REPO_ROOT)
+    cold_proc = subprocess.run(
+        [sys.executable, "-c", cold_script],
+        cwd=str(REPO_ROOT),
+        env=cold_env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+    cold_payload = json.loads(cold_proc.stdout.strip().splitlines()[-1])
+    assert cold_payload == {
+        "forbidden": [],
+        "sonnet55": ["claude-sonnet-5-5", "claude-sonnet-5-5"],
+        "gpt56": ["gpt-5.6", "gpt-5.6"],
+        "fake": ["gpt-99-custom", "other"],
+    }

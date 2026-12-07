@@ -373,6 +373,13 @@ secondary_upstreams = ["duckdb", "prometheus-client", "opentelemetry-sdk", "open
 feature = "Paper Farm live performance & TCA manifest aggregator, FINOS/OpenBB JSON export & unitless OTel/Prometheus telemetry (combined equity, momentum top-score/RVOL/TRF/ignition/climax, profit-lock tier, fast-sell armed & active/stale staged alerts)"
 why = "Aggregates Paper Farm metrics and emits declarative JSON & OTel/Prometheus metrics without custom UI servers"
 
+[files."src/tier0_sota/live/genai_model_labels.py"]
+how = "integrate"
+upstream = "re"
+secondary_upstreams = ["opentelemetry-sdk", "prometheus-client"]
+feature = "Pure-stdlib canonical GenAI model-family allowlist and low-cardinality label normalization SSOT shared by tier0_sota.live.performance and evals.prompt_cache_bank"
+why = "Enforces bounded low-cardinality OTel/Prometheus GenAI model attributes using only the Python standard library so isolated src/-only trees and frozen live releases have zero dependency on evals/"
+
 [files."src/tier0_sota/live/tca_parity.py"]
 how = "integrate"
 upstream = "nautilus_trader"
