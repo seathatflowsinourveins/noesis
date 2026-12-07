@@ -37,6 +37,11 @@ rule:
     - { kind: identifier, regex: '^(?:HTTPServer|ThreadingHTTPServer|BaseHTTPRequestHandler|SimpleHTTPRequestHandler|HTMLResponse)$' }
     - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:fastapi|starlette|flask|dash|gradio|nicegui|panel|bokeh|uvicorn|quart|sanic|tornado|http\.server)(?:\..*)?$', stopBy: end } }]
 files: [src/**/*.py, scripts/**/*.py]
+# Official OpenBB V5+ JSON/WS backend (:6900) and read-only FINOS terminal data router
+# packaged into src/tier0_sota/ (Item 631); zero HTMLResponse or custom dashboard HTML/JS.
+ignores:
+  - src/tier0_sota/openbb_backend/main.py
+  - src/tier0_sota/terminal/router.py
 ---
 id: no-raw-http-broker-polling
 language: python
@@ -208,6 +213,10 @@ rule:
     - { kind: import_from_statement, regex: '^from\s+(?:urllib\.request|http\.client|socket|websockets)\b|^from\s+urllib\s+import\s+.*\brequest\b|^from\s+http\s+import\s+.*\bclient\b' }
     - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:urllib\.request|http\.client|socket|websockets)(?:\..*)?$', stopBy: end } }]
 files: [src/tier0_sota/**/*.py]
+# Official OpenBB backend loopback portal-health probes moved from docker/openbb-backend/ (Item 631).
+ignores:
+  - src/tier0_sota/openbb_backend/main.py
+  - src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py
 ---
 id: no-polling-sleep-loop-in-src
 language: python
