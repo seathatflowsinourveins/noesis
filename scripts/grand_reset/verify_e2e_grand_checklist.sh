@@ -3,15 +3,27 @@
 # Covers Plane 2 (Mac Layer-A), Plane 1 (WSL2 via SSH :2222), and Plane 3 (Windows Control Plane).
 # Zero mutations, zero secrets read/emitted, zero live broker actions, strict fail-closed verification.
 #
-# Two-plane live acceptance requires each plane's actual evidence: WSL-only meter receipts cannot
-# stand in for Mac's own Gate #20 plane check beyond the permitted WSL-issued Mac-role evidence.
+# Direct-SDK Evidence & Byte-Verified Artifacts:
+# - Gate #20 verifies operator-supplied Mac-plane direct-SDK attestation (WSL-issued, plane="mac",
+#   issuer_plane="wsl") plus embedded settled receipt pinned against EXPECTED_WSL_METER_SHA256.
+# - Gate #27 verifies operator-supplied WSL terminal-grade.json core receipt fields, separate
+#   attribution document (WSL_SDK_ATTRIBUTION_PATH) bound by batch_id, and recomputed SHA-256 digests
+#   over the actual meter (WSL_SDK_METER_PATH) and grading (WSL_SDK_GRADE_PATH) artifact bytes.
+#
+# Pending-ADR Departure & Reconciliation Notice (FABLE 575 ADR lane):
+# Gates #20 and #27 retire legacy OmniRoute (:20128) in favor of direct official SDK operation and
+# treat Bifrost (:8080/:20129) as deferred until measured-need, relay-free admission. Legacy
+# references remain in ADR-0018, ADR-0034, ADR-0002, scripts/preflight_resume.sh, justfile,
+# evals/dspy_self_reflect.py, and scripts/remote/setup_noesis_windows_tailscale_serve.ps1; the
+# superseding ADR addendum retiring :20128 is tracked separately on FABLE 575's ADR lane.
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
 # Built-in Mode Flags, CLI Overrides & Counters
-# Precedence: CLI flags > process environment > --config <file> > neutral defaults
+# Precedence: CLI flags > non-empty process env > --config <file> > public defaults
 # ---------------------------------------------------------------------------
 CONFIG_FILE="${E2E_CHECKLIST_CONFIG:-}"
+FIXTURE_MODE=0
 FIXTURE_SYSROOT=""
 
 MAC_ONLY=0
@@ -29,6 +41,7 @@ WIN_HOST_CLI_SET=0
 WSL_SSH_CLI_SET=0
 
 PASS=0
+HOLD=0
 FAIL=0
 SKIP=0
 
@@ -81,10 +94,21 @@ Fail-closed read-only 37-gate E2E verifier across Mac (Plane 2), WSL2
 via SSH :2222 (Plane 1), and native Windows Host (Plane 3).
 
 Configuration precedence:
-  CLI flags > process environment variables > --config <local-env-file> > neutral defaults.
-  Operator-specific coordinates, paths, pools, digests, and evidence files have empty
-  defaults and MUST be supplied locally via --config or environment variables (fail-closed).
+  CLI flags > non-empty process env > --config <local-env-file> > public repo pins.
+  Empty environment variables never override or unpin values loaded from --config.
+  Deliberate public repo pins (canonical ports, upstream tool/plugin versions, protocol
+  constants, public repo slug, and canonical scheduled-task names) carry defaults here;
+  all operator-specific coordinates, paths, pools, key/issuer/meter/skill/HEAD pins,
+  age thresholds, Bifrost admission version, and unpublished operator task names default
+  empty and MUST be supplied locally via --config or env (fail-closed).
   See scripts/grand_reset/e2e_grand_checklist.example.env for a neutral template.
+
+Exit codes:
+  0  Live acceptance PASS (FAIL=0, HOLD=0, FIXTURE_MODE=0)
+  1  Gate verification failure (FAIL>0 or incomplete gate accounting)
+  2  CLI argument, config-file, numeric-bound, or fixture-flag error
+  3  Fixture-mode PASS only (FIXTURE_MODE=1; NEVER live acceptance evidence)
+  4  Documented operational HOLD (FAIL=0, HOLD>0; e.g. Gate #36 paper-farm hold)
 
 Options:
   --config <file>          Load local KEY=VALUE operator configuration file (never committed).
@@ -101,8 +125,11 @@ Options:
   --wsl-ssh <user@host>    Override WSL SSH target (default: <WSL_SSH_USER>@<WIN_HOST>).
   --wsl-ssh-port <port>    Override WSL SSH port (default: 2222).
   --list-gates             Print the canonical 37 gate numbers and IDs, then exit 0.
-  --fixture-sysroot <dir>  Offline fixture testing ONLY: remap Linux /proc, /etc, /sys reads
-                           to <dir>/{proc,etc,sys}. Never enabled by default in live runs.
+  --fixture-mode           Offline synthetic fixture testing ONLY: prints unmistakable
+                           NOT LIVE ACCEPTANCE EVIDENCE banner/summary and exits 3 on pass
+                           (1 on FAIL, 2 on CLI error, 4 on HOLD; never exits 0).
+  --fixture-sysroot <dir>  Offline fixture testing ONLY (requires --fixture-mode): remap Linux
+                           /proc, /etc, /sys reads to <dir>/{proc,etc,sys}.
   -h, --help               Show this help text.
 EOF
 }
@@ -156,8 +183,8 @@ load_config_file() {
     elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
       val="${BASH_REMATCH[1]}"
     fi
-    # Process environment overrides --config file values
-    if [[ -z "${!key+x}" ]]; then
+    # Non-empty process environment overrides --config; empty env vars never unpin config values
+    if [[ -z "${!key:-}" ]]; then
       printf -v "$key" '%s' "$val"
     fi
   done < "$cfg_path"
@@ -219,6 +246,10 @@ parse_args() {
         LIST_GATES_ONLY=1
         shift
         ;;
+      --fixture-mode)
+        FIXTURE_MODE=1
+        shift
+        ;;
       --fixture-sysroot)
         [[ $# -ge 2 ]] || { printf '[ERROR] --fixture-sysroot requires an argument\n' >&2; exit 2; }
         FIXTURE_SYSROOT="$2"
@@ -241,6 +272,11 @@ parse_args() {
     exit 0
   fi
 
+  if [[ -n "$FIXTURE_SYSROOT" && "$FIXTURE_MODE" -ne 1 ]]; then
+    printf '[ERROR] --fixture-sysroot requires explicit --fixture-mode (offline fixture runs are not live acceptance evidence)\n' >&2
+    exit 2
+  fi
+
   if [[ -n "$FIXTURE_SYSROOT" ]]; then
     if [[ ! -d "${FIXTURE_SYSROOT}/proc" || ! -d "${FIXTURE_SYSROOT}/etc" || ! -d "${FIXTURE_SYSROOT}/sys" ]]; then
       printf '[ERROR] --fixture-sysroot requires existing proc/, etc/, and sys/ subdirectories under %s\n' "$FIXTURE_SYSROOT" >&2
@@ -259,7 +295,12 @@ parse_args() {
   if [[ -n "$CLI_WSL_SSH_PORT" ]]; then WSL_SSH_PORT="$CLI_WSL_SSH_PORT"; fi
 
   # -------------------------------------------------------------------------
-  # Neutral Public-Repo Defaults (private operator inputs stay empty/fail-closed)
+  # Public Repo Pin vs Empty Fail-Closed Operator Input Classification
+  # - Deliberate public repo pins: ports, upstream tool/plugin versions, protocol
+  #   targets (bbr/fq), public repo slug, canonical task names, interop roots.
+  # - Empty fail-closed operator inputs: host coordinates, repos, evidence/artifact
+  #   paths, pools, key/issuer/meter/HEAD/skill pins, age windows, Bifrost version,
+  #   unpublished operator task names, and forbidden banked-key path lists.
   # -------------------------------------------------------------------------
   WIN_HOST="${WIN_HOST:-}"
   WSL_SSH_USER="${WSL_SSH_USER:-}"
@@ -284,6 +325,9 @@ parse_args() {
   MAC_BIFROST_PORT="${MAC_BIFROST_PORT:-8080}"
   WSL_BIFROST_PORT="${WSL_BIFROST_PORT:-20129}"
   LEGACY_OMNIROUTE_PORT="${LEGACY_OMNIROUTE_PORT:-20128}"
+  EXPECTED_BIFROST_ADMITTED_VERSION="${EXPECTED_BIFROST_ADMITTED_VERSION:-}"
+  BIFROST_VERSION_PROBE_PATH="${BIFROST_VERSION_PROBE_PATH:-/version}"
+  BIFROST_RELAY_PROBE_PATH="${BIFROST_RELAY_PROBE_PATH:-/codex/v1/responses}"
   if [[ "$WIN_HOST_CLI_SET" -eq 1 ]]; then
     EXPECTED_NOESIS_ENDPOINT="ws://${WIN_HOST}:${ORCA_PORT_WSL_HEADLESS}"
     EXPECTED_WIN_ENDPOINT="ws://${WIN_HOST}:${ORCA_PORT_WIN}"
@@ -295,6 +339,7 @@ parse_args() {
   # Plane 2 Mac listener & fleet roster
   MAC_ORCA_PORT="${MAC_ORCA_PORT:-6768}"
   MAC_TAILSCALE_IPV4="${MAC_TAILSCALE_IPV4:-}"
+  TAILSCALE_MAC_APP_BIN="${TAILSCALE_MAC_APP_BIN:-/Applications/Tailscale.app/Contents/MacOS/Tailscale}"
   MAC_ORCA_SERVE_LABEL="${MAC_ORCA_SERVE_LABEL:-com.stablyai.orca.serve}"
   MAC_ORCA_SERVE_PLIST="${MAC_ORCA_SERVE_PLIST:-${HOME}/Library/LaunchAgents/${MAC_ORCA_SERVE_LABEL}.plist}"
   MAC_ORCA_SERVE_LOG="${MAC_ORCA_SERVE_LOG:-${HOME}/Library/Logs/Orca/${MAC_ORCA_SERVE_LABEL}.log}"
@@ -317,12 +362,15 @@ parse_args() {
   EXPECTED_AGY_HEAD_SHA="${EXPECTED_AGY_HEAD_SHA:-}"
   EXPECTED_MAC_ECO_HEAD_SHA="${EXPECTED_MAC_ECO_HEAD_SHA:-}"
 
-  # Gate #20 & #27 Direct Official SDK, Key Attribution & Meter Receipt settings
+  # Gate #20 & #27 Direct Official SDK Attestation, Byte-Verified Meter/Grade & Attribution (fail-closed)
   MAC_SDK_EVIDENCE_PATH="${MAC_SDK_EVIDENCE_PATH:-}"
   WSL_SDK_METER_RECEIPT_PATH="${WSL_SDK_METER_RECEIPT_PATH:-}"
   WSL_SDK_ATTRIBUTION_PATH="${WSL_SDK_ATTRIBUTION_PATH:-}"
-  SDK_EVIDENCE_MAX_AGE_SECONDS="${SDK_EVIDENCE_MAX_AGE_SECONDS:-86400}"
+  WSL_SDK_METER_PATH="${WSL_SDK_METER_PATH:-}"
+  WSL_SDK_GRADE_PATH="${WSL_SDK_GRADE_PATH:-}"
+  SDK_EVIDENCE_MAX_AGE_SECONDS="${SDK_EVIDENCE_MAX_AGE_SECONDS:-}"
   MAX_RECEIPT_AGE_SECONDS="${MAX_RECEIPT_AGE_SECONDS:-${SDK_EVIDENCE_MAX_AGE_SECONDS}}"
+  SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS="${SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS:-60}"
   EXPECTED_SDK_PROJECT_ID="${EXPECTED_SDK_PROJECT_ID:-}"
   EXPECTED_WSL_POOL="${EXPECTED_WSL_POOL:-}"
   EXPECTED_MAC_EVIDENCE_PLANE="${EXPECTED_MAC_EVIDENCE_PLANE:-mac}"
@@ -333,7 +381,7 @@ parse_args() {
   EXPECTED_WSL_KEY_ID="${EXPECTED_WSL_KEY_ID:-}"
   EXPECTED_MAC_EVIDENCE_ISSUER_DIGEST="${EXPECTED_MAC_EVIDENCE_ISSUER_DIGEST:-}"
   EXPECTED_WSL_METER_SHA256="${EXPECTED_WSL_METER_SHA256:-}"
-  MAC_BANKED_KEY_FORBIDDEN_PATHS_CSV="${MAC_BANKED_KEY_FORBIDDEN_PATHS_CSV:-${HOME}/.config/noesis/wsl-banked-keys.json,${HOME}/.config/noesis/banked-keys.env}"
+  MAC_BANKED_KEY_FORBIDDEN_PATHS_CSV="${MAC_BANKED_KEY_FORBIDDEN_PATHS_CSV:-}"
 
   # L-1 / L0 Hardware & Kernel Targets (hardware sizing operator-supplied)
   EXPECTED_WSL_VCPUS="${EXPECTED_WSL_VCPUS:-}"
@@ -344,7 +392,7 @@ parse_args() {
   EXPECTED_DEFAULT_QDISC="${EXPECTED_DEFAULT_QDISC:-fq}"
   EXPECTED_WSL_OLLAMA_EMBED_MODELS_CSV="${EXPECTED_WSL_OLLAMA_EMBED_MODELS_CSV:-nemotron-3.5-embed:8b-q8_0,embeddinggemma-2:740m-q8_0}"
 
-  # L8 / L9 / L10 Pinned Upstream Tool Versions
+  # L8 / L9 / L10 Pinned Upstream Tool Versions (deliberate public repo pins)
   EXPECTED_OSV_SCANNER_VER="${EXPECTED_OSV_SCANNER_VER:-2.7.1}"
   EXPECTED_SYFT_VER="${EXPECTED_SYFT_VER:-1.57.2}"
   EXPECTED_TRIVY_VER="${EXPECTED_TRIVY_VER:-0.76.2}"
@@ -359,7 +407,7 @@ parse_args() {
   EXPECTED_SKILLEVALUATOR_VER="${EXPECTED_SKILLEVALUATOR_VER:-1.2.1}"
   EXPECTED_ZENSICAL_VER="${EXPECTED_ZENSICAL_VER:-0.1.4}"
 
-  # L5 Pinned Portable Layer-A Plugin Versions
+  # L5 Pinned Portable Layer-A Plugin Versions (deliberate public repo pins)
   EXPECTED_AGY_PLUGIN_PRACTICE_VER="${EXPECTED_AGY_PLUGIN_PRACTICE_VER:-3.3.13}"
   EXPECTED_AGY_PLUGIN_CONTEXT7_VER="${EXPECTED_AGY_PLUGIN_CONTEXT7_VER:-1.0.1}"
   EXPECTED_AGY_PLUGIN_PARALLEL_VER="${EXPECTED_AGY_PLUGIN_PARALLEL_VER:-0.10.1}"
@@ -379,6 +427,7 @@ parse_args() {
   EXPECTED_SKILL_SHA_VERIF="${EXPECTED_SKILL_SHA_VERIF:-}"
 
   # Plane 3 Windows Control Plane Targets, Integrity & Receiver Controls
+  WIN_INTEROP_ROOT="${WIN_INTEROP_ROOT:-/mnt/c}"
   WIN_PHASE3B_RECEIPT_WSL="${WIN_PHASE3B_RECEIPT_WSL:-}"
   EXPECTED_WIN_PHASE3B_RECEIPT_SHA256="${EXPECTED_WIN_PHASE3B_RECEIPT_SHA256:-}"
   WIN_ORCA_EXE="${WIN_ORCA_EXE:-}"
@@ -402,17 +451,37 @@ parse_args() {
   EXPECTED_WIN_PREK_VER="${EXPECTED_WIN_PREK_VER:-}"
 
   # Plane 3 Windows Safety Tasks & Tailscale Serve Parity
+  # Canonical task names retain defaults; unpublished operator task names default empty (fail-closed).
   WIN_PAPER_FARM_TASK="${WIN_PAPER_FARM_TASK:-\\Noesis Paper Farm Observation}"
-  WIN_PAPER_FARM_RESILIENT_TASK="${WIN_PAPER_FARM_RESILIENT_TASK:-\\Noesis-Paper-Farm-Observe-Resilient}"
+  WIN_PAPER_FARM_OPERATIONAL_HOLD_REASON="${WIN_PAPER_FARM_OPERATIONAL_HOLD_REASON:-}"
+  WIN_PAPER_FARM_RESILIENT_TASK="${WIN_PAPER_FARM_RESILIENT_TASK:-}"
   WIN_KEEPUP_TASK="${WIN_KEEPUP_TASK:-\\Noesis Orca Mesh Keep-Up}"
-  WIN_CUTOVER_TASK="${WIN_CUTOVER_TASK:-\\SOTA-WSL2-Cutover}"
+  WIN_CUTOVER_TASK="${WIN_CUTOVER_TASK:-}"
   EXPECTED_TS_SERVE_TCP_COUNT="${EXPECTED_TS_SERVE_TCP_COUNT:-}"
   EXPECTED_TS_SERVE_WEB_COUNT="${EXPECTED_TS_SERVE_WEB_COUNT:-}"
   EXPECTED_TS_SERVE_SHA256="${EXPECTED_TS_SERVE_SHA256:-}"
 
-  # Gate #37 Live Smoke
+  # Gate #37 Live Smoke (deliberate public repo pins)
   NOESIS_GITHUB_REPO="${NOESIS_GITHUB_REPO:-seathatflowsinourveins/noesis}"
   NOESIS_CUTOVER_PR="${NOESIS_CUTOVER_PR:-237}"
+
+  # Validate bounded numeric age & clock-skew settings (fail-closed with exit 2 on invalid syntax/range)
+  if [[ -n "$SDK_EVIDENCE_MAX_AGE_SECONDS" ]]; then
+    if [[ ! "$SDK_EVIDENCE_MAX_AGE_SECONDS" =~ ^[1-9][0-9]*$ ]] || [[ "${#SDK_EVIDENCE_MAX_AGE_SECONDS}" -gt 7 ]] || [[ "$SDK_EVIDENCE_MAX_AGE_SECONDS" -gt 604800 ]]; then
+      printf '[ERROR] Invalid SDK_EVIDENCE_MAX_AGE_SECONDS=%s (expected integer 1..604800)\n' "$SDK_EVIDENCE_MAX_AGE_SECONDS" >&2
+      exit 2
+    fi
+  fi
+  if [[ -n "$MAX_RECEIPT_AGE_SECONDS" ]]; then
+    if [[ ! "$MAX_RECEIPT_AGE_SECONDS" =~ ^[1-9][0-9]*$ ]] || [[ "${#MAX_RECEIPT_AGE_SECONDS}" -gt 7 ]] || [[ "$MAX_RECEIPT_AGE_SECONDS" -gt 604800 ]]; then
+      printf '[ERROR] Invalid MAX_RECEIPT_AGE_SECONDS=%s (expected integer 1..604800)\n' "$MAX_RECEIPT_AGE_SECONDS" >&2
+      exit 2
+    fi
+  fi
+  if [[ ! "$SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS" =~ ^(0|[1-9][0-9]*)$ ]] || [[ "${#SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS}" -gt 4 ]] || [[ "$SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS" -gt 300 ]]; then
+    printf '[ERROR] Invalid SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS=%s (expected integer 0..300)\n' "$SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS" >&2
+    exit 2
+  fi
 }
 
 require_non_empty() {
@@ -429,9 +498,14 @@ check_gate() {
   local num="$1"
   local name="$2"
   shift 2
-  if "$@"; then
+  local rc=0
+  "$@" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
     printf '[PASS] #%02d %s\n' "$num" "$name"
     PASS=$((PASS + 1))
+  elif [[ "$rc" -eq 44 ]]; then
+    printf '[HOLD] #%02d %s\n' "$num" "$name"
+    HOLD=$((HOLD + 1))
   else
     printf '[FAIL] #%02d %s\n' "$num" "$name"
     FAIL=$((FAIL + 1))
@@ -642,8 +716,8 @@ resolve_mac_tailscale_ipv4() {
   else
     if command -v tailscale >/dev/null 2>&1; then
       raw_ip="$(tailscale ip -4 2>/dev/null | head -n 1)" || raw_ip=""
-    elif [[ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]]; then
-      raw_ip="$(/Applications/Tailscale.app/Contents/MacOS/Tailscale ip -4 2>/dev/null | head -n 1)" || raw_ip=""
+    elif [[ -n "$TAILSCALE_MAC_APP_BIN" && -x "$TAILSCALE_MAC_APP_BIN" ]]; then
+      raw_ip="$("$TAILSCALE_MAC_APP_BIN" ip -4 2>/dev/null | head -n 1)" || raw_ip=""
     fi
     if [[ -z "$raw_ip" || "$raw_ip" == *"failed"* || "$raw_ip" == *"Failed"* ]]; then
       raw_ip="$(ifconfig | awk '/^utun[0-9]+:/{in_utun=1; next} /^[a-z0-9]+:/{in_utun=0} in_utun && $1 == "inet" && $2 ~ /^100\./{print $2}')" || raw_ip=""
@@ -994,7 +1068,8 @@ gate_orca_status_ready_all_3_planes() {
       "$WIN_ORCA_ROLLBACK_PATH" \
       "$EXPECTED_WIN_ORCA_ROLLBACK_SHA256" \
       "$WIN_PWSH_EXE" \
-      "$WIN_USERPROFILE_WSL" <<'REMOTE_EOF' || return 1
+      "$WIN_USERPROFILE_WSL" \
+      "$WIN_INTEROP_ROOT" <<'REMOTE_EOF' || return 1
 set -euo pipefail
 export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 win_orca_exe="$1"
@@ -1006,6 +1081,7 @@ rollback_path="$6"
 expected_rollback_sha="$7"
 win_pwsh_override="$8"
 win_profile_wsl="$9"
+win_interop_root="${10}"
 
 ps_bin=""
 if [ -n "$win_pwsh_override" ]; then
@@ -1017,12 +1093,12 @@ if [ -n "$win_pwsh_override" ]; then
   fi
 elif cand="$(command -v pwsh.exe 2>/dev/null)" && [ -x "$cand" ]; then
   ps_bin="$cand"
-elif [ -x "/mnt/c/Program Files/PowerShell/7/pwsh.exe" ]; then
-  ps_bin="/mnt/c/Program Files/PowerShell/7/pwsh.exe"
+elif [ -x "${win_interop_root}/Program Files/PowerShell/7/pwsh.exe" ]; then
+  ps_bin="${win_interop_root}/Program Files/PowerShell/7/pwsh.exe"
 elif [ -n "$win_profile_wsl" ] && [ -x "${win_profile_wsl}/AppData/Local/Microsoft/WindowsApps/pwsh.exe" ]; then
   ps_bin="${win_profile_wsl}/AppData/Local/Microsoft/WindowsApps/pwsh.exe"
-elif [ -x "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
-  ps_bin="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+elif [ -x "${win_interop_root}/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
+  ps_bin="${win_interop_root}/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 else
   echo "FAIL: Windows PowerShell interop binary not found" >&2
   exit 1
@@ -1036,7 +1112,6 @@ run_ps_encoded() {
 }
 
 (
-  export E2E_GATE="gate08_win_orca_integrity"
   export E2E_WIN_ORCA_EXE="$win_orca_exe"
   export E2E_WIN_ORCA_SIGNER="$expected_signer"
   export E2E_WIN_ORCA_VER="$expected_ver"
@@ -1044,7 +1119,7 @@ run_ps_encoded() {
   export E2E_WIN_ORCA_SHA256="$expected_exe_sha"
   export E2E_WIN_ORCA_ROLLBACK="$rollback_path"
   export E2E_WIN_ORCA_ROLLBACK_SHA256="$expected_rollback_sha"
-  export WSLENV="E2E_GATE:E2E_WIN_ORCA_EXE:E2E_WIN_ORCA_SIGNER:E2E_WIN_ORCA_VER:E2E_WIN_ORCA_VERIFY_VER:E2E_WIN_ORCA_SHA256:E2E_WIN_ORCA_ROLLBACK:E2E_WIN_ORCA_ROLLBACK_SHA256"
+  export WSLENV="E2E_WIN_ORCA_EXE:E2E_WIN_ORCA_SIGNER:E2E_WIN_ORCA_VER:E2E_WIN_ORCA_VERIFY_VER:E2E_WIN_ORCA_SHA256:E2E_WIN_ORCA_ROLLBACK:E2E_WIN_ORCA_ROLLBACK_SHA256"
   run_ps_encoded "$ps_bin"
 ) <<'PS_EOF'
 $ErrorActionPreference = "Stop"
@@ -1151,12 +1226,14 @@ gate_windows_orca_zero_bots_option_a() {
     run_wsl_ssh bash -s -- \
       "$WIN_ORCA_BOTS_DIR" \
       "$WIN_PWSH_EXE" \
-      "$WIN_USERPROFILE_WSL" <<'REMOTE_EOF' || return 1
+      "$WIN_USERPROFILE_WSL" \
+      "$WIN_INTEROP_ROOT" <<'REMOTE_EOF' || return 1
 set -euo pipefail
 export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 win_bots_dir="$1"
 win_pwsh_override="$2"
 win_profile_wsl="$3"
+win_interop_root="$4"
 
 ps_bin=""
 if [ -n "$win_pwsh_override" ]; then
@@ -1168,12 +1245,12 @@ if [ -n "$win_pwsh_override" ]; then
   fi
 elif cand="$(command -v pwsh.exe 2>/dev/null)" && [ -x "$cand" ]; then
   ps_bin="$cand"
-elif [ -x "/mnt/c/Program Files/PowerShell/7/pwsh.exe" ]; then
-  ps_bin="/mnt/c/Program Files/PowerShell/7/pwsh.exe"
+elif [ -x "${win_interop_root}/Program Files/PowerShell/7/pwsh.exe" ]; then
+  ps_bin="${win_interop_root}/Program Files/PowerShell/7/pwsh.exe"
 elif [ -n "$win_profile_wsl" ] && [ -x "${win_profile_wsl}/AppData/Local/Microsoft/WindowsApps/pwsh.exe" ]; then
   ps_bin="${win_profile_wsl}/AppData/Local/Microsoft/WindowsApps/pwsh.exe"
-elif [ -x "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
-  ps_bin="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+elif [ -x "${win_interop_root}/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
+  ps_bin="${win_interop_root}/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 else
   echo "FAIL: Windows PowerShell interop binary not found" >&2
   exit 1
@@ -1187,9 +1264,8 @@ run_ps_encoded() {
 }
 
 (
-  export E2E_GATE="gate11_win_bots_dir_empty"
   export E2E_WIN_ORCA_BOTS_DIR="$win_bots_dir"
-  export WSLENV="E2E_GATE:E2E_WIN_ORCA_BOTS_DIR"
+  export WSLENV="E2E_WIN_ORCA_BOTS_DIR"
   run_ps_encoded "$ps_bin"
 ) <<'PS_EOF'
 $ErrorActionPreference = "Stop"
@@ -1362,14 +1438,26 @@ gate_mac_ecosystem_clean_install_layers() {
 }
 
 # Gate #20 (in-place replacement for gate_mac_bifrost_8080_and_omniroute_retired):
-# Enforces direct official SDK key-only posture + permitted Mac role + WSL-issued evidence while
-# WSL retains banked keys, preserves OmniRoute :20128 listener + launchd retirement predicates,
-# rejects consumer-OAuth relays and wildcard binds, and treats Mac Bifrost :8080 as optional
-# (PASS if absent; loopback-only + /v1/models JSON if present after f2028006).
+# Verifies operator-supplied Mac-plane direct-SDK attestation (WSL-issued, plane="mac",
+# issuer_plane="wsl") with explicit provider request/project observables, embedded settled
+# meter receipt pinned to EXPECTED_WSL_METER_SHA256, and zero raw banked keys on Mac.
+# Preserves OmniRoute :20128 listener + launchd retirement predicates, rejects consumer-OAuth
+# relays and wildcard binds, and classifies absent Mac Bifrost :8080 as DEFERRED (absent); if
+# a Bifrost listener is present, fails closed unless strictly loopback, admitted via explicit
+# EXPECTED_BIFROST_ADMITTED_VERSION, /v1/models returns JSON object, and relay probe returns
+# HTTP refusal (403/404/405/410).
+# Pending-ADR Departure Notice: retiring :20128 departs from legacy references in ADR-0018,
+# ADR-0034, ADR-0002, scripts/preflight_resume.sh, justfile, evals/dspy_self_reflect.py, and
+# scripts/remote/setup_noesis_windows_tailscale_serve.ps1 (superseding ADR addendum tracked on
+# FABLE 575's ADR lane).
 gate_mac_direct_sdk_wsl_evidence_and_omniroute_retired() {
   require_non_empty MAC_SDK_EVIDENCE_PATH || return 1
   require_non_empty EXPECTED_SDK_PROJECT_ID || return 1
   require_non_empty EXPECTED_WSL_POOL || return 1
+  require_non_empty EXPECTED_MAC_KEY_ID || return 1
+  require_non_empty EXPECTED_MAC_EVIDENCE_ISSUER_DIGEST || return 1
+  require_non_empty EXPECTED_WSL_METER_SHA256 || return 1
+  require_non_empty SDK_EVIDENCE_MAX_AGE_SECONDS || return 1
 
   # 1. Fail-closed verification that Mac does NOT hold raw WSL banked key files.
   local raw_forbidden_path
@@ -1384,22 +1472,24 @@ gate_mac_direct_sdk_wsl_evidence_and_omniroute_retired() {
     fi
   done
 
-  # 2. Fail-closed validation of WSL-issued Mac-plane direct-SDK evidence & meter receipt.
+  # 2. Fail-closed validation of operator-supplied WSL-issued Mac-plane direct-SDK attestation.
   if [[ ! -f "$MAC_SDK_EVIDENCE_PATH" || ! -r "$MAC_SDK_EVIDENCE_PATH" ]]; then
-    printf '  [DETAIL] Mac WSL-issued direct-SDK evidence missing: %s\n' "$MAC_SDK_EVIDENCE_PATH" >&2
+    printf '  [DETAIL] FAIL: ABSENT Mac WSL-issued direct-SDK evidence: %s\n' "$MAC_SDK_EVIDENCE_PATH" >&2
     return 1
   fi
 
   if ! python3 - \
     "$MAC_SDK_EVIDENCE_PATH" \
     "$SDK_EVIDENCE_MAX_AGE_SECONDS" \
+    "$SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS" \
     "$EXPECTED_MAC_EVIDENCE_PLANE" \
     "$EXPECTED_EVIDENCE_ISSUER_PLANE" \
     "$EXPECTED_MAC_ALLOWED_ROLES_CSV" \
     "$EXPECTED_SDK_PROJECT_ID" \
     "$EXPECTED_WSL_POOL" \
     "$EXPECTED_MAC_KEY_ID" \
-    "$EXPECTED_MAC_EVIDENCE_ISSUER_DIGEST" <<'PY'
+    "$EXPECTED_MAC_EVIDENCE_ISSUER_DIGEST" \
+    "$EXPECTED_WSL_METER_SHA256" <<'PY'
 import datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -1411,6 +1501,7 @@ import sys
 (
     evidence_path,
     max_age_raw,
+    max_skew_raw,
     want_plane,
     want_issuer_plane,
     allowed_roles_csv,
@@ -1418,14 +1509,22 @@ import sys
     want_pool,
     want_key_id,
     want_issuer_digest,
-) = sys.argv[1:10]
+    want_meter_sha,
+) = sys.argv[1:12]
 
 try:
     max_age_s = int(max_age_raw)
-    if max_age_s <= 0:
-        raise ValueError("non-positive")
+    if max_age_s <= 0 or max_age_s > 604800:
+        raise ValueError("out of range")
 except ValueError:
     sys.exit(f"  [DETAIL] Invalid SDK_EVIDENCE_MAX_AGE_SECONDS={max_age_raw!r}")
+
+try:
+    max_skew_s = int(max_skew_raw)
+    if max_skew_s < 0 or max_skew_s > 300:
+        raise ValueError("out of range")
+except ValueError:
+    sys.exit(f"  [DETAIL] Invalid SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS={max_skew_raw!r}")
 
 raw_text = pathlib.Path(evidence_path).read_text(encoding="utf-8")
 secret_rx = re.compile(
@@ -1471,7 +1570,7 @@ if data.get("wsl_retains_banked_keys") is not True:
 if data.get("mac_holds_banked_keys") is not False:
     sys.exit("  [DETAIL] Mac evidence must attest mac_holds_banked_keys=false")
 
-DIRECT_ROUTES = {"direct_official_sdk", "direct_sdk", "direct"}
+DIRECT_ROUTES = {"direct_official_sdk"}
 TERMINAL_SETTLED_STATES = {
     "settled",
     "completed",
@@ -1500,13 +1599,13 @@ def check_no_proxy_or_relay_contradiction(obj, label):
         if rk in obj:
             rv = obj[rk]
             if not isinstance(rv, str) or rv.strip().lower() not in DIRECT_ROUTES:
-                sys.exit(f"  [DETAIL] {label}.{rk}={rv!r} contradicts direct official SDK route")
+                sys.exit(f"  [DETAIL] {label}.{rk}={rv!r} contradicts direct_official_sdk route")
     for pk in ("proxy", "via_proxy", "uses_proxy", "proxy_url", "relay", "oauth_relay", "relay_mode"):
         if pk in obj:
             pv = obj[pk]
             if pv is False or pv is None:
                 continue
-            if isinstance(pv, str) and pv.strip().lower() in {"", "none", "false", "direct"}:
+            if isinstance(pv, str) and pv.strip().lower() in {"", "none", "false"}:
                 continue
             sys.exit(f"  [DETAIL] {label}.{pk}={pv!r} declares prohibited proxy or relay route")
 
@@ -1557,16 +1656,21 @@ def parse_utc(ts_val, label):
     dt_utc = dt.astimezone(datetime.timezone.utc)
     now = datetime.datetime.now(datetime.timezone.utc)
     age_s = (now - dt_utc).total_seconds()
-    if age_s < -300:
-        sys.exit(f"  [DETAIL] Mac evidence {label} is in the future ({age_s:.1f}s)")
+    if age_s < -max_skew_s:
+        sys.exit(f"  [DETAIL] Mac evidence {label} is in the future ({age_s:.1f}s; max skew {max_skew_s}s)")
     if age_s > max_age_s:
         sys.exit(f"  [DETAIL] Mac evidence {label} is stale (age={age_s:.1f}s > max={max_age_s}s)")
     return dt_utc
 
 issued_dt = parse_utc(data.get("issued_at"), "issued_at")
 
-if data.get("project_id") != want_project_id:
-    sys.exit(f"  [DETAIL] Mac evidence project_id={data.get('project_id')!r} != {want_project_id!r}")
+outer_proj = data.get("project_id") or data.get("workspace_id")
+if not isinstance(outer_proj, str) or outer_proj != want_project_id:
+    sys.exit(f"  [DETAIL] Mac evidence project_id/workspace_id={outer_proj!r} != {want_project_id!r}")
+if "workspace_id" in data:
+    ws_id = data["workspace_id"]
+    if not isinstance(ws_id, str) or not ws_id.strip():
+        sys.exit("  [DETAIL] Mac evidence workspace_id must be a non-empty string")
 
 attr = data.get("key_attribution")
 if not isinstance(attr, dict):
@@ -1580,10 +1684,10 @@ if attr.get("custody_plane") != want_issuer_plane:
 key_id = attr.get("key_id")
 if not isinstance(key_id, str) or not key_id.strip():
     sys.exit("  [DETAIL] Mac evidence key_attribution.key_id must be non-empty")
-if want_key_id and key_id != want_key_id:
+if key_id != want_key_id:
     sys.exit(f"  [DETAIL] Mac evidence key_id={key_id!r} != {want_key_id!r}")
 
-# Verify embedded WSL-issued meter_receipt (compatible with terminal-grade.json schema)
+# Verify embedded WSL-issued meter_receipt (terminal-grade.json core fields + direct-SDK observables)
 receipt = data.get("meter_receipt")
 if not isinstance(receipt, dict):
     sys.exit("  [DETAIL] Mac evidence missing meter_receipt object")
@@ -1607,6 +1711,19 @@ if "plane" in receipt and receipt["plane"] not in {want_plane, want_issuer_plane
 if "project_id" in receipt and receipt["project_id"] != want_project_id:
     sys.exit(
         f"  [DETAIL] Mac evidence meter_receipt.project_id={receipt['project_id']!r} != {want_project_id!r}"
+    )
+if "workspace_id" in receipt:
+    rws = receipt["workspace_id"]
+    if not isinstance(rws, str) or not rws.strip():
+        sys.exit("  [DETAIL] Mac evidence meter_receipt.workspace_id must be a non-empty string")
+outer_req_id = data.get("request_id") or data.get("provider_request_id")
+receipt_req_id = receipt.get("request_id") or receipt.get("provider_request_id")
+effective_req_id = receipt_req_id or outer_req_id
+if not isinstance(effective_req_id, str) or not effective_req_id.strip():
+    sys.exit("  [DETAIL] Mac evidence missing non-empty provider request observable (request_id/provider_request_id)")
+if outer_req_id and receipt_req_id and outer_req_id != receipt_req_id:
+    sys.exit(
+        f"  [DETAIL] Mac evidence outer request_id={outer_req_id!r} != meter_receipt {receipt_req_id!r}"
     )
 if "key_id" in receipt and receipt["key_id"] != key_id:
     sys.exit(f"  [DETAIL] Mac evidence meter_receipt.key_id={receipt['key_id']!r} != {key_id!r}")
@@ -1635,6 +1752,10 @@ hex64_rx = re.compile(r"^[0-9a-f]{64}$")
 meter_sha = receipt.get("meter_sha256")
 if not isinstance(meter_sha, str) or not hex64_rx.match(meter_sha):
     sys.exit(f"  [DETAIL] Mac evidence meter_receipt.meter_sha256 invalid: {meter_sha!r}")
+if meter_sha != want_meter_sha:
+    sys.exit(
+        f"  [DETAIL] Mac evidence meter_receipt.meter_sha256={meter_sha} != EXPECTED_WSL_METER_SHA256 {want_meter_sha}"
+    )
 if "meter_sha256" in data and data["meter_sha256"] != meter_sha:
     sys.exit(
         f"  [DETAIL] Mac evidence outer meter_sha256={data['meter_sha256']!r} != receipt {meter_sha!r}"
@@ -1694,11 +1815,10 @@ expected_binding = hashlib.sha256(
 if binding_sha != expected_binding:
     sys.exit(f"  [DETAIL] Mac evidence binding_sha256 mismatch: got {binding_sha}, computed {expected_binding}")
 
-if want_issuer_digest:
-    if data.get("issuer_digest") != want_issuer_digest:
-        sys.exit(
-            f"  [DETAIL] Mac evidence issuer_digest={data.get('issuer_digest')!r} != {want_issuer_digest!r}"
-        )
+if data.get("issuer_digest") != want_issuer_digest:
+    sys.exit(
+        f"  [DETAIL] Mac evidence issuer_digest={data.get('issuer_digest')!r} != {want_issuer_digest!r}"
+    )
 PY
   then
     return 1
@@ -1729,10 +1849,12 @@ PY
     return 1
   fi
 
-  # 4. Optional Bifrost :8080 on Mac (NO LONGER mandatory; PASS if absent, EVERY listener strictly loopback if present).
+  # 4. Deferred Bifrost :8080 on Mac (DEFERRED when absent; fail-closed measured-need admission when present).
   local lsof_bifrost
   lsof_bifrost="$(printf '%s\n' "$lsof_all" | awk -v p=":${MAC_BIFROST_PORT}" 'NR > 1 { for (i=1; i<=NF; i++) if (length($i) >= length(p) && substr($i, length($i)-length(p)+1) == p) { print $0; break } }')"
-  if [[ -n "$lsof_bifrost" ]]; then
+  if [[ -z "$lsof_bifrost" ]]; then
+    printf '  [INFO] Mac Bifrost: DEFERRED (absent)\n'
+  else
     if ! python3 - "$lsof_bifrost" "$MAC_BIFROST_PORT" <<'PY'
 import sys
 
@@ -1746,29 +1868,80 @@ for raw_line in rows_text.splitlines():
         continue
     tokens = [tok for tok in line.split() if tok.endswith(suffix)]
     if not tokens:
-        sys.exit(f"  [DETAIL] Optional Mac Bifrost :{port} unparseable listener row: {line}")
+        sys.exit(f"  [DETAIL] Mac Bifrost :{port} unparseable listener row: {line}")
     for tok in tokens:
         matched += 1
         host = tok[: -len(suffix)]
         if host not in loopback_hosts:
             sys.exit(
-                f"  [DETAIL] Optional Mac Bifrost :{port} has non-loopback listener {tok!r} (every listener must bind strictly loopback)"
+                f"  [DETAIL] Mac Bifrost :{port} has non-loopback listener {tok!r} (every listener must bind strictly loopback)"
             )
 if matched < 1:
-    sys.exit(f"  [DETAIL] Optional Mac Bifrost :{port} listener check matched 0 rows")
+    sys.exit(f"  [DETAIL] Mac Bifrost :{port} listener check matched 0 rows")
+PY
+    then
+      return 1
+    fi
+    if [[ -z "$EXPECTED_BIFROST_ADMITTED_VERSION" ]]; then
+      printf '  [DETAIL] Unadmitted Mac Bifrost listener present on :%s (set EXPECTED_BIFROST_ADMITTED_VERSION after measured-need relay-free admission)\n' \
+        "$MAC_BIFROST_PORT" >&2
+      return 1
+    fi
+    local version_body
+    if ! version_body="$(curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:${MAC_BIFROST_PORT}${BIFROST_VERSION_PROBE_PATH}")"; then
+      printf '  [DETAIL] Mac Bifrost version probe http://127.0.0.1:%s%s failed\n' \
+        "$MAC_BIFROST_PORT" "$BIFROST_VERSION_PROBE_PATH" >&2
+      return 1
+    fi
+    if ! python3 - "$version_body" "$EXPECTED_BIFROST_ADMITTED_VERSION" <<'PY'
+import json
+import sys
+
+raw, want = sys.argv[1].strip(), sys.argv[2].strip()
+actual = ""
+if raw.startswith("{"):
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        sys.exit(f"  [DETAIL] Mac Bifrost version probe returned malformed JSON: {exc}")
+    if isinstance(doc, dict):
+        for k in ("version", "admitted_version", "bifrost_version"):
+            v = doc.get(k)
+            if isinstance(v, str) and v.strip():
+                actual = v.strip()
+                break
+else:
+    actual = raw.splitlines()[0].strip() if raw else ""
+if actual != want:
+    sys.exit(f"  [DETAIL] Mac Bifrost version mismatch: got {actual!r}, want {want!r}")
 PY
     then
       return 1
     fi
     local models_json
     if ! models_json="$(curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:${MAC_BIFROST_PORT}/v1/models")"; then
-      printf '  [DETAIL] Optional Mac Bifrost http://127.0.0.1:%s/v1/models failed\n' "$MAC_BIFROST_PORT" >&2
+      printf '  [DETAIL] Mac Bifrost http://127.0.0.1:%s/v1/models failed\n' "$MAC_BIFROST_PORT" >&2
       return 1
     fi
     if ! printf '%s\n' "$models_json" | jq -e 'type == "object"' >/dev/null; then
-      printf '  [DETAIL] Optional Mac Bifrost /v1/models did not return a JSON object\n' >&2
+      printf '  [DETAIL] Mac Bifrost /v1/models did not return a JSON object\n' >&2
       return 1
     fi
+    local relay_code
+    if ! relay_code="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${MAC_BIFROST_PORT}${BIFROST_RELAY_PROBE_PATH}")"; then
+      printf '  [DETAIL] Mac Bifrost consumer-OAuth relay probe http://127.0.0.1:%s%s failed\n' \
+        "$MAC_BIFROST_PORT" "$BIFROST_RELAY_PROBE_PATH" >&2
+      return 1
+    fi
+    case "$relay_code" in
+      403|404|405|410)
+        ;;
+      *)
+        printf '  [DETAIL] Mac Bifrost consumer-OAuth relay route %s returned HTTP %s (must refuse with 403/404/405/410)\n' \
+          "$BIFROST_RELAY_PROBE_PATH" "$relay_code" >&2
+        return 1
+        ;;
+    esac
   fi
   return 0
 }
@@ -1944,6 +2117,7 @@ REMOTE_EOF
 }
 
 gate_wsl_ext4_and_remote_doctor_11_of_11() {
+  require_non_empty MAX_RECEIPT_AGE_SECONDS || return 1
   local proc_root="/proc"
   if [[ -n "$FIXTURE_SYSROOT" ]]; then
     proc_root="${FIXTURE_SYSROOT}/proc"
@@ -1955,6 +2129,7 @@ gate_wsl_ext4_and_remote_doctor_11_of_11() {
     "$WSL_COLD_BACKUP_PATH" \
     "$WSL_REMOTE_DOCTOR_RECEIPT_PATH" \
     "$MAX_RECEIPT_AGE_SECONDS" \
+    "$SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS" \
     "$proc_root" <<'REMOTE_EOF'
 set -euo pipefail
 export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
@@ -1964,7 +2139,8 @@ ws_override="$3"
 cold_backup_path="$4"
 doctor_receipt_path="$5"
 max_receipt_age_s="$6"
-proc_root="$7"
+max_clock_skew_s="$7"
+proc_root="$8"
 
 workspaces_root="${ws_override:-${NOESIS_WORKSPACES_ROOT:-${TIER0_WORKSPACES_DIR:-$HOME/workspaces}}}"
 if [ ! -d "$workspaces_root" ]; then
@@ -2255,6 +2431,7 @@ python3 - \
   "$doctor_out" \
   "$doctor_receipt_path" \
   "$max_receipt_age_s" \
+  "$max_clock_skew_s" \
   "$resolved_ws" \
   "$doctor_realpath" \
   "$selection_method" <<'PY'
@@ -2270,17 +2447,25 @@ import sys
     doctor_out,
     receipt_path,
     max_age_raw,
+    max_skew_raw,
     resolved_ws,
     doctor_realpath,
     selection_method,
-) = sys.argv[1:7]
+) = sys.argv[1:8]
 
 try:
     max_age_s = int(max_age_raw)
-    if max_age_s <= 0:
-        raise ValueError("non-positive")
+    if max_age_s <= 0 or max_age_s > 604800:
+        raise ValueError("out of range")
 except ValueError:
     sys.exit(f"FAIL: invalid MAX_RECEIPT_AGE_SECONDS={max_age_raw!r}")
+
+try:
+    max_skew_s = int(max_skew_raw)
+    if max_skew_s < 0 or max_skew_s > 300:
+        raise ValueError("out of range")
+except ValueError:
+    sys.exit(f"FAIL: invalid SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS={max_skew_raw!r}")
 
 secret_rx = re.compile(
     r"(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{8,}|sk-live-[A-Za-z0-9_-]{8,}|"
@@ -2312,8 +2497,8 @@ def parse_utc(ts_val: object, label: str) -> datetime.datetime:
     dt_utc = dt.astimezone(datetime.timezone.utc)
     now = datetime.datetime.now(datetime.timezone.utc)
     age_s = (now - dt_utc).total_seconds()
-    if age_s < -300:
-        sys.exit(f"FAIL: {label} timestamp is in the future ({age_s:.1f}s)")
+    if age_s < -max_skew_s:
+        sys.exit(f"FAIL: {label} timestamp is in the future ({age_s:.1f}s; max skew {max_skew_s}s)")
     if age_s > max_age_s:
         sys.exit(f"FAIL: {label} is stale (age={age_s:.1f}s > max={max_age_s}s)")
     return dt_utc
@@ -2501,7 +2686,7 @@ def validate_authenticated_receipt(doc: dict[str, object], label: str) -> None:
 def load_receipt_file(path_str: str) -> dict[str, object]:
     fp = pathlib.Path(path_str)
     if not fp.is_file():
-        sys.exit(f"FAIL: WSL remote doctor receipt missing: {path_str}")
+        sys.exit(f"FAIL: ABSENT WSL remote doctor receipt: {path_str}")
     try:
         raw = fp.read_text(encoding="utf-8")
     except OSError as exc:
@@ -2834,52 +3019,89 @@ REMOTE_EOF
 }
 
 # Gate #27 (in-place replacement for gate_wsl_bifrost_20129_and_omniroute_retired):
-# Enforces evidence-backed direct official SDK key-only binding + project-scoped key attribution +
-# settled banked meter receipt (compatible with terminal-grade.json schema), preserves OmniRoute
-# :20128 listener + loopback HTTP retirement predicates, rejects consumer-OAuth relays and wildcard
-# :8080/:20129 binds, and treats WSL Bifrost :20129 as an optional separate route after f2028006.
+# Verifies operator-supplied WSL direct-SDK attestation and settled terminal-grade.json core
+# receipt fields paired with separate attribution document (WSL_SDK_ATTRIBUTION_PATH, bound by
+# batch_id), recomputing SHA-256 over the actual meter (WSL_SDK_METER_PATH) and grading
+# (WSL_SDK_GRADE_PATH) artifact bytes against EXPECTED_WSL_METER_SHA256 / grading_artifact_sha256.
+# Preserves OmniRoute :20128 listener + loopback HTTP + systemd retirement predicates, rejects
+# consumer-OAuth relays and wildcard :8080/:20129 binds, and classifies absent WSL Bifrost :20129
+# as DEFERRED (absent); if present, fails closed unless strictly loopback, admitted via explicit
+# EXPECTED_BIFROST_ADMITTED_VERSION, /v1/models returns JSON object, and relay probe returns HTTP
+# refusal (403/404/405/410).
+# Pending-ADR Departure Notice: retiring :20128 departs from legacy references in ADR-0018,
+# ADR-0034, ADR-0002, scripts/preflight_resume.sh, justfile, evals/dspy_self_reflect.py, and
+# scripts/remote/setup_noesis_windows_tailscale_serve.ps1 (superseding ADR addendum tracked on
+# FABLE 575's ADR lane).
 gate_wsl_direct_sdk_key_attribution_meter_and_omniroute_retired() {
   require_non_empty WSL_SDK_METER_RECEIPT_PATH || return 1
+  require_non_empty WSL_SDK_METER_PATH || return 1
+  require_non_empty WSL_SDK_GRADE_PATH || return 1
   require_non_empty EXPECTED_SDK_PROJECT_ID || return 1
   require_non_empty EXPECTED_WSL_POOL || return 1
+  require_non_empty EXPECTED_WSL_KEY_ID || return 1
+  require_non_empty EXPECTED_WSL_METER_SHA256 || return 1
+  require_non_empty SDK_EVIDENCE_MAX_AGE_SECONDS || return 1
 
   run_wsl_ssh bash -s -- \
     "$WSL_SDK_METER_RECEIPT_PATH" \
     "$WSL_SDK_ATTRIBUTION_PATH" \
+    "$WSL_SDK_METER_PATH" \
+    "$WSL_SDK_GRADE_PATH" \
     "$SDK_EVIDENCE_MAX_AGE_SECONDS" \
+    "$SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS" \
     "$EXPECTED_WSL_EVIDENCE_PLANE" \
     "$EXPECTED_SDK_PROJECT_ID" \
     "$EXPECTED_WSL_POOL" \
     "$EXPECTED_WSL_KEY_ID" \
     "$EXPECTED_WSL_METER_SHA256" \
     "$WSL_BIFROST_PORT" \
-    "$LEGACY_OMNIROUTE_PORT" <<'REMOTE_EOF'
+    "$LEGACY_OMNIROUTE_PORT" \
+    "$EXPECTED_BIFROST_ADMITTED_VERSION" \
+    "$BIFROST_VERSION_PROBE_PATH" \
+    "$BIFROST_RELAY_PROBE_PATH" <<'REMOTE_EOF'
 set -euo pipefail
 export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 receipt_path="$1"
 attribution_path="$2"
-max_age_s="$3"
-want_plane="$4"
-want_project_id="$5"
-want_pool="$6"
-want_key_id="$7"
-want_meter_sha="$8"
-bifrost_port="$9"
-omni_port="${10}"
+meter_path="$3"
+grade_path="$4"
+max_age_s="$5"
+max_skew_s="$6"
+want_plane="$7"
+want_project_id="$8"
+want_pool="$9"
+want_key_id="${10}"
+want_meter_sha="${11}"
+bifrost_port="${12}"
+omni_port="${13}"
+expected_bifrost_ver="${14}"
+bifrost_ver_path="${15}"
+bifrost_relay_path="${16}"
 
 if [ ! -f "$receipt_path" ] || [ ! -r "$receipt_path" ]; then
-  echo "FAIL: WSL banked meter receipt missing or unreadable: $receipt_path" >&2
+  echo "FAIL: ABSENT WSL banked meter receipt: $receipt_path" >&2
+  exit 1
+fi
+if [ ! -f "$meter_path" ] || [ ! -r "$meter_path" ]; then
+  echo "FAIL: ABSENT WSL SDK meter artifact: $meter_path" >&2
+  exit 1
+fi
+if [ ! -f "$grade_path" ] || [ ! -r "$grade_path" ]; then
+  echo "FAIL: ABSENT WSL SDK grading artifact: $grade_path" >&2
   exit 1
 fi
 if [ -n "$attribution_path" ] && { [ ! -f "$attribution_path" ] || [ ! -r "$attribution_path" ]; }; then
-  echo "FAIL: WSL SDK key-attribution evidence missing or unreadable: $attribution_path" >&2
+  echo "FAIL: ABSENT WSL SDK key-attribution evidence: $attribution_path" >&2
   exit 1
 fi
 
 python3 - \
   "$receipt_path" \
   "$attribution_path" \
+  "$meter_path" \
+  "$grade_path" \
   "$max_age_s" \
+  "$max_skew_s" \
   "$want_plane" \
   "$want_project_id" \
   "$want_pool" \
@@ -2896,20 +3118,30 @@ import sys
 (
     receipt_path,
     attribution_path,
+    meter_path,
+    grade_path,
     max_age_raw,
+    max_skew_raw,
     want_plane,
     want_project_id,
     want_pool,
     want_key_id,
     want_meter_sha,
-) = sys.argv[1:9]
+) = sys.argv[1:12]
 
 try:
     max_age_s = int(max_age_raw)
-    if max_age_s <= 0:
-        raise ValueError("non-positive")
+    if max_age_s <= 0 or max_age_s > 604800:
+        raise ValueError("out of range")
 except ValueError:
     sys.exit(f"FAIL: invalid SDK_EVIDENCE_MAX_AGE_SECONDS={max_age_raw!r}")
+
+try:
+    max_skew_s = int(max_skew_raw)
+    if max_skew_s < 0 or max_skew_s > 300:
+        raise ValueError("out of range")
+except ValueError:
+    sys.exit(f"FAIL: invalid SDK_EVIDENCE_MAX_CLOCK_SKEW_SECONDS={max_skew_raw!r}")
 
 secret_rx = re.compile(
     r"(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{8,}|sk-live-[A-Za-z0-9_-]{8,}|"
@@ -2945,8 +3177,8 @@ def parse_utc(ts_val, label):
     dt_utc = dt.astimezone(datetime.timezone.utc)
     now = datetime.datetime.now(datetime.timezone.utc)
     age_s = (now - dt_utc).total_seconds()
-    if age_s < -300:
-        sys.exit(f"FAIL: {label} is in the future ({age_s:.1f}s)")
+    if age_s < -max_skew_s:
+        sys.exit(f"FAIL: {label} is in the future ({age_s:.1f}s; max skew {max_skew_s}s)")
     if age_s > max_age_s:
         sys.exit(f"FAIL: {label} is stale (age={age_s:.1f}s > max={max_age_s}s)")
     return dt_utc
@@ -2962,7 +3194,7 @@ def parse_dec(val, label):
         sys.exit(f"FAIL: non-finite decimal {label}={val!r}")
     return d
 
-DIRECT_ROUTES = {"direct_official_sdk", "direct_sdk", "direct"}
+DIRECT_ROUTES = {"direct_official_sdk"}
 TERMINAL_SETTLED_STATES = {
     "settled",
     "completed",
@@ -2991,13 +3223,13 @@ def check_no_proxy_or_relay_contradiction(obj, label):
         if rk in obj:
             rv = obj[rk]
             if not isinstance(rv, str) or rv.strip().lower() not in DIRECT_ROUTES:
-                sys.exit(f"FAIL: {label} {rk}={rv!r} contradicts direct official SDK route")
+                sys.exit(f"FAIL: {label} {rk}={rv!r} contradicts direct_official_sdk route")
     for pk in ("proxy", "via_proxy", "uses_proxy", "proxy_url", "relay", "oauth_relay", "relay_mode"):
         if pk in obj:
             pv = obj[pk]
             if pv is False or pv is None:
                 continue
-            if isinstance(pv, str) and pv.strip().lower() in {"", "none", "false", "direct"}:
+            if isinstance(pv, str) and pv.strip().lower() in {"", "none", "false"}:
                 continue
             sys.exit(f"FAIL: {label} {pk}={pv!r} declares prohibited proxy or relay route")
 
@@ -3035,17 +3267,11 @@ def has_explicit_direct_sdk_route(obj):
         return False
     if obj.get("auth_mode") != "api_key_only":
         return False
-    if obj.get("transport_mode") == "direct_official_sdk":
-        return True
-    for rk in ("sdk_route", "route"):
-        rv = obj.get(rk)
-        if isinstance(rv, str) and rv.strip().lower() in DIRECT_ROUTES:
-            return True
-    return False
+    return obj.get("transport_mode") == "direct_official_sdk"
 
 receipt = load_clean_json(receipt_path, "WSL meter receipt")
 
-# Validate terminal-grade.json / banked meter receipt core fields
+# Validate terminal-grade.json core receipt fields
 batch_id = receipt.get("batch_id") or receipt.get("receipt_id")
 if not isinstance(batch_id, str) or not batch_id.strip():
     sys.exit("FAIL: WSL meter receipt missing non-empty batch_id/receipt_id")
@@ -3067,12 +3293,24 @@ check_terminal_settlement_fields(receipt, "WSL meter receipt")
 meter_sha = receipt.get("meter_sha256")
 if not isinstance(meter_sha, str) or not hex64_rx.match(meter_sha):
     sys.exit(f"FAIL: WSL meter receipt meter_sha256 invalid/missing: {meter_sha!r}")
-if want_meter_sha and meter_sha != want_meter_sha:
-    sys.exit(f"FAIL: WSL meter receipt meter_sha256={meter_sha} != {want_meter_sha}")
+if meter_sha != want_meter_sha:
+    sys.exit(f"FAIL: WSL meter receipt meter_sha256={meter_sha} != EXPECTED_WSL_METER_SHA256 {want_meter_sha}")
+
+actual_meter_sha = hashlib.sha256(pathlib.Path(meter_path).read_bytes()).hexdigest()
+if actual_meter_sha != meter_sha:
+    sys.exit(
+        f"FAIL: WSL meter artifact byte SHA-256={actual_meter_sha} != receipt meter_sha256={meter_sha}"
+    )
 
 ga_sha = receipt.get("grading_artifact_sha256")
 if not isinstance(ga_sha, str) or not hex64_rx.match(ga_sha):
     sys.exit(f"FAIL: WSL meter receipt grading_artifact_sha256 invalid/missing: {ga_sha!r}")
+
+actual_grade_sha = hashlib.sha256(pathlib.Path(grade_path).read_bytes()).hexdigest()
+if actual_grade_sha != ga_sha:
+    sys.exit(
+        f"FAIL: WSL grading artifact byte SHA-256={actual_grade_sha} != receipt grading_artifact_sha256={ga_sha}"
+    )
 
 usage = receipt.get("usage_totals")
 if not isinstance(usage, dict):
@@ -3126,14 +3364,14 @@ def validate_key_attribution_obj(ka, label):
     kid = ka.get("key_id")
     if not isinstance(kid, str) or not kid.strip():
         sys.exit(f"FAIL: {label} key_attribution.key_id must be non-empty")
-    if want_key_id and kid != want_key_id:
+    if kid != want_key_id:
         sys.exit(f"FAIL: {label} key_id={kid!r} != {want_key_id!r}")
     return kid
 
-# Validate project-scoped key attribution & direct SDK route in EVERY supported representation:
-# (1) Dedicated supplemental attribution file paired with historical plain receipt, OR
-# (2) Complete embedded key_attribution + direct official SDK route inside the receipt itself.
-# Project source_commits alone CANNOT establish key attribution or direct official SDK route.
+# Validate project-scoped key attribution, batch_id binding & direct SDK observables:
+# (1) Separate attribution document (WSL_SDK_ATTRIBUTION_PATH) paired with terminal-grade.json, OR
+# (2) Complete embedded key_attribution + direct_official_sdk route + observables inside the receipt.
+receipt_req_id = receipt.get("request_id") or receipt.get("provider_request_id")
 if attribution_path:
     attr_doc = load_clean_json(attribution_path, "WSL SDK attribution evidence")
     parse_utc(attr_doc.get("issued_at") or attr_doc.get("recorded_at"), "attribution.issued_at")
@@ -3146,12 +3384,24 @@ if attribution_path:
             "FAIL: WSL attribution missing explicit direct official SDK route evidence "
             "(require transport_mode='direct_official_sdk', auth_mode='api_key_only', consumer_oauth_relay=false)"
         )
-    if attr_doc.get("project_id") != want_project_id:
-        sys.exit(f"FAIL: WSL attribution project_id={attr_doc.get('project_id')!r} != {want_project_id!r}")
+    attr_batch_id = attr_doc.get("batch_id")
+    if not isinstance(attr_batch_id, str) or not attr_batch_id.strip():
+        sys.exit("FAIL: WSL attribution missing non-empty batch_id")
+    if attr_batch_id != batch_id:
+        sys.exit(f"FAIL: WSL attribution batch_id={attr_batch_id!r} != receipt batch_id={batch_id!r}")
+    attr_proj = attr_doc.get("project_id") or attr_doc.get("workspace_id")
+    if not isinstance(attr_proj, str) or attr_proj != want_project_id:
+        sys.exit(f"FAIL: WSL attribution project_id/workspace_id={attr_proj!r} != {want_project_id!r}")
     if attr_doc.get("pool") != want_pool:
         sys.exit(f"FAIL: WSL attribution pool={attr_doc.get('pool')!r} != {want_pool!r}")
     if attr_doc.get("meter_sha256") != meter_sha:
         sys.exit(f"FAIL: WSL attribution meter_sha256={attr_doc.get('meter_sha256')!r} != receipt {meter_sha!r}")
+    attr_req_id = attr_doc.get("request_id") or attr_doc.get("provider_request_id")
+    effective_req_id = receipt_req_id or attr_req_id
+    if not isinstance(effective_req_id, str) or not effective_req_id.strip():
+        sys.exit("FAIL: WSL SDK evidence missing non-empty provider request observable (request_id/provider_request_id)")
+    if receipt_req_id and attr_req_id and receipt_req_id != attr_req_id:
+        sys.exit(f"FAIL: WSL attribution request_id={attr_req_id!r} != receipt {receipt_req_id!r}")
     attr_kid = validate_key_attribution_obj(attr_doc.get("key_attribution"), "WSL attribution")
     if "project_id" in receipt and receipt["project_id"] != want_project_id:
         sys.exit(f"FAIL: WSL receipt project_id={receipt['project_id']!r} != {want_project_id!r}")
@@ -3170,21 +3420,24 @@ if attribution_path:
         if ab_sha != acomp:
             sys.exit(f"FAIL: WSL attribution binding_sha256 mismatch: got {ab_sha}, computed {acomp}")
 else:
-    if receipt.get("project_id") != want_project_id:
+    rec_proj = receipt.get("project_id") or receipt.get("workspace_id")
+    if not isinstance(rec_proj, str) or rec_proj != want_project_id:
         sys.exit(
-            f"FAIL: WSL receipt project_id={receipt.get('project_id')!r} != {want_project_id!r} "
-            "(plain receipt without WSL_SDK_ATTRIBUTION_PATH requires embedded project_id, key_attribution, and direct SDK route)"
+            f"FAIL: WSL receipt project_id/workspace_id={rec_proj!r} != {want_project_id!r} "
+            "(plain receipt without WSL_SDK_ATTRIBUTION_PATH requires embedded project_id/workspace_id, key_attribution, and direct SDK route)"
         )
+    if not isinstance(receipt_req_id, str) or not receipt_req_id.strip():
+        sys.exit("FAIL: WSL meter receipt missing non-empty provider request observable (request_id/provider_request_id)")
     validate_key_attribution_obj(receipt.get("key_attribution"), "WSL receipt")
     if not has_explicit_direct_sdk_route(receipt):
         sys.exit(
             "FAIL: WSL receipt missing explicit direct official SDK route evidence "
             "(require transport_mode='direct_official_sdk', auth_mode='api_key_only', consumer_oauth_relay=false, "
-            "or pair historical receipt with WSL_SDK_ATTRIBUTION_PATH)"
+            "or pair terminal-grade.json receipt with WSL_SDK_ATTRIBUTION_PATH)"
         )
 PY
 
-# Verify listeners: OmniRoute :20128 absent, :8080 never wildcard, EVERY optional Bifrost :20129 listener strictly loopback.
+# Verify listeners: OmniRoute :20128 absent, :8080 never wildcard, deferred Bifrost :20129 strictly loopback if present.
 ss_out="$(ss -tln)"
 bifrost_present=0
 py_rc=0
@@ -3226,9 +3479,44 @@ elif [ "$py_rc" -ne 0 ]; then
   exit "$py_rc"
 fi
 
-# If optional WSL Bifrost :20129 is present after f2028006, confirm loopback /v1/models JSON health.
-if [ "$bifrost_present" -eq 1 ]; then
-  models_json="$(curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:${bifrost_port}/v1/models")"
+# Deferred WSL Bifrost :20129: DEFERRED (absent) passes; if present, enforce measured-need relay-free admission.
+if [ "$bifrost_present" -eq 0 ]; then
+  echo "  [INFO] WSL Bifrost: DEFERRED (absent)"
+else
+  if [ -z "$expected_bifrost_ver" ]; then
+    echo "FAIL: Unadmitted WSL Bifrost listener present on :${bifrost_port} (set EXPECTED_BIFROST_ADMITTED_VERSION after measured-need relay-free admission)" >&2
+    exit 1
+  fi
+  if ! version_body="$(curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:${bifrost_port}${bifrost_ver_path}")"; then
+    echo "FAIL: WSL Bifrost version probe http://127.0.0.1:${bifrost_port}${bifrost_ver_path} failed" >&2
+    exit 1
+  fi
+  python3 - "$version_body" "$expected_bifrost_ver" <<'PY'
+import json
+import sys
+
+raw, want = sys.argv[1].strip(), sys.argv[2].strip()
+actual = ""
+if raw.startswith("{"):
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        sys.exit(f"FAIL: WSL Bifrost version probe returned malformed JSON: {exc}")
+    if isinstance(doc, dict):
+        for k in ("version", "admitted_version", "bifrost_version"):
+            v = doc.get(k)
+            if isinstance(v, str) and v.strip():
+                actual = v.strip()
+                break
+else:
+    actual = raw.splitlines()[0].strip() if raw else ""
+if actual != want:
+    sys.exit(f"FAIL: WSL Bifrost version mismatch: got {actual!r}, want {want!r}")
+PY
+  if ! models_json="$(curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:${bifrost_port}/v1/models")"; then
+    echo "FAIL: WSL Bifrost http://127.0.0.1:${bifrost_port}/v1/models failed" >&2
+    exit 1
+  fi
   python3 - "$models_json" <<'PY'
 import json
 import sys
@@ -3237,6 +3525,18 @@ data = json.loads(sys.argv[1])
 if not isinstance(data, dict):
     sys.exit("FAIL: WSL Bifrost /v1/models did not return JSON object")
 PY
+  if ! relay_code="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${bifrost_port}${bifrost_relay_path}")"; then
+    echo "FAIL: WSL Bifrost consumer-OAuth relay probe http://127.0.0.1:${bifrost_port}${bifrost_relay_path} failed" >&2
+    exit 1
+  fi
+  case "$relay_code" in
+    403|404|405|410)
+      ;;
+    *)
+      echo "FAIL: WSL Bifrost consumer-OAuth relay route ${bifrost_relay_path} returned HTTP ${relay_code} (must refuse with 403/404/405/410)" >&2
+      exit 1
+      ;;
+  esac
 fi
 
 # Preserve legacy OmniRoute :20128 loopback HTTP retirement predicate.
@@ -3691,7 +3991,8 @@ gate_windows_phase3b_receipt_and_desktop() {
     "$EXPECTED_WIN_AGY_HEAD_SHA" \
     "$WIN_PYTHON_EXE" \
     "$WIN_PREK_EXE" \
-    "$EXPECTED_WIN_PREK_VER" <<'REMOTE_EOF'
+    "$EXPECTED_WIN_PREK_VER" \
+    "$WIN_INTEROP_ROOT" <<'REMOTE_EOF'
 set -euo pipefail
 export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 receipt_path="$1"
@@ -3710,10 +4011,11 @@ expected_win_agy_sha="${13}"
 win_python_exe="${14}"
 win_prek_exe="${15}"
 expected_win_prek_ver="${16}"
+win_interop_root="${17}"
 
 # 1. Fail-closed verification of elevated Phase-3B receipt.
 if [ ! -f "$receipt_path" ]; then
-  echo "FAIL: Windows Phase 3b receipt missing: $receipt_path" >&2
+  echo "FAIL: ABSENT Windows Phase 3b receipt: $receipt_path" >&2
   exit 1
 fi
 python3 - "$receipt_path" "$expected_receipt_sha" "$win_orca_exe" "$vhdx_ext4" "$vhdx_swap" "$want_display" <<'PY'
@@ -3783,12 +4085,12 @@ if [ -n "$win_pwsh_override" ]; then
   fi
 elif cand="$(command -v pwsh.exe 2>/dev/null)" && [ -x "$cand" ]; then
   ps_bin="$cand"
-elif [ -x "/mnt/c/Program Files/PowerShell/7/pwsh.exe" ]; then
-  ps_bin="/mnt/c/Program Files/PowerShell/7/pwsh.exe"
+elif [ -x "${win_interop_root}/Program Files/PowerShell/7/pwsh.exe" ]; then
+  ps_bin="${win_interop_root}/Program Files/PowerShell/7/pwsh.exe"
 elif [ -n "$win_profile_wsl" ] && [ -x "${win_profile_wsl}/AppData/Local/Microsoft/WindowsApps/pwsh.exe" ]; then
   ps_bin="${win_profile_wsl}/AppData/Local/Microsoft/WindowsApps/pwsh.exe"
-elif [ -x "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
-  ps_bin="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+elif [ -x "${win_interop_root}/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
+  ps_bin="${win_interop_root}/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 else
   echo "FAIL: Windows PowerShell interop binary not found" >&2
   exit 1
@@ -3802,7 +4104,6 @@ run_ps_encoded() {
 }
 
 (
-  export E2E_GATE="gate35_win_phase3b_desktop"
   export E2E_WIN_ORCA_EXE="$win_orca_exe"
   export E2E_WIN_VHDX_EXT4="$vhdx_ext4"
   export E2E_WIN_VHDX_SWAP="$vhdx_swap"
@@ -3814,7 +4115,7 @@ run_ps_encoded() {
   export E2E_WIN_PYTHON_EXE="$win_python_exe"
   export E2E_WIN_PREK_EXE="$win_prek_exe"
   export E2E_WIN_PREK_VER="$expected_win_prek_ver"
-  export WSLENV="E2E_GATE:E2E_WIN_ORCA_EXE:E2E_WIN_VHDX_EXT4:E2E_WIN_VHDX_SWAP:E2E_WIN_STALE_RT:E2E_HEADLESS_PORT:E2E_LEGACY_PORT:E2E_WIN_AGY_REPO:E2E_WIN_AGY_SHA:E2E_WIN_PYTHON_EXE:E2E_WIN_PREK_EXE:E2E_WIN_PREK_VER"
+  export WSLENV="E2E_WIN_ORCA_EXE:E2E_WIN_VHDX_EXT4:E2E_WIN_VHDX_SWAP:E2E_WIN_STALE_RT:E2E_HEADLESS_PORT:E2E_LEGACY_PORT:E2E_WIN_AGY_REPO:E2E_WIN_AGY_SHA:E2E_WIN_PYTHON_EXE:E2E_WIN_PREK_EXE:E2E_WIN_PREK_VER"
   run_ps_encoded "$ps_bin"
 ) <<'PS_EOF'
 $ErrorActionPreference = "Stop"
@@ -3952,8 +4253,14 @@ REMOTE_EOF
 }
 
 gate_windows_safety_and_tailscale_serve() {
+  require_non_empty WIN_PAPER_FARM_TASK || return 1
+  require_non_empty WIN_PAPER_FARM_RESILIENT_TASK || return 1
+  require_non_empty WIN_KEEPUP_TASK || return 1
+  require_non_empty WIN_CUTOVER_TASK || return 1
+
   run_wsl_ssh bash -s -- \
     "$WIN_PAPER_FARM_TASK" \
+    "$WIN_PAPER_FARM_OPERATIONAL_HOLD_REASON" \
     "$WIN_PAPER_FARM_RESILIENT_TASK" \
     "$WIN_KEEPUP_TASK" \
     "$WIN_CUTOVER_TASK" \
@@ -3961,6 +4268,7 @@ gate_windows_safety_and_tailscale_serve() {
     "$ORCA_PORT_WSL_LEGACY" \
     "$WIN_PWSH_EXE" \
     "$WIN_USERPROFILE_WSL" \
+    "$WIN_INTEROP_ROOT" \
     "$WIN_TAILSCALE_EXE" \
     "$EXPECTED_TS_SERVE_TCP_COUNT" \
     "$EXPECTED_TS_SERVE_WEB_COUNT" \
@@ -3968,17 +4276,19 @@ gate_windows_safety_and_tailscale_serve() {
 set -euo pipefail
 export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 paper_farm_task="$1"
-resilient_task="$2"
-keepup_task="$3"
-cutover_task="$4"
-headless_port="$5"
-legacy_port="$6"
-win_pwsh_override="$7"
-win_profile_wsl="$8"
-win_ts_override="$9"
-want_ts_tcp_count="${10}"
-want_ts_web_count="${11}"
-want_ts_sha256="${12}"
+paper_farm_hold_reason="$2"
+resilient_task="$3"
+keepup_task="$4"
+cutover_task="$5"
+headless_port="$6"
+legacy_port="$7"
+win_pwsh_override="$8"
+win_profile_wsl="$9"
+win_interop_root="${10}"
+win_ts_override="${11}"
+want_ts_tcp_count="${12}"
+want_ts_web_count="${13}"
+want_ts_sha256="${14}"
 
 ps_bin=""
 if [ -n "$win_pwsh_override" ]; then
@@ -3990,12 +4300,12 @@ if [ -n "$win_pwsh_override" ]; then
   fi
 elif cand="$(command -v pwsh.exe 2>/dev/null)" && [ -x "$cand" ]; then
   ps_bin="$cand"
-elif [ -x "/mnt/c/Program Files/PowerShell/7/pwsh.exe" ]; then
-  ps_bin="/mnt/c/Program Files/PowerShell/7/pwsh.exe"
+elif [ -x "${win_interop_root}/Program Files/PowerShell/7/pwsh.exe" ]; then
+  ps_bin="${win_interop_root}/Program Files/PowerShell/7/pwsh.exe"
 elif [ -n "$win_profile_wsl" ] && [ -x "${win_profile_wsl}/AppData/Local/Microsoft/WindowsApps/pwsh.exe" ]; then
   ps_bin="${win_profile_wsl}/AppData/Local/Microsoft/WindowsApps/pwsh.exe"
-elif [ -x "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
-  ps_bin="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+elif [ -x "${win_interop_root}/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" ]; then
+  ps_bin="${win_interop_root}/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 else
   echo "FAIL: Windows PowerShell interop binary not found" >&2
   exit 1
@@ -4008,20 +4318,23 @@ run_ps_encoded() {
   "$ps_exec" -NoProfile -NonInteractive -EncodedCommand "$ps_b64" < /dev/null
 }
 
+ps_rc=0
 (
-  export E2E_GATE="gate36_win_safety_tasks_smb"
   export E2E_PAPER_FARM_TASK="$paper_farm_task"
+  export E2E_PAPER_FARM_HOLD_REASON="$paper_farm_hold_reason"
   export E2E_RESILIENT_TASK="$resilient_task"
   export E2E_KEEPUP_TASK="$keepup_task"
   export E2E_CUTOVER_TASK="$cutover_task"
-  export WSLENV="E2E_GATE:E2E_PAPER_FARM_TASK:E2E_RESILIENT_TASK:E2E_KEEPUP_TASK:E2E_CUTOVER_TASK"
+  export WSLENV="E2E_PAPER_FARM_TASK:E2E_PAPER_FARM_HOLD_REASON:E2E_RESILIENT_TASK:E2E_KEEPUP_TASK:E2E_CUTOVER_TASK"
   run_ps_encoded "$ps_bin"
-) <<'PS_EOF'
+) <<'PS_EOF' || ps_rc=$?
 $ErrorActionPreference = "Stop"
 $paperTask = $env:E2E_PAPER_FARM_TASK.TrimStart("\")
+$holdReason = $env:E2E_PAPER_FARM_HOLD_REASON
 $resilientTask = $env:E2E_RESILIENT_TASK.TrimStart("\")
 $keepupTask = $env:E2E_KEEPUP_TASK.TrimStart("\")
 $cutoverTask = $env:E2E_CUTOVER_TASK.TrimStart("\")
+$paperFarmHold = $false
 
 function Test-IsAccessDeniedError {
   param($ErrRecord)
@@ -4069,7 +4382,9 @@ function Get-SchtasksStatus {
   return @{ Found = $true; ConfirmedNotFound = $false; Rc = 0; Text = $text; Status = $status }
 }
 
-# 1a. \Noesis Paper Farm Observation MUST be Disabled (Settings.Enabled=false; post-cutover safety invariant).
+# 1a. \Noesis Paper Farm Observation default contract: Ready or Running (Settings.Enabled=true) = [PASS].
+#     Disabled (Settings.Enabled=false) without WIN_PAPER_FARM_OPERATIONAL_HOLD_REASON = [FAIL] #36.
+#     Disabled with explicit WIN_PAPER_FARM_OPERATIONAL_HOLD_REASON records [HOLD] #36 (never [PASS]).
 $pfState = $null
 $pfEnabled = $null
 try {
@@ -4088,8 +4403,13 @@ try {
     throw
   }
 }
-if ($pfState -ne "Disabled" -or $pfEnabled -ne $false) {
-  throw "Paper farm task must be Disabled (Settings.Enabled=false); found state=$pfState enabled=$pfEnabled"
+if (($pfState -eq "Ready" -or $pfState -eq "Running") -and $pfEnabled -eq $true) {
+  $paperFarmHold = $false
+} elseif ($pfState -eq "Disabled" -and $pfEnabled -eq $false -and -not [string]::IsNullOrWhiteSpace($holdReason)) {
+  $paperFarmHold = $true
+  [Console]::Error.WriteLine("  [HOLD] Paper farm task \$paperTask is Disabled under documented operational hold: $holdReason")
+} else {
+  throw "Paper farm task \$paperTask must be Ready or Running (Settings.Enabled=true), or Disabled with non-empty WIN_PAPER_FARM_OPERATIONAL_HOLD_REASON; found state=$pfState enabled=$pfEnabled"
 }
 
 # 1b. \Noesis-Paper-Farm-Observe-Resilient MUST be ABSENT (confirmed task-not-found; fail closed on access denied or unavailable subsystem).
@@ -4214,7 +4534,15 @@ if (-not $smbCimChecked) {
     throw "Non-default SMB share(s) present while non-elevated (cannot verify ACLs; failing closed): $($userShares -join ', ')"
   }
 }
+
+if ($paperFarmHold) {
+  exit 44
+}
 PS_EOF
+
+if [ "$ps_rc" -ne 0 ] && [ "$ps_rc" -ne 44 ]; then
+  exit 1
+fi
 
 # 2. Structured tailscale.exe serve status --json verification:
 #    AllowFunnel=null (0 Funnel), :6768 -> 127.0.0.1:6768 present, :6771 absent, 0 broker ports,
@@ -4227,8 +4555,8 @@ if [ -n "$win_ts_override" ]; then
     echo "FAIL: configured WIN_TAILSCALE_EXE not executable: $win_ts_override" >&2
     exit 1
   fi
-elif [ -x "/mnt/c/Program Files/Tailscale/tailscale.exe" ]; then
-  ts_bin="/mnt/c/Program Files/Tailscale/tailscale.exe"
+elif [ -x "${win_interop_root}/Program Files/Tailscale/tailscale.exe" ]; then
+  ts_bin="${win_interop_root}/Program Files/Tailscale/tailscale.exe"
 elif ts_found="$(command -v tailscale.exe 2>/dev/null)" && [ -x "$ts_found" ]; then
   ts_bin="$ts_found"
 elif ts_found="$(command -v tailscale 2>/dev/null)" && [ -x "$ts_found" ]; then
@@ -4313,6 +4641,9 @@ if want_sha:
     if actual_sha != want_sha.lower():
         sys.exit(f"FAIL: tailscale serve canonical SHA-256={actual_sha} != expected {want_sha}")
 PY
+if [ "$ps_rc" -eq 44 ]; then
+  exit 44
+fi
 REMOTE_EOF
 }
 
@@ -4357,15 +4688,29 @@ gate_live_smoke_pr237_and_runtimes() {
 main() {
   parse_args "$@"
 
+  if [[ "$FIXTURE_MODE" -eq 1 ]]; then
+    printf '=== FIXTURE MODE — NOT LIVE ACCEPTANCE EVIDENCE ===\n'
+  fi
+
   # Separate early Mac-listener-only mode (preserves exact 3 early listener checks without altering full 37-gate run)
   if [[ "$MAC_LISTENER_ONLY" -eq 1 ]]; then
     printf '=== Mac Listener Acceptance Verification (Read-Only Tailscale IPv4 :%s + Paired Peer) ===\n' "$MAC_ORCA_PORT"
     check_gate 1 "mac_prerequisites_and_mirror_spec_sha256" gate_mac_prerequisites
     check_gate 5 "mac_broker_ports_zero" gate_mac_broker_ports_zero
     check_gate 6 "mac_tailscale_6768_listener_and_peer" gate_mac_tailscale_6768_listener_and_peer
-    printf '=== E2E Gate Summary: PASS=%d FAIL=%d SKIP=%d TOTAL=%d ===\n' "$PASS" "$FAIL" "$SKIP" "$((PASS + FAIL + SKIP))"
-    [[ "$FAIL" -eq 0 ]]
-    return $?
+    local listener_total=$((PASS + HOLD + FAIL + SKIP))
+    printf '=== E2E Gate Summary: PASS=%d HOLD=%d FAIL=%d SKIP=%d TOTAL=%d ===\n' "$PASS" "$HOLD" "$FAIL" "$SKIP" "$listener_total"
+    if [[ "$FIXTURE_MODE" -eq 1 ]]; then
+      printf 'FIXTURE_MODE=1 (NOT LIVE ACCEPTANCE EVIDENCE)\n'
+    fi
+    if [[ "$FAIL" -gt 0 ]]; then
+      return 1
+    elif [[ "$HOLD" -gt 0 ]]; then
+      return 4
+    elif [[ "$FIXTURE_MODE" -eq 1 ]]; then
+      return 3
+    fi
+    return 0
   fi
 
   if [[ "$MAC_ONLY" -eq 1 ]]; then
@@ -4446,9 +4791,19 @@ main() {
     skip_gate 37 "live_smoke_pr237_and_mac_to_6768" "opt-in via --with-live-smoke"
   fi
 
-  local total=$((PASS + FAIL + SKIP))
-  printf '=== E2E Gate Summary: PASS=%d FAIL=%d SKIP=%d TOTAL=%d ===\n' "$PASS" "$FAIL" "$SKIP" "$total"
-  [[ "$FAIL" -eq 0 && "$total" -eq "${#CANONICAL_GATE_IDS[@]}" ]]
+  local total=$((PASS + HOLD + FAIL + SKIP))
+  printf '=== E2E Gate Summary: PASS=%d HOLD=%d FAIL=%d SKIP=%d TOTAL=%d ===\n' "$PASS" "$HOLD" "$FAIL" "$SKIP" "$total"
+  if [[ "$FIXTURE_MODE" -eq 1 ]]; then
+    printf 'FIXTURE_MODE=1 (NOT LIVE ACCEPTANCE EVIDENCE)\n'
+  fi
+  if [[ "$FAIL" -gt 0 || "$total" -ne "${#CANONICAL_GATE_IDS[@]}" ]]; then
+    return 1
+  elif [[ "$HOLD" -gt 0 ]]; then
+    return 4
+  elif [[ "$FIXTURE_MODE" -eq 1 ]]; then
+    return 3
+  fi
+  return 0
 }
 
 main "$@"
