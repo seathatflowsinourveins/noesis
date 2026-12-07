@@ -461,7 +461,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "34/34",
+    "src_files_mapped_ratio": "35/35",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 55,
@@ -1337,6 +1337,7 @@
     "src/tier0_sota/live/__init__.py",
     "src/tier0_sota/live/compounding_feedback.py",
     "src/tier0_sota/live/execution.py",
+    "src/tier0_sota/live/genai_model_labels.py",
     "src/tier0_sota/live/merit.py",
     "src/tier0_sota/live/node_data.py",
     "src/tier0_sota/live/node_pilot.py",
