@@ -131,7 +131,7 @@ def _(mo):
     mo.output.replace(
         mo.vstack(
             [
-                mo.md("## Live 60s Pure-Stock Per-Symbol DuckDB SQL Panel"),
+                mo.plain_text("Live 60s Pure-Stock Per-Symbol DuckDB SQL Panel"),
                 mo.hstack([live_refresh, live_side_filter, live_min_dollar_vol]),
             ]
         )
@@ -146,11 +146,26 @@ def _(build_duckdb_config, duckdb):
     import os as _os
     import re as _re
     from collections.abc import Mapping as _Mapping
+    from datetime import UTC as _UTC
+    from datetime import date as _date
+    from datetime import datetime as _datetime
     from pathlib import Path as _Path
     from typing import Any as _Any
 
     import pyarrow as _pa
     import pyarrow.parquet as _pq
+
+    _PREWALL_CUTOFF_MAX_DATE = _date(2026, 10, 15)
+    _PREWALL_CUTOFF_MAX_ISO = "2026-10-15"
+    _DEFAULT_MOVERS_MAX_AGE_SECONDS = 300.0
+    _DEFAULT_PLAYBACK_MAX_AGE_SECONDS = 7.0 * 86_400.0
+    _ISO_DATE_RE = _re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    _REQUIRED_MOVER_BUCKET_KEYS: tuple[str, ...] = (
+        "full_market_top_movers",
+        "early_stage_ignition_movers",
+        "first_hint_unusual_volume_movers",
+        "entries",
+    )
 
     _ETF_EXCLUDED_SICS: frozenset[str] = frozenset({"6722", "6726", "6221"})
     _MACRO_BENCHMARK_SYMBOLS: tuple[str, ...] = ("SPY", "QQQ", "SOXX", "RSP", "VIXY")
@@ -782,17 +797,133 @@ def _(build_duckdb_config, duckdb):
             return None, f"{label} root must be a JSON object"
         return parsed, None
 
-    def _load_sec_symbols_index(data_root: _Path) -> tuple[dict[str, tuple[str, str, str]], bool]:
+    def _parse_utc_timestamp(raw: _Any) -> _datetime | None:
+        if not isinstance(raw, str):
+            return None
+        text = raw.strip()
+        if not text or ("T" not in text and "t" not in text and " " not in text):
+            return None
+        norm = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+        try:
+            parsed = _datetime.fromisoformat(norm)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(_UTC)
+
+    def _validate_generated_at_utc(
+        raw: _Any,
+        label: str,
+        *,
+        now_utc: _datetime,
+        max_age_seconds: float,
+        min_generated_at_utc: str | _datetime | None = None,
+    ) -> tuple[_datetime | None, str | None]:
+        ts_str = _safe_str(raw) if isinstance(raw, str) else None
+        if not ts_str:
+            return None, f"{label} missing/blank generated_at_utc"
+        parsed = _parse_utc_timestamp(ts_str)
+        if parsed is None:
+            return None, f"{label} unparseable generated_at_utc ({ts_str!r})"
+        if not _math.isfinite(max_age_seconds) or max_age_seconds < 0.0:
+            return None, f"{label} invalid max_age_seconds budget ({max_age_seconds!r})"
+        age_seconds = (now_utc - parsed).total_seconds()
+        if age_seconds < 0.0:
+            return (
+                None,
+                f"{label} future-dated generated_at_utc ({ts_str}, age={age_seconds:.1f}s < 0)",
+            )
+        if age_seconds > max_age_seconds:
+            return (
+                None,
+                f"{label} stale generated_at_utc "
+                f"({ts_str}, age={age_seconds:.1f}s > {max_age_seconds:.0f}s)",
+            )
+        if min_generated_at_utc is not None:
+            prev_dt = (
+                min_generated_at_utc.astimezone(_UTC)
+                if isinstance(min_generated_at_utc, _datetime)
+                and min_generated_at_utc.tzinfo is not None
+                else (
+                    min_generated_at_utc.replace(tzinfo=_UTC)
+                    if isinstance(min_generated_at_utc, _datetime)
+                    else _parse_utc_timestamp(min_generated_at_utc)
+                )
+            )
+            if prev_dt is not None and parsed < prev_dt:
+                return (
+                    None,
+                    f"{label} non-monotonic generated_at_utc "
+                    f"({ts_str} < previous {prev_dt.isoformat()})",
+                )
+        return parsed, None
+
+    def _validate_prewall_cutoff_iso(raw: _Any, label: str) -> str | None:
+        cutoff_str = _safe_str(raw) if isinstance(raw, str) else None
+        if not cutoff_str:
+            return f"{label} missing/blank prewall_cutoff_iso"
+        if _ISO_DATE_RE.fullmatch(cutoff_str):
+            try:
+                cutoff_date = _date.fromisoformat(cutoff_str)
+            except ValueError:
+                return f"{label} invalid prewall_cutoff_iso date ({cutoff_str!r})"
+        else:
+            parsed_dt = _parse_utc_timestamp(cutoff_str)
+            if parsed_dt is None:
+                return f"{label} invalid prewall_cutoff_iso ({cutoff_str!r})"
+            cutoff_date = parsed_dt.date()
+        if cutoff_date > _PREWALL_CUTOFF_MAX_DATE:
+            return (
+                f"{label} prewall_cutoff_iso ({cutoff_str}) "
+                f"exceeds pre-wall boundary {_PREWALL_CUTOFF_MAX_ISO}"
+            )
+        return None
+
+    def _find_quarantined_marker(obj: _Any, path: str = "$") -> str | None:
+        if isinstance(obj, str):
+            if "QUARANTINED" in obj.upper():
+                return f"{path}={obj!r}"
+            return None
+        if isinstance(obj, _Mapping):
+            for raw_key, val in obj.items():
+                key_str = str(raw_key)
+                key_norm = key_str.strip().upper()
+                if (
+                    key_norm.startswith("QUARANTINED")
+                    or key_norm in {"QUARANTINED", "IS_QUARANTINED"}
+                ) and val not in (False, None, 0, "", [], {}):
+                    return f"{path}.{key_str}={val!r}"
+                found = _find_quarantined_marker(val, f"{path}.{key_str}")
+                if found is not None:
+                    return found
+            return None
+        if isinstance(obj, (list, tuple)):
+            for idx, item in enumerate(obj):
+                found = _find_quarantined_marker(item, f"{path}[{idx}]")
+                if found is not None:
+                    return found
+        return None
+
+    def _load_sec_symbols_index(
+        data_root: _Path,
+    ) -> tuple[dict[str, tuple[str, str, str]], bool, list[str]]:
         sec_path = data_root / "prewall-lake" / "public-tables" / "sec_symbols.parquet"
+        if not sec_path.exists():
+            return {}, False, []
         if not sec_path.is_file():
-            return {}, False
+            return {}, False, [f"sec_symbols.parquet at {sec_path} is not a regular file"]
         try:
             table = _pq.read_table(sec_path)
-        except Exception:  # noqa: BLE001
-            return {}, False
+        except Exception as exc:  # noqa: BLE001
+            return {}, False, [f"sec_symbols.parquet unreadable at {sec_path} ({exc})"]
         names = set(table.column_names)
         if "symbol" not in names:
-            return {}, False
+            return (
+                {},
+                False,
+                [f"sec_symbols.parquet missing required 'symbol' column at {sec_path}"],
+            )
         cols = table.to_pydict()
         syms = cols.get("symbol") or []
         sics = cols.get("sic") or [None] * len(syms)
@@ -813,7 +944,7 @@ def _(build_duckdb_config, duckdb):
             title_clean = str(titles[idx] or "").strip() if idx < len(titles) else ""
             etype_clean = str(etypes[idx] or "").strip().lower() if idx < len(etypes) else ""
             index[sym.upper()] = (sic_clean, title_clean, etype_clean)
-        return index, True
+        return index, True, []
 
     def is_pure_single_stock(
         symbol: str,
@@ -857,14 +988,43 @@ def _(build_duckdb_config, duckdb):
     def _load_movers_and_macro(
         manifests_dir: _Path,
         sec_index: _Mapping[str, tuple[str, str, str]],
+        *,
+        now_utc: _datetime,
+        max_age_seconds: float = _DEFAULT_MOVERS_MAX_AGE_SECONDS,
+        min_generated_at_utc: str | _datetime | None = None,
     ) -> tuple[_pa.Table, dict[str, _Any], dict[str, _Any], list[str]]:
         warnings: list[str] = []
-        movers_path = manifests_dir / "live_whole_market_movers_manifest.json"
-        doc, err = _read_json_safe(movers_path, "live_whole_market_movers_manifest.json")
+        label = "live_whole_market_movers_manifest.json"
+        movers_path = manifests_dir / label
+        doc, err = _read_json_safe(movers_path, label)
         if err or doc is None:
             if err:
                 warnings.append(err)
             return _empty_table(_MOVERS_SCHEMA), {}, {"excluded_etf_count": 0}, warnings
+
+        _, ts_err = _validate_generated_at_utc(
+            doc.get("generated_at_utc"),
+            label,
+            now_utc=now_utc,
+            max_age_seconds=max_age_seconds,
+            min_generated_at_utc=min_generated_at_utc,
+        )
+        if ts_err:
+            warnings.append(ts_err)
+
+        bad_buckets = [k for k in _REQUIRED_MOVER_BUCKET_KEYS if not isinstance(doc.get(k), list)]
+        if bad_buckets:
+            warnings.append(
+                f"{label} missing or non-list required mover bucket keys: {', '.join(bad_buckets)}"
+            )
+
+        if warnings:
+            meta_err = {
+                "movers_generated_at_utc": _safe_str(doc.get("generated_at_utc")),
+                "movers_schema_version": _safe_str(doc.get("schema_version")),
+                "excluded_etf_count": 0,
+            }
+            return _empty_table(_MOVERS_SCHEMA), {}, meta_err, warnings
 
         macro_regime: dict[str, _Any] = {}
         raw_macro = doc.get("macro_regime")
@@ -1056,10 +1216,15 @@ def _(build_duckdb_config, duckdb):
 
     def _load_playback_profiles_table(
         manifests_dir: _Path,
+        *,
+        now_utc: _datetime,
+        max_age_seconds: float = _DEFAULT_PLAYBACK_MAX_AGE_SECONDS,
+        min_generated_at_utc: str | _datetime | None = None,
     ) -> tuple[_pa.Table, dict[str, _Any], list[str]]:
         warnings: list[str] = []
-        pb_path = manifests_dir / "persymbol_mtf_volume_playback_quality_manifest.json"
-        doc, err = _read_json_safe(pb_path, "persymbol_mtf_volume_playback_quality_manifest.json")
+        label = "persymbol_mtf_volume_playback_quality_manifest.json"
+        pb_path = manifests_dir / label
+        doc, err = _read_json_safe(pb_path, label)
         if err or doc is None:
             if err:
                 warnings.append(err)
@@ -1075,7 +1240,43 @@ def _(build_duckdb_config, duckdb):
                 warnings,
             )
 
+        cutoff_err = _validate_prewall_cutoff_iso(doc.get("prewall_cutoff_iso"), label)
+        if cutoff_err:
+            warnings.append(cutoff_err)
+        if doc.get("strict_causal_pit") is not True:
+            warnings.append(f"{label} strict_causal_pit is not True")
+        if doc.get("zero_postwall_data") is not True:
+            warnings.append(f"{label} zero_postwall_data is not True")
+        q_marker = _find_quarantined_marker(doc)
+        if q_marker is not None:
+            warnings.append(f"{label} contains quarantine marker ({q_marker})")
+        _, ts_err = _validate_generated_at_utc(
+            doc.get("generated_at_utc"),
+            label,
+            now_utc=now_utc,
+            max_age_seconds=max_age_seconds,
+            min_generated_at_utc=min_generated_at_utc,
+        )
+        if ts_err:
+            warnings.append(ts_err)
+
         raw_profiles = doc.get("per_symbol_profiles")
+        if not isinstance(raw_profiles, _Mapping):
+            warnings.append(f"{label} missing or non-mapping per_symbol_profiles")
+
+        if warnings:
+            return (
+                _empty_table(_PLAYBACK_SCHEMA),
+                {
+                    "prewall_cutoff_iso": _safe_str(doc.get("prewall_cutoff_iso")),
+                    "playback_generated_at_utc": _safe_str(doc.get("generated_at_utc")),
+                    "playback_symbol_count": 0,
+                    "strict_causal_pit": _safe_bool(doc.get("strict_causal_pit")),
+                    "zero_postwall_data": _safe_bool(doc.get("zero_postwall_data")),
+                },
+                warnings,
+            )
+
         rows_out: list[dict[str, _Any]] = []
         if isinstance(raw_profiles, _Mapping):
             for sym_key, prof in raw_profiles.items():
@@ -1115,8 +1316,8 @@ def _(build_duckdb_config, duckdb):
             "prewall_cutoff_iso": _safe_str(doc.get("prewall_cutoff_iso")),
             "playback_generated_at_utc": _safe_str(doc.get("generated_at_utc")),
             "playback_symbol_count": len(rows_out),
-            "strict_causal_pit": _safe_bool(doc.get("strict_causal_pit")),
-            "zero_postwall_data": _safe_bool(doc.get("zero_postwall_data")),
+            "strict_causal_pit": True,
+            "zero_postwall_data": True,
         }
         return table, meta, warnings
 
@@ -1126,18 +1327,39 @@ def _(build_duckdb_config, duckdb):
         side_filter: str = "ALL",
         min_dollar_vol: float = 0.0,
         env: _Mapping[str, str] | None = None,
+        now_utc: _datetime | None = None,
+        movers_max_age_seconds: float = _DEFAULT_MOVERS_MAX_AGE_SECONDS,
+        playback_max_age_seconds: float = _DEFAULT_PLAYBACK_MAX_AGE_SECONDS,
+        min_movers_generated_at_utc: str | _datetime | None = None,
+        min_playback_generated_at_utc: str | _datetime | None = None,
     ) -> dict[str, _Any]:
         """Load read-only manifests/parquets and run bounded DuckDB 2.0.1 SQL pure-stock join."""
+        if now_utc is None:
+            now = _datetime.now(_UTC)
+        elif now_utc.tzinfo is None:
+            now = now_utc.replace(tzinfo=_UTC)
+        else:
+            now = now_utc.astimezone(_UTC)
+
         root = _resolve_data_root(env) if data_root is None else _Path(data_root)
         manifests_dir = root / "manifests"
-        sec_index, sec_loaded = _load_sec_symbols_index(root)
+        sec_index, sec_loaded, sec_warns = _load_sec_symbols_index(root)
 
         movers_table, macro_regime, movers_meta, movers_warns = _load_movers_and_macro(
-            manifests_dir, sec_index
+            manifests_dir,
+            sec_index,
+            now_utc=now,
+            max_age_seconds=movers_max_age_seconds,
+            min_generated_at_utc=min_movers_generated_at_utc,
         )
         e2e_table, e2e_prewall_count, e2e_warns = _load_e2e_rows_table(manifests_dir)
-        playback_table, playback_meta, playback_warns = _load_playback_profiles_table(manifests_dir)
-        warnings = [*movers_warns, *e2e_warns, *playback_warns]
+        playback_table, playback_meta, playback_warns = _load_playback_profiles_table(
+            manifests_dir,
+            now_utc=now,
+            max_age_seconds=playback_max_age_seconds,
+            min_generated_at_utc=min_playback_generated_at_utc,
+        )
+        warnings = [*sec_warns, *movers_warns, *e2e_warns, *playback_warns]
 
         side_norm = str(side_filter or "ALL").strip().upper()
         if side_norm not in {"ALL", "LONG", "SHORT"}:
@@ -1180,6 +1402,9 @@ def _(build_duckdb_config, duckdb):
             "playback_generated_at_utc": playback_meta.get("playback_generated_at_utc"),
             "playback_symbol_count": playback_meta.get("playback_symbol_count", 0),
             "sec_symbols_loaded": sec_loaded,
+            "sec_symbols_status": (
+                "loaded" if sec_loaded else ("degraded" if sec_warns else "optional-absent")
+            ),
             "pure_stock_count": joined_table.num_rows,
             "excluded_etf_count": movers_meta.get("excluded_etf_count", 0),
             "e2e_prewall_rows_loaded": e2e_prewall_count,
@@ -1201,14 +1426,16 @@ def _(build_duckdb_config, duckdb):
         cutoff = provenance.get("prewall_cutoff_iso") or "UNAVAILABLE"
         movers_ts = provenance.get("movers_generated_at_utc") or "n/a"
         pb_ts = provenance.get("playback_generated_at_utc") or "n/a"
-        sec_flag = "loaded" if provenance.get("sec_symbols_loaded") else "optional-absent"
+        sec_flag = provenance.get("sec_symbols_status") or (
+            "loaded" if provenance.get("sec_symbols_loaded") else "optional-absent"
+        )
         return (
-            f"**Pre-wall Provenance (`prewall_cutoff_iso`: `{cutoff}`)** | "
-            f"Pure single-stocks: `{provenance.get('pure_stock_count', 0)}` "
-            f"(ETFs/ETPs/trusts excluded: `{provenance.get('excluded_etf_count', 0)}`, "
-            f"SEC SIC cross-check: `{sec_flag}`) | "
-            f"E2E pre-wall rows: `{provenance.get('e2e_prewall_rows_loaded', 0)}` | "
-            f"Movers snapshot: `{movers_ts}` | Playback snapshot: `{pb_ts}`"
+            f"Pre-wall Provenance (prewall_cutoff_iso: {cutoff}) | "
+            f"Pure single-stocks: {provenance.get('pure_stock_count', 0)} "
+            f"(ETFs/ETPs/trusts excluded: {provenance.get('excluded_etf_count', 0)}, "
+            f"SEC SIC cross-check: {sec_flag}) | "
+            f"E2E pre-wall rows: {provenance.get('e2e_prewall_rows_loaded', 0)} | "
+            f"Movers snapshot: {movers_ts} | Playback snapshot: {pb_ts}"
         )
 
     def format_macro_regime_banner(macro_regime: _Mapping[str, _Any]) -> str | None:
@@ -1216,9 +1443,9 @@ def _(build_duckdb_config, duckdb):
             return None
         label = str(macro_regime.get("regime_label") or "UNKNOWN")
         substate = macro_regime.get("regime_substate")
-        parts = [f"**Macro Regime Banner (benchmarks excluded from candidate rows):** `{label}`"]
+        parts = [f"Macro Regime Banner (benchmarks excluded from candidate rows): {label}"]
         if substate:
-            parts.append(f"substate=`{substate}`")
+            parts.append(f"substate={substate}")
         quotes = macro_regime.get("benchmark_quotes")
         quote_map = quotes if isinstance(quotes, _Mapping) else {}
         bm_bits: list[str] = []
@@ -1271,18 +1498,18 @@ def _(
     )
     _elements: list[object] = [
         mo.callout(
-            mo.md(format_provenance_banner(live_panel_snapshot["provenance"])),
+            mo.plain_text(format_provenance_banner(live_panel_snapshot["provenance"])),
             kind="info",
         )
     ]
-    _macro_md = format_macro_regime_banner(live_panel_snapshot["macro_regime"])
-    if _macro_md:
-        _elements.append(mo.callout(mo.md(_macro_md), kind="neutral"))
+    _macro_banner = format_macro_regime_banner(live_panel_snapshot["macro_regime"])
+    if _macro_banner:
+        _elements.append(mo.callout(mo.plain_text(_macro_banner), kind="neutral"))
     if live_panel_snapshot["warnings"]:
         _warn_lines = "\n".join(f"- {msg}" for msg in live_panel_snapshot["warnings"])
         _elements.append(
             mo.callout(
-                mo.md(f"**Snapshot status ({live_panel_snapshot['status']}):**\n{_warn_lines}"),
+                mo.plain_text(f"Snapshot status ({live_panel_snapshot['status']}):\n{_warn_lines}"),
                 kind="warn",
             )
         )
@@ -1292,7 +1519,7 @@ def _(
     else:
         _elements.append(
             mo.callout(
-                mo.md("No pure single-stock mover rows match the current filter criteria."),
+                mo.plain_text("No pure single-stock mover rows match the current filter criteria."),
                 kind="neutral",
             )
         )

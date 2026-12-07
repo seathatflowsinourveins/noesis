@@ -8,6 +8,7 @@ import json
 import sys
 import types
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -35,13 +36,13 @@ class _FakeControl:
 
 
 class _FakeHarness:
-    """Minimal marimo stub capturing controls, callouts, markdown, and tables."""
+    """Minimal marimo stub capturing controls, callouts, plain_text outputs, and tables."""
 
     def __init__(self) -> None:
         self.cells: list[Callable[..., Any]] = []
         self.tables: list[Any] = []
         self.callouts: list[tuple[Any, str]] = []
-        self.markdowns: list[str] = []
+        self.plain_texts: list[str] = []
         self.refresh_calls: list[dict[str, Any]] = []
         self.replaced_outputs: list[Any] = []
 
@@ -93,8 +94,8 @@ class _FakeHarness:
             output = _FakeOutput()
 
             @staticmethod
-            def md(text: str) -> str:
-                harness.markdowns.append(text)
+            def plain_text(text: str) -> str:
+                harness.plain_texts.append(text)
                 return text
 
             @staticmethod
@@ -160,13 +161,23 @@ def _load_scratchpad(
     return harness, ctx
 
 
-def _write_sample_fixture(data_root: Path, *, include_sec_symbols: bool = True) -> None:
+def _iso_utc(dt: datetime) -> str:
+    return dt.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _write_sample_fixture(
+    data_root: Path,
+    *,
+    include_sec_symbols: bool = True,
+    now_utc: datetime | None = None,
+) -> None:
+    now = datetime.now(UTC) if now_utc is None else now_utc.astimezone(UTC)
     manifests = data_root / "manifests"
     manifests.mkdir(parents=True, exist_ok=True)
 
     movers_doc = {
         "schema_version": "tier0.whole-market-movers.v2",
-        "generated_at_utc": "2026-11-12T15:30:00Z",
+        "generated_at_utc": _iso_utc(now - timedelta(seconds=30)),
         "macro_regime": {
             "regime": 1,
             "regime_label": "BULL",
@@ -479,7 +490,7 @@ def _write_sample_fixture(data_root: Path, *, include_sec_symbols: bool = True) 
 
     playback_doc = {
         "schema_version": "tier0.persymbol-mtf-playback-quality.v1",
-        "generated_at_utc": "2026-10-15T23:55:00Z",
+        "generated_at_utc": _iso_utc(now - timedelta(hours=1)),
         "prewall_cutoff_iso": "2026-10-15",
         "strict_causal_pit": True,
         "zero_postwall_data": True,
@@ -635,9 +646,9 @@ def test_prewall_only_enforcement_side_by_side_join_and_provenance(
     assert live_snap["status"] == "OK"
     assert len(harness.tables) == 1
 
-    # Explicit prewall_cutoff_iso provenance banner is rendered in UI output.
-    assert any("prewall_cutoff_iso" in md and "2026-10-15" in md for md in harness.markdowns)
-    assert any("BULL" in md and "SPY" in md and "VIXY" in md for md in harness.markdowns)
+    # Explicit prewall_cutoff_iso provenance banner is rendered via native plain_text callouts.
+    assert any("prewall_cutoff_iso" in txt and "2026-10-15" in txt for txt in harness.plain_texts)
+    assert any("BULL" in txt and "SPY" in txt and "VIXY" in txt for txt in harness.plain_texts)
 
     by_sym = {r["symbol"]: r for r in live_snap["table"].to_pylist()}
     nvda = by_sym["NVDA"]
@@ -715,11 +726,13 @@ def test_bounded_duckdb_guards_graceful_degradation_and_zero_quarantine_reads(
 ) -> None:
     """Enforces DuckDB lock guards, survives missing/malformed inputs, zero quarantined reads."""
     # 1. Static source boundary checks: zero quarantined manifest refs, zero tier0_sota imports,
-    #    and zero duplicate non-underscore cell definitions across marimo cells.
+    #    zero banned mo.md()/marimo.md() calls, and zero duplicate non-underscore cell definitions.
     src = SCRATCHPAD_PATH.read_text(encoding="utf-8")
     for q_name in QUARANTINED_MANIFESTS:
         assert q_name not in src, f"Quarantined manifest referenced in scratchpad.py: {q_name}"
     assert "tier0_sota" not in src
+    assert "mo.md(" not in src
+    assert "marimo.md(" not in src
 
     tree = ast.parse(src)
     cell_defs: dict[str, list[int]] = {}
@@ -814,3 +827,333 @@ def test_bounded_duckdb_guards_graceful_degradation_and_zero_quarantine_reads(
     )
     assert rot_live_snap["status"] == "DEGRADED"
     assert any(kind == "warn" for _, kind in harness.callouts)
+
+
+def test_finding_3a_playback_prewall_pit_and_quarantine_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 3a: playback receipt violations fail closed with DEGRADED + 0 playback rows."""
+    now = datetime(2026, 12, 7, 16, 0, 0, tzinfo=UTC)
+    _write_sample_fixture(tmp_path, include_sec_symbols=True, now_utc=now)
+    _, ctx = _load_scratchpad(tmp_path, monkeypatch)
+
+    # Genuine passing control 1: exact boundary prewall_cutoff_iso == 2026-10-15
+    ok_snap = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+    assert ok_snap["status"] == "OK"
+    assert ok_snap["warnings"] == []
+    assert ok_snap["provenance"]["playback_symbol_count"] == 2
+    nvda_ok = {r["symbol"]: r for r in ok_snap["table"].to_pylist()}["NVDA"]
+    assert nvda_ok["history_tier"] == "DEEP_CORE"
+    assert nvda_ok["symbol_quality_score"] == pytest.approx(0.9125)
+
+    pb_path = tmp_path / "manifests" / "persymbol_mtf_volume_playback_quality_manifest.json"
+    base_pb = json.loads(pb_path.read_text(encoding="utf-8"))
+
+    # Genuine passing control 2: earlier pre-wall date <= 2026-10-15 + explicit quarantined=False
+    earlier_pb = {**base_pb, "prewall_cutoff_iso": "2026-10-14", "quarantined": False}
+    pb_path.write_text(json.dumps(earlier_pb), encoding="utf-8")
+    ok_earlier = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+    assert ok_earlier["status"] == "OK"
+    assert ok_earlier["warnings"] == []
+    assert ok_earlier["provenance"]["playback_symbol_count"] == 2
+
+    # Negative fixtures: every violation MUST fail closed (DEGRADED, warning, 0 playback rows)
+    violations: list[tuple[str, dict[str, Any], str]] = [
+        (
+            "missing_cutoff",
+            {k: v for k, v in base_pb.items() if k != "prewall_cutoff_iso"},
+            "prewall_cutoff_iso",
+        ),
+        (
+            "blank_cutoff",
+            {**base_pb, "prewall_cutoff_iso": "   "},
+            "prewall_cutoff_iso",
+        ),
+        (
+            "postwall_cutoff",
+            {**base_pb, "prewall_cutoff_iso": "2026-10-16"},
+            "2026-10-15",
+        ),
+        (
+            "invalid_cutoff",
+            {**base_pb, "prewall_cutoff_iso": "not-a-date"},
+            "prewall_cutoff_iso",
+        ),
+        (
+            "strict_causal_pit_false",
+            {**base_pb, "strict_causal_pit": False},
+            "strict_causal_pit",
+        ),
+        (
+            "strict_causal_pit_missing",
+            {k: v for k, v in base_pb.items() if k != "strict_causal_pit"},
+            "strict_causal_pit",
+        ),
+        (
+            "strict_causal_pit_non_bool",
+            {**base_pb, "strict_causal_pit": "true"},
+            "strict_causal_pit",
+        ),
+        (
+            "zero_postwall_data_false",
+            {**base_pb, "zero_postwall_data": False},
+            "zero_postwall_data",
+        ),
+        (
+            "zero_postwall_data_missing",
+            {k: v for k, v in base_pb.items() if k != "zero_postwall_data"},
+            "zero_postwall_data",
+        ),
+        (
+            "zero_postwall_data_non_bool",
+            {**base_pb, "zero_postwall_data": 1},
+            "zero_postwall_data",
+        ),
+        (
+            "quarantined_status_marker",
+            {**base_pb, "status": "QUARANTINED_POSTWALL_LEAK"},
+            "quarantine marker",
+        ),
+        (
+            "quarantined_bool_flag",
+            {**base_pb, "quarantined": True},
+            "quarantine marker",
+        ),
+        (
+            "quarantined_nested_profile_marker",
+            {
+                **base_pb,
+                "per_symbol_profiles": {
+                    **base_pb["per_symbol_profiles"],
+                    "NVDA": {
+                        **base_pb["per_symbol_profiles"]["NVDA"],
+                        "history_tier": "QUARANTINED_THIN",
+                    },
+                },
+            },
+            "quarantine marker",
+        ),
+    ]
+    for case_name, bad_doc, expected_substr in violations:
+        pb_path.write_text(json.dumps(bad_doc), encoding="utf-8")
+        snap = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+        assert snap["status"] == "DEGRADED", f"{case_name}: expected DEGRADED"
+        assert snap["provenance"]["playback_symbol_count"] == 0, (
+            f"{case_name}: expected empty playback rows"
+        )
+        assert any(expected_substr in w for w in snap["warnings"]), (
+            f"{case_name}: missing warning containing {expected_substr!r}: {snap['warnings']}"
+        )
+        by_sym = {r["symbol"]: r for r in snap["table"].to_pylist()}
+        assert by_sym["NVDA"]["history_tier"] is None, f"{case_name}: leaked playback history_tier"
+        assert by_sym["NVDA"]["symbol_quality_score"] is None, (
+            f"{case_name}: leaked playback quality score"
+        )
+
+
+def test_finding_3b_timestamp_freshness_monotonicity_and_movers_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 3b: timestamp freshness/monotonicity + schema-absent {} vs passing EMPTY/OK."""
+    now = datetime(2026, 12, 7, 16, 0, 0, tzinfo=UTC)
+    _write_sample_fixture(tmp_path, include_sec_symbols=True, now_utc=now)
+    _, ctx = _load_scratchpad(tmp_path, monkeypatch)
+
+    movers_path = tmp_path / "manifests" / "live_whole_market_movers_manifest.json"
+    pb_path = tmp_path / "manifests" / "persymbol_mtf_volume_playback_quality_manifest.json"
+    base_movers = json.loads(movers_path.read_text(encoding="utf-8"))
+    base_pb = json.loads(pb_path.read_text(encoding="utf-8"))
+
+    # Passing OK control
+    ok_snap = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+    assert ok_snap["status"] == "OK"
+    assert ok_snap["warnings"] == []
+    assert ok_snap["table"].num_rows == 3
+
+    # Passing EMPTY control: valid receipt metadata + all required bucket keys as empty lists
+    empty_valid_movers = {
+        "schema_version": "tier0.whole-market-movers.v2",
+        "generated_at_utc": _iso_utc(now - timedelta(seconds=15)),
+        "macro_regime": {"regime_label": "NEUTRAL"},
+        "full_market_top_movers": [],
+        "early_stage_ignition_movers": [],
+        "first_hint_unusual_volume_movers": [],
+        "entries": [],
+    }
+    movers_path.write_text(json.dumps(empty_valid_movers), encoding="utf-8")
+    empty_snap = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+    assert empty_snap["status"] == "EMPTY"
+    assert empty_snap["warnings"] == []
+    assert empty_snap["table"].num_rows == 0
+
+    # Negative: schema-absent {} movers JSON -> DEGRADED with explicit warnings
+    movers_path.write_text("{}", encoding="utf-8")
+    absent_snap = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+    assert absent_snap["status"] == "DEGRADED"
+    assert absent_snap["table"].num_rows == 0
+    assert any("generated_at_utc" in w for w in absent_snap["warnings"])
+    assert any("required mover bucket keys" in w for w in absent_snap["warnings"])
+
+    # Negative: valid timestamp but missing required mover bucket keys -> DEGRADED
+    movers_path.write_text(
+        json.dumps({"generated_at_utc": _iso_utc(now - timedelta(seconds=10))}),
+        encoding="utf-8",
+    )
+    missing_buckets_snap = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+    assert missing_buckets_snap["status"] == "DEGRADED"
+    assert missing_buckets_snap["table"].num_rows == 0
+    assert any("required mover bucket keys" in w for w in missing_buckets_snap["warnings"])
+
+    # Negative: movers generated_at_utc violations (missing, blank, unparseable, stale, future)
+    movers_ts_cases: list[tuple[str, dict[str, Any], str]] = [
+        (
+            "movers_missing_ts",
+            {k: v for k, v in base_movers.items() if k != "generated_at_utc"},
+            "missing/blank generated_at_utc",
+        ),
+        (
+            "movers_blank_ts",
+            {**base_movers, "generated_at_utc": "   "},
+            "missing/blank generated_at_utc",
+        ),
+        (
+            "movers_unparseable_ts",
+            {**base_movers, "generated_at_utc": "not-a-timestamp"},
+            "unparseable generated_at_utc",
+        ),
+        (
+            "movers_naive_ts",
+            {**base_movers, "generated_at_utc": "2026-12-07T15:59:30"},
+            "unparseable generated_at_utc",
+        ),
+        (
+            "movers_stale_ts",
+            {**base_movers, "generated_at_utc": _iso_utc(now - timedelta(seconds=600))},
+            "stale generated_at_utc",
+        ),
+        (
+            "movers_future_ts",
+            {**base_movers, "generated_at_utc": _iso_utc(now + timedelta(seconds=5))},
+            "future-dated generated_at_utc",
+        ),
+    ]
+    for case_name, bad_doc, expected_substr in movers_ts_cases:
+        movers_path.write_text(json.dumps(bad_doc), encoding="utf-8")
+        snap = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+        assert snap["status"] == "DEGRADED", f"{case_name}: expected DEGRADED"
+        assert snap["table"].num_rows == 0, f"{case_name}: expected fail-closed 0 rows"
+        assert any(expected_substr in w for w in snap["warnings"]), (
+            f"{case_name}: expected {expected_substr!r} in {snap['warnings']}"
+        )
+
+    # Negative: non-monotonic movers timestamp regression vs previous watermark
+    movers_path.write_text(json.dumps(base_movers), encoding="utf-8")
+    reg_snap = ctx["build_snapshot"](
+        data_root=tmp_path,
+        now_utc=now,
+        min_movers_generated_at_utc=_iso_utc(now - timedelta(seconds=10)),
+    )
+    assert reg_snap["status"] == "DEGRADED"
+    assert reg_snap["table"].num_rows == 0
+    assert any("non-monotonic generated_at_utc" in w for w in reg_snap["warnings"])
+
+    # Negative: playback generated_at_utc violations (missing, blank, unparseable, stale, future)
+    pb_ts_cases: list[tuple[str, dict[str, Any], str]] = [
+        (
+            "pb_missing_ts",
+            {k: v for k, v in base_pb.items() if k != "generated_at_utc"},
+            "missing/blank generated_at_utc",
+        ),
+        (
+            "pb_blank_ts",
+            {**base_pb, "generated_at_utc": ""},
+            "missing/blank generated_at_utc",
+        ),
+        (
+            "pb_unparseable_ts",
+            {**base_pb, "generated_at_utc": "2026-10-15"},
+            "unparseable generated_at_utc",
+        ),
+        (
+            "pb_stale_ts",
+            {**base_pb, "generated_at_utc": _iso_utc(now - timedelta(days=8))},
+            "stale generated_at_utc",
+        ),
+        (
+            "pb_future_ts",
+            {**base_pb, "generated_at_utc": _iso_utc(now + timedelta(seconds=10))},
+            "future-dated generated_at_utc",
+        ),
+    ]
+    for case_name, bad_pb, expected_substr in pb_ts_cases:
+        pb_path.write_text(json.dumps(bad_pb), encoding="utf-8")
+        snap = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+        assert snap["status"] == "DEGRADED", f"{case_name}: expected DEGRADED"
+        assert snap["provenance"]["playback_symbol_count"] == 0
+        assert any(expected_substr in w for w in snap["warnings"]), (
+            f"{case_name}: expected {expected_substr!r} in {snap['warnings']}"
+        )
+
+    # Negative: non-monotonic playback timestamp regression vs previous watermark
+    pb_path.write_text(json.dumps(base_pb), encoding="utf-8")
+    pb_reg_snap = ctx["build_snapshot"](
+        data_root=tmp_path,
+        now_utc=now,
+        min_playback_generated_at_utc=_iso_utc(now - timedelta(minutes=10)),
+    )
+    assert pb_reg_snap["status"] == "DEGRADED"
+    assert pb_reg_snap["provenance"]["playback_symbol_count"] == 0
+    assert any("non-monotonic generated_at_utc" in w for w in pb_reg_snap["warnings"])
+
+
+def test_finding_3c_sec_symbols_optional_absent_vs_present_corrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 3c: absent sec_symbols.parquet is optional-clean; corrupt/bad schema degrades."""
+    now = datetime(2026, 12, 7, 16, 0, 0, tzinfo=UTC)
+    valid_root = tmp_path / "valid"
+    _write_sample_fixture(valid_root, include_sec_symbols=True, now_utc=now)
+    _, ctx = _load_scratchpad(valid_root, monkeypatch)
+
+    # Passing control 1: valid sec_symbols.parquet -> OK, 0 warnings, loaded
+    snap_valid = ctx["build_snapshot"](data_root=valid_root, now_utc=now)
+    assert snap_valid["status"] == "OK"
+    assert snap_valid["warnings"] == []
+    assert snap_valid["provenance"]["sec_symbols_loaded"] is True
+    assert snap_valid["provenance"]["sec_symbols_status"] == "loaded"
+
+    # Passing control 2: absent sec_symbols.parquet -> OK, 0 warnings, optional-absent
+    absent_root = tmp_path / "absent"
+    _write_sample_fixture(absent_root, include_sec_symbols=False, now_utc=now)
+    snap_absent = ctx["build_snapshot"](data_root=absent_root, now_utc=now)
+    assert snap_absent["status"] == "OK"
+    assert snap_absent["warnings"] == []
+    assert snap_absent["provenance"]["sec_symbols_loaded"] is False
+    assert snap_absent["provenance"]["sec_symbols_status"] == "optional-absent"
+
+    # Negative fixture 1: present but corrupt/unreadable sec_symbols.parquet -> DEGRADED
+    corrupt_root = tmp_path / "corrupt"
+    _write_sample_fixture(corrupt_root, include_sec_symbols=False, now_utc=now)
+    corrupt_sec = corrupt_root / "prewall-lake" / "public-tables" / "sec_symbols.parquet"
+    corrupt_sec.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_sec.write_bytes(b"NOT_A_VALID_PARQUET_FILE")
+    snap_corrupt = ctx["build_snapshot"](data_root=corrupt_root, now_utc=now)
+    assert snap_corrupt["status"] == "DEGRADED"
+    assert snap_corrupt["provenance"]["sec_symbols_loaded"] is False
+    assert snap_corrupt["provenance"]["sec_symbols_status"] == "degraded"
+    assert any("sec_symbols.parquet unreadable" in w for w in snap_corrupt["warnings"])
+
+    # Negative fixture 2: present valid parquet lacking required 'symbol' column -> DEGRADED
+    missing_col_root = tmp_path / "missing_col"
+    _write_sample_fixture(missing_col_root, include_sec_symbols=False, now_utc=now)
+    bad_sec = missing_col_root / "prewall-lake" / "public-tables" / "sec_symbols.parquet"
+    bad_sec.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.Table.from_pylist([{"ticker": "NVDA", "sic": "3674", "name": "NVIDIA Corp"}]),
+        bad_sec,
+    )
+    snap_missing_col = ctx["build_snapshot"](data_root=missing_col_root, now_utc=now)
+    assert snap_missing_col["status"] == "DEGRADED"
+    assert snap_missing_col["provenance"]["sec_symbols_loaded"] is False
+    assert snap_missing_col["provenance"]["sec_symbols_status"] == "degraded"
+    assert any("missing required 'symbol' column" in w for w in snap_missing_col["warnings"])
