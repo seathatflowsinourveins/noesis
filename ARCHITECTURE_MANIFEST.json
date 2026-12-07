@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "18c9f2b6b8caed3a3360d6027768214011827da95955de8361036c8e5cc615b2"
+    "corpus_sha256": "d3cf1a9253fc99dc6b521a7d9f07621d9522a05f9e795433090c71f182d9055d"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1026,6 +1026,7 @@
     ".agents/plugins.json",
     ".agents/plugins/github-review/mcp_config.json",
     ".agents/plugins/github-review/plugin.json",
+    ".agents/rules/project-charter.md",
     ".agents/skills.json",
     ".claude/agents/code-intel-redteam.md",
     ".claude/agents/memory-rag-evolution.md",
@@ -1509,6 +1510,7 @@
     "tests/test_phase_b_order_lifecycle.py",
     "tests/test_pine_darkpool_parity.py",
     "tests/test_prewall_h109.py",
+    "tests/test_project_charter_instructions.py",
     "tests/test_prompt_cache_bank.py",
     "tests/test_provenance_and_ducklake.py",
     "tests/test_quality_confidence_auto_leverage.py",

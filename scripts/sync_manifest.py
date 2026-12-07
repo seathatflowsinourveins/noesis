@@ -2838,6 +2838,7 @@ def build_llm_harness_manifest(
             "gemini_context_file_names": list(gemini_cfg.get("context", {}).get("fileName", [])),
             "opencode_agents_md_discovery": "native",
             "agy_skills_config": ".agents/skills.json",
+            "agy_non_authoritative_companion_rule": ".agents/rules/project-charter.md",
             "orca_config": "orca.yaml",
             "philosophy_manifest": "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
             "architecture_manifest": "ARCHITECTURE_MANIFEST.json",
