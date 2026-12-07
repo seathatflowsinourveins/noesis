@@ -2318,6 +2318,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         f"  {sys.executable} -c 'import json, os, sys; "
         f'open(sys.argv[1], "a", encoding="utf-8").write(json.dumps({{'
         f'"argv": sys.argv[2:], '
+        f'"TIER0_DATA_ROOT": os.environ.get("TIER0_DATA_ROOT"), '
         f'"TWS_USERID": os.environ.get("TWS_USERID"), '
         f'"TWS_PASSWORD": os.environ.get("TWS_PASSWORD"), '
         f'"env_keys": sorted(os.environ.keys())'
@@ -2961,6 +2962,104 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         "v",
     ):
         assert unexpected_key not in g4_env_records[0]["env_keys"]
+
+    # Scenario G5: Relative TIER0_DATA_ROOT (without IBKR_PAPER_ENV_FILE) is normalized once via
+    # realpath -m so validation, default credential lookup, build, and docker compose up all use
+    # the exact canonical absolute host path (strictly NOT resolved under <checkout>/docker/).
+    (seed / "docker" / "Dockerfile.ibkr-paper").write_text(
+        "FROM scratch\n# rel-data-root\n", encoding="utf-8"
+    )
+    (seed / "docker" / "compose.ibkr-paper.yml").write_text(
+        "services: {} # rel-data-root\n", encoding="utf-8"
+    )
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "ibkr-paper relative TIER0_DATA_ROOT")
+    git(seed, "push", "origin", "main")
+
+    rel_prod_data = tmp_path / "rel-prod-data"
+    rel_prod_data.mkdir(parents=True, exist_ok=True)
+    expected_abs_prod_root = rel_prod_data.resolve()
+    (rel_prod_data / "ib-gateway-paper.env").write_text(
+        "# rel prod 2-key creds\nTWS_USERID=syn$User600\r\nTWS_PASSWORD=p$ss$600!\n",
+        encoding="utf-8",
+    )
+    log_file.write_text("", encoding="utf-8")
+    ibkr_env_log.write_text("", encoding="utf-8")
+    env_g5 = {k: v for k, v in env_e.items() if k != "IBKR_PAPER_ENV_FILE"}
+    env_g5.update(
+        {
+            "TIER0_DATA_ROOT": "./rel-prod-data",
+            "User600": "LEAKED_USER",
+            "ss": "LEAKED_SS",
+        }
+    )
+    res_g5 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        cwd=tmp_path,
+        env=env_g5,
+        capture_output=True,
+        text=True,
+    )
+    assert res_g5.returncode == 0, res_g5.stdout + res_g5.stderr
+    assert "PROD_SYNC_OK=1" in res_g5.stdout
+    g5_env_records = [
+        json.loads(line) for line in ibkr_env_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(g5_env_records) == 2, g5_env_records
+    assert g5_env_records[0]["argv"][-2:] == ["build", "ibkr-paper"]
+    assert "up" in g5_env_records[1]["argv"]
+    for rec in g5_env_records:
+        rec_root = rec.get("TIER0_DATA_ROOT")
+        assert isinstance(rec_root, str)
+        assert Path(rec_root).is_absolute(), rec_root
+        assert rec_root == str(expected_abs_prod_root)
+    assert g5_env_records[1].get("TWS_USERID") == "syn$User600"
+    assert g5_env_records[1].get("TWS_PASSWORD") == "p$ss$600!"
+    captured_prod_data_root = str(g5_env_records[1]["TIER0_DATA_ROOT"])
+    for unexpected_key in (
+        "HARMLESS_EXTRA_KEY",
+        "ibkr_tws_userid",
+        "ibkr_tws_password",
+        "raw_line",
+        "k",
+        "v",
+    ):
+        assert unexpected_key not in g5_env_records[1]["env_keys"]
+
+    real_docker = shutil.which("docker")
+    if real_docker is not None:
+        compose_ver = subprocess.run(
+            [real_docker, "compose", "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if compose_ver.returncode == 0:
+            compose_path = REPO_ROOT / "docker" / "compose.ibkr-paper.yml"
+            cfg_proc = subprocess.run(
+                [real_docker, "compose", "-f", str(compose_path), "config", "--format", "json"],
+                cwd=REPO_ROOT,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "HOME": str(fake_home),
+                    "TIER0_DATA_ROOT": captured_prod_data_root,
+                    "TWS_USERID": str(g5_env_records[1]["TWS_USERID"]),
+                    "TWS_PASSWORD": str(g5_env_records[1]["TWS_PASSWORD"]),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert cfg_proc.returncode == 0, cfg_proc.stderr or cfg_proc.stdout
+            cfg_doc = json.loads(cfg_proc.stdout)
+            ibkr_vols = cfg_doc["services"]["ibkr-paper"]["volumes"]
+            settings_vols = [
+                v for v in ibkr_vols if v.get("target") == "/var/lib/ibgateway-settings"
+            ]
+            assert len(settings_vols) == 1, ibkr_vols
+            vol_source = str(settings_vols[0]["source"])
+            assert vol_source == str(expected_abs_prod_root / "ib-gateway-paper")
+            assert not Path(vol_source).is_relative_to(REPO_ROOT / "docker")
 
 
 def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> None:

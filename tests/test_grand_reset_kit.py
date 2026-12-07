@@ -4490,6 +4490,7 @@ def test_ibkr_up_two_key_optional_credential_loader_contract(tmp_path: Path) -> 
         f"{sys.executable} -c 'import json, os, sys; "
         f'open(sys.argv[1], "a", encoding="utf-8").write(json.dumps({{'
         f'"argv": sys.argv[2:], '
+        f'"TIER0_DATA_ROOT": os.environ.get("TIER0_DATA_ROOT"), '
         f'"TWS_USERID": os.environ.get("TWS_USERID"), '
         f'"TWS_PASSWORD": os.environ.get("TWS_PASSWORD"), '
         f'"env_keys": sorted(os.environ.keys())'
@@ -4591,6 +4592,79 @@ def test_ibkr_up_two_key_optional_credential_loader_contract(tmp_path: Path) -> 
     assert len(absent_calls) == 1, absent_calls
     assert absent_calls[0]["TWS_USERID"] == ""
     assert absent_calls[0]["TWS_PASSWORD"] == ""
+
+    # 4. Relative TIER0_DATA_ROOT (without IBKR_PAPER_ENV_FILE) is normalized once via realpath -m
+    #    so default credential lookup, mount validation, and docker compose bind mount all resolve
+    #    to the exact canonical absolute host path (strictly NOT under <checkout>/docker/).
+    rel_work = tmp_path / "rel-work"
+    (rel_work / "docker").mkdir(parents=True, exist_ok=True)
+    rel_data = rel_work / "rel-ibkr-data"
+    rel_data.mkdir(parents=True, exist_ok=True)
+    expected_abs_root = rel_data.resolve()
+    (rel_data / "ib-gateway-paper.env").write_text(
+        "# rel paper credentials\n\nTWS_USERID=syn$User600\r\nTWS_PASSWORD=p$ss$600!\n",
+        encoding="utf-8",
+    )
+    docker_log.write_text("", encoding="utf-8")
+    rel_env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "HOME": str(fake_home),
+        "TIER0_DATA_ROOT": "./rel-ibkr-data",
+        "User600": "LEAKED_USER",
+        "ss": "LEAKED_SS",
+    }
+    res_rel = subprocess.run(
+        [bash_exe, str(script_path)],
+        cwd=rel_work,
+        env=rel_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_rel.returncode == 0, res_rel.stdout + res_rel.stderr
+    rel_calls = [json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()]
+    assert len(rel_calls) == 1, rel_calls
+    assert rel_calls[0].get("TWS_USERID") == "syn$User600"
+    assert rel_calls[0].get("TWS_PASSWORD") == "p$ss$600!"
+    captured_data_root = rel_calls[0].get("TIER0_DATA_ROOT")
+    assert isinstance(captured_data_root, str)
+    assert Path(captured_data_root).is_absolute(), captured_data_root
+    assert captured_data_root == str(expected_abs_root)
+
+    real_docker = shutil.which("docker")
+    if real_docker is not None:
+        compose_ver = subprocess.run(
+            [real_docker, "compose", "version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if compose_ver.returncode == 0:
+            compose_path = REPO_ROOT / "docker" / "compose.ibkr-paper.yml"
+            cfg_proc = subprocess.run(
+                [real_docker, "compose", "-f", str(compose_path), "config", "--format", "json"],
+                cwd=REPO_ROOT,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "HOME": str(fake_home),
+                    "TIER0_DATA_ROOT": captured_data_root,
+                    "TWS_USERID": str(rel_calls[0]["TWS_USERID"]),
+                    "TWS_PASSWORD": str(rel_calls[0]["TWS_PASSWORD"]),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert cfg_proc.returncode == 0, cfg_proc.stderr or cfg_proc.stdout
+            cfg_doc = json.loads(cfg_proc.stdout)
+            ibkr_vols = cfg_doc["services"]["ibkr-paper"]["volumes"]
+            settings_vols = [
+                v for v in ibkr_vols if v.get("target") == "/var/lib/ibgateway-settings"
+            ]
+            assert len(settings_vols) == 1, ibkr_vols
+            vol_source = str(settings_vols[0]["source"])
+            assert vol_source == str(expected_abs_root / "ib-gateway-paper")
+            assert not Path(vol_source).is_relative_to(REPO_ROOT / "docker")
 
 
 def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
