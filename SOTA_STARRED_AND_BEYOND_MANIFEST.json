@@ -2316,8 +2316,8 @@
     "coverage_metrics": {
       "layers_saturated": "16/16 (L0-L15)",
       "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
-      "accepted_adrs_verified_2026_11_28": "41/41 (100%)",
-      "all_31_adrs_7col_evidence_saturated_2026_11_29": "45/45 (100%: 41 accepted + 4 superseded)",
+      "accepted_adrs_verified_2026_11_28": "42/42 (100%)",
+      "all_31_adrs_7col_evidence_saturated_2026_11_29": "46/46 (100%: 42 accepted + 4 superseded)",
       "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake + 8 verified AGY/plugin OSI entries -> 84/84 (0 missing; stablyai/orca-workflow-skills deferred with NOASSERTION until first-party OSI license)",
       "spdx_license_firewall_preserved_exact_7": true,
       "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",
