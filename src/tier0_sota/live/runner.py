@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 from zoneinfo import ZoneInfo
 
 import duckdb
@@ -806,6 +806,54 @@ _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS = 16
 _DEFAULT_RECONCILE_MAX_LOOKUPS_PER_LANE = 32
 
 
+class _ExitContextDeferred:
+    """Sentinel returned when exit_context hits bounds without proving non-ownership."""
+
+
+_EXIT_CONTEXT_DEFERRED = _ExitContextDeferred()
+_LAST_RECONCILE_OUTCOME: dict[int, tuple[weakref.ref[AlpacaPaperLane], dict[str, Any]]] = {}
+_TRANSIENT_OBSERVER_TRANSPORT_ERROR_NAMES = frozenset(
+    {
+        "Timeout",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "ConnectionError",
+        "ProxyError",
+        "SSLError",
+        "ChunkedEncodingError",
+        "RetryError",
+    }
+)
+
+
+def _set_last_reconcile_outcome(lane: AlpacaPaperLane, outcome: dict[str, Any]) -> None:
+    """Record the latest reconcile outcome for ``lane`` without requiring hashability."""
+    lane_id = id(lane)
+
+    def _cleanup(ref: weakref.ref[AlpacaPaperLane], key: int = lane_id) -> None:
+        entry = _LAST_RECONCILE_OUTCOME.get(key)
+        if entry is not None and entry[0] is ref:
+            _LAST_RECONCILE_OUTCOME.pop(key, None)
+
+    _LAST_RECONCILE_OUTCOME[lane_id] = (weakref.ref(lane, _cleanup), outcome)
+
+
+def _clear_last_reconcile_outcome(lane: AlpacaPaperLane) -> None:
+    """Clear any recorded reconcile outcome for ``lane``."""
+    lane_id = id(lane)
+    entry = _LAST_RECONCILE_OUTCOME.get(lane_id)
+    if entry is not None and entry[0]() is lane:
+        _LAST_RECONCILE_OUTCOME.pop(lane_id, None)
+
+
+def last_reconcile_outcome(lane: AlpacaPaperLane) -> dict[str, Any] | None:
+    """Return the latest ``reconcile_fills`` completion/deferral status for ``lane``."""
+    entry = _LAST_RECONCILE_OUTCOME.get(id(lane))
+    if entry is None or entry[0]() is not lane:
+        return None
+    return dict(entry[1])
+
+
 def _http_status_code(exc: BaseException) -> int | None:
     """Return the HTTP status code attached to an alpaca-py or observer request error."""
     if isinstance(exc, APIError):
@@ -830,24 +878,32 @@ def _is_fail_closed_auth_error(exc: BaseException) -> bool:
 def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> bool:
     """Return True for transient observer transport failures (Timeout/Connection/429/5xx).
 
-    Auth failures (401/403) and other 4xx client errors stay strictly fail-closed.
+    Auth failures (401/403), 4xx client errors, and non-transport response-less errors
+    (InvalidURL, MissingSchema, InvalidSchema, URLRequired, JSONDecodeError, etc.) stay
+    strictly fail-closed.
     """
     status = _http_status_code(exc)
     if status is None:
-        return True
+        if isinstance(exc, (TimeoutError, ConnectionError)):
+            return True
+        return any(
+            cls.__name__ in _TRANSIENT_OBSERVER_TRANSPORT_ERROR_NAMES
+            and cls.__module__.startswith("requests.")
+            for cls in type(exc).__mro__
+        )
     return status == 429 or 500 <= status <= 599
 
 
 def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
     """Return True when a best-effort reconcile fault may defer without aborting observe."""
-    if isinstance(exc, ValueError):
-        return "causal quote" in str(exc)
     if _is_fail_closed_auth_error(exc):
         return False
-    if isinstance(exc, APIError):
-        return True
     if isinstance(exc, ObserverRequestException):
         return _is_transient_reconcile_observer_error(exc)
+    if isinstance(exc, APIError):
+        return True
+    if isinstance(exc, ValueError):
+        return "causal quote" in str(exc)
     return False
 
 
@@ -863,6 +919,7 @@ def _clear_handled_observer_failure(client: Any, exc: BaseException) -> None:
             cycle.failure = None
 
 
+@overload
 def exit_context(
     lane: AlpacaPaperLane,
     order: Any,
@@ -873,13 +930,46 @@ def exit_context(
     max_lookups: int | None = _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS,
     deadline_mono: float | None = None,
     lookup_budget: list[int] | None = None,
-) -> tuple | None:
+    return_deferred_sentinel: Literal[False] = False,
+) -> tuple | None: ...
+
+
+@overload
+def exit_context(
+    lane: AlpacaPaperLane,
+    order: Any,
+    decisions: dict,
+    data: Any,
+    *,
+    parent_cache: dict[str, Any] | None = None,
+    max_lookups: int | None = _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS,
+    deadline_mono: float | None = None,
+    lookup_budget: list[int] | None = None,
+    return_deferred_sentinel: Literal[True],
+) -> tuple | _ExitContextDeferred | None: ...
+
+
+def exit_context(
+    lane: AlpacaPaperLane,
+    order: Any,
+    decisions: dict,
+    data: Any,
+    *,
+    parent_cache: dict[str, Any] | None = None,
+    max_lookups: int | None = _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS,
+    deadline_mono: float | None = None,
+    lookup_budget: list[int] | None = None,
+    return_deferred_sentinel: bool = False,
+) -> tuple | _ExitContextDeferred | None:
     """Prove exit ownership by its parent or replacement ancestry before attributing a fill."""
     broker = lane.trading_client
     parents = [cid for cid, ctx in decisions.items() if ctx[0] == order.symbol]
     if not parents:
         return None
     lookups_used = 0
+    deferred: _ExitContextDeferred | None = (
+        _EXIT_CONTEXT_DEFERRED if return_deferred_sentinel else None
+    )
 
     def _can_lookup() -> bool:
         if deadline_mono is not None and time.monotonic() >= deadline_mono:
@@ -900,7 +990,7 @@ def exit_context(
         if ancestor.id in seen:
             raise ValueError("Cyclic paper order replacement chain")
         if not _can_lookup():
-            return None
+            return deferred
         seen.add(ancestor.id)
         _consume_lookup()
         try:
@@ -918,7 +1008,7 @@ def exit_context(
             parent = parent_cache[cache_key]
         else:
             if not _can_lookup():
-                return None
+                return deferred
             _consume_lookup()
             try:
                 parent = broker.get_order_by_id(parent_id, GetOrderByIdRequest(nested=True))
@@ -967,12 +1057,13 @@ def exit_context(
             parent = parent_cache[cid]
         else:
             if not _can_lookup():
-                return None
+                return deferred
             _consume_lookup()
             try:
                 parent = broker.get_order_by_client_id(cid)
-                if deadline_mono is not None and time.monotonic() >= deadline_mono:
-                    return None
+                if not _can_lookup():
+                    return deferred
+                _consume_lookup()
                 parent = broker.get_order_by_id(parent.id, GetOrderByIdRequest(nested=True))
             except (APIError, ObserverRequestException) as exc:
                 if _is_http_404_error(exc):
@@ -1039,6 +1130,15 @@ def reconcile_fills(
     with open_bounded_duckdb(lane.duckdb_path) as conn:
         tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
         if "paper_entry_decisions" not in tables:
+            _set_last_reconcile_outcome(
+                lane,
+                {
+                    "reconcile_clean": True,
+                    "backlog_remaining": False,
+                    "zero_progress_deferral": False,
+                    "error": None,
+                },
+            )
             return 0
         decisions = {
             row[0]: row[1:]
@@ -1070,6 +1170,15 @@ def reconcile_fills(
             _touch_activity_cursor_ok(
                 conn, lane.account, existing_token, datetime.now(UTC).isoformat()
             )
+            _set_last_reconcile_outcome(
+                lane,
+                {
+                    "reconcile_clean": True,
+                    "backlog_remaining": False,
+                    "zero_progress_deferral": False,
+                    "error": None,
+                },
+            )
             return 0
         legacy_null_exec_order_ids: set[str] = set()
         if "paper_tca_fills" in tables:
@@ -1100,12 +1209,24 @@ def reconcile_fills(
         [max(0, int(max_lookups))] if max_lookups is not None else None
     )
     pages_processed = 0
+    backlog_remaining = False
+    zero_progress_deferral = False
+    deferral_reason: str | None = None
     while True:
         if max_pages is not None and pages_processed >= max_pages:
+            backlog_remaining = True
             break
         if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            backlog_remaining = True
+            if pages_processed == 0:
+                zero_progress_deferral = True
+                deferral_reason = "reconcile deadline exhausted before fetching activity page"
             break
         if lookup_budget is not None and lookup_budget[0] <= 0:
+            backlog_remaining = True
+            if pages_processed == 0:
+                zero_progress_deferral = True
+                deferral_reason = "reconcile lookup budget exhausted before fetching activity page"
             break
         activities = broker.get("/account/activities/FILL", params)
         if not activities:
@@ -1115,10 +1236,12 @@ def reconcile_fills(
                 )
             break
         stopped_early = False
+        stop_reason: str | None = None
         last_completed_fill: dict[str, Any] | None = None
         for fill in activities:
             if deadline_mono is not None and time.monotonic() >= deadline_mono:
                 stopped_early = True
+                stop_reason = f"reconcile deadline exhausted before order_id={fill.get('order_id')}"
                 break
             oid = fill["order_id"]
             if oid in legacy_null_exec_order_ids:
@@ -1132,6 +1255,7 @@ def reconcile_fills(
             else:
                 if lookup_budget is not None and lookup_budget[0] <= 0:
                     stopped_early = True
+                    stop_reason = f"reconcile lookup budget exhausted before order_id={oid}"
                     break
                 if lookup_budget is not None:
                     lookup_budget[0] -= 1
@@ -1152,30 +1276,31 @@ def reconcile_fills(
                 if oid in exit_ctx_cache:
                     context = exit_ctx_cache[oid]
                 else:
-                    budget_before = lookup_budget[0] if lookup_budget is not None else None
-                    context = exit_context(
+                    exit_ctx = exit_context(
                         lane,
                         order,
                         decisions,
                         data,
                         parent_cache=parent_cache,
+                        max_lookups=None,
                         deadline_mono=deadline_mono,
                         lookup_budget=lookup_budget,
+                        return_deferred_sentinel=True,
                     )
-                    deadline_hit = (
-                        context is None
-                        and deadline_mono is not None
-                        and time.monotonic() >= deadline_mono
-                    )
-                    budget_exhausted = (
-                        context is None
-                        and lookup_budget is not None
-                        and lookup_budget[0] <= 0
-                        and (budget_before is None or budget_before > 0)
-                    )
-                    if deadline_hit or budget_exhausted:
+                    if isinstance(exit_ctx, _ExitContextDeferred):
                         stopped_early = True
+                        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                            stop_reason = (
+                                "reconcile deadline exhausted during exit_context "
+                                f"for order_id={oid}"
+                            )
+                        else:
+                            stop_reason = (
+                                "reconcile lookup budget exhausted during exit_context "
+                                f"for order_id={oid}"
+                            )
                         break
+                    context = exit_ctx
                     exit_ctx_cache[oid] = context
                 if context is None:
                     last_completed_fill = fill
@@ -1231,6 +1356,10 @@ def reconcile_fills(
             last_completed_fill = fill
         cursor_fill = last_completed_fill if stopped_early else activities[-1]
         if cursor_fill is None:
+            backlog_remaining = True
+            if pages_processed == 0:
+                zero_progress_deferral = True
+                deferral_reason = stop_reason or "reconcile deferred with zero completed fills"
             break
         token = cursor_fill["id"]
         last_tx_utc = str(cursor_fill.get("transaction_time") or "")
@@ -1247,8 +1376,51 @@ def reconcile_fills(
                 "VALUES (?, ?, ?, ?, ?)",
                 [lane.account, token, now_iso, last_tx_utc or None, now_iso],
             )
-        if stopped_early or len(activities) < 100:
+        if stopped_early:
+            backlog_remaining = True
             break
+        if len(activities) < 100:
+            break
+    if zero_progress_deferral:
+        lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
+        lane.counters["reconcile_over_budget_deferrals"] = (
+            lane.counters.get("reconcile_over_budget_deferrals", 0) + 1
+        )
+        LOG.warning(
+            "Lane %s fill reconciliation deferred with zero progress (%s); "
+            "cursor held to prevent silent fill drop",
+            lane.account,
+            deferral_reason,
+        )
+        _set_last_reconcile_outcome(
+            lane,
+            {
+                "reconcile_clean": False,
+                "backlog_remaining": True,
+                "zero_progress_deferral": True,
+                "error": deferral_reason,
+            },
+        )
+    elif backlog_remaining:
+        _set_last_reconcile_outcome(
+            lane,
+            {
+                "reconcile_clean": False,
+                "backlog_remaining": True,
+                "zero_progress_deferral": False,
+                "error": None,
+            },
+        )
+    else:
+        _set_last_reconcile_outcome(
+            lane,
+            {
+                "reconcile_clean": True,
+                "backlog_remaining": False,
+                "zero_progress_deferral": False,
+                "error": None,
+            },
+        )
     return lane.counters["fills"] - initial
 
 
@@ -1400,8 +1572,9 @@ def _try_refresh_accounts_from_execution_manifests(
                 ensure_wire_table(conn)
             if shared_data is None:
                 shared_data = ExtremeMoverScanner.from_env(lane.account).data_client
-            lane_reconcile_clean = True
+            lane_reconcile_clean: bool | None = True
             lane_reconcile_err: str | None = None
+            _clear_last_reconcile_outcome(lane)
             try:
                 if reconcile_deadline is not None:
                     reconcile_fills(
@@ -1409,6 +1582,15 @@ def _try_refresh_accounts_from_execution_manifests(
                     )
                 else:
                     reconcile_fills(lane, shared_data)
+                reconcile_outcome = last_reconcile_outcome(lane)
+                if reconcile_outcome is not None:
+                    if reconcile_outcome.get("zero_progress_deferral"):
+                        lane_reconcile_clean = False
+                        lane_reconcile_err = str(
+                            reconcile_outcome.get("error") or "reconcile_over_budget_deferral"
+                        )[:240]
+                    elif reconcile_outcome.get("backlog_remaining"):
+                        lane_reconcile_clean = None
                 if reconcile_deadline is None or time.monotonic() < reconcile_deadline:
                     refresh_markouts(lane, shared_data)
             except (APIError, ObserverRequestException, ValueError) as exc:
@@ -1552,8 +1734,9 @@ def refresh_accounts(
         if publish:
             if shared_data is None:
                 shared_data = ExtremeMoverScanner.from_env(lane.account).data_client
-            lane_reconcile_clean = True
+            lane_reconcile_clean: bool | None = True
             lane_reconcile_err: str | None = None
+            _clear_last_reconcile_outcome(lane)
             try:
                 if reconcile_deadline is not None:
                     new_fills = reconcile_fills(
@@ -1561,6 +1744,15 @@ def refresh_accounts(
                     )
                 else:
                     new_fills = reconcile_fills(lane, shared_data)
+                reconcile_outcome = last_reconcile_outcome(lane)
+                if reconcile_outcome is not None:
+                    if reconcile_outcome.get("zero_progress_deferral"):
+                        lane_reconcile_clean = False
+                        lane_reconcile_err = str(
+                            reconcile_outcome.get("error") or "reconcile_over_budget_deferral"
+                        )[:240]
+                    elif reconcile_outcome.get("backlog_remaining"):
+                        lane_reconcile_clean = None
                 if new_fills > 0 and lane.environment == "PAPER":
                     from tier0_sota.live.execution import refresh_paper_tca_calibration_manifest
 

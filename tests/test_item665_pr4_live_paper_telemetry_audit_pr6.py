@@ -1824,3 +1824,697 @@ def test_p0_665_refresh_accounts_reconcile_transient_vs_auth_fail_closed(
         status_payload = json.loads(lane.status_path.read_text(encoding="utf-8"))
         assert status_payload["reconcile_status"] == "FAILING"
         assert status_payload["reconcile_faults"] == 1
+
+
+class _CausalQuoteData:
+    """Offline quote stub returning a causal midpoint 1s before ``ts``."""
+
+    def __init__(self, symbol: str, ts: datetime, bid: float = 120.90, ask: float = 121.10) -> None:
+        self._symbol = symbol
+        self._ts = ts
+        self._bid = bid
+        self._ask = ask
+
+    def get_stock_quotes(self, _req: Any) -> Any:
+        return SimpleNamespace(
+            data={
+                self._symbol: [
+                    SimpleNamespace(
+                        bid_price=self._bid,
+                        ask_price=self._ask,
+                        timestamp=self._ts - timedelta(seconds=1),
+                    )
+                ]
+            }
+        )
+
+
+def _seed_reconcile_decisions_db(
+    db_path: Path,
+    decisions: dict[str, tuple[Any, ...]],
+) -> None:
+    con = duckdb.connect(str(db_path))
+    try:
+        paper_farm.ensure_tca_table(con)
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS paper_entry_decisions ("
+            "client_order_id VARCHAR PRIMARY KEY, symbol VARCHAR, side VARCHAR, "
+            "decision_price DECIMAL(18,6), arrival_price DECIMAL(18,6), session VARCHAR, "
+            "origin VARCHAR, annual_rate DECIMAL(18,10), prior_close DECIMAL(18,6), "
+            "decided_at TIMESTAMPTZ)"
+        )
+        for cid, ctx in decisions.items():
+            con.execute(
+                "INSERT INTO paper_entry_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    cid,
+                    ctx[0],
+                    ctx[1],
+                    float(ctx[2]),
+                    float(ctx[3]),
+                    ctx[4],
+                    ctx[5],
+                    float(ctx[6]),
+                    float(ctx[7]),
+                    ctx[8],
+                ],
+            )
+    finally:
+        con.close()
+
+
+def test_sentinel_r1_p1_1_reconcile_attributes_deep_replaces_chain_ge_16_hops(
+    tmp_path: Path,
+) -> None:
+    """Sentinel R1 P1-1: >=16 replaces hops in reconcile_fills attributes 1 exit & advances."""
+    now = datetime(2026, 12, 8, 15, 30, 0, tzinfo=UTC)  # 10:30 ET (RTH)
+    hops = 18
+    decisions = {
+        "cid-owner": (
+            "NVDA",
+            "LONG",
+            Decimal("120.00"),
+            Decimal("120.00"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=25),
+        )
+    }
+    orders_by_id: dict[str, SimpleNamespace] = {}
+    for step in range(hops + 1):
+        orders_by_id[f"ord-exit-{step:02d}"] = SimpleNamespace(
+            id=f"ord-exit-{step:02d}",
+            client_order_id=f"stop-leg-{step:02d}",
+            symbol="NVDA",
+            side=SimpleNamespace(value="sell"),
+            replaces=f"ord-exit-{step - 1:02d}" if step > 0 else None,
+            stop_price=Decimal("121.00"),
+            submitted_at=now - timedelta(seconds=5),
+            filled_at=now,
+        )
+    parent_order = SimpleNamespace(
+        id="ord-parent-owner",
+        client_order_id="cid-owner",
+        symbol="NVDA",
+        side=SimpleNamespace(value="buy"),
+        legs=[SimpleNamespace(id="ord-exit-00")],
+    )
+    exec_id = "20261208153000::exec-chain-18"
+
+    class _DeepReplacesBroker:
+        def __init__(self) -> None:
+            self.order_id_calls = 0
+
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token") == exec_id:
+                return []
+            return [
+                {
+                    "id": exec_id,
+                    "order_id": f"ord-exit-{hops:02d}",
+                    "symbol": "NVDA",
+                    "side": "sell",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "121.00",
+                    "transaction_time": now.isoformat(),
+                }
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            self.order_id_calls += 1
+            if oid == "ord-parent-owner":
+                return parent_order
+            return orders_by_id[oid]
+
+        def get_order_by_client_id(self, cid: str) -> SimpleNamespace:
+            if cid == "cid-owner":
+                return SimpleNamespace(
+                    id="ord-parent-owner",
+                    client_order_id="cid-owner",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="buy"),
+                    legs=None,
+                )
+            raise _make_http_error(404)
+
+    broker = _DeepReplacesBroker()
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(lane.duckdb_path, decisions)
+    quote_data = _CausalQuoteData("NVDA", now)
+
+    # Direct exit_context preserves the default 16-lookup cap and returns None.
+    assert (
+        runner.exit_context(lane, orders_by_id[f"ord-exit-{hops:02d}"], decisions, data=quote_data)
+        is None
+    )
+    assert broker.order_id_calls == runner._DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS
+
+    # reconcile_fills passes max_lookups=None (lane budget=32 sole bound): 1+18+2=21 lookups -> OK.
+    broker.order_id_calls = 0
+    assert runner.reconcile_fills(lane, data=quote_data) == 1
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        tca_rows = con.execute("SELECT COUNT(*) FROM paper_tca_fills").fetchone()
+        cur_row = con.execute(
+            "SELECT page_token FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
+        ).fetchone()
+    finally:
+        con.close()
+    assert tca_rows is not None and tca_rows[0] == 1
+    assert cur_row is not None and cur_row[0] == exec_id
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_clean"] is True
+    assert lane.counters.get("reconcile_faults", 0) == 0
+
+
+def test_sentinel_r1_p1_1_reconcile_attributes_exit_past_20_newer_decoy_decisions(
+    tmp_path: Path,
+) -> None:
+    """Sentinel R1 P1-1: >=16 newer same-symbol decoys do NOT drop the owning exit fill."""
+    now = datetime(2026, 12, 8, 15, 35, 0, tzinfo=UTC)  # 10:35 ET (RTH)
+    decisions: dict[str, tuple[Any, ...]] = {
+        "cid-owner": (
+            "NVDA",
+            "LONG",
+            Decimal("120.00"),
+            Decimal("120.00"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=30),
+        )
+    }
+    for i in range(20):
+        decisions[f"cid-decoy-{i:02d}"] = (
+            "NVDA",
+            "LONG",
+            Decimal("120.50"),
+            Decimal("120.50"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=20 - i),
+        )
+    exit_order = SimpleNamespace(
+        id="ord-exit-past-decoys",
+        client_order_id="stop-leg-owner",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        replaces=None,
+        stop_price=Decimal("121.00"),
+        submitted_at=now - timedelta(seconds=5),
+        filled_at=now,
+    )
+    parent_order = SimpleNamespace(
+        id="ord-parent-owner",
+        client_order_id="cid-owner",
+        symbol="NVDA",
+        side=SimpleNamespace(value="buy"),
+        legs=[SimpleNamespace(id="ord-exit-past-decoys")],
+    )
+    exec_id = "20261208153500::exec-past-decoys"
+
+    class _DecoyDecisionsBroker:
+        def __init__(self) -> None:
+            self.client_ids_queried: list[str] = []
+
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token") == exec_id:
+                return []
+            return [
+                {
+                    "id": exec_id,
+                    "order_id": "ord-exit-past-decoys",
+                    "symbol": "NVDA",
+                    "side": "sell",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "121.00",
+                    "transaction_time": now.isoformat(),
+                }
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            if oid == "ord-exit-past-decoys":
+                return exit_order
+            if oid == "ord-parent-owner":
+                return parent_order
+            raise _make_http_error(404)
+
+        def get_order_by_client_id(self, cid: str) -> SimpleNamespace:
+            self.client_ids_queried.append(cid)
+            if cid == "cid-owner":
+                return SimpleNamespace(
+                    id="ord-parent-owner",
+                    client_order_id="cid-owner",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="buy"),
+                    legs=None,
+                )
+            raise _make_http_error(404)
+
+    broker = _DecoyDecisionsBroker()
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(lane.duckdb_path, decisions)
+    quote_data = _CausalQuoteData("NVDA", now)
+
+    # Direct exit_context stops at 16 decoys and returns None.
+    assert runner.exit_context(lane, exit_order, decisions, data=quote_data) is None
+    assert len(broker.client_ids_queried) == runner._DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS
+
+    # reconcile_fills walks past all 20 newer decoys (1+20+2=23 <= 32) and attributes the fill.
+    broker.client_ids_queried.clear()
+    assert runner.reconcile_fills(lane, data=quote_data) == 1
+    assert len(broker.client_ids_queried) == 21
+    assert broker.client_ids_queried[-1] == "cid-owner"
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        tca_rows = con.execute("SELECT COUNT(*) FROM paper_tca_fills").fetchone()
+        cur_row = con.execute(
+            "SELECT page_token FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
+        ).fetchone()
+    finally:
+        con.close()
+    assert tca_rows is not None and tca_rows[0] == 1
+    assert cur_row is not None and cur_row[0] == exec_id
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_clean"] is True
+
+
+def test_sentinel_r1_p1_1_zero_progress_over_budget_defers_loudly_and_recovers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Sentinel R1 P1-1c: over-budget single fill holds cursor, fails loudly, recovers on retry."""
+    now = datetime(2026, 12, 8, 15, 40, 0, tzinfo=UTC)  # 10:40 ET (RTH)
+    decisions: dict[str, tuple[Any, ...]] = {
+        "cid-owner": (
+            "NVDA",
+            "LONG",
+            Decimal("120.00"),
+            Decimal("120.00"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=60),
+        )
+    }
+    # 35 newer decoys require 1 + 35 + 2 = 38 lookups (> default 32 lane budget).
+    for i in range(35):
+        decisions[f"cid-decoy-{i:02d}"] = (
+            "NVDA",
+            "LONG",
+            Decimal("120.50"),
+            Decimal("120.50"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=40 - i),
+        )
+    exit_order = SimpleNamespace(
+        id="ord-exit-over-budget",
+        client_order_id="stop-leg-over-budget",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        replaces=None,
+        stop_price=Decimal("121.00"),
+        submitted_at=now - timedelta(seconds=5),
+        filled_at=now,
+    )
+    parent_order = SimpleNamespace(
+        id="ord-parent-owner",
+        client_order_id="cid-owner",
+        symbol="NVDA",
+        side=SimpleNamespace(value="buy"),
+        legs=[SimpleNamespace(id="ord-exit-over-budget")],
+    )
+    exec_id = "20261208154000::exec-over-budget"
+
+    acct_stub = SimpleNamespace(
+        id="acct-pa1-over-budget",
+        equity="100000.00",
+        last_equity="100000.00",
+        buying_power="200000.00",
+        regt_buying_power="200000.00",
+        daytrading_buying_power="200000.00",
+        effective_buying_power="200000.00",
+        non_marginable_buying_power="100000.00",
+        initial_margin="0.00",
+        maintenance_margin="0.00",
+        multiplier="2",
+        account_blocked=False,
+        trading_blocked=False,
+        transfers_blocked=False,
+        trade_suspended_by_user=False,
+        status="ACTIVE",
+    )
+
+    class _OverBudgetBroker:
+        def get_account(self) -> SimpleNamespace:
+            return acct_stub
+
+        def get_all_positions(self) -> list[Any]:
+            return []
+
+        def get_orders(self, *_args: Any, **_kwargs: Any) -> list[Any]:
+            return []
+
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token") == exec_id:
+                return []
+            return [
+                {
+                    "id": exec_id,
+                    "order_id": "ord-exit-over-budget",
+                    "symbol": "NVDA",
+                    "side": "sell",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "121.00",
+                    "transaction_time": now.isoformat(),
+                }
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            if oid == "ord-exit-over-budget":
+                return exit_order
+            if oid == "ord-parent-owner":
+                return parent_order
+            raise _make_http_error(404)
+
+        def get_order_by_client_id(self, cid: str) -> SimpleNamespace:
+            if cid == "cid-owner":
+                return SimpleNamespace(
+                    id="ord-parent-owner",
+                    client_order_id="cid-owner",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="buy"),
+                    legs=None,
+                )
+            raise _make_http_error(404)
+
+    broker = _OverBudgetBroker()
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(lane.duckdb_path, decisions)
+    farm = paper_farm.PaperFarmCoordinator(
+        manifest_dir=tmp_path,
+        alpaca_clients={"ALPACA_PA1": broker},
+    )
+    farm.lanes = {"ALPACA_PA1": lane}
+    farm.required_accounts = ("ALPACA_PA1",)
+    farm.symbol_lock = lane.symbol_lock
+
+    quote_data = _CausalQuoteData("NVDA", now)
+    monkeypatch.setattr(runner, "refresh_markouts", lambda *_a, **_k: 0)
+    monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
+
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    inv = cycle.call(
+        "account_refresh",
+        5.0,
+        lambda: runner.refresh_accounts(
+            farm,
+            now,
+            "RTH",
+            publish=True,
+            data_client=quote_data,
+            record_fuse=False,
+            reconcile_timeout_secs=3.5,
+        ),
+    )
+    assert inv == {"ALPACA_PA1": {}}
+    # Must surface loudly: reconcile_clean=False, FAILING status, non-zero fault & deferral count.
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None
+    assert outcome["reconcile_clean"] is False
+    assert outcome["zero_progress_deferral"] is True
+    assert outcome["backlog_remaining"] is True
+    assert "lookup budget" in str(outcome["error"])
+    assert lane.counters["reconcile_faults"] == 1
+    assert lane.counters["reconcile_over_budget_deferrals"] == 1
+    status_payload = json.loads(lane.status_path.read_text(encoding="utf-8"))
+    assert status_payload["reconcile_status"] == "FAILING"
+    assert status_payload["reconcile_faults"] == 1
+    assert "lookup budget" in status_payload["last_reconcile_error"]
+
+    # Cursor MUST NOT advance and TCA table MUST still have 0 rows (no cached None drop).
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        cur_row = con.execute(
+            "SELECT page_token FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
+        ).fetchone()
+        tca_before = con.execute("SELECT COUNT(*) FROM paper_tca_fills").fetchone()
+    finally:
+        con.close()
+    assert cur_row is None
+    assert tca_before is not None and tca_before[0] == 0
+
+    # Retrying with sufficient lookup budget attributes the deferred fill cleanly.
+    assert runner.reconcile_fills(lane, data=quote_data, max_lookups=64) == 1
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        cur_after = con.execute(
+            "SELECT page_token FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
+        ).fetchone()
+        tca_after = con.execute("SELECT COUNT(*) FROM paper_tca_fills").fetchone()
+    finally:
+        con.close()
+    assert tca_after is not None and tca_after[0] == 1
+    assert cur_after is not None and cur_after[0] == exec_id
+    recovered = runner.last_reconcile_outcome(lane)
+    assert recovered is not None and recovered["reconcile_clean"] is True
+
+
+def test_sentinel_r1_p2_1_nested_lookup_budget_and_nit2_strict_transport_filter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Sentinel R1 P2-1 & Nit-2: nested lookup consumes budget; non-transport fails closed."""
+    now = datetime(2026, 12, 8, 15, 45, 0, tzinfo=UTC)  # 10:45 ET (RTH)
+    decisions = {
+        "cid-01": (
+            "NVDA",
+            "LONG",
+            Decimal("120.00"),
+            Decimal("120.00"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=10),
+        )
+    }
+    exit_order = SimpleNamespace(
+        id="ord-exit-nested",
+        client_order_id="stop-leg-nested",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        replaces=None,
+        stop_price=Decimal("121.00"),
+        submitted_at=now - timedelta(seconds=5),
+        filled_at=now,
+    )
+
+    class _NestedBudgetBroker:
+        def __init__(self) -> None:
+            self.client_id_calls = 0
+            self.nested_order_id_calls = 0
+
+        def get_order_by_client_id(self, cid: str) -> SimpleNamespace:
+            self.client_id_calls += 1
+            assert cid == "cid-01"
+            return SimpleNamespace(
+                id="ord-parent-01",
+                client_order_id="cid-01",
+                symbol="NVDA",
+                side=SimpleNamespace(value="buy"),
+                legs=None,
+            )
+
+        def get_order_by_id(self, oid: str, req: Any = None) -> SimpleNamespace:
+            self.nested_order_id_calls += 1
+            assert oid == "ord-parent-01"
+            assert getattr(req, "nested", False) is True
+            return SimpleNamespace(
+                id="ord-parent-01",
+                client_order_id="cid-01",
+                symbol="NVDA",
+                side=SimpleNamespace(value="buy"),
+                legs=[SimpleNamespace(id="ord-exit-nested")],
+            )
+
+    broker = _NestedBudgetBroker()
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    quote_data = _CausalQuoteData("NVDA", now)
+
+    # P2-1a: budget=1 stops BEFORE nested get_order_by_id(parent.id, nested=True) & returns sentinel
+    parent_cache: dict[str, Any] = {}
+    budget_one = [1]
+    deferred = runner.exit_context(
+        lane,
+        exit_order,
+        decisions,
+        data=quote_data,
+        parent_cache=parent_cache,
+        max_lookups=None,
+        lookup_budget=budget_one,
+        return_deferred_sentinel=True,
+    )
+    assert isinstance(deferred, runner._ExitContextDeferred)
+    assert budget_one == [0]
+    assert broker.client_id_calls == 1
+    assert broker.nested_order_id_calls == 0
+    assert parent_cache == {}
+
+    # Direct caller with max_lookups=1 returns None without invoking nested get_order_by_id.
+    assert runner.exit_context(lane, exit_order, decisions, data=quote_data, max_lookups=1) is None
+    assert broker.client_id_calls == 2
+    assert broker.nested_order_id_calls == 0
+
+    # P2-1b: budget=2 accounts for BOTH get_order_by_client_id and nested get_order_by_id.
+    budget_two = [2]
+    resolved = runner.exit_context(
+        lane,
+        exit_order,
+        decisions,
+        data=quote_data,
+        parent_cache=parent_cache,
+        max_lookups=None,
+        lookup_budget=budget_two,
+        return_deferred_sentinel=True,
+    )
+    assert isinstance(resolved, tuple)
+    assert resolved[0] == "NVDA"
+    assert resolved[5] == "PROTECTIVE_EXIT"
+    assert budget_two == [0]
+    assert broker.client_id_calls == 3
+    assert broker.nested_order_id_calls == 1
+    assert "cid-01" in parent_cache
+
+    # Nit-2: response-less InvalidURL & JSONDecodeError (even mentioning "causal quote") fail closed
+    # while true transport subclasses (ConnectTimeout/ReadTimeout/ConnectionError) remain transient.
+    non_transport_errors: tuple[requests.exceptions.RequestException, ...] = (
+        requests.exceptions.InvalidURL("bad observer url"),
+        requests.exceptions.JSONDecodeError("Expecting value", "", 0),
+        requests.exceptions.JSONDecodeError("causal quote malformed", "", 0),
+        requests.exceptions.MissingSchema("missing scheme"),
+        requests.exceptions.RequestException("generic request error"),
+    )
+    for err in non_transport_errors:
+        assert runner._is_transient_reconcile_observer_error(err) is False
+        assert runner._is_deferrable_reconcile_error(err) is False
+
+    for transient_err in (
+        requests.exceptions.ConnectTimeout("connect timeout"),
+        requests.exceptions.ReadTimeout("read timeout"),
+        requests.exceptions.ConnectionError("connection reset"),
+    ):
+        assert runner._is_transient_reconcile_observer_error(transient_err) is True
+        assert runner._is_deferrable_reconcile_error(transient_err) is True
+
+    # End-to-end Nit-2 check through refresh_accounts + ObserverCycle.
+    acct_stub = SimpleNamespace(
+        id="acct-pa1-nit2",
+        equity="100000.00",
+        last_equity="100000.00",
+        buying_power="200000.00",
+        regt_buying_power="200000.00",
+        daytrading_buying_power="200000.00",
+        effective_buying_power="200000.00",
+        non_marginable_buying_power="100000.00",
+        initial_margin="0.00",
+        maintenance_margin="0.00",
+        multiplier="2",
+        account_blocked=False,
+        trading_blocked=False,
+        transfers_blocked=False,
+        trade_suspended_by_user=False,
+        status="ACTIVE",
+    )
+    for exc_factory in (
+        lambda: requests.exceptions.InvalidURL("bad observer url"),
+        lambda: requests.exceptions.JSONDecodeError("Expecting value", "", 0),
+    ):
+        cycle = ObserverCycle(now, time.monotonic(), [])
+        client = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+        cycle.mount(client)
+        monkeypatch.setattr(client, "get_account", lambda: acct_stub)
+        monkeypatch.setattr(client, "get_all_positions", lambda: [])
+        monkeypatch.setattr(client, "get_orders", lambda *_a, **_k: [])
+
+        fail_lane = paper_farm.AlpacaPaperLane(
+            account="ALPACA_PA1",
+            trading_client=client,
+            symbol_lock=paper_farm.CrossLaneSymbolLock(),
+            manifest_dir=tmp_path,
+            paper_only=True,
+            live_execution_enabled=False,
+        )
+        farm = paper_farm.PaperFarmCoordinator(
+            manifest_dir=tmp_path,
+            alpaca_clients={"ALPACA_PA1": client},
+        )
+        farm.lanes = {"ALPACA_PA1": fail_lane}
+        farm.required_accounts = ("ALPACA_PA1",)
+        farm.symbol_lock = fail_lane.symbol_lock
+
+        def _raise_non_transport(
+            *_args: Any, _make: Any = exc_factory, _cycle: ObserverCycle = cycle, **_kwargs: Any
+        ) -> int:
+            exc = _make()
+            _cycle.failure = exc
+            raise exc
+
+        monkeypatch.setattr(runner, "reconcile_fills", _raise_non_transport)
+        monkeypatch.setattr(runner, "refresh_markouts", lambda *_a, **_k: 0)
+        monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
+
+        with pytest.raises((requests.exceptions.InvalidURL, requests.exceptions.JSONDecodeError)):
+            cycle.call(
+                "account_refresh",
+                5.0,
+                lambda _f=farm: runner.refresh_accounts(
+                    _f,
+                    now,
+                    "RTH",
+                    publish=True,
+                    data_client=SimpleNamespace(),
+                    record_fuse=False,
+                    reconcile_timeout_secs=3.5,
+                ),
+            )
+        assert cycle.status["account_refresh"] == "unavailable"
+        assert fail_lane.counters.get("reconcile_faults", 0) == 0
