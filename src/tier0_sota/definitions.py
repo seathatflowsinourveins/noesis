@@ -1298,6 +1298,11 @@ def _summarize_nonstop_compounding_state(manifests_dir: Path) -> dict[str, Any]:
 )
 def compounding_self_reflection_snapshot() -> dict[str, object]:
     """Actively materialize the Dual-Flywheel compounding self-reflection manifest."""
+    live_flag = os.environ.get("LIVE_EXECUTION_ENABLED", "false").strip().lower()
+    if live_flag != "false":
+        raise PermissionError(
+            f"Refused compounding reflection: LIVE_EXECUTION_ENABLED={live_flag!r} is prohibited."
+        )
     manifests_dir = _resolve_data_root() / "manifests"
     active = os.environ.get("TIER0_DAGSTER_ACTIVE_REFLECT", "1").strip() != "0"
     offline_mode = os.environ.get("TIER0_DAGSTER_OFFLINE", "1").strip() != "0"
@@ -1987,7 +1992,12 @@ daily_compounding_reflection_schedule = ScheduleDefinition(
     job=compounding_reflection_job,
     cron_schedule="0 21 * * 1-5",
     execution_timezone="America/New_York",
-    default_status=DefaultScheduleStatus.STOPPED,
+    default_status=DefaultScheduleStatus.RUNNING,
+    description=(
+        "Weekday 21:00 ET (outside 18:00-20:30 ET live exclusion window) offline/lake-only "
+        "compounding reflection & DSPy/GEPA schedule strictly bounded to FIT <= 2026-10-01 "
+        "with LIVE_EXECUTION_ENABLED=false."
+    ),
 )
 
 daily_frontier_and_parity_schedule = ScheduleDefinition(

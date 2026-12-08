@@ -854,7 +854,6 @@
         "opengrep/opengrep",
         "sigstore/cosign",
         "slsa-framework/slsa-verifier",
-        "harbor-framework/harbor",
         "promptfoo/promptfoo",
         "OpenHands/OpenHands",
         "microsoft/PyRIT",
@@ -982,8 +981,9 @@
         {
           "slug": "harbor-framework/harbor",
           "spdx": "Apache-2.0",
-          "status": "earned_trigger_watch",
-          "trigger": "live containerized agent benchmark harness"
+          "status": "retired_superseded",
+          "superseded_by": "UKGovernmentBEIS/inspect_ai",
+          "note": "Retired under Delete-to-Add: empirically superseded by UKGovernmentBEIS/inspect_ai 0.3.292 native offline network_mode=none Docker sandbox (WAVE14_T5_SLICE3_OK, 16/16 = 100.0%, 0 leftover containers, MLflow Exp 53); host harbor CLI v0.26.0 uninstalled via uv tool uninstall harbor (Item 484)."
         },
         {
           "slug": "promptfoo/promptfoo",
@@ -1990,11 +1990,6 @@
         "tool": "promptfoo/promptfoo",
         "spdx": "MIT",
         "note": "Retained MIT post-OpenAI acquisition; mechanized 90d check via frontier_trigger_telemetry.upstream_watch_triggers.promptfoo_quarterly_license_audit"
-      },
-      {
-        "tool": "harbor-framework/harbor",
-        "spdx": "Apache-2.0",
-        "trigger": "Containerized agent harness benchmarking"
       },
       {
         "tool": "schemathesis/schemathesis",
