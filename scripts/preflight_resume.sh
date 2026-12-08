@@ -377,7 +377,6 @@ SYSTEMD_UNITS=(
   "tier0-duckdb-ui"
   "tier0-openbb-backend"
   "tier0-openbb-odp"
-  "tier0-openbb-odp-docker-bridge"
   "tier0-ollama-docker-bridge"
   "tier0-paper-farm-execution"
 )
@@ -385,6 +384,7 @@ SYSTEMD_UNITS=(
 # never started or re-enabled on --reconcile; expected inactive in wsl_systemd_services.
 RETIRED_SYSTEMD_UNITS=(
   "tier0-openbb-docker-bridge"
+  "tier0-openbb-odp-docker-bridge"
 )
 SYSTEMD_TIMERS=(
   "tier0-compounding-loop.timer"

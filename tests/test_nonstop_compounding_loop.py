@@ -1764,12 +1764,11 @@ def test_dagster_compose_env_matches_container_mount_and_definitions_roundtrip(
     for svc_name in ("dagster-code-server", "dagster-webserver", "dagster-daemon"):
         svc = compose["services"][svc_name]
         env_map = svc["environment"]
-        assert env_map["TIER0_DATA_ROOT"] == "/mnt/z/sota-data", svc_name
-        assert env_map["TIER0_MARKET_DATA_ROOT"] == "/mnt/z/sota-data/prewall-lake", svc_name
+        assert env_map["TIER0_DATA_ROOT"] == "/sota-data", svc_name
+        assert env_map["TIER0_MARKET_DATA_ROOT"] == "/sota-data/prewall-lake", svc_name
         vols = svc["volumes"]
         assert any(
-            str(v).endswith(":/mnt/z/sota-data/manifests")
-            or str(v).endswith(":/mnt/z/sota-data/manifests:ro")
+            str(v).endswith(":/sota-data/manifests") or str(v).endswith(":/sota-data/manifests:ro")
             for v in vols
         ), svc_name
 
