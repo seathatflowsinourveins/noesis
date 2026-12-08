@@ -24,7 +24,7 @@ from unittest import mock
 import pytest
 import tests.test_live_tiers as T
 from alpaca.trading.enums import OrderSide, OrderType, TimeInForce
-from alpaca.trading.requests import StopOrderRequest
+from alpaca.trading.requests import StopLimitOrderRequest, StopOrderRequest
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 
 from tier0_sota.live import execution, runner
@@ -120,7 +120,23 @@ def _strict_broker_truth(sim: FaultInjectingAlpacaSim, symbol: str = "NVDA") -> 
 
 
 def _coverage_summary(doc: dict[str, Any]) -> dict[str, Any]:
-    (row,) = doc["share_protection_table"]
+    rows = doc["share_protection_table"]
+    if not rows:
+        return {
+            "held": doc["position_shares_total"],
+            "native": doc["natively_protected_shares"],
+            "executable_stop": 0,
+            "synthetic": doc["synthetically_supervised_shares"],
+            "unprotected": doc["unprotected_shares_count"],
+            "agg_unprotected": doc["unprotected_shares_count"],
+            "all_shares_protected": doc["all_shares_protected"],
+            "entry_hold": bool(doc["entry_hold_positions"]),
+            "exit_in_flight": False,
+            "exit_in_flight_shares": 0,
+            "mode": "FLAT",
+            "reason": None,
+        }
+    (row,) = rows
     return {
         "held": row["whole_shares"],
         "native": row["natively_protected_shares"],
@@ -780,12 +796,140 @@ def test_cold_supervisor_restart_preserves_strict_coverage_and_entry_hold(
         assert cov_doc["entry_hold"]["cause"] == ("PROTECTION_GAP" if expected_gap > 0 else None)
         assert cov_doc["entry_hold"]["positions"] == expected_hold_positions
 
-    # Real status publications after startup reconcile and at final supervisor status.
-    for status_doc in (published_after_reconcile["status"], restarted.status):
+    # Every real status publication from startup through shutdown must preserve hold and coverage.
+    status_docs = restarted.drive.docs[T._EXECUTION_STATUS]
+    assert status_docs
+    for status_doc in (*status_docs, published_after_reconcile["status"], restarted.status):
         assert status_doc["entry_hold"]["held"] is (expected_gap > 0)
         assert status_doc["entry_hold"]["cause"] == ("PROTECTION_GAP" if expected_gap > 0 else None)
         assert status_doc["entry_hold"]["positions"] == expected_hold_positions
         assert status_doc["entry_fault"] is (expected_gap > 0)
+        assert status_doc["lossless_coverage"]["unprotected_shares_count"] == expected_gap
+        assert status_doc["lossless_coverage"]["all_shares_protected"] is (expected_gap == 0)
     assert ("ENTRY_HELD" in restarted.drive.statuses()) is (expected_gap > 0)
-    assert restarted.status["lossless_coverage"]["unprotected_shares_count"] == expected_gap
-    assert restarted.status["lossless_coverage"]["all_shares_protected"] is (expected_gap == 0)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("limit", ["99.80", "100.10"])
+def test_ordinary_stop_limit_rebound_records_election_and_holds_uncovered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    limit: str,
+) -> None:
+    """Ordinary stop-limit election persists across rebounds until the limit becomes marketable."""
+    is_long = side == "LONG"
+    clock = T._PrintClock(monkeypatch)
+    sim = T._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 50 if is_long else -50, "100")
+    order = sim.submit_order(
+        StopLimitOrderRequest(
+            symbol="NVDA",
+            qty=50,
+            side=OrderSide.SELL if is_long else OrderSide.BUY,
+            time_in_force=TimeInForce.GTC,
+            stop_price=float(T._mirrored("99.90", side)),
+            limit_price=float(T._mirrored(limit, side)),
+        )
+    )
+    farm, _lane = T._live_farm(tmp_path / "farm", sim)
+    guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    guard = guards["NVDA"]
+
+    stages: dict[str, tuple[dict[str, Any], Decimal]] = {}
+    for stage, raw_px in (("through", "99.70"), ("rebound", "100.00"), ("at_limit", "100.10")):
+        clock.print_at(sim, T._mirrored(raw_px, side), 1, guard)
+        doc = execution.build_lossless_coverage_record(
+            farm,
+            guards,
+            T._broker_positions(sim),
+            session="RTH",
+            now_utc=sim.now,
+            last_feed_trade={},
+        )
+        observed = sim.inspect_order(order.id)
+        assert str(order.id) in guard.elected_stop_order_ids
+        stages[stage] = (_coverage_summary(doc), Decimal(str(observed.filled_qty or "0")))
+
+    through_view, through_fill = stages["through"]
+    assert through_fill == Decimal("0")
+    assert through_view["held"] == 50
+    assert through_view["native"] == 0
+    assert through_view["unprotected"] == 50
+    assert through_view["entry_hold"] is True
+
+    rebound_view, rebound_fill = stages["rebound"]
+    if limit == "100.10":
+        assert rebound_fill == Decimal("0")
+        assert rebound_view["held"] == 50
+        assert rebound_view["native"] == 0
+        assert rebound_view["unprotected"] == 50
+        assert rebound_view["all_shares_protected"] is False
+        assert rebound_view["entry_hold"] is True
+    else:
+        assert rebound_fill == Decimal("50")
+        assert rebound_view["held"] == 0
+        assert rebound_view["unprotected"] == 0
+
+    at_limit_view, at_limit_fill = stages["at_limit"]
+    assert at_limit_fill == Decimal("50")
+    assert at_limit_view["held"] == 0
+    assert at_limit_view["unprotected"] == 0
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_note_observed_stop_elections_gates_terminal_superseded_and_rejected_replacements(
+    tmp_path: Path,
+    side: str,
+) -> None:
+    """Election skips terminal/superseded IDs, preserves elected IDs, and keeps rejected preds."""
+    is_long = side == "LONG"
+    exit_side = "sell" if is_long else "buy"
+    stop_px = str(T._mirrored("99.90", side))
+    limit_px = str(T._mirrored("100.10", side))
+    through_px = T._mirrored("99.70", side)
+    rebound_px = T._mirrored("100.00", side)
+
+    sim = T._live_sim(session="RTH")
+    sim.open_position("NVDA", 50 if is_long else -50, "100")
+    farm, _lane = T._live_farm(tmp_path / "farm", sim)
+    guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(farm, guards, session="PRE_MARKET")
+    guard = guards["NVDA"]
+
+    def _stop_limit(oid: str, status: str, **extra: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=oid,
+            symbol="NVDA",
+            side=exit_side,
+            type="stop_limit",
+            time_in_force="gtc",
+            qty="50",
+            filled_qty="0",
+            stop_price=stop_px,
+            limit_price=limit_px,
+            status=status,
+            **extra,
+        )
+
+    guard.terminal_stop_order_ids.add("term-id")
+    guard.superseded_stop_order_ids.add("rec-sup-id")
+    # Corroborate predecessor whose replacement is rejected.
+    guard._observe_order_provenance(_stop_limit("rej-pred", "new"), exit_side=exit_side)
+
+    page = [
+        _stop_limit("term-id", "new"),
+        _stop_limit("rec-sup-id", "new"),
+        _stop_limit("page-sup-pred", "new", replaced_by="page-sup-succ"),
+        _stop_limit("page-sup-succ", "new", replaces="page-sup-pred"),
+        _stop_limit("rej-pred", "pending_replace", replaced_by="rej-succ"),
+        _stop_limit("rej-succ", "rejected", replaces="rej-pred"),
+    ]
+    guard._note_observed_stop_elections(page, through_px, "RTH")
+    assert guard.elected_stop_order_ids == {"page-sup-succ", "rej-pred"}
+
+    # Later reads above stop price must preserve recorded elected identities.
+    guard._note_observed_stop_elections(page, rebound_px, "RTH")
+    assert guard.elected_stop_order_ids == {"page-sup-succ", "rej-pred"}

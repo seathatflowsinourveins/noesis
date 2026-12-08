@@ -3236,17 +3236,20 @@ class Guard:
             return
         long = self.side == "LONG"
         exit_side = "sell" if long else "buy"
-        for order in _symbol_exit_stop_orders(orders, self.symbol, exit_side):
+        matched_orders, page_superseded = _symbol_exit_stop_orders(orders, self.symbol, exit_side)
+        all_superseded = set(self.superseded_stop_order_ids) | page_superseded
+        for order in matched_orders:
             if _order_type_text(order) != "stop_limit":
                 continue
             status = _enum_text(getattr(order, "status", ""))
             oid = str(getattr(order, "id", "") or "").strip()
-            if not oid:
+            if not oid or oid in self.terminal_stop_order_ids or oid in all_superseded:
+                continue
+            prior = self.corroborated_working_stops.get(oid)
+            if prior is not None and prior.terminal:
                 continue
             if status not in _CONFIRMED_WORKING_STOP_STATUSES and not (
-                status in _PENDING_PRIOR_STOP_STATUSES
-                and oid in self.corroborated_working_stops
-                and not self.corroborated_working_stops[oid].terminal
+                status in _PENDING_PRIOR_STOP_STATUSES and prior is not None
             ):
                 continue
             stop_px = runner._positive_decimal(getattr(order, "stop_price", None))
@@ -15252,6 +15255,7 @@ def run_execution(
                 now_utc=now_dt + timedelta(microseconds=clock_offset_ns // 1000),
                 ineligible=adoption_skips,
             )
+            hold_report_status: str | None = None
             if complete:
                 if gaps:
                     newly_held = not entry_hold["held"]
@@ -15262,7 +15266,7 @@ def run_execution(
                         LOG.warning("Entries held: no working protective order for %s", gaps)
                     entry_hold.update(held=True, cause="PROTECTION_GAP", positions=gaps)
                     if newly_held:
-                        report("ENTRY_HELD", force=True)
+                        hold_report_status = "ENTRY_HELD"
                 elif entry_hold["held"]:
                     LOG.warning("Entry hold cleared: every broker position is protected")
                     entry_hold.update(
@@ -15273,7 +15277,7 @@ def run_execution(
                         last_cleared_utc=now_dt.isoformat(),
                     )
                     entry_hold.pop("status_before", None)
-                    report(base_status, force=True)
+                    hold_report_status = base_status
             unprotected = sum(row["unprotected_shares_count"] for row in rows)
             # What the record states, without the ages that move on every cycle.
             stated = [
@@ -15283,7 +15287,7 @@ def run_execution(
                 json.dumps([stated, gaps, complete], default=str).encode()
             ).hexdigest()
             due = time.monotonic() - last_coverage_write >= LOSSLESS_COVERAGE_REPORT_SECS
-            if digest == last_coverage_hash and not due:
+            if digest == last_coverage_hash and not due and hold_report_status is None:
                 return
             record = build_lossless_coverage_record(
                 farm,
@@ -15315,6 +15319,8 @@ def run_execution(
                 "unprotected_shares_count": unprotected,
                 "inputs_hash": record["inputs_hash"],
             }
+            if hold_report_status is not None:
+                report(hold_report_status, force=True)
         except Exception:
             supervision_faults["coverage_audit"] += 1
             LOG.exception("Coverage audit failed")
@@ -17951,6 +17957,9 @@ def run_execution(
             cached_ledger_sig = _ledger_sig()
             last_stop_coverage = time.monotonic()
             last_live_tca_sync = time.monotonic()
+            if init_sess == "RTH":
+                init_snapshots, _ = _read_broker_snapshots(farm, init_now.timestamp())
+                audit_coverage(init_snapshots, init_now, init_sess)
         subscribe(base_watch | set(guards) | set(pending_reverses))
         # Trade-update streams, when the coordinator has them: a fill event asks for a
         # reconcile at once. They are not part of what ends the loop, and without them the
