@@ -220,19 +220,19 @@ Record-Gate -Name "mcp_parity_and_smoke" -Passed ($McpOk -and $StdioMcpOk -and $
 
 # 6. 15/15 hosted portals HTTP 200
 $PortalUrls = @(
-    "http://127.0.0.1:9200/",
-    "http://127.0.0.1:8010/",
-    "http://127.0.0.1:5000/",
-    "http://127.0.0.1:3000/",
-    "http://127.0.0.1:8080/",
-    "http://127.0.0.1:7575/",
-    "http://127.0.0.1:9090/",
-    "http://127.0.0.1:3001/",
+    "http://127.0.0.1:19200/",
+    "http://127.0.0.1:18010/",
+    "http://127.0.0.1:15000/",
+    "http://127.0.0.1:13000/",
+    "http://127.0.0.1:18080/",
+    "http://127.0.0.1:17575/",
+    "http://127.0.0.1:19090/",
+    "http://127.0.0.1:13001/",
     "http://127.0.0.1:9464/metrics",
-    "http://127.0.0.1:8793/",
-    "http://127.0.0.1:1420/",
+    "http://127.0.0.1:18793/",
+    "http://127.0.0.1:11420/",
     "http://127.0.0.1:8000/health",
-    "http://127.0.0.1:6900/",
+    "http://127.0.0.1:16900/",
     "http://127.0.0.1:4213/",
     "http://127.0.0.1:13133/"
 )
@@ -243,7 +243,7 @@ foreach ($u in $PortalUrls) {
         $resp = Invoke-WebRequest -Uri $u -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
         if ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 400) {
             $PortalsUp++
-            if ($u -eq "http://127.0.0.1:8010/") {
+            if ($u -eq "http://127.0.0.1:18010/") {
                 $body = [string]$resp.Content
                 $ZensicalCanonicalOk = (
                     ($body -match "noesis") -and

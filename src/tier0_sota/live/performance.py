@@ -4705,7 +4705,7 @@ def build_openbb_catalyst_widget_specs() -> dict[str, dict[str, Any]]:
             "description": "Native Grafana 13 dashboard tracking catalyst feeds and leverage caps.",
             "category": "Tier-0 Catalyst Intelligence",
             "type": "iframe",
-            "endpoint": "http://127.0.0.1:3001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence?kiosk",
+            "endpoint": "http://127.0.0.1:13001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence?kiosk",
             "gridData": {"w": 40, "h": 16},
         },
     }

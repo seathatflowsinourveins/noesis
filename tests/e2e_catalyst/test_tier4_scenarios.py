@@ -896,11 +896,11 @@ def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
                 status, _ = _probe_loopback_http("127.0.0.1", port, "/", timeout_s=0.5)
                 pytest.fail(f"Forbidden live broker port {port} responded with HTTP {status}")
         for port, path in (
-            (6900, "/"),
-            (1420, "/"),
-            (8010, "/"),
-            (3001, "/api/health"),
-            (9200, "/"),
+            (16900, "/"),
+            (11420, "/"),
+            (18010, "/"),
+            (13001, "/api/health"),
+            (19200, "/"),
         ):
             try:
                 status, _ = _probe_loopback_http("127.0.0.1", port, path, timeout_s=2.0)

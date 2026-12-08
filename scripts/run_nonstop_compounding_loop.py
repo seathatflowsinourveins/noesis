@@ -57,7 +57,7 @@ ADR0040_SIM_E2E_FILENAME = "adr0040_sim_e2e_manifest.json"
 ADR0040_SIM_LEDGER_FILENAME = "adr0040_sim_e2e_ledger.duckdb"
 PERSYMBOL_MTF_PLAYBACK_FILENAME = "persymbol_mtf_volume_playback_quality_manifest.json"
 OPTUNA_DB_REL_PATH = Path("tier0-sota-state") / "mlflow" / "optuna.db"
-DEFAULT_MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
+DEFAULT_MLFLOW_TRACKING_URI = "http://127.0.0.1:15000"
 DEFAULT_INTERVAL_SECS = 7200
 DEFAULT_CALIBRATION_TRIALS = 24
 DEFAULT_SUBPROCESS_TIMEOUT_SECS = 1800
@@ -71,12 +71,12 @@ DEFAULT_HEARTBEAT_MAX_AGE_SECS = 600.0
 STALE_CORRUPT_LOCK_AGE_SECS = 60.0
 DEFAULT_PROC_NET_PATHS: tuple[Path, ...] = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
 LOCAL_SERVICE_ENDPOINTS: dict[str, str] = {
-    "openbb_6900": "http://127.0.0.1:6900/widgets.json",
-    "mlflow_5000": "http://127.0.0.1:5000/health",
-    "prometheus_9090": "http://127.0.0.1:9090/-/healthy",
-    "grafana_3001": "http://127.0.0.1:3001/api/health",
+    "openbb_6900": "http://127.0.0.1:16900/widgets.json",
+    "mlflow_5000": "http://127.0.0.1:15000/health",
+    "prometheus_9090": "http://127.0.0.1:19090/-/healthy",
+    "grafana_3001": "http://127.0.0.1:13001/api/health",
     "otel_13133": "http://127.0.0.1:13133/",
-    "dagster_3000": "http://127.0.0.1:3000/server_info",
+    "dagster_3000": "http://127.0.0.1:13000/server_info",
 }
 
 

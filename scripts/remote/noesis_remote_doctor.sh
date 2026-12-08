@@ -49,19 +49,19 @@ NOESIS_ORCA_HOST_ID="${NOESIS_ORCA_HOST_ID:-}"
 FORBIDDEN_LIVE_PORTS=(4001 7496 8798 8796 9223)
 REQUIRED_TOOLS=(uv mise just git fnox tmux claude codex opencode omp pi agy)
 PORTAL_SPECS=(
-  "xerj|http://127.0.0.1:9200/"
-  "zensical|http://127.0.0.1:8010/"
-  "mlflow|http://127.0.0.1:5000/"
-  "dagster|http://127.0.0.1:3000/"
-  "optuna-dashboard|http://127.0.0.1:8080/"
-  "inspect-view|http://127.0.0.1:7575/"
-  "prometheus|http://127.0.0.1:9090/"
-  "grafana|http://127.0.0.1:3001/"
+  "xerj|http://127.0.0.1:19200/"
+  "zensical|http://127.0.0.1:18010/"
+  "mlflow|http://127.0.0.1:15000/"
+  "dagster|http://127.0.0.1:13000/"
+  "optuna-dashboard|http://127.0.0.1:18080/"
+  "inspect-view|http://127.0.0.1:17575/"
+  "prometheus|http://127.0.0.1:19090/"
+  "grafana|http://127.0.0.1:13001/"
   "otel-telemetry|http://127.0.0.1:9464/metrics"
-  "tearsheets|http://127.0.0.1:8793/"
-  "finos-workspace|http://127.0.0.1:1420/"
+  "tearsheets|http://127.0.0.1:18793/"
+  "finos-workspace|http://127.0.0.1:11420/"
   "finos-api|http://127.0.0.1:8000/health"
-  "openbb-backend|http://127.0.0.1:6900/"
+  "openbb-backend|http://127.0.0.1:16900/"
   "duckdb-ui|http://127.0.0.1:4213/"
   "otel-health|http://127.0.0.1:13133/"
 )
@@ -215,6 +215,7 @@ MANAGED_PORTAL_PORTS = {
     "4214",
     "5000",
     "6900",
+    "6901",
     "7575",
     "8000",
     "8010",
@@ -225,7 +226,22 @@ MANAGED_PORTAL_PORTS = {
     "9093",
     "9200",
     "9464",
+    "11420",
+    "12718",
+    "13000",
+    "13001",
     "13133",
+    "15000",
+    "16900",
+    "16905",
+    "17575",
+    "18010",
+    "18080",
+    "18090",
+    "18793",
+    "19090",
+    "19093",
+    "19200",
     "20128",
 }
 if not ss_ok:

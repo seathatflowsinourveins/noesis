@@ -35,7 +35,7 @@ LOCAL_BRIDGE_AUDIT = "LOCAL_BRIDGE_AUDIT"
 RELEASE_DIGEST_UNAVAILABLE = "RELEASE_DIGEST_UNAVAILABLE"
 # The engine's built-in data root, spelled as `_resolve_data_root()` in the engine script spells
 # it for this operating system (C31 (1) (b)).
-BUILTIN_DATA_ROOT = Path("Z:/sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+BUILTIN_DATA_ROOT = Path("Z:/sota-data") if os.name == "nt" else (Path.home() / "sota-data")
 # The three production roots, unresolved: (a) this call's engine data root, (b) the built-in
 # default, (c) the bridge's import-time root (C31 (1), C39). A test can replace the provider.
 type ProductionRootsProvider = Callable[[], Sequence[Any]]

@@ -1370,7 +1370,7 @@ def run_compounding_reflection(
     alertmanager_9093_healthy = (
         bool(l15_doc.get("alertmanager_9093_healthy", l15_am.get("healthy_9093", False)))
         if is_offline
-        else _http_reachable("http://127.0.0.1:9093/-/healthy")
+        else _http_reachable("http://127.0.0.1:19093/-/healthy")
     )
     starred_summary_block = _sub_dict(starred_doc, "summary")
     starred_versions = _sub_dict(starred_doc, "versions")
@@ -1526,7 +1526,7 @@ def run_compounding_reflection(
     )
 
     resolved_mlflow_uri = (
-        mlflow_uri or os.environ.get("MLFLOW_TRACKING_URI", "").strip() or "http://127.0.0.1:5000"
+        mlflow_uri or os.environ.get("MLFLOW_TRACKING_URI", "").strip() or "http://127.0.0.1:15000"
     )
     best_bt_comb = cached_bt_1x.get((best_profile, "COMBINED"))
     best_trade_rets = (
@@ -1662,7 +1662,7 @@ def run_compounding_reflection(
     ).hexdigest()
 
     resolved_xerj_url = (
-        xerj_url or os.environ.get("TIER0_XERJ_URL", "").strip() or "http://127.0.0.1:9200"
+        xerj_url or os.environ.get("TIER0_XERJ_URL", "").strip() or "http://127.0.0.1:19200"
     )
     lesson_payload = {
         "compounding_run_id": compounding_run_id,

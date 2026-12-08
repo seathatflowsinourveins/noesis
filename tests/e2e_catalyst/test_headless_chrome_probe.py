@@ -110,7 +110,7 @@ def test_probe_retries_only_devtools_active_port_timeout_and_succeeds(
 
     monkeypatch.setattr(catalyst_conftest, "_run_cdp_telemetry_capture", _fake_capture)
     res = catalyst_conftest.probe_headless_chrome(
-        "http://127.0.0.1:8010/",
+        "http://127.0.0.1:18010/",
         user_data_dir=tmp_path / "chrome_retry_ok",
         capture_cdp=True,
         max_startup_attempts=3,
@@ -143,7 +143,7 @@ def test_probe_exhausted_startup_timeout_preserves_all_attempt_diagnostics(
     monkeypatch.setattr(catalyst_conftest, "_run_cdp_telemetry_capture", _always_startup_timeout)
     with pytest.raises(catalyst_conftest._DevToolsActivePortTimeout) as exc_info:
         catalyst_conftest.probe_headless_chrome(
-            "http://127.0.0.1:8010/",
+            "http://127.0.0.1:18010/",
             user_data_dir=tmp_path / "chrome_exhausted",
             capture_cdp=True,
             max_startup_attempts=3,
@@ -175,7 +175,7 @@ def test_probe_non_startup_timeout_fails_immediately_without_retry(
     monkeypatch.setattr(catalyst_conftest, "_run_cdp_telemetry_capture", _page_target_timeout)
     with pytest.raises(TimeoutError, match="did not expose a page target") as exc_info:
         catalyst_conftest.probe_headless_chrome(
-            "http://127.0.0.1:8010/",
+            "http://127.0.0.1:18010/",
             user_data_dir=tmp_path / "chrome_non_startup",
             capture_cdp=True,
             max_startup_attempts=3,
@@ -202,7 +202,7 @@ def test_probe_nonzero_exit_does_not_retry(
 
     monkeypatch.setattr(catalyst_conftest, "_run_cdp_telemetry_capture", _nonzero_exit)
     res = catalyst_conftest.probe_headless_chrome(
-        "http://127.0.0.1:8010/",
+        "http://127.0.0.1:18010/",
         user_data_dir=tmp_path / "chrome_nonzero",
         capture_cdp=True,
         max_startup_attempts=3,
