@@ -1,7 +1,8 @@
 """Banked Anthropic 1h-TTL Prompt Cache + Batch & OpenAI 24h Cache/Structured Outputs Engine.
 
 Strictly off the execution hot path (ADR-0018, no-llm-on-execution-hot-path).
-Uses Python standard library only (zero dependency bloat, zero secret reads at import time).
+Uses official lazily-imported `anthropic` / `openai` SDK clients for live HTTP transport
+(zero hand-rolled `urllib.request` transport, zero secret reads at import time).
 """
 
 from __future__ import annotations
@@ -16,9 +17,7 @@ import os
 import re
 import sys
 import tempfile
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -482,7 +481,7 @@ def _validate_custom_id(custom_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Strict Endpoint Allowlist & Mockable stdlib urllib.request Transport
+# Strict Endpoint Allowlist & Official Lazy-Imported Provider SDK Transport
 # ---------------------------------------------------------------------------
 
 
@@ -648,7 +647,7 @@ def validate_provider_endpoint_url(
 
 @dataclass(frozen=True, slots=True)
 class HttpResponse:
-    """Minimal typed HTTP response for mockable stdlib urllib.request transports."""
+    """Minimal typed HTTP response for official SDK and mockable offline transports."""
 
     status: int
     body: bytes
@@ -662,61 +661,73 @@ class HttpResponse:
 HttpTransport = Callable[[str, str, Mapping[str, str], bytes | None, float], HttpResponse]
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Strict urllib handler refusing ALL 3xx redirects before any follow-up request is built."""
+def _build_strict_sdk_http_client(timeout: float) -> Any:
+    """Build a strict httpx2.Client with ambient proxies disabled and all 3xx redirects blocked."""
+    try:
+        import httpx2
+    except ImportError as exc:
+        raise RuntimeError(
+            "Official 'httpx2' client is required for live SDK transport; "
+            "install the off-hot-path group via `uv sync --group off-hot-path-llm`"
+        ) from exc
 
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        del req, fp, msg, headers, newurl
-        raise EndpointAllowlistError(
-            f"Endpoint rejected [ERR_REDIRECT_FORBIDDEN]: HTTP {int(code)} redirect refused"
+    return httpx2.Client(
+        follow_redirects=False,
+        trust_env=False,
+        timeout=float(timeout),
+    )
+
+
+def _build_provider_sdk_client(
+    provider: Literal["anthropic", "openai"],
+    *,
+    base_url: str,
+    api_key: str,
+    timeout: float,
+    http_client: Any,
+) -> Any:
+    """Lazily construct an official `anthropic.Anthropic` or `openai.OpenAI` SDK client
+    with `max_retries=0` and the strict no-proxy/no-redirect `httpx2.Client`."""
+    if provider == "anthropic":
+        try:
+            import anthropic  # ty: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "Official 'anthropic' SDK is required for live transport; "
+                "install the off-hot-path group via `uv sync --group off-hot-path-llm`"
+            ) from exc
+        return anthropic.Anthropic(
+            api_key=api_key,
+            base_url=base_url,
+            max_retries=0,
+            timeout=float(timeout),
+            http_client=http_client,
         )
-
-    def http_error_302(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-    ) -> Any:
-        del req, msg, headers
-        if fp is not None and hasattr(fp, "close"):
-            fp.close()
-        raise EndpointAllowlistError(
-            f"Endpoint rejected [ERR_REDIRECT_FORBIDDEN]: HTTP {int(code)} redirect refused"
-        )
-
-    http_error_300 = http_error_302
-    http_error_301 = http_error_302
-    http_error_303 = http_error_302
-    http_error_304 = http_error_302
-    http_error_305 = http_error_302
-    http_error_307 = http_error_302
-    http_error_308 = http_error_302
+    try:
+        import openai  # ty: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "Official 'openai' SDK is required for live transport; "
+            "install the off-hot-path group via `uv sync --group off-hot-path-llm`"
+        ) from exc
+    return openai.OpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        max_retries=0,
+        timeout=float(timeout),
+        http_client=http_client,
+    )
 
 
-def _build_strict_no_redirect_opener() -> urllib.request.OpenerDirector:
-    """Build a strict urllib opener with ambient proxies disabled and all 3xx redirects blocked."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
-
-
-def urllib_http_transport(
+def sdk_http_transport(
     method: str,
     url: str,
     headers: Mapping[str, str],
     body: bytes | None,
     timeout: float,
 ) -> HttpResponse:
-    """Live HTTP transport using stdlib urllib.request with strict allowlist, zero proxies,
-    zero redirects, and credential-free exception sanitization."""
+    """Live HTTP transport via official `anthropic` / `openai` SDK clients with strict allowlist,
+    zero proxies, zero redirects, `max_retries=0`, and credential-free exception sanitization."""
     if not isinstance(method, str) or not re.fullmatch(r"[A-Za-z]{1,16}", method.strip()):
         raise ValueError("HTTP method must be a valid ASCII verb")
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
@@ -728,7 +739,12 @@ def urllib_http_transport(
     # Exit every except scope before raising so BOTH __cause__ and __context__ remain None.
     endpoint: ValidatedEndpoint | None = None
     validation_err_msg: str | None = None
-    for candidate_provider in ("anthropic", "openai"):
+    preferred_providers: tuple[Literal["anthropic", "openai"], ...] = (
+        ("anthropic", "openai")
+        if "/messages" in url or "anthropic" in url.lower()
+        else ("openai", "anthropic")
+    )
+    for candidate_provider in preferred_providers:
         try:
             endpoint = validate_provider_endpoint_url(url, provider=candidate_provider)
             validation_err_msg = None
@@ -742,45 +758,63 @@ def urllib_http_transport(
         )
 
     sanitized_authority = f"{endpoint.scheme}://{endpoint.hostname}:{endpoint.port}"
-    # Full URL (scheme, host, port, userinfo, query, fragment) has been strictly validated above.
-    req = urllib.request.Request(  # noqa: S310
-        url=url.strip(),
-        data=body,
-        headers=dict(headers),
-        method=method.strip().upper(),
+    provider_name: Literal["anthropic", "openai"] = (
+        "anthropic" if endpoint.provider == "anthropic" else "openai"
     )
-    opener = _build_strict_no_redirect_opener()
+    lowered_headers = {k.lower(): v for k, v in headers.items()}
+    raw_auth = lowered_headers.get("x-api-key") or lowered_headers.get("authorization", "")
+    sdk_key = raw_auth.removeprefix("Bearer ").strip() or "sdk-transport-placeholder"
+    sdk_base = endpoint.v1_base_url if provider_name == "openai" else endpoint.base_url
+
     allowlist_error_msg: str | None = None
     redirect_status: int | None = None
     transport_error_type: str | None = None
     result: HttpResponse | None = None
+    http_client: Any = None
+    sdk_client: Any = None
     try:
-        with opener.open(req, timeout=float(timeout)) as resp:  # noqa: S310
-            status = int(resp.status)
+        http_client = _build_strict_sdk_http_client(float(timeout))
+        sdk_client = _build_provider_sdk_client(
+            provider_name,
+            base_url=sdk_base,
+            api_key=sdk_key,
+            timeout=float(timeout),
+            http_client=http_client,
+        )
+        wire_client = getattr(sdk_client, "_client", http_client)
+        resp = wire_client.request(
+            method.strip().upper(),
+            url.strip(),
+            headers=dict(headers),
+            content=body,
+            timeout=float(timeout),
+        )
+        try:
+            status = int(resp.status_code)
             if 300 <= status < 400:
                 redirect_status = status
             else:
                 raw = resp.read()
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 result = HttpResponse(status=status, body=raw, headers=resp_headers)
-    except EndpointAllowlistError as exc:
-        allowlist_error_msg = str(exc)
-    except urllib.error.HTTPError as exc:
-        try:
-            status = int(exc.code)
-            if 300 <= status < 400:
-                redirect_status = status
-            else:
-                err_body = exc.read() if exc.fp is not None else b""
-                err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-                result = HttpResponse(status=status, body=err_body, headers=err_headers)
-        except Exception as read_exc:
-            transport_error_type = type(read_exc).__name__
         finally:
             with contextlib.suppress(Exception):
-                exc.close()
+                resp.close()
+    except EndpointAllowlistError as exc:
+        allowlist_error_msg = str(exc)
     except Exception as exc:
         transport_error_type = type(exc).__name__
+    finally:
+        if sdk_client is not None and hasattr(sdk_client, "close"):
+            with contextlib.suppress(Exception):
+                sdk_client.close()
+        if (
+            http_client is not None
+            and hasattr(http_client, "close")
+            and not getattr(http_client, "is_closed", False)
+        ):
+            with contextlib.suppress(Exception):
+                http_client.close()
 
     if allowlist_error_msg is not None:
         raise EndpointAllowlistError(allowlist_error_msg)
@@ -1489,6 +1523,23 @@ def _resolve_provider_api_key(
     return val
 
 
+def _validate_required_daily_budget_usd(daily_budget_usd: Decimal | None) -> Decimal:
+    """Fail closed with DailyBudgetExceededError when daily_budget_usd is None or <= 0,
+    and ValueError when non-Decimal or non-finite."""
+    if daily_budget_usd is None:
+        raise DailyBudgetExceededError(
+            "Pre-flight daily budget cap required: daily_budget_usd must be a positive finite "
+            "Decimal (got None)"
+        )
+    if not isinstance(daily_budget_usd, Decimal) or not daily_budget_usd.is_finite():
+        raise ValueError(f"daily_budget_usd must be a finite Decimal, got {daily_budget_usd!r}")
+    if daily_budget_usd <= Decimal("0"):
+        raise DailyBudgetExceededError(
+            f"Pre-flight daily budget cap must be > 0: daily_budget_usd={daily_budget_usd}"
+        )
+    return daily_budget_usd
+
+
 def _assert_projected_spend_within_budget(
     *,
     provider: Literal["anthropic", "openai"],
@@ -1500,6 +1551,7 @@ def _assert_projected_spend_within_budget(
     prior_daily_spend_usd: Decimal,
     estimated_cache_write_1h_tokens: int = 0,
     estimated_cache_write_5m_tokens: int = 0,
+    pricing_override: ModelPricing | None = None,
 ) -> Decimal:
     """Fail-closed pre-flight daily USD spend cap check before issuing live HTTP traffic.
 
@@ -1508,16 +1560,19 @@ def _assert_projected_spend_within_budget(
     long-context pricing tiers (>272k) and rejecting lengths exceeding model max_input_tokens.
     """
     _validate_finite_non_negative_decimal(prior_daily_spend_usd, name="prior_daily_spend_usd")
-    if daily_budget_usd is None:
-        return prior_daily_spend_usd
-    _validate_finite_non_negative_decimal(daily_budget_usd, name="daily_budget_usd")
+    resolved_budget = _validate_required_daily_budget_usd(daily_budget_usd)
 
     uncached_in = max(0, estimated_input_tokens)
     write_1h = max(0, estimated_cache_write_1h_tokens)
     write_5m = max(0, estimated_cache_write_5m_tokens)
     total_projected_input = uncached_in + write_1h + write_5m
 
-    pricing = resolve_model_pricing(provider, model, total_input_tokens=total_projected_input)
+    pricing = resolve_model_pricing(
+        provider,
+        model,
+        pricing_override=pricing_override,
+        total_input_tokens=total_projected_input,
+    )
     batch_mult = pricing.batch_discount_multiplier if is_batch else Decimal("1")
     weighted_input_units = (
         Decimal(uncached_in)
@@ -1529,10 +1584,10 @@ def _assert_projected_spend_within_budget(
         Decimal(max(0, max_output_tokens)) * batch_mult * pricing.output_usd_per_1m / _ONE_MILLION
     )
     projected_total = prior_daily_spend_usd + projected_input + projected_output
-    if projected_total > daily_budget_usd:
+    if projected_total > resolved_budget:
         raise DailyBudgetExceededError(
             f"Pre-flight daily budget cap exceeded: projected_daily_spend_usd={projected_total} > "
-            f"daily_budget_usd={daily_budget_usd}"
+            f"daily_budget_usd={resolved_budget}"
         )
     return projected_total
 
@@ -1645,6 +1700,7 @@ def send_anthropic_message(
     timeout: float = 30.0,
     daily_budget_usd: Decimal | None = None,
     prior_daily_spend_usd: Decimal = Decimal("0"),
+    pricing_override: ModelPricing | None = None,
     http_transport: HttpTransport | None = None,
     receipt_manifest_dir: Path | str | None = None,
     receipt_source_id: str = "item500-prompt-cache-bank",
@@ -1666,6 +1722,7 @@ def send_anthropic_message(
         is_batch=False,
         daily_budget_usd=daily_budget_usd,
         prior_daily_spend_usd=prior_daily_spend_usd,
+        pricing_override=pricing_override,
     )
     resolved_key = _resolve_provider_api_key(
         explicit_key=api_key,
@@ -1684,7 +1741,7 @@ def send_anthropic_message(
         headers["x-api-key"] = resolved_key
 
     url = f"{endpoint.v1_base_url}/messages"
-    transport = http_transport if http_transport is not None else urllib_http_transport
+    transport = http_transport if http_transport is not None else sdk_http_transport
     resp = transport("POST", url, headers, canonical_json_dumps(payload).encode("utf-8"), timeout)
     if not (200 <= resp.status < 300):
         raise RuntimeError(f"Anthropic Messages API returned HTTP {resp.status}")
@@ -1768,29 +1825,29 @@ def submit_anthropic_message_batch(
     timeout: float = 30.0,
     daily_budget_usd: Decimal | None = None,
     prior_daily_spend_usd: Decimal = Decimal("0"),
+    pricing_override: ModelPricing | None = None,
     http_transport: HttpTransport | None = None,
 ) -> dict[str, Any]:
     """Submit a prefix-sorted Anthropic Message Batch via direct API or loopback OmniRoute."""
     endpoint = validate_provider_endpoint_url(base_url, provider="anthropic")
     requests = build_anthropic_batch_requests(items)
     _validate_finite_non_negative_decimal(prior_daily_spend_usd, name="prior_daily_spend_usd")
-    if daily_budget_usd is not None:
-        running = prior_daily_spend_usd
-        for item in items:
-            uncached_tail, write_1h, write_5m = _anthropic_bundle_preflight_tokens(
-                item.prefix_bundle
-            )
-            running = _assert_projected_spend_within_budget(
-                provider="anthropic",
-                model=item.prefix_bundle.model,
-                estimated_input_tokens=uncached_tail,
-                estimated_cache_write_1h_tokens=write_1h,
-                estimated_cache_write_5m_tokens=write_5m,
-                max_output_tokens=item.max_tokens,
-                is_batch=True,
-                daily_budget_usd=daily_budget_usd,
-                prior_daily_spend_usd=running,
-            )
+    resolved_budget = _validate_required_daily_budget_usd(daily_budget_usd)
+    running = prior_daily_spend_usd
+    for item in items:
+        uncached_tail, write_1h, write_5m = _anthropic_bundle_preflight_tokens(item.prefix_bundle)
+        running = _assert_projected_spend_within_budget(
+            provider="anthropic",
+            model=item.prefix_bundle.model,
+            estimated_input_tokens=uncached_tail,
+            estimated_cache_write_1h_tokens=write_1h,
+            estimated_cache_write_5m_tokens=write_5m,
+            max_output_tokens=item.max_tokens,
+            is_batch=True,
+            daily_budget_usd=resolved_budget,
+            prior_daily_spend_usd=running,
+            pricing_override=pricing_override,
+        )
     resolved_key = _resolve_provider_api_key(
         explicit_key=api_key,
         env_var="ANTHROPIC_API_KEY",
@@ -1813,7 +1870,7 @@ def submit_anthropic_message_batch(
         headers["x-api-key"] = resolved_key
 
     url = f"{endpoint.v1_base_url}/messages/batches"
-    transport = http_transport if http_transport is not None else urllib_http_transport
+    transport = http_transport if http_transport is not None else sdk_http_transport
     body = canonical_json_dumps({"requests": requests}).encode("utf-8")
     resp = transport("POST", url, headers, body, timeout)
     if not (200 <= resp.status < 300):
@@ -2272,6 +2329,7 @@ def send_openai_cached_request(
     timeout: float = 30.0,
     daily_budget_usd: Decimal | None = None,
     prior_daily_spend_usd: Decimal = Decimal("0"),
+    pricing_override: ModelPricing | None = None,
     http_transport: HttpTransport | None = None,
     receipt_manifest_dir: Path | str | None = None,
     receipt_source_id: str = "item500-prompt-cache-bank",
@@ -2317,6 +2375,7 @@ def send_openai_cached_request(
         is_batch=False,
         daily_budget_usd=daily_budget_usd,
         prior_daily_spend_usd=prior_daily_spend_usd,
+        pricing_override=pricing_override,
     )
     resolved_key = _resolve_provider_api_key(
         explicit_key=api_key,
@@ -2330,7 +2389,7 @@ def send_openai_cached_request(
         "X-Session-Id": request.sticky_session_id,
     }
     url = f"{endpoint.v1_base_url}/chat/completions"
-    transport = http_transport if http_transport is not None else urllib_http_transport
+    transport = http_transport if http_transport is not None else sdk_http_transport
     body = canonical_json_dumps(request.payload).encode("utf-8")
     resp = transport("POST", url, headers, body, timeout)
     if not (200 <= resp.status < 300):
@@ -2425,6 +2484,11 @@ def submit_openai_batch(
     api_key: str | None = None,
     session_id: str | None = None,
     timeout: float = 30.0,
+    daily_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_batch_spend_usd: Decimal | None = None,
+    batch_requests: Sequence[OpenAICachedRequest] | None = None,
+    pricing_override: ModelPricing | None = None,
     http_transport: HttpTransport | None = None,
 ) -> dict[str, Any]:
     """Create an OpenAI Batch job from a pre-uploaded sorted .jsonl file ID."""
@@ -2436,6 +2500,46 @@ def submit_openai_batch(
         raise ValueError(f"Unsupported OpenAI completion_window: {completion_window!r}")
 
     endpoint = validate_provider_endpoint_url(base_url, provider="openai")
+    _validate_finite_non_negative_decimal(prior_daily_spend_usd, name="prior_daily_spend_usd")
+    resolved_budget = _validate_required_daily_budget_usd(daily_budget_usd)
+    if batch_requests is not None:
+        running = prior_daily_spend_usd
+        for req_item in batch_requests:
+            max_comp = int(req_item.payload.get("max_completion_tokens", 1024))
+            preflight_tokens = (
+                req_item.budget_prefix_tokens + req_item.budget_dynamic_tokens
+                if req_item.budget_prefix_tokens is not None
+                and req_item.budget_dynamic_tokens is not None
+                else max(
+                    req_item.estimated_prefix_tokens + (req_item.estimated_dynamic_tokens or 0),
+                    estimate_token_upper_bound(req_item.payload),
+                )
+            )
+            running = _assert_projected_spend_within_budget(
+                provider="openai",
+                model=req_item.model,
+                estimated_input_tokens=preflight_tokens,
+                max_output_tokens=max_comp,
+                is_batch=True,
+                daily_budget_usd=resolved_budget,
+                prior_daily_spend_usd=running,
+                pricing_override=pricing_override,
+            )
+    elif estimated_batch_spend_usd is not None:
+        _validate_finite_non_negative_decimal(
+            estimated_batch_spend_usd, name="estimated_batch_spend_usd"
+        )
+        projected = prior_daily_spend_usd + estimated_batch_spend_usd
+        if projected > resolved_budget:
+            raise DailyBudgetExceededError(
+                f"Pre-flight daily budget cap exceeded: projected_daily_spend_usd={projected} > "
+                f"daily_budget_usd={resolved_budget}"
+            )
+    elif prior_daily_spend_usd >= resolved_budget:
+        raise DailyBudgetExceededError(
+            f"Pre-flight daily budget cap exceeded: prior_daily_spend_usd={prior_daily_spend_usd} "
+            f">= daily_budget_usd={resolved_budget}"
+        )
     resolved_key = _resolve_provider_api_key(
         explicit_key=api_key,
         env_var="OPENAI_API_KEY",
@@ -2457,7 +2561,7 @@ def submit_openai_batch(
         "endpoint": endpoint_path,
         "completion_window": completion_window,
     }
-    transport = http_transport if http_transport is not None else urllib_http_transport
+    transport = http_transport if http_transport is not None else sdk_http_transport
     resp = transport("POST", url, headers, canonical_json_dumps(payload).encode("utf-8"), timeout)
     if not (200 <= resp.status < 300):
         raise RuntimeError(f"OpenAI Batches API returned HTTP {resp.status}")
@@ -7527,13 +7631,13 @@ __all__ = [
     "parse_pit_filing_date",
     "resolve_model_pricing",
     "resolve_openai_model_capability",
+    "sdk_http_transport",
     "send_anthropic_message",
     "send_openai_cached_request",
     "submit_anthropic_message_batch",
     "submit_openai_batch",
     "supports_openai_24h_retention",
     "supports_openai_retention",
-    "urllib_http_transport",
     "validate_genai_low_cardinality_model",
     "validate_provider_endpoint_url",
     "verify_immutable_response_format",

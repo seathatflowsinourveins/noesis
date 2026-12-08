@@ -6,7 +6,7 @@ rule:
   any:
     - { kind: import_statement, regex: '\b(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker)\b' }
     - { kind: import_from_statement, regex: '^from\s+(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker)\b' }
-    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|fastapi|starlette|httpx|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh|uvicorn|quart|sanic|tornado|http\.server)(?:\..*)?$', stopBy: end } }]
+    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|fastapi|starlette|httpx|httpx2|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh|uvicorn|quart|sanic|tornado|http\.server)(?:\..*)?$', stopBy: end } }]
 files: [src/**/*.py, scripts/**/*.py]
 ---
 id: no-live-broker-endpoint
@@ -46,12 +46,12 @@ ignores:
 id: no-raw-http-broker-polling
 language: python
 severity: error
-message: Raw HTTP polling (requests/httpx/aiohttp/ib_async) prohibited; use official typed upstreams.
+message: Raw HTTP polling (requests/httpx/httpx2/aiohttp/ib_async) prohibited; use official typed upstreams.
 rule:
   any:
-    - { kind: import_statement, regex: '\b(?:requests|httpx|aiohttp|ib_async)\b' }
-    - { kind: import_from_statement, regex: '^from\s+(?:requests|httpx|aiohttp|ib_async)\b' }
-    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:requests|httpx|aiohttp|ib_async)(?:\..*)?$', stopBy: end } }]
+    - { kind: import_statement, regex: '\b(?:requests|httpx|httpx2|aiohttp|ib_async)\b' }
+    - { kind: import_from_statement, regex: '^from\s+(?:requests|httpx|httpx2|aiohttp|ib_async)\b' }
+    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:requests|httpx|httpx2|aiohttp|ib_async)(?:\..*)?$', stopBy: end } }]
 files: [src/**/*.py, scripts/**/*.py]
 ignores: [src/tier0_sota/live/scanner.py]
 ---
@@ -62,19 +62,19 @@ message: The scanner may only mount the Requests timeout adapter on official Alp
 files: [src/tier0_sota/live/scanner.py]
 rule:
   any:
-    - { kind: import_statement, regex: '\b(?:requests|httpx|aiohttp|ib_async)\b' }
+    - { kind: import_statement, regex: '\b(?:requests|httpx|httpx2|aiohttp|ib_async)\b' }
     - all:
-        - { kind: import_from_statement, regex: '^from\s+(?:requests|httpx|aiohttp|ib_async)\b' }
+        - { kind: import_from_statement, regex: '^from\s+(?:requests|httpx|httpx2|aiohttp|ib_async)\b' }
         - not:
             regex: '^from requests(?: import Response|\.adapters import HTTPAdapter|\.exceptions import RequestException, Timeout)$'
     - all:
         - { kind: call, regex: '(?:import_module|__import__)' }
-        - { has: { kind: string_content, regex: '^(?:requests|httpx|aiohttp|ib_async)(?:\..*)?$', stopBy: end } }
+        - { has: { kind: string_content, regex: '^(?:requests|httpx|httpx2|aiohttp|ib_async)(?:\..*)?$', stopBy: end } }
     - all:
         - kind: attribute
         - any:
             - { has: { field: attribute, regex: '^request$' } }
-            - regex: '(^|\.)(?:requests|httpx|aiohttp|_?session)\.(?:get|post|put|patch|delete|head|options)$'
+            - regex: '(^|\.)(?:requests|httpx|httpx2|aiohttp|_?session)\.(?:get|post|put|patch|delete|head|options)$'
     - all:
         - kind: attribute
         - { has: { field: attribute, regex: '^send$' } }
@@ -147,7 +147,7 @@ id: no-banned-exec-eval-literal
 language: python
 severity: error
 message: Dynamic exec()/eval() containing banned library, dynamic import, or live broker endpoint prohibited.
-rule: { all: [{ kind: call, regex: '(?:^|\.|["''])(?:exec|eval)(?:["'']\s*\]|["'']\s*\))?\s*\(' }, { has: { kind: string_content, regex: '(?i)(?:\b(?:import|from)\s+(?:[^\n;]*?\b)?(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|pybroker|fastapi|starlette|httpx|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh)\b|__import__\s*\(|import_module\s*\(|api\.alpaca\.markets|(?:PORT\s*=\s*|:\s*)(?:4001|7496|8798|8796)\b|\bpaper(?:_trading|_mode)?\s*=\s*(?:False|0)\b)', stopBy: end } }] }
+rule: { all: [{ kind: call, regex: '(?:^|\.|["''])(?:exec|eval)(?:["'']\s*\]|["'']\s*\))?\s*\(' }, { has: { kind: string_content, regex: '(?i)(?:\b(?:import|from)\s+(?:[^\n;]*?\b)?(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|pybroker|fastapi|starlette|httpx|httpx2|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh)\b|__import__\s*\(|import_module\s*\(|api\.alpaca\.markets|(?:PORT\s*=\s*|:\s*)(?:4001|7496|8798|8796)\b|\bpaper(?:_trading|_mode)?\s*=\s*(?:False|0)\b)', stopBy: end } }] }
 files: [src/**/*.py, scripts/**/*.py]
 ---
 id: no-aliased-exec-eval
@@ -196,12 +196,13 @@ files: [src/tier0_sota/**/*.py]
 id: no-llm-on-execution-hot-path
 language: python
 severity: error
-message: LLMs/agent SDKs/FastMCP must remain off the synchronous NautilusTrader v2 execution & Decimal risk hot path.
+message: LLMs/agent SDKs/DBOS/FastMCP must remain off the synchronous NautilusTrader v2 execution, live lane, & Decimal risk hot path.
 rule:
   any:
-    - { kind: import_statement, regex: '\b(?:anthropic|openai|litellm|langchain|langgraph|crewai|autogen|claude_agent_sdk|pydantic_ai|dspy|inspect_ai|mcp)\b' }
-    - { kind: import_from_statement, regex: '^from\s+(?:anthropic|openai|litellm|langchain|langgraph|crewai|autogen|claude_agent_sdk|pydantic_ai|dspy|inspect_ai|mcp)\b' }
-files: [src/tier0_sota/engine.py, src/tier0_sota/risk.py]
+    - { kind: import_statement, regex: '\b(?:anthropic|openai|litellm|langchain|langgraph|crewai|autogen|claude_agent_sdk|pydantic_ai|dspy|inspect_ai|dbos|mcp)\b' }
+    - { kind: import_from_statement, regex: '^from\s+(?:anthropic|openai|litellm|langchain|langgraph|crewai|autogen|claude_agent_sdk|pydantic_ai|dspy|inspect_ai|dbos|mcp)\b' }
+    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:anthropic|openai|litellm|langchain|langgraph|crewai|autogen|claude_agent_sdk|pydantic_ai|dspy|inspect_ai|dbos|mcp)(?:\..*)?$', stopBy: end } }]
+files: [src/tier0_sota/engine.py, src/tier0_sota/risk.py, src/tier0_sota/live/**/*.py]
 ---
 id: no-raw-http-socket-in-src
 language: python

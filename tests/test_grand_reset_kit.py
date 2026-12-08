@@ -253,6 +253,10 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         "${TIER0_DATA_ROOT:-${HOME}/sota-data}/live/manifests:/mnt/z/sota-data/live/manifests:ro"
         in services["telemetry-exporter"].get("volumes", [])
     )
+    telem_deps = services["telemetry-exporter"].get("depends_on", {})
+    assert isinstance(telem_deps, dict)
+    assert telem_deps.get("mlflow") == {"condition": "service_healthy"}
+    assert "loki" in telem_deps
 
     raw_text = compose_path.read_text(encoding="utf-8")
     assert "/mnt/z/sota-data" in raw_text
@@ -420,6 +424,22 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     otel_cfg = yaml.safe_load(
         (REPO_ROOT / "docker" / "otel-collector-config.yaml").read_text("utf-8")
     )
+    assert otel_cfg["receivers"]["otlp"]["protocols"]["http"]["include_metadata"] is True
+    assert otel_cfg["processors"]["batch/mlflow"]["metadata_keys"] == [
+        "x-mlflow-experiment-id",
+        "x-mlflow-run-id",
+    ]
+    mlflow_exp = otel_cfg["exporters"]["otlp_http/mlflow"]
+    assert mlflow_exp["traces_endpoint"] == "http://mlflow:5000/v1/traces"
+    assert mlflow_exp["tls"]["insecure"] is True
+    assert mlflow_exp["headers"]["x-mlflow-experiment-id"] == "0"
+    assert mlflow_exp["auth"]["authenticator"] == "headers_setter/mlflow"
+    assert "headers_setter/mlflow" in otel_cfg["extensions"]
+    assert "headers_setter/mlflow" in otel_cfg["service"]["extensions"]
+    traces_pipe = otel_cfg["service"]["pipelines"]["traces"]
+    assert traces_pipe["receivers"] == ["otlp"]
+    assert traces_pipe["processors"] == ["memory_limiter", "batch/mlflow"]
+    assert traces_pipe["exporters"] == ["otlp_http/mlflow"]
     logs_pipe = otel_cfg["service"]["pipelines"]["logs"]
     assert "filelog" in logs_pipe["receivers"] and "otlp" in logs_pipe["receivers"]
     assert "resource/filelog" in logs_pipe["processors"]

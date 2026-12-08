@@ -21,9 +21,10 @@ def test_dagster_definitions_schedule_and_risk_attestation() -> None:
     assert "compounding_reflection_job" in jobs_by_name
     assert "frontier_and_parity_job" in jobs_by_name
     assert "prewall_backtest_launchpad_job" in jobs_by_name
-    assert daily_compounding_reflection_schedule.default_status == DefaultScheduleStatus.RUNNING
-    assert daily_compounding_reflection_schedule.cron_schedule == "0 18 * * 1-5"
-    assert daily_frontier_and_parity_schedule.default_status == DefaultScheduleStatus.RUNNING
+    assert daily_compounding_reflection_schedule.default_status == DefaultScheduleStatus.STOPPED
+    assert daily_compounding_reflection_schedule.cron_schedule == "0 21 * * 1-5"
+    assert daily_compounding_reflection_schedule.execution_timezone == "America/New_York"
+    assert daily_frontier_and_parity_schedule.default_status == DefaultScheduleStatus.STOPPED
     assert daily_frontier_and_parity_schedule.cron_schedule == "0 6 * * *"
     assert daily_frontier_and_parity_schedule.execution_timezone == "America/New_York"
     frontier_job = jobs_by_name["frontier_and_parity_job"]
@@ -982,3 +983,93 @@ def test_paper_farm_performance_snapshot_sentinel590_companion_controls(
             assert out["raw_producer_witness_verified"] is False
             assert out["witness_status"] == "mismatch"
             assert out["content_sha256"] == orig_sha
+
+
+def test_item678_dagster_schedules_stopped_offline_default_and_reflection_fit_pit_cutoff(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 678: BOTH schedules default STOPPED, reflection defaults offline outside
+    18:00-20:30 ET, and reflection rejects post-2026-10-01 sealed holdout inputs fail-closed."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    import polars as pl
+    from scripts.run_compounding_reflection import (
+        _load_lake_prewall_cohort,
+        assert_reflection_fit_date,
+        assert_reflection_fit_frame,
+        generate_sota_closed_loop_v2_signals,
+    )
+
+    from tier0_sota.definitions import compounding_self_reflection_snapshot
+    from tier0_sota.discovery import BAR_DURATION_NS, FIT_END_ISO, PreWallViolationError
+
+    # 1. Both Dagster schedules default STOPPED and reflection cron sits outside 18:00-20:30 ET.
+    assert daily_compounding_reflection_schedule.default_status == DefaultScheduleStatus.STOPPED
+    assert daily_frontier_and_parity_schedule.default_status == DefaultScheduleStatus.STOPPED
+    minute_s, hour_s, *_ = str(daily_compounding_reflection_schedule.cron_schedule).split()
+    cron_minutes = int(hour_s) * 60 + int(minute_s)
+    assert not (18 * 60 <= cron_minutes <= 20 * 60 + 30), (
+        f"reflection cron {daily_compounding_reflection_schedule.cron_schedule!r} "
+        "falls inside 18:00-20:30 ET live trading exclusion window"
+    )
+
+    # 2. compounding_self_reflection_snapshot defaults to offline when env is unset.
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("TIER0_DAGSTER_ACTIVE_REFLECT", "1")
+    monkeypatch.delenv("TIER0_DAGSTER_OFFLINE", raising=False)
+    captured_kwargs: dict[str, object] = {}
+
+    def _fake_reflection(**kwargs: object) -> dict[str, object]:
+        captured_kwargs.update(kwargs)
+        return {
+            "schema_version": "tier0.compounding-self-reflection-manifest.v2",
+            "generated_at_utc": "2026-12-08T00:00:00+00:00",
+            "data_source": "offline_deterministic_fixture",
+            "optuna": {"best_profile": "core_24x5_compound", "best_value": 1.0},
+            "cross_leg_falsification": {},
+            "inspect": {"accuracy": 1.0},
+            "safety": {"risk_sha256_match": True},
+        }
+
+    monkeypatch.setattr(
+        "scripts.run_compounding_reflection.run_compounding_reflection",
+        _fake_reflection,
+    )
+    rep = compounding_self_reflection_snapshot()
+    assert isinstance(rep, dict)
+    assert captured_kwargs["offline"] is True
+    assert captured_kwargs["mode"] == "offline"
+
+    # 3. FIT PIT cutoff (2026-10-01) accepts <= 2026-10-01 and rejects Oct 2-15 holdout fail-closed.
+    assert assert_reflection_fit_date("2026-10-01").isoformat() == FIT_END_ISO
+    for holdout_day in ("2026-10-02", "2026-10-08", "2026-10-14", "2026-10-15"):
+        with pytest.raises(PreWallViolationError, match="2026-10-01"):
+            assert_reflection_fit_date(holdout_day)
+
+    holdout_t_ns = (
+        int(datetime(2026, 10, 2, 9, 30, tzinfo=ZoneInfo("America/New_York")).timestamp())
+        * 1_000_000_000
+    )
+    holdout_bars = pl.DataFrame(
+        {
+            "symbol": ["NVDA"] * 45,
+            "t_ns": [holdout_t_ns + i * BAR_DURATION_NS for i in range(45)],
+            "t_close_ns": [holdout_t_ns + (i + 1) * BAR_DURATION_NS for i in range(45)],
+            "o": [100.0] * 45,
+            "h": [101.0] * 45,
+            "l": [99.0] * 45,
+            "c": [100.5] * 45,
+            "v": [20_000.0] * 45,
+        }
+    )
+    with pytest.raises(PreWallViolationError, match="2026-10-01"):
+        assert_reflection_fit_frame(holdout_bars)
+    with pytest.raises(PreWallViolationError, match="2026-10-01"):
+        generate_sota_closed_loop_v2_signals(holdout_bars)
+
+    # Lake dir containing only Oct 2-15 holdout dates raises PreWallViolationError fail-closed.
+    fake_lake = tmp_path / "holdout-only-lake"
+    (fake_lake / "alpaca-sip" / "raw" / "bars-1min" / "2026-10-02").mkdir(parents=True)
+    with pytest.raises(PreWallViolationError, match="2026-10-01"):
+        _load_lake_prewall_cohort(fake_lake)

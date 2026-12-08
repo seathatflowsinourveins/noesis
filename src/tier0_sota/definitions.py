@@ -1300,13 +1300,14 @@ def compounding_self_reflection_snapshot() -> dict[str, object]:
     """Actively materialize the Dual-Flywheel compounding self-reflection manifest."""
     manifests_dir = _resolve_data_root() / "manifests"
     active = os.environ.get("TIER0_DAGSTER_ACTIVE_REFLECT", "1").strip() != "0"
-    offline_mode = os.environ.get("TIER0_DAGSTER_OFFLINE", "0").strip() == "1"
+    offline_mode = os.environ.get("TIER0_DAGSTER_OFFLINE", "1").strip() != "0"
 
     if active:
         from scripts.run_compounding_reflection import run_compounding_reflection
 
         payload = run_compounding_reflection(
             offline=offline_mode,
+            mode="offline" if offline_mode else "lake",
             manifest_dir=manifests_dir,
         )
     else:
@@ -1984,9 +1985,9 @@ prewall_backtest_launchpad_job = define_asset_job(
 daily_compounding_reflection_schedule = ScheduleDefinition(
     name="daily_compounding_reflection_schedule",
     job=compounding_reflection_job,
-    cron_schedule="0 18 * * 1-5",
+    cron_schedule="0 21 * * 1-5",
     execution_timezone="America/New_York",
-    default_status=DefaultScheduleStatus.RUNNING,
+    default_status=DefaultScheduleStatus.STOPPED,
 )
 
 daily_frontier_and_parity_schedule = ScheduleDefinition(
@@ -1994,7 +1995,7 @@ daily_frontier_and_parity_schedule = ScheduleDefinition(
     job=frontier_and_parity_job,
     cron_schedule="0 6 * * *",
     execution_timezone="America/New_York",
-    default_status=DefaultScheduleStatus.RUNNING,
+    default_status=DefaultScheduleStatus.STOPPED,
 )
 
 
