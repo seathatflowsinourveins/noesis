@@ -1424,11 +1424,15 @@ def refresh_accounts(
             lane_reconcile_err: str | None = None
             try:
                 if reconcile_deadline is not None:
-                    reconcile_fills(
+                    new_fills = reconcile_fills(
                         lane, shared_data, max_pages=2, deadline_mono=reconcile_deadline
                     )
                 else:
-                    reconcile_fills(lane, shared_data)
+                    new_fills = reconcile_fills(lane, shared_data)
+                if new_fills > 0 and lane.environment == "PAPER":
+                    from tier0_sota.live.execution import refresh_paper_tca_calibration_manifest
+
+                    refresh_paper_tca_calibration_manifest(lane.manifest_dir)
                 if reconcile_deadline is None or time.monotonic() < reconcile_deadline:
                     refresh_markouts(lane, shared_data)
             except (APIError, ValueError) as exc:
