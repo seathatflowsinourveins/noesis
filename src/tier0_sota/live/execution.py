@@ -1381,23 +1381,31 @@ def _cost_calibration_allows_runtime_entry(manifest_dir: Path, *, environment: s
 def _configure_execution_file_logging(log_path: Path) -> RotatingFileHandler:
     """Configure bounded 50MB x 5 rotating file logging for execution supervision.
 
-    Uses ``force=True`` so preconfigured root handlers cannot silently drop file logs.
+    Attaches directly to the root logger (replacing only any prior ``FileHandler`` targeting
+    the same resolved path) so preconfigured non-file handlers such as pytest ``caplog`` or
+    OTel exporters are preserved while file logs are never silently dropped.
     Note: stdlib ``RotatingFileHandler`` is the primary rotator; if host ``logrotate`` is
     configured on the same path, prefer ``copytruncate`` (or disable external rotation) so
     the open file descriptor stays valid across rotations.
     """
+    target_path = log_path.resolve()
+    root = logging.getLogger()
+    for existing in list(root.handlers):
+        if isinstance(existing, logging.FileHandler):
+            existing_base = getattr(existing, "baseFilename", None)
+            if isinstance(existing_base, str) and Path(existing_base).resolve() == target_path:
+                root.removeHandler(existing)
+                existing.close()
     handler = RotatingFileHandler(
         log_path,
         maxBytes=50 * 1024 * 1024,
         backupCount=5,
         encoding="utf-8",
     )
-    logging.basicConfig(
-        handlers=[handler],
-        level=logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
-        force=True,
-    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+    root.addHandler(handler)
+    if root.level == logging.NOTSET or root.level > logging.INFO:
+        root.setLevel(logging.INFO)
     return handler
 
 

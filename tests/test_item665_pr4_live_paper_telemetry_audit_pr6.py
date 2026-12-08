@@ -271,13 +271,19 @@ def test_observational_paper_gates_and_opposite_side_cooldown(tmp_path: Path) ->
 
 def test_execution_rotating_file_handler_and_c6_heartbeat_secs(tmp_path: Path) -> None:
     assert execution.STATUS_HEARTBEAT_SECS < 10.0
+    root = logging.getLogger()
+    saved_handlers = list(root.handlers)
+    saved_level = root.level
     handler = execution._configure_execution_file_logging(tmp_path / "paper_farm_execution.log")
     try:
         assert isinstance(handler, RotatingFileHandler)
         assert handler.maxBytes == 50 * 1024 * 1024
         assert handler.backupCount == 5
     finally:
+        root.removeHandler(handler)
         handler.close()
+        root.handlers = saved_handlers
+        root.setLevel(saved_level)
 
 
 def test_performance_anti_false_green_auto_shorts_and_prometheus_gauges(tmp_path: Path) -> None:
@@ -941,23 +947,51 @@ def test_p2_5_sync_broker_fills_early_breaks_pagination_on_existing_ids(tmp_path
     assert broker.order_calls == 1
 
 
-def test_p2_6_execution_file_logging_force_overrides_preconfigured_root(tmp_path: Path) -> None:
-    """Sentinel P2-6: _configure_execution_file_logging works even with preconfigured root."""
+def test_p2_6_execution_file_logging_force_overrides_preconfigured_root(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Sentinel P2-6: file handler attaches without clobbering caplog/non-file root handlers."""
     root = logging.getLogger()
     saved_handlers = list(root.handlers)
     saved_level = root.level
     log_path = tmp_path / "forced_exec.log"
+    sentinel_handler = logging.NullHandler()
     handler = None
+    handler2 = None
     try:
-        # Simulate preconfigured root handler (e.g., pytest/uvicorn).
-        root.handlers = [logging.NullHandler()]
+        # Preconfigured non-file handlers (pytest caplog + custom handler) must survive,
+        # and root level above INFO must be lowered to INFO so file logs are not dropped.
+        assert caplog.handler in root.handlers
+        root.addHandler(sentinel_handler)
+        root.setLevel(logging.WARNING)
         handler = execution._configure_execution_file_logging(log_path)
         assert handler in root.handlers
+        assert sentinel_handler in root.handlers
+        assert caplog.handler in root.handlers
+        assert root.level == logging.INFO
         logging.getLogger("tier0_sota.live.execution").info("p2_6_force_check_ok")
         handler.flush()
         assert "p2_6_force_check_ok" in log_path.read_text(encoding="utf-8")
+        assert "p2_6_force_check_ok" in caplog.text
+
+        # Reconfiguring the same resolved log path replaces only the prior FileHandler.
+        handler2 = execution._configure_execution_file_logging(log_path)
+        assert handler not in root.handlers
+        assert handler2 in root.handlers
+        assert sentinel_handler in root.handlers
+        assert caplog.handler in root.handlers
+        matching_file_handlers = [
+            h
+            for h in root.handlers
+            if isinstance(h, logging.FileHandler)
+            and Path(h.baseFilename).resolve() == log_path.resolve()
+        ]
+        assert matching_file_handlers == [handler2]
     finally:
-        if handler is not None:
-            handler.close()
+        for h in (handler, handler2):
+            if h is not None:
+                root.removeHandler(h)
+                h.close()
+        root.removeHandler(sentinel_handler)
         root.handlers = saved_handlers
         root.setLevel(saved_level)
