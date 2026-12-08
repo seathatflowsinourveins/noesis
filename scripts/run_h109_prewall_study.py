@@ -45,9 +45,13 @@ DEFAULT_LAKE_ROOT = Path("/mnt/z/sota-data/prewall-lake")
 DEFAULT_TCA_MANIFEST_PATH = Path("/mnt/z/sota-data/manifests/tca_calibration_manifest.json")
 DEFAULT_DOSSIER_PATH = Path("/mnt/z/sota-data/manifests/prewall_h109_falsification_dossier.json")
 DEFAULT_LEDGER_PATH = Path("/mnt/z/sota-data/manifests/prewall_trial_ledger.jsonl")
-DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "").strip() or "http://127.0.0.1:15000"
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-h109-falsification"
-DEFAULT_XERJ_URL = os.environ.get("XERJ_URL", "http://127.0.0.1:9200")
+DEFAULT_XERJ_URL = (
+    os.environ.get("XERJ_URL", "").strip()
+    or os.environ.get("TIER0_XERJ_URL", "").strip()
+    or "http://127.0.0.1:19200"
+)
 DEFAULT_XERJ_INDEX = "tier0-compounding-lessons"
 DEFAULT_XERJ_PREREG_DOC_ID = "tier0-h109-prereg-v1"
 DEFAULT_XERJ_RESULT_DOC_ID = "tier0-h109-falsification-v1"
@@ -1200,14 +1204,20 @@ def log_h109_to_mlflow(
 def push_h109_to_xerj(
     dossier: Mapping[str, Any],
     *,
-    xerj_url: str = DEFAULT_XERJ_URL,
+    xerj_url: str | None = None,
     index_name: str = DEFAULT_XERJ_INDEX,
     doc_id: str = DEFAULT_XERJ_RESULT_DOC_ID,
 ) -> dict[str, Any]:
-    """Push concise verified H109 falsification dossier summary to XERJ :9200 via stdlib HTTP."""
-    parsed = urlparse(xerj_url)
+    """Push concise verified H109 falsification dossier summary to XERJ via stdlib HTTP."""
+    resolved_xerj_url = (
+        (xerj_url or "").strip()
+        or os.environ.get("XERJ_URL", "").strip()
+        or os.environ.get("TIER0_XERJ_URL", "").strip()
+        or "http://127.0.0.1:19200"
+    )
+    parsed = urlparse(resolved_xerj_url)
     host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 9200
+    port = parsed.port or 19200
     ho = dossier["holdout_six_gate"]
     l1 = dossier["l1_queue_markout"]
     payload = {

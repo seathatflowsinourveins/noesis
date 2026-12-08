@@ -144,7 +144,6 @@ $CleanMcpServers = [ordered]@{
         command = "xerj"
         args    = @("mcp")
         env     = [ordered]@{
-            XERJ_URL              = "http://127.0.0.1:19200"
             XERJ_DISABLE_FEEDBACK = "true"
         }
     }
@@ -158,6 +157,12 @@ $CleanMcpServers = [ordered]@{
     }
     "edgartools" = $EdgarServerSpec
 }
+
+$XerjUrlVal = Get-PersistedEnvVar -Name "XERJ_URL"
+if ([string]::IsNullOrWhiteSpace($XerjUrlVal)) {
+    $XerjUrlVal = "http://127.0.0.1:19200"
+}
+$CleanMcpServers["xerj"]["env"]["XERJ_URL"] = $XerjUrlVal
 
 $ClaudeDir = Join-Path $HomeDir ".claude"
 $CodexDir = Join-Path $HomeDir ".codex"

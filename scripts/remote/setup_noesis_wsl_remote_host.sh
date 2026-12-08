@@ -32,6 +32,7 @@ ORCA_SERVE_PORT="6768"
 ORCA_TERMINAL_MEMORY_MAX_VALUE="${ORCA_TERMINAL_MEMORY_MAX:-16G}"
 ORCA_TERMINAL_MEMORY_SWAP_MAX_VALUE="${ORCA_TERMINAL_MEMORY_SWAP_MAX:-0}"
 ORCA_DISPLAY_VALUE="${ORCA_DISPLAY:-:0}"
+ORCA_XERJ_URL_VALUE="${NOESIS_WSL_XERJ_URL:-http://127.0.0.1:19200}"
 ORCA_AGENT_PERMISSION_DEFAULT="${NOESIS_ORCA_AGENT_PERMISSION_DEFAULT:-full-access}"
 TAILSCALE_HOST="${TIER0_TAILSCALE_HOST:-noesis.tailnet.example}"
 NOESIS_REPO_ROOT="${NOESIS_REPO_ROOT:-/mnt/z/noesis}"
@@ -605,7 +606,9 @@ write_orca_systemd_dropins() {
   ORCA_TERMINAL_MEMORY_MAX_VALUE="${ORCA_TERMINAL_MEMORY_MAX_VALUE:-16G}"
   ORCA_TERMINAL_MEMORY_SWAP_MAX_VALUE="${ORCA_TERMINAL_MEMORY_SWAP_MAX_VALUE:-0}"
   ORCA_DISPLAY_VALUE="${ORCA_DISPLAY_VALUE:-:0}"
-  run_as_target mkdir -p "$dropin_dir"
+  ORCA_XERJ_URL_VALUE="${ORCA_XERJ_URL_VALUE:-http://127.0.0.1:19200}"
+  local env_d_dir="${TARGET_HOME}/.config/environment.d"
+  run_as_target mkdir -p "$dropin_dir" "$env_d_dir"
   cat <<EOF | run_as_target tee "${dropin_dir}/05-orca-profile.conf" >/dev/null
 [Service]
 Environment=ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}
@@ -620,6 +623,17 @@ EOF
   cat <<EOF | run_as_target tee "${dropin_dir}/20-browser-provider.conf" >/dev/null
 [Service]
 Environment=DISPLAY=${ORCA_DISPLAY_VALUE}
+EOF
+
+  cat <<EOF | run_as_target tee "${dropin_dir}/25-xerj-endpoint.conf" >/dev/null
+[Service]
+Environment=XERJ_URL=${ORCA_XERJ_URL_VALUE}
+Environment=TIER0_XERJ_URL=${ORCA_XERJ_URL_VALUE}
+EOF
+
+  cat <<EOF | run_as_target tee "${env_d_dir}/50-tier0-wsl-endpoints.conf" >/dev/null
+XERJ_URL=${ORCA_XERJ_URL_VALUE}
+TIER0_XERJ_URL=${ORCA_XERJ_URL_VALUE}
 EOF
 }
 
@@ -2614,6 +2628,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
   orca_serve           = --port ${ORCA_SERVE_PORT} --bind 127.0.0.1 --pairing-address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT} --refuse-public
   cgroup_v2_limits     = ORCA_TERMINAL_MEMORY_MAX=${ORCA_TERMINAL_MEMORY_MAX_VALUE} ORCA_TERMINAL_MEMORY_SWAP_MAX=${ORCA_TERMINAL_MEMORY_SWAP_MAX_VALUE}
   browser_dropin       = 20-browser-provider.conf (Environment=DISPLAY=${ORCA_DISPLAY_VALUE})
+  xerj_dropin          = 25-xerj-endpoint.conf + 50-tier0-wsl-endpoints.conf (XERJ_URL=${ORCA_XERJ_URL_VALUE})
   workspaces_root      = ${WORKSPACES_ROOT} (native ext4 worktreeBasePath + settings.workspaceDir; legacy /mnt/z/workspaces drainable)
   orca_profile_db      = ${ORCA_PROFILE_DB} (exclusive O_CREAT|O_EXCL ${ORCA_LOCK_FILE} ownership across settings.workspaceDir & agentPermissionDefault convergence)
   agent_permission     = agentPermissionDefault=${ORCA_AGENT_PERMISSION_DEFAULT} (owner-approved WSL unattended-worker posture)

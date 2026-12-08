@@ -378,7 +378,6 @@
           "mcp"
         ],
         "environment": {
-          "XERJ_URL": "http://127.0.0.1:19200",
           "XERJ_DISABLE_FEEDBACK": "true"
         },
         "disabled": false

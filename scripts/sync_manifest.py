@@ -2185,6 +2185,12 @@ def _verify_mcp_config_parity(
     """Verify exact (command, args, env) parity across all 6 runtime MCP configs."""
     canonical_raw = root_mcp.get("mcpServers") or {}
     canonical = {name: _normalize_mcp_server_entry(spec) for name, spec in canonical_raw.items()}
+    xerj_entry = canonical.get("xerj")
+    if xerj_entry is not None and any(k == "XERJ_URL" for k, _ in xerj_entry[2]):
+        raise ValueError(
+            "Shared .mcp.json xerj entry must remain host-neutral (omit hardcoded XERJ_URL so "
+            "macOS resolves :9200 and WSL2 supplies :19200 via host env/systemd)"
+        )
     raw_by_config: list[tuple[str, dict[str, Any], bool]] = [
         (".mcp.json", canonical_raw, False),
         (".claude/settings.json", claude_cfg.get("mcpServers") or {}, False),
@@ -2267,6 +2273,17 @@ def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
             raise ValueError(
                 f".codex/config.toml [mcp_servers.{server_name}].disabled_tools omits {missing}"
             )
+    xerj_srv = mcp_servers.get("xerj")
+    xerj_env_vars = (
+        list(xerj_srv.get("env_vars", []))
+        if isinstance(xerj_srv, dict) and isinstance(xerj_srv.get("env_vars"), list)
+        else []
+    )
+    if "XERJ_URL" not in xerj_env_vars:
+        raise ValueError(
+            '.codex/config.toml [mcp_servers.xerj] must declare env_vars = ["XERJ_URL"] '
+            "for host-neutral Mac (:9200) / WSL2 (:19200) Xerj resolution"
+        )
 
 
 def _verify_runtime_worker_parity(
@@ -3002,9 +3019,9 @@ def build_llm_harness_manifest(
                 },
             },
             "tier3_shared_spine": {
-                "xerj_url": "http://127.0.0.1:9200/",
+                "xerj_url": "http://127.0.0.1:19200/",
                 "codebase_memory_mcp": "6/6",
-                "mlflow_url": "http://127.0.0.1:5000/",
+                "mlflow_url": "http://127.0.0.1:15000/",
                 "disk_z_manifests_dir": "Z:\\sota-data\\manifests",
                 "github_prs": "gh pr list",
             },

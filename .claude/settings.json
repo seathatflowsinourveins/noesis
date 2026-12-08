@@ -10,7 +10,6 @@
     "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
     "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "0",
     "CLAUDE_CODE_SUBAGENT_MODEL": "opus",
-    "XERJ_URL": "http://127.0.0.1:19200",
     "XERJ_DISABLE_FEEDBACK": "true",
     "MLFLOW_TRACKING_URI": "http://127.0.0.1:15000"
   },
@@ -27,7 +26,6 @@
         "mcp"
       ],
       "env": {
-        "XERJ_URL": "http://127.0.0.1:19200",
         "XERJ_DISABLE_FEEDBACK": "true"
       }
     },
