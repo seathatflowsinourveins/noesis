@@ -66,6 +66,7 @@ from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
+from tier0_sota.live import terminal_feed_store
 from tier0_sota.live.compounding_feedback import (
     CompoundingFeedbackPolicySnapshot,
     evaluate_symbol_feedback_gate,
@@ -6608,6 +6609,7 @@ class ExtremeMoverScanner:
                     continue
                 lt = _ga(snap, "latest_trade")
                 lq = _ga(snap, "latest_quote")
+                mb = _ga(snap, "minute_bar")
                 db = _ga(snap, "daily_bar")
                 pdb = _ga(snap, "previous_daily_bar")
                 px = _f(_ga(lt, "price"), 0.0) if lt is not None else 0.0
@@ -6629,12 +6631,42 @@ class ExtremeMoverScanner:
                     if mid > 0.0:
                         spread_bps = round(((ask - bid) / mid) * 10_000.0, 1)
 
+                def _iso_utc(raw_ts: Any) -> str | None:
+                    if isinstance(raw_ts, datetime):
+                        dt_utc = (
+                            raw_ts.replace(tzinfo=UTC)
+                            if raw_ts.tzinfo is None
+                            else raw_ts.astimezone(UTC)
+                        )
+                        return dt_utc.isoformat()
+                    if isinstance(raw_ts, str):
+                        text = raw_ts.strip()
+                        if not text:
+                            return None
+                        try:
+                            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                        except ValueError:
+                            return None
+                        if parsed.tzinfo is None:
+                            return None
+                        return parsed.astimezone(UTC).isoformat()
+                    return None
+
+                lt_ts_utc = _iso_utc(_ga(lt, "timestamp") if lt is not None else None)
+                lq_ts_utc = _iso_utc(_ga(lq, "timestamp") if lq is not None else None)
+                mb_ts_utc = _iso_utc(_ga(mb, "timestamp") if mb is not None else None)
+                db_ts_utc = _iso_utc(_ga(db, "timestamp") if db is not None else None)
                 pdb_ts = _ga(pdb, "timestamp") if pdb is not None else None
+                pdb_ts_utc = _iso_utc(pdb_ts)
                 pdb_day: str | None = None
                 if isinstance(pdb_ts, datetime):
                     pdb_day = pdb_ts.astimezone(_NY_TZ).date().isoformat()
                 elif isinstance(pdb_ts, date):
                     pdb_day = pdb_ts.isoformat()
+                elif pdb_ts_utc is not None:
+                    pdb_day = (
+                        datetime.fromisoformat(pdb_ts_utc).astimezone(_NY_TZ).date().isoformat()
+                    )
 
                 split_adjusted = False
                 split_factor = 1.0
@@ -6719,6 +6751,12 @@ class ExtremeMoverScanner:
                     "tv_ex": universe[sym],
                     "is_qual": is_qual,
                     "is_large_cap_liquid": is_large_cap_liquid,
+                    "latest_trade_timestamp_utc": lt_ts_utc,
+                    "latest_quote_timestamp_utc": lq_ts_utc,
+                    "minute_bar_timestamp_utc": mb_ts_utc,
+                    "daily_bar_timestamp_utc": db_ts_utc,
+                    "pdb_timestamp_utc": pdb_ts_utc,
+                    "pdb_session_date": pdb_day,
                 }
 
         adv20_map = self._load_or_fetch_adv20(sorted(adv_targets), now_utc, feed)
@@ -6811,6 +6849,13 @@ class ExtremeMoverScanner:
                 "intra_open_pct": (
                     round(float(intra_open_pct), 2) if intra_open_pct is not None else None
                 ),
+                "latest_trade_timestamp_utc": rec.get("latest_trade_timestamp_utc"),
+                "latest_quote_timestamp_utc": rec.get("latest_quote_timestamp_utc"),
+                "minute_bar_timestamp_utc": rec.get("minute_bar_timestamp_utc"),
+                "daily_bar_timestamp_utc": rec.get("daily_bar_timestamp_utc"),
+                "pdb_timestamp_utc": rec.get("pdb_timestamp_utc"),
+                "pdb_session_date": rec.get("pdb_session_date"),
+                "prior_close_fallback_used": False,
             }
             if split_adjusted:
                 split_adjusted_count += 1
@@ -8577,14 +8622,29 @@ class ExtremeMoverScanner:
         if grand_ranking_out_path is None and output_path is not None:
             grand_ranking_out_path = output_path.parent / DEFAULT_GRAND_MARKET_RANKING_FILENAME
         ranking_started = time.monotonic()
+        combined_ranking_candidates = [
+            *entries,
+            *early_stage_top,
+            *full_market_top,
+            *first_hint_movers,
+            *unusual_vol_anomalies,
+        ]
+        slot_manifest_dir = (
+            output_path.parent
+            if output_path is not None
+            else (grand_ranking_out_path.parent if grand_ranking_out_path is not None else None)
+        )
+        terminal_feed_store.attach_attributable_mtf_bar_slots(
+            combined_ranking_candidates,
+            snap_meta=sweep_snap_meta,
+            bars_map=bars_map,
+            scan_id=build_scan_id(now.isoformat(), scan_code_digest),
+            as_of_utc=now.isoformat(),
+            manifest_dir=slot_manifest_dir,
+            feed_snapshot={} if slot_manifest_dir is None else None,
+        )
         grand_market_ranking = build_grand_market_ranking(
-            [
-                *entries,
-                *early_stage_top,
-                *full_market_top,
-                *first_hint_movers,
-                *unusual_vol_anomalies,
-            ],
+            combined_ranking_candidates,
             snap_meta=sweep_snap_meta,
             bars_map=bars_map,
             historical_edge_by_symbol=hist_edge_by_sym,
