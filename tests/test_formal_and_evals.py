@@ -488,6 +488,8 @@ def test_skfolio_clarabel_portfolio_optimization_and_causal_ml_discovery(tmp_pat
     from tier0_sota.discovery import (
         BAR_DURATION_NS,
         DISCOVERY_WALL_UTC_NS,
+        FIT_END_CLOSE_UTC_NS,
+        FIT_END_ISO,
         PreWallViolationError,
         fit_causal_gbdt_ranker_with_shap,
         load_causal_fred_vintages,
@@ -603,12 +605,12 @@ def test_skfolio_clarabel_portfolio_optimization_and_causal_ml_discovery(tmp_pat
         )
 
     no_l1_lake = tmp_path / "bars_without_l1"
-    bar_dir = no_l1_lake / "alpaca-sip" / "raw" / "bars-1min" / "2026-10-15"
+    bar_dir = no_l1_lake / "alpaca-sip" / "raw" / "bars-1min" / FIT_END_ISO
     bar_dir.mkdir(parents=True, exist_ok=True)
     pl.DataFrame(
         {
             "symbol": ["SMCI"] * 220,
-            "t_ns": [DISCOVERY_WALL_UTC_NS - (230 - i) * BAR_DURATION_NS for i in range(220)],
+            "t_ns": [FIT_END_CLOSE_UTC_NS - (230 - i) * BAR_DURATION_NS for i in range(220)],
             "o": [40.0] * 220,
             "h": [40.1] * 220,
             "l": [39.9] * 220,
