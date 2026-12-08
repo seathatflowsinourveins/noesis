@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -432,28 +433,29 @@ def test_merit_forward_audit_freeze_utc_and_legacy_h109_dossier_rejected() -> No
 
 
 def test_compute_symbol_min_trailing_pct_never_tightens_below_non_noise_floor() -> None:
-    """Release Ops 484 Option B: calibrated floor cannot tighten below dynamic non-noise floor."""
-    # Default (enforce_non_noise_floor=False) preserves explicit calibrated floor cleanly.
-    default_cal = paper_farm.compute_symbol_min_trailing_pct(
-        price=Decimal("100.00"),
-        natr_pct=Decimal("0.03"),
-        session="RTH",
-        spread_bps=Decimal("5"),
-        calibrated_min_trailing_pct=Decimal("0.00175"),
-    )
-    assert default_cal == Decimal("0.001750")
-
-    # NATR=3% -> non_noise_min_trail_pct = 0.009; enforce_non_noise_floor=True must NOT tighten.
+    """Release Ops 484 Option B: default enforces non-noise floor; opt-out preserves raw value."""
+    # Default (enforce_non_noise_floor=True): NATR=3% -> non_noise_min_trail_pct = 0.009;
+    # calibrated 0.00175 MUST NOT tighten below the dynamic non-noise floor in production.
     result = paper_farm.compute_symbol_min_trailing_pct(
         price=Decimal("100.00"),
         natr_pct=Decimal("0.03"),
         session="RTH",
         spread_bps=Decimal("5"),
         calibrated_min_trailing_pct=Decimal("0.00175"),
-        enforce_non_noise_floor=True,
     )
     assert result >= Decimal("0.009")
     assert result <= risk.MAX_STOP_LOSS_PCT
+
+    # Explicit opt-out (enforce_non_noise_floor=False) preserves raw calibrated floor cleanly.
+    raw_cal = paper_farm.compute_symbol_min_trailing_pct(
+        price=Decimal("100.00"),
+        natr_pct=Decimal("0.03"),
+        session="RTH",
+        spread_bps=Decimal("5"),
+        calibrated_min_trailing_pct=Decimal("0.00175"),
+        enforce_non_noise_floor=False,
+    )
+    assert raw_cal == Decimal("0.001750")
 
     # Wider calibrated floor above non-noise still takes effect (bounded by cap <= 2.00%).
     wider = paper_farm.compute_symbol_min_trailing_pct(
@@ -462,7 +464,6 @@ def test_compute_symbol_min_trailing_pct_never_tightens_below_non_noise_floor() 
         session="RTH",
         spread_bps=Decimal("5"),
         calibrated_min_trailing_pct=Decimal("0.014"),
-        enforce_non_noise_floor=True,
     )
     assert wider == Decimal("0.014000")
 
@@ -473,7 +474,6 @@ def test_compute_symbol_min_trailing_pct_never_tightens_below_non_noise_floor() 
         session="RTH",
         spread_bps=Decimal("5"),
         calibrated_min_trailing_pct=Decimal("0.05"),
-        enforce_non_noise_floor=True,
     )
     assert capped <= risk.MAX_STOP_LOSS_PCT
 
@@ -680,3 +680,284 @@ def test_addendum_4b_idle_lane_reconcile_stamps_last_reconcile_ok_utc(tmp_path: 
         "activity_cursor_stalled_" in b for b in manifest["paper_live_deployed_blockers"]
     )
     assert manifest["paper_live_deployed"] is True
+
+
+def test_p1_3_manifest_observer_never_masks_k2_drawdown_or_trusts_observer_docs(
+    tmp_path: Path,
+) -> None:
+    """Sentinel P1-3: observer rejects self-written lane docs and preserves real -3% K2 drawdown."""
+    now = datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+
+    class _DrawdownBroker:
+        def __init__(self, acct_id: str, equity: str, last_equity: str) -> None:
+            self.acct_id = acct_id
+            self.equity = equity
+            self.last_equity = last_equity
+            self.get_account_calls = 0
+
+        def get_account(self) -> SimpleNamespace:
+            self.get_account_calls += 1
+            return SimpleNamespace(
+                id=self.acct_id,
+                status="ACTIVE",
+                trading_blocked=False,
+                account_blocked=False,
+                trade_suspended_by_user=False,
+                equity=self.equity,
+                last_equity=self.last_equity,
+                buying_power=self.equity,
+                regt_buying_power=self.equity,
+                daytrading_buying_power=self.equity,
+                cash=self.equity,
+                multiplier="1",
+                pattern_day_trader=False,
+            )
+
+        def get_all_positions(self) -> list[Any]:
+            return []
+
+        def get_orders(self, _req: Any = None) -> list[Any]:
+            return []
+
+        def get(self, _path: str, _params: dict[str, Any]) -> list[Any]:
+            return []
+
+    brokers = {
+        "ALPACA_PA1": _DrawdownBroker("11111111-1111-1111-1111-111111111111", "97000", "100000"),
+        "ALPACA_PA2": _DrawdownBroker("22222222-2222-2222-2222-222222222222", "100000", "100000"),
+        "ALPACA_PA3": _DrawdownBroker("33333333-3333-3333-3333-333333333333", "100000", "100000"),
+    }
+    farm = paper_farm.PaperFarmCoordinator(tmp_path, alpaca_clients=brokers)
+
+    # Case 1: Stale observer-written lane doc ($123,456) + fresh execution status WITHOUT
+    # supervisor broker snapshots MUST fail closed to live broker get_account().
+    for acct in paper_farm.ALPACA_LANE_PROFILES:
+        (tmp_path / f"{acct.lower()}_live_automation_status.json").write_text(
+            json.dumps(
+                {
+                    "account": acct,
+                    "generated_at_utc": (now - timedelta(days=3)).isoformat(),
+                    "equity": 123456.0,
+                    "daily_drawdown_pct": 0.0,
+                    "breaker_tripped": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+    (tmp_path / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "status": "SUPERVISING",
+                "generated_at_utc": (now - timedelta(seconds=10)).isoformat(),
+                "active_positions": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    runner.refresh_accounts(
+        farm,
+        now,
+        "RTH",
+        publish=True,
+        data_client=SimpleNamespace(),
+        prefer_execution_status=True,
+    )
+    assert brokers["ALPACA_PA1"].get_account_calls == 1
+    pa1_doc = json.loads((tmp_path / "alpaca_pa1_live_automation_status.json").read_text())
+    assert pa1_doc["equity"] == pytest.approx(97000.0)
+    assert pa1_doc["daily_drawdown_pct"] == pytest.approx(0.03)
+    assert pa1_doc["breaker_tripped"] is True
+
+    # Case 2: Fresh supervisor snapshot with real equity & last_equity hydrates with 0 broker
+    # calls AND preserves exact -3% drawdown and K2 breaker trip (even on a fresh DB, NB-6).
+    fresh_dir = tmp_path / "fresh_supervisor"
+    fresh_dir.mkdir(parents=True, exist_ok=True)
+    fresh_brokers = {
+        "ALPACA_PA1": _DrawdownBroker("11111111-1111-1111-1111-111111111111", "97000", "100000"),
+        "ALPACA_PA2": _DrawdownBroker("22222222-2222-2222-2222-222222222222", "100000", "100000"),
+        "ALPACA_PA3": _DrawdownBroker("33333333-3333-3333-3333-333333333333", "100000", "100000"),
+    }
+    fresh_farm = paper_farm.PaperFarmCoordinator(fresh_dir, alpaca_clients=fresh_brokers)
+    (fresh_dir / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "status": "SUPERVISING",
+                "generated_at_utc": (now - timedelta(seconds=5)).isoformat(),
+                "active_positions": [],
+                "account_equity_snapshots": {
+                    "ALPACA_PA1": {
+                        "equity": "97000",
+                        "last_equity": "100000",
+                        "synced_at_utc": (now - timedelta(seconds=10)).isoformat(),
+                        "source": "execution_supervisor_broker_refresh",
+                    },
+                    "ALPACA_PA2": {
+                        "equity": "100000",
+                        "last_equity": "100000",
+                        "synced_at_utc": (now - timedelta(seconds=10)).isoformat(),
+                        "source": "execution_supervisor_broker_refresh",
+                    },
+                    "ALPACA_PA3": {
+                        "equity": "100000",
+                        "last_equity": "100000",
+                        "synced_at_utc": (now - timedelta(seconds=10)).isoformat(),
+                        "source": "execution_supervisor_broker_refresh",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    runner.refresh_accounts(
+        fresh_farm,
+        now,
+        "RTH",
+        publish=True,
+        data_client=SimpleNamespace(),
+        prefer_execution_status=True,
+    )
+    assert fresh_brokers["ALPACA_PA1"].get_account_calls == 0
+    fresh_pa1_doc = json.loads((fresh_dir / "alpaca_pa1_live_automation_status.json").read_text())
+    assert fresh_pa1_doc["equity"] == pytest.approx(97000.0)
+    assert fresh_pa1_doc["daily_drawdown_pct"] == pytest.approx(0.03)
+    assert fresh_pa1_doc["breaker_tripped"] is True
+
+    # Case 3: Stale synced_at_utc (> 90s) inside fresh execution status fails closed to broker.
+    (fresh_dir / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "status": "SUPERVISING",
+                "generated_at_utc": (now - timedelta(seconds=5)).isoformat(),
+                "active_positions": [],
+                "account_equity_snapshots": {
+                    acct: {
+                        "equity": "100000",
+                        "last_equity": "100000",
+                        "synced_at_utc": (now - timedelta(seconds=120)).isoformat(),
+                        "source": "execution_supervisor_broker_refresh",
+                    }
+                    for acct in paper_farm.ALPACA_LANE_PROFILES
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    runner.refresh_accounts(
+        fresh_farm,
+        now,
+        "RTH",
+        publish=True,
+        data_client=SimpleNamespace(),
+        prefer_execution_status=True,
+    )
+    assert fresh_brokers["ALPACA_PA1"].get_account_calls == 1
+
+
+def test_p1_2_scaled_exit_headroom_preserves_1000_rpm_and_scales_200_20_rpm() -> None:
+    """Sentinel P1-2: headroom thresholds scale cleanly for 200/20 RPM while keeping 1000/100."""
+    rb_1000 = risk.ProtectiveExitRateBudget(1000, Decimal("0.10"))
+    rb_200 = risk.ProtectiveExitRateBudget(200, Decimal("0.10"))
+
+    assert (
+        execution._scaled_exit_headroom_slots(
+            rb_1000, execution._SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS, min_slots=3
+        )
+        == 10
+    )
+    assert (
+        execution._scaled_exit_headroom_slots(
+            rb_1000, execution._BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=2
+        )
+        == 6
+    )
+    assert (
+        execution._scaled_exit_headroom_slots(
+            rb_200, execution._SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS, min_slots=3
+        )
+        == 3
+    )
+    assert (
+        execution._scaled_exit_headroom_slots(
+            rb_200, execution._BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=2
+        )
+        == 2
+    )
+
+
+def test_p2_5_sync_broker_fills_early_breaks_pagination_on_existing_ids(tmp_path: Path) -> None:
+    """Sentinel P2-5: closed-order pagination breaks early once existing_ids are hit."""
+    base_ts = datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    orders_all = [
+        SimpleNamespace(
+            id=f"ord-{idx:03d}",
+            client_order_id=f"cid-{idx:03d}",
+            symbol="NVDA",
+            side="buy",
+            status="filled",
+            filled_qty="1",
+            filled_avg_price="100.00",
+            submitted_at=base_ts - timedelta(seconds=idx),
+            filled_at=base_ts - timedelta(seconds=idx),
+        )
+        for idx in range(10)
+    ]
+
+    class _PagedBroker:
+        def __init__(self) -> None:
+            self.order_calls = 0
+
+        def get_account(self) -> SimpleNamespace:
+            return SimpleNamespace(equity="100000", last_equity="100000")
+
+        def get_all_positions(self) -> list[Any]:
+            return []
+
+        def get_orders(self, req: Any = None) -> list[Any]:
+            self.order_calls += 1
+            lim = int(getattr(req, "limit", 2) or 2)
+            until = getattr(req, "until", None)
+            rows = [o for o in orders_all if until is None or o.submitted_at <= until]
+            return rows[:lim]
+
+    broker = _PagedBroker()
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    # First sync walks pages to record all 10 orders (5 pages of 2 + final empty page).
+    rep1 = lane.sync_broker_fills_and_status(limit=2, publish_status=False)
+    assert rep1["newly_recorded_tca_fills"] == 10
+    assert broker.order_calls >= 5
+
+    # Second sync hits already-recorded existing_ids on page 1 and breaks immediately!
+    broker.order_calls = 0
+    rep2 = lane.sync_broker_fills_and_status(limit=2, publish_status=False)
+    assert rep2["newly_recorded_tca_fills"] == 0
+    assert broker.order_calls == 1
+
+
+def test_p2_6_execution_file_logging_force_overrides_preconfigured_root(tmp_path: Path) -> None:
+    """Sentinel P2-6: _configure_execution_file_logging works even with preconfigured root."""
+    root = logging.getLogger()
+    saved_handlers = list(root.handlers)
+    saved_level = root.level
+    log_path = tmp_path / "forced_exec.log"
+    handler = None
+    try:
+        # Simulate preconfigured root handler (e.g., pytest/uvicorn).
+        root.handlers = [logging.NullHandler()]
+        handler = execution._configure_execution_file_logging(log_path)
+        assert handler in root.handlers
+        logging.getLogger("tier0_sota.live.execution").info("p2_6_force_check_ok")
+        handler.flush()
+        assert "p2_6_force_check_ok" in log_path.read_text(encoding="utf-8")
+    finally:
+        if handler is not None:
+            handler.close()
+        root.handlers = saved_handlers
+        root.setLevel(saved_level)

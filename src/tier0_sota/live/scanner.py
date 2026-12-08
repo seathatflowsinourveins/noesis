@@ -832,9 +832,8 @@ class AlgoTraderPlusBudgeter:
     ) -> None:
         """Update quota & 429 reset epoch from Alpaca Market Data X-RateLimit-* response headers.
 
-        Strictly ignores responses from Alpaca trading hosts (e.g. ``paper-api.alpaca.markets``
-        at 200 rpm) so a trading rate-limit header never overwrites the 10,000 rpm market-data
-        budgeter.
+        Strictly ignores responses from Alpaca trading hosts (paper/live trading APIs at 200 rpm)
+        so a trading rate-limit header never overwrites the 10,000 rpm market-data budgeter.
         """
         if _is_alpaca_trading_url(url):
             return

@@ -2767,7 +2767,7 @@ def compute_symbol_min_trailing_pct(
     side: rk.Side = "LONG",
     archetype: str = "EARLY_EP_MOMENTUM_BURST",
     venue_profile: str = "ALPACA_PAPER_1000",
-    enforce_non_noise_floor: bool = False,
+    enforce_non_noise_floor: bool = True,
 ) -> Decimal:
     """Compute exact per-symbol non-noise trailing floor via engine SSOT (<= risk.py 2.00%)."""
     px_d = _to_finite_decimal(price, "price")
@@ -5031,6 +5031,8 @@ class AlpacaPaperLane:
     # Epoch seconds at which ``start_equity`` was last read from the broker account. A live lane
     # holds every entry while this is None: the dataclass default equity is a placeholder.
     equity_verified_at: float | None = None
+    broker_last_equity: Decimal | None = None
+    broker_equity_synced_at_utc: str | None = None
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
     # Advance before dispatch: a lost or rejected reply also invalidates an earlier snapshot.
     broker_mutation_attempts: int = field(default=0, init=False, repr=False, compare=False)
@@ -6462,12 +6464,15 @@ class AlpacaPaperLane:
         last_equity = Decimal(str(getattr(acct_obj, "last_equity", equity) or equity))
         live_equity = float(equity)
         if last_equity > 0:
+            self.broker_last_equity = last_equity
+            self.broker_equity_synced_at_utc = datetime.now(UTC).isoformat()
             now_et = datetime.now(_NY_TZ)
             held = self.breaker.tripped and self._breaker_day_et in (None, now_et.date())
             self._refresh_readonly_daily_fuse(now_et, equity, last_equity)
             self.breaker.tripped |= held
 
         positions = list(self.trading_client.get_all_positions() or ())
+        existing_ids = self._existing_tca_order_ids()
         closed_orders: list[Any] = []
         seen_closed_ids: set[str] = set()
         page_limit = max(1, min(500, int(limit)))
@@ -6484,9 +6489,12 @@ class AlpacaPaperLane:
             if not page:
                 break
             added_this_page = 0
+            hit_existing_id = False
             oldest_ts: datetime | None = None
             for ord_obj in page:
                 oid = str(getattr(ord_obj, "id", "") or "").strip()
+                if oid and oid in existing_ids:
+                    hit_existing_id = True
                 if oid and oid in seen_closed_ids:
                     continue
                 if oid:
@@ -6504,13 +6512,17 @@ class AlpacaPaperLane:
                     )
                     if oldest_ts is None or ord_utc < oldest_ts:
                         oldest_ts = ord_utc
-            if len(page) < page_limit or added_this_page == 0 or oldest_ts is None:
+            if (
+                hit_existing_id
+                or len(page) < page_limit
+                or added_this_page == 0
+                or oldest_ts is None
+            ):
                 break
             next_until = oldest_ts - timedelta(microseconds=1)
             if until_cursor is not None and next_until >= until_cursor:
                 break
             until_cursor = next_until
-        existing_ids = self._existing_tca_order_ids()
 
         filled_orders = [
             o

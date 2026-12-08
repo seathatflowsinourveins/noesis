@@ -1024,6 +1024,7 @@ def test_threshold_defaults_are_the_owner_literals() -> None:
     assert defaults.short_min_live_confirmed_round_trips == 10
     assert defaults.demotion_cooloff_sessions == 5
     assert defaults.forward_audit_freeze_utc == merit.DEFAULT_FORWARD_AUDIT_FREEZE_UTC
+    assert merit.DEFAULT_FORWARD_AUDIT_FREEZE_UTC == "2026-12-08T14:30:00+00:00"
     assert len(LivePromotionThresholds.model_fields) == 11
     # Frozen, closed to unknown names, and not satisfied by a bool, a NaN or text.
     with pytest.raises(ValidationError):
@@ -1063,7 +1064,7 @@ def test_threshold_defaults_are_the_owner_literals() -> None:
 
 def test_live_promotion_merit_per_leg_and_decay(tmp_path: Path) -> None:
     # Owner defaults: 200 round trips over 20+ sessions, 30 supervised exits, 10 live shorts.
-    # Anchor 22+ sessions after DEFAULT_FORWARD_AUDIT_FREEZE_UTC (2026-12-08T12:00:00Z).
+    # Anchor 22+ sessions after DEFAULT_FORWARD_AUDIT_FREEZE_UTC (2026-12-08T14:30:00Z).
     now_post = datetime(2027, 2, 16, 15, 0, tzinfo=UTC)
     plan = _base_plan(count=200, sessions=22, supervised=30, live_shorts=10, before=now_post)
     passing = _compute(tmp_path / "pass", plan, now=now_post, thresholds=None)

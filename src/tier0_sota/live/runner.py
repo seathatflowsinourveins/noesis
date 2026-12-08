@@ -1183,7 +1183,13 @@ def _try_refresh_accounts_from_execution_manifests(
     data_client: Any,
     reconcile_deadline: float | None,
 ) -> dict[str, dict[str, Any]] | None:
-    """Hydrate lane observation state from fresh execution manifests without broker REST calls."""
+    """Hydrate lane observation state from fresh supervisor broker snapshots only.
+
+    Fail-closed against self-referential observer loops (Sentinel P1-3): NEVER reads
+    observer-written ``{acct}_live_automation_status.json`` files, requires both fresh
+    execution-supervisor ``equity`` and ``last_equity`` per lane (<= 90s TTL), and falls
+    back to broker ``get_account()`` whenever absent or stale so K2 drawdown is exact.
+    """
     exec_doc = _read_json_dict(farm.manifest_dir / "paper_farm_execution_status.json")
     if exec_doc.get("status") not in {"SUPERVISING", "ORDER_ACKNOWLEDGED"}:
         return None
@@ -1200,13 +1206,33 @@ def _try_refresh_accounts_from_execution_manifests(
     if not (-5.0 <= age_s < 90.0):
         return None
 
-    lane_statuses: dict[str, dict[str, Any]] = {}
-    for acct, _lane in farm.lanes.items():
-        status_path = farm.manifest_dir / f"{acct.lower()}_live_automation_status.json"
-        doc = _read_json_dict(status_path)
-        if not doc or _positive_decimal(doc.get("equity")) is None:
+    raw_snaps = exec_doc.get("account_equity_snapshots")
+    if not isinstance(raw_snaps, dict):
+        return None
+    lane_snaps: dict[str, tuple[Decimal, Decimal, datetime]] = {}
+    for acct in farm.lanes:
+        snap = raw_snaps.get(acct)
+        if not isinstance(snap, dict):
             return None
-        lane_statuses[acct] = doc
+        if snap.get("source") != "execution_supervisor_broker_refresh":
+            return None
+        raw_synced = snap.get("synced_at_utc")
+        if not isinstance(raw_synced, str) or not raw_synced.strip():
+            return None
+        try:
+            synced_dt = datetime.fromisoformat(raw_synced.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if synced_dt.tzinfo is None:
+            synced_dt = synced_dt.replace(tzinfo=UTC)
+        synced_age_s = (now - synced_dt).total_seconds()
+        if not (-5.0 <= synced_age_s < 90.0):
+            return None
+        equity = _positive_decimal(snap.get("equity"))
+        last_equity = _positive_decimal(snap.get("last_equity"))
+        if equity is None or last_equity is None:
+            return None
+        lane_snaps[acct] = (equity, last_equity, synced_dt)
 
     active_by_acct: dict[str, dict[str, Any]] = {acct: {} for acct in farm.lanes}
     owners: dict[str, str] = {}
@@ -1224,13 +1250,16 @@ def _try_refresh_accounts_from_execution_manifests(
     now_et = now.astimezone(NY)
     shared_data = data_client
     for acct, lane in farm.lanes.items():
-        doc = lane_statuses[acct]
-        equity = _positive_decimal(doc.get("equity"))
-        if equity is not None:
-            lane.start_equity = equity
-        lane._refresh_readonly_daily_fuse(now_et, equity, equity)
-        lane.equity_verified_at = now.timestamp()
+        equity, last_equity, synced_dt = lane_snaps[acct]
+        lane.start_equity = equity
+        lane.broker_last_equity = last_equity
+        lane.broker_equity_synced_at_utc = synced_dt.astimezone(UTC).isoformat()
+        lane._refresh_readonly_daily_fuse(now_et, equity, last_equity)
+        lane.equity_verified_at = synced_dt.timestamp()
         if publish:
+            with open_bounded_duckdb(lane.duckdb_path) as conn:
+                ensure_tca_table(conn)
+                ensure_wire_table(conn)
             if shared_data is None:
                 shared_data = ExtremeMoverScanner.from_env(lane.account).data_client
             lane_reconcile_clean = True
@@ -1257,7 +1286,7 @@ def _try_refresh_accounts_from_execution_manifests(
                     exc,
                 )
             lane.write_status(
-                equity=float(equity) if equity is not None else None,
+                equity=float(equity),
                 session=session,
                 open_positions_count=len(active_by_acct[acct]),
                 observation=True,
@@ -1362,6 +1391,10 @@ def refresh_accounts(
         yesterday = _positive_decimal(account.last_equity)
         if equity is not None:
             lane.start_equity = equity
+        if yesterday is not None:
+            lane.broker_last_equity = yesterday
+        if equity is not None and yesterday is not None:
+            lane.broker_equity_synced_at_utc = now.astimezone(UTC).isoformat()
         if record_fuse:
             with open_bounded_duckdb(lane.duckdb_path) as conn:
                 ensure_tca_table(conn)

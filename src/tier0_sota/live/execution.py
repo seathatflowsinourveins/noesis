@@ -1379,7 +1379,13 @@ def _cost_calibration_allows_runtime_entry(manifest_dir: Path, *, environment: s
 
 
 def _configure_execution_file_logging(log_path: Path) -> RotatingFileHandler:
-    """Configure bounded 50MB x 5 rotating file logging for execution supervision."""
+    """Configure bounded 50MB x 5 rotating file logging for execution supervision.
+
+    Uses ``force=True`` so preconfigured root handlers cannot silently drop file logs.
+    Note: stdlib ``RotatingFileHandler`` is the primary rotator; if host ``logrotate`` is
+    configured on the same path, prefer ``copytruncate`` (or disable external rotation) so
+    the open file descriptor stays valid across rotations.
+    """
     handler = RotatingFileHandler(
         log_path,
         maxBytes=50 * 1024 * 1024,
@@ -1390,6 +1396,7 @@ def _configure_execution_file_logging(log_path: Path) -> RotatingFileHandler:
         handlers=[handler],
         level=logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
+        force=True,
     )
     return handler
 
@@ -1440,6 +1447,28 @@ _FALLBACK_FILL_UNCONFIRMED_MAX_RETRIES = 2
 _FALLBACK_FILL_MAX_UNRESOLVED_READS_PER_GUARD = 6
 _SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS = 10
 _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS = 6
+
+
+def _scaled_exit_headroom_slots(
+    rate_budget: Any,
+    base_slots: int,
+    *,
+    min_slots: int = 2,
+) -> int:
+    """Scale speculative exit-headroom floor relative to lane ``exit_reserve_rpm``.
+
+    At 1000 RPM (``exit_reserve_rpm == 100``), preserves the exact baseline thresholds
+    (10 / 6). At 200 RPM (``exit_reserve_rpm == 20``), scales down proportionally with a
+    hard protective floor so speculative probes cannot starve genuine protective exits
+    (R11 F5) while keeping final cancel+flatten exit slots reserved.
+    """
+    exit_reserve = int(getattr(rate_budget, "exit_reserve_rpm", 100) or 100)
+    if exit_reserve >= 100:
+        return int(base_slots)
+    scaled = (int(base_slots) * exit_reserve) // 100
+    return max(int(min_slots), min(int(base_slots), scaled))
+
+
 _BREACH_UNRESOLVED_FILL_MAX_CHECKS = 2
 _BREACH_SPECULATIVE_REPLAY_WINDOW_SECS = 60.0
 _BREACH_SPECULATIVE_MAX_PROBES_PER_WINDOW = 24
@@ -4392,7 +4421,10 @@ class Guard:
             self.lane.rate_budget,
             now_breach_s,
             is_exit=True,
-            slots=_BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS + 1,
+            slots=_scaled_exit_headroom_slots(
+                self.lane.rate_budget, _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=2
+            )
+            + 1,
         )
         if not (
             breach_headroom_ok and self.lane.rate_budget.try_consume(now_breach_s, is_exit=True)
@@ -5364,7 +5396,12 @@ class Guard:
                     self.lane.rate_budget,
                     now_s,
                     is_exit=True,
-                    slots=_BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS + 1,
+                    slots=_scaled_exit_headroom_slots(
+                        self.lane.rate_budget,
+                        _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS,
+                        min_slots=2,
+                    )
+                    + 1,
                 )
             )
             speculative_allowed = final_reserve_floor_ok and (
@@ -5376,7 +5413,12 @@ class Guard:
                         self.lane.rate_budget,
                         now_s,
                         is_exit=True,
-                        slots=_SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS + 1,
+                        slots=_scaled_exit_headroom_slots(
+                            self.lane.rate_budget,
+                            _SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS,
+                            min_slots=3,
+                        )
+                        + 1,
                     )
                 )
             )
@@ -7999,7 +8041,10 @@ def _verify_normalized_stop_child(
                 lane.rate_budget,
                 now_s,
                 is_exit=True,
-                slots=_BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS + 1,
+                slots=_scaled_exit_headroom_slots(
+                    lane.rate_budget, _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=2
+                )
+                + 1,
             )
             and lane.rate_budget.try_consume(now_s, is_exit=True)
         )
@@ -15853,6 +15898,20 @@ def run_execution(
                 else 0.0,
                 "per_account": live_rpm_per_account,
             },
+            "account_equity_snapshots": {
+                acct_name: {
+                    "equity": str(acct_lane.start_equity),
+                    "last_equity": str(acct_lane.broker_last_equity),
+                    "synced_at_utc": acct_lane.broker_equity_synced_at_utc,
+                    "source": "execution_supervisor_broker_refresh",
+                }
+                for acct_name, acct_lane in farm.lanes.items()
+                if acct_lane.equity_verified_at is not None
+                and acct_lane.start_equity > Decimal("0")
+                and acct_lane.broker_last_equity is not None
+                and acct_lane.broker_last_equity > Decimal("0")
+                and acct_lane.broker_equity_synced_at_utc
+            },
             "venue_order_handles": farm.venue_order_handles(session=curr_sess),
             "streams": ["sip", "boats"],
             "last_trade_utc": {feed.value: ts.isoformat() for feed, ts in last_feed_trade.items()},
@@ -17665,7 +17724,12 @@ def run_execution(
                             guard.lane.rate_budget,
                             time.time(),
                             is_exit=True,
-                            slots=_SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS + 1,
+                            slots=_scaled_exit_headroom_slots(
+                                guard.lane.rate_budget,
+                                _SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS,
+                                min_slots=3,
+                            )
+                            + 1,
                         )
                     )
                     if not can_probe_clear:

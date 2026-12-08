@@ -8505,7 +8505,7 @@ def test_24x5_calibrated_guard_rth_fast_sell_restart_rehydration_and_closed_pres
     assert soxl_b["entry_eligible"] is False
     assert soxl_b["entry_hold_reason"] == "SESSION_CLOSED"
     assert set(soxl_b["session_order_presets"]) == set(SESSIONS_24X5)
-    assert soxl_b["min_trailing_pct"] == pytest.approx(0.0045)
+    assert soxl_b["min_trailing_pct"] == pytest.approx(0.0054)
     assert soxl_b["fast_sell_non_noise_reverse_trigger"] is not None
 
     # 5. reconcile_staged_tv_presets_for_engine honors calibrated min_trailing_pct.
