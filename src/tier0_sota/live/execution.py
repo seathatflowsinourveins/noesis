@@ -29,6 +29,7 @@ import polars as pl
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.data.live import StockDataStream
+from alpaca.data.live.websocket import websockets as _alpaca_websockets
 from alpaca.data.requests import StockLatestQuoteRequest, StockLatestTradeRequest
 from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
 from alpaca.trading.requests import (
@@ -712,6 +713,17 @@ STREAM_RESTART_BACKOFF_MAX_SECS = 60.0
 STREAM_RESTART_MAX_CONSECUTIVE = 8
 STREAM_HEALTHY_RUN_SECS = 60.0
 STREAM_END_GRACE_SECS = 1.0
+# Market-data stream subscribe/unsubscribe sync health: transient reconnectable websocket
+# drops are retried on the next loop tick while preserving `watching`; after this many
+# consecutive failed sync ticks the supervisor surfaces STREAM_SYNC_DEGRADED rather than
+# reporting healthy with zero open guards.
+STREAM_SYNC_FAILING_AFTER_CONSECUTIVE = 5
+STREAM_SYNC_RETRYABLE_EXCEPTIONS: tuple[type[Exception], ...] = (
+    _alpaca_websockets.WebSocketException,
+    OSError,
+    AttributeError,
+    RuntimeError,
+)
 # Rate (R14): at most one stop replace per guard in this many seconds (LIVE and fallback).
 STOP_REPLACE_MIN_INTERVAL_SECS = 1.0
 
@@ -9728,6 +9740,119 @@ class LiveMTFSyncBuffer:
             )
 
 
+_UNSUBSCRIBE_STREAM_CHANNELS: tuple[tuple[str, str], ...] = (
+    ("unsubscribe_trades", "trades"),
+    ("unsubscribe_bars", "bars"),
+    ("unsubscribe_updated_bars", "updatedBars"),
+    ("unsubscribe_quotes", "quotes"),
+)
+
+
+def _record_stream_sync_error(
+    sync_errors: list[dict[str, Any]] | None,
+    *,
+    feed: DataFeed,
+    operation: str,
+    symbol_count: int,
+    exc: Exception,
+) -> None:
+    feed_label = str(getattr(feed, "value", feed))
+    err_text = " ".join(str(exc).split())[:RECONCILE_ERROR_TEXT_MAX_CHARS]
+    LOG.warning(
+        "Market-data stream %s %s failed (%d symbol(s)); "
+        "preserving watching state for retry: %s: %s",
+        feed_label,
+        operation,
+        symbol_count,
+        type(exc).__name__,
+        err_text,
+    )
+    if sync_errors is not None:
+        sync_errors.append(
+            {
+                "feed": feed_label,
+                "operation": operation,
+                "symbol_count": symbol_count,
+                "error_type": type(exc).__name__,
+                "error": err_text,
+            }
+        )
+
+
+def _subscribe_stream_batch(
+    feed: DataFeed,
+    stream: Any,
+    batch: Sequence[str],
+    *,
+    trade_callbacks: Mapping[DataFeed, Any],
+    bar_callbacks: Mapping[DataFeed, Any] | None,
+    updated_bar_callbacks: Mapping[DataFeed, Any] | None,
+    quote_callbacks: Mapping[DataFeed, Any] | None,
+    sync_errors: list[dict[str, Any]] | None,
+) -> bool:
+    """Subscribe one feed to ``batch`` across enabled channels; return False on WS failure."""
+    calls: list[tuple[str, Any, Any]] = [
+        ("subscribe_trades", stream.subscribe_trades, trade_callbacks[feed])
+    ]
+    for method_name, cb_map in (
+        ("subscribe_bars", bar_callbacks),
+        ("subscribe_updated_bars", updated_bar_callbacks),
+        ("subscribe_quotes", quote_callbacks),
+    ):
+        if cb_map:
+            method = getattr(stream, method_name, None)
+            if callable(method):
+                calls.append((method_name, method, cb_map[feed]))
+    for method_name, method, cb in calls:
+        try:
+            method(cb, *batch)
+        except STREAM_SYNC_RETRYABLE_EXCEPTIONS as exc:
+            _record_stream_sync_error(
+                sync_errors,
+                feed=feed,
+                operation=method_name,
+                symbol_count=len(batch),
+                exc=exc,
+            )
+            return False
+    return True
+
+
+def _unsubscribe_stream_batch(
+    feed: DataFeed,
+    stream: Any,
+    batch: Sequence[str],
+    *,
+    sync_errors: list[dict[str, Any]] | None,
+) -> bool:
+    """Unsubscribe one feed from ``batch`` across available channels; return False on WS failure."""
+    raw_handlers = getattr(stream, "_handlers", None)
+    handlers_map = raw_handlers if isinstance(raw_handlers, Mapping) else None
+    for method_name, channel in _UNSUBSCRIBE_STREAM_CHANNELS:
+        unsub = getattr(stream, method_name, None)
+        if not callable(unsub):
+            continue
+        channel_batch: Sequence[str] = batch
+        if handlers_map is not None:
+            channel_handlers = handlers_map.get(channel)
+            if isinstance(channel_handlers, Mapping):
+                channel_batch = [sym for sym in batch if sym in channel_handlers]
+                if not channel_batch:
+                    continue
+        try:
+            unsub(*channel_batch)
+        except STREAM_SYNC_RETRYABLE_EXCEPTIONS as exc:
+            _record_stream_sync_error(
+                sync_errors,
+                feed=feed,
+                operation=method_name,
+                symbol_count=len(channel_batch),
+                exc=exc,
+            )
+            return False
+    return True
+
+
 def sync_market_data_streams(
     streams: Mapping[DataFeed, Any],
     *,
@@ -9739,58 +9864,84 @@ def sync_market_data_streams(
     quote_callbacks: Mapping[DataFeed, Any] | None = None,
     wildcard: bool = False,
     chunk_size: int = 1000,
+    sync_errors: list[dict[str, Any]] | None = None,
 ) -> tuple[set[str], set[str]]:
-    """Synchronize off-loop batched/wildcard `StockDataStream` subscriptions safely."""
+    """Synchronize off-loop batched/wildcard `StockDataStream` subscriptions safely.
+
+    Reconnectable websocket send failures leave ``watching`` unchanged for any incomplete batch
+    so the caller's next tick retries naturally once ``alpaca-py`` reconnects.
+    """
     if wildcard or "*" in desired:
         if "*" not in watching:
+            all_ok = True
             for feed, stream in streams.items():
-                stream.subscribe_trades(trade_callbacks[feed], "*")
-                if bar_callbacks and callable(getattr(stream, "subscribe_bars", None)):
-                    stream.subscribe_bars(bar_callbacks[feed], "*")
-                if updated_bar_callbacks and callable(
-                    getattr(stream, "subscribe_updated_bars", None)
+                if not _subscribe_stream_batch(
+                    feed,
+                    stream,
+                    ("*",),
+                    trade_callbacks=trade_callbacks,
+                    bar_callbacks=bar_callbacks,
+                    updated_bar_callbacks=updated_bar_callbacks,
+                    quote_callbacks=quote_callbacks,
+                    sync_errors=sync_errors,
                 ):
-                    stream.subscribe_updated_bars(updated_bar_callbacks[feed], "*")
-                if quote_callbacks and callable(getattr(stream, "subscribe_quotes", None)):
-                    stream.subscribe_quotes(quote_callbacks[feed], "*")
-            watching.add("*")
-            return {"*"}, set()
+                    all_ok = False
+            if all_ok:
+                watching.add("*")
+                return {"*"}, set()
         return set(), set()
 
     step = max(1, int(chunk_size))
     added = desired - watching
     removed = watching - desired
+    applied_added: set[str] = set()
+    applied_removed: set[str] = set()
+    failed_feeds: set[DataFeed] = set()
     if added:
         added_sorted = sorted(added)
         for idx in range(0, len(added_sorted), step):
             batch = added_sorted[idx : idx + step]
+            batch_ok = True
             for feed, stream in streams.items():
-                stream.subscribe_trades(trade_callbacks[feed], *batch)
-                if bar_callbacks and callable(getattr(stream, "subscribe_bars", None)):
-                    stream.subscribe_bars(bar_callbacks[feed], *batch)
-                if updated_bar_callbacks and callable(
-                    getattr(stream, "subscribe_updated_bars", None)
+                if feed in failed_feeds:
+                    batch_ok = False
+                    continue
+                if not _subscribe_stream_batch(
+                    feed,
+                    stream,
+                    batch,
+                    trade_callbacks=trade_callbacks,
+                    bar_callbacks=bar_callbacks,
+                    updated_bar_callbacks=updated_bar_callbacks,
+                    quote_callbacks=quote_callbacks,
+                    sync_errors=sync_errors,
                 ):
-                    stream.subscribe_updated_bars(updated_bar_callbacks[feed], *batch)
-                if quote_callbacks and callable(getattr(stream, "subscribe_quotes", None)):
-                    stream.subscribe_quotes(quote_callbacks[feed], *batch)
-        watching.update(added)
+                    failed_feeds.add(feed)
+                    batch_ok = False
+            if batch_ok:
+                watching.update(batch)
+                applied_added.update(batch)
     if removed:
         removed_sorted = sorted(removed)
         for idx in range(0, len(removed_sorted), step):
             batch = removed_sorted[idx : idx + step]
-            for stream in streams.values():
-                for method_name in (
-                    "unsubscribe_trades",
-                    "unsubscribe_bars",
-                    "unsubscribe_updated_bars",
-                    "unsubscribe_quotes",
+            batch_ok = True
+            for feed, stream in streams.items():
+                if feed in failed_feeds:
+                    batch_ok = False
+                    continue
+                if not _unsubscribe_stream_batch(
+                    feed,
+                    stream,
+                    batch,
+                    sync_errors=sync_errors,
                 ):
-                    unsub = getattr(stream, method_name, None)
-                    if callable(unsub):
-                        unsub(*batch)
-        watching.difference_update(removed)
-    return added, removed
+                    failed_feeds.add(feed)
+                    batch_ok = False
+            if batch_ok:
+                watching.difference_update(batch)
+                applied_removed.update(batch)
+    return applied_added, applied_removed
 
 
 def evaluate_live_mtf_early_second_signals(
@@ -10062,7 +10213,28 @@ def run_execution(
         "coverage_audit": 0,
         "rest_poll": 0,
         "report": 0,
+        "stream_sync": 0,
+        "stream_sync_consecutive": 0,
     }
+    # Market-data stream subscribe/unsubscribe sync health (OK, RETRYING or FAILING).
+    # Tracks unrecovered websocket sync failures independently of open guards so a dead
+    # websocket cannot masquerade as healthy when zero guards are open.
+    stream_sync_health: dict[str, Any] = {
+        "status": "OK",
+        "consecutive_failures": 0,
+        "failures_total": 0,
+        "failing_after_consecutive": STREAM_SYNC_FAILING_AFTER_CONSECUTIVE,
+        "first_failure_utc": None,
+        "last_failure_utc": None,
+        "last_clean_sync_utc": None,
+        "last_error_type": None,
+        "last_error": None,
+        "last_operation": None,
+        "last_feed": None,
+        "pending_add_count": 0,
+        "pending_remove_count": 0,
+    }
+    reported_stream_sync_status = "OK"
     # Scanner reconcile health (OK, RETRYING or FAILING), published with every status. A pass
     # that raises builds no candidates and used to write no status either: the file went stale
     # and the cause stayed in the log.
@@ -10540,9 +10712,9 @@ def run_execution(
 
     def report(status: str, *, force: bool = False) -> None:
         nonlocal base_status, previous_status, previous_transition_sig, last_report
-        nonlocal reported_reconcile_status
+        nonlocal reported_reconcile_status, reported_stream_sync_status
         if status != "STOPPED":
-            if status != "ENTRY_HELD":
+            if status not in {"ENTRY_HELD", "DATA_STALE", "STREAM_SYNC_DEGRADED"}:
                 base_status = status
             # Keep the underlying feed state current while a protection gap holds entries.
             if entry_hold["held"] and status in {"AWAITING_MARKET_DATA", "SUPERVISING"}:
@@ -10550,6 +10722,9 @@ def run_execution(
             if data_stale_symbols and status != "CLOSED":
                 # A guard has had no confirmed price for GUARD_DATA_STALE_SECS (R2).
                 status = "DATA_STALE"
+            elif stream_sync_health["status"] == "FAILING" and status != "CLOSED":
+                # Unrecovered market-data stream subscription fault (even with zero open guards).
+                status = "STREAM_SYNC_DEGRADED"
         now_mono = time.monotonic()
         transition_sig = compute_execution_transition_signature(
             status=status,
@@ -10568,7 +10743,8 @@ def run_execution(
             ),
             force=force
             or status != previous_status
-            or reconcile_health["status"] != reported_reconcile_status,
+            or reconcile_health["status"] != reported_reconcile_status
+            or stream_sync_health["status"] != reported_stream_sync_status,
         )
         if not should_flush:
             return
@@ -10796,6 +10972,7 @@ def run_execution(
             "entry_rejected_total": dict(sorted(entry_rejections.items())),
             "supervision_faults": dict(supervision_faults),
             "reconcile_health": dict(reconcile_health),
+            "stream_sync_health": dict(stream_sync_health),
             "protection_faults": {
                 sym: {
                     "code": guard.protection_fault_code,
@@ -10840,6 +11017,7 @@ def run_execution(
         )
         previous_status = status
         reported_reconcile_status = reconcile_health["status"]
+        reported_stream_sync_status = stream_sync_health["status"]
         previous_transition_sig, last_report = transition_sig, now_mono
         valkey_pub.publish(build_valkey_execution_payload(payload))
 
@@ -12449,16 +12627,117 @@ def run_execution(
     updated_bar_callbacks = {feed: updated_bar_callback(feed) for feed in streams}
     quote_callbacks = {feed: quote_callback(feed) for feed in streams}
 
-    def subscribe(symbols: set[str]) -> None:
-        sync_market_data_streams(
+    def sync_streams(
+        target_desired: set[str],
+        *,
+        use_wildcard: bool,
+        publish_on_change: bool = True,
+    ) -> None:
+        wildcard_mode = use_wildcard or "*" in target_desired
+        next_watching = set(watching)
+        needs_sync = bool(streams) and (
+            ("*" not in next_watching) if wildcard_mode else (target_desired != next_watching)
+        )
+        sync_errors: list[dict[str, Any]] = []
+        applied_added, applied_removed = sync_market_data_streams(
             streams,
-            desired=watching | symbols,
-            watching=watching,
+            desired=target_desired,
+            watching=next_watching,
             trade_callbacks=callbacks,
             bar_callbacks=bar_callbacks,
             updated_bar_callbacks=updated_bar_callbacks,
             quote_callbacks=quote_callbacks,
-            wildcard=mtf_watch_wildcard["enabled"],
+            wildcard=use_wildcard,
+            sync_errors=sync_errors,
+        )
+        if applied_added or applied_removed:
+            with lock:
+                watching.update(applied_added)
+                watching.difference_update(applied_removed)
+        if sync_errors:
+            first_err = sync_errors[0]
+            now_iso = datetime.now(UTC).isoformat()
+            pending_add = (
+                (1 if "*" not in next_watching else 0)
+                if wildcard_mode
+                else len(target_desired - next_watching)
+            )
+            pending_remove = 0 if wildcard_mode else len(next_watching - target_desired)
+            with lock:
+                prev_sync_status = stream_sync_health["status"]
+                supervision_faults["stream_sync"] += 1
+                supervision_faults["stream_sync_consecutive"] += 1
+                if stream_sync_health["first_failure_utc"] is None:
+                    stream_sync_health["first_failure_utc"] = now_iso
+                stream_sync_health["consecutive_failures"] = supervision_faults[
+                    "stream_sync_consecutive"
+                ]
+                stream_sync_health["failures_total"] = supervision_faults["stream_sync"]
+                stream_sync_health["failing_after_consecutive"] = (
+                    STREAM_SYNC_FAILING_AFTER_CONSECUTIVE
+                )
+                stream_sync_health["last_failure_utc"] = now_iso
+                stream_sync_health["last_error_type"] = first_err["error_type"]
+                stream_sync_health["last_error"] = first_err["error"]
+                stream_sync_health["last_operation"] = first_err["operation"]
+                stream_sync_health["last_feed"] = first_err["feed"]
+                stream_sync_health["pending_add_count"] = pending_add
+                stream_sync_health["pending_remove_count"] = pending_remove
+                stream_sync_health["status"] = (
+                    "FAILING"
+                    if stream_sync_health["consecutive_failures"]
+                    >= STREAM_SYNC_FAILING_AFTER_CONSECUTIVE
+                    else "RETRYING"
+                )
+                if stream_sync_health["status"] == "FAILING":
+                    LOG.error(
+                        "STREAM_SYNC_DEGRADED: %d consecutive market-data stream sync failures "
+                        "(total=%d, last=%s on %s: %s: %s, pending_add=%d, pending_remove=%d)",
+                        stream_sync_health["consecutive_failures"],
+                        stream_sync_health["failures_total"],
+                        first_err["operation"],
+                        first_err["feed"],
+                        first_err["error_type"],
+                        first_err["error"],
+                        pending_add,
+                        pending_remove,
+                    )
+                if publish_on_change and stream_sync_health["status"] != prev_sync_status:
+                    try:
+                        report(base_status, force=True)
+                    except Exception:
+                        supervision_faults["report"] += 1
+                        LOG.exception("Execution status publish after stream sync fault failed")
+        elif needs_sync:
+            now_iso = datetime.now(UTC).isoformat()
+            with lock:
+                prev_sync_status = stream_sync_health["status"]
+                supervision_faults["stream_sync_consecutive"] = 0
+                stream_sync_health["consecutive_failures"] = 0
+                stream_sync_health["first_failure_utc"] = None
+                stream_sync_health["pending_add_count"] = 0
+                stream_sync_health["pending_remove_count"] = 0
+                stream_sync_health["status"] = "OK"
+                stream_sync_health["last_clean_sync_utc"] = now_iso
+                if prev_sync_status != "OK":
+                    LOG.info(
+                        "Market-data stream sync recovered after %d total failure(s)",
+                        stream_sync_health["failures_total"],
+                    )
+                    if publish_on_change:
+                        try:
+                            report(base_status, force=True)
+                        except Exception:
+                            supervision_faults["report"] += 1
+                            LOG.exception(
+                                "Execution status publish after stream sync recovery failed"
+                            )
+
+    def subscribe(symbols: set[str]) -> None:
+        sync_streams(
+            watching | symbols,
+            use_wildcard=mtf_watch_wildcard["enabled"],
+            publish_on_change=False,
         )
 
     async def on_trade_update(update: Any) -> None:
@@ -12688,6 +12967,7 @@ def run_execution(
                             abandon_reconcile_pass(exc)
                         if (
                             reconcile_health["status"] != reported_reconcile_status
+                            or stream_sync_health["status"] != reported_stream_sync_status
                             or time.monotonic() - last_report >= STATUS_HEARTBEAT_SECS
                         ):
                             # Whatever refresh did or failed to do, the status stays current
@@ -12818,16 +13098,7 @@ def run_execution(
                             | mtf_watch_symbols
                         )
                         use_wildcard = mtf_watch_wildcard["enabled"]
-                    sync_market_data_streams(
-                        streams,
-                        desired=desired,
-                        watching=watching,
-                        trade_callbacks=callbacks,
-                        bar_callbacks=bar_callbacks,
-                        updated_bar_callbacks=updated_bar_callbacks,
-                        quote_callbacks=quote_callbacks,
-                        wildcard=use_wildcard,
-                    )
+                    sync_streams(desired, use_wildcard=use_wildcard)
                 if not pending:
                     for future in market_futures:
                         future.result()
