@@ -38,6 +38,7 @@ from nautilus_trader.persistence import DataCatalogConfig, ParquetDataCatalog
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 from scripts import run_h117_prewall_study as opening  # noqa: E402
+from scripts.resolve_tailnet_host import resolve_mlflow_tracking_uri  # noqa: E402
 from scripts.run_h118_prewall_study import positive_paths  # noqa: E402
 
 from tier0_sota import discovery as disc  # noqa: E402
@@ -45,6 +46,7 @@ from tier0_sota import engine as eng  # noqa: E402
 from tier0_sota import research, risk, sim_modules  # noqa: E402
 
 HID = "H119_CAUSAL_DECISION_REGIME_AGREEMENT_GATE_V1"
+DEFAULT_MLFLOW_URI = resolve_mlflow_tracking_uri()
 REFLECTION = "635c89dd-c699-4a4f-80e8-4f02393c2309"
 SYMBOLS = (
     "AFRM",
@@ -1027,6 +1029,7 @@ def host_upload():
     import fcntl
     import hashlib as _hashlib
     import json
+    import os
     from pathlib import Path
 
     import optuna
@@ -1090,7 +1093,15 @@ def host_upload():
             or source.user_attrs.get("dossier_sha256") != sha
         ):
             raise ValueError("incompatible target or stage")
-        client = MlflowClient(tracking_uri="http://127.0.0.1:5000")
+        try:
+            from scripts.resolve_tailnet_host import resolve_mlflow_tracking_uri
+
+            tracking_uri = resolve_mlflow_tracking_uri()
+        except ImportError:
+            tracking_uri = (
+                os.environ.get("MLFLOW_TRACKING_URI", "").strip() or "http://127.0.0.1:15000"
+            )
+        client = MlflowClient(tracking_uri=tracking_uri)
         if client.get_experiment("17").lifecycle_stage != "active":
             raise ValueError("MLflow experiment 17 unavailable")
         for t in source.trials:

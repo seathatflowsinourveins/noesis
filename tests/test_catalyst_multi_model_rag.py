@@ -349,9 +349,9 @@ def test_xerj_768d_crud_staleness_and_384d_reindex_alias_migration() -> None:
     )
     assert migrated["status"] == "migrated"
     assert calls == [
-        ("PUT", "http://127.0.0.1:9200/tier0-catalyst-intelligence-v2-768d"),
-        ("POST", "http://127.0.0.1:9200/_reindex"),
-        ("POST", "http://127.0.0.1:9200/_aliases"),
+        ("PUT", "http://127.0.0.1:19200/tier0-catalyst-intelligence-v2-768d"),
+        ("POST", "http://127.0.0.1:19200/_reindex"),
+        ("POST", "http://127.0.0.1:19200/_aliases"),
     ]
 
     local_store: dict[str, dict[str, Any]] = {}
@@ -479,8 +479,8 @@ def test_operator_checkpoint_replay_peer_resolution_and_factor_adjust(tmp_path: 
 
 def test_live_loopback_xerj_and_omniroute_readonly_smoke() -> None:
     """Non-destructive read-only smoke probe when local XERJ :9200 / OmniRoute :20128 are up."""
-    if endpoint_reachable("http://127.0.0.1:9200", path="/_cluster/health", timeout=1.0):
-        health = xerj_http_request("GET", "http://127.0.0.1:9200/_cluster/health", timeout=2.0)
+    if endpoint_reachable("http://127.0.0.1:19200", path="/_cluster/health", timeout=1.0):
+        health = xerj_http_request("GET", "http://127.0.0.1:19200/_cluster/health", timeout=2.0)
         assert health["status"] in {"green", "yellow"}
     if endpoint_reachable("http://127.0.0.1:20128/api/health", timeout=1.0):
         models = omniroute_http_request("GET", "http://127.0.0.1:20128/v1/models", timeout=2.0)
@@ -681,8 +681,8 @@ def test_xerj_reindex_aborts_before_aliases_on_failures_or_count_mismatch() -> N
             )
         assert not any(url.endswith("/_aliases") for _m, url in calls)
         assert calls == [
-            ("PUT", "http://127.0.0.1:9200/tier0-catalyst-intelligence-v2-768d"),
-            ("POST", "http://127.0.0.1:9200/_reindex"),
+            ("PUT", "http://127.0.0.1:19200/tier0-catalyst-intelligence-v2-768d"),
+            ("POST", "http://127.0.0.1:19200/_reindex"),
         ]
 
 
@@ -715,7 +715,7 @@ def test_live_xerj_upsert_384d_refusal_http_404_vs_500_recall_and_staleness() ->
             offline=False,
             http_transport=transport_384,
         )
-    assert calls_384 == [("GET", f"http://127.0.0.1:9200/{DEFAULT_CATALYST_RAG_INDEX}/_mapping")]
+    assert calls_384 == [("GET", f"http://127.0.0.1:19200/{DEFAULT_CATALYST_RAG_INDEX}/_mapping")]
 
     # 2. HTTP 500 on GET /_mapping fails immediately without bootstrap PUT /{index}
     calls_500: list[tuple[str, str]] = []
@@ -738,7 +738,7 @@ def test_live_xerj_upsert_384d_refusal_http_404_vs_500_recall_and_staleness() ->
             offline=False,
             http_transport=transport_500,
         )
-    assert calls_500 == [("GET", f"http://127.0.0.1:9200/{DEFAULT_CATALYST_RAG_INDEX}/_mapping")]
+    assert calls_500 == [("GET", f"http://127.0.0.1:19200/{DEFAULT_CATALYST_RAG_INDEX}/_mapping")]
 
     # 3. HTTP 404 on GET /_mapping bootstraps index via PUT /{index} then upserts _doc
     calls_404: list[tuple[str, str]] = []
@@ -764,9 +764,9 @@ def test_live_xerj_upsert_384d_refusal_http_404_vs_500_recall_and_staleness() ->
     )
     assert upserted["status"] == "upserted_live"
     assert calls_404 == [
-        ("GET", f"http://127.0.0.1:9200/{DEFAULT_CATALYST_RAG_INDEX}/_mapping"),
-        ("PUT", f"http://127.0.0.1:9200/{DEFAULT_CATALYST_RAG_INDEX}"),
-        ("PUT", f"http://127.0.0.1:9200/{DEFAULT_CATALYST_RAG_INDEX}/_doc/doc_live_404"),
+        ("GET", f"http://127.0.0.1:19200/{DEFAULT_CATALYST_RAG_INDEX}/_mapping"),
+        ("PUT", f"http://127.0.0.1:19200/{DEFAULT_CATALYST_RAG_INDEX}"),
+        ("PUT", f"http://127.0.0.1:19200/{DEFAULT_CATALYST_RAG_INDEX}/_doc/doc_live_404"),
     ]
 
     # 4. Live recall filters out PIT lookahead & live staleness handles malformed citations

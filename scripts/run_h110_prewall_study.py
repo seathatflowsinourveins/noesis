@@ -47,6 +47,10 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.resolve_tailnet_host import (  # noqa: E402
+    resolve_mlflow_tracking_uri,
+    resolve_tearsheets_base_url,
+)
 from scripts.run_sim_backtest_tearsheet_suite import (  # noqa: E402
     PREWALL_BASKET_BENCHMARKS,
     PREWALL_BASKET_TRADED,
@@ -75,7 +79,7 @@ DEFAULT_LEDGER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_trial_ledg
 DEFAULT_TEARSHEET_PATH = (
     disc.DEFAULT_DATA_ROOT / "manifests" / "tearsheets" / "nautilus_prewall_h110_tearsheet.html"
 )
-DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+DEFAULT_MLFLOW_URI = resolve_mlflow_tracking_uri()
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-h110-falsification"
 
 PRIORITY_LEADERS: tuple[str, ...] = (
@@ -1239,7 +1243,7 @@ def _run_catalog_payoff_asymmetry_ab(
             "sha256": _sha256_file(tearsheet_path),
             "generator": "nautilus_trader.analysis.tearsheet.create_tearsheet",
             "theme": "nautilus_dark",
-            "caddy_url": f"http://127.0.0.1:8793/tearsheets/{tearsheet_path.name}",
+            "caddy_url": f"{resolve_tearsheets_base_url()}/tearsheets/{tearsheet_path.name}",
         }
 
     return {
@@ -1291,7 +1295,7 @@ def _run_catalog_payoff_asymmetry_ab(
 def _log_h110_to_mlflow(
     dossier: Mapping[str, Any],
     *,
-    tracking_uri: str,
+    tracking_uri: str | None = None,
     experiment_name: str,
     tearsheet_path: Path | None,
     provenance_bundle: prov.ProvenanceBundleV1 | None = None,
@@ -1302,7 +1306,8 @@ def _log_h110_to_mlflow(
 ) -> dict[str, Any]:
     import mlflow
 
-    mlflow.set_tracking_uri(tracking_uri)
+    resolved_tracking_uri = resolve_mlflow_tracking_uri(explicit=tracking_uri)
+    mlflow.set_tracking_uri(resolved_tracking_uri)
     exp = mlflow.set_experiment(experiment_name)
     with mlflow.start_run(run_name="h110-payoff-parity-6gate") as run:
         mlflow.set_tags(
@@ -1378,7 +1383,7 @@ def _log_h110_to_mlflow(
         return {
             "enabled": True,
             "logged": True,
-            "tracking_uri": tracking_uri,
+            "tracking_uri": resolved_tracking_uri,
             "experiment_name": experiment_name,
             "experiment_id": str(exp.experiment_id),
             "run_id": str(run.info.run_id),
@@ -1399,7 +1404,7 @@ def run_h110_study(
     max_holdout_bundles: int = 240,
     max_l1_slices: int = 36,
     enable_mlflow: bool = True,
-    mlflow_uri: str = DEFAULT_MLFLOW_URI,
+    mlflow_uri: str | None = None,
     write_ledger: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -1743,7 +1748,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-holdout-bundles", type=int, default=240)
     p.add_argument("--max-l1-slices", type=int, default=36)
     p.add_argument("--mlflow", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--mlflow-uri", type=str, default=DEFAULT_MLFLOW_URI)
+    p.add_argument("--mlflow-uri", type=str, default=resolve_mlflow_tracking_uri())
     p.add_argument("--write-ledger", action="store_true", default=False)
     p.add_argument("--dry-run", action="store_true", default=False)
     return p.parse_args(argv)
