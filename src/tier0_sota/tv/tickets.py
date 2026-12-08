@@ -6607,7 +6607,7 @@ def build_tv_compounding_manifest(
         "starred_frontier_landscape_summary": frontier_sum,
         "l15_formal_audit_summary": l15_sum,
         "finos_command_center_summary": {
-            "widget_catalog_url": "http://127.0.0.1:6900/widgets.json",
+            "widget_catalog_url": "http://127.0.0.1:16900/widgets.json",
             "plugins": ["@finos-workspace/ag-grid@2.3.0"],
         },
         "active_engine_positions_count": int(lanes_sum.get("active_positions_count") or 0),
@@ -7219,9 +7219,9 @@ def build_tv_watchlist_sync_payload(
         "min_cloud_sync_interval_secs": 900,
         "sync_policy": "delta_gated_15m_max_96_per_day",
         "sync_file_urls": {
-            "movers_first": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_movers_first_live.txt",
-            "landscape_extreme_movers": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_landscape_extreme_movers_live.txt",
-            "high_liq_mid_large_caps": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_high_liq_mid_large_caps_live.txt",
+            "movers_first": "http://127.0.0.1:18793/tv_sota_pack/tier0_sota_tv_movers_first_live.txt",
+            "landscape_extreme_movers": "http://127.0.0.1:18793/tv_sota_pack/tier0_sota_tv_landscape_extreme_movers_live.txt",
+            "high_liq_mid_large_caps": "http://127.0.0.1:18793/tv_sota_pack/tier0_sota_tv_high_liq_mid_large_caps_live.txt",
         },
         "watchlists": {
             "active": {
@@ -7535,8 +7535,8 @@ def refresh_tv_mcp_sync_receipt(
         existing_receipt=refreshed,
     )
     refreshed["primary_signout_proof_cockpit"] = {
-        "finos_workspace": "http://127.0.0.1:1420",
-        "openbb_backend": "http://127.0.0.1:6900",
+        "finos_workspace": "http://127.0.0.1:11420",
+        "openbb_backend": "http://127.0.0.1:16900",
         "chart_engine": "tradingview/lightweight-charts@5",
         "tv_role": "secondary_overlay_and_screener_alerts",
     }
@@ -8298,14 +8298,14 @@ def build_tv_layout_blueprints(
             },
         ],
         "finos_openbb_command_center": {
-            "finos_url": "http://localhost:1420/",
-            "openbb_backend_url": "http://127.0.0.1:6900/",
-            "caddy_tv_pack_url": "http://127.0.0.1:8793/tv_sota_pack/",
+            "finos_url": "http://localhost:11420/",
+            "openbb_backend_url": "http://127.0.0.1:16900/",
+            "caddy_tv_pack_url": "http://127.0.0.1:18793/tv_sota_pack/",
             "duckdb_sql_ui_url": "http://127.0.0.1:4213/",
-            "grafana_url": "http://127.0.0.1:3001/",
-            "alertmanager_url": "http://127.0.0.1:9093/",
-            "app_catalog_url": "http://127.0.0.1:6900/apps.json",
-            "widget_catalog_url": "http://127.0.0.1:6900/widgets.json",
+            "grafana_url": "http://127.0.0.1:13001/",
+            "alertmanager_url": "http://127.0.0.1:19093/",
+            "app_catalog_url": "http://127.0.0.1:16900/apps.json",
+            "widget_catalog_url": "http://127.0.0.1:16900/widgets.json",
             "plugins": ["@finos-workspace/ag-grid@2.3.0"],
         },
         "mcp_ecosystem": {
@@ -8485,9 +8485,9 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         f"{frontier_line}"
         f"{l15_line}\n"
         "## 1. FINOS Workspace and OpenBB\n\n"
-        "Open FINOS Workspace at `http://localhost:1420/` for native data grids. "
-        "The backend publishes its current layout at `http://127.0.0.1:6900/apps.json` "
-        "and its widget catalog at `http://127.0.0.1:6900/widgets.json`. "
+        "Open FINOS Workspace at `http://localhost:11420/` for native data grids. "
+        "The backend publishes its current layout at `http://127.0.0.1:16900/apps.json` "
+        "and its widget catalog at `http://127.0.0.1:16900/widgets.json`. "
         "Use TradingView Supercharts for price charts and Dagster Asset Lineage "
         "for asset dependencies.\n\n"
         "## 2. Native TradingView Multi-Pane Layouts (Zero CDP)\n"
@@ -9689,7 +9689,7 @@ def build_tv_upstream_sota_convergence_manifest(
                     f"Import tier0_sota_tv_movers_first_live.txt ({import_hint_sections}) via "
                     "TradingView Watchlist menu -> Import list paired with Stock Screener 2.0."
                 ),
-                "caddy_url": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_movers_first_live.txt",
+                "caddy_url": "http://127.0.0.1:18793/tv_sota_pack/tier0_sota_tv_movers_first_live.txt",
             },
         },
         "mcp_parity": {

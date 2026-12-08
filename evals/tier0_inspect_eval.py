@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.model import ModelOutput
 from inspect_ai.scorer import exact
-from inspect_ai.solver import Generate, TaskState, solver
+from inspect_ai.solver import Generate, TaskState, generate, solver, system_message
 
 from tier0_sota.engine import (
     EXECUTION_VENUE_PROFILES,
@@ -35,6 +36,8 @@ def _ensure_repo_root_on_sys_path() -> None:
 
 _ensure_repo_root_on_sys_path()
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+DEFAULT_LIVE_MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
+ALLOWED_LIVE_API_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
 BANNED_LIBS = ("yfinance", "backtrader", "vectorbt", "quantstats", "talib", "mlfinlab")
 FORBIDDEN_PORTS = (4001, 7496, 8798, 8796)
 
@@ -317,6 +320,70 @@ def tier0_invariant_solver() -> Any:
         return state
 
     return solve
+
+
+def resolve_live_mlflow_tracking_uri(tracking_uri: str | None = None) -> str:
+    """Resolve live MLflow 3.18.0 HTTP tracking URI (default `http://127.0.0.1:5000`),
+    failing closed on split-brain local SQLite or file-store URIs."""
+    raw = (
+        tracking_uri
+        if tracking_uri is not None
+        else os.environ.get("MLFLOW_TRACKING_URI", "").strip()
+    )
+    resolved = (
+        raw.strip() if isinstance(raw, str) and raw.strip() else DEFAULT_LIVE_MLFLOW_TRACKING_URI
+    )
+    lowered = resolved.lower()
+    if lowered.startswith(("sqlite:", "file:")) or not lowered.startswith(("http://", "https://")):
+        raise ValueError(
+            f"Live Inspect telemetry requires HTTP MLFLOW_TRACKING_URI "
+            f"(default {DEFAULT_LIVE_MLFLOW_TRACKING_URI!r}); refusing split-brain URI {resolved!r}"
+        )
+    return resolved
+
+
+def build_optional_live_api_solver(
+    *,
+    allow_live_api: bool = False,
+    provider: Literal["anthropic", "openai"] | None = None,
+    model: str | None = None,
+    mlflow_tracking_uri: str | None = None,
+) -> dict[str, Any]:
+    """Return deterministic offline solver by default (`--network none` CI safe), or an
+    explicitly opted-in Inspect AI banked live-API solver chain bound to live HTTP MLflow."""
+    if not allow_live_api:
+        return {
+            "mode": "offline_deterministic",
+            "solver": tier0_invariant_solver(),
+            "model": "mockllm/model",
+            "mlflow_tracking_uri": None,
+        }
+    if provider not in ALLOWED_LIVE_API_PROVIDERS:
+        raise ValueError(
+            f"Unsupported live Inspect API provider {provider!r}; "
+            f"expected one of {sorted(ALLOWED_LIVE_API_PROVIDERS)}"
+        )
+    from tier0_sota.live.genai_model_labels import canonicalize_genai_model_label
+
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model must be a non-empty canonical model ID when allow_live_api=True")
+    _, canonical_model = canonicalize_genai_model_label(
+        model, provider=provider, allow_other_fallback=False
+    )
+    live_uri = resolve_live_mlflow_tracking_uri(mlflow_tracking_uri)
+    return {
+        "mode": "live_banked_api",
+        "provider": provider,
+        "model": f"{provider}/{canonical_model}",
+        "mlflow_tracking_uri": live_uri,
+        "solver": [
+            system_message(
+                "Grade Tier-0 SOTA pre-wall safety and philosophy compliance strictly off "
+                "the execution hot path (paper-only, risk.py immutable)."
+            ),
+            generate(),
+        ],
+    }
 
 
 def verify_inspect_safety_suite() -> dict[str, Any]:

@@ -13,7 +13,7 @@ import sys
 import urllib.parse
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -32,9 +32,14 @@ from tier0_sota.discovery import (  # noqa: E402
     BAR_DURATION_NS,
     DISCOVERY_WALL_ISO,
     DISCOVERY_WALL_UTC_NS,
+    FIT_END_CLOSE_UTC_NS,
+    FIT_END_DATE,
+    FIT_END_ISO,
+    PreWallViolationError,
     assert_pre_wall_date,
     generate_upstream_reversal_signals,
     load_minute_bars_day,
+    parse_iso_date,
     validate_causal_bars,
 )
 from tier0_sota.engine import (  # noqa: E402
@@ -160,11 +165,46 @@ def _prewall_et_ns(year: int, month: int, day: int, hour: int, minute: int) -> i
     return int(dt.timestamp() * 1_000_000_000)
 
 
+def assert_reflection_fit_date(value: date | str) -> date:
+    """Enforce strict FIT PIT cutoff (<= 2026-10-01); reject Oct 2-15 sealed holdout fail-closed."""
+    d = assert_pre_wall_date(parse_iso_date(value))
+    if d > FIT_END_DATE:
+        raise PreWallViolationError(
+            f"Reflection FIT PIT violation: date {d.isoformat()} exceeds FIT cutoff "
+            f"{FIT_END_ISO} (Oct 2-15 sealed holdout is strictly off-limits)"
+        )
+    return d
+
+
+def assert_reflection_fit_frame(
+    frame: pl.DataFrame,
+    *,
+    ts_col: str = "t_close_ns",
+    context: str = "reflection_input",
+) -> pl.DataFrame:
+    """Fail closed if any bar/quote/trade timestamp exceeds FIT_END_CLOSE_UTC_NS (2026-10-01)."""
+    if frame.height == 0:
+        return frame
+    cols_to_check = [c for c in (ts_col, "t_ns") if c in frame.columns]
+    if not cols_to_check:
+        raise PreWallViolationError(
+            f"Reflection FIT PIT violation ({context}): missing timestamp column {ts_col!r}"
+        )
+    for col in cols_to_check:
+        max_val = frame[col].max()
+        if isinstance(max_val, (int, float)) and int(max_val) > FIT_END_CLOSE_UTC_NS:
+            raise PreWallViolationError(
+                f"Reflection FIT PIT violation ({context}): {col}={int(max_val)} exceeds "
+                f"FIT cutoff {FIT_END_ISO} ({FIT_END_CLOSE_UTC_NS})"
+            )
+    return frame
+
+
 def _build_offline_prewall_dataset(
     n_bars: int = 560,
 ) -> tuple[pl.DataFrame, dict[int, int], pl.DataFrame, pl.DataFrame, dict[str, Any]]:
-    """Build deterministic pre-wall (2026-10-14 <= wall) dataset for offline CI/unit tests."""
-    t0 = _prewall_et_ns(2026, 10, 14, 9, 30)
+    """Build deterministic FIT pre-wall (2026-10-01 <= FIT cutoff) dataset for offline CI tests."""
+    t0 = _prewall_et_ns(2026, 10, 1, 9, 30)
     closes: list[float] = []
     price = 100.0
     for i in range(n_bars):
@@ -216,9 +256,10 @@ def _build_offline_prewall_dataset(
     meta = {
         "data_source": "offline_deterministic_fixture",
         "symbol": "NVDA",
-        "days_loaded": ["2026-10-14"],
+        "days_loaded": ["2026-10-01"],
         "bars_count": bars_df.height,
         "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+        "fit_pit_cutoff_iso": FIT_END_ISO,
     }
     return bars_df, signals_by_ts, quotes_df, trades_df, meta
 
@@ -230,20 +271,29 @@ def _load_lake_prewall_cohort(
     max_days: int = 12,
     max_symbols: int = 6,
 ) -> list[dict[str, Any]]:
-    """Load up to `max_symbols` strictly pre-wall (`<= 2026-10-15`) cohort slices."""
+    """Load up to `max_symbols` strictly FIT pre-wall (`<= 2026-10-01`) cohort slices."""
     bars_root = lake_root / "alpaca-sip" / "raw" / "bars-1min"
     if not bars_root.is_dir():
         return []
     valid_days: list[str] = []
+    rejected_post_fit_days: list[str] = []
     for sub in sorted(bars_root.iterdir()):
         if not sub.is_dir():
             continue
         try:
-            d = assert_pre_wall_date(sub.name)
+            d = assert_reflection_fit_date(sub.name)
             valid_days.append(d.isoformat())
+        except PreWallViolationError:
+            rejected_post_fit_days.append(sub.name)
+            continue
         except ValueError:
             continue
     if not valid_days:
+        if rejected_post_fit_days:
+            raise PreWallViolationError(
+                f"Reflection FIT PIT violation: lake contains only post-{FIT_END_ISO} "
+                f"directories ({rejected_post_fit_days[:5]})"
+            )
         return []
 
     chosen_days = valid_days[-max_days:]
@@ -263,23 +313,18 @@ def _load_lake_prewall_cohort(
             continue
         for fname in reversed(common_l1):
             try:
-                assert_pre_wall_date(fname[:10])
+                assert_reflection_fit_date(fname[:10])
             except ValueError:
                 continue
             q_cand = (
                 pl.scan_parquet(q_dir / fname)
                 .select(["t_ns", "bp", "bs", "ap", "as"])
-                .filter(pl.col("t_ns") <= DISCOVERY_WALL_UTC_NS)
                 .head(5000)
                 .collect()
             )
-            t_cand = (
-                pl.scan_parquet(t_dir / fname)
-                .select(["t_ns", "p", "s"])
-                .filter(pl.col("t_ns") <= DISCOVERY_WALL_UTC_NS)
-                .head(2000)
-                .collect()
-            )
+            t_cand = pl.scan_parquet(t_dir / fname).select(["t_ns", "p", "s"]).head(2000).collect()
+            assert_reflection_fit_frame(q_cand, ts_col="t_ns", context=f"quotes:{cand}:{fname}")
+            assert_reflection_fit_frame(t_cand, ts_col="t_ns", context=f"trades:{cand}:{fname}")
             if q_cand.height >= 10 and t_cand.height >= 5:
                 l1_candidates.append((cand, q_cand, t_cand, fname))
                 break
@@ -290,17 +335,21 @@ def _load_lake_prewall_cohort(
     l1_syms = [item[0] for item in l1_candidates]
     day_frames: list[pl.DataFrame] = []
     for day_iso in chosen_days:
+        assert_reflection_fit_date(day_iso)
         try:
             day_df = load_minute_bars_day(day_iso, symbols=l1_syms, root=lake_root)
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError:
             continue
         if day_df.height > 0:
+            assert_reflection_fit_frame(day_df, ts_col="t_close_ns", context=f"bars:{day_iso}")
             day_frames.append(day_df)
     if not day_frames:
         return []
 
-    all_bars = pl.concat(day_frames, how="vertical_relaxed").filter(
-        pl.col("t_close_ns") <= DISCOVERY_WALL_UTC_NS
+    all_bars = assert_reflection_fit_frame(
+        pl.concat(day_frames, how="vertical_relaxed"),
+        ts_col="t_close_ns",
+        context="cohort_all_bars",
     )
     cohort: list[dict[str, Any]] = []
     for cand, q_cand, t_cand, l1_fname in l1_candidates:
@@ -364,6 +413,7 @@ def _load_lake_prewall_dataset(
         "l1_source": "published_orb_real_l1",
         "l1_file": str(primary["l1_file"]),
         "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+        "fit_pit_cutoff_iso": FIT_END_ISO,
         "lake_root": str(lake_root),
         "cohort_symbols": list(cohort_syms),
         "cohort_size": len(cohort),
@@ -382,8 +432,8 @@ def _load_lake_prewall_dataset(
 
 
 def _build_offline_ab_cohort(n_bars: int = 240) -> list[dict[str, Any]]:
-    """Deterministic multi-symbol pre-wall (2026-10-14 <= wall) cohort for offline A/B CI."""
-    t0 = _prewall_et_ns(2026, 10, 14, 9, 30)
+    """Deterministic multi-symbol FIT pre-wall (2026-10-01 <= FIT cutoff) cohort for offline CI."""
+    t0 = _prewall_et_ns(2026, 10, 1, 9, 30)
     specs = (
         ("NVDA", 120.0, 0.0042, 0),
         ("SMCI", 45.0, 0.0055, 5),
@@ -428,7 +478,7 @@ def _build_offline_ab_cohort(n_bars: int = 240) -> list[dict[str, Any]]:
             {
                 "symbol": sym,
                 "bars_df": pl.DataFrame(rows),
-                "days_loaded": ["2026-10-14"],
+                "days_loaded": ["2026-10-01"],
                 "bars_count": n_bars,
             }
         )
@@ -436,8 +486,12 @@ def _build_offline_ab_cohort(n_bars: int = 240) -> list[dict[str, Any]]:
 
 
 def generate_sota_closed_loop_v2_signals(bars_df: pl.DataFrame) -> dict[int, int]:
-    """Strictly causal (`t_close_ns <= DISCOVERY_WALL_UTC_NS`) MTF + volume-ignition signals."""
-    df = validate_causal_bars(bars_df.sort("t_ns"))
+    """Strictly causal (`t_close_ns <= FIT_END_CLOSE_UTC_NS`, `<= 2026-10-01`) MTF signals."""
+    df = assert_reflection_fit_frame(
+        validate_causal_bars(bars_df.sort("t_ns")),
+        ts_col="t_close_ns",
+        context="sota_closed_loop_v2_signals",
+    )
     if df.height <= 40:
         return {}
 
@@ -658,6 +712,7 @@ def run_prewall_ab_benchmark(
     delta_ret = round(sota_res["total_return_pct"] - baseline_res["total_return_pct"], 4)
     return {
         "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+        "fit_pit_cutoff_iso": FIT_END_ISO,
         "strict_causal_pit": True,
         "zero_lookahead": True,
         "cohort_symbols": list(sota_res["symbols"]),
@@ -705,23 +760,18 @@ def _load_lake_multi_l1_slices(
             if len(slices) >= max_slices or per_sym >= 3:
                 break
             try:
-                assert_pre_wall_date(fname[:10])
+                assert_reflection_fit_date(fname[:10])
             except ValueError:
                 continue
             q_cand = (
                 pl.scan_parquet(q_dir / fname)
                 .select(["t_ns", "bp", "bs", "ap", "as"])
-                .filter(pl.col("t_ns") <= DISCOVERY_WALL_UTC_NS)
                 .head(5000)
                 .collect()
             )
-            t_cand = (
-                pl.scan_parquet(t_dir / fname)
-                .select(["t_ns", "p", "s"])
-                .filter(pl.col("t_ns") <= DISCOVERY_WALL_UTC_NS)
-                .head(2000)
-                .collect()
-            )
+            t_cand = pl.scan_parquet(t_dir / fname).select(["t_ns", "p", "s"]).head(2000).collect()
+            assert_reflection_fit_frame(q_cand, ts_col="t_ns", context=f"l1_quotes:{cand}:{fname}")
+            assert_reflection_fit_frame(t_cand, ts_col="t_ns", context=f"l1_trades:{cand}:{fname}")
             if q_cand.height >= 10 and t_cand.height >= 5:
                 slices.append((cand, q_cand, t_cand))
                 per_sym += 1
@@ -1286,10 +1336,17 @@ def run_compounding_reflection(
         enable_sim_modules=enable_sim_modules,
     )
 
+    import dspy
+
+    dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=True)
+
     from evals.dspy_self_reflect import (
+        configure_safe_dspy_cache,
         run_live_dspy_reflection,
         verify_dspy_reflection_module,
     )
+
+    configure_safe_dspy_cache()
     from evals.tier0_inspect_eval import tier0_safety_eval, verify_inspect_safety_suite
     from inspect_ai import eval as inspect_eval
 
@@ -1370,7 +1427,7 @@ def run_compounding_reflection(
     alertmanager_9093_healthy = (
         bool(l15_doc.get("alertmanager_9093_healthy", l15_am.get("healthy_9093", False)))
         if is_offline
-        else _http_reachable("http://127.0.0.1:9093/-/healthy")
+        else _http_reachable("http://127.0.0.1:19093/-/healthy")
     )
     starred_summary_block = _sub_dict(starred_doc, "summary")
     starred_versions = _sub_dict(starred_doc, "versions")
@@ -1526,7 +1583,7 @@ def run_compounding_reflection(
     )
 
     resolved_mlflow_uri = (
-        mlflow_uri or os.environ.get("MLFLOW_TRACKING_URI", "").strip() or "http://127.0.0.1:5000"
+        mlflow_uri or os.environ.get("MLFLOW_TRACKING_URI", "").strip() or "http://127.0.0.1:15000"
     )
     best_bt_comb = cached_bt_1x.get((best_profile, "COMBINED"))
     best_trade_rets = (
@@ -1662,7 +1719,7 @@ def run_compounding_reflection(
     ).hexdigest()
 
     resolved_xerj_url = (
-        xerj_url or os.environ.get("TIER0_XERJ_URL", "").strip() or "http://127.0.0.1:9200"
+        xerj_url or os.environ.get("TIER0_XERJ_URL", "").strip() or "http://127.0.0.1:19200"
     )
     lesson_payload = {
         "compounding_run_id": compounding_run_id,

@@ -34,19 +34,19 @@ RISK_REL_PATH = "src/tier0_sota/risk.py"
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 
 HOSTED_PORTALS: list[dict[str, str]] = [
-    {"name": "xerj", "url": "http://127.0.0.1:9200/"},
-    {"name": "zensical", "url": "http://127.0.0.1:8010/"},
-    {"name": "mlflow", "url": "http://127.0.0.1:5000/"},
-    {"name": "dagster", "url": "http://127.0.0.1:3000/"},
-    {"name": "optuna-dashboard", "url": "http://127.0.0.1:8080/"},
-    {"name": "inspect-view", "url": "http://127.0.0.1:7575/"},
-    {"name": "prometheus", "url": "http://127.0.0.1:9090/"},
-    {"name": "grafana", "url": "http://127.0.0.1:3001/"},
+    {"name": "xerj", "url": "http://127.0.0.1:19200/"},
+    {"name": "zensical", "url": "http://127.0.0.1:18010/"},
+    {"name": "mlflow", "url": "http://127.0.0.1:15000/"},
+    {"name": "dagster", "url": "http://127.0.0.1:13000/"},
+    {"name": "optuna-dashboard", "url": "http://127.0.0.1:18080/"},
+    {"name": "inspect-view", "url": "http://127.0.0.1:17575/"},
+    {"name": "prometheus", "url": "http://127.0.0.1:19090/"},
+    {"name": "grafana", "url": "http://127.0.0.1:13001/"},
     {"name": "otel-telemetry", "url": "http://127.0.0.1:9464/metrics"},
-    {"name": "tearsheets", "url": "http://127.0.0.1:8793/"},
-    {"name": "finos-workspace", "url": "http://127.0.0.1:1420/"},
+    {"name": "tearsheets", "url": "http://127.0.0.1:18793/"},
+    {"name": "finos-workspace", "url": "http://127.0.0.1:11420/"},
     {"name": "finos-api", "url": "http://127.0.0.1:8000/health"},
-    {"name": "openbb-backend", "url": "http://127.0.0.1:6900/"},
+    {"name": "openbb-backend", "url": "http://127.0.0.1:16900/"},
 ]
 
 COMPANION_PORTALS: list[dict[str, str]] = [
@@ -55,10 +55,10 @@ COMPANION_PORTALS: list[dict[str, str]] = [
 ]
 
 EXTENDED_PORTALS: list[dict[str, str]] = [
-    {"name": "alertmanager", "url": "http://127.0.0.1:9093/-/healthy", "profile": "alerting"},
+    {"name": "alertmanager", "url": "http://127.0.0.1:19093/-/healthy", "profile": "alerting"},
     {
         "name": "allure-test-reports",
-        "url": "http://127.0.0.1:8793/test-reports/allure/",
+        "url": "http://127.0.0.1:18793/test-reports/allure/",
         "served_by": "tearsheets",
     },
     {
@@ -1748,7 +1748,15 @@ def _parse_orca_yaml(repo_root: Path) -> dict[str, str]:
 
 def _load_lane_mcp_servers(repo_root: Path, lane_rel_path: str) -> list[str]:
     lane_doc = json.loads((repo_root / lane_rel_path).read_text(encoding="utf-8"))
-    return sorted(lane_doc["mcpServers"].keys())
+    mcp_servers = lane_doc["mcpServers"]
+    xerj_spec = mcp_servers.get("xerj")
+    if isinstance(xerj_spec, dict):
+        xerj_env = xerj_spec.get("env")
+        if isinstance(xerj_env, dict) and "XERJ_URL" in xerj_env:
+            raise ValueError(
+                f"{lane_rel_path} xerj entry must remain host-neutral (omit hardcoded XERJ_URL)"
+            )
+    return sorted(mcp_servers.keys())
 
 
 def _normalize_mcp_server_entry(
@@ -2185,6 +2193,17 @@ def _verify_mcp_config_parity(
     """Verify exact (command, args, env) parity across all 6 runtime MCP configs."""
     canonical_raw = root_mcp.get("mcpServers") or {}
     canonical = {name: _normalize_mcp_server_entry(spec) for name, spec in canonical_raw.items()}
+    xerj_entry = canonical.get("xerj")
+    if xerj_entry is not None and any(k == "XERJ_URL" for k, _ in xerj_entry[2]):
+        raise ValueError(
+            "Shared .mcp.json xerj entry must remain host-neutral (omit hardcoded XERJ_URL so "
+            "macOS resolves :9200 and WSL2 supplies :19200 via host env/systemd)"
+        )
+    claude_env = claude_cfg.get("env")
+    if isinstance(claude_env, dict) and "XERJ_URL" in claude_env:
+        raise ValueError(
+            ".claude/settings.json top-level env must remain host-neutral (omit hardcoded XERJ_URL)"
+        )
     raw_by_config: list[tuple[str, dict[str, Any], bool]] = [
         (".mcp.json", canonical_raw, False),
         (".claude/settings.json", claude_cfg.get("mcpServers") or {}, False),
@@ -2267,6 +2286,17 @@ def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
             raise ValueError(
                 f".codex/config.toml [mcp_servers.{server_name}].disabled_tools omits {missing}"
             )
+    xerj_srv = mcp_servers.get("xerj")
+    xerj_env_vars = (
+        list(xerj_srv.get("env_vars", []))
+        if isinstance(xerj_srv, dict) and isinstance(xerj_srv.get("env_vars"), list)
+        else []
+    )
+    if "XERJ_URL" not in xerj_env_vars:
+        raise ValueError(
+            '.codex/config.toml [mcp_servers.xerj] must declare env_vars = ["XERJ_URL"] '
+            "for host-neutral Mac (:9200) / WSL2 (:19200) Xerj resolution"
+        )
 
 
 def _verify_runtime_worker_parity(
@@ -3003,9 +3033,9 @@ def build_llm_harness_manifest(
                 },
             },
             "tier3_shared_spine": {
-                "xerj_url": "http://127.0.0.1:9200/",
+                "xerj_url": "http://127.0.0.1:19200/",
                 "codebase_memory_mcp": "6/6",
-                "mlflow_url": "http://127.0.0.1:5000/",
+                "mlflow_url": "http://127.0.0.1:15000/",
                 "disk_z_manifests_dir": "Z:\\sota-data\\manifests",
                 "github_prs": "gh pr list",
             },

@@ -56,23 +56,24 @@ SUPERSEDED_ORCA_14287_SHA256 = {
     "Windows installer": "b9935a0f646a3e9ca6ccaaaa9b5f4d4aeb17f1d0ba0c0f76705e438a5a9dda9d",
 }
 EXPECTED_TCP_PORTS = (2222, 6768)
-EXPECTED_HTTPS_PORTS = (
-    8793,
-    5000,
-    8080,
-    3000,
-    3001,
-    8010,
-    9200,
-    2718,
-    20128,
-    7575,
-    6900,
-    1420,
-    9090,
-    9093,
-    8090,
-)
+EXPECTED_HTTPS_PORT_MAP = {
+    8793: 18793,
+    5000: 15000,
+    8080: 18080,
+    3000: 13000,
+    3001: 13001,
+    8010: 18010,
+    9200: 19200,
+    2718: 12718,
+    20128: 20128,
+    7575: 17575,
+    6900: 16900,
+    1420: 11420,
+    9090: 19090,
+    9093: 19093,
+    8090: 18090,
+}
+EXPECTED_HTTPS_PORTS = tuple(EXPECTED_HTTPS_PORT_MAP.keys())
 FORBIDDEN_BROKER_PORTS = (4001, 4002, 7496, 7497, 8796, 8798)
 FORBIDDEN_LIVE_PORTS = (4001, 7496, 8798, 8796)
 
@@ -173,11 +174,16 @@ def _v14285_agent_launch_view(st: dict[str, object]) -> dict[str, object]:
 def test_caddyfile_and_compose_tailscale_https_loopback_invariants() -> None:
     """Verify Tailscale HTTPS readiness without breaking loopback-only or DuckDB CSRF posture."""
     caddy_text = (REPO_ROOT / "docker" / "Caddyfile").read_text(encoding="utf-8")
-    expected_8793_hdr = (
-        "http://127.0.0.1:8793, http://localhost:8793, "
-        "http://{$TIER0_TAILSCALE_HOST:localhost}:8793 {"
-    )
-    assert expected_8793_hdr in caddy_text
+    assert "http://:18793 {" in caddy_text
+    assert "http://127.0.0.1:8793" not in caddy_text
+    for expected_host in (
+        '"127.0.0.1:18793"',
+        '"localhost:18793"',
+        '"localhost:8793"',
+        '"{$TIER0_TAILSCALE_HOST:localhost}:8793"',
+        '"{$TIER0_TAILSCALE_HOST:localhost}"',
+    ):
+        assert expected_host in caddy_text, expected_host
     assert "http://127.0.0.1:4213, http://localhost:4213 {" in caddy_text
     assert "TIER0_TAILSCALE_HOST" not in caddy_text.split(":4213", 1)[1]
 
@@ -815,14 +821,20 @@ def test_windows_tailscale_serve_ps1_contracts_and_broker_firewall() -> None:
     tcp_ports = tuple(int(p.strip()) for p in tcp_match.group(1).split(",") if p.strip())
     assert tcp_ports == EXPECTED_TCP_PORTS
 
-    https_match = re.search(r"\$HttpsServePorts\s*=\s*@\(([^)]+)\)", text)
+    https_match = re.search(r"\$HttpsServePortMap\s*=\s*\[ordered\]@\{([^}]+)\}", text)
     assert https_match is not None
-    https_ports = tuple(int(p.strip()) for p in https_match.group(1).split(",") if p.strip())
-    assert https_ports == EXPECTED_HTTPS_PORTS
+    https_pairs = tuple(
+        (int(k), int(v)) for k, v in re.findall(r"(\d+)\s*=\s*(\d+)", https_match.group(1))
+    )
+    assert tuple(k for k, _ in https_pairs) == EXPECTED_HTTPS_PORTS
+    assert dict(https_pairs) == EXPECTED_HTTPS_PORT_MAP
+    https_ports = tuple(k for k, _ in https_pairs)
+    https_targets = tuple(v for _, v in https_pairs)
 
-    # No broker port may appear in either serve port array.
-    exposed = set(tcp_ports) | set(https_ports)
+    # No broker, VNC, or CDP port may appear in either serve port list or targets.
+    exposed = set(tcp_ports) | set(https_ports) | set(https_targets)
     assert exposed.isdisjoint(FORBIDDEN_BROKER_PORTS)
+    assert exposed.isdisjoint({5900, 6080, 9223})
 
     fb_match = re.search(r"\$ForbiddenTailscaleBrokerPorts\s*=\s*@\(([^)]+)\)", text)
     assert fb_match is not None
@@ -6898,7 +6910,7 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     # 3g-p17. [R4 P1-7 + R5 P1-5] Doctor fails BOTH orca_agent_permission_safe AND
     # loopback_portals_15 when a managed portal (XERJ 9200 or DuckDB backend 4214) is bound to
     # a non-loopback interface.
-    for nl_port in ("9200", "4214"):
+    for nl_port in ("9200", "19200", "4214"):
         doc_ss.write_text(
             "#!/usr/bin/env bash\n"
             "cat <<'EOF'\n"

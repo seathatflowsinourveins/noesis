@@ -132,9 +132,9 @@ tv_mcp_status() {
     printf '[MCP-PINE-LOCAL] uvx pinescript-mcp binary: available (%s)\n' "$(command -v uvx)"
   fi
   printf '[PORTALS-OPENBB] '
-  curl -fsS --max-time 3 http://127.0.0.1:6900/health 2>/dev/null || printf 'offline'
+  curl -fsS --max-time 3 http://127.0.0.1:16900/health 2>/dev/null || printf 'offline'
   printf '\n'
-  printf '[PORTALS-COCKPIT] FINOS=http://127.0.0.1:1420 OpenBB=http://127.0.0.1:6900 Chart=lightweight-charts@5 Role=signout-proof-primary\n'
+  printf '[PORTALS-COCKPIT] FINOS=http://127.0.0.1:11420 OpenBB=http://127.0.0.1:16900 Chart=lightweight-charts@5 Role=signout-proof-primary\n'
   local receipt_file="${TIER0_PACK_DIR}/tv_mcp_sync_receipt.json"
   if [[ -f "$receipt_file" ]]; then
     "$py" - "$receipt_file" <<'PY' || true
@@ -738,12 +738,12 @@ tv_confirm_live() {
 }
 
 tv_portals() {
-  printf 'FINOS Workspace : http://localhost:1420/\n'
-  printf 'OpenBB Widgets  : http://127.0.0.1:6900/widgets.json\n'
-  printf 'Grafana         : http://127.0.0.1:3001/\n'
-  printf 'Dagster         : http://127.0.0.1:3000/\n'
+  printf 'FINOS Workspace : http://localhost:11420/\n'
+  printf 'OpenBB Widgets  : http://127.0.0.1:16900/widgets.json\n'
+  printf 'Grafana         : http://127.0.0.1:13001/\n'
+  printf 'Dagster         : http://127.0.0.1:13000/\n'
   printf 'DuckDB SQL UI   : http://127.0.0.1:4213/\n'
-  printf 'Caddy TV Pack   : http://127.0.0.1:8793/tv_sota_pack/\n'
+  printf 'Caddy TV Pack   : http://127.0.0.1:18793/tv_sota_pack/\n'
 }
 
 tv_alerts() {
