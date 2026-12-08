@@ -1,0 +1,16 @@
+# Dedicated paper-only IBKR Gateway + IBC image with Openbox window manager
+# so IB Gateway Java dialogs receive reliable focus and keyboard input over VNC/noVNC.
+FROM ghcr.io/gnzsnz/ib-gateway:10.53.1b@sha256:88c0ea5289518544f50b46af5f121f9d438c0af2d62572b9fc79c2a4f489512b
+
+LABEL org.opencontainers.image.title="tier0-sota-ibkr-paper" \
+      org.opencontainers.image.description="Paper-only IBKR Gateway + IBC with Openbox WM for VNC/noVNC focus and keyboard reliability" \
+      org.opencontainers.image.source="https://github.com/seathatflowsinourveins/noesis" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+USER root
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       openbox=3.6.1-12ubuntu3 \
+    && rm -rf /var/lib/apt/lists/*
+
+USER ibgateway

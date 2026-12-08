@@ -420,13 +420,18 @@ def _resolve_data_root() -> Path:
 
 
 def _allowed_manifest_roots() -> tuple[Path, ...]:
+    from tier0_sota.live.terminal_feed_store import resolve_terminal_manifest_dir
+
     data_root = _resolve_data_root()
-    return (
+    candidates = (
+        resolve_terminal_manifest_dir(plane="paper").resolve(strict=False),
+        resolve_terminal_manifest_dir(plane="live").resolve(strict=False),
         (data_root / "manifests").resolve(strict=False),
         (data_root / "live" / "manifests").resolve(strict=False),
         DEFAULT_MANIFEST_DIR.resolve(strict=False),
         Path(gettempdir()).resolve(strict=False),
     )
+    return tuple(dict.fromkeys(candidates))
 
 
 def _resolve_confined_manifest_path(
@@ -436,7 +441,10 @@ def _resolve_confined_manifest_path(
     allowed_roots: tuple[Path, ...] | None = None,
 ) -> Path:
     """Resolve `raw_path` with realpath and confine to approved manifest roots & filenames."""
-    target = Path(raw_path).expanduser().resolve(strict=False)
+    raw = Path(raw_path)
+    if ".." in raw.parts:
+        raise PermissionError(f"Refused manifest path with parent traversal: {raw_path!r}")
+    target = raw.expanduser().resolve(strict=False)
     if target.name not in allowed_filenames:
         raise PermissionError(f"Refused unapproved manifest filename: {target.name!r}")
     roots = allowed_roots if allowed_roots is not None else _allowed_manifest_roots()
@@ -2415,6 +2423,144 @@ def _stage_minimal_order_preset(
     return norm_preset
 
 
+def _build_terminal_generation_manifest_payload(
+    *,
+    symbol: str | None = None,
+    manifest_dir: str | None = None,
+    asof_utc: str | None = None,
+    evaluated_at_utc: str | None = None,
+    max_allowed_staleness_sec: int = 5,
+) -> dict[str, Any]:
+    """Internal terminal generation manifest helper (confines test clock/staleness overrides)."""
+    from tier0_sota.terminal.manifest import (
+        TERMINAL_FEED_MANIFEST_FILENAME,
+        build_terminal_generation_manifest,
+        resolve_terminal_manifest_dir,
+    )
+
+    raw_dir: Path
+    if manifest_dir is not None and str(manifest_dir).strip():
+        raw_text = str(manifest_dir).strip()
+        if any(tok in raw_text.lower() for tok in ("auth.json", ".credentials", ".env")):
+            return {
+                "ok": False,
+                "read_only": True,
+                "broker_calls": 0,
+                "live_execution_enabled": False,
+                "error": "Refused secret/credential path",
+            }
+        raw_dir = Path(raw_text)
+        if ".." in raw_dir.parts:
+            return {
+                "ok": False,
+                "read_only": True,
+                "broker_calls": 0,
+                "live_execution_enabled": False,
+                "error": f"Refused manifest directory with parent traversal: {raw_text!r}",
+            }
+    else:
+        raw_dir = resolve_terminal_manifest_dir()
+
+    try:
+        confined_sentinel = _resolve_confined_manifest_path(
+            raw_dir / TERMINAL_FEED_MANIFEST_FILENAME,
+            allowed_filenames=frozenset({TERMINAL_FEED_MANIFEST_FILENAME}),
+        )
+    except PermissionError as exc:
+        return {
+            "ok": False,
+            "read_only": True,
+            "broker_calls": 0,
+            "live_execution_enabled": False,
+            "error": str(exc),
+        }
+    mdir = confined_sentinel.parent
+    if mdir.exists() and not mdir.is_dir():
+        return {
+            "ok": False,
+            "read_only": True,
+            "broker_calls": 0,
+            "live_execution_enabled": False,
+            "error": f"Refused non-directory manifest path: {mdir}",
+        }
+
+    try:
+        manifest = build_terminal_generation_manifest(
+            manifest_dir=mdir,
+            focused_symbol=symbol,
+            asof_utc=asof_utc,
+            evaluated_at_utc=evaluated_at_utc,
+            max_allowed_staleness_sec=int(max_allowed_staleness_sec),
+        )
+    except PermissionError as exc:
+        return {
+            "ok": False,
+            "read_only": True,
+            "broker_calls": 0,
+            "live_execution_enabled": False,
+            "error": str(exc),
+        }
+    return {
+        "ok": True,
+        "read_only": True,
+        "broker_calls": 0,
+        "live_execution_enabled": False,
+        "schema_version": manifest.schema_version,
+        "terminal_id": manifest.terminal_id,
+        "generation_hash": manifest.generation_hash,
+        "asof_utc": manifest.asof_utc,
+        "decision_scan_utc": manifest.decision_scan_utc,
+        "scan_id": manifest.scan_id,
+        "focused_symbol": manifest.focused_symbol,
+        "feed_status": manifest.feed_status,
+        "fully_evidenced_5tf": manifest.fully_evidenced_5tf,
+        "symbol_focus_bus": manifest.symbol_focus_bus.model_dump(),
+        "focused_slot_finality": {
+            k: v.model_dump() for k, v in manifest.focused_slot_finality.items()
+        },
+        "deterministic_disarmer_triage_only": manifest.deterministic_disarmer_triage_only,
+        "safety": manifest.safety.model_dump(),
+    }
+
+
+def get_terminal_generation_manifest(
+    symbol: str | None = None,
+    manifest_dir: str | None = None,
+) -> dict[str, Any]:
+    """Read-only Item 629A terminal generation manifest (identical hash across REST/WS/MCP).
+
+    Always evaluates feed and ranking freshness against server UTC under the locked
+    production staleness policy (clock and staleness overrides are confined to internal
+    fixture helpers).
+
+    Exposed via the dedicated opt-in terminal MCP server (`build_terminal_mcp_server()` /
+    `--terminal-mcp`), keeping the default stdio MCP registry pinned at 12 tools and the
+    SDK 2.x loopback read-only HTTP entry pinned at 2 tools.
+    """
+    from tier0_sota.terminal.manifest import MAX_ALLOWED_STALENESS_SEC
+
+    return _build_terminal_generation_manifest_payload(
+        symbol=symbol,
+        manifest_dir=manifest_dir,
+        asof_utc=None,
+        evaluated_at_utc=None,
+        max_allowed_staleness_sec=MAX_ALLOWED_STALENESS_SEC,
+    )
+
+
+TERMINAL_MCP_SERVER_NAME = "tier0-nautilus-terminal"
+TERMINAL_MANIFEST_TOOL_NAME = "get_terminal_generation_manifest"
+
+
+def build_terminal_mcp_server() -> Any:
+    """Build the dedicated opt-in FastMCP server exposing only the terminal manifest read tool."""
+    server = FastMCP(TERMINAL_MCP_SERVER_NAME)
+    server.tool(name=TERMINAL_MANIFEST_TOOL_NAME, annotations=_READ_ONLY_LOCAL)(
+        get_terminal_generation_manifest
+    )
+    return server
+
+
 @mcp.tool(annotations=_STAGES_LOCAL_TICKET)
 def stage_semi_auto_order_preset(
     payload: dict[str, Any] | None = None,
@@ -3055,6 +3201,7 @@ def run_smoke_check() -> dict[str, Any]:
                     os.environ["TIER0_DATA_ROOT"] = prev_data_root
             l1_miss = evaluate_l1_queue_markout("NVDA", day="2026-10-15", root=tmp)
             rk_miss = rank_symbols_advisory(day="2026-10-15", root=tmp)
+            term_gen = get_terminal_generation_manifest(symbol="NVDA", manifest_dir=tmp)
 
         ok = (
             tools == sorted(expected)
@@ -3092,6 +3239,11 @@ def run_smoke_check() -> dict[str, Any]:
             and tv_miss["live_execution_enabled"] is False
             and l1_miss["ok"] is False
             and rk_miss["ok"] is False
+            and term_gen["ok"] is True
+            and term_gen["read_only"] is True
+            and term_gen["broker_calls"] == 0
+            and term_gen["live_execution_enabled"] is False
+            and len(term_gen["generation_hash"]) == 64
         )
         return {
             "ok": ok,
@@ -3145,11 +3297,23 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Stdio with the eleven read tools; stage_semi_auto_order_preset is not registered",
     )
+    ap.add_argument(
+        "--terminal-mcp",
+        action="store_true",
+        help="Dedicated opt-in stdio server exposing only get_terminal_generation_manifest",
+    )
     args = ap.parse_args(argv)
-    if args.read_only and (args.readonly_http or args.smoke or args.self_check):
+    if args.read_only and (
+        args.readonly_http or args.smoke or args.self_check or args.terminal_mcp
+    ):
         ap.error("--read-only selects the stdio transport and takes no other mode")
+    if args.terminal_mcp and (args.readonly_http or args.smoke or args.self_check):
+        ap.error("--terminal-mcp selects the dedicated opt-in stdio server and takes no other mode")
     if args.readonly_http:
         return run_readonly_http(args)
+    if args.terminal_mcp:
+        build_terminal_mcp_server().run(transport="stdio")
+        return 0
     if args.smoke or args.self_check:
         res = run_smoke_check()
         print(json.dumps(res, indent=2))

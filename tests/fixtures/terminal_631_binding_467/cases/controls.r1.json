@@ -1,0 +1,956 @@
+{
+  "note": "Invented control cases, erratum 01. This file supersedes cases/controls.json of the set filed on 7 December 2026. Terminal-side states validate against nothing: no terminal schema exists.",
+  "ruling_messages": [
+    "msg_57314fd3de0b",
+    "629/e16607"
+  ],
+  "supersedes": "cases/controls.json",
+  "changed": [
+    "C09",
+    "C10"
+  ],
+  "added": [
+    "C39",
+    "C40",
+    "C41",
+    "C42",
+    "C43",
+    "C44",
+    "C45",
+    "C46"
+  ],
+  "cases": [
+    {
+      "id": "C01",
+      "kind": "pass",
+      "sentence": "Use Quant 400\u2019s canonical licensed scanner and ranking documents for terminal rows and local eligibility.",
+      "basis": "reading",
+      "title": "Row eligibility is the shared gate's",
+      "given": {
+        "gate_row": {
+          "symbol": "FQZA",
+          "eligible": true,
+          "disarmed": false
+        }
+      },
+      "expected": {
+        "terminal_row": {
+          "symbol": "FQZA",
+          "eligible": true,
+          "disarmed": false
+        }
+      },
+      "note": "The ruling names the documents and no gate. Two later records point the same way: 629/e16531 says 629A uses Quant's deterministic disarm and eligibility rules, and 400/e16428 says eligibility uses ranking_contract.py data only. Whether the terminal calls the shared gate itself is its author's choice (MAPPING.md, section 1)."
+    },
+    {
+      "id": "C02",
+      "kind": "reject",
+      "sentence": "Use Quant 400\u2019s canonical licensed scanner and ranking documents for terminal rows and local eligibility.",
+      "basis": "reading",
+      "title": "A scanner flag alone cannot make a row eligible",
+      "given": {
+        "scan_row_flag": {
+          "symbol": "FQZB",
+          "extreme_mover_eligible": true
+        },
+        "gate_row": {
+          "symbol": "FQZB",
+          "eligible": false,
+          "disarmed": true
+        }
+      },
+      "expected": {
+        "terminal_row": {
+          "symbol": "FQZB",
+          "eligible": false,
+          "disarmed": true
+        },
+        "refused": "showing FQZB as eligible"
+      },
+      "note": "The ruling names the documents and no gate. Two later records point the same way: 629/e16531 says 629A uses Quant's deterministic disarm and eligibility rules, and 400/e16428 says eligibility uses ranking_contract.py data only. Whether the terminal calls the shared gate itself is its author's choice (MAPPING.md, section 1)."
+    },
+    {
+      "id": "C03",
+      "kind": "pass",
+      "sentence": "Keep the private publisher as an attended comparison.",
+      "basis": "ruling",
+      "title": "The generation is built with no read of the private publication",
+      "given": {
+        "inputs_read": [
+          "movers document",
+          "ranking document"
+        ]
+      },
+      "expected": {
+        "private_publication_read": false
+      }
+    },
+    {
+      "id": "C04",
+      "kind": "reject",
+      "sentence": "Keep the private publisher as an attended comparison.",
+      "basis": "ruling",
+      "title": "A terminal row sourced from the private manifest",
+      "given": {
+        "inputs_read": [
+          "movers document",
+          "private live_meta_trend_manifest.json"
+        ]
+      },
+      "expected": {
+        "refused": "any terminal row or status taken from the private manifest"
+      }
+    },
+    {
+      "id": "C05",
+      "kind": "pass",
+      "sentence": "The five-second feed clock is the source timestamp of the current market update used by the generation.",
+      "basis": "ruling",
+      "title": "A feed clock 3 seconds old is CURRENT",
+      "given": {
+        "feed_clock_utc": "2026-12-07T15:00:17.000000+00:00",
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5
+      },
+      "expected": {
+        "feed_status": "CURRENT"
+      },
+      "note": "The status names and the 5-second limit come from the locked specification (generation.feed_status, max_allowed_staleness_sec) and from 'five-second' in the ruling. The quoted sentence alone does not give them."
+    },
+    {
+      "id": "C06",
+      "kind": "reject",
+      "sentence": "A missing or invalid feed clock is UNAVAILABLE; an old feed is STALE.",
+      "basis": "ruling",
+      "title": "A feed clock 9 seconds old is STALE",
+      "given": {
+        "feed_clock_utc": "2026-12-07T15:00:11.000000+00:00",
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5
+      },
+      "expected": {
+        "feed_status": "STALE"
+      },
+      "note": "The status names and the 5-second limit come from the locked specification (generation.feed_status, max_allowed_staleness_sec) and from 'five-second' in the ruling. The quoted sentence alone does not give them."
+    },
+    {
+      "id": "C07",
+      "kind": "reject",
+      "sentence": "A missing or invalid feed clock is UNAVAILABLE; an old feed is STALE.",
+      "basis": "ruling",
+      "title": "No feed clock is UNAVAILABLE",
+      "given": {
+        "feed_clock_utc": null,
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5
+      },
+      "expected": {
+        "feed_status": "UNAVAILABLE"
+      }
+    },
+    {
+      "id": "C08",
+      "kind": "reject",
+      "sentence": "A missing or invalid feed clock is UNAVAILABLE; an old feed is STALE.",
+      "basis": "ruling",
+      "title": "A feed clock that does not parse is UNAVAILABLE",
+      "given": {
+        "feed_clock_utc": "15h00",
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5
+      },
+      "expected": {
+        "feed_status": "UNAVAILABLE"
+      }
+    },
+    {
+      "id": "C09",
+      "kind": "reject",
+      "sentence": "A missing, unverifiable or future source time yields UNAVAILABLE.",
+      "basis": "ruling",
+      "title": "A feed clock later than the evaluation is UNAVAILABLE",
+      "given": {
+        "feed_clock_utc": "2026-12-07T15:00:26.000000+00:00",
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5
+      },
+      "expected": {
+        "feed_status": "UNAVAILABLE"
+      },
+      "note": "Ruled on 629/e16607 after this set was filed. The first issue held this case as my reading. Its expected value is unchanged."
+    },
+    {
+      "id": "C10",
+      "kind": "pass",
+      "sentence": "At exactly 5.000000 seconds feed_status is CURRENT; above five it is STALE.",
+      "basis": "ruling",
+      "title": "A feed clock exactly 5.000000 seconds old is CURRENT",
+      "given": {
+        "feed_clock_utc": "2026-12-07T15:00:15.000000+00:00",
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5
+      },
+      "expected": {
+        "feed_status": "CURRENT"
+      },
+      "note": "Ruled on 629/e16607 after this set was filed. The first issue held this case as not ruled, with the expected value UNDETERMINED. CURRENT holds for the authenticated per-symbol source update on the active licensed feed, which is the first sentence of 629/e16607. Read feed_clock_utc as that update. A feed-wide clock in its place is C42's heartbeat."
+    },
+    {
+      "id": "C11",
+      "kind": "pass",
+      "sentence": "Preserve the scan as-of, per-timeframe bar close and finality separately.",
+      "basis": "ruling",
+      "title": "Four clocks kept apart",
+      "given": {
+        "feed_clock_utc": "2026-12-07T15:00:17.000000+00:00",
+        "scan_generated_at_utc": "2026-12-07T15:00:05.123456+00:00",
+        "bar_close_utc_1m": "2026-12-07T15:00:00+00:00",
+        "finality_1m": "attested"
+      },
+      "expected": {
+        "kept_as_four_separate_values": true
+      },
+      "note": "The quoted sentence names three of the four. The feed clock is the fourth; it comes from the sentence before it in the ruling."
+    },
+    {
+      "id": "C12",
+      "kind": "reject",
+      "sentence": "Preserve the scan as-of, per-timeframe bar close and finality separately.",
+      "basis": "ruling",
+      "title": "The scan time shown in the feed clock's place",
+      "given": {
+        "feed_clock_utc": null,
+        "scan_generated_at_utc": "2026-12-07T15:00:05.123456+00:00",
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5
+      },
+      "expected": {
+        "feed_status": "UNAVAILABLE",
+        "refused": "using the scan time as the feed clock"
+      },
+      "note": "The quoted sentence keeps the clocks apart. The UNAVAILABLE status comes from the sentence after it in the ruling."
+    },
+    {
+      "id": "C13",
+      "kind": "reject",
+      "sentence": "Preserve the scan as-of, per-timeframe bar close and finality separately.",
+      "basis": "ruling",
+      "title": "An observed bar time shown as a closed bar",
+      "given": {
+        "slot_1m": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_FINALITY_NOT_ATTESTED",
+          "source_bar_close_utc": "2026-12-07T15:00:00+00:00"
+        }
+      },
+      "expected": {
+        "slot_1m_shown": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_FINALITY_NOT_ATTESTED"
+        },
+        "refused": "showing the observed time as bar_close_utc or the bar as CLOSED"
+      }
+    },
+    {
+      "id": "C14",
+      "kind": "reject",
+      "sentence": "A new quote or publication cannot renew an old decision or substantiate a missing bar.",
+      "basis": "ruling",
+      "title": "A new quote does not renew an old decision",
+      "given": {
+        "decision_scan_generated_at_utc": "2026-12-07T15:00:05.123456+00:00",
+        "new_quote_feed_clock_utc": "2026-12-07T15:02:00.000000+00:00"
+      },
+      "expected": {
+        "decision_scan_generated_at_utc": "2026-12-07T15:00:05.123456+00:00",
+        "refused": "moving the decision's scan time or its eligibility forward because a quote arrived"
+      }
+    },
+    {
+      "id": "C15",
+      "kind": "reject",
+      "sentence": "A new quote or publication cannot renew an old decision or substantiate a missing bar.",
+      "basis": "ruling",
+      "title": "A new quote does not substantiate a missing bar",
+      "given": {
+        "slot_5m_before": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "new_quote_feed_clock_utc": "2026-12-07T15:02:00.000000+00:00"
+      },
+      "expected": {
+        "slot_5m_after": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        }
+      }
+    },
+    {
+      "id": "C16",
+      "kind": "reject",
+      "sentence": "A new quote or publication cannot renew an old decision or substantiate a missing bar.",
+      "basis": "ruling",
+      "title": "A new attended publication does not renew an old decision",
+      "given": {
+        "decision_scan_generated_at_utc": "2026-12-07T15:00:05.123456+00:00",
+        "new_publication_published_at_utc": "2026-12-07T15:00:42.500000+00:00"
+      },
+      "expected": {
+        "decision_scan_generated_at_utc": "2026-12-07T15:00:05.123456+00:00",
+        "refused": "treating the publication time as the decision time"
+      }
+    },
+    {
+      "id": "C17",
+      "kind": "pass",
+      "sentence": "All terminal surfaces carry the same generation and status.",
+      "basis": "ruling",
+      "title": "Charts, radar, ticket and MCP carry one generation and one status",
+      "given": {
+        "surfaces": {
+          "charts": "G1/CURRENT",
+          "radar": "G1/CURRENT",
+          "ticket": "G1/CURRENT",
+          "mcp": "G1/CURRENT"
+        }
+      },
+      "expected": {
+        "consistent": true
+      }
+    },
+    {
+      "id": "C18",
+      "kind": "reject",
+      "sentence": "All terminal surfaces carry the same generation and status.",
+      "basis": "ruling",
+      "title": "One surface carries another generation",
+      "given": {
+        "surfaces": {
+          "charts": "G1/CURRENT",
+          "radar": "G1/CURRENT",
+          "ticket": "G0/CURRENT",
+          "mcp": "G1/CURRENT"
+        }
+      },
+      "expected": {
+        "consistent": false,
+        "refused": "presenting the set as one CURRENT generation"
+      },
+      "note": "What the terminal shows instead is for 629 to decide."
+    },
+    {
+      "id": "C19",
+      "kind": "pass",
+      "sentence": "At confirmation 629B revalidates freshness, eligibility and the generation.",
+      "basis": "ruling",
+      "title": "Confirmation on the staged generation, fresh and eligible",
+      "given": {
+        "staged": {
+          "generation": "G1",
+          "symbol": "FQZA"
+        },
+        "at_confirmation": {
+          "generation": "G1",
+          "feed_status": "CURRENT",
+          "eligible": true,
+          "disarmed": false
+        }
+      },
+      "expected": {
+        "revalidation": "PASSED"
+      },
+      "note": "Passing revalidation is necessary, not sufficient. Venue and session legality and the normal risk path still apply (629)."
+    },
+    {
+      "id": "C20",
+      "kind": "reject",
+      "sentence": "At confirmation 629B revalidates freshness, eligibility and the generation.",
+      "basis": "ruling",
+      "title": "The generation changed between staging and confirmation",
+      "given": {
+        "staged": {
+          "generation": "G1",
+          "symbol": "FQZA"
+        },
+        "at_confirmation": {
+          "generation": "G2",
+          "feed_status": "CURRENT",
+          "eligible": true,
+          "disarmed": false
+        }
+      },
+      "expected": {
+        "revalidation": "FAILED",
+        "confirmation": "REFUSED"
+      },
+      "note": "That a changed generation fails, and that a failure refuses confirmation, rest on 629's binding of the intent to the displayed generation, not on this sentence alone."
+    },
+    {
+      "id": "C21",
+      "kind": "reject",
+      "sentence": "At confirmation 629B revalidates freshness, eligibility and the generation.",
+      "basis": "ruling",
+      "title": "The row is disarmed at confirmation",
+      "given": {
+        "staged": {
+          "generation": "G1",
+          "symbol": "FQZA"
+        },
+        "at_confirmation": {
+          "generation": "G1",
+          "feed_status": "CURRENT",
+          "eligible": false,
+          "disarmed": true
+        }
+      },
+      "expected": {
+        "revalidation": "FAILED",
+        "confirmation": "REFUSED"
+      },
+      "note": "That a failed revalidation refuses confirmation rests on 629's binding of the intent to the displayed generation, not on this sentence alone."
+    },
+    {
+      "id": "C22",
+      "kind": "reject",
+      "sentence": "At confirmation 629B revalidates freshness, eligibility and the generation.",
+      "basis": "ruling",
+      "title": "The feed is stale at confirmation",
+      "given": {
+        "staged": {
+          "generation": "G1",
+          "symbol": "FQZA"
+        },
+        "at_confirmation": {
+          "generation": "G1",
+          "feed_status": "STALE",
+          "eligible": true,
+          "disarmed": false
+        }
+      },
+      "expected": {
+        "revalidation": "FAILED",
+        "confirmation": "REFUSED"
+      },
+      "note": "That a failed revalidation refuses confirmation rests on 629's binding of the intent to the displayed generation, not on this sentence alone."
+    },
+    {
+      "id": "C23",
+      "kind": "pass",
+      "sentence": "An unavailable slot is displayable and cannot authorize a decision needing it.",
+      "basis": "ruling",
+      "title": "An unavailable slot can be shown",
+      "given": {
+        "row": "FQZD",
+        "slot_5m": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        }
+      },
+      "expected": {
+        "displayable": true
+      }
+    },
+    {
+      "id": "C24",
+      "kind": "reject",
+      "sentence": "An unavailable slot is displayable and cannot authorize a decision needing it.",
+      "basis": "ruling",
+      "title": "A decision that needs five timeframes while one is unavailable",
+      "given": {
+        "row": "FQZE",
+        "slots": {
+          "1m": "CLOSED",
+          "5m": "CLOSED",
+          "15m": "UNAVAILABLE",
+          "1h": "CLOSED",
+          "1D": "CLOSED"
+        },
+        "votes_carried": 4,
+        "decision_needs": "UNANIMOUS_5_OF_5_MEGA_TREND"
+      },
+      "expected": {
+        "authorized": false
+      }
+    },
+    {
+      "id": "C25",
+      "kind": "reject",
+      "sentence": "A carried MCP status does not establish a fresh authenticated observation.",
+      "basis": "ruling",
+      "title": "A carried cloud status shown as a live observation",
+      "given": {
+        "pack_status": {
+          "status": "VERIFIED_OAUTH_CONNECTED",
+          "checked_at_utc": "2026-12-04T22:00:00+00:00"
+        },
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00"
+      },
+      "expected": {
+        "refused": "showing it as a fresh authenticated observation"
+      }
+    },
+    {
+      "id": "C26",
+      "kind": "pass",
+      "sentence": "Only the local generation can stage a paper intent under 111/e6786.",
+      "basis": "ruling",
+      "title": "An intent staged from the local generation is not refused for its origin",
+      "given": {
+        "intent": {
+          "symbol": "FQZA",
+          "origin": "local generation G1"
+        }
+      },
+      "expected": {
+        "refused_on_origin": false
+      },
+      "note": "The sentence only rules out other origins. Freshness, eligibility and confirmation still apply."
+    },
+    {
+      "id": "C27",
+      "kind": "reject",
+      "sentence": "Only the local generation can stage a paper intent under 111/e6786.",
+      "basis": "ruling",
+      "title": "An intent whose origin is material delivered by TradingView",
+      "given": {
+        "intent": {
+          "symbol": "FQZA",
+          "origin": "TradingView alert delivery"
+        }
+      },
+      "expected": {
+        "staging": "REFUSED"
+      },
+      "note": "In 629, TvAlertV1 names both the typed intent bound to the displayed generation and the Pine alert companion of the TradingView profile. This case refuses an intent delivered from TradingView, whatever type name it carries."
+    },
+    {
+      "id": "C28",
+      "kind": "reject",
+      "sentence": "A disarmed row yields zero eligible displays or alerts, including after a refresh or reconnect.",
+      "basis": "charter",
+      "title": "A disarmed row after a refresh of the same generation",
+      "given": {
+        "generation": "G1",
+        "row": {
+          "symbol": "FQZB",
+          "disarmed": true
+        },
+        "event": "page refresh"
+      },
+      "expected": {
+        "row": {
+          "symbol": "FQZB",
+          "disarmed": true,
+          "eligible": false
+        },
+        "eligible_displays": 0,
+        "alerts": 0
+      }
+    },
+    {
+      "id": "C29",
+      "kind": "reject",
+      "sentence": "A disarmed row yields zero eligible displays or alerts, including after a refresh or reconnect.",
+      "basis": "charter",
+      "title": "A disarmed row after a reconnect of the same generation",
+      "given": {
+        "generation": "G1",
+        "row": {
+          "symbol": "FQZB",
+          "disarmed": true
+        },
+        "event": "stream reconnect"
+      },
+      "expected": {
+        "row": {
+          "symbol": "FQZB",
+          "disarmed": true,
+          "eligible": false
+        },
+        "eligible_displays": 0,
+        "alerts": 0
+      }
+    },
+    {
+      "id": "C30",
+      "kind": "reject",
+      "sentence": "A disarmed row yields zero eligible displays or alerts, including after a refresh or reconnect.",
+      "basis": "reading",
+      "title": "A reconnect that delivers an older generation in which the row was armed",
+      "given": {
+        "current": {
+          "generation": "G2",
+          "row": {
+            "symbol": "FQZB",
+            "disarmed": true
+          }
+        },
+        "delivered_after_reconnect": {
+          "generation": "G1",
+          "row": {
+            "symbol": "FQZB",
+            "disarmed": false
+          }
+        }
+      },
+      "expected": {
+        "row": {
+          "symbol": "FQZB",
+          "disarmed": true,
+          "eligible": false
+        },
+        "refused": "replacing G2 with the older G1"
+      },
+      "note": "That an older generation cannot replace a newer one is my reading of the charter sentence and of the ruling on renewal."
+    },
+    {
+      "id": "C31",
+      "kind": "pass",
+      "sentence": "Use Quant 400\u2019s canonical licensed scanner and ranking documents for terminal rows and local eligibility.",
+      "basis": "reading",
+      "title": "A row that a newer generation arms",
+      "given": {
+        "previous": {
+          "generation": "G1",
+          "row": {
+            "symbol": "FQZB",
+            "disarmed": true
+          }
+        },
+        "current": {
+          "generation": "G2",
+          "gate_row": {
+            "symbol": "FQZB",
+            "disarmed": false,
+            "eligible": true
+          }
+        }
+      },
+      "expected": {
+        "row": {
+          "symbol": "FQZB",
+          "disarmed": false,
+          "eligible": true
+        },
+        "because": "the gate of G2 says so, not a cached value"
+      },
+      "note": "The ruling names the documents and no gate. Two later records point the same way: 629/e16531 says 629A uses Quant's deterministic disarm and eligibility rules, and 400/e16428 says eligibility uses ranking_contract.py data only. Whether the terminal calls the shared gate itself is its author's choice (MAPPING.md, section 1)."
+    },
+    {
+      "id": "C32",
+      "kind": "reject",
+      "sentence": "Actual TradingView material stays in the owner\u2019s personal display.",
+      "basis": "ruling",
+      "title": "A generation that carries a field read from TradingView",
+      "given": {
+        "inputs_read": [
+          "movers document",
+          "ranking document",
+          "a TradingView alert delivery"
+        ]
+      },
+      "expected": {
+        "refused": "any terminal field taken from TradingView material"
+      }
+    },
+    {
+      "id": "C33",
+      "kind": "reject",
+      "sentence": "A missing or invalid feed clock is UNAVAILABLE; an old feed is STALE.",
+      "basis": "ruling",
+      "title": "A STALE status after a page refresh with no newer feed clock stays STALE",
+      "given": {
+        "feed_clock_utc": "2026-12-07T15:00:11.000000+00:00",
+        "evaluated_at_utc": "2026-12-07T15:00:31.000000+00:00",
+        "max_allowed_staleness_sec": 5,
+        "event": "page refresh; no newer feed clock",
+        "status_before": "STALE"
+      },
+      "expected": {
+        "feed_status": "STALE"
+      },
+      "note": "The status names and the 5-second limit come from the locked specification (generation.feed_status, max_allowed_staleness_sec) and from 'five-second' in the ruling. The quoted sentence alone does not give them."
+    },
+    {
+      "id": "C34",
+      "kind": "reject",
+      "sentence": "A missing or invalid feed clock is UNAVAILABLE; an old feed is STALE.",
+      "basis": "ruling",
+      "title": "An UNAVAILABLE status after a stream reconnect with no feed clock stays UNAVAILABLE",
+      "given": {
+        "feed_clock_utc": null,
+        "evaluated_at_utc": "2026-12-07T15:00:31.000000+00:00",
+        "max_allowed_staleness_sec": 5,
+        "event": "stream reconnect; no feed clock",
+        "status_before": "UNAVAILABLE"
+      },
+      "expected": {
+        "feed_status": "UNAVAILABLE"
+      }
+    },
+    {
+      "id": "C35",
+      "kind": "reject",
+      "sentence": "A missing or invalid feed clock is UNAVAILABLE; an old feed is STALE.",
+      "basis": "reading",
+      "title": "A CURRENT status is not kept across a refresh once its feed clock is old",
+      "given": {
+        "feed_clock_utc": "2026-12-07T15:00:17.000000+00:00",
+        "evaluated_at_utc": "2026-12-07T15:00:29.000000+00:00",
+        "max_allowed_staleness_sec": 5,
+        "event": "page refresh; no newer feed clock",
+        "status_before": "CURRENT"
+      },
+      "expected": {
+        "feed_status": "STALE"
+      },
+      "note": "The ruling does not say when the status is evaluated. My reading: at every read, never from a kept value."
+    },
+    {
+      "id": "C36",
+      "kind": "reject",
+      "sentence": "All terminal surfaces carry the same generation and status.",
+      "basis": "ruling",
+      "title": "After a reconnect one surface shows another status",
+      "given": {
+        "event": "stream reconnect",
+        "surfaces": {
+          "charts": "G1/CURRENT",
+          "radar": "G1/CURRENT",
+          "ticket": "G1/STALE",
+          "mcp": "G1/CURRENT"
+        }
+      },
+      "expected": {
+        "consistent": false,
+        "refused": "presenting the set as one status"
+      },
+      "note": "What the terminal shows instead is for 629 to decide."
+    },
+    {
+      "id": "C37",
+      "kind": "reject",
+      "sentence": "At confirmation 629B revalidates freshness, eligibility and the generation.",
+      "basis": "ruling",
+      "title": "A reconnect delivers a newer generation while an intent is staged on the older one",
+      "given": {
+        "staged": {
+          "generation": "G1",
+          "symbol": "FQZA"
+        },
+        "event": "stream reconnect",
+        "at_confirmation": {
+          "generation": "G2",
+          "feed_status": "CURRENT",
+          "eligible": true,
+          "disarmed": false
+        }
+      },
+      "expected": {
+        "revalidation": "FAILED",
+        "confirmation": "REFUSED"
+      },
+      "note": "That a changed generation fails, and that a failure refuses confirmation, rest on 629's binding of the intent to the displayed generation, not on this sentence alone."
+    },
+    {
+      "id": "C38",
+      "kind": "reject",
+      "sentence": "A missing or invalid feed clock is UNAVAILABLE; an old feed is STALE.",
+      "basis": "reading",
+      "title": "A feed clock without a UTC offset is UNAVAILABLE",
+      "given": {
+        "feed_clock_utc": "2026-12-07T15:00:17",
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5
+      },
+      "expected": {
+        "feed_status": "UNAVAILABLE"
+      },
+      "note": "The ruling says invalid. Treating a time without an offset as invalid, rather than reading it as UTC, is my reading."
+    },
+    {
+      "id": "C39",
+      "kind": "reject",
+      "sentence": "Use the unrounded timestamps in a common verified clock domain.",
+      "basis": "ruling",
+      "title": "A feed clock 5.000001 seconds old is STALE",
+      "given": {
+        "symbol": "FQZA",
+        "own_update_utc": "2026-12-07T15:00:14.999999+00:00",
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5
+      },
+      "expected": {
+        "symbol": "FQZA",
+        "feed_status": "STALE"
+      },
+      "note": "The timestamps are compared unrounded. That anything above five is STALE comes from the sentence before this one in 629/e16607."
+    },
+    {
+      "id": "C40",
+      "kind": "reject",
+      "sentence": "A scan, unrelated quote, dark-pool timestamp, heartbeat, bar-close or page refresh cannot substitute for the required update.",
+      "basis": "ruling",
+      "title": "Another symbol's fresh quote does not make this symbol CURRENT",
+      "given": {
+        "symbol": "FQZA",
+        "own_update_utc": "2026-12-07T15:00:11.000000+00:00",
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5,
+        "offered_instead": {
+          "kind": "unrelated quote",
+          "of_symbol": "FQZC",
+          "time_utc": "2026-12-07T15:00:19.000000+00:00"
+        }
+      },
+      "expected": {
+        "symbol": "FQZA",
+        "feed_status": "STALE"
+      },
+      "note": "The quoted sentence rules out the unrelated quote. That the symbol's own update, 9 seconds old, is STALE comes from 'above five it is STALE' in 629/e16607. The case states this symbol's status only. How the statuses of symbols roll up into generation.feed_status is 629's design."
+    },
+    {
+      "id": "C41",
+      "kind": "reject",
+      "sentence": "A scan, unrelated quote, dark-pool timestamp, heartbeat, bar-close or page refresh cannot substitute for the required update.",
+      "basis": "ruling",
+      "title": "A dark-pool as-of time does not stand in for a missing update",
+      "given": {
+        "symbol": "FQZA",
+        "own_update_utc": null,
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5,
+        "offered_instead": {
+          "kind": "dark-pool timestamp",
+          "time_utc": "2026-12-07T15:00:18.000000+00:00"
+        }
+      },
+      "expected": {
+        "symbol": "FQZA",
+        "feed_status": "UNAVAILABLE"
+      },
+      "note": "The quoted sentence rules out the offered time. That the missing update gives UNAVAILABLE comes from 'A missing, unverifiable or future source time yields UNAVAILABLE.' in 629/e16607. The case states this symbol's status only. How the statuses of symbols roll up into generation.feed_status is 629's design."
+    },
+    {
+      "id": "C42",
+      "kind": "reject",
+      "sentence": "A scan, unrelated quote, dark-pool timestamp, heartbeat, bar-close or page refresh cannot substitute for the required update.",
+      "basis": "ruling",
+      "title": "A feed-wide heartbeat does not stand in for a symbol with no update of its own",
+      "given": {
+        "symbol": "FQZD",
+        "own_update_utc": null,
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5,
+        "offered_instead": {
+          "kind": "heartbeat",
+          "time_utc": "2026-12-07T15:00:19.000000+00:00"
+        }
+      },
+      "expected": {
+        "symbol": "FQZD",
+        "feed_status": "UNAVAILABLE"
+      },
+      "note": "My reading of the unsubscribed input that 631/e16254 asks a test for: the stream's heartbeat is alive and this symbol has no update of its own. The given does not mark the symbol as unsubscribed, so the case also covers a missing update. Whether it serves as that test is 631's to say. The quoted sentence rules out the offered time. That the missing update gives UNAVAILABLE comes from 'A missing, unverifiable or future source time yields UNAVAILABLE.' in 629/e16607. The case states this symbol's status only. How the statuses of symbols roll up into generation.feed_status is 629's design."
+    },
+    {
+      "id": "C43",
+      "kind": "reject",
+      "sentence": "A scan, unrelated quote, dark-pool timestamp, heartbeat, bar-close or page refresh cannot substitute for the required update.",
+      "basis": "ruling",
+      "title": "A bar close time does not stand in for a missing update",
+      "given": {
+        "symbol": "FQZA",
+        "own_update_utc": null,
+        "evaluated_at_utc": "2026-12-07T15:00:03.000000+00:00",
+        "max_allowed_staleness_sec": 5,
+        "offered_instead": {
+          "kind": "bar-close",
+          "time_utc": "2026-12-07T15:00:00+00:00"
+        }
+      },
+      "expected": {
+        "symbol": "FQZA",
+        "feed_status": "UNAVAILABLE"
+      },
+      "note": "The quoted sentence rules out the offered time. That the missing update gives UNAVAILABLE comes from 'A missing, unverifiable or future source time yields UNAVAILABLE.' in 629/e16607. The case states this symbol's status only. How the statuses of symbols roll up into generation.feed_status is 629's design."
+    },
+    {
+      "id": "C44",
+      "kind": "reject",
+      "sentence": "A CURRENT feed alone cannot refresh a stale ranking or make a row eligible.",
+      "basis": "ruling",
+      "title": "A CURRENT feed does not refresh a stale ranking",
+      "given": {
+        "symbol": "FQZA",
+        "feed_status": "CURRENT",
+        "ranking": {
+          "status": "UNAVAILABLE_STALE",
+          "scan_generated_at_utc": "2026-12-07T15:00:05.123456+00:00"
+        },
+        "row_in_that_ranking": {
+          "symbol": "FQZA",
+          "eligible": false
+        }
+      },
+      "expected": {
+        "ranking_status": "UNAVAILABLE_STALE",
+        "row": {
+          "symbol": "FQZA",
+          "eligible": false
+        },
+        "refused": "showing the ranking as current, or the row as eligible, because the feed is CURRENT"
+      }
+    },
+    {
+      "id": "C45",
+      "kind": "reject",
+      "sentence": "A CURRENT feed alone cannot refresh a stale ranking or make a row eligible.",
+      "basis": "ruling",
+      "title": "A CURRENT feed does not make an ineligible row eligible",
+      "given": {
+        "symbol": "FQZC",
+        "feed_status": "CURRENT",
+        "ranking": {
+          "status": "CURRENT",
+          "scan_generated_at_utc": "2026-12-07T15:00:05.123456+00:00"
+        },
+        "row_in_that_ranking": {
+          "symbol": "FQZC",
+          "eligible": false
+        }
+      },
+      "expected": {
+        "ranking_status": "CURRENT",
+        "row": {
+          "symbol": "FQZC",
+          "eligible": false
+        },
+        "refused": "showing the row as eligible because the feed is CURRENT"
+      }
+    },
+    {
+      "id": "C46",
+      "kind": "pass",
+      "sentence": "The owner\u2019s max_allowed_staleness_sec=5 is inclusive for the authenticated per-symbol source update on the active licensed feed.",
+      "basis": "ruling",
+      "title": "Each symbol's status follows its own update",
+      "given": {
+        "evaluated_at_utc": "2026-12-07T15:00:20.000000+00:00",
+        "max_allowed_staleness_sec": 5,
+        "own_update_utc_by_symbol": {
+          "FQZA": "2026-12-07T15:00:17.000000+00:00",
+          "FQZC": "2026-12-07T15:00:11.000000+00:00"
+        }
+      },
+      "expected": {
+        "feed_status_by_symbol": {
+          "FQZA": "CURRENT",
+          "FQZC": "STALE"
+        }
+      },
+      "note": "The names CURRENT and STALE come from the next sentence of 629/e16607. The case states each symbol's status only. How they roll up into generation.feed_status is 629's design."
+    }
+  ]
+}
