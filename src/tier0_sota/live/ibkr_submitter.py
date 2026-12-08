@@ -2872,6 +2872,7 @@ class IbkrNativePaperSubmitter:
         self._exec_filled_qty_by_cid: dict[str, float] = {}
         self._event_fills_by_cid: dict[str, dict[str, float]] = {}
         self._armed_protections: dict[str, dict[str, Any]] = {}
+        self._armed_protections_by_entry: dict[str, dict[str, dict[str, Any]]] = {}
         self._released_protections_by_cid: dict[str, dict[str, Any]] = {}
         self._canceled_native_stop_cids: set[str] = set()
         self._reconcile_canceled_stop_cids: set[str] | None = None
@@ -2916,7 +2917,8 @@ class IbkrNativePaperSubmitter:
                     updated_at_utc VARCHAR NOT NULL,
                     filled_qty DOUBLE NOT NULL DEFAULT 0.0,
                     stop_limit_price DOUBLE,
-                    limit_collar_bps DOUBLE NOT NULL DEFAULT 50.0
+                    limit_collar_bps DOUBLE NOT NULL DEFAULT 50.0,
+                    parent_entry_cid VARCHAR
                 )
                 """
             )
@@ -2930,6 +2932,9 @@ class IbkrNativePaperSubmitter:
             conn.execute(
                 "ALTER TABLE ibkr_paper_orders "
                 "ADD COLUMN IF NOT EXISTS limit_collar_bps DOUBLE DEFAULT 50.0"
+            )
+            conn.execute(
+                "ALTER TABLE ibkr_paper_orders ADD COLUMN IF NOT EXISTS parent_entry_cid VARCHAR"
             )
             conn.execute(
                 """
@@ -2959,7 +2964,8 @@ class IbkrNativePaperSubmitter:
                 "SELECT client_order_id, venue_order_id, account_id, symbol, side, qty, session, "
                 "venue, order_type, limit_price, stop_price, is_exit, status, "
                 "protective_mechanism, omit_outside_rth, created_at_utc, updated_at_utc, "
-                "COALESCE(filled_qty, 0.0), stop_limit_price, COALESCE(limit_collar_bps, 50.0) "
+                "COALESCE(filled_qty, 0.0), stop_limit_price, COALESCE(limit_collar_bps, 50.0), "
+                "parent_entry_cid "
                 "FROM ibkr_paper_orders"
             ).fetchall():
                 self._orders_by_cid[str(row[0])] = {
@@ -2977,6 +2983,7 @@ class IbkrNativePaperSubmitter:
                     "stop_price": row[10],
                     "stop_limit_price": row[18],
                     "limit_collar_bps": float(row[19] if row[19] is not None else 50.0),
+                    "parent_entry_cid": str(row[20]) if row[20] else None,
                     "is_exit": bool(row[11]),
                     "status": str(row[12]),
                     "protective_exit_mechanism": str(row[13]),
@@ -3035,9 +3042,9 @@ class IbkrNativePaperSubmitter:
                     client_order_id, venue_order_id, account_id, symbol, side, qty, session,
                     venue, order_type, limit_price, stop_price, is_exit, status,
                     protective_mechanism, omit_outside_rth, created_at_utc, updated_at_utc,
-                    filled_qty, stop_limit_price, limit_collar_bps
+                    filled_qty, stop_limit_price, limit_collar_bps, parent_entry_cid
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 [
@@ -3061,6 +3068,14 @@ class IbkrNativePaperSubmitter:
                     float(rec.get("filled_qty") or 0.0),
                     rec.get("stop_limit_price"),
                     collar_val,
+                    (
+                        str(
+                            rec.get("parent_entry_cid")
+                            or rec.get("rearmed_from_late_fill_cid")
+                            or ""
+                        ).strip()
+                        or None
+                    ),
                 ],
             )
 
@@ -3345,6 +3360,238 @@ class IbkrNativePaperSubmitter:
             "synthetic_armed": is_synthetic,
         }
 
+    def _is_native_stop_owned_by_entry_locked(
+        self,
+        *,
+        stop_cid: str,
+        stop_rec: Mapping[str, Any] | None,
+        entry_cid: str,
+        entry_rec: Mapping[str, Any],
+        sym: str,
+        exit_side: str,
+        sessions: Sequence[str],
+    ) -> bool:
+        """Return True strictly iff the native exit stop belongs to entry_cid."""
+        s_cid = str(stop_cid or "").strip()
+        e_cid = str(entry_cid or "").strip()
+        if not s_cid or not e_cid:
+            return False
+        if s_cid == str(entry_rec.get("protective_client_order_id") or "").strip():
+            return True
+        if stop_rec is not None:
+            owner = str(
+                stop_rec.get("parent_entry_cid") or stop_rec.get("rearmed_from_late_fill_cid") or ""
+            ).strip()
+            if owner:
+                return owner == e_cid
+        sess_cands: list[str] = []
+        for raw_s in sessions:
+            s_val = str(raw_s or "").strip().upper()
+            if s_val and s_val not in sess_cands:
+                sess_cands.append(s_val)
+        if stop_rec is not None:
+            rec_s = str(stop_rec.get("session") or "").strip().upper()
+            if rec_s and rec_s not in sess_cands:
+                sess_cands.append(rec_s)
+        for sess_cand in sess_cands:
+            if s_cid == _deterministic_ibkr_cid(sym, exit_side, sess_cand, "STOP", e_cid):
+                return True
+            if stop_rec is not None:
+                o_qty = int(stop_rec.get("qty") or 0)
+                if o_qty > 0 and s_cid == _deterministic_ibkr_cid(
+                    sym, exit_side, sess_cand, "LATE_STOP", f"{e_cid}:{o_qty}"
+                ):
+                    return True
+        return False
+
+    def _hydrate_other_active_native_stops_locked(
+        self,
+        *,
+        sym: str,
+        exit_side: str,
+        exclude_entry_cid: str,
+    ) -> None:
+        """Preserve any sibling active entry's working native stop for sym (incl. post-restart)."""
+        sym_entries = self._armed_protections_by_entry.setdefault(sym, {})
+        tracked_stop_cids = {
+            str(p.get("client_order_id") or "").strip()
+            for p in sym_entries.values()
+            if p.get("client_order_id")
+        }
+        for o_cid, o_rec in self._orders_by_cid.items():
+            if (
+                not o_rec.get("is_exit")
+                or str(o_rec.get("symbol") or "").strip().upper() != sym
+                or str(o_rec.get("side") or "").strip().upper() != exit_side
+                or not self._is_native_stop_order_type(o_rec.get("order_type"))
+                or o_cid in self._canceled_native_stop_cids
+                or o_cid in tracked_stop_cids
+                or str(o_rec.get("status") or "").strip().upper()
+                in ("CANCELED", "EXPIRED", "REJECTED", "DENIED", "FILLED")
+            ):
+                continue
+            other_entry_cid = str(
+                o_rec.get("parent_entry_cid") or o_rec.get("rearmed_from_late_fill_cid") or ""
+            ).strip()
+            if not other_entry_cid:
+                for cand_cid, cand_rec in self._orders_by_cid.items():
+                    if (
+                        not cand_rec.get("is_exit")
+                        and str(cand_rec.get("protective_client_order_id") or "").strip() == o_cid
+                    ):
+                        other_entry_cid = cand_cid
+                        break
+            if not other_entry_cid:
+                other_entry_cid = f"stop:{o_cid}"
+            if other_entry_cid == exclude_entry_cid or other_entry_cid in sym_entries:
+                continue
+            sym_entries[other_entry_cid] = {
+                "mode": str(o_rec.get("protective_exit_mechanism") or "NATIVE_STOP"),
+                "client_order_id": o_cid,
+                "broker_order_id": str(o_rec.get("broker_order_id") or ""),
+                "stop_price": o_rec.get("stop_price"),
+                "stop_limit_price": o_rec.get("stop_limit_price"),
+                "limit_collar_bps": float(o_rec.get("limit_collar_bps") or 50.0),
+                "qty": max(0, int(o_rec.get("qty") or 0)),
+                "side": exit_side,
+                "session": str(o_rec.get("session") or "RTH"),
+                "entry_client_order_id": other_entry_cid,
+            }
+            tracked_stop_cids.add(o_cid)
+
+    def _sync_armed_protection_summary_locked(
+        self, sym: str, *, primary_entry_cid: str | None = None
+    ) -> dict[str, Any] | None:
+        """Rebuild the symbol-level _armed_protections[sym] view from all active per-entry stops."""
+        entries = self._armed_protections_by_entry.get(sym)
+        if not entries:
+            self._armed_protections.pop(sym, None)
+            self._armed_protections_by_entry.pop(sym, None)
+            return None
+        live_entries: dict[str, dict[str, Any]] = {}
+        for e_cid, e_prot in entries.items():
+            stop_cid = str(e_prot.get("client_order_id") or "").strip()
+            if (
+                e_prot.get("synthetic_armed") is not True
+                and stop_cid
+                and stop_cid in self._canceled_native_stop_cids
+            ):
+                continue
+            live_entries[e_cid] = e_prot
+        if not live_entries:
+            self._armed_protections.pop(sym, None)
+            self._armed_protections_by_entry.pop(sym, None)
+            return None
+        self._armed_protections_by_entry[sym] = live_entries
+
+        if len(live_entries) == 1:
+            only_cid, only_prot = next(iter(live_entries.items()))
+            summary = dict(only_prot)
+            summary["entry_client_order_id"] = only_cid
+            if summary.get("client_order_id"):
+                summary["client_order_ids"] = [str(summary["client_order_id"])]
+            if summary.get("broker_order_id"):
+                summary["broker_order_ids"] = [str(summary["broker_order_id"])]
+            summary["entry_protections"] = {only_cid: dict(only_prot)}
+            if summary.get("synthetic_armed") is True:
+                summary["synthetic_qty"] = max(0, int(summary.get("qty") or 0))
+            self._armed_protections[sym] = summary
+            return summary
+
+        primary_cid = (
+            primary_entry_cid
+            if primary_entry_cid is not None and primary_entry_cid in live_entries
+            else next(iter(live_entries))
+        )
+        primary = dict(live_entries[primary_cid])
+        primary_side = str(primary.get("side") or "").strip().upper()
+        same_side_entries = [
+            p
+            for p in live_entries.values()
+            if not primary_side or str(p.get("side") or "").strip().upper() == primary_side
+        ]
+        total_qty = sum(max(0, int(p.get("qty") or 0)) for p in same_side_entries)
+        all_cids = list(
+            dict.fromkeys(
+                str(p["client_order_id"]) for p in live_entries.values() if p.get("client_order_id")
+            )
+        )
+        all_vids = list(
+            dict.fromkeys(
+                str(p["broker_order_id"]) for p in live_entries.values() if p.get("broker_order_id")
+            )
+        )
+        synth_entries = [p for p in same_side_entries if p.get("synthetic_armed") is True]
+        synth_qty = sum(max(0, int(p.get("qty") or 0)) for p in synth_entries)
+
+        summary = dict(primary)
+        summary["entry_client_order_id"] = primary_cid
+        summary["qty"] = total_qty
+        if all_cids:
+            summary["client_order_ids"] = all_cids
+        if all_vids:
+            summary["broker_order_ids"] = all_vids
+        summary["entry_protections"] = {
+            e_cid: dict(e_prot) for e_cid, e_prot in live_entries.items()
+        }
+        if synth_entries:
+            summary["synthetic_armed"] = True
+            summary["synthetic_qty"] = synth_qty
+            if primary.get("synthetic_armed") is not True:
+                valid_synth = [p for p in synth_entries if float(p.get("stop_price") or 0.0) > 0.0]
+                if valid_synth:
+                    tightest = (
+                        max(valid_synth, key=lambda p: float(p["stop_price"]))
+                        if primary_side == "SHORT"
+                        else min(valid_synth, key=lambda p: float(p["stop_price"]))
+                    )
+                    summary["stop_price"] = tightest["stop_price"]
+                    summary["stop_limit_price"] = tightest.get("stop_limit_price")
+                    summary["limit_collar_bps"] = tightest.get("limit_collar_bps", 50.0)
+        else:
+            summary.pop("synthetic_armed", None)
+            summary.pop("synthetic_qty", None)
+        self._armed_protections[sym] = summary
+        return summary
+
+    def _set_entry_armed_protection_locked(
+        self, sym: str, entry_cid: str, prot: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Register or update entry_cid's armed protection without clobbering sibling entries."""
+        if sym in self._armed_protections and sym not in self._armed_protections_by_entry:
+            legacy = dict(self._armed_protections[sym])
+            legacy_owner = str(
+                legacy.get("entry_client_order_id")
+                or legacy.get("rearmed_from_late_fill_cid")
+                or legacy.get("client_order_id")
+                or "__legacy__"
+            ).strip()
+            if legacy_owner and legacy_owner != entry_cid:
+                self._armed_protections_by_entry.setdefault(sym, {})[legacy_owner] = legacy
+        entry_copy = dict(prot)
+        entry_copy["entry_client_order_id"] = entry_cid
+        self._armed_protections_by_entry.setdefault(sym, {})[entry_cid] = entry_copy
+        summary = self._sync_armed_protection_summary_locked(sym, primary_entry_cid=entry_cid)
+        return summary if summary is not None else entry_copy
+
+    def _pop_entry_armed_protection_locked(self, sym: str, entry_cid: str) -> dict[str, Any] | None:
+        """Remove strictly entry_cid's armed protection while preserving sibling entries."""
+        entries = self._armed_protections_by_entry.get(sym)
+        if entries is not None and entry_cid in entries:
+            popped = entries.pop(entry_cid)
+            self._sync_armed_protection_summary_locked(sym)
+            return popped
+        existing_armed = self._armed_protections.get(sym)
+        if existing_armed is not None:
+            owner = str(
+                existing_armed.get("entry_client_order_id")
+                or existing_armed.get("rearmed_from_late_fill_cid")
+                or ""
+            ).strip()
+            if not owner or owner == entry_cid:
+                return self._armed_protections.pop(sym, None)
+        return None
+
     def _rearm_late_fill_protection_locked(
         self,
         *,
@@ -3368,25 +3615,30 @@ class IbkrNativePaperSubmitter:
                 self._synthetic_heartbeat_utc = ref_now.isoformat()
             if not self._is_synthetic_exit_route_verified_locked(ref_now):
                 return False, "LATE_FILL_SYNTHETIC_ROUTE_UNVERIFIED"
-            existing_armed = self._armed_protections.get(sym)
+            existing_entry_armed = self._armed_protections_by_entry.get(sym, {}).get(cid)
             eff_qty = (
-                max(int(existing_armed.get("qty") or 0), filled_shares)
-                if existing_armed is not None and existing_armed.get("synthetic_armed") is True
+                max(int(existing_entry_armed.get("qty") or 0), filled_shares)
+                if existing_entry_armed is not None
+                and existing_entry_armed.get("synthetic_armed") is True
                 else filled_shares
             )
-            self._armed_protections[sym] = {
-                "mode": params["mode"],
-                "client_order_id": None,
-                "broker_order_id": None,
-                "stop_price": params["stop_price"],
-                "stop_limit_price": params["stop_limit_price"],
-                "limit_collar_bps": params["limit_collar_bps"],
-                "qty": eff_qty,
-                "side": params["side"],
-                "session": params["session"],
-                "synthetic_armed": True,
-                "rearmed_from_late_fill_cid": cid,
-            }
+            self._set_entry_armed_protection_locked(
+                sym,
+                cid,
+                {
+                    "mode": params["mode"],
+                    "client_order_id": None,
+                    "broker_order_id": None,
+                    "stop_price": params["stop_price"],
+                    "stop_limit_price": params["stop_limit_price"],
+                    "limit_collar_bps": params["limit_collar_bps"],
+                    "qty": eff_qty,
+                    "side": params["side"],
+                    "session": params["session"],
+                    "synthetic_armed": True,
+                    "rearmed_from_late_fill_cid": cid,
+                },
+            )
             return True, None
 
         contract = resolve_ibkr_session_order_contract(
@@ -3400,19 +3652,23 @@ class IbkrNativePaperSubmitter:
             or contract.protective_order_type not in ("STOP_MARKET", "STOP_LIMIT")
         ):
             if self._is_synthetic_exit_route_verified_locked(ref_now):
-                self._armed_protections[sym] = {
-                    "mode": "SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT",
-                    "client_order_id": None,
-                    "broker_order_id": None,
-                    "stop_price": params["stop_price"],
-                    "stop_limit_price": params["stop_limit_price"],
-                    "limit_collar_bps": params["limit_collar_bps"],
-                    "qty": filled_shares,
-                    "side": params["side"],
-                    "session": params["session"],
-                    "synthetic_armed": True,
-                    "rearmed_from_late_fill_cid": cid,
-                }
+                self._set_entry_armed_protection_locked(
+                    sym,
+                    cid,
+                    {
+                        "mode": "SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT",
+                        "client_order_id": None,
+                        "broker_order_id": None,
+                        "stop_price": params["stop_price"],
+                        "stop_limit_price": params["stop_limit_price"],
+                        "limit_collar_bps": params["limit_collar_bps"],
+                        "qty": filled_shares,
+                        "side": params["side"],
+                        "session": params["session"],
+                        "synthetic_armed": True,
+                        "rearmed_from_late_fill_cid": cid,
+                    },
+                )
                 return True, None
             return False, "LATE_FILL_NATIVE_STOP_SESSION_UNAVAILABLE"
 
@@ -3432,10 +3688,11 @@ class IbkrNativePaperSubmitter:
             sym, exit_side, contract.ibkr_session, "LATE_STOP", f"{cid}:{filled_shares}"
         )
 
-        # Cancel all prior resting native exit stops for this symbol/entry (prior LATE_STOP and
-        # original deterministic entry STOP) so cumulative resting exit-stop qty strictly equals
-        # actual filled position qty and stops never stack across incremental RTH late fills.
+        # Cancel prior resting native exit stops STRICTLY owned by THIS entry cid (its original
+        # deterministic entry STOP and any prior LATE_STOP tagged to this cid). Never sweep or
+        # cancel stops belonging to another same-symbol entry (P1-F).
         prior_stops: dict[str, str | None] = {}
+        sess_tuple = tuple(dict.fromkeys((contract.ibkr_session, params["session"])))
 
         def _collect_prior_stop(cand_cid: Any, cand_vid: Any = None) -> None:
             c_str = str(cand_cid or "").strip()
@@ -3445,11 +3702,33 @@ class IbkrNativePaperSubmitter:
             if c_str not in prior_stops or (prior_stops[c_str] is None and v_str is not None):
                 prior_stops[c_str] = v_str
 
+        entry_armed_prior = self._armed_protections_by_entry.get(sym, {}).get(cid)
+        if entry_armed_prior is not None and entry_armed_prior.get("synthetic_armed") is not True:
+            _collect_prior_stop(
+                entry_armed_prior.get("client_order_id"),
+                entry_armed_prior.get("broker_order_id"),
+            )
         armed_prior = self._armed_protections.get(sym)
         if armed_prior is not None and armed_prior.get("synthetic_armed") is not True:
-            _collect_prior_stop(
-                armed_prior.get("client_order_id"), armed_prior.get("broker_order_id")
-            )
+            armed_stop_cid = str(armed_prior.get("client_order_id") or "").strip()
+            armed_owner = str(
+                armed_prior.get("entry_client_order_id")
+                or armed_prior.get("rearmed_from_late_fill_cid")
+                or ""
+            ).strip()
+            if armed_owner == cid or (
+                not armed_owner
+                and self._is_native_stop_owned_by_entry_locked(
+                    stop_cid=armed_stop_cid,
+                    stop_rec=self._orders_by_cid.get(armed_stop_cid),
+                    entry_cid=cid,
+                    entry_rec=existing,
+                    sym=sym,
+                    exit_side=exit_side,
+                    sessions=sess_tuple,
+                )
+            ):
+                _collect_prior_stop(armed_stop_cid, armed_prior.get("broker_order_id"))
         rel_prior = self._released_protections_by_cid.get(cid)
         if rel_prior is not None and rel_prior.get("synthetic_armed") is not True:
             _collect_prior_stop(rel_prior.get("client_order_id"), rel_prior.get("broker_order_id"))
@@ -3457,7 +3736,7 @@ class IbkrNativePaperSubmitter:
             existing.get("protective_client_order_id"),
             existing.get("protective_broker_order_id"),
         )
-        for sess_cand in dict.fromkeys((contract.ibkr_session, params["session"])):
+        for sess_cand in sess_tuple:
             orig_stop_cid = _deterministic_ibkr_cid(sym, exit_side, sess_cand, "STOP", cid)
             orig_tracked = self._orders_by_cid.get(orig_stop_cid)
             _collect_prior_stop(
@@ -3472,6 +3751,15 @@ class IbkrNativePaperSubmitter:
                 and self._is_native_stop_order_type(o_rec.get("order_type"))
                 and str(o_rec.get("status") or "").strip().upper()
                 not in ("CANCELED", "EXPIRED", "REJECTED", "DENIED", "FILLED")
+                and self._is_native_stop_owned_by_entry_locked(
+                    stop_cid=o_cid,
+                    stop_rec=o_rec,
+                    entry_cid=cid,
+                    entry_rec=existing,
+                    sym=sym,
+                    exit_side=exit_side,
+                    sessions=sess_tuple,
+                )
             ):
                 _collect_prior_stop(o_cid, o_rec.get("broker_order_id"))
 
@@ -3488,6 +3776,10 @@ class IbkrNativePaperSubmitter:
                     f"LATE_FILL_PRIOR_STOP_CANCEL_FAILED:{prior_cid}:{cancel_err or 'REJECTED'}",
                 )
 
+        self._hydrate_other_active_native_stops_locked(
+            sym=sym, exit_side=exit_side, exclude_entry_cid=cid
+        )
+
         existing_target_stop = self._orders_by_cid.get(prot_cid)
         if (
             existing_target_stop is not None
@@ -3495,18 +3787,22 @@ class IbkrNativePaperSubmitter:
             and str(existing_target_stop.get("status") or "").strip().upper()
             in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "SUBMITTED")
         ):
-            self._armed_protections[sym] = {
-                "mode": contract.protective_exit_mechanism,
-                "client_order_id": prot_cid,
-                "broker_order_id": str(existing_target_stop.get("broker_order_id") or ""),
-                "stop_price": float(stop_d),
-                "stop_limit_price": float(stop_lim_d) if stop_lim_d is not None else None,
-                "limit_collar_bps": params["limit_collar_bps"],
-                "qty": filled_shares,
-                "side": exit_side,
-                "session": contract.ibkr_session,
-                "rearmed_from_late_fill_cid": cid,
-            }
+            self._set_entry_armed_protection_locked(
+                sym,
+                cid,
+                {
+                    "mode": contract.protective_exit_mechanism,
+                    "client_order_id": prot_cid,
+                    "broker_order_id": str(existing_target_stop.get("broker_order_id") or ""),
+                    "stop_price": float(stop_d),
+                    "stop_limit_price": float(stop_lim_d) if stop_lim_d is not None else None,
+                    "limit_collar_bps": params["limit_collar_bps"],
+                    "qty": filled_shares,
+                    "side": exit_side,
+                    "session": contract.ibkr_session,
+                    "rearmed_from_late_fill_cid": cid,
+                },
+            )
             return True, None
 
         prot_order = build_nautilus_ibkr_order(
@@ -3546,6 +3842,8 @@ class IbkrNativePaperSubmitter:
             "account_id": self.account_id,
             "client_order_id": prot_cid,
             "broker_order_id": prot_broker_id,
+            "parent_entry_cid": cid,
+            "rearmed_from_late_fill_cid": cid,
             "symbol": sym,
             "side": exit_side,
             "qty": filled_shares,
@@ -3579,18 +3877,22 @@ class IbkrNativePaperSubmitter:
                 "is_exit": True,
                 "status": p_status,
             }
-        self._armed_protections[sym] = {
-            "mode": contract.protective_exit_mechanism,
-            "client_order_id": prot_cid,
-            "broker_order_id": prot_broker_id,
-            "stop_price": float(stop_d),
-            "stop_limit_price": float(stop_lim_d) if stop_lim_d is not None else None,
-            "limit_collar_bps": params["limit_collar_bps"],
-            "qty": filled_shares,
-            "side": exit_side,
-            "session": contract.ibkr_session,
-            "rearmed_from_late_fill_cid": cid,
-        }
+        self._set_entry_armed_protection_locked(
+            sym,
+            cid,
+            {
+                "mode": contract.protective_exit_mechanism,
+                "client_order_id": prot_cid,
+                "broker_order_id": prot_broker_id,
+                "stop_price": float(stop_d),
+                "stop_limit_price": float(stop_lim_d) if stop_lim_d is not None else None,
+                "limit_collar_bps": params["limit_collar_bps"],
+                "qty": filled_shares,
+                "side": exit_side,
+                "session": contract.ibkr_session,
+                "rearmed_from_late_fill_cid": cid,
+            },
+        )
         return True, None
 
     def _submit_emergency_protective_flatten_locked(
@@ -3805,6 +4107,7 @@ class IbkrNativePaperSubmitter:
             self.last_late_fill_fault = fault_detail
             existing["late_fill_fault"] = fault_code
             self._armed_protections.pop(sym, None)
+            self._armed_protections_by_entry.pop(sym, None)
             LOG.error(
                 "IBKR late fill lock collision on %s (cid=%s, qty=%s, owner=%s); "
                 "triggering emergency protective flatten",
@@ -4024,8 +4327,9 @@ class IbkrNativePaperSubmitter:
                 )
                 confirmed_flat = self._last_known_positions.get(sym, 0) <= 0
                 if sym and not has_fill and confirmed_flat:
-                    self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
-                    dropped_prot = self._armed_protections.pop(sym, None)
+                    dropped_prot = self._pop_entry_armed_protection_locked(sym, cid)
+                    if not self._armed_protections_by_entry.get(sym):
+                        self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
                     if dropped_prot is not None:
                         self._released_protections_by_cid[cid] = dict(dropped_prot)
                         if dropped_prot.get("synthetic_armed") is not True and dropped_prot.get(
@@ -4047,10 +4351,19 @@ class IbkrNativePaperSubmitter:
                             ref_now=_parse_iso_utc_or_now(now_iso),
                         )
                 elif sym and has_fill and target_status in ("CANCELED", "EXPIRED"):
-                    armed = self._armed_protections.get(sym)
                     filled_shares = int(cand_filled)
-                    if armed is not None and filled_shares >= 1:
-                        armed["qty"] = min(int(armed.get("qty") or filled_shares), filled_shares)
+                    entry_armed = self._armed_protections_by_entry.get(sym, {}).get(cid)
+                    if entry_armed is not None and filled_shares >= 1:
+                        entry_armed["qty"] = min(
+                            int(entry_armed.get("qty") or filled_shares), filled_shares
+                        )
+                        self._sync_armed_protection_summary_locked(sym, primary_entry_cid=cid)
+                    else:
+                        armed = self._armed_protections.get(sym)
+                        if armed is not None and filled_shares >= 1:
+                            armed["qty"] = min(
+                                int(armed.get("qty") or filled_shares), filled_shares
+                            )
         existing["updated_at_utc"] = now_iso
         self._persist_order(existing)
         return True
@@ -4233,9 +4546,11 @@ class IbkrNativePaperSubmitter:
                     and armed.get("synthetic_armed") is True
                     and armed.get("side") in ("LONG", "SHORT")
                     and float(armed.get("stop_price") or 0.0) > 0.0
-                    and int(armed.get("qty") or 0) > 0
+                    and int(armed.get("synthetic_qty") or armed.get("qty") or 0) > 0
                 ):
-                    managed_cov = min(remaining, int(armed.get("qty") or 0))
+                    managed_cov = min(
+                        remaining, int(armed.get("synthetic_qty") or armed.get("qty") or 0)
+                    )
             unprot = max(0, p_qty - native_cov - managed_cov)
             total_native += native_cov
             total_managed += managed_cov
@@ -4357,8 +4672,11 @@ class IbkrNativePaperSubmitter:
                             and not has_fill
                             and self._last_known_positions.get(sym_err, 0) <= 0
                         ):
-                            self.symbol_lock.release(sym_err, IBKR_PAPER_ACCOUNT)
-                            dropped_prot = self._armed_protections.pop(sym_err, None)
+                            dropped_prot = self._pop_entry_armed_protection_locked(
+                                sym_err, client_order_id
+                            )
+                            if not self._armed_protections_by_entry.get(sym_err):
+                                self.symbol_lock.release(sym_err, IBKR_PAPER_ACCOUNT)
                             if dropped_prot is not None:
                                 self._released_protections_by_cid[client_order_id] = dict(
                                     dropped_prot
@@ -4696,6 +5014,7 @@ class IbkrNativePaperSubmitter:
                         "account_id": self.account_id,
                         "client_order_id": prot_cid,
                         "broker_order_id": prot_broker_id,
+                        "parent_entry_cid": cid,
                         "symbol": sym,
                         "side": exit_side,
                         "qty": qty,
@@ -4723,19 +5042,23 @@ class IbkrNativePaperSubmitter:
                     }
                     self._orders_by_cid[prot_cid] = stop_rec
                     self._persist_order(stop_rec)
-                    self._armed_protections[sym] = {
-                        "mode": contract.protective_exit_mechanism,
-                        "client_order_id": prot_cid,
-                        "broker_order_id": prot_broker_id,
-                        "stop_price": float(stop_price),
-                        "stop_limit_price": (
-                            float(stop_limit_price) if stop_limit_price is not None else None
-                        ),
-                        "limit_collar_bps": float(limit_collar_bps),
-                        "qty": qty,
-                        "side": exit_side,
-                        "session": contract.ibkr_session,
-                    }
+                    self._set_entry_armed_protection_locked(
+                        sym,
+                        cid,
+                        {
+                            "mode": contract.protective_exit_mechanism,
+                            "client_order_id": prot_cid,
+                            "broker_order_id": prot_broker_id,
+                            "stop_price": float(stop_price),
+                            "stop_limit_price": (
+                                float(stop_limit_price) if stop_limit_price is not None else None
+                            ),
+                            "limit_collar_bps": float(limit_collar_bps),
+                            "qty": qty,
+                            "side": exit_side,
+                            "session": contract.ibkr_session,
+                        },
+                    )
                     if contract.ibkr_session != "RTH":
                         self.counters["extended_hours_protected"] += 1
             else:
@@ -4743,22 +5066,26 @@ class IbkrNativePaperSubmitter:
                 # LIMIT supervisor protection so unprotected_shares_count stays 0 while healthy.
                 if not self._synthetic_heartbeat_explicit:
                     self._synthetic_heartbeat_utc = ref_now.isoformat()
-                self._armed_protections[sym] = {
-                    "mode": contract.protective_exit_mechanism,
-                    "client_order_id": None,
-                    "broker_order_id": None,
-                    "stop_price": float(stop_price),
-                    "stop_limit_price": (
-                        float(stop_limit_price)
-                        if stop_limit_price is not None
-                        else float(stop_price)
-                    ),
-                    "limit_collar_bps": float(limit_collar_bps),
-                    "qty": qty,
-                    "side": exit_side,
-                    "session": contract.ibkr_session,
-                    "synthetic_armed": True,
-                }
+                self._set_entry_armed_protection_locked(
+                    sym,
+                    cid,
+                    {
+                        "mode": contract.protective_exit_mechanism,
+                        "client_order_id": None,
+                        "broker_order_id": None,
+                        "stop_price": float(stop_price),
+                        "stop_limit_price": (
+                            float(stop_limit_price)
+                            if stop_limit_price is not None
+                            else float(stop_price)
+                        ),
+                        "limit_collar_bps": float(limit_collar_bps),
+                        "qty": qty,
+                        "side": exit_side,
+                        "session": contract.ibkr_session,
+                        "synthetic_armed": True,
+                    },
+                )
                 self.counters["extended_hours_protected"] += 1
 
             rec = {
@@ -4991,7 +5318,7 @@ class IbkrNativePaperSubmitter:
             exit_side: rk.Side = "SHORT" if exit_side_raw == "SHORT" else "LONG"
             pos_side: rk.Side = "LONG" if exit_side == "SHORT" else "SHORT"
             stop_d = Decimal(str(armed["stop_price"]))
-            exit_qty = int(armed.get("qty") or 0)
+            exit_qty = int(armed.get("synthetic_qty") or armed.get("qty") or 0)
             if exit_qty < 1:
                 return {
                     "admitted": False,
@@ -5533,14 +5860,20 @@ class IbkrNativePaperSubmitter:
                     {str(t) for t in tags_raw} if not isinstance(tags_raw, (str, bytes)) else set()
                 )
                 armed = self._armed_protections.get(o_sym) or {}
+                armed_cids = {str(armed.get("client_order_id") or "")} | {
+                    str(c) for c in (armed.get("client_order_ids") or ()) if c
+                }
+                armed_vids = {str(armed.get("broker_order_id") or "")} | {
+                    str(v) for v in (armed.get("broker_order_ids") or ()) if v
+                }
                 owned_exit = (
                     ord_row.get("is_exit") is True
                     or ord_row.get("reduce_only") is True
                     or ord_row.get("is_reduce_only") is True
                     or eng.EXIT_TAG in tags
                     or (tracked is not None and tracked.get("is_exit") is True)
-                    or (bool(o_cid) and o_cid == str(armed.get("client_order_id") or ""))
-                    or (bool(o_vid) and o_vid == str(armed.get("broker_order_id") or ""))
+                    or (bool(o_cid) and o_cid in armed_cids)
+                    or (bool(o_vid) and o_vid in armed_vids)
                 )
                 if not owned_exit:
                     continue

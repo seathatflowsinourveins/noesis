@@ -3114,3 +3114,261 @@ def test_r6_early_session_non_inverse_entry_falls_through_to_alpaca_when_ibkr_su
     assert len(clients[rec["account"]].submitted_requests) == 1
     submitted_req = clients[rec["account"]].submitted_requests[0]
     assert submitted_req.extended_hours is True
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("ordering", ["b_already_filled", "b_still_working"])
+def test_p1f_two_entry_same_symbol_rth_late_fill_preserves_sibling_stop_and_coverage(
+    tmp_path: Path,
+    side: rk.Side,
+    ordering: str,
+) -> None:
+    """P1-F: 2-entry same-symbol RTH late fill never cancels sibling STOP or regresses coverage."""
+    acct = _du_test_account("7788996")
+    rth_now = datetime(2026, 12, 7, 15, 30, tzinfo=UTC)  # Monday 10:30 ET (RTH)
+    run_dir = tmp_path / f"p1f_{side}_{ordering}"
+    lock = CrossLaneSymbolLock()
+    transport = _StubIbkrTransport()
+    sub = IbkrNativePaperSubmitter(
+        manifest_dir=run_dir,
+        duckdb_path=run_dir / "paper_lane_ibkr.duckdb",
+        account_id=acct,
+        transport=transport,
+        rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+        breaker=rk.DailyDrawdownBreaker(Decimal("200000"), Decimal("0.015")),
+        symbol_lock=lock,
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+
+    limit_price = Decimal("140.00")
+    if side == "LONG":
+        stop_price = Decimal("136.50")
+        stop_limit_price = Decimal("136.00")
+        exit_order_side = "SELL"
+    else:
+        stop_price = Decimal("143.50")
+        stop_limit_price = Decimal("144.00")
+        exit_order_side = "BUY"
+
+    # 1. Entry A (qty 10) admitted with native STOP_A (qty 10).
+    cid_a = f"cid-p1f-{side.lower()}-{ordering}-a"
+    entry_a = sub.submit_entry(
+        symbol="NVDA",
+        side=side,
+        qty=10,
+        limit_price=limit_price,
+        stop_price=stop_price,
+        stop_limit_price=stop_limit_price,
+        session="RTH",
+        client_order_id=cid_a,
+        now_utc=rth_now,
+    )
+    assert entry_a["admitted"] is True
+    orig_stop_a = str(sub._armed_protections["NVDA"]["client_order_id"])
+
+    # 2. Entry A gets 0-fill CANCELED -> cancels STOP_A & releases symbol lock.
+    sub.handle_order_event(
+        {
+            "client_order_id": cid_a,
+            "status": "CANCELED",
+            "filled_qty": 0.0,
+            "cum_filled_qty": 0.0,
+            "ts_utc": (rth_now + timedelta(seconds=1)).isoformat(),
+        }
+    )
+    assert any(c_cid == orig_stop_a for c_cid, _ in transport.canceled)
+    assert lock.snapshot().get("NVDA") is None
+    assert "NVDA" not in sub._armed_protections
+
+    # 3. Entry B (same symbol, qty 5) admitted with valid native STOP_B (qty 5).
+    cid_b = f"cid-p1f-{side.lower()}-{ordering}-b"
+    entry_b = sub.submit_entry(
+        symbol="NVDA",
+        side=side,
+        qty=5,
+        limit_price=limit_price,
+        stop_price=stop_price,
+        stop_limit_price=stop_limit_price,
+        session="RTH",
+        client_order_id=cid_b,
+        now_utc=rth_now + timedelta(seconds=2),
+    )
+    assert entry_b["admitted"] is True
+    stop_b = str(sub._armed_protections["NVDA"]["client_order_id"])
+    assert stop_b != orig_stop_a
+    assert any(
+        str(o.get("client_order_id")) == stop_b and int(o.get("qty") or 0) == 5
+        for o in transport.open_orders
+    )
+
+    if ordering == "b_already_filled":
+        # Entry B fills 5 shares before Entry A's late fill arrives.
+        rec_b = sub.reconcile_broker_state(
+            open_orders=transport.fetch_open_orders(),
+            all_orders=[{"client_order_id": cid_b, "status": "FILLED", "filled_qty": 5.0}],
+            executions=[
+                {
+                    "exec_id": f"EXEC-P1F-{side}-{ordering}-B1",
+                    "client_order_id": cid_b,
+                    "venue_order_id": "IB-P1F-B1",
+                    "symbol": "NVDA",
+                    "side": side,
+                    "filled_qty": 5.0,
+                    "fill_price": 140.00,
+                    "commission_usd": 0.35,
+                    "session": "RTH",
+                    "exec_time_utc": (rth_now + timedelta(seconds=3)).isoformat(),
+                }
+            ],
+            positions=[{"symbol": "NVDA", "side": side, "qty": 5}],
+            now_utc=rth_now + timedelta(seconds=3),
+        )
+        assert rec_b["native_covered_shares"] == 5
+        assert rec_b["unprotected_shares_count"] == 0
+        assert rec_b["over_stacked_stop_shares"] == 0
+
+        # Entry A late-fills 3 shares (total broker position = 8).
+        rec_both = sub.reconcile_broker_state(
+            open_orders=transport.fetch_open_orders(),
+            all_orders=[
+                {"client_order_id": cid_a, "status": "CANCELED", "filled_qty": 3.0},
+                {"client_order_id": cid_b, "status": "FILLED", "filled_qty": 5.0},
+            ],
+            executions=[
+                {
+                    "exec_id": f"EXEC-P1F-{side}-{ordering}-A1",
+                    "client_order_id": cid_a,
+                    "venue_order_id": "IB-P1F-A1",
+                    "symbol": "NVDA",
+                    "side": side,
+                    "filled_qty": 3.0,
+                    "fill_price": 139.95,
+                    "commission_usd": 0.35,
+                    "session": "RTH",
+                    "exec_time_utc": (rth_now + timedelta(seconds=4)).isoformat(),
+                }
+            ],
+            positions=[{"symbol": "NVDA", "side": side, "qty": 8}],
+            now_utc=rth_now + timedelta(seconds=4),
+        )
+    else:
+        # Entry B is still working (0 filled) when Entry A late-fills 3 shares.
+        sub.handle_order_event(
+            {
+                "client_order_id": cid_a,
+                "status": "PARTIALLY_FILLED",
+                "filled_qty": 3.0,
+                "cum_filled_qty": 3.0,
+                "exec_id": f"EXEC-P1F-{side}-{ordering}-A1",
+                "ts_utc": (rth_now + timedelta(seconds=3)).isoformat(),
+            }
+        )
+        # Immediately verify Entry B's STOP 5 was NOT canceled and armed coverage stays 8.
+        assert all(c_cid != stop_b for c_cid, _ in transport.canceled)
+        assert sub._armed_protections["NVDA"]["qty"] == 8
+        assert stop_b in set(sub._armed_protections["NVDA"].get("client_order_ids") or ())
+
+        # Entry B then fills its 5 shares -> total broker position = 8.
+        rec_both = sub.reconcile_broker_state(
+            open_orders=transport.fetch_open_orders(),
+            all_orders=[
+                {"client_order_id": cid_a, "status": "CANCELED", "filled_qty": 3.0},
+                {"client_order_id": cid_b, "status": "FILLED", "filled_qty": 5.0},
+            ],
+            executions=[
+                {
+                    "exec_id": f"EXEC-P1F-{side}-{ordering}-B1",
+                    "client_order_id": cid_b,
+                    "venue_order_id": "IB-P1F-B1",
+                    "symbol": "NVDA",
+                    "side": side,
+                    "filled_qty": 5.0,
+                    "fill_price": 140.00,
+                    "commission_usd": 0.35,
+                    "session": "RTH",
+                    "exec_time_utc": (rth_now + timedelta(seconds=4)).isoformat(),
+                }
+            ],
+            positions=[{"symbol": "NVDA", "side": side, "qty": 8}],
+            now_utc=rth_now + timedelta(seconds=4),
+        )
+
+    # Assert Entry B's STOP 5 was NEVER canceled and both working stops cover all 8 shares.
+    assert all(c_cid != stop_b for c_cid, _ in transport.canceled)
+    open_exit_stops = [
+        o for o in transport.open_orders if o.get("is_exit") is True and o.get("symbol") == "NVDA"
+    ]
+    assert len(open_exit_stops) == 2
+    assert {str(o["client_order_id"]): int(o["qty"]) for o in open_exit_stops}[stop_b] == 5
+    late_stop_a_3 = next(
+        str(o["client_order_id"]) for o in open_exit_stops if str(o["client_order_id"]) != stop_b
+    )
+    assert {str(o["client_order_id"]): int(o["qty"]) for o in open_exit_stops}[late_stop_a_3] == 3
+    assert all(str(o["side"]) == exit_order_side for o in open_exit_stops)
+    assert sub._orders_by_cid[late_stop_a_3]["parent_entry_cid"] == cid_a
+    assert sub._orders_by_cid[stop_b]["parent_entry_cid"] == cid_b
+
+    # Armed protection summary never regresses below combined 8-share coverage.
+    assert sub._armed_protections["NVDA"]["qty"] == 8
+    assert set(sub._armed_protections["NVDA"].get("client_order_ids") or ()) == {
+        stop_b,
+        late_stop_a_3,
+    }
+    assert rec_both["native_covered_shares"] == 8
+    assert rec_both["unprotected_shares_count"] == 0
+    assert rec_both["over_stacked_stop_shares"] == 0
+    assert sub.counters["late_fill_rearm_faults"] == 0
+    assert sub.is_ready(now_utc=rth_now + timedelta(seconds=4)) is True
+    assert sub.block_reason(now_utc=rth_now + timedelta(seconds=4)) is None
+
+    # Subsequent reconcile pass stays clean with 0 unprotected shares and 0 over-stacked stops.
+    rec_followup = sub.reconcile_broker_state(
+        open_orders=transport.fetch_open_orders(),
+        all_orders=[],
+        executions=[],
+        positions=[{"symbol": "NVDA", "side": side, "qty": 8}],
+        now_utc=rth_now + timedelta(seconds=5),
+    )
+    assert rec_followup["native_covered_shares"] == 8
+    assert rec_followup["unprotected_shares_count"] == 0
+    assert rec_followup["over_stacked_stop_shares"] == 0
+    assert sub.is_ready(now_utc=rth_now + timedelta(seconds=5)) is True
+
+    # Incremental 2nd late-fill chunk (+2 on Entry A -> A=5, B=5, total=10) replaces ONLY A's
+    # 3-share LATE_STOP with A's 5-share LATE_STOP while leaving Entry B's STOP 5 untouched.
+    rec_chunk2 = sub.reconcile_broker_state(
+        open_orders=transport.fetch_open_orders(),
+        all_orders=[
+            {"client_order_id": cid_a, "status": "CANCELED", "filled_qty": 5.0},
+            {"client_order_id": cid_b, "status": "FILLED", "filled_qty": 5.0},
+        ],
+        executions=[
+            {
+                "exec_id": f"EXEC-P1F-{side}-{ordering}-A2",
+                "client_order_id": cid_a,
+                "venue_order_id": "IB-P1F-A1",
+                "symbol": "NVDA",
+                "side": side,
+                "filled_qty": 2.0,
+                "fill_price": 139.90,
+                "commission_usd": 0.35,
+                "session": "RTH",
+                "exec_time_utc": (rth_now + timedelta(seconds=6)).isoformat(),
+            }
+        ],
+        positions=[{"symbol": "NVDA", "side": side, "qty": 10}],
+        now_utc=rth_now + timedelta(seconds=6),
+    )
+    assert any(c_cid == late_stop_a_3 for c_cid, _ in transport.canceled)
+    assert all(c_cid != stop_b for c_cid, _ in transport.canceled)
+    open_exit_stops_2 = [
+        o for o in transport.open_orders if o.get("is_exit") is True and o.get("symbol") == "NVDA"
+    ]
+    assert len(open_exit_stops_2) == 2
+    assert sum(int(o["qty"]) for o in open_exit_stops_2) == 10
+    assert sub._armed_protections["NVDA"]["qty"] == 10
+    assert rec_chunk2["native_covered_shares"] == 10
+    assert rec_chunk2["unprotected_shares_count"] == 0
+    assert rec_chunk2["over_stacked_stop_shares"] == 0
+    assert sub.is_ready(now_utc=rth_now + timedelta(seconds=6)) is True
