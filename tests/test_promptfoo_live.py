@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 
@@ -120,3 +121,267 @@ def test_parse_promptfoo_output_and_otel_span_attributes() -> None:
 def test_cli_main_dry_run_and_reject_zero_budget() -> None:
     assert main(["--daily-budget-usd", "2.00", "--dry-run"]) == 0
     assert main(["--daily-budget-usd", "0", "--dry-run"]) == 2
+
+
+def _write_fake_promptfoo_bin(
+    script_path: Path,
+    payload: Mapping[str, object] | None,
+    *,
+    write_output: bool = True,
+) -> Path:
+    body = [
+        "#!/usr/bin/env python3",
+        "import json, sys",
+        "from pathlib import Path",
+        "out_idx = sys.argv.index('-o') + 1",
+        "out_path = Path(sys.argv[out_idx])",
+    ]
+    if write_output and payload is not None:
+        body.append(f"out_path.write_text({json.dumps(json.dumps(payload))}, encoding='utf-8')")
+    script_path.write_text("\n".join(body) + "\n", encoding="utf-8")
+    script_path.chmod(0o755)
+    return script_path
+
+
+def _write_mini_suite(suite_dir: Path, *, num_cases: int = 3, max_tokens: int = 512) -> Path:
+    suite_dir.mkdir(parents=True, exist_ok=True)
+    cases = [
+        {"description": f"case-{i}", "vars": {"packet_json": json.dumps({"case_id": f"c-{i}"})}}
+        for i in range(num_cases)
+    ]
+    (suite_dir / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+    cfg = suite_dir / "promptfooconfig.live.yaml"
+    cfg.write_text(
+        f"description: mini\nproviders:\n  - id: anthropic:messages:claude-opus-5-5\n"
+        f"    config:\n      max_tokens: {max_tokens}\n      temperature: 0\n"
+        f"tests: file://cases.json\n",
+        encoding="utf-8",
+    )
+    return cfg
+
+
+def test_promptfoo_fail_closed_empty_rows_and_cli_nonzero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_mini_suite(tmp_path / "suite_empty", num_cases=2)
+    fake_bin = _write_fake_promptfoo_bin(
+        tmp_path / "fake_pf_empty.py", {"results": {"results": []}}
+    )
+    out_path = tmp_path / "empty_out.json"
+    res = run_promptfoo_suite(
+        daily_budget_usd=Decimal("1.00"),
+        offline=True,
+        config_path=cfg,
+        output_json_path=out_path,
+        promptfoo_bin=str(fake_bin),
+    )
+    assert res["status"] == "MALFORMED_OUTPUT"
+    assert res["status"] != "OK"
+    assert res["summary"]["total_cases"] == 0
+    assert res["summary"]["output_valid"] is False
+
+    monkeypatch.setattr("scripts.run_promptfoo_live.shutil.which", lambda _name: str(fake_bin))
+    rc = main(
+        [
+            "--daily-budget-usd",
+            "1.00",
+            "--config",
+            str(cfg),
+            "--output-json",
+            str(tmp_path / "empty_cli_out.json"),
+        ]
+    )
+    assert rc != 0
+
+
+def test_promptfoo_fail_closed_stale_file_and_wrong_case_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _write_mini_suite(tmp_path / "suite_mismatch", num_cases=3)
+    stale_out = tmp_path / "stale_out.json"
+    stale_out.write_text(
+        json.dumps(
+            {
+                "results": {
+                    "results": [
+                        {
+                            "success": True,
+                            "response": {"tokenUsage": {"prompt": 10, "completion": 5}},
+                        }
+                    ]
+                    * 3
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Fake binary exits 0 without writing output -> stale file MUST be unlinked, never reused!
+    noop_bin = _write_fake_promptfoo_bin(tmp_path / "fake_pf_noop.py", None, write_output=False)
+    with pytest.raises(RuntimeError, match="Promptfoo invocation failed"):
+        run_promptfoo_suite(
+            daily_budget_usd=Decimal("1.00"),
+            offline=True,
+            config_path=cfg,
+            output_json_path=stale_out,
+            promptfoo_bin=str(noop_bin),
+        )
+    assert not stale_out.exists()
+
+    # Wrong case count (1 row written when 3 cases expected) -> CASE_COUNT_MISMATCH + non-zero CLI.
+    short_bin = _write_fake_promptfoo_bin(
+        tmp_path / "fake_pf_short.py",
+        {
+            "results": {
+                "results": [
+                    {
+                        "success": True,
+                        "response": {"tokenUsage": {"prompt": 100, "completion": 20}},
+                    }
+                ]
+            }
+        },
+    )
+    res = run_promptfoo_suite(
+        daily_budget_usd=Decimal("1.00"),
+        offline=True,
+        config_path=cfg,
+        output_json_path=tmp_path / "short_out.json",
+        promptfoo_bin=str(short_bin),
+    )
+    assert res["status"] == "CASE_COUNT_MISMATCH"
+    assert res["output_receipt"]["expected_cases"] == 3
+    assert res["output_receipt"]["total_cases"] == 1
+    assert res["output_receipt"]["case_count_matches"] is False
+
+    monkeypatch.setattr("scripts.run_promptfoo_live.shutil.which", lambda _name: str(short_bin))
+    assert (
+        main(
+            [
+                "--daily-budget-usd",
+                "1.00",
+                "--config",
+                str(cfg),
+                "--output-json",
+                str(tmp_path / "short_cli_out.json"),
+            ]
+        )
+        != 0
+    )
+
+
+def test_promptfoo_missing_token_usage_emits_unmeasured() -> None:
+    raw_missing_usage = {
+        "results": {
+            "results": [
+                {"success": True, "response": {"output": "ok"}},
+                {"success": True, "response": {}},
+            ]
+        }
+    }
+    summary = parse_promptfoo_output(
+        raw_missing_usage,
+        provider="anthropic",
+        model="claude-opus-5-5",
+        daily_budget_usd=Decimal("1.00"),
+        expected_cases=2,
+    )
+    assert summary["total_cases"] == 2
+    assert summary["missing_usage_rows"] == 2
+    assert summary["telemetry"]["usage_measured"] is False
+    assert summary["telemetry"]["usage_status"] == "UNMEASURED"
+    assert summary["telemetry"]["estimated_total_cost_usd"] is None
+    assert summary["telemetry"]["total_input_tokens"] is None
+
+    exporter = InMemorySpanExporter()
+    emit_promptfoo_telemetry(
+        summary,
+        provider="anthropic",
+        model="claude-opus-5-5",
+        mlflow_uri="http://127.0.0.1:5000",
+        emit_live=False,
+        span_exporter=exporter,
+    )
+    attrs = dict(exporter.get_finished_spans()[0].attributes or {})
+    assert attrs["noesis.usage_status"] == "UNMEASURED"
+    assert attrs["noesis.usage_measured"] is False
+    assert "gen_ai.usage.input_tokens" not in attrs
+    assert "gen_ai.cost.usd" not in attrs
+
+
+def test_promptfoo_missing_cases_json_fails_closed(tmp_path: Path) -> None:
+    suite_dir = tmp_path / "no_cases"
+    suite_dir.mkdir()
+    cfg = suite_dir / "promptfooconfig.live.yaml"
+    cfg.write_text(
+        "description: missing-cases\nproviders:\n  - id: anthropic:messages:claude-opus-5-5\n"
+        "    config:\n      max_tokens: 512\ntests: file://cases.json\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(FileNotFoundError, match="cases.json"):
+        run_promptfoo_suite(
+            daily_budget_usd=Decimal("2.00"),
+            offline=True,
+            dry_run=True,
+            config_path=cfg,
+        )
+    assert main(["--daily-budget-usd", "2.00", "--dry-run", "--config", str(cfg)]) == 2
+
+
+def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_path: Path) -> None:
+    import hashlib
+
+    # Live 40-case suite worst-case cost at max_tokens=512 is ~$0.672 (vs ~$0.416 at 256).
+    # A $0.50 cap MUST fail closed at 512 tokens, proving we budget num_cases * 512 (not * 256).
+    dry = run_promptfoo_suite(
+        daily_budget_usd=Decimal("1.50"),
+        offline=False,
+        dry_run=True,
+        config_path=DEFAULT_LIVE_CONFIG,
+    )
+    assert dry["max_tokens_per_case"] == 512
+    assert dry["projected_max_output_tokens"] == 40 * 512
+    with pytest.raises(DailyBudgetExceededError):
+        run_promptfoo_suite(
+            daily_budget_usd=Decimal("0.50"),
+            offline=False,
+            dry_run=True,
+            config_path=DEFAULT_LIVE_CONFIG,
+        )
+
+    cfg = _write_mini_suite(tmp_path / "suite_ok", num_cases=2, max_tokens=512)
+    payload = {
+        "results": {
+            "results": [
+                {
+                    "success": True,
+                    "response": {"tokenUsage": {"prompt": 200, "completion": 50, "cached": 100}},
+                },
+                {
+                    "success": True,
+                    "response": {"tokenUsage": {"prompt": 180, "completion": 40, "cached": 80}},
+                },
+            ]
+        }
+    }
+    ok_bin = _write_fake_promptfoo_bin(tmp_path / "fake_pf_ok.py", payload)
+    out_file = tmp_path / "fresh_ok_out.json"
+    res = run_promptfoo_suite(
+        daily_budget_usd=Decimal("1.00"),
+        offline=True,
+        config_path=cfg,
+        output_json_path=out_file,
+        promptfoo_bin=str(ok_bin),
+    )
+    assert res["status"] == "OK"
+    assert res["max_tokens_per_case"] == 512
+    assert res["projected_max_output_tokens"] == 2 * 512
+    receipt = res["output_receipt"]
+    assert receipt["expected_cases"] == 2
+    assert receipt["total_cases"] == 2
+    assert receipt["case_count_matches"] is True
+    assert receipt["freshly_created"] is True
+    assert receipt["output_sha256"] == hashlib.sha256(out_file.read_bytes()).hexdigest()
+    assert isinstance(receipt["output_mtime_epoch"], float)
+    assert receipt["output_mtime_utc"].endswith("+00:00")
+    assert res["summary"]["telemetry"]["usage_measured"] is True
+    assert res["summary"]["telemetry"]["usage_status"] == "MEASURED"

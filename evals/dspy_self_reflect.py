@@ -180,6 +180,8 @@ def build_direct_dspy_lm(
     daily_budget_usd: Decimal | None = DEFAULT_DAILY_BUDGET_USD,
 ) -> dspy.LM:
     """Construct a direct-SDK DSPy LM (Anthropic/OpenAI HTTPS allowlist, zero OmniRoute)."""
+    from dspy.clients.lm import _is_openai_reasoning_model
+
     configure_safe_dspy_cache()
     _validate_required_daily_budget_usd(daily_budget_usd)
 
@@ -190,10 +192,11 @@ def build_direct_dspy_lm(
         else (DEFAULT_ANTHROPIC_API_BASE if provider == "anthropic" else DEFAULT_OPENAI_API_BASE)
     )
     endpoint = validate_provider_endpoint_url(resolved_base, provider=provider)
+    resolved_temp: float | None = None if _is_openai_reasoning_model(model) else 0.1
     kwargs: dict[str, Any] = {
         "model": model,
         "api_base": endpoint.v1_base_url if provider == "openai" else endpoint.base_url,
-        "temperature": 0.1,
+        "temperature": resolved_temp,
         "num_retries": 0,
     }
     if api_key is not None:
@@ -365,20 +368,42 @@ def build_gepa_reflection_optimizer(
     )
 
 
+_DIRECT_HTTPS_PROVIDER_HOSTS: frozenset[str] = frozenset({"api.anthropic.com", "api.openai.com"})
+
+
 def _endpoint_reachable(url: str, timeout: float = 2.0) -> bool:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return False
+    host = (parsed.hostname or "").lower()
+    is_direct_https_provider = parsed.scheme == "https" and host in _DIRECT_HTTPS_PROVIDER_HOSTS
+    base_path = parsed.path.rstrip("/")
+    if is_direct_https_provider and not base_path.endswith("/v1"):
+        path = f"{base_path}/v1/models"
+    else:
+        path = f"{base_path}/models"
+
+    headers: dict[str, str] = {}
+    if is_direct_https_provider:
+        if host == "api.anthropic.com":
+            if key := os.environ.get("ANTHROPIC_API_KEY", "").strip():
+                headers["x-api-key"] = key
+            headers["anthropic-version"] = "2023-06-01"
+        elif host == "api.openai.com" and (key := os.environ.get("OPENAI_API_KEY", "").strip()):
+            headers["Authorization"] = f"Bearer {key}"
+
     conn_cls = (
         http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     )
-    path = (parsed.path.rstrip("/") or "") + "/models"
     conn = conn_cls(parsed.netloc, timeout=timeout)
     try:
-        conn.request("GET", path)
+        conn.request("GET", path, headers=headers)
         resp = conn.getresponse()
         resp.read()
-        return 200 <= int(resp.status) < 400
+        status = int(resp.status)
+        if is_direct_https_provider:
+            return 200 <= status < 500
+        return 200 <= status < 400
     except (http.client.HTTPException, TimeoutError, ValueError, OSError):
         return False
     finally:

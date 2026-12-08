@@ -42,6 +42,26 @@ TRUSTED_PIT_POLICY_DECLARATION: str = (
     f"PRE-WALL CUTOFF <= {SEALED_HOLDOUT_END_DATE.isoformat()}."
 )
 
+_POLICY_CUTOFF_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "prewall_cutoff_iso",
+        "prewall_cutoff",
+        "prewall_cutoff_date",
+        "policy_cutoff_iso",
+        "policy_cutoff_date",
+    }
+)
+_POLICY_CUTOFF_METADATA_VALUES: frozenset[str] = frozenset(
+    {
+        SEALED_HOLDOUT_END_DATE.isoformat(),
+        f"<= {SEALED_HOLDOUT_END_DATE.isoformat()}",
+        f"<={SEALED_HOLDOUT_END_DATE.isoformat()}",
+        FIT_END_DATE.isoformat(),
+        f"<= {FIT_END_DATE.isoformat()}",
+        f"<={FIT_END_DATE.isoformat()}",
+    }
+)
+
 PitTextAnonymizer = Callable[[str, str, date], str]
 
 _ISO8601_TIMESTAMP_RE = re.compile(
@@ -621,6 +641,7 @@ def assert_no_sealed_holdout_evidence(
 ) -> None:
     """Recursively scan nested structures & text for sealed holdout or disallowed post-FIT dates."""
     _validate_strict_bool(allow_postwall_live, name="allow_postwall_live")
+    _validate_strict_bool(allow_policy_cutoff_mentions, name="allow_policy_cutoff_mentions")
     if value is None or isinstance(value, (bool, int, float, Decimal)):
         return
     if isinstance(value, (datetime, date)):
@@ -642,6 +663,14 @@ def assert_no_sealed_holdout_evidence(
                 allow_policy_cutoff_mentions=allow_policy_cutoff_mentions,
                 context=f"{context}.key",
             )
+            if (
+                allow_policy_cutoff_mentions
+                and isinstance(k, str)
+                and k in _POLICY_CUTOFF_METADATA_KEYS
+                and isinstance(v, str)
+                and str.__str__(v).strip() in _POLICY_CUTOFF_METADATA_VALUES
+            ):
+                continue
             assert_no_sealed_holdout_evidence(
                 v,
                 allow_postwall_live=allow_postwall_live,

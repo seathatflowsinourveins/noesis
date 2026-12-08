@@ -30,6 +30,7 @@ from evals.decimal_meter import (
 from evals.dspy_self_reflect import (
     DEFAULT_DIRECT_API_BASE,
     DEFAULT_DIRECT_MODEL,
+    _endpoint_reachable,
     build_direct_dspy_lm,
     configure_safe_dspy_cache,
     run_live_dspy_reflection,
@@ -40,6 +41,7 @@ from evals.pit_seal import (
     PreWallViolationError,
     SealedHoldoutViolationError,
     anonymize_pit_text,
+    assert_no_sealed_holdout_evidence,
     assert_pit_holdout_seal,
 )
 from evals.prompt_cache_bank import (
@@ -228,16 +230,102 @@ def test_sec_workload_schema_and_genai_model_label_ssot() -> None:
     assert validate_genai_low_cardinality_model("claude-opus-5-5", provider="anthropic")
 
 
-def test_dspy_direct_cleanup_no_omniroute_and_pit_guard() -> None:
+def test_dspy_direct_cleanup_no_omniroute_and_pit_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+
     assert DEFAULT_DIRECT_API_BASE == "https://api.anthropic.com"
     assert "claude" in DEFAULT_DIRECT_MODEL
     assert configure_safe_dspy_cache() == {"enable_disk_cache": False, "enable_memory_cache": True}
     lm = build_direct_dspy_lm()
     assert lm.model == DEFAULT_DIRECT_MODEL
+    assert lm.kwargs.get("temperature") == 0.1
+
+    # OpenAI reasoning models must receive temperature=None (non-reasoning keeps 0.1).
+    for reasoning_model in ("openai/o3-mini", "openai/gpt-5-mini", "openai/gpt-5.4"):
+        r_lm = build_direct_dspy_lm(model=reasoning_model)
+        assert r_lm.kwargs.get("temperature") is None
+    oai_chat_lm = build_direct_dspy_lm(model="openai/gpt-4o")
+    assert oai_chat_lm.kwargs.get("temperature") == 0.1
+
     with pytest.raises(EndpointAllowlistError):
         build_direct_dspy_lm(api_base="http://127.0.0.1:20128/v1")
+
+    # Static policy cutoff metadata is allowed ONLY under allow_policy_cutoff_mentions=True,
+    # while ANY real holdout evidence/sample/trade/filing date in 2026-10-02..2026-10-15 fails.
+    policy_snapshot = {
+        "sim_ab_benchmark": {
+            "prewall_cutoff_iso": "2026-10-15",
+            "fit_pit_cutoff_iso": "2026-10-01",
+            "sota_closed_loop_v2": {"oos_mean_bps": 12.0},
+        },
+        "optuna": {},
+        "paper_farm": {},
+        "inspect": {},
+    }
+    assert_no_sealed_holdout_evidence(
+        policy_snapshot,
+        allow_postwall_live=False,
+        allow_policy_cutoff_mentions=True,
+    )
     with pytest.raises(SealedHoldoutViolationError):
-        run_live_dspy_reflection({"bad_date": "2026-10-08T14:00:00Z"}, offline=True)
+        assert_no_sealed_holdout_evidence(
+            policy_snapshot,
+            allow_postwall_live=False,
+            allow_policy_cutoff_mentions=False,
+        )
+    ok_offline = run_live_dspy_reflection(policy_snapshot, offline=True)
+    assert ok_offline["status"] == "skipped_offline"
+
+    for bad_payload in (
+        {"bad_date": "2026-10-08T14:00:00Z"},
+        {"filing_date": "2026-10-15"},
+        {"sim_ab_benchmark": {"prewall_cutoff_iso": "2026-10-08"}},
+        {"sim_ab_benchmark": {"prewall_cutoff_iso": "2026-10-15", "trade_date": "2026-10-15"}},
+        {"sim_ab_benchmark": {"prewall_cutoff_iso": "2026-10-15T14:00:00Z"}},
+    ):
+        with pytest.raises(SealedHoldoutViolationError):
+            run_live_dspy_reflection(bad_payload, offline=True)
+
+    # Direct HTTPS provider reachability: 401 on /v1/models is reachable, 503/OSError is not.
+    captured_requests: list[tuple[str, str, dict[str, str]]] = []
+    status_to_return = [401]
+
+    class _FakeResp:
+        def __init__(self, code: int) -> None:
+            self.status = code
+
+        def read(self) -> bytes:
+            return b"{}"
+
+    class _FakeHTTPSConn:
+        def __init__(self, host: str, timeout: float = 2.0) -> None:
+            self.host = host
+            self.timeout = timeout
+
+        def request(self, method: str, path: str, headers: dict[str, str] | None = None) -> None:
+            captured_requests.append((self.host, path, dict(headers or {})))
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp(status_to_return[0])
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _FakeHTTPSConn)
+    assert _endpoint_reachable("https://api.anthropic.com") is True
+    assert captured_requests[-1][0] == "api.anthropic.com"
+    assert captured_requests[-1][1] == "/v1/models"
+    assert captured_requests[-1][2].get("anthropic-version") == "2023-06-01"
+
+    assert _endpoint_reachable("https://api.openai.com") is True
+    assert captured_requests[-1][0] == "api.openai.com"
+    assert captured_requests[-1][1] == "/v1/models"
+
+    status_to_return[0] = 503
+    assert _endpoint_reachable("https://api.anthropic.com") is False
+
+    assert _endpoint_reachable("http://127.0.0.1:59999/v1") is False
+
     status = verify_dspy_reflection_module()
     assert status["ok"] is True
 
