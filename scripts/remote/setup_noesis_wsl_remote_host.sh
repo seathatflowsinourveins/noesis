@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent Noesis WSL2 dual-machine remote host bootstrap (ADR-0034).
-# Installs loopback-only OpenSSH (127.0.0.1:2222), enables systemd lingering,
+# Idempotent Noesis WSL2 dual-machine remote host bootstrap (ADR-0034, Item 701).
+# Installs loopback-only OpenSSH (127.0.0.1:12222 via sshd + ssh.socket drop-in,
+# proxied by Windows Tailscale Serve TCP :2222 -> 127.0.0.1:12222), enables systemd lingering,
 # verifies & installs SHA-256-pinned stablyai/orca v1.4.288 Linux server binary
 # into $HOME/.local/opt/orca-server (ext4 on Disk-Z VHDX) plus the SHA-256-pinned
 # orca-ide_1.4.288_amd64.deb Electron browser provider (/opt/Orca/orca-ide) and xvfb,
-# configures user-systemd `orca-ide serve` on 127.0.0.1:6768 with pinned
+# configures user-systemd `orca-ide serve` on 127.0.0.1:16768 (proxied by Windows
+# Tailscale Serve TCP :6768 -> 127.0.0.1:16768, pairing address <TAILSCALE_HOST>:6768) with pinned
 # ORCA_USER_DATA_PATH ($HOME/.config/orca via 05-orca-profile.conf), cgroup v2 memory
 # limits (16G), 20-browser-provider.conf (DISPLAY=:0), native Linux ext4
 # $HOME/workspaces worktreeBasePath (ADR-0033; legacy /mnt/z/workspaces
@@ -27,8 +29,10 @@ ORCA_DESKTOP_URL="https://github.com/stablyai/orca/releases/download/v${ORCA_VER
 ORCA_DESKTOP_SHA256="95ae83e58aff9e8dafcebd10c3004b217efcd7a22500bb327aca3b1f60b7da7a"
 ORCA_DESKTOP_BIN="${NOESIS_ORCA_DESKTOP_BIN:-/opt/Orca/orca-ide}"
 
-SSH_PORT="2222"
-ORCA_SERVE_PORT="6768"
+SSH_TAILSCALE_PORT="2222"
+SSH_PORT="12222"
+ORCA_PAIRING_PORT="6768"
+ORCA_SERVE_PORT="16768"
 ORCA_TERMINAL_MEMORY_MAX_VALUE="${ORCA_TERMINAL_MEMORY_MAX:-16G}"
 ORCA_TERMINAL_MEMORY_SWAP_MAX_VALUE="${ORCA_TERMINAL_MEMORY_SWAP_MAX:-0}"
 ORCA_DISPLAY_VALUE="${ORCA_DISPLAY:-:0}"
@@ -48,8 +52,9 @@ usage() {
   cat <<'EOF'
 Usage: scripts/remote/setup_noesis_wsl_remote_host.sh [--dry-run] [--pubkey-file <path>] [--tailscale-host <fqdn>]
 
-Idempotently configures Noesis WSL2 for Tailscale-proxied SSH (127.0.0.1:2222)
-and headless Linux Orca Server (127.0.0.1:6768, stablyai/orca v1.4.288) with
+Idempotently configures Noesis WSL2 for Tailscale-proxied SSH (127.0.0.1:12222,
+Tailscale Serve TCP :2222 -> 127.0.0.1:12222) and headless Linux Orca Server
+(127.0.0.1:16768, Tailscale Serve TCP :6768 -> 127.0.0.1:16768, stablyai/orca v1.4.288) with
 pinned ORCA_USER_DATA_PATH ($HOME/.config/orca), pinned Electron browser provider
 (orca-ide_1.4.288_amd64.deb + xvfb + DISPLAY=:0), native Linux ext4
 $HOME/workspaces worktreeBasePath (ADR-0033), and owner-approved
@@ -149,6 +154,7 @@ ORCA_PAIR_CMD="ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE} ${ORCA_SYMLINK} pair"
 WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-${TIER0_WORKSPACES_DIR:-${TARGET_HOME}/workspaces}}"
 CANONICAL_PATH_PREFIX="${TARGET_HOME}/.local/share/mise/shims:${TARGET_HOME}/.local/bin:${TARGET_HOME}/.local/npm-global/bin"
 SSH_DROPIN="/etc/ssh/sshd_config.d/99-noesis-tailnet.conf"
+SSH_SOCKET_DROPIN="/etc/systemd/system/ssh.socket.d/10-noesis-loopback-12222.conf"
 SSH_DIR="${TARGET_HOME}/.ssh"
 AUTH_KEYS="${SSH_DIR}/authorized_keys"
 
@@ -242,8 +248,8 @@ run_as_target() {
 #   online  -> all offline checks PLUS requires an active loopback listener on ORCA_SERVE_PORT.
 enforce_adr0034_listener_bind_policy() {
   local mode="${1:-offline}"
-  local orca_port="${ORCA_SERVE_PORT:-6768}"
-  local ssh_port="${SSH_PORT:-2222}"
+  local orca_port="${ORCA_SERVE_PORT:-16768}"
+  local ssh_port="${SSH_PORT:-12222}"
   if ! command -v ss >/dev/null 2>&1; then
     echo "FAIL-CLOSED: socket inventory (ss) is unavailable; refusing host permission operation" >&2
     exit 2
@@ -264,12 +270,14 @@ if mode not in {"offline", "online"}:
 FORBIDDEN_PORTS = {"4001", "7496", "8798", "8796", "9223"}
 MANAGED_PORTAL_PORTS = {
     "1420",
+    "2222",
     "2718",
     "3000",
     "3001",
     "4213",
     "4214",
     "5000",
+    "6768",
     "6900",
     "6901",
     "7575",
@@ -283,11 +291,13 @@ MANAGED_PORTAL_PORTS = {
     "9200",
     "9464",
     "11420",
+    "12222",
     "12718",
     "13000",
     "13001",
     "13133",
     "15000",
+    "16768",
     "16900",
     "16905",
     "17575",
@@ -620,6 +630,13 @@ Environment=ORCA_TERMINAL_MEMORY_MAX=${ORCA_TERMINAL_MEMORY_MAX_VALUE}
 Environment=ORCA_TERMINAL_MEMORY_SWAP_MAX=${ORCA_TERMINAL_MEMORY_SWAP_MAX_VALUE}
 EOF
 
+  cat <<EOF | run_as_target tee "${dropin_dir}/15-noesis-loopback-16768.conf" >/dev/null
+[Service]
+Environment=ORCA_SERVE_BIND=127.0.0.1
+Environment=ORCA_SERVE_PORT=${ORCA_SERVE_PORT:-16768}
+Environment=ORCA_PAIRING_PORT=${ORCA_PAIRING_PORT:-6768}
+EOF
+
   cat <<EOF | run_as_target tee "${dropin_dir}/20-browser-provider.conf" >/dev/null
 [Service]
 Environment=DISPLAY=${ORCA_DISPLAY_VALUE}
@@ -634,6 +651,7 @@ EOF
   cat <<EOF | run_as_target tee "${env_d_dir}/50-tier0-wsl-endpoints.conf" >/dev/null
 XERJ_URL=${ORCA_XERJ_URL_VALUE}
 TIER0_XERJ_URL=${ORCA_XERJ_URL_VALUE}
+ORCA_SERVE_PORT=${ORCA_SERVE_PORT:-16768}
 EOF
 }
 
@@ -2616,7 +2634,8 @@ if [[ "$DRY_RUN" == "true" ]]; then
 [DRY-RUN] Noesis WSL2 Remote Host Plan (ADR-0034)
   target_user          = ${TARGET_USER}
   target_home          = ${TARGET_HOME}
-  sshd_dropin          = ${SSH_DROPIN} (ListenAddress 127.0.0.1, Port ${SSH_PORT}, key-only)
+  sshd_dropin          = ${SSH_DROPIN} (ListenAddress 127.0.0.1, Port ${SSH_PORT}, key-only; Tailscale TCP :${SSH_TAILSCALE_PORT} -> 127.0.0.1:${SSH_PORT})
+  ssh_socket_dropin    = ${SSH_SOCKET_DROPIN} (ListenStream=127.0.0.1:${SSH_PORT})
   linger               = loginctl enable-linger ${TARGET_USER}
   ssh_dir              = ${SSH_DIR} (0700) / ${AUTH_KEYS} (0600)
   orca_version         = v${ORCA_VERSION} (${ORCA_ASSET})
@@ -2625,7 +2644,8 @@ if [[ "$DRY_RUN" == "true" ]]; then
   orca_desktop_deb     = ${ORCA_DESKTOP_DEB} -> ${ORCA_DESKTOP_BIN} (+ xvfb)
   orca_desktop_sha256  = ${ORCA_DESKTOP_SHA256}
   orca_profile         = ${ORCA_SERVE_PROFILE} (ORCA_USER_DATA_PATH pinned via 05-orca-profile.conf)
-  orca_serve           = --port ${ORCA_SERVE_PORT} --bind 127.0.0.1 --pairing-address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT} --refuse-public
+  orca_serve           = --port ${ORCA_SERVE_PORT} --bind 127.0.0.1 --pairing-address ${TAILSCALE_HOST}:${ORCA_PAIRING_PORT} --refuse-public
+  orca_loopback_dropin = 15-noesis-loopback-16768.conf (127.0.0.1:${ORCA_SERVE_PORT}; Tailscale TCP :${ORCA_PAIRING_PORT} -> 127.0.0.1:${ORCA_SERVE_PORT})
   cgroup_v2_limits     = ORCA_TERMINAL_MEMORY_MAX=${ORCA_TERMINAL_MEMORY_MAX_VALUE} ORCA_TERMINAL_MEMORY_SWAP_MAX=${ORCA_TERMINAL_MEMORY_SWAP_MAX_VALUE}
   browser_dropin       = 20-browser-provider.conf (Environment=DISPLAY=${ORCA_DISPLAY_VALUE})
   xerj_dropin          = 25-xerj-endpoint.conf + 50-tier0-wsl-endpoints.conf (XERJ_URL=${ORCA_XERJ_URL_VALUE})
@@ -2634,7 +2654,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
   agent_permission     = agentPermissionDefault=${ORCA_AGENT_PERMISSION_DEFAULT} (owner-approved WSL unattended-worker posture)
   canonical_path       = ${CANONICAL_PATH_PREFIX} (${ORCA_SYMLINK} ahead of /usr/bin/orca-ide)
   serve_path           = ${SANITIZED_SERVE_PATH} (sanitized absolute-only; zero relative, /tmp, or stub-bin segments)
-  pairing              = ${ORCA_PAIR_CMD} --address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT} (orca-serve only; WSLg client retired)
+  pairing              = ${ORCA_PAIR_CMD} --address ${TAILSCALE_HOST}:${ORCA_PAIRING_PORT} (orca-serve only; WSLg client retired)
   phone_relay          = ${ORCA_PAIR_CMD} --mobile --relay (loopback Cloud Relay; never omit --relay)
 [DRY-RUN-OK]
 EOF
@@ -2661,13 +2681,15 @@ if [[ "${#APT_NEEDED[@]}" -gt 0 ]]; then
   run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${APT_NEEDED[@]}"
 fi
 
-# 3. Write loopback-only hardened sshd drop-in (127.0.0.1:2222, key-only, POSIX SFTP).
-echo "[STEP] Writing hardened loopback-only ${SSH_DROPIN}..."
+# 3. Write loopback-only hardened sshd + ssh.socket drop-ins (127.0.0.1:12222, key-only, POSIX SFTP).
+echo "[STEP] Writing hardened loopback-only ${SSH_DROPIN} and ${SSH_SOCKET_DROPIN}..."
 SSHD_TMP="$(mktemp)"
+SSH_SOCKET_TMP="$(mktemp)"
 ORCA_TMP_DIR=""
 OFFLINE_OVERRIDES_DIR=""
 cleanup_tmp() {
   rm -f "$SSHD_TMP"
+  rm -f "$SSH_SOCKET_TMP"
   if [[ -n "$OFFLINE_OVERRIDES_DIR" ]]; then
     cleanup_offline_overrides_snapshot "$OFFLINE_OVERRIDES_DIR"
     OFFLINE_OVERRIDES_DIR=""
@@ -2678,7 +2700,7 @@ cleanup_tmp() {
 }
 trap cleanup_tmp EXIT
 cat >"$SSHD_TMP" <<EOF
-# Managed by noesis scripts/remote/setup_noesis_wsl_remote_host.sh (ADR-0034)
+# Managed by noesis scripts/remote/setup_noesis_wsl_remote_host.sh (ADR-0034, Item 701)
 ListenAddress 127.0.0.1
 Port ${SSH_PORT}
 PermitRootLogin no
@@ -2689,12 +2711,26 @@ AllowUsers ${TARGET_USER}
 AllowAgentForwarding no
 Subsystem sftp /usr/lib/openssh/sftp-server
 EOF
+cat >"$SSH_SOCKET_TMP" <<EOF
+# Managed by noesis scripts/remote/setup_noesis_wsl_remote_host.sh (ADR-0034, Item 701)
+[Socket]
+ListenStream=
+ListenStream=127.0.0.1:${SSH_PORT}
+EOF
 run_root install -d -m 0755 /etc/ssh/sshd_config.d
 run_root install -m 0644 "$SSHD_TMP" "$SSH_DROPIN"
+run_root install -d -m 0755 /etc/systemd/system/ssh.socket.d
+run_root install -m 0644 "$SSH_SOCKET_TMP" "$SSH_SOCKET_DROPIN"
 run_root mkdir -p /run/sshd
 run_root /usr/sbin/sshd -t
-run_root systemctl enable --now ssh
-run_root systemctl reload-or-restart ssh
+run_root systemctl daemon-reload
+if run_root systemctl list-unit-files ssh.socket 2>/dev/null | grep -q 'ssh\.socket'; then
+  run_root systemctl enable --now ssh.socket
+  run_root systemctl restart ssh.socket
+else
+  run_root systemctl enable --now ssh
+  run_root systemctl reload-or-restart ssh
+fi
 
 # 4. Enable systemd lingering so user units & cgroup v2 limits survive SSH disconnect.
 echo "[STEP] Enabling systemd lingering for ${TARGET_USER}..."
@@ -2796,7 +2832,7 @@ run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=
   --command "$ORCA_BIN" \
   --port "$ORCA_SERVE_PORT" \
   --bind 127.0.0.1 \
-  --pairing-address "${TAILSCALE_HOST}:${ORCA_SERVE_PORT}" \
+  --pairing-address "${TAILSCALE_HOST}:${ORCA_PAIRING_PORT}" \
   --refuse-public
 
 USER_SYSTEMD_DIR="${TARGET_HOME}/.config/systemd/user"
@@ -4247,6 +4283,6 @@ fi
 echo "Orca Server Unit   : ${ORCA_UNIT_NAME} (127.0.0.1:${ORCA_SERVE_PORT}, ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}, ORCA_TERMINAL_MEMORY_MAX=${ORCA_TERMINAL_MEMORY_MAX_VALUE}, DISPLAY=${ORCA_DISPLAY_VALUE})"
 echo "Orca Workspaces    : ${WORKSPACES_ROOT} (agentPermissionDefault=${ORCA_AGENT_PERMISSION_DEFAULT})"
 echo "Next Step (Windows): Run scripts/remote/setup_noesis_windows_tailscale_serve.ps1 in Admin pwsh"
-echo "Next Step (Mac/Win): ${ORCA_PAIR_CMD} --address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT}"
+echo "Next Step (Mac/Win): ${ORCA_PAIR_CMD} --address ${TAILSCALE_HOST}:${ORCA_PAIRING_PORT}"
 echo "Next Step (Phone)  : ${ORCA_PAIR_CMD} --mobile --relay"
 echo "Note: Always pass --relay for Phone Cloud Relay; WSLg orca-wsl-gui (~/.config/orca-wsl-gui) is retired."

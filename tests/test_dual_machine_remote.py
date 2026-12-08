@@ -55,7 +55,11 @@ SUPERSEDED_ORCA_14287_SHA256 = {
     "desktop package": "82c32d52a48053d8fa4f9e6572ffc7215ec5e686893d071c345f0b803fe8a99a",
     "Windows installer": "b9935a0f646a3e9ca6ccaaaa9b5f4d4aeb17f1d0ba0c0f76705e438a5a9dda9d",
 }
-EXPECTED_TCP_PORTS = (2222, 6768)
+EXPECTED_TCP_PORT_MAP = {
+    2222: 12222,
+    6768: 16768,
+}
+EXPECTED_TCP_PORTS = tuple(EXPECTED_TCP_PORT_MAP.keys())
 EXPECTED_HTTPS_PORT_MAP = {
     8793: 18793,
     5000: 15000,
@@ -63,14 +67,11 @@ EXPECTED_HTTPS_PORT_MAP = {
     3000: 13000,
     3001: 13001,
     8010: 18010,
-    9200: 19200,
     2718: 12718,
-    20128: 20128,
     7575: 17575,
     6900: 16900,
     1420: 11420,
     9090: 19090,
-    9093: 19093,
     8090: 18090,
 }
 EXPECTED_HTTPS_PORTS = tuple(EXPECTED_HTTPS_PORT_MAP.keys())
@@ -816,10 +817,15 @@ def test_windows_tailscale_serve_ps1_contracts_and_broker_firewall() -> None:
     assert "http://127.0.0.1:" in text
     assert not re.search(r"\b0\.0\.0\.0\b", text)
 
-    tcp_match = re.search(r"\$TcpServePorts\s*=\s*@\(([^)]+)\)", text)
+    tcp_match = re.search(r"\$TcpServePortMap\s*=\s*\[ordered\]@\{([^}]+)\}", text)
     assert tcp_match is not None
-    tcp_ports = tuple(int(p.strip()) for p in tcp_match.group(1).split(",") if p.strip())
+    tcp_pairs = tuple(
+        (int(k), int(v)) for k, v in re.findall(r"(\d+)\s*=\s*(\d+)", tcp_match.group(1))
+    )
+    tcp_ports = tuple(k for k, _ in tcp_pairs)
+    tcp_targets = tuple(v for _, v in tcp_pairs)
     assert tcp_ports == EXPECTED_TCP_PORTS
+    assert dict(tcp_pairs) == EXPECTED_TCP_PORT_MAP
 
     https_match = re.search(r"\$HttpsServePortMap\s*=\s*\[ordered\]@\{([^}]+)\}", text)
     assert https_match is not None
@@ -831,8 +837,15 @@ def test_windows_tailscale_serve_ps1_contracts_and_broker_firewall() -> None:
     https_ports = tuple(k for k, _ in https_pairs)
     https_targets = tuple(v for _, v in https_pairs)
 
-    # No broker, VNC, or CDP port may appear in either serve port list or targets.
-    exposed = set(tcp_ports) | set(https_ports) | set(https_targets)
+    # Strict +10000 disjointness across all 14 served vs internal bind ports,
+    # stale ports (20128/9093/9200) and deferred Bifrost (20129) dropped,
+    # and no broker, VNC, or CDP port in either serve port list or targets.
+    served_ports = set(tcp_ports) | set(https_ports)
+    internal_targets = set(tcp_targets) | set(https_targets)
+    assert len(served_ports) == 14
+    assert served_ports.isdisjoint(internal_targets)
+    assert served_ports.isdisjoint({20128, 9093, 9200, 20129})
+    exposed = served_ports | internal_targets
     assert exposed.isdisjoint(FORBIDDEN_BROKER_PORTS)
     assert exposed.isdisjoint({5900, 6080, 9223})
 
@@ -852,9 +865,9 @@ def test_noesis_remote_doctor_readonly_checks_and_zero_hardcoded_home() -> None:
     )
     assert "set -euo pipefail" in text
     for check_id in (
-        "wsl_sshd_loopback_2222",
+        "wsl_sshd_loopback_12222",
         "systemd_linger",
-        "orca_serve_loopback_6768",
+        "orca_serve_loopback_16768",
         "tmux_installed",
         "login_shell_toolchain",
         "loopback_portals_15",
@@ -1206,7 +1219,7 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
         return json.loads(proc.stdout)
 
     # 1. Owner-approved full-access + loopback bind + native ext4 workspaces -> PASSES cleanly.
-    _write_ss("LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:6768 0.0.0.0:*")
+    _write_ss("LISTEN 0 128 127.0.0.1:12222 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:16768 0.0.0.0:*")
     _write_profile_db(
         {
             "workspaceDir": ws_root,
@@ -1238,8 +1251,8 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
 
     # 4. Unsafe wildcard/public bind (0.0.0.0:6771) -> FAILS CLOSED with ZERO RPCs sent (R6 P2-1).
     _write_ss(
-        "LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n"
-        "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:12222 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*\n"
         "LISTEN 0 128 0.0.0.0:6771 0.0.0.0:*"
     )
     _write_profile_db(
@@ -1259,16 +1272,16 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
     )
     assert last_doctor_rpc_methods == [], last_doctor_rpc_methods
 
-    # 5. [P1-6 + R6 P2-1] Specific non-loopback listener (100.64.0.10:6768) -> FAIL CLOSED, 0 RPCs.
+    # 5. [P1-6 + R6 P2-1] Specific non-loopback listener (100.64.0.10:16768) -> FAIL CLOSED, 0 RPCs.
     _write_ss(
-        "LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n"
-        "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*\n"
-        "LISTEN 0 128 100.64.0.10:6768 0.0.0.0:*"
+        "LISTEN 0 128 127.0.0.1:12222 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*\n"
+        "LISTEN 0 128 100.64.0.10:16768 0.0.0.0:*"
     )
     doc_nonloop = _run_doctor()
     checks_nonloop = doc_nonloop["checks"]
     assert isinstance(checks_nonloop, dict)
-    assert checks_nonloop["orca_serve_loopback_6768"]["ok"] is False
+    assert checks_nonloop["orca_serve_loopback_16768"]["ok"] is False
     assert checks_nonloop["orca_agent_permission_safe"]["ok"] is False
     assert last_doctor_rpc_methods == [], last_doctor_rpc_methods
 
@@ -1278,13 +1291,13 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
     doc_ss_fail = _run_doctor()
     checks_ss_fail = doc_ss_fail["checks"]
     assert isinstance(checks_ss_fail, dict)
-    assert checks_ss_fail["orca_serve_loopback_6768"]["ok"] is False
+    assert checks_ss_fail["orca_serve_loopback_16768"]["ok"] is False
     assert checks_ss_fail["orca_agent_permission_safe"]["ok"] is False
     assert checks_ss_fail["zero_wildcard_tcp_exposures"]["ok"] is False
     assert last_doctor_rpc_methods == [], last_doctor_rpc_methods
 
     # Restore clean loopback ss for remaining doctor regression tests.
-    _write_ss("LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:6768 0.0.0.0:*")
+    _write_ss("LISTEN 0 128 127.0.0.1:12222 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:16768 0.0.0.0:*")
 
     # 7. [P2-4] JSON array [] stored in profile-state.db -> structured JSON output & clean fail.
     _write_profile_db([])
@@ -1647,7 +1660,7 @@ def _wsl_setup_e2e_helpers():
             ss_body = (
                 "#!/usr/bin/env bash\n"
                 f'if [[ "$(cat "{serve_state}")" == "active" ]]; then\n'
-                "  echo 'LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*'\n"
+                "  echo 'LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*'\n"
                 "fi\n"
                 "exit 0\n"
             )
@@ -6229,8 +6242,8 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     doc_ss.write_text(
         "#!/usr/bin/env bash\n"
         "cat <<'EOF'\n"
-        "LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n"
-        "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:12222 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*\n"
         "EOF\n",
         encoding="utf-8",
     )
@@ -6914,8 +6927,8 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         doc_ss.write_text(
             "#!/usr/bin/env bash\n"
             "cat <<'EOF'\n"
-            "LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n"
-            "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*\n"
+            "LISTEN 0 128 127.0.0.1:12222 0.0.0.0:*\n"
+            "LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*\n"
             f"LISTEN 0 128 100.64.0.10:{nl_port} 0.0.0.0:*\n"
             "EOF\n",
             encoding="utf-8",
@@ -6943,8 +6956,8 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     doc_ss.write_text(
         "#!/usr/bin/env bash\n"
         "cat <<'EOF'\n"
-        "LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n"
-        "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:12222 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*\n"
         "EOF\n",
         encoding="utf-8",
     )
@@ -7008,7 +7021,7 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     assert "rpc_mode=unverified" in str(chk_missing_rt["detail"])
 
     doc_ss.write_text(
-        "#!/usr/bin/env bash\necho 'LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*'\n",
+        "#!/usr/bin/env bash\necho 'LISTEN 0 128 127.0.0.1:12222 0.0.0.0:*'\n",
         encoding="utf-8",
     )
     doc_ss.chmod(0o755)
@@ -7026,8 +7039,8 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     doc_ss.write_text(
         "#!/usr/bin/env bash\n"
         "cat <<'EOF'\n"
-        "LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n"
-        "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:12222 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*\n"
         "EOF\n",
         encoding="utf-8",
     )

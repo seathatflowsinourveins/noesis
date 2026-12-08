@@ -5,7 +5,7 @@ Single-command recovery and fresh-session grounding guide for the standalone `Z:
 - **Canonical Repository:** `Z:\noesis` (`$env:TIER0_REPO_ROOT`, origin `seathatflowsinourveins/noesis`, branch `main`)
 - **Shared Data & Manifests:** `Z:\sota-data\manifests` (`$env:TIER0_DATA_ROOT`)
 - **Orca Disk-Z Split:** Runtime, SQLite profile DBs & Unix sockets stay on WSL2 `ext4` (`Z:\WSL\Noesis-SOTA\ext4.vhdx` -> `~/.config/orca`, `~/.orca`); shared repos & worktrees live on `Z:\workspaces` (`/mnt/z/workspaces`, configured via `orca project setup-update --setup <setup-id> --worktree-base-path /mnt/z/workspaces`)
-- **Orca Endpoints (WSL2 `:6768` vs Windows `:6770`):** WSL2 user-systemd `orca-serve.service` binds headless `127.0.0.1:6768` (`browser.headless.v1` via `/opt/Orca/orca-ide` + `xvfb` + `DISPLAY=:0`; never launch WSLg Orca Desktop GUI concurrently against `~/.config/orca`); Windows Orca Desktop uses `:6770` (`ensure-noesis-orca-6770.pyw`) and pairs with WSL2 `:6768` per [ADR-0034](adr/ADR-0034.md)
+- **Orca Endpoints (WSL2 `:16768` vs Tailscale TCP `:6768` vs Windows `:6770`):** WSL2 user-systemd `orca-serve.service` binds headless `127.0.0.1:16768` (`+10000` isolated from Windows Tailscale Serve TCP `:6768 -> 127.0.0.1:16768`; `browser.headless.v1` via `/opt/Orca/orca-ide` + `xvfb` + `DISPLAY=:0`; never launch WSLg Orca Desktop GUI concurrently against `~/.config/orca`); Windows Orca Desktop uses `:6770` (`ensure-noesis-orca-6770.pyw`) and pairs with WSL2 `127.0.0.1:16768` per [ADR-0034](adr/ADR-0034.md) (Item 701)
 - **Default WSL2 Distro:** `Noesis-SOTA` (WSL2, systemd enabled)
 - **Immutable Safety Invariants:** `src/tier0_sota/risk.py` SHA-256 `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`, `live_execution_enabled = False`, `paper_only = True`, zero live broker ports (`:4001`, `:7496`, `:8798`, `:8796`)
 
@@ -35,7 +35,7 @@ What `just resume` executes (`scripts/preflight_resume.ps1 -Reconcile` on Window
 1. Verifies `0` forbidden live broker ports (`:4001`, `:7496`, `:8798`, `:8796`) and default WSL2 distro == `Noesis-SOTA`.
 2. On WSL2, checks the six required active system services plus retired `tier0-openbb-docker-bridge.service` (expected inactive under `90-item57-loopback.conf`, never started or re-enabled on `--reconcile`), the alerting Compose profile and the seven timers. An absent `/etc/noesis/item111-d5-research-authorized` requires both research timers and their services to be inactive, with the timers disabled or masked. The guard and convergence timers can also be parked. Reconciliation can start an enabled telemetry, paper-observe or cache-reclaim timer. The operating owners handle Compose bindings, Serve listeners and producer starts. Windows uses the separate PowerShell reconciliation procedure.
 3. Probes all `15/15` local portals on `127.0.0.1`, including real `otelcol_*` metrics on `:9464/metrics` and `Server: Caddy` on `:8793`.
-4. Verifies layout-matched `TIER0_REPO_ROOT`/`TIER0_DATA_ROOT` environment variables (Disk Z or native ext4), AGY native MCP config, `8/8` Windows + WSL2 byte-identical Global Charter SHA-256 (`06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2`), `risk.py` SHA-256, git status & origin (`seathatflowsinourveins/noesis`), Paper Farm preflight readiness, OmniRoute OAuth readiness, unrestricted native Claude Code / Orca multi-account readiness (`0` global API-key overrides), and WSL2 Gate #14 `orca_wsl_runtime_readiness` (`orca-serve.service` `:6768`, `browser.headless.v1`, `degradations` clean, active checkout's Orca `worktreeBasePath` & workspace storage posture).
+4. Verifies layout-matched `TIER0_REPO_ROOT`/`TIER0_DATA_ROOT` environment variables (Disk Z or native ext4), AGY native MCP config, `8/8` Windows + WSL2 byte-identical Global Charter SHA-256 (`06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2`), `risk.py` SHA-256, git status & origin (`seathatflowsinourveins/noesis`), Paper Farm preflight readiness, OmniRoute OAuth readiness, unrestricted native Claude Code / Orca multi-account readiness (`0` global API-key overrides), and WSL2 Gate #14 `orca_wsl_runtime_readiness` (`orca-serve.service` `127.0.0.1:16768`, `browser.headless.v1`, `degradations` clean, active checkout's Orca `worktreeBasePath` & workspace storage posture).
 5. Publishes `manifests/workstation_preflight_resume_manifest.json` under the selected data root. The WSL guard validates the checkout and its sibling `sota-data` on Disk Z or native ext4 before publishing. The unit defaults to `$HOME/noesis`. Legacy Disk-Z deployments must install the unit site drop-in selecting `TIER0_REPO_ROOT=/mnt/z/noesis` before installing or starting the unit. Any explicit `TIER0_DATA_ROOT` must agree with that layout.
 
 For read-only checks or cross-OS hook hygiene anytime without restarting services:
@@ -131,6 +131,37 @@ Every newly opened session across all **8 supported runtimes** (`Orca`, `Codex` 
 | 16 | Alertmanager (`v0.35.1`) | `http://127.0.0.1:9093/-/healthy` | HTTP 200 (`just alerting-up` / Docker Compose `--profile alerting`; 18 Prometheus rules -> `tier0-ntfy-local` `:8090`) |
 | 17 | Allure Report 3 (`v3.33.0`) | `http://127.0.0.1:8793/test-reports/allure/` | HTTP 200 static single-file HTML + `/test-reports/junit.xml` served by Caddy (`just test-report`) |
 | 18 | OmniRoute Local Router | `http://127.0.0.1:20128/api/health` | HTTP 200 (also gated separately by preflight #12 `omniroute_local_router`) |
+
+## 5. Item 701 Atomic Quiet-Window Cutover (`+10000` 14-Port Separation & `SOTA-WSL-Boot-Guard` Retirement)
+
+Under WSL2 mirrored networking, Windows `tailscaled` holds every Tailscale-served port (`TCP 2222, 6768`; `HTTPS 1420, 2718, 3000, 3001, 5000, 6900, 7575, 8010, 8080, 8090, 8793, 9090`) and retakes any freed served port within `~15s`. Item 701 completes `PR #278` so **all 14 active Tailscale-served endpoints** map `+10000` to strictly disjoint WSL2 `127.0.0.1` bind ports (`0` port overlap) and drops stale Tailscale Serve ports `20128` (OmniRoute retired from Tailscale Serve; optional Bifrost `:20129` stays deferred), `9093` (Alertmanager stays internal loopback `:19093`), and `9200` (XERJ stays internal loopback `:19200`).
+
+Execute the cutover in **one coordinated quiet window** with `windows native ORCA MASTER`:
+
+1. **Freeze Guard & Confirm Quiet Window:** Verify zero active paper/live worker runs, then pause the guard timer on WSL2:
+   ```bash
+   sudo systemctl stop tier0-workstation-sota-guard.timer
+   ```
+2. **Stop / Re-Point Windows Tailscale Serve (Admin `pwsh`, `windows native ORCA MASTER`):**
+   ```powershell
+   pwsh -NoProfile -File Z:\noesis\scripts\remote\setup_noesis_windows_tailscale_serve.ps1
+   pwsh -NoProfile -File Z:\noesis\scripts\remote\setup_noesis_windows_tailscale_serve.ps1 -VerifyOnly
+   ```
+   Confirms stale `20128`, `9093`, `9200` are turned off and all `14` endpoints (`TCP 2222 -> 127.0.0.1:12222`, `TCP 6768 -> 127.0.0.1:16768`, plus `12` HTTPS `11420..19090`) are active with `Funnel=OFF` and `0` port overlap.
+3. **Apply WSL2 Compose + Systemd Drop-Ins (`ssh.socket` `:12222` & `orca-serve` `:16768`):**
+   - Install `docker/systemd/ssh.socket.d/10-noesis-loopback-12222.conf` -> `/etc/systemd/system/ssh.socket.d/10-noesis-loopback-12222.conf` and `/etc/ssh/sshd_config.d/99-noesis-tailnet.conf` (`ListenAddress 127.0.0.1`, `Port 12222`), then run `sudo /usr/sbin/sshd -t && sudo systemctl daemon-reload && sudo systemctl restart ssh.socket`.
+   - Apply `docker/systemd/orca-serve.service.d/15-noesis-loopback-16768.conf` (or run `bash scripts/remote/setup_noesis_wsl_remote_host.sh --tailscale-host "$TIER0_TAILSCALE_HOST"`) so `orca-serve.service` binds `127.0.0.1:16768` (`--pairing-address <TAILSCALE_HOST>:6768 --refuse-public`), and update native Windows Orca Desktop pairing to `127.0.0.1:16768`.
+   - Re-apply `just docker-up` and `just finos-up` so all `12` HTTP portals bind strictly to `127.0.0.1:+10000`.
+4. **Verify `16/16` Guard, `11/11` Doctor & Mac Reachability:**
+   - Re-enable the guard timer (`sudo systemctl enable --now tier0-workstation-sota-guard.timer`) and run `bash scripts/preflight_resume.sh` — require `16/16` gates `PASS` (including `local_portals_15` and `orca_wsl_runtime_readiness` on `127.0.0.1:16768`).
+   - Run `just orca-doctor` — require `11/11` `PASS` (`wsl_sshd_loopback_12222`, `orca_serve_loopback_16768`, `15/15` portals, `0` wildcards, `0` live broker ports).
+   - Verify Mac Tailnet reachability across `ssh -p 2222`, Orca `<TAILSCALE_HOST>:6768`, and all `12` HTTPS portals (`https://<TAILSCALE_HOST>:<port>`).
+5. **Retire Windows Logon Task `SOTA-WSL-Boot-Guard`:** After verifying a clean reboot / cold start with zero `Address already in use` across all `14` endpoints, retire the temporary boot-race workaround on Windows (Admin `pwsh`):
+   ```powershell
+   Disable-ScheduledTask -TaskName 'SOTA-WSL-Boot-Guard'
+   # Once confirmed stable across reboots:
+   Unregister-ScheduledTask -TaskName 'SOTA-WSL-Boot-Guard' -Confirm:$false
+   ```
 
 ## Related Documentation
 

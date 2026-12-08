@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "ceaf0aca5bce68321c6613e96f26d6efe4615b2bd80c712c5e01ee8039907489"
+    "corpus_sha256": "230b307e3389b4cce12777df258088251c15aa1cbefa851a3dd8876e029f9d16"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1136,6 +1136,8 @@
     "docker/prometheus.yml",
     "docker/prometheus_rules.yml",
     "docker/systemd/ibkr-paper-novnc.service",
+    "docker/systemd/orca-serve.service.d/15-noesis-loopback-16768.conf",
+    "docker/systemd/ssh.socket.d/10-noesis-loopback-12222.conf",
     "docker/systemd/tier0-compounding-loop.service",
     "docker/systemd/tier0-compounding-loop.timer",
     "docker/systemd/tier0-duckdb-ui.service",

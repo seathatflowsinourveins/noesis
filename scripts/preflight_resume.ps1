@@ -510,7 +510,7 @@ Record-Gate -Name "local_portals_15" `
         down    = $DownPortals
     }
 
-# Companion extended loopback portals (non-blocking: Marimo :2718, Alertmanager :9093, ntfy :8090, Loki :3100)
+# Companion extended loopback portals (non-blocking: Marimo :12718, Alertmanager :19093, ntfy :18090, Loki :3100)
 $ExtendedPortalResults = Invoke-ExtendedPortalProbes
 $HealthyExtendedPortals = @($ExtendedPortalResults | Where-Object { $_.ok }).Count
 foreach ($ep in $ExtendedPortalResults) {
