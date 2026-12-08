@@ -1,0 +1,14 @@
+# Tracked template for /etc/logrotate.d/tier0-sota-paper-execution-log
+# Companion to RotatingFileHandler (50MB x 5) in src/tier0_sota/live/execution.py.
+# Substitute ${TIER0_DATA_ROOT} during host installation.
+${TIER0_DATA_ROOT}/manifests/paper_farm_execution.log
+${TIER0_DATA_ROOT}/live/manifests/paper_farm_execution.log {
+    daily
+    rotate 7
+    size 50M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
