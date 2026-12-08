@@ -3672,15 +3672,36 @@ class IbkrNativePaperSubmitter:
         if to_retire <= 0:
             return
         if entries:
-            matching_cids = [
-                e_cid
-                for e_cid, e_prot in entries.items()
-                if not exit_side or self._normalize_armed_side(e_prot.get("side")) == exit_side
-            ]
-            # Retire synthetic entries first so synthetic exits consume synthetic-covered legs.
-            matching_cids.sort(
-                key=lambda cid_k: 0 if entries[cid_k].get("synthetic_armed") is True else 1
-            )
+            terminal_statuses = {"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"}
+            matching_cids: list[str] = []
+            for e_cid, e_prot in entries.items():
+                if exit_side and self._normalize_armed_side(e_prot.get("side")) != exit_side:
+                    continue
+                e_rec = self._orders_by_cid.get(e_cid)
+                if (
+                    e_rec is not None
+                    and str(e_rec.get("status") or "").strip().upper() not in terminal_statuses
+                    and not self._has_recorded_fill_for_cid_locked(e_cid, e_rec)
+                ):
+                    continue
+                matching_cids.append(e_cid)
+
+            # Retire exit-stamped and filled synthetic entries first so exits never consume
+            # unfilled working siblings.
+            def _retire_priority(cid_k: str) -> tuple[int, int, int]:
+                e_prot = entries[cid_k]
+                stamped = 0 if str(e_prot.get("last_exit_client_order_id") or "") == exit_cid else 1
+                e_rec = self._orders_by_cid.get(cid_k)
+                has_fill = (
+                    self._has_recorded_fill_for_cid_locked(cid_k, e_rec)
+                    if e_rec is not None
+                    else False
+                )
+                filled_rank = 0 if has_fill else 1
+                synth_rank = 0 if e_prot.get("synthetic_armed") is True else 1
+                return (stamped, filled_rank, synth_rank)
+
+            matching_cids.sort(key=_retire_priority)
             remaining = to_retire
             changed = False
             for e_cid in matching_cids:
@@ -3721,12 +3742,16 @@ class IbkrNativePaperSubmitter:
         """Retire stale armed protections when broker position is confirmed flat (0)."""
         terminal_statuses = {"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"}
         working_open_entry_cids: set[str] = set()
+        open_order_filled_cids: set[str] = set()
         for ord_row in open_orders:
             o_cid = str(ord_row.get("client_order_id") or "").strip()
             if not o_cid:
                 continue
             o_status = str(ord_row.get("status") or "").strip().upper()
             if o_status in terminal_statuses or ord_row.get("is_exit") is True:
+                continue
+            if float(ord_row.get("filled_qty") or 0.0) > 0.0:
+                open_order_filled_cids.add(o_cid)
                 continue
             tracked = self._orders_by_cid.get(o_cid)
             if tracked is not None:
@@ -3744,6 +3769,7 @@ class IbkrNativePaperSubmitter:
                     continue
             working_open_entry_cids.add(o_cid)
 
+        _ = prev_positions
         armed_syms = sorted(set(self._armed_protections_by_entry) | set(self._armed_protections))
         for sym in armed_syms:
             if pos_map.get(sym, 0) > 0:
@@ -3751,14 +3777,12 @@ class IbkrNativePaperSubmitter:
                     self._sync_armed_protection_summary_locked(sym)
                 continue
 
-            was_open = prev_positions.get(sym, 0) > 0
             entries = self._armed_protections_by_entry.get(sym)
             if entries:
-                only_prior_entry_closed = was_open and len(entries) == 1
                 for e_cid in list(entries.keys()):
                     e_prot = entries[e_cid]
                     entry_rec = self._orders_by_cid.get(e_cid)
-                    has_fill = (
+                    has_fill = e_cid in open_order_filled_cids or (
                         self._has_recorded_fill_for_cid_locked(e_cid, entry_rec)
                         if entry_rec is not None
                         else False
@@ -3776,14 +3800,13 @@ class IbkrNativePaperSubmitter:
                                 in terminal_statuses
                             ):
                                 stop_terminal = True
-                    exit_triggered = bool(e_prot.get("last_exit_client_order_id"))
-                    keep_working = (
-                        e_cid in working_open_entry_cids
-                        and not has_fill
-                        and not stop_terminal
-                        and not exit_triggered
-                        and not only_prior_entry_closed
+                    # A still-working, unfilled entry (present in broker open orders with 0 fills)
+                    # must retain its armed protection when a prior same-symbol entry closes flat.
+                    is_working_unfilled = e_cid in working_open_entry_cids and not has_fill
+                    exit_triggered = (
+                        bool(e_prot.get("last_exit_client_order_id")) and not is_working_unfilled
                     )
+                    keep_working = is_working_unfilled and not stop_terminal and not exit_triggered
                     if not keep_working:
                         popped = entries.pop(e_cid)
                         self._released_protections_by_cid.setdefault(e_cid, dict(popped))
@@ -3795,7 +3818,16 @@ class IbkrNativePaperSubmitter:
                     or armed.get("rearmed_from_late_fill_cid")
                     or ""
                 ).strip()
-                if not owner or owner not in working_open_entry_cids or was_open:
+                owner_rec = self._orders_by_cid.get(owner) if owner else None
+                owner_has_fill = owner in open_order_filled_cids or (
+                    self._has_recorded_fill_for_cid_locked(owner, owner_rec)
+                    if owner_rec is not None
+                    else False
+                )
+                owner_working_unfilled = (
+                    bool(owner) and owner in working_open_entry_cids and not owner_has_fill
+                )
+                if not owner_working_unfilled:
                     popped = self._armed_protections.pop(sym)
                     if owner:
                         self._released_protections_by_cid.setdefault(owner, dict(popped))
@@ -5603,14 +5635,15 @@ class IbkrNativePaperSubmitter:
             required_exit_side: rk.Side = "SHORT" if known_pos_side == "LONG" else "LONG"
 
             entry_map = self._armed_protections_by_entry.get(sym)
-            matching_synth: list[dict[str, Any]] = []
+            matching_synth_items: list[tuple[str, dict[str, Any]]] = []
             if entry_map:
-                matching_synth = [
-                    e_prot
-                    for e_prot in entry_map.values()
+                matching_synth_items = [
+                    (e_cid, e_prot)
+                    for e_cid, e_prot in entry_map.items()
                     if e_prot.get("synthetic_armed") is True
                     and self._normalize_armed_side(e_prot.get("side")) == required_exit_side
                 ]
+                matching_synth = [e_prot for _, e_prot in matching_synth_items]
                 if not matching_synth:
                     self._recompute_coverage_locked(ref_now)
                     return {
@@ -5772,8 +5805,29 @@ class IbkrNativePaperSubmitter:
                 armed["last_exit_broker_order_id"] = str(resp.get("venue_order_id") or "")
                 armed["last_exit_triggered_utc"] = ref_now.isoformat()
                 armed["last_exit_limit_price"] = float(exit_limit_d)
-                for m_prot in matching_synth:
+                remaining_to_stamp = exit_qty
+                for e_cid, m_prot in matching_synth_items:
+                    if remaining_to_stamp <= 0:
+                        break
+                    entry_rec = self._orders_by_cid.get(e_cid)
+                    if entry_rec is None or not self._has_recorded_fill_for_cid_locked(
+                        e_cid, entry_rec
+                    ):
+                        continue
+                    filled_qty = int(
+                        max(
+                            float(entry_rec.get("filled_qty") or 0.0),
+                            float(self._exec_filled_qty_by_cid.get(e_cid, 0.0)),
+                            float(sum(self._event_fills_by_cid.get(e_cid, {}).values())),
+                        )
+                    )
+                    m_qty = max(0, int(m_prot.get("qty") or 0))
+                    avail_qty = min(filled_qty, m_qty) if filled_qty > 0 else m_qty
+                    consumed = min(remaining_to_stamp, avail_qty)
+                    if consumed <= 0:
+                        continue
                     m_prot["last_exit_client_order_id"] = cid
+                    remaining_to_stamp -= consumed
             elif not routed_pending:
                 self.counters["orders_rejected"] += 1
                 self.counters["protective_exits_rejected"] += 1
