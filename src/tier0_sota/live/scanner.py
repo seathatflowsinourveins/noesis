@@ -757,8 +757,6 @@ def _is_alpaca_trading_url(url: Any) -> bool:
     host = (urlparse(url.strip()).hostname or "").strip().lower()
     if not host:
         return False
-    if host in {"api.alpaca.markets", "paper-api.alpaca.markets", "broker-api.alpaca.markets"}:
-        return True
     return host.endswith(".alpaca.markets") and not host.startswith("data.")
 
 

@@ -80,7 +80,8 @@ def test_runner_midpoint_asof_rth_trade_fallback_and_deferral_logging(
                 }
             )
 
-    mid = runner.midpoint_asof(_DataTradeFallback(), "NVDA", rth_ts)
+    assert runner.midpoint_asof(_DataTradeFallback(), "NVDA", rth_ts) is None
+    mid = runner.midpoint_asof(_DataTradeFallback(), "NVDA", rth_ts, allow_rth_trade_fallback=True)
     assert mid == Decimal("142.5")
 
     class _DataEmpty:
@@ -137,10 +138,16 @@ def test_paper_farm_reanchor_desired_stop_passive_entry_no_crash() -> None:
 
 
 def test_200rpm_pacer_rebaseline_preserves_profile_id_and_passive_repeg_headroom() -> None:
-    assert paper_farm._resolve_alpaca_live_pacer_rpm(1000, env={}) == 200
-    vp, rpm = paper_farm.resolve_alpaca_paper_venue_profile(env={})
-    assert vp == "ALPACA_PAPER_1000"  # Never renamed
-    assert rpm in (200, 1000)
+    assert paper_farm._resolve_alpaca_live_pacer_rpm(1000, env={}) == 1000
+    assert paper_farm._resolve_alpaca_live_pacer_rpm(1000, env={"TIER0_ALPACA_RPM": "200"}) == 1000
+    assert (
+        paper_farm._resolve_alpaca_live_pacer_rpm(1000, env={"TIER0_ALPACA_LIVE_RPM": "200"}) == 200
+    )
+    assert paper_farm.resolve_alpaca_paper_venue_profile(env={}) == ("ALPACA_PAPER_1000", 1000)
+    assert paper_farm.resolve_alpaca_paper_venue_profile(env={"TIER0_ALPACA_RPM": "200"}) == (
+        "ALPACA_PAPER_200",
+        200,
+    )
 
     lane_200 = cast(
         Any, SimpleNamespace(rate_budget=risk.ProtectiveExitRateBudget(200, Decimal("0.10")))
@@ -426,13 +433,24 @@ def test_merit_forward_audit_freeze_utc_and_legacy_h109_dossier_rejected() -> No
 
 def test_compute_symbol_min_trailing_pct_never_tightens_below_non_noise_floor() -> None:
     """Release Ops 484 Option B: calibrated floor cannot tighten below dynamic non-noise floor."""
-    # NATR=3% -> non_noise_min_trail_pct = 0.009; calibrated=0.00175 must NOT tighten 5.1x.
+    # Default (enforce_non_noise_floor=False) preserves explicit calibrated floor cleanly.
+    default_cal = paper_farm.compute_symbol_min_trailing_pct(
+        price=Decimal("100.00"),
+        natr_pct=Decimal("0.03"),
+        session="RTH",
+        spread_bps=Decimal("5"),
+        calibrated_min_trailing_pct=Decimal("0.00175"),
+    )
+    assert default_cal == Decimal("0.001750")
+
+    # NATR=3% -> non_noise_min_trail_pct = 0.009; enforce_non_noise_floor=True must NOT tighten.
     result = paper_farm.compute_symbol_min_trailing_pct(
         price=Decimal("100.00"),
         natr_pct=Decimal("0.03"),
         session="RTH",
         spread_bps=Decimal("5"),
         calibrated_min_trailing_pct=Decimal("0.00175"),
+        enforce_non_noise_floor=True,
     )
     assert result >= Decimal("0.009")
     assert result <= risk.MAX_STOP_LOSS_PCT
@@ -444,6 +462,7 @@ def test_compute_symbol_min_trailing_pct_never_tightens_below_non_noise_floor() 
         session="RTH",
         spread_bps=Decimal("5"),
         calibrated_min_trailing_pct=Decimal("0.014"),
+        enforce_non_noise_floor=True,
     )
     assert wider == Decimal("0.014000")
 
@@ -454,5 +473,210 @@ def test_compute_symbol_min_trailing_pct_never_tightens_below_non_noise_floor() 
         session="RTH",
         spread_bps=Decimal("5"),
         calibrated_min_trailing_pct=Decimal("0.05"),
+        enforce_non_noise_floor=True,
     )
     assert capped <= risk.MAX_STOP_LOSS_PCT
+
+
+def _seed_healthy_paper_farm(
+    tmp_path: Path,
+    *,
+    pa1_cursor_ts: str | None = None,
+    pa1_include_last_reconcile_ok: bool = True,
+    pa1_reconcile_faults: int = 0,
+    pa1_last_reconcile_error: str | None = None,
+    pa1_exec_reconcile_faults: int = 0,
+) -> None:
+    """Seed a healthy 3-lane Alpaca paper farm + IBKR + supervisor fixture."""
+    json_mod = __import__("json")
+    now_dt = datetime.now(UTC)
+    now_iso = now_dt.isoformat()
+    (tmp_path / "ibkr_du_4002_live_automation_status.json").write_text(
+        json_mod.dumps({"tcp_reachable": True, "ready": True, "generated_at_utc": now_iso}),
+        encoding="utf-8",
+    )
+    exec_payload: dict[str, Any] = {
+        "status": "SUPERVISING",
+        "entry_fault": False,
+        "generated_at_utc": now_iso,
+        "reconcile_health": {"status": "OK"},
+    }
+    if pa1_exec_reconcile_faults > 0:
+        exec_payload["rate_budget_live_rpm"] = {
+            "per_account": {
+                "ALPACA_PA1": {"counters": {"reconcile_faults": pa1_exec_reconcile_faults}}
+            }
+        }
+    (tmp_path / "paper_farm_execution_status.json").write_text(
+        json_mod.dumps(exec_payload), encoding="utf-8"
+    )
+    for acct in paper_farm.ALPACA_LANE_PROFILES:
+        suffix = acct.split("_", 1)[1].lower()
+        is_pa1 = acct == "ALPACA_PA1"
+        db_path = tmp_path / f"paper_lane_{suffix}.duckdb"
+        con = duckdb.connect(str(db_path))
+        try:
+            con.execute(
+                "CREATE TABLE paper_entry_decisions ("
+                "client_order_id VARCHAR PRIMARY KEY, symbol VARCHAR, side VARCHAR, "
+                "decision_price DECIMAL(18,6), arrival_price DECIMAL(18,6), session VARCHAR, "
+                "origin VARCHAR, annual_rate DECIMAL(18,10), prior_close DECIMAL(18,6), "
+                "decided_at TIMESTAMPTZ)"
+            )
+            con.execute(
+                "INSERT INTO paper_entry_decisions VALUES "
+                "(?, 'NVDA', 'LONG', 120.0, 120.0, 'RTH', 'TREND_ALIGNED_LONG', 0.0, 119.0, ?)",
+                [f"cid-{suffix}-1", now_dt - timedelta(hours=2)],
+            )
+            con.execute(
+                "CREATE TABLE paper_wire_orders ("
+                "account VARCHAR, broker_order_id VARCHAR, order_type VARCHAR, session VARCHAR)"
+            )
+            con.execute(
+                "INSERT INTO paper_wire_orders VALUES (?, ?, 'LIMIT', 'RTH')",
+                [acct, f"ord-{suffix}-1"],
+            )
+            con.execute(
+                "CREATE TABLE paper_tca_fills ("
+                "ts_utc VARCHAR, account VARCHAR, broker_order_id VARCHAR, symbol VARCHAR, "
+                "side VARCHAR, filled_qty DOUBLE, fill_price DOUBLE, "
+                "implementation_shortfall_bps DOUBLE, execution_id VARCHAR)"
+            )
+            con.execute(
+                "INSERT INTO paper_tca_fills VALUES (?, ?, ?, 'NVDA', 'LONG', 10, 120.0, 1.5, ?)",
+                [now_iso, acct, f"ord-{suffix}-1", f"exec-{suffix}-1"],
+            )
+            cursor_ts = pa1_cursor_ts if (is_pa1 and pa1_cursor_ts is not None) else now_iso
+            if is_pa1 and not pa1_include_last_reconcile_ok:
+                con.execute(
+                    "CREATE TABLE paper_activity_cursor "
+                    "(account VARCHAR PRIMARY KEY, page_token VARCHAR NOT NULL, "
+                    "updated_at_utc VARCHAR)"
+                )
+                con.execute(
+                    "INSERT INTO paper_activity_cursor VALUES (?, '20261208100000::tok1', ?)",
+                    [acct, cursor_ts],
+                )
+            else:
+                con.execute(
+                    "CREATE TABLE paper_activity_cursor "
+                    "(account VARCHAR PRIMARY KEY, page_token VARCHAR NOT NULL, "
+                    "updated_at_utc VARCHAR, last_reconcile_ok_utc VARCHAR)"
+                )
+                con.execute(
+                    "INSERT INTO paper_activity_cursor VALUES (?, '20261208100000::tok1', ?, ?)",
+                    [acct, cursor_ts, cursor_ts],
+                )
+        finally:
+            con.close()
+        lane_status: dict[str, Any] = {
+            "equity": 100000.0,
+            "reconcile_faults": pa1_reconcile_faults if is_pa1 else 0,
+            "reconcile_status": ("FAILING" if (is_pa1 and pa1_reconcile_faults > 0) else "OK"),
+            "generated_at_utc": now_iso,
+        }
+        if is_pa1 and pa1_last_reconcile_error is not None:
+            lane_status["last_reconcile_error"] = pa1_last_reconcile_error
+        (tmp_path / f"alpaca_{suffix}_live_automation_status.json").write_text(
+            json_mod.dumps(lane_status), encoding="utf-8"
+        )
+
+
+def test_addendum_4a_clean_observer_clears_reconcile_faults_and_retains_cumulative(
+    tmp_path: Path,
+) -> None:
+    """MASTER Addendum 4a: clean observer pass clears active reconcile_faults latch."""
+    _seed_healthy_paper_farm(
+        tmp_path,
+        pa1_reconcile_faults=3,
+        pa1_last_reconcile_error="APIError 504 timeout",
+        pa1_exec_reconcile_faults=3,
+    )
+    agg = performance.PaperPerformanceAggregator(tmp_path)
+    before = agg.aggregate(accounts=tuple(paper_farm.ALPACA_LANE_PROFILES))
+    assert before["paper_live_deployed"] is False
+    assert any("ALPACA_PA1:reconcile_faults=3" in b for b in before["paper_live_deployed_blockers"])
+
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=SimpleNamespace(),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    payload = lane.write_status(
+        equity=100000.0,
+        session="RTH",
+        open_positions_count=0,
+        observation=True,
+        reconcile_clean=True,
+    )
+    assert payload["reconcile_faults"] == 0
+    assert payload["reconcile_status"] == "OK"
+    assert payload["reconcile_faults_cumulative"] == 3
+    assert payload["last_reconcile_error"] == "APIError 504 timeout"
+
+    manifest = agg.aggregate(accounts=tuple(paper_farm.ALPACA_LANE_PROFILES))
+    assert manifest["per_lane"]["ALPACA_PA1"]["reconcile_faults"] == 0
+    assert manifest["paper_live_deployed"] is True
+    assert not any("reconcile_faults" in b for b in manifest["paper_live_deployed_blockers"])
+
+
+def test_addendum_4b_idle_lane_reconcile_stamps_last_reconcile_ok_utc(tmp_path: Path) -> None:
+    """MASTER Addendum 4b: idle lane with 0 activities stays fresh via last_reconcile_ok_utc."""
+    stale_ts = (datetime.now(UTC) - timedelta(seconds=1800)).isoformat()
+    _seed_healthy_paper_farm(
+        tmp_path,
+        pa1_cursor_ts=stale_ts,
+        pa1_include_last_reconcile_ok=False,
+    )
+    agg = performance.PaperPerformanceAggregator(tmp_path)
+    before = agg.aggregate(accounts=tuple(paper_farm.ALPACA_LANE_PROFILES))
+    assert before["paper_live_deployed"] is False
+    assert any(
+        "ALPACA_PA1:activity_cursor_stalled_" in b for b in before["paper_live_deployed_blockers"]
+    )
+
+    class _IdleBroker:
+        def get(self, _path: str, _params: dict[str, Any]) -> list[Any]:
+            return []
+
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=_IdleBroker(),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    assert runner.reconcile_fills(lane, data=None) == 0
+
+    db_path = tmp_path / "paper_lane_pa1.duckdb"
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        row = con.execute(
+            "SELECT page_token, updated_at_utc, last_reconcile_ok_utc "
+            "FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
+        ).fetchone()
+        assert row is not None
+        assert row[0] == "20261208100000::tok1"
+        assert row[1] == stale_ts
+        assert isinstance(row[2], str) and row[2].strip()
+    finally:
+        con.close()
+
+    lane.write_status(
+        equity=100000.0,
+        session="RTH",
+        open_positions_count=0,
+        observation=True,
+        reconcile_clean=True,
+    )
+    manifest = agg.aggregate(accounts=tuple(paper_farm.ALPACA_LANE_PROFILES))
+    lag = manifest["per_lane"]["ALPACA_PA1"]["activity_cursor_lag_secs"]
+    assert lag is not None and lag < 60.0
+    assert not any(
+        "activity_cursor_stalled_" in b for b in manifest["paper_live_deployed_blockers"]
+    )
+    assert manifest["paper_live_deployed"] is True

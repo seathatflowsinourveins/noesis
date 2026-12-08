@@ -665,11 +665,18 @@ def ibkr_health(
     return tcp_ok
 
 
-def midpoint_asof(data: Any, symbol: str, at: datetime) -> Decimal | None:
+def midpoint_asof(
+    data: Any,
+    symbol: str,
+    at: datetime,
+    *,
+    allow_rth_trade_fallback: bool = False,
+    rth_quote_lookback_secs: int = 5,
+) -> Decimal | None:
     """Return a strictly causal midpoint (or causal trade price fallback) at or before ``at``."""
     session = engine.classify_us_equity_session_et(int(at.timestamp() * 1e9))
     feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
-    quote_lookback = 60
+    quote_lookback = rth_quote_lookback_secs if session == "RTH" else 60
     quotes = data.get_stock_quotes(
         StockQuotesRequest(
             symbol_or_symbols=symbol,
@@ -687,7 +694,7 @@ def midpoint_asof(data: Any, symbol: str, at: datetime) -> Decimal | None:
             and 0 <= (at - quote.timestamp).total_seconds() <= quote_lookback
         ):
             return (Decimal(str(quote.bid_price)) + Decimal(str(quote.ask_price))) / 2
-    if hasattr(data, "get_stock_trades"):
+    if (session != "RTH" or allow_rth_trade_fallback) and hasattr(data, "get_stock_trades"):
         trades = data.get_stock_trades(
             StockTradesRequest(
                 symbol_or_symbols=symbol,
@@ -757,7 +764,13 @@ def _build_exit_context_tuple(
     if decision is None or ref_ts is None or data is None:
         raise ValueError("Owned exit lacks a decision or arrival benchmark")
     session = engine.classify_us_equity_session_et(int(ref_ts.timestamp() * 1e9))
-    mid = midpoint_asof(data, order.symbol, ref_ts)
+    mid = midpoint_asof(
+        data,
+        order.symbol,
+        ref_ts,
+        allow_rth_trade_fallback=True,
+        rth_quote_lookback_secs=60,
+    )
     if mid is None:
         oid = str(getattr(order, "id", "") or "")
         ref_iso = ref_ts.isoformat() if isinstance(ref_ts, datetime) else str(ref_ts)
@@ -894,6 +907,29 @@ def exit_context(
     return None
 
 
+def _touch_activity_cursor_ok(
+    conn: Any,
+    account: str,
+    existing_token: str | None,
+    now_iso: str,
+) -> None:
+    """Stamp ``last_reconcile_ok_utc`` on clean reconcile passes without erasing cursor fields."""
+    if existing_token is not None:
+        conn.execute(
+            "UPDATE paper_activity_cursor SET last_reconcile_ok_utc=? WHERE account=?",
+            [now_iso, account],
+        )
+    else:
+        conn.execute(
+            "INSERT INTO paper_activity_cursor "
+            "(account, page_token, updated_at_utc, last_tx_utc, last_reconcile_ok_utc) "
+            "VALUES (?, '', NULL, NULL, ?) "
+            "ON CONFLICT(account) DO UPDATE SET "
+            "last_reconcile_ok_utc = EXCLUDED.last_reconcile_ok_utc",
+            [account, now_iso],
+        )
+
+
 def reconcile_fills(
     lane: AlpacaPaperLane,
     data: Any = None,
@@ -922,7 +958,7 @@ def reconcile_fills(
         conn.execute(
             "CREATE TABLE IF NOT EXISTS paper_activity_cursor "
             "(account VARCHAR PRIMARY KEY, page_token VARCHAR NOT NULL, "
-            "updated_at_utc VARCHAR, last_tx_utc VARCHAR)"
+            "updated_at_utc VARCHAR, last_tx_utc VARCHAR, last_reconcile_ok_utc VARCHAR)"
         )
         conn.execute(
             "ALTER TABLE paper_activity_cursor ADD COLUMN IF NOT EXISTS updated_at_utc VARCHAR"
@@ -930,9 +966,19 @@ def reconcile_fills(
         conn.execute(
             "ALTER TABLE paper_activity_cursor ADD COLUMN IF NOT EXISTS last_tx_utc VARCHAR"
         )
+        conn.execute(
+            "ALTER TABLE paper_activity_cursor "
+            "ADD COLUMN IF NOT EXISTS last_reconcile_ok_utc VARCHAR"
+        )
         cursor = conn.execute(
             "SELECT page_token FROM paper_activity_cursor WHERE account=?", [lane.account]
         ).fetchone()
+        existing_token: str | None = str(cursor[0]) if cursor is not None else None
+        if not decisions:
+            _touch_activity_cursor_ok(
+                conn, lane.account, existing_token, datetime.now(UTC).isoformat()
+            )
+            return 0
         legacy_null_exec_order_ids: set[str] = set()
         if "paper_tca_fills" in tables:
             tca_cols = {str(c).lower() for c in conn.table("paper_tca_fills").columns}
@@ -946,16 +992,14 @@ def reconcile_fills(
                     ).fetchall()
                     if r and r[0]
                 }
-    if not decisions:
-        return 0
     broker = lane.trading_client
     params = {
         "after": min(d[-1] for d in decisions.values()).isoformat(),
         "direction": "asc",
         "page_size": "100",
     }
-    if cursor:
-        params["page_token"] = cursor[0]
+    if existing_token:
+        params["page_token"] = existing_token
     initial = lane.counters["fills"]
     order_cache: dict[str, Any] = {}
     exit_ctx_cache: dict[str, tuple | None] = {}
@@ -968,6 +1012,10 @@ def reconcile_fills(
             break
         activities = broker.get("/account/activities/FILL", params)
         if not activities:
+            with open_bounded_duckdb(lane.duckdb_path) as conn:
+                _touch_activity_cursor_ok(
+                    conn, lane.account, existing_token, datetime.now(UTC).isoformat()
+                )
             break
         for fill in activities:
             oid = fill["order_id"]
@@ -1051,12 +1099,15 @@ def reconcile_fills(
         if params.get("page_token") == token:
             raise RuntimeError("Alpaca returned a repeated activity page")
         params["page_token"] = token
+        existing_token = token
         pages_processed += 1
+        now_iso = datetime.now(UTC).isoformat()
         with open_bounded_duckdb(lane.duckdb_path) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO paper_activity_cursor "
-                "(account, page_token, updated_at_utc, last_tx_utc) VALUES (?, ?, ?, ?)",
-                [lane.account, token, datetime.now(UTC).isoformat(), last_tx_utc or None],
+                "(account, page_token, updated_at_utc, last_tx_utc, last_reconcile_ok_utc) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [lane.account, token, now_iso, last_tx_utc or None, now_iso],
             )
         if len(activities) < 100:
             break
@@ -1182,6 +1233,8 @@ def _try_refresh_accounts_from_execution_manifests(
         if publish:
             if shared_data is None:
                 shared_data = ExtremeMoverScanner.from_env(lane.account).data_client
+            lane_reconcile_clean = True
+            lane_reconcile_err: str | None = None
             try:
                 if reconcile_deadline is not None:
                     reconcile_fills(
@@ -1194,6 +1247,8 @@ def _try_refresh_accounts_from_execution_manifests(
             except (APIError, ValueError) as exc:
                 if isinstance(exc, ValueError) and "causal quote" not in str(exc):
                     raise
+                lane_reconcile_clean = False
+                lane_reconcile_err = str(exc)[:240]
                 lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
                 LOG.warning(
                     "Lane %s fill/markout reconciliation deferred (%s); "
@@ -1206,6 +1261,8 @@ def _try_refresh_accounts_from_execution_manifests(
                 session=session,
                 open_positions_count=len(active_by_acct[acct]),
                 observation=True,
+                reconcile_clean=lane_reconcile_clean,
+                last_reconcile_error=lane_reconcile_err,
             )
             export_ui_snapshot(lane)
     farm.symbol_lock.reconcile(owners)
@@ -1320,6 +1377,8 @@ def refresh_accounts(
         if publish:
             if shared_data is None:
                 shared_data = ExtremeMoverScanner.from_env(lane.account).data_client
+            lane_reconcile_clean = True
+            lane_reconcile_err: str | None = None
             try:
                 if reconcile_deadline is not None:
                     reconcile_fills(
@@ -1332,6 +1391,8 @@ def refresh_accounts(
             except (APIError, ValueError) as exc:
                 if isinstance(exc, ValueError) and "causal quote" not in str(exc):
                     raise
+                lane_reconcile_clean = False
+                lane_reconcile_err = str(exc)[:240]
                 lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
                 LOG.warning(
                     "Lane %s fill/markout reconciliation deferred (%s); "
@@ -1346,6 +1407,8 @@ def refresh_accounts(
                 session=session,
                 open_positions_count=len(positions),
                 observation=True,
+                reconcile_clean=lane_reconcile_clean,
+                last_reconcile_error=lane_reconcile_err,
             )
             export_ui_snapshot(lane)
     farm.symbol_lock.reconcile(owners)

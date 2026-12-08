@@ -301,21 +301,33 @@ def resolve_alpaca_paper_venue_profile(
     return vp, rpm
 
 
+def _paper_observational_feedback_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True only when PAPER observational compounding feedback is explicitly opted in."""
+    source = os.environ if env is None else env
+    return str(source.get("TIER0_PAPER_OBSERVATIONAL_FEEDBACK", "")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 def _resolve_alpaca_live_pacer_rpm(
     venue_max_rpm: int,
     *,
     env: Mapping[str, str] | None = None,
 ) -> int:
-    """Resolve Alpaca Live ProtectiveExitRateBudget RPM (200 RPM re-baseline by default).
+    """Resolve Alpaca Live ProtectiveExitRateBudget RPM (preserving venue 1,000 RPM default).
 
-    Preserves ``ALPACA_LIVE_PRO_LINE_1000`` venue ID and ``engine.py``/``risk.py`` immutability
-    while constructing the pacer cleanly at 200 RPM unless explicitly overridden via
-    ``TIER0_ALPACA_LIVE_RPM`` or ``TIER0_ALPACA_RPM`` (clamped to ``[1, venue_max_rpm]``).
+    Reads only ``TIER0_ALPACA_LIVE_RPM`` (never PAPER ``TIER0_ALPACA_RPM``) so PAPER systemd
+    ``TIER0_ALPACA_RPM=200`` never silently alters ``ALPACA_LIVE1``'s 1,000 RPM / 100 exit
+    reserve / 900 entry budget contract (ADR-0046/ADR-0048). When explicitly set, clamps into
+    ``[1, venue_max_rpm]``.
     """
     source = os.environ if env is None else env
-    raw = str(source.get("TIER0_ALPACA_LIVE_RPM") or source.get("TIER0_ALPACA_RPM") or "").strip()
+    raw = str(source.get("TIER0_ALPACA_LIVE_RPM") or "").strip()
     if not raw:
-        return min(venue_max_rpm, ALPACA_PAPER_STANDARD_MAX_RPM)
+        return venue_max_rpm
     raw_u = raw.upper()
     if raw_u in ("ALPACA_PAPER_200", "200"):
         return min(venue_max_rpm, ALPACA_PAPER_STANDARD_MAX_RPM)
@@ -325,9 +337,7 @@ def _resolve_alpaca_live_pacer_rpm(
         rpm = int(raw)
     except ValueError as exc:
         raise ValueError(f"Invalid Alpaca live pacer RPM={raw!r}") from exc
-    if not (1 <= rpm <= venue_max_rpm):
-        raise ValueError(f"Alpaca live pacer RPM={rpm} out of bounds [1, {venue_max_rpm}]")
-    return rpm
+    return max(1, min(venue_max_rpm, rpm))
 
 
 def _reanchor_desired_stop_for_limit(
@@ -2465,7 +2475,11 @@ def resolve_dynamic_confidence_sizing(
             eff_sym,
             lane_account=eff_lane,
             policy_override=eff_policy,
-            environment="PAPER" if env_u == "PAPER" else "LIVE",
+            environment=(
+                "PAPER"
+                if (env_u == "PAPER" and _paper_observational_feedback_enabled(env))
+                else "LIVE"
+            ),
         )
         fb_present = bool(fb_gate.get("policy_present"))
         fb_status = str(fb_gate["status"])
@@ -2483,13 +2497,7 @@ def resolve_dynamic_confidence_sizing(
             else _to_finite_decimal(raw_fb_mult, "notional_multiplier")
         )
         fb_auto_lev = bool(decision.get("compounding_auto_leverage_allowed", True))
-        fb_allowed = (
-            True
-            if env_u == "PAPER"
-            else fb_status not in ("QUARANTINED", "POLICY_CORRUPT_FAIL_CLOSED")
-        )
-        if env_u == "PAPER" and fb_mult <= _DEC_ZERO:
-            fb_mult = _DEC_ONE
+        fb_allowed = fb_status not in ("QUARANTINED", "POLICY_CORRUPT_FAIL_CLOSED")
         fb_reasons = list(decision.get("compounding_feedback_reasons") or ())
 
     conf_tier = str(decision.get("confidence_tier") or "DISARMED_FALSE_ALARM").strip().upper()
@@ -2545,24 +2553,8 @@ def resolve_dynamic_confidence_sizing(
                 notional_pct = Decimal("0.50")
         if qual_tier == _QUALITY_TIER_3:
             notional_pct = min(notional_pct, Decimal("0.10"))
-        lane_risk_cap = (
-            _to_finite_decimal(lane_profile["risk_per_trade_pct"], "risk_per_trade_pct")
-            if lane_profile.get("risk_per_trade_pct") is not None
-            else Decimal("0.0100")
-        )
-        lane_notional_cap = (
-            _to_finite_decimal(lane_profile["max_notional_pct"], "max_notional_pct")
-            if lane_profile.get("max_notional_pct") is not None
-            else Decimal("0.95")
-        )
-        risk_pct = max(
-            min(Decimal("0.0040"), lane_risk_cap),
-            min(Decimal("0.0100"), lane_risk_cap, risk_pct),
-        )
-        notional_pct = max(
-            min(Decimal("0.10"), lane_notional_cap),
-            min(Decimal("0.95"), lane_notional_cap, notional_pct),
-        )
+        risk_pct = max(Decimal("0.0040"), min(Decimal("0.0100"), risk_pct))
+        notional_pct = max(Decimal("0.10"), min(Decimal("0.95"), notional_pct))
         if (
             fb_present
             and (eff_lane == "ALPACA_PA1" or lane_id == "L1_ORB_BURST")
@@ -2775,6 +2767,7 @@ def compute_symbol_min_trailing_pct(
     side: rk.Side = "LONG",
     archetype: str = "EARLY_EP_MOMENTUM_BURST",
     venue_profile: str = "ALPACA_PAPER_1000",
+    enforce_non_noise_floor: bool = False,
 ) -> Decimal:
     """Compute exact per-symbol non-noise trailing floor via engine SSOT (<= risk.py 2.00%)."""
     px_d = _to_finite_decimal(price, "price")
@@ -2803,7 +2796,9 @@ def compute_symbol_min_trailing_pct(
             if spread_d is not None
             else _DEC_ZERO
         )
-        return _q6(min(cap, max(cal_d, non_noise_floor, tick_floor, spread_floor)))
+        if enforce_non_noise_floor:
+            return _q6(min(cap, max(cal_d, non_noise_floor, tick_floor, spread_floor)))
+        return _q6(min(cap, max(cal_d, tick_floor, spread_floor)))
     return _q6(min(cap, non_noise_floor))
 
 
@@ -4303,6 +4298,7 @@ def resolve_lane_entry_plan(
     catalyst_factor: PrePlannedCatalystFactorV1 | None = None,
     underlying_symbol: str | None = None,
     manifest_dir: Path | None = None,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
     paper_only: bool = True,
     live_execution_enabled: bool = False,
 ) -> PaperLaneEntryPlan | None:
@@ -4573,7 +4569,14 @@ def resolve_lane_entry_plan(
         target,
         lane_account=account,
         policy_override=fb_policy_ovr,
-        environment="PAPER",
+        environment=(
+            "PAPER"
+            if (
+                str(environment or "").upper() == "PAPER"
+                and _paper_observational_feedback_enabled()
+            )
+            else None
+        ),
     )
     if fb_gate.get("allowed") is not True:
         return None
@@ -4663,9 +4666,11 @@ def resolve_lane_entry_plan(
     if opportunity is not None and eff_signal is not None and fb_auto_lev_ok:
         raw_policy = row.get("asset_margin_policy")
         asset_pol = raw_policy if isinstance(raw_policy, conviction.AssetMarginPolicy) else None
-        max_opp_risk = Decimal("0.0040") if is_tier3_capped else min(risk_pct, Decimal("0.0090"))
+        max_opp_risk = Decimal("0.0040") if is_tier3_capped else max(risk_pct, Decimal("0.0090"))
         max_opp_notional = (
-            Decimal("0.10") if is_tier3_capped else min(_DEC_ONE, notional, prof.max_notional_scale)
+            Decimal("0.10")
+            if is_tier3_capped
+            else min(_DEC_ONE, max(notional, prof.max_notional_scale))
         )
         opp_leverage = conviction.resolve_quality_confidence_auto_leverage(
             eff_signal.model_copy(
@@ -5769,9 +5774,17 @@ class AlpacaPaperLane:
             self.manifest_dir,
             sym,
             lane_account=self.account,
-            environment=self.environment,
+            environment=(
+                "PAPER"
+                if (self.environment == "PAPER" and _paper_observational_feedback_enabled())
+                else "LIVE"
+            ),
         )
-        if fb_gate.get("would_block") and self.environment == "PAPER":
+        if (
+            fb_gate.get("would_block")
+            and fb_gate.get("observational_only")
+            and self.environment == "PAPER"
+        ):
             self.counters["compounding_bleed_quarantine_observations"] = (
                 self.counters.get("compounding_bleed_quarantine_observations", 0) + 1
             )
@@ -6681,6 +6694,8 @@ class AlpacaPaperLane:
         session: str = "RTH",
         open_positions_count: int | None = None,
         observation: bool = False,
+        reconcile_clean: bool | None = None,
+        last_reconcile_error: str | None = None,
     ) -> dict[str, Any]:
         eq_val = float(equity if equity is not None else self.start_equity)
         prior = (
@@ -6694,6 +6709,16 @@ class AlpacaPaperLane:
             else int(open_positions_count)
         )
         is_paper = self.environment == "PAPER"
+        cur_reconcile_faults = int(self.counters.get("reconcile_faults", 0))
+        prior_cum = int(
+            prior.get("reconcile_faults_cumulative", prior.get("reconcile_faults", 0)) or 0
+        )
+        reconcile_faults_cumulative = max(cur_reconcile_faults, prior_cum)
+        eff_last_err = (
+            last_reconcile_error
+            if last_reconcile_error is not None
+            else prior.get("last_reconcile_error")
+        )
         payload = {
             **prior,
             "schema_version": (
@@ -6716,7 +6741,16 @@ class AlpacaPaperLane:
             "daily_drawdown_pct": float(self.breaker.drawdown_pct),
             "breaker_tripped": not self.breaker.allow_entry(),
             **{k: max(v, int(prior.get(k, 0))) for k, v in self.counters.items()},
+            "reconcile_faults_cumulative": reconcile_faults_cumulative,
         }
+        if eff_last_err is not None:
+            payload["last_reconcile_error"] = eff_last_err
+        if reconcile_clean is True:
+            payload["reconcile_faults"] = 0
+            payload["reconcile_status"] = "OK"
+        elif reconcile_clean is False:
+            payload["reconcile_faults"] = max(1, cur_reconcile_faults)
+            payload["reconcile_status"] = "FAILING"
         _atomic_write_json(self.status_path, payload)
         return payload
 

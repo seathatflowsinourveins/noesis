@@ -519,15 +519,26 @@ def _populate_duckdb_counts(
         if cur_row is not None:
             col_map = {desc[0].lower(): idx for idx, desc in enumerate(cur_q.description or ())}
             out["activity_cursor_present"] = True
+            idx_ok = (
+                col_map.get("last_reconcile_ok_utc")
+                if "last_reconcile_ok_utc" in cur_cols
+                else None
+            )
             idx_u = col_map.get("updated_at_utc") if "updated_at_utc" in cur_cols else None
             idx_t = col_map.get("last_tx_utc") if "last_tx_utc" in cur_cols else None
             idx_tok = col_map.get("page_token")
-            ts_str = (cur_row[idx_u] if idx_u is not None else None) or (
-                cur_row[idx_t] if idx_t is not None else None
+            ts_candidates = (
+                cur_row[idx_ok] if idx_ok is not None else None,
+                cur_row[idx_u] if idx_u is not None else None,
+                cur_row[idx_t] if idx_t is not None else None,
+            )
+            ts_str = next(
+                (val.strip() for val in ts_candidates if isinstance(val, str) and val.strip()),
+                None,
             )
             tok_val = cur_row[idx_tok] if idx_tok is not None else None
-            if isinstance(ts_str, str) and ts_str.strip():
-                out["activity_cursor_updated_at_utc"] = ts_str.strip()
+            if ts_str is not None:
+                out["activity_cursor_updated_at_utc"] = ts_str
             elif isinstance(tok_val, str) and "::" in tok_val:
                 prefix = tok_val.split("::", 1)[0].strip()
                 if len(prefix) == 14 and prefix.isdigit():
@@ -1592,10 +1603,16 @@ class PaperPerformanceAggregator:
             int(status.get("stop_replaces") or 0),
             int(lane_exec_counters.get("stop_replaces") or 0),
         )
-        reconcile_faults_n = max(
-            int(status.get("reconcile_faults") or 0),
-            int(lane_exec_counters.get("reconcile_faults") or 0),
-        )
+        if (
+            str(status.get("reconcile_status") or "").strip().upper() == "OK"
+            and int(status.get("reconcile_faults") or 0) == 0
+        ):
+            reconcile_faults_n = 0
+        else:
+            reconcile_faults_n = max(
+                int(status.get("reconcile_faults") or 0),
+                int(lane_exec_counters.get("reconcile_faults") or 0),
+            )
         cursor_lag_secs: float | None = None
         cursor_ts_raw = duck.get("activity_cursor_updated_at_utc")
         if isinstance(cursor_ts_raw, str) and cursor_ts_raw.strip():

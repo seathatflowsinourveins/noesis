@@ -13792,25 +13792,12 @@ def admit_pending_reverse_on_tick(
         # Alpaca supplies asset metadata, not admission authority for a different venue.
         # Its fuse must neither disable IBKR planning nor authorize an IBKR order.
         lane = pref_lane
-        if target_cd is not None:
-            if target_cd.closed_side == eff_side and not target_cd.is_ready(now):
-                return False, "REENTRY_COOLDOWN_ACTIVE"
-            if target_cd.closed_side != eff_side:
-                opp_cd = float(
-                    lane.profile.get(
-                        "opposite_side_cooldown_secs", OPPOSITE_SIDE_REVERSE_COOLDOWN_SECS
-                    )
-                )
-                try:
-                    closed_dt = datetime.fromisoformat(
-                        target_cd.closed_at_utc.replace("Z", "+00:00")
-                    )
-                    if closed_dt.tzinfo is None:
-                        closed_dt = closed_dt.replace(tzinfo=UTC)
-                except (ValueError, TypeError, AttributeError):
-                    return False, "OPPOSITE_SIDE_COOLDOWN_ACTIVE"
-                if (now - closed_dt).total_seconds() < opp_cd:
-                    return False, "OPPOSITE_SIDE_COOLDOWN_ACTIVE"
+        if (
+            target_cd is not None
+            and target_cd.closed_side == eff_side
+            and not target_cd.is_ready(now)
+        ):
+            return False, "REENTRY_COOLDOWN_ACTIVE"
     else:
         lane, lane_reason = _select_reverse_lane(
             farm,

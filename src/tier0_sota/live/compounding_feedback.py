@@ -1563,8 +1563,10 @@ def evaluate_symbol_feedback_gate(
         policy_snapshot=policy_snapshot,
         _allow_legacy_status_only=_allow_legacy_status_only,
     )
+    if environment is None:
+        return res
     raw_allowed = res.get("allowed") is True
-    env_norm = str(environment or "").strip().upper()
+    env_norm = str(environment).strip().upper()
     if env_norm in {"PAPER", "SIM"}:
         out = dict(res)
         out["observational_only"] = True
