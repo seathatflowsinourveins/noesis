@@ -643,9 +643,10 @@ class ObserverCycle:
         age = max(0.0, (activated - min(stamps)).total_seconds()) if stamps else 45.0
         self.previous_age = age
         # The Mac single-fallback control used 28s for ranking. Reserve 32s for ranking
-        # and writes where feasible. An already stale source still needs a recovery scan.
+        # and writes where feasible, while flooring I/O at 15s so late-window cycles
+        # (60s <= age < 90s) and recovery scans never starve sweep after account_refresh.
         remaining = 90.0 - age
-        io_budget = min(32.0, max(remaining / 3, remaining - 32.0)) if remaining > 0 else 14.0
+        io_budget = min(32.0, max(15.0, remaining / 3, remaining - 32.0))
         self.io_deadline = start + io_budget
         self.deadline = self.io_deadline
         self.activated = activated
