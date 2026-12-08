@@ -357,7 +357,7 @@ def test_t3_02_r1_r3_fda_incentives_to_xerj_index_and_recall(
 
     if is_live_mode():
         try:
-            status, body = _probe_loopback_http("127.0.0.1", 9200, "/_cat/aliases?format=json")
+            status, body = _probe_loopback_http("127.0.0.1", 19200, "/_cat/aliases?format=json")
             assert status < 500
             if is_live_strict_mode():
                 assert "tier0-catalyst-intelligence" in body
@@ -850,7 +850,7 @@ def test_t3_09_r1_r4_r2_pipeline_to_finos_schedule_openbb_and_lwc_v5(
 
     if is_live_mode():
         try:
-            status, body = _probe_loopback_http("127.0.0.1", 6900, "/widgets.json")
+            status, body = _probe_loopback_http("127.0.0.1", 16900, "/widgets.json")
             assert status < 500
             if is_live_strict_mode():
                 widgets = json.loads(body)
@@ -978,7 +978,7 @@ def test_t3_11_r3_r2_adr0043_citations_zensical_build_and_headless_chrome_dom(
 
     if is_live_mode():
         try:
-            status, body = _probe_loopback_http("127.0.0.1", 8010, "/")
+            status, body = _probe_loopback_http("127.0.0.1", 18010, "/")
             assert status == 200
             if is_live_strict_mode():
                 assert "ADR-0043" in body or "catalyst" in body.lower()

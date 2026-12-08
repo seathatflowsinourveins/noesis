@@ -183,19 +183,19 @@ if (-not (Test-Path -LiteralPath $NautilusMcpScript)) {
 
 # 4. 15 hosted SOTA portals health check
 $Portals = @(
-    @{ Name = "xerj";             Url = "http://127.0.0.1:9200/" },
-    @{ Name = "zensical";         Url = "http://127.0.0.1:8010/" },
-    @{ Name = "mlflow";           Url = "http://127.0.0.1:5000/" },
-    @{ Name = "dagster";          Url = "http://127.0.0.1:3000/" },
-    @{ Name = "optuna-dashboard"; Url = "http://127.0.0.1:8080/" },
-    @{ Name = "inspect-view";     Url = "http://127.0.0.1:7575/" },
-    @{ Name = "prometheus";       Url = "http://127.0.0.1:9090/" },
-    @{ Name = "grafana";          Url = "http://127.0.0.1:3001/" },
+    @{ Name = "xerj";             Url = "http://127.0.0.1:19200/" },
+    @{ Name = "zensical";         Url = "http://127.0.0.1:18010/" },
+    @{ Name = "mlflow";           Url = "http://127.0.0.1:15000/" },
+    @{ Name = "dagster";          Url = "http://127.0.0.1:13000/" },
+    @{ Name = "optuna-dashboard"; Url = "http://127.0.0.1:18080/" },
+    @{ Name = "inspect-view";     Url = "http://127.0.0.1:17575/" },
+    @{ Name = "prometheus";       Url = "http://127.0.0.1:19090/" },
+    @{ Name = "grafana";          Url = "http://127.0.0.1:13001/" },
     @{ Name = "otel-telemetry";   Url = "http://127.0.0.1:9464/metrics" },
-    @{ Name = "tearsheets";       Url = "http://127.0.0.1:8793/" },
-    @{ Name = "finos-workspace";  Url = "http://127.0.0.1:1420/" },
+    @{ Name = "tearsheets";       Url = "http://127.0.0.1:18793/" },
+    @{ Name = "finos-workspace";  Url = "http://127.0.0.1:11420/" },
     @{ Name = "finos-api";        Url = "http://127.0.0.1:8000/health" },
-    @{ Name = "openbb-backend";   Url = "http://127.0.0.1:6900/" },
+    @{ Name = "openbb-backend";   Url = "http://127.0.0.1:16900/" },
     @{ Name = "duckdb-ui";        Url = "http://127.0.0.1:4213/" },
     @{ Name = "otel-health";      Url = "http://127.0.0.1:13133/" }
 )

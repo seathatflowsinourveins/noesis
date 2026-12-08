@@ -2149,7 +2149,7 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert "system_owned_units=(" in prod_body
     assert "systemctl enable --now" in prod_body
     assert "--timestamp=us+utc -p ActiveEnterTimestamp" in prod_body
-    assert "http://127.0.0.1:6900/" in prod_body
+    assert "http://127.0.0.1:16900/" in prod_body
     assert "TIER0_TAILSCALE_HOST" in prod_body
     assert "TIER0_TAILSCALE_SHORT" in prod_body
     assert "TIER0_TAILSCALE_IP" in prod_body
@@ -2387,7 +2387,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert not any("dagster-code-server" in c for c in calls_a), calls_a
     assert "systemctl restart tier0-paper-farm-execution.service" in calls_a
     assert "systemctl restart tier0-openbb-backend.service" in calls_a
-    assert any("http://127.0.0.1:6900/" in c for c in calls_a), calls_a
+    assert any("http://127.0.0.1:16900/" in c for c in calls_a), calls_a
     assert "uv sync --frozen was deferred" in res_a.stdout
     sha_a = subprocess.run(
         [git_exe, "rev-parse", "HEAD"], cwd=seed, capture_output=True, text=True, check=True
@@ -3431,11 +3431,11 @@ def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -
         "9223",
         "xdg-open",
         "google-chrome",
-        "http://127.0.0.1:1420/",
+        "http://127.0.0.1:11420/",
     ):
         assert forbidden not in cockpit_unix, forbidden
-    assert "http://localhost:1420/" in cockpit_unix
-    for port in ("6900", "3001", "9090", "8793", "5000", "8080", "3000", "4213", "8010"):
+    assert "http://localhost:11420/" in cockpit_unix
+    for port in ("16900", "13001", "19090", "18793", "15000", "18080", "13000", "4213", "18010"):
         assert f"http://127.0.0.1:{port}/" in cockpit_unix, port
 
     if os.name == "nt":

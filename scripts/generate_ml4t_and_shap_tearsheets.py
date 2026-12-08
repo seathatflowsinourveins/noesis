@@ -55,7 +55,7 @@ DEFAULT_H109_DOSSIER = DEFAULT_MANIFEST_DIR / "prewall_h109_falsification_dossie
 DEFAULT_EARLY_MOVER_CAL = DEFAULT_MANIFEST_DIR / "prewall_early_mover_calibration_manifest.json"
 DEFAULT_OUT_MANIFEST = DEFAULT_MANIFEST_DIR / "ml4t_shap_tearsheet_manifest.json"
 DEFAULT_SIM_DUCKDB = DEFAULT_MANIFEST_DIR / "paper_farm_ui" / "sim_prewall_audit.duckdb"
-DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:15000")
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-sim-tearsheet-suite"
 
 PREWALL_CUTOFF_ISO = disc.DISCOVERY_WALL_ISO
