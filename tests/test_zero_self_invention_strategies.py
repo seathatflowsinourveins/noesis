@@ -251,3 +251,60 @@ def test_observer_sdk_transport_rule_is_path_scoped(tmp_path: Path) -> None:
         *(("other.py", i) for i in range(len(imports))),
         *(("scanner.py", len(approved) + i) for i in range(len(rejected))),
     }
+
+
+def test_no_llm_on_execution_hot_path_covers_live_and_dbos(tmp_path: Path) -> None:
+    """Item 678: no-llm-on-execution-hot-path blocks LLM/workflow/DBOS imports in live/**."""
+    rules = tmp_path / "rules"
+    rules.mkdir()
+    shutil.copy(REPO_ROOT / "rules/zero_self_invention.yml", rules)
+    (tmp_path / "sgconfig.yml").write_text("ruleDirs: [rules]\n")
+    live_dir = tmp_path / "src/tier0_sota/live"
+    live_dir.mkdir(parents=True)
+    rejected_lines = [
+        "import anthropic",
+        "import openai",
+        "import dbos",
+        "from pydantic_ai import Agent",
+        "from inspect_ai import Task",
+        "import dspy",
+        "import litellm",
+        "from langchain import chains",
+        "import langgraph",
+        "importlib.import_module('dbos.client')",
+        "__import__('anthropic')",
+    ]
+    approved_lines = [
+        "import json",
+        "from decimal import Decimal",
+        "from tier0_sota.live.genai_model_labels import canonicalize_genai_model_label",
+    ]
+    (live_dir / "execution.py").write_text("\n".join([*approved_lines, *rejected_lines]) + "\n")
+    (live_dir / "ibkr_submitter.py").write_text("from dbos import DBOS\n")
+    (live_dir / "genai_model_labels.py").write_text("\n".join(approved_lines) + "\n")
+
+    binary = shutil.which("ast-grep") or str(REPO_ROOT / ".venv/bin/ast-grep")
+    assert Path(binary).exists()
+    proc = subprocess.run(
+        [
+            binary,
+            "scan",
+            "--threads",
+            "1",
+            "--json=compact",
+            "--filter",
+            "^no-llm-on-execution-hot-path$",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, proc.stderr
+    hits = {
+        (Path(hit["file"]).name, hit["range"]["start"]["line"]) for hit in json.loads(proc.stdout)
+    }
+    assert hits == {
+        *(("execution.py", len(approved_lines) + i) for i in range(len(rejected_lines))),
+        ("ibkr_submitter.py", 0),
+    }

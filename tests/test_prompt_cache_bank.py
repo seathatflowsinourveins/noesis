@@ -64,13 +64,13 @@ from evals.prompt_cache_bank import (
     make_anthropic_cache_control,
     min_cacheable_tokens_for_model,
     resolve_model_pricing,
+    sdk_http_transport,
     send_anthropic_message,
     send_openai_cached_request,
     submit_anthropic_message_batch,
     submit_openai_batch,
     supports_openai_24h_retention,
     supports_openai_retention,
-    urllib_http_transport,
     validate_provider_endpoint_url,
     verify_immutable_response_format,
 )
@@ -317,10 +317,14 @@ def test_anthropic_batch_prefix_sorting_dummy_prewarmer_ban_and_mock_transport(
 
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
-        send_anthropic_message(b_a1, http_transport=mock_transport)
+        send_anthropic_message(
+            b_a1, daily_budget_usd=Decimal("10.00"), http_transport=mock_transport
+        )
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-ephemeral-key-never-committed")
-    res_direct = send_anthropic_message(b_a1, max_tokens=256, http_transport=mock_transport)
+    res_direct = send_anthropic_message(
+        b_a1, max_tokens=256, daily_budget_usd=Decimal("10.00"), http_transport=mock_transport
+    )
     assert res_direct["id"] == "msgbatch_test_01"
     assert captured[-1][1] == "https://api.anthropic.com/v1/messages"
     assert captured[-1][2]["x-api-key"] == "test-ephemeral-key-never-committed"
@@ -329,6 +333,7 @@ def test_anthropic_batch_prefix_sorting_dummy_prewarmer_ban_and_mock_transport(
     res_omni = submit_anthropic_message_batch(
         interleaved,
         base_url="http://127.0.0.1:20128",
+        daily_budget_usd=Decimal("10.00"),
         http_transport=mock_transport,
     )
     assert res_omni["processing_status"] == "in_progress"
@@ -507,10 +512,14 @@ def test_openai_24h_cache_immutable_schema_batch_and_mock_transport(
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
-        send_openai_cached_request(req_a1, http_transport=mock_oai_transport)
+        send_openai_cached_request(
+            req_a1, daily_budget_usd=Decimal("10.00"), http_transport=mock_oai_transport
+        )
 
     monkeypatch.setenv("OPENAI_API_KEY", "test-oai-ephemeral-key")
-    resp = send_openai_cached_request(req_a1, http_transport=mock_oai_transport)
+    resp = send_openai_cached_request(
+        req_a1, daily_budget_usd=Decimal("10.00"), http_transport=mock_oai_transport
+    )
     assert resp["id"] == "batch_oai_01"
     assert calls[-1][1] == "https://api.openai.com/v1/chat/completions"
     assert calls[-1][2]["X-Session-Id"] == req_a1.sticky_session_id
@@ -518,6 +527,7 @@ def test_openai_24h_cache_immutable_schema_batch_and_mock_transport(
     batch_resp = submit_openai_batch(
         input_file_id="file-abc123",
         base_url="http://localhost:20128",
+        daily_budget_usd=Decimal("10.00"),
         http_transport=mock_oai_transport,
     )
     assert batch_resp["status"] == "validating"
@@ -964,44 +974,61 @@ def test_eval_wiring_dspy_and_catalyst_research_and_hot_path_isolation() -> None
 def test_p0_1_strict_no_redirect_and_no_env_proxy_transport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P0-1: Strict urllib opener disables ambient proxies and rejects ALL 3xx redirects
-    BEFORE constructing any follow-up request."""
-    import email.message
-    import io
-    import urllib.request
-    import urllib.response
+    """P0-1: Strict SDK httpx.Client disables ambient proxies (trust_env=False) and rejects
+    ALL 3xx redirects (follow_redirects=False) BEFORE constructing any follow-up request."""
+    import httpx
+    from evals.prompt_cache_bank import _build_strict_sdk_http_client
 
-    from evals.prompt_cache_bank import _build_strict_no_redirect_opener
-
-    # Ambient proxy env vars MUST NOT install any ProxyHandler on the strict opener
+    # Ambient proxy env vars MUST NOT install any proxy mounts on the strict SDK httpx client.
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
     monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
-    opener = _build_strict_no_redirect_opener()
-    handlers = cast(list[Any], getattr(opener, "handlers", []))
-    assert not any(isinstance(h, urllib.request.ProxyHandler) for h in handlers)
+    strict_client = _build_strict_sdk_http_client(5.0)
+    try:
+        assert strict_client.follow_redirects is False
+        assert strict_client._trust_env is False
+        assert not getattr(strict_client, "_mounts", {})
+    finally:
+        strict_client.close()
 
-    # Every 3xx redirect code MUST fail closed on the first hop with zero follow-up requests
+    # Every 3xx redirect code MUST fail closed on the first hop with zero follow-up requests.
     for code in (300, 301, 302, 303, 307, 308):
         open_calls: list[str] = []
 
-        def _fake_http_open(
-            self: Any,
-            req: urllib.request.Request,
+        def _redirect_handler(
+            request: httpx.Request,
             _code: int = code,
             _calls: list[str] = open_calls,
-        ) -> Any:
-            del self
-            _calls.append(req.full_url)
-            hdrs = email.message.Message()
-            hdrs["Location"] = "https://evil.example.com/steal?secret=leak"
-            resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code=_code)
-            cast(Any, resp).msg = "Redirect"
-            return resp
+        ) -> httpx.Response:
+            _calls.append(str(request.url))
+            return httpx.Response(
+                status_code=_code,
+                headers={"Location": "https://evil.example.com/steal?secret=leak"},
+                content=b"",
+            )
 
-        monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", _fake_http_open)
+        class _FakeSDK:
+            def __init__(self, http_client: Any) -> None:
+                self._client = http_client
+
+            def close(self) -> None:
+                self._client.close()
+
+        monkeypatch.setattr(
+            "evals.prompt_cache_bank._build_strict_sdk_http_client",
+            lambda timeout, _h=_redirect_handler: httpx.Client(
+                transport=httpx.MockTransport(_h),
+                follow_redirects=False,
+                trust_env=False,
+                timeout=timeout,
+            ),
+        )
+        monkeypatch.setattr(
+            "evals.prompt_cache_bank._build_provider_sdk_client",
+            lambda _provider, *, base_url, api_key, timeout, http_client: _FakeSDK(http_client),
+        )
         with pytest.raises(EndpointAllowlistError, match="ERR_REDIRECT_FORBIDDEN") as exc_info:
-            urllib_http_transport(
+            sdk_http_transport(
                 "POST",
                 "http://127.0.0.1:20128/v1/messages",
                 {"authorization": "Bearer SYNTHETIC_SECRET_TOKEN_P01"},
@@ -1166,10 +1193,9 @@ def test_p1_2_sanitized_endpoint_errors_and_full_url_transport_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """P1-2: Rejected endpoints emit fixed reason codes + sanitized authority with zero secret
-    echo; raw urllib_http_transport validates the full URL and sanitizes exception chains."""
-    import urllib.error
-
-    from evals.prompt_cache_bank import _build_strict_no_redirect_opener
+    echo; raw sdk_http_transport validates the full URL and sanitizes exception chains."""
+    import httpx
+    from evals.prompt_cache_bank import _build_strict_sdk_http_client
 
     secret_cases = [
         ("https://SECRET_USER:SECRET_PASS@api.anthropic.com", "anthropic", "ERR_USERINFO"),
@@ -1192,35 +1218,49 @@ def test_p1_2_sanitized_endpoint_errors_and_full_url_transport_validation(
             assert marker not in msg
         assert exc_info.value.__cause__ is None
 
-    # Raw urllib_http_transport MUST reject query and fragment BEFORE opening
+    # Raw sdk_http_transport MUST reject query and fragment BEFORE constructing any SDK client
     opened = False
 
-    def _fail_opener() -> Any:
+    def _fail_client(timeout: float) -> Any:
         nonlocal opened
         opened = True
-        return _build_strict_no_redirect_opener()
+        return _build_strict_sdk_http_client(timeout)
 
-    monkeypatch.setattr("evals.prompt_cache_bank._build_strict_no_redirect_opener", _fail_opener)
+    monkeypatch.setattr("evals.prompt_cache_bank._build_strict_sdk_http_client", _fail_client)
     for bad_target in (
         "https://api.openai.com/v1/chat/completions?api_key=SECRET_Q",
         "https://api.anthropic.com/v1/messages#SECRET_F",
     ):
         with pytest.raises(EndpointAllowlistError, match="ERR_QUERY_OR_FRAGMENT") as exc_info:
-            urllib_http_transport("POST", bad_target, {}, b"{}", 5.0)
+            sdk_http_transport("POST", bad_target, {}, b"{}", 5.0)
         assert "SECRET_" not in str(exc_info.value)
     assert opened is False
 
     # Transport exceptions MUST be sanitized with zero raw cause chain
-    class _FailingOpener:
-        def open(self, req: Any, timeout: float = 5.0) -> Any:
-            del req, timeout
-            raise urllib.error.URLError("Bearer SECRET_LEAKED_CREDENTIAL")
+    class _FailingClient:
+        def request(self, *args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            raise httpx.ConnectError("Bearer SECRET_LEAKED_CREDENTIAL")
+
+        def close(self) -> None:
+            return None
+
+    class _FailingSDK:
+        def __init__(self, http_client: Any) -> None:
+            self._client = http_client
+
+        def close(self) -> None:
+            self._client.close()
 
     monkeypatch.setattr(
-        "evals.prompt_cache_bank._build_strict_no_redirect_opener", lambda: _FailingOpener()
+        "evals.prompt_cache_bank._build_strict_sdk_http_client", lambda _t: _FailingClient()
+    )
+    monkeypatch.setattr(
+        "evals.prompt_cache_bank._build_provider_sdk_client",
+        lambda _p, *, base_url, api_key, timeout, http_client: _FailingSDK(http_client),
     )
     with pytest.raises(RuntimeError, match="HTTP transport error") as rt_exc:
-        urllib_http_transport("POST", "https://api.openai.com/v1/chat/completions", {}, b"{}", 5.0)
+        sdk_http_transport("POST", "https://api.openai.com/v1/chat/completions", {}, b"{}", 5.0)
     assert "SECRET_LEAKED_CREDENTIAL" not in str(rt_exc.value)
     assert rt_exc.value.__cause__ is None
 
@@ -2267,8 +2307,9 @@ def test_r3_p1_5_sanitized_exception_chain_cause_and_context_both_none(
 ) -> None:
     """R3 P1-5: Sanitized URL parser, port parser, allowlist, and transport errors MUST be raised
     outside every except scope so BOTH __cause__ and __context__ are None."""
-    import urllib.error
     import urllib.parse
+
+    import httpx
 
     # 1. urlparse raising diagnostic containing synthetic marker -> __cause__ AND __context__ None
     def _exploding_urlparse(url: str) -> Any:
@@ -2283,7 +2324,7 @@ def test_r3_p1_5_sanitized_exception_chain_cause_and_context_both_none(
     assert parse_exc.value.__context__ is None
 
     with pytest.raises(EndpointAllowlistError, match="ERR_MALFORMED_URL") as raw_parse_exc:
-        urllib_http_transport("POST", "https://api.openai.com/v1/chat/completions", {}, b"{}", 5.0)
+        sdk_http_transport("POST", "https://api.openai.com/v1/chat/completions", {}, b"{}", 5.0)
     assert "SYNTHETIC_URLPARSE_SECRET_MARKER" not in str(raw_parse_exc.value)
     assert raw_parse_exc.value.__cause__ is None
     assert raw_parse_exc.value.__context__ is None
@@ -2295,18 +2336,32 @@ def test_r3_p1_5_sanitized_exception_chain_cause_and_context_both_none(
     assert port_exc.value.__cause__ is None
     assert port_exc.value.__context__ is None
 
-    # 3. Raw urllib_http_transport opener failure -> __cause__ AND __context__ None
-    class _SecretFailingOpener:
-        def open(self, req: Any, timeout: float = 5.0) -> Any:
-            del req, timeout
-            raise urllib.error.URLError("Bearer SYNTHETIC_OPENER_SECRET_MARKER")
+    # 3. Raw sdk_http_transport client failure -> __cause__ AND __context__ None
+    class _SecretFailingClient:
+        def request(self, *args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            raise httpx.ConnectError("Bearer SYNTHETIC_OPENER_SECRET_MARKER")
+
+        def close(self) -> None:
+            return None
+
+    class _SecretFailingSDK:
+        def __init__(self, http_client: Any) -> None:
+            self._client = http_client
+
+        def close(self) -> None:
+            self._client.close()
 
     monkeypatch.setattr(
-        "evals.prompt_cache_bank._build_strict_no_redirect_opener",
-        lambda: _SecretFailingOpener(),
+        "evals.prompt_cache_bank._build_strict_sdk_http_client",
+        lambda _t: _SecretFailingClient(),
+    )
+    monkeypatch.setattr(
+        "evals.prompt_cache_bank._build_provider_sdk_client",
+        lambda _p, *, base_url, api_key, timeout, http_client: _SecretFailingSDK(http_client),
     )
     with pytest.raises(RuntimeError, match="HTTP transport error") as rt_exc:
-        urllib_http_transport("POST", "https://api.openai.com/v1/chat/completions", {}, b"{}", 5.0)
+        sdk_http_transport("POST", "https://api.openai.com/v1/chat/completions", {}, b"{}", 5.0)
     assert "SYNTHETIC_OPENER_SECRET_MARKER" not in str(rt_exc.value)
     assert rt_exc.value.__cause__ is None
     assert rt_exc.value.__context__ is None
@@ -2694,11 +2749,10 @@ def test_r4_f3_r2_shaped_cached_prefix_bundle_recomputes_budget_from_frozen_cont
 def test_r4_f4_http_error_body_read_failure_sanitized_closed_and_unchained(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R4 F4 (P1): Timeout or IncompleteRead while reading an HTTPError body MUST close the
+    """R4 F4 (P1): Timeout or IncompleteRead while reading an HTTP response body MUST close the
     response cleanly and raise a sanitized allowlisted diagnostic OUTSIDE all except scopes with
     BOTH __cause__ is None AND __context__ is None and zero leaked partial body bytes."""
     import http.client
-    import urllib.error
 
     for failure_exc in (
         http.client.IncompleteRead(b"SYNTHETIC_PARTIAL_BODY_SECRET_TOKEN", 256),
@@ -2707,7 +2761,10 @@ def test_r4_f4_http_error_body_read_failure_sanitized_closed_and_unchained(
     ):
         closed_flag = False
 
-        class _ExplodingErrorFP:
+        class _ExplodingResponse:
+            status_code = 502
+            headers: dict[str, str] = {}
+
             def __init__(self, exc_to_raise: Exception) -> None:
                 self._exc_to_raise = exc_to_raise
 
@@ -2718,30 +2775,35 @@ def test_r4_f4_http_error_body_read_failure_sanitized_closed_and_unchained(
                 nonlocal closed_flag
                 closed_flag = True
 
-        class _FailingBodyHTTPErrorOpener:
+        class _FailingBodyClient:
             def __init__(self, exc_to_raise: Exception) -> None:
                 self._exc_to_raise = exc_to_raise
 
-            def open(self, req: Any, timeout: float = 5.0) -> Any:
-                del req, timeout
-                fp = _ExplodingErrorFP(self._exc_to_raise)
-                raise urllib.error.HTTPError(
-                    url="https://api.openai.com/v1/chat/completions",
-                    code=502,
-                    msg="Bad Gateway SYNTHETIC_HEADER_SECRET",
-                    hdrs=http.client.HTTPMessage(),
-                    fp=cast(Any, fp),
-                )
+            def request(self, *args: Any, **kwargs: Any) -> Any:
+                del args, kwargs
+                return _ExplodingResponse(self._exc_to_raise)
 
-        opener_instance = _FailingBodyHTTPErrorOpener(failure_exc)
+            def close(self) -> None:
+                return None
+
+        class _FailingBodySDK:
+            def __init__(self, http_client: Any) -> None:
+                self._client = http_client
+
+            def close(self) -> None:
+                self._client.close()
+
+        client_instance = _FailingBodyClient(failure_exc)
         monkeypatch.setattr(
-            "evals.prompt_cache_bank._build_strict_no_redirect_opener",
-            lambda _opener=opener_instance: _opener,
+            "evals.prompt_cache_bank._build_strict_sdk_http_client",
+            lambda _t, _c=client_instance: _c,
+        )
+        monkeypatch.setattr(
+            "evals.prompt_cache_bank._build_provider_sdk_client",
+            lambda _p, *, base_url, api_key, timeout, http_client: _FailingBodySDK(http_client),
         )
         with pytest.raises(RuntimeError, match="HTTP transport error") as exc_info:
-            urllib_http_transport(
-                "POST", "https://api.openai.com/v1/chat/completions", {}, b"{}", 5.0
-            )
+            sdk_http_transport("POST", "https://api.openai.com/v1/chat/completions", {}, b"{}", 5.0)
         err = exc_info.value
         assert closed_flag is True
         assert err.__cause__ is None
@@ -2919,25 +2981,39 @@ def test_r4_f7_and_f9_credential_gateway_binding_and_v1_url_normalization(
 
     # Raw senders: both unversioned AND /v1 bases -> single /v1 + strict gateway-bound key!
     send_anthropic_message(
-        anth_bundle, base_url="http://127.0.0.1:20128/v1", http_transport=_capture_transport
+        anth_bundle,
+        base_url="http://127.0.0.1:20128/v1",
+        daily_budget_usd=Decimal("10.00"),
+        http_transport=_capture_transport,
     )
     send_anthropic_message(
-        anth_bundle, base_url="http://127.0.0.1:20129/v1", http_transport=_capture_transport
+        anth_bundle,
+        base_url="http://127.0.0.1:20129/v1",
+        daily_budget_usd=Decimal("10.00"),
+        http_transport=_capture_transport,
     )
     send_openai_cached_request(
-        oai_req, base_url="http://127.0.0.1:20128", http_transport=_capture_transport
+        oai_req,
+        base_url="http://127.0.0.1:20128",
+        daily_budget_usd=Decimal("10.00"),
+        http_transport=_capture_transport,
     )
     send_openai_cached_request(
-        oai_req, base_url="http://127.0.0.1:20129/v1", http_transport=_capture_transport
+        oai_req,
+        base_url="http://127.0.0.1:20129/v1",
+        daily_budget_usd=Decimal("10.00"),
+        http_transport=_capture_transport,
     )
     submit_anthropic_message_batch(
         [AnthropicBatchItem(custom_id="f9_1", prefix_bundle=anth_bundle)],
         base_url="http://127.0.0.1:20129/v1",
+        daily_budget_usd=Decimal("10.00"),
         http_transport=_capture_transport,
     )
     submit_openai_batch(
         input_file_id="file_f9_1",
         base_url="http://127.0.0.1:20129/v1",
+        daily_budget_usd=Decimal("10.00"),
         http_transport=_capture_transport,
     )
 
@@ -3092,6 +3168,7 @@ def _r4_raw_gateway_keys(base_url: str) -> dict[str, str]:
             enforce_min_tokens=False,
         ),
         base_url=base_url,
+        daily_budget_usd=Decimal("10.00"),
         http_transport=_capture,
     )
     send_openai_cached_request(
@@ -3104,6 +3181,7 @@ def _r4_raw_gateway_keys(base_url: str) -> dict[str, str]:
             enforce_min_tokens=False,
         ),
         base_url=base_url,
+        daily_budget_usd=Decimal("10.00"),
         http_transport=_capture,
     )
     return {
@@ -3217,12 +3295,13 @@ def test_r4_f8_optuna_8080_rejected_before_any_transport_call_everywhere(
 
     opener_builds = 0
 
-    def _counting_opener() -> Any:
+    def _counting_client(timeout: float) -> Any:
+        del timeout
         nonlocal opener_builds
         opener_builds += 1
-        raise AssertionError("urllib opener must never be built for a rejected :8080 target")
+        raise AssertionError("SDK client must never be built for a rejected :8080 target")
 
-    monkeypatch.setattr(pcb, "_build_strict_no_redirect_opener", _counting_opener)
+    monkeypatch.setattr(pcb, "_build_strict_sdk_http_client", _counting_client)
 
     anth_bundle = build_cached_prefix_blocks(
         model="claude-sonnet-4-5-20250929",
@@ -3279,7 +3358,7 @@ def test_r4_f8_optuna_8080_rejected_before_any_transport_call_everywhere(
                 )
         for path in ("/v1/chat/completions", "/v1/messages"):
             with pytest.raises(EndpointAllowlistError, match="ERR_NOT_ALLOWLISTED"):
-                urllib_http_transport("POST", f"{bad.rstrip('/')}{path}", {}, b"{}", 5.0)
+                sdk_http_transport("POST", f"{bad.rstrip('/')}{path}", {}, b"{}", 5.0)
     assert transport_calls == 0
     assert opener_builds == 0
 
@@ -3325,8 +3404,12 @@ def test_r4_f9_v1_suffix_normalized_once_at_the_wire_for_every_builder(
     )
     for base in (*spellings, f"{spellings[1]}/"):
         raw_urls.clear()
-        send_openai_cached_request(oai_req, base_url=base, http_transport=_capture)
-        send_anthropic_message(anth_bundle, base_url=base, http_transport=_capture)
+        send_openai_cached_request(
+            oai_req, base_url=base, daily_budget_usd=Decimal("10.00"), http_transport=_capture
+        )
+        send_anthropic_message(
+            anth_bundle, base_url=base, daily_budget_usd=Decimal("10.00"), http_transport=_capture
+        )
         assert raw_urls == [
             "http://127.0.0.1:20129/v1/chat/completions",
             "http://127.0.0.1:20129/v1/messages",
@@ -4462,6 +4545,7 @@ def test_r5_retry_raw_senders_and_batches_single_attempt_control(failure_mode: s
                 anth_bundle,
                 base_url="http://127.0.0.1:20128/v1",
                 api_key="synth-r5-key",
+                daily_budget_usd=Decimal("10.00"),
                 http_transport=t,
             ),
         ),
@@ -4471,6 +4555,7 @@ def test_r5_retry_raw_senders_and_batches_single_attempt_control(failure_mode: s
                 oai_req,
                 base_url="http://127.0.0.1:20128/v1",
                 api_key="synth-r5-key",
+                daily_budget_usd=Decimal("10.00"),
                 http_transport=t,
             ),
         ),
@@ -4480,6 +4565,7 @@ def test_r5_retry_raw_senders_and_batches_single_attempt_control(failure_mode: s
                 [AnthropicBatchItem(custom_id="r5_raw_b", prefix_bundle=anth_bundle)],
                 base_url="http://127.0.0.1:20128/v1",
                 api_key="synth-r5-key",
+                daily_budget_usd=Decimal("10.00"),
                 http_transport=t,
             ),
         ),
@@ -4489,6 +4575,7 @@ def test_r5_retry_raw_senders_and_batches_single_attempt_control(failure_mode: s
                 input_file_id="file_r5_raw_001",
                 base_url="http://127.0.0.1:20128/v1",
                 api_key="synth-r5-key",
+                daily_budget_usd=Decimal("10.00"),
                 http_transport=t,
             ),
         ),
@@ -8437,9 +8524,16 @@ def test_item571_full_farm_cycle_issuer500_batch_and_single_completion_opus55(
             ).encode("utf-8"),
         )
 
+    unpriced_preflight_cap = ModelPricing(
+        input_usd_per_1m=Decimal("15.00"),
+        output_usd_per_1m=Decimal("75.00"),
+        cache_read_multiplier=Decimal("0.10"),
+    )
     send_anthropic_message(
         anth_bundle,
         api_key="test-key-not-secret",
+        daily_budget_usd=Decimal("10.00"),
+        pricing_override=unpriced_preflight_cap,
         http_transport=_mock_anth_transport,
         receipt_manifest_dir=single_anth_dir,
         receipt_workload="dspy_reflect",
@@ -8508,6 +8602,7 @@ def test_item571_full_farm_cycle_issuer500_batch_and_single_completion_opus55(
     send_openai_cached_request(
         oai_req,
         api_key="test-key-not-secret",
+        daily_budget_usd=Decimal("10.00"),
         http_transport=_mock_oai_transport,
         receipt_manifest_dir=single_oai_dir,
         receipt_workload="sec_catalyst",
@@ -9045,10 +9140,17 @@ def test_item571_sentinel586_r3_p1_env_sync_completions_accumulate_zero_loss(
             body=json.dumps(next(anth_calls)).encode("utf-8"),
         )
 
+    unpriced_preflight_cap = ModelPricing(
+        input_usd_per_1m=Decimal("3.00"),
+        output_usd_per_1m=Decimal("15.00"),
+        cache_read_multiplier=Decimal("0.10"),
+    )
     for ts in (t1, t2, t3):
         send_anthropic_message(
             anth_bundle,
             api_key="test-key-not-secret",
+            daily_budget_usd=Decimal("10.00"),
+            pricing_override=unpriced_preflight_cap,
             http_transport=_anth_transport,
             receipt_workload="dspy_reflect",
             receipt_source_generated_at_utc=ts,
@@ -9136,6 +9238,7 @@ def test_item571_sentinel586_r3_p1_env_sync_completions_accumulate_zero_loss(
         send_openai_cached_request(
             oai_req,
             api_key="test-key-not-secret",
+            daily_budget_usd=Decimal("10.00"),
             http_transport=_oai_transport,
             receipt_workload="sec_catalyst",
             receipt_source_generated_at_utc=ts,
@@ -9378,6 +9481,7 @@ def test_item571_sentinel586_r3_p2_1_expected_digest_clock_fail_closed_and_anthr
         send_openai_cached_request(
             oai_req,
             api_key="test-key-not-secret",
+            daily_budget_usd=Decimal("10.00"),
             http_transport=_future_oai_transport,
             receipt_manifest_dir=oai_future_dir,
             receipt_source_generated_at_utc=issuer_ts,
@@ -9419,9 +9523,16 @@ def test_item571_sentinel586_r3_p2_1_expected_digest_clock_fail_closed_and_anthr
             ).encode("utf-8"),
         )
 
+    unpriced_preflight_cap = ModelPricing(
+        input_usd_per_1m=Decimal("1.00"),
+        output_usd_per_1m=Decimal("5.00"),
+        cache_read_multiplier=Decimal("0.10"),
+    )
     send_anthropic_message(
         anth_bundle,
         api_key="test-key-not-secret",
+        daily_budget_usd=Decimal("10.00"),
+        pricing_override=unpriced_preflight_cap,
         http_transport=_anth_no_ts_transport,
         receipt_manifest_dir=anth_no_ts_dir,
         receipt_source_generated_at_utc=issuer_ts,
@@ -9618,9 +9729,16 @@ def test_item571_sentinel586_r3_p2_3_deduplicates_unchanged_receipt_across_ticks
             body=json.dumps(next(responses)).encode("utf-8"),
         )
 
+    unpriced_preflight_cap = ModelPricing(
+        input_usd_per_1m=Decimal("3.00"),
+        output_usd_per_1m=Decimal("15.00"),
+        cache_read_multiplier=Decimal("0.10"),
+    )
     send_anthropic_message(
         bundle,
         api_key="test-key-not-secret",
+        daily_budget_usd=Decimal("10.00"),
+        pricing_override=unpriced_preflight_cap,
         http_transport=_transport,
         receipt_manifest_dir=mdir,
         receipt_workload="dspy_reflect",
@@ -9653,6 +9771,8 @@ def test_item571_sentinel586_r3_p2_3_deduplicates_unchanged_receipt_across_ticks
         send_anthropic_message(
             bundle,
             api_key="test-key-not-secret",
+            daily_budget_usd=Decimal("10.00"),
+            pricing_override=unpriced_preflight_cap,
             http_transport=_transport,
             receipt_manifest_dir=mdir,
             receipt_workload="dspy_reflect",
@@ -9941,3 +10061,145 @@ def test_item571_isolated_src_only_performance_import_without_evals_and_cold_imp
         "gpt56": ["gpt-5.6", "gpt-5.6"],
         "fake": ["gpt-99-custom", "other"],
     }
+
+
+def test_item678_fable3_fail_closed_daily_budget_required_across_all_entrypoints() -> None:
+    """Item 678 / FABLE #3: daily_budget_usd=None, <=0, or over-budget MUST fail closed with
+    DailyBudgetExceededError and zero HTTP transport calls across ALL 4 send/submit entrypoints."""
+    import ast
+
+    # 0. Verify hand-rolled urllib.request / urllib.error transport is retired from the module.
+    pcb_src = (REPO_ROOT / "evals" / "prompt_cache_bank.py").read_text(encoding="utf-8")
+    tree = ast.parse(pcb_src, filename="evals/prompt_cache_bank.py")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name not in {"urllib.request", "urllib.error"}, alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module not in {"urllib.request", "urllib.error"}, node.module
+
+    transport_calls = 0
+
+    def _never_called(
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> HttpResponse:
+        nonlocal transport_calls
+        del method, url, headers, body, timeout
+        transport_calls += 1
+        return HttpResponse(status=200, body=b'{"id":"unexpected"}', headers={})
+
+    anth_bundle = build_cached_prefix_blocks(
+        model="claude-sonnet-4-5-20250929",
+        system_blocks=["Deterministic static rubric"],
+        dynamic_messages=[{"role": "user", "content": "Evaluate item."}],
+        ttl="1h",
+        enforce_min_tokens=False,
+    )
+    oai_req = build_openai_cached_request(
+        model="gpt-5-mini",
+        static_system_prompt="Deterministic static rubric",
+        dynamic_user_content="Evaluate item.",
+        response_format=OPENAI_SEC_CATALYST_VERIFIER_RESPONSE_FORMAT,
+        expected_schema_sha256=OPENAI_SEC_CATALYST_VERIFIER_SCHEMA_SHA256,
+        enforce_min_tokens=False,
+    )
+    anth_batch = [AnthropicBatchItem(custom_id="fable3_1", prefix_bundle=anth_bundle)]
+
+    # 1. None, 0, and negative daily_budget_usd MUST fail closed on EVERY send/submit entrypoint.
+    for bad_budget in (None, Decimal("0"), Decimal("-1.00")):
+        with pytest.raises(DailyBudgetExceededError):
+            send_anthropic_message(
+                anth_bundle,
+                api_key="test-key",
+                daily_budget_usd=bad_budget,
+                http_transport=_never_called,
+            )
+        with pytest.raises(DailyBudgetExceededError):
+            submit_anthropic_message_batch(
+                anth_batch,
+                api_key="test-key",
+                daily_budget_usd=bad_budget,
+                http_transport=_never_called,
+            )
+        with pytest.raises(DailyBudgetExceededError):
+            send_openai_cached_request(
+                oai_req,
+                api_key="test-key",
+                daily_budget_usd=bad_budget,
+                http_transport=_never_called,
+            )
+        with pytest.raises(DailyBudgetExceededError):
+            submit_openai_batch(
+                input_file_id="file_fable3_01",
+                api_key="test-key",
+                daily_budget_usd=bad_budget,
+                http_transport=_never_called,
+            )
+
+    # 2. Over-budget requests MUST fail closed across EVERY send/submit entrypoint.
+    with pytest.raises(DailyBudgetExceededError):
+        send_anthropic_message(
+            anth_bundle,
+            api_key="test-key",
+            daily_budget_usd=Decimal("0.000001"),
+            http_transport=_never_called,
+        )
+    with pytest.raises(DailyBudgetExceededError):
+        submit_anthropic_message_batch(
+            anth_batch,
+            api_key="test-key",
+            daily_budget_usd=Decimal("0.000001"),
+            http_transport=_never_called,
+        )
+    with pytest.raises(DailyBudgetExceededError):
+        send_openai_cached_request(
+            oai_req,
+            api_key="test-key",
+            daily_budget_usd=Decimal("0.000001"),
+            http_transport=_never_called,
+        )
+    with pytest.raises(DailyBudgetExceededError):
+        submit_openai_batch(
+            input_file_id="file_fable3_02",
+            api_key="test-key",
+            daily_budget_usd=Decimal("1.00"),
+            prior_daily_spend_usd=Decimal("0.80"),
+            estimated_batch_spend_usd=Decimal("0.25"),
+            http_transport=_never_called,
+        )
+    with pytest.raises(DailyBudgetExceededError):
+        submit_openai_batch(
+            input_file_id="file_fable3_03",
+            api_key="test-key",
+            daily_budget_usd=Decimal("0.000001"),
+            batch_requests=[oai_req],
+            http_transport=_never_called,
+        )
+    with pytest.raises(DailyBudgetExceededError):
+        submit_openai_batch(
+            input_file_id="file_fable3_04",
+            api_key="test-key",
+            daily_budget_usd=Decimal("1.00"),
+            prior_daily_spend_usd=Decimal("1.00"),
+            http_transport=_never_called,
+        )
+    # 3. Unpriced models MUST fail closed unless caller supplies an explicit pricing_override.
+    unpriced_bundle = build_cached_prefix_blocks(
+        model="claude-opus-5-5",
+        system_blocks=["Deterministic static rubric"],
+        dynamic_messages=[{"role": "user", "content": "Evaluate item."}],
+        ttl="1h",
+        enforce_min_tokens=False,
+    )
+    with pytest.raises(ValueError, match="Unknown model pricing"):
+        send_anthropic_message(
+            unpriced_bundle,
+            api_key="test-key",
+            daily_budget_usd=Decimal("10.00"),
+            http_transport=_never_called,
+        )
+    assert transport_calls == 0

@@ -196,12 +196,13 @@ files: [src/tier0_sota/**/*.py]
 id: no-llm-on-execution-hot-path
 language: python
 severity: error
-message: LLMs/agent SDKs/FastMCP must remain off the synchronous NautilusTrader v2 execution & Decimal risk hot path.
+message: LLMs/agent SDKs/DBOS/FastMCP must remain off the synchronous NautilusTrader v2 execution, live lane, & Decimal risk hot path.
 rule:
   any:
-    - { kind: import_statement, regex: '\b(?:anthropic|openai|litellm|langchain|langgraph|crewai|autogen|claude_agent_sdk|pydantic_ai|dspy|inspect_ai|mcp)\b' }
-    - { kind: import_from_statement, regex: '^from\s+(?:anthropic|openai|litellm|langchain|langgraph|crewai|autogen|claude_agent_sdk|pydantic_ai|dspy|inspect_ai|mcp)\b' }
-files: [src/tier0_sota/engine.py, src/tier0_sota/risk.py]
+    - { kind: import_statement, regex: '\b(?:anthropic|openai|litellm|langchain|langgraph|crewai|autogen|claude_agent_sdk|pydantic_ai|dspy|inspect_ai|dbos|mcp)\b' }
+    - { kind: import_from_statement, regex: '^from\s+(?:anthropic|openai|litellm|langchain|langgraph|crewai|autogen|claude_agent_sdk|pydantic_ai|dspy|inspect_ai|dbos|mcp)\b' }
+    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:anthropic|openai|litellm|langchain|langgraph|crewai|autogen|claude_agent_sdk|pydantic_ai|dspy|inspect_ai|dbos|mcp)(?:\..*)?$', stopBy: end } }]
+files: [src/tier0_sota/engine.py, src/tier0_sota/risk.py, src/tier0_sota/live/**/*.py]
 ---
 id: no-raw-http-socket-in-src
 language: python

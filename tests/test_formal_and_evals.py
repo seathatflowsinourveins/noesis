@@ -7,7 +7,9 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, cast
 
+import pytest
 from evals.formal_risk_z3 import (
     prove_all_risk_invariants,
     prove_drawdown_fuse_invariant,
@@ -1273,3 +1275,62 @@ def test_generate_l15_audit_offline_and_loopback_guard(tmp_path: Path, monkeypat
     assert rep_ok["alertmanager"]["prometheus_rules_total"] == 1
     assert rep_ok["alertmanager"]["probe_errors"] == []
     assert rep_ok["overall_ok"] is True
+
+
+def test_item678_inspect_eval_live_api_solver_and_mlflow_uri_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 678: tier0_inspect_eval defaults to deterministic offline solver and live HTTP
+    MLflow :5000 (rejecting split-brain sqlite/file URIs fail-closed)."""
+    from evals.tier0_inspect_eval import (
+        DEFAULT_LIVE_MLFLOW_TRACKING_URI,
+        build_optional_live_api_solver,
+        resolve_live_mlflow_tracking_uri,
+    )
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    assert resolve_live_mlflow_tracking_uri() == DEFAULT_LIVE_MLFLOW_TRACKING_URI
+    assert DEFAULT_LIVE_MLFLOW_TRACKING_URI == "http://127.0.0.1:5000"
+
+    for bad_uri in ("sqlite:///mlflow.db", "file:///tmp/mlruns", "ftp://127.0.0.1:5000"):
+        with pytest.raises(ValueError, match="split-brain"):
+            resolve_live_mlflow_tracking_uri(bad_uri)
+
+    # Default offline mode stays zero-network CI deterministic.
+    offline_cfg = build_optional_live_api_solver()
+    assert offline_cfg["mode"] == "offline_deterministic"
+    assert offline_cfg["model"] == "mockllm/model"
+    assert offline_cfg["mlflow_tracking_uri"] is None
+
+    # Opt-in live banked API solver validates provider, canonical model, and live HTTP MLflow URI.
+    anth_cfg = build_optional_live_api_solver(
+        allow_live_api=True,
+        provider="anthropic",
+        model="claude-sonnet-4-6",
+    )
+    assert anth_cfg["mode"] == "live_banked_api"
+    assert anth_cfg["model"] == "anthropic/claude-sonnet-4-6"
+    assert anth_cfg["mlflow_tracking_uri"] == "http://127.0.0.1:5000"
+    assert isinstance(anth_cfg["solver"], list) and len(anth_cfg["solver"]) == 2
+
+    oai_cfg = build_optional_live_api_solver(
+        allow_live_api=True,
+        provider="openai",
+        model="gpt-5-mini",
+    )
+    assert oai_cfg["mode"] == "live_banked_api"
+    assert oai_cfg["model"] == "openai/gpt-5-mini"
+
+    with pytest.raises(ValueError, match="split-brain"):
+        build_optional_live_api_solver(
+            allow_live_api=True,
+            provider="anthropic",
+            model="claude-sonnet-4-6",
+            mlflow_tracking_uri="sqlite:///local.db",
+        )
+    with pytest.raises(ValueError, match="provider"):
+        build_optional_live_api_solver(
+            allow_live_api=True,
+            provider=cast(Any, "invalid"),
+            model="claude-sonnet-4-6",
+        )
