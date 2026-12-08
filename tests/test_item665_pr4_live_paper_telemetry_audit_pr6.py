@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from logging.handlers import RotatingFileHandler
@@ -13,10 +14,14 @@ from typing import Any, cast
 
 import duckdb
 import pytest
+import requests
+from alpaca.common.exceptions import APIError
+from alpaca.trading.client import TradingClient
+from requests.adapters import HTTPAdapter
 
 from tier0_sota import risk
 from tier0_sota.live import compounding_feedback, execution, merit, paper_farm, performance, runner
-from tier0_sota.live.scanner import AlgoTraderPlusBudgeter
+from tier0_sota.live.scanner import AlgoTraderPlusBudgeter, ObserverCycle
 from tier0_sota.provenance import (
     CANONICAL_COST_SCHEDULES_V2,
     UnifiedSotaBacktestManifestV2,
@@ -1013,3 +1018,340 @@ def test_p2_6_execution_file_logging_force_overrides_preconfigured_root(
         root.removeHandler(sentinel_handler)
         root.handlers = saved_handlers
         root.setLevel(saved_level)
+
+
+def _make_response(
+    status_code: int, payload: Any, url: str, request: Any = None
+) -> requests.Response:
+    resp = requests.Response()
+    resp.status_code = status_code
+    resp.url = url
+    resp.request = request
+    resp._content = json.dumps(payload).encode("utf-8")
+    resp._content_consumed = True
+    resp.headers["Content-Type"] = "application/json"
+    return resp
+
+
+def _make_http_error(
+    status_code: int, url: str = "https://paper-api.alpaca.markets/v2/orders"
+) -> requests.exceptions.HTTPError:
+    resp = _make_response(
+        status_code, {"code": status_code * 100_000, "message": f"http {status_code}"}, url
+    )
+    return requests.exceptions.HTTPError(f"{status_code} Client/Server Error", response=resp)
+
+
+def test_p0_665_observer_hook_exempts_404_and_reconciles_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 665 P0: ObserverCycle._check_response exempts 404 so alpaca-py raises APIError(404)."""
+    now = datetime(2026, 12, 8, 17, 37, 17, tzinfo=UTC)
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    broker = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+    cycle.mount(broker)
+    assert cycle._check_response in broker._session.hooks["response"]
+
+    # Direct _check_response call on a 404 response must not raise or poison cycle.failure.
+    purged_url = (
+        "https://paper-api.alpaca.markets/v2/orders:by_client_order_id"
+        "?client_order_id=cid-purged-parent"
+    )
+    direct_404 = _make_response(404, {"code": 40410000, "message": "order not found"}, purged_url)
+    cycle._check_response(direct_404)
+    assert cycle.failure is None
+
+    seen_urls: list[str] = []
+    activities_calls = 0
+    order_payload = {
+        "id": "11111111-1111-1111-1111-111111111111",
+        "client_order_id": "unmatched-exit-cid",
+        "created_at": now.isoformat(),
+        "updated_at": now.isoformat(),
+        "submitted_at": now.isoformat(),
+        "symbol": "NVDA",
+        "side": "sell",
+        "order_class": "simple",
+        "time_in_force": "day",
+        "status": "filled",
+        "extended_hours": False,
+        "replaces": None,
+    }
+
+    def fake_send(
+        _self: HTTPAdapter, request: Any, *_args: Any, **_kwargs: Any
+    ) -> requests.Response:
+        nonlocal activities_calls
+        url = str(request.url)
+        seen_urls.append(url)
+        if "/v2/orders:by_client_order_id" in url:
+            return _make_response(
+                404, {"code": 40410000, "message": "order not found"}, url, request
+            )
+        if "/v2/orders/22222222-2222-2222-2222-222222222222" in url:
+            return _make_response(
+                404, {"code": 40410000, "message": "order not found"}, url, request
+            )
+        if "/v2/orders/11111111-1111-1111-1111-111111111111" in url:
+            return _make_response(200, order_payload, url, request)
+        if "/v2/account/activities/FILL" in url:
+            activities_calls += 1
+            if activities_calls == 1:
+                return _make_response(
+                    200,
+                    [
+                        {
+                            "id": "20261208120000::exec-purged",
+                            "order_id": "22222222-2222-2222-2222-222222222222",
+                            "symbol": "NVDA",
+                            "side": "sell",
+                            "qty": "1",
+                            "cum_qty": "1",
+                            "price": "121.00",
+                            "transaction_time": now.isoformat(),
+                        },
+                        {
+                            "id": "20261208120001::exec-exit",
+                            "order_id": "11111111-1111-1111-1111-111111111111",
+                            "symbol": "NVDA",
+                            "side": "sell",
+                            "qty": "1",
+                            "cum_qty": "1",
+                            "price": "121.50",
+                            "transaction_time": now.isoformat(),
+                        },
+                    ],
+                    url,
+                    request,
+                )
+            return _make_response(200, [], url, request)
+        raise AssertionError(f"Unexpected broker URL in test: {url}")
+
+    monkeypatch.setattr(HTTPAdapter, "send", fake_send)
+
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        con.execute(
+            "CREATE TABLE paper_entry_decisions ("
+            "client_order_id VARCHAR PRIMARY KEY, symbol VARCHAR, side VARCHAR, "
+            "decision_price DECIMAL(18,6), arrival_price DECIMAL(18,6), session VARCHAR, "
+            "origin VARCHAR, annual_rate DECIMAL(18,10), prior_close DECIMAL(18,6), "
+            "decided_at TIMESTAMPTZ)"
+        )
+        con.execute(
+            "INSERT INTO paper_entry_decisions VALUES "
+            "('cid-purged-parent', 'NVDA', 'LONG', 120.0, 120.0, 'RTH', "
+            "'TREND_ALIGNED_LONG', 0.0, 119.0, ?)",
+            [now - timedelta(days=5)],
+        )
+    finally:
+        con.close()
+
+    decisions = {
+        "cid-purged-parent": (
+            "NVDA",
+            "LONG",
+            Decimal("120.0"),
+            Decimal("120.0"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.0"),
+            now - timedelta(days=5),
+        )
+    }
+    exit_order = SimpleNamespace(
+        id="11111111-1111-1111-1111-111111111111",
+        client_order_id="unmatched-exit-cid",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        replaces=None,
+    )
+
+    # 1. exit_context through the real mounted ObserverCycle hook handles 404 cleanly.
+    ctx = cycle.call(
+        "exit_context",
+        5.0,
+        lambda: runner.exit_context(lane, exit_order, decisions, data=None),
+    )
+    assert ctx is None
+    assert cycle.failure is None
+    assert cycle.status["exit_context"] == "ok"
+
+    # 2. Full reconcile_fills hits both 404 by_order_id and 404 by_client_order_id with 0 crashes.
+    recorded = cycle.call("reconcile_fills", 5.0, lambda: runner.reconcile_fills(lane, data=None))
+    assert recorded == 0
+    assert cycle.failure is None
+    assert cycle.status["reconcile_fills"] == "ok"
+    assert lane.counters.get("reconcile_faults", 0) == 0
+    assert any(
+        "orders:by_client_order_id?client_order_id=cid-purged-parent" in u for u in seen_urls
+    )
+    assert any("/v2/orders/22222222-2222-2222-2222-222222222222" in u for u in seen_urls)
+
+
+@pytest.mark.parametrize("fail_status", [401, 429, 500])
+def test_p0_665_raw_httperror_404_handled_and_non_404_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_status: int
+) -> None:
+    """Item 665 P0: raw HTTPError(404) is handled defensively; 401/429/500 fail closed."""
+    now = datetime(2026, 12, 8, 17, 37, 17, tzinfo=UTC)
+
+    # 1. _is_http_404_error distinguishes 404 from non-404 for both APIError and HTTPError.
+    err_404 = _make_http_error(404)
+    err_non_404 = _make_http_error(fail_status)
+    assert runner._is_http_404_error(err_404) is True
+    assert runner._is_http_404_error(APIError('{"code": 40410000}', err_404)) is True
+    assert runner._is_http_404_error(err_non_404) is False
+    assert runner._is_http_404_error(APIError('{"code": 500}', err_non_404)) is False
+    assert runner._is_http_404_error(requests.exceptions.HTTPError("no response")) is False
+    assert runner._is_http_404_error(ValueError("404")) is False
+
+    # 2. Mounted ObserverCycle._check_response MUST still fail closed on 401/429/500.
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    real_broker = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+    cycle.mount(real_broker)
+
+    def send_fail(
+        _self: HTTPAdapter, request: Any, *_args: Any, **_kwargs: Any
+    ) -> requests.Response:
+        return _make_response(
+            fail_status, {"message": "upstream failure"}, str(request.url), request
+        )
+
+    monkeypatch.setattr(HTTPAdapter, "send", send_fail)
+    captured_failure: list[Any] = []
+    with pytest.raises(requests.exceptions.HTTPError) as exc_info:
+
+        def _invoke() -> None:
+            try:
+                real_broker.get_order_by_client_id("cid-any")
+            finally:
+                captured_failure.append(cycle.failure)
+
+        cycle.call("non_404_probe", 5.0, _invoke)
+    assert getattr(exc_info.value.response, "status_code", None) == fail_status
+    assert isinstance(captured_failure[0], requests.exceptions.HTTPError)
+    assert cycle.status["non_404_probe"] == "unavailable"
+
+    # 3. Direct HTTPError(404) in exit_context & reconcile_fills matches APIError(404),
+    #    while direct HTTPError(401/429/500) still propagates cleanly (fail-closed).
+    decisions = {
+        "cid-purged": (
+            "NVDA",
+            "LONG",
+            Decimal("120.0"),
+            Decimal("120.0"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.0"),
+            now - timedelta(days=2),
+        )
+    }
+    exit_order = SimpleNamespace(
+        id="ord-exit-1",
+        client_order_id="unmatched-exit",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        replaces=None,
+    )
+
+    class _RawHttpErrorBroker:
+        def __init__(self, status: int) -> None:
+            self.status = status
+            self.pages = 0
+            self.client_id_calls = 0
+            self.order_id_calls = 0
+
+        def get(self, _path: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+            self.pages += 1
+            if self.pages == 1:
+                return [
+                    {
+                        "id": "20261208120000::exec-raw",
+                        "order_id": "ord-raw-1",
+                        "symbol": "NVDA",
+                        "side": "sell",
+                        "qty": "1",
+                        "cum_qty": "1",
+                        "price": "121.00",
+                        "transaction_time": now.isoformat(),
+                    }
+                ]
+            return []
+
+        def get_order_by_client_id(self, _cid: str) -> Any:
+            self.client_id_calls += 1
+            raise _make_http_error(self.status)
+
+        def get_order_by_id(self, _oid: str, _req: Any = None) -> Any:
+            self.order_id_calls += 1
+            raise _make_http_error(self.status)
+
+    def _seed_decision_table(db_path: Path) -> None:
+        con = duckdb.connect(str(db_path))
+        try:
+            con.execute(
+                "CREATE TABLE paper_entry_decisions ("
+                "client_order_id VARCHAR PRIMARY KEY, symbol VARCHAR, side VARCHAR, "
+                "decision_price DECIMAL(18,6), arrival_price DECIMAL(18,6), session VARCHAR, "
+                "origin VARCHAR, annual_rate DECIMAL(18,10), prior_close DECIMAL(18,6), "
+                "decided_at TIMESTAMPTZ)"
+            )
+            con.execute(
+                "INSERT INTO paper_entry_decisions VALUES "
+                "('cid-purged', 'NVDA', 'LONG', 120.0, 120.0, 'RTH', "
+                "'TREND_ALIGNED_LONG', 0.0, 119.0, ?)",
+                [now - timedelta(days=2)],
+            )
+        finally:
+            con.close()
+
+    dir_404 = tmp_path / f"ok404_{fail_status}"
+    dir_404.mkdir(parents=True, exist_ok=True)
+    broker_404 = _RawHttpErrorBroker(404)
+    lane_404 = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker_404,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=dir_404,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_decision_table(lane_404.duckdb_path)
+    assert runner.exit_context(lane_404, exit_order, decisions, data=None) is None
+    assert broker_404.client_id_calls == 1
+    assert runner.reconcile_fills(lane_404, data=None) == 0
+    assert broker_404.order_id_calls == 1
+    assert lane_404.counters.get("reconcile_faults", 0) == 0
+
+    dir_fail = tmp_path / f"fail_{fail_status}"
+    dir_fail.mkdir(parents=True, exist_ok=True)
+    broker_fail = _RawHttpErrorBroker(fail_status)
+    lane_fail = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker_fail,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=dir_fail,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_decision_table(lane_fail.duckdb_path)
+    with pytest.raises(requests.exceptions.HTTPError) as exit_err:
+        runner.exit_context(lane_fail, exit_order, decisions, data=None)
+    assert getattr(exit_err.value.response, "status_code", None) == fail_status
+    assert broker_fail.client_id_calls == 1
+
+    with pytest.raises(requests.exceptions.HTTPError) as rec_err:
+        runner.reconcile_fills(lane_fail, data=None)
+    assert getattr(rec_err.value.response, "status_code", None) == fail_status
+    assert broker_fail.order_id_calls == 1

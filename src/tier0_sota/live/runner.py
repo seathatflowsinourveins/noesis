@@ -28,6 +28,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import duckdb
+import requests
 from alpaca.common.enums import BaseURL, Sort
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
@@ -801,6 +802,15 @@ def _build_exit_context_tuple(
     )
 
 
+def _is_http_404_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` represents an HTTP 404 from alpaca-py or raw requests."""
+    if isinstance(exc, APIError):
+        return exc.status_code == 404
+    if isinstance(exc, requests.exceptions.HTTPError):
+        return getattr(exc.response, "status_code", None) == 404
+    return False
+
+
 def exit_context(
     lane: AlpacaPaperLane,
     order: Any,
@@ -822,8 +832,8 @@ def exit_context(
         seen.add(ancestor.id)
         try:
             ancestor = broker.get_order_by_id(ancestor.replaces)
-        except APIError as exc:
-            if exc.status_code == 404:
+        except (APIError, requests.exceptions.HTTPError) as exc:
+            if _is_http_404_error(exc):
                 return None
             raise
 
@@ -836,8 +846,8 @@ def exit_context(
         else:
             try:
                 parent = broker.get_order_by_id(parent_id, GetOrderByIdRequest(nested=True))
-            except APIError as exc:
-                if exc.status_code != 404:
+            except (APIError, requests.exceptions.HTTPError) as exc:
+                if not _is_http_404_error(exc):
                     raise
                 parent = None
             if parent_cache is not None:
@@ -883,8 +893,8 @@ def exit_context(
             try:
                 parent = broker.get_order_by_client_id(cid)
                 parent = broker.get_order_by_id(parent.id, GetOrderByIdRequest(nested=True))
-            except APIError as exc:
-                if exc.status_code == 404:
+            except (APIError, requests.exceptions.HTTPError) as exc:
+                if _is_http_404_error(exc):
                     if parent_cache is not None:
                         parent_cache[cid] = None
                     continue
@@ -1029,8 +1039,8 @@ def reconcile_fills(
             else:
                 try:
                     order = broker.get_order_by_id(oid)
-                except APIError as exc:
-                    if exc.status_code == 404:
+                except (APIError, requests.exceptions.HTTPError) as exc:
+                    if _is_http_404_error(exc):
                         order_cache[oid] = None
                         continue
                     raise

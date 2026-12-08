@@ -702,6 +702,10 @@ class ObserverCycle:
         client._session.hooks["response"].append(self._check_response)
 
     def _check_response(self, response: Response, **_ignored: Any) -> None:
+        if response.status_code == 404:
+            # Exempt benign purged-order 404s so alpaca-py converts them into APIError(404)
+            # without poisoning ObserverCycle.failure; non-404 errors remain fail-closed.
+            return
         try:
             response.raise_for_status()
         except RequestException as exc:
