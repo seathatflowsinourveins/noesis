@@ -1289,8 +1289,12 @@ def test_p1_1_build_persymbol_e2e_manifest_fit_gates_calibration_and_sim_prewall
     sdf_bad = pl.read_parquet(m_bad / "persymbol_unified_summary.parquet")
     nvda_bad = next(r for r in sdf_bad.to_dicts() if r["symbol"] == "NVDA")
     assert nvda_bad["rth_min_trailing_pct"] is None
+    assert nvda_bad["premarket_min_trailing_pct"] is None
+    assert nvda_bad["afterhours_min_trailing_pct"] is None
+    assert nvda_bad["overnight_min_trailing_pct"] is None
     assert nvda_bad["in_calibrated_27"] is False
-    assert nvda_bad["sim_prewall_only"] is False
+    assert nvda_bad["sim_prewall_only"] is True
+    assert nvda_bad["calibration_fit_valid"] is False
 
     # Case B: Post-FIT DuckDB (calibration_runs.prewall_wall_date='2026-10-15') -> rejected.
     root_bad_db = tmp_path / "bad_db_root"
@@ -1326,7 +1330,11 @@ def test_p1_1_build_persymbol_e2e_manifest_fit_gates_calibration_and_sim_prewall
     sdf_db_bad = pl.read_parquet(m_db / "persymbol_unified_summary.parquet")
     nvda_db_bad = next(r for r in sdf_db_bad.to_dicts() if r["symbol"] == "NVDA")
     assert nvda_db_bad["rth_min_trailing_pct"] is None
-    assert nvda_db_bad["sim_prewall_only"] is False
+    assert nvda_db_bad["premarket_min_trailing_pct"] is None
+    assert nvda_db_bad["afterhours_min_trailing_pct"] is None
+    assert nvda_db_bad["overnight_min_trailing_pct"] is None
+    assert nvda_db_bad["sim_prewall_only"] is True
+    assert nvda_db_bad["calibration_fit_valid"] is False
 
     # Case C: Passing strict-FIT control (fit_cutoff_iso='2026-10-01') -> accepted.
     root_ok = tmp_path / "ok_fit_root"
@@ -1356,6 +1364,7 @@ def test_p1_1_build_persymbol_e2e_manifest_fit_gates_calibration_and_sim_prewall
     assert nvda_ok["rth_min_trailing_pct"] == pytest.approx(0.0042)
     assert nvda_ok["in_calibrated_27"] is True
     assert nvda_ok["sim_prewall_only"] is True
+    assert nvda_ok["calibration_fit_valid"] is True
 
 
 def test_p2_1_explicit_non_default_post_fit_path_refused_identically(tmp_path: Path) -> None:
@@ -1510,3 +1519,175 @@ def test_p2_2_missing_fit_cutoff_iso_fails_closed_unless_explicit_floor_provenan
     assert meta_leak["manifest_loaded"] is False
     assert tr_leak == {}
     assert "split_bound_exceeds_fit_cutoff" in str(meta_leak.get("rejected_reason"))
+
+
+def test_r3_negative_prewall_edge_disarm_preserved_under_refused_calibration(
+    tmp_path: Path,
+) -> None:
+    """PR #292 R3: refused cal keeps sim_prewall_only=True so NEGATIVE_PREWALL_EDGE survives."""
+    root = tmp_path / "refused_cal_disarm_root"
+    m_dir = root / "manifests"
+    m_dir.mkdir(parents=True)
+    cal_path = m_dir / "historical_extreme_mover_calibration_manifest.json"
+    cal_path.write_text(
+        json.dumps(
+            {
+                "prewall_wall_date": "2026-10-15",
+                "fit_cutoff_iso": "2026-10-15",
+                "per_symbol_min_trailing_floor": [
+                    {
+                        "symbol": "WEAK",
+                        "category": "EP_MOMENTUM_BURST",
+                        "natr_pct": 0.015,
+                        "rth_min_trailing_pct": 0.015,
+                        "premarket_min_trailing_pct": 0.018,
+                        "afterhours_min_trailing_pct": 0.019,
+                        "overnight_min_trailing_pct": 0.020,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (m_dir / "sim_backtest_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "empirical_backtest": {
+                    "r_lock_preset": "default_tight",
+                    "per_strategy": {
+                        "WEAK": {
+                            "closed_positions_count": 20,
+                            "winning_positions": 5,
+                            "losing_positions": 15,
+                            "win_rate": 0.25,
+                            "pnl_total_usd": -420.0,
+                            "profit_factor": 0.45,
+                            "bars_processed": 1000,
+                        }
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    doc = e2e_manifest.build_persymbol_e2e_manifest(data_root=root)
+    assert doc["calibration_fit_valid"] is False
+    pq_path = m_dir / "persymbol_unified_summary.parquet"
+    sdf = pl.read_parquet(pq_path)
+    weak_row = next(r for r in sdf.to_dicts() if r["symbol"] == "WEAK")
+    assert weak_row["sim_prewall_only"] is True
+    assert weak_row["calibration_fit_valid"] is False
+    assert weak_row["rth_min_trailing_pct"] is None
+    assert weak_row["premarket_min_trailing_pct"] is None
+    assert weak_row["afterhours_min_trailing_pct"] is None
+    assert weak_row["overnight_min_trailing_pct"] is None
+
+    by_hist, prov = scanner.load_historical_edge_bridge(
+        parquet_path=pq_path,
+        calibration_manifest_path=cal_path,
+    )
+    assert prov["calibration_loaded"] is False
+    assert by_hist["WEAK"]["historical_edge_tier"] == "NEGATIVE_PREWALL_EDGE"
+    assert by_hist["WEAK"]["calibrated_min_trailing_pct"] is None
+
+
+def test_r3_postwall_observational_current_week_latency_not_falsely_refused(
+    tmp_path: Path,
+) -> None:
+    """PR #292 R3: DuckDB postwall_observational_current_week is excluded from FIT date cap."""
+    root_ok = tmp_path / "duckdb_obs_week_ok"
+    m_ok = root_ok / "manifests"
+    m_ok.mkdir(parents=True)
+    with duckdb.connect(str(m_ok / "historical_extreme_mover_calibration.duckdb")) as con:
+        con.execute(
+            """
+            CREATE TABLE calibration_runs (
+                prewall_wall_date VARCHAR, fit_cutoff_iso VARCHAR, snapshot_seq BIGINT
+            )
+            """
+        )
+        con.execute("INSERT INTO calibration_runs VALUES ('2026-10-01', '2026-10-01', 1)")
+        con.execute(
+            """
+            CREATE TABLE early_detection_latency (
+                scope VARCHAR, trade_date VARCHAR, symbol VARCHAR
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO early_detection_latency VALUES "
+            "('prewall_holdout', '2026-10-01', 'NVDA'), "
+            "('postwall_observational_current_week', '2026-10-20', 'NVDA')"
+        )
+        con.execute(
+            """
+            CREATE TABLE per_symbol_min_trailing (
+                symbol VARCHAR, category VARCHAR, archetype VARCHAR, preferred_side VARCHAR,
+                natr_pct DOUBLE, rth_min_trailing_pct DOUBLE, premarket_min_trailing_pct DOUBLE,
+                afterhours_min_trailing_pct DOUBLE, overnight_min_trailing_pct DOUBLE
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO per_symbol_min_trailing "
+            "VALUES ('NVDA', 'A', 'B', 'LONG', 0.012, 0.0042, 0.0052, 0.0062, 0.0072)"
+        )
+
+    doc_ok = e2e_manifest.build_persymbol_e2e_manifest(data_root=root_ok)
+    assert doc_ok["calibration_fit_valid"] is True
+    sdf_ok = pl.read_parquet(m_ok / "persymbol_unified_summary.parquet")
+    nvda_ok = next(r for r in sdf_ok.to_dicts() if r["symbol"] == "NVDA")
+    assert nvda_ok["sim_prewall_only"] is True
+    assert nvda_ok["calibration_fit_valid"] is True
+    assert nvda_ok["rth_min_trailing_pct"] == pytest.approx(0.0042)
+
+    # Negative control: non-observational prewall_holdout row after FIT cutoff MUST fail closed.
+    root_bad = tmp_path / "duckdb_obs_week_bad"
+    m_bad = root_bad / "manifests"
+    m_bad.mkdir(parents=True)
+    with duckdb.connect(str(m_bad / "historical_extreme_mover_calibration.duckdb")) as con:
+        con.execute(
+            """
+            CREATE TABLE calibration_runs (
+                prewall_wall_date VARCHAR, fit_cutoff_iso VARCHAR, snapshot_seq BIGINT
+            )
+            """
+        )
+        con.execute("INSERT INTO calibration_runs VALUES ('2026-10-01', '2026-10-01', 1)")
+        con.execute(
+            """
+            CREATE TABLE early_detection_latency (
+                scope VARCHAR, trade_date VARCHAR, symbol VARCHAR
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO early_detection_latency VALUES "
+            "('prewall_holdout', '2026-10-15', 'NVDA'), "
+            "('postwall_observational_current_week', '2026-10-20', 'NVDA')"
+        )
+        con.execute(
+            """
+            CREATE TABLE per_symbol_min_trailing (
+                symbol VARCHAR, category VARCHAR, archetype VARCHAR, preferred_side VARCHAR,
+                natr_pct DOUBLE, rth_min_trailing_pct DOUBLE, premarket_min_trailing_pct DOUBLE,
+                afterhours_min_trailing_pct DOUBLE, overnight_min_trailing_pct DOUBLE
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO per_symbol_min_trailing "
+            "VALUES ('NVDA', 'A', 'B', 'LONG', 0.012, 0.0042, 0.0052, 0.0062, 0.0072)"
+        )
+    (m_bad / "nautilus_full_prewall_catalog_manifest.json").write_text(
+        json.dumps({"symbols": ["NVDA"]}), encoding="utf-8"
+    )
+
+    doc_bad = e2e_manifest.build_persymbol_e2e_manifest(data_root=root_bad)
+    assert doc_bad["calibration_fit_valid"] is False
+    sdf_bad = pl.read_parquet(m_bad / "persymbol_unified_summary.parquet")
+    nvda_bad = next(r for r in sdf_bad.to_dicts() if r["symbol"] == "NVDA")
+    assert nvda_bad["sim_prewall_only"] is True
+    assert nvda_bad["calibration_fit_valid"] is False
+    assert nvda_bad["rth_min_trailing_pct"] is None

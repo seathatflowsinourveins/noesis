@@ -205,6 +205,7 @@ UNIFIED_SUMMARY_SCHEMA: dict[str, pl.DataType] = {
     "spread_bps": pl.Float64(),
     "ultra_liquid_tier": pl.Boolean(),
     "sim_prewall_only": pl.Boolean(),
+    "calibration_fit_valid": pl.Boolean(),
     "sim_strategies_count": pl.Int32(),
     "sim_rows_count": pl.Int32(),
     "sim_trades_count": pl.Int64(),
@@ -1042,7 +1043,10 @@ def _load_per_symbol_trailing_and_catalog_with_status(
                             """
                             SELECT MAX(trade_date)
                             FROM early_detection_latency
-                            WHERE COALESCE(scope, '') != 'postwall_observational'
+                            WHERE COALESCE(scope, '') NOT IN (
+                                'postwall_observational',
+                                'postwall_observational_current_week'
+                            )
                             """
                         ).fetchone()
                         if (
@@ -2524,9 +2528,12 @@ def _build_unified_summary_rows(
     """Build flat 1-row-per-symbol summary across all 4 lanes + indicator profiles."""
     catalog_by_sym = {str(item["value"]): item for item in symbol_catalog}
     sim_by_sym: dict[str, list[Mapping[str, Any]]] = {}
+    all_sim_by_sym: dict[str, list[Mapping[str, Any]]] = {}
     for r in enriched_rows:
+        sym_r = str(r["symbol"])
+        all_sim_by_sym.setdefault(sym_r, []).append(r)
         if r.get("prewall_only") is True and not r.get("postwall_observational"):
-            sim_by_sym.setdefault(str(r["symbol"]), []).append(r)
+            sim_by_sym.setdefault(sym_r, []).append(r)
 
     h114_modules = list(_as_dict(h114.get("sim_modules_diagnostics")).get("active_modules") or [])
     h114_modules_json = json.dumps(h114_modules) if h114_modules else "[]"
@@ -2541,7 +2548,12 @@ def _build_unified_summary_rows(
     for sym in all_symbols:
         tinfo = trailing_map.get(sym, {})
         ip = _as_dict(tinfo.get("indicator_interval_profile"))
+        all_sym_sim_rows = all_sim_by_sym.get(sym, [])
         sim_rows = sim_by_sym.get(sym, [])
+        sim_prewall_only = all(
+            r.get("prewall_only") is True and not r.get("postwall_observational")
+            for r in all_sym_sim_rows
+        )
         n60_rows = [r for r in sim_rows if r.get("strategy_id") == "NAUTILUS_PREWALL_60D"]
         # Aggregate Sim E2E avoiding double-counting multiple S5 arms: prefer NAUTILUS_PREWALL_60D
         # or headline S5 arm B1_PL_FIXED_OHLC_CENTRAL_ETB_ALL, falling back to all sim rows.
@@ -2624,10 +2636,18 @@ def _build_unified_summary_rows(
                 "preferred_side": tinfo.get("preferred_side"),
                 "natr_pct": tinfo.get("natr_pct"),
                 "mover_score": tinfo.get("mover_score"),
-                "rth_min_trailing_pct": tinfo.get("rth_min_trailing_pct"),
-                "premarket_min_trailing_pct": tinfo.get("premarket_min_trailing_pct"),
-                "afterhours_min_trailing_pct": tinfo.get("afterhours_min_trailing_pct"),
-                "overnight_min_trailing_pct": tinfo.get("overnight_min_trailing_pct"),
+                "rth_min_trailing_pct": (
+                    tinfo.get("rth_min_trailing_pct") if calibration_fit_valid else None
+                ),
+                "premarket_min_trailing_pct": (
+                    tinfo.get("premarket_min_trailing_pct") if calibration_fit_valid else None
+                ),
+                "afterhours_min_trailing_pct": (
+                    tinfo.get("afterhours_min_trailing_pct") if calibration_fit_valid else None
+                ),
+                "overnight_min_trailing_pct": (
+                    tinfo.get("overnight_min_trailing_pct") if calibration_fit_valid else None
+                ),
                 "primary_bar_interval": ip.get("primary_bar_interval"),
                 "confirmation_bar_interval": ip.get("confirmation_bar_interval"),
                 "atr_period": _clean_int(ip.get("atr_period")),
@@ -2645,7 +2665,8 @@ def _build_unified_summary_rows(
                 "ultra_liquid_tier": (
                     bool(ip["ultra_liquid_tier"]) if "ultra_liquid_tier" in ip else None
                 ),
-                "sim_prewall_only": bool(calibration_fit_valid),
+                "sim_prewall_only": sim_prewall_only,
+                "calibration_fit_valid": bool(calibration_fit_valid),
                 "sim_strategies_count": len({str(r["strategy_id"]) for r in sim_rows}),
                 "sim_rows_count": len(sim_rows),
                 "sim_trades_count": tot_trades,
