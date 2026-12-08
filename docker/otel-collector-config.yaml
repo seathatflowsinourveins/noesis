@@ -1,10 +1,19 @@
 # Official upstream OpenTelemetry Collector Contrib config (v0.166.0).
 # Routes live application OTLP metrics (gRPC :4317, HTTP :4318), collector self-telemetry
 # (:8888), and host_metrics (CPU/memory/load) into the unprefixed Prometheus scrape
-# exporter (:9464/metrics), and ships OTLP + execution filelog logs to loopback Loki OTLP.
+# exporter (:9464/metrics), ships OTLP + execution filelog logs to loopback Loki OTLP,
+# and routes OTLP HTTP traces (:4318/v1/traces) to MLflow 3.18.0 (:5000/v1/traces).
 extensions:
   health_check:
     endpoint: 0.0.0.0:13133
+  headers_setter/mlflow:
+    headers:
+      - action: upsert
+        key: x-mlflow-experiment-id
+        from_context: x-mlflow-experiment-id
+      - action: upsert
+        key: x-mlflow-run-id
+        from_context: x-mlflow-run-id
 
 receivers:
   otlp:
@@ -13,6 +22,7 @@ receivers:
         endpoint: 0.0.0.0:4317
       http:
         endpoint: 0.0.0.0:4318
+        include_metadata: true
   prometheus:
     config:
       scrape_configs:
@@ -47,6 +57,12 @@ processors:
   batch:
     send_batch_size: 1024
     timeout: 10s
+  batch/mlflow:
+    send_batch_size: 256
+    timeout: 5s
+    metadata_keys:
+      - x-mlflow-experiment-id
+      - x-mlflow-run-id
 
 exporters:
   prometheus:
@@ -58,9 +74,17 @@ exporters:
     endpoint: http://loki:3100/otlp
     tls:
       insecure: true
+  otlp_http/mlflow:
+    traces_endpoint: http://mlflow:5000/v1/traces
+    tls:
+      insecure: true
+    headers:
+      x-mlflow-experiment-id: "0"
+    auth:
+      authenticator: headers_setter/mlflow
 
 service:
-  extensions: [health_check]
+  extensions: [health_check, headers_setter/mlflow]
   telemetry:
     metrics:
       level: normal
@@ -79,3 +103,7 @@ service:
       receivers: [otlp, filelog]
       processors: [memory_limiter, resource/filelog, batch]
       exporters: [otlp_http/loki]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch/mlflow]
+      exporters: [otlp_http/mlflow]
