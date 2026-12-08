@@ -113,7 +113,7 @@ def workstation(tmp_path):
     for cmd, body in {
         "systemctl": SYSTEMCTL,
         "curl": CURL,
-        "ss": '[[ "$*" != *-lntH* ]] || echo "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*"',
+        "ss": '[[ "$*" != *-lntH* ]] || echo "LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*"',
         "sleep": "exit 0",
         "sudo": 'echo "sudo $*" >> /fixture/calls; [[ "$1 $2" == "-n systemctl" ]] || exit 1; '
         'shift; exec "$@"',
@@ -449,7 +449,11 @@ esac
 
 DIRECT_SS = r"""
 if [[ "$*" == *-lntH* ]]; then
-  echo "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*"
+  if [[ -n "${SS_ORCA_OUTPUT:-}" ]]; then
+    printf '%s\n' "$SS_ORCA_OUTPUT"
+  else
+    echo "LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*"
+  fi
   exit 0
 fi
 if [[ -n "${SS_BROKER_OUTPUT:-}" ]]; then
@@ -1563,3 +1567,31 @@ def test_orca_disk_z_worktree_base_on_native_layout_fails_workspace_storage(
     ws_gate_9p = receipt_9p["gates"]["workspace_storage"]
     assert ws_gate_9p["ok"] is False
     assert "status=legacy_9p_migration_pending" in ws_gate_9p["detail"]
+
+
+def test_orca_guard_requires_16768_loopback_and_rejects_6768_or_wildcard(
+    preflight_entry,
+) -> None:
+    """Item 701: workstation guard requires Orca on 127.0.0.1:16768 and rejects :6768 / wildcard."""
+    proc_ok, receipt_ok, _ = preflight_entry(
+        reconcile=False,
+        SS_ORCA_OUTPUT="LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*",
+    )
+    assert proc_ok.returncode == 0, (receipt_ok.get("failures"), proc_ok.stderr)
+    assert receipt_ok["gates_passed"] == receipt_ok["gates_total"] == 16
+    assert "port=127.0.0.1:16768" in receipt_ok["gates"]["orca_wsl_runtime_readiness"]["detail"]
+
+    for label, bad_ss in (
+        ("legacy_6768_only", "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*"),
+        (
+            "wildcard_16768",
+            "LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:16768 0.0.0.0:*",
+        ),
+        (
+            "wildcard_6768",
+            "LISTEN 0 128 127.0.0.1:16768 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:6768 0.0.0.0:*",
+        ),
+    ):
+        proc_bad, receipt_bad, _ = preflight_entry(reconcile=False, SS_ORCA_OUTPUT=bad_ss)
+        assert proc_bad.returncode == 1, label
+        assert receipt_bad["gates"]["orca_wsl_runtime_readiness"]["ok"] is False, label

@@ -1079,13 +1079,17 @@ if [[ -z "$ORCA_CLI_BIN" && ! -f "$ORCA_UNIT_FILE" ]]; then
 else
   ORCA_INSTALLED=true
   ORCA_UNIT_STATE="$(systemctl --user is-active orca-serve.service 2>/dev/null || echo inactive)"
+  ORCA_SERVE_PORT="${NOESIS_WSL_ORCA_PORT:-16768}"
+  if [[ ! "$ORCA_SERVE_PORT" =~ ^[0-9]+$ ]]; then
+    ORCA_SERVE_PORT="16768"
+  fi
   ORCA_SS_OUT="$(ss -lntH 2>/dev/null || true)"
   ORCA_PORT_LOOPBACK=false
   ORCA_PORT_WILDCARD=false
-  if grep -Eq '(^|[[:space:]])127\.0\.0\.1:6768[[:space:]]' <<<"$ORCA_SS_OUT"; then
+  if grep -Eq "(^|[[:space:]])127\\.0\\.0\\.1:${ORCA_SERVE_PORT}[[:space:]]" <<<"$ORCA_SS_OUT"; then
     ORCA_PORT_LOOPBACK=true
   fi
-  if grep -Eq '(^|[[:space:]])(0\.0\.0\.0|\*|\[::\]):6768[[:space:]]' <<<"$ORCA_SS_OUT"; then
+  if grep -Eq "(^|[[:space:]])(0\\.0\\.0\\.0|\\*|\\[::\\]):(${ORCA_SERVE_PORT}|6768)[[:space:]]" <<<"$ORCA_SS_OUT"; then
     ORCA_PORT_WILDCARD=true
   fi
   ORCA_STATUS_JSON=""
@@ -1156,9 +1160,9 @@ else
       && "$ORCA_RUNTIME_STATE" == "ready" \
       && "$ORCA_HEADLESS_OK" == "true" \
       && "$ORCA_DEGRADATIONS_CLEAN" == "true" && -n "$ORCA_NOESIS_WT_BASE" ]]; then
-    record_gate "orca_wsl_runtime_readiness" "true" "unit=active port=127.0.0.1:6768 runtime=ready browser.headless.v1=true degradations_clean=true"
+    record_gate "orca_wsl_runtime_readiness" "true" "unit=active port=127.0.0.1:${ORCA_SERVE_PORT} runtime=ready browser.headless.v1=true degradations_clean=true"
   else
-    record_gate "orca_wsl_runtime_readiness" "false" "unit=${ORCA_UNIT_STATE} loopback_6768=${ORCA_PORT_LOOPBACK} wildcard=${ORCA_PORT_WILDCARD} runtime=${ORCA_RUNTIME_STATE} browser.headless.v1=${ORCA_HEADLESS_OK} degradations_clean=${ORCA_DEGRADATIONS_CLEAN} worktreeBasePath=${ORCA_NOESIS_WT_BASE}"
+    record_gate "orca_wsl_runtime_readiness" "false" "unit=${ORCA_UNIT_STATE} loopback_${ORCA_SERVE_PORT}=${ORCA_PORT_LOOPBACK} wildcard=${ORCA_PORT_WILDCARD} runtime=${ORCA_RUNTIME_STATE} browser.headless.v1=${ORCA_HEADLESS_OK} degradations_clean=${ORCA_DEGRADATIONS_CLEAN} worktreeBasePath=${ORCA_NOESIS_WT_BASE}"
   fi
 fi
 legacy_workspaces=""
