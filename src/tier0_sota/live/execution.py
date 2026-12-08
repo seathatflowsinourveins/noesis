@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import errno
+import functools
 import hashlib
 import json
 import logging
@@ -12,7 +15,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -25,6 +28,11 @@ from types import SimpleNamespace
 from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback without POSIX fcntl
+    _fcntl = None  # type: ignore[assignment]
 
 import duckdb
 import polars as pl
@@ -58,6 +66,7 @@ from tier0_sota.live.compounding_feedback import (
 )
 from tier0_sota.live.paper_farm import (
     _ENTRY_REJECT_CAUSE_PREFIX,
+    _PAPER_FARM_RUNNER_ID,
     ALPACA_LANE_PROFILES,
     CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
     IBKR_PAPER_ACCOUNT,
@@ -1292,6 +1301,439 @@ def quote_microstructure_allows_entry(bid: Decimal, ask: Decimal, session: str) 
     return spread_bps <= max_spread
 
 
+PAPER_FARM_WRITER_LOCK_FILENAME = ".paper_farm_writer.lock"
+EXTERNAL_FARM_WRITER_LOCK_HELD = "EXTERNAL_FARM_WRITER_LOCK_HELD"
+_HEARTBEAT_FUTURE_SKEW_TOLERANCE_SECS = 5.0
+_HEARTBEAT_FRESH_WINDOW_SECS = 120.0
+
+
+class PaperFarmWriterLock:
+    """OS-level non-blocking exclusive writer lock for a paper farm manifest directory.
+
+    Acquires ``fcntl.flock(fd, LOCK_EX | LOCK_NB)`` on
+    ``<manifest_dir>/.paper_farm_writer.lock`` for the full lifetime of the owning
+    execution process so concurrent starts before the first status write are atomically
+    arbitrated. The winner proceeds; any concurrent loser fails closed with
+    ``EXTERNAL_FARM_WRITER_LOCK_HELD``. Never unlinks the lock file on release so the
+    underlying inode stays stable across lock handoffs.
+    """
+
+    def __init__(self, manifest_dir: Path, *, runner_id: str | None = None) -> None:
+        self.manifest_dir = Path(manifest_dir)
+        self.lock_path = self.manifest_dir / PAPER_FARM_WRITER_LOCK_FILENAME
+        self.runner_id = runner_id or _PAPER_FARM_RUNNER_ID
+        self._fd: int | None = None
+
+    @property
+    def is_held(self) -> bool:
+        return self._fd is not None
+
+    def acquire(self) -> PaperFarmWriterLock:
+        if self._fd is not None:
+            return self
+        if _fcntl is None:
+            raise PermissionError(
+                f"{EXTERNAL_FARM_WRITER_LOCK_HELD}: POSIX fcntl unavailable for {self.lock_path}"
+            )
+        self.manifest_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            if isinstance(exc, BlockingIOError) or exc.errno in (errno.EACCES, errno.EAGAIN):
+                raise PermissionError(
+                    f"{EXTERNAL_FARM_WRITER_LOCK_HELD}: {self.lock_path}"
+                ) from exc
+            raise PermissionError(
+                f"{EXTERNAL_FARM_WRITER_LOCK_HELD}: {self.lock_path} ({exc})"
+            ) from exc
+        meta = json.dumps(
+            {
+                "writer_pid": os.getpid(),
+                "runner_id": self.runner_id,
+                "acquired_at_utc": datetime.now(UTC).isoformat(),
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        try:
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, meta)
+        except OSError:
+            pass
+        self._fd = fd
+        return self
+
+    def release(self) -> None:
+        fd = self._fd
+        if fd is None:
+            return
+        self._fd = None
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def __enter__(self) -> PaperFarmWriterLock:
+        return self.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+
+def _probe_external_writer_lock(manifest_dir: Path) -> tuple[bool, dict[str, Any] | None]:
+    """Return ``(True, info)`` iff another open file description holds the OS writer lock."""
+    lock_path = Path(manifest_dir) / PAPER_FARM_WRITER_LOCK_FILENAME
+    if not lock_path.exists():
+        return False, None
+    if _fcntl is None:
+        return True, {
+            "account": None,
+            "reason": EXTERNAL_FARM_WRITER_LOCK_HELD,
+            "lock_path": str(lock_path),
+            "writer_pid": None,
+            "runner_id": None,
+        }
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, {
+            "account": None,
+            "reason": EXTERNAL_FARM_WRITER_LOCK_HELD,
+            "lock_path": str(lock_path),
+            "writer_pid": None,
+            "runner_id": None,
+        }
+    try:
+        _fcntl.flock(fd, _fcntl.LOCK_SH | _fcntl.LOCK_NB)
+    except OSError:
+        holder_pid: int | None = None
+        holder_runner: str | None = None
+        try:
+            raw_meta = lock_path.read_text(encoding="utf-8")
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, Mapping):
+                p = parsed.get("writer_pid")
+                if isinstance(p, int) and not isinstance(p, bool) and p > 0:
+                    holder_pid = p
+                r = parsed.get("runner_id")
+                if isinstance(r, str) and r.strip():
+                    holder_runner = r
+        except (OSError, ValueError):
+            pass
+        os.close(fd)
+        return True, {
+            "account": None,
+            "reason": EXTERNAL_FARM_WRITER_LOCK_HELD,
+            "lock_path": str(lock_path),
+            "writer_pid": holder_pid,
+            "runner_id": holder_runner,
+        }
+    try:
+        _fcntl.flock(fd, _fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    return False, None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True iff an OS process with ``pid`` currently exists."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _has_live_external_farm_owner(
+    farm: PaperFarmCoordinator,
+    now_utc: datetime,
+    *,
+    current_pid: int | None = None,
+    current_runner_id: str | None = None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Check whether a distinct LIVE external farm process owns this manifest directory.
+
+    Fail-closed controls:
+    - Probes the OS-level ``.paper_farm_writer.lock`` unless ``farm`` itself holds the lock;
+      returns ``EXTERNAL_FARM_WRITER_LOCK_HELD`` when another fd/process holds it.
+    - Unreadable, invalid-JSON, non-object, missing/malformed-heartbeat, future-dated
+      (``age_s < -5.0``), and stale-heartbeat-with-live-distinct-PID status files all fail
+      closed rather than returning ``(False, None)``.
+    - Timezone-naive ``heartbeat_utc`` (or ``now_utc``) is normalized to UTC and never raises
+      ``TypeError``.
+    - Never self-locks on status files written by the current PID / runner_id, and never
+      blocks on status files left by a dead PID or stale legacy files without a live PID.
+    """
+    owner_lock = getattr(farm, "_writer_lock", None)
+    holds_own_lock = (
+        isinstance(owner_lock, PaperFarmWriterLock)
+        and owner_lock.is_held
+        and owner_lock.manifest_dir == Path(farm.manifest_dir)
+    )
+    if not holds_own_lock:
+        lock_held, lock_info = _probe_external_writer_lock(farm.manifest_dir)
+        if lock_held:
+            return True, lock_info
+
+    ref_now = now_utc.replace(tzinfo=UTC) if now_utc.tzinfo is None else now_utc.astimezone(UTC)
+    my_pid = os.getpid() if current_pid is None else int(current_pid)
+    for other in farm.lanes.values():
+        if not other.status_path.exists():
+            continue
+        try:
+            raw_text = other.status_path.read_text("utf-8")
+        except OSError:
+            return True, {
+                "account": other.account,
+                "reason": "STATUS_UNREADABLE",
+                "writer_pid": None,
+                "runner_id": None,
+            }
+        try:
+            doc = json.loads(raw_text)
+        except ValueError:
+            return True, {
+                "account": other.account,
+                "reason": "STATUS_INVALID_JSON",
+                "writer_pid": None,
+                "runner_id": None,
+            }
+        if not isinstance(doc, Mapping):
+            return True, {
+                "account": other.account,
+                "reason": "STATUS_NOT_OBJECT",
+                "writer_pid": None,
+                "runner_id": None,
+            }
+        raw_pid = doc.get("writer_pid")
+        valid_pid = (
+            raw_pid
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+            else None
+        )
+        raw_runner = doc.get("runner_id")
+        hb = doc.get("heartbeat_utc")
+        if not isinstance(hb, str) or not hb.strip():
+            return True, {
+                "account": other.account,
+                "reason": "HEARTBEAT_MISSING",
+                "writer_pid": valid_pid,
+                "runner_id": raw_runner,
+            }
+        try:
+            hb_dt = datetime.fromisoformat(hb.strip())
+        except ValueError:
+            return True, {
+                "account": other.account,
+                "reason": "HEARTBEAT_MALFORMED",
+                "writer_pid": valid_pid,
+                "runner_id": raw_runner,
+            }
+        hb_dt = hb_dt.replace(tzinfo=UTC) if hb_dt.tzinfo is None else hb_dt.astimezone(UTC)
+        age_s = (ref_now - hb_dt).total_seconds()
+        if age_s < -_HEARTBEAT_FUTURE_SKEW_TOLERANCE_SECS:
+            return True, {
+                "account": other.account,
+                "reason": "HEARTBEAT_FUTURE_DATED",
+                "writer_pid": valid_pid,
+                "runner_id": raw_runner,
+                "heartbeat_age_secs": round(age_s, 2),
+            }
+        is_fresh = age_s < _HEARTBEAT_FRESH_WINDOW_SECS
+        if valid_pid is not None:
+            if valid_pid == my_pid:
+                continue
+            if _is_pid_alive(valid_pid):
+                return True, {
+                    "account": other.account,
+                    "reason": (
+                        "LIVE_EXTERNAL_PID" if is_fresh else "STALE_HEARTBEAT_LIVE_EXTERNAL_PID"
+                    ),
+                    "writer_pid": valid_pid,
+                    "runner_id": raw_runner,
+                    "heartbeat_age_secs": round(age_s, 2),
+                }
+            continue
+        if (
+            raw_pid is None
+            and current_runner_id
+            and isinstance(raw_runner, str)
+            and raw_runner == current_runner_id
+        ):
+            continue
+        if is_fresh:
+            # Legacy or non-positive-PID status file with fresh heartbeat: fail closed.
+            return True, {
+                "account": other.account,
+                "reason": "LEGACY_FRESH_HEARTBEAT_NO_PID",
+                "writer_pid": None,
+                "runner_id": raw_runner,
+                "heartbeat_age_secs": round(age_s, 2),
+            }
+    return False, None
+
+
+def evaluate_cost_calibration_detail(
+    manifest_dir: Path, *, environment: Literal["PAPER", "LIVE"] = "PAPER"
+) -> tuple[bool, str]:
+    """Evaluate TCA cost-calibration admission gate bounded strictly to local ``paper_tca_fills``.
+
+    When ``tca_calibration_manifest.json`` is absent on PAPER, this gate inspects ONLY locally
+    persisted DuckDB ``paper_tca_fills`` tables under ``manifest_dir`` and does NOT assert
+    completeness over unreconciled remote broker fill histories (e.g. missing PA1 fills tracked
+    separately). LIVE ``measured_only`` semantics are strictly preserved: any non-PAPER
+    environment opens ONLY on a published reconciliation with >= 1 measured fill inside the
+    2x envelope.
+    """
+    measured_only = environment != "PAPER"
+    path = manifest_dir / "tca_calibration_manifest.json"
+    if not path.exists():
+        if measured_only:
+            return False, "TCA_MANIFEST_MISSING_LIVE_HOLD"
+        for account in (*ALPACA_LANE_PROFILES, IBKR_PAPER_ACCOUNT):
+            ledger = manifest_dir / _duckdb_filename(account)
+            if ledger.is_file():
+                with open_bounded_duckdb(ledger, read_only=True) as db:
+                    if ("paper_tca_fills",) in db.execute("SHOW TABLES").fetchall() and db.execute(
+                        "SELECT 1 FROM paper_tca_fills LIMIT 1"
+                    ).fetchone():
+                        return False, "MANIFEST_MISSING_WITH_PAPER_FILLS"
+        return True, "NO_LOCAL_PAPER_TCA_FILLS_PAPER_ALLOWED"
+    try:
+        receipt = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return False, "TCA_MANIFEST_UNREADABLE"
+    if not isinstance(receipt, dict):
+        return False, "TCA_MANIFEST_NOT_OBJECT"
+    if receipt.get("schema_version") != "tier0.tca-calibration-manifest.v1":
+        return False, "TCA_SCHEMA_INVALID"
+    if receipt.get("paper_only") is not True or receipt.get("live_execution_enabled") is not False:
+        return False, "TCA_NON_PAPER_FLAGS"
+    if receipt.get("duckdb_errors") != []:
+        return False, "TCA_DUCKDB_ERRORS"
+    if receipt.get("liquid_ge10_within_2x_envelope") is False:
+        return False, "TCA_LIQUID_GE10_ADVERSE"
+    if measured_only:
+        measured_rows = receipt.get("duckdb_tca_rows")
+        if isinstance(measured_rows, bool) or not isinstance(measured_rows, int):
+            return False, "TCA_LIVE_MEASURED_ROWS_INVALID"
+        if measured_rows < 1:
+            return False, "TCA_LIVE_NO_MEASURED_FILLS"
+    if receipt.get("parity_within_2x_envelope") is True:
+        return True, "OK_PARITY_WITHIN_2X"
+    liquid_rows = receipt.get("liquid_ge10_tca_rows")
+    min_liquid_px = receipt.get("min_liquid_entry_price_usd")
+    liquid_ok = (
+        receipt.get("liquid_ge10_within_2x_envelope") is True
+        and not isinstance(liquid_rows, bool)
+        and isinstance(liquid_rows, int)
+        and liquid_rows > 0
+        and not isinstance(min_liquid_px, bool)
+        and isinstance(min_liquid_px, (int, float))
+        and Decimal(str(min_liquid_px)).is_finite()
+        and Decimal(str(min_liquid_px)) >= MIN_LIQUID_ENTRY_PRICE
+    )
+    if liquid_ok:
+        return True, "OK_LIQUID_GE10_WITHIN_2X"
+    return False, "TCA_PARITY_OUTSIDE_2X_ENVELOPE"
+
+
+def refresh_paper_tca_calibration_manifest(manifest_dir: Path) -> dict[str, Any] | None:
+    """Atomically refresh PAPER-only ``tca_calibration_manifest.json`` from local TCA fills.
+
+    Strictly observational post-wall PAPER telemetry scoped solely to locally persisted
+    ``paper_tca_fills`` rows under ``manifest_dir``: never asserts completeness over
+    unreconciled remote broker histories, never touches LIVE evidence or FIT ``<= 2026-10-15``
+    calibration, and never weakens the 2x envelope or liquid >= $10 checks.
+    """
+    from tier0_sota.live import tca_parity
+
+    raw_fills, lanes_queried, duckdb_errors = tca_parity._load_paper_fills_from_duckdb(manifest_dir)
+    if not raw_fills or duckdb_errors:
+        return None
+    sim_base_1x = float(tca_parity.TCA_CALIBRATED_COST_BPS_1X)
+    sim_base_2x = float(tca_parity.TCA_CALIBRATED_COST_BPS_2X)
+    normalized_fills: list[dict[str, Any]] = []
+    for idx, row in enumerate(raw_fills):
+        fill_px = max(0.0, tca_parity._safe_float(row.get("fill_price"), 100.0))
+        arr_px = max(0.0, tca_parity._safe_float(row.get("arrival_price"), fill_px))
+        hor_px = max(0.0, tca_parity._safe_float(row.get("horizon_price"), fill_px))
+        leg = tca_parity.normalize_leg_side(row.get("leg") or row.get("side"))
+        order_qty = max(
+            1.0,
+            tca_parity._safe_float(
+                row.get("order_qty"), tca_parity._safe_float(row.get("filled_qty"), 1.0)
+            ),
+        )
+        filled_qty = max(0.0, tca_parity._safe_float(row.get("filled_qty"), order_qty))
+        is_bps = tca_parity._safe_float(row.get("implementation_shortfall_bps"), 0.0)
+        has_exec_col = "execution_bps" in row and row.get("execution_bps") is not None
+        execution_bps = (
+            tca_parity._safe_float(row.get("execution_bps"), 0.0)
+            if has_exec_col
+            else max(0.0, is_bps)
+        )
+        has_delay_col = "delay_bps" in row and row.get("delay_bps") is not None
+        delay_bps = tca_parity._safe_float(row.get("delay_bps"), 0.0) if has_delay_col else 0.0
+        raw_mk60 = row.get("markout_60s_bps")
+        has_mk60_col = raw_mk60 is not None and not isinstance(raw_mk60, bool)
+        markout_bps = tca_parity._safe_float(raw_mk60, 0.0) if has_mk60_col else 0.0
+        has_markout_60s = has_mk60_col
+        if not has_mk60_col and arr_px > 0.0 and hor_px > 0.0 and hor_px != fill_px:
+            direction = 1.0 if leg == "LONG" else -1.0
+            markout_bps = direction * ((hor_px - fill_px) / arr_px) * 10_000.0
+            has_markout_60s = True
+        normalized_fills.append(
+            {
+                "account": str(row.get("account") or ""),
+                "symbol": str(row.get("symbol") or "UNKNOWN").strip().upper() or "UNKNOWN",
+                "order_id": str(row.get("broker_order_id") or f"ord-{idx}"),
+                "order_qty": order_qty,
+                "filled_qty": filled_qty,
+                "fill_price": fill_px,
+                "arrival_price": arr_px,
+                "horizon_price": hor_px,
+                "notional_usd": filled_qty * fill_px,
+                "is_bps": is_bps,
+                "execution_bps": execution_bps,
+                "delay_bps": delay_bps,
+                "markout_60s_bps": markout_bps,
+                "has_markout_60s": has_markout_60s,
+            }
+        )
+    mean_is = sum(f["is_bps"] for f in normalized_fills) / max(1, len(normalized_fills))
+    rec_1x = round(max(sim_base_1x, max(0.0, mean_is)), 2)
+    rec_2x = round(2.0 * rec_1x, 2)
+    overall_within_2x = -100.0 <= mean_is <= sim_base_2x
+    cal_payload = tca_parity._build_calibration_manifest_payload(
+        raw_fills=raw_fills,
+        normalized_fills=normalized_fills,
+        lanes_queried=lanes_queried,
+        duckdb_errors=duckdb_errors,
+        sim_base_1x=sim_base_1x,
+        sim_base_2x=sim_base_2x,
+        rec_1x=rec_1x,
+        rec_2x=rec_2x,
+        overall_within_2x=overall_within_2x,
+        be_fee_by_session={},
+    )
+    cal_payload["calibration_scope"] = "local_paper_tca_fills_only"
+    cal_payload["broker_history_completeness_asserted"] = False
+    _atomic_write_json(manifest_dir / "tca_calibration_manifest.json", cal_payload)
+    return cal_payload
+
+
 def cost_calibration_allows_entry(
     manifest_dir: Path, *, environment: Literal["PAPER", "LIVE"] = "PAPER"
 ) -> bool:
@@ -1302,51 +1744,8 @@ def cost_calibration_allows_entry(
     ``environment`` other than ``PAPER`` the gate opens only on a published reconciliation that
     measured at least one fill, so a fresh directory or an empty receipt is a HOLD.
     """
-    measured_only = environment != "PAPER"
-    path = manifest_dir / "tca_calibration_manifest.json"
-    if not path.exists():
-        if measured_only:
-            return False
-        for account in ALPACA_LANE_PROFILES:
-            ledger = manifest_dir / _duckdb_filename(account)
-            if ledger.is_file():
-                with open_bounded_duckdb(ledger, read_only=True) as db:
-                    if ("paper_tca_fills",) in db.execute("SHOW TABLES").fetchall() and db.execute(
-                        "SELECT 1 FROM paper_tca_fills LIMIT 1"
-                    ).fetchone():
-                        return False
-        return True
-    receipt = json.loads(path.read_text("utf-8"))
-    if not isinstance(receipt, dict):
-        return False
-    if (
-        receipt.get("schema_version") != "tier0.tca-calibration-manifest.v1"
-        or receipt.get("paper_only") is not True
-        or receipt.get("live_execution_enabled") is not False
-        or receipt.get("duckdb_errors") != []
-        or receipt.get("liquid_ge10_within_2x_envelope") is False
-    ):
-        return False
-    if measured_only:
-        measured_rows = receipt.get("duckdb_tca_rows")
-        if isinstance(measured_rows, bool) or not isinstance(measured_rows, int):
-            return False
-        if measured_rows < 1:
-            return False
-    if receipt.get("parity_within_2x_envelope") is True:
-        return True
-    liquid_rows = receipt.get("liquid_ge10_tca_rows")
-    min_liquid_px = receipt.get("min_liquid_entry_price_usd")
-    return (
-        receipt.get("liquid_ge10_within_2x_envelope") is True
-        and not isinstance(liquid_rows, bool)
-        and isinstance(liquid_rows, int)
-        and liquid_rows > 0
-        and not isinstance(min_liquid_px, bool)
-        and isinstance(min_liquid_px, (int, float))
-        and Decimal(str(min_liquid_px)).is_finite()
-        and Decimal(str(min_liquid_px)) >= MIN_LIQUID_ENTRY_PRICE
-    )
+    allowed, _ = evaluate_cost_calibration_detail(manifest_dir, environment=environment)
+    return allowed
 
 
 def evaluate_cost_calibration_gate(
@@ -13772,25 +14171,31 @@ def admit_pending_reverse_on_tick(
     if sym in guards or src_sym in guards or sym in lock_snap or src_sym in lock_snap:
         return False, "NOT_CONFIRMED_FLAT"
 
-    # Respect external farm heartbeat ownership before touching broker APIs.
-    for other in farm.lanes.values():
-        if other.status_path.exists():
-            hb = json.loads(other.status_path.read_text("utf-8")).get("heartbeat_utc")
-            if hb and (now - datetime.fromisoformat(hb)).total_seconds() < 120:
-                return False, "EXTERNAL_FARM_ACTIVE"
+    # Respect distinct LIVE external farm ownership before touching broker APIs (never self-lock).
+    ext_active, ext_owner = _has_live_external_farm_owner(farm, now)
+    if ext_active:
+        owner_acct = str((ext_owner or {}).get("account") or "")
+        if owner_acct in farm.lanes:
+            farm.lanes[owner_acct].counters["external_farm_active_blocks"] = (
+                farm.lanes[owner_acct].counters.get("external_farm_active_blocks", 0) + 1
+            )
+        if (ext_owner or {}).get("reason") == EXTERNAL_FARM_WRITER_LOCK_HELD:
+            return False, EXTERNAL_FARM_WRITER_LOCK_HELD
+        return False, "EXTERNAL_FARM_ACTIVE"
 
-    # Fast-path unchanged IBKR plan-only previews without polling Alpaca REST on every tick.
+    # Fast-path IBKR paper reverse when native submitter is unarmed (avoid polling Alpaca REST).
     if (
         not is_live_farm
         and pending_rev.strategy_assignment is not None
         and pending_rev.strategy_assignment.account == IBKR_PAPER_ACCOUNT
-        and session == "OVERNIGHT"
+        and session in ("OVERNIGHT", "EARLY")
         and pending_rev.source_side == "LONG"
         and farm.ibkr.is_gateway_ready(now_utc=now)
+        and not farm.ibkr.is_submitter_ready(now_utc=now)
         and farm.ibkr.breaker.allow_entry()
         and _lane_exit_reserve_intact(farm.ibkr, now.timestamp())
     ):
-        return False, "IBKR_PAPER_PLAN_ONLY"
+        return False, farm.ibkr.submitter_block_reason(now_utc=now) or "IBKR_SUBMITTER_UNARMED"
 
     # Re-verify live broker inventory immediately before admission.
     positions = refresh_accounts(farm, now, session, publish=False) or {}
@@ -14067,7 +14472,36 @@ def admit_pending_reverse_on_tick(
             return False, "PAPER_ASSIGNMENT_UNAVAILABLE"
         if plan.account == IBKR_PAPER_ACCOUNT:
             pending_reverses[sym] = replace(pending_rev, strategy_assignment=plan)
-            return False, "IBKR_PAPER_PLAN_ONLY"
+            if not farm.ibkr.is_submitter_ready(now_utc=now):
+                return (
+                    False,
+                    farm.ibkr.submitter_block_reason(now_utc=now) or "IBKR_SUBMITTER_UNARMED",
+                )
+            ibkr_cid = (
+                "noesis-ibkr-rev-"
+                + hashlib.sha256(
+                    f"{pending_rev.source_client_id}:{eff_sym}:{eff_side}:{pending_rev.armed_at_utc}".encode()
+                ).hexdigest()[:24]
+            )
+            ibkr_res = farm.ibkr.submit_guarded_entry(
+                symbol=eff_sym,
+                side=eff_side,
+                ref_price=ask if eff_side == "LONG" else bid,
+                natr_pct=plan.natr_pct,
+                session=session,
+                origin=plan.origin or "PEAK_CLIMAX_AUTO_REVERSE",
+                entry_plan=plan,
+                client_order_id=ibkr_cid,
+                now_utc=now,
+            )
+            if ibkr_res.get("admitted") is not True:
+                return False, str(ibkr_res.get("reason") or "IBKR_NATIVE_SUBMIT_REFUSED")
+            if pending_rev.journal_account is not None:
+                _write_reverse_queue(
+                    farm.lanes[pending_rev.journal_account], pending_rev, clear=True
+                )
+            pending_reverses.pop(sym, None)
+            return True, "IBKR_NATIVE_ORDER_SUBMITTED"
     rev_conf_risk_pct: Decimal | None = None
     rev_conf_notional_pct: Decimal | None = None
     rev_quality_tier: str | None = None
@@ -15289,6 +15723,51 @@ def evaluate_live_mtf_early_second_signals(
     return out
 
 
+_ACTIVE_PAPER_WRITER_LOCK: contextvars.ContextVar[PaperFarmWriterLock | None] = (
+    contextvars.ContextVar("_ACTIVE_PAPER_WRITER_LOCK", default=None)
+)
+
+
+def _with_paper_farm_writer_lock(fn: Callable[..., None]) -> Callable[..., None]:
+    @functools.wraps(fn)
+    def _wrapped(
+        manifest_dir: Path,
+        *,
+        stop: threading.Event | None = None,
+        venue_profile: str | None = None,
+        shared_dir: Path | None = None,
+        valkey_publisher: ValkeyExecutionPublisher | None = None,
+    ) -> None:
+        if _supervises_live_venue(venue_profile):
+            fn(
+                manifest_dir,
+                stop=stop,
+                venue_profile=venue_profile,
+                shared_dir=shared_dir,
+                valkey_publisher=valkey_publisher,
+            )
+            return
+        if shared_dir is not None:
+            raise ValueError("shared_dir applies to the live venue only")
+        verify_paper_environment()
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        with PaperFarmWriterLock(manifest_dir) as writer_lock:
+            token = _ACTIVE_PAPER_WRITER_LOCK.set(writer_lock)
+            try:
+                fn(
+                    manifest_dir,
+                    stop=stop,
+                    venue_profile=venue_profile,
+                    shared_dir=shared_dir,
+                    valkey_publisher=valkey_publisher,
+                )
+            finally:
+                _ACTIVE_PAPER_WRITER_LOCK.reset(token)
+
+    return _wrapped
+
+
+@_with_paper_farm_writer_lock
 def run_execution(
     manifest_dir: Path,
     *,
@@ -15304,6 +15783,7 @@ def run_execution(
     its status, ledger, log and locks live under ``manifest_dir``, while the scanner manifest and
     the TCA evidence are read from ``shared_dir`` (the paper farm's directory), never written.
     """
+    writer_lock = _ACTIVE_PAPER_WRITER_LOCK.get()
     farm: PaperFarmCoordinator
     streams: dict[DataFeed, Any]
     is_live = _supervises_live_venue(venue_profile)
@@ -15345,6 +15825,9 @@ def run_execution(
         farm = PaperFarmCoordinator(manifest_dir)
         if farm.environment != "PAPER":
             raise PermissionError("Refused non-paper coordinator on the paper supervision path")
+        farm._writer_lock = writer_lock
+        if farm.ibkr.submitter is None:
+            farm.ibkr.auto_attach_native_submitter()
         evidence_dir = manifest_dir
     scan_path = evidence_dir / "live_whole_market_movers_manifest.json"
     cal_path = evidence_dir / "historical_extreme_mover_calibration_manifest.json"
@@ -15362,7 +15845,10 @@ def run_execution(
     mtf_watch_wildcard = {"enabled": False}
     guards: dict[str, Guard] = {}
     candidates: dict[str, tuple[AlpacaPaperLane, dict[str, Any], risk.Side, str]] = {}
+    ibkr_candidates: dict[str, tuple[PaperLaneEntryPlan, dict[str, Any], risk.Side, str]] = {}
     paper_candidates: dict[str, PaperLaneEntryPlan] = {}
+    tick_admission_skips: dict[str, int] = {}
+    tca_calibration_block_reason: str | None = None
     pending_reverses: dict[str, PendingReverseCandidate] = {}
     reentry_cooldowns: dict[str, RapidReentryCooldown] = {}
     attempts: set[str] = set()
@@ -15554,9 +16040,21 @@ def run_execution(
             for ledger in (manifest_dir / _duckdb_filename(acct) for acct in farm.required_accounts)
         )
 
+    def _record_tick_skip(reason: str) -> None:
+        tick_admission_skips[reason] = tick_admission_skips.get(reason, 0) + 1
+
     def _calibration_allows_entry() -> bool:
+        nonlocal tca_calibration_block_reason
         if is_live:
-            return cost_calibration_allows_entry(evidence_dir, environment="LIVE")
+            ok_live, live_rsn = evaluate_cost_calibration_detail(evidence_dir, environment="LIVE")
+            tca_calibration_block_reason = None if ok_live else live_rsn
+            return ok_live
+        ok_paper, rsn = evaluate_cost_calibration_detail(manifest_dir, environment="PAPER")
+        if not ok_paper and rsn == "MANIFEST_MISSING_WITH_PAPER_FILLS":
+            refreshed = refresh_paper_tca_calibration_manifest(manifest_dir)
+            if refreshed is not None:
+                ok_paper, rsn = evaluate_cost_calibration_detail(manifest_dir, environment="PAPER")
+        tca_calibration_block_reason = None if ok_paper else rsn
         return _cost_calibration_allows_runtime_entry(manifest_dir, environment="PAPER")
 
     perf_manifest_path = manifest_dir / "paper_farm_live_performance_manifest.json"
@@ -16165,7 +16663,12 @@ def run_execution(
                     "paper_lane_assignments": {
                         "candidates": {
                             s: plan.model_dump(mode="json")
-                            | {"plan_only": plan.account == IBKR_PAPER_ACCOUNT}
+                            | {
+                                "plan_only": (
+                                    plan.account == IBKR_PAPER_ACCOUNT
+                                    and not farm.ibkr.is_submitter_ready()
+                                )
+                            }
                             for s, plan in sorted(paper_candidates.items())
                             if s not in guards
                         },
@@ -16176,6 +16679,11 @@ def run_execution(
                 }
                 if not is_live
                 else {}
+            ),
+            "tca_calibration_block_reason": tca_calibration_block_reason,
+            "tick_admission_skips": dict(sorted(tick_admission_skips.items())),
+            "external_farm_active_blocks_total": sum(
+                int(ln.counters.get("external_farm_active_blocks", 0)) for ln in farm.lanes.values()
             ),
             "active_positions": active_positions,
             "active_positions_count": len(active_positions),
@@ -16308,6 +16816,7 @@ def run_execution(
         """
         nonlocal reconcile_first_failure_mono
         candidates.clear()
+        ibkr_candidates.clear()
         paper_candidates.clear()
         entry_holds.clear()
         hold_reason_detail.clear()
@@ -16378,6 +16887,7 @@ def run_execution(
                 cur_sess = current_session()
                 _reconcile_live_guards(now, cur_sess)
             candidates.clear()
+            ibkr_candidates.clear()
             paper_candidates.clear()
             entry_holds.clear()
             hold_reason_detail.clear()
@@ -16414,6 +16924,7 @@ def run_execution(
         nonlocal disarmed_false_alarms_total
         session = current_session()
         candidates.clear()
+        ibkr_candidates.clear()
         paper_candidates.clear()
         entry_holds.clear()
         hold_reason_detail.clear()
@@ -16479,8 +16990,13 @@ def run_execution(
             report("TCA_RECALIBRATION_REQUIRED")
             return
         open_sides_refresh = _collect_open_symbol_sides(farm, guards=guards)
+        if not is_live and farm.ibkr.submitter is None and farm.ibkr.is_gateway_ready(now_utc=now):
+            farm.ibkr.auto_attach_native_submitter()
         ibkr_ready = (
-            not is_live and session == "OVERNIGHT" and farm.ibkr.is_gateway_ready(now_utc=now)
+            not is_live
+            and session in ("OVERNIGHT", "EARLY")
+            and farm.ibkr.is_gateway_ready(now_utc=now)
+            and (session != "EARLY" or farm.ibkr.submitter is not None)
         )
         if not is_live:
             rows = _paper_scanner_rows(
@@ -16527,10 +17043,15 @@ def run_execution(
                     continue
                 m_opp = m_bundle["opportunity"]
                 m_dec = m_bundle["decision"]
+                m_conv_sig = m_bundle["conviction_signal"]
                 paper_conviction = (
-                    m_bundle["conviction_signal"]
-                    if not is_live and is_prewall_paper_only_signal(m_bundle["conviction_signal"])
-                    else None
+                    m_conv_sig if not is_live and is_prewall_paper_only_signal(m_conv_sig) else None
+                )
+                is_obs_postwall_paper = (
+                    not is_live
+                    and paper_conviction is None
+                    and getattr(m_conv_sig, "paper_only", False) is True
+                    and getattr(m_conv_sig, "live_execution_enabled", True) is False
                 )
                 if cur_r.get("early_second_signal") is None:
                     cur_r["early_second_signal"] = m_sig
@@ -16557,9 +17078,13 @@ def run_execution(
                 if cur_r.get("lossless_trailing_profile") is None:
                     cur_r["lossless_trailing_profile"] = m_bundle["lossless_trailing_profile"]
                 if paper_conviction is not None and cur_r.get("conviction_signal") is None:
-                    # Paper leverage is authorized by pre-wall evidence only. The live buffer
-                    # is post-wall and observational: its conviction signal stays off the row.
+                    # Pre-wall FIT calibration signal (<= 2026-10-15) only.
                     cur_r["conviction_signal"] = paper_conviction
+                elif is_obs_postwall_paper:
+                    # Post-wall live paper MTF signal: tagged observational & excluded from FIT.
+                    cur_r.setdefault("observational_postwall_conviction_signal", m_conv_sig)
+                    cur_r["observational_postwall_paper"] = True
+                    cur_r["excluded_from_fit"] = True
                 rows[m_sym] = cur_r
         adverse_watch_map = _get_adverse_watch_map()
         adverse_watch_symbols.clear()
@@ -16845,18 +17370,42 @@ def run_execution(
                 if sym in paper_candidates:
                     continue
                 paper_candidates[sym] = plan
-                # :4002 is a plan adapter, not a submit/ack stream. Never submit its
-                # order on an Alpaca lane or manufacture an active broker guard for it.
+                # Route IBKR :4002 candidates strictly to the native IBKR submitter (never Alpaca).
                 if plan.account == IBKR_PAPER_ACCOUNT:
-                    _append_rotation(
-                        row,
-                        tgt_sym=sym,
-                        tgt_side=side,
-                        tgt_acct=plan.account,
-                        tgt_lane=plan.lane_id,
-                        reason="IBKR_PAPER_PLAN_ONLY",
-                        actionable=False,
-                    )
+                    if not is_live and farm.ibkr.is_submitter_ready(now_utc=now):
+                        ibkr_target = target | {
+                            "_source_row": row,
+                            "_macro_regime": macro_regime,
+                            "_adverse_selection_watch": (
+                                row_adverse_watch or sym in adverse_watch_symbols
+                            ),
+                            "_mtf_sync_doc": mtf_sync_doc,
+                            "_decisive_decision": decisive_row,
+                        }
+                        ibkr_candidates.setdefault(sym, (plan, ibkr_target, side, origin))
+                        _append_rotation(
+                            row,
+                            tgt_sym=sym,
+                            tgt_side=side,
+                            tgt_acct=plan.account,
+                            tgt_lane=plan.lane_id,
+                            reason="NONE",
+                            actionable=True,
+                        )
+                    else:
+                        ibkr_hold = (
+                            farm.ibkr.submitter_block_reason(now_utc=now)
+                            or "IBKR_SUBMITTER_UNARMED"
+                        )
+                        _append_rotation(
+                            row,
+                            tgt_sym=sym,
+                            tgt_side=side,
+                            tgt_acct=plan.account,
+                            tgt_lane=plan.lane_id,
+                            reason=ibkr_hold,
+                            actionable=False,
+                        )
                     continue
                 lane = farm.lanes[plan.account]
                 rot_fb_gate = evaluate_symbol_feedback_gate(
@@ -17136,9 +17685,13 @@ def run_execution(
             <= (datetime.now(UTC) - trade.timestamp).total_seconds()
             <= ENTRY_PRINT_MAX_AGE_SECS
         ):
+            if sym in candidates or sym in ibkr_candidates:
+                _record_tick_skip("STALE_ENTRY_PRINT")
             return
         last_feed_trade[feed] = max(trade.timestamp, last_feed_trade.get(feed, trade.timestamp))
         if entry_hold["held"] or clock_state["entries_blocked"]:
+            if sym in candidates or sym in ibkr_candidates:
+                _record_tick_skip("ENTRY_HOLD_OR_CLOCK_BLOCKED")
             return
         if sym in pending_reverses:
             dispatched, _rev_reason = admit_pending_reverse_on_tick(
@@ -17156,7 +17709,88 @@ def run_execution(
             if dispatched:
                 report("ORDER_ACKNOWLEDGED")
             return
-        if sym not in candidates or sym in attempts:
+        if not is_live and sym in ibkr_candidates:
+            if sym in attempts:
+                _record_tick_skip("ALREADY_ATTEMPTED_GENERATION")
+                return
+            ibkr_plan, ibkr_row, ibkr_side, ibkr_origin = ibkr_candidates[sym]
+            now = datetime.now(UTC)
+            if (
+                not ibkr_row.get("bar_close_utc")
+                or not 0
+                <= (now - datetime.fromisoformat(ibkr_row["bar_close_utc"])).total_seconds()
+                < 60
+            ):
+                _record_tick_skip("BAR_CLOSE_STALE_OR_MISSING")
+                return
+            if (
+                session != ibkr_row["session"]
+                or not 0 <= (now - trade.timestamp).total_seconds() <= 5
+            ):
+                _record_tick_skip("SESSION_MISMATCH_OR_TRADE_STALE")
+                return
+            if sym in farm.symbol_lock.snapshot():
+                _record_tick_skip("SYMBOL_LOCKED")
+                return
+            if (
+                find_opposing_inverse_pair_conflict(
+                    sym, ibkr_side, _collect_open_symbol_sides(farm, guards=guards)
+                )
+                is not None
+            ):
+                _record_tick_skip("OPPOSING_INVERSE_PAIR_CONFLICT")
+                return
+            ext_active_ibkr, ext_owner_ibkr = _has_live_external_farm_owner(farm, now)
+            if ext_active_ibkr:
+                owner_acct = str((ext_owner_ibkr or {}).get("account") or "")
+                if owner_acct in farm.lanes:
+                    farm.lanes[owner_acct].counters["external_farm_active_blocks"] = (
+                        farm.lanes[owner_acct].counters.get("external_farm_active_blocks", 0) + 1
+                    )
+                _record_tick_skip(
+                    EXTERNAL_FARM_WRITER_LOCK_HELD
+                    if (ext_owner_ibkr or {}).get("reason") == EXTERNAL_FARM_WRITER_LOCK_HELD
+                    else "EXTERNAL_FARM_ACTIVE"
+                )
+                return
+            quote = data.get_stock_latest_quote(
+                StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
+            )[sym]
+            bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
+            if (
+                not 0 < bid <= ask
+                or not 0 <= (datetime.now(UTC) - quote.timestamp).total_seconds() <= 5
+                or not quote_microstructure_allows_entry(bid, ask, session)
+            ):
+                _record_tick_skip("QUOTE_MICROSTRUCTURE_OR_STALE")
+                return
+            attempts.add(sym)
+            ibkr_cid = (
+                "noesis-ibkr-"
+                + hashlib.sha256(
+                    f"{sym}:{ibkr_row['bar_close_utc']}:{ibkr_side}".encode()
+                ).hexdigest()[:24]
+            )
+            ibkr_res = farm.ibkr.submit_guarded_entry(
+                symbol=sym,
+                side=ibkr_side,
+                ref_price=ask if ibkr_side == "LONG" else bid,
+                natr_pct=Decimal(str(ibkr_row.get("natr_pct") or ibkr_plan.natr_pct)),
+                session=session,
+                origin=ibkr_origin,
+                entry_plan=ibkr_plan,
+                client_order_id=ibkr_cid,
+                now_utc=now,
+            )
+            if ibkr_res.get("admitted") is True:
+                report("ORDER_ACKNOWLEDGED")
+            else:
+                _record_tick_skip(str(ibkr_res.get("reason") or "IBKR_SUBMIT_REFUSED"))
+            return
+        if sym not in candidates:
+            return
+        if sym in attempts:
+            _record_tick_skip("ALREADY_ATTEMPTED_GENERATION")
             return
         lane, row, side, origin = candidates[sym]
         now = datetime.now(UTC)
@@ -17164,10 +17798,13 @@ def run_execution(
             not row.get("bar_close_utc")
             or not 0 <= (now - datetime.fromisoformat(row["bar_close_utc"])).total_seconds() < 60
         ):
+            _record_tick_skip("BAR_CLOSE_STALE_OR_MISSING")
             return
         if session != row["session"] or not 0 <= (now - trade.timestamp).total_seconds() <= 5:
+            _record_tick_skip("SESSION_MISMATCH_OR_TRADE_STALE")
             return
         if sym in farm.symbol_lock.snapshot():
+            _record_tick_skip("SYMBOL_LOCKED")
             return
         if (
             find_opposing_inverse_pair_conflict(
@@ -17175,6 +17812,7 @@ def run_execution(
             )
             is not None
         ):
+            _record_tick_skip("OPPOSING_INVERSE_PAIR_CONFLICT")
             return
         sym_cooldown = reentry_cooldowns.get(sym)
         reentry_ok, reentry_reason = is_rapid_reentry_ready_for_lane(
@@ -17184,6 +17822,7 @@ def run_execution(
             lane.counters["reentry_cooldown_blocks"] = (
                 lane.counters.get("reentry_cooldown_blocks", 0) + 1
             )
+            _record_tick_skip("REENTRY_COOLDOWN_ACTIVE")
             return
         if not reentry_ok:
             fallback = select_situation_lane(
@@ -17202,25 +17841,36 @@ def run_execution(
                 ibkr_ready=False,
             )
             if fallback is None:
+                _record_tick_skip("REENTRY_LANE_UNAVAILABLE")
                 return
             reentry_ok, reentry_reason = is_rapid_reentry_ready_for_lane(
                 fallback, sym_cooldown, side=side, now_utc=now
             )
             if not reentry_ok:
+                _record_tick_skip("REENTRY_LANE_UNAVAILABLE")
                 return
             lane = fallback
         is_rapid_reentry = reentry_reason == "RAPID_REENTRY_READY"
         attempts.add(sym)
-        for other in farm.lanes.values():
-            if other.status_path.exists():
-                hb = json.loads(other.status_path.read_text("utf-8")).get("heartbeat_utc")
-                if hb and (now - datetime.fromisoformat(hb)).total_seconds() < 120:
-                    return  # The existing external farm has execution ownership.
+        ext_active, ext_owner = _has_live_external_farm_owner(farm, now)
+        if ext_active:
+            owner_acct = str((ext_owner or {}).get("account") or "")
+            if owner_acct in farm.lanes:
+                farm.lanes[owner_acct].counters["external_farm_active_blocks"] = (
+                    farm.lanes[owner_acct].counters.get("external_farm_active_blocks", 0) + 1
+                )
+            _record_tick_skip(
+                EXTERNAL_FARM_WRITER_LOCK_HELD
+                if (ext_owner or {}).get("reason") == EXTERNAL_FARM_WRITER_LOCK_HELD
+                else "EXTERNAL_FARM_ACTIVE"
+            )
+            return  # A distinct live external farm owns execution.
         # Recheck all three account inventories immediately before admission.
         positions = refresh_accounts(farm, now, session, publish=False) or {}
         if (
             not is_live and not set(farm.required_accounts).issubset(positions)
         ) or sym in farm.symbol_lock.snapshot():
+            _record_tick_skip("POSITIONS_INCOMPLETE_OR_LOCKED")
             return
         if (
             find_opposing_inverse_pair_conflict(
@@ -17235,6 +17885,7 @@ def run_execution(
                 sym,
                 side,
             )
+            _record_tick_skip("OPPOSING_INVERSE_PAIR_POST_REFRESH")
             return
         if not lane.breaker.allow_entry():
             fallback = select_situation_lane(
@@ -17249,20 +17900,24 @@ def run_execution(
                 ibkr_ready=False,
             )
             if fallback is None:
+                _record_tick_skip("BREAKER_TRIPPED_NO_FALLBACK")
                 return
             lane = fallback
         broker = lane.trading_client
         if session == "RTH" and not broker.get_clock().is_open:
+            _record_tick_skip("RTH_CLOCK_CLOSED")
             return
         asset = broker.get_asset(sym)
         attrs = asset.attributes or []
         overnight = "overnight_tradable" in attrs and "overnight_halted" not in attrs
         if not asset.tradable or (session == "OVERNIGHT" and not overnight):
+            _record_tick_skip("ASSET_UNTRADABLE_OR_NOT_OVERNIGHT")
             return
         if side == "SHORT" and (
             session == "OVERNIGHT"
             or not lookup_alpaca_paper_borrow([sym], broker)[sym]["easy_to_borrow"]
         ):
+            _record_tick_skip("SHORT_OVERNIGHT_OR_NOT_ETB")
             return
         quote = data.get_stock_latest_quote(
             StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
@@ -17273,6 +17928,7 @@ def run_execution(
             or not 0 <= (datetime.now(UTC) - quote.timestamp).total_seconds() <= 5
             or not quote_microstructure_allows_entry(bid, ask, session)
         ):
+            _record_tick_skip("QUOTE_MICROSTRUCTURE_OR_STALE")
             return
         cid = (
             "noesis-"
@@ -17508,11 +18164,17 @@ def run_execution(
                     row_upd["early_second_signal"] = m_sig
                     if m_opp.symbol == sym and m_opp.side == side:
                         row_upd["opportunity"] = m_opp
+                    m_conv_sig = m_bundle["conviction_signal"]
                     paper_conviction = (
-                        m_bundle["conviction_signal"]
-                        if not is_live
-                        and is_prewall_paper_only_signal(m_bundle["conviction_signal"])
+                        m_conv_sig
+                        if not is_live and is_prewall_paper_only_signal(m_conv_sig)
                         else None
+                    )
+                    is_obs_postwall_paper = (
+                        not is_live
+                        and paper_conviction is None
+                        and getattr(m_conv_sig, "paper_only", False) is True
+                        and getattr(m_conv_sig, "live_execution_enabled", True) is False
                     )
                     if (
                         isinstance(m_dec, conviction.MaxAutoLeverageDecision)
@@ -17526,6 +18188,10 @@ def run_execution(
                     row_upd["lossless_trailing_profile"] = m_bundle["lossless_trailing_profile"]
                     if paper_conviction is not None and row_upd.get("conviction_signal") is None:
                         row_upd["conviction_signal"] = paper_conviction
+                    elif is_obs_postwall_paper:
+                        row_upd.setdefault("observational_postwall_conviction_signal", m_conv_sig)
+                        row_upd["observational_postwall_paper"] = True
+                        row_upd["excluded_from_fit"] = True
                     raw_src_row = row_upd.get("_source_row")
                     if isinstance(raw_src_row, Mapping):
                         src_upd: dict[str, Any] = dict(raw_src_row)
@@ -17541,6 +18207,12 @@ def run_execution(
                             and src_upd.get("conviction_signal") is None
                         ):
                             src_upd["conviction_signal"] = paper_conviction
+                        elif is_obs_postwall_paper:
+                            src_upd.setdefault(
+                                "observational_postwall_conviction_signal", m_conv_sig
+                            )
+                            src_upd["observational_postwall_paper"] = True
+                            src_upd["excluded_from_fit"] = True
                         row_upd["_source_row"] = src_upd
                     row = row_upd
         if not is_live:
@@ -17551,8 +18223,13 @@ def run_execution(
                 <= (datetime.now(UTC) - datetime.fromisoformat(source_bar)).total_seconds()
                 < 60
             ):
+                _record_tick_skip("SOURCE_BAR_STALE_OR_MISSING")
                 return
-            ibkr_ready = session == "OVERNIGHT" and farm.ibkr.is_gateway_ready(now_utc=now)
+            ibkr_ready = (
+                session in ("OVERNIGHT", "EARLY")
+                and farm.ibkr.is_gateway_ready(now_utc=now)
+                and (session != "EARLY" or farm.ibkr.submitter is not None)
+            )
             entry_plan = farm.route_situations(
                 row["_source_row"],
                 {
@@ -18841,6 +19518,7 @@ def run_execution(
                             base_watch
                             | set(guards)
                             | set(candidates)
+                            | set(ibkr_candidates)
                             | set(pending_reverses)
                             | mtf_watch_symbols
                         )
@@ -18857,6 +19535,9 @@ def run_execution(
                     except Exception:
                         LOG.exception("Stream stop failed")
                 report("STOPPED", force=True)
+                if not is_live:
+                    farm.ibkr.close()
+                    farm._writer_lock = None
                 if owned_valkey_pub:
                     valkey_pub.close()
 
