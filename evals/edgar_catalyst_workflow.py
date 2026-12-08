@@ -1,0 +1,638 @@
+"""Persistent Off-Hot-Path Pydantic AI 2.79.0 + DBOS 3.7.0 SEC Catalyst Workflow.
+
+Strictly off the synchronous NautilusTrader v2 / Decimal risk execution hot path:
+- Zero imports of `tier0_sota.engine`, `tier0_sota.risk`, `alpaca`, or `ib_insync`.
+- Local SQLite DBOS 3.7.0 durable execution (`sqlite:///...`) with `retries_allowed=False`
+  on budget preflight and LLM submission steps (`max_retries=0`, `retries=0`).
+- Deterministic `idempotency_digest_sha256` deduplication register prevents double-submission.
+- Enforces Item #111 PIT/holdout seal (`FIT <= 2026-10-01`, Oct 2-15 unconditionally sealed)
+  via `evals.pit_seal` and exact Decimal daily USD budget gating via `evals.decimal_meter`.
+- Emits real OpenTelemetry `gen_ai.*` spans to `http://127.0.0.1:4318/v1/traces` with
+  `x-mlflow-experiment-id` / `x-mlflow-run-id` headers, metrics to `:4318/v1/metrics`,
+  and live MLflow `:5000` run records (fail-closed on `sqlite:`/`file:` URIs).
+- All outputs are frozen Pydantic v2 `CatalystTriageBrief` (`advisory_only=True`,
+  `order_eligible=False`, `broker_eligible=False`, `live_risk_mutation_allowed=False`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import sqlite3
+import tempfile
+import urllib.parse
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Literal
+
+from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
+
+from evals.advisory_contract import (
+    AdvisoryDirective,
+    CatalystTriageBrief,
+    canonical_serialize,
+    canonical_sha256,
+)
+from evals.decimal_meter import (
+    DailyBudgetExceededError,
+    PromptCacheTelemetry,
+    _assert_projected_spend_within_budget,
+    _validate_required_daily_budget_usd,
+    canonicalize_genai_model_label,
+    compute_prompt_cache_telemetry,
+    count_tokens_o200k,
+)
+from evals.pit_seal import (
+    FIT_END_DATE,
+    PreWallViolationError,
+    anonymize_pit_text,
+    assert_no_sealed_holdout_evidence,
+    assert_pit_holdout_seal,
+    derive_issuer_alias,
+)
+from evals.prompt_cache_bank import (
+    DEFAULT_ANTHROPIC_API_BASE,
+    DEFAULT_OPENAI_API_BASE,
+    SecFilingDigest,
+    _build_async_provider_sdk_client,
+    _build_strict_async_sdk_http_client,
+    _resolve_provider_api_key,
+)
+
+DEFAULT_MODEL_ID: str = "claude-opus-5-5"
+DEFAULT_MLFLOW_URI: str = "http://127.0.0.1:5000"
+DEFAULT_OTEL_TRACES_URL: str = "http://127.0.0.1:4318/v1/traces"
+DEFAULT_OTEL_METRICS_URL: str = "http://127.0.0.1:4318/v1/metrics"
+DEFAULT_EXPERIMENT_NAME: str = "noesis-edgar-catalyst-workflow"
+POOL_FLOOR_USD: Decimal = Decimal("25.00")
+
+
+def resolve_live_mlflow_tracking_uri(uri: str | None = None) -> str:
+    """Resolve and validate live HTTP(S) MLflow tracking URI; fail closed on sqlite:/file:."""
+    candidate = (uri if uri is not None else os.environ.get("MLFLOW_TRACKING_URI", "")).strip()
+    if not candidate:
+        candidate = DEFAULT_MLFLOW_URI
+    parsed = urllib.parse.urlsplit(candidate)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(
+            f"Live MLflow tracking URI must be http(s):// (got {candidate!r}); "
+            "sqlite:/file: split-brain URIs are prohibited"
+        )
+    return candidate.rstrip("/")
+
+
+def compute_filing_idempotency_digest(
+    digest: SecFilingDigest,
+    *,
+    provider: Literal["anthropic", "openai"],
+    model: str,
+    allow_postwall_live: bool = False,
+) -> str:
+    """Compute deterministic SHA-256 idempotency key for a filing + model invocation."""
+    pit_date = assert_pit_holdout_seal(digest.filing_date, allow_postwall_live=allow_postwall_live)
+    payload = {
+        "schema": "tier0.edgar-catalyst-idempotency.v1",
+        "filing_id": digest.filing_id,
+        "ticker_alias": derive_issuer_alias(digest.ticker),
+        "form_type": digest.form_type,
+        "pit_date": pit_date.isoformat(),
+        "excerpt_sha256": hashlib.sha256(digest.excerpt_text.encode("utf-8")).hexdigest(),
+        "items": list(digest.items),
+        "provider": provider,
+        "model": model,
+    }
+    return canonical_sha256(payload)
+
+
+class IdempotencyRegister:
+    """Local SQLite idempotency register preventing duplicate paid LLM submissions."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS edgar_catalyst_idempotency (
+                    idempotency_digest_sha256 TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    receipt_json TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def get(self, digest_sha256: str) -> dict[str, Any] | None:
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT status, receipt_json FROM edgar_catalyst_idempotency "
+                "WHERE idempotency_digest_sha256 = ?",
+                (digest_sha256,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"status": str(row[0]), "receipt": json.loads(str(row[1]))}
+
+    def reserve(self, digest_sha256: str, metadata: Mapping[str, Any]) -> bool:
+        """Atomically reserve digest; return False if already reserved or completed."""
+        now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO edgar_catalyst_idempotency
+                (idempotency_digest_sha256, status, receipt_json, updated_at_utc)
+                VALUES (?, 'RESERVED', ?, ?)
+                """,
+                (digest_sha256, canonical_serialize(dict(metadata)), now),
+            )
+            conn.commit()
+            return cur.rowcount == 1
+
+    def mark_completed(self, digest_sha256: str, receipt: Mapping[str, Any]) -> None:
+        now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                UPDATE edgar_catalyst_idempotency
+                SET status = 'COMPLETED', receipt_json = ?, updated_at_utc = ?
+                WHERE idempotency_digest_sha256 = ?
+                """,
+                (canonical_serialize(dict(receipt)), now, digest_sha256),
+            )
+            conn.commit()
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowRunConfig:
+    """Configuration for a single persistent off-hot-path SEC catalyst triage run."""
+
+    daily_budget_usd: Decimal | None
+    provider: Literal["anthropic", "openai"] = "anthropic"
+    model: str = DEFAULT_MODEL_ID
+    prior_daily_spend_usd: Decimal = Decimal("0")
+    pool_remaining_above_floor_usd: Decimal | None = None
+    max_output_tokens: int = 1024
+    timeout_seconds: float = 60.0
+    allow_postwall_live: bool = False
+    state_dir: Path | None = None
+    mlflow_tracking_uri: str | None = None
+    experiment_name: str = DEFAULT_EXPERIMENT_NAME
+    otel_traces_url: str = DEFAULT_OTEL_TRACES_URL
+    otel_metrics_url: str = DEFAULT_OTEL_METRICS_URL
+    emit_live_telemetry: bool = False
+    out_receipt_path: Path | None = None
+
+
+def _preflight_validate(
+    digest: SecFilingDigest,
+    config: WorkflowRunConfig,
+) -> dict[str, Any]:
+    """Fail-closed PIT/holdout, daily budget, and pool floor preflight check."""
+    resolved_budget = _validate_required_daily_budget_usd(config.daily_budget_usd)
+    pit_date = assert_pit_holdout_seal(
+        digest.filing_date, allow_postwall_live=config.allow_postwall_live
+    )
+    assert_no_sealed_holdout_evidence(
+        {
+            "filing_id": digest.filing_id,
+            "form_type": digest.form_type,
+            "excerpt_text": digest.excerpt_text,
+            "items": digest.items,
+        },
+        allow_postwall_live=config.allow_postwall_live,
+        allow_policy_cutoff_mentions=False,
+        context=f"SecFilingDigest[{digest.filing_id}]",
+    )
+    if config.allow_postwall_live:
+        sanitized_text = digest.excerpt_text
+        issuer_alias = derive_issuer_alias(digest.ticker)
+    else:
+        sanitized_text, issuer_alias = anonymize_pit_text(
+            digest.excerpt_text,
+            ticker=digest.ticker,
+            filing_date=pit_date,
+            company_name=digest.company_name,
+            cik=digest.cik,
+        )
+
+    est_input_tokens = max(256, count_tokens_o200k(sanitized_text) + 256)
+    projected_total = _assert_projected_spend_within_budget(
+        provider=config.provider,
+        model=config.model,
+        estimated_input_tokens=est_input_tokens,
+        max_output_tokens=config.max_output_tokens,
+        is_batch=False,
+        daily_budget_usd=resolved_budget,
+        prior_daily_spend_usd=config.prior_daily_spend_usd,
+    )
+    if (
+        config.pool_remaining_above_floor_usd is not None
+        and projected_total - config.prior_daily_spend_usd > config.pool_remaining_above_floor_usd
+    ):
+        raise DailyBudgetExceededError(
+            "Projected call spend breaches remaining headroom above USD 25.00 pool floor"
+        )
+    idem_digest = compute_filing_idempotency_digest(
+        digest,
+        provider=config.provider,
+        model=config.model,
+        allow_postwall_live=config.allow_postwall_live,
+    )
+    return {
+        "pit_date": pit_date.isoformat(),
+        "issuer_alias": issuer_alias,
+        "sanitized_text": sanitized_text,
+        "estimated_input_tokens": est_input_tokens,
+        "projected_daily_spend_usd": str(projected_total),
+        "daily_budget_usd": str(resolved_budget),
+        "idempotency_digest_sha256": idem_digest,
+    }
+
+
+def _build_live_pydantic_ai_model(config: WorkflowRunConfig, api_key: str | None = None) -> Any:
+    """Build strict Pydantic AI 2.79.0 model over httpx2 + official SDK with max_retries=0."""
+    http_client = _build_strict_async_sdk_http_client(config.timeout_seconds)
+    if config.provider == "anthropic":
+        anthropic_model_cls = importlib.import_module("pydantic_ai.models.anthropic").AnthropicModel
+        anthropic_provider_cls = importlib.import_module(
+            "pydantic_ai.providers.anthropic"
+        ).AnthropicProvider
+
+        key = _resolve_provider_api_key(explicit_key=api_key, env_var="ANTHROPIC_API_KEY")
+        sdk_client = _build_async_provider_sdk_client(
+            "anthropic",
+            base_url=DEFAULT_ANTHROPIC_API_BASE,
+            api_key=key,
+            timeout=config.timeout_seconds,
+            http_client=http_client,
+        )
+        return anthropic_model_cls(
+            config.model, provider=anthropic_provider_cls(anthropic_client=sdk_client)
+        )
+
+    openai_model_cls = importlib.import_module("pydantic_ai.models.openai").OpenAIChatModel
+    openai_provider_cls = importlib.import_module("pydantic_ai.providers.openai").OpenAIProvider
+
+    key = _resolve_provider_api_key(explicit_key=api_key, env_var="OPENAI_API_KEY")
+    sdk_client = _build_async_provider_sdk_client(
+        "openai",
+        base_url=DEFAULT_OPENAI_API_BASE,
+        api_key=key,
+        timeout=config.timeout_seconds,
+        http_client=http_client,
+    )
+    return openai_model_cls(config.model, provider=openai_provider_cls(openai_client=sdk_client))
+
+
+def _emit_otel_and_mlflow(
+    *,
+    config: WorkflowRunConfig,
+    telemetry: PromptCacheTelemetry,
+    idem_digest: str,
+    brief: CatalystTriageBrief,
+    span_exporter: SpanExporter | None = None,
+    mlflow_logger: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Emit OTLP gen_ai.* span/metrics and log live MLflow :5000 run when enabled."""
+    mlflow_uri = resolve_live_mlflow_tracking_uri(config.mlflow_tracking_uri)
+    exp_id = "offline"
+    run_id = "offline"
+
+    if mlflow_logger is not None:
+        exp_id, run_id = mlflow_logger(
+            {
+                "mlflow_uri": mlflow_uri,
+                "experiment_name": config.experiment_name,
+                "idempotency_digest_sha256": idem_digest,
+                "telemetry": telemetry.to_dict(),
+                "brief": brief.model_dump(mode="json"),
+            }
+        )
+        if not exp_id or not run_id:
+            raise ValueError("MLflow logger returned empty experiment_id or run_id")
+    elif config.emit_live_telemetry:
+        import mlflow
+
+        mlflow.set_tracking_uri(mlflow_uri)
+        exp = mlflow.get_experiment_by_name(config.experiment_name)
+        exp_id = (
+            str(exp.experiment_id)
+            if exp is not None
+            else str(mlflow.create_experiment(config.experiment_name))
+        )
+        with mlflow.start_run(
+            experiment_id=exp_id, run_name=f"edgar-catalyst-{idem_digest[:12]}"
+        ) as run:
+            run_id = str(run.info.run_id)
+            if not run_id:
+                raise ValueError("Live MLflow run_id must be non-null")
+            mlflow.log_params(
+                {
+                    "provider": config.provider,
+                    "model": config.model,
+                    "idempotency_digest_sha256": idem_digest,
+                    "triage_verdict": brief.triage_verdict,
+                    "advisory_action": brief.advisory.action,
+                    "order_eligible": str(brief.advisory.order_eligible),
+                }
+            )
+            mlflow.log_metrics(
+                {
+                    "input_tokens": float(telemetry.total_input_tokens or 0),
+                    "output_tokens": float(telemetry.output_tokens or 0),
+                    "estimated_total_cost_usd": float(telemetry.estimated_total_cost_usd or 0),
+                }
+            )
+
+    _, canonical_model = canonicalize_genai_model_label(
+        config.model, provider=config.provider, allow_other_fallback=True
+    )
+    resource = Resource.create({"service.name": "noesis-edgar-catalyst-workflow"})
+    tp = TracerProvider(resource=resource)
+    exporter_to_use = span_exporter
+    if exporter_to_use is None and config.emit_live_telemetry:
+        exporter_to_use = OTLPSpanExporter(
+            endpoint=config.otel_traces_url,
+            headers={"x-mlflow-experiment-id": exp_id, "x-mlflow-run-id": run_id},
+            timeout=10,
+        )
+    if exporter_to_use is not None:
+        tp.add_span_processor(SimpleSpanProcessor(exporter_to_use))
+
+    tracer = tp.get_tracer("noesis.edgar_catalyst_workflow", "1.0.0")
+    with tracer.start_as_current_span("gen_ai.pydantic_ai.dbos.edgar_catalyst") as span:
+        span.set_attribute("gen_ai.system", config.provider)
+        span.set_attribute("gen_ai.request.model", canonical_model)
+        span.set_attribute("gen_ai.usage.input_tokens", int(telemetry.total_input_tokens or 0))
+        span.set_attribute("gen_ai.usage.output_tokens", int(telemetry.output_tokens or 0))
+        span.set_attribute(
+            "gen_ai.usage.cache_read_input_tokens", int(telemetry.cache_read_input_tokens or 0)
+        )
+        span.set_attribute(
+            "gen_ai.usage.cache_creation_input_tokens",
+            int(telemetry.cache_creation_input_tokens or 0),
+        )
+        span.set_attribute("gen_ai.cost.usd", float(telemetry.estimated_total_cost_usd or 0))
+        span.set_attribute("noesis.idempotency_digest_sha256", idem_digest)
+        span.set_attribute("noesis.advisory_only", True)
+        span.set_attribute("noesis.order_eligible", False)
+        trace_id_hex = format(span.get_span_context().trace_id, "032x")
+    tp.force_flush(5000)
+    tp.shutdown()
+
+    if config.emit_live_telemetry:
+        m_exp = OTLPMetricExporter(endpoint=config.otel_metrics_url, timeout=10)
+        mp = MeterProvider(
+            resource=resource,
+            metric_readers=[PeriodicExportingMetricReader(m_exp, export_interval_millis=60000)],
+        )
+        meter = mp.get_meter("noesis.edgar_catalyst_workflow", "1.0.0")
+        tok_counter = meter.create_counter("gen_ai_client_token_usage")
+        tok_counter.add(
+            int(telemetry.total_input_tokens or 0),
+            {
+                "gen_ai.system": config.provider,
+                "gen_ai.token.type": "input",
+                "gen_ai.request.model": canonical_model,
+            },
+        )
+        tok_counter.add(
+            int(telemetry.output_tokens or 0),
+            {
+                "gen_ai.system": config.provider,
+                "gen_ai.token.type": "output",
+                "gen_ai.request.model": canonical_model,
+            },
+        )
+        mp.force_flush(5000)
+        mp.shutdown()
+
+    return {
+        "mlflow_tracking_uri": mlflow_uri,
+        "experiment_id": exp_id,
+        "run_id": run_id,
+        "otel_trace_id_hex": trace_id_hex,
+        "otel_traces_url": config.otel_traces_url,
+        "otel_metrics_url": config.otel_metrics_url,
+    }
+
+
+def _write_atomic_readonly_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(dict(payload), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o444)
+    os.replace(tmp, path)
+
+
+def run_edgar_catalyst_workflow(
+    digest: SecFilingDigest,
+    config: WorkflowRunConfig,
+    *,
+    model_override: Any = None,
+    api_key: str | None = None,
+    span_exporter: SpanExporter | None = None,
+    mlflow_logger: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
+    use_dbos: bool = True,
+) -> dict[str, Any]:
+    """Execute durable Pydantic AI 2.79.0 + DBOS 3.7.0 SEC catalyst triage workflow."""
+    # Fail-closed validation BEFORE opening DBOS or touching any state.
+    resolve_live_mlflow_tracking_uri(config.mlflow_tracking_uri)
+    preflight = _preflight_validate(digest, config)
+    idem_digest = str(preflight["idempotency_digest_sha256"])
+
+    if config.state_dir is None:
+        temp_dir_ctx: tempfile.TemporaryDirectory[str] | None = tempfile.TemporaryDirectory(
+            prefix="noesis_dbos_"
+        )
+        state_root = Path(temp_dir_ctx.name)
+    else:
+        temp_dir_ctx = None
+        state_root = Path(config.state_dir)
+    state_root.mkdir(parents=True, exist_ok=True)
+    register = IdempotencyRegister(state_root / "idempotency_register.sqlite")
+
+    try:
+        existing = register.get(idem_digest)
+        if existing is not None:
+            if existing["status"] == "COMPLETED":
+                cached = dict(existing["receipt"])
+                cached["deduplicated"] = True
+                return cached
+            raise RuntimeError(
+                f"Idempotency reservation already active for {idem_digest}; "
+                "reconcile provider history before retrying (zero double-submit policy)"
+            )
+
+        def _execute_steps() -> dict[str, Any]:
+            agent_cls = importlib.import_module("pydantic_ai").Agent
+
+            def _preflight_step() -> dict[str, Any]:
+                if not register.reserve(
+                    idem_digest,
+                    {
+                        "filing_id": digest.filing_id,
+                        "provider": config.provider,
+                        "model": config.model,
+                    },
+                ):
+                    raise RuntimeError(f"Concurrent idempotency collision for {idem_digest}")
+                return preflight
+
+            def _submit_step(pf: dict[str, Any]) -> dict[str, Any]:
+                resolved_model = (
+                    model_override
+                    if model_override is not None
+                    else _build_live_pydantic_ai_model(config, api_key=api_key)
+                )
+                agent: Any = agent_cls(
+                    model=resolved_model,
+                    output_type=CatalystTriageBrief,
+                    retries=0,
+                    system_prompt=(
+                        "You are an off-hot-path SEC catalyst & dilution triage verifier. "
+                        f"FIT wall <= {FIT_END_DATE.isoformat()}. "
+                        "Always emit advisory_only=true, order_eligible=false, "
+                        "broker_eligible=false, live_risk_mutation_allowed=false."
+                    ),
+                )
+                prompt = (
+                    f"Filing ID: {digest.filing_id}\n"
+                    f"Issuer Alias: {pf['issuer_alias']}\n"
+                    f"Form: {digest.form_type}\n"
+                    f"PIT Date: {pf['pit_date']}\n"
+                    f"Excerpt:\n{pf['sanitized_text']}"
+                )
+                result = agent.run_sync(
+                    prompt,
+                    model_settings={"max_tokens": config.max_output_tokens, "temperature": 0.0},
+                )
+                brief = result.output
+                if not isinstance(brief, CatalystTriageBrief):
+                    brief = CatalystTriageBrief.model_validate(brief)
+                usage_obj = result.usage
+                in_tok = int(getattr(usage_obj, "input_tokens", 0) or 0)
+                out_tok = int(getattr(usage_obj, "output_tokens", 0) or 0)
+                usage_dict: dict[str, Any] = (
+                    {
+                        "input_tokens": in_tok,
+                        "output_tokens": out_tok,
+                        "cache_read_input_tokens": int(
+                            getattr(usage_obj, "cache_read_tokens", 0) or 0
+                        ),
+                        "cache_creation_input_tokens": int(
+                            getattr(usage_obj, "cache_write_tokens", 0) or 0
+                        ),
+                    }
+                    if config.provider == "anthropic"
+                    else {"input_tokens": in_tok, "output_tokens": out_tok}
+                )
+                return {
+                    "brief": brief.model_dump(mode="json"),
+                    "usage": usage_dict,
+                }
+
+            def _emit_step(sub: dict[str, Any]) -> dict[str, Any]:
+                brief = CatalystTriageBrief.model_validate(sub["brief"])
+                telemetry = compute_prompt_cache_telemetry(
+                    sub["usage"],
+                    provider=config.provider,
+                    model=config.model,
+                    is_batch=False,
+                    cache_ttl="1h" if config.provider == "anthropic" else "24h",
+                    daily_budget_usd=config.daily_budget_usd,
+                    prior_daily_spend_usd=config.prior_daily_spend_usd,
+                )
+                obs = _emit_otel_and_mlflow(
+                    config=config,
+                    telemetry=telemetry,
+                    idem_digest=idem_digest,
+                    brief=brief,
+                    span_exporter=span_exporter,
+                    mlflow_logger=mlflow_logger,
+                )
+                receipt = {
+                    "schema_version": "tier0.edgar-catalyst-workflow.v1",
+                    "status": "OK",
+                    "deduplicated": False,
+                    "idempotency_digest_sha256": idem_digest,
+                    "advisory_only": brief.advisory.advisory_only,
+                    "order_eligible": brief.advisory.order_eligible,
+                    "brief": brief.model_dump(mode="json"),
+                    "telemetry": telemetry.to_dict(),
+                    "observability": obs,
+                }
+                register.mark_completed(idem_digest, receipt)
+                if config.out_receipt_path is not None:
+                    _write_atomic_readonly_json(config.out_receipt_path, receipt)
+                return receipt
+
+            if not use_dbos:
+                pf_res = _preflight_step()
+                sub_res = _submit_step(pf_res)
+                return _emit_step(sub_res)
+
+            dbos_cls = importlib.import_module("dbos").DBOS
+
+            dbos_sqlite = (state_root / "dbos_edgar_catalyst.sqlite").resolve()
+            dbos_cfg: Any = {
+                "name": "noesis_edgar_catalyst_workflow",
+                "system_database_url": f"sqlite:///{dbos_sqlite}",
+            }
+            with suppress(Exception):
+                dbos_cls.destroy()
+            dbos_cls(config=dbos_cfg)
+            dbos_cls.launch()
+            try:
+                preflight_dbos = dbos_cls.step(retries_allowed=False)(_preflight_step)
+                submit_dbos = dbos_cls.step(retries_allowed=False)(_submit_step)
+                emit_dbos = dbos_cls.step(retries_allowed=False)(_emit_step)
+
+                @dbos_cls.workflow()
+                def _edgar_catalyst_wf() -> dict[str, Any]:
+                    pf_out = preflight_dbos()
+                    sub_out = submit_dbos(pf_out)
+                    return emit_dbos(sub_out)
+
+                return _edgar_catalyst_wf()
+            finally:
+                with suppress(Exception):
+                    dbos_cls.destroy()
+
+        return _execute_steps()
+    finally:
+        if temp_dir_ctx is not None:
+            temp_dir_ctx.cleanup()
+
+
+__all__ = [
+    "AdvisoryDirective",
+    "CatalystTriageBrief",
+    "DEFAULT_EXPERIMENT_NAME",
+    "DEFAULT_MLFLOW_URI",
+    "DEFAULT_MODEL_ID",
+    "DEFAULT_OTEL_METRICS_URL",
+    "DEFAULT_OTEL_TRACES_URL",
+    "DailyBudgetExceededError",
+    "IdempotencyRegister",
+    "POOL_FLOOR_USD",
+    "PreWallViolationError",
+    "WorkflowRunConfig",
+    "compute_filing_idempotency_digest",
+    "resolve_live_mlflow_tracking_uri",
+    "run_edgar_catalyst_workflow",
+]
