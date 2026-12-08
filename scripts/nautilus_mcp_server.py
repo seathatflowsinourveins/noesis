@@ -174,7 +174,9 @@ def resolve_alpaca_paper_venue_profile(*args: Any, **kwargs: Any) -> tuple[str, 
 
 _NY_TZ = ZoneInfo("America/New_York")
 _DEFAULT_LAKE_ROOT = (
-    Path("Z:/sota-data/prewall-lake") if os.name == "nt" else Path("/mnt/z/sota-data/prewall-lake")
+    Path("Z:/sota-data/prewall-lake")
+    if os.name == "nt"
+    else Path.home() / "sota-data" / "prewall-lake"
 )
 _DEFAULT_PERF_PATH = DEFAULT_MANIFEST_DIR / "paper_farm_live_performance_manifest.json"
 _FALLBACK_PERF_PATH = DEFAULT_MANIFEST_DIR / "live_performance_manifest.json"
@@ -416,7 +418,8 @@ _ALLOWED_TV_ECOSYSTEM_FILENAMES = frozenset(
 
 def _resolve_data_root() -> Path:
     env_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
-    return Path(env_root or ("Z:/sota-data" if os.name == "nt" else "/mnt/z/sota-data"))
+    default_root = Path("Z:/sota-data") if os.name == "nt" else (Path.home() / "sota-data")
+    return Path(env_root) if env_root else default_root
 
 
 def _allowed_manifest_roots() -> tuple[Path, ...]:
