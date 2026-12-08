@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Read-only verification doctor for Noesis WSL2 dual-machine remote & Orca readiness (ADR-0034).
+# Read-only verification doctor for Noesis WSL2 dual-machine remote & Orca readiness (ADR-0034, Item 701).
 # Checks (11/11):
-#   1. WSL2 sshd bound strictly to 127.0.0.1:2222 / [::1]:2222 (zero non-loopback listeners)
+#   1. WSL2 sshd/ssh.socket bound strictly to 127.0.0.1:12222 / [::1]:12222 (zero non-loopback listeners; Tailscale TCP :2222 -> 127.0.0.1:12222)
 #   2. systemd user lingering (Linger=yes)
-#   3. headless Linux orca-ide serve bound strictly to 127.0.0.1:6768 / [::1]:6768 (refusing /usr/bin/orca)
+#   3. headless Linux orca-ide serve bound strictly to 127.0.0.1:16768 / [::1]:16768 (refusing /usr/bin/orca; Tailscale TCP :6768 -> 127.0.0.1:16768)
 #   4. tmux availability
 #   5. non-interactive login-shell toolchain PATH (uv, mise, just, git, fnox, tmux, claude, codex, opencode, omp, pi, agy)
 #   6. 15/15 baseline loopback portals HTTP 200/302
@@ -46,6 +46,8 @@ done
 TARGET_USER="${NOESIS_REMOTE_USER:-${USER:-$(id -un)}}"
 NOESIS_REPO_ROOT="${NOESIS_REPO_ROOT:-/mnt/z/noesis}"
 NOESIS_ORCA_HOST_ID="${NOESIS_ORCA_HOST_ID:-}"
+WSL_SSH_PORT="${NOESIS_WSL_SSH_PORT:-12222}"
+WSL_ORCA_PORT="${NOESIS_WSL_ORCA_PORT:-16768}"
 FORBIDDEN_LIVE_PORTS=(4001 7496 8798 8796 9223)
 REQUIRED_TOOLS=(uv mise just git fnox tmux claude codex opencode omp pi agy)
 PORTAL_SPECS=(
@@ -141,13 +143,13 @@ print(f"{'true' if has_loop else 'false'}|{'true' if has_nonloop else 'false'}|{
 PY
 }
 
-# 1. WSL2 sshd listening strictly on 127.0.0.1:2222 / [::1]:2222 (zero non-loopback listeners)
-SSHD_PROBE="$(inspect_port_loopback 2222)"
+# 1. WSL2 sshd/ssh.socket listening strictly on 127.0.0.1:12222 / [::1]:12222 (zero non-loopback listeners)
+SSHD_PROBE="$(inspect_port_loopback "$WSL_SSH_PORT")"
 IFS='|' read -r SSHD_LOOPBACK SSHD_NONLOOP SSHD_DETAIL <<<"$SSHD_PROBE"
 if [[ "$SS_OK" == "true" && "$SSHD_LOOPBACK" == "true" && "$SSHD_NONLOOP" == "false" ]]; then
-  record_check "wsl_sshd_loopback_2222" "true" "listening=${SSHD_DETAIL} non_loopback=false"
+  record_check "wsl_sshd_loopback_12222" "true" "listening=${SSHD_DETAIL} non_loopback=false"
 else
-  record_check "wsl_sshd_loopback_2222" "false" "ss_ok=${SS_OK} loopback=${SSHD_LOOPBACK} non_loopback=${SSHD_NONLOOP} detail=${SSHD_DETAIL}"
+  record_check "wsl_sshd_loopback_12222" "false" "ss_ok=${SS_OK} loopback=${SSHD_LOOPBACK} non_loopback=${SSHD_NONLOOP} detail=${SSHD_DETAIL}"
 fi
 
 # 2. systemd user lingering (Linger=yes)
@@ -158,7 +160,7 @@ else
   record_check "systemd_linger" "false" "user=${TARGET_USER} Linger=${LINGER_VAL}"
 fi
 
-# 3. orca-ide serve listening strictly on 127.0.0.1:6768 / [::1]:6768 (zero non-loopback listeners)
+# 3. orca-ide serve listening strictly on 127.0.0.1:16768 / [::1]:16768 (zero non-loopback listeners)
 ORCA_BIN_PATH=""
 if [[ -x "${HOME}/.local/opt/orca-server/bin/orca-ide" ]]; then
   ORCA_BIN_PATH="${HOME}/.local/opt/orca-server/bin/orca-ide"
@@ -171,12 +173,12 @@ ORCA_GNOME_CONFLICT=false
 if [[ -n "$ORCA_BIN_PATH" && "$(readlink -f "$ORCA_BIN_PATH" 2>/dev/null || true)" == "/usr/bin/orca" ]]; then
   ORCA_GNOME_CONFLICT=true
 fi
-ORCA_PROBE="$(inspect_port_loopback 6768)"
+ORCA_PROBE="$(inspect_port_loopback "$WSL_ORCA_PORT")"
 IFS='|' read -r ORCA_LOOPBACK ORCA_NONLOOP ORCA_PORT_DETAIL <<<"$ORCA_PROBE"
 if [[ "$SS_OK" == "true" && "$ORCA_LOOPBACK" == "true" && "$ORCA_NONLOOP" == "false" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
-  record_check "orca_serve_loopback_6768" "true" "listening=${ORCA_PORT_DETAIL} non_loopback=false binary=${ORCA_BIN_PATH:-detected}"
+  record_check "orca_serve_loopback_16768" "true" "listening=${ORCA_PORT_DETAIL} non_loopback=false binary=${ORCA_BIN_PATH:-detected}"
 else
-  record_check "orca_serve_loopback_6768" "false" "ss_ok=${SS_OK} loopback=${ORCA_LOOPBACK} non_loopback=${ORCA_NONLOOP} detail=${ORCA_PORT_DETAIL} binary=${ORCA_BIN_PATH:-missing}"
+  record_check "orca_serve_loopback_16768" "false" "ss_ok=${SS_OK} loopback=${ORCA_LOOPBACK} non_loopback=${ORCA_NONLOOP} detail=${ORCA_PORT_DETAIL} binary=${ORCA_BIN_PATH:-missing}"
 fi
 
 # 4. tmux availability
@@ -208,12 +210,14 @@ ss_ok = sys.argv[1] == "true"
 ss_out = sys.argv[2]
 MANAGED_PORTAL_PORTS = {
     "1420",
+    "2222",
     "2718",
     "3000",
     "3001",
     "4213",
     "4214",
     "5000",
+    "6768",
     "6900",
     "6901",
     "7575",
@@ -227,11 +231,13 @@ MANAGED_PORTAL_PORTS = {
     "9200",
     "9464",
     "11420",
+    "12222",
     "12718",
     "13000",
     "13001",
     "13133",
     "15000",
+    "16768",
     "16900",
     "16905",
     "17575",

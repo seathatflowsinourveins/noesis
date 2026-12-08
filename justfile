@@ -4022,7 +4022,7 @@ open-agy-wsl:
 open-agy-wsl:
     "$HOME/.local/opt/antigravity/antigravity" "$PWD"
 
-# Retired per ADR-0034 (fails closed by default — use native Windows Orca paired to headless WSL orca-serve at 127.0.0.1:6768)
+# Retired per ADR-0034 (fails closed by default — use native Windows Orca paired to headless WSL orca-serve at 127.0.0.1:16768)
 [positional-arguments]
 [script("pwsh", "-NoProfile", "-File")]
 [extension(".ps1")]
@@ -4031,7 +4031,7 @@ open-orca-wsl *args:
     wsl.exe -d Noesis-SOTA --cd $PWD.Path --exec bash -lc 'exec just open-orca-wsl "$@"' bash @args
     exit $LASTEXITCODE
 
-# Retired per ADR-0034 (fails closed by default — use native Windows Orca paired to headless WSL orca-serve at 127.0.0.1:6768)
+# Retired per ADR-0034 (fails closed by default — use native Windows Orca paired to headless WSL orca-serve at 127.0.0.1:16768)
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
@@ -4065,7 +4065,7 @@ open-orca-wsl *args:
     fi
     if [[ "${ORCA_ALLOW_RETIRED_WSLG_GUI:-0}" != "1" ]]; then
       echo "open-orca-wsl FAIL: WSLg orca-wsl-gui ($gui_profile, orca-wsl-gui.service) is retired and masked (ADR-0034; 0.0.0.0:6771 closed)." >&2
-      echo "Use native Windows Orca (v1.4.288) paired to headless WSL orca-serve at 127.0.0.1:6768." >&2
+      echo "Use native Windows Orca (v1.4.288) paired to headless WSL orca-serve at 127.0.0.1:16768." >&2
       echo "For emergency non-serve recovery only, re-run with ORCA_ALLOW_RETIRED_WSLG_GUI=1." >&2
       exit 1
     fi
@@ -4080,7 +4080,7 @@ open-orca-wsl *args:
       exit 1
     fi
     if [[ "$dry_run" -eq 1 ]]; then
-      echo "OPEN_ORCA_WSL_DRY_RUN_OK=1 bin=${orca_gui_bin} profile=${gui_profile} serve=127.0.0.1:6768${gui_args[*]:+ ${gui_args[*]}}"
+      echo "OPEN_ORCA_WSL_DRY_RUN_OK=1 bin=${orca_gui_bin} profile=${gui_profile} serve=127.0.0.1:16768${gui_args[*]:+ ${gui_args[*]}}"
       exit 0
     fi
     if (( ${#gui_args[@]} )) && [[ -z ${DISPLAY:-} ]]; then
