@@ -490,9 +490,10 @@ def test_flatten_first_ordering_never_simultaneous_opposing_legs(tmp_path: Path)
     assert not cooldowns["NVDA"].is_ready(now + timedelta(seconds=29))
     assert cooldowns["NVDA"].is_ready(now + timedelta(seconds=30))
 
-    # 3. Next fresh tick dispatches NVDA SHORT with native OTO stop & increments counter.
+    # 3. Immediate tick within opposite-side cooldown is blocked; fresh tick after 60s dispatches
+    # NVDA SHORT with native OTO stop & increments counter.
     active_guards: dict[str, execution.Guard] = {}
-    ok_rev, reason_rev = execution.admit_pending_reverse_on_tick(
+    ok_early, reason_early = execution.admit_pending_reverse_on_tick(
         farm=farm,
         manifest_dir=tmp_path,
         data=data,
@@ -503,6 +504,22 @@ def test_flatten_first_ordering_never_simultaneous_opposing_legs(tmp_path: Path)
         pending_reverses=pending_reverses,
         reentry_cooldowns=cooldowns,
         now_utc=now,
+    )
+    assert (ok_early, reason_early) == (False, "OPPOSITE_SIDE_COOLDOWN_ACTIVE")
+    now_after_opp_cd = now + timedelta(seconds=61)
+    data.now_override = now_after_opp_cd
+    trade_after_cd = SimpleNamespace(symbol="NVDA", price=143.00, timestamp=now_after_opp_cd)
+    ok_rev, reason_rev = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=trade_after_cd,
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards=active_guards,
+        pending_reverses=pending_reverses,
+        reentry_cooldowns=cooldowns,
+        now_utc=now_after_opp_cd,
     )
     assert ok_rev is True
     assert reason_rev == "AUTO_REVERSE_DISPATCHED"
@@ -691,17 +708,19 @@ def test_htb_short_reverse_reroutes_to_inverse_etf_and_direct_long_reversal(tmp_
         session="RTH",
         now_utc=now,
     )
+    now_rev = now + timedelta(seconds=61)
+    data.now_override = now_rev
     ok_htb, reason_htb = execution.admit_pending_reverse_on_tick(
         farm=farm,
         manifest_dir=tmp_path,
         data=data,
-        trade=SimpleNamespace(symbol="AMD", price=150.00, timestamp=now),
+        trade=SimpleNamespace(symbol="AMD", price=150.00, timestamp=now_rev),
         feed=DataFeed.SIP,
         session="RTH",
         guards=active_guards,
         pending_reverses=pending,
         reentry_cooldowns=cooldowns,
-        now_utc=now,
+        now_utc=now_rev,
     )
     assert ok_htb is False
     assert reason_htb == "HTB_REROUTED_TO_SOXS"
@@ -711,13 +730,13 @@ def test_htb_short_reverse_reroutes_to_inverse_etf_and_direct_long_reversal(tmp_
         farm=farm,
         manifest_dir=tmp_path,
         data=data,
-        trade=SimpleNamespace(symbol="SOXS", price=25.00, timestamp=now),
+        trade=SimpleNamespace(symbol="SOXS", price=25.00, timestamp=now_rev),
         feed=DataFeed.SIP,
         session="RTH",
         guards=active_guards,
         pending_reverses=pending,
         reentry_cooldowns=cooldowns,
-        now_utc=now,
+        now_utc=now_rev,
     )
     assert ok_soxs is True
     assert reason_soxs == "AUTO_REVERSE_DISPATCHED"
@@ -749,13 +768,13 @@ def test_htb_short_reverse_reroutes_to_inverse_etf_and_direct_long_reversal(tmp_
         farm=farm,
         manifest_dir=tmp_path,
         data=data,
-        trade=SimpleNamespace(symbol="PLTR", price=60.01, timestamp=now),
+        trade=SimpleNamespace(symbol="PLTR", price=60.01, timestamp=now_rev),
         feed=DataFeed.SIP,
         session="RTH",
         guards=active_guards,
         pending_reverses=pending,
         reentry_cooldowns=cooldowns,
-        now_utc=now,
+        now_utc=now_rev,
     )
     assert ok_long is True
     assert reason_long == "AUTO_REVERSE_DISPATCHED"
@@ -876,22 +895,23 @@ def test_fail_closed_breaker_exit_reserve_tca_quote_and_live_refusal(tmp_path: P
     # Exit reserve slots remain usable for protective exits!
     assert farm2.lanes["ALPACA_PA1"].rate_budget.try_consume(ts_now, is_exit=True) is True
 
-    # 4. Adverse TCA manifest & wide quote spread both fail closed.
+    # 4. Adverse TCA manifest is observational-only in PAPER, fail-closed in LIVE; wide spread
+    # fails closed.
     farm3, _ = _make_farm(tmp_path / "tca_quote", pa1=_FakePaperBroker(etb_symbols={"NVDA"}))
     _write_clean_tca_manifest(tmp_path / "tca_quote", allow=False)
-    ok_tca, r_tca = execution.admit_pending_reverse_on_tick(
-        farm=farm3,
-        manifest_dir=tmp_path / "tca_quote",
-        data=data,
-        trade=SimpleNamespace(symbol="NVDA", price=140.00, timestamp=now),
-        feed=DataFeed.SIP,
-        session="RTH",
-        guards={},
-        pending_reverses=dict(pending),
-        reentry_cooldowns={},
-        now_utc=now,
+    paper_cal = execution.evaluate_cost_calibration_gate(
+        tmp_path / "tca_quote", environment="PAPER"
     )
-    assert (ok_tca, r_tca) == (False, "TCA_RECALIBRATION_REQUIRED")
+    assert paper_cal["allowed"] is True
+    assert paper_cal["observational_only"] is True
+    assert paper_cal["would_block"] is True
+    live_cal = execution.evaluate_cost_calibration_gate(tmp_path / "tca_quote", environment="LIVE")
+    assert live_cal["allowed"] is False
+    assert live_cal["reason"] == "TCA_RECALIBRATION_REQUIRED"
+    assert (
+        execution._cost_calibration_allows_runtime_entry(tmp_path / "tca_quote", environment="LIVE")
+        is False
+    )
 
     _write_clean_tca_manifest(tmp_path / "tca_quote", allow=True)
     wide_data = _FakeDataClient({"NVDA": (139.00, 141.00)})  # ~143 bps > 12 bps RTH limit
@@ -1187,9 +1207,14 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     assert lane_r.counters["rapid_reentries_admitted"] == 1
     assert status_r["reentry_cooldown_blocks_total"] == 1
     assert status_r["rapid_reentries_admitted_total"] == 1
-    assert len(pa1_r.submitted_requests) == 1
-    assert pa1_r.submitted_requests[0].symbol == "NVDA"
-    assert pa1_r.submitted_requests[0].side.value == "buy"
+    entry_reqs = [
+        r
+        for r in pa1_r.submitted_requests
+        if not str(getattr(r, "client_order_id", "")).startswith("stop-")
+    ]
+    assert len(entry_reqs) == 1
+    assert entry_reqs[0].symbol == "NVDA"
+    assert entry_reqs[0].side.value == "buy"
 
 
 def test_pending_reverse_preserves_calibrated_min_trailing_pct_on_reversed_guard(
@@ -1238,19 +1263,20 @@ def test_pending_reverse_preserves_calibrated_min_trailing_pct_on_reversed_guard
     assert pending_reverses["NVDA"].calibrated_min_trailing_pct == Decimal("0.0055")
 
     guards: dict[str, execution.Guard] = {}
+    now_rev = now + timedelta(seconds=61)
     data = _FakeDataClient({"NVDA": (140.95, 141.00)})
-    data.now_override = now
+    data.now_override = now_rev
     ok, reason = execution.admit_pending_reverse_on_tick(
         farm=farm,
         manifest_dir=farm_dir,
         data=data,
-        trade=SimpleNamespace(symbol="NVDA", price=140.98, timestamp=now),
+        trade=SimpleNamespace(symbol="NVDA", price=140.98, timestamp=now_rev),
         feed=DataFeed.SIP,
         session="RTH",
         guards=guards,
         pending_reverses=pending_reverses,
         reentry_cooldowns=reentry_cooldowns,
-        now_utc=now,
+        now_utc=now_rev,
     )
     assert ok is True and reason == "AUTO_REVERSE_DISPATCHED"
     assert guards["NVDA"].side == "SHORT"
