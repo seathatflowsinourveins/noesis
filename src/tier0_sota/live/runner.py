@@ -802,13 +802,65 @@ def _build_exit_context_tuple(
     )
 
 
+_DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS = 16
+_DEFAULT_RECONCILE_MAX_LOOKUPS_PER_LANE = 32
+
+
+def _http_status_code(exc: BaseException) -> int | None:
+    """Return the HTTP status code attached to an alpaca-py or observer request error."""
+    if isinstance(exc, APIError):
+        code = getattr(exc, "status_code", None)
+        return int(code) if isinstance(code, int) else None
+    if isinstance(exc, ObserverRequestException):
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+        return int(code) if isinstance(code, int) else None
+    return None
+
+
 def _is_http_404_error(exc: BaseException) -> bool:
     """Return True when ``exc`` represents an HTTP 404 from alpaca-py or observer transport."""
+    return _http_status_code(exc) == 404
+
+
+def _is_fail_closed_auth_error(exc: BaseException) -> bool:
+    """Return True for HTTP 401/403 authentication or authorization failures."""
+    return _http_status_code(exc) in {401, 403}
+
+
+def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> bool:
+    """Return True for transient observer transport failures (Timeout/Connection/429/5xx).
+
+    Auth failures (401/403) and other 4xx client errors stay strictly fail-closed.
+    """
+    status = _http_status_code(exc)
+    if status is None:
+        return True
+    return status == 429 or 500 <= status <= 599
+
+
+def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
+    """Return True when a best-effort reconcile fault may defer without aborting observe."""
+    if isinstance(exc, ValueError):
+        return "causal quote" in str(exc)
+    if _is_fail_closed_auth_error(exc):
+        return False
     if isinstance(exc, APIError):
-        return exc.status_code == 404
+        return True
     if isinstance(exc, ObserverRequestException):
-        return getattr(exc.response, "status_code", None) == 404
+        return _is_transient_reconcile_observer_error(exc)
     return False
+
+
+def _clear_handled_observer_failure(client: Any, exc: BaseException) -> None:
+    """Clear a mounted ObserverCycle failure latch only when it matches ``exc``."""
+    session = getattr(client, "_session", None)
+    adapters = getattr(session, "adapters", None)
+    if not isinstance(adapters, dict):
+        return
+    for adapter in adapters.values():
+        cycle = getattr(adapter, "cycle", None)
+        if cycle is not None and getattr(cycle, "failure", None) is exc:
+            cycle.failure = None
 
 
 def exit_context(
@@ -818,18 +870,39 @@ def exit_context(
     data: Any,
     *,
     parent_cache: dict[str, Any] | None = None,
+    max_lookups: int | None = _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS,
+    deadline_mono: float | None = None,
+    lookup_budget: list[int] | None = None,
 ) -> tuple | None:
     """Prove exit ownership by its parent or replacement ancestry before attributing a fill."""
     broker = lane.trading_client
     parents = [cid for cid, ctx in decisions.items() if ctx[0] == order.symbol]
     if not parents:
         return None
+    lookups_used = 0
+
+    def _can_lookup() -> bool:
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            return False
+        if max_lookups is not None and lookups_used >= max_lookups:
+            return False
+        return not (lookup_budget is not None and lookup_budget[0] <= 0)
+
+    def _consume_lookup() -> None:
+        nonlocal lookups_used
+        lookups_used += 1
+        if lookup_budget is not None:
+            lookup_budget[0] -= 1
+
     ancestor = order
     seen = set()
     while ancestor.replaces:
         if ancestor.id in seen:
             raise ValueError("Cyclic paper order replacement chain")
+        if not _can_lookup():
+            return None
         seen.add(ancestor.id)
+        _consume_lookup()
         try:
             ancestor = broker.get_order_by_id(ancestor.replaces)
         except (APIError, ObserverRequestException) as exc:
@@ -844,6 +917,9 @@ def exit_context(
         if parent_cache is not None and cache_key in parent_cache:
             parent = parent_cache[cache_key]
         else:
+            if not _can_lookup():
+                return None
+            _consume_lookup()
             try:
                 parent = broker.get_order_by_id(parent_id, GetOrderByIdRequest(nested=True))
             except (APIError, ObserverRequestException) as exc:
@@ -890,8 +966,13 @@ def exit_context(
         if parent_cache is not None and cid in parent_cache:
             parent = parent_cache[cid]
         else:
+            if not _can_lookup():
+                return None
+            _consume_lookup()
             try:
                 parent = broker.get_order_by_client_id(cid)
+                if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                    return None
                 parent = broker.get_order_by_id(parent.id, GetOrderByIdRequest(nested=True))
             except (APIError, ObserverRequestException) as exc:
                 if _is_http_404_error(exc):
@@ -946,13 +1027,14 @@ def reconcile_fills(
     *,
     max_pages: int | None = None,
     deadline_mono: float | None = None,
+    max_lookups: int | None = _DEFAULT_RECONCILE_MAX_LOOKUPS_PER_LANE,
 ) -> int:
     """Replay broker executions against recorded entry decisions, including partial fills.
 
     Deduplicates against legacy ``execution_id IS NULL`` rows written by prior two-writer syncs
     so FIFO round-trip attribution is never double-counted, tolerates 404 lookups on purged
-    broker orders, and honors optional ``max_pages`` / ``deadline_mono`` bounds so large backlogs
-    drain incrementally within bounded observer cycles.
+    broker orders, and honors optional ``max_pages`` / ``deadline_mono`` / ``max_lookups``
+    bounds so large backlogs drain incrementally within bounded observer cycles.
     """
     with open_bounded_duckdb(lane.duckdb_path) as conn:
         tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
@@ -1014,11 +1096,16 @@ def reconcile_fills(
     order_cache: dict[str, Any] = {}
     exit_ctx_cache: dict[str, tuple | None] = {}
     parent_cache: dict[str, Any] = {}
+    lookup_budget: list[int] | None = (
+        [max(0, int(max_lookups))] if max_lookups is not None else None
+    )
     pages_processed = 0
     while True:
         if max_pages is not None and pages_processed >= max_pages:
             break
         if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            break
+        if lookup_budget is not None and lookup_budget[0] <= 0:
             break
         activities = broker.get("/account/activities/FILL", params)
         if not activities:
@@ -1027,34 +1114,71 @@ def reconcile_fills(
                     conn, lane.account, existing_token, datetime.now(UTC).isoformat()
                 )
             break
+        stopped_early = False
+        last_completed_fill: dict[str, Any] | None = None
         for fill in activities:
+            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                stopped_early = True
+                break
             oid = fill["order_id"]
             if oid in legacy_null_exec_order_ids:
                 lane.counters["legacy_null_exec_dedup_skips"] = (
                     lane.counters.get("legacy_null_exec_dedup_skips", 0) + 1
                 )
+                last_completed_fill = fill
                 continue
             if oid in order_cache:
                 order = order_cache[oid]
             else:
+                if lookup_budget is not None and lookup_budget[0] <= 0:
+                    stopped_early = True
+                    break
+                if lookup_budget is not None:
+                    lookup_budget[0] -= 1
                 try:
                     order = broker.get_order_by_id(oid)
                 except (APIError, ObserverRequestException) as exc:
                     if _is_http_404_error(exc):
                         order_cache[oid] = None
+                        last_completed_fill = fill
                         continue
                     raise
                 order_cache[oid] = order
             if order is None:
+                last_completed_fill = fill
                 continue
             context = decisions.get(order.client_order_id)
             if context is None:
                 if oid in exit_ctx_cache:
                     context = exit_ctx_cache[oid]
                 else:
-                    context = exit_context(lane, order, decisions, data, parent_cache=parent_cache)
+                    budget_before = lookup_budget[0] if lookup_budget is not None else None
+                    context = exit_context(
+                        lane,
+                        order,
+                        decisions,
+                        data,
+                        parent_cache=parent_cache,
+                        deadline_mono=deadline_mono,
+                        lookup_budget=lookup_budget,
+                    )
+                    deadline_hit = (
+                        context is None
+                        and deadline_mono is not None
+                        and time.monotonic() >= deadline_mono
+                    )
+                    budget_exhausted = (
+                        context is None
+                        and lookup_budget is not None
+                        and lookup_budget[0] <= 0
+                        and (budget_before is None or budget_before > 0)
+                    )
+                    if deadline_hit or budget_exhausted:
+                        stopped_early = True
+                        break
                     exit_ctx_cache[oid] = context
                 if context is None:
+                    last_completed_fill = fill
                     continue
             sym, side, decision, arrival, session, origin, rate, prior_close, _ = context
             expected = "buy" if side == "LONG" else "sell"
@@ -1104,8 +1228,12 @@ def reconcile_fills(
                 ),
                 trade_date=datetime.fromisoformat(fill["transaction_time"]).astimezone(NY).date(),
             )
-        token = activities[-1]["id"]
-        last_tx_utc = str(activities[-1].get("transaction_time") or "")
+            last_completed_fill = fill
+        cursor_fill = last_completed_fill if stopped_early else activities[-1]
+        if cursor_fill is None:
+            break
+        token = cursor_fill["id"]
+        last_tx_utc = str(cursor_fill.get("transaction_time") or "")
         if params.get("page_token") == token:
             raise RuntimeError("Alpaca returned a repeated activity page")
         params["page_token"] = token
@@ -1119,7 +1247,7 @@ def reconcile_fills(
                 "VALUES (?, ?, ?, ?, ?)",
                 [lane.account, token, now_iso, last_tx_utc or None, now_iso],
             )
-        if len(activities) < 100:
+        if stopped_early or len(activities) < 100:
             break
     return lane.counters["fills"] - initial
 
@@ -1283,9 +1411,13 @@ def _try_refresh_accounts_from_execution_manifests(
                     reconcile_fills(lane, shared_data)
                 if reconcile_deadline is None or time.monotonic() < reconcile_deadline:
                     refresh_markouts(lane, shared_data)
-            except (APIError, ValueError) as exc:
-                if isinstance(exc, ValueError) and "causal quote" not in str(exc):
+            except (APIError, ObserverRequestException, ValueError) as exc:
+                if not _is_deferrable_reconcile_error(exc):
                     raise
+                if isinstance(exc, ObserverRequestException):
+                    _clear_handled_observer_failure(lane.trading_client, exc)
+                    if shared_data is not None:
+                        _clear_handled_observer_failure(shared_data, exc)
                 lane_reconcile_clean = False
                 lane_reconcile_err = str(exc)[:240]
                 lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
@@ -1435,9 +1567,13 @@ def refresh_accounts(
                     refresh_paper_tca_calibration_manifest(lane.manifest_dir)
                 if reconcile_deadline is None or time.monotonic() < reconcile_deadline:
                     refresh_markouts(lane, shared_data)
-            except (APIError, ValueError) as exc:
-                if isinstance(exc, ValueError) and "causal quote" not in str(exc):
+            except (APIError, ObserverRequestException, ValueError) as exc:
+                if not _is_deferrable_reconcile_error(exc):
                     raise
+                if isinstance(exc, ObserverRequestException):
+                    _clear_handled_observer_failure(lane.trading_client, exc)
+                    if shared_data is not None:
+                        _clear_handled_observer_failure(shared_data, exc)
                 lane_reconcile_clean = False
                 lane_reconcile_err = str(exc)[:240]
                 lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1

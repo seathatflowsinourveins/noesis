@@ -1436,3 +1436,391 @@ def test_p0_665_non_order_404_fails_closed_and_marks_unavailable(
         assert getattr(mounted_err.value.response, "status_code", None) == 404
         assert isinstance(captured_failure[0], requests.exceptions.HTTPError)
         assert cycle_mounted.status["mounted_non_order_404"] == "unavailable"
+
+
+def test_p0_665_exit_context_and_reconcile_bound_fanout_newest_first(
+    tmp_path: Path,
+) -> None:
+    """Item 665 P0 Bug #2: exit_context & reconcile_fills bound lookup fan-out newest-first."""
+    now = datetime(2026, 12, 8, 17, 45, 0, tzinfo=UTC)
+    decisions = {
+        f"cid-{i:02d}": (
+            "NVDA",
+            "LONG",
+            Decimal("120.0"),
+            Decimal("120.0"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.0"),
+            now - timedelta(minutes=40 - i),
+        )
+        for i in range(40)
+    }
+    exit_order = SimpleNamespace(
+        id="ord-exit-unmatched",
+        client_order_id="unmatched-exit",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        replaces=None,
+    )
+
+    class _Counting404Broker:
+        def __init__(self) -> None:
+            self.client_ids_queried: list[str] = []
+            self.order_id_calls = 0
+            self.pages = 0
+
+        def get(self, _path: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+            self.pages += 1
+            if self.pages == 1:
+                return [
+                    {
+                        "id": "20261208174500::exec-1",
+                        "order_id": "ord-fill-1",
+                        "symbol": "NVDA",
+                        "side": "sell",
+                        "qty": "1",
+                        "cum_qty": "1",
+                        "price": "121.00",
+                        "transaction_time": now.isoformat(),
+                    },
+                    {
+                        "id": "20261208174501::exec-2",
+                        "order_id": "ord-fill-2",
+                        "symbol": "NVDA",
+                        "side": "sell",
+                        "qty": "1",
+                        "cum_qty": "1",
+                        "price": "121.00",
+                        "transaction_time": now.isoformat(),
+                    },
+                ]
+            return []
+
+        def get_order_by_client_id(self, cid: str) -> Any:
+            self.client_ids_queried.append(cid)
+            raise _make_http_error(404)
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> Any:
+            self.order_id_calls += 1
+            return SimpleNamespace(
+                id=oid,
+                client_order_id=f"unmatched-{oid}",
+                symbol="NVDA",
+                side=SimpleNamespace(value="sell"),
+                replaces=None,
+            )
+
+    broker = _Counting404Broker()
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+
+    # 1. Direct exit_context queries newest-first and stops strictly at max_lookups=5.
+    assert runner.exit_context(lane, exit_order, decisions, data=None, max_lookups=5) is None
+    assert broker.client_ids_queried == ["cid-39", "cid-38", "cid-37", "cid-36", "cid-35"]
+
+    # 2. Default cap also prevents unbounded fan-out over 40 historical decisions.
+    broker.client_ids_queried.clear()
+    assert runner.exit_context(lane, exit_order, decisions, data=None) is None
+    assert len(broker.client_ids_queried) == runner._DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS
+    assert broker.client_ids_queried[0] == "cid-39"
+
+    # 3. reconcile_fills enforces per-lane max_lookups cap and does NOT skip unprocessed fills.
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        con.execute(
+            "CREATE TABLE paper_entry_decisions ("
+            "client_order_id VARCHAR PRIMARY KEY, symbol VARCHAR, side VARCHAR, "
+            "decision_price DECIMAL(18,6), arrival_price DECIMAL(18,6), session VARCHAR, "
+            "origin VARCHAR, annual_rate DECIMAL(18,10), prior_close DECIMAL(18,6), "
+            "decided_at TIMESTAMPTZ)"
+        )
+        for cid, ctx in decisions.items():
+            con.execute(
+                "INSERT INTO paper_entry_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    cid,
+                    ctx[0],
+                    ctx[1],
+                    float(ctx[2]),
+                    float(ctx[3]),
+                    ctx[4],
+                    ctx[5],
+                    0.0,
+                    119.0,
+                    ctx[8],
+                ],
+            )
+    finally:
+        con.close()
+
+    broker.client_ids_queried.clear()
+    broker.order_id_calls = 0
+    assert runner.reconcile_fills(lane, data=None, max_lookups=6) == 0
+    # 1 get_order_by_id + 5 exit_context client_id lookups == 6 total lookups.
+    assert broker.order_id_calls == 1
+    assert len(broker.client_ids_queried) == 5
+    assert broker.client_ids_queried == ["cid-39", "cid-38", "cid-37", "cid-36", "cid-35"]
+    # Cursor must NOT advance past fill-1 when fill-1 stopped early on lookup budget.
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        cur_row = con.execute(
+            "SELECT page_token FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
+        ).fetchone()
+    finally:
+        con.close()
+    assert cur_row is None
+
+
+def test_p0_665_exit_context_and_reconcile_enforce_deadline_mono(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Item 665 P0 Bug #2: deadline_mono stops exit_context and mid-page reconcile cleanly."""
+    now = datetime(2026, 12, 8, 17, 50, 0, tzinfo=UTC)
+    decisions = {
+        f"cid-{i:02d}": (
+            "NVDA",
+            "LONG",
+            Decimal("120.0"),
+            Decimal("120.0"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.0"),
+            now - timedelta(minutes=30 - i),
+        )
+        for i in range(30)
+    }
+    exit_order = SimpleNamespace(
+        id="ord-exit-deadline",
+        client_order_id="unmatched-deadline",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        replaces=None,
+    )
+
+    clock = [100.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+    class _SlowDeadlineBroker:
+        def __init__(self) -> None:
+            self.client_id_calls = 0
+            self.order_ids_seen: list[str] = []
+            self.pages = 0
+
+        def get(self, _path: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+            self.pages += 1
+            if self.pages == 1:
+                return [
+                    {
+                        "id": "20261208175000::exec-1",
+                        "order_id": "ord-1",
+                        "symbol": "NVDA",
+                        "side": "sell",
+                        "qty": "1",
+                        "cum_qty": "1",
+                        "price": "121.00",
+                        "transaction_time": now.isoformat(),
+                    },
+                    {
+                        "id": "20261208175001::exec-2",
+                        "order_id": "ord-2",
+                        "symbol": "NVDA",
+                        "side": "sell",
+                        "qty": "1",
+                        "cum_qty": "1",
+                        "price": "121.00",
+                        "transaction_time": now.isoformat(),
+                    },
+                    {
+                        "id": "20261208175002::exec-3",
+                        "order_id": "ord-3",
+                        "symbol": "NVDA",
+                        "side": "sell",
+                        "qty": "1",
+                        "cum_qty": "1",
+                        "price": "121.00",
+                        "transaction_time": now.isoformat(),
+                    },
+                ]
+            return []
+
+        def get_order_by_client_id(self, _cid: str) -> Any:
+            self.client_id_calls += 1
+            clock[0] += 1.0
+            raise _make_http_error(404)
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> Any:
+            self.order_ids_seen.append(oid)
+            if oid == "ord-1":
+                clock[0] = 105.0  # Exhaust deadline right after ord-1 resolves as 404.
+                raise _make_http_error(404)
+            raise AssertionError(f"Should have stopped before fetching {oid}")
+
+    broker = _SlowDeadlineBroker()
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+
+    # 1. exit_context halts after 2 lookups when clock crosses deadline_mono=102.0.
+    assert runner.exit_context(lane, exit_order, decisions, data=None, deadline_mono=102.0) is None
+    assert broker.client_id_calls == 2
+
+    # 2. reconcile_fills halts mid-page after fill-1 completes and checkpoints cursor at exec-1.
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        con.execute(
+            "CREATE TABLE paper_entry_decisions ("
+            "client_order_id VARCHAR PRIMARY KEY, symbol VARCHAR, side VARCHAR, "
+            "decision_price DECIMAL(18,6), arrival_price DECIMAL(18,6), session VARCHAR, "
+            "origin VARCHAR, annual_rate DECIMAL(18,10), prior_close DECIMAL(18,6), "
+            "decided_at TIMESTAMPTZ)"
+        )
+        con.execute(
+            "INSERT INTO paper_entry_decisions VALUES "
+            "('cid-00', 'NVDA', 'LONG', 120.0, 120.0, 'RTH', "
+            "'TREND_ALIGNED_LONG', 0.0, 119.0, ?)",
+            [now - timedelta(minutes=10)],
+        )
+    finally:
+        con.close()
+
+    clock[0] = 100.0
+    assert runner.reconcile_fills(lane, data=None, deadline_mono=104.0) == 0
+    assert broker.order_ids_seen == ["ord-1"]
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        cur_row = con.execute(
+            "SELECT page_token FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
+        ).fetchone()
+    finally:
+        con.close()
+    assert cur_row is not None and cur_row[0] == "20261208175000::exec-1"
+
+
+@pytest.mark.parametrize(
+    ("exc_kind", "expect_fail_closed"),
+    [
+        ("timeout", False),
+        ("http_429", False),
+        ("http_503", False),
+        ("http_401", True),
+        ("http_403", True),
+        ("api_401", True),
+        ("api_403", True),
+    ],
+)
+def test_p0_665_refresh_accounts_reconcile_transient_vs_auth_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    exc_kind: str,
+    expect_fail_closed: bool,
+) -> None:
+    """Item 665 P0 Bug #2: transient Timeout/429/5xx defer with faults; 401/403 fail closed."""
+    now = datetime(2026, 12, 8, 17, 55, 0, tzinfo=UTC)
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    broker = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+    cycle.mount(broker)
+
+    def _build_exc() -> Exception:
+        if exc_kind == "timeout":
+            return requests.exceptions.Timeout("observer reconcile timed out")
+        if exc_kind == "http_429":
+            return _make_http_error(429)
+        if exc_kind == "http_503":
+            return _make_http_error(503)
+        if exc_kind == "http_401":
+            return _make_http_error(401)
+        if exc_kind == "http_403":
+            return _make_http_error(403)
+        if exc_kind == "api_401":
+            return APIError('{"message":"unauthorized"}', http_error=_make_http_error(401))
+        if exc_kind == "api_403":
+            return APIError('{"message":"forbidden"}', http_error=_make_http_error(403))
+        raise AssertionError(exc_kind)
+
+    acct_stub = SimpleNamespace(
+        id="acct-pa1-synthetic",
+        equity="100000.00",
+        last_equity="100000.00",
+        buying_power="200000.00",
+        regt_buying_power="200000.00",
+        daytrading_buying_power="200000.00",
+        effective_buying_power="200000.00",
+        non_marginable_buying_power="100000.00",
+        initial_margin="0.00",
+        maintenance_margin="0.00",
+        multiplier="2",
+        account_blocked=False,
+        trading_blocked=False,
+        transfers_blocked=False,
+        trade_suspended_by_user=False,
+        status="ACTIVE",
+    )
+    monkeypatch.setattr(broker, "get_account", lambda: acct_stub)
+    monkeypatch.setattr(broker, "get_all_positions", lambda: [])
+    monkeypatch.setattr(broker, "get_orders", lambda *_a, **_k: [])
+
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    farm = paper_farm.PaperFarmCoordinator(
+        manifest_dir=tmp_path,
+        alpaca_clients={"ALPACA_PA1": broker},
+    )
+    farm.lanes = {"ALPACA_PA1": lane}
+    farm.required_accounts = ("ALPACA_PA1",)
+    farm.symbol_lock = lane.symbol_lock
+
+    def _failing_reconcile(*_args: Any, **_kwargs: Any) -> int:
+        exc = _build_exc()
+        if isinstance(exc, requests.exceptions.RequestException):
+            cycle.failure = exc
+        raise exc
+
+    monkeypatch.setattr(runner, "reconcile_fills", _failing_reconcile)
+    monkeypatch.setattr(runner, "refresh_markouts", lambda *_a, **_k: 0)
+    monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
+
+    def _invoke() -> dict[str, dict[str, Any]]:
+        return runner.refresh_accounts(
+            farm,
+            now,
+            "RTH",
+            publish=True,
+            data_client=SimpleNamespace(),
+            record_fuse=False,
+            reconcile_timeout_secs=3.5,
+        )
+
+    if expect_fail_closed:
+        with pytest.raises((requests.exceptions.HTTPError, APIError)):
+            cycle.call("account_refresh", 5.0, _invoke)
+        assert cycle.status["account_refresh"] == "unavailable"
+        assert lane.counters.get("reconcile_faults", 0) == 0
+    else:
+        inv = cycle.call("account_refresh", 5.0, _invoke)
+        assert inv == {"ALPACA_PA1": {}}
+        assert cycle.status["account_refresh"] == "ok"
+        assert cycle.failure is None
+        assert lane.counters["reconcile_faults"] == 1
+        status_payload = json.loads(lane.status_path.read_text(encoding="utf-8"))
+        assert status_payload["reconcile_status"] == "FAILING"
+        assert status_payload["reconcile_faults"] == 1
