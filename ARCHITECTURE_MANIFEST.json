@@ -117,35 +117,35 @@
   "hosted_portals": [
     {
       "name": "xerj",
-      "url": "http://127.0.0.1:9200/"
+      "url": "http://127.0.0.1:19200/"
     },
     {
       "name": "zensical",
-      "url": "http://127.0.0.1:8010/"
+      "url": "http://127.0.0.1:18010/"
     },
     {
       "name": "mlflow",
-      "url": "http://127.0.0.1:5000/"
+      "url": "http://127.0.0.1:15000/"
     },
     {
       "name": "dagster",
-      "url": "http://127.0.0.1:3000/"
+      "url": "http://127.0.0.1:13000/"
     },
     {
       "name": "optuna-dashboard",
-      "url": "http://127.0.0.1:8080/"
+      "url": "http://127.0.0.1:18080/"
     },
     {
       "name": "inspect-view",
-      "url": "http://127.0.0.1:7575/"
+      "url": "http://127.0.0.1:17575/"
     },
     {
       "name": "prometheus",
-      "url": "http://127.0.0.1:9090/"
+      "url": "http://127.0.0.1:19090/"
     },
     {
       "name": "grafana",
-      "url": "http://127.0.0.1:3001/"
+      "url": "http://127.0.0.1:13001/"
     },
     {
       "name": "otel-telemetry",
@@ -153,11 +153,11 @@
     },
     {
       "name": "tearsheets",
-      "url": "http://127.0.0.1:8793/"
+      "url": "http://127.0.0.1:18793/"
     },
     {
       "name": "finos-workspace",
-      "url": "http://127.0.0.1:1420/"
+      "url": "http://127.0.0.1:11420/"
     },
     {
       "name": "finos-api",
@@ -165,7 +165,7 @@
     },
     {
       "name": "openbb-backend",
-      "url": "http://127.0.0.1:6900/"
+      "url": "http://127.0.0.1:16900/"
     },
     {
       "name": "duckdb-ui",
@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "67826f3e6e2dd372508472a9a50e7dc60cd07553cdfec752983646f9fa83db95"
+    "corpus_sha256": "ceaf0aca5bce68321c6613e96f26d6efe4615b2bd80c712c5e01ee8039907489"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1337,6 +1337,7 @@
     "scripts/run_nonstop_compounding_loop.py",
     "scripts/run_sim_backtest_tearsheet_suite.py",
     "scripts/run_stage4_drills.py",
+    "scripts/sample_protection_gap_history.py",
     "scripts/setup_clean_ecosystem.ps1",
     "scripts/sync_manifest.py",
     "scripts/tv_console.ps1",
@@ -1362,6 +1363,7 @@
     "src/tier0_sota/live/node_pilot.py",
     "src/tier0_sota/live/paper_farm.py",
     "src/tier0_sota/live/performance.py",
+    "src/tier0_sota/live/protection_gap_sampler.py",
     "src/tier0_sota/live/ranking_contract.py",
     "src/tier0_sota/live/runner.py",
     "src/tier0_sota/live/scanner.py",
@@ -1564,6 +1566,7 @@
     "tests/test_prewall_h109.py",
     "tests/test_project_charter_instructions.py",
     "tests/test_prompt_cache_bank.py",
+    "tests/test_protection_gap_sampler.py",
     "tests/test_provenance_and_ducklake.py",
     "tests/test_quality_confidence_auto_leverage.py",
     "tests/test_quint_spec_parity.py",

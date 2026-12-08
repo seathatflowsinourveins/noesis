@@ -781,8 +781,8 @@ def _http_json_request(
 
 def collect_mlflow_xerj_reflection_examples(
     *,
-    mlflow_url: str = "http://127.0.0.1:5000",
-    xerj_url: str = "http://127.0.0.1:9200",
+    mlflow_url: str = "http://127.0.0.1:15000",
+    xerj_url: str = "http://127.0.0.1:19200",
     max_mlflow_runs: int = 12,
     max_xerj_docs: int = 8,
     offline: bool = False,
@@ -912,8 +912,8 @@ def collect_mlflow_xerj_reflection_examples(
 
 def compile_gepa_reflection_program(
     *,
-    mlflow_url: str = "http://127.0.0.1:5000",
-    xerj_url: str = "http://127.0.0.1:9200",
+    mlflow_url: str = "http://127.0.0.1:15000",
+    xerj_url: str = "http://127.0.0.1:19200",
     omniroute_url: str = DEFAULT_OMNIROUTE_API_BASE,
     model: str = DEFAULT_OMNIROUTE_MODEL,
     max_metric_calls: int = 12,

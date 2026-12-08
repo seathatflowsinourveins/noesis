@@ -422,6 +422,13 @@ secondary_upstreams = ["hashlib"]
 feature = "Shared fail-closed ranking contract (tier0.ranking-contract.v1) for the scanner, the publisher and the reader: source-stamped scan and observer clock evidence with a 180 s source and a 60 s publication ceiling decided from proven age bounds, attributable closed-bar finality per 1m/5m/15m/1h/1D slot with a five-slot inventory, calibration-pin applicability per side, canonical symbol identity, the complete disarm union and per-symbol eligibility over one scan pair, and the TV alert event id"
 why = "Holds clock observations, clock-offset evidence and symbol identity as strict frozen Pydantic v2 dataclasses (ConfigDict(strict=True, extra=\"forbid\")), derives every digest with hashlib SHA-256 and reuses stage_manifest for the scan and release code digest; no broker call, no network and no lake read"
 
+[files."src/tier0_sota/live/protection_gap_sampler.py"]
+how = "integrate"
+upstream = "duckdb"
+secondary_upstreams = ["pydantic", "hashlib"]
+feature = "Standalone read-only T2 <=5s lossless_coverage_manifest.json gap-history sampler and fail-closed C1-C8/R13 20:00 ET handover verifier emitting append-only JSONL traces and atomic SHA-256 observation receipts (0 broker calls)"
+why = "Reads lane manifests and private temporary read-only DuckDB snapshots without write-locking the supervisor and validates artifact evidence against Pydantic v2 stage_manifest.Evidence"
+
 [files."src/tier0_sota/live/workflow_manifest.py"]
 how = "integrate"
 upstream = "pydantic"

@@ -1403,7 +1403,7 @@ def run_early_mover_compounding(
 
     # 4. Log compounding cycle to MLflow :5000
     resolved_mlflow_uri = (
-        mlflow_uri or os.environ.get("MLFLOW_TRACKING_URI", "").strip() or "http://127.0.0.1:5000"
+        mlflow_uri or os.environ.get("MLFLOW_TRACKING_URI", "").strip() or "http://127.0.0.1:15000"
     )
     mlflow_status: dict[str, Any] = {
         "uri": resolved_mlflow_uri,
@@ -1502,7 +1502,7 @@ def run_early_mover_compounding(
 
     # 5. Push compounding lesson to XERJ :9200
     resolved_xerj_url = (
-        xerj_url or os.environ.get("TIER0_XERJ_URL", "").strip() or "http://127.0.0.1:9200"
+        xerj_url or os.environ.get("TIER0_XERJ_URL", "").strip() or "http://127.0.0.1:19200"
     )
     nvda_summary = recent_replay.get("nvda_monday_premarket_audit") or {}
     xerj_payload = {

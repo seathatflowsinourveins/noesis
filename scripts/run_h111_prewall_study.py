@@ -48,6 +48,10 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.resolve_tailnet_host import (  # noqa: E402
+    resolve_mlflow_tracking_uri,
+    resolve_tearsheets_base_url,
+)
 from scripts.run_sim_backtest_tearsheet_suite import (  # noqa: E402
     build_causal_multi_session_signals,
     populate_nautilus_parquet_catalog,
@@ -74,7 +78,7 @@ DEFAULT_BEAR_MANIFEST_PATH = (
 DEFAULT_DOSSIER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "h111_prewall_dossier.json"
 DEFAULT_LEDGER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_trial_ledger.jsonl"
 DEFAULT_TEARSHEET_DIR = disc.DEFAULT_DATA_ROOT / "manifests" / "tearsheets"
-DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+DEFAULT_MLFLOW_URI = resolve_mlflow_tracking_uri()
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-h111-falsification"
 
 REGIME_BENCHMARKS: tuple[str, ...] = ("SPY", "QQQ", "SOXX")
@@ -1425,7 +1429,7 @@ def _build_dry_run_panel(start_d: str, n_days: int, seed: int) -> pl.DataFrame:
 def _log_h111_to_mlflow(
     dossier: Mapping[str, Any],
     *,
-    tracking_uri: str,
+    tracking_uri: str | None = None,
     experiment_name: str,
     tearsheet_paths: Sequence[Path],
     provenance_bundle: prov.ProvenanceBundleV1 | None = None,
@@ -1436,7 +1440,8 @@ def _log_h111_to_mlflow(
 ) -> dict[str, Any]:
     import mlflow
 
-    mlflow.set_tracking_uri(tracking_uri)
+    resolved_tracking_uri = resolve_mlflow_tracking_uri(explicit=tracking_uri)
+    mlflow.set_tracking_uri(resolved_tracking_uri)
     exp = mlflow.set_experiment(experiment_name)
     with mlflow.start_run(run_name="h111-asymmetric-conformal-6gate") as run:
         mlflow.set_tags(
@@ -1502,7 +1507,7 @@ def _log_h111_to_mlflow(
         return {
             "enabled": True,
             "logged": True,
-            "tracking_uri": tracking_uri,
+            "tracking_uri": resolved_tracking_uri,
             "experiment_name": experiment_name,
             "experiment_id": str(exp.experiment_id),
             "run_id": str(run.info.run_id),
@@ -1522,7 +1527,7 @@ def run_h111_study(
     max_events_per_leg: int = 240,
     min_l1_slices_per_leg: int = 36,
     enable_mlflow: bool = True,
-    mlflow_uri: str = DEFAULT_MLFLOW_URI,
+    mlflow_uri: str | None = None,
     write_ledger: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -1818,7 +1823,9 @@ def run_h111_study(
                                         "nautilus_trader.analysis.tearsheet.create_tearsheet"
                                     ),
                                     "theme": "nautilus_dark",
-                                    "caddy_url": f"http://127.0.0.1:8793/tearsheets/{ts_out.name}",
+                                    "caddy_url": (
+                                        f"{resolve_tearsheets_base_url()}/tearsheets/{ts_out.name}"
+                                    ),
                                 }
                             )
             finally:
@@ -1846,7 +1853,7 @@ def run_h111_study(
                     "sha256": _sha256_file(ts_bear),
                     "generator": "nautilus_trader.analysis.tearsheet.create_tearsheet",
                     "theme": "nautilus_dark",
-                    "caddy_url": f"http://127.0.0.1:8793/tearsheets/{ts_bear.name}",
+                    "caddy_url": f"{resolve_tearsheets_base_url()}/tearsheets/{ts_bear.name}",
                 }
             )
 
@@ -2086,7 +2093,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-events-per-leg", type=int, default=240)
     p.add_argument("--min-l1-slices-per-leg", type=int, default=36)
     p.add_argument("--mlflow", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--mlflow-uri", type=str, default=DEFAULT_MLFLOW_URI)
+    p.add_argument("--mlflow-uri", type=str, default=resolve_mlflow_tracking_uri())
     p.add_argument("--write-ledger", action="store_true", default=False)
     p.add_argument("--dry-run", action="store_true", default=False)
     return p.parse_args(argv)

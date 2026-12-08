@@ -17,6 +17,7 @@ import http.client
 import json
 import math
 import os
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, time
@@ -37,6 +38,14 @@ from tier0_sota import research as res
 from tier0_sota import risk as rk
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.resolve_tailnet_host import (  # noqa: E402
+    resolve_mlflow_tracking_uri,
+    resolve_xerj_url,
+)
+
 RISK_KERNEL_PATH = REPO_ROOT / "src" / "tier0_sota" / "risk.py"
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 
@@ -47,9 +56,9 @@ DEFAULT_DOSSIER_PATH = (
     disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_h109_falsification_dossier.json"
 )
 DEFAULT_LEDGER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_trial_ledger.jsonl"
-DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+DEFAULT_MLFLOW_URI = resolve_mlflow_tracking_uri()
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-h109-falsification"
-DEFAULT_XERJ_URL = os.environ.get("XERJ_URL", "http://127.0.0.1:9200")
+DEFAULT_XERJ_URL = resolve_xerj_url()
 DEFAULT_XERJ_INDEX = "tier0-compounding-lessons"
 DEFAULT_XERJ_PREREG_DOC_ID = "tier0-h109-prereg-v1"
 DEFAULT_XERJ_RESULT_DOC_ID = "tier0-h109-falsification-v1"
@@ -1117,7 +1126,7 @@ def _http_probe_ok(url: str, path: str, timeout: float = 12.0) -> bool:
 def log_h109_to_mlflow(
     dossier: Mapping[str, Any],
     *,
-    tracking_uri: str = DEFAULT_MLFLOW_URI,
+    tracking_uri: str | None = None,
     experiment_name: str = DEFAULT_MLFLOW_EXPERIMENT,
     provenance_bundle: prov.ProvenanceBundleV1 | None = None,
     prereg: Mapping[str, Any] | None = None,
@@ -1126,18 +1135,19 @@ def log_h109_to_mlflow(
     equity_curve_df: pl.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Log H109 preregistration, ADR-0028 receipts, L1 markout, and 6-gate verdict to MLflow."""
-    is_local_uri = tracking_uri.startswith(("sqlite://", "file://"))
-    if not is_local_uri and not _http_probe_ok(tracking_uri, "/health", timeout=12.0):
+    resolved_tracking_uri = resolve_mlflow_tracking_uri(explicit=tracking_uri)
+    is_local_uri = resolved_tracking_uri.startswith(("sqlite://", "file://"))
+    if not is_local_uri and not _http_probe_ok(resolved_tracking_uri, "/health", timeout=12.0):
         return {
             "enabled": True,
-            "tracking_uri": tracking_uri,
+            "tracking_uri": resolved_tracking_uri,
             "experiment_name": experiment_name,
             "run_id": None,
             "status": "UNREACHABLE",
         }
     import mlflow
 
-    mlflow.set_tracking_uri(tracking_uri)
+    mlflow.set_tracking_uri(resolved_tracking_uri)
     exp = mlflow.set_experiment(experiment_name)
     run_name = f"h109-prewall-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
     with mlflow.start_run(run_name=run_name) as run:
@@ -1189,7 +1199,7 @@ def log_h109_to_mlflow(
             )
         return {
             "enabled": True,
-            "tracking_uri": tracking_uri,
+            "tracking_uri": resolved_tracking_uri,
             "experiment_name": experiment_name,
             "experiment_id": str(exp.experiment_id),
             "run_id": str(run.info.run_id),
@@ -1202,14 +1212,15 @@ def log_h109_to_mlflow(
 def push_h109_to_xerj(
     dossier: Mapping[str, Any],
     *,
-    xerj_url: str = DEFAULT_XERJ_URL,
+    xerj_url: str | None = None,
     index_name: str = DEFAULT_XERJ_INDEX,
     doc_id: str = DEFAULT_XERJ_RESULT_DOC_ID,
 ) -> dict[str, Any]:
-    """Push concise verified H109 falsification dossier summary to XERJ :9200 via stdlib HTTP."""
-    parsed = urlparse(xerj_url)
+    """Push concise verified H109 falsification dossier summary to XERJ via stdlib HTTP."""
+    resolved_xerj_url = resolve_xerj_url(explicit=xerj_url)
+    parsed = urlparse(resolved_xerj_url)
     host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 9200
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     ho = dossier["holdout_six_gate"]
     l1 = dossier["l1_queue_markout"]
     payload = {
@@ -1255,7 +1266,7 @@ def push_h109_to_xerj(
         if 200 <= resp.status < 300:
             return {
                 "enabled": True,
-                "url": xerj_url,
+                "url": resolved_xerj_url,
                 "index": index_name,
                 "doc_id": doc_id,
                 "status": "INDEXED",
@@ -1263,7 +1274,7 @@ def push_h109_to_xerj(
             }
         return {
             "enabled": True,
-            "url": xerj_url,
+            "url": resolved_xerj_url,
             "index": index_name,
             "doc_id": doc_id,
             "status": f"HTTP_{resp.status}",
@@ -1272,7 +1283,7 @@ def push_h109_to_xerj(
     except OSError as exc:
         return {
             "enabled": True,
-            "url": xerj_url,
+            "url": resolved_xerj_url,
             "index": index_name,
             "doc_id": doc_id,
             "status": f"UNREACHABLE:{type(exc).__name__}",
@@ -1292,7 +1303,7 @@ def run_h109_study(
     max_holdout_bundles: int = 48,
     max_l1_slices: int = 36,
     enable_mlflow: bool = True,
-    mlflow_uri: str = DEFAULT_MLFLOW_URI,
+    mlflow_uri: str | None = None,
     enable_xerj: bool = True,
     write_ledger: bool = False,
     dry_run: bool = False,
@@ -1708,7 +1719,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-holdout-bundles", type=int, default=120)
     parser.add_argument("--max-l1-slices", type=int, default=36)
     parser.add_argument("--mlflow", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--mlflow-uri", type=str, default=DEFAULT_MLFLOW_URI)
+    parser.add_argument("--mlflow-uri", type=str, default=resolve_mlflow_tracking_uri())
     parser.add_argument("--xerj", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--write-ledger", action="store_true", default=False)
     parser.add_argument("--dry-run", action="store_true", default=False)

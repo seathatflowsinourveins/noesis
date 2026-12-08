@@ -270,9 +270,11 @@ def test_generated_host_replay_idempotent_with_local_isolated_databases(tmp_path
         "local-test", artifact_location=(tmp_path / "artifacts").as_uri()
     )
 
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+
     class LocalClient:
         def __init__(self, tracking_uri):
-            assert tracking_uri == "http://127.0.0.1:5000"
+            assert tracking_uri == "http://127.0.0.1:15000"
 
         def __getattr__(self, name):
             return getattr(client, name)

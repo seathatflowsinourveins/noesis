@@ -187,9 +187,19 @@ def test_nonstop_loop_stage4_refresh_and_optuna_env_no_home_leak(tmp_path):
     state_db.touch()
     extra_env, meta = loop._resolve_optuna_mlflow_env({}, home_dir=tmp_path)
     assert extra_env["TIER0_OPTUNA_STORAGE"] == f"sqlite:///{state_db}"
-    assert extra_env["MLFLOW_TRACKING_URI"] == "http://127.0.0.1:5000"
+    assert extra_env["MLFLOW_TRACKING_URI"] == "http://127.0.0.1:15000"
+    assert extra_env["MLFLOW_TRACKING_URI"] == loop.DEFAULT_MLFLOW_TRACKING_URI
     assert meta["optuna_storage_configured"] is True
+    assert meta["mlflow_tracking_uri_configured"] is True
     assert str(tmp_path) not in json.dumps(meta)
+
+    override_env, override_meta = loop._resolve_optuna_mlflow_env(
+        {"MLFLOW_TRACKING_URI": "http://127.0.0.1:5000"},
+        home_dir=tmp_path,
+    )
+    assert override_env["MLFLOW_TRACKING_URI"] == "http://127.0.0.1:5000"
+    assert override_meta["mlflow_tracking_uri_configured"] is True
+    assert str(tmp_path) not in json.dumps(override_meta)
 
     manifests_dir = tmp_path / "manifests"
     _seed_paper_manifests(manifests_dir)
