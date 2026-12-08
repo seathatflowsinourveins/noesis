@@ -253,11 +253,23 @@ def _write_ledger(
 
 
 _LEDGER_CACHE: dict[str, bytes] = {}
+# A DuckDB file is not byte-reproducible: two writes of one spec differ, and so do their SHA-256
+# digests. The ledgers the base evidence was read from are therefore pinned, so that every later
+# write of those specs uses the very bytes ``_base_evidence`` hashed, whatever the recency cache
+# has evicted in between (an xdist worker's earlier tests decide that).
+_PINNED_LEDGERS: dict[str, bytes] = {}
+
+
+def _ledger_key(spec: dict[str, Any]) -> str:
+    return json.dumps(spec, sort_keys=True, default=str)
 
 
 def _ledger_bytes(spec: dict[str, Any]) -> bytes:
     """The DuckDB file of a ledger spec. The most recent specs are kept: most tests share them."""
-    key = json.dumps(spec, sort_keys=True, default=str)
+    key = _ledger_key(spec)
+    pinned = _PINNED_LEDGERS.get(key)
+    if pinned is not None:
+        return pinned
     cached = _LEDGER_CACHE.pop(key, None)
     if cached is None:
         with tempfile.TemporaryDirectory(prefix="tier0-merit-test-") as tmp:
@@ -3306,11 +3318,32 @@ def _apply_knob(plan: dict[str, Any], name: str, value: Any) -> None:
 _BASE: dict[str, Any] = {}
 
 
+def _plan_ledger_specs(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """The ledger specs ``_write_plan`` writes for ``plan``, in the order it writes them."""
+    specs: list[dict[str, Any]] = []
+    paper = plan["paper"]
+    if paper is not None:
+        specs.append(paper)
+        specs.extend(
+            plan.get(f"paper{account}") or _idle_spec(paper, account)
+            for account in range(2, len(PAPER_FILES) + 1)
+        )
+    if plan["live"] is not None:
+        specs.append(plan["live"])
+    return specs
+
+
 def _base_evidence() -> tuple[dict[str, Any], Any]:
-    """The base plan and its evidence as read from disk, written and read once per run."""
+    """The base plan and its evidence as read from disk, written and read once per run.
+
+    Its ledgers are pinned first, so a plan written to disk later gets the same DuckDB bytes,
+    and with them the same ``inputs_hash``, as the evidence the in-memory shortcut reuses.
+    """
     if not _BASE:
         _BASE["holder"] = tempfile.TemporaryDirectory(prefix="tier0-merit-base-")
         _BASE["plan"] = _base_plan()
+        for spec in _plan_ledger_specs(_BASE["plan"]):
+            _PINNED_LEDGERS[_ledger_key(spec)] = _ledger_bytes(spec)
         _BASE["evidence"] = merit._read_evidence(
             _write_plan(Path(_BASE["holder"].name), _BASE["plan"])
         )
@@ -3394,6 +3427,47 @@ def test_in_memory_record_equals_the_record_read_from_disk(tmp_path: Path) -> No
             _apply_knob(plan, name, value)
         in_memory, from_disk = _record_for(plan), _compute(tmp_path, plan)
         assert {key: in_memory[key] for key in same} == {key: from_disk[key] for key in same}
+
+
+def test_in_memory_record_equals_disk_after_the_ledger_cache_is_evicted(tmp_path: Path) -> None:
+    """The match holds on a cold or evicted ledger cache, whatever ran before on the worker.
+
+    The in-memory shortcut reuses the base evidence, hashed once; the disk path writes the
+    ledgers again. Emptying the recency cache in between forces a fresh write of each spec, which
+    without the pin gives other DuckDB bytes and another ``inputs_hash``.
+    """
+    same = ("computed_at", "valid_until", "thresholds", "inputs_hash", "prior_state_sha256", "legs")
+    plan = _base_plan()
+    _apply_knob(plan, "long_dsr", ("falsification_2x_8bps", 0.5))
+    in_memory = _record_for(plan)
+    _LEDGER_CACHE.clear()
+    from_disk = _compute(tmp_path, plan)
+    assert {key: in_memory[key] for key in same} == {key: from_disk[key] for key in same}
+    evidence_dir = tmp_path / "manifests"
+    for name, spec in zip(PAPER_FILES, _plan_ledger_specs(plan), strict=False):
+        assert (evidence_dir / name).read_bytes() == _PINNED_LEDGERS[_ledger_key(spec)]
+
+
+def test_in_memory_record_differs_from_disk_when_a_ledger_input_changes(tmp_path: Path) -> None:
+    """A changed ledger on disk is a changed input: ``inputs_hash`` no longer matches.
+
+    The second paper ledger is written with other concrete bytes (the third lane's idle ledger);
+    every other input, and the clock, thresholds and prior state, are the base plan's.
+    """
+    plan = _base_plan()
+    in_memory = _record_for(plan)
+    evidence_dir = _write_plan(tmp_path, plan)
+    other = _ledger_bytes(_idle_spec(plan["paper"], len(PAPER_FILES)))
+    target = evidence_dir / PAPER_FILES[1]
+    assert target.read_bytes() != other
+    target.write_bytes(other)
+    _stamp(target, NOW - timedelta(hours=plan["age_hours"]["paper"]))
+    from_disk = compute_live_promotion_merit(
+        evidence_dir, now_utc=NOW, thresholds=SMALL, prior_state=NO_HISTORY
+    )
+    assert in_memory["inputs_hash"] != from_disk["inputs_hash"]
+    for key in ("computed_at", "valid_until", "thresholds", "prior_state_sha256"):
+        assert in_memory[key] == from_disk[key]
 
 
 @pytest.mark.parametrize("name", sorted(_KNOBS))
