@@ -7317,7 +7317,9 @@ def classify_stop_order_protection(
 
     Distinguishes:
     - ``ACCEPTED_PRE_ELECTION``: proven working protective stop not yet elected (counts as cover
-      in RTH; dormant and non-executable off-hours while still reserving shares).
+      in RTH for plain/trailing stops and ``stop_limit`` orders whose limit is marketable at the
+      stop trigger; non-cover in RTH when a ``stop_limit`` limit is not marketable at the stop
+      trigger, and dormant/non-executable off-hours while still reserving shares).
     - ``ELECTED_EXECUTABLE``: proven elected protective stop that is currently marketable /
       executable (plain/trailing stop in RTH, or elected ``stop_limit`` within its limit).
     - ``ELECTED_LIMIT_BLOCKED``: elected ``stop_limit`` whose limit is through the current RTH
@@ -7652,6 +7654,7 @@ def classify_stop_order_protection(
     if not observations:
         return _result("UNKNOWN", executable=False, reason="MISSING_MARKET_PRICE_EVIDENCE")
 
+    limit_marketable_at_stop = (limit_px <= stop_px) if long else (limit_px >= stop_px)
     per_obs: list[dict[str, Any]] = []
     states: set[StopProtectionState] = set()
     exec_flags: set[bool] = set()
@@ -7661,11 +7664,13 @@ def classify_stop_order_protection(
         obs_state: StopProtectionState
         if not elected:
             obs_state = "ACCEPTED_PRE_ELECTION"
+            obs_exec = limit_marketable_at_stop
         elif marketable:
             obs_state = "ELECTED_EXECUTABLE"
+            obs_exec = True
         else:
             obs_state = "ELECTED_LIMIT_BLOCKED"
-        obs_exec = obs_state in {"ACCEPTED_PRE_ELECTION", "ELECTED_EXECUTABLE"}
+            obs_exec = False
         states.add(obs_state)
         exec_flags.add(obs_exec)
         per_obs.append(
@@ -7682,6 +7687,7 @@ def classify_stop_order_protection(
     extra_obs = {
         "market_observations": per_obs,
         "corroborated_predecessor": corroborated_predecessor,
+        "limit_marketable_at_stop": limit_marketable_at_stop,
     }
     if len(exec_flags) > 1:
         return _result(
@@ -7702,6 +7708,13 @@ def classify_stop_order_protection(
             "ELECTED_EXECUTABLE",
             executable=True,
             reason="ELECTED_WITHIN_LIMIT",
+            extra=extra_obs,
+        )
+    if not limit_marketable_at_stop:
+        return _result(
+            "ACCEPTED_PRE_ELECTION",
+            executable=False,
+            reason="PRE_ELECTION_LIMIT_NOT_MARKETABLE_AT_STOP",
             extra=extra_obs,
         )
     return _result(
@@ -8854,15 +8867,19 @@ def _coverage_rows(
                 cov_market_obs.append(("guard_last_price", guard.last_price))
             if broker_px is not None:
                 cov_market_obs.append(("broker_position_current_price", broker_px))
-            elected_ids = guard.elected_stop_order_ids if guard is not None else frozenset()
             if guard is not None and lane_orders is not None:
                 guard._observe_open_orders_provenance(lane_orders, exit_side=exit_side)
+                if session == "RTH":
+                    for _, obs_px in cov_market_obs:
+                        guard._note_observed_stop_elections(lane_orders, obs_px, session)
+            elected_ids = guard.elected_stop_order_ids if guard is not None else frozenset()
             corroborated_stops = guard.corroborated_working_stops if guard is not None else None
             terminal_ids = guard.terminal_stop_order_ids if guard is not None else frozenset()
             superseded_ids = guard.superseded_stop_order_ids if guard is not None else frozenset()
             working = _exit_side_orders(lane_orders or (), sym, exit_side)
             resting = Decimal("0")
             limit_blocked_stop_qty = Decimal("0")
+            non_marketable_stop_limit_qty = Decimal("0")
             unknown_stop_qty = Decimal("0")
             exit_qty = Decimal("0")
             market_exit_qty = Decimal("0")
@@ -8895,6 +8912,8 @@ def _coverage_rows(
                     stop_ids.append(cls.order_id)
                 elif cls.state == "ELECTED_LIMIT_BLOCKED":
                     limit_blocked_stop_qty += cls.remaining_qty
+                elif cls.state == "ACCEPTED_PRE_ELECTION" and session == "RTH":
+                    non_marketable_stop_limit_qty += cls.remaining_qty
                 elif cls.state == "UNKNOWN":
                     unknown_stop_qty += cls.remaining_qty
             for order in working:
@@ -8931,7 +8950,9 @@ def _coverage_rows(
             remainder = whole - native_shares
             reason = ""
             stop_limit_non_exec = session == "RTH" and (
-                limit_blocked_stop_qty > Decimal("0") or unknown_stop_qty > Decimal("0")
+                limit_blocked_stop_qty > Decimal("0")
+                or non_marketable_stop_limit_qty > Decimal("0")
+                or unknown_stop_qty > Decimal("0")
             )
             unverified_corrective_rth_exit = bool(
                 session == "RTH"
@@ -8967,6 +8988,8 @@ def _coverage_rows(
                 if not reason and session == "RTH":
                     if limit_blocked_stop_qty > Decimal("0"):
                         reason = "STOP_LIMIT_ELECTED_LIMIT_BLOCKED"
+                    elif non_marketable_stop_limit_qty > Decimal("0"):
+                        reason = "STOP_LIMIT_NOT_MARKETABLE_AT_STOP"
                     elif unknown_stop_qty > Decimal("0"):
                         reason = "STOP_LIMIT_COVER_UNKNOWN"
                     elif unverified_corrective_rth_exit or (
@@ -8989,6 +9012,8 @@ def _coverage_rows(
                 owner_held_transition = "ORDERS_UNREADABLE"
             elif limit_blocked_stop_qty > Decimal("0"):
                 owner_held_transition = "STOP_LIMIT_ELECTED_LIMIT_BLOCKED_RESERVING_SHARES"
+            elif non_marketable_stop_limit_qty > Decimal("0"):
+                owner_held_transition = "STOP_LIMIT_NOT_MARKETABLE_AT_STOP_RESERVING_SHARES"
             elif unknown_stop_qty > Decimal("0"):
                 owner_held_transition = "STOP_LIMIT_PROTECTION_UNKNOWN_MARKET_EVIDENCE"
             elif residual_market_unverified or (
@@ -9019,7 +9044,9 @@ def _coverage_rows(
                     "resting_stop_shares": resting_shares,
                     "natively_protected_shares": native_shares,
                     "executable_stop_cover_shares": native_shares,
-                    "limit_blocked_stop_shares": min(whole, int(limit_blocked_stop_qty)),
+                    "limit_blocked_stop_shares": min(
+                        whole, int(limit_blocked_stop_qty + non_marketable_stop_limit_qty)
+                    ),
                     "unknown_stop_shares": min(whole, int(unknown_stop_qty)),
                     "synthetically_supervised_shares": synthetic_shares,
                     "unprotected_shares_count": unprotected_shares,

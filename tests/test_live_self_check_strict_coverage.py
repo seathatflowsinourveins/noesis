@@ -1048,3 +1048,294 @@ def test_read_startup_coverage_snapshots_reuses_unmutated_and_budgets_fresh_read
     assert deferred == {}
     assert sim.calls() == []
     assert T._budget_slots_used(lane) == budget.max_rpm - budget.exit_reserve_rpm
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_classify_stop_order_protection_stop_limit_marketability_at_trigger(side: str) -> None:
+    """RTH stop-limit pre-election cover requires limit marketable at stop trigger."""
+    is_long = side == "LONG"
+    exit_side = "sell" if is_long else "buy"
+    stop_px = T._mirrored("99.90", side)
+    pre_px = T._mirrored("100.00", side)
+    beyond_px = T._mirrored("105.00", side)
+    at_inverted_limit_px = T._mirrored("100.10", side)
+
+    def _order(limit_raw: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            id="sl-1",
+            symbol="NVDA",
+            side=exit_side,
+            type="stop_limit",
+            time_in_force="gtc",
+            qty="50",
+            filled_qty="0",
+            stop_price=str(stop_px),
+            limit_price=str(T._mirrored(limit_raw, side)),
+            status="new",
+        )
+
+    # Marketable at stop trigger: limit <= stop (sell/LONG) or limit >= stop (buy/SHORT).
+    for marketable_limit in ("99.90", "99.80"):
+        cls = execution.classify_stop_order_protection(
+            _order(marketable_limit),
+            side=side,
+            session="RTH",
+            market_price=pre_px,
+            require_gtc=True,
+        )
+        assert cls.state == "ACCEPTED_PRE_ELECTION"
+        assert cls.counts_as_executable_cover is True
+        assert cls.reserves_shares is True
+        assert cls.reason == "BEFORE_STOP_ELECTION"
+        assert cls.evidence["limit_marketable_at_stop"] is True
+
+    # Inverted stop-limit: limit > stop (sell/LONG) or limit < stop (buy/SHORT) never counts
+    # as pre-election executable cover even when market price is well above/below the limit.
+    inverted_order = _order("100.10")
+    for market_px in (pre_px, beyond_px):
+        cls = execution.classify_stop_order_protection(
+            inverted_order,
+            side=side,
+            session="RTH",
+            market_price=market_px,
+            require_gtc=True,
+        )
+        assert cls.state == "ACCEPTED_PRE_ELECTION"
+        assert cls.counts_as_executable_cover is False
+        assert cls.reserves_shares is True
+        assert cls.reason == "PRE_ELECTION_LIMIT_NOT_MARKETABLE_AT_STOP"
+        assert cls.evidence["limit_marketable_at_stop"] is False
+
+    # Once proven elected, an inverted stop-limit is blocked until market reaches the limit.
+    elected_blocked = execution.classify_stop_order_protection(
+        inverted_order,
+        side=side,
+        session="RTH",
+        market_price=pre_px,
+        require_gtc=True,
+        previously_elected=True,
+    )
+    assert elected_blocked.state == "ELECTED_LIMIT_BLOCKED"
+    assert elected_blocked.counts_as_executable_cover is False
+
+    elected_exec = execution.classify_stop_order_protection(
+        inverted_order,
+        side=side,
+        session="RTH",
+        market_price=at_inverted_limit_px,
+        require_gtc=True,
+        previously_elected=True,
+    )
+    assert elected_exec.state == "ELECTED_EXECUTABLE"
+    assert elected_exec.counts_as_executable_cover is True
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("limit_kind", ["inverted", "equal", "collared"])
+def test_inverted_stop_limit_never_triggered_and_marketable_control_coverage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+    limit_kind: str,
+) -> None:
+    """Never-triggered inverted stop-limit fails closed; marketable-at-stop controls cover."""
+    is_long = side == "LONG"
+    exit_side = "sell" if is_long else "buy"
+    limit_raw = {"inverted": "100.10", "equal": "99.90", "collared": "99.80"}[limit_kind]
+    expect_cover = limit_kind != "inverted"
+
+    clock = T._PrintClock(monkeypatch)
+    sim = T._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 50 if is_long else -50, "100")
+    order = sim.submit_order(
+        StopLimitOrderRequest(
+            symbol="NVDA",
+            qty=50,
+            side=OrderSide.SELL if is_long else OrderSide.BUY,
+            time_in_force=TimeInForce.GTC,
+            stop_price=float(T._mirrored("99.90", side)),
+            limit_price=float(T._mirrored(limit_raw, side)),
+        )
+    )
+    farm, _lane = T._live_farm(tmp_path / "farm", sim)
+    guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    guard = guards["NVDA"]
+    # Deliver a fresh trade print at 100.00 (never dipping to stop 99.90 / 100.10) with fresh
+    # guard heartbeat so synthetic supervision would otherwise report 0 unprotected if not gated.
+    clock.print_at(sim, Decimal("100"), 1, guard)
+    guard.last_trade_ts = sim.now
+    guard.last_heartbeat_mono = time.monotonic()
+
+    assert str(order.id) not in guard.elected_stop_order_ids
+    active_doc = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        T._broker_positions(sim),
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    self_check = _run_self_check_on_sim(tmp_path / "self_check", sim)
+    summed = execution._working_stop_cover_qty(
+        list(sim.inspect_orders("open", "NVDA")),
+        "NVDA",
+        exit_side,
+        session="RTH",
+        market_price=Decimal("100"),
+        require_gtc=True,
+    )
+
+    expected_native = 50 if expect_cover else 0
+    expected_gap = 0 if expect_cover else 50
+    assert int(summed) == expected_native
+    active = _coverage_summary(active_doc)
+    guardless = _coverage_summary(self_check["coverage"])
+    for view in (active, guardless):
+        assert view["held"] == 50
+        assert view["native"] == expected_native
+        assert view["executable_stop"] == expected_native
+        assert view["synthetic"] == 0
+        assert view["unprotected"] == expected_gap
+        assert view["agg_unprotected"] == expected_gap
+        assert view["all_shares_protected"] is expect_cover
+    assert active["entry_hold"] is (not expect_cover)
+    assert guardless["entry_hold"] is True
+    if not expect_cover:
+        assert active["reason"] == "STOP_LIMIT_NOT_MARKETABLE_AT_STOP"
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_inverted_stop_limit_cold_restart_after_dip_and_rebound_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    side: str,
+) -> None:
+    """Cold restart after inverted stop-limit dip+rebound stays fail-closed without mutating."""
+    is_long = side == "LONG"
+    root = tmp_path / "restart_inverted"
+    clock = T._PrintClock(monkeypatch)
+    sim = T._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 50 if is_long else -50, "100")
+    order = sim.submit_order(
+        StopLimitOrderRequest(
+            symbol="NVDA",
+            qty=50,
+            side=OrderSide.SELL if is_long else OrderSide.BUY,
+            time_in_force=TimeInForce.GTC,
+            stop_price=float(T._mirrored("99.90", side)),
+            limit_price=float(T._mirrored("100.10", side)),
+        )
+    )
+
+    pre_state: dict[str, Any] = {}
+
+    def dip(ctx: SimpleNamespace) -> None:
+        T._r20_tick(ctx, sim, clock, side, "99.70", 1)
+        assert Decimal(str(sim.inspect_order(order.id).filled_qty or "0")) == Decimal("0")
+
+    def rebound(ctx: SimpleNamespace) -> None:
+        assert str(order.id) in ctx.guards["NVDA"].elected_stop_order_ids
+        T._r20_tick(ctx, sim, clock, side, "100.00", 1)
+        assert Decimal(str(sim.inspect_order(order.id).filled_qty or "0")) == Decimal("0")
+        doc = execution.build_lossless_coverage_record(
+            ctx.farm,
+            ctx.guards,
+            T._broker_positions(sim),
+            session="RTH",
+            now_utc=sim.now,
+            last_feed_trade={},
+        )
+        view = _coverage_summary(doc)
+        assert view["native"] == 0
+        assert view["unprotected"] == 50
+        assert view["all_shares_protected"] is False
+        assert view["entry_hold"] is True
+        pre_state["farm"] = ctx.farm
+        pre_state["guard"] = ctx.guards["NVDA"]
+
+    first_run = T._run_p3_supervisor(
+        root,
+        sim,
+        session="RTH",
+        ticks=3,
+        cadence=0.0,
+        trade_updates=True,
+        script={1: dip, 2: rebound},
+    )
+    lane = first_run.farm.lanes[T._LIVE_ACCOUNT]
+    assert lane.duckdb_path.is_file()
+
+    # Cold restart on the same root/journal with fresh in-memory guards at rebound price 100.00.
+    sim.reset_call_log()
+    restarted_readings: dict[str, dict[str, Any]] = {}
+
+    def on_restart_tick(ctx: SimpleNamespace) -> None:
+        assert ctx.farm is not pre_state["farm"]
+        assert ctx.guards["NVDA"] is not pre_state["guard"]
+        assert str(order.id) not in ctx.guards["NVDA"].elected_stop_order_ids
+        T._r20_tick(ctx, sim, clock, side, "100.00", 1)
+        guard = ctx.guards["NVDA"]
+        guard.last_trade_ts = sim.now
+        guard.last_heartbeat_mono = time.monotonic()
+        doc = execution.build_lossless_coverage_record(
+            ctx.farm,
+            ctx.guards,
+            T._broker_positions(sim),
+            session="RTH",
+            now_utc=sim.now,
+            last_feed_trade={},
+        )
+        restarted_readings["after_rebound_tick"] = _coverage_summary(doc)
+
+    restarted = T._run_p3_supervisor(
+        root,
+        sim,
+        session="RTH",
+        ticks=3,
+        cadence=0.0,
+        trade_updates=True,
+        script={1: on_restart_tick},
+    )
+
+    assert sim.calls(kind="mutating") == []
+    assert Decimal(str(sim.inspect_order(order.id).filled_qty or "0")) == Decimal("0")
+    assert _enum_val(sim.inspect_order(order.id).status) == "new"
+
+    expected_hold_positions = [f"{T._LIVE_ACCOUNT}:NVDA"]
+    cov_docs = restarted.drive.docs[T._COVERAGE_MANIFEST]
+    assert cov_docs
+    for cov_doc in (*cov_docs, restarted.coverage):
+        summary = _coverage_summary(cov_doc)
+        assert summary["held"] == 50
+        assert summary["native"] == 0
+        assert summary["executable_stop"] == 0
+        assert summary["synthetic"] == 0
+        assert summary["unprotected"] == 50
+        assert summary["agg_unprotected"] == 50
+        assert summary["all_shares_protected"] is False
+        assert summary["entry_hold"] is True
+        assert cov_doc["entry_hold_positions"] == expected_hold_positions
+        assert cov_doc["entry_hold"]["held"] is True
+        assert cov_doc["entry_hold"]["cause"] == "PROTECTION_GAP"
+
+    tick_view = restarted_readings["after_rebound_tick"]
+    assert tick_view["native"] == 0
+    assert tick_view["synthetic"] == 0
+    assert tick_view["unprotected"] == 50
+    assert tick_view["all_shares_protected"] is False
+    assert tick_view["entry_hold"] is True
+    assert tick_view["reason"] == "STOP_LIMIT_NOT_MARKETABLE_AT_STOP"
+
+    status_docs = restarted.drive.docs[T._EXECUTION_STATUS]
+    assert status_docs
+    for status_doc in (*status_docs, restarted.status):
+        assert status_doc["entry_hold"]["held"] is True
+        assert status_doc["entry_hold"]["cause"] == "PROTECTION_GAP"
+        assert status_doc["entry_hold"]["positions"] == expected_hold_positions
+        assert status_doc["entry_fault"] is True
+        assert status_doc["lossless_coverage"]["unprotected_shares_count"] == 50
+        assert status_doc["lossless_coverage"]["all_shares_protected"] is False
+    assert "ENTRY_HELD" in restarted.drive.statuses()
