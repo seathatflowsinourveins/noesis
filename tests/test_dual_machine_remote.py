@@ -8595,6 +8595,12 @@ def test_tier0_tailscale_host_loopback_16768_and_playbook_unc_contract(tmp_path:
     assert "EnvironmentFile=-%h/" not in template_text
     assert "EnvironmentFile=%h/.config/environment.d/50-tier0-wsl-endpoints.conf" in template_body
     assert 'ExecStartPre=/usr/bin/test -n "${TIER0_TAILSCALE_HOST}"' in template_body
+    # Sentinel 721 R1 P1-1: drop-in must NOT emit any ExecStart= override so upstream
+    # `orca-ide serve service install` preserves `--supervise --no-pairing` verbatim on boot.
+    assert _parse_service_directives(template_text, "ExecStart") == []
+    assert _parse_service_directives(generated_dropin, "ExecStart") == []
+    assert "ExecStart=" not in template_body
+    assert "ExecStart=" not in generated_dropin
     assert generated_dropin.strip() == template_body
 
     # Playbook invokes canonical ext4 UNC path via pwsh.exe, never Z:\noesis\.
