@@ -1052,7 +1052,7 @@ def test_p0_665_observer_hook_exempts_404_and_reconciles_cleanly(
     cycle.mount(broker)
     assert cycle._check_response in broker._session.hooks["response"]
 
-    # Direct _check_response call on single-order lookup 404s must not raise or poison cycle.failure.
+    # Direct _check_response on single-order lookup 404s must not raise or poison cycle.failure.
     purged_url = (
         "https://paper-api.alpaca.markets/v2/orders:by_client_order_id"
         "?client_order_id=cid-purged-parent"
@@ -1384,7 +1384,7 @@ def test_p0_665_non_order_404_fails_closed_and_marks_unavailable(
     cycle = ObserverCycle(now, time.monotonic(), [])
     non_order_404 = _make_response(404, {"message": "not found"}, non_order_url)
 
-    # 1. Direct _check_response raises HTTPError(404), poisons cycle.failure, and breaks remaining().
+    # 1. Direct _check_response raises HTTPError(404), poisons cycle.failure, breaks remaining().
     with pytest.raises(requests.exceptions.HTTPError) as direct_err:
         cycle._check_response(non_order_404)
     assert getattr(direct_err.value.response, "status_code", None) == 404
