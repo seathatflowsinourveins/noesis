@@ -157,6 +157,7 @@ pyyaml = "yaml"
 DEP004 = [
   "anthropic",
   "catboost",
+  "dbos",
   "doubleml",
   "edgar",
   "fredapi",
@@ -167,6 +168,7 @@ DEP004 = [
   "opentelemetry",
   "optuna",
   "prometheus_client",
+  "pydantic_ai",
   "shap",
   "shapiq",
   "skchange",

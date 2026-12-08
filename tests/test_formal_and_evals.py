@@ -156,7 +156,8 @@ def test_dspy_reflection_module_and_dagster_definitions() -> None:
     assert dspy_rep["ok"] is True
     assert dspy_rep["metric_score"] == 1.0
     assert dspy_rep["gepa_available"] is True
-    assert dspy_rep["omniroute_api_base"] == "http://127.0.0.1:20128/v1"
+    assert dspy_rep["direct_api_base"] == "https://api.anthropic.com"
+    assert dspy_rep["direct_model"] == "anthropic/claude-opus-5-5"
 
     gepa_opt = build_gepa_reflection_optimizer(max_metric_calls=4)
     assert isinstance(gepa_opt, dspy.GEPA)

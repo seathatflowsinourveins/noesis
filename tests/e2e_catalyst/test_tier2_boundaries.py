@@ -949,11 +949,11 @@ def test_t2_f6_03_unreachable_omniroute_returns_none_never_fabricates() -> None:
     """T2-F6-03: Unreachable loopback OmniRoute returns None scores and never fabricates."""
     dspy_res = run_live_dspy_reflection(
         {"optuna": {}, "paper_farm": {}, "inspect": {}},
-        omniroute_url="http://127.0.0.1:59999/v1",
+        api_base="http://127.0.0.1:59999/v1",
         offline=False,
     )
     assert dspy_res["executed_live"] is False
-    assert dspy_res["status"] == "omniroute_unreachable"
+    assert dspy_res["status"] == "endpoint_unreachable"
     assert dspy_res["metric_score"] is None
 
     judge_res = probe_omniroute_llm_judge(
