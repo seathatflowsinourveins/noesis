@@ -1541,6 +1541,7 @@
     "tests/test_item667_fit_boundary_and_scanner_truth.py",
     "tests/test_jev_decision_cards.py",
     "tests/test_live_8pm_transition_drill.py",
+    "tests/test_live_alpaca_ws_resilience.py",
     "tests/test_live_automation.py",
     "tests/test_live_e2e_stage_manifest.py",
     "tests/test_live_merit.py",
