@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -515,6 +516,127 @@ def test_scanner_proxy_submission_and_execution_report(farm, tmp_path, monkeypat
     )
     assert D(plan["ref_price"]) == D("25.01")
     assert D(plan["min_trailing_pct"]) == D("0.006")
+    (pos,) = status["active_positions"]
+    assert pos["auto_leverage"]["resolved_symbol"] == "NVDL"
+    (req,) = farm.lanes["ALPACA_PA1"].trading_client.submitted_requests
+    assert (req.symbol, int(req.qty), D(str(req.stop_loss.stop_price))) == (
+        "NVDL",
+        plan["qty"],
+        D(plan["stop_price"]),
+    )
+
+
+def test_scanner_proxy_submission_survives_forced_stop_coverage_reconcile(
+    tmp_path, farm, monkeypatch, caplog
+):
+    now = datetime.now(UTC).isoformat()
+    source = {
+        **MOVER_ADMISSION_EVIDENCE,
+        "symbol": "NVDA",
+        "side": "BUY",
+        "session": "RTH",
+        "bar_close_utc": now,
+        "extreme_mover_eligible": True,
+        "last_price": 500,
+        "natr_pct": 0.022,
+    }
+    proxy = {
+        "symbol": "NVDL",
+        "session": "RTH",
+        "bar_close_utc": now,
+        "natr_pct": 0.024,
+        "min_trailing_pct": 0.003,
+        "last_price": 25,
+        "extreme_mover_eligible": False,
+    }
+    (tmp_path / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now,
+                "macro_regime": {
+                    "regime": 1,
+                    "vix_available": True,
+                    "vix_proxy_daily_pct": 0.5,
+                    "stress_vix_level": 18,
+                },
+                "entries": [source, proxy],
+            }
+        )
+    )
+    (tmp_path / "conviction_potential_universe.json").write_text(
+        conviction.rank_conviction_universe(
+            [
+                signal(
+                    "NVDA",
+                    as_of_ns=min(
+                        conviction.PREWALL_CUTOFF_UTC_NS,
+                        int(datetime.fromisoformat(now).timestamp()) * 1_000_000_000,
+                    ),
+                )
+            ],
+            scanner_entries=[source, proxy],
+        ).model_dump_json()
+    )
+    stop, subscribed = threading.Event(), threading.Event()
+    entry_done, reconciled_after_entry = threading.Event(), threading.Event()
+    orig_ensure = execution.ensure_native_protective_stops
+
+    def _wrapped_ensure(*args: Any, **kwargs: Any) -> Any:
+        result = orig_ensure(*args, **kwargs)
+        snapshots = kwargs.get("snapshots") or {}
+        pa1_positions, _ = snapshots.get("ALPACA_PA1", ([], []))
+        if entry_done.is_set() and any(
+            getattr(pos, "symbol", None) == "NVDL" for pos in pa1_positions
+        ):
+            reconciled_after_entry.set()
+        return result
+
+    class Stream:
+        def __init__(self, *_args, feed):
+            self.feed = feed
+
+        def subscribe_trades(self, callback, *symbols):
+            self.callback = callback
+            if self.feed == DataFeed.SIP and "NVDL" in symbols:
+                subscribed.set()
+
+        def run(self):
+            if self.feed == DataFeed.SIP:
+                assert subscribed.wait(15)
+                asyncio.run(
+                    self.callback(
+                        SimpleNamespace(symbol="NVDL", price=25, timestamp=datetime.now(UTC))
+                    )
+                )
+                entry_done.set()
+                assert reconciled_after_entry.wait(10)
+                stop.set()
+            assert stop.wait(15)
+
+        def stop(self):
+            stop.set()
+
+    monkeypatch.setattr(execution, "STEADY_STATE_REPORT_INTERVAL_SECS", 0.0)
+    monkeypatch.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0.0)
+    monkeypatch.setattr(execution, "ensure_native_protective_stops", _wrapped_ensure)
+    monkeypatch.setattr(execution, "StockDataStream", Stream)
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _: farm)
+    monkeypatch.setattr(farm, "trade_update_streams", lambda: {})
+    monkeypatch.setattr(engine, "classify_us_equity_session_et", lambda _: "RTH")
+    quotes = _FakeDataClient({"NVDL": (24.99, 25.01)})
+    monkeypatch.setattr(
+        execution.ExtremeMoverScanner, "from_env", lambda: SimpleNamespace(data_client=quotes)
+    )
+    publisher = Mock(spec=execution.ValkeyExecutionPublisher)
+    with caplog.at_level(logging.WARNING, logger="tier0_sota.live.execution"):
+        execution.run_execution(tmp_path, stop=stop, valkey_publisher=publisher)
+
+    assert reconciled_after_entry.is_set()
+    assert "Entries held:" not in caplog.text
+    status = json.loads((tmp_path / "paper_farm_execution_status.json").read_text())
+    plan = status["paper_lane_assignments"]["positions"]["NVDL"]
     (pos,) = status["active_positions"]
     assert pos["auto_leverage"]["resolved_symbol"] == "NVDL"
     (req,) = farm.lanes["ALPACA_PA1"].trading_client.submitted_requests
