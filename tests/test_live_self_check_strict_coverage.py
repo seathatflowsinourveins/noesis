@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest import mock
 
 import pytest
@@ -1051,7 +1051,9 @@ def test_read_startup_coverage_snapshots_reuses_unmutated_and_budgets_fresh_read
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_classify_stop_order_protection_stop_limit_marketability_at_trigger(side: str) -> None:
+def test_classify_stop_order_protection_stop_limit_marketability_at_trigger(
+    side: Literal["LONG", "SHORT"],
+) -> None:
     """RTH stop-limit pre-election cover requires limit marketable at stop trigger."""
     is_long = side == "LONG"
     exit_side = "sell" if is_long else "buy"
