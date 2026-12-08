@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
@@ -13,6 +14,7 @@ from uuid import uuid4
 
 import pytest
 from alpaca.data.enums import DataFeed
+from alpaca.data.live.stock import StockDataStream
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
 from websockets.exceptions import ConnectionClosedError
 
@@ -624,3 +626,436 @@ def test_run_execution_unsubscribe_failures_surface_degraded_with_zero_guards_an
     assert recovered["stream_sync_health"]["last_clean_sync_utc"] is not None
 
     assert any("STREAM_SYNC_DEGRADED" in rec.getMessage() for rec in caplog.records)
+
+
+def test_run_execution_desired_contraction_clears_stream_sync_degraded_and_pending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """P2-1: Contracting desired symbols to empty clears sticky STREAM_SYNC_DEGRADED."""
+    stop = threading.Event()
+    threshold = execution.STREAM_SYNC_FAILING_AFTER_CONSECUTIVE
+    nvda_attempts = {"sip": 0}
+
+    class AlwaysFailingSubscribeStream:
+        def __init__(self, *_args: Any, feed: DataFeed) -> None:
+            self.feed = feed
+
+        def subscribe_trades(self, _cb: Any, *symbols: str) -> None:
+            if self.feed == DataFeed.SIP and "NVDA" in symbols:
+                nvda_attempts["sip"] += 1
+                raise _ws_closed_error()
+
+        def run(self) -> None:
+            assert stop.wait(15)
+
+        def stop(self) -> None:
+            stop.set()
+
+    manifest_path = tmp_path / "live_whole_market_movers_manifest.json"
+    _write_mover_manifest(manifest_path, ["NVDA"])
+
+    ticks = {"count": 0}
+
+    def on_tick() -> None:
+        ticks["count"] += 1
+        # After `threshold` failing ticks enter STREAM_SYNC_DEGRADED, drop NVDA from desired.
+        if ticks["count"] == threshold + 1:
+            _write_mover_manifest(manifest_path, [])
+        if ticks["count"] > threshold + 2:
+            stop.set()
+
+    captured: list[dict[str, Any]] = []
+    _setup_run_execution_harness(
+        tmp_path,
+        monkeypatch,
+        stream_cls=AlwaysFailingSubscribeStream,
+        on_wait_tick=on_tick,
+        captured_statuses=captured,
+    )
+
+    with caplog.at_level(logging.INFO, logger=execution.LOG.name):
+        execution.run_execution(tmp_path, stop=stop)
+
+    assert nvda_attempts["sip"] == threshold
+    degraded_snaps = [s for s in captured if s["status"] == "STREAM_SYNC_DEGRADED"]
+    assert degraded_snaps, "Expected STREAM_SYNC_DEGRADED before desired-set contraction"
+    degraded = degraded_snaps[0]
+    assert degraded["stream_sync_health"]["status"] == "FAILING"
+    assert degraded["stream_sync_health"]["pending_add_count"] == 1
+    assert degraded["stream_sync_health"]["consecutive_failures"] == threshold
+
+    degraded_idx = captured.index(degraded)
+    cleared_snaps = [
+        s
+        for s in captured[degraded_idx + 1 :]
+        if s["status"] != "STOPPED" and s["stream_sync_health"]["status"] == "OK"
+    ]
+    assert cleared_snaps, "Expected desired-set contraction to clear STREAM_SYNC_DEGRADED"
+    cleared = cleared_snaps[0]
+    assert cleared["status"] == "AWAITING_MARKET_DATA"
+    assert cleared["stream_sync_health"]["consecutive_failures"] == 0
+    assert cleared["stream_sync_health"]["pending_add_count"] == 0
+    assert cleared["stream_sync_health"]["pending_remove_count"] == 0
+    assert cleared["supervision_faults"]["stream_sync_consecutive"] == 0
+    assert cleared["stream_sync_health"]["last_clean_sync_utc"] is not None
+    assert any("Market-data stream sync recovered" in rec.getMessage() for rec in caplog.records)
+
+
+def test_sync_market_data_streams_real_stock_data_stream_failed_subscribe_rolls_back_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-2: Real StockDataStream._subscribe mutates _handlers pre-send; rollback on WS error."""
+    stream = StockDataStream("test-key", "test-secret", feed=DataFeed.SIP)
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+
+    def _run_loop() -> None:
+        asyncio.set_event_loop(loop)
+        ready.set()
+        loop.run_forever()
+
+    loop_thread = threading.Thread(target=_run_loop, daemon=True)
+    loop_thread.start()
+    assert ready.wait(5)
+
+    try:
+        stream._loop = loop
+        stream._running = True
+        send_outcomes: list[Exception | None] = [
+            _ws_closed_error(),  # Part A tick 1: trades subscribe send fails
+            None,  # Part A tick 2: trades subscribe retry succeeds
+            None,  # Part B tick 1: trades subscribe for MSFT succeeds
+            _ws_closed_error(),  # Part B tick 1: bars subscribe for MSFT fails
+            None,  # Part B tick 2: bars subscribe retry for MSFT succeeds
+        ]
+        send_calls = {"count": 0}
+
+        async def _fake_send_subscribe_msg() -> None:
+            send_calls["count"] += 1
+            outcome = send_outcomes.pop(0) if send_outcomes else None
+            if outcome is not None:
+                raise outcome
+
+        monkeypatch.setattr(stream, "_send_subscribe_msg", _fake_send_subscribe_msg)
+
+        watching: set[str] = set()
+        errors_1: list[dict[str, Any]] = []
+        added_1, removed_1 = execution.sync_market_data_streams(
+            {DataFeed.SIP: stream},
+            desired={"NVDA"},
+            watching=watching,
+            trade_callbacks={DataFeed.SIP: _noop_cb},
+            sync_errors=errors_1,
+        )
+        assert added_1 == set()
+        assert removed_1 == set()
+        assert watching == set()
+        assert len(errors_1) == 1
+        assert errors_1[0]["operation"] == "subscribe_trades"
+        # Rollback removed the pre-send _handlers["trades"]["NVDA"] write.
+        assert "NVDA" not in stream._handlers["trades"]
+
+        # Retry succeeds and populates _handlers["trades"]["NVDA"].
+        errors_2: list[dict[str, Any]] = []
+        added_2, _ = execution.sync_market_data_streams(
+            {DataFeed.SIP: stream},
+            desired={"NVDA"},
+            watching=watching,
+            trade_callbacks={DataFeed.SIP: _noop_cb},
+            sync_errors=errors_2,
+        )
+        assert added_2 == {"NVDA"}
+        assert watching == {"NVDA"}
+        assert errors_2 == []
+        assert stream._handlers["trades"]["NVDA"] is _noop_cb
+
+        # Part B: Multi-channel partial failure rolls back only the failed channel ("bars")
+        # and retries only that missing channel on the next tick.
+        stream._handlers["bars"]["NVDA"] = _noop_cb
+        errors_3: list[dict[str, Any]] = []
+        added_3, _ = execution.sync_market_data_streams(
+            {DataFeed.SIP: stream},
+            desired={"NVDA", "MSFT"},
+            watching=watching,
+            trade_callbacks={DataFeed.SIP: _noop_cb},
+            bar_callbacks={DataFeed.SIP: _noop_cb},
+            sync_errors=errors_3,
+        )
+        assert added_3 == set()
+        assert watching == {"NVDA"}
+        assert len(errors_3) == 1
+        assert errors_3[0]["operation"] == "subscribe_bars"
+        assert stream._handlers["trades"]["MSFT"] is _noop_cb
+        assert "MSFT" not in stream._handlers["bars"]
+
+        calls_before_retry = send_calls["count"]
+        errors_4: list[dict[str, Any]] = []
+        added_4, _ = execution.sync_market_data_streams(
+            {DataFeed.SIP: stream},
+            desired={"NVDA", "MSFT"},
+            watching=watching,
+            trade_callbacks={DataFeed.SIP: _noop_cb},
+            bar_callbacks={DataFeed.SIP: _noop_cb},
+            sync_errors=errors_4,
+        )
+        assert send_calls["count"] - calls_before_retry == 1
+        assert added_4 == {"MSFT"}
+        assert watching == {"NVDA", "MSFT"}
+        assert errors_4 == []
+        assert stream._handlers["bars"]["MSFT"] is _noop_cb
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=5)
+        loop.close()
+
+
+@pytest.mark.parametrize("track_handlers", [False, True])
+def test_sync_market_data_streams_single_feed_failed_add_does_not_drop_deltas(
+    track_handlers: bool,
+) -> None:
+    """P2-3 (single-feed): Failed subscribe batch never silently drops remaining adds/removes."""
+    stream = _StubDataStream(
+        fail_subscribe={"subscribe_trades": [None, None, _ws_closed_error()]},
+        track_handlers=track_handlers,
+    )
+    streams = {DataFeed.SIP: stream}
+    callbacks = {DataFeed.SIP: _noop_cb}
+    watching: set[str] = set()
+    feed_watching: dict[DataFeed, set[str]] = {DataFeed.SIP: set()}
+
+    # Seed OLD cleanly (consumes first `None` in fail_subscribe).
+    init_added, _ = execution.sync_market_data_streams(
+        streams,
+        desired={"OLD"},
+        watching=watching,
+        trade_callbacks=callbacks,
+        feed_watching=feed_watching,
+    )
+    assert init_added == {"OLD"}
+    assert watching == {"OLD"}
+
+    # Tick 1: NEW1 succeeds (batch 1), NEW2 fails (batch 2), OLD remove deferred.
+    errors_1: list[dict[str, Any]] = []
+    added_1, removed_1 = execution.sync_market_data_streams(
+        streams,
+        desired={"NEW1", "NEW2"},
+        watching=watching,
+        trade_callbacks=callbacks,
+        chunk_size=1,
+        sync_errors=errors_1,
+        feed_watching=feed_watching,
+    )
+    assert added_1 == {"NEW1"}
+    assert removed_1 == set()
+    assert watching == {"OLD", "NEW1"}
+    assert len(errors_1) == 1
+
+    pending = execution._stream_feed_sync_deltas(
+        streams,
+        desired={"NEW1", "NEW2"},
+        watching=watching,
+        feed_watching=feed_watching,
+        trade_callbacks=callbacks,
+    )
+    assert pending[DataFeed.SIP] == ({"NEW2"}, {"OLD"})
+
+    # Tick 2: Stream recovers and finishes both NEW2 subscribe and OLD unsubscribe.
+    errors_2: list[dict[str, Any]] = []
+    added_2, removed_2 = execution.sync_market_data_streams(
+        streams,
+        desired={"NEW1", "NEW2"},
+        watching=watching,
+        trade_callbacks=callbacks,
+        chunk_size=1,
+        sync_errors=errors_2,
+        feed_watching=feed_watching,
+    )
+    assert added_2 == {"NEW2"}
+    assert removed_2 == {"OLD"}
+    assert watching == {"NEW1", "NEW2"}
+    assert feed_watching[DataFeed.SIP] == {"NEW1", "NEW2"}
+    assert errors_2 == []
+
+
+@pytest.mark.parametrize("track_handlers", [False, True])
+def test_sync_market_data_streams_cross_feed_failed_carryover_never_drops_symbol(
+    track_handlers: bool,
+) -> None:
+    """P2-3 (cross-feed): Per-feed tracking prevents silent drop or orphan leak across feeds."""
+    iex_stream = _StubDataStream(track_handlers=track_handlers)
+    sip_stream = _StubDataStream(
+        fail_subscribe={
+            "subscribe_trades": [
+                None,  # initial OLD subscribe
+                None,  # tick 1 AAPL subscribe
+                _ws_closed_error(),  # tick 1 NVDA subscribe fails on SIP while IEX succeeds
+                None,  # tick 2 NVDA retry succeeds
+                _ws_closed_error(),  # tick 3 TSLA subscribe fails on SIP while IEX succeeds
+            ]
+        },
+        track_handlers=track_handlers,
+    )
+    streams = {DataFeed.IEX: iex_stream, DataFeed.SIP: sip_stream}
+    callbacks = {DataFeed.IEX: _noop_cb, DataFeed.SIP: _noop_cb}
+    watching: set[str] = set()
+    feed_watching: dict[DataFeed, set[str]] = {DataFeed.IEX: set(), DataFeed.SIP: set()}
+
+    init_added, _ = execution.sync_market_data_streams(
+        streams,
+        desired={"OLD"},
+        watching=watching,
+        trade_callbacks=callbacks,
+        feed_watching=feed_watching,
+    )
+    assert init_added == {"OLD"}
+
+    # Tick 1: IEX finishes AAPL + NVDA add and OLD remove; SIP fails on NVDA and defers OLD.
+    errors_1: list[dict[str, Any]] = []
+    added_1, removed_1 = execution.sync_market_data_streams(
+        streams,
+        desired={"AAPL", "NVDA"},
+        watching=watching,
+        trade_callbacks=callbacks,
+        chunk_size=1,
+        sync_errors=errors_1,
+        feed_watching=feed_watching,
+    )
+    assert added_1 == {"AAPL"}
+    assert removed_1 == set()
+    assert watching == {"OLD", "AAPL"}
+    assert len(errors_1) == 1
+    assert errors_1[0]["feed"] == "sip"
+    assert feed_watching[DataFeed.IEX] == {"AAPL", "NVDA"}
+    assert feed_watching[DataFeed.SIP] == {"OLD", "AAPL"}
+
+    post_1 = execution._stream_feed_sync_deltas(
+        streams,
+        desired={"AAPL", "NVDA"},
+        watching=watching,
+        feed_watching=feed_watching,
+        trade_callbacks=callbacks,
+    )
+    assert post_1[DataFeed.IEX] == (set(), set())
+    assert post_1[DataFeed.SIP] == ({"NVDA"}, {"OLD"})
+
+    # Tick 2: SIP recovers; IEX receives zero redundant calls while SIP finishes NVDA + OLD.
+    iex_sub_before = len(iex_stream.subscribe_calls)
+    iex_unsub_before = len(iex_stream.unsubscribe_calls)
+    errors_2: list[dict[str, Any]] = []
+    added_2, removed_2 = execution.sync_market_data_streams(
+        streams,
+        desired={"AAPL", "NVDA"},
+        watching=watching,
+        trade_callbacks=callbacks,
+        chunk_size=1,
+        sync_errors=errors_2,
+        feed_watching=feed_watching,
+    )
+    assert len(iex_stream.subscribe_calls) == iex_sub_before
+    assert len(iex_stream.unsubscribe_calls) == iex_unsub_before
+    assert added_2 == {"NVDA"}
+    assert removed_2 == {"OLD"}
+    assert watching == {"AAPL", "NVDA"}
+    assert feed_watching[DataFeed.IEX] == {"AAPL", "NVDA"}
+    assert feed_watching[DataFeed.SIP] == {"AAPL", "NVDA"}
+    assert errors_2 == []
+
+    # Tick 3 + 4: IEX adds TSLA while SIP fails on TSLA; desired contracts back to {AAPL, NVDA}.
+    # IEX must cleanly unsubscribe TSLA instead of leaking an orphan subscription.
+    errors_3: list[dict[str, Any]] = []
+    added_3, _ = execution.sync_market_data_streams(
+        streams,
+        desired={"AAPL", "NVDA", "TSLA"},
+        watching=watching,
+        trade_callbacks=callbacks,
+        sync_errors=errors_3,
+        feed_watching=feed_watching,
+    )
+    assert added_3 == set()
+    assert len(errors_3) == 1
+    assert feed_watching[DataFeed.IEX] == {"AAPL", "NVDA", "TSLA"}
+    assert feed_watching[DataFeed.SIP] == {"AAPL", "NVDA"}
+
+    errors_4: list[dict[str, Any]] = []
+    added_4, removed_4 = execution.sync_market_data_streams(
+        streams,
+        desired={"AAPL", "NVDA"},
+        watching=watching,
+        trade_callbacks=callbacks,
+        sync_errors=errors_4,
+        feed_watching=feed_watching,
+    )
+    assert added_4 == set()
+    assert removed_4 == set()
+    assert errors_4 == []
+    assert feed_watching[DataFeed.IEX] == {"AAPL", "NVDA"}
+    assert feed_watching[DataFeed.SIP] == {"AAPL", "NVDA"}
+    assert ("unsubscribe_trades", ("TSLA",)) in iex_stream.unsubscribe_calls
+
+
+def test_run_execution_cross_feed_partial_failure_stays_retrying_until_all_feeds_converge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-3 (run_execution): BOATS succeeding while SIP fails never reports OK prematurely."""
+    stop = threading.Event()
+    sub_attempts = {DataFeed.SIP: 0, DataFeed.BOATS: 0}
+
+    class CrossFeedFlakyStream:
+        def __init__(self, *_args: Any, feed: DataFeed) -> None:
+            self.feed = feed
+
+        def subscribe_trades(self, _cb: Any, *symbols: str) -> None:
+            if "NVDA" in symbols:
+                sub_attempts[self.feed] += 1
+                if self.feed == DataFeed.SIP and sub_attempts[self.feed] <= 2:
+                    raise _ws_closed_error()
+
+        def run(self) -> None:
+            assert stop.wait(15)
+
+        def stop(self) -> None:
+            stop.set()
+
+    manifest_path = tmp_path / "live_whole_market_movers_manifest.json"
+    _write_mover_manifest(manifest_path, ["NVDA"])
+
+    ticks = {"count": 0}
+
+    def on_tick() -> None:
+        ticks["count"] += 1
+        if ticks["count"] > 4:
+            stop.set()
+
+    captured: list[dict[str, Any]] = []
+    _setup_run_execution_harness(
+        tmp_path,
+        monkeypatch,
+        stream_cls=CrossFeedFlakyStream,
+        on_wait_tick=on_tick,
+        captured_statuses=captured,
+    )
+
+    execution.run_execution(tmp_path, stop=stop)
+
+    # BOATS subscribed once and was never redundantly re-subscribed while SIP retried twice.
+    assert sub_attempts[DataFeed.BOATS] == 1
+    assert sub_attempts[DataFeed.SIP] == 3
+
+    retrying_snaps = [s for s in captured if s["stream_sync_health"]["status"] == "RETRYING"]
+    assert retrying_snaps, "Expected RETRYING while SIP still lacks NVDA despite BOATS succeeding"
+    assert retrying_snaps[0]["stream_sync_health"]["pending_add_count"] == 1
+    assert retrying_snaps[0]["stream_sync_health"]["last_feed"] == "sip"
+
+    first_retrying_idx = captured.index(retrying_snaps[0])
+    ok_after_retry = [
+        s
+        for s in captured[first_retrying_idx + 1 :]
+        if s["status"] != "STOPPED" and s["stream_sync_health"]["status"] == "OK"
+    ]
+    assert ok_after_retry, "Expected OK only after SIP converged"
+    assert ok_after_retry[0]["stream_sync_health"]["pending_add_count"] == 0
+    assert ok_after_retry[0]["stream_sync_health"]["consecutive_failures"] == 0
+    assert ok_after_retry[0]["stream_sync_health"]["failures_total"] == 2
