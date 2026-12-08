@@ -1,0 +1,12 @@
+[Unit]
+Description=Tier-0 SOTA Item 717 WSL-Native 24/5 Advisory Daemon 60s Timer (Loopback/ext4 User Unit)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Persistent=false
+Unit=tier0-wsl-24x5-daemon.service
+
+[Install]
+WantedBy=timers.target
