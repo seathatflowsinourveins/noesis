@@ -8673,6 +8673,24 @@ def _broker_mutation_attempts(farm: PaperFarmCoordinator) -> int:
     return sum(lane.broker_mutation_attempts for lane in farm.lanes.values())
 
 
+def _read_lane_broker_snapshot_pair(
+    acct: str, lane: AlpacaPaperLane, now_s: float
+) -> tuple[tuple[list[Any], list[Any]] | None, str | None]:
+    """Read one lane's ``(positions, open_orders)`` using two budgeted read slots (R14)."""
+    if not (_consume_read_slot(lane, now_s) and _consume_read_slot(lane, now_s)):
+        return None, f"{acct}:*:READ_DEFERRED"
+    try:
+        positions = list(lane.trading_client.get_all_positions() or ())
+    except (APIError, OSError) as exc:
+        LOG.warning("Broker snapshot: positions of %s unreadable: %s", acct, exc)
+        return None, f"{acct}:*:READ_FAULT"
+    open_orders = _read_open_orders(lane.trading_client)
+    if open_orders is None:
+        LOG.warning("Broker snapshot: open orders of %s unreadable", acct)
+        return None, f"{acct}:*:READ_FAULT"
+    return (positions, open_orders), None
+
+
 def _read_broker_snapshots(
     farm: PaperFarmCoordinator, now_s: float, same_tick: _BrokerPairs | None = None
 ) -> tuple[dict[str, tuple[list[Any], list[Any]]], list[str]]:
@@ -8689,22 +8707,43 @@ def _read_broker_snapshots(
         if same_tick is not None and acct in same_tick:
             snapshots[acct] = same_tick[acct]
             continue
-        if not (_consume_read_slot(lane, now_s) and _consume_read_slot(lane, now_s)):
-            faults.append(f"{acct}:*:READ_DEFERRED")
+        pair, fault = _read_lane_broker_snapshot_pair(acct, lane, now_s)
+        if fault is not None or pair is None:
+            if fault is not None:
+                faults.append(fault)
             continue
-        try:
-            positions = list(lane.trading_client.get_all_positions() or ())
-        except (APIError, OSError) as exc:
-            LOG.warning("Broker snapshot: positions of %s unreadable: %s", acct, exc)
-            faults.append(f"{acct}:*:READ_FAULT")
-            continue
-        open_orders = _read_open_orders(lane.trading_client)
-        if open_orders is None:
-            LOG.warning("Broker snapshot: open orders of %s unreadable", acct)
-            faults.append(f"{acct}:*:READ_FAULT")
-            continue
-        snapshots[acct] = (positions, open_orders)
+        snapshots[acct] = pair
     return snapshots, faults
+
+
+def _read_startup_coverage_snapshots(
+    farm: PaperFarmCoordinator,
+    now_s: float,
+    *,
+    raw_snapshots: _BrokerPairs | None = None,
+    lane_mutation_attempts: Mapping[str, int] | None = None,
+) -> dict[str, tuple[list[Any], list[Any]]]:
+    """Build startup RTH coverage snapshots off the cadence ``_read_broker_snapshots`` path.
+
+    Reuses the startup ``refresh_accounts`` pair for any lane whose broker state was not mutated
+    during startup recovery; otherwise takes two budgeted reads outside the exit reserve (R14).
+    """
+    snapshots: dict[str, tuple[list[Any], list[Any]]] = {}
+    for acct, lane in farm.lanes.items():
+        lane.assert_integrity()
+        if (
+            raw_snapshots is not None
+            and acct in raw_snapshots
+            and lane_mutation_attempts is not None
+            and lane.broker_mutation_attempts == lane_mutation_attempts.get(acct)
+        ):
+            pos, raw_orders = raw_snapshots[acct]
+            snapshots[acct] = (pos, _flatten_open_orders(raw_orders))
+            continue
+        pair, _fault = _read_lane_broker_snapshot_pair(acct, lane, now_s)
+        if pair is not None:
+            snapshots[acct] = pair
+    return snapshots
 
 
 def _position_identity(pos: Any) -> tuple[str, risk.Side, Decimal] | None:
@@ -17924,11 +17963,16 @@ def run_execution(
             check_clock()
             init_now = datetime.now(UTC)
             init_sess = current_session()
+            init_raw_snapshots: _BrokerPairs = {}
+            init_lane_mutations = {
+                acct: lane.broker_mutation_attempts for acct, lane in farm.lanes.items()
+            }
             positions = refresh_accounts(
                 farm,
                 init_now,
                 init_sess,
                 publish=False,
+                raw_snapshots=init_raw_snapshots,
             )
             init_cal_trails = _get_calibration_trails()
             guards = restore_guards(farm, positions)
@@ -17958,7 +18002,12 @@ def run_execution(
             last_stop_coverage = time.monotonic()
             last_live_tca_sync = time.monotonic()
             if init_sess == "RTH":
-                init_snapshots, _ = _read_broker_snapshots(farm, init_now.timestamp())
+                init_snapshots = _read_startup_coverage_snapshots(
+                    farm,
+                    init_now.timestamp(),
+                    raw_snapshots=init_raw_snapshots,
+                    lane_mutation_attempts=init_lane_mutations,
+                )
                 audit_coverage(init_snapshots, init_now, init_sess)
         subscribe(base_watch | set(guards) | set(pending_reverses))
         # Trade-update streams, when the coordinator has them: a fill event asks for a

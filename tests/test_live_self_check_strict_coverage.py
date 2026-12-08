@@ -14,6 +14,7 @@ Covers:
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -933,3 +934,117 @@ def test_note_observed_stop_elections_gates_terminal_superseded_and_rejected_rep
     # Later reads above stop price must preserve recorded elected identities.
     guard._note_observed_stop_elections(page, rebound_px, "RTH")
     assert guard.elected_stop_order_ids == {"page-sup-succ", "rej-pred"}
+
+
+@pytest.mark.parametrize("with_gap", [False, True], ids=["protected", "protection-gap"])
+def test_startup_rth_coverage_audit_stays_off_cadence_snapshot_helper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_gap: bool,
+) -> None:
+    """RTH startup coverage audit runs before first status without invoking cadence reads."""
+    sim = T._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 10, "100")
+    if with_gap:
+        # Partial owner-controlled stop leaves 4 uncovered shares on startup; fail-closed hold.
+        sim.submit_order(T._owner_stop("NVDA", "LONG", Decimal("99.90"), 6))
+        sim.submit_order(T._owner_limit("LONG", 4))
+    else:
+        sim.submit_order(T._owner_stop("NVDA", "LONG", Decimal("99.90"), 10))
+
+    cadence_calls: list[int] = []
+    orig_read_snapshots = execution._read_broker_snapshots
+
+    def observe_cadence(*args: Any, **kwargs: Any) -> Any:
+        cadence_calls.append(len(sim.calls()))
+        return orig_read_snapshots(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "_read_broker_snapshots", observe_cadence)
+    expected_gap = 4 if with_gap else 0
+    observed_before_due: dict[str, Any] = {}
+
+    with mock.patch.object(execution, "time", wraps=time) as clock:
+        clock.monotonic.return_value = 100.0
+
+        def before_due(ctx: SimpleNamespace) -> None:
+            clock.monotonic.return_value = 101.99
+            observed_before_due["cadence_calls"] = list(cadence_calls)
+            observed_before_due["coverage_docs"] = list(ctx.drive.docs[T._COVERAGE_MANIFEST])
+            observed_before_due["status_docs"] = list(ctx.drive.docs[T._EXECUTION_STATUS])
+
+        def due(_ctx: SimpleNamespace) -> None:
+            assert cadence_calls == []
+            clock.monotonic.return_value = 102.0
+
+        run = T._run_p3_supervisor(
+            tmp_path / ("gap" if with_gap else "covered"),
+            sim,
+            session="RTH",
+            ticks=2,
+            script={1: before_due, 2: due},
+            cadence=execution.STOP_COVERAGE_RECONCILE_SECS,
+        )
+
+    assert observed_before_due["cadence_calls"] == []
+    assert observed_before_due["coverage_docs"]
+    assert observed_before_due["status_docs"]
+    startup_status = observed_before_due["status_docs"][0]
+    assert startup_status["entry_hold"]["held"] is with_gap
+    assert startup_status["entry_fault"] is with_gap
+    assert startup_status["lossless_coverage"]["unprotected_shares_count"] == expected_gap
+    assert startup_status["lossless_coverage"]["all_shares_protected"] is (not with_gap)
+    assert len(cadence_calls) == 1
+    assert run.coverage["complete"] is True
+    assert run.coverage["unprotected_shares_count"] == expected_gap
+
+
+def test_read_startup_coverage_snapshots_reuses_unmutated_and_budgets_fresh_reads(
+    tmp_path: Path,
+) -> None:
+    """Startup snapshot helper reuses unmutated refresh pairs and respects R14 on fallback."""
+    sim = T._live_sim(session="RTH")
+    sim.open_position("NVDA", 10, "100")
+    stop = sim.submit_order(T._owner_stop("NVDA", "LONG", Decimal("99.00"), 10))
+    farm, lane = T._live_farm(tmp_path / "farm", sim)
+    now_s = datetime.now(UTC).timestamp()
+
+    raw_positions = list(sim.get_all_positions())
+    raw_orders = list(sim.inspect_orders("open"))
+    sim.reset_call_log()
+    slots_before = T._budget_slots_used(lane)
+
+    # 1. Unmutated lane with refresh_accounts snapshot: zero extra HTTP calls or budget slots.
+    reused = execution._read_startup_coverage_snapshots(
+        farm,
+        now_s,
+        raw_snapshots={T._LIVE_ACCOUNT: (raw_positions, raw_orders)},
+        lane_mutation_attempts={T._LIVE_ACCOUNT: lane.broker_mutation_attempts},
+    )
+    assert list(reused) == [T._LIVE_ACCOUNT]
+    assert [str(o.id) for o in reused[T._LIVE_ACCOUNT][1]] == [str(stop.id)]
+    assert sim.calls() == []
+    assert T._budget_slots_used(lane) == slots_before
+
+    # 2. Mutated lane: forces fresh budgeted reads outside the exit reserve.
+    lane.broker_mutation_attempts += 1
+    refreshed = execution._read_startup_coverage_snapshots(
+        farm,
+        now_s,
+        raw_snapshots={T._LIVE_ACCOUNT: (raw_positions, raw_orders)},
+        lane_mutation_attempts={T._LIVE_ACCOUNT: lane.broker_mutation_attempts - 1},
+    )
+    assert list(refreshed) == [T._LIVE_ACCOUNT]
+    assert [c.name for c in sim.calls()] == ["get_all_positions", "get_orders"]
+    assert T._budget_slots_used(lane) == slots_before + 2
+
+    # 3. Non-exit read budget exhausted: defers cleanly with zero broker calls and intact reserve.
+    budget = lane.rate_budget
+    spare = budget.max_rpm - budget.exit_reserve_rpm - T._budget_slots_used(lane)
+    for _ in range(spare):
+        assert budget.try_consume(now_s, is_exit=False) is True
+    sim.reset_call_log()
+    deferred = execution._read_startup_coverage_snapshots(farm, now_s)
+    assert deferred == {}
+    assert sim.calls() == []
+    assert T._budget_slots_used(lane) == budget.max_rpm - budget.exit_reserve_rpm
