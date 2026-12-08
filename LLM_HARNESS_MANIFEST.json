@@ -347,9 +347,9 @@
       }
     },
     "tier3_shared_spine": {
-      "xerj_url": "http://127.0.0.1:9200/",
+      "xerj_url": "http://127.0.0.1:19200/",
       "codebase_memory_mcp": "6/6",
-      "mlflow_url": "http://127.0.0.1:5000/",
+      "mlflow_url": "http://127.0.0.1:15000/",
       "disk_z_manifests_dir": "Z:\\sota-data\\manifests",
       "github_prs": "gh pr list"
     }
@@ -693,7 +693,6 @@
           "mcp"
         ],
         "env": {
-          "XERJ_URL": "http://127.0.0.1:19200",
           "XERJ_DISABLE_FEEDBACK": "true"
         }
       },

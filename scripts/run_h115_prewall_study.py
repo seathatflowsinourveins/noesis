@@ -33,7 +33,6 @@ import contextlib
 import hashlib
 import json
 import math
-import os
 import shutil
 import sys
 import tempfile
@@ -56,6 +55,10 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts.resolve_tailnet_host import (  # noqa: E402
+    resolve_mlflow_tracking_uri,
+    resolve_tearsheets_base_url,
+)
 from scripts.run_h111_prewall_study import (  # noqa: E402
     BEAR_CORE_TRADED,
     BEAR_INVERSE_HEDGES,
@@ -124,7 +127,7 @@ MAX_H115_ARMS = MAX_H115_LONG_ARMS + MAX_H115_SHORT_ARMS
 
 DEFAULT_DOSSIER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "h115_prewall_dossier.json"
 DEFAULT_PREREG_SNAPSHOT_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_h115_prereg.json"
-DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+DEFAULT_MLFLOW_URI = resolve_mlflow_tracking_uri()
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-h115-falsification"
 
 LOCKED_H115_PREREGISTRATION: dict[str, Any] = {
@@ -1023,14 +1026,15 @@ def _build_h111_to_h115_comparison(
 def _log_h115_to_mlflow(
     dossier: Mapping[str, Any],
     *,
-    tracking_uri: str,
+    tracking_uri: str | None = None,
     experiment_name: str,
     tearsheet_paths: Sequence[Path],
 ) -> dict[str, Any]:
+    resolved_tracking_uri = resolve_mlflow_tracking_uri(explicit=tracking_uri)
     try:
         import mlflow
 
-        mlflow.set_tracking_uri(tracking_uri)
+        mlflow.set_tracking_uri(resolved_tracking_uri)
         exp = mlflow.set_experiment(experiment_name)
         with mlflow.start_run(run_name="h115-wave3-decoupled-ssr-uptick-inverse-etf-6gate") as run:
             mlflow.set_tags(
@@ -1111,7 +1115,7 @@ def _log_h115_to_mlflow(
             return {
                 "enabled": True,
                 "logged": True,
-                "tracking_uri": tracking_uri,
+                "tracking_uri": resolved_tracking_uri,
                 "experiment_name": experiment_name,
                 "experiment_id": str(exp.experiment_id),
                 "run_id": str(run.info.run_id),
@@ -1120,7 +1124,7 @@ def _log_h115_to_mlflow(
         return {
             "enabled": True,
             "logged": False,
-            "tracking_uri": tracking_uri,
+            "tracking_uri": resolved_tracking_uri,
             "error": f"{type(exc).__name__}: {exc}",
         }
 
@@ -1309,7 +1313,7 @@ def run_h115_study(
     max_events_per_leg: int = 400,
     min_l1_slices_per_leg: int = 36,
     enable_mlflow: bool = True,
-    mlflow_uri: str = DEFAULT_MLFLOW_URI,
+    mlflow_uri: str | None = None,
     write_ledger: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -1925,7 +1929,9 @@ def run_h115_study(
                             "sha256": _sha256_file(path_ts),
                             "generator": "nautilus_trader.analysis.tearsheet.create_tearsheet",
                             "theme": "nautilus_dark",
-                            "caddy_url": f"http://127.0.0.1:8793/tearsheets/{path_ts.name}",
+                            "caddy_url": (
+                                f"{resolve_tearsheets_base_url()}/tearsheets/{path_ts.name}"
+                            ),
                         }
                     )
 
@@ -2086,7 +2092,7 @@ def run_h115_study(
                     "sha256": _sha256_file(ts_bear),
                     "generator": "nautilus_trader.analysis.tearsheet.create_tearsheet",
                     "theme": "nautilus_dark",
-                    "caddy_url": f"http://127.0.0.1:8793/tearsheets/{ts_bear.name}",
+                    "caddy_url": f"{resolve_tearsheets_base_url()}/tearsheets/{ts_bear.name}",
                 }
             )
 
@@ -2362,7 +2368,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-events-per-leg", type=int, default=400)
     p.add_argument("--min-l1-slices-per-leg", type=int, default=36)
     p.add_argument("--mlflow", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--mlflow-uri", type=str, default=DEFAULT_MLFLOW_URI)
+    p.add_argument("--mlflow-uri", type=str, default=resolve_mlflow_tracking_uri())
     p.add_argument("--write-ledger", action="store_true", default=False)
     p.add_argument("--dry-run", action="store_true", default=False)
     return p.parse_args(argv)

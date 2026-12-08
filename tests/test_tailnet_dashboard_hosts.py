@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import http.client
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -21,6 +22,7 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -519,7 +521,12 @@ def test_mlflow_3_18_real_security_middleware_host_matrix(monkeypatch: pytest.Mo
         resp = postfix_client.get("/", headers={"Host": ok_host})
         assert resp.status_code == 200, (ok_host, resp.status_code, resp.get_data(as_text=True))
 
-    for bad_host in ("evil.invalid", "evil.invalid:5000", f"sub.{TEST_TAILNET_HOST}:5000"):
+    for bad_host in (
+        "evil.invalid",
+        "evil.invalid:5000",
+        "evil.invalid:15000",
+        f"sub.{TEST_TAILNET_HOST}:5000",
+    ):
         resp = postfix_client.get("/", headers={"Host": bad_host})
         assert resp.status_code == 403, (bad_host, resp.status_code)
 
@@ -752,3 +759,367 @@ def test_finos_vite_8_tailnet_config_node_evaluation() -> None:
     for bad_key in ("wildcard", "subdomain_wildcard", "port_qualified"):
         assert data[bad_key]["server"]["allowedHosts"] == []
         assert data[bad_key]["preview"]["allowedHosts"] == []
+
+
+def test_resolve_xerj_mlflow_and_tearsheets_host_neutral_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify host-neutral Xerj (:9200 macOS / :19200 WSL), MLflow (:15000), and Tearsheets."""
+    mod = _load_resolver_module()
+
+    # OS defaults when env unset.
+    assert mod.resolve_xerj_url(env={}, platform_system="Darwin") == "http://127.0.0.1:9200"
+    assert mod.resolve_xerj_url(env={}, platform_system="Linux") == "http://127.0.0.1:19200"
+    assert mod.resolve_xerj_url(env={}, platform_system="Windows") == "http://127.0.0.1:19200"
+
+    # Precedence: explicit arg > XERJ_URL > TIER0_XERJ_URL > OS default.
+    assert (
+        mod.resolve_xerj_url(
+            env={"TIER0_XERJ_URL": "http://127.0.0.1:29200"},
+            platform_system="Darwin",
+        )
+        == "http://127.0.0.1:29200"
+    )
+    assert (
+        mod.resolve_xerj_url(
+            env={
+                "XERJ_URL": "http://127.0.0.1:39200",
+                "TIER0_XERJ_URL": "http://127.0.0.1:29200",
+            },
+            platform_system="Linux",
+        )
+        == "http://127.0.0.1:39200"
+    )
+    assert (
+        mod.resolve_xerj_url(
+            env={"XERJ_URL": "http://127.0.0.1:39200"},
+            platform_system="Linux",
+            explicit="http://127.0.0.1:49200",
+        )
+        == "http://127.0.0.1:49200"
+    )
+
+    # Fail-closed on invalid XERJ_URL schemes or whitespace injection.
+    for bad_url in ("ftp://127.0.0.1:9200", "http://127.0.0.1:9200\nfoo", "not-a-url"):
+        with pytest.raises(ValueError):
+            mod.resolve_xerj_url(env={"XERJ_URL": bad_url}, platform_system="Linux")
+
+    # CLI --format xerj-url honors env override and fails closed on bad URL.
+    cli_env = {k: v for k, v in os.environ.items() if k not in {"XERJ_URL", "TIER0_XERJ_URL"}}
+    proc_ok = subprocess.run(
+        [sys.executable, str(RESOLVER_PATH), "--format", "xerj-url"],
+        env=cli_env | {"XERJ_URL": "http://127.0.0.1:29201"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    assert proc_ok.stdout.strip() == "http://127.0.0.1:29201"
+
+    proc_bad = subprocess.run(
+        [sys.executable, str(RESOLVER_PATH), "--format", "xerj-url"],
+        env=cli_env | {"XERJ_URL": "javascript://127.0.0.1:9200"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bad.returncode == 2
+    assert "FAIL-CLOSED" in proc_bad.stderr
+
+    # MLflow & Caddy tearsheets helpers.
+    assert mod.resolve_mlflow_tracking_uri(env={}) == "http://127.0.0.1:15000"
+    assert (
+        mod.resolve_mlflow_tracking_uri(env={"MLFLOW_TRACKING_URI": "http://127.0.0.1:25000"})
+        == "http://127.0.0.1:25000"
+    )
+    assert (
+        mod.resolve_mlflow_tracking_uri(
+            env={"MLFLOW_TRACKING_URI": "http://127.0.0.1:25000"},
+            explicit="sqlite:///tmp/mlflow.db",
+        )
+        == "sqlite:///tmp/mlflow.db"
+    )
+
+    assert mod.resolve_tearsheets_base_url(env={}) == "http://127.0.0.1:18793"
+    assert (
+        mod.resolve_tearsheets_base_url(env={"TIER0_TEARSHEETS_URL": "http://127.0.0.1:28793/"})
+        == "http://127.0.0.1:28793"
+    )
+    assert (
+        mod.resolve_tearsheets_base_url(
+            env={"TIER0_TEARSHEETS_URL": "http://127.0.0.1:28793"},
+            explicit="https://example.test:8793/",
+        )
+        == "https://example.test:8793"
+    )
+    with pytest.raises(ValueError):
+        mod.resolve_tearsheets_base_url(env={"TIER0_TEARSHEETS_URL": "ftp://127.0.0.1:18793"})
+
+    monkeypatch.delenv("XERJ_URL", raising=False)
+    monkeypatch.delenv("TIER0_XERJ_URL", raising=False)
+
+
+def test_shared_agent_mcp_configs_host_neutral_xerj(tmp_path: Path) -> None:
+    """All 10 shared agent/MCP configs must omit hardcoded WSL-only 127.0.0.1:19200."""
+    shared_configs = (
+        ".mcp.json",
+        ".claude/settings.json",
+        ".codex/config.toml",
+        ".gemini/settings.json",
+        ".pi/mcp.json",
+        "opencode.json",
+        ".claude/mcp-lanes/gate.mcp.json",
+        ".claude/mcp-lanes/paper.mcp.json",
+        ".claude/mcp-lanes/sim.mcp.json",
+        ".claude/mcp-lanes/tv.mcp.json",
+    )
+    for rel_path in shared_configs:
+        full_path = REPO_ROOT / rel_path
+        assert full_path.is_file(), f"Missing shared config: {rel_path}"
+        raw = full_path.read_text(encoding="utf-8")
+        assert "127.0.0.1:19200" not in raw, f"Hardcoded WSL-only Xerj port in {rel_path}"
+
+    # Structural verification per config format.
+    for json_mcp_path in (
+        ".mcp.json",
+        ".claude/settings.json",
+        ".gemini/settings.json",
+        ".pi/mcp.json",
+        ".claude/mcp-lanes/gate.mcp.json",
+        ".claude/mcp-lanes/paper.mcp.json",
+        ".claude/mcp-lanes/sim.mcp.json",
+        ".claude/mcp-lanes/tv.mcp.json",
+    ):
+        doc = json.loads((REPO_ROOT / json_mcp_path).read_text(encoding="utf-8"))
+        xerj_env = doc["mcpServers"]["xerj"].get("env", {})
+        assert "XERJ_URL" not in xerj_env, f"Hardcoded XERJ_URL in {json_mcp_path}"
+        if json_mcp_path == ".claude/settings.json":
+            assert "XERJ_URL" not in doc.get("env", {}), (
+                "Hardcoded XERJ_URL in .claude/settings.json top-level env"
+            )
+
+    opencode_doc = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
+    assert "XERJ_URL" not in opencode_doc["mcp"]["servers"]["xerj"].get("environment", {})
+
+    codex_doc = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text(encoding="utf-8"))
+    codex_xerj = codex_doc["mcp_servers"]["xerj"]
+    assert "XERJ_URL" not in codex_xerj.get("env", {})
+    assert "XERJ_URL" in codex_xerj.get("env_vars", [])
+
+    # Verify sync_manifest fail-closed checks reject hardcoded XERJ_URL in top-level or lane files.
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from scripts import sync_manifest as sm
+
+    bad_lane = tmp_path / "bad.mcp.json"
+    bad_lane.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "xerj": {
+                        "type": "stdio",
+                        "command": "xerj",
+                        "args": ["mcp"],
+                        "env": {"XERJ_URL": "http://127.0.0.1:19200"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="host-neutral"):
+        sm._load_lane_mcp_servers(tmp_path, "bad.mcp.json")
+
+
+def test_study_scripts_and_sync_manifest_endpoint_defaults_and_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify H109..H126 study scripts & sync_manifest resolve reconciled endpoints + env."""
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+
+    study_files = (
+        "scripts/run_h109_prewall_study.py",
+        "scripts/run_h110_prewall_study.py",
+        "scripts/run_h111_prewall_study.py",
+        "scripts/run_h112_prewall_study.py",
+        "scripts/run_h113_prewall_study.py",
+        "scripts/run_h114_prewall_study.py",
+        "scripts/run_h115_prewall_study.py",
+        "scripts/run_h117_prewall_study.py",
+        "scripts/run_h119_prewall_study.py",
+        "scripts/run_h120_prewall_study.py",
+        "scripts/run_h121_prewall_study.py",
+        "scripts/run_h122_prewall_study.py",
+        "scripts/run_h123_upstream_tv_parity_study.py",
+        "scripts/run_h124_h126_positive_skew_study.py",
+    )
+    stale_re = re.compile(r"127\.0\.0\.1:(?:5000|9200|8793)")
+    for rel_path in study_files:
+        text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        assert stale_re.search(text) is None, f"Stale pre-portmap default left in {rel_path}"
+        assert "resolve_tailnet_host" in text, f"{rel_path} must use resolve_tailnet_host helpers"
+
+    # sync_manifest reconciled host endpoints (no stale :5000/:9200/:8793).
+    from scripts import sync_manifest as sm
+
+    portal_map = {item["name"]: item["url"] for item in sm.HOSTED_PORTALS}
+    assert portal_map["mlflow"] == "http://127.0.0.1:15000/"
+    assert portal_map["xerj"] == "http://127.0.0.1:19200/"
+    assert portal_map["tearsheets"] == "http://127.0.0.1:18793/"
+    ext_map = {item["name"]: item["url"] for item in sm.EXTENDED_PORTALS}
+    assert ext_map["allure-test-reports"] == "http://127.0.0.1:18793/test-reports/allure/"
+
+    llm_manifest = json.loads((REPO_ROOT / "LLM_HARNESS_MANIFEST.json").read_text(encoding="utf-8"))
+    spine = llm_manifest["cross_session_messaging"]["tier3_shared_spine"]
+    assert spine["xerj_url"] == "http://127.0.0.1:19200/"
+    assert spine["mlflow_url"] == "http://127.0.0.1:15000/"
+
+    # Ordinary entry/default resolution + env overrides for H109..H115 CLI parsers.
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    monkeypatch.delenv("XERJ_URL", raising=False)
+    monkeypatch.delenv("TIER0_XERJ_URL", raising=False)
+    monkeypatch.delenv("TIER0_TEARSHEETS_URL", raising=False)
+
+    cli_modules = (
+        "scripts.run_h109_prewall_study",
+        "scripts.run_h110_prewall_study",
+        "scripts.run_h111_prewall_study",
+        "scripts.run_h112_prewall_study",
+        "scripts.run_h113_prewall_study",
+        "scripts.run_h114_prewall_study",
+        "scripts.run_h115_prewall_study",
+    )
+    for mod_name in cli_modules:
+        mod = importlib.import_module(mod_name)
+        assert mod.parse_args([]).mlflow_uri == "http://127.0.0.1:15000", mod_name
+        with monkeypatch.context() as mp:
+            mp.setenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:25001")
+            assert mod.parse_args([]).mlflow_uri == "http://127.0.0.1:25001", mod_name
+        assert (
+            mod.parse_args(["--mlflow-uri", "http://127.0.0.1:25002"]).mlflow_uri
+            == "http://127.0.0.1:25002"
+        )
+
+    # H109 push_h109_to_xerj resolves host-neutral default and honors XERJ_URL override.
+    from scripts import run_h109_prewall_study as h109
+
+    captured_conn: list[tuple[str, int]] = []
+
+    class _FailFastConn:
+        def __init__(self, host: str, port: int, timeout: float = 5.0) -> None:
+            captured_conn.append((host, port))
+            raise OSError("offline unit test")
+
+        def close(self) -> None:
+            return None
+
+    minimal_h109_dossier = {
+        "generated_at_utc": "2026-10-15T20:00:00+00:00",
+        "hypothesis_id": "H109_TEST",
+        "preregistration": {"prereg_sha256": "0" * 64},
+        "tuning": {"selected_arm_id": "arm0"},
+        "trial_accounting": {"cumulative_trials_total": 1},
+        "holdout_six_gate": {
+            "LONG": {"verdict": "DISCARD", "gates_passed_count": 0},
+            "SHORT": {"verdict": "DISCARD", "gates_passed_count": 0},
+        },
+        "l1_queue_markout": {
+            "LONG": {"passive_filled": 0},
+            "SHORT": {"passive_filled": 0},
+        },
+        "verdict": {"overall_verdict": "DISCARD"},
+    }
+    resolver_mod = _load_resolver_module()
+    expected_default_xerj = resolver_mod.resolve_xerj_url(env={})
+    expected_default_port = 9200 if expected_default_xerj.endswith(":9200") else 19200
+    monkeypatch.setattr(h109.http.client, "HTTPConnection", _FailFastConn)
+    res_default = h109.push_h109_to_xerj(minimal_h109_dossier)
+    assert res_default["url"] == expected_default_xerj
+    assert captured_conn[-1] == ("127.0.0.1", expected_default_port)
+    with monkeypatch.context() as mp:
+        mp.setenv("XERJ_URL", "http://127.0.0.1:29205")
+        res_override = h109.push_h109_to_xerj(minimal_h109_dossier)
+        assert res_override["url"] == "http://127.0.0.1:29205"
+        assert captured_conn[-1] == ("127.0.0.1", 29205)
+
+    # H117 & H119 standalone host_upload source and H120..H126 upload_host signatures.
+    for standalone_name in ("scripts.run_h117_prewall_study", "scripts.run_h119_prewall_study"):
+        mod = importlib.import_module(standalone_name)
+        src = inspect.getsource(mod.host_upload)
+        assert "resolve_mlflow_tracking_uri" in src, standalone_name
+        assert "http://127.0.0.1:15000" in src, standalone_name
+        assert "http://127.0.0.1:5000" not in src, standalone_name
+
+    for upload_name, has_xerj in (
+        ("scripts.run_h120_prewall_study", False),
+        ("scripts.run_h121_prewall_study", True),
+        ("scripts.run_h122_prewall_study", True),
+        ("scripts.run_h123_upstream_tv_parity_study", True),
+        ("scripts.run_h124_h126_positive_skew_study", True),
+    ):
+        mod = importlib.import_module(upload_name)
+        sig = inspect.signature(mod.upload_host)
+        assert sig.parameters["mlflow_tracking_uri"].default is None, upload_name
+        src = inspect.getsource(mod.upload_host)
+        assert "resolve_mlflow_tracking_uri(explicit=mlflow_tracking_uri)" in src, upload_name
+        if has_xerj:
+            assert sig.parameters["xerj_url"].default is None, upload_name
+            assert "resolve_xerj_url(explicit=xerj_url)" in src, upload_name
+
+
+def test_caddy_tearsheets_forwarded_host_loopback_allow_deny_invariants() -> None:
+    """Verify docker/Caddyfile :18793 allowlist matches loopback + exact Tailnet Host only."""
+    caddy_text = (REPO_ROOT / "docker" / "Caddyfile").read_text(encoding="utf-8")
+    block_match = re.search(r"http://:18793\s*\{(.*?)\n\}", caddy_text, re.DOTALL)
+    assert block_match is not None, "Missing http://:18793 site block in docker/Caddyfile"
+    block = block_match.group(1)
+
+    assert "bind 127.0.0.1" in block
+    assert 'respond "Forbidden Host" 403' in block
+    assert "*" not in re.sub(r"root \*|\*\.[a-z]+", "", block)
+
+    expr_match = re.search(
+        r"@allowed_host\s+expression\s+`\{http\.request\.hostport\}\s+in\s+\[([^\]]+)\]`",
+        block,
+    )
+    assert expr_match is not None, "Missing @allowed_host hostport expression in Caddyfile"
+    templates = [m.group(1) for m in re.finditer(r'"([^"]+)"', expr_match.group(1))]
+    assert templates == [
+        "127.0.0.1:18793",
+        "localhost:18793",
+        "localhost:8793",
+        "{$TIER0_TAILSCALE_HOST:localhost}:8793",
+        "{$TIER0_TAILSCALE_HOST:localhost}",
+    ]
+
+    def _render_allowlist(tailnet_host: str | None) -> set[str]:
+        val = tailnet_host if tailnet_host else "localhost"
+        return {tpl.replace("{$TIER0_TAILSCALE_HOST:localhost}", val) for tpl in templates}
+
+    loopback_only = _render_allowlist(None)
+    assert "127.0.0.1:18793" in loopback_only
+    assert "localhost:18793" in loopback_only
+    assert "localhost:8793" in loopback_only
+    assert f"{TEST_TAILNET_HOST}:8793" not in loopback_only
+    assert "evil.invalid" not in loopback_only
+
+    tailnet_allowed = _render_allowlist(TEST_TAILNET_HOST)
+    for ok_host in (
+        "127.0.0.1:18793",
+        "localhost:18793",
+        "localhost:8793",
+        f"{TEST_TAILNET_HOST}:8793",
+        TEST_TAILNET_HOST,
+    ):
+        assert ok_host in tailnet_allowed, ok_host
+
+    for denied_host in (
+        "127.0.0.1:8793",
+        "evil.invalid",
+        "evil.invalid:8793",
+        "evil.invalid:18793",
+        f"sub.{TEST_TAILNET_HOST}:8793",
+        f"{TEST_TAILNET_HOST}:18793",
+    ):
+        assert denied_host not in tailnet_allowed, denied_host

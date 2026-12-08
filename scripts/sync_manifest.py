@@ -1748,7 +1748,15 @@ def _parse_orca_yaml(repo_root: Path) -> dict[str, str]:
 
 def _load_lane_mcp_servers(repo_root: Path, lane_rel_path: str) -> list[str]:
     lane_doc = json.loads((repo_root / lane_rel_path).read_text(encoding="utf-8"))
-    return sorted(lane_doc["mcpServers"].keys())
+    mcp_servers = lane_doc["mcpServers"]
+    xerj_spec = mcp_servers.get("xerj")
+    if isinstance(xerj_spec, dict):
+        xerj_env = xerj_spec.get("env")
+        if isinstance(xerj_env, dict) and "XERJ_URL" in xerj_env:
+            raise ValueError(
+                f"{lane_rel_path} xerj entry must remain host-neutral (omit hardcoded XERJ_URL)"
+            )
+    return sorted(mcp_servers.keys())
 
 
 def _normalize_mcp_server_entry(
@@ -2190,6 +2198,11 @@ def _verify_mcp_config_parity(
         raise ValueError(
             "Shared .mcp.json xerj entry must remain host-neutral (omit hardcoded XERJ_URL so "
             "macOS resolves :9200 and WSL2 supplies :19200 via host env/systemd)"
+        )
+    claude_env = claude_cfg.get("env")
+    if isinstance(claude_env, dict) and "XERJ_URL" in claude_env:
+        raise ValueError(
+            ".claude/settings.json top-level env must remain host-neutral (omit hardcoded XERJ_URL)"
         )
     raw_by_config: list[tuple[str, dict[str, Any], bool]] = [
         (".mcp.json", canonical_raw, False),

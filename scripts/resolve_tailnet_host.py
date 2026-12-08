@@ -233,19 +233,23 @@ def resolve_xerj_url(
     *,
     env: Mapping[str, str] | None = None,
     platform_system: str | None = None,
+    explicit: str | None = None,
 ) -> str:
     """Resolve host-neutral XERJ URL across macOS (:9200) and WSL2/Linux (:19200).
 
     Precedence:
-    1. Explicit ``XERJ_URL`` env override
-    2. Explicit ``TIER0_XERJ_URL`` env override
-    3. OS default: ``http://127.0.0.1:9200`` on macOS/Darwin;
+    1. Explicit ``explicit`` argument override (when non-empty)
+    2. Explicit ``XERJ_URL`` env override
+    3. Explicit ``TIER0_XERJ_URL`` env override
+    4. OS default: ``http://127.0.0.1:9200`` on macOS/Darwin;
        ``http://127.0.0.1:19200`` on WSL2/Linux/Windows.
     """
-    active_env = os.environ if env is None else env
-    explicit = active_env.get("XERJ_URL", "").strip()
-    if explicit:
+    if explicit is not None and explicit.strip():
         return validate_http_endpoint_url(explicit, label="XERJ_URL")
+    active_env = os.environ if env is None else env
+    env_explicit = active_env.get("XERJ_URL", "").strip()
+    if env_explicit:
+        return validate_http_endpoint_url(env_explicit, label="XERJ_URL")
     tier0_explicit = active_env.get("TIER0_XERJ_URL", "").strip()
     if tier0_explicit:
         return validate_http_endpoint_url(tier0_explicit, label="TIER0_XERJ_URL")

@@ -411,8 +411,12 @@ docker-up:
       [[ -r "$HOME/.profile" ]] || return 0
       sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
     }
-    if [[ -f "scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
-      _ts_out="$(python3 scripts/resolve_tailnet_host.py --format lines)"
+    py_bin="$(command -v python3 || true)"
+    if [[ "$py_bin" == */mise/shims/* && -x /usr/bin/python3 ]]; then
+      py_bin="/usr/bin/python3"
+    fi
+    if [[ -f "scripts/resolve_tailnet_host.py" && -n "$py_bin" ]]; then
+      _ts_out="$("$py_bin" scripts/resolve_tailnet_host.py --format lines)"
       mapfile -t _ts_resolved <<<"$_ts_out"
       ts_host="${_ts_resolved[0]}"
       ts_short="${_ts_resolved[1]}"
@@ -656,8 +660,12 @@ docker-restart svc:
       [[ -r "$HOME/.profile" ]] || return 0
       sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
     }
-    if [[ -f "scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
-      _ts_out="$(python3 scripts/resolve_tailnet_host.py --format lines)"
+    py_bin="$(command -v python3 || true)"
+    if [[ "$py_bin" == */mise/shims/* && -x /usr/bin/python3 ]]; then
+      py_bin="/usr/bin/python3"
+    fi
+    if [[ -f "scripts/resolve_tailnet_host.py" && -n "$py_bin" ]]; then
+      _ts_out="$("$py_bin" scripts/resolve_tailnet_host.py --format lines)"
       mapfile -t _ts_resolved <<<"$_ts_out"
       ts_host="${_ts_resolved[0]}"
       ts_short="${_ts_resolved[1]}"
@@ -937,8 +945,12 @@ finos-up:
     fi
     ts_host="${TIER0_TAILSCALE_HOST:-localhost}"
     finos_cors='["http://localhost:3000","http://localhost:1420","http://localhost:11420","http://127.0.0.1:3000","http://127.0.0.1:1420","http://127.0.0.1:11420"]'
-    if [[ -f "${repo_root}/scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
-      _ts_out="$(python3 "${repo_root}/scripts/resolve_tailnet_host.py" --format lines)"
+    py_bin="$(command -v python3 || true)"
+    if [[ "$py_bin" == */mise/shims/* && -x /usr/bin/python3 ]]; then
+      py_bin="/usr/bin/python3"
+    fi
+    if [[ -f "${repo_root}/scripts/resolve_tailnet_host.py" && -n "$py_bin" ]]; then
+      _ts_out="$("$py_bin" "${repo_root}/scripts/resolve_tailnet_host.py" --format lines)"
       mapfile -t _ts_resolved <<<"$_ts_out"
       ts_host="${_ts_resolved[0]}"
       finos_cors="${_ts_resolved[3]}"
