@@ -88,6 +88,15 @@ observability = [
     "opentelemetry-sdk>=1.30.0",
     "prometheus-client>=0.21.0",
 ]
+# 2026-12-08: Item 678 strictly off-hot-path LLM/workflow SDKs (NOT in [tool.uv].default-groups
+# so trading .venv defaults remain free of LLM/orchestration SDKs).
+off-hot-path-llm = [
+    "anthropic==2.17.0",
+    "dbos>=2.0.0",
+    "httpx2>=2.16.0",
+    "openai>=2.0.0",
+    "pydantic-ai-slim[anthropic,openai]>=1.0.0",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -141,16 +150,20 @@ opentelemetry-api = "opentelemetry"
 opentelemetry-exporter-otlp = "opentelemetry"
 opentelemetry-sdk = "opentelemetry"
 prometheus-client = "prometheus_client"
+pydantic-ai-slim = "pydantic_ai"
 pyyaml = "yaml"
 
 [tool.deptry.per_rule_ignores]
 DEP004 = [
+  "anthropic",
   "catboost",
   "doubleml",
   "edgar",
   "fredapi",
+  "httpx2",
   "lightgbm",
   "mapie",
+  "openai",
   "opentelemetry",
   "optuna",
   "prometheus_client",
