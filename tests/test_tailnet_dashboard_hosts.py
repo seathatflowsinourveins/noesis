@@ -312,10 +312,15 @@ def test_tailnet_dashboard_configs_security_invariants(tmp_path: Path) -> None:
         for mapping in svc["ports"]:
             assert str(mapping).startswith("127.0.0.1:"), (svc_name, mapping)
 
-    # Verify Windows Tailscale Serve script keeps Funnel OFF, maps 14 WSL portals by +10000
-    # (native Windows OmniRoute 20128->20128), and excludes broker/VNC/CDP ports.
+    # Verify Windows Tailscale Serve script keeps Funnel OFF, maps all 14 active WSL endpoints
+    # (2 TCP + 12 HTTPS) by +10000 with 0 port overlap, drops stale 20128/9093/9200 (Bifrost
+    # :20129 deferred), and excludes broker/VNC/CDP ports.
     serve_ps1 = WIN_SERVE_PS1_PATH.read_text(encoding="utf-8")
     assert "AllowFunnel" in serve_ps1
+    tcp_match = re.search(r"\$TcpServePortMap\s*=\s*\[ordered\]@\{([^}]+)\}", serve_ps1)
+    assert tcp_match is not None
+    tcp_map = {int(k): int(v) for k, v in re.findall(r"(\d+)\s*=\s*(\d+)", tcp_match.group(1))}
+    assert tcp_map == {2222: 12222, 6768: 16768}
     https_match = re.search(r"\$HttpsServePortMap\s*=\s*\[ordered\]@\{([^}]+)\}", serve_ps1)
     assert https_match is not None
     https_map = {int(k): int(v) for k, v in re.findall(r"(\d+)\s*=\s*(\d+)", https_match.group(1))}
@@ -326,19 +331,21 @@ def test_tailnet_dashboard_configs_security_invariants(tmp_path: Path) -> None:
         3000: 13000,
         3001: 13001,
         8010: 18010,
-        9200: 19200,
         2718: 12718,
-        20128: 20128,
         7575: 17575,
         6900: 16900,
         1420: 11420,
         9090: 19090,
-        9093: 19093,
         8090: 18090,
     }
+    all_served = set(tcp_map.keys()) | set(https_map.keys())
+    all_internal = set(tcp_map.values()) | set(https_map.values())
+    assert len(all_served) == 14
+    assert all_served.isdisjoint(all_internal)
+    assert all_served.isdisjoint({20128, 9093, 9200, 20129})
     excluded = {4001, 4002, 5900, 6080, 7496, 7497, 8796, 8798, 9223}
-    assert set(https_map.keys()).isdisjoint(excluded)
-    assert set(https_map.values()).isdisjoint(excluded)
+    assert all_served.isdisjoint(excluded)
+    assert all_internal.isdisjoint(excluded)
 
 
 def test_justfile_launchers_resolve_tailnet_host_via_cli_and_pass_overlays(tmp_path: Path) -> None:

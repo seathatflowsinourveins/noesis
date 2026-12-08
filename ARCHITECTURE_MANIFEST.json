@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "ceaf0aca5bce68321c6613e96f26d6efe4615b2bd80c712c5e01ee8039907489"
+    "corpus_sha256": "230b307e3389b4cce12777df258088251c15aa1cbefa851a3dd8876e029f9d16"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -466,7 +466,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "48/48",
+    "src_files_mapped_ratio": "49/49",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 57,
@@ -1137,6 +1137,8 @@
     "docker/prometheus.yml",
     "docker/prometheus_rules.yml",
     "docker/systemd/ibkr-paper-novnc.service",
+    "docker/systemd/orca-serve.service.d/15-noesis-loopback-16768.conf",
+    "docker/systemd/ssh.socket.d/10-noesis-loopback-12222.conf",
     "docker/systemd/tier0-compounding-loop.service",
     "docker/systemd/tier0-compounding-loop.timer",
     "docker/systemd/tier0-duckdb-ui.service",
@@ -1369,6 +1371,7 @@
     "src/tier0_sota/live/compounding_feedback.py",
     "src/tier0_sota/live/execution.py",
     "src/tier0_sota/live/genai_model_labels.py",
+    "src/tier0_sota/live/ibkr_submitter.py",
     "src/tier0_sota/live/merit.py",
     "src/tier0_sota/live/node_data.py",
     "src/tier0_sota/live/node_pilot.py",
@@ -1548,6 +1551,7 @@
     "tests/test_h121_study.py",
     "tests/test_h122_study.py",
     "tests/test_h124_h126_study.py",
+    "tests/test_ibkr_paper_native_submitter.py",
     "tests/test_item501_observer_bounded_timeout.py",
     "tests/test_item665_pr4_live_paper_telemetry_audit_pr6.py",
     "tests/test_item667_fit_boundary_and_scanner_truth.py",
