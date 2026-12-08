@@ -7472,3 +7472,246 @@ def test_codex_r8_m3_empty_coverage_and_receipt_preserve_char_zero(tmp_path: Pat
     assert res["accepted"] is False
     assert res["reasons"] == ["RECEIPT_UNREADABLE"]
     assert res["error"] == "JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
+
+
+@pytest.mark.parametrize("halt_key", ["NVDA", ":NVDA"])
+def test_sentinel520_p1a_accountless_later_halt_fails_closed_producer_cli_and_verifier(
+    tmp_path: Path,
+    halt_key: str,
+) -> None:
+    """Sentinel 520 P1-A: account-less later in-window halt ('NVDA' / ':NVDA') must fail closed."""
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    pre_elig[halt_key] = {
+        "symbol": "NVDA",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",  # 19:58 ET (later than 19:50 ET eligible)
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+    }
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert receipt["checks"]["C1"]["status"] != "PASS"
+    assert receipt["certification_verdict"] != "PASS"
+    assert (
+        receipt["checks"]["C1"]["details"]["symbols"]["ALPACA_LIVE1:NVDA"][
+            "pre_handover_1945_2000_verified"
+        ]
+        is False
+    )
+
+    # CLI / file path fails closed and writes non-PASS receipt rejected by verifier.
+    trace_file, cov_file = _r7_write_synthetic_trace_and_cov(tmp_path)
+    origin_file = tmp_path / "origin.json"
+    origin_file.write_text(json.dumps(scanner), encoding="utf-8")
+    elig_file = tmp_path / "elig.json"
+    elig_file.write_text(json.dumps(pre_elig), encoding="utf-8")
+    cli_receipt_path = tmp_path / "cli_receipt.json"
+    rc = main(
+        [
+            "--replay-jsonl",
+            str(trace_file),
+            "--coverage-path",
+            str(cov_file),
+            "--interval-sec",
+            "5",
+            "--origin-map-json",
+            str(origin_file),
+            "--pre-handover-eligibility-json",
+            str(elig_file),
+            "--receipt-path",
+            str(cli_receipt_path),
+            "--require-overnight-window",
+        ]
+    )
+    assert rc != 0
+    cli_receipt = json.loads(cli_receipt_path.read_text(encoding="utf-8"))
+    assert cli_receipt["checks"]["C1"]["status"] != "PASS"
+    assert cli_receipt["certification_verdict"] != "PASS"
+    cli_verify = verify_protection_observation_receipt(
+        cli_receipt_path, as_of_utc="2026-12-03T01:05:00+00:00"
+    )
+    assert cli_verify["accepted"] is False
+
+    # Verifier rejects tampered certified receipt containing account-less later halt (dict & file).
+    pre_recs = receipt["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    tampered = _r7_make_verifier_receipt_with_extra_record(halt_key, dict(pre_recs[halt_key]))
+    res_dict = verify_protection_observation_receipt(
+        tampered, as_of_utc="2026-12-03T01:05:00+00:00"
+    )
+    assert res_dict["accepted"] is False
+    assert "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY" in res_dict["reasons"]
+
+    tampered_path = tmp_path / "tampered_receipt.json"
+    tampered_path.write_text(json.dumps(tampered, sort_keys=True), encoding="utf-8")
+    res_file = verify_protection_observation_receipt(
+        tampered_path, as_of_utc="2026-12-03T01:05:00+00:00"
+    )
+    assert res_file["accepted"] is False
+    assert "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY" in res_file["reasons"]
+
+
+@pytest.mark.parametrize("halt_key", ["NVDA", ":NVDA"])
+def test_sentinel520_p1a_accountless_earlier_halt_superseded_by_later_qualified_eligible(
+    tmp_path: Path,
+    halt_key: str,
+) -> None:
+    """Sentinel 520 P1-A: earlier account-less halt followed by later qualified eligible passes."""
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    pre_elig[halt_key] = {
+        "symbol": "NVDA",
+        "read_at_utc": "2026-12-03T00:46:00+00:00",  # 19:46 ET (earlier than 19:50 ET eligible)
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+    }
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert receipt["checks"]["C1"]["status"] == "PASS"
+    assert receipt["certification_verdict"] == "PASS"
+
+    pre_recs = receipt["checks"]["C1"]["details"]["pre_handover_1945_2000_records"]
+    certified = _r7_make_verifier_receipt_with_extra_record(halt_key, dict(pre_recs[halt_key]))
+    res_dict = verify_protection_observation_receipt(
+        certified, as_of_utc="2026-12-03T01:05:00+00:00"
+    )
+    assert res_dict["accepted"] is True
+    assert res_dict["reasons"] == []
+
+    certified_path = tmp_path / "certified_earlier_halt.json"
+    certified_path.write_text(json.dumps(certified, sort_keys=True), encoding="utf-8")
+    res_file = verify_protection_observation_receipt(
+        certified_path, as_of_utc="2026-12-03T01:05:00+00:00"
+    )
+    assert res_file["accepted"] is True
+    assert res_file["reasons"] == []
+
+
+@pytest.mark.parametrize(
+    ("halt_key", "body_acct"),
+    [
+        ("alpaca_live1:NVDA", "alpaca_live1"),
+        ("NVDA", "alpaca_live1"),
+        ("alpaca_live1:NVDA", None),
+    ],
+)
+def test_sentinel520_p2a_mixed_case_account_later_halt_fails_closed_producer_and_verifier(
+    tmp_path: Path,
+    halt_key: str,
+    body_acct: str | None,
+) -> None:
+    """Sentinel 520 P2-A: mixed-case account later halt must bind and fail closed everywhere."""
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    halt_rec: dict[str, Any] = {
+        "symbol": "NVDA",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",  # 19:58 ET
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+    }
+    if body_acct is not None:
+        halt_rec["account"] = body_acct
+    pre_elig[halt_key] = halt_rec
+
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert receipt["checks"]["C1"]["status"] != "PASS"
+    assert receipt["certification_verdict"] != "PASS"
+
+    # Tampered certified receipt preserves raw lowercase account in receipt JSON to directly
+    # exercise verifier-side account case normalization (dict & file).
+    raw_verifier_rec = {
+        "account": body_acct,
+        "symbol": "NVDA",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",
+        "read_at_ny_date": "2026-12-02",
+        "in_1945_2000_et": True,
+        "date_matches_handover": True,
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+        "verified": False,
+    }
+    tampered = _r7_make_verifier_receipt_with_extra_record(halt_key, raw_verifier_rec)
+    res_dict = verify_protection_observation_receipt(
+        tampered, as_of_utc="2026-12-03T01:05:00+00:00"
+    )
+    assert res_dict["accepted"] is False
+    assert "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY" in res_dict["reasons"]
+
+    tampered_path = tmp_path / "tampered_mixed_case.json"
+    tampered_path.write_text(json.dumps(tampered, sort_keys=True), encoding="utf-8")
+    res_file = verify_protection_observation_receipt(
+        tampered_path, as_of_utc="2026-12-03T01:05:00+00:00"
+    )
+    assert res_file["accepted"] is False
+    assert "GATE_C1_HANDOVER_DETAILS_CONTRADICTORY" in res_file["reasons"]
+
+
+def test_sentinel520_p2a_mixed_case_other_account_halt_control_does_not_bind() -> None:
+    """Sentinel 520 K9/K10 + P2-A control: mixed-case other-account halt still does not bind."""
+    scanner, pre_elig = _r7_positive_scanner_and_pre_elig()
+    pre_elig["alpaca_live2:NVDA"] = {
+        "account": "alpaca_live2",
+        "symbol": "NVDA",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+    }
+    samples = _build_zero_gap_handover_timeline(
+        exhaustive_order_book=True, process_epoch="epoch-live-1"
+    )
+    receipt, _ = evaluate_samples(
+        samples,
+        interval_sec=5.0,
+        origin_map=scanner,
+        pre_handover_eligibility=pre_elig,
+        require_overnight_window=True,
+        durable_event_sequence_verified=True,
+    )
+    assert receipt["checks"]["C1"]["status"] == "PASS"
+    assert receipt["certification_verdict"] == "PASS"
+
+    raw_other_rec = {
+        "account": "alpaca_live2",
+        "symbol": "NVDA",
+        "read_at_utc": "2026-12-03T00:58:00+00:00",
+        "read_at_ny_date": "2026-12-02",
+        "in_1945_2000_et": True,
+        "date_matches_handover": True,
+        "tradable": True,
+        "overnight_tradable": True,
+        "overnight_halted": True,
+        "verified": False,
+    }
+    certified = _r7_make_verifier_receipt_with_extra_record("alpaca_live2:NVDA", raw_other_rec)
+    res = verify_protection_observation_receipt(certified, as_of_utc="2026-12-03T01:05:00+00:00")
+    assert res["accepted"] is True
+    assert res["reasons"] == []

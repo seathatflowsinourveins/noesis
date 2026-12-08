@@ -1092,13 +1092,13 @@ def _parse_pre_handover_identity_claims(
     key_acct, key_sym)``.
     """
     rec_key_s = str(raw_key).strip()
-    body_acct = str(raw_rec.get("account") or "").strip()
+    body_acct = str(raw_rec.get("account") or "").strip().upper()
     body_sym = str(raw_rec.get("symbol") or "").strip().upper()
     key_acct = ""
     key_sym = ""
     if ":" in rec_key_s:
         k_acct, _, k_sym = rec_key_s.partition(":")
-        key_acct = k_acct.strip()
+        key_acct = k_acct.strip().upper()
         key_sym = k_sym.strip().upper()
     elif rec_key_s:
         key_sym = rec_key_s.upper()
@@ -1132,6 +1132,8 @@ def _evaluate_position_pre_handover_records(
     """Bind ALL applicable C1 pre-handover eligibility records to (account, symbol), resolve by
     timestamp, and fail closed on key-vs-body mismatches, ties, or later halts (R5/R6/R7 P1-2).
     """
+    target_acct = target_acct.strip().upper()
+    target_sym = target_sym.strip().upper()
     bound_entries: list[tuple[datetime, bool, bool]] = []
     for raw_key, pre_entry in pre_records.items():
         if not isinstance(pre_entry, Mapping):
@@ -1154,7 +1156,7 @@ def _evaluate_position_pre_handover_records(
             not target_acct or (key_acct == target_acct if key_acct else rec_key_s == pos_key)
         )
         claims_touch_target = target_sym in claimed_symbols and (
-            not target_acct or target_acct in claimed_accounts
+            not target_acct or not claimed_accounts or target_acct in claimed_accounts
         )
         if not (claims_touch_target or body_matches_target or key_matches_target):
             continue
@@ -5782,7 +5784,7 @@ def evaluate_samples(
             }
 
     def _pre_handover_matches_position(pos_key: str, rec: Mapping[str, Any]) -> bool:
-        target_acct = str(rec.get("account") or "").strip()
+        target_acct = str(rec.get("account") or "").strip().upper()
         target_sym = str(rec.get("symbol") or "").strip().upper()
         expected_date = handover_ny_date_iso
         if expected_date is None and len(expected_handover_dates) == 1:
@@ -7188,7 +7190,7 @@ def verify_protection_observation_receipt(
                         _evaluate_position_pre_handover_records(
                             c1_pre_records,
                             pos_key=str(pos_key),
-                            target_acct=str(srec.get("account") or "").strip(),
+                            target_acct=str(srec.get("account") or "").strip().upper(),
                             target_sym=str(srec.get("symbol") or "").strip().upper(),
                             expected_ny_date=c1_handover_date,
                         )
