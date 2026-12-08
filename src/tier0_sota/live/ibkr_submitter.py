@@ -227,10 +227,9 @@ _IBKR_PAPER_ACCOUNT_ENV_VARS: tuple[str, ...] = (
 
 
 def is_ibkr_native_submitter_auto_wire_enabled(*, env: Mapping[str, str] | None = None) -> bool:
-    """Return True unless native IBKR paper auto-wiring is explicitly disabled via env."""
+    """Return True only when native IBKR paper auto-wiring is explicitly opted in via env."""
     source: Mapping[str, str] = os.environ if env is None else env
-    raw = str(source.get("TIER0_IBKR_NATIVE_SUBMITTER_ENABLED", "")).strip().lower()
-    return raw not in ("0", "false", "no", "off")
+    return _parse_truthy_env_flag(source, "TIER0_IBKR_NATIVE_SUBMITTER_ENABLED")
 
 
 def _parse_truthy_env_flag(source: Mapping[str, str], var_name: str) -> bool:

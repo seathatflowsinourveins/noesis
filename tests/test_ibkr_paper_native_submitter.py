@@ -61,7 +61,7 @@ from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
 
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
-from tier0_sota.live import execution, performance
+from tier0_sota.live import execution, performance, runner
 from tier0_sota.live.ibkr_submitter import (
     IBKR_NATIVE_CLIENT_ID,
     IBKR_PAPER_ACCOUNT,
@@ -76,6 +76,7 @@ from tier0_sota.live.ibkr_submitter import (
     build_nautilus_ibkr_order,
     classify_ibkr_session_et,
     inspect_nautilus_ibkr_capabilities,
+    is_ibkr_native_submitter_auto_wire_enabled,
     resolve_ibkr_session_order_contract,
     validate_ibkr_paper_account_id,
     validate_ibkr_paper_endpoint,
@@ -86,6 +87,7 @@ from tier0_sota.live.paper_farm import (
     CrossLaneSymbolLock,
     IbkrPaperAdapter,
     PaperFarmCoordinator,
+    compute_symbol_min_trailing_pct,
 )
 
 
@@ -105,11 +107,18 @@ class _FakeTradingClient:
     def __init__(self) -> None:
         self._base_url = PAPER_ALPACA_ENDPOINT
         self._sandbox = True
+        self._session = SimpleNamespace(mount=lambda *_a, **_kw: None, hooks={"response": []})
         self.submitted_requests: list[Any] = []
 
     def submit_order(self, req: Any) -> Any:
         self.submitted_requests.append(req)
         return SimpleNamespace(id=f"alp-{len(self.submitted_requests)}", status="accepted")
+
+    def get_all_positions(self) -> list[Any]:
+        return []
+
+    def get_orders(self, *_args: Any, **_kwargs: Any) -> list[Any]:
+        return []
 
 
 class _StubIbkrTransport:
@@ -1625,7 +1634,7 @@ def test_real_nautilus_200rc9_livenode_start_in_background_live_read_and_stop(
     )
     sub_auto = adapter_auto.auto_attach_native_submitter(
         account_id=acct,
-        env={},
+        env={"TIER0_IBKR_NATIVE_SUBMITTER_ENABLED": "1"},
         transport_factory=lambda **kw: NautilusIbkrPaperTransport(
             **kw, live_node_builder=_build_offline_sandbox_live_node
         ),
@@ -1648,7 +1657,7 @@ def test_real_nautilus_200rc9_livenode_start_in_background_live_read_and_stop(
     )
     sub_empty = adapter_empty.auto_attach_native_submitter(
         account_id=acct,
-        env={},
+        env={"TIER0_IBKR_NATIVE_SUBMITTER_ENABLED": "1"},
         transport_factory=lambda **kw: NautilusIbkrPaperTransport(
             **kw, live_node_builder=_build_empty_offline_sandbox_live_node
         ),
@@ -2882,3 +2891,226 @@ def test_p1e_rth_incremental_late_fill_cancels_prior_native_stops_and_guards_ove
     assert sub.block_reason(now_utc=rth_now + timedelta(seconds=5)) == (
         "IBKR_OVER_STACKED_NATIVE_STOPS_HOLD"
     )
+
+
+def test_r6_opt_in_auto_wire_default_off_execution_on_observe_suppressed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6: opt-in auto-wire default False; execution attaches on env=1; --observe stays OFF."""
+    acct = _du_test_account("6290001")
+    monkeypatch.delenv("TIER0_IBKR_NATIVE_SUBMITTER_ENABLED", raising=False)
+    monkeypatch.setenv("TIER0_IBKR_PAPER_ACCOUNT_ID", acct)
+
+    # 1. Default unset env -> False; only truthy 1/true/yes/on enable auto-wiring.
+    assert is_ibkr_native_submitter_auto_wire_enabled() is False
+    assert is_ibkr_native_submitter_auto_wire_enabled(env={}) is False
+    for falsy in ("", "0", "false", "no", "off", "maybe"):
+        assert (
+            is_ibkr_native_submitter_auto_wire_enabled(
+                env={"TIER0_IBKR_NATIVE_SUBMITTER_ENABLED": falsy}
+            )
+            is False
+        )
+    for truthy in ("1", "true", "TRUE", "yes", "on"):
+        assert (
+            is_ibkr_native_submitter_auto_wire_enabled(
+                env={"TIER0_IBKR_NATIVE_SUBMITTER_ENABLED": truthy}
+            )
+            is True
+        )
+
+    transport_calls: list[dict[str, Any]] = []
+
+    def _stub_factory(**kw: Any) -> _StubIbkrTransport:
+        transport_calls.append(dict(kw))
+        return _StubIbkrTransport()
+
+    monkeypatch.setattr(
+        "tier0_sota.live.ibkr_submitter.build_nautilus_ibkr_paper_transport",
+        _stub_factory,
+    )
+
+    # Unset env -> PaperFarmCoordinator and auto_attach_native_submitter attach ZERO submitters.
+    clients = {a: _FakeTradingClient() for a in ALPACA_LANE_PROFILES}
+    farm_default = PaperFarmCoordinator(
+        tmp_path / "unset_env", alpaca_clients=clients, auto_wire_ibkr_submitter=True
+    )
+    assert farm_default.ibkr.submitter is None
+    assert farm_default.ibkr.auto_attach_native_submitter() is None
+    assert transport_calls == []
+
+    # 2. Explicit TIER0_IBKR_NATIVE_SUBMITTER_ENABLED=1 -> NEVER attaches in --observe/run_cycle
+    #    (even with 1-arg PaperFarmCoordinator mock or direct PaperFarmCoordinator(dir)).
+    monkeypatch.setenv("TIER0_IBKR_NATIVE_SUBMITTER_ENABLED", "1")
+    obs_dir = tmp_path / "observe_env_on"
+    obs_farm = PaperFarmCoordinator(obs_dir, alpaca_clients=clients)
+    assert obs_farm.ibkr.submitter is None
+    assert transport_calls == []
+
+    class _FakeScanner:
+        data_client = None
+
+        def scan(self, *, top_k: int, output_path: Path) -> dict[str, Any]:
+            doc = {
+                "generated_at_utc": datetime.now(UTC).isoformat(),
+                "top_k": top_k,
+                "ranked_count": 0,
+                "entries": [],
+                "macro_regime": {"regime": 1},
+            }
+            output_path.write_text(json.dumps(doc), encoding="utf-8")
+            return doc
+
+    monkeypatch.setattr(runner, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(runner, "PaperFarmCoordinator", lambda _dir: obs_farm)
+    monkeypatch.setattr(runner, "ibkr_health", lambda _adapter: True)
+    monkeypatch.setattr(runner, "refresh_accounts", lambda *_a, **_kw: {})
+    monkeypatch.setattr(runner.ExtremeMoverScanner, "from_env", lambda **_kw: _FakeScanner())
+    monkeypatch.setattr(execution, "cost_calibration_allows_entry", lambda *_a, **_kw: True)
+    monkeypatch.setattr(runner, "build_live_lane_preset_bundle", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        runner,
+        "reconcile_staged_tv_presets_for_engine",
+        lambda *_a, **_kw: {
+            "schema_version": "1",
+            "staged_alerts_evaluated": 0,
+            "ready_for_operator_confirm_count": 0,
+            "blocked_count": 0,
+            "active_positions_count": 0,
+            "adopted_external_positions_count": 0,
+            "synthetic_offhours_trailed_count": 0,
+            "peak_reverse_armed_count": 0,
+            "rapid_reentry_ready_count": 0,
+            "any_breaker_tripped": False,
+        },
+    )
+    monkeypatch.setattr(runner, "refresh_tickets_from_paths", lambda **_kw: {"staged_count": 0})
+    monkeypatch.setattr(
+        runner,
+        "aggregate_paper_farm_performance",
+        lambda *_a, **_kw: {
+            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "summary": {"tca_fills_count": 0},
+            "paper_live_deployed": False,
+            "per_lane": {},
+        },
+    )
+
+    runner.run_cycle(obs_dir, top_k=5, pins=("NVDA",))
+    assert obs_farm.ibkr.submitter is None
+    assert transport_calls == []
+
+    # 3. Explicit TIER0_IBKR_NATIVE_SUBMITTER_ENABLED=1 -> attaches in execution.run_execution
+    #    (preserving 1-arg PaperFarmCoordinator mock compatibility & overnight_permission=False).
+    exec_dir = tmp_path / "exec_env_on"
+    exec_farm = PaperFarmCoordinator(exec_dir, alpaca_clients=clients)
+    assert exec_farm.ibkr.submitter is None
+
+    stop = threading.Event()
+    stop.set()
+
+    class _NoopStream:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def subscribe_trades(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def run(self) -> None:
+            return
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
+    monkeypatch.setattr(execution, "StockDataStream", _NoopStream)
+    monkeypatch.setattr(
+        execution.ExtremeMoverScanner,
+        "from_env",
+        lambda: SimpleNamespace(data_client=SimpleNamespace()),
+    )
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _dir: exec_farm)
+    monkeypatch.setattr(exec_farm, "trade_update_streams", lambda: {})
+    monkeypatch.setattr(execution, "refresh_accounts", lambda *_a, **_kw: {})
+
+    publisher = Mock(spec=execution.ValkeyExecutionPublisher)
+    execution.run_execution(exec_dir, stop=stop, valkey_publisher=publisher)
+    assert exec_farm.ibkr.submitter is not None
+    assert exec_farm.ibkr.submitter.account_id == acct
+    assert exec_farm.ibkr.submitter.overnight_permission_verified is False
+    assert len(transport_calls) == 1
+
+
+def test_r6_early_session_non_inverse_entry_falls_through_to_alpaca_when_ibkr_submitter_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6: 20:00-21:00 ET EARLY non-inverse entry cleanly routes to Alpaca when submitter OFF."""
+    monkeypatch.delenv("TIER0_IBKR_NATIVE_SUBMITTER_ENABLED", raising=False)
+    mon_2030_et = datetime(2026, 12, 8, 1, 30, tzinfo=UTC)  # Mon Dec 7 20:30 ET (EARLY)
+    clients = {a: _FakeTradingClient() for a in ALPACA_LANE_PROFILES}
+    farm = PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
+    assert farm.ibkr.submitter is None
+    # IBKR gateway health probe may report ready=True while native submitter remains OFF.
+    farm.ibkr.write_status(
+        gateway_ready=True, equity=200_000.0, tcp_reachable=True, now_utc=mon_2030_et
+    )
+    assert farm.ibkr.is_gateway_ready(now_utc=mon_2030_et) is True
+
+    # Profile/trail helper normalizes EARLY cleanly without ValueError.
+    trail_early = compute_symbol_min_trailing_pct(
+        price=Decimal("140.00"),
+        natr_pct=Decimal("0.02"),
+        session="EARLY",
+        symbol="NVDA",
+        side="LONG",
+    )
+    assert Decimal("0") < trail_early <= rk.MAX_STOP_LOSS_PCT
+
+    entry = {
+        **MOVER_ADMISSION_EVIDENCE,
+        "symbol": "NVDA",
+        "side": "BUY",
+        "session": "EARLY",
+        "last_price": 140.0,
+        "natr_pct": 0.02,
+        "rvol_normalized": 3.5,
+        "extreme_mover_eligible": True,
+        "overnight_tradable": True,
+        "playback_event_count": 12,
+        "n_ignition_events": 10,
+        "n_reconcile_events": 2,
+        "ignition_1r_hit_rate": 0.72,
+        "ignition_stop_survival_rate": 0.85,
+        "mtf_alignment_score": 82.0,
+        "intervals_available_count": 5,
+    }
+    rows = {"NVDA": entry}
+
+    # 1. route_situations assigns an active Alpaca paper lane (never IBKR_DU_4002 / RouteHold).
+    plan = farm.route_situations(
+        entry,
+        rows,
+        macro_regime=1,
+        session="EARLY",
+        ibkr_ready=True,
+        now_s=mon_2030_et.timestamp(),
+    )
+    assert plan is not None
+    assert not isinstance(plan, tuple)
+    assert getattr(plan, "account", None) in ALPACA_LANE_PROFILES
+    assert getattr(plan, "account", None) != IBKR_PAPER_ACCOUNT
+    assert getattr(plan, "symbol", None) == "NVDA"
+    assert getattr(plan, "side", None) == "LONG"
+
+    # 2. dispatch_movers submits cleanly to the selected Alpaca paper lane with zero IBKR orders.
+    routed = farm.dispatch_movers([entry], macro_regime=1, session="EARLY", now_utc=mon_2030_et)
+    assert len(routed) == 1
+    rec = routed[0]
+    assert rec["account"] in ALPACA_LANE_PROFILES
+    assert rec["account"] != IBKR_PAPER_ACCOUNT
+    assert rec["symbol"] == "NVDA"
+    assert rec["side"] == "LONG"
+    assert len(clients[rec["account"]].submitted_requests) == 1
+    submitted_req = clients[rec["account"]].submitted_requests[0]
+    assert submitted_req.extended_hours is True

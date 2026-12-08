@@ -578,6 +578,7 @@ _SESSION_NOISE_TRAIL_MULT: dict[str, Decimal] = {
     "PRE_MARKET": Decimal("0.55"),
     "AFTER_HOURS": Decimal("0.55"),
     "OVERNIGHT": Decimal("0.65"),
+    "EARLY": Decimal("0.65"),
     "CLOSED": Decimal("0.65"),
 }
 
@@ -2704,7 +2705,8 @@ def compute_symbol_min_trailing_pct(
     if px_d <= _DEC_ZERO:
         raise ValueError(f"price must be > 0, got {price!r}")
     natr_d = max(_DEC_ZERO, _to_finite_decimal(natr_pct, "natr_pct"))
-    sess_key = str(session).strip().upper() or "RTH"
+    sess_raw = str(session).strip().upper() or "RTH"
+    sess_key = "OVERNIGHT" if sess_raw == "EARLY" else sess_raw
     spread_d = _parse_optional_decimal(spread_bps)
     spec = eng.compute_non_noise_min_trail_spec(
         symbol=symbol,
@@ -3070,9 +3072,9 @@ def preferred_situation_lane_order(
         for tag in (origin.strip().upper(), arch, stage)
     )
     sess_u = session.strip().upper()
-    if sess_u == "EARLY" and not inverse:
+    if sess_u == "EARLY" and not inverse and ibkr_ready:
         fallback = _LANE_FALLBACK_ORDER["ALPACA_PA3"]
-        return (IBKR_PAPER_ACCOUNT, *fallback) if ibkr_ready else fallback
+        return (IBKR_PAPER_ACCOUNT, *fallback)
     if sess_u == "OVERNIGHT" and side.upper() in ("SHORT", "SELL") and not inverse:
         fallback = _LANE_FALLBACK_ORDER["ALPACA_PA3"]
         return (IBKR_PAPER_ACCOUNT, *fallback) if ibkr_ready else fallback
@@ -3534,8 +3536,11 @@ def build_grand_ranking_auto_leverage_fields(
         side=side,
         is_stop=True,
     )
+    sess_norm = "OVERNIGHT" if sess_u == "EARLY" else sess_u
     sess_arg: eng.SessionOrClosed = (
-        sess_u if sess_u in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED") else "RTH"
+        sess_norm
+        if sess_norm in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED")
+        else "RTH"
     )
     lock_levels: list[Decimal] = []
     for mult in (Decimal("1"), Decimal("2"), Decimal("3")):
@@ -3636,7 +3641,7 @@ def _extract_opportunity_confidence_from_row(
     evidence = {
         "symbol": source,
         "side": side,
-        "session": session,
+        "session": _normalize_session_literal(session) or session,
         "spread_bps": row.get("spread_bps"),
         "dollar_vol_usd": row.get("dollar_vol_usd") if dvol is None else dvol,
         "natr_pct": row.get("natr_pct"),
@@ -3718,7 +3723,7 @@ def _normalize_session_literal(
         return "RTH"
     if sess_u == "AFTER_HOURS":
         return "AFTER_HOURS"
-    if sess_u == "OVERNIGHT":
+    if sess_u in ("OVERNIGHT", "EARLY"):
         return "OVERNIGHT"
     if sess_u == "CLOSED":
         return "CLOSED"
@@ -4166,7 +4171,7 @@ def _synthesize_opportunity_signal(
         sess_lit = "PRE_MARKET"
     elif session == "AFTER_HOURS":
         sess_lit = "AFTER_HOURS"
-    elif session == "OVERNIGHT":
+    elif session in ("OVERNIGHT", "EARLY"):
         sess_lit = "OVERNIGHT"
     elif session == "CLOSED":
         sess_lit = "CLOSED"
@@ -4293,20 +4298,27 @@ def resolve_lane_entry_plan(
             raise PermissionError("Paper catalyst factor requires prewall_enforced=True")
     if not archetype and signal is None and eff_cf is not None and eff_cf.archetype_hint:
         archetype = eff_cf.archetype_hint
+    prof_session = "OVERNIGHT" if session == "EARLY" else session
     overnight_short = session in ("OVERNIGHT", "EARLY") and side == "SHORT"
+    ibkr_early_submitter_active = ibkr is not None and ibkr.submitter is not None
+    eff_ibkr_ready = ibkr_ready and (session != "EARLY" or ibkr_early_submitter_active)
     direct_etb = (
         origin == "DIRECT_SHORT_ETB"
         or (signal is not None and signal.etb_available)
-        or _verified_etb(market_rows.get(source, {}), allow_ibkr=ibkr_ready)
+        or _verified_etb(market_rows.get(source, {}), allow_ibkr=eff_ibkr_ready)
     )
     max_margin = (
         conviction.DEFAULT_MAX_MARGIN_LEVERAGE if leverage_ceiling is None else leverage_ceiling
     )
-    ibkr_early_long = session == "EARLY" and side == "LONG"
+    ibkr_early_long = session == "EARLY" and side == "LONG" and ibkr_early_submitter_active
     use_ibkr = bool(
         ((overnight_short and direct_etb) or ibkr_early_long)
         and preferred_situation_lane_order(
-            origin=origin, archetype=archetype, session=session, side=side, ibkr_ready=ibkr_ready
+            origin=origin,
+            archetype=archetype,
+            session=session,
+            side=side,
+            ibkr_ready=eff_ibkr_ready,
         )[0]
         == IBKR_PAPER_ACCOUNT
         and ibkr is not None
@@ -4322,10 +4334,10 @@ def resolve_lane_entry_plan(
         )
     )
     if opportunity is not None and (
-        opportunity.symbol,
-        opportunity.side,
-        opportunity.session,
-    ) != (source, side, session):
+        opportunity.symbol != source
+        or opportunity.side != side
+        or opportunity.session not in (session, prof_session)
+    ):
         raise ValueError("Opportunity confidence does not match requested symbol, side and session")
     src_row = market_rows.get(source, {})
     wave3_ctx = _resolve_wave3_mega_trend_context(src_row, decisive_decision=decisive_decision)
@@ -4349,14 +4361,18 @@ def resolve_lane_entry_plan(
     if eff_signal is not None:
         if not is_prewall_paper_only_signal(eff_signal):
             raise PermissionError("Paper leverage requires a pre-wall paper-only conviction signal")
-        if (eff_signal.symbol, eff_signal.side, eff_signal.session) != (source, side, session):
+        if (
+            eff_signal.symbol != source
+            or eff_signal.side != side
+            or eff_signal.session not in (session, prof_session)
+        ):
             raise ValueError("Conviction signal does not match requested symbol, side and session")
     if early_second_signal is not None:
         if (
-            early_second_signal.symbol,
-            early_second_signal.side,
-            early_second_signal.session,
-        ) != (source, side, session):
+            early_second_signal.symbol != source
+            or early_second_signal.side != side
+            or early_second_signal.session not in (session, prof_session)
+        ):
             raise ValueError(
                 "Early-second breaking-point signal does not match symbol, side and session"
             )
@@ -4365,10 +4381,10 @@ def resolve_lane_entry_plan(
                 conviction.early_second_signal_to_playback_input(early_second_signal)
             )
     if opportunity is not None and (
-        opportunity.symbol,
-        opportunity.side,
-        opportunity.session,
-    ) != (source, side, session):
+        opportunity.symbol != source
+        or opportunity.side != side
+        or opportunity.session not in (session, prof_session)
+    ):
         raise ValueError("Opportunity confidence does not match requested symbol, side and session")
 
     if eff_signal is None and opportunity is not None:
@@ -4418,7 +4434,7 @@ def resolve_lane_entry_plan(
     if effective_side == "SHORT" and not direct_etb:
         return None
     row = market_rows.get(target)
-    if row is None or (row.get("session") and row["session"] != session):
+    if row is None or (row.get("session") and row["session"] not in (session, prof_session)):
         return None
     price = _parse_optional_decimal(row.get("last_price"))
     if price is None or price <= 0:
@@ -4447,7 +4463,7 @@ def resolve_lane_entry_plan(
             conviction_stage=conviction_stage,
             session=session,
             side=effective_side,
-            ibkr_ready=ibkr_ready,
+            ibkr_ready=eff_ibkr_ready,
             natr_pct=raw_natr,
             rvol_normalized=row.get("rvol_normalized", row.get("rvol")),
             fallback_index=fallback_index,
@@ -4468,9 +4484,8 @@ def resolve_lane_entry_plan(
             selected_lane.profile["max_notional_pct"],
         )
     _, schedule = eng.select_pooled_trailing_schedule(natr)
-    prof_session = "OVERNIGHT" if session == "EARLY" else session
     prof = eng.get_session_protection_profile(prof_session, schedule)
-    collar = RTH_ENTRY_COLLAR_PCT if session == "RTH" else prof.limit_collar_pct
+    collar = RTH_ENTRY_COLLAR_PCT if prof_session == "RTH" else prof.limit_collar_pct
     if entry_collar_override is not None:
         ovr_collar = _to_finite_decimal(entry_collar_override, "entry_collar_override")
         if ovr_collar <= _DEC_ZERO:
@@ -4481,7 +4496,7 @@ def resolve_lane_entry_plan(
         symbol=target,
         side=effective_side,
         entry_price=limit,
-        session=session,
+        session=prof_session,
         natr_pct=natr,
         spread_bps=row["spread_bps"] if row.get("spread_bps") is not None else Decimal("5"),
         archetype=archetype,
@@ -5661,10 +5676,11 @@ class AlpacaPaperLane:
                 raise PermissionError(
                     f"Refused micro-live entry on {self.account}: max_qty must be 1, got {max_qty}"
                 )
-        if session == "OVERNIGHT" and (side == "SHORT" or not overnight_tradable):
+        alpaca_session = "OVERNIGHT" if session == "EARLY" else session
+        if alpaca_session == "OVERNIGHT" and (side == "SHORT" or not overnight_tradable):
             return None
         if (
-            session not in ("RTH", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT")
+            alpaca_session not in ("RTH", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT")
             or not self.breaker.allow_entry()
         ):
             return None
@@ -5692,8 +5708,8 @@ class AlpacaPaperLane:
             )
             return None
         _, sp_map = eng.select_pooled_trailing_schedule(natr_pct)
-        prof = eng.get_session_protection_profile(session, sp_map)
-        is_ext = session != "RTH"
+        prof = eng.get_session_protection_profile(alpaca_session, sp_map)
+        is_ext = alpaca_session != "RTH"
         entry_collar = prof.limit_collar_pct if is_ext else rth_collar
         hard_lim_d = eng.compute_collared_entry_limit_price(ref_price, side, entry_collar)
         lim_d = hard_lim_d
@@ -5821,7 +5837,7 @@ class AlpacaPaperLane:
             aff = conviction.evaluate_broker_margin_affordability(
                 snapshot=self.margin_snapshot,
                 asset_policy=asset_margin_policy,
-                session=session,
+                session=alpaca_session,
                 entry_price=lim_d,
                 requested_qty=qty,
                 disallow_leveraged_etf_margin=True,
@@ -6695,8 +6711,9 @@ class IbkrPaperAdapter:
         Strictly paper-only and fail-closed:
         - Refuses ``LIVE_EXECUTION_ENABLED=true``, ``paper_only=False``, non-DU accounts,
           non-loopback hosts, forbidden live ports, or probe ``client_id=97``.
-        - Leaves ``self.submitter is None`` (``IBKR_SUBMITTER_UNARMED``) when unconfigured or
-          explicitly disabled via ``TIER0_IBKR_NATIVE_SUBMITTER_ENABLED=false``.
+        - Leaves ``self.submitter is None`` (``IBKR_SUBMITTER_UNARMED``) unless explicitly opted in
+          via ``TIER0_IBKR_NATIVE_SUBMITTER_ENABLED=1/true/yes/on`` and a DU* paper account is
+          resolved.
         - ``early_permission_verified``, ``overnight_permission_verified``,
           ``synthetic_supervisor_armed``, and ``synthetic_exit_route_verified`` default
           fail-closed to ``False`` unless backed by fresh, account-bound observed status
@@ -7544,7 +7561,7 @@ class PaperFarmCoordinator:
         alpaca_rate_budget_max_rpm: int | None = None,
         ibkr_account_id: str | None = None,
         ibkr_transport_factory: Callable[..., IbkrPaperTransport] | None = None,
-        auto_wire_ibkr_submitter: bool = True,
+        auto_wire_ibkr_submitter: bool = False,
     ) -> None:
         self.manifest_dir = manifest_dir
         self.symbol_lock = CrossLaneSymbolLock()
@@ -7780,12 +7797,14 @@ class PaperFarmCoordinator:
         source = str(item.get("symbol") or "").strip().upper()
         if not source or item.get("extreme_mover_eligible") is False:
             return None
+        eff_ibkr_ready = ibkr_ready and (session != "EARLY" or self.ibkr.submitter is not None)
+        sig_session = "OVERNIGHT" if session == "EARLY" else session
         route = select_short_or_inverse_fallback(
             source,
             market_regime=macro_regime,
             borrow_meta=dict(item),
             session=session,
-            ibkr_ready=ibkr_ready,
+            ibkr_ready=eff_ibkr_ready,
             mtf_sync=market_indicator_mtf_sync,
             market_rows=market_rows,
         )
@@ -7838,7 +7857,7 @@ class PaperFarmCoordinator:
                 return None
             # Keep the PIT research evidence, but never its stale session, regime or ETB.
             sig_payload = raw.model_dump() | {
-                "session": session,
+                "session": sig_session,
                 "macro_regime": macro_regime,
                 "etb_available": origin == "DIRECT_SHORT_ETB",
                 "stress_vix_level": item.get("stress_vix_level", raw.stress_vix_level),
@@ -7882,9 +7901,9 @@ class PaperFarmCoordinator:
         )
         if signal is None and opportunity is not None:
             overnight_non_ibkr_short = (
-                session == "OVERNIGHT"
+                session in ("OVERNIGHT", "EARLY")
                 and side == "SHORT"
-                and not (ibkr_ready and origin == "DIRECT_SHORT_ETB")
+                and not (eff_ibkr_ready and origin == "DIRECT_SHORT_ETB")
             )
             if not overnight_non_ibkr_short:
                 signal = build_conviction_signal_from_mover_row(
@@ -7986,14 +8005,17 @@ class PaperFarmCoordinator:
         early_sig: conviction.EarlySecondBreakingPointSignal | None = (
             raw_early_sig
             if isinstance(raw_early_sig, conviction.EarlySecondBreakingPointSignal)
-            and (raw_early_sig.symbol, raw_early_sig.side, raw_early_sig.session)
-            == (target, side, session)
+            and raw_early_sig.symbol == target
+            and raw_early_sig.side == side
+            and raw_early_sig.session in (session, sig_session)
             else None
         )
         opp_conf: conviction.SymbolOpportunityConfidence | None = (
             raw_opp
             if isinstance(raw_opp, conviction.SymbolOpportunityConfidence)
-            and (raw_opp.symbol, raw_opp.side, raw_opp.session) == (target, side, session)
+            and raw_opp.symbol == target
+            and raw_opp.side == side
+            and raw_opp.session in (session, sig_session)
             else None
         )
         plan = resolve_lane_entry_plan(
@@ -8018,7 +8040,7 @@ class PaperFarmCoordinator:
             if item.get("conviction_leverage_ceiling") is not None
             else None,
             ibkr=self.ibkr,
-            ibkr_ready=ibkr_ready,
+            ibkr_ready=eff_ibkr_ready,
             symbol_lock=self.symbol_lock,
             fallback_index=fallback_index,
             market_rows=market_rows,
@@ -8047,8 +8069,10 @@ class PaperFarmCoordinator:
             raise PermissionError(_NON_PAPER_REFUSAL)
         rows = {str(item.get("symbol", "")).strip().upper(): item for item in entries}
         now_s = now_utc.timestamp() if now_utc is not None else None
-        ibkr_ready = session in ("OVERNIGHT", "EARLY") and self.ibkr.is_gateway_ready(
-            now_utc=now_utc
+        ibkr_ready = (
+            session in ("OVERNIGHT", "EARLY")
+            and self.ibkr.is_gateway_ready(now_utc=now_utc)
+            and (session != "EARLY" or self.ibkr.submitter is not None)
         )
         routed: list[dict[str, Any]] = []
         for idx, item in enumerate(entries):

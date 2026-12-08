@@ -11547,6 +11547,7 @@ def run_execution(
             not is_live
             and session in ("OVERNIGHT", "EARLY")
             and farm.ibkr.is_gateway_ready(now_utc=now)
+            and (session != "EARLY" or farm.ibkr.submitter is not None)
         )
         if not is_live:
             rows = _paper_scanner_rows(
@@ -12775,8 +12776,10 @@ def run_execution(
             ):
                 _record_tick_skip("SOURCE_BAR_STALE_OR_MISSING")
                 return
-            ibkr_ready = session in ("OVERNIGHT", "EARLY") and farm.ibkr.is_gateway_ready(
-                now_utc=now
+            ibkr_ready = (
+                session in ("OVERNIGHT", "EARLY")
+                and farm.ibkr.is_gateway_ready(now_utc=now)
+                and (session != "EARLY" or farm.ibkr.submitter is not None)
             )
             entry_plan = farm.route_situations(
                 row["_source_row"],
