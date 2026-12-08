@@ -3741,8 +3741,7 @@ class IbkrNativePaperSubmitter:
     ) -> None:
         """Retire stale armed protections when broker position is confirmed flat (0)."""
         terminal_statuses = {"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"}
-        working_open_entry_cids: set[str] = set()
-        open_order_filled_cids: set[str] = set()
+        working_open_entry_leaves_by_cid: dict[str, int | None] = {}
         for ord_row in open_orders:
             o_cid = str(ord_row.get("client_order_id") or "").strip()
             if not o_cid:
@@ -3750,24 +3749,43 @@ class IbkrNativePaperSubmitter:
             o_status = str(ord_row.get("status") or "").strip().upper()
             if o_status in terminal_statuses or ord_row.get("is_exit") is True:
                 continue
-            if float(ord_row.get("filled_qty") or 0.0) > 0.0:
-                open_order_filled_cids.add(o_cid)
-                continue
             tracked = self._orders_by_cid.get(o_cid)
             if tracked is not None:
                 if tracked.get("is_exit") is True:
                     continue
                 if str(tracked.get("status") or "").strip().upper() in terminal_statuses:
                     continue
-                t_qty = float(tracked.get("qty") or 0.0)
-                t_filled = max(
-                    float(tracked.get("filled_qty") or 0.0),
-                    float(self._exec_filled_qty_by_cid.get(o_cid, 0.0)),
-                    float(sum(self._event_fills_by_cid.get(o_cid, {}).values())),
-                )
-                if t_qty > 0.0 and t_filled + 1e-12 >= t_qty:
+            row_qty = float(ord_row.get("qty") or 0.0)
+            t_qty = float(tracked.get("qty") or 0.0) if tracked is not None else 0.0
+            eff_qty = t_qty if t_qty > 0.0 else row_qty
+            row_filled = float(ord_row.get("filled_qty") or 0.0)
+            t_filled = max(
+                float(tracked.get("filled_qty") or 0.0) if tracked is not None else 0.0,
+                float(self._exec_filled_qty_by_cid.get(o_cid, 0.0)),
+                float(sum(self._event_fills_by_cid.get(o_cid, {}).values())),
+            )
+            eff_filled = max(row_filled, t_filled)
+            row_leaves_raw = ord_row.get("leaves_qty")
+            row_leaves = max(0.0, float(row_leaves_raw)) if row_leaves_raw is not None else None
+            if eff_qty > 0.0:
+                computed_leaves = max(0.0, eff_qty - eff_filled)
+                if row_leaves is not None:
+                    computed_leaves = min(computed_leaves, row_leaves)
+                if computed_leaves <= 1e-12:
                     continue
-            working_open_entry_cids.add(o_cid)
+                leaves_int = int(round(computed_leaves))
+                if leaves_int <= 0:
+                    continue
+                working_open_entry_leaves_by_cid[o_cid] = leaves_int
+            elif row_leaves is not None:
+                if row_leaves <= 1e-12:
+                    continue
+                leaves_int = int(round(row_leaves))
+                if leaves_int <= 0:
+                    continue
+                working_open_entry_leaves_by_cid[o_cid] = leaves_int
+            elif eff_filled <= 1e-12:
+                working_open_entry_leaves_by_cid[o_cid] = None
 
         _ = prev_positions
         armed_syms = sorted(set(self._armed_protections_by_entry) | set(self._armed_protections))
@@ -3781,12 +3799,6 @@ class IbkrNativePaperSubmitter:
             if entries:
                 for e_cid in list(entries.keys()):
                     e_prot = entries[e_cid]
-                    entry_rec = self._orders_by_cid.get(e_cid)
-                    has_fill = e_cid in open_order_filled_cids or (
-                        self._has_recorded_fill_for_cid_locked(e_cid, entry_rec)
-                        if entry_rec is not None
-                        else False
-                    )
                     stop_cid = str(e_prot.get("client_order_id") or "").strip()
                     stop_terminal = False
                     if e_prot.get("synthetic_armed") is not True and stop_cid:
@@ -3800,13 +3812,22 @@ class IbkrNativePaperSubmitter:
                                 in terminal_statuses
                             ):
                                 stop_terminal = True
-                    # A still-working, unfilled entry (present in broker open orders with 0 fills)
-                    # must retain its armed protection when a prior same-symbol entry closes flat.
-                    is_working_unfilled = e_cid in working_open_entry_cids and not has_fill
-                    exit_triggered = (
-                        bool(e_prot.get("last_exit_client_order_id")) and not is_working_unfilled
-                    )
-                    keep_working = is_working_unfilled and not stop_terminal and not exit_triggered
+                    # Any non-terminal working entry with remaining unfilled leaves > 0
+                    # (including partially filled siblings) retains armed protection clamped
+                    # to its remaining leaves when a prior position closes flat.
+                    is_working_with_leaves = e_cid in working_open_entry_leaves_by_cid
+                    keep_working = is_working_with_leaves and not stop_terminal
+                    if keep_working:
+                        leaves = working_open_entry_leaves_by_cid[e_cid]
+                        if leaves is not None:
+                            cur_qty = int(e_prot.get("qty") or 0)
+                            clamped_qty = min(cur_qty, leaves) if cur_qty > 0 else leaves
+                            if clamped_qty <= 0:
+                                keep_working = False
+                            else:
+                                e_prot["qty"] = clamped_qty
+                        if keep_working:
+                            e_prot.pop("last_exit_client_order_id", None)
                     if not keep_working:
                         popped = entries.pop(e_cid)
                         self._released_protections_by_cid.setdefault(e_cid, dict(popped))
@@ -3818,16 +3839,21 @@ class IbkrNativePaperSubmitter:
                     or armed.get("rearmed_from_late_fill_cid")
                     or ""
                 ).strip()
-                owner_rec = self._orders_by_cid.get(owner) if owner else None
-                owner_has_fill = owner in open_order_filled_cids or (
-                    self._has_recorded_fill_for_cid_locked(owner, owner_rec)
-                    if owner_rec is not None
-                    else False
-                )
-                owner_working_unfilled = (
-                    bool(owner) and owner in working_open_entry_cids and not owner_has_fill
-                )
-                if not owner_working_unfilled:
+                owner_working = bool(owner) and owner in working_open_entry_leaves_by_cid
+                if owner_working:
+                    leaves = working_open_entry_leaves_by_cid[owner]
+                    if leaves is not None:
+                        cur_qty = int(armed.get("qty") or 0)
+                        clamped_qty = min(cur_qty, leaves) if cur_qty > 0 else leaves
+                        if clamped_qty <= 0:
+                            owner_working = False
+                        else:
+                            armed["qty"] = clamped_qty
+                            if armed.get("synthetic_armed") is True:
+                                armed["synthetic_qty"] = clamped_qty
+                    if owner_working:
+                        armed.pop("last_exit_client_order_id", None)
+                if not owner_working:
                     popped = self._armed_protections.pop(sym)
                     if owner:
                         self._released_protections_by_cid.setdefault(owner, dict(popped))

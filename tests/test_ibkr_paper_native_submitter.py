@@ -4134,3 +4134,222 @@ def test_p1h_flat_retirement_preserves_working_unfilled_sibling_native_rth_owner
     assert rec_b["native_covered_shares"] == 5
     assert rec_b["unprotected_shares_count"] == 0
     assert set(sub._armed_protections_by_entry["NVDA"].keys()) == {cid_b}
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("deliver_exit_fill_event", [True, False])
+@pytest.mark.parametrize("fill_delivery_mode", ["both", "event", "row"])
+def test_p1i_flat_retirement_preserves_partially_filled_working_sibling_leaves(
+    tmp_path: Path,
+    side: rk.Side,
+    deliver_exit_fill_event: bool,
+    fill_delivery_mode: str,
+) -> None:
+    """P1-I: Flat retirement preserves remaining leaves protection for partially filled sibling."""
+    acct = _du_test_account("7789001")
+    now = datetime(2026, 12, 8, 2, 0, tzinfo=UTC)  # Monday 21:00 ET (OVERNIGHT)
+    variant = f"{'pfe' if deliver_exit_fill_event else 'pfn'}_{fill_delivery_mode}"
+    run_dir = tmp_path / f"p1i_{side}_{variant}"
+    lock = CrossLaneSymbolLock()
+    transport = _StubIbkrTransport()
+    sub = IbkrNativePaperSubmitter(
+        manifest_dir=run_dir,
+        duckdb_path=run_dir / "paper_lane_ibkr.duckdb",
+        account_id=acct,
+        transport=transport,
+        rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+        breaker=rk.DailyDrawdownBreaker(Decimal("200000"), Decimal("0.015")),
+        symbol_lock=lock,
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+    assert sub.heartbeat_synthetic_supervisor(now_utc=now) is not None
+
+    if side == "LONG":
+        a_limit, a_stop, a_stop_lim = Decimal("100.00"), Decimal("97.00"), Decimal("96.50")
+        b_limit, b_stop, b_stop_lim = Decimal("95.00"), Decimal("92.00"), Decimal("91.50")
+        a_breach, b_breach = Decimal("95.00"), Decimal("91.00")
+        exit_side: rk.Side = "SHORT"
+        broker_exit_side = "SELL"
+        pos_sign = 1
+    else:
+        a_limit, a_stop, a_stop_lim = Decimal("100.00"), Decimal("103.00"), Decimal("103.50")
+        b_limit, b_stop, b_stop_lim = Decimal("105.00"), Decimal("108.00"), Decimal("108.50")
+        a_breach, b_breach = Decimal("105.00"), Decimal("109.00")
+        exit_side = "LONG"
+        broker_exit_side = "BUY"
+        pos_sign = -1
+
+    # 1. Entry A (10 sh) fills -> position 10.
+    cid_a = f"cid-p1i-{side.lower()}-{variant}-a"
+    entry_a = sub.submit_entry(
+        symbol="NVDA",
+        side=side,
+        qty=10,
+        limit_price=a_limit,
+        stop_price=a_stop,
+        stop_limit_price=a_stop_lim,
+        session="OVERNIGHT",
+        client_order_id=cid_a,
+        now_utc=now,
+    )
+    assert entry_a["admitted"] is True
+    transport.open_orders = [
+        o for o in transport.open_orders if str(o.get("client_order_id") or "") != cid_a
+    ]
+    sub.handle_order_event(
+        {
+            "client_order_id": cid_a,
+            "status": "FILLED",
+            "ts_utc": (now + timedelta(seconds=1)).isoformat(),
+            "filled_qty": 10.0,
+            "exec_id": f"EXEC-P1I-{side}-{variant}-A",
+            "fill_price": float(a_limit),
+            "cum_filled_qty": None,
+        }
+    )
+    rec_a = sub.reconcile_broker_state(
+        open_orders=transport.fetch_open_orders(),
+        all_orders=[],
+        executions=[],
+        positions=[{"symbol": "NVDA", "side": side, "qty": pos_sign * 10}],
+        now_utc=now + timedelta(seconds=1),
+    )
+    assert rec_a["unprotected_shares_count"] == 0
+    assert rec_a["enforceable_managed_covered_shares"] == 10
+
+    # 2. Sibling Entry B (5 sh) admitted, then partially fills 2/5 (3 leaves) & stays working.
+    lock.reconcile({})
+    cid_b = f"cid-p1i-{side.lower()}-{variant}-b"
+    entry_b = sub.submit_entry(
+        symbol="NVDA",
+        side=side,
+        qty=5,
+        limit_price=b_limit,
+        stop_price=b_stop,
+        stop_limit_price=b_stop_lim,
+        session="OVERNIGHT",
+        client_order_id=cid_b,
+        now_utc=now + timedelta(seconds=2),
+    )
+    assert entry_b["admitted"] is True
+    if fill_delivery_mode in ("both", "event"):
+        sub.handle_order_event(
+            {
+                "client_order_id": cid_b,
+                "status": "PARTIALLY_FILLED",
+                "ts_utc": (now + timedelta(seconds=2)).isoformat(),
+                "filled_qty": 2.0,
+                "exec_id": f"EXEC-P1I-{side}-{variant}-B1",
+                "fill_price": float(b_limit),
+                "cum_filled_qty": None,
+            }
+        )
+    if fill_delivery_mode in ("both", "row"):
+        for o in transport.open_orders:
+            if str(o.get("client_order_id") or "") == cid_b:
+                o["status"] = "PARTIALLY_FILLED"
+                o["filled_qty"] = 2
+                o["leaves_qty"] = 3
+    rec_pre = sub.reconcile_broker_state(
+        open_orders=transport.fetch_open_orders(),
+        all_orders=[],
+        executions=[],
+        positions=[{"symbol": "NVDA", "side": side, "qty": pos_sign * 12}],
+        now_utc=now + timedelta(seconds=2),
+    )
+    assert rec_pre["unprotected_shares_count"] == 0
+
+    # 3. Breach exit flattens all 12 shares (A: 10 + B partial: 2) while B keeps 3 working leaves.
+    t_exit = now + timedelta(seconds=3)
+    assert sub.heartbeat_synthetic_supervisor(now_utc=t_exit) is not None
+    exit_a_cid = f"cid-p1i-{side.lower()}-{variant}-exit-a"
+    exit_a = sub.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=a_breach,
+        session="OVERNIGHT",
+        now_utc=t_exit,
+        client_order_id=exit_a_cid,
+    )
+    assert exit_a["admitted"] is True
+    assert exit_a["triggered"] is True
+    assert exit_a["qty"] == 12
+    assert exit_a["side"] == exit_side
+    transport.open_orders = [
+        o for o in transport.open_orders if str(o.get("client_order_id") or "") != exit_a_cid
+    ]
+    if deliver_exit_fill_event:
+        sub.handle_order_event(
+            {
+                "client_order_id": exit_a_cid,
+                "status": "FILLED",
+                "ts_utc": (now + timedelta(seconds=4)).isoformat(),
+                "filled_qty": 12.0,
+                "exec_id": f"EXEC-P1I-{side}-{variant}-EXITA",
+                "fill_price": float(a_breach),
+                "cum_filled_qty": None,
+            }
+        )
+
+    rec_flat = sub.reconcile_broker_state(
+        open_orders=transport.fetch_open_orders(),
+        all_orders=[],
+        executions=[],
+        positions=[],
+        now_utc=now + timedelta(seconds=4),
+    )
+    assert rec_flat["unprotected_shares_count"] == 0
+    assert set(sub._armed_protections_by_entry["NVDA"].keys()) == {cid_b}
+    assert sub._armed_protections_by_entry["NVDA"][cid_b]["qty"] == 3
+    assert sub._armed_protections["NVDA"]["qty"] == 3
+    assert sub._armed_protections["NVDA"]["synthetic_qty"] == 3
+
+    # 4. B fills remaining 3 shares -> position 3 MUST stay protected (unprot=0, managed=3).
+    t_b2 = now + timedelta(seconds=5)
+    assert sub.heartbeat_synthetic_supervisor(now_utc=t_b2) is not None
+    transport.open_orders = [
+        o for o in transport.open_orders if str(o.get("client_order_id") or "") != cid_b
+    ]
+    sub.handle_order_event(
+        {
+            "client_order_id": cid_b,
+            "status": "FILLED",
+            "ts_utc": t_b2.isoformat(),
+            "filled_qty": 5.0,
+            "exec_id": f"EXEC-P1I-{side}-{variant}-B2",
+            "fill_price": float(b_limit),
+            "cum_filled_qty": None,
+        }
+    )
+    rec_b2 = sub.reconcile_broker_state(
+        open_orders=transport.fetch_open_orders(),
+        all_orders=[],
+        executions=[],
+        positions=[{"symbol": "NVDA", "side": side, "qty": pos_sign * 3}],
+        now_utc=t_b2,
+    )
+    assert rec_b2["unprotected_shares_count"] == 0
+    assert rec_b2["enforceable_managed_covered_shares"] == 3
+    assert set(sub._armed_protections_by_entry["NVDA"].keys()) == {cid_b}
+    assert sub.is_ready(now_utc=t_b2) is True
+    assert sub.block_reason(now_utc=t_b2) is None
+
+    # 5. B's stop breach exit is admitted for the remaining 3 shares.
+    exit_b_cid = f"cid-p1i-{side.lower()}-{variant}-exit-b"
+    exit_b = sub.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=b_breach,
+        session="OVERNIGHT",
+        now_utc=now + timedelta(seconds=6),
+        client_order_id=exit_b_cid,
+    )
+    assert exit_b["admitted"] is True
+    assert exit_b["triggered"] is True
+    assert exit_b["status"] == "ACCEPTED"
+    assert exit_b.get("reason") != "NO_ARMED_SYNTHETIC_PROTECTION"
+    assert exit_b["qty"] == 3
+    assert exit_b["side"] == exit_side
+    last_order_b, _c_b, _a_b, is_exit_b = transport.submitted[-1]
+    assert is_exit_b is True
+    assert int(last_order_b.quantity) == 3
+    assert str(last_order_b.side).rsplit(".", 1)[-1] == broker_exit_side
