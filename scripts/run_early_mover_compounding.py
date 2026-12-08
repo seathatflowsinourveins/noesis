@@ -51,6 +51,8 @@ from tier0_sota.live.scanner import (  # noqa: E402
 )
 
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+STRICT_FIT_CUTOFF_ISO: str = disc.FIT_END_ISO
+STRICT_FIT_CUTOFF_DATE: date = disc.FIT_END_DATE
 TUNING_SCHEMA_VERSION = "tier0.early-mover-tuning.v1"
 AUDIT_SCHEMA_VERSION = "tier0.historical-early-mover-audit.v1"
 STUDY_NAME = "tier0_early_mover_compounding"
@@ -192,9 +194,68 @@ def _push_xerj_lesson(xerj_url: str, payload: dict[str, Any]) -> dict[str, Any]:
         return {"url": xerj_url, "pushed": False, "error": type(exc).__name__}
 
 
-def split_prewall_days_purged(days: Sequence[str]) -> tuple[list[str], list[str], list[str]]:
-    """Chronological purged train / purge-gap / val split strictly on pre-wall dates."""
-    ordered = sorted(disc.assert_pre_wall_date(d).isoformat() for d in days)
+def _assert_strict_fit_cutoff(fit_cutoff_iso: str | date = STRICT_FIT_CUTOFF_ISO) -> date:
+    """Validate an explicit FIT cutoff is a valid ISO date strictly <= 2026-10-01."""
+    if isinstance(fit_cutoff_iso, date) and not isinstance(fit_cutoff_iso, datetime):
+        parsed = fit_cutoff_iso
+    elif isinstance(fit_cutoff_iso, str) and len(fit_cutoff_iso.strip()) == 10:
+        try:
+            parsed = date.fromisoformat(fit_cutoff_iso.strip())
+        except ValueError as exc:
+            raise disc.PreWallViolationError(
+                f"Malformed strict FIT cutoff date: {fit_cutoff_iso!r}"
+            ) from exc
+    else:
+        raise disc.PreWallViolationError(f"Malformed strict FIT cutoff date: {fit_cutoff_iso!r}")
+    if parsed > STRICT_FIT_CUTOFF_DATE:
+        raise disc.PreWallViolationError(
+            f"Refused FIT cutoff {parsed.isoformat()} > strict FIT boundary "
+            f"{STRICT_FIT_CUTOFF_ISO} (sealed holdout 2026-10-02..2026-10-15 excluded)"
+        )
+    return parsed
+
+
+def _assert_strict_fit_date(
+    value: date | str, *, fit_cutoff_iso: str = STRICT_FIT_CUTOFF_ISO
+) -> date:
+    """Assert `value` is a valid pre-wall date strictly <= `fit_cutoff_iso` (<= 2026-10-01)."""
+    cutoff_d = _assert_strict_fit_cutoff(fit_cutoff_iso)
+    parsed = disc.assert_pre_wall_date(value)
+    if parsed > cutoff_d:
+        raise disc.PreWallViolationError(
+            f"FIT boundary violation: {parsed.isoformat()} exceeds strict FIT cutoff "
+            f"{cutoff_d.isoformat()} (sealed holdout 2026-10-02..2026-10-15 excluded)"
+        )
+    return parsed
+
+
+def list_strict_fit_bar_days(
+    lake_root: Path,
+    *,
+    max_days: int | None = None,
+    fit_cutoff_iso: str = STRICT_FIT_CUTOFF_ISO,
+) -> list[date]:
+    """List sorted on-disk 1-min bar dates strictly <= `fit_cutoff_iso` (<= 2026-10-01).
+
+    Filters directory names BEFORE reading any panel parquet files so sealed holdout
+    days (`2026-10-02..2026-10-15`) can never enter train or validation splits.
+    """
+    cutoff_d = _assert_strict_fit_cutoff(fit_cutoff_iso)
+    all_prewall = disc.list_prewall_bar_days(lake_root, max_days=None)
+    fit_days = sorted(d for d in all_prewall if d <= cutoff_d)
+    if max_days is not None and max_days > 0:
+        return fit_days[-int(max_days) :]
+    return fit_days
+
+
+def split_prewall_days_purged(
+    days: Sequence[str], *, fit_cutoff_iso: str = STRICT_FIT_CUTOFF_ISO
+) -> tuple[list[str], list[str], list[str]]:
+    """Chronological purged train / purge-gap / val split strictly on FIT dates (<= 2026-10-01)."""
+    cutoff_iso = _assert_strict_fit_cutoff(fit_cutoff_iso).isoformat()
+    ordered = sorted(
+        _assert_strict_fit_date(d, fit_cutoff_iso=cutoff_iso).isoformat() for d in days
+    )
     n = len(ordered)
     if n < 3:
         return ordered, [], ordered
@@ -209,8 +270,8 @@ def split_prewall_days_purged(days: Sequence[str]) -> tuple[list[str], list[str]
 
 
 def _build_offline_prewall_panel() -> dict[str, Any]:
-    """Deterministic pre-wall (<= 2026-10-15) synthetic panel for offline CI/unit tests."""
-    days = ["2026-10-08", "2026-10-09", "2026-10-12", "2026-10-13", "2026-10-14", "2026-10-15"]
+    """Deterministic strict-FIT (<= 2026-10-01) synthetic panel for offline CI/unit tests."""
+    days = ["2026-09-24", "2026-09-25", "2026-09-28", "2026-09-29", "2026-09-30", "2026-10-01"]
     cps = [241, 245, 270, 330, 575, 585, 600, 630, 720, 840]
     targets_by_day: dict[str, dict[str, dict[str, Any]]] = {}
     snaps_by_day: dict[str, dict[int, list[dict[str, Any]]]] = {}
@@ -1145,8 +1206,10 @@ def run_early_mover_compounding(
     offline: bool = False,
     ledger_path: Path | None = None,
     write_ledger: bool | None = None,
+    fit_cutoff_iso: str = STRICT_FIT_CUTOFF_ISO,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Run one causal pre-wall Optuna tuning + recent-week NVDA replay compounding cycle."""
+    """Run one causal strict-FIT (<= 2026-10-01) Optuna tuning + recent-week NVDA replay cycle."""
+    eff_cutoff_iso = _assert_strict_fit_cutoff(fit_cutoff_iso).isoformat()
     risk_sha = _verify_risk_kernel_sha256()
     now_utc = datetime.now(UTC)
 
@@ -1167,28 +1230,34 @@ def run_early_mover_compounding(
     )
     resolved_optuna_db.parent.mkdir(parents=True, exist_ok=True)
 
-    # 1. Build strictly pre-wall causal panel (<= 2026-10-15)
+    # 1. Build strictly FIT causal panel (<= 2026-10-01; sealed holdout excluded)
     if offline:
         panel = _build_offline_prewall_panel()
         data_source = "offline_prewall_fixture"
     else:
-        prewall_days = disc.list_prewall_bar_days(
-            resolved_lake, max_days=max(4, int(n_prewall_days))
+        prewall_days = list_strict_fit_bar_days(
+            resolved_lake,
+            max_days=max(4, int(n_prewall_days)),
+            fit_cutoff_iso=eff_cutoff_iso,
         )
         if len(prewall_days) < 3:
             raise FileNotFoundError(
-                f"Insufficient pre-wall 1-min bar days under {resolved_lake} "
-                f"(found {len(prewall_days)})"
+                f"Insufficient strict-FIT (<= {eff_cutoff_iso}) 1-min bar days under "
+                f"{resolved_lake} (found {len(prewall_days)})"
             )
         panel = disc.build_prewall_early_mover_session_panel(prewall_days, root=resolved_lake)
         data_source = "prewall_lake_parquet"
 
-    train_days, purge_days, val_days = split_prewall_days_purged(panel["days"])
-    panel_days = list(panel["days"])
+    train_days, purge_days, val_days = split_prewall_days_purged(
+        panel["days"], fit_cutoff_iso=eff_cutoff_iso
+    )
+    panel_days = [
+        _assert_strict_fit_date(d, fit_cutoff_iso=eff_cutoff_iso).isoformat() for d in panel["days"]
+    ]
     split_window_label = (
         f"{panel_days[0]}..{panel_days[-1]}"
         if len(panel_days) >= 2
-        else (str(panel_days[0]) if panel_days else disc.DISCOVERY_WALL_ISO)
+        else (str(panel_days[0]) if panel_days else eff_cutoff_iso)
     )
     dataset_digest = prov.compute_dataset_digest(
         metadata={
@@ -1222,7 +1291,7 @@ def run_early_mover_compounding(
         dataset_digest=dataset_digest,
         data_root=None if custom_dir else data_root,
         split_config=prov.SplitConfigV1(
-            prewall_cutoff=disc.DISCOVERY_WALL_ISO,
+            prewall_cutoff=eff_cutoff_iso,
             tuning_window=(f"{train_days[0]}..{train_days[-1]}" if train_days else None),
             holdout_window=(f"{val_days[0]}..{val_days[-1]}" if val_days else None),
             purge_gap_trading_days=len(purge_days),
@@ -1424,7 +1493,8 @@ def run_early_mover_compounding(
         ) as run:
             mlflow.set_tags(
                 {
-                    "prewall_cutoff_iso": disc.DISCOVERY_WALL_ISO,
+                    "prewall_cutoff_iso": eff_cutoff_iso,
+                    "fit_cutoff_iso": eff_cutoff_iso,
                     "data_source": data_source,
                     "oos_recent_replay_excluded_from_training": "true",
                     "paper_only": "true",
@@ -1508,7 +1578,8 @@ def run_early_mover_compounding(
     xerj_payload = {
         "kind": "early_mover_compounding",
         "generated_at_utc": now_utc.isoformat(),
-        "prewall_cutoff_iso": disc.DISCOVERY_WALL_ISO,
+        "prewall_cutoff_iso": eff_cutoff_iso,
+        "fit_cutoff_iso": eff_cutoff_iso,
         "tuning_run_id": tuning_run_id,
         "study_name": STUDY_NAME,
         "trials_total": trials_total,
@@ -1553,7 +1624,7 @@ def run_early_mover_compounding(
                 else None
             ),
             verdict="ADOPTED" if adopted_tuned else "BASELINE_RETAINED",
-            prewall_cutoff_iso=disc.DISCOVERY_WALL_ISO,
+            prewall_cutoff_iso=eff_cutoff_iso,
         )
         ledger_info["ledger_appended"] = bool(lres["appended"])
 
@@ -1572,8 +1643,9 @@ def run_early_mover_compounding(
         "provenance": prov_dict,
         "trial_ledger": ledger_info,
         "causal_pit_enforced": True,
-        "prewall_cutoff": disc.DISCOVERY_WALL_ISO,
-        "prewall_cutoff_iso": disc.DISCOVERY_WALL_ISO,
+        "prewall_cutoff": eff_cutoff_iso,
+        "prewall_cutoff_iso": eff_cutoff_iso,
+        "fit_cutoff_iso": eff_cutoff_iso,
         "data_source": data_source,
         "out_of_sample_recent_replay_excluded_from_training": True,
         "tuning_run_id": tuning_run_id,
@@ -1663,8 +1735,9 @@ def run_early_mover_compounding(
         "risk_kernel_sha256": risk_sha,
         "provenance": prov_dict,
         "trial_ledger": ledger_info,
-        "prewall_cutoff": disc.DISCOVERY_WALL_ISO,
-        "prewall_cutoff_iso": disc.DISCOVERY_WALL_ISO,
+        "prewall_cutoff": eff_cutoff_iso,
+        "prewall_cutoff_iso": eff_cutoff_iso,
+        "fit_cutoff_iso": eff_cutoff_iso,
         "recent_replay_tag": "out_of_sample_recent_replay",
         "data_source": data_source,
         "tuning_run_id": tuning_run_id,
@@ -1676,8 +1749,9 @@ def run_early_mover_compounding(
         "starred_frontier_landscape": starred_status,
         "prewall_benchmark": {
             "dataset_tag": "prewall_causal_pit",
-            "cutoff": disc.DISCOVERY_WALL_ISO,
-            "days_audited": list(panel["days"]),
+            "cutoff": eff_cutoff_iso,
+            "fit_cutoff_iso": eff_cutoff_iso,
+            "days_audited": list(panel_days),
             "days_count": int(active_full["days_count"]),
             "actual_extreme_movers_total": int(active_full["actual_extreme_movers_total"]),
             "detected_in_top15_count": int(active_full["detected_in_top15_count"]),
@@ -1740,7 +1814,13 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Force Optuna trials even when plateau convergence has been reached.",
     )
     parser.add_argument(
-        "--days", type=int, default=15, help="Pre-wall trading days (<= 2026-10-15) to benchmark."
+        "--days", type=int, default=15, help="Strict-FIT trading days (<= 2026-10-01) to benchmark."
+    )
+    parser.add_argument(
+        "--fit-cutoff",
+        type=str,
+        default=STRICT_FIT_CUTOFF_ISO,
+        help="Strict FIT cutoff ISO date (must be <= 2026-10-01).",
     )
     parser.add_argument("--top-k", type=int, default=15, help="Top-K watchlist rank threshold.")
     parser.add_argument("--manifest-dir", type=Path, default=None)
@@ -1798,6 +1878,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         xerj_url=args.xerj_url,
         monday_date=mon_date,
         offline=bool(args.offline),
+        fit_cutoff_iso=str(args.fit_cutoff),
     )
     pb = audit["prewall_benchmark"]
     nvda = audit["out_of_sample_recent_replay"].get("nvda_monday_premarket_audit") or {}

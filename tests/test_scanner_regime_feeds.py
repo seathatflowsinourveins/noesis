@@ -454,7 +454,8 @@ def test_historical_edge_bridge_pit_and_decision_manifest_e2e(tmp_path: Path) ->
     cal_path.write_text(
         json.dumps(
             {
-                "prewall_cutoff_iso": "2026-10-15",
+                "prewall_cutoff_iso": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
                 "per_symbol_min_trailing_pct": {"TQQQ": 0.0065, "NVDA": 0.05},  # >2% ignored
                 "per_symbol_indicator_interval_profiles": {
                     "TQQQ": {"category": "EXTREME_FLAGSHIP"}
