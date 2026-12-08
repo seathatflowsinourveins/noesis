@@ -1052,13 +1052,22 @@ def test_p0_665_observer_hook_exempts_404_and_reconciles_cleanly(
     cycle.mount(broker)
     assert cycle._check_response in broker._session.hooks["response"]
 
-    # Direct _check_response call on a 404 response must not raise or poison cycle.failure.
+    # Direct _check_response call on single-order lookup 404s must not raise or poison cycle.failure.
     purged_url = (
         "https://paper-api.alpaca.markets/v2/orders:by_client_order_id"
         "?client_order_id=cid-purged-parent"
     )
     direct_404 = _make_response(404, {"code": 40410000, "message": "order not found"}, purged_url)
     cycle._check_response(direct_404)
+    assert cycle.failure is None
+
+    purged_order_id_url = (
+        "https://paper-api.alpaca.markets/v2/orders/22222222-2222-2222-2222-222222222222"
+    )
+    direct_order_id_404 = _make_response(
+        404, {"code": 40410000, "message": "order not found"}, purged_order_id_url
+    )
+    cycle._check_response(direct_order_id_404)
     assert cycle.failure is None
 
     seen_urls: list[str] = []
@@ -1198,11 +1207,11 @@ def test_p0_665_observer_hook_exempts_404_and_reconciles_cleanly(
     assert any("/v2/orders/22222222-2222-2222-2222-222222222222" in u for u in seen_urls)
 
 
-@pytest.mark.parametrize("fail_status", [401, 429, 500])
+@pytest.mark.parametrize("fail_status", [401, 403, 429, 500])
 def test_p0_665_raw_httperror_404_handled_and_non_404_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_status: int
 ) -> None:
-    """Item 665 P0: raw HTTPError(404) is handled defensively; 401/429/500 fail closed."""
+    """Item 665 P0: raw HTTPError(404) is handled defensively; 401/403/429/500 fail closed."""
     now = datetime(2026, 12, 8, 17, 37, 17, tzinfo=UTC)
 
     # 1. _is_http_404_error distinguishes 404 from non-404 for both APIError and HTTPError.
@@ -1355,3 +1364,75 @@ def test_p0_665_raw_httperror_404_handled_and_non_404_fails_closed(
         runner.reconcile_fills(lane_fail, data=None)
     assert getattr(rec_err.value.response, "status_code", None) == fail_status
     assert broker_fail.order_id_calls == 1
+
+
+@pytest.mark.parametrize(
+    "non_order_url",
+    [
+        "https://data.alpaca.markets/v1beta1/news?symbols=NVDA",
+        "https://data.alpaca.markets/v1beta1/options/snapshots/NVDA",
+        "https://paper-api.alpaca.markets/v2/account/activities/FILL",
+        "https://paper-api.alpaca.markets/v2/orders",
+        "",
+    ],
+)
+def test_p0_665_non_order_404_fails_closed_and_marks_unavailable(
+    monkeypatch: pytest.MonkeyPatch, non_order_url: str
+) -> None:
+    """Item 665 P1-B: non-order 404s MUST still poison cycle.failure and fail closed."""
+    now = datetime(2026, 12, 8, 17, 37, 17, tzinfo=UTC)
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    non_order_404 = _make_response(404, {"message": "not found"}, non_order_url)
+
+    # 1. Direct _check_response raises HTTPError(404), poisons cycle.failure, and breaks remaining().
+    with pytest.raises(requests.exceptions.HTTPError) as direct_err:
+        cycle._check_response(non_order_404)
+    assert getattr(direct_err.value.response, "status_code", None) == 404
+    assert isinstance(cycle.failure, requests.exceptions.HTTPError)
+    with pytest.raises(requests.exceptions.HTTPError) as rem_err:
+        cycle.remaining()
+    assert getattr(rem_err.value.response, "status_code", None) == 404
+
+    # 2. Even if an enrichment caller swallows HTTPError and returns an empty payload,
+    #    ObserverCycle.call() checks remaining() and marks the stage "unavailable" (never "ok").
+    cycle_swallow = ObserverCycle(now, time.monotonic(), [])
+
+    def _enrichment_swallowing_404() -> list[Any]:
+        try:
+            cycle_swallow._check_response(
+                _make_response(404, {"message": "not found"}, non_order_url)
+            )
+        except requests.exceptions.HTTPError:
+            return []
+        return []
+
+    with pytest.raises(requests.exceptions.HTTPError) as call_err:
+        cycle_swallow.call("enrichment_probe", 5.0, _enrichment_swallowing_404)
+    assert getattr(call_err.value.response, "status_code", None) == 404
+    assert cycle_swallow.status["enrichment_probe"] == "unavailable"
+
+    # 3. Mounted TradingClient session on non-order endpoints fails closed through the real hook.
+    if non_order_url:
+        cycle_mounted = ObserverCycle(now, time.monotonic(), [])
+        broker = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+        cycle_mounted.mount(broker)
+
+        def _send_404(
+            _self: HTTPAdapter, request: Any, *_args: Any, **_kwargs: Any
+        ) -> requests.Response:
+            return _make_response(404, {"message": "not found"}, non_order_url, request)
+
+        monkeypatch.setattr(HTTPAdapter, "send", _send_404)
+        captured_failure: list[Any] = []
+        with pytest.raises(requests.exceptions.HTTPError) as mounted_err:
+
+            def _mounted_probe() -> None:
+                try:
+                    broker._session.get(non_order_url)
+                finally:
+                    captured_failure.append(cycle_mounted.failure)
+
+            cycle_mounted.call("mounted_non_order_404", 5.0, _mounted_probe)
+        assert getattr(mounted_err.value.response, "status_code", None) == 404
+        assert isinstance(captured_failure[0], requests.exceptions.HTTPError)
+        assert cycle_mounted.status["mounted_non_order_404"] == "unavailable"
