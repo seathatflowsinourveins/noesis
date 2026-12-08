@@ -436,6 +436,53 @@ secondary_upstreams = ["nautilus_trader", "duckdb"]
 feature = "Unified 1000 RPM Lossless Workflow Manifest (tier0.1000rpm-lossless-workflow.v1) synthesizing 4-lane RPM budgets/reserves, BE+fee + 4-tier auto gain protection, native vs synthetic coverage, BOATS/SIP feed deltas, and ADR-0029 Tier 1-3 state fail-closed from local Disk-Z manifests and risk.py SHA-256"
 why = "Delegates strict contract validation to Pydantic v2 (ConfigDict(extra=\"forbid\")) and reads only local Disk-Z JSONs and engine.py/risk.py SSOT with zero network or broker calls"
 
+[files."src/tier0_sota/live/xs_ranker.py"]
+how = "integrate"
+upstream = "polars"
+secondary_upstreams = ["duckdb", "pydantic"]
+feature = "Vectorized Polars and DuckDB cross-sectional ranker (Item 717 / locked H128 anti-chase orientation) emitting all 6 owner-required alert fields (daily_change_pct, ret_from_open_pct, upper_wick_frac, xs_pct_rank_1m, xs_pct_rank_sec, xs_rank_jump) with numerical parity (<1e-9), average-rank tie handling, min-cohort fail-closed gating, and order_eligible=False"
+why = "Delegates cross-sectional window ranking and strict schema validation to pinned Polars, DuckDB, and Pydantic v2 upstreams strictly off the execution order path"
+
+[files."src/tier0_sota/live/alert_pregate.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["decimal"]
+feature = "14-field prospective PAPER schema bridge (AlertTelemetryPacketV3) and fail-closed $0-token dual-mode DetPreGate (prewall_pit <= 2026-10-01 vs prospective_paper >= 2026-12-01) unconditionally hard-blocking the Oct 2-15 sealed holdout with SEC straight-debt/WKSI exemptions and order_eligible=False"
+why = "Delegates strict telemetry validation and exact Decimal risk/drawdown boundary checks to Pydantic v2 and stdlib Decimal before any off-hot-path semantic classifier runs"
+
+[files."src/tier0_sota/live/sip_outcome_grader.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["decimal"]
+feature = "Strict-causal SIP post-alert forward outcome grader (+5m/+15m/+60m) enforcing bar_ts > alert_ts, America/New_York 16:00 RTH clamp across EDT/EST, exact Decimal returns and profit factor (gross_loss==0 -> None), pre-wall > 2026-09-24 right-censoring, and unconditional Oct 2-15 sealed holdout rejection"
+why = "Computes exact Decimal post-alert outcome cohorts with stdlib zoneinfo/bisect/Decimal and Pydantic v2 models without network or broker dependencies"
+
+[files."src/tier0_sota/live/durable_alert_grader.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["sqlite3"]
+feature = "Durable SQLite WAL crash-recovery idempotent batch alert grader pinned to frozen R5 SHA-256 (0f8160b7...) with $0-token DetPreGate short-circuit, zero duplicate classifier calls on resume, order_eligible=False, and zero LLM SDK imports inside src/tier0_sota/live/"
+why = "Provides crash-recoverable off-hot-path post-alert grading checkpoints on stdlib sqlite3 WAL and Pydantic v2 while obeying the no-llm-on-execution-hot-path AST boundary"
+
+[files."scripts/run_wsl_24x5_daemon.py"]
+how = "integrate"
+upstream = "polars"
+secondary_upstreams = ["duckdb", "pydantic"]
+feature = "Single-shot (--once) WSL-native 24/5 advisory daemon verifying immutable risk.py SHA-256 and LIVE_EXECUTION_ENABLED=false, running Polars/DuckDB XS-ranker parity, DetPreGate, SIP forward grader, and durable batch grader, and atomically writing wsl_24x5_daemon_manifest.json with zero Mac dependency"
+why = "Drives deterministic offline/local WSL2 24/5 advisory cycles via native systemd timer with zero polling loops and zero Mac SSH dependency"
+
+[files."ops/systemd/tier0-wsl-24x5-daemon.service"]
+how = "integrate"
+upstream = "systemd"
+feature = "Loopback/ext4-only WSL2 user oneshot systemd service pinning WorkingDirectory=%h/noesis, PYTHONPATH=%h/noesis/src, LIVE_EXECUTION_ENABLED=false, Nice=19, and thread caps=1"
+why = "Delegates single-shot WSL-native 24/5 advisory daemon execution and resource caps directly to native OS systemd"
+
+[files."ops/systemd/tier0-wsl-24x5-daemon.timer"]
+how = "integrate"
+upstream = "systemd"
+feature = "Loopback/ext4-only WSL2 user 60s systemd timer scheduling tier0-wsl-24x5-daemon.service"
+why = "Drives WSL-native 24/5 advisory daemon cadence natively via systemd timers instead of Python polling loops"
+
 [files."src/tier0_sota/tv/__init__.py"]
 how = "integrate"
 upstream = "pydantic"

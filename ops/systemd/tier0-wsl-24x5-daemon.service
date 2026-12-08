@@ -1,0 +1,24 @@
+[Unit]
+Description=Tier-0 SOTA Item 717 WSL-Native 24/5 Advisory Daemon (XS-Ranker, DetPreGate, SIP & Durable Grader)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/noesis
+Environment=PYTHONPATH=%h/noesis/src
+Environment=LIVE_EXECUTION_ENABLED=false
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
+Environment=POLARS_MAX_THREADS=1
+Environment=RAYON_NUM_THREADS=1
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=60
+ExecStart=%h/noesis/.venv/bin/python %h/noesis/scripts/run_wsl_24x5_daemon.py --once
+
+[Install]
+WantedBy=default.target
