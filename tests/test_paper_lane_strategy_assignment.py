@@ -637,9 +637,10 @@ def test_restore_guards_preserves_ordinary_paper_min_trailing(farm):
     restored = execution.restore_guards(farm, {"ALPACA_PA2": {}})
     guard = restored["IBM"]
     assert guard.strategy_assignment is not None
+    assert guard.strategy_assignment.min_trailing_pct == D("0.003000")
     assert guard._effective_non_noise_min_trail_pct(
         "RTH", D("50"), guard._trail_spec("RTH", D("50"))
-    ) == D("0.003000")
+    ) == D("0.006600")
 
 
 def test_inverse_reverse_uses_target_natr_and_spread(farm, tmp_path):
@@ -1135,6 +1136,7 @@ def test_adverse_below_entry_cut_triggers_before_initial_stop_with_confirmation(
         _farm,
         guards,
         session="RTH",
+        movers_by_symbol={"NVDA": {"natr_pct": 0.010, "spread_bps": 4.0}},
         calibration_trails={"NVDA": Decimal("0.0030")},
     )
     assert guard.lock_tier == 0 and guard.stop == Decimal("98.50")
@@ -1174,6 +1176,7 @@ def test_adverse_below_entry_cut_triggers_before_initial_stop_with_confirmation(
         farm_reg,
         guards_reg,
         session="OVERNIGHT",
+        movers_by_symbol={"NVDA": {"natr_pct": 0.010, "spread_bps": 4.0}},
         calibration_trails={"NVDA": Decimal("0.0030")},
     )
     execution.apply_regime_flip_policy(

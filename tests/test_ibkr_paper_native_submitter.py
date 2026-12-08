@@ -831,12 +831,14 @@ def test_alpaca_paper_pa1_pa3_tca_refresh_external_pid_and_postwall_separation(
         fill_price=Decimal("140.02"),
         session="RTH",
     )
-    ok_before, rsn_before = execution.evaluate_cost_calibration_gate(tmp_path, environment="PAPER")
+    ok_before, rsn_before = execution.evaluate_cost_calibration_detail(
+        tmp_path, environment="PAPER"
+    )
     assert ok_before is False
     assert rsn_before == "MANIFEST_MISSING_WITH_PAPER_FILLS"
 
     # LIVE gate remains hard-held without published reconciliation.
-    ok_live, rsn_live = execution.evaluate_cost_calibration_gate(tmp_path, environment="LIVE")
+    ok_live, rsn_live = execution.evaluate_cost_calibration_detail(tmp_path, environment="LIVE")
     assert ok_live is False
     assert rsn_live == "TCA_MANIFEST_MISSING_LIVE_HOLD"
 
@@ -844,7 +846,7 @@ def test_alpaca_paper_pa1_pa3_tca_refresh_external_pid_and_postwall_separation(
     assert refreshed is not None
     assert refreshed["paper_only"] is True
     assert refreshed["live_execution_enabled"] is False
-    ok_after, rsn_after = execution.evaluate_cost_calibration_gate(tmp_path, environment="PAPER")
+    ok_after, rsn_after = execution.evaluate_cost_calibration_detail(tmp_path, environment="PAPER")
     assert ok_after is True
     assert rsn_after in ("OK_PARITY_WITHIN_2X", "OK_LIQUID_GE10_WITHIN_2X")
 

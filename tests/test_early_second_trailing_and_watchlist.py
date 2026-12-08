@@ -1421,22 +1421,24 @@ def test_same_symbol_reversal_does_not_leak_opposite_side_auto_leverage_decision
     # Also verify admit_pending_reverse_on_tick defense-in-depth if opposite-side dec is staged.
     pending["MRNA"] = replace(pending["MRNA"], auto_leverage_decision=mrna_long_dec)
 
+    now_rev = now + timedelta(seconds=61)
+
     class _Quotes:
         def get_stock_latest_quote(self, _req: Any) -> dict[str, Any]:
-            return {"MRNA": SimpleNamespace(bid_price=150.98, ask_price=151.02, timestamp=now)}
+            return {"MRNA": SimpleNamespace(bid_price=150.98, ask_price=151.02, timestamp=now_rev)}
 
     guards: dict[str, execution.Guard] = {}
     ok_rev, reason_rev = execution.admit_pending_reverse_on_tick(
         farm=farm,
         manifest_dir=tmp_path,
         data=_Quotes(),
-        trade=SimpleNamespace(symbol="MRNA", price=151.00, timestamp=now),
+        trade=SimpleNamespace(symbol="MRNA", price=151.00, timestamp=now_rev),
         feed=DataFeed.SIP,
         session="RTH",
         guards=guards,
         pending_reverses=pending,
         reentry_cooldowns=cooldowns,
-        now_utc=now,
+        now_utc=now_rev,
     )
     assert ok_rev is True and reason_rev == "AUTO_REVERSE_DISPATCHED"
     assert guards["MRNA"].side == "SHORT"
