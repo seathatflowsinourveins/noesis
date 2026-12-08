@@ -24,7 +24,7 @@ from typing import Any
 
 _DEFAULT_DATA_ROOT = Path(
     os.environ.get("TIER0_DATA_ROOT", "").strip()
-    or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+    or (r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data"))
 )
 DEFAULT_MANIFEST_PATH = _DEFAULT_DATA_ROOT / "manifests" / "orca_account_failover_status.json"
 _LITERAL_DEFAULT_BIFROST_BASE_URL = "http://127.0.0.1:20129"

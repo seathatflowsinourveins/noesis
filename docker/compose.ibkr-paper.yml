@@ -1,18 +1,27 @@
 # Dedicated Paper-Only IBKR Gateway + IBC stack (standalone from docker/compose.sota.yml).
 # Official OSI upstream: https://github.com/gnzsnz/ib-gateway-docker (MIT) + IBC (Apache-2.0)
 # Guardrails:
-#   - PAPER ONLY (TRADING_MODE=paper); NEVER exposes forbidden live ports (4001/7496/8798/8796).
+#   - PAPER ONLY (TRADING_MODE=paper, DUAL_MODE=no); NEVER exposes forbidden live ports (4001/7496/8798/8796).
 #   - Loopback-only port bindings (127.0.0.1:4002 API, 127.0.0.1:5900 VNC).
-#   - ZERO IBKR credentials stored on disk or in compose YAML; user signs in once interactively via VNC/noVNC,
-#     and AUTO_RESTART_TIME maintains the Paper session 24/5 with persisted settings under /mnt/z/sota-data/ib-gateway-paper.
+#   - ZERO IBKR credentials committed in compose YAML and ZERO service-level env_file;
+#     supported startup paths (`just ibkr-up` / `just prod-sync`) load optional host-local
+#     ${TIER0_DATA_ROOT:-${HOME}/sota-data}/ib-gateway-paper.env (strictly TWS_USERID + TWS_PASSWORD
+#     only, outside the mounted settings dir) into Compose interpolation, or interactive VNC/noVNC
+#     login maintains the Paper session 24/5 with persisted settings under
+#     ${TIER0_DATA_ROOT:-${HOME}/sota-data}/ib-gateway-paper.
 
 name: ibkr-paper
 
 services:
   ibkr-paper:
-    # The upstream stable release: 10.50.1h has the digest of :stable and :10.50 (2026-11-28). A full
-    # patch tag plus digest per ADR-0032 §4; Dependabot docker-compose updates the two together.
-    image: ghcr.io/gnzsnz/ib-gateway:10.53.1b@sha256:88c0ea5289518544f50b46af5f121f9d438c0af2d62572b9fc79c2a4f489512b
+    # Local Openbox-enabled derivative built from pinned digest in docker/Dockerfile.ibkr-paper.
+    # pull_policy: never skips registry pulls on a cold host (building directly from local build:)
+    # while reusing the cached local tag on a warm host without unnecessary rebuilds.
+    image: tier0-sota-ibkr-paper:10.53.1b
+    pull_policy: never
+    build:
+      context: .
+      dockerfile: Dockerfile.ibkr-paper
     container_name: ibkr-paper
     init: true
     security_opt:
@@ -28,10 +37,39 @@ services:
         max-file: "3"
     restart: unless-stopped
     environment:
-      # Interactive login: leave credentials blank (optional runtime env passthrough only; never persisted here)
+      # Service-level env_file: is omitted so zero unlisted or process-level keys can ever enter
+      # the container environment. Supported startup paths (`just ibkr-up` and `just prod-sync`)
+      # load optional ${TIER0_DATA_ROOT:-${HOME}/sota-data}/ib-gateway-paper.env (overrideable via
+      # IBKR_PAPER_ENV_FILE), parsing ONLY literal TWS_USERID=... and TWS_PASSWORD=... lines
+      # (KEY=value only: no surrounding quotes, no inline '#' comments, no trailing spaces,
+      # no 'export ' prefix; any other non-comment key is rejected fail-closed), and pass ONLY those
+      # two literal values via process env into Compose interpolation below, preserving literal
+      # '$' verbatim while defaulting to empty for absent-file attended noVNC login.
+      # Pin every upstream startup, mode, IBC config/template, script-hook, tunnel, and
+      # VNC/password-file control variable here so nothing can bypass paper-only templating
+      # (e.g. CUSTOM_CONFIG=yes), read arbitrary container files via *_FILE, or launch a live
+      # gateway or TWS.
       TWS_USERID: ${TWS_USERID:-}
       TWS_PASSWORD: ${TWS_PASSWORD:-}
       TRADING_MODE: paper
+      DUAL_MODE: "no"
+      CUSTOM_CONFIG: "no"
+      GATEWAY_OR_TWS: gateway
+      IBC_COMMAND: gateway
+      HOME: /home/ibgateway
+      IB_GATEWAY_VERSION: "10.53.1b"
+      TWS_MAJOR_VRSN: "10.53.1b"
+      IBC_PATH: /home/ibgateway/ibc
+      IBC_INI: /home/ibgateway/ibc/config.ini
+      IBC_INI_TMPL: /home/ibgateway/ibc/config.ini.tmpl
+      TWS_PATH: /home/ibgateway/Jts
+      TWS_INI: jts.ini
+      TWS_INI_TMPL: jts.ini.tmpl
+      SCRIPT_PATH: /home/ibgateway/scripts
+      START_SCRIPTS: ""
+      IBC_SCRIPTS: ""
+      SSH_TUNNEL: ""
+      TWS_PASSWORD_FILE: ""
       TWS_SETTINGS_PATH: /var/lib/ibgateway-settings
       TIME_ZONE: America/New_York
       AUTO_RESTART_TIME: "11:59 PM"
@@ -46,8 +84,11 @@ services:
       ALLOW_BLIND_TRADING: "yes"
       JAVA_HEAP_SIZE: "1024"
       LP_NUM_THREADS: "2"
-      # Omit VNC_SERVER_PASSWORD (which disables built-in passworded x11vnc) and launch
-      # passwordless x11vnc (-nopw) via upstream X_SCRIPTS; host access stays loopback-only (127.0.0.1:5900).
+      # Pin VNC_SERVER_PASSWORD and VNC_SERVER_PASSWORD_FILE to "" (disabling built-in passworded
+      # x11vnc) and launch passwordless x11vnc (-nopw) via upstream X_SCRIPTS; host access stays
+      # loopback-only (127.0.0.1:5900).
+      VNC_SERVER_PASSWORD: ""
+      VNC_SERVER_PASSWORD_FILE: ""
       X_SCRIPTS: x-scripts
     ports:
       # Host loopback 4002 (IBKR_PAPER_4002) -> container socat 4004 -> container IB Gateway Paper 127.0.0.1:4002
@@ -55,12 +96,12 @@ services:
       # Loopback-only VNC for one-time interactive Paper Trading login + 2FA
       - "127.0.0.1:5900:5900"
     volumes:
-      - /mnt/z/sota-data/ib-gateway-paper:/var/lib/ibgateway-settings
+      - ${TIER0_DATA_ROOT:-${HOME}/sota-data}/ib-gateway-paper:/var/lib/ibgateway-settings
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "pgrep -f 'ibcalpha\\.ibc\\.IbcGateway' >/dev/null && pgrep -x x11vnc >/dev/null && pgrep -f 'socat TCP-LISTEN:4004' >/dev/null && grep -Eiq '[[:space:]][0-9A-F]+:0FA2[[:space:]]+[0-9A-F]+:0000[[:space:]]+0A[[:space:]]' /proc/net/tcp /proc/net/tcp6",
+          "pgrep -f 'ibcalpha\\.ibc\\.IbcGateway' >/dev/null && pgrep -x openbox >/dev/null && pgrep -x x11vnc >/dev/null && pgrep -f 'socat TCP-LISTEN:4004' >/dev/null && grep -Eiq '[[:space:]][0-9A-F]+:0FA2[[:space:]]+[0-9A-F]+:0000[[:space:]]+0A[[:space:]]' /proc/net/tcp /proc/net/tcp6",
         ]
       interval: 30s
       start_interval: 5s
@@ -77,4 +118,7 @@ configs:
     content: |
       #!/usr/bin/env bash
       set -euo pipefail
-      exec x11vnc -ncache_cr -display "$${DISPLAY:-:1}" -forever -shared -bg -no6 -noipv6 -rfbport 5900 -rfbportv6 -1 -nopw
+      if ! pgrep -x openbox >/dev/null 2>&1; then
+        DISPLAY="$${DISPLAY:-:1}" openbox >/tmp/openbox.log 2>&1 &
+      fi
+      exec x11vnc -noxdamage -xkb -display "$${DISPLAY:-:1}" -forever -shared -bg -no6 -noipv6 -rfbport 5900 -rfbportv6 -1 -nopw

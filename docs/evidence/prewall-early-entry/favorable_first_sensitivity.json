@@ -1,0 +1,3857 @@
+{
+ "caveat": "Outcome labels come from 1-minute bars, which cannot order a stop and a favorable level touched in the same minute. They are booked adverse first. These rows are shadow-only and support no ranking of sessions.",
+ "cohorts": [
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 1346,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 1346,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "IGNITION",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.37518573551263,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+   "samples": 21536,
+   "session": "PRE_MARKET",
+   "symbols": 29,
+   "triggered": 1346
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 271,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 271,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "IGNITION",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.42435424354243545,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+   "samples": 3833,
+   "session": "PRE_MARKET",
+   "symbols": 27,
+   "triggered": 271
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 523,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 523,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "IGNITION",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.32122370936902483,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+   "samples": 7293,
+   "session": "PRE_MARKET",
+   "symbols": 56,
+   "triggered": 523
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 229,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 229,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "IGNITION",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.43231441048034935,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+   "samples": 3793,
+   "session": "RTH",
+   "symbols": 28,
+   "triggered": 229
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 98,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 98,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "IGNITION",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.3979591836734694,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+   "samples": 1598,
+   "session": "RTH",
+   "symbols": 30,
+   "triggered": 98
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 238,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 238,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "IGNITION",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.44537815126050423,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+   "samples": 4735,
+   "session": "RTH",
+   "symbols": 69,
+   "triggered": 238
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 1463,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 1463,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "IGNITION",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.34859876965140124,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+   "samples": 21841,
+   "session": "PRE_MARKET",
+   "symbols": 30,
+   "triggered": 1463
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 336,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 336,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "IGNITION",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.38392857142857145,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+   "samples": 4294,
+   "session": "PRE_MARKET",
+   "symbols": 28,
+   "triggered": 336
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 792,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 792,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "IGNITION",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.34974747474747475,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+   "samples": 10616,
+   "session": "PRE_MARKET",
+   "symbols": 57,
+   "triggered": 792
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 246,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 246,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "IGNITION",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.3983739837398374,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+   "samples": 3793,
+   "session": "RTH",
+   "symbols": 31,
+   "triggered": 246
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 66,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 66,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "IGNITION",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.3939393939393939,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+   "samples": 1360,
+   "session": "RTH",
+   "symbols": 29,
+   "triggered": 66
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 320,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 320,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "IGNITION",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.440625,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+   "samples": 5321,
+   "session": "RTH",
+   "symbols": 69,
+   "triggered": 320
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 3291,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 3291,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.022485566697052567,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+   "samples": 4877,
+   "session": "AFTER_HOURS",
+   "symbols": 30,
+   "triggered": 3291
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 493,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 493,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.038539553752535496,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+   "samples": 659,
+   "session": "AFTER_HOURS",
+   "symbols": 29,
+   "triggered": 493
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 945,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 945,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.1312169312169312,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+   "samples": 1199,
+   "session": "AFTER_HOURS",
+   "symbols": 52,
+   "triggered": 945
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 6575,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 6575,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.36958174904942964,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+   "samples": 10621,
+   "session": "PRE_MARKET",
+   "symbols": 28,
+   "triggered": 6575
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 705,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 705,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.47092198581560285,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+   "samples": 1114,
+   "session": "PRE_MARKET",
+   "symbols": 23,
+   "triggered": 705
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 950,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 950,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.4789473684210526,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+   "samples": 1623,
+   "session": "PRE_MARKET",
+   "symbols": 43,
+   "triggered": 950
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 8204,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 8204,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.1522428083861531,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+   "samples": 11872,
+   "session": "RTH",
+   "symbols": 33,
+   "triggered": 8204
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 6032,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 6032,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.1268236074270557,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+   "samples": 8680,
+   "session": "RTH",
+   "symbols": 30,
+   "triggered": 6032
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "LONG",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 12212,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 12212,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.2879954143465444,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+   "samples": 17680,
+   "session": "RTH",
+   "symbols": 71,
+   "triggered": 12212
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 3628,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 3628,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.024531422271223815,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+   "samples": 5382,
+   "session": "AFTER_HOURS",
+   "symbols": 30,
+   "triggered": 3628
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 435,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 435,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.02528735632183908,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+   "samples": 558,
+   "session": "AFTER_HOURS",
+   "symbols": 30,
+   "triggered": 435
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 685,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 685,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.10510948905109489,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+   "samples": 893,
+   "session": "AFTER_HOURS",
+   "symbols": 53,
+   "triggered": 685
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 6768,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 6768,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.37810283687943264,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+   "samples": 11191,
+   "session": "PRE_MARKET",
+   "symbols": 27,
+   "triggered": 6768
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 743,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 743,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.44818304172274565,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+   "samples": 1223,
+   "session": "PRE_MARKET",
+   "symbols": 23,
+   "triggered": 743
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 1082,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 1082,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.46487985212569316,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+   "samples": 1962,
+   "session": "PRE_MARKET",
+   "symbols": 43,
+   "triggered": 1082
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 8248,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 8248,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.1418525703200776,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+   "samples": 12134,
+   "session": "RTH",
+   "symbols": 33,
+   "triggered": 8248
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 6191,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 6191,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.11823614924890971,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+   "samples": 8699,
+   "session": "RTH",
+   "symbols": 31,
+   "triggered": 6191
+  },
+  {
+   "candidate_mean_bps_2x": "withheld",
+   "direction": "SHORT",
+   "falsification": [
+    {
+     "cost_mult": 1,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 10313,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "13.74",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    },
+    {
+     "cost_mult": 2,
+     "cpcv_min_samples": 48,
+     "cpcv_oos_mean_bps": "withheld",
+     "cpcv_oos_paths": 21,
+     "cpcv_splits": 56,
+     "dsr": "withheld",
+     "gate1": {
+      "own_conditions": "NO_L1_REPLAY",
+      "shared_eligibility": {
+       "eligible": false,
+       "reason": "SHARED_GATE1_ELIGIBILITY_CHECK_UNAVAILABLE"
+      }
+     },
+     "gates": {
+      "cpcv_oos_positive": false,
+      "dsr_pbo_credible": false,
+      "hac_t_stat_significant": false,
+      "hansen_spa_significant": false,
+      "hftbacktest_l1_markout": false,
+      "return_positive": false
+     },
+     "hac_t": "withheld",
+     "mean_bps": "withheld",
+     "n_trades": 10313,
+     "n_trials_total": 11,
+     "promoted": false,
+     "round_trip_cost_bps": "27.48",
+     "spa_p": "withheld",
+     "verdict": "DISCARD"
+    }
+   ],
+   "kind": "REVERSAL",
+   "metrics": {
+    "adverse_cut_savings_bps": "withheld",
+    "control_after_exit": "withheld",
+    "control_at_exit": "withheld",
+    "control_mean_bps_2x": "withheld",
+    "control_pairs": "withheld",
+    "control_refused": "withheld",
+    "control_timing_sensitivity": {
+     "all_pairs": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     },
+     "exit_at_or_after_control_entry": {
+      "control_mean_bps_2x": "withheld",
+      "edge_vs_control_bps_2x": "withheld",
+      "edge_vs_control_hac_t": "withheld",
+      "pairs": "withheld"
+     }
+    },
+    "disarm_precision": "withheld",
+    "edge_vs_control_bps_2x": "withheld",
+    "edge_vs_control_hac_t": "withheld",
+    "fast_sell_precision": null,
+    "fast_sell_recall": "withheld",
+    "gain_protect_capture_bps": "withheld",
+    "gain_protect_trigger_rate": "withheld",
+    "lead_time_p05_bars": "withheld",
+    "lead_time_p50_bars": "withheld",
+    "mae_adverse_ratio": "withheld",
+    "mfe_capture_ratio": "withheld",
+    "status": "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+    "stop_first_rate": "withheld",
+    "trigger_precision": 0.24764859885581306,
+    "triggered_without_control": "withheld"
+   },
+   "quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+   "samples": 14653,
+   "session": "RTH",
+   "symbols": 74,
+   "triggered": 10313
+  }
+ ],
+ "control_pair_counts": {
+  "control_after_exit": "withheld",
+  "control_at_exit": "withheld",
+  "control_pairs": "withheld",
+  "control_refused": "withheld",
+  "triggered_without_control": "withheld"
+ },
+ "decisions": 205033,
+ "generated_utc": "2026-12-03T05:22:49+00:00",
+ "guard_counts": {
+  "control_pairs_refused_by_the_predicate": 0,
+  "exits_after_fit_or_outside_their_label_window": 0,
+  "rows_checked": 211134,
+  "rows_outside_fit": 0,
+  "rows_refused_on_a_clock": 0,
+  "rows_whose_status_and_outcome_disagree": 0
+ },
+ "inputs_sha256": {
+  "enrichment_parquet_sha256": "a3b516e0f2e2abb1bdc1ec6c7ff369c7ec9f0e996351a0cc43240560b485eb8f",
+  "events_parquet_sha256": "a5f7bf7a2f6e7cb63d32f457712d6f307d05128f4b07e20030e9f9ca27e6d907"
+ },
+ "n_trials_total": 11,
+ "note": "Opposite same-bar booking: the favorable extreme of a bar counts before its adverse extreme. A sensitivity to the labelling rule, nothing else. Nothing is calibrated or chosen from these numbers. Hit-rate fields still use the exporter's adverse-first labels, which this run cannot rebook.",
+ "receipt": {
+  "added_columns": [
+   "enrichment_status",
+   "feature_asof_ns",
+   "quality_tier",
+   "natr_daily_pit",
+   "trf_available_ns",
+   "trf_session",
+   "trf_ratio",
+   "volume_buildup_ratio",
+   "bar_vol_ratio",
+   "mtf_1m",
+   "mtf_5m",
+   "mtf_15m",
+   "mtf_1h",
+   "mtf_1d",
+   "decisive_score",
+   "disarmed",
+   "wick_fraction",
+   "extension_natr",
+   "climax_idx",
+   "brk_idx",
+   "entry_idx",
+   "delayed_entry_ns",
+   "delayed_entry_price",
+   "managed_stop_frac",
+   "exit_price",
+   "exit_ns",
+   "exit_cause",
+   "replay_mfe_r",
+   "replay_hit_1r",
+   "mae_r",
+   "realized_r",
+   "lead_bars",
+   "stop_first",
+   "gain_protect_triggered",
+   "gain_protect_saved_bps",
+   "adverse_cut_saved_bps",
+   "fast_sell",
+   "adverse_flip",
+   "trail_required_pct",
+   "ema_vwap_break_bars",
+   "adverse_cut_r",
+   "fast_sell_trigger_r",
+   "gain_arm_r",
+   "gain_lock_r",
+   "same_bar_booking",
+   "same_bar_rule_dependent",
+   "exit_depends_on_booking",
+   "label_hit_depends_on_booking",
+   "enrichment_code_commit"
+  ],
+  "broker_calls": 0,
+  "code_files_sha256": {
+   "scripts/build_persymbol_mtf_playback_manifest.py": "d4331e7dcfae3b531b7f1cbea6b302a0cd1b24d21a707dd3e4e430398685f07c",
+   "scripts/enrich_table2_playback_events.py": "26f7810ff28c6813303598e9ef449ab53d36202090e8a8d9f824b42796894428",
+   "src/tier0_sota/__init__.py": "61a1df13289ddd9a996599fcfb8049045b7fde916974b3a168fc66cf7250e7e3",
+   "src/tier0_sota/catalysts.py": "a1af002b4d15b82b30d8b5e4f78adc51c2f65153097a47509052f2318d37b6f6",
+   "src/tier0_sota/conviction.py": "dea141a3bbd2c7bf194ad7f5287f84ba9cd68e0bf89179521090339529fc4cc6",
+   "src/tier0_sota/decision_quality_calibration.py": "d2c7383d27fc9825a603b6bb85b3e7c335bc98d6a8ef8da84313cd66a697c778",
+   "src/tier0_sota/discovery.py": "3c5ef1157f50d6c6589ec0034fdd26509af0a90b7b5e1f0912cb2822a84b8716",
+   "src/tier0_sota/engine.py": "7105ccdc02325e7709ebb561feec003689c85fd965545630d3cd5a9aa16bb02c",
+   "src/tier0_sota/live/__init__.py": "24c4a8825d0a08998ad5e68037db4be16f36e833bb336389304421cdc87e25d0",
+   "src/tier0_sota/live/compounding_feedback.py": "0b280a7729e6e4fe6e6e56ccf6392baab08e44d12cada228ed31bea6862759a1",
+   "src/tier0_sota/live/paper_farm.py": "213adc797adc1da01cb5567086baeab7706e9abfcbcb7f0c9cbf28cb4c67180d",
+   "src/tier0_sota/live/performance.py": "d86c3f0ee1b626d88e488416313d7a021156f5d467395d8a5a18c62413f3e4da",
+   "src/tier0_sota/live/scanner.py": "1bf983c233ac7b6cfe51285cc59586ad91ef54b34e965ad8569d1cf4ffb5cf64",
+   "src/tier0_sota/live/stage_manifest.py": "ec56913e78d518e5ee9c97f50d08b6fe5d89b699f354e5ce0dd3cd90c2960f28",
+   "src/tier0_sota/provenance.py": "3347f4141a862b02f8b747ba9f5d73d35386a54a6be83fd4db7f1c3e57f5b157",
+   "src/tier0_sota/release_digest.py": "122143a4258d078b7032cc8b9f12893cc84f680b3a2232cafb7865aff0334983",
+   "src/tier0_sota/research.py": "d482fbfd19a46da8dc16ab7a4a0071cd5a4b94063c2eaed6c59da48882f3570c",
+   "src/tier0_sota/risk.py": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+   "src/tier0_sota/sim_modules.py": "10ff941ba35344019f622759456b1d67aa7d6dca39face55b0bdc843b96a664c",
+   "src/tier0_sota/table2_event_enrichment.py": "3219d95236af2fd0866e4ce57e3fa422228533a4515f0ef5c5dba10b16277624"
+  },
+  "datasets": {
+   "/mnt/z/sota-data/prewall-lake/alpaca-sip/raw/bars-1min": {
+    "files_read": 35360,
+    "max_timestamp_read": "2026-10-01T20:00:00-04:00",
+    "partition_clock_check": {
+     "latest_bar_close_accepted": "2026-10-01T20:00:00-04:00",
+     "partitions_checked": 690,
+     "partitions_rejected": 0,
+     "rejected": [],
+     "rows_after_fit": 0,
+     "rows_checked": 1138441262,
+     "rows_outside_their_day": 0
+    },
+    "rows_read": 19893581
+   },
+   "/mnt/z/sota-data/prewall-lake/public-tables/short_volume.parquet": {
+    "files_read": 1,
+    "filter_inside_scan": true,
+    "largest_day_returned": "2026-10-01",
+    "max_timestamp_read": "2026-10-01",
+    "rows_read": 58933,
+    "scan_filter": "day BETWEEN '2024-01-02' AND '2026-10-01' AND symbol IN (<117 symbols>)"
+   }
+  },
+  "days_read": 690,
+  "enrichment_parquet": "<scratch>/r3/run/table2_event_enrichment.parquet",
+  "enrichment_parquet_sha256": "1e2c9393088481f44f1194334dba0c99c429e90a19390b806004404feacc5c26",
+  "enrichment_rows": 211134,
+  "enrichment_status_counts": {
+   "OK": 205033,
+   "THIN_HISTORY": 6101
+  },
+  "event_days": 690,
+  "events_clock_check": {
+   "rows_checked": 211134,
+   "rows_outside_fit": 0
+  },
+  "events_first_trade_date": "2024-01-02",
+  "events_last_trade_date": "2026-10-01",
+  "events_latest_label_end_ns": 1790899200000000000,
+  "events_parquet": "<scratch>/study/table2_fit_events_n144.parquet",
+  "events_parquet_sha256": "a5f7bf7a2f6e7cb63d32f457712d6f307d05128f4b07e20030e9f9ca27e6d907",
+  "events_rows": 211134,
+  "exporter_sidecar": {
+   "code_commit": "f11905426239aeeaeebbc9f8de49f8fce7c86890",
+   "cutoff_close_utc_ns": 1790899200000000000,
+   "cutoff_date": "2026-10-01",
+   "events_parquet_bytes": 11632821,
+   "generation_id": "0967ec254c82fec9a63d139f4849dea786e7b398b0a27c6c37bdd5bf6360649e",
+   "null_counts": {
+    "dvol_20d_pit": 6069,
+    "dvol_definition": 6069,
+    "hit_1r": 118331,
+    "hit_2r": 118331,
+    "mfe_r": 118331,
+    "natr_pit": 344,
+    "reversal_hit": 92803,
+    "survived": 118331
+   },
+   "pit_liquidity_source": "/mnt/z/sota-data/prewall-lake/derived/df10_daily_20d_baselines.parquet",
+   "row_count": 211134,
+   "symbol_count": 117,
+   "wall_date": "2026-10-15",
+   "window": "FIT"
+  },
+  "favorable_first_sensitivity_parquet": "<scratch>/r3/run/table2_event_enrichment.favorable_first_sensitivity.parquet",
+  "favorable_first_sensitivity_parquet_sha256": "a3b516e0f2e2abb1bdc1ec6c7ff369c7ec9f0e996351a0cc43240560b485eb8f",
+  "fit_cutoff_ns": 1790899200000000000,
+  "git_dirty": true,
+  "git_sha": "29a3105f3e0b8d88f4a83a1c06b701107795c56c",
+  "ignition_replay_mfe_r_max_abs_diff": "withheld",
+  "ok_by_kind_direction": [
+   [
+    "IGNITION",
+    "LONG",
+    42788
+   ],
+   [
+    "IGNITION",
+    "SHORT",
+    47225
+   ],
+   [
+    "REVERSAL",
+    "LONG",
+    58325
+   ],
+   [
+    "REVERSAL",
+    "SHORT",
+    56695
+   ]
+  ],
+  "ok_rows": 205033,
+  "ok_rows_without_control": "withheld",
+  "reversal_climax_bar_located": "withheld",
+  "reversal_hit_agreement": "withheld",
+  "reversal_ok_rows": 115020,
+  "same_bar_booking": "ADVERSE_FIRST",
+  "same_bar_booking_rule": "Inside one 1-minute bar the adverse extreme is booked before the favorable one: a bar that touches both the stop and a favorable level counts as stopped. This is the exporter's own label convention. The opposite booking is a sensitivity only; nothing is calibrated from it and no ranking of sessions follows from these labels.",
+  "same_bar_dependence_by_session_direction": [
+   {
+    "direction": "LONG",
+    "events": "withheld",
+    "exit_dependent": "withheld",
+    "exit_dependent_share": "withheld",
+    "label_hit_dependent": "withheld",
+    "label_hit_dependent_share": "withheld",
+    "rule_dependent": "withheld",
+    "rule_dependent_share": "withheld",
+    "session": "AFTER_HOURS"
+   },
+   {
+    "direction": "SHORT",
+    "events": "withheld",
+    "exit_dependent": "withheld",
+    "exit_dependent_share": "withheld",
+    "label_hit_dependent": "withheld",
+    "label_hit_dependent_share": "withheld",
+    "rule_dependent": "withheld",
+    "rule_dependent_share": "withheld",
+    "session": "AFTER_HOURS"
+   },
+   {
+    "direction": "LONG",
+    "events": "withheld",
+    "exit_dependent": "withheld",
+    "exit_dependent_share": "withheld",
+    "label_hit_dependent": "withheld",
+    "label_hit_dependent_share": "withheld",
+    "rule_dependent": "withheld",
+    "rule_dependent_share": "withheld",
+    "session": "PRE_MARKET"
+   },
+   {
+    "direction": "SHORT",
+    "events": "withheld",
+    "exit_dependent": "withheld",
+    "exit_dependent_share": "withheld",
+    "label_hit_dependent": "withheld",
+    "label_hit_dependent_share": "withheld",
+    "rule_dependent": "withheld",
+    "rule_dependent_share": "withheld",
+    "session": "PRE_MARKET"
+   },
+   {
+    "direction": "LONG",
+    "events": "withheld",
+    "exit_dependent": "withheld",
+    "exit_dependent_share": "withheld",
+    "label_hit_dependent": "withheld",
+    "label_hit_dependent_share": "withheld",
+    "rule_dependent": "withheld",
+    "rule_dependent_share": "withheld",
+    "session": "RTH"
+   },
+   {
+    "direction": "SHORT",
+    "events": "withheld",
+    "exit_dependent": "withheld",
+    "exit_dependent_share": "withheld",
+    "label_hit_dependent": "withheld",
+    "label_hit_dependent_share": "withheld",
+    "rule_dependent": "withheld",
+    "rule_dependent_share": "withheld",
+    "session": "RTH"
+   }
+  ],
+  "schema_version": "tier0.table2-event-enrichment-receipt.v1",
+  "source_under_test": "<repo>/src/tier0_sota/__init__.py",
+  "symbol_days": 37964,
+  "wall_date": "2026-10-15"
+ },
+ "rows_left_out_by_reason": {
+  "THIN_HISTORY": 6101
+ },
+ "same_bar_booking": "FAVORABLE_FIRST",
+ "schema_version": "tier0.prewall-early-entry-booking-sensitivity.v1",
+ "sensitivity_only": true,
+ "source": "TABLE2",
+ "triggered": 83428,
+ "window": "FIT",
+ "public_display_projection": {
+  "format": "public_display_projection.v1",
+  "marker": "withheld",
+  "null_meaning": "not_computed",
+  "replaces_raw_display_only": true,
+  "statement": "This file is a public display projection of the frozen pre-wall study summary, not a raw calibration or execution manifest. Every approved withheld field at the listed key paths holds the literal string \"withheld\", while genuine null values remain null for not computed. Original run hashes and unmodified raw outputs remain in private custody.",
+  "key_paths": [
+   "cohorts[].candidate_mean_bps_2x",
+   "cohorts[].falsification[].cpcv_oos_mean_bps",
+   "cohorts[].falsification[].dsr",
+   "cohorts[].falsification[].hac_t",
+   "cohorts[].falsification[].mean_bps",
+   "cohorts[].falsification[].spa_p",
+   "cohorts[].metrics.adverse_cut_savings_bps",
+   "cohorts[].metrics.control_after_exit",
+   "cohorts[].metrics.control_at_exit",
+   "cohorts[].metrics.control_mean_bps_2x",
+   "cohorts[].metrics.control_pairs",
+   "cohorts[].metrics.control_refused",
+   "cohorts[].metrics.control_timing_sensitivity.all_pairs.control_mean_bps_2x",
+   "cohorts[].metrics.control_timing_sensitivity.all_pairs.edge_vs_control_bps_2x",
+   "cohorts[].metrics.control_timing_sensitivity.all_pairs.edge_vs_control_hac_t",
+   "cohorts[].metrics.control_timing_sensitivity.all_pairs.pairs",
+   "cohorts[].metrics.control_timing_sensitivity.exit_after_control_entry.control_mean_bps_2x",
+   "cohorts[].metrics.control_timing_sensitivity.exit_after_control_entry.edge_vs_control_bps_2x",
+   "cohorts[].metrics.control_timing_sensitivity.exit_after_control_entry.edge_vs_control_hac_t",
+   "cohorts[].metrics.control_timing_sensitivity.exit_after_control_entry.pairs",
+   "cohorts[].metrics.control_timing_sensitivity.exit_at_or_after_control_entry.control_mean_bps_2x",
+   "cohorts[].metrics.control_timing_sensitivity.exit_at_or_after_control_entry.edge_vs_control_bps_2x",
+   "cohorts[].metrics.control_timing_sensitivity.exit_at_or_after_control_entry.edge_vs_control_hac_t",
+   "cohorts[].metrics.control_timing_sensitivity.exit_at_or_after_control_entry.pairs",
+   "cohorts[].metrics.disarm_precision",
+   "cohorts[].metrics.edge_vs_control_bps_2x",
+   "cohorts[].metrics.edge_vs_control_hac_t",
+   "cohorts[].metrics.fast_sell_recall",
+   "cohorts[].metrics.gain_protect_capture_bps",
+   "cohorts[].metrics.gain_protect_trigger_rate",
+   "cohorts[].metrics.lead_time_p05_bars",
+   "cohorts[].metrics.lead_time_p50_bars",
+   "cohorts[].metrics.mae_adverse_ratio",
+   "cohorts[].metrics.mfe_capture_ratio",
+   "cohorts[].metrics.stop_first_rate",
+   "cohorts[].metrics.triggered_without_control",
+   "control_pair_counts.control_after_exit",
+   "control_pair_counts.control_at_exit",
+   "control_pair_counts.control_pairs",
+   "control_pair_counts.control_refused",
+   "control_pair_counts.triggered_without_control",
+   "receipt.ignition_replay_mfe_r_max_abs_diff",
+   "receipt.ok_rows_without_control",
+   "receipt.reversal_climax_bar_located",
+   "receipt.reversal_hit_agreement",
+   "receipt.same_bar_dependence_by_session_direction[].events",
+   "receipt.same_bar_dependence_by_session_direction[].exit_dependent",
+   "receipt.same_bar_dependence_by_session_direction[].exit_dependent_share",
+   "receipt.same_bar_dependence_by_session_direction[].label_hit_dependent",
+   "receipt.same_bar_dependence_by_session_direction[].label_hit_dependent_share",
+   "receipt.same_bar_dependence_by_session_direction[].rule_dependent",
+   "receipt.same_bar_dependence_by_session_direction[].rule_dependent_share"
+  ],
+  "values_replaced": 1281
+ }
+}

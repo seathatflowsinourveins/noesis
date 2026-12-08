@@ -66,6 +66,7 @@ from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
+from tier0_sota.live import terminal_feed_store
 from tier0_sota.live.compounding_feedback import (
     CompoundingFeedbackPolicySnapshot,
     evaluate_symbol_feedback_gate,
@@ -149,23 +150,34 @@ INVERSE_ETF_ANNUAL_EXPENSE_RATES: dict[str, float] = {
 CORE_REGIME_BENCHMARKS = ("SPY", "QQQ", "SOXX")
 EQUITY_BENCHMARKS = ("SPY", "QQQ", "SOXX", "RSP")
 PREWALL_PIT_WALL_DATE = "2026-10-15"
-DEFAULT_HISTORICAL_CALIBRATION_MANIFEST = Path(
-    "/mnt/z/sota-data/manifests/historical_extreme_mover_calibration_manifest.json"
+
+
+def _default_native_data_root() -> Path:
+    return Path(r"Z:\sota-data") if os.name == "nt" else Path.home() / "sota-data"
+
+
+def _resolve_scanner_data_root() -> Path:
+    raw = os.environ.get("TIER0_DATA_ROOT", "").strip()
+    return Path(raw) if raw else _default_native_data_root()
+
+
+DEFAULT_HISTORICAL_CALIBRATION_MANIFEST = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "historical_extreme_mover_calibration_manifest.json"
 )
-DEFAULT_PREWALL_CALIBRATION_MANIFEST = Path(
-    "/mnt/z/sota-data/manifests/prewall_early_mover_calibration_manifest.json"
+DEFAULT_PREWALL_CALIBRATION_MANIFEST = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_early_mover_calibration_manifest.json"
 )
-DEFAULT_PERSYMBOL_SUMMARY_PARQUET = Path(
-    "/mnt/z/sota-data/manifests/persymbol_unified_summary.parquet"
+DEFAULT_PERSYMBOL_SUMMARY_PARQUET = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "persymbol_unified_summary.parquet"
 )
 DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME = "persymbol_mtf_volume_playback_quality_manifest.json"
-DEFAULT_PERSYMBOL_MTF_PLAYBACK_MANIFEST = Path(
-    f"/mnt/z/sota-data/manifests/{DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME}"
+DEFAULT_PERSYMBOL_MTF_PLAYBACK_MANIFEST = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
 )
 DEFAULT_MULTI_INTERVAL_MANIFEST_FILENAME = "multi_interval_sota_decision_manifest.json"
 DEFAULT_GRAND_MARKET_RANKING_FILENAME = "grand_market_ranking_manifest.json"
-DEFAULT_GRAND_REVERSAL_PLAYBACK_STUDY = Path(
-    "/mnt/z/sota-data/manifests/grand_reversal_playback_study.json"
+DEFAULT_GRAND_REVERSAL_PLAYBACK_STUDY = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "grand_reversal_playback_study.json"
 )
 GRAND_MARKET_RANKING_SCHEMA_VERSION = "tier0.grand-market-ranking.v1"
 RISK_KERNEL_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -1543,24 +1555,47 @@ def build_mtf_sync_frame(
     return pl.concat(frames, how="vertical").sort(["symbol", "interval", "timestamp_ns"])
 
 
+def _is_native_operational_path(path: Path) -> bool:
+    if os.name == "nt":
+        return True
+    from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
+
+    res = validate_operational_data_root_filesystem(path)
+    return bool(res.get("ok"))
+
+
 def _resolve_df10_baselines_path(explicit: Path | None = None) -> Path | None:
     if explicit is not None:
-        return explicit if explicit.is_file() else None
-    candidates: list[Path] = []
+        if not explicit.is_file():
+            return None
+        return explicit if _is_native_operational_path(explicit) else None
+
+    env_candidates: list[Path] = []
     if market_root := os.environ.get("TIER0_MARKET_DATA_ROOT", "").strip():
-        candidates.append(Path(market_root) / "derived" / "df10_daily_20d_baselines.parquet")
+        env_candidates.append(Path(market_root) / "derived" / "df10_daily_20d_baselines.parquet")
     if data_root := os.environ.get("TIER0_DATA_ROOT", "").strip():
-        candidates.append(
+        env_candidates.append(
             Path(data_root) / "prewall-lake" / "derived" / "df10_daily_20d_baselines.parquet"
         )
-    candidates.append(
-        disc.DEFAULT_MARKET_DATA_ROOT / "derived" / "df10_daily_20d_baselines.parquet"
-    )
-    linux_fallback = Path("/mnt/z/sota-data/prewall-lake/derived/df10_daily_20d_baselines.parquet")
-    if linux_fallback not in candidates:
-        candidates.append(linux_fallback)
-    for cand in candidates:
+    for cand in env_candidates:
+        if not _is_native_operational_path(cand):
+            return None
         if cand.is_file():
+            return cand
+
+    fallback_candidates: list[Path] = [
+        disc.DEFAULT_MARKET_DATA_ROOT / "derived" / "df10_daily_20d_baselines.parquet"
+    ]
+    native_ext4_fallback = (
+        _default_native_data_root()
+        / "prewall-lake"
+        / "derived"
+        / "df10_daily_20d_baselines.parquet"
+    )
+    if native_ext4_fallback not in fallback_candidates:
+        fallback_candidates.append(native_ext4_fallback)
+    for cand in fallback_candidates:
+        if cand.is_file() and _is_native_operational_path(cand):
             return cand
     return None
 
@@ -4812,8 +4847,7 @@ def _default_tuning_manifest_path() -> Path:
     env_p = os.environ.get("TIER0_EARLY_MOVER_TUNING_MANIFEST", "").strip()
     if env_p:
         return Path(env_p)
-    default_root = r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data"
-    data_root = Path(os.environ.get("TIER0_DATA_ROOT", "").strip() or default_root)
+    data_root = _resolve_scanner_data_root()
     return data_root / "manifests" / DEFAULT_EARLY_MOVER_TUNING_FILENAME
 
 
@@ -5871,8 +5905,7 @@ class ExtremeMoverScanner:
         ny_day = now_utc.astimezone(_NY_TZ).date().isoformat()
         cache_p = self.universe_cache_path
         if cache_p is None:
-            default_root = r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data"
-            data_root = Path(os.environ.get("TIER0_DATA_ROOT", "").strip() or default_root)
+            data_root = _resolve_scanner_data_root()
             if data_root.exists():
                 cache_p = data_root / "manifests" / ".nms_equity_universe_cache.json"
         if cache_p is not None and cache_p.is_file():
@@ -5926,8 +5959,7 @@ class ExtremeMoverScanner:
             return explicit
         if self.universe_cache_path is not None:
             return self.universe_cache_path.parent / filename
-        default_root = r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data"
-        data_root = Path(os.environ.get("TIER0_DATA_ROOT", "").strip() or default_root)
+        data_root = _resolve_scanner_data_root()
         if data_root.exists():
             return data_root / "manifests" / filename
         return None
@@ -6212,6 +6244,7 @@ class ExtremeMoverScanner:
                     continue
                 lt = _ga(snap, "latest_trade")
                 lq = _ga(snap, "latest_quote")
+                mb = _ga(snap, "minute_bar")
                 db = _ga(snap, "daily_bar")
                 pdb = _ga(snap, "previous_daily_bar")
                 px = _f(_ga(lt, "price"), 0.0) if lt is not None else 0.0
@@ -6233,12 +6266,42 @@ class ExtremeMoverScanner:
                     if mid > 0.0:
                         spread_bps = round(((ask - bid) / mid) * 10_000.0, 1)
 
+                def _iso_utc(raw_ts: Any) -> str | None:
+                    if isinstance(raw_ts, datetime):
+                        dt_utc = (
+                            raw_ts.replace(tzinfo=UTC)
+                            if raw_ts.tzinfo is None
+                            else raw_ts.astimezone(UTC)
+                        )
+                        return dt_utc.isoformat()
+                    if isinstance(raw_ts, str):
+                        text = raw_ts.strip()
+                        if not text:
+                            return None
+                        try:
+                            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                        except ValueError:
+                            return None
+                        if parsed.tzinfo is None:
+                            return None
+                        return parsed.astimezone(UTC).isoformat()
+                    return None
+
+                lt_ts_utc = _iso_utc(_ga(lt, "timestamp") if lt is not None else None)
+                lq_ts_utc = _iso_utc(_ga(lq, "timestamp") if lq is not None else None)
+                mb_ts_utc = _iso_utc(_ga(mb, "timestamp") if mb is not None else None)
+                db_ts_utc = _iso_utc(_ga(db, "timestamp") if db is not None else None)
                 pdb_ts = _ga(pdb, "timestamp") if pdb is not None else None
+                pdb_ts_utc = _iso_utc(pdb_ts)
                 pdb_day: str | None = None
                 if isinstance(pdb_ts, datetime):
                     pdb_day = pdb_ts.astimezone(_NY_TZ).date().isoformat()
                 elif isinstance(pdb_ts, date):
                     pdb_day = pdb_ts.isoformat()
+                elif pdb_ts_utc is not None:
+                    pdb_day = (
+                        datetime.fromisoformat(pdb_ts_utc).astimezone(_NY_TZ).date().isoformat()
+                    )
 
                 split_adjusted = False
                 split_factor = 1.0
@@ -6323,6 +6386,12 @@ class ExtremeMoverScanner:
                     "tv_ex": universe[sym],
                     "is_qual": is_qual,
                     "is_large_cap_liquid": is_large_cap_liquid,
+                    "latest_trade_timestamp_utc": lt_ts_utc,
+                    "latest_quote_timestamp_utc": lq_ts_utc,
+                    "minute_bar_timestamp_utc": mb_ts_utc,
+                    "daily_bar_timestamp_utc": db_ts_utc,
+                    "pdb_timestamp_utc": pdb_ts_utc,
+                    "pdb_session_date": pdb_day,
                 }
 
         adv20_map = self._load_or_fetch_adv20(sorted(adv_targets), now_utc, feed)
@@ -6405,6 +6474,13 @@ class ExtremeMoverScanner:
                 "intra_open_pct": (
                     round(float(intra_open_pct), 2) if intra_open_pct is not None else None
                 ),
+                "latest_trade_timestamp_utc": rec.get("latest_trade_timestamp_utc"),
+                "latest_quote_timestamp_utc": rec.get("latest_quote_timestamp_utc"),
+                "minute_bar_timestamp_utc": rec.get("minute_bar_timestamp_utc"),
+                "daily_bar_timestamp_utc": rec.get("daily_bar_timestamp_utc"),
+                "pdb_timestamp_utc": rec.get("pdb_timestamp_utc"),
+                "pdb_session_date": rec.get("pdb_session_date"),
+                "prior_close_fallback_used": False,
             }
             if split_adjusted:
                 split_adjusted_count += 1
@@ -8134,14 +8210,29 @@ class ExtremeMoverScanner:
         if grand_ranking_out_path is None and output_path is not None:
             grand_ranking_out_path = output_path.parent / DEFAULT_GRAND_MARKET_RANKING_FILENAME
         ranking_started = time.monotonic()
+        combined_ranking_candidates = [
+            *entries,
+            *early_stage_top,
+            *full_market_top,
+            *first_hint_movers,
+            *unusual_vol_anomalies,
+        ]
+        slot_manifest_dir = (
+            output_path.parent
+            if output_path is not None
+            else (grand_ranking_out_path.parent if grand_ranking_out_path is not None else None)
+        )
+        terminal_feed_store.attach_attributable_mtf_bar_slots(
+            combined_ranking_candidates,
+            snap_meta=sweep_snap_meta,
+            bars_map=bars_map,
+            scan_id=build_scan_id(now.isoformat(), scan_code_digest),
+            as_of_utc=now.isoformat(),
+            manifest_dir=slot_manifest_dir,
+            feed_snapshot={} if slot_manifest_dir is None else None,
+        )
         grand_market_ranking = build_grand_market_ranking(
-            [
-                *entries,
-                *early_stage_top,
-                *full_market_top,
-                *first_hint_movers,
-                *unusual_vol_anomalies,
-            ],
+            combined_ranking_candidates,
             snap_meta=sweep_snap_meta,
             bars_map=bars_map,
             historical_edge_by_symbol=hist_edge_by_sym,

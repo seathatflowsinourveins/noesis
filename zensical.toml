@@ -61,6 +61,7 @@ nav = [
   { "ADR-0045: Live E2E Stage, Automatic Live Sizing & Mechanical Stage Exit" = "adr/ADR-0045.md" },
   { "ADR-0047: Bounded Quint Checks for Tier-3 Promotion and Entry Hold" = "adr/ADR-0047.md" },
   { "ADR-0048: Full-Ecosystem Upstream Convergence" = "adr/ADR-0048.md" },
+  { "ADR-0049: Noesis V1 Source Release Baseline (2026-12-06)" = "adr/ADR-0049.md" },
 ]
 
 [project.theme]

@@ -778,7 +778,11 @@ def test_caddy_sse_flush_compose_digests_and_systemd_ops_hardening() -> None:
         encoding="utf-8"
     )
     assert "ExecStartPost=-" in loop_text
-    assert "scripts/build_persymbol_e2e_manifest.py --data-root /mnt/z/sota-data" in loop_text
+    expected_post_cmd = (
+        "scripts/build_persymbol_e2e_manifest.py "
+        '--data-root "$${TIER0_DATA_ROOT:-$$HOME/sota-data}"'
+    )
+    assert expected_post_cmd in loop_text
 
 
 def test_persymbol_manifest_hydrates_h114_and_append_only_indicator_profiles(
