@@ -3459,6 +3459,18 @@ class IbkrNativePaperSubmitter:
             }
             tracked_stop_cids.add(o_cid)
 
+    @staticmethod
+    def _normalize_armed_side(raw_side: Any) -> str:
+        """Strictly normalize an armed exit/position side; return '' if missing/invalid."""
+        text = str(raw_side or "").strip().upper()
+        if "." in text:
+            text = text.rsplit(".", 1)[-1]
+        if text in ("BUY", "BOT", "LONG"):
+            return "LONG"
+        if text in ("SELL", "SLD", "SHORT"):
+            return "SHORT"
+        return ""
+
     def _sync_armed_protection_summary_locked(
         self, sym: str, *, primary_entry_cid: str | None = None
     ) -> dict[str, Any] | None:
@@ -3468,15 +3480,19 @@ class IbkrNativePaperSubmitter:
             self._armed_protections.pop(sym, None)
             self._armed_protections_by_entry.pop(sym, None)
             return None
+        terminal_stop_statuses = {"FILLED", "CANCELED", "EXPIRED", "REJECTED", "DENIED"}
         live_entries: dict[str, dict[str, Any]] = {}
         for e_cid, e_prot in entries.items():
             stop_cid = str(e_prot.get("client_order_id") or "").strip()
-            if (
-                e_prot.get("synthetic_armed") is not True
-                and stop_cid
-                and stop_cid in self._canceled_native_stop_cids
-            ):
-                continue
+            if e_prot.get("synthetic_armed") is not True and stop_cid:
+                if stop_cid in self._canceled_native_stop_cids:
+                    continue
+                stop_rec = self._orders_by_cid.get(stop_cid)
+                if (
+                    stop_rec is not None
+                    and str(stop_rec.get("status") or "").strip().upper() in terminal_stop_statuses
+                ):
+                    continue
             live_entries[e_cid] = e_prot
         if not live_entries:
             self._armed_protections.pop(sym, None)
@@ -3591,6 +3607,198 @@ class IbkrNativePaperSubmitter:
             if not owner or owner == entry_cid:
                 return self._armed_protections.pop(sym, None)
         return None
+
+    def _retire_armed_protections_for_exit_fill_locked(
+        self,
+        *,
+        sym: str,
+        exit_cid: str,
+        exit_rec: Mapping[str, Any],
+        delta_filled: int,
+        newly_terminal_fill: bool,
+    ) -> None:
+        """Retire or decrement armed protection entries closed by a filled exit or native stop."""
+        if not sym or (delta_filled <= 0 and not newly_terminal_fill):
+            return
+        entries = self._armed_protections_by_entry.get(sym)
+        if self._is_native_stop_order_type(exit_rec.get("order_type")):
+            owner_cids: list[str] = []
+            direct_owner = str(
+                exit_rec.get("parent_entry_cid") or exit_rec.get("rearmed_from_late_fill_cid") or ""
+            ).strip()
+            if direct_owner:
+                owner_cids.append(direct_owner)
+            if entries:
+                for e_cid, e_prot in entries.items():
+                    if (
+                        str(e_prot.get("client_order_id") or "").strip() == exit_cid
+                        and e_cid not in owner_cids
+                    ):
+                        owner_cids.append(e_cid)
+            if entries and owner_cids:
+                changed = False
+                for owner_cid in owner_cids:
+                    e_prot = entries.get(owner_cid)
+                    if e_prot is None:
+                        continue
+                    if newly_terminal_fill:
+                        entries.pop(owner_cid, None)
+                        changed = True
+                    elif delta_filled > 0:
+                        rem = max(0, int(e_prot.get("qty") or 0) - delta_filled)
+                        if rem <= 0:
+                            entries.pop(owner_cid, None)
+                        else:
+                            e_prot["qty"] = rem
+                        changed = True
+                if changed:
+                    self._sync_armed_protection_summary_locked(sym)
+            elif sym in self._armed_protections:
+                armed = self._armed_protections[sym]
+                if str(armed.get("client_order_id") or "").strip() == exit_cid:
+                    if newly_terminal_fill:
+                        self._armed_protections.pop(sym, None)
+                    elif delta_filled > 0:
+                        rem = max(0, int(armed.get("qty") or 0) - delta_filled)
+                        if rem <= 0:
+                            self._armed_protections.pop(sym, None)
+                        else:
+                            armed["qty"] = rem
+            return
+
+        # Non-stop protective exit (e.g. collared-LIMIT synthetic exit or manual protective exit).
+        exit_side = self._normalize_armed_side(exit_rec.get("side"))
+        to_retire = delta_filled
+        if to_retire <= 0:
+            return
+        if entries:
+            matching_cids = [
+                e_cid
+                for e_cid, e_prot in entries.items()
+                if not exit_side or self._normalize_armed_side(e_prot.get("side")) == exit_side
+            ]
+            # Retire synthetic entries first so synthetic exits consume synthetic-covered legs.
+            matching_cids.sort(
+                key=lambda cid_k: 0 if entries[cid_k].get("synthetic_armed") is True else 1
+            )
+            remaining = to_retire
+            changed = False
+            for e_cid in matching_cids:
+                if remaining <= 0:
+                    break
+                e_prot = entries.get(e_cid)
+                if e_prot is None:
+                    continue
+                e_qty = max(0, int(e_prot.get("qty") or 0))
+                if remaining >= e_qty:
+                    remaining -= e_qty
+                    entries.pop(e_cid, None)
+                else:
+                    e_prot["qty"] = e_qty - remaining
+                    remaining = 0
+                changed = True
+            if changed:
+                self._sync_armed_protection_summary_locked(sym)
+        elif sym in self._armed_protections:
+            armed = self._armed_protections[sym]
+            if not exit_side or self._normalize_armed_side(armed.get("side")) == exit_side:
+                cur_qty = max(0, int(armed.get("synthetic_qty") or armed.get("qty") or 0))
+                rem = max(0, cur_qty - to_retire)
+                if rem <= 0:
+                    self._armed_protections.pop(sym, None)
+                else:
+                    armed["qty"] = rem
+                    if armed.get("synthetic_armed") is True:
+                        armed["synthetic_qty"] = rem
+
+    def _retire_flat_symbol_armed_protections_locked(
+        self,
+        *,
+        pos_map: Mapping[str, int],
+        open_orders: Sequence[Mapping[str, Any]],
+        prev_positions: Mapping[str, int],
+    ) -> None:
+        """Retire stale armed protections when broker position is confirmed flat (0)."""
+        terminal_statuses = {"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"}
+        working_open_entry_cids: set[str] = set()
+        for ord_row in open_orders:
+            o_cid = str(ord_row.get("client_order_id") or "").strip()
+            if not o_cid:
+                continue
+            o_status = str(ord_row.get("status") or "").strip().upper()
+            if o_status in terminal_statuses or ord_row.get("is_exit") is True:
+                continue
+            tracked = self._orders_by_cid.get(o_cid)
+            if tracked is not None:
+                if tracked.get("is_exit") is True:
+                    continue
+                if str(tracked.get("status") or "").strip().upper() in terminal_statuses:
+                    continue
+                t_qty = float(tracked.get("qty") or 0.0)
+                t_filled = max(
+                    float(tracked.get("filled_qty") or 0.0),
+                    float(self._exec_filled_qty_by_cid.get(o_cid, 0.0)),
+                    float(sum(self._event_fills_by_cid.get(o_cid, {}).values())),
+                )
+                if t_qty > 0.0 and t_filled + 1e-12 >= t_qty:
+                    continue
+            working_open_entry_cids.add(o_cid)
+
+        armed_syms = sorted(set(self._armed_protections_by_entry) | set(self._armed_protections))
+        for sym in armed_syms:
+            if pos_map.get(sym, 0) > 0:
+                if sym in self._armed_protections_by_entry:
+                    self._sync_armed_protection_summary_locked(sym)
+                continue
+
+            was_open = prev_positions.get(sym, 0) > 0
+            entries = self._armed_protections_by_entry.get(sym)
+            if entries:
+                only_prior_entry_closed = was_open and len(entries) == 1
+                for e_cid in list(entries.keys()):
+                    e_prot = entries[e_cid]
+                    entry_rec = self._orders_by_cid.get(e_cid)
+                    has_fill = (
+                        self._has_recorded_fill_for_cid_locked(e_cid, entry_rec)
+                        if entry_rec is not None
+                        else False
+                    )
+                    stop_cid = str(e_prot.get("client_order_id") or "").strip()
+                    stop_terminal = False
+                    if e_prot.get("synthetic_armed") is not True and stop_cid:
+                        if stop_cid in self._canceled_native_stop_cids:
+                            stop_terminal = True
+                        else:
+                            stop_rec = self._orders_by_cid.get(stop_cid)
+                            if (
+                                stop_rec is not None
+                                and str(stop_rec.get("status") or "").strip().upper()
+                                in terminal_statuses
+                            ):
+                                stop_terminal = True
+                    exit_triggered = bool(e_prot.get("last_exit_client_order_id"))
+                    keep_working = (
+                        e_cid in working_open_entry_cids
+                        and not has_fill
+                        and not stop_terminal
+                        and not exit_triggered
+                        and not only_prior_entry_closed
+                    )
+                    if not keep_working:
+                        popped = entries.pop(e_cid)
+                        self._released_protections_by_cid.setdefault(e_cid, dict(popped))
+                self._sync_armed_protection_summary_locked(sym)
+            elif sym in self._armed_protections:
+                armed = self._armed_protections[sym]
+                owner = str(
+                    armed.get("entry_client_order_id")
+                    or armed.get("rearmed_from_late_fill_cid")
+                    or ""
+                ).strip()
+                if not owner or owner not in working_open_entry_cids or was_open:
+                    popped = self._armed_protections.pop(sym)
+                    if owner:
+                        self._released_protections_by_cid.setdefault(owner, dict(popped))
 
     def _rearm_late_fill_protection_locked(
         self,
@@ -4269,7 +4477,22 @@ class IbkrNativePaperSubmitter:
                     self.counters["protective_exits_accepted"] += 1
             existing["updated_at_utc"] = now_iso
             self._persist_order(existing)
-            if not existing.get("is_exit"):
+            if existing.get("is_exit"):
+                sym_exit = str(existing.get("symbol") or "").strip().upper()
+                delta_exit_filled = max(
+                    0,
+                    int(math.floor(cand_filled + 1e-9)) - int(math.floor(prev_filled + 1e-9)),
+                )
+                newly_terminal_exit = target_status == "FILLED" and prev_status != "FILLED"
+                if sym_exit and (delta_exit_filled > 0 or newly_terminal_exit):
+                    self._retire_armed_protections_for_exit_fill_locked(
+                        sym=sym_exit,
+                        exit_cid=cid,
+                        exit_rec=existing,
+                        delta_filled=delta_exit_filled,
+                        newly_terminal_fill=newly_terminal_exit,
+                    )
+            else:
                 self._recover_late_fill_entry_locked(
                     cid=cid,
                     existing=existing,
@@ -4291,6 +4514,21 @@ class IbkrNativePaperSubmitter:
                 self.counters["orders_accepted"] += 1
                 if existing.get("is_exit"):
                     self.counters["protective_exits_accepted"] += 1
+            if existing.get("is_exit"):
+                sym_exit = str(existing.get("symbol") or "").strip().upper()
+                delta_exit_filled = max(
+                    0,
+                    int(math.floor(cand_filled + 1e-9)) - int(math.floor(prev_filled + 1e-9)),
+                )
+                newly_terminal_exit = target_status == "FILLED" and prev_status != "FILLED"
+                if sym_exit and (delta_exit_filled > 0 or newly_terminal_exit):
+                    self._retire_armed_protections_for_exit_fill_locked(
+                        sym=sym_exit,
+                        exit_cid=cid,
+                        exit_rec=existing,
+                        delta_filled=delta_exit_filled,
+                        newly_terminal_fill=newly_terminal_exit,
+                    )
             if (
                 existing.get("is_exit")
                 and existing.get("emergency_flatten_for_cid")
@@ -4537,20 +4775,36 @@ class IbkrNativePaperSubmitter:
                     "native_stop_qty": raw_native_stop_qty,
                     "over_stacked_shares": over_stacked,
                 }
+            pos_side = self._normalize_armed_side(self._last_known_position_sides.get(p_sym))
+            required_exit_side = (
+                "SHORT" if pos_side == "LONG" else ("LONG" if pos_side == "SHORT" else "")
+            )
             remaining = p_qty - native_cov
             managed_cov = 0
-            if remaining > 0 and route_ok:
-                armed = self._armed_protections.get(p_sym)
-                if (
-                    armed is not None
-                    and armed.get("synthetic_armed") is True
-                    and armed.get("side") in ("LONG", "SHORT")
-                    and float(armed.get("stop_price") or 0.0) > 0.0
-                    and int(armed.get("synthetic_qty") or armed.get("qty") or 0) > 0
-                ):
-                    managed_cov = min(
-                        remaining, int(armed.get("synthetic_qty") or armed.get("qty") or 0)
+            if remaining > 0 and route_ok and required_exit_side:
+                entry_map = self._armed_protections_by_entry.get(p_sym)
+                if entry_map:
+                    matching_synth_qty = sum(
+                        max(0, int(e_prot.get("qty") or 0))
+                        for e_prot in entry_map.values()
+                        if e_prot.get("synthetic_armed") is True
+                        and self._normalize_armed_side(e_prot.get("side")) == required_exit_side
+                        and float(e_prot.get("stop_price") or 0.0) > 0.0
                     )
+                    if matching_synth_qty > 0:
+                        managed_cov = min(remaining, matching_synth_qty)
+                else:
+                    armed = self._armed_protections.get(p_sym)
+                    if (
+                        armed is not None
+                        and armed.get("synthetic_armed") is True
+                        and self._normalize_armed_side(armed.get("side")) == required_exit_side
+                        and float(armed.get("stop_price") or 0.0) > 0.0
+                        and int(armed.get("synthetic_qty") or armed.get("qty") or 0) > 0
+                    ):
+                        managed_cov = min(
+                            remaining, int(armed.get("synthetic_qty") or armed.get("qty") or 0)
+                        )
             unprot = max(0, p_qty - native_cov - managed_cov)
             total_native += native_cov
             total_managed += managed_cov
@@ -5218,6 +5472,7 @@ class IbkrNativePaperSubmitter:
                 "routed": broker_acked or routed_pending or bool(resp.get("routed", False)),
                 "broker_acked": broker_acked,
                 "filled": status in ("PARTIALLY_FILLED", "FILLED"),
+                "filled_qty": float(qty) if status == "FILLED" else 0.0,
                 "account": IBKR_PAPER_ACCOUNT,
                 "account_id": self.account_id,
                 "client_order_id": cid,
@@ -5241,6 +5496,14 @@ class IbkrNativePaperSubmitter:
             }
             self._orders_by_cid[cid] = rec
             self._persist_order(rec)
+            if status == "FILLED":
+                self._retire_armed_protections_for_exit_fill_locked(
+                    sym=sym,
+                    exit_cid=cid,
+                    exit_rec=rec,
+                    delta_filled=qty,
+                    newly_terminal_fill=True,
+                )
             self.last_heartbeat_utc = ref_now.isoformat()
             return rec
 
@@ -5314,12 +5577,95 @@ class IbkrNativePaperSubmitter:
             self._synthetic_heartbeat_explicit = True
             self.last_heartbeat_utc = ref_now.isoformat()
 
-            exit_side_raw = str(armed.get("side") or "").upper()
-            exit_side: rk.Side = "SHORT" if exit_side_raw == "SHORT" else "LONG"
-            pos_side: rk.Side = "LONG" if exit_side == "SHORT" else "SHORT"
-            stop_d = Decimal(str(armed["stop_price"]))
-            exit_qty = int(armed.get("synthetic_qty") or armed.get("qty") or 0)
+            raw_pos_qty = self._last_known_positions.get(sym, 0)
+            current_pos_qty = abs(int(raw_pos_qty or 0))
+            if current_pos_qty < 1:
+                self._recompute_coverage_locked(ref_now)
+                return {
+                    "admitted": False,
+                    "triggered": False,
+                    "status": "REFUSED",
+                    "reason": "NO_OPEN_POSITION_FOR_SYNTHETIC_EXIT",
+                    "symbol": sym,
+                }
+            known_pos_side = self._normalize_armed_side(self._last_known_position_sides.get(sym))
+            if not known_pos_side and int(raw_pos_qty or 0) < 0:
+                known_pos_side = "SHORT"
+            if known_pos_side not in ("LONG", "SHORT"):
+                self._recompute_coverage_locked(ref_now)
+                return {
+                    "admitted": False,
+                    "triggered": False,
+                    "status": "REFUSED",
+                    "reason": "UNKNOWN_POSITION_SIDE_FOR_SYNTHETIC_EXIT",
+                    "symbol": sym,
+                }
+            required_exit_side: rk.Side = "SHORT" if known_pos_side == "LONG" else "LONG"
+
+            entry_map = self._armed_protections_by_entry.get(sym)
+            matching_synth: list[dict[str, Any]] = []
+            if entry_map:
+                matching_synth = [
+                    e_prot
+                    for e_prot in entry_map.values()
+                    if e_prot.get("synthetic_armed") is True
+                    and self._normalize_armed_side(e_prot.get("side")) == required_exit_side
+                ]
+                if not matching_synth:
+                    self._recompute_coverage_locked(ref_now)
+                    return {
+                        "admitted": False,
+                        "triggered": False,
+                        "status": "REFUSED",
+                        "reason": "SYNTHETIC_EXIT_SIDE_MISMATCH",
+                        "symbol": sym,
+                    }
+                exit_side: rk.Side = required_exit_side
+                pos_side: rk.Side = "LONG" if exit_side == "SHORT" else "SHORT"
+                requested_exit_qty = sum(max(0, int(p.get("qty") or 0)) for p in matching_synth)
+                valid_stops = [p for p in matching_synth if float(p.get("stop_price") or 0.0) > 0.0]
+                if not valid_stops:
+                    self._recompute_coverage_locked(ref_now)
+                    return {
+                        "admitted": False,
+                        "triggered": False,
+                        "status": "REFUSED",
+                        "reason": "SYNTHETIC_EXIT_STOP_INVALID",
+                        "symbol": sym,
+                    }
+                stop_src = (
+                    max(valid_stops, key=lambda p: float(p["stop_price"]))
+                    if exit_side == "SHORT"
+                    else min(valid_stops, key=lambda p: float(p["stop_price"]))
+                )
+                stop_d = Decimal(str(stop_src["stop_price"]))
+                collar_bps_raw = (
+                    stop_src.get("limit_collar_bps") or armed.get("limit_collar_bps") or 50.0
+                )
+                eff_session_default = str(
+                    stop_src.get("session") or armed.get("session") or "OVERNIGHT"
+                )
+            else:
+                exit_side_norm = self._normalize_armed_side(armed.get("side"))
+                if exit_side_norm != required_exit_side:
+                    self._recompute_coverage_locked(ref_now)
+                    return {
+                        "admitted": False,
+                        "triggered": False,
+                        "status": "REFUSED",
+                        "reason": "SYNTHETIC_EXIT_SIDE_MISMATCH",
+                        "symbol": sym,
+                    }
+                exit_side = required_exit_side
+                pos_side = "LONG" if exit_side == "SHORT" else "SHORT"
+                requested_exit_qty = int(armed.get("synthetic_qty") or armed.get("qty") or 0)
+                stop_d = Decimal(str(armed["stop_price"]))
+                collar_bps_raw = armed.get("limit_collar_bps") or 50.0
+                eff_session_default = str(armed.get("session") or "OVERNIGHT")
+
+            exit_qty = min(requested_exit_qty, current_pos_qty)
             if exit_qty < 1:
+                self._recompute_coverage_locked(ref_now)
                 return {
                     "admitted": False,
                     "triggered": False,
@@ -5351,7 +5697,7 @@ class IbkrNativePaperSubmitter:
                     ),
                 }
 
-            eff_session = session or str(armed.get("session") or "OVERNIGHT")
+            eff_session = session or eff_session_default
             contract = resolve_ibkr_session_order_contract(
                 eff_session,
                 now_utc=ref_now,
@@ -5391,7 +5737,7 @@ class IbkrNativePaperSubmitter:
                     "symbol": sym,
                 }
 
-            collar_pct = Decimal(str(armed.get("limit_collar_bps") or 50.0)) / Decimal("10000")
+            collar_pct = Decimal(str(collar_bps_raw)) / Decimal("10000")
             exit_limit_d = eng.compute_collared_limit_price(mark_d, pos_side, collar_pct)
             nt_order = build_nautilus_ibkr_order(
                 symbol=sym,
@@ -5426,10 +5772,32 @@ class IbkrNativePaperSubmitter:
                 armed["last_exit_broker_order_id"] = str(resp.get("venue_order_id") or "")
                 armed["last_exit_triggered_utc"] = ref_now.isoformat()
                 armed["last_exit_limit_price"] = float(exit_limit_d)
+                for m_prot in matching_synth:
+                    m_prot["last_exit_client_order_id"] = cid
             elif not routed_pending:
                 self.counters["orders_rejected"] += 1
                 self.counters["protective_exits_rejected"] += 1
                 self._synthetic_exit_route_enabled = False
+            if status == "FILLED":
+                rem_pos = max(0, current_pos_qty - exit_qty)
+                if rem_pos <= 0:
+                    self._last_known_positions.pop(sym, None)
+                    self._last_known_position_sides.pop(sym, None)
+                else:
+                    self._last_known_positions[sym] = rem_pos
+                self._retire_armed_protections_for_exit_fill_locked(
+                    sym=sym,
+                    exit_cid=cid,
+                    exit_rec={
+                        "symbol": sym,
+                        "side": exit_side,
+                        "qty": exit_qty,
+                        "order_type": "LIMIT",
+                        "is_exit": True,
+                    },
+                    delta_filled=exit_qty,
+                    newly_terminal_fill=True,
+                )
             self._recompute_coverage_locked(ref_now)
             route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
             first_qual = self._is_first_broker_exercise_qualified_locked(ref_now)
@@ -5438,6 +5806,7 @@ class IbkrNativePaperSubmitter:
                 "routed": broker_acked or routed_pending or bool(resp.get("routed", False)),
                 "broker_acked": accepted,
                 "filled": status in ("PARTIALLY_FILLED", "FILLED"),
+                "filled_qty": float(exit_qty) if status == "FILLED" else 0.0,
                 "triggered": True,
                 "account": IBKR_PAPER_ACCOUNT,
                 "account_id": self.account_id,
@@ -5577,6 +5946,7 @@ class IbkrNativePaperSubmitter:
         orders_synced = 0
 
         # Parse open positions with signed net quantity & side first so coverage checks bind side.
+        prev_positions = dict(self._last_known_positions)
         signed_pos_map: dict[str, int] = {}
         for pos in positions:
             p_sym = str(pos.get("symbol") or "").strip().upper()
@@ -5679,9 +6049,10 @@ class IbkrNativePaperSubmitter:
                 ):
                     orders_synced += 1
 
-            # Also route execution-discovered late fills for tracked terminal orders absent from
-            # open_orders/all_orders through _apply_order_status_transition_locked BEFORE
-            # _persist_execution mutates filled_qty, preserving lock re-claim and protection re-arm.
+            # Also route execution-discovered late fills for tracked terminal orders AND
+            # execution-only fills on tracked exit orders absent from open_orders/all_orders
+            # through _apply_order_status_transition_locked BEFORE _persist_execution mutates
+            # filled_qty, preserving lock re-claim, protection re-arm, and closed-entry retirement.
             for cid, exec_qty in projected_exec_qty_by_cid.items():
                 if cid in sync_by_cid or exec_qty <= 0.0:
                     continue
@@ -5690,18 +6061,32 @@ class IbkrNativePaperSubmitter:
                     continue
                 prev_filled = float(existing.get("filled_qty") or 0.0)
                 prev_st = str(existing.get("status") or "").upper()
-                if (
-                    prev_st in ("DENIED", "REJECTED", "CANCELED", "EXPIRED")
-                    and exec_qty > (prev_filled + 1e-12)
-                    and self._apply_order_status_transition_locked(
+                if exec_qty <= (prev_filled + 1e-12):
+                    continue
+                if prev_st in ("DENIED", "REJECTED", "CANCELED", "EXPIRED"):
+                    if self._apply_order_status_transition_locked(
                         cid,
                         new_status=prev_st,
                         now_iso=now_iso,
                         cum_filled_qty=exec_qty,
                         fill_price=batch_exec_price_by_cid.get(cid),
+                    ):
+                        orders_synced += 1
+                elif existing.get("is_exit") is True:
+                    ord_qty = float(existing.get("qty") or 0.0)
+                    exit_target_st = (
+                        "FILLED"
+                        if (ord_qty > 0.0 and exec_qty + 1e-12 >= ord_qty)
+                        else "PARTIALLY_FILLED"
                     )
-                ):
-                    orders_synced += 1
+                    if self._apply_order_status_transition_locked(
+                        cid,
+                        new_status=exit_target_st,
+                        now_iso=now_iso,
+                        cum_filled_qty=exec_qty,
+                        fill_price=batch_exec_price_by_cid.get(cid),
+                    ):
+                        orders_synced += 1
 
             # Independently idempotent journal + TCA sinks: a transient TCA error NEVER traps an
             # execId as skipped on restart, while ordinary duplicate replays stay no-ops.
@@ -5837,7 +6222,7 @@ class IbkrNativePaperSubmitter:
                 raw_o_side = str(ord_row.get("side") or "").strip().upper()
                 if not raw_o_side:
                     continue
-                o_side = _normalize_nautilus_side(raw_o_side)
+                o_side = self._normalize_armed_side(raw_o_side)
                 required_exit_side = "SHORT" if pos_sides[o_sym] == "LONG" else "LONG"
                 if o_side != required_exit_side:
                     continue
@@ -5902,6 +6287,12 @@ class IbkrNativePaperSubmitter:
         self.last_read_fault = None
         self._last_native_stop_qty_by_sym = open_stop_qty_by_sym
         self._last_known_positions = pos_map
+        self._last_known_position_sides = pos_sides
+        self._retire_flat_symbol_armed_protections_locked(
+            pos_map=pos_map,
+            open_orders=open_orders,
+            prev_positions=prev_positions,
+        )
         self._pending_unprotected_shares = 0
         self._recompute_coverage_locked(ref_now)
         if self.over_stacked_stop_shares > 0:

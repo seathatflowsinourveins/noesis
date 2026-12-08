@@ -3372,3 +3372,430 @@ def test_p1f_two_entry_same_symbol_rth_late_fill_preserves_sibling_stop_and_cove
     assert rec_chunk2["unprotected_shares_count"] == 0
     assert rec_chunk2["over_stacked_stop_shares"] == 0
     assert sub.is_ready(now_utc=rth_now + timedelta(seconds=6)) is True
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("mode", ["synthetic", "native"])
+def test_p1g_closed_position_reentry_retires_stale_protection_and_clamps_exit_qty(
+    tmp_path: Path,
+    side: rk.Side,
+    mode: str,
+) -> None:
+    """P1-G: Entry A(10)->close->flat->Entry B(5) retires Entry A so protection & exit qty == 5."""
+    acct = _du_test_account("7788997")
+    if mode == "synthetic":
+        session = "OVERNIGHT"
+        now = datetime(2026, 12, 7, 2, 10, tzinfo=UTC)  # Sunday 21:10 ET (OVERNIGHT)
+    else:
+        session = "RTH"
+        now = datetime(2026, 12, 7, 15, 30, tzinfo=UTC)  # Monday 10:30 ET (RTH)
+
+    run_dir = tmp_path / f"p1g_{side}_{mode}"
+    lock = CrossLaneSymbolLock()
+    transport = _StubIbkrTransport()
+    sub = IbkrNativePaperSubmitter(
+        manifest_dir=run_dir,
+        duckdb_path=run_dir / "paper_lane_ibkr.duckdb",
+        account_id=acct,
+        transport=transport,
+        rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+        breaker=rk.DailyDrawdownBreaker(Decimal("200000"), Decimal("0.015")),
+        symbol_lock=lock,
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+    if mode == "synthetic":
+        assert sub.heartbeat_synthetic_supervisor(now_utc=now) is not None
+
+    limit_price = Decimal("140.00")
+    if side == "LONG":
+        stop_price = Decimal("136.50")
+        stop_limit_price = Decimal("136.00")
+        trigger_mark = Decimal("136.25")
+        exit_side: rk.Side = "SHORT"
+        broker_exit_side = "SELL"
+        pos_sign = 1
+    else:
+        stop_price = Decimal("143.50")
+        stop_limit_price = Decimal("144.00")
+        trigger_mark = Decimal("143.75")
+        exit_side = "LONG"
+        broker_exit_side = "BUY"
+        pos_sign = -1
+
+    # 1. Entry A (10 sh) fills & is protected (synthetic OVERNIGHT or native RTH STOP).
+    cid_a = f"cid-p1g-{side.lower()}-{mode}-a"
+    entry_a = sub.submit_entry(
+        symbol="NVDA",
+        side=side,
+        qty=10,
+        limit_price=limit_price,
+        stop_price=stop_price,
+        stop_limit_price=stop_limit_price,
+        session=session,
+        client_order_id=cid_a,
+        now_utc=now,
+    )
+    assert entry_a["admitted"] is True
+    transport.open_orders = [
+        o for o in transport.open_orders if str(o.get("client_order_id") or "") != cid_a
+    ]
+    rec_a = sub.reconcile_broker_state(
+        open_orders=transport.fetch_open_orders(),
+        all_orders=[{"client_order_id": cid_a, "status": "FILLED", "filled_qty": 10.0}],
+        executions=[
+            {
+                "exec_id": f"EXEC-P1G-{side}-{mode}-A",
+                "client_order_id": cid_a,
+                "venue_order_id": str(entry_a.get("broker_order_id") or "IB-P1G-A"),
+                "symbol": "NVDA",
+                "side": side,
+                "filled_qty": 10.0,
+                "fill_price": 140.00,
+                "commission_usd": 0.35,
+                "session": session,
+                "exec_time_utc": (now + timedelta(seconds=1)).isoformat(),
+            }
+        ],
+        positions=[{"symbol": "NVDA", "side": side, "qty": pos_sign * 10}],
+        now_utc=now + timedelta(seconds=1),
+    )
+    assert rec_a["unprotected_shares_count"] == 0
+    assert rec_a["over_stacked_stop_shares"] == 0
+    assert sub._armed_protections["NVDA"]["qty"] == 10
+    if mode == "synthetic":
+        assert rec_a["enforceable_managed_covered_shares"] == 10
+        assert sub._armed_protections["NVDA"]["synthetic_qty"] == 10
+    else:
+        assert rec_a["native_covered_shares"] == 10
+
+    # 2. Exit / native stop fills 10 sh -> broker flat -> CrossLaneSymbolLock.reconcile({}).
+    if mode == "synthetic":
+        exit_a_cid = f"cid-p1g-{side.lower()}-{mode}-exit-a"
+        exit_a = sub.trigger_synthetic_protective_exit(
+            symbol="NVDA",
+            mark_price=trigger_mark,
+            session="OVERNIGHT",
+            now_utc=now + timedelta(seconds=2),
+            client_order_id=exit_a_cid,
+        )
+        assert exit_a["admitted"] is True
+        assert exit_a["triggered"] is True
+        assert exit_a["qty"] == 10
+        assert exit_a["side"] == exit_side
+        close_cid = exit_a_cid
+        close_vid = str(exit_a.get("broker_order_id") or "IB-P1G-EXITA")
+    else:
+        close_cid = str(sub._armed_protections["NVDA"]["client_order_id"])
+        close_vid = str(sub._armed_protections["NVDA"].get("venue_order_id") or "IB-P1G-STOPA")
+
+    transport.open_orders = [
+        o for o in transport.open_orders if str(o.get("client_order_id") or "") != close_cid
+    ]
+    rec_flat = sub.reconcile_broker_state(
+        open_orders=transport.fetch_open_orders(),
+        all_orders=[{"client_order_id": close_cid, "status": "FILLED", "filled_qty": 10.0}],
+        executions=[
+            {
+                "exec_id": f"EXEC-P1G-{side}-{mode}-CLOSE-A",
+                "client_order_id": close_cid,
+                "venue_order_id": close_vid,
+                "symbol": "NVDA",
+                "side": exit_side,
+                "filled_qty": 10.0,
+                "fill_price": float(stop_price),
+                "commission_usd": 0.35,
+                "session": session,
+                "exec_time_utc": (now + timedelta(seconds=3)).isoformat(),
+            }
+        ],
+        positions=[],
+        now_utc=now + timedelta(seconds=3),
+    )
+    lock.reconcile({})
+    assert rec_flat["unprotected_shares_count"] == 0
+    assert rec_flat["over_stacked_stop_shares"] == 0
+    assert "NVDA" not in sub._armed_protections
+    assert "NVDA" not in sub._armed_protections_by_entry
+    assert lock.snapshot().get("NVDA") is None
+
+    # 3. Entry B (5 sh) fills on same symbol -> armed protection qty MUST be 5 (NOT 15).
+    cid_b = f"cid-p1g-{side.lower()}-{mode}-b"
+    entry_b = sub.submit_entry(
+        symbol="NVDA",
+        side=side,
+        qty=5,
+        limit_price=limit_price,
+        stop_price=stop_price,
+        stop_limit_price=stop_limit_price,
+        session=session,
+        client_order_id=cid_b,
+        now_utc=now + timedelta(seconds=4),
+    )
+    assert entry_b["admitted"] is True
+    transport.open_orders = [
+        o for o in transport.open_orders if str(o.get("client_order_id") or "") != cid_b
+    ]
+    rec_b = sub.reconcile_broker_state(
+        open_orders=transport.fetch_open_orders(),
+        all_orders=[{"client_order_id": cid_b, "status": "FILLED", "filled_qty": 5.0}],
+        executions=[
+            {
+                "exec_id": f"EXEC-P1G-{side}-{mode}-B",
+                "client_order_id": cid_b,
+                "venue_order_id": str(entry_b.get("broker_order_id") or "IB-P1G-B"),
+                "symbol": "NVDA",
+                "side": side,
+                "filled_qty": 5.0,
+                "fill_price": 140.05,
+                "commission_usd": 0.35,
+                "session": session,
+                "exec_time_utc": (now + timedelta(seconds=5)).isoformat(),
+            }
+        ],
+        positions=[{"symbol": "NVDA", "side": side, "qty": pos_sign * 5}],
+        now_utc=now + timedelta(seconds=5),
+    )
+    assert rec_b["unprotected_shares_count"] == 0
+    assert rec_b["over_stacked_stop_shares"] == 0
+    assert sub._armed_protections["NVDA"]["qty"] == 5
+    assert set(sub._armed_protections_by_entry["NVDA"].keys()) == {cid_b}
+
+    if mode == "synthetic":
+        assert sub._armed_protections["NVDA"]["synthetic_qty"] == 5
+        assert rec_b["enforceable_managed_covered_shares"] == 5
+
+        # Triggering synthetic protective exit submits exact qty=5 (ends flat, NEVER flips to 10).
+        exit_b_cid = f"cid-p1g-{side.lower()}-{mode}-exit-b"
+        exit_b = sub.trigger_synthetic_protective_exit(
+            symbol="NVDA",
+            mark_price=trigger_mark,
+            session="OVERNIGHT",
+            now_utc=now + timedelta(seconds=6),
+            client_order_id=exit_b_cid,
+        )
+        assert exit_b["admitted"] is True
+        assert exit_b["triggered"] is True
+        assert exit_b["qty"] == 5
+        assert exit_b["side"] == exit_side
+        last_order, _last_contract, _last_acct, last_is_exit = transport.submitted[-1]
+        assert last_is_exit is True
+        assert int(last_order.quantity) == 5
+        assert str(last_order.side).rsplit(".", 1)[-1] == broker_exit_side
+
+        # Once Exit B fills and broker reconciles flat, armed record is retired cleanly.
+        transport.open_orders = [
+            o for o in transport.open_orders if str(o.get("client_order_id") or "") != exit_b_cid
+        ]
+        rec_end_flat = sub.reconcile_broker_state(
+            open_orders=transport.fetch_open_orders(),
+            all_orders=[{"client_order_id": exit_b_cid, "status": "FILLED", "filled_qty": 5.0}],
+            executions=[
+                {
+                    "exec_id": f"EXEC-P1G-{side}-{mode}-CLOSE-B",
+                    "client_order_id": exit_b_cid,
+                    "venue_order_id": str(exit_b.get("broker_order_id") or "IB-P1G-EXITB"),
+                    "symbol": "NVDA",
+                    "side": exit_side,
+                    "filled_qty": 5.0,
+                    "fill_price": float(stop_price),
+                    "commission_usd": 0.35,
+                    "session": session,
+                    "exec_time_utc": (now + timedelta(seconds=7)).isoformat(),
+                }
+            ],
+            positions=[],
+            now_utc=now + timedelta(seconds=7),
+        )
+        assert rec_end_flat["unprotected_shares_count"] == 0
+        assert "NVDA" not in sub._armed_protections
+        assert "NVDA" not in sub._armed_protections_by_entry
+    else:
+        assert rec_b["native_covered_shares"] == 5
+        open_exit_stops = [
+            o
+            for o in transport.open_orders
+            if o.get("is_exit") is True and o.get("symbol") == "NVDA"
+        ]
+        assert len(open_exit_stops) == 1
+        assert int(open_exit_stops[0]["qty"]) == 5
+        assert str(open_exit_stops[0]["side"]) == broker_exit_side
+        assert (
+            sub._orders_by_cid[str(open_exit_stops[0]["client_order_id"])]["parent_entry_cid"]
+            == cid_b
+        )
+
+
+@pytest.mark.parametrize("pos_side", ["LONG", "SHORT"])
+def test_p1g_wrong_side_stale_armed_record_refused_and_synthetic_exit_clamped(
+    tmp_path: Path,
+    pos_side: rk.Side,
+) -> None:
+    """P1-G guard: wrong-side stale armed records refused; exit qty clamped to live position."""
+    acct = _du_test_account("7788998")
+    now = datetime(2026, 12, 7, 2, 10, tzinfo=UTC)  # Sunday 21:10 ET (OVERNIGHT)
+    run_dir = tmp_path / f"p1g_guard_{pos_side}"
+    lock = CrossLaneSymbolLock()
+    transport = _StubIbkrTransport()
+    sub = IbkrNativePaperSubmitter(
+        manifest_dir=run_dir,
+        duckdb_path=run_dir / "paper_lane_ibkr.duckdb",
+        account_id=acct,
+        transport=transport,
+        rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+        breaker=rk.DailyDrawdownBreaker(Decimal("200000"), Decimal("0.015")),
+        symbol_lock=lock,
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+    assert sub.heartbeat_synthetic_supervisor(now_utc=now) is not None
+
+    limit_price = Decimal("140.00")
+    if pos_side == "LONG":
+        stop_price = Decimal("136.50")
+        stop_limit_price = Decimal("136.00")
+        trigger_mark = Decimal("136.25")
+        required_exit_side: rk.Side = "SHORT"
+        wrong_exit_side: rk.Side = "LONG"
+        broker_exit_side = "SELL"
+        pos_sign = 1
+    else:
+        stop_price = Decimal("143.50")
+        stop_limit_price = Decimal("144.00")
+        trigger_mark = Decimal("143.75")
+        required_exit_side = "LONG"
+        wrong_exit_side = "SHORT"
+        broker_exit_side = "BUY"
+        pos_sign = -1
+
+    # 1. Open live 5-share position in OVERNIGHT.
+    cid_live = f"cid-p1g-guard-{pos_side.lower()}-live"
+    entry = sub.submit_entry(
+        symbol="NVDA",
+        side=pos_side,
+        qty=5,
+        limit_price=limit_price,
+        stop_price=stop_price,
+        stop_limit_price=stop_limit_price,
+        session="OVERNIGHT",
+        client_order_id=cid_live,
+        now_utc=now,
+    )
+    assert entry["admitted"] is True
+    transport.open_orders = [
+        o for o in transport.open_orders if str(o.get("client_order_id") or "") != cid_live
+    ]
+    rec = sub.reconcile_broker_state(
+        open_orders=transport.fetch_open_orders(),
+        all_orders=[{"client_order_id": cid_live, "status": "FILLED", "filled_qty": 5.0}],
+        executions=[
+            {
+                "exec_id": f"EXEC-P1G-GUARD-{pos_side}-1",
+                "client_order_id": cid_live,
+                "venue_order_id": str(entry.get("broker_order_id") or "IB-P1G-G1"),
+                "symbol": "NVDA",
+                "side": pos_side,
+                "filled_qty": 5.0,
+                "fill_price": 140.00,
+                "commission_usd": 0.35,
+                "session": "OVERNIGHT",
+                "exec_time_utc": (now + timedelta(seconds=1)).isoformat(),
+            }
+        ],
+        positions=[{"symbol": "NVDA", "side": pos_side, "qty": pos_sign * 5}],
+        now_utc=now + timedelta(seconds=1),
+    )
+    assert rec["enforceable_managed_covered_shares"] == 5
+    assert rec["unprotected_shares_count"] == 0
+
+    # 2. Inject a stale wrong-side armed record (same side as live position, NOT closing side).
+    # _recompute_coverage_locked MUST refuse coverage (fail-closed) and trigger MUST refuse exit.
+    sub._armed_protections_by_entry["NVDA"] = {
+        "cid-stale-wrong-side": {
+            "symbol": "NVDA",
+            "entry_client_order_id": "cid-stale-wrong-side",
+            "side": wrong_exit_side,
+            "qty": 10,
+            "stop_price": float(stop_price),
+            "session": "OVERNIGHT",
+            "synthetic_armed": True,
+            "limit_collar_bps": 50.0,
+        }
+    }
+    sub._sync_armed_protection_summary_locked("NVDA")
+    sub._recompute_coverage_locked(now + timedelta(seconds=2))
+    assert sub.enforceable_managed_covered_shares == 0
+    assert sub.unprotected_shares_count == 5
+    assert sub.is_ready(now_utc=now + timedelta(seconds=2)) is False
+
+    submitted_before = len(transport.submitted)
+    refused_wrong_side = sub.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=trigger_mark,
+        session="OVERNIGHT",
+        now_utc=now + timedelta(seconds=2),
+        client_order_id=f"cid-p1g-wrong-side-exit-{pos_side.lower()}",
+    )
+    assert refused_wrong_side["admitted"] is False
+    assert refused_wrong_side["triggered"] is False
+    assert refused_wrong_side["status"] == "REFUSED"
+    assert refused_wrong_side["reason"] == "SYNTHETIC_EXIT_SIDE_MISMATCH"
+    assert len(transport.submitted) == submitted_before
+
+    # 3. Even if matching-side armed records sum to 15 (> live 5 sh),
+    # trigger_synthetic_protective_exit clamps to current_pos_qty == 5 (never flips to 10 sh).
+    sub._armed_protections_by_entry["NVDA"] = {
+        "cid-stale-a": {
+            "symbol": "NVDA",
+            "entry_client_order_id": "cid-stale-a",
+            "side": required_exit_side,
+            "qty": 10,
+            "stop_price": float(stop_price),
+            "session": "OVERNIGHT",
+            "synthetic_armed": True,
+            "limit_collar_bps": 50.0,
+        },
+        cid_live: {
+            "symbol": "NVDA",
+            "entry_client_order_id": cid_live,
+            "side": required_exit_side,
+            "qty": 5,
+            "stop_price": float(stop_price),
+            "session": "OVERNIGHT",
+            "synthetic_armed": True,
+            "limit_collar_bps": 50.0,
+        },
+    }
+    sub._sync_armed_protection_summary_locked("NVDA")
+    sub._recompute_coverage_locked(now + timedelta(seconds=3))
+    assert sub.enforceable_managed_covered_shares == 5
+    assert sub.unprotected_shares_count == 0
+
+    clamped_exit = sub.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=trigger_mark,
+        session="OVERNIGHT",
+        now_utc=now + timedelta(seconds=3),
+        client_order_id=f"cid-p1g-clamped-exit-{pos_side.lower()}",
+    )
+    assert clamped_exit["admitted"] is True
+    assert clamped_exit["triggered"] is True
+    assert clamped_exit["qty"] == 5
+    assert clamped_exit["side"] == required_exit_side
+    last_order, _last_contract, _last_acct, last_is_exit = transport.submitted[-1]
+    assert last_is_exit is True
+    assert int(last_order.quantity) == 5
+    assert str(last_order.side).rsplit(".", 1)[-1] == broker_exit_side
+
+    # 4. Flat reconcile with no tracked exit order (external flat close) retires stale records and
+    # refuses synthetic exit while flat.
+    rec_ext_flat = sub.reconcile_broker_state(
+        open_orders=[],
+        all_orders=[],
+        executions=[],
+        positions=[],
+        now_utc=now + timedelta(seconds=4),
+    )
+    assert rec_ext_flat["unprotected_shares_count"] == 0
+    assert "NVDA" not in sub._armed_protections
+    assert "NVDA" not in sub._armed_protections_by_entry
