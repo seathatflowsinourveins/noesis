@@ -4666,6 +4666,7 @@ def test_scanner_early_categories_nvda_breakout_leader_pit_weights_and_bundle_10
         json.dumps(
             {
                 "prewall_wall_date": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
                 "calibrated_weights": {
                     "move_weight": 3.5,
                     "rvol_weight": 12.0,
@@ -5156,6 +5157,7 @@ def test_per_symbol_24x5_presets_zero_latency_tv_adoption_and_1000rpm_autorevers
             {
                 "schema_version": "tier0.historical-extreme-mover-calibration.v1",
                 "prewall_wall_date": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
                 "calibrated_weights": {"move_weight": 2.4, "rvol_weight": 11.5},
                 "per_symbol_min_trailing_pct": {"NVDA": 0.0055, "OVERSIZED": 0.09},
             }

@@ -2781,7 +2781,7 @@ def load_historical_edge_bridge(
     parquet_path: Path | None = None,
     calibration_manifest_path: Path | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-    """Read-only PIT-safe (`<= 2026-10-15`) join of persymbol summary & calibration."""
+    """Read-only strict-FIT (`<= 2026-10-01`) calibration and pre-wall summary bridge."""
     eff_pq = parquet_path if parquet_path is not None else DEFAULT_PERSYMBOL_SUMMARY_PARQUET
     eff_cal = (
         calibration_manifest_path
@@ -2796,57 +2796,39 @@ def load_historical_edge_bridge(
     cal_profiles: dict[str, dict[str, Any]] = {}
     cal_loaded = False
     cal_rejected_reason: str | None = None
-    is_prewall_fallback = (
-        eff_cal == DEFAULT_PREWALL_CALIBRATION_MANIFEST
-        or eff_cal.name == DEFAULT_PREWALL_CALIBRATION_MANIFEST.name
-    )
-    enforce_strict_fit = is_prewall_fallback or calibration_manifest_path is None
     if eff_cal.is_file():
         try:
             cal_doc = json.loads(eff_cal.read_text(encoding="utf-8"))
             if isinstance(cal_doc, Mapping):
-                if enforce_strict_fit:
-                    ok_cal, _, reject_reason = _validate_strict_fit_manifest(
-                        cal_doc,
-                        cutoff_fields=_calibration_cutoff_fields(cal_doc),
-                        require_split_bounds=False,
-                    )
-                    if ok_cal:
-                        cal_trails = _extract_symbol_min_trails(cal_doc)
-                        raw_profs = cal_doc.get("per_symbol_indicator_interval_profiles")
-                        if isinstance(raw_profs, Mapping):
-                            cal_profiles = {
-                                str(k).strip().upper(): dict(v)
-                                for k, v in raw_profs.items()
-                                if isinstance(v, Mapping)
-                            }
-                        cal_loaded = True
-                    else:
-                        cal_rejected_reason = reject_reason or "invalid_or_postwall_date:missing"
-                        logging.getLogger(__name__).warning(
-                            "historical_edge_bridge calibration rejected (%s): path=%s",
-                            cal_rejected_reason,
-                            eff_cal,
-                        )
+                ok_cal, _, reject_reason = _validate_strict_fit_manifest(
+                    cal_doc,
+                    cutoff_fields=_calibration_cutoff_fields(cal_doc),
+                    require_split_bounds=False,
+                )
+                if ok_cal:
+                    cal_trails = _extract_symbol_min_trails(cal_doc)
+                    raw_profs = cal_doc.get("per_symbol_indicator_interval_profiles")
+                    if isinstance(raw_profs, Mapping):
+                        cal_profiles = {
+                            str(k).strip().upper(): dict(v)
+                            for k, v in raw_profs.items()
+                            if isinstance(v, Mapping)
+                        }
+                    cal_loaded = True
                 else:
-                    q_marker = _detect_quarantine_marker(cal_doc)
-                    wall_parsed = _parse_strict_iso_date(
-                        cal_doc.get("prewall_cutoff_iso") or cal_doc.get("prewall_wall_date")
+                    cal_rejected_reason = reject_reason or "invalid_or_postwall_date:missing"
+                    logging.getLogger(__name__).warning(
+                        "historical_edge_bridge calibration rejected (%s): path=%s",
+                        cal_rejected_reason,
+                        eff_cal,
                     )
-                    if q_marker is not None:
-                        cal_rejected_reason = f"quarantined_manifest:{q_marker}"
-                    elif wall_parsed is not None and wall_parsed <= PREWALL_PIT_WALL_DATE:
-                        cal_trails = _extract_symbol_min_trails(cal_doc)
-                        raw_profs = cal_doc.get("per_symbol_indicator_interval_profiles")
-                        if isinstance(raw_profs, Mapping):
-                            cal_profiles = {
-                                str(k).strip().upper(): dict(v)
-                                for k, v in raw_profs.items()
-                                if isinstance(v, Mapping)
-                            }
-                        cal_loaded = True
-                    else:
-                        cal_rejected_reason = f"invalid_or_postwall_date:{wall_parsed or 'missing'}"
+            else:
+                cal_rejected_reason = "non_object_manifest"
+                logging.getLogger(__name__).warning(
+                    "historical_edge_bridge calibration rejected (%s): path=%s",
+                    cal_rejected_reason,
+                    eff_cal,
+                )
         except (OSError, ValueError, TypeError):
             cal_loaded = False
             cal_rejected_reason = "unreadable_or_invalid_json"
@@ -2877,7 +2859,10 @@ def load_historical_edge_bridge(
                         min(4.0, max(-4.0, math.log(max(0.05, pf)) * 1.5 + (wr_v - 0.5) * 2.0)),
                         3,
                     )
-                min_trail = cal_trails.get(sym) or _safe_finite(row.get("rth_min_trailing_pct"))
+                if cal_loaded and cal_rejected_reason is None:
+                    min_trail = cal_trails.get(sym) or _safe_finite(row.get("rth_min_trailing_pct"))
+                else:
+                    min_trail = None
                 if min_trail is not None and min_trail > float(rk.MAX_STOP_LOSS_PCT):
                     min_trail = float(rk.MAX_STOP_LOSS_PCT)
                 raw_tc = row.get("sim_trades_count")
@@ -4918,6 +4903,7 @@ def _validate_strict_fit_manifest(
     *,
     cutoff_fields: Sequence[tuple[str, Any]],
     require_split_bounds: bool,
+    require_fit_cutoff_or_floor_provenance: bool = True,
 ) -> tuple[bool, str | None, str | None]:
     """Fail-closed validator for strict FIT <= 2026-10-01 manifests (tuning & calibration)."""
     q_marker = _detect_quarantine_marker(doc)
@@ -4933,6 +4919,7 @@ def _validate_strict_fit_manifest(
         return False, None, "invalid_or_missing_cutoff:missing"
 
     resolved_cutoff: str | None = None
+    has_explicit_fit_cutoff = False
     for name, raw_val in present_cutoffs:
         parsed_c = _parse_strict_iso_date(raw_val)
         if parsed_c is None:
@@ -4941,12 +4928,15 @@ def _validate_strict_fit_manifest(
             return False, parsed_c, f"post_fit_cutoff_or_postwall_date:{name}={parsed_c}"
         if resolved_cutoff is None:
             resolved_cutoff = parsed_c
+        if name == "fit_cutoff_iso" or name.endswith(".fit_cutoff_iso"):
+            has_explicit_fit_cutoff = True
 
     # Inspect all split-bound containers (`prewall_split`, top-level `train_days`/`val_days`,
     # `sessions`, `split_bounds`/`split`, and `provenance.split_config`).
     date_items: list[tuple[str, Any]] = []
     has_train_bound = False
     has_val_bound = False
+    has_floor_provenance_span = False
 
     def _collect_list(field_label: str, raw_seq: Any) -> tuple[bool, str | None]:
         if raw_seq is None:
@@ -4958,6 +4948,53 @@ def _validate_strict_fit_manifest(
         for item in raw_seq:
             date_items.append((field_label, item))
         return True, None
+
+    def _collect_floor_provenance_span(field_label: str, raw_span: Any) -> tuple[bool, str | None]:
+        if raw_span is None:
+            return False, None
+        if isinstance(raw_span, str):
+            parts = _extract_range_dates(raw_span)
+            if len(parts) < 2:
+                return False, f"malformed_split_bound:{field_label}={raw_span!r}"
+            for part in parts:
+                date_items.append((field_label, part))
+            return True, None
+        if isinstance(raw_span, Mapping):
+            span_found = False
+            for rk_name in ("date_span", "floor_date_span", "fit_window", "date_range"):
+                rval = raw_span.get(rk_name)
+                if rval is not None:
+                    parts = _extract_range_dates(rval)
+                    if len(parts) < 2:
+                        return False, f"malformed_split_bound:{field_label}.{rk_name}={rval!r}"
+                    for part in parts:
+                        date_items.append((f"{field_label}.{rk_name}", part))
+                    span_found = True
+            for start_k, end_k in (
+                ("start_date", "end_date"),
+                ("min_trade_date", "max_trade_date"),
+                ("fit_start", "fit_end"),
+                ("min_date", "max_date"),
+            ):
+                s_val = raw_span.get(start_k)
+                e_val = raw_span.get(end_k)
+                if s_val is not None or e_val is not None:
+                    if s_val is None or e_val is None:
+                        return (
+                            False,
+                            f"malformed_split_bound:{field_label}.{start_k}/{end_k}",
+                        )
+                    date_items.append((f"{field_label}.{start_k}", s_val))
+                    date_items.append((f"{field_label}.{end_k}", e_val))
+                    span_found = True
+            for extra_k in ("fit_cutoff_iso", "cutoff_iso"):
+                ev = raw_span.get(extra_k)
+                if ev is not None:
+                    date_items.append((f"{field_label}.{extra_k}", ev))
+            if not span_found:
+                return False, f"malformed_split_bound:{field_label}:missing_span"
+            return True, None
+        return False, f"malformed_split_bound:{field_label}"
 
     split_containers: list[tuple[str, Mapping[str, Any]]] = [("root", doc)]
     for ck in ("prewall_split", "sessions", "split_bounds", "split"):
@@ -5009,14 +5046,61 @@ def _validate_strict_fit_manifest(
                 for part in _extract_range_dates(wval):
                     date_items.append((f"{prefix}.{wk}", part))
 
-    # Inspect embedded calibration rows for leaked holdout/post-wall dates.
+    # Inspect explicit floor provenance date spans (root and nested under `provenance`).
+    prov_obj = doc.get("provenance")
+    floor_span_containers: list[tuple[str, Mapping[str, Any]]] = [("root", doc)]
+    if isinstance(prov_obj, Mapping):
+        floor_span_containers.append(("provenance", prov_obj))
+    for prefix, container in floor_span_containers:
+        for fk in (
+            "floor_provenance",
+            "min_trailing_provenance",
+            "floor_date_span",
+            "min_trailing_date_span",
+        ):
+            if fk in container and container[fk] is not None:
+                ok_fp, err_fp = _collect_floor_provenance_span(f"{prefix}.{fk}", container[fk])
+                if err_fp is not None:
+                    return False, resolved_cutoff, err_fp
+                if ok_fp:
+                    has_floor_provenance_span = True
+
+    # Inspect embedded calibration rows for leaked holdout dates and full row date coverage.
     raw_floor = doc.get("per_symbol_min_trailing_floor")
     if isinstance(raw_floor, Sequence) and not isinstance(raw_floor, (str, bytes)):
+        dated_floor_syms: set[str] = set()
+        all_floor_rows_dated = len(raw_floor) > 0
         for idx, row in enumerate(raw_floor):
-            if isinstance(row, Mapping):
-                row_d = row.get("trade_date") or row.get("date")
-                if row_d is not None:
-                    date_items.append((f"per_symbol_min_trailing_floor[{idx}].trade_date", row_d))
+            if not isinstance(row, Mapping):
+                all_floor_rows_dated = False
+                continue
+            row_d = row.get("trade_date") or row.get("date")
+            row_span = row.get("provenance_date_span") or row.get("date_span")
+            row_has_date = False
+            if row_d is not None:
+                date_items.append((f"per_symbol_min_trailing_floor[{idx}].trade_date", row_d))
+                row_has_date = True
+            if row_span is not None:
+                ok_rs, err_rs = _collect_floor_provenance_span(
+                    f"per_symbol_min_trailing_floor[{idx}].date_span", row_span
+                )
+                if err_rs is not None:
+                    return False, resolved_cutoff, err_rs
+                row_has_date = row_has_date or ok_rs
+            if row_has_date:
+                rsym = str(row.get("symbol") or "").strip().upper()
+                if rsym:
+                    dated_floor_syms.add(rsym)
+            else:
+                all_floor_rows_dated = False
+        if all_floor_rows_dated:
+            pct_map = doc.get("per_symbol_min_trailing_pct")
+            if isinstance(pct_map, Mapping) and pct_map:
+                pct_syms = {str(k).strip().upper() for k in pct_map if str(k).strip()}
+                if pct_syms <= dated_floor_syms:
+                    has_floor_provenance_span = True
+            else:
+                has_floor_provenance_span = True
     ho_metrics = doc.get("holdout_metrics")
     if isinstance(ho_metrics, Mapping):
         ho_cal = ho_metrics.get("calibrated")
@@ -5031,7 +5115,6 @@ def _validate_strict_fit_manifest(
                                 (f"holdout_metrics.calibrated.latency_table[{idx}]", row_d)
                             )
 
-    prov_obj = doc.get("provenance")
     if isinstance(prov_obj, Mapping):
         split_cfg = prov_obj.get("split_config")
         if isinstance(split_cfg, Mapping):
@@ -5065,6 +5148,11 @@ def _validate_strict_fit_manifest(
 
     if require_split_bounds and not (has_train_bound and has_val_bound):
         return False, resolved_cutoff, "missing_split_bounds"
+
+    if require_fit_cutoff_or_floor_provenance and not (
+        has_explicit_fit_cutoff or has_floor_provenance_span
+    ):
+        return False, resolved_cutoff, "missing_fit_cutoff_or_floor_provenance"
 
     return True, resolved_cutoff, None
 

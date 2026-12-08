@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import duckdb
 import polars as pl
 import pytest
 
@@ -18,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts import build_persymbol_e2e_manifest as e2e_manifest  # noqa: E402
 from scripts import nautilus_mcp_server as mcp_srv  # noqa: E402
 from scripts import run_early_mover_compounding as emc  # noqa: E402
 
@@ -48,6 +50,7 @@ def _valid_tuning_payload(
         "paper_only": True,
         "live_execution_enabled": False,
         "prewall_cutoff_iso": cutoff,
+        "fit_cutoff_iso": cutoff,
         "tuning_run_id": "item667-fit-run-1",
         "weights": (
             weights
@@ -118,8 +121,13 @@ def test_tuning_manifest_pass_and_truthful_applied_weight_count(tmp_path: Path) 
         ),
         (
             "cutoff_missing",
-            lambda d: d.pop("prewall_cutoff_iso"),
+            lambda d: (d.pop("prewall_cutoff_iso", None), d.pop("fit_cutoff_iso", None)),
             "invalid_or_missing_cutoff",
+        ),
+        (
+            "fit_cutoff_iso_missing",
+            lambda d: d.pop("fit_cutoff_iso", None),
+            "missing_fit_cutoff_or_floor_provenance",
         ),
         (
             "cutoff_malformed",
@@ -199,6 +207,7 @@ def test_calibration_manifest_fail_closed_on_post_fit_and_holdout_split_bounds(
             {
                 "prewall_wall_date": "2026-10-01",
                 "prewall_cutoff_iso": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
                 "sessions": {
                     "train_start": "2026-09-08",
                     "train_end": "2026-09-25",
@@ -290,6 +299,7 @@ def test_scanner_live_scoring_reports_truthful_applied_weight_count_and_vwap_lab
         json.dumps(
             {
                 "prewall_wall_date": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
                 "calibrated_weights": {
                     "move_weight": 3.1,
                     "rvol_weight": 9.0,
@@ -1039,3 +1049,464 @@ def test_research_calibration_builder_strict_fit_excludes_holdout_and_postwall(
     ho_oct09_bars.write_parquet(bars_root / "2026-10-01" / "part-0.parquet")
     with pytest.raises(disc.PreWallViolationError):
         res.load_prewall_mover_feature_panel(lake_root=lake, max_sessions=10)
+
+
+def test_p1_1_probe_k_rejected_cal_does_not_leak_parquet_trailing_floor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sentinel 680 P1-1 (Probe K): rejected post-FIT cal must not leak parquet trailing floor."""
+    pq_path = tmp_path / "persymbol_unified_summary.parquet"
+    pl.DataFrame(
+        {
+            "symbol": ["NVDA"],
+            "category": ["EP_MOMENTUM_BURST"],
+            "sim_prewall_only": [True],
+            "sim_nautilus_60d_win_rate": [0.64],
+            "sim_nautilus_60d_profit_factor": [2.15],
+            "sim_trades_count": [42],
+            "rth_min_trailing_pct": [0.015],
+        }
+    ).write_parquet(pq_path)
+
+    post_fit_cal = tmp_path / "prewall_early_mover_calibration_manifest.json"
+    post_fit_cal.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.prewall-early-mover-calibration.v1",
+                "prewall_wall_date": "2026-10-15",
+                "prewall_cutoff_iso": "2026-10-15",
+                "fit_cutoff_iso": "2026-10-15",
+                "calibrated_weights": {"move_weight": 3.8},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.015},
+            }
+        ),
+        encoding="utf-8",
+    )
+    missing_primary = tmp_path / "historical_extreme_mover_calibration_manifest.json"
+    monkeypatch.setattr(scanner, "DEFAULT_HISTORICAL_CALIBRATION_MANIFEST", missing_primary)
+    monkeypatch.setattr(scanner, "DEFAULT_PREWALL_CALIBRATION_MANIFEST", post_fit_cal)
+
+    # 1. Direct bridge check (both default fallback path=None and explicit path):
+    for cal_arg in (None, post_fit_cal):
+        by_hist, prov = scanner.load_historical_edge_bridge(
+            parquet_path=pq_path,
+            calibration_manifest_path=cal_arg,
+        )
+        assert prov["calibration_loaded"] is False
+        assert "post_fit_cutoff" in str(prov.get("calibration_rejected_reason"))
+        assert "NVDA" in by_hist
+        assert by_hist["NVDA"]["calibrated_min_trailing_pct"] is None
+
+    # 2. Grand Market Ranking check: lossless_protection.non_noise_min_trail_pct MUST remain at the
+    #    exact uncalibrated baseline (0.0016), NOT shift to 0.015 from parquet!
+    candidate_row = {
+        "symbol": "NVDA",
+        "exchange": "NASDAQ",
+        "side": "BUY",
+        "last_price": 140.0,
+        "daily_change_pct": 6.5,
+        "dollar_vol": 250_000_000.0,
+        "spread_bps": 4.0,
+        "natr_pct": 0.015,
+        "tod_rvol": 3.5,
+        "vol_buildup_ratio": 2.4,
+        "score": 88.0,
+        "mtf_summary": {
+            "mtf_alignment_score": 92.0,
+            "mtf_sync_state": "TREND_BULL_ALIGNED",
+            "intervals_aligned_long": 5,
+            "intervals_aligned_short": 0,
+            "recommended_side": "BUY",
+        },
+    }
+    baseline_ranking = scanner.build_grand_market_ranking(
+        [dict(candidate_row)],
+        historical_edge_by_symbol={},
+        active_session="RTH",
+        macro_regime=1,
+        generated_at_utc="2026-10-16T15:00:00+00:00",
+        top_n=5,
+    )
+    baseline_entries = baseline_ranking["top_candidates"] + baseline_ranking["disarmed_candidates"]
+    baseline_nvda = next(e for e in baseline_entries if e["symbol"] == "NVDA")
+    baseline_trail = baseline_nvda["lossless_protection"]["non_noise_min_trail_pct"]
+    assert baseline_trail < 0.015
+
+    by_hist_rejected, prov_rejected = scanner.load_historical_edge_bridge(
+        parquet_path=pq_path,
+        calibration_manifest_path=post_fit_cal,
+    )
+    assert prov_rejected["calibration_loaded"] is False
+    probe_k_ranking = scanner.build_grand_market_ranking(
+        [dict(candidate_row)],
+        historical_edge_by_symbol=by_hist_rejected,
+        active_session="RTH",
+        macro_regime=1,
+        generated_at_utc="2026-10-16T15:00:00+00:00",
+        top_n=5,
+    )
+    probe_k_entries = probe_k_ranking["top_candidates"] + probe_k_ranking["disarmed_candidates"]
+    probe_k_nvda = next(e for e in probe_k_entries if e["symbol"] == "NVDA")
+    assert probe_k_nvda["lossless_protection"]["non_noise_min_trail_pct"] == pytest.approx(
+        baseline_trail
+    )
+    assert probe_k_nvda["lossless_protection"]["non_noise_min_trail_pct"] != pytest.approx(0.015)
+
+    # 3. End-to-end ExtremeMoverScanner.scan() with parquet + rejected calibration on disk:
+    now_utc = datetime(2026, 11, 23, 14, 30, tzinfo=UTC)
+    start_ts = now_utc - timedelta(minutes=20)
+    bars_nvda = [
+        _make_bar(
+            start_ts + timedelta(minutes=i),
+            120.0 + i * 0.25,
+            120.4 + i * 0.25,
+            119.8 + i * 0.25,
+            120.2 + i * 0.25,
+            300_000.0 + i * 25_000.0,
+        )
+        for i in range(20)
+    ]
+    snaps = {
+        "NVDA": SimpleNamespace(
+            latest_trade=SimpleNamespace(price=125.0, size=200, timestamp=now_utc),
+            latest_quote=SimpleNamespace(bid_price=124.95, ask_price=125.05),
+            minute_bar=bars_nvda[-1],
+            daily_bar=SimpleNamespace(open=120.0, close=125.0, volume=18_000_000, vwap=122.75),
+            previous_daily_bar=SimpleNamespace(close=118.0, volume=8_000_000),
+        )
+    }
+
+    class _Screener:
+        def get_most_actives(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(
+                most_actives=[
+                    SimpleNamespace(
+                        symbol="NVDA", price=125.0, volume=18_000_000, percent_change=5.93
+                    )
+                ]
+            )
+
+        def get_market_movers(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(gainers=[], losers=[])
+
+    class _Data:
+        def get_stock_snapshot(self, _req: Any) -> dict[str, Any]:
+            return snaps
+
+        def get_stock_bars(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(data={"NVDA": bars_nvda})
+
+        def get_stock_trades(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(data={})
+
+    class _Trading:
+        def get_asset(self, sym: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                symbol=sym,
+                tradable=True,
+                status="active",
+                asset_class="us_equity",
+                shortable=True,
+                easy_to_borrow=True,
+                exchange=SimpleNamespace(value="NASDAQ"),
+            )
+
+        def get_all_assets(self, _req: Any) -> list[SimpleNamespace]:
+            return [self.get_asset("NVDA")]
+
+    doc_clean = scanner.ExtremeMoverScanner(
+        screener_client=_Screener(),
+        data_client=_Data(),
+        trading_client=_Trading(),
+        calibration_manifest_path=tmp_path / "absent_cal.json",
+        persymbol_summary_parquet_path=tmp_path / "absent_summary.parquet",
+        tuning_manifest_path=tmp_path / "absent_tuning.json",
+        pin_symbols=("NVDA",),
+        universe_cache_path=tmp_path / "u_clean.json",
+    ).scan(top_k=5, now_utc=now_utc)
+    clean_gmr = doc_clean["grand_market_ranking"]
+    clean_nvda = next(
+        e
+        for e in clean_gmr["top_candidates"] + clean_gmr["disarmed_candidates"]
+        if e["symbol"] == "NVDA"
+    )
+    clean_scan_trail = clean_nvda["lossless_protection"]["non_noise_min_trail_pct"]
+
+    doc_probe_k = scanner.ExtremeMoverScanner(
+        screener_client=_Screener(),
+        data_client=_Data(),
+        trading_client=_Trading(),
+        calibration_manifest_path=post_fit_cal,
+        persymbol_summary_parquet_path=pq_path,
+        tuning_manifest_path=tmp_path / "absent_tuning.json",
+        pin_symbols=("NVDA",),
+        universe_cache_path=tmp_path / "u_probek.json",
+    ).scan(top_k=5, now_utc=now_utc)
+    assert doc_probe_k["early_weights_calibration"]["manifest_loaded"] is False
+    assert doc_probe_k["historical_manifest_provenance"]["calibration_loaded"] is False
+    pk_gmr = doc_probe_k["grand_market_ranking"]
+    pk_nvda = next(
+        e for e in pk_gmr["top_candidates"] + pk_gmr["disarmed_candidates"] if e["symbol"] == "NVDA"
+    )
+    assert pk_nvda["lossless_protection"]["non_noise_min_trail_pct"] == pytest.approx(
+        clean_scan_trail
+    )
+    assert pk_nvda["lossless_protection"]["non_noise_min_trail_pct"] != pytest.approx(0.015)
+
+
+def test_p1_1_build_persymbol_e2e_manifest_fit_gates_calibration_and_sim_prewall_only(
+    tmp_path: Path,
+) -> None:
+    """build_persymbol_e2e_manifest refuses post-FIT cal and never hard-codes sim_prewall_only."""
+    # Case A: Post-FIT JSON (prewall_wall_date=2026-10-15) -> rejected & sim_prewall_only=False.
+    root_bad_json = tmp_path / "bad_json_root"
+    m_bad = root_bad_json / "manifests"
+    m_bad.mkdir(parents=True)
+    (m_bad / "historical_extreme_mover_calibration_manifest.json").write_text(
+        json.dumps(
+            {
+                "prewall_wall_date": "2026-10-15",
+                "fit_cutoff_iso": "2026-10-15",
+                "per_symbol_min_trailing_floor": [
+                    {
+                        "symbol": "NVDA",
+                        "category": "EP_MOMENTUM_BURST",
+                        "natr_pct": 0.015,
+                        "rth_min_trailing_pct": 0.015,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (m_bad / "nautilus_full_prewall_catalog_manifest.json").write_text(
+        json.dumps({"symbols": ["NVDA"]}), encoding="utf-8"
+    )
+    doc_bad = e2e_manifest.build_persymbol_e2e_manifest(data_root=root_bad_json)
+    assert doc_bad["calibration_fit_valid"] is False
+    assert "post_fit_cutoff" in str(doc_bad.get("calibration_fit_rejected_reason"))
+    sdf_bad = pl.read_parquet(m_bad / "persymbol_unified_summary.parquet")
+    nvda_bad = next(r for r in sdf_bad.to_dicts() if r["symbol"] == "NVDA")
+    assert nvda_bad["rth_min_trailing_pct"] is None
+    assert nvda_bad["in_calibrated_27"] is False
+    assert nvda_bad["sim_prewall_only"] is False
+
+    # Case B: Post-FIT DuckDB (calibration_runs.prewall_wall_date='2026-10-15') -> rejected.
+    root_bad_db = tmp_path / "bad_db_root"
+    m_db = root_bad_db / "manifests"
+    m_db.mkdir(parents=True)
+    with duckdb.connect(str(m_db / "historical_extreme_mover_calibration.duckdb")) as con:
+        con.execute(
+            """
+            CREATE TABLE calibration_runs (
+                prewall_wall_date VARCHAR, snapshot_seq BIGINT
+            )
+            """
+        )
+        con.execute("INSERT INTO calibration_runs VALUES ('2026-10-15', 1)")
+        con.execute(
+            """
+            CREATE TABLE per_symbol_min_trailing (
+                symbol VARCHAR, category VARCHAR, archetype VARCHAR, preferred_side VARCHAR,
+                natr_pct DOUBLE, rth_min_trailing_pct DOUBLE, premarket_min_trailing_pct DOUBLE,
+                afterhours_min_trailing_pct DOUBLE, overnight_min_trailing_pct DOUBLE
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO per_symbol_min_trailing "
+            "VALUES ('NVDA', 'A', 'B', 'LONG', 0.015, 0.015, 0.015, 0.015, 0.015)"
+        )
+    (m_db / "nautilus_full_prewall_catalog_manifest.json").write_text(
+        json.dumps({"symbols": ["NVDA"]}), encoding="utf-8"
+    )
+    doc_db_bad = e2e_manifest.build_persymbol_e2e_manifest(data_root=root_bad_db)
+    assert doc_db_bad["calibration_fit_valid"] is False
+    sdf_db_bad = pl.read_parquet(m_db / "persymbol_unified_summary.parquet")
+    nvda_db_bad = next(r for r in sdf_db_bad.to_dicts() if r["symbol"] == "NVDA")
+    assert nvda_db_bad["rth_min_trailing_pct"] is None
+    assert nvda_db_bad["sim_prewall_only"] is False
+
+    # Case C: Passing strict-FIT control (fit_cutoff_iso='2026-10-01') -> accepted.
+    root_ok = tmp_path / "ok_fit_root"
+    m_ok = root_ok / "manifests"
+    m_ok.mkdir(parents=True)
+    (m_ok / "historical_extreme_mover_calibration_manifest.json").write_text(
+        json.dumps(
+            {
+                "prewall_wall_date": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
+                "per_symbol_min_trailing_floor": [
+                    {
+                        "symbol": "NVDA",
+                        "category": "EP_MOMENTUM_BURST",
+                        "natr_pct": 0.012,
+                        "rth_min_trailing_pct": 0.0042,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    doc_ok = e2e_manifest.build_persymbol_e2e_manifest(data_root=root_ok)
+    assert doc_ok["calibration_fit_valid"] is True
+    sdf_ok = pl.read_parquet(m_ok / "persymbol_unified_summary.parquet")
+    nvda_ok = next(r for r in sdf_ok.to_dicts() if r["symbol"] == "NVDA")
+    assert nvda_ok["rth_min_trailing_pct"] == pytest.approx(0.0042)
+    assert nvda_ok["in_calibrated_27"] is True
+    assert nvda_ok["sim_prewall_only"] is True
+
+
+def test_p2_1_explicit_non_default_post_fit_path_refused_identically(tmp_path: Path) -> None:
+    """Sentinel 680 P2-1: explicit non-default post-FIT path is refused for weights & floors."""
+    explicit_cal = tmp_path / "custom_explicit_postfit_cal.json"
+    explicit_cal.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.historical-extreme-mover-calibration.v1",
+                "prewall_wall_date": "2026-10-15",
+                "prewall_cutoff_iso": "2026-10-15",
+                "fit_cutoff_iso": "2026-10-15",
+                "calibrated_weights": {"move_weight": 4.2, "rvol_weight": 12.5},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.015},
+            }
+        ),
+        encoding="utf-8",
+    )
+    pq_path = tmp_path / "persymbol_unified_summary.parquet"
+    pl.DataFrame(
+        {
+            "symbol": ["NVDA"],
+            "sim_prewall_only": [True],
+            "sim_nautilus_60d_win_rate": [0.62],
+            "sim_nautilus_60d_profit_factor": [1.9],
+            "rth_min_trailing_pct": [0.015],
+        }
+    ).write_parquet(pq_path)
+
+    w_cal, trails_cal, meta_cal = scanner.load_extreme_mover_calibration(explicit_cal)
+    assert meta_cal["manifest_loaded"] is False
+    assert meta_cal["applied_weight_count"] == 0
+    assert w_cal == scanner.DEFAULT_EARLY_MOVER_WEIGHTS
+    assert trails_cal == {}
+    assert "post_fit_cutoff" in str(meta_cal.get("rejected_reason"))
+
+    by_hist, prov = scanner.load_historical_edge_bridge(
+        parquet_path=pq_path,
+        calibration_manifest_path=explicit_cal,
+    )
+    assert prov["calibration_loaded"] is False
+    assert "post_fit_cutoff" in str(prov.get("calibration_rejected_reason"))
+    assert by_hist["NVDA"]["calibrated_min_trailing_pct"] is None
+
+
+def test_p2_2_missing_fit_cutoff_iso_fails_closed_unless_explicit_floor_provenance(
+    tmp_path: Path,
+) -> None:
+    """Sentinel 680 P2-2: legacy pre-292 artifacts without fit_cutoff_iso fail closed."""
+    # Legacy pre-292 artifact generated under lowered TIER0_PREWALL_CUTOFF=2026-10-01:
+    # has prewall_wall_date/prewall_cutoff_iso/sessions <= 2026-10-01, but NO fit_cutoff_iso
+    # and NO explicit floor provenance date span -> MUST fail closed everywhere!
+    legacy_cal = tmp_path / "legacy_pre292_cal.json"
+    legacy_cal.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.historical-extreme-mover-calibration.v1",
+                "prewall_wall_date": "2026-10-01",
+                "prewall_cutoff_iso": "2026-10-01",
+                "sessions": {
+                    "train_start": "2026-09-08",
+                    "train_end": "2026-09-25",
+                    "holdout_start": "2026-09-28",
+                    "holdout_end": "2026-10-01",
+                },
+                "calibrated_weights": {"move_weight": 3.8, "rvol_weight": 11.2},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.015},
+                "per_symbol_min_trailing_floor": [
+                    {"symbol": "NVDA", "rth_min_trailing_pct": 0.015}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    w_leg, tr_leg, meta_leg = scanner.load_extreme_mover_calibration(legacy_cal)
+    assert meta_leg["manifest_loaded"] is False
+    assert w_leg == scanner.DEFAULT_EARLY_MOVER_WEIGHTS
+    assert tr_leg == {}
+    assert meta_leg.get("rejected_reason") == "missing_fit_cutoff_or_floor_provenance"
+
+    _, prov_leg = scanner.load_historical_edge_bridge(
+        parquet_path=tmp_path / "missing.parquet",
+        calibration_manifest_path=legacy_cal,
+    )
+    assert prov_leg["calibration_loaded"] is False
+    assert prov_leg.get("calibration_rejected_reason") == "missing_fit_cutoff_or_floor_provenance"
+
+    # Also verify build_persymbol_e2e_manifest refuses the legacy artifact fail-closed.
+    legacy_root = tmp_path / "legacy_root"
+    (legacy_root / "manifests").mkdir(parents=True)
+    (legacy_root / "manifests" / "historical_extreme_mover_calibration_manifest.json").write_text(
+        legacy_cal.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    doc_leg = e2e_manifest.build_persymbol_e2e_manifest(data_root=legacy_root)
+    assert doc_leg["calibration_fit_valid"] is False
+    assert (
+        doc_leg.get("calibration_fit_rejected_reason") == "missing_fit_cutoff_or_floor_provenance"
+    )
+
+    # Passing control 1: explicit floor_provenance date span <= 2026-10-01 without fit_cutoff_iso.
+    span_ok_cal = tmp_path / "span_ok_cal.json"
+    span_ok_cal.write_text(
+        json.dumps(
+            {
+                "prewall_wall_date": "2026-10-01",
+                "floor_provenance": {"start_date": "2026-09-08", "end_date": "2026-10-01"},
+                "calibrated_weights": {"move_weight": 3.2},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.0045},
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, tr_span, meta_span = scanner.load_extreme_mover_calibration(span_ok_cal)
+    assert meta_span["manifest_loaded"] is True
+    assert tr_span == {"NVDA": 0.0045}
+
+    # Passing control 2: every floor row carries valid trade_date <= 2026-10-01 for all symbols.
+    dated_rows_cal = tmp_path / "dated_rows_cal.json"
+    dated_rows_cal.write_text(
+        json.dumps(
+            {
+                "prewall_wall_date": "2026-10-01",
+                "calibrated_weights": {"move_weight": 3.2},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.0045},
+                "per_symbol_min_trailing_floor": [
+                    {"symbol": "NVDA", "trade_date": "2026-10-01", "rth_min_trailing_pct": 0.0045}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, tr_dated, meta_dated = scanner.load_extreme_mover_calibration(dated_rows_cal)
+    assert meta_dated["manifest_loaded"] is True
+    assert tr_dated == {"NVDA": 0.0045}
+
+    # Negative control: floor_provenance date span leaking into Oct 2-15 holdout fails closed.
+    span_leak_cal = tmp_path / "span_leak_cal.json"
+    span_leak_cal.write_text(
+        json.dumps(
+            {
+                "prewall_wall_date": "2026-10-01",
+                "floor_provenance": {"start_date": "2026-09-08", "end_date": "2026-10-15"},
+                "calibrated_weights": {"move_weight": 3.2},
+                "per_symbol_min_trailing_pct": {"NVDA": 0.015},
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, tr_leak, meta_leak = scanner.load_extreme_mover_calibration(span_leak_cal)
+    assert meta_leak["manifest_loaded"] is False
+    assert tr_leak == {}
+    assert "split_bound_exceeds_fit_cutoff" in str(meta_leak.get("rejected_reason"))

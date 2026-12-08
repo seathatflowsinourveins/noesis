@@ -289,6 +289,7 @@ def test_scanner_loads_tuned_weights_fallback_and_emits_categories_and_alignment
                 "paper_only": True,
                 "live_execution_enabled": False,
                 "prewall_cutoff_iso": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
                 "tuning_run_id": "mlflow-run-test-42",
                 "prewall_split": {
                     "train_days": ["2026-09-24", "2026-09-25", "2026-09-28"],

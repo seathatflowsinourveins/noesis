@@ -389,6 +389,7 @@ def test_optuna_prewall_calibration_nautilus_v2_replay_and_duckdb(tmp_path: Path
         json.dumps(
             {
                 "prewall_wall_date": disc.FIT_END_ISO,
+                "fit_cutoff_iso": disc.FIT_END_ISO,
                 "calibrated_weights": cal["calibrated_weights"],
                 "per_symbol_min_trailing_pct": {
                     row["symbol"]: row["rth_min_trailing_pct"] for row in mt_table
@@ -1131,7 +1132,13 @@ def test_truncation_16_4096_12288_checksum_and_last_byte_warn_fallback(
                 db.execute("SELECT category FROM per_symbol_min_trailing").fetchall()
     monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
     (manifests / "historical_extreme_mover_calibration_manifest.json").write_text(
-        json.dumps({"per_symbol_min_trailing_floor": [{"symbol": "NVDA", "natr_pct": 1.5}]}),
+        json.dumps(
+            {
+                "prewall_wall_date": disc.FIT_END_ISO,
+                "fit_cutoff_iso": disc.FIT_END_ISO,
+                "per_symbol_min_trailing_floor": [{"symbol": "NVDA", "natr_pct": 1.5}],
+            }
+        ),
         encoding="utf-8",
     )
     assert e2e.load_per_symbol_trailing_and_catalog(tmp_path)["NVDA"]["natr_pct"] == 1.5
