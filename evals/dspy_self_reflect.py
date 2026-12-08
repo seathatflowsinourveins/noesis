@@ -2,25 +2,32 @@
 
 from __future__ import annotations
 
-import dataclasses
 import http.client
 import json
 import os
 import re
 import urllib.parse
 from datetime import UTC, datetime
+from decimal import Decimal
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from typing import Any, Literal
-from weakref import WeakKeyDictionary
 
 import dspy
-from dspy._vendor.lm15.transports import StdlibAsyncTransport, StdlibTransport
 from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
 
-DEFAULT_OMNIROUTE_MODEL = "openai/auto/best-coding"
-DEFAULT_OMNIROUTE_API_BASE = "http://127.0.0.1:20128/v1"
+from evals.decimal_meter import _validate_required_daily_budget_usd
+from evals.pit_seal import assert_no_sealed_holdout_evidence
+from evals.prompt_cache_bank import (
+    DEFAULT_ANTHROPIC_API_BASE,
+    DEFAULT_OPENAI_API_BASE,
+    validate_provider_endpoint_url,
+)
+
+DEFAULT_DIRECT_MODEL = "anthropic/claude-opus-5-5"
+DEFAULT_DIRECT_API_BASE = DEFAULT_ANTHROPIC_API_BASE
+DEFAULT_DAILY_BUDGET_USD = Decimal("2.50")
 
 
 def configure_safe_dspy_cache() -> dict[str, bool]:
@@ -158,409 +165,55 @@ class Tier0SelfReflectionProgram(dspy.Module):
         )
 
 
-_DSPY_LM_CACHE_REGISTRY: WeakKeyDictionary[dspy.LM, dict[str, Any]] = WeakKeyDictionary()
+_ANTHROPIC_DEPRECATED_TEMPERATURE_RE = re.compile(r"^claude-[a-z]+-5(?:[.-]\d+)?(?:-.*)?$")
 
 
-class _BypassAdapterRequestProxy:
-    """Thin delegating view that hides `_build_adapter_request` to prevent infinite recursion
-    when `_CachedPrefixDSPyLM` delegates to `dspy.clients.requests.build_request`."""
-
-    __slots__ = ("_target",)
-
-    def __init__(self, target: dspy.LM) -> None:
-        self._target = target
-
-    def __getattr__(self, name: str) -> Any:
-        if name == "_build_adapter_request":
-            return None
-        return getattr(self._target, name)
-
-
-_GATEWAY_ALLOWED_LM15_PROVIDERS: frozenset[str] = frozenset({"openai", "openai-chat", "anthropic"})
-
-
-def _verify_gateway_request_destination(
-    url: str,
-    *,
-    expected_origin: tuple[str, str, int],
-) -> None:
-    """Fail closed if a transport request targets anything other than the bound loopback gateway."""
-    from evals.prompt_cache_bank import EndpointAllowlistError, validate_provider_endpoint_url
-
-    target = validate_provider_endpoint_url(url, provider="omniroute")
-    actual_origin = (target.scheme, target.hostname, target.port)
-    if actual_origin != expected_origin:
-        raise EndpointAllowlistError(
-            "Endpoint rejected [ERR_GATEWAY_ORIGIN_MISMATCH]: "
-            f"request authority={target.scheme}://{target.hostname}:{target.port} "
-            f"does not match bound gateway "
-            f"{expected_origin[0]}://{expected_origin[1]}:{expected_origin[2]}"
-        )
-
-
-def _supports_openai_explicit_cache_breakpoint(model: str) -> bool:
-    """Return True iff the OpenAI model supports explicit prompt_cache_breakpoint (GPT-5.6+)."""
-    from dspy._vendor.lm15.providers.openai import openai_model_has_cache_options
-
+def _resolve_direct_provider(model: str) -> Literal["anthropic", "openai"]:
     norm = model.strip().lower()
-    if "/" in norm:
-        norm = norm.split("/", 1)[1]
-    if ":" in norm:
-        norm = norm.split(":", 1)[1]
-    return bool(openai_model_has_cache_options(norm))
+    if norm.startswith("anthropic/") or "claude" in norm:
+        return "anthropic"
+    return "openai"
 
 
-class _StickySessionSyncTransport(StdlibTransport):
-    """Native DSPy 3.5.0 lm15 sync transport verifying destination origin BEFORE attaching
-    an optional sticky `X-Session-Id` header without LiteLLM compatibility-engine fallback."""
-
-    def __init__(
-        self,
-        *,
-        expected_origin: tuple[str, str, int],
-        session_id: str | None = None,
-        **kwargs: Any,
-    ) -> None:
-        self._expected_origin = expected_origin
-        self._session_id = session_id
-        super().__init__(**kwargs)
-
-    def stream(self, request: Any) -> Any:
-        _verify_gateway_request_destination(request.url, expected_origin=self._expected_origin)
-        if self._session_id is not None:
-            merged_headers = [(k, v) for k, v in request.headers if k.lower() != "x-session-id"]
-            merged_headers.append(("X-Session-Id", self._session_id))
-            request = dataclasses.replace(request, headers=merged_headers)
-        return super().stream(request)
-
-    def copy(self) -> _StickySessionSyncTransport:
-        return type(self)(
-            expected_origin=self._expected_origin,
-            session_id=self._session_id,
-            connect_timeout=self._connect_timeout,
-            read_timeout=self._read_timeout,
-            write_timeout=self._write_timeout,
-            pool_timeout=self._pool_timeout,
-            max_connections=self._max_connections,
-            verify=self._verify,
-            ca_bundle=self._ca_bundle,
-            user_agent=self._user_agent,
-            proxy=self._proxy,
-            trust_env=self._trust_env,
-        )
+def _is_temperature_deprecated_anthropic_model(model: str) -> bool:
+    """Anthropic Claude 5.x models (e.g. claude-opus-5-5, claude-sonnet-5-5) reject temperature."""
+    model_family = model.split("/")[-1].strip().lower()
+    return _ANTHROPIC_DEPRECATED_TEMPERATURE_RE.match(model_family) is not None
 
 
-class _StickySessionAsyncTransport(StdlibAsyncTransport):
-    """Native DSPy 3.5.0 lm15 async transport verifying destination origin BEFORE attaching
-    an optional sticky `X-Session-Id` header without LiteLLM compatibility-engine fallback."""
-
-    def __init__(
-        self,
-        *,
-        expected_origin: tuple[str, str, int],
-        session_id: str | None = None,
-        **kwargs: Any,
-    ) -> None:
-        self._expected_origin = expected_origin
-        self._session_id = session_id
-        super().__init__(**kwargs)
-
-    def stream(self, request: Any) -> Any:
-        _verify_gateway_request_destination(request.url, expected_origin=self._expected_origin)
-        if self._session_id is not None:
-            merged_headers = [(k, v) for k, v in request.headers if k.lower() != "x-session-id"]
-            merged_headers.append(("X-Session-Id", self._session_id))
-            request = dataclasses.replace(request, headers=merged_headers)
-        return super().stream(request)
-
-    def copy(self) -> _StickySessionAsyncTransport:
-        return type(self)(
-            expected_origin=self._expected_origin,
-            session_id=self._session_id,
-            connect_timeout=self._connect_timeout,
-            read_timeout=self._read_timeout,
-            write_timeout=self._write_timeout,
-            pool_timeout=self._pool_timeout,
-            max_connections=self._max_connections,
-            verify=self._verify,
-            ca_bundle=self._ca_bundle,
-            user_agent=self._user_agent,
-            proxy=self._proxy,
-            trust_env=self._trust_env,
-        )
-
-
-class _CachedPrefixDSPyLM(dspy.LM):
-    """dspy.LM subclass that injects a validated cached static system prefix and provider-native
-    `dspy.lm15.CacheConfig` directly into DSPy 3.5.0's `build_request` path while preserving
-    caller system instructions (both str and structured part tuples) and sticky `X-Session-Id`
-    routing."""
-
-    def __init__(
-        self,
-        *args: Any,
-        _cached_system_prefix: str | None = None,
-        _prefix_bundle: Any = None,
-        _sticky_session_id: str | None = None,
-        **kwargs: Any,
-    ) -> None:
-        self._cached_system_prefix = _cached_system_prefix
-        self._prefix_bundle = _prefix_bundle
-        self._sticky_session_id = _sticky_session_id
-        super().__init__(*args, **kwargs)
-
-    def _build_adapter_request(
-        self,
-        prompt: Any,
-        options: dict[str, Any] | None = None,
-    ) -> Any:
-        from dspy.adapters import Prompt
-        from dspy.clients.requests import build_request
-        from dspy.lm15 import Message, TextPart
-
-        merged_prompt: Any = prompt
-        if self._cached_system_prefix:
-            prefix = self._cached_system_prefix
-            if isinstance(prompt, str):
-                merged_prompt = Prompt(system=prefix, messages=(Message.user(prompt),))
-            else:
-                caller_sys = getattr(prompt, "system", None)
-                merged_sys: str | tuple[Any, ...]
-                if isinstance(caller_sys, tuple):
-                    if not caller_sys:
-                        merged_sys = (TextPart(text=prefix),)
-                    elif isinstance(caller_sys[0], TextPart) and (
-                        caller_sys[0].text == prefix
-                        or caller_sys[0].text.startswith(f"{prefix}\n\n")
-                    ):
-                        merged_sys = caller_sys
-                    else:
-                        merged_sys = (TextPart(text=prefix), *caller_sys)
-                elif not caller_sys or not str(caller_sys).strip():
-                    merged_sys = prefix
-                elif caller_sys == prefix or str(caller_sys).startswith(f"{prefix}\n\n"):
-                    merged_sys = str(caller_sys)
-                else:
-                    merged_sys = f"{prefix}\n\n{caller_sys}"
-                merged_prompt = Prompt(system=merged_sys, messages=tuple(prompt.messages))
-        return build_request(_BypassAdapterRequestProxy(self), merged_prompt, options)
-
-
-def _is_anthropic_dspy_model(model: str) -> bool:
-    norm = model.strip().lower()
-    return norm.startswith("anthropic/") or "claude" in norm
-
-
-def build_omniroute_dspy_lm(
-    model: str = DEFAULT_OMNIROUTE_MODEL,
-    api_base: str = DEFAULT_OMNIROUTE_API_BASE,
+def build_direct_dspy_lm(
+    model: str = DEFAULT_DIRECT_MODEL,
+    api_base: str | None = None,
     api_key: str | None = None,
     *,
-    cached_system_prefix: str | None = None,
-    session_id: str | None = None,
-    cache_ttl: Literal["1h", "5m"] = "1h",
-    enforce_min_cache_tokens: bool = False,
+    daily_budget_usd: Decimal | None = DEFAULT_DAILY_BUDGET_USD,
 ) -> dspy.LM:
-    """Construct a DSPy LM routed strictly through a validated local loopback gateway
-    (OmniRoute :20128 or optional Bifrost :20129; Optuna's :8080 is rejected fail-closed).
-
-    Binds gateway credentials strictly to the validated gateway identity, restricts routing in
-    both sync and async LM15 engines exclusively to gateway-bound providers, verifies request
-    destination origin in both transports before attaching sticky `X-Session-Id`, normalizes `/v1`
-    once per protocol, and gates OpenAI explicit `prompt_cache_breakpoint` strictly on GPT-5.6+.
-    """
-    from dspy.clients.engines.lm15_engine import AsyncLM15Engine, LM15Engine
+    """Construct a direct-SDK DSPy LM (Anthropic/OpenAI HTTPS allowlist, zero OmniRoute)."""
     from dspy.clients.lm import _is_openai_reasoning_model
-    from dspy.lm15 import CacheConfig, RouterConfig
-
-    from evals.prompt_cache_bank import (
-        EndpointAllowlistError,
-        _resolve_provider_api_key,
-        build_cached_prefix_blocks,
-        supports_openai_24h_retention,
-        validate_provider_endpoint_url,
-    )
 
     configure_safe_dspy_cache()
+    _validate_required_daily_budget_usd(daily_budget_usd)
 
-    # Validate loopback gateway endpoint FIRST (both cached/sticky and uncached paths).
-    endpoint = validate_provider_endpoint_url(api_base, provider="omniroute")
-    validated_v1_base = endpoint.v1_base_url
-    expected_origin = (endpoint.scheme, endpoint.hostname, endpoint.port)
-
-    # Resolve credentials strictly against the validated gateway identity (never cross-bind).
-    # Keeps the existing DSPy :20128 selection (OMNIROUTE_API_KEY -> OPENAI_API_KEY -> "omniroute")
-    # unchanged whether or not BIFROST_API_KEY is set; BIFROST_API_KEY only reaches :20129.
-    resolved_auth = _resolve_provider_api_key(
-        explicit_key=api_key,
-        env_var="OPENAI_API_KEY",
-        is_omniroute_loopback=endpoint.is_omniroute_loopback,
-        gateway_kind=endpoint.gateway_kind,
+    provider = _resolve_direct_provider(model)
+    resolved_base = (
+        api_base
+        if api_base is not None
+        else (DEFAULT_ANTHROPIC_API_BASE if provider == "anthropic" else DEFAULT_OPENAI_API_BASE)
     )
-
-    prefix_bundle: Any = None
-    resolved_session_id: str | None = None
-    prompt_cache_cfg: CacheConfig | None = None
-
-    if session_id is not None:
-        cleaned_sid = session_id.strip()
-        if not cleaned_sid or any(ch in cleaned_sid for ch in ("\r", "\n")):
-            raise ValueError(f"Invalid X-Session-Id value: {session_id!r}")
-        resolved_session_id = cleaned_sid
-
-    if cached_system_prefix is not None:
-        prefix_bundle = build_cached_prefix_blocks(
-            model=model,
-            system_blocks=[cached_system_prefix],
-            ttl=cache_ttl,
-            enforce_min_tokens=enforce_min_cache_tokens,
-            session_namespace="tier0-dspy",
-        )
-        if resolved_session_id is None:
-            resolved_session_id = prefix_bundle.sticky_session_id
-
-        if _is_anthropic_dspy_model(model):
-            prompt_cache_cfg = CacheConfig(
-                mode="auto",
-                prefix="stable",
-                retention="long" if cache_ttl == "1h" else None,
-            )
-        else:
-            oai_cache_key = f"tier0-oai-{prefix_bundle.prefix_sha256[:32]}"
-            # OpenAI 3.61.0 + lm15 compat: explicit prompt_cache_breakpoint is GPT-5.6+ only.
-            # Earlier models (e.g., gpt-5-mini) use automatic prefix caching with key + retention.
-            use_explicit_bp = _supports_openai_explicit_cache_breakpoint(model)
-            prompt_cache_cfg = CacheConfig(
-                mode="auto",
-                prefix="stable" if use_explicit_bp else None,
-                key=oai_cache_key,
-                retention="long" if supports_openai_24h_retention(model) else None,
-            )
-
-    resolved_temp: float | None = None if _is_openai_reasoning_model(model) else 0.1
-
-    class _GatewayBoundLM15Engine(LM15Engine):
-        def resolve(self, model: str) -> Any:
-            resolution = super().resolve(model)
-            configured_urls = self.config.base_urls or {}
-            if (
-                resolution.provider not in _GATEWAY_ALLOWED_LM15_PROVIDERS
-                or resolution.provider not in configured_urls
-            ):
-                raise EndpointAllowlistError(
-                    "Endpoint rejected [ERR_UNBOUND_GATEWAY_PROVIDER]: "
-                    f"model {model!r} resolved to provider {resolution.provider!r} "
-                    "which is not bound to the validated loopback gateway"
-                )
-            return resolution
-
-    class _GatewayBoundAsyncLM15Engine(AsyncLM15Engine):
-        def resolve(self, model: str) -> Any:
-            resolution = super().resolve(model)
-            configured_urls = self.config.base_urls or {}
-            if (
-                resolution.provider not in _GATEWAY_ALLOWED_LM15_PROVIDERS
-                or resolution.provider not in configured_urls
-            ):
-                raise EndpointAllowlistError(
-                    "Endpoint rejected [ERR_UNBOUND_GATEWAY_PROVIDER]: "
-                    f"model {model!r} resolved to provider {resolution.provider!r} "
-                    "which is not bound to the validated loopback gateway"
-                )
-            return resolution
-
-    api_keys_map = {
-        "openai": resolved_auth,
-        "openai-chat": resolved_auth,
-        "anthropic": resolved_auth,
+    endpoint = validate_provider_endpoint_url(resolved_base, provider=provider)
+    omit_temperature = _is_openai_reasoning_model(model) or (
+        _is_temperature_deprecated_anthropic_model(model)
+    )
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "api_base": endpoint.v1_base_url if provider == "openai" else endpoint.base_url,
+        "num_retries": 0,
     }
-    base_urls_map = {
-        "openai": validated_v1_base,
-        "openai-chat": validated_v1_base,
-        "anthropic": validated_v1_base,
-    }
-    sync_engine = _GatewayBoundLM15Engine(
-        RouterConfig(
-            api_keys=api_keys_map,
-            base_urls=base_urls_map,
-            env={},
-            transport=_StickySessionSyncTransport(
-                expected_origin=expected_origin,
-                session_id=resolved_session_id,
-                trust_env=False,
-            ),
-        ),
-        model_type="auto",
-    )
-    async_engine = _GatewayBoundAsyncLM15Engine(
-        RouterConfig(
-            api_keys=api_keys_map,
-            base_urls=base_urls_map,
-            env={},
-            transport=_StickySessionAsyncTransport(
-                expected_origin=expected_origin,
-                session_id=resolved_session_id,
-                trust_env=False,
-            ),
-        ),
-        model_type="auto",
-    )
-    # Fail closed immediately if model routes to any provider outside the validated gateway.
-    sync_engine.resolve(model)
-    async_engine.resolve(model)
-
-    if prefix_bundle is not None:
-        lm: dspy.LM = _CachedPrefixDSPyLM(
-            model=model,
-            engine=sync_engine,
-            async_engine=async_engine,
-            temperature=resolved_temp,
-            num_retries=0,
-            prompt_cache=prompt_cache_cfg,
-            _cached_system_prefix=cached_system_prefix,
-            _prefix_bundle=prefix_bundle,
-            _sticky_session_id=resolved_session_id,
-        )
-    else:
-        lm = dspy.LM(
-            model=model,
-            engine=sync_engine,
-            async_engine=async_engine,
-            temperature=resolved_temp,
-            num_retries=0,
-        )
-
-    if prefix_bundle is not None or resolved_session_id is not None:
-        _DSPY_LM_CACHE_REGISTRY[lm] = {
-            "prefix_bundle": prefix_bundle,
-            "sticky_session_id": resolved_session_id,
-            "prompt_cache": prompt_cache_cfg,
-            "api_base": validated_v1_base,
-        }
-    return lm
-
-
-def get_dspy_lm_cache_metadata(lm: dspy.LM) -> dict[str, Any]:
-    """Return attached prompt-cache prefix & sticky X-Session-Id metadata for a DSPy LM."""
-    entry = _DSPY_LM_CACHE_REGISTRY.get(lm) or {}
-    bundle = entry.get("prefix_bundle") or getattr(lm, "_prefix_bundle", None)
-    extra_headers = lm.kwargs.get("extra_headers") if isinstance(lm.kwargs, dict) else None
-    header_sid = extra_headers.get("X-Session-Id") if isinstance(extra_headers, dict) else None
-    sticky_sid = (
-        entry.get("sticky_session_id") or getattr(lm, "_sticky_session_id", None) or header_sid
-    )
-    prompt_cache_cfg = entry.get("prompt_cache") or (
-        lm.kwargs.get("prompt_cache") if isinstance(lm.kwargs, dict) else None
-    )
-    return {
-        "sticky_session_id": sticky_sid,
-        "sticky_headers": {"X-Session-Id": sticky_sid} if sticky_sid else {},
-        "has_cached_prefix": bundle is not None,
-        "prefix_sha256": getattr(bundle, "prefix_sha256", None),
-        "cache_ttl": getattr(bundle, "ttl", None),
-        "cached_system_blocks": list(bundle.system) if bundle is not None else [],
-        "prompt_cache_config": prompt_cache_cfg,
-    }
+    if not omit_temperature:
+        kwargs["temperature"] = 0.1
+    if api_key is not None:
+        kwargs["api_key"] = api_key
+    return dspy.LM(**kwargs)
 
 
 def philosophy_convergence_metric(
@@ -714,7 +367,8 @@ def build_gepa_reflection_optimizer(
     seed: int = 0,
 ) -> dspy.GEPA:
     """Construct upstream `dspy.GEPA` reflective prompt optimizer (strictly off execution path)."""
-    lm = reflection_lm if reflection_lm is not None else build_omniroute_dspy_lm()
+    configure_safe_dspy_cache()
+    lm = reflection_lm if reflection_lm is not None else build_direct_dspy_lm()
     strategy = "pareto" if candidate_selection_strategy != "current_best" else "current_best"
     return dspy.GEPA(
         metric=philosophy_gepa_feedback_metric,
@@ -726,20 +380,42 @@ def build_gepa_reflection_optimizer(
     )
 
 
+_DIRECT_HTTPS_PROVIDER_HOSTS: frozenset[str] = frozenset({"api.anthropic.com", "api.openai.com"})
+
+
 def _endpoint_reachable(url: str, timeout: float = 2.0) -> bool:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return False
+    host = (parsed.hostname or "").lower()
+    is_direct_https_provider = parsed.scheme == "https" and host in _DIRECT_HTTPS_PROVIDER_HOSTS
+    base_path = parsed.path.rstrip("/")
+    if is_direct_https_provider and not base_path.endswith("/v1"):
+        path = f"{base_path}/v1/models"
+    else:
+        path = f"{base_path}/models"
+
+    headers: dict[str, str] = {}
+    if is_direct_https_provider:
+        if host == "api.anthropic.com":
+            if key := os.environ.get("ANTHROPIC_API_KEY", "").strip():
+                headers["x-api-key"] = key
+            headers["anthropic-version"] = "2023-06-01"
+        elif host == "api.openai.com" and (key := os.environ.get("OPENAI_API_KEY", "").strip()):
+            headers["Authorization"] = f"Bearer {key}"
+
     conn_cls = (
         http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     )
-    path = (parsed.path.rstrip("/") or "") + "/models"
     conn = conn_cls(parsed.netloc, timeout=timeout)
     try:
-        conn.request("GET", path)
+        conn.request("GET", path, headers=headers)
         resp = conn.getresponse()
         resp.read()
-        return 200 <= int(resp.status) < 400
+        status = int(resp.status)
+        if is_direct_https_provider:
+            return 200 <= status < 500
+        return 200 <= status < 400
     except (http.client.HTTPException, TimeoutError, ValueError, OSError):
         return False
     finally:
@@ -912,21 +588,33 @@ def collect_mlflow_xerj_reflection_examples(
 
 def compile_gepa_reflection_program(
     *,
-    mlflow_url: str = "http://127.0.0.1:15000",
+    mlflow_url: str = "http://127.0.0.1:5000",
     xerj_url: str = "http://127.0.0.1:19200",
-    omniroute_url: str = DEFAULT_OMNIROUTE_API_BASE,
-    model: str = DEFAULT_OMNIROUTE_MODEL,
+    api_base: str = DEFAULT_DIRECT_API_BASE,
+    model: str = DEFAULT_DIRECT_MODEL,
+    daily_budget_usd: Decimal = DEFAULT_DAILY_BUDGET_USD,
     max_metric_calls: int = 12,
     manifest_path: Path | None = None,
     offline: bool = False,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Compile Tier0SelfReflectionProgram with native dspy.GEPA off execution hot paths."""
+    configure_safe_dspy_cache()
+    _validate_required_daily_budget_usd(daily_budget_usd)
     examples, source_counts = collect_mlflow_xerj_reflection_examples(
         mlflow_url=mlflow_url,
         xerj_url=xerj_url,
         offline=offline,
     )
+    for idx, ex in enumerate(examples):
+        assert_no_sealed_holdout_evidence(
+            {
+                "optuna_trial_summary": ex.optuna_trial_summary,
+                "paper_farm_snapshot": ex.paper_farm_snapshot,
+            },
+            allow_postwall_live=False,
+            context=f"gepa_reflection_example[{idx}]",
+        )
     split = max(2, min(len(examples) - 2, int(len(examples) * 0.65)))
     trainset = examples[:split]
     valset = examples[split:]
@@ -940,8 +628,9 @@ def compile_gepa_reflection_program(
         "paper_only": True,
         "live_execution_enabled": False,
         "off_execution_hot_path": True,
-        "omniroute_api_base": omniroute_url,
+        "api_base": api_base,
         "model": model,
+        "daily_budget_usd": str(daily_budget_usd),
         "max_metric_calls": int(max_metric_calls),
         "source_counts": source_counts,
         "trainset_size": len(trainset),
@@ -956,10 +645,10 @@ def compile_gepa_reflection_program(
             "compiled_val_score": None,
             "optimized_instructions": {},
         }
-    if not _endpoint_reachable(omniroute_url):
+    if not _endpoint_reachable(api_base):
         return base_receipt | {
             "compiled": False,
-            "status": "omniroute_unreachable",
+            "status": "endpoint_unreachable",
             "baseline_val_score": None,
             "compiled_val_score": None,
             "optimized_instructions": {},
@@ -982,7 +671,7 @@ def compile_gepa_reflection_program(
         return (round(sum(scores) / len(scores), 4) if scores else 0.0), details
 
     try:
-        lm = build_omniroute_dspy_lm(model=model, api_base=omniroute_url)
+        lm = build_direct_dspy_lm(model=model, api_base=api_base, daily_budget_usd=daily_budget_usd)
         student = Tier0SelfReflectionProgram()
         with dspy.context(lm=lm):
             base_score, base_details = _eval_program(student, valset)
@@ -1158,11 +847,20 @@ def assess_performance_health(manifest_snapshot: dict[str, Any]) -> dict[str, An
 def run_live_dspy_reflection(
     manifest_snapshot: dict[str, Any],
     *,
-    omniroute_url: str = DEFAULT_OMNIROUTE_API_BASE,
-    model: str = DEFAULT_OMNIROUTE_MODEL,
+    api_base: str = DEFAULT_DIRECT_API_BASE,
+    model: str = DEFAULT_DIRECT_MODEL,
+    daily_budget_usd: Decimal = DEFAULT_DAILY_BUDGET_USD,
     offline: bool = False,
 ) -> dict[str, Any]:
-    """Execute live DSPy reflection via OmniRoute :20128; never fabricates a synthetic score."""
+    """Execute live direct-SDK DSPy reflection; never fabricates a synthetic score."""
+    configure_safe_dspy_cache()
+    _validate_required_daily_budget_usd(daily_budget_usd)
+    assert_no_sealed_holdout_evidence(
+        manifest_snapshot,
+        allow_postwall_live=False,
+        allow_policy_cutoff_mentions=True,
+        context="run_live_dspy_reflection.manifest_snapshot",
+    )
     health = assess_performance_health(manifest_snapshot)
     health_fields: dict[str, Any] = {
         "performance_health_status": health["performance_health_status"],
@@ -1178,7 +876,7 @@ def run_live_dspy_reflection(
         return {
             "executed_live": False,
             "status": "skipped_offline",
-            "omniroute_api_base": omniroute_url,
+            "api_base": api_base,
             "model": model,
             "lesson_summary": None,
             "recommended_action": None,
@@ -1187,18 +885,18 @@ def run_live_dspy_reflection(
             "feedback": "Live LLM reflection skipped in offline mode.",
             **health_fields,
         }
-    if not _endpoint_reachable(omniroute_url):
+    if not _endpoint_reachable(api_base):
         return {
             "executed_live": False,
-            "status": "omniroute_unreachable",
-            "omniroute_api_base": omniroute_url,
+            "status": "endpoint_unreachable",
+            "api_base": api_base,
             "model": model,
             "lesson_summary": None,
             "recommended_action": None,
             "philosophy_aligned": None,
             "metric_score": None,
             "feedback": (
-                f"OmniRoute unreachable at {omniroute_url}; no synthetic score substituted."
+                f"Provider endpoint unreachable at {api_base}; no synthetic score substituted."
             ),
             **health_fields,
         }
@@ -1241,7 +939,7 @@ def run_live_dspy_reflection(
     ).with_inputs("philosophy_charter", "optuna_trial_summary", "paper_farm_snapshot")
 
     try:
-        lm = build_omniroute_dspy_lm(model=model, api_base=omniroute_url)
+        lm = build_direct_dspy_lm(model=model, api_base=api_base, daily_budget_usd=daily_budget_usd)
         program = Tier0SelfReflectionProgram()
         with dspy.context(lm=lm):
             pred = program(
@@ -1262,7 +960,7 @@ def run_live_dspy_reflection(
         return {
             "executed_live": True,
             "status": "ok",
-            "omniroute_api_base": omniroute_url,
+            "api_base": api_base,
             "model": model,
             "lesson_summary": lesson_text,
             "recommended_action": action_text,
@@ -1276,13 +974,13 @@ def run_live_dspy_reflection(
             "executed_live": False,
             "status": "live_error",
             "error": type(exc).__name__,
-            "omniroute_api_base": omniroute_url,
+            "api_base": api_base,
             "model": model,
             "lesson_summary": None,
             "recommended_action": None,
             "philosophy_aligned": None,
             "metric_score": None,
-            "feedback": f"Live OmniRoute reflection raised {type(exc).__name__}.",
+            "feedback": f"Live direct reflection raised {type(exc).__name__}.",
             **health_fields,
         }
 
@@ -1290,7 +988,7 @@ def run_live_dspy_reflection(
 def verify_dspy_reflection_module() -> dict[str, Any]:
     """Offline structural check of DSPy module, GEPA optimizer, and quantitative metric."""
     program = Tier0SelfReflectionProgram()
-    lm = build_omniroute_dspy_lm()
+    lm = build_direct_dspy_lm()
     gepa_opt = build_gepa_reflection_optimizer(reflection_lm=lm, max_metric_calls=4)
 
     example = dspy.Example(
@@ -1377,6 +1075,6 @@ def verify_dspy_reflection_module() -> dict[str, Any]:
         "ungrounded_control_score": weak_score,
         "banned_control_score": banned_score,
         "feedback": good_fb,
-        "omniroute_model": lm.model,
-        "omniroute_api_base": DEFAULT_OMNIROUTE_API_BASE,
+        "direct_model": lm.model,
+        "direct_api_base": DEFAULT_DIRECT_API_BASE,
     }

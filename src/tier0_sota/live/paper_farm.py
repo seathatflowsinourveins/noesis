@@ -33,7 +33,7 @@ import alpaca.data as ad
 import alpaca.trading as at
 import duckdb
 import polars as pl
-from alpaca.common.enums import BaseURL
+from alpaca.common.enums import BaseURL, Sort
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.data.requests import StockQuotesRequest
@@ -299,6 +299,94 @@ def resolve_alpaca_paper_venue_profile(
         )
     vp = "ALPACA_PAPER_1000" if rpm > ALPACA_PAPER_STANDARD_MAX_RPM else "ALPACA_PAPER_200"
     return vp, rpm
+
+
+def _paper_observational_feedback_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True only when PAPER observational compounding feedback is explicitly opted in."""
+    source = os.environ if env is None else env
+    return str(source.get("TIER0_PAPER_OBSERVATIONAL_FEEDBACK", "")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _resolve_alpaca_live_pacer_rpm(
+    venue_max_rpm: int,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Resolve Alpaca Live ProtectiveExitRateBudget RPM (preserving venue 1,000 RPM default).
+
+    Reads only ``TIER0_ALPACA_LIVE_RPM`` (never PAPER ``TIER0_ALPACA_RPM``) so PAPER systemd
+    ``TIER0_ALPACA_RPM=200`` never silently alters ``ALPACA_LIVE1``'s 1,000 RPM / 100 exit
+    reserve / 900 entry budget contract (ADR-0046/ADR-0048). When explicitly set, clamps into
+    ``[1, venue_max_rpm]``.
+    """
+    source = os.environ if env is None else env
+    raw = str(source.get("TIER0_ALPACA_LIVE_RPM") or "").strip()
+    if not raw:
+        return venue_max_rpm
+    raw_u = raw.upper()
+    if raw_u in ("ALPACA_PAPER_200", "200"):
+        return min(venue_max_rpm, ALPACA_PAPER_STANDARD_MAX_RPM)
+    if raw_u in ("ALPACA_PAPER_1000", "ALPACA_LIVE_PRO_LINE_1000", "1000"):
+        return min(venue_max_rpm, ALPACA_PAPER_PRO_LINE_MAX_RPM)
+    try:
+        rpm = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid Alpaca live pacer RPM={raw!r}") from exc
+    return max(1, min(venue_max_rpm, rpm))
+
+
+def _reanchor_desired_stop_for_limit(
+    limit_price: Decimal,
+    side: rk.Side,
+    *,
+    desired_stop: Decimal | None,
+    plan_limit: Decimal | None = None,
+    ref_price: Decimal | None = None,
+    trail_pct: Decimal | None = None,
+) -> Decimal | None:
+    """Safely re-anchor a desired stop when passive limit overrides or ext-hours collars invert it.
+
+    Guarantees any returned price lies strictly on the protective side of ``limit_price`` (and
+    on the protective side of ``ref_price`` when ``trail_pct`` is supplied in extended hours),
+    preventing ``ValueError: LONG desired_stop > entry`` in immutable ``risk.py`` callers.
+    """
+    if desired_stop is None:
+        return None
+    inverted_vs_lim = (side == "LONG" and desired_stop >= limit_price) or (
+        side == "SHORT" and desired_stop <= limit_price
+    )
+    inverted_vs_ref = ref_price is not None and (
+        (side == "LONG" and desired_stop >= ref_price)
+        or (side == "SHORT" and desired_stop <= ref_price)
+    )
+    if not inverted_vs_lim and not inverted_vs_ref:
+        return desired_stop
+    anchor = (
+        min(limit_price, ref_price)
+        if (ref_price is not None and side == "LONG")
+        else (max(limit_price, ref_price) if ref_price is not None else limit_price)
+    )
+    dist = _DEC_ZERO
+    if plan_limit is not None:
+        dist = abs(plan_limit - desired_stop)
+    if dist <= _DEC_ZERO and trail_pct is not None and trail_pct > _DEC_ZERO:
+        dist = anchor * trail_pct
+    if dist <= _DEC_ZERO:
+        return None
+    raw_cand = anchor - dist if side == "LONG" else anchor + dist
+    if raw_cand <= _DEC_ZERO:
+        return None
+    cand = rk.quantize_rule_612(raw_cand, side=side, is_stop=True)
+    if (side == "LONG" and _DEC_ZERO < cand < limit_price) or (
+        side == "SHORT" and cand > limit_price
+    ):
+        return cand
+    return None
 
 
 class _DefaultAlpacaRateBudget(rk.ProtectiveExitRateBudget):
@@ -2387,6 +2475,11 @@ def resolve_dynamic_confidence_sizing(
             eff_sym,
             lane_account=eff_lane,
             policy_override=eff_policy,
+            environment=(
+                "PAPER"
+                if (env_u == "PAPER" and _paper_observational_feedback_enabled(env))
+                else "LIVE"
+            ),
         )
         fb_present = bool(fb_gate.get("policy_present"))
         fb_status = str(fb_gate["status"])
@@ -2674,6 +2767,7 @@ def compute_symbol_min_trailing_pct(
     side: rk.Side = "LONG",
     archetype: str = "EARLY_EP_MOMENTUM_BURST",
     venue_profile: str = "ALPACA_PAPER_1000",
+    enforce_non_noise_floor: bool = True,
 ) -> Decimal:
     """Compute exact per-symbol non-noise trailing floor via engine SSOT (<= risk.py 2.00%)."""
     px_d = _to_finite_decimal(price, "price")
@@ -2693,6 +2787,7 @@ def compute_symbol_min_trailing_pct(
         venue_profile=venue_profile,
     )
     cap = min(rk.MAX_STOP_LOSS_PCT, Decimal(str(spec["initial_max_loss_pct"])))
+    non_noise_floor = Decimal(str(spec["non_noise_min_trail_pct"]))
     cal_d = _parse_optional_decimal(calibrated_min_trailing_pct)
     if cal_d is not None and cal_d > _DEC_ZERO:
         tick_floor = (Decimal("2") * rk.tick_size_for(px_d)) / px_d
@@ -2701,8 +2796,10 @@ def compute_symbol_min_trailing_pct(
             if spread_d is not None
             else _DEC_ZERO
         )
+        if enforce_non_noise_floor:
+            return _q6(min(cap, max(cal_d, non_noise_floor, tick_floor, spread_floor)))
         return _q6(min(cap, max(cal_d, tick_floor, spread_floor)))
-    return _q6(min(cap, Decimal(str(spec["non_noise_min_trail_pct"]))))
+    return _q6(min(cap, non_noise_floor))
 
 
 def compute_fast_reverse_trigger(
@@ -4201,6 +4298,7 @@ def resolve_lane_entry_plan(
     catalyst_factor: PrePlannedCatalystFactorV1 | None = None,
     underlying_symbol: str | None = None,
     manifest_dir: Path | None = None,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
     paper_only: bool = True,
     live_execution_enabled: bool = False,
 ) -> PaperLaneEntryPlan | None:
@@ -4471,6 +4569,14 @@ def resolve_lane_entry_plan(
         target,
         lane_account=account,
         policy_override=fb_policy_ovr,
+        environment=(
+            "PAPER"
+            if (
+                str(environment or "").upper() == "PAPER"
+                and _paper_observational_feedback_enabled()
+            )
+            else None
+        ),
     )
     if fb_gate.get("allowed") is not True:
         return None
@@ -4591,11 +4697,13 @@ def resolve_lane_entry_plan(
         if leverage_ceiling is not None and opp_leverage.leverage_factor > leverage_ceiling:
             return None
         leverage = opp_leverage.base_resolution if leverage is None else leverage
-        desired_opp_stop = opp_leverage.rule_612_stop_price
-        if (effective_side == "LONG" and desired_opp_stop >= limit) or (
-            effective_side == "SHORT" and desired_opp_stop <= limit
-        ):
-            desired_opp_stop = None
+        desired_opp_stop = _reanchor_desired_stop_for_limit(
+            limit,
+            effective_side,
+            desired_stop=opp_leverage.rule_612_stop_price,
+            ref_price=price if session != "RTH" else None,
+            trail_pct=trail,
+        )
         stop = rk.compute_capped_stop_price(
             limit,
             effective_side,
@@ -4619,10 +4727,17 @@ def resolve_lane_entry_plan(
         if dec_notional_pct is None:
             dec_notional_pct = opp_leverage.single_tranche_notional_pct
     else:
-        stop = rk.compute_capped_stop_price(
+        desired_base_stop = _reanchor_desired_stop_for_limit(
             limit,
             effective_side,
             desired_stop=leverage.rule_612_stop_price if leverage else None,
+            ref_price=price if session != "RTH" else None,
+            trail_pct=trail,
+        )
+        stop = rk.compute_capped_stop_price(
+            limit,
+            effective_side,
+            desired_stop=desired_base_stop,
             max_loss_pct=prof.initial_max_loss_pct,
         )
         qty = (
@@ -4916,6 +5031,8 @@ class AlpacaPaperLane:
     # Epoch seconds at which ``start_equity`` was last read from the broker account. A live lane
     # holds every entry while this is None: the dataclass default equity is a placeholder.
     equity_verified_at: float | None = None
+    broker_last_equity: Decimal | None = None
+    broker_equity_synced_at_utc: str | None = None
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
     # Advance before dispatch: a lost or rejected reply also invalidates an earlier snapshot.
     broker_mutation_attempts: int = field(default=0, init=False, repr=False, compare=False)
@@ -5062,10 +5179,10 @@ class AlpacaPaperLane:
             raise PermissionError(_NON_PAPER_REFUSAL) from exc
         prof = eng.validate_venue_order_capability(self.venue_profile, intent="PROTECTIVE")
         if isinstance(self.rate_budget, _DefaultAlpacaRateBudget):
-            # The dataclass default is the paper-env budget; a live lane takes the venue's own.
-            self.rate_budget = rk.ProtectiveExitRateBudget(
-                prof.max_rpm, prof.min_exit_reserve_fraction
-            )
+            # Re-baseline live pacer cleanly at 200 RPM (env-overridable up to prof.max_rpm)
+            # without renaming ALPACA_LIVE_PRO_LINE_1000 or touching engine.py / risk.py.
+            live_rpm = _resolve_alpaca_live_pacer_rpm(prof.max_rpm)
+            self.rate_budget = rk.ProtectiveExitRateBudget(live_rpm, prof.min_exit_reserve_fraction)
         elif self.rate_budget.max_rpm > prof.max_rpm:
             eng.validate_venue_order_capability(
                 self.venue_profile, intent="PROTECTIVE", requested_rpm=self.rate_budget.max_rpm
@@ -5655,7 +5772,24 @@ class AlpacaPaperLane:
                 f"rth_entry_collar_pct out of [0, {MAX_RTH_ENTRY_COLLAR_PCT}]: {rth_collar}"
             )
         sym = symbol.strip().upper()
-        fb_gate = evaluate_symbol_feedback_gate(self.manifest_dir, sym, lane_account=self.account)
+        fb_gate = evaluate_symbol_feedback_gate(
+            self.manifest_dir,
+            sym,
+            lane_account=self.account,
+            environment=(
+                "PAPER"
+                if (self.environment == "PAPER" and _paper_observational_feedback_enabled())
+                else "LIVE"
+            ),
+        )
+        if (
+            fb_gate.get("would_block")
+            and fb_gate.get("observational_only")
+            and self.environment == "PAPER"
+        ):
+            self.counters["compounding_bleed_quarantine_observations"] = (
+                self.counters.get("compounding_bleed_quarantine_observations", 0) + 1
+            )
         if fb_gate.get("allowed") is not True:
             self.counters["compounding_bleed_quarantine_blocks"] = (
                 self.counters.get("compounding_bleed_quarantine_blocks", 0) + 1
@@ -5685,10 +5819,17 @@ class AlpacaPaperLane:
                 or (side == "SHORT" and lim_d < entry_plan.limit_price)
             ):
                 raise ValueError("Passive entry limit exceeds paper assignment collared limit")
-        stop_d = rk.compute_capped_stop_price(
+        desired_stop_d = _reanchor_desired_stop_for_limit(
             lim_d,
             side,
             desired_stop=entry_plan.stop_price if entry_plan else None,
+            plan_limit=entry_plan.limit_price if entry_plan else None,
+            ref_price=ref_price if is_ext else None,
+        )
+        stop_d = rk.compute_capped_stop_price(
+            lim_d,
+            side,
+            desired_stop=desired_stop_d,
             max_loss_pct=prof.initial_max_loss_pct,
         )
         ref_stop_d = rk.compute_capped_stop_price(
@@ -5697,11 +5838,21 @@ class AlpacaPaperLane:
         hard_stop_d = rk.compute_capped_stop_price(
             hard_lim_d, side, max_loss_pct=prof.initial_max_loss_pct
         )
-        stop_d = (
-            max(stop_d, ref_stop_d, hard_stop_d)
-            if side == "LONG"
-            else min(stop_d, ref_stop_d, hard_stop_d)
-        )
+        tight_candidates = [stop_d]
+        for cand in (ref_stop_d, hard_stop_d):
+            if (side == "LONG" and cand < lim_d) or (side == "SHORT" and cand > lim_d):
+                tight_candidates.append(cand)
+        stop_d = max(tight_candidates) if side == "LONG" else min(tight_candidates)
+        if (side == "LONG" and stop_d >= lim_d) or (side == "SHORT" and stop_d <= lim_d):
+            self.counters["passive_stop_inversion_skips"] = (
+                self.counters.get("passive_stop_inversion_skips", 0) + 1
+            )
+            return None
+        if abs(lim_d - stop_d) / lim_d > rk.MAX_STOP_LOSS_PCT:
+            self.counters["passive_stop_inversion_skips"] = (
+                self.counters.get("passive_stop_inversion_skips", 0) + 1
+            )
+            return None
         notional = self.profile["max_notional_pct"]
         risk_per_trade_pct = self.profile["risk_per_trade_pct"]
         eff_quality_tier = symbol_quality_tier
@@ -5904,7 +6055,7 @@ class AlpacaPaperLane:
 
         supervision: ExtendedHoursStopSupervision | None = None
         if is_ext and stop_limit_d is not None:
-            loss_pct = abs(ref_price - stop_d) / ref_price
+            loss_pct = abs(lim_d - stop_d) / lim_d
             if loss_pct > rk.MAX_STOP_LOSS_PCT:
                 raise ValueError(
                     f"Extended-hours stop {stop_d} violates Tier-0 cap {rk.MAX_STOP_LOSS_PCT}"
@@ -6313,19 +6464,65 @@ class AlpacaPaperLane:
         last_equity = Decimal(str(getattr(acct_obj, "last_equity", equity) or equity))
         live_equity = float(equity)
         if last_equity > 0:
+            self.broker_last_equity = last_equity
+            self.broker_equity_synced_at_utc = datetime.now(UTC).isoformat()
             now_et = datetime.now(_NY_TZ)
             held = self.breaker.tripped and self._breaker_day_et in (None, now_et.date())
             self._refresh_readonly_daily_fuse(now_et, equity, last_equity)
             self.breaker.tripped |= held
 
         positions = list(self.trading_client.get_all_positions() or ())
-        closed_orders = list(
-            self.trading_client.get_orders(
-                GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=limit)
-            )
-            or ()
-        )
         existing_ids = self._existing_tca_order_ids()
+        closed_orders: list[Any] = []
+        seen_closed_ids: set[str] = set()
+        page_limit = max(1, min(500, int(limit)))
+        until_cursor: datetime | None = None
+        for _page_idx in range(20):
+            req_kw: dict[str, Any] = {
+                "status": QueryOrderStatus.CLOSED,
+                "limit": page_limit,
+                "direction": Sort.DESC,
+            }
+            if until_cursor is not None:
+                req_kw["until"] = until_cursor
+            page = list(self.trading_client.get_orders(GetOrdersRequest(**req_kw)) or ())
+            if not page:
+                break
+            added_this_page = 0
+            hit_existing_id = False
+            oldest_ts: datetime | None = None
+            for ord_obj in page:
+                oid = str(getattr(ord_obj, "id", "") or "").strip()
+                if oid and oid in existing_ids:
+                    hit_existing_id = True
+                if oid and oid in seen_closed_ids:
+                    continue
+                if oid:
+                    seen_closed_ids.add(oid)
+                closed_orders.append(ord_obj)
+                added_this_page += 1
+                ord_ts = (
+                    getattr(ord_obj, "submitted_at", None)
+                    or getattr(ord_obj, "created_at", None)
+                    or getattr(ord_obj, "filled_at", None)
+                )
+                if isinstance(ord_ts, datetime):
+                    ord_utc = (
+                        ord_ts.astimezone(UTC) if ord_ts.tzinfo else ord_ts.replace(tzinfo=UTC)
+                    )
+                    if oldest_ts is None or ord_utc < oldest_ts:
+                        oldest_ts = ord_utc
+            if (
+                hit_existing_id
+                or len(page) < page_limit
+                or added_this_page == 0
+                or oldest_ts is None
+            ):
+                break
+            next_until = oldest_ts - timedelta(microseconds=1)
+            if until_cursor is not None and next_until >= until_cursor:
+                break
+            until_cursor = next_until
 
         filled_orders = [
             o
@@ -6509,6 +6706,8 @@ class AlpacaPaperLane:
         session: str = "RTH",
         open_positions_count: int | None = None,
         observation: bool = False,
+        reconcile_clean: bool | None = None,
+        last_reconcile_error: str | None = None,
     ) -> dict[str, Any]:
         eq_val = float(equity if equity is not None else self.start_equity)
         prior = (
@@ -6522,6 +6721,16 @@ class AlpacaPaperLane:
             else int(open_positions_count)
         )
         is_paper = self.environment == "PAPER"
+        cur_reconcile_faults = int(self.counters.get("reconcile_faults", 0))
+        prior_cum = int(
+            prior.get("reconcile_faults_cumulative", prior.get("reconcile_faults", 0)) or 0
+        )
+        reconcile_faults_cumulative = max(cur_reconcile_faults, prior_cum)
+        eff_last_err = (
+            last_reconcile_error
+            if last_reconcile_error is not None
+            else prior.get("last_reconcile_error")
+        )
         payload = {
             **prior,
             "schema_version": (
@@ -6544,7 +6753,16 @@ class AlpacaPaperLane:
             "daily_drawdown_pct": float(self.breaker.drawdown_pct),
             "breaker_tripped": not self.breaker.allow_entry(),
             **{k: max(v, int(prior.get(k, 0))) for k, v in self.counters.items()},
+            "reconcile_faults_cumulative": reconcile_faults_cumulative,
         }
+        if eff_last_err is not None:
+            payload["last_reconcile_error"] = eff_last_err
+        if reconcile_clean is True:
+            payload["reconcile_faults"] = 0
+            payload["reconcile_status"] = "OK"
+        elif reconcile_clean is False:
+            payload["reconcile_faults"] = max(1, cur_reconcile_faults)
+            payload["reconcile_status"] = "FAILING"
         _atomic_write_json(self.status_path, payload)
         return payload
 
@@ -6655,10 +6873,17 @@ class IbkrPaperAdapter:
         is_ext = session != "RTH"
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         lim_d = eng.compute_collared_entry_limit_price(ref_d, side, entry_collar)
-        stop_d = rk.compute_capped_stop_price(
+        desired_ibkr_stop = _reanchor_desired_stop_for_limit(
             lim_d,
             side,
             desired_stop=entry_plan.stop_price if entry_plan else None,
+            plan_limit=entry_plan.limit_price if entry_plan else None,
+            ref_price=ref_d if is_ext else None,
+        )
+        stop_d = rk.compute_capped_stop_price(
+            lim_d,
+            side,
+            desired_stop=desired_ibkr_stop,
             max_loss_pct=prof.initial_max_loss_pct,
         )
         stop_lim_d = (
@@ -7600,7 +7825,8 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
         self._trade_update_streams = (
             {} if trade_updates_stream is None else {accounts[0]: trade_updates_stream}
         )
-        self.alpaca_venue_profile, self.alpaca_max_rpm = prof.venue_id, prof.max_rpm
+        live_rpm = _resolve_alpaca_live_pacer_rpm(prof.max_rpm)
+        self.alpaca_venue_profile, self.alpaca_max_rpm = prof.venue_id, live_rpm
         self.lanes = {
             accounts[0]: AlpacaPaperLane(
                 account=accounts[0],
@@ -7609,9 +7835,7 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
                 symbol_lock=self.symbol_lock,
                 paper_only=False,
                 live_execution_enabled=autonomous_opt_in,
-                rate_budget=rk.ProtectiveExitRateBudget(
-                    prof.max_rpm, prof.min_exit_reserve_fraction
-                ),
+                rate_budget=rk.ProtectiveExitRateBudget(live_rpm, prof.min_exit_reserve_fraction),
                 venue_profile=prof.venue_id,
             )
         }

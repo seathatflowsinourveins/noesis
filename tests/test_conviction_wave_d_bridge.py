@@ -58,7 +58,7 @@ def test_dspy_configure_safe_cache_disables_diskcache() -> None:
         spy_cfg.assert_called_once_with(enable_disk_cache=False, enable_memory_cache=True)
 
         spy_cfg.reset_mock()
-        lm = dspy_self_reflect.build_omniroute_dspy_lm()
+        lm = dspy_self_reflect.build_direct_dspy_lm()
         assert isinstance(lm, dspy.LM)
         spy_cfg.assert_called_once_with(enable_disk_cache=False, enable_memory_cache=True)
 

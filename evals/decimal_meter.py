@@ -1,0 +1,806 @@
+"""Exact Decimal 5-Category LLM Token & USD Budget Meter (Off-Hot-Path).
+
+Fail-closed daily USD budget validation, exact Decimal Anthropic/OpenAI 5-category usage
+costing (uncached input, 1h cache write, 5m cache write, cache read, output), and pure-stdlib
+delegation to `src/tier0_sota/live/genai_model_labels.py` without importing `tier0_sota`.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+from types import MappingProxyType, ModuleType
+from typing import Any, Literal
+
+import tiktoken
+
+ALLOWED_ANTHROPIC_TTLS: frozenset[str] = frozenset({"1h", "5m"})
+ALLOWED_OPENAI_RETENTIONS: frozenset[str] = frozenset({"24h", "in_memory"})
+DEFAULT_CACHE_READ_RATIO_ALERT_THRESHOLD: Decimal = Decimal("0.80")
+_ONE_MILLION: Decimal = Decimal("1000000")
+
+
+class DailyBudgetExceededError(ValueError):
+    """Raised when required daily_budget_usd is missing/<=0 or cumulative spend exceeds cap."""
+
+
+def _validate_positive_int(value: Any, *, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive int, got {value!r}")
+    return value
+
+
+def _validate_non_negative_int(value: Any, *, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+    return value
+
+
+def _validate_finite_non_negative_decimal(value: Any, *, name: str) -> Decimal:
+    if not isinstance(value, Decimal) or not value.is_finite() or value < Decimal("0"):
+        raise ValueError(f"{name} must be a finite non-negative Decimal, got {value!r}")
+    return value
+
+
+def _validate_strict_bool(value: Any, *, name: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(f"{name} must be a strict bool, got {type(value).__name__}")
+    return value
+
+
+def _normalize_model_id(model: str) -> str:
+    norm = model.strip().lower()
+    if "/" in norm:
+        norm = norm.rsplit("/", 1)[-1]
+    return norm
+
+
+@dataclass(frozen=True, slots=True)
+class ModelPricing:
+    """Exact Decimal token pricing profile (USD per 1M tokens + cache/batch/long-context tiers)."""
+
+    input_usd_per_1m: Decimal
+    output_usd_per_1m: Decimal
+    cache_read_multiplier: Decimal
+    cache_write_5m_multiplier: Decimal = Decimal("1.25")
+    cache_write_1h_multiplier: Decimal = Decimal("2.00")
+    batch_discount_multiplier: Decimal = Decimal("0.50")
+    long_context_threshold_tokens: int | None = None
+    long_context_input_usd_per_1m: Decimal | None = None
+    long_context_output_usd_per_1m: Decimal | None = None
+    long_context_cache_read_multiplier: Decimal | None = None
+    long_context_batch_discount_multiplier: Decimal | None = None
+    max_input_tokens: int | None = None
+    batch_cache_read_usd_per_1m: Decimal | None = None
+    long_context_batch_cache_read_usd_per_1m: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        _validate_finite_non_negative_decimal(self.input_usd_per_1m, name="input_usd_per_1m")
+        _validate_finite_non_negative_decimal(self.output_usd_per_1m, name="output_usd_per_1m")
+        _validate_finite_non_negative_decimal(
+            self.cache_read_multiplier, name="cache_read_multiplier"
+        )
+        _validate_finite_non_negative_decimal(
+            self.cache_write_5m_multiplier, name="cache_write_5m_multiplier"
+        )
+        _validate_finite_non_negative_decimal(
+            self.cache_write_1h_multiplier, name="cache_write_1h_multiplier"
+        )
+        _validate_finite_non_negative_decimal(
+            self.batch_discount_multiplier, name="batch_discount_multiplier"
+        )
+        if self.long_context_threshold_tokens is not None:
+            _validate_positive_int(
+                self.long_context_threshold_tokens, name="long_context_threshold_tokens"
+            )
+        if self.max_input_tokens is not None:
+            _validate_positive_int(self.max_input_tokens, name="max_input_tokens")
+
+    def for_input_tokens(self, total_input_tokens: int, *, model_label: str = "") -> ModelPricing:
+        _validate_non_negative_int(total_input_tokens, name="total_input_tokens")
+        if self.max_input_tokens is not None and total_input_tokens > self.max_input_tokens:
+            label = f" for {model_label}" if model_label else ""
+            raise ValueError(
+                f"Input length {total_input_tokens} tokens exceeds max_input_tokens "
+                f"{self.max_input_tokens}{label}"
+            )
+        if (
+            self.long_context_threshold_tokens is not None
+            and total_input_tokens > self.long_context_threshold_tokens
+        ):
+            if (
+                self.long_context_input_usd_per_1m is None
+                or self.long_context_output_usd_per_1m is None
+            ):
+                raise ValueError(
+                    f"Input length {total_input_tokens} exceeds "
+                    f"{self.long_context_threshold_tokens} "
+                    "with no long-context rates pinned"
+                )
+            return ModelPricing(
+                input_usd_per_1m=self.long_context_input_usd_per_1m,
+                output_usd_per_1m=self.long_context_output_usd_per_1m,
+                cache_read_multiplier=(
+                    self.long_context_cache_read_multiplier or self.cache_read_multiplier
+                ),
+                cache_write_5m_multiplier=self.cache_write_5m_multiplier,
+                cache_write_1h_multiplier=self.cache_write_1h_multiplier,
+                batch_discount_multiplier=(
+                    self.long_context_batch_discount_multiplier or self.batch_discount_multiplier
+                ),
+                long_context_threshold_tokens=self.long_context_threshold_tokens,
+                long_context_input_usd_per_1m=self.long_context_input_usd_per_1m,
+                long_context_output_usd_per_1m=self.long_context_output_usd_per_1m,
+                max_input_tokens=self.max_input_tokens,
+                batch_cache_read_usd_per_1m=self.long_context_batch_cache_read_usd_per_1m,
+                long_context_batch_cache_read_usd_per_1m=(
+                    self.long_context_batch_cache_read_usd_per_1m
+                ),
+            )
+        return self
+
+
+def _anth_pricing(
+    in_1m: str, out_1m: str, *, max_input_tokens: int, batch_cache_read_1m: str
+) -> ModelPricing:
+    return ModelPricing(
+        input_usd_per_1m=Decimal(in_1m),
+        output_usd_per_1m=Decimal(out_1m),
+        cache_read_multiplier=Decimal("0.10"),
+        cache_write_5m_multiplier=Decimal("1.25"),
+        cache_write_1h_multiplier=Decimal("2.00"),
+        batch_discount_multiplier=Decimal("0.50"),
+        max_input_tokens=max_input_tokens,
+        batch_cache_read_usd_per_1m=Decimal(batch_cache_read_1m),
+    )
+
+
+def _oai_pricing(
+    in_1m: str,
+    out_1m: str,
+    cr_mult: str,
+    *,
+    max_input_tokens: int,
+    batch_cache_read_1m: str | None = None,
+    long_threshold: int | None = None,
+    long_in_1m: str | None = None,
+    long_out_1m: str | None = None,
+    long_batch_cache_read_1m: str | None = None,
+) -> ModelPricing:
+    return ModelPricing(
+        input_usd_per_1m=Decimal(in_1m),
+        output_usd_per_1m=Decimal(out_1m),
+        cache_read_multiplier=Decimal(cr_mult),
+        cache_write_5m_multiplier=Decimal("1.00"),
+        cache_write_1h_multiplier=Decimal("1.00"),
+        batch_discount_multiplier=Decimal("0.50"),
+        long_context_threshold_tokens=long_threshold,
+        long_context_input_usd_per_1m=Decimal(long_in_1m) if long_in_1m is not None else None,
+        long_context_output_usd_per_1m=Decimal(long_out_1m) if long_out_1m is not None else None,
+        long_context_cache_read_multiplier=Decimal(cr_mult) if long_threshold else None,
+        long_context_batch_discount_multiplier=Decimal("0.50") if long_threshold else None,
+        max_input_tokens=max_input_tokens,
+        batch_cache_read_usd_per_1m=(
+            Decimal(batch_cache_read_1m) if batch_cache_read_1m is not None else None
+        ),
+        long_context_batch_cache_read_usd_per_1m=(
+            Decimal(long_batch_cache_read_1m) if long_batch_cache_read_1m is not None else None
+        ),
+    )
+
+
+_ANTH_OPUS_45 = _anth_pricing("5.00", "25.00", max_input_tokens=200_000, batch_cache_read_1m="0.25")
+_ANTH_OPUS_1M = _anth_pricing(
+    "5.00", "25.00", max_input_tokens=1_000_000, batch_cache_read_1m="0.25"
+)
+_ANTH_SONNET_45 = _anth_pricing(
+    "3.00", "15.00", max_input_tokens=200_000, batch_cache_read_1m="0.15"
+)
+_ANTH_SONNET_1M = _anth_pricing(
+    "3.00", "15.00", max_input_tokens=1_000_000, batch_cache_read_1m="0.15"
+)
+_ANTH_HAIKU_45 = _anth_pricing("1.00", "5.00", max_input_tokens=200_000, batch_cache_read_1m="0.05")
+
+DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
+    {
+        "claude-opus-4-5": _ANTH_OPUS_45,
+        "claude-opus-4-5-20251101": _ANTH_OPUS_45,
+        "claude-opus-4-6": _ANTH_OPUS_1M,
+        "claude-opus-4-6-20260205": _ANTH_OPUS_1M,
+        "claude-opus-4-7": _ANTH_OPUS_1M,
+        "claude-opus-4-7-20260416": _ANTH_OPUS_1M,
+        "claude-opus-4-8": _ANTH_OPUS_1M,
+        "claude-opus-5-5": _ANTH_OPUS_1M,
+        "claude-sonnet-4-5": _ANTH_SONNET_45,
+        "claude-sonnet-4-5-20250929": _ANTH_SONNET_45,
+        "claude-sonnet-4-6": _ANTH_SONNET_1M,
+        "claude-sonnet-5-5": _ANTH_SONNET_1M,
+        "claude-haiku-4-5": _ANTH_HAIKU_45,
+        "claude-haiku-4-5-20251001": _ANTH_HAIKU_45,
+        "claude-haiku-5-5": _ANTH_HAIKU_45,
+    }
+)
+
+_OAI_GPT5 = _oai_pricing(
+    "1.25", "10.00", "0.10", max_input_tokens=272_000, batch_cache_read_1m="0.0625"
+)
+_OAI_GPT5_MINI = _oai_pricing(
+    "0.25", "2.00", "0.10", max_input_tokens=272_000, batch_cache_read_1m="0.0125"
+)
+_OAI_GPT5_NANO = _oai_pricing(
+    "0.05", "0.40", "0.10", max_input_tokens=272_000, batch_cache_read_1m="0.0025"
+)
+_OAI_GPT5_4 = _oai_pricing(
+    "2.50",
+    "15.00",
+    "0.10",
+    max_input_tokens=1_050_000,
+    batch_cache_read_1m="0.13",
+    long_threshold=272_000,
+    long_in_1m="5.00",
+    long_out_1m="22.50",
+    long_batch_cache_read_1m="0.25",
+)
+_OAI_GPT5_5 = _oai_pricing(
+    "5.00",
+    "30.00",
+    "0.10",
+    max_input_tokens=1_050_000,
+    batch_cache_read_1m="0.25",
+    long_threshold=272_000,
+    long_in_1m="10.00",
+    long_out_1m="45.00",
+    long_batch_cache_read_1m="0.50",
+)
+
+DEFAULT_OPENAI_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
+    {
+        "gpt-5": _OAI_GPT5,
+        "gpt-5-2025-08-07": _OAI_GPT5,
+        "gpt-5-mini": _OAI_GPT5_MINI,
+        "gpt-5-mini-2025-08-07": _OAI_GPT5_MINI,
+        "gpt-5-nano": _OAI_GPT5_NANO,
+        "gpt-5-nano-2025-08-07": _OAI_GPT5_NANO,
+        "gpt-5.4": _OAI_GPT5_4,
+        "gpt-5.4-2026-03-05": _OAI_GPT5_4,
+        "gpt-5.5": _OAI_GPT5_5,
+        "gpt-5.5-2026-04-23": _OAI_GPT5_5,
+        "gpt-4.1": _oai_pricing("2.00", "8.00", "0.25", max_input_tokens=1_047_576),
+        "gpt-4.1-mini": _oai_pricing("0.40", "1.60", "0.25", max_input_tokens=1_047_576),
+        "gpt-4o": _oai_pricing("2.50", "10.00", "0.50", max_input_tokens=128_000),
+        "gpt-4o-mini": _oai_pricing("0.15", "0.60", "0.50", max_input_tokens=128_000),
+        "o3": _oai_pricing("2.00", "8.00", "0.25", max_input_tokens=200_000),
+        "o4-mini": _oai_pricing("1.10", "4.40", "0.25", max_input_tokens=200_000),
+    }
+)
+
+
+def resolve_model_pricing(
+    provider: Literal["anthropic", "openai"],
+    model: str,
+    *,
+    pricing_override: ModelPricing | None = None,
+    total_input_tokens: int | None = None,
+) -> ModelPricing:
+    """Resolve exact pinned Decimal pricing profile; fail closed on unknown models."""
+    if pricing_override is not None:
+        if not isinstance(pricing_override, ModelPricing):
+            raise ValueError(
+                f"pricing_override must be ModelPricing, got {type(pricing_override).__name__}"
+            )
+        return (
+            pricing_override.for_input_tokens(total_input_tokens, model_label=f"{provider}/{model}")
+            if total_input_tokens is not None
+            else pricing_override
+        )
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model must be a non-empty string")
+    table = (
+        DEFAULT_ANTHROPIC_PRICING_BY_MODEL
+        if provider == "anthropic"
+        else DEFAULT_OPENAI_PRICING_BY_MODEL
+        if provider == "openai"
+        else None
+    )
+    if table is None:
+        raise ValueError(f"Unsupported provider for pricing: {provider!r}")
+    prof = table.get(_normalize_model_id(model))
+    if prof is None:
+        raise ValueError(
+            f"Unknown model pricing for {provider}/{model!r}; "
+            "supply pricing_override or pinned model"
+        )
+    return (
+        prof.for_input_tokens(total_input_tokens, model_label=f"{provider}/{model!r}")
+        if total_input_tokens is not None
+        else prof
+    )
+
+
+def _validate_required_daily_budget_usd(daily_budget_usd: Decimal | None) -> Decimal:
+    """Fail closed with DailyBudgetExceededError when daily_budget_usd is None or <= 0."""
+    if daily_budget_usd is None:
+        raise DailyBudgetExceededError(
+            "Pre-flight daily budget cap required: daily_budget_usd must be a positive finite "
+            "Decimal (got None)"
+        )
+    if not isinstance(daily_budget_usd, Decimal) or not daily_budget_usd.is_finite():
+        raise ValueError(f"daily_budget_usd must be a finite Decimal, got {daily_budget_usd!r}")
+    if daily_budget_usd <= Decimal("0"):
+        raise DailyBudgetExceededError(
+            f"Pre-flight daily budget cap must be > 0: daily_budget_usd={daily_budget_usd}"
+        )
+    return daily_budget_usd
+
+
+def _assert_projected_spend_within_budget(
+    *,
+    provider: Literal["anthropic", "openai"],
+    model: str,
+    estimated_input_tokens: int,
+    max_output_tokens: int,
+    is_batch: bool,
+    daily_budget_usd: Decimal | None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_cache_write_1h_tokens: int = 0,
+    estimated_cache_write_5m_tokens: int = 0,
+    pricing_override: ModelPricing | None = None,
+) -> Decimal:
+    """Fail-closed pre-flight daily USD spend cap check before issuing live API traffic."""
+    _validate_finite_non_negative_decimal(prior_daily_spend_usd, name="prior_daily_spend_usd")
+    resolved_budget = _validate_required_daily_budget_usd(daily_budget_usd)
+
+    uncached_in = max(0, estimated_input_tokens)
+    write_1h = max(0, estimated_cache_write_1h_tokens)
+    write_5m = max(0, estimated_cache_write_5m_tokens)
+    total_projected_input = uncached_in + write_1h + write_5m
+
+    pricing = resolve_model_pricing(
+        provider,
+        model,
+        pricing_override=pricing_override,
+        total_input_tokens=total_projected_input,
+    )
+    batch_mult = pricing.batch_discount_multiplier if is_batch else Decimal("1")
+    weighted_input = (
+        Decimal(uncached_in)
+        + Decimal(write_1h) * pricing.cache_write_1h_multiplier
+        + Decimal(write_5m) * pricing.cache_write_5m_multiplier
+    )
+    projected_input = weighted_input * batch_mult * pricing.input_usd_per_1m / _ONE_MILLION
+    projected_output = (
+        Decimal(max(0, max_output_tokens)) * batch_mult * pricing.output_usd_per_1m / _ONE_MILLION
+    )
+    projected_total = prior_daily_spend_usd + projected_input + projected_output
+    if projected_total > resolved_budget:
+        raise DailyBudgetExceededError(
+            f"Pre-flight daily budget cap exceeded: projected_daily_spend_usd={projected_total} > "
+            f"daily_budget_usd={resolved_budget}"
+        )
+    return projected_total
+
+
+@dataclass(frozen=True, slots=True)
+class PromptCacheTelemetry:
+    """Exact Decimal 5-category token-economics telemetry and drift alert."""
+
+    provider: Literal["anthropic", "openai"]
+    model: str
+    is_batch: bool
+    cache_ttl: str
+    uncached_input_tokens: int | None
+    cache_creation_input_tokens: int | None
+    cache_read_input_tokens: int | None
+    total_input_tokens: int | None
+    output_tokens: int | None
+    cache_read_ratio: Decimal | None
+    effective_input_cost_multiplier: Decimal | None
+    input_savings_pct: Decimal | None
+    estimated_input_cost_usd: Decimal | None
+    estimated_output_cost_usd: Decimal | None
+    estimated_total_cost_usd: Decimal | None
+    prefix_drift_alert: bool
+    alert_threshold: Decimal
+    is_warmup: bool
+    cumulative_daily_spend_usd: Decimal | None
+    daily_budget_usd: Decimal | None
+    usage_measured: bool = True
+    usage_status: Literal["MEASURED", "UNMEASURED"] = "MEASURED"
+    cache_creation_1h_input_tokens: int | None = 0
+    cache_creation_5m_input_tokens: int | None = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "is_batch": self.is_batch,
+            "cache_ttl": self.cache_ttl,
+            "usage_measured": self.usage_measured,
+            "usage_status": self.usage_status,
+            "uncached_input_tokens": self.uncached_input_tokens,
+            "cache_creation_input_tokens": self.cache_creation_input_tokens,
+            "cache_creation_1h_input_tokens": self.cache_creation_1h_input_tokens,
+            "cache_creation_5m_input_tokens": self.cache_creation_5m_input_tokens,
+            "cache_read_input_tokens": self.cache_read_input_tokens,
+            "total_input_tokens": self.total_input_tokens,
+            "output_tokens": self.output_tokens,
+            "cache_read_ratio": str(self.cache_read_ratio)
+            if self.cache_read_ratio is not None
+            else None,
+            "effective_input_cost_multiplier": str(self.effective_input_cost_multiplier)
+            if self.effective_input_cost_multiplier is not None
+            else None,
+            "input_savings_pct": str(self.input_savings_pct)
+            if self.input_savings_pct is not None
+            else None,
+            "estimated_input_cost_usd": str(self.estimated_input_cost_usd)
+            if self.estimated_input_cost_usd is not None
+            else None,
+            "estimated_output_cost_usd": str(self.estimated_output_cost_usd)
+            if self.estimated_output_cost_usd is not None
+            else None,
+            "estimated_total_cost_usd": str(self.estimated_total_cost_usd)
+            if self.estimated_total_cost_usd is not None
+            else None,
+            "prefix_drift_alert": self.prefix_drift_alert,
+            "alert_threshold": str(self.alert_threshold),
+            "is_warmup": self.is_warmup,
+            "cumulative_daily_spend_usd": str(self.cumulative_daily_spend_usd)
+            if self.cumulative_daily_spend_usd is not None
+            else None,
+            "daily_budget_usd": str(self.daily_budget_usd)
+            if self.daily_budget_usd is not None
+            else None,
+        }
+
+
+def _unmeasured_telemetry(
+    *,
+    provider: Literal["anthropic", "openai"],
+    model: str,
+    is_batch: bool,
+    cache_ttl: str,
+    alert_threshold: Decimal,
+    is_warmup: bool,
+    daily_budget_usd: Decimal | None,
+    prior_daily_spend_usd: Decimal,
+) -> PromptCacheTelemetry:
+    if daily_budget_usd is not None and prior_daily_spend_usd > daily_budget_usd:
+        raise DailyBudgetExceededError(
+            f"Daily budget cap exceeded: prior_daily_spend_usd={prior_daily_spend_usd} > "
+            f"daily_budget_usd={daily_budget_usd}"
+        )
+    return PromptCacheTelemetry(
+        provider=provider,
+        model=model,
+        is_batch=is_batch,
+        cache_ttl=cache_ttl,
+        uncached_input_tokens=None,
+        cache_creation_input_tokens=None,
+        cache_read_input_tokens=None,
+        total_input_tokens=None,
+        output_tokens=None,
+        cache_read_ratio=None,
+        effective_input_cost_multiplier=None,
+        input_savings_pct=None,
+        estimated_input_cost_usd=None,
+        estimated_output_cost_usd=None,
+        estimated_total_cost_usd=None,
+        prefix_drift_alert=not is_warmup,
+        alert_threshold=alert_threshold,
+        is_warmup=is_warmup,
+        cumulative_daily_spend_usd=None,
+        daily_budget_usd=daily_budget_usd,
+        usage_measured=False,
+        usage_status="UNMEASURED",
+        cache_creation_1h_input_tokens=None,
+        cache_creation_5m_input_tokens=None,
+    )
+
+
+def compute_prompt_cache_telemetry(
+    usage: Mapping[str, Any] | None,
+    *,
+    provider: Literal["anthropic", "openai"],
+    model: str,
+    is_batch: bool = False,
+    cache_ttl: Literal["1h", "5m", "24h", "in_memory"] = "1h",
+    alert_threshold: Decimal = DEFAULT_CACHE_READ_RATIO_ALERT_THRESHOLD,
+    is_warmup: bool = False,
+    daily_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    pricing_override: ModelPricing | None = None,
+    allow_unpriced: bool = False,
+) -> PromptCacheTelemetry:
+    """Compute exact Decimal 5-category usage cost, cache-hit ratio, and daily budget check."""
+    if usage is not None and not isinstance(usage, Mapping):
+        raise ValueError("usage must be a mapping or None")
+    _validate_strict_bool(is_batch, name="is_batch")
+    _validate_strict_bool(is_warmup, name="is_warmup")
+    _validate_strict_bool(allow_unpriced, name="allow_unpriced")
+    _validate_finite_non_negative_decimal(alert_threshold, name="alert_threshold")
+    if alert_threshold > Decimal("1"):
+        raise ValueError(f"alert_threshold must be in [0, 1], got {alert_threshold!r}")
+    _validate_finite_non_negative_decimal(prior_daily_spend_usd, name="prior_daily_spend_usd")
+    if daily_budget_usd is not None:
+        _validate_finite_non_negative_decimal(daily_budget_usd, name="daily_budget_usd")
+
+    def _maybe_pricing(total_input_tokens: int | None = None) -> ModelPricing | None:
+        try:
+            return resolve_model_pricing(
+                provider,
+                model,
+                pricing_override=pricing_override,
+                total_input_tokens=total_input_tokens,
+            )
+        except ValueError:
+            if allow_unpriced and daily_budget_usd is None:
+                return None
+            raise
+
+    pricing = _maybe_pricing()
+    if provider == "anthropic":
+        if cache_ttl not in ALLOWED_ANTHROPIC_TTLS:
+            raise ValueError(f"Anthropic cache_ttl must be in {sorted(ALLOWED_ANTHROPIC_TTLS)}")
+        if usage is None or usage.get("input_tokens") is None or usage.get("output_tokens") is None:
+            return _unmeasured_telemetry(
+                provider=provider,
+                model=model,
+                is_batch=is_batch,
+                cache_ttl=cache_ttl,
+                alert_threshold=alert_threshold,
+                is_warmup=is_warmup,
+                daily_budget_usd=daily_budget_usd,
+                prior_daily_spend_usd=prior_daily_spend_usd,
+            )
+        uncached_input = _validate_non_negative_int(usage["input_tokens"], name="input_tokens")
+        output_tokens = _validate_non_negative_int(usage["output_tokens"], name="output_tokens")
+        raw_cr = usage.get("cache_read_input_tokens")
+        cache_read_obs = (
+            _validate_non_negative_int(raw_cr, name="cache_read_input_tokens")
+            if raw_cr is not None
+            else None
+        )
+        cache_read = cache_read_obs or 0
+        raw_cw = usage.get("cache_creation_input_tokens")
+        if raw_cw is not None:
+            _validate_non_negative_int(raw_cw, name="cache_creation_input_tokens")
+        raw_cc = usage.get("cache_creation")
+        if raw_cc is not None:
+            if not isinstance(raw_cc, Mapping):
+                raise ValueError("Anthropic usage.cache_creation must be a mapping")
+            write_1h = _validate_non_negative_int(
+                raw_cc.get("ephemeral_1h_input_tokens", 0), name="ephemeral_1h_input_tokens"
+            )
+            write_5m = _validate_non_negative_int(
+                raw_cc.get("ephemeral_5m_input_tokens", 0), name="ephemeral_5m_input_tokens"
+            )
+            if raw_cw is not None and int(raw_cw) != write_1h + write_5m:
+                raise ValueError(
+                    f"cache_creation sum ({write_1h + write_5m}) != "
+                    f"cache_creation_input_tokens ({raw_cw})"
+                )
+            cache_write_obs: int | None = write_1h + write_5m
+            write_1h_obs: int | None = write_1h
+            write_5m_obs: int | None = write_5m
+        elif raw_cw is not None:
+            cache_write_obs = int(raw_cw)
+            write_1h = cache_write_obs if cache_ttl == "1h" else 0
+            write_5m = cache_write_obs if cache_ttl == "5m" else 0
+            write_1h_obs, write_5m_obs = write_1h, write_5m
+        else:
+            cache_write_obs = None
+            write_1h = write_5m = 0
+            write_1h_obs = write_5m_obs = None
+
+        cache_write = cache_write_obs or 0
+        total_input = uncached_input + cache_write + cache_read
+        pricing = _maybe_pricing(total_input)
+        weighted_writes = (
+            Decimal(write_1h) * pricing.cache_write_1h_multiplier
+            + Decimal(write_5m) * pricing.cache_write_5m_multiplier
+            if pricing is not None
+            else Decimal("0")
+        )
+        uncached_obs: int | None = uncached_input
+    elif provider == "openai":
+        if cache_ttl not in ALLOWED_OPENAI_RETENTIONS:
+            raise ValueError(f"OpenAI cache_ttl must be in {sorted(ALLOWED_OPENAI_RETENTIONS)}")
+        if usage is None:
+            return _unmeasured_telemetry(
+                provider=provider,
+                model=model,
+                is_batch=is_batch,
+                cache_ttl=cache_ttl,
+                alert_threshold=alert_threshold,
+                is_warmup=is_warmup,
+                daily_budget_usd=daily_budget_usd,
+                prior_daily_spend_usd=prior_daily_spend_usd,
+            )
+        if usage.get("prompt_tokens") is not None:
+            raw_in = _validate_non_negative_int(usage["prompt_tokens"], name="prompt_tokens")
+            raw_out = usage.get("completion_tokens")
+            details = usage.get("prompt_tokens_details") or {}
+        elif usage.get("input_tokens") is not None:
+            raw_in = _validate_non_negative_int(usage["input_tokens"], name="input_tokens")
+            raw_out = usage.get("output_tokens")
+            details = usage.get("input_tokens_details") or {}
+        else:
+            raw_in = None
+            raw_out = None
+            details = {}
+        if raw_in is None or raw_out is None:
+            return _unmeasured_telemetry(
+                provider=provider,
+                model=model,
+                is_batch=is_batch,
+                cache_ttl=cache_ttl,
+                alert_threshold=alert_threshold,
+                is_warmup=is_warmup,
+                daily_budget_usd=daily_budget_usd,
+                prior_daily_spend_usd=prior_daily_spend_usd,
+            )
+        output_tokens = _validate_non_negative_int(raw_out, name="output_tokens")
+        if not isinstance(details, Mapping):
+            raise ValueError("OpenAI token details must be a mapping")
+        raw_cached = details.get("cached_tokens")
+        cache_read_obs = (
+            _validate_non_negative_int(raw_cached, name="cached_tokens")
+            if raw_cached is not None
+            else None
+        )
+        if cache_read_obs is not None and cache_read_obs > raw_in:
+            raise ValueError(f"OpenAI cached_tokens ({cache_read_obs}) > total input ({raw_in})")
+        cache_read = cache_read_obs or 0
+        total_input = raw_in
+        uncached_input = total_input - cache_read
+        uncached_obs = total_input - cache_read_obs if cache_read_obs is not None else None
+        cache_write_obs = write_1h_obs = write_5m_obs = None
+        weighted_writes = Decimal("0")
+        pricing = _maybe_pricing(total_input)
+    else:
+        raise ValueError(f"Unsupported provider: {provider!r}")
+
+    cache_read_ratio = (
+        Decimal(cache_read) / Decimal(total_input) if total_input > 0 else Decimal("0")
+    )
+    if pricing is None:
+        eff_mult = savings_pct = est_in = est_out = est_total = cumulative = None
+    else:
+        batch_mult = pricing.batch_discount_multiplier if is_batch else Decimal("1")
+        if total_input > 0:
+            if is_batch and pricing.batch_cache_read_usd_per_1m is not None:
+                est_in = (
+                    Decimal(uncached_input) + weighted_writes
+                ) * batch_mult * pricing.input_usd_per_1m / _ONE_MILLION + Decimal(
+                    cache_read
+                ) * pricing.batch_cache_read_usd_per_1m / _ONE_MILLION
+                full_uncached = Decimal(total_input) * pricing.input_usd_per_1m / _ONE_MILLION
+                eff_mult = est_in / full_uncached if full_uncached > Decimal("0") else Decimal("0")
+            else:
+                weighted_total = (
+                    Decimal(uncached_input)
+                    + weighted_writes
+                    + Decimal(cache_read) * pricing.cache_read_multiplier
+                )
+                eff_mult = (weighted_total * batch_mult) / Decimal(total_input)
+                est_in = weighted_total * batch_mult * pricing.input_usd_per_1m / _ONE_MILLION
+            savings_pct = (Decimal("1") - eff_mult) * Decimal("100")
+        else:
+            eff_mult = savings_pct = est_in = Decimal("0")
+        est_out = Decimal(output_tokens) * batch_mult * pricing.output_usd_per_1m / _ONE_MILLION
+        est_total = est_in + est_out
+        cumulative = prior_daily_spend_usd + est_total
+        if daily_budget_usd is not None and cumulative > daily_budget_usd:
+            raise DailyBudgetExceededError(
+                f"Daily budget cap exceeded: cumulative_daily_spend_usd={cumulative} > "
+                f"daily_budget_usd={daily_budget_usd}"
+            )
+
+    return PromptCacheTelemetry(
+        provider=provider,
+        model=model,
+        is_batch=is_batch,
+        cache_ttl=cache_ttl,
+        uncached_input_tokens=uncached_obs,
+        cache_creation_input_tokens=cache_write_obs,
+        cache_read_input_tokens=cache_read_obs,
+        total_input_tokens=total_input,
+        output_tokens=output_tokens,
+        cache_read_ratio=cache_read_ratio,
+        effective_input_cost_multiplier=eff_mult,
+        input_savings_pct=savings_pct,
+        estimated_input_cost_usd=est_in,
+        estimated_output_cost_usd=est_out,
+        estimated_total_cost_usd=est_total,
+        prefix_drift_alert=(not is_warmup)
+        and total_input > 0
+        and cache_read_ratio < alert_threshold,
+        alert_threshold=alert_threshold,
+        is_warmup=is_warmup,
+        cumulative_daily_spend_usd=cumulative,
+        daily_budget_usd=daily_budget_usd,
+        usage_measured=True,
+        usage_status="MEASURED",
+        cache_creation_1h_input_tokens=write_1h_obs,
+        cache_creation_5m_input_tokens=write_5m_obs,
+    )
+
+
+def _load_genai_model_labels_module() -> ModuleType:
+    """Load `src/tier0_sota/live/genai_model_labels.py` without importing `tier0_sota`."""
+    mod_name = "_tier0_sota_genai_model_labels_ssot"
+    cached = sys.modules.get(mod_name)
+    if cached is not None:
+        return cached
+    labels_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "tier0_sota"
+        / "live"
+        / "genai_model_labels.py"
+    )
+    spec = importlib.util.spec_from_file_location(mod_name, labels_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load canonical GenAI model labels from {labels_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+    return mod
+
+
+def canonicalize_genai_model_label(
+    model: str,
+    *,
+    provider: Literal["anthropic", "openai"],
+    allow_other_fallback: bool = True,
+) -> tuple[str, str]:
+    """Delegate to pure-stdlib SSOT in `src/tier0_sota/live/genai_model_labels.py`."""
+    mod = _load_genai_model_labels_module()
+    return mod.canonicalize_genai_model_label(
+        model, provider=provider, allow_other_fallback=allow_other_fallback
+    )
+
+
+def validate_genai_low_cardinality_model(
+    model: str,
+    *,
+    provider: Literal["anthropic", "openai"],
+) -> str:
+    """Delegate low-cardinality OTel/Prometheus model label validation to pure-stdlib SSOT."""
+    mod = _load_genai_model_labels_module()
+    return str(mod.validate_genai_low_cardinality_model(model, provider=provider))
+
+
+def count_tokens_o200k(text: str) -> int:
+    """Measure exact token count with pinned tiktoken o200k_base encoding."""
+    if not isinstance(text, str):
+        raise TypeError(f"text must be a str, got {type(text).__name__}")
+    return len(tiktoken.get_encoding("o200k_base").encode(text, disallowed_special=()))
+
+
+__all__ = [
+    "ALLOWED_ANTHROPIC_TTLS",
+    "ALLOWED_OPENAI_RETENTIONS",
+    "DEFAULT_ANTHROPIC_PRICING_BY_MODEL",
+    "DEFAULT_CACHE_READ_RATIO_ALERT_THRESHOLD",
+    "DEFAULT_OPENAI_PRICING_BY_MODEL",
+    "DailyBudgetExceededError",
+    "ModelPricing",
+    "PromptCacheTelemetry",
+    "_assert_projected_spend_within_budget",
+    "_validate_required_daily_budget_usd",
+    "canonicalize_genai_model_label",
+    "compute_prompt_cache_telemetry",
+    "count_tokens_o200k",
+    "resolve_model_pricing",
+    "validate_genai_low_cardinality_model",
+]

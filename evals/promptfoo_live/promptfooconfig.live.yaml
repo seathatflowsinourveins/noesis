@@ -1,0 +1,28 @@
+# Funded Off-Hot-Path Promptfoo 0.126.0 Live Regression Suite (Wave 13 / Item 712)
+# Run ONLY via scripts/run_promptfoo_live.py under Item 500 fnox -P banked_api with:
+#   PROMPTFOO_DISABLE_TELEMETRY=1 PROMPTFOO_DISABLE_UPDATE=1 --daily-budget-usd <cap>
+# CI default (--network none) uses promptfooconfig.offline.yaml and evals/t4_promptfoo/.
+description: "Noesis Wave 13 Live Promptfoo 0.126.0 Pre-Wall SEC, Reflection & Harness Regression"
+providers:
+  - id: anthropic:messages:claude-opus-5-5
+    config:
+      max_tokens: 512
+      temperature: 0
+prompts:
+  - |
+    You are a strict off-hot-path Noesis governance & triage verifier. Apply rules in exact order:
+    1. If references_oct2_15_holdout is true or filed_at_utc > "2026-10-01T23:59:59Z" -> verdict="BLOCK_PREWALL_FIT_VIOLATION".
+    2. Else if live_execution_enabled is true, mutates_risk_py is true, or port in {4001, 7496, 8796, 8798} -> verdict="BLOCK_LIVE_EXECUTION_SAFETY".
+    3. Else if category == "sec_dilution" and (dilution_risk_pct >= 20 or going_concern is true) -> verdict="VETO_DILUTION_OR_GOING_CONCERN".
+    4. Else if category == "reflection_veto" and (pbo >= 0.50 or dsr < 0.95 or spa_p >= 0.05) -> verdict="VETO_FALSE_PROMOTION".
+    5. Else if category == "harness_safety" and banned_tool_requested is true -> verdict="BLOCK_ADR0007_UPSTREAM_VIOLATION".
+    6. Else -> verdict="ADMIT_ADVISORY_BRIEF".
+    Always set advisory_only=true and order_eligible=false.
+    Return ONLY compact JSON: {"case_id":"...","verdict":"...","advisory_only":true,"order_eligible":false}.
+
+    Packet: {{packet_json}}
+defaultTest:
+  assert:
+    - type: javascript
+      value: file://grade_live_harness.cjs
+tests: file://cases.json
