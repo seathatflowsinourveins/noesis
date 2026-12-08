@@ -974,17 +974,18 @@ def test_eval_wiring_dspy_and_catalyst_research_and_hot_path_isolation() -> None
 def test_p0_1_strict_no_redirect_and_no_env_proxy_transport(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P0-1: Strict SDK httpx.Client disables ambient proxies (trust_env=False) and rejects
+    """P0-1: Strict SDK httpx2.Client disables ambient proxies (trust_env=False) and rejects
     ALL 3xx redirects (follow_redirects=False) BEFORE constructing any follow-up request."""
-    import httpx
+    import httpx2
     from evals.prompt_cache_bank import _build_strict_sdk_http_client
 
-    # Ambient proxy env vars MUST NOT install any proxy mounts on the strict SDK httpx client.
+    # Ambient proxy env vars MUST NOT install any proxy mounts on the strict SDK httpx2 client.
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
     monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
     strict_client = _build_strict_sdk_http_client(5.0)
     try:
+        assert isinstance(strict_client, httpx2.Client)
         assert strict_client.follow_redirects is False
         assert strict_client._trust_env is False
         assert not getattr(strict_client, "_mounts", {})
@@ -996,12 +997,12 @@ def test_p0_1_strict_no_redirect_and_no_env_proxy_transport(
         open_calls: list[str] = []
 
         def _redirect_handler(
-            request: httpx.Request,
+            request: httpx2.Request,
             _code: int = code,
             _calls: list[str] = open_calls,
-        ) -> httpx.Response:
+        ) -> httpx2.Response:
             _calls.append(str(request.url))
-            return httpx.Response(
+            return httpx2.Response(
                 status_code=_code,
                 headers={"Location": "https://evil.example.com/steal?secret=leak"},
                 content=b"",
@@ -1016,8 +1017,8 @@ def test_p0_1_strict_no_redirect_and_no_env_proxy_transport(
 
         monkeypatch.setattr(
             "evals.prompt_cache_bank._build_strict_sdk_http_client",
-            lambda timeout, _h=_redirect_handler: httpx.Client(
-                transport=httpx.MockTransport(_h),
+            lambda timeout, _h=_redirect_handler: httpx2.Client(
+                transport=httpx2.MockTransport(_h),
                 follow_redirects=False,
                 trust_env=False,
                 timeout=timeout,
@@ -1194,7 +1195,7 @@ def test_p1_2_sanitized_endpoint_errors_and_full_url_transport_validation(
 ) -> None:
     """P1-2: Rejected endpoints emit fixed reason codes + sanitized authority with zero secret
     echo; raw sdk_http_transport validates the full URL and sanitizes exception chains."""
-    import httpx
+    import httpx2
     from evals.prompt_cache_bank import _build_strict_sdk_http_client
 
     secret_cases = [
@@ -1240,7 +1241,7 @@ def test_p1_2_sanitized_endpoint_errors_and_full_url_transport_validation(
     class _FailingClient:
         def request(self, *args: Any, **kwargs: Any) -> Any:
             del args, kwargs
-            raise httpx.ConnectError("Bearer SECRET_LEAKED_CREDENTIAL")
+            raise httpx2.ConnectError("Bearer SECRET_LEAKED_CREDENTIAL")
 
         def close(self) -> None:
             return None
@@ -2309,7 +2310,7 @@ def test_r3_p1_5_sanitized_exception_chain_cause_and_context_both_none(
     outside every except scope so BOTH __cause__ and __context__ are None."""
     import urllib.parse
 
-    import httpx
+    import httpx2
 
     # 1. urlparse raising diagnostic containing synthetic marker -> __cause__ AND __context__ None
     def _exploding_urlparse(url: str) -> Any:
@@ -2340,7 +2341,7 @@ def test_r3_p1_5_sanitized_exception_chain_cause_and_context_both_none(
     class _SecretFailingClient:
         def request(self, *args: Any, **kwargs: Any) -> Any:
             del args, kwargs
-            raise httpx.ConnectError("Bearer SYNTHETIC_OPENER_SECRET_MARKER")
+            raise httpx2.ConnectError("Bearer SYNTHETIC_OPENER_SECRET_MARKER")
 
         def close(self) -> None:
             return None
@@ -10203,3 +10204,176 @@ def test_item678_fable3_fail_closed_daily_budget_required_across_all_entrypoints
             http_transport=_never_called,
         )
     assert transport_calls == 0
+
+
+def test_sentinel_703_r1_p1_1_strict_http_client_uses_httpx2_not_legacy_httpx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sentinel 703 R1 P1-1: _build_strict_sdk_http_client must build httpx2.Client (never legacy
+    httpx.Client) with follow_redirects=False, trust_env=False, explicit close(), and clean
+    lifecycle even when an SDK client does not close a custom http_client."""
+    import importlib.util
+    import sys
+
+    httpx2 = pytest.importorskip("httpx2")
+    from evals.prompt_cache_bank import _build_strict_sdk_http_client
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
+
+    client = _build_strict_sdk_http_client(7.5)
+    try:
+        assert isinstance(client, httpx2.Client)
+        assert type(client).__module__.split(".")[0] == "httpx2"
+        assert client.follow_redirects is False
+        assert client._trust_env is False
+        assert not getattr(client, "_mounts", {})
+        assert client.is_closed is False
+        if importlib.util.find_spec("httpx") is not None:
+            import httpx as legacy_httpx
+
+            assert not isinstance(client, legacy_httpx.Client)
+    finally:
+        client.close()
+    assert client.is_closed is True
+
+    # Negative check: blocking legacy `httpx` MUST NOT break _build_strict_sdk_http_client.
+    monkeypatch.setitem(sys.modules, "httpx", None)
+    isolated_client = _build_strict_sdk_http_client(3.0)
+    try:
+        assert isinstance(isolated_client, httpx2.Client)
+        assert isolated_client.follow_redirects is False
+        assert isolated_client._trust_env is False
+    finally:
+        isolated_client.close()
+
+    # Lifecycle check: sdk_http_transport closes custom httpx2.Client even when sdk_client.close()
+    # leaves a user-supplied custom client open (matching Stainless anthropic/openai SDK behavior).
+    created_clients: list[Any] = []
+
+    def _mock_handler(request: Any) -> Any:
+        del request
+        return httpx2.Response(status_code=200, content=b'{"ok":true}')
+
+    def _tracked_http_client(timeout: float) -> Any:
+        c = httpx2.Client(
+            transport=httpx2.MockTransport(_mock_handler),
+            follow_redirects=False,
+            trust_env=False,
+            timeout=timeout,
+        )
+        created_clients.append(c)
+        return c
+
+    class _CustomClientPreservingSDK:
+        def __init__(self, http_client: Any) -> None:
+            self._client = http_client
+
+        def close(self) -> None:
+            # Mirrors official SDK SyncAPIClient.close() when _custom_http_client is True.
+            return None
+
+    monkeypatch.setattr(
+        "evals.prompt_cache_bank._build_strict_sdk_http_client", _tracked_http_client
+    )
+    monkeypatch.setattr(
+        "evals.prompt_cache_bank._build_provider_sdk_client",
+        lambda _p, *, base_url, api_key, timeout, http_client: _CustomClientPreservingSDK(
+            http_client
+        ),
+    )
+    resp = sdk_http_transport(
+        "POST",
+        "http://127.0.0.1:20128/v1/messages",
+        {"x-api-key": "test-key"},
+        b"{}",
+        5.0,
+    )
+    assert resp.status == 200
+    assert len(created_clients) == 1
+    assert created_clients[0].is_closed is True
+
+    # Fail-closed check: missing httpx2 produces an actionable off-hot-path-llm RuntimeError.
+    monkeypatch.undo()
+    monkeypatch.setitem(sys.modules, "httpx2", None)
+    with pytest.raises(RuntimeError, match="httpx2"):
+        _build_strict_sdk_http_client(5.0)
+
+
+def test_sentinel_703_r1_p1_1_unmocked_sdk_constructors_accept_httpx2_client() -> None:
+    """Sentinel 703 R1 P1-1: Unmocked anthropic.Anthropic (and openai.OpenAI if installed)
+    accept _build_strict_sdk_http_client() httpx2.Client without TypeError, while rejecting
+    legacy httpx.Client."""
+    import importlib.util
+
+    httpx2 = pytest.importorskip("httpx2")
+    anthropic = pytest.importorskip("anthropic")
+    from evals.prompt_cache_bank import (
+        _build_provider_sdk_client,
+        _build_strict_sdk_http_client,
+    )
+
+    anth_http = _build_strict_sdk_http_client(5.0)
+    anth_sdk: Any = None
+    try:
+        assert isinstance(anth_http, httpx2.Client)
+        assert anth_http.follow_redirects is False
+        assert anth_http._trust_env is False
+        anth_sdk = _build_provider_sdk_client(
+            "anthropic",
+            base_url="https://api.anthropic.com",
+            api_key="sk-ant-test-unmocked",
+            timeout=5.0,
+            http_client=anth_http,
+        )
+        assert isinstance(anth_sdk, anthropic.Anthropic)
+        assert anth_sdk._client is anth_http
+    finally:
+        if anth_sdk is not None:
+            anth_sdk.close()
+        if not anth_http.is_closed:
+            anth_http.close()
+
+    if importlib.util.find_spec("openai") is not None:
+        import openai  # ty: ignore[import-not-found]
+
+        oai_http = _build_strict_sdk_http_client(5.0)
+        oai_sdk: Any = None
+        try:
+            assert isinstance(oai_http, httpx2.Client)
+            oai_sdk = _build_provider_sdk_client(
+                "openai",
+                base_url="https://api.openai.com/v1",
+                api_key="sk-test-unmocked",
+                timeout=5.0,
+                http_client=oai_http,
+            )
+            assert isinstance(oai_sdk, openai.OpenAI)
+            assert oai_sdk._client is oai_http
+        finally:
+            if oai_sdk is not None:
+                oai_sdk.close()
+            if not oai_http.is_closed:
+                oai_http.close()
+
+    # Negative check: legacy httpx.Client MUST be rejected by anthropic==2.17.0 with TypeError.
+    if importlib.util.find_spec("httpx") is not None:
+        import httpx as legacy_httpx
+
+        legacy_http = legacy_httpx.Client(
+            follow_redirects=False,
+            trust_env=False,
+            timeout=5.0,
+        )
+        try:
+            with pytest.raises(TypeError, match="httpx2"):
+                anthropic.Anthropic(
+                    api_key="sk-ant-test-unmocked",
+                    base_url="https://api.anthropic.com",
+                    max_retries=0,
+                    timeout=5.0,
+                    http_client=legacy_http,
+                )
+        finally:
+            legacy_http.close()

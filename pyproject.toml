@@ -93,7 +93,7 @@ observability = [
 off-hot-path-llm = [
     "anthropic==2.17.0",
     "dbos>=2.0.0",
-    "httpx>=0.28.0",
+    "httpx2>=2.16.0",
     "openai>=2.0.0",
     "pydantic-ai-slim[anthropic,openai]>=1.0.0",
 ]
@@ -160,7 +160,7 @@ DEP004 = [
   "doubleml",
   "edgar",
   "fredapi",
-  "httpx",
+  "httpx2",
   "lightgbm",
   "mapie",
   "openai",

@@ -662,10 +662,16 @@ HttpTransport = Callable[[str, str, Mapping[str, str], bytes | None, float], Htt
 
 
 def _build_strict_sdk_http_client(timeout: float) -> Any:
-    """Build a strict httpx.Client with ambient proxies disabled and all 3xx redirects blocked."""
-    import httpx
+    """Build a strict httpx2.Client with ambient proxies disabled and all 3xx redirects blocked."""
+    try:
+        import httpx2
+    except ImportError as exc:
+        raise RuntimeError(
+            "Official 'httpx2' client is required for live SDK transport; "
+            "install the off-hot-path group via `uv sync --group off-hot-path-llm`"
+        ) from exc
 
-    return httpx.Client(
+    return httpx2.Client(
         follow_redirects=False,
         trust_env=False,
         timeout=float(timeout),
@@ -681,7 +687,7 @@ def _build_provider_sdk_client(
     http_client: Any,
 ) -> Any:
     """Lazily construct an official `anthropic.Anthropic` or `openai.OpenAI` SDK client
-    with `max_retries=0` and the strict no-proxy/no-redirect `httpx.Client`."""
+    with `max_retries=0` and the strict no-proxy/no-redirect `httpx2.Client`."""
     if provider == "anthropic":
         try:
             import anthropic  # ty: ignore[import-not-found]
@@ -802,7 +808,11 @@ def sdk_http_transport(
         if sdk_client is not None and hasattr(sdk_client, "close"):
             with contextlib.suppress(Exception):
                 sdk_client.close()
-        elif http_client is not None and hasattr(http_client, "close"):
+        if (
+            http_client is not None
+            and hasattr(http_client, "close")
+            and not getattr(http_client, "is_closed", False)
+        ):
             with contextlib.suppress(Exception):
                 http_client.close()
 
