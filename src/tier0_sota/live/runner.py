@@ -804,6 +804,9 @@ def _build_exit_context_tuple(
 
 _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS = 16
 _DEFAULT_RECONCILE_MAX_LOOKUPS_PER_LANE = 32
+_ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS = 12.0
+_ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS = 3.5
+_OBSERVER_RECONCILE_HEADROOM_SECS = 2.0
 
 
 class _ExitContextDeferred:
@@ -907,15 +910,77 @@ def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
     return False
 
 
-def _clear_handled_observer_failure(client: Any, exc: BaseException) -> None:
-    """Clear a mounted ObserverCycle failure latch only when it matches ``exc``."""
-    session = getattr(client, "_session", None)
-    adapters = getattr(session, "adapters", None)
-    if not isinstance(adapters, dict):
+def _mounted_observer_cycles(*clients: Any) -> list[Any]:
+    """Return distinct mounted ``ObserverCycle`` instances attached to ``clients``."""
+    cycles: list[Any] = []
+    seen: set[int] = set()
+    for client in clients:
+        session = getattr(client, "_session", None)
+        adapters = getattr(session, "adapters", None)
+        if not isinstance(adapters, dict):
+            continue
+        for adapter in adapters.values():
+            cycle = getattr(adapter, "cycle", None)
+            if cycle is not None and id(cycle) not in seen:
+                seen.add(id(cycle))
+                cycles.append(cycle)
+    return cycles
+
+
+def _bounded_reconcile_deadline(
+    reconcile_timeout_secs: float | None,
+    *clients: Any,
+    headroom_secs: float = _OBSERVER_RECONCILE_HEADROOM_SECS,
+) -> float | None:
+    """Compute a monotonic reconcile deadline with headroom before any ObserverCycle cutoff."""
+    if reconcile_timeout_secs is None:
+        return None
+    mono_now = time.monotonic()
+    deadline = mono_now + max(0.2, float(reconcile_timeout_secs))
+    cycle_deadlines = [
+        float(cycle_deadline)
+        for cycle in _mounted_observer_cycles(*clients)
+        if isinstance((cycle_deadline := getattr(cycle, "deadline", None)), (int, float))
+    ]
+    if cycle_deadlines:
+        deadline = min(deadline, max(mono_now, min(cycle_deadlines) - headroom_secs))
+    return deadline
+
+
+def _snapshot_observer_failures(*clients: Any) -> dict[int, tuple[Any, Any]]:
+    """Capture ``(cycle, prior_failure)`` for every mounted ObserverCycle on ``clients``."""
+    return {
+        id(cycle): (cycle, getattr(cycle, "failure", None))
+        for cycle in _mounted_observer_cycles(*clients)
+    }
+
+
+def _clear_handled_observer_failure(
+    *clients: Any,
+    prior_failures: dict[int, tuple[Any, Any]] | None = None,
+    exc: BaseException | None = None,
+) -> None:
+    """Clear mounted ObserverCycle failure latches introduced inside a handled reconcile block.
+
+    When ``prior_failures`` is supplied, only cycles whose ``failure`` was ``None`` before the
+    best-effort block are cleared (and never if the latched error is a fail-closed 401/403);
+    any pre-existing failure latch stays intact. Without ``prior_failures``, falls back to
+    exact identity matching against ``exc``.
+    """
+    if prior_failures is not None:
+        for cycle, prior_failure in prior_failures.values():
+            latched = getattr(cycle, "failure", None)
+            if (
+                prior_failure is None
+                and latched is not None
+                and not _is_fail_closed_auth_error(latched)
+            ):
+                cycle.failure = None
         return
-    for adapter in adapters.values():
-        cycle = getattr(adapter, "cycle", None)
-        if cycle is not None and getattr(cycle, "failure", None) is exc:
+    if exc is None:
+        return
+    for cycle in _mounted_observer_cycles(*clients):
+        if getattr(cycle, "failure", None) is exc:
             cycle.failure = None
 
 
@@ -1575,6 +1640,7 @@ def _try_refresh_accounts_from_execution_manifests(
             lane_reconcile_clean: bool | None = True
             lane_reconcile_err: str | None = None
             _clear_last_reconcile_outcome(lane)
+            prior_observer_failures = _snapshot_observer_failures(lane.trading_client, shared_data)
             try:
                 if reconcile_deadline is not None:
                     reconcile_fills(
@@ -1596,10 +1662,12 @@ def _try_refresh_accounts_from_execution_manifests(
             except (APIError, ObserverRequestException, ValueError) as exc:
                 if not _is_deferrable_reconcile_error(exc):
                     raise
-                if isinstance(exc, ObserverRequestException):
-                    _clear_handled_observer_failure(lane.trading_client, exc)
-                    if shared_data is not None:
-                        _clear_handled_observer_failure(shared_data, exc)
+                _clear_handled_observer_failure(
+                    lane.trading_client,
+                    shared_data,
+                    prior_failures=prior_observer_failures,
+                    exc=exc,
+                )
                 lane_reconcile_clean = False
                 lane_reconcile_err = str(exc)[:240]
                 lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
@@ -1661,10 +1729,10 @@ def refresh_accounts(
             "Coordinator lanes do not match its required accounts: "
             + ", ".join(sorted(farm.required_accounts))
         )
-    reconcile_deadline = (
-        time.monotonic() + max(0.2, float(reconcile_timeout_secs))
-        if reconcile_timeout_secs is not None
-        else None
+    reconcile_deadline = _bounded_reconcile_deadline(
+        reconcile_timeout_secs,
+        *(lane.trading_client for lane in farm.lanes.values()),
+        data_client,
     )
     if prefer_execution_status and raw_snapshots is None:
         manifest_inv = _try_refresh_accounts_from_execution_manifests(
@@ -1737,6 +1805,7 @@ def refresh_accounts(
             lane_reconcile_clean: bool | None = True
             lane_reconcile_err: str | None = None
             _clear_last_reconcile_outcome(lane)
+            prior_observer_failures = _snapshot_observer_failures(lane.trading_client, shared_data)
             try:
                 if reconcile_deadline is not None:
                     new_fills = reconcile_fills(
@@ -1762,10 +1831,12 @@ def refresh_accounts(
             except (APIError, ObserverRequestException, ValueError) as exc:
                 if not _is_deferrable_reconcile_error(exc):
                     raise
-                if isinstance(exc, ObserverRequestException):
-                    _clear_handled_observer_failure(lane.trading_client, exc)
-                    if shared_data is not None:
-                        _clear_handled_observer_failure(shared_data, exc)
+                _clear_handled_observer_failure(
+                    lane.trading_client,
+                    shared_data,
+                    prior_failures=prior_observer_failures,
+                    exc=exc,
+                )
                 lane_reconcile_clean = False
                 lane_reconcile_err = str(exc)[:240]
                 lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
@@ -2276,14 +2347,14 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
                 ):
                     observer.call(
                         "account_refresh",
-                        5.0,
+                        _ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
                         lambda: refresh_accounts(
                             farm,
                             now,
                             session,
                             data_client=scanner.data_client,
                             prefer_execution_status=True,
-                            reconcile_timeout_secs=3.5,
+                            reconcile_timeout_secs=_ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS,
                         ),
                     )
                 scan = scanner.scan(top_k=top_k, output_path=movers_path)
