@@ -616,15 +616,18 @@ def test_pure_single_stock_zero_etf_filter_and_macro_banner(
     for bm in ("SPY", "QQQ", "SOXX", "RSP", "VIXY"):
         assert bm in macro_banner
 
-    # Optional sec_symbols.parquet absent still filters denylist & name regex gracefully.
+    # Missing sec_symbols.parquet fails closed: DEGRADED, 0 pure-stock leaks, non-CS unverified.
     no_sec_root = tmp_path / "no_sec"
     _write_sample_fixture(no_sec_root, include_sec_symbols=False)
     snap_no_sec = ctx["build_snapshot"](data_root=no_sec_root)
+    assert snap_no_sec["status"] == "DEGRADED"
     assert snap_no_sec["provenance"]["sec_symbols_loaded"] is False
+    assert snap_no_sec["provenance"]["sec_symbols_status"] == "degraded"
     no_sec_syms = {r["symbol"] for r in snap_no_sec["table"].to_pylist()}
+    assert no_sec_syms == set()
     for etf in ("SPY", "QQQ", "SOXX", "RSP", "VIXY", "TQQQ", "SQQQ", "TLT", "IBIT", "ZFUN"):
         assert etf not in no_sec_syms
-    assert {"NVDA", "SMCI", "MRNA"}.issubset(no_sec_syms)
+    assert {"NVDA", "SMCI", "MRNA"}.issubset(set(snap_no_sec["provenance"]["unverified_symbols"]))
 
 
 def test_prewall_only_enforcement_side_by_side_join_and_provenance(
@@ -795,7 +798,7 @@ def test_bounded_duckdb_guards_graceful_degradation_and_zero_quarantine_reads(
     snap_missing = ctx["build_snapshot"](data_root=empty_root)
     assert snap_missing["status"] == "DEGRADED"
     assert snap_missing["table"].num_rows == 0
-    assert len(snap_missing["warnings"]) == 3
+    assert len(snap_missing["warnings"]) == 4
     assert "UNAVAILABLE" in ctx["format_provenance"](snap_missing["provenance"])
 
     # 5. Graceful degradation: mid-rotation truncated JSON + empty JSON + corrupt parquet.
@@ -812,7 +815,7 @@ def test_bounded_duckdb_guards_graceful_degradation_and_zero_quarantine_reads(
     snap_rot = ctx["build_snapshot"](data_root=rot_root)
     assert snap_rot["status"] == "DEGRADED"
     assert snap_rot["table"].num_rows == 0
-    assert len(snap_rot["warnings"]) == 3
+    assert len(snap_rot["warnings"]) == 4
 
     # Verify display cell renders graceful warning & empty callout without crashing.
     monkeypatch.setenv("TIER0_DATA_ROOT", str(rot_root))
@@ -1122,14 +1125,15 @@ def test_finding_3c_sec_symbols_optional_absent_vs_present_corrupt(
     assert snap_valid["provenance"]["sec_symbols_loaded"] is True
     assert snap_valid["provenance"]["sec_symbols_status"] == "loaded"
 
-    # Passing control 2: absent sec_symbols.parquet -> OK, 0 warnings, optional-absent
+    # Fail-closed control 2: absent sec_symbols.parquet -> DEGRADED, warning, degraded status
     absent_root = tmp_path / "absent"
     _write_sample_fixture(absent_root, include_sec_symbols=False, now_utc=now)
     snap_absent = ctx["build_snapshot"](data_root=absent_root, now_utc=now)
-    assert snap_absent["status"] == "OK"
-    assert snap_absent["warnings"] == []
+    assert snap_absent["status"] == "DEGRADED"
     assert snap_absent["provenance"]["sec_symbols_loaded"] is False
-    assert snap_absent["provenance"]["sec_symbols_status"] == "optional-absent"
+    assert snap_absent["provenance"]["sec_symbols_status"] == "degraded"
+    assert any("sec_symbols.parquet missing" in w for w in snap_absent["warnings"])
+    assert snap_absent["table"].num_rows == 0
 
     # Negative fixture 1: present but corrupt/unreadable sec_symbols.parquet -> DEGRADED
     corrupt_root = tmp_path / "corrupt"
@@ -1340,7 +1344,8 @@ def test_p2_1_sec_verified_operating_companies_not_falsely_excluded_as_etfs(
 
     for item in operating_fixtures:
         assert is_pure(item["symbol"], {"name": item["name"]}, sec_index) is True
-        assert is_pure(item["symbol"], {"name": item["name"]}, None) is True
+        assert is_pure(item["symbol"], {"name": item["name"], "asset_type": "CS"}, None) is True
+        assert is_pure(item["symbol"], {"name": item["name"]}, None) is False
 
     assert is_pure("IVET", {"name": "Invesco Solar ETF"}, sec_index) is False
     assert is_pure("WCLD", {"name": "WisdomTree Cloud Computing Fund"}, sec_index) is False
@@ -1488,3 +1493,155 @@ def test_p2_2_e2e_agg_zero_cross_arm_trade_summing_and_pf_mixing(
     assert smci["matched_profit_factor"] == pytest.approx(2.15, abs=1e-4)
     assert smci["matched_exit_nn_trail"] == 11
     assert smci["matched_exit_kernel_stop"] == 7
+
+
+def test_r3_p1_1_bank_etn_exclusion_empty_sec_fail_closed_and_p2_a_foreign_issuers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 P1-1 & P2-A: exclude bank-issued ETNs, fail closed on empty/absent SEC, label foreign."""
+    now = datetime(2026, 12, 7, 16, 0, 0, tzinfo=UTC)
+    _write_sample_fixture(tmp_path, include_sec_symbols=True, now_utc=now)
+
+    # 1. Counterexample A: BMO bank-issued leveraged ETNs share operating CIK 927971 / SIC 6029
+    sec_path = tmp_path / "prewall-lake" / "public-tables" / "sec_symbols.parquet"
+    base_sec = pq.read_table(sec_path).to_pylist()
+    for row in base_sec:
+        row.setdefault("cik", "")
+    r3_sec = [
+        {
+            "symbol": "BMO",
+            "sic": "6029",
+            "name": "BANK OF MONTREAL /CAN/",
+            "entity_type": "operating",
+            "cik": "927971",
+        },
+        {
+            "symbol": "GDXU",
+            "sic": "6029",
+            "name": "BANK OF MONTREAL /CAN/",
+            "entity_type": "operating",
+            "cik": "927971",
+        },
+        {
+            "symbol": "BNKU",
+            "sic": "6029",
+            "name": "BANK OF MONTREAL /CAN/",
+            "entity_type": "operating",
+            "cik": "927971",
+        },
+        {
+            "symbol": "NRGU",
+            "sic": "6029",
+            "name": "BANK OF MONTREAL /CAN/",
+            "entity_type": "operating",
+            "cik": "927971",
+        },
+        # P2-A: Foreign operating issuer with entity_type="other" + valid operating SIC (3674)
+        {
+            "symbol": "TSM",
+            "sic": "3674",
+            "name": "TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD",
+            "entity_type": "other",
+            "cik": "1046179",
+        },
+        # P2-A: Foreign issuer with entity_type="other" and no SIC -> unverified, NOT SEC-absent
+        {
+            "symbol": "FOTH",
+            "sic": "",
+            "name": "FOREIGN OTHER HOLDINGS PLC",
+            "entity_type": "other",
+            "cik": "1999999",
+        },
+    ]
+    pq.write_table(pa.Table.from_pylist([*base_sec, *r3_sec]), sec_path)
+
+    movers_path = tmp_path / "manifests" / "live_whole_market_movers_manifest.json"
+    movers_doc = json.loads(movers_path.read_text(encoding="utf-8"))
+    movers_doc["full_market_top_movers"].extend(
+        [
+            {
+                "symbol": sym,
+                "tod_rvol": 5.0,
+                "intraday_from_open_pct": 4.2,
+                "dollar_vol": 150_000_000.0,
+                "side": "LONG",
+            }
+            for sym in ("BMO", "GDXU", "BNKU", "NRGU", "TSM", "FOTH")
+        ]
+    )
+    movers_path.write_text(json.dumps(movers_doc), encoding="utf-8")
+
+    _, ctx = _load_scratchpad(tmp_path, monkeypatch)
+    is_pure = ctx["is_pure_single_stock"]
+
+    bmo_sec_index = {
+        "BMO": ("6029", "BANK OF MONTREAL /CAN/", "operating", "927971"),
+        "GDXU": ("6029", "BANK OF MONTREAL /CAN/", "operating", "927971"),
+        "BNKU": ("6029", "BANK OF MONTREAL /CAN/", "operating", "927971"),
+        "NRGU": ("6029", "BANK OF MONTREAL /CAN/", "operating", "927971"),
+        "TSM": ("3674", "TAIWAN SEMICONDUCTOR MANUFACTURING CO LTD", "other", "1046179"),
+        "FOTH": ("", "FOREIGN OTHER HOLDINGS PLC", "other", "1999999"),
+    }
+    assert is_pure("GDXU", {}, bmo_sec_index) is False
+    assert is_pure("BNKU", {}, bmo_sec_index) is False
+    assert is_pure("NRGU", {}, bmo_sec_index) is False
+    assert is_pure("BMO", {}, bmo_sec_index) is True
+    assert is_pure("TSM", {}, bmo_sec_index) is True
+    assert is_pure("FOTH", {}, bmo_sec_index) is False
+
+    # Bare CWVX with SEC absent (None) and SEC empty ({}) MUST fail closed
+    assert is_pure("CWVX", {"tod_rvol": 7.5}, None) is False
+    assert is_pure("CWVX", {"tod_rvol": 7.5}, {}) is False
+
+    snap = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+    assert snap["status"] == "OK"
+    table_syms = {r["symbol"] for r in snap["table"].to_pylist()}
+    assert "TSM" in table_syms
+    assert "BMO" in table_syms
+    for bank_etn in ("GDXU", "BNKU", "NRGU", "FOTH"):
+        assert bank_etn not in table_syms
+
+    # P2-A: FOTH is SEC-present foreign/other, NEVER mislabelled "SEC-absent"
+    prov = snap["provenance"]
+    assert prov["unverified_symbols"] == ["FOTH"]
+    assert prov["unverified_symbol_reasons"] == {"FOTH": "sec_present_other"}
+    banner = ctx["format_provenance"](prov)
+    assert "SEC-present foreign/other" in banner
+    assert "SEC-absent" not in banner
+
+    # 2. Counterexample B: empty (0-row) sec_symbols.parquet MUST fail closed -> DEGRADED
+    empty_sec_root = tmp_path / "empty_sec"
+    _write_sample_fixture(empty_sec_root, include_sec_symbols=False, now_utc=now)
+    empty_movers = empty_sec_root / "manifests" / "live_whole_market_movers_manifest.json"
+    em_doc = json.loads(empty_movers.read_text(encoding="utf-8"))
+    em_doc["full_market_top_movers"].append(
+        {
+            "symbol": "CWVX",
+            "tod_rvol": 7.5,
+            "intraday_from_open_pct": 12.4,
+            "dollar_vol": 180_000_000.0,
+            "side": "LONG",
+        }
+    )
+    empty_movers.write_text(json.dumps(em_doc), encoding="utf-8")
+    empty_sec_path = empty_sec_root / "prewall-lake" / "public-tables" / "sec_symbols.parquet"
+    empty_sec_path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "symbol": pa.array([], type=pa.string()),
+                "sic": pa.array([], type=pa.string()),
+                "name": pa.array([], type=pa.string()),
+                "entity_type": pa.array([], type=pa.string()),
+            }
+        ),
+        empty_sec_path,
+    )
+    snap_empty_sec = ctx["build_snapshot"](data_root=empty_sec_root, now_utc=now)
+    assert snap_empty_sec["status"] == "DEGRADED"
+    assert snap_empty_sec["provenance"]["sec_symbols_loaded"] is False
+    assert snap_empty_sec["provenance"]["sec_symbols_status"] == "degraded"
+    assert snap_empty_sec["table"].num_rows == 0
+    assert "CWVX" in snap_empty_sec["provenance"]["unverified_symbols"]
+    assert any("sec_symbols.parquet is empty" in w for w in snap_empty_sec["warnings"])
+    assert "SEC-absent" not in ctx["format_provenance"](snap_empty_sec["provenance"])

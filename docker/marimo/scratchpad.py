@@ -454,23 +454,24 @@ def _(build_duckdb_config, duckdb):
         }
     )
     _ETF_NAME_RE = _re.compile(
-        r"(?:\b(?:etf|etp|etn|etv|exchange[- ]traded|ishares|proshares|direxion|spdr|vanguard|"
-        r"graniteshares|defiance|yieldmax|grayscale|vaneck|t-rex|"
+        r"(?:\b(?:etfs?|etps?|etns?|etvs?|exchange[- ]traded(?:\s+notes?)?|ishares|proshares|"
+        r"direxion|spdr|vanguard|graniteshares|defiance|yieldmax|grayscale|vaneck|t-rex|"
+        r"microsectors|etracs|ipath|x-links|"
         r"ultrashort|leveraged|inverse|daily\s+(?:bull|bear|target|long|short)|"
         r"unit\s+investment\s+trust|closed[- ]end\s+fund|commodity\s+pool|"
         r"index\s+tracking\s+fund|option\s+income\s+strategy)\b"
         r"|(?:^|[\s(])-?[23]x\b"
-        r"|\b(?:invesco|wisdomtree|sprott)\b[^,\n]*\b(?:etf|etp|etn|fund|trust|shares|index|"
+        r"|\b(?:invesco|wisdomtree|sprott)\b[^,\n]*\b(?:etfs?|etps?|etns?|fund|trust|shares|index|"
         r"physical|commodity|currency|hedged|bulletshares|qqq|db)\b"
-        r"|\b(?:etf|index|bitcoin|ether(?:eum)?|crypto|gold|silver|platinum|palladium|physical|"
+        r"|\b(?:etfs?|index|bitcoin|ether(?:eum)?|crypto|gold|silver|platinum|palladium|physical|"
         r"commodity|oil|natural\s+gas|currency|volatility|vix|treasury|bond|grantor)\s+trust\b"
-        r"|\b(?:etf|index|bull|bear|daily|2x|3x|commodity|oil|gas|corn|wheat|soybean|gold|silver|"
+        r"|\b(?:etfs?|index|bull|bear|daily|2x|3x|commodity|oil|gas|corn|wheat|soybean|gold|silver|"
         r"bond|treasury|income|tracking|closed[- ]end|exchange[- ]traded|mutual|money\s+market|"
         r"crypto|bitcoin|ether(?:eum)?|hedged|dividend|sector|volatility|vix)\s+fund\b)",
         _re.IGNORECASE,
     )
     _ETF_ASSET_TYPE_RE = _re.compile(
-        r"\b(?:etf|etp|etn|etv|fund|trust|index|crypto|commodity|closed[- ]end)\b",
+        r"\b(?:etfs?|etps?|etns?|etvs?|fund|trust|index|crypto|commodity|closed[- ]end)\b",
         _re.IGNORECASE,
     )
     _REIT_ASSET_TYPE_RE = _re.compile(
@@ -478,7 +479,16 @@ def _(build_duckdb_config, duckdb):
         _re.IGNORECASE,
     )
     _POSITIVE_STOCK_ASSET_TYPES: frozenset[str] = frozenset(
-        {"CS", "COMMON_STOCK", "COMMON STOCK", "ORDINARY_SHARE", "ORDINARY SHARE"}
+        {
+            "CS",
+            "COMMON_STOCK",
+            "COMMON STOCK",
+            "ORDINARY_SHARE",
+            "ORDINARY SHARE",
+            "ADR",
+            "ADS",
+            "ADRC",
+        }
     )
     _SEC_NON_OPERATING_ENTITY_TYPES: frozenset[str] = frozenset(
         {
@@ -493,6 +503,21 @@ def _(build_duckdb_config, duckdb):
             "commodity",
         }
     )
+    _SEC_OTHER_EXCLUDED_SICS: frozenset[str] = frozenset({"6722", "6726", "6221", "6770"})
+    _BANK_ETN_ISSUER_PRIMARY_TICKERS: tuple[tuple[str, frozenset[str]], ...] = (
+        ("BANK OF MONTREAL", frozenset({"BMO"})),
+        ("JPMORGAN CHASE", frozenset({"JPM"})),
+        ("DEUTSCHE BANK", frozenset({"DB"})),
+        ("UBS AG", frozenset()),
+        ("BARCLAYS BANK", frozenset()),
+        ("CREDIT SUISSE", frozenset()),
+    )
+    _UNVERIFIED_REASON_LABELS: dict[str, str] = {
+        "sec_absent": "SEC-absent",
+        "sec_unavailable": "SEC degraded",
+        "sec_present_other": "SEC-present foreign/other",
+        "sec_multi_ticker": "SEC multi-ticker non-primary",
+    }
     _CRYPTO_PAIR_RE = _re.compile(
         r"^(?:BTC|ETH|SOL|DOGE|XRP|ADA|AVAX|DOT|LINK|LTC|SHIB|BNB|MATIC|UNI|ATOM|NEAR|SUI|PEPE)"
         r"(?:[-/]?USD[TC]?|[-/]?PERP)?$",
@@ -837,9 +862,9 @@ def _(build_duckdb_config, duckdb):
             return bool(val)
         if isinstance(val, str):
             low = val.strip().lower()
-            if low in {"true", "1", "yes"}:
+            if low in {"true", "1", "yes", "y"}:
                 return True
-            if low in {"false", "0", "no"}:
+            if low in {"false", "0", "no", "n"}:
                 return False
         return None
 
@@ -1005,12 +1030,180 @@ def _(build_duckdb_config, duckdb):
                     return found
         return None
 
+    def _parse_sec_entry(entry: tuple[str, ...]) -> tuple[str, str, str, str]:
+        sic_code = str(entry[0] or "").strip() if len(entry) > 0 else ""
+        if sic_code.endswith(".0"):
+            sic_code = sic_code[:-2]
+        if sic_code.isdigit() and len(sic_code) < 4:
+            sic_code = sic_code.zfill(4)
+        sec_name = str(entry[1] or "").strip() if len(entry) > 1 else ""
+        entity_type = str(entry[2] or "").strip().lower() if len(entry) > 2 else ""
+        cik_code = str(entry[3] or "").strip() if len(entry) > 3 else ""
+        if cik_code.endswith(".0"):
+            cik_code = cik_code[:-2]
+        if cik_code.isdigit():
+            cik_code = str(int(cik_code))
+        return sic_code, sec_name, entity_type, cik_code
+
+    def _build_sec_issuer_groups(
+        sec_index: _Mapping[str, tuple[str, ...]],
+    ) -> dict[str, tuple[str, ...]]:
+        groups_by_key: dict[tuple[str, ...], list[str]] = {}
+        key_by_sym: dict[str, tuple[str, ...]] = {}
+        for raw_sym, entry in sec_index.items():
+            sym_u = str(raw_sym or "").strip().upper()
+            if not sym_u:
+                continue
+            sic_code, sec_name, _etype, cik_code = _parse_sec_entry(entry)
+            if cik_code:
+                issuer_key: tuple[str, ...] = ("cik", cik_code)
+            elif sec_name:
+                issuer_key = ("name_sic", _re.sub(r"\s+", " ", sec_name.upper()).strip(), sic_code)
+            else:
+                issuer_key = ("sym", sym_u)
+            syms = groups_by_key.setdefault(issuer_key, [])
+            if sym_u not in syms:
+                syms.append(sym_u)
+            key_by_sym[sym_u] = issuer_key
+        frozen_groups = {k: tuple(v) for k, v in groups_by_key.items()}
+        return {sym_u: frozen_groups[k] for sym_u, k in key_by_sym.items()}
+
+    def _ticker_matches_issuer_name(symbol: str, issuer_name: str) -> bool:
+        clean_sym = _re.sub(r"[^A-Z]", "", symbol.upper())
+        clean_name = _re.sub(r"[^A-Z]", "", issuer_name.upper())
+        if not clean_sym or not clean_name:
+            return False
+        it = iter(clean_name)
+        return all(ch in it for ch in clean_sym)
+
+    def _is_dual_class_sibling(symbol: str, primary_sym: str) -> bool:
+        if not symbol or not primary_sym or "-" in symbol or "." in symbol or len(symbol) > 5:
+            return False
+        if (
+            len(primary_sym) >= 3
+            and symbol.startswith(primary_sym)
+            and len(symbol) == len(primary_sym) + 1
+            and symbol[-1] in {"A", "B", "K", "L"}
+        ):
+            return True
+        return (
+            len(symbol) >= 3
+            and primary_sym.startswith(symbol)
+            and len(primary_sym) == len(symbol) + 1
+            and primary_sym[-1] in {"A", "B", "K", "L"}
+        )
+
+    def _load_security_type_index(
+        data_root: _Path,
+    ) -> dict[str, tuple[bool | None, str, str]]:
+        """Load optional local Nasdaq Trader / broker security-type directory when present."""
+        index: dict[str, tuple[bool | None, str, str]] = {}
+        candidate_dirs = (
+            data_root / "prewall-lake" / "public-tables",
+            data_root / "manifests",
+        )
+        for base_dir in candidate_dirs:
+            if not base_dir.is_dir():
+                continue
+            for pq_name in ("security_types.parquet", "nasdaq_trader_symbols.parquet"):
+                pq_path = base_dir / pq_name
+                if not pq_path.is_file():
+                    continue
+                try:
+                    tbl = _pq.read_table(pq_path)
+                except Exception:  # noqa: BLE001, S112
+                    continue
+                cols_ci = {c.lower(): c for c in tbl.column_names}
+                sym_col = (
+                    cols_ci.get("symbol") or cols_ci.get("act_symbol") or cols_ci.get("ticker")
+                )
+                if not sym_col:
+                    continue
+                pycols = tbl.to_pydict()
+                syms = pycols.get(sym_col) or []
+                etf_col = cols_ci.get("is_etf") or cols_ci.get("etf") or cols_ci.get("etf_flag")
+                at_col = (
+                    cols_ci.get("asset_type")
+                    or cols_ci.get("security_type")
+                    or cols_ci.get("instrument_type")
+                )
+                name_col = (
+                    cols_ci.get("security_name") or cols_ci.get("name") or cols_ci.get("title")
+                )
+                etfs = pycols.get(etf_col) if etf_col else [None] * len(syms)
+                ats = pycols.get(at_col) if at_col else [None] * len(syms)
+                names_col = pycols.get(name_col) if name_col else [None] * len(syms)
+                for idx, raw_sym in enumerate(syms):
+                    sym = _safe_str(raw_sym)
+                    if not sym:
+                        continue
+                    is_etf_val = _safe_bool(etfs[idx]) if etfs and idx < len(etfs) else None
+                    at_val = (
+                        str(ats[idx] or "").strip()
+                        if ats and idx < len(ats) and ats[idx] is not None
+                        else ""
+                    )
+                    nm_val = (
+                        str(names_col[idx] or "").strip()
+                        if names_col and idx < len(names_col) and names_col[idx] is not None
+                        else ""
+                    )
+                    index[sym.upper()] = (is_etf_val, at_val, nm_val)
+
+            for txt_name in ("nasdaqlisted.txt", "otherlisted.txt"):
+                txt_path = base_dir / txt_name
+                if not txt_path.is_file():
+                    continue
+                try:
+                    lines = txt_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                except OSError:
+                    continue
+                if not lines:
+                    continue
+                header = [h.strip().lower() for h in lines[0].split("|")]
+                sym_idx = next(
+                    (i for i, h in enumerate(header) if h in {"symbol", "act symbol"}),
+                    None,
+                )
+                name_idx = next((i for i, h in enumerate(header) if h == "security name"), None)
+                etf_idx = next((i for i, h in enumerate(header) if h == "etf"), None)
+                if sym_idx is None:
+                    continue
+                for line in lines[1:]:
+                    if not line or line.startswith("File Creation Time:"):
+                        continue
+                    parts = line.split("|")
+                    if sym_idx >= len(parts):
+                        continue
+                    sym = parts[sym_idx].strip().upper()
+                    if not sym:
+                        continue
+                    is_etf_val = (
+                        _safe_bool(parts[etf_idx])
+                        if etf_idx is not None and etf_idx < len(parts)
+                        else None
+                    )
+                    nm_val = (
+                        parts[name_idx].strip()
+                        if name_idx is not None and name_idx < len(parts)
+                        else ""
+                    )
+                    index.setdefault(sym, (is_etf_val, "", nm_val))
+        return index
+
     def _load_sec_symbols_index(
         data_root: _Path,
-    ) -> tuple[dict[str, tuple[str, str, str]], bool, list[str]]:
+    ) -> tuple[dict[str, tuple[str, str, str, str]], bool, list[str]]:
         sec_path = data_root / "prewall-lake" / "public-tables" / "sec_symbols.parquet"
         if not sec_path.exists():
-            return {}, False, []
+            return (
+                {},
+                False,
+                [
+                    f"sec_symbols.parquet missing at {sec_path} "
+                    "(fail-closed: non-explicit-CS symbols held out as unverified)"
+                ],
+            )
         if not sec_path.is_file():
             return {}, False, [f"sec_symbols.parquet at {sec_path} is not a regular file"]
         try:
@@ -1029,7 +1222,8 @@ def _(build_duckdb_config, duckdb):
         sics = cols.get("sic") or [None] * len(syms)
         titles = cols.get("name") or cols.get("title") or [None] * len(syms)
         etypes = cols.get("entity_type") or [None] * len(syms)
-        index: dict[str, tuple[str, str, str]] = {}
+        ciks = cols.get("cik") or [None] * len(syms)
+        index: dict[str, tuple[str, str, str, str]] = {}
         for idx, raw_sym in enumerate(syms):
             sym = _safe_str(raw_sym)
             if not sym:
@@ -1043,26 +1237,45 @@ def _(build_duckdb_config, duckdb):
                 sic_clean = sic_str.zfill(4) if sic_str.isdigit() else sic_str
             title_clean = str(titles[idx] or "").strip() if idx < len(titles) else ""
             etype_clean = str(etypes[idx] or "").strip().lower() if idx < len(etypes) else ""
-            index[sym.upper()] = (sic_clean, title_clean, etype_clean)
+            raw_cik = ciks[idx] if idx < len(ciks) else None
+            cik_clean = ""
+            if raw_cik is not None:
+                cik_str = str(raw_cik).strip()
+                if cik_str.endswith(".0"):
+                    cik_str = cik_str[:-2]
+                cik_clean = str(int(cik_str)) if cik_str.isdigit() else cik_str
+            index[sym.upper()] = (sic_clean, title_clean, etype_clean, cik_clean)
+        if not index:
+            return (
+                {},
+                False,
+                [
+                    f"sec_symbols.parquet is empty at {sec_path} "
+                    "(fail-closed: non-explicit-CS symbols held out as unverified)"
+                ],
+            )
         return index, True, []
 
-    def _classify_mover_symbol(
+    def _classify_mover_symbol_with_reason(
         symbol: str,
         row: _Mapping[str, _Any] | None = None,
-        sec_index: _Mapping[str, tuple[str, str, str]] | None = None,
-    ) -> str:
-        """Classify symbol as 'pure_stock', 'excluded_etf', or 'unverified' (fail-closed)."""
+        sec_index: _Mapping[str, tuple[str, ...]] | None = None,
+        *,
+        security_type_index: _Mapping[str, tuple[bool | None, str, str]] | None = None,
+        issuer_groups: _Mapping[str, tuple[str, ...]] | None = None,
+    ) -> tuple[str, str]:
+        """Classify symbol as ('pure_stock'|'excluded_etf'|'unverified', reason) fail-closed."""
         sym = str(symbol or "").strip().upper()
-        if not sym or sym in _ETF_DENYLIST_SYMBOLS or _CRYPTO_PAIR_RE.match(sym):
-            return "excluded_etf"
+        if not sym or sym in _ETF_DENYLIST_SYMBOLS:
+            return "excluded_etf", "denylist"
+        if _CRYPTO_PAIR_RE.match(sym):
+            return "excluded_etf", "crypto_pair"
 
         explicit_cs = False
         if row is not None:
-            if (
-                _safe_bool(row.get("is_etf")) is True
-                or _safe_bool(row.get("is_inverse_etf")) is True
-            ):
-                return "excluded_etf"
+            for flag_key in ("is_etf", "is_inverse_etf", "is_etp", "is_etn", "etf", "etf_flag"):
+                if _safe_bool(row.get(flag_key)) is True:
+                    return "excluded_etf", "row_etf_flag"
             for key in (
                 "asset_type",
                 "asset_class",
@@ -1081,50 +1294,139 @@ def _(build_duckdb_config, duckdb):
                 if _REIT_ASSET_TYPE_RE.search(val):
                     continue
                 if _ETF_ASSET_TYPE_RE.search(val):
-                    return "excluded_etf"
+                    return "excluded_etf", "row_asset_type"
             for key in ("name", "company_name", "title", "security_name", "description"):
                 val = _safe_str(row.get(key))
                 if val and _ETF_NAME_RE.search(val):
-                    return "excluded_etf"
+                    return "excluded_etf", "row_name"
 
-        if sec_index:
-            if sym in sec_index:
-                sic_code, sec_name, entity_type = sec_index[sym]
-                if sic_code in _ETF_EXCLUDED_SICS:
-                    return "excluded_etf"
-                if entity_type and (
-                    entity_type in _SEC_NON_OPERATING_ENTITY_TYPES
-                    or _ETF_ASSET_TYPE_RE.search(entity_type)
+        if security_type_index and sym in security_type_index:
+            dir_is_etf, dir_asset_type, dir_sec_name = security_type_index[sym]
+            if dir_is_etf is True:
+                return "excluded_etf", "dir_etf"
+            if dir_asset_type:
+                dir_at_up = dir_asset_type.upper()
+                if dir_at_up in _POSITIVE_STOCK_ASSET_TYPES:
+                    explicit_cs = True
+                elif not _REIT_ASSET_TYPE_RE.search(dir_asset_type) and _ETF_ASSET_TYPE_RE.search(
+                    dir_asset_type
                 ):
-                    return "excluded_etf"
-                if sec_name and _ETF_NAME_RE.search(sec_name):
-                    return "excluded_etf"
-                has_sec_operating = (
-                    entity_type == "operating"
-                    or (
-                        bool(sic_code)
-                        and sic_code.isdigit()
-                        and sic_code not in _ETF_EXCLUDED_SICS
-                        and entity_type in {"", "operating"}
-                    )
-                    or (bool(sec_name) and not entity_type)
-                )
-                if has_sec_operating or explicit_cs:
-                    return "pure_stock"
-                return "unverified"
-            if explicit_cs:
-                return "pure_stock"
-            return "unverified"
+                    return "excluded_etf", "dir_etf"
+            if dir_sec_name and _ETF_NAME_RE.search(dir_sec_name):
+                return "excluded_etf", "dir_etf"
+            if (
+                dir_is_etf is False
+                and not dir_asset_type
+                and bool(dir_sec_name)
+                and not _ETF_NAME_RE.search(dir_sec_name)
+            ):
+                explicit_cs = True
 
-        return "pure_stock"
+        # Fail-closed when SEC index is absent or empty: NEVER fall through to pure_stock.
+        if not sec_index:
+            if explicit_cs:
+                return "pure_stock", "explicit_cs"
+            return "unverified", "sec_unavailable"
+
+        if sym not in sec_index:
+            if explicit_cs:
+                return "pure_stock", "explicit_cs"
+            return "unverified", "sec_absent"
+
+        sic_code, sec_name, entity_type, _cik_code = _parse_sec_entry(sec_index[sym])
+        if sic_code in _ETF_EXCLUDED_SICS:
+            return "excluded_etf", "sec_sic"
+        if entity_type and (
+            entity_type in _SEC_NON_OPERATING_ENTITY_TYPES or _ETF_ASSET_TYPE_RE.search(entity_type)
+        ):
+            return "excluded_etf", "sec_entity_type"
+        if sec_name and _ETF_NAME_RE.search(sec_name):
+            return "excluded_etf", "sec_name"
+
+        # Multi-ticker / bank-issuer CIK fail-closed guard (excludes BMO/JPM/UBS/Barclays ETNs).
+        if not explicit_cs:
+            is_bank_or_dealer_sic = sic_code.startswith("602") or sic_code == "6211"
+            sec_name_up = sec_name.upper()
+            if is_bank_or_dealer_sic and sec_name_up:
+                for issuer_frag, primary_set in _BANK_ETN_ISSUER_PRIMARY_TICKERS:
+                    if issuer_frag in sec_name_up and sym not in primary_set:
+                        return "excluded_etf", "sec_bank_etn_issuer"
+
+            group_syms = (
+                issuer_groups.get(sym, (sym,))
+                if issuer_groups is not None
+                else _build_sec_issuer_groups(sec_index).get(sym, (sym,))
+            )
+            if len(group_syms) > 2:
+                primary_sym = group_syms[0]
+                distinct_plain_roots = {
+                    s[:3] for s in group_syms if "-" not in s and "." not in s and len(s) >= 2
+                }
+                if is_bank_or_dealer_sic:
+                    if sym != primary_sym:
+                        if len(distinct_plain_roots) >= 3:
+                            return "excluded_etf", "sec_bank_etn_issuer"
+                        return "unverified", "sec_multi_ticker"
+                    if len(distinct_plain_roots) >= 3 and not _ticker_matches_issuer_name(
+                        sym, sec_name
+                    ):
+                        return "excluded_etf", "sec_bank_etn_issuer"
+                elif sym != primary_sym and not _is_dual_class_sibling(sym, primary_sym):
+                    return "unverified", "sec_multi_ticker"
+
+        valid_operating_sic = (
+            bool(sic_code)
+            and sic_code.isdigit()
+            and len(sic_code) == 4
+            and sic_code not in _ETF_EXCLUDED_SICS
+        )
+        if entity_type == "operating":
+            return "pure_stock", "sec_operating"
+        if entity_type == "other":
+            if (valid_operating_sic and sic_code not in _SEC_OTHER_EXCLUDED_SICS) or explicit_cs:
+                return "pure_stock", "sec_foreign_operating"
+            return "unverified", "sec_present_other"
+        if not entity_type and (valid_operating_sic or bool(sec_name)):
+            return "pure_stock", "sec_operating"
+        if explicit_cs:
+            return "pure_stock", "explicit_cs"
+        return "unverified", "sec_present_other"
+
+    def _classify_mover_symbol(
+        symbol: str,
+        row: _Mapping[str, _Any] | None = None,
+        sec_index: _Mapping[str, tuple[str, ...]] | None = None,
+        *,
+        security_type_index: _Mapping[str, tuple[bool | None, str, str]] | None = None,
+        issuer_groups: _Mapping[str, tuple[str, ...]] | None = None,
+    ) -> str:
+        """Classify symbol as 'pure_stock', 'excluded_etf', or 'unverified' (fail-closed)."""
+        verdict, _reason = _classify_mover_symbol_with_reason(
+            symbol,
+            row,
+            sec_index,
+            security_type_index=security_type_index,
+            issuer_groups=issuer_groups,
+        )
+        return verdict
 
     def is_pure_single_stock(
         symbol: str,
         row: _Mapping[str, _Any] | None = None,
-        sec_index: _Mapping[str, tuple[str, str, str]] | None = None,
+        sec_index: _Mapping[str, tuple[str, ...]] | None = None,
+        *,
+        security_type_index: _Mapping[str, tuple[bool | None, str, str]] | None = None,
     ) -> bool:
         """Return True iff symbol is a verified pure single operating stock (0 ETFs/ETPs/trusts)."""
-        return _classify_mover_symbol(symbol, row, sec_index) == "pure_stock"
+        return (
+            _classify_mover_symbol(
+                symbol,
+                row,
+                sec_index,
+                security_type_index=security_type_index,
+            )
+            == "pure_stock"
+        )
 
     def _empty_table(schema: _pa.Schema) -> _pa.Table:
         return _pa.Table.from_arrays(
@@ -1134,11 +1436,12 @@ def _(build_duckdb_config, duckdb):
 
     def _load_movers_and_macro(
         manifests_dir: _Path,
-        sec_index: _Mapping[str, tuple[str, str, str]],
+        sec_index: _Mapping[str, tuple[str, ...]],
         *,
         now_utc: _datetime,
         max_age_seconds: float = _DEFAULT_MOVERS_MAX_AGE_SECONDS,
         min_generated_at_utc: str | _datetime | None = None,
+        security_type_index: _Mapping[str, tuple[bool | None, str, str]] | None = None,
     ) -> tuple[_pa.Table, dict[str, _Any], dict[str, _Any], list[str]]:
         warnings: list[str] = []
         label = "live_whole_market_movers_manifest.json"
@@ -1150,7 +1453,12 @@ def _(build_duckdb_config, duckdb):
             return (
                 _empty_table(_MOVERS_SCHEMA),
                 {},
-                {"excluded_etf_count": 0, "unverified_symbol_count": 0, "unverified_symbols": []},
+                {
+                    "excluded_etf_count": 0,
+                    "unverified_symbol_count": 0,
+                    "unverified_symbols": [],
+                    "unverified_symbol_reasons": {},
+                },
                 warnings,
             )
 
@@ -1177,6 +1485,7 @@ def _(build_duckdb_config, duckdb):
                 "excluded_etf_count": 0,
                 "unverified_symbol_count": 0,
                 "unverified_symbols": [],
+                "unverified_symbol_reasons": {},
             }
             return _empty_table(_MOVERS_SCHEMA), {}, meta_err, warnings
 
@@ -1248,14 +1557,23 @@ def _(build_duckdb_config, duckdb):
 
         excluded_etf_count = 0
         unverified_symbols: list[str] = []
+        unverified_symbol_reasons: dict[str, str] = {}
+        issuer_groups = _build_sec_issuer_groups(sec_index) if sec_index else {}
         rows_out: list[dict[str, _Any]] = []
         for sym_u, rec in merged.items():
-            verdict = _classify_mover_symbol(sym_u, rec, sec_index)
+            verdict, reason = _classify_mover_symbol_with_reason(
+                sym_u,
+                rec,
+                sec_index,
+                security_type_index=security_type_index,
+                issuer_groups=issuer_groups,
+            )
             if verdict == "excluded_etf":
                 excluded_etf_count += 1
                 continue
             if verdict != "pure_stock":
                 unverified_symbols.append(sym_u)
+                unverified_symbol_reasons[sym_u] = reason
                 continue
             tod_rvol = _safe_float(
                 rec.get("tod_rvol") if rec.get("tod_rvol") is not None else rec.get("rvol")
@@ -1318,6 +1636,9 @@ def _(build_duckdb_config, duckdb):
             "excluded_etf_count": excluded_etf_count,
             "unverified_symbol_count": len(unverified_sorted),
             "unverified_symbols": unverified_sorted,
+            "unverified_symbol_reasons": {
+                sym: unverified_symbol_reasons[sym] for sym in unverified_sorted
+            },
         }
         return table, macro_regime, meta, warnings
 
@@ -1508,6 +1829,7 @@ def _(build_duckdb_config, duckdb):
         root = _resolve_data_root(env) if data_root is None else _Path(data_root)
         manifests_dir = root / "manifests"
         sec_index, sec_loaded, sec_warns = _load_sec_symbols_index(root)
+        security_type_index = _load_security_type_index(root)
 
         movers_table, macro_regime, movers_meta, movers_warns = _load_movers_and_macro(
             manifests_dir,
@@ -1515,6 +1837,7 @@ def _(build_duckdb_config, duckdb):
             now_utc=now,
             max_age_seconds=movers_max_age_seconds,
             min_generated_at_utc=min_movers_generated_at_utc,
+            security_type_index=security_type_index,
         )
         e2e_table, e2e_prewall_count, e2e_warns = _load_e2e_rows_table(manifests_dir)
         playback_table, playback_meta, playback_warns = _load_playback_profiles_table(
@@ -1566,13 +1889,12 @@ def _(build_duckdb_config, duckdb):
             "playback_generated_at_utc": playback_meta.get("playback_generated_at_utc"),
             "playback_symbol_count": playback_meta.get("playback_symbol_count", 0),
             "sec_symbols_loaded": sec_loaded,
-            "sec_symbols_status": (
-                "loaded" if sec_loaded else ("degraded" if sec_warns else "optional-absent")
-            ),
+            "sec_symbols_status": "loaded" if sec_loaded else "degraded",
             "pure_stock_count": joined_table.num_rows,
             "excluded_etf_count": movers_meta.get("excluded_etf_count", 0),
             "unverified_symbol_count": movers_meta.get("unverified_symbol_count", 0),
             "unverified_symbols": list(movers_meta.get("unverified_symbols") or []),
+            "unverified_symbol_reasons": dict(movers_meta.get("unverified_symbol_reasons") or {}),
             "e2e_prewall_rows_loaded": e2e_prewall_count,
             "duckdb_settings": {
                 "enable_external_access": bool(guard_row["enable_external_access"]),
@@ -1593,7 +1915,7 @@ def _(build_duckdb_config, duckdb):
         movers_ts = provenance.get("movers_generated_at_utc") or "n/a"
         pb_ts = provenance.get("playback_generated_at_utc") or "n/a"
         sec_flag = provenance.get("sec_symbols_status") or (
-            "loaded" if provenance.get("sec_symbols_loaded") else "optional-absent"
+            "loaded" if provenance.get("sec_symbols_loaded") else "degraded"
         )
         unverified_count = int(provenance.get("unverified_symbol_count") or 0)
         raw_unverified = provenance.get("unverified_symbols")
@@ -1602,16 +1924,47 @@ def _(build_duckdb_config, duckdb):
             if isinstance(raw_unverified, (list, tuple))
             else []
         )
+        raw_reasons = provenance.get("unverified_symbol_reasons")
+        reasons_map = raw_reasons if isinstance(raw_reasons, _Mapping) else {}
         unverified_detail = (
             f" [{', '.join(unverified_list[:10])}{'...' if len(unverified_list) > 10 else ''}]"
             if unverified_list
             else ""
         )
+        if unverified_count == 0:
+            unverified_segment = "Unverified: 0"
+        else:
+            by_reason: dict[str, list[str]] = {}
+            default_reason = "sec_unavailable" if sec_flag != "loaded" else "sec_absent"
+            for sym in unverified_list:
+                rkey = str(reasons_map.get(sym) or default_reason)
+                by_reason.setdefault(rkey, []).append(sym)
+            if len(by_reason) == 1:
+                only_reason = next(iter(by_reason))
+                if only_reason == "sec_absent":
+                    unverified_segment = (
+                        f"Unverified SEC-absent: {unverified_count}{unverified_detail}"
+                    )
+                else:
+                    label = _UNVERIFIED_REASON_LABELS.get(only_reason, only_reason)
+                    unverified_segment = (
+                        f"Unverified ({label}): {unverified_count}{unverified_detail}"
+                    )
+            elif len(by_reason) > 1:
+                parts: list[str] = []
+                for rkey, syms in by_reason.items():
+                    label = _UNVERIFIED_REASON_LABELS.get(rkey, rkey)
+                    preview = ", ".join(syms[:10]) + ("..." if len(syms) > 10 else "")
+                    parts.append(f"{label}: {len(syms)} [{preview}]")
+                unverified_segment = f"Unverified: {unverified_count} ({'; '.join(parts)})"
+            else:
+                label = "SEC degraded" if sec_flag != "loaded" else "SEC-absent"
+                unverified_segment = f"Unverified ({label}): {unverified_count}"
         return (
             f"Pre-wall Provenance (prewall_cutoff_iso: {cutoff}) | "
             f"Pure single-stocks: {provenance.get('pure_stock_count', 0)} "
             f"(ETFs/ETPs/trusts excluded: {provenance.get('excluded_etf_count', 0)}, "
-            f"Unverified SEC-absent: {unverified_count}{unverified_detail}, "
+            f"{unverified_segment}, "
             f"SEC SIC cross-check: {sec_flag}) | "
             f"E2E pre-wall rows: {provenance.get('e2e_prewall_rows_loaded', 0)} | "
             f"Movers snapshot: {movers_ts} | Playback snapshot: {pb_ts}"
@@ -1686,12 +2039,44 @@ def _(
         _elements.append(mo.callout(mo.plain_text(_macro_banner), kind="neutral"))
     _unverified = live_panel_snapshot["provenance"].get("unverified_symbols") or []
     if _unverified:
-        _elements.append(
-            mo.callout(
-                mo.plain_text(
+        _unv_reasons = live_panel_snapshot["provenance"].get("unverified_symbol_reasons") or {}
+        _sec_status = live_panel_snapshot["provenance"].get("sec_symbols_status") or "degraded"
+        _reason_labels = {
+            "sec_absent": "SEC-absent",
+            "sec_unavailable": "SEC degraded",
+            "sec_present_other": "SEC-present foreign/other",
+            "sec_multi_ticker": "SEC multi-ticker non-primary",
+        }
+        _default_r = "sec_unavailable" if _sec_status != "loaded" else "sec_absent"
+        _by_reason: dict[str, list[str]] = {}
+        for _s in _unverified:
+            _r = str(_unv_reasons.get(_s) or _default_r)
+            _by_reason.setdefault(_r, []).append(str(_s))
+        if len(_by_reason) == 1:
+            _only_r = next(iter(_by_reason))
+            if _only_r == "sec_absent":
+                _unv_msg = (
                     "Unverified SEC-absent symbols held out of pure-stock table "
                     f"({len(_unverified)}): {', '.join(str(s) for s in _unverified)}"
-                ),
+                )
+            else:
+                _lbl = _reason_labels.get(_only_r, _only_r)
+                _unv_msg = (
+                    f"Unverified ({_lbl}) symbols held out of pure-stock table "
+                    f"({len(_unverified)}): {', '.join(str(s) for s in _unverified)}"
+                )
+        else:
+            _parts = [
+                f"{_reason_labels.get(_rk, _rk)}: {', '.join(_rsyms)}"
+                for _rk, _rsyms in _by_reason.items()
+            ]
+            _unv_msg = (
+                f"Unverified symbols held out of pure-stock table ({len(_unverified)}): "
+                f"{'; '.join(_parts)}"
+            )
+        _elements.append(
+            mo.callout(
+                mo.plain_text(_unv_msg),
                 kind="neutral",
             )
         )
