@@ -1,0 +1,12 @@
+# Deterministic Zero-Network Offline Promptfoo 0.126.0 Config (CI --network none compatible)
+description: "Noesis Wave 13 Offline Promptfoo Pre-Wall SEC, Reflection & Harness Regression"
+providers:
+  - file://offline_provider.cjs
+prompts:
+  - |
+    Packet: {{packet_json}}
+defaultTest:
+  assert:
+    - type: javascript
+      value: file://grade_live_harness.cjs
+tests: file://cases.json
