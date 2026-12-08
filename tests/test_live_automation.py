@@ -4660,12 +4660,13 @@ def test_scanner_early_categories_nvda_breakout_leader_pit_weights_and_bundle_10
         load_prewall_early_mover_weights,
     )
 
-    # 1. Pre-wall PIT calibrated weights loader: accepts <= 2026-10-15, rejects post-wall.
+    # 1. Strict-FIT (<= 2026-10-01) calibrated weights loader: accepts <= 2026-10-01.
     valid_cal = tmp_path / "valid_cal.json"
     valid_cal.write_text(
         json.dumps(
             {
-                "prewall_wall_date": "2026-10-15",
+                "prewall_wall_date": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
                 "calibrated_weights": {
                     "move_weight": 3.5,
                     "rvol_weight": 12.0,
@@ -5149,13 +5150,14 @@ def test_per_symbol_24x5_presets_zero_latency_tv_adoption_and_1000rpm_autorevers
         load_extreme_mover_calibration,
     )
 
-    # 1. PIT-validated historical calibration manifest (weights + per-symbol min_trailing_pct).
+    # 1. Strict-FIT (<= 2026-10-01) historical calibration manifest (weights + min_trailing_pct).
     cal_path = tmp_path / "historical_extreme_mover_calibration_manifest.json"
     cal_path.write_text(
         json.dumps(
             {
                 "schema_version": "tier0.historical-extreme-mover-calibration.v1",
-                "prewall_wall_date": "2026-10-15",
+                "prewall_wall_date": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
                 "calibrated_weights": {"move_weight": 2.4, "rvol_weight": 11.5},
                 "per_symbol_min_trailing_pct": {"NVDA": 0.0055, "OVERSIZED": 0.09},
             }
