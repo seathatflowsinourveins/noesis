@@ -19,6 +19,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -673,7 +674,8 @@ RECONCILE_FAILING_AFTER_SECS = 120.0
 RECONCILE_ERROR_TEXT_MAX_CHARS = 240
 # The loop writes the status at least this often, so a status file older than that means the
 # supervisor is stopped or blocked, never that its reconcile is failing quietly.
-STATUS_HEARTBEAT_SECS = 15.0
+STATUS_HEARTBEAT_SECS = 5.0
+OPPOSITE_SIDE_REVERSE_COOLDOWN_SECS = 60.0
 STOP_ATTACH_BACKOFF_BASE_SECS = 2.0
 STOP_ATTACH_BACKOFF_MAX_SECS = 60.0
 # Off-hours, a native stop the broker refuses as at-or-through its validation price (HTTP 422)
@@ -845,6 +847,21 @@ def unused_entry_modify_rpm_headroom(lane: AlpacaPaperLane, now_s: float | None 
     return max(0, entry_budget - used)
 
 
+def effective_passive_entry_repeg_min_headroom_rpm(lane: AlpacaPaperLane) -> int:
+    """Scale passive-entry re-peg headroom floor cleanly for <=200 RPM Alpaca re-baseline.
+
+    Preserves the 200 RPM headroom requirement at 1,000 RPM while scaling to 20% of usable
+    entry budget (floor 10 RPM; 36 RPM at 200 RPM max / 20 RPM exit reserve) when ``max_rpm``
+    is below 1,000 so passive-first entries and re-pegs are not silently disabled.
+    """
+    rb = lane.rate_budget
+    max_rpm = int(rb.max_rpm)
+    if max_rpm >= 1000:
+        return PASSIVE_ENTRY_REPEG_MIN_HEADROOM_RPM
+    entry_budget = max(0, max_rpm - int(rb.exit_reserve_rpm))
+    return max(10, min(PASSIVE_ENTRY_REPEG_MIN_HEADROOM_RPM, entry_budget // 5))
+
+
 def compute_passive_first_entry_limit(
     bid: Decimal,
     ask: Decimal,
@@ -967,7 +984,7 @@ def reconcile_pending_entry_repeg(
         return "CADENCE_WAIT"
     now_epoch = time.time() if now_s is None else now_s
     if unused_entry_modify_rpm_headroom(repeg.lane, now_s=now_epoch) < (
-        PASSIVE_ENTRY_REPEG_MIN_HEADROOM_RPM
+        effective_passive_entry_repeg_min_headroom_rpm(repeg.lane)
     ):
         return "LOW_HEADROOM"
     if not repeg.lane.rate_budget.try_consume(now_epoch, is_exit=False):
@@ -1316,6 +1333,65 @@ def cost_calibration_allows_entry(
         and Decimal(str(min_liquid_px)).is_finite()
         and Decimal(str(min_liquid_px)) >= MIN_LIQUID_ENTRY_PRICE
     )
+
+
+def evaluate_cost_calibration_gate(
+    manifest_dir: Path, *, environment: Literal["PAPER", "LIVE", "SIM"] = "PAPER"
+) -> dict[str, Any]:
+    """Evaluate cost calibration with Dec 7 un-gated observational semantics for PAPER/SIM.
+
+    In ``PAPER`` and ``SIM`` environments, an adverse calibration receipt is recorded strictly
+    as an observation (``observational_only=True``, ``would_block=True``, ``allowed=True``) so
+    PAPER execution is never hard-blocked while conservative ``LIVE`` enforcement stays intact.
+    """
+    env_u = str(environment).strip().upper()
+    if env_u in {"PAPER", "SIM"}:
+        raw_ok = cost_calibration_allows_entry(manifest_dir, environment="PAPER")
+        return {
+            "allowed": True,
+            "would_block": not raw_ok,
+            "observational_only": True,
+            "environment": env_u,
+            "reason": "OK" if raw_ok else "TCA_RECALIBRATION_OBSERVED_ONLY",
+        }
+    raw_ok = cost_calibration_allows_entry(manifest_dir, environment="LIVE")
+    return {
+        "allowed": raw_ok,
+        "would_block": not raw_ok,
+        "observational_only": False,
+        "environment": "LIVE",
+        "reason": "OK" if raw_ok else "TCA_RECALIBRATION_REQUIRED",
+    }
+
+
+def _cost_calibration_allows_runtime_entry(manifest_dir: Path, *, environment: str) -> bool:
+    """Runtime entry wrapper: observational-only in PAPER/SIM, strict fail-closed in LIVE."""
+    env_u = str(environment).strip().upper()
+    if env_u in {"PAPER", "SIM"}:
+        raw_ok = cost_calibration_allows_entry(manifest_dir)
+        if not raw_ok:
+            LOG.info(
+                "PAPER observational TCA cost calibration signal: would_block=True "
+                "(continuing un-gated per Dec 7 observational PAPER mandate)"
+            )
+        return True
+    return cost_calibration_allows_entry(manifest_dir, environment="LIVE")
+
+
+def _configure_execution_file_logging(log_path: Path) -> RotatingFileHandler:
+    """Configure bounded 50MB x 5 rotating file logging for execution supervision."""
+    handler = RotatingFileHandler(
+        log_path,
+        maxBytes=50 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    logging.basicConfig(
+        handlers=[handler],
+        level=logging.INFO,
+        format="%(asctime)s %(name)s %(levelname)s %(message)s",
+    )
+    return handler
 
 
 def _row_rvol(row: dict[str, Any]) -> Any:
@@ -13118,15 +13194,28 @@ def is_rapid_reentry_ready_for_lane(
     *,
     side: risk.Side,
     now_utc: datetime | None = None,
+    opposite_side_cooldown_secs: float = 0.0,
 ) -> tuple[bool, str]:
-    """Enforce Guard.is_rapid_reentry_ready() semantics for same-side rapid re-entry admission."""
+    """Enforce Guard.is_rapid_reentry_ready() semantics for same-side and opposite-side cooldown."""
     lane.assert_integrity()
     if not lane.breaker.allow_entry():
         return False, "BREAKER_TRIPPED"
     now = now_utc or datetime.now(UTC)
     if not _lane_exit_reserve_intact(lane, now.timestamp()):
         return False, "EXIT_RESERVE_EXHAUSTED"
-    if cooldown is None or cooldown.closed_side != side:
+    if cooldown is None:
+        return True, "NO_SAME_SIDE_COOLDOWN"
+    if cooldown.closed_side != side:
+        opp_cd = max(0.0, float(opposite_side_cooldown_secs))
+        if opp_cd > 0.0:
+            try:
+                closed_dt = datetime.fromisoformat(cooldown.closed_at_utc.replace("Z", "+00:00"))
+                if closed_dt.tzinfo is None:
+                    closed_dt = closed_dt.replace(tzinfo=UTC)
+            except (ValueError, TypeError, AttributeError):
+                return False, "OPPOSITE_SIDE_COOLDOWN_ACTIVE"
+            if (now - closed_dt).total_seconds() < opp_cd:
+                return False, "OPPOSITE_SIDE_COOLDOWN_ACTIVE"
         return True, "NO_SAME_SIDE_COOLDOWN"
     if not cooldown.is_ready(now):
         return False, "REENTRY_COOLDOWN_ACTIVE"
@@ -13703,8 +13792,25 @@ def admit_pending_reverse_on_tick(
         # Alpaca supplies asset metadata, not admission authority for a different venue.
         # Its fuse must neither disable IBKR planning nor authorize an IBKR order.
         lane = pref_lane
-        if target_cd and target_cd.closed_side == eff_side and not target_cd.is_ready(now):
-            return False, "REENTRY_COOLDOWN_ACTIVE"
+        if target_cd is not None:
+            if target_cd.closed_side == eff_side and not target_cd.is_ready(now):
+                return False, "REENTRY_COOLDOWN_ACTIVE"
+            if target_cd.closed_side != eff_side:
+                opp_cd = float(
+                    lane.profile.get(
+                        "opposite_side_cooldown_secs", OPPOSITE_SIDE_REVERSE_COOLDOWN_SECS
+                    )
+                )
+                try:
+                    closed_dt = datetime.fromisoformat(
+                        target_cd.closed_at_utc.replace("Z", "+00:00")
+                    )
+                    if closed_dt.tzinfo is None:
+                        closed_dt = closed_dt.replace(tzinfo=UTC)
+                except (ValueError, TypeError, AttributeError):
+                    return False, "OPPOSITE_SIDE_COOLDOWN_ACTIVE"
+                if (now - closed_dt).total_seconds() < opp_cd:
+                    return False, "OPPOSITE_SIDE_COOLDOWN_ACTIVE"
     else:
         lane, lane_reason = _select_reverse_lane(
             farm,
@@ -13724,17 +13830,24 @@ def admit_pending_reverse_on_tick(
         )
         if is_live_farm and (hold_reason := lane.entry_hold_reason(rev_hold_intent)) is not None:
             return False, hold_reason
+        opp_cd_secs = float(
+            lane.profile.get("opposite_side_cooldown_secs", OPPOSITE_SIDE_REVERSE_COOLDOWN_SECS)
+        )
         cd_ok, cd_reason = is_rapid_reentry_ready_for_lane(
-            lane, target_cd, side=eff_side, now_utc=now
+            lane,
+            target_cd,
+            side=eff_side,
+            now_utc=now,
+            opposite_side_cooldown_secs=opp_cd_secs,
         )
         if not cd_ok:
-            if cd_reason == "REENTRY_COOLDOWN_ACTIVE":
+            if cd_reason in ("REENTRY_COOLDOWN_ACTIVE", "OPPOSITE_SIDE_COOLDOWN_ACTIVE"):
                 lane.counters["reentry_cooldown_blocks"] = (
                     lane.counters.get("reentry_cooldown_blocks", 0) + 1
                 )
             return False, cd_reason
 
-    if not cost_calibration_allows_entry(manifest_dir, environment=farm.environment):
+    if not _cost_calibration_allows_runtime_entry(manifest_dir, environment=farm.environment):
         return False, "TCA_RECALIBRATION_REQUIRED"
 
     broker = lane.trading_client
@@ -13847,7 +13960,7 @@ def admit_pending_reverse_on_tick(
         annual_borrow_rate = Decimal(str(INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(eff_sym, 0.0)))
         prior_close = _lookup_mover_prior_close(manifest_dir, eff_sym) or Decimal(str(trade.price))
 
-    if not cost_calibration_allows_entry(manifest_dir, environment=farm.environment):
+    if not _cost_calibration_allows_runtime_entry(manifest_dir, environment=farm.environment):
         return False, "TCA_RECALIBRATION_REQUIRED"
 
     rev_cal_trail = pending_rev.calibrated_min_trailing_pct
@@ -14878,22 +14991,14 @@ def run_execution(
         if data is None:
             raise RuntimeError("Missing market data client")
         manifest_dir.mkdir(parents=True, exist_ok=True)
-        logging.basicConfig(
-            filename=manifest_dir / "paper_farm_execution.log",
-            level=logging.INFO,
-            format="%(asctime)s %(name)s %(levelname)s %(message)s",
-        )
+        _configure_execution_file_logging(manifest_dir / "paper_farm_execution.log")
         farm = live_farm
     else:
         if shared_dir is not None:
             raise ValueError("shared_dir applies to the live venue only")
         verify_paper_environment()
         manifest_dir.mkdir(parents=True, exist_ok=True)
-        logging.basicConfig(
-            filename=manifest_dir / "paper_farm_execution.log",
-            level=logging.INFO,
-            format="%(asctime)s %(name)s %(levelname)s %(message)s",
-        )
+        _configure_execution_file_logging(manifest_dir / "paper_farm_execution.log")
         key, secret = resolve_alpaca_env_creds()
         streams = {
             feed: StockDataStream(key, secret, feed=feed) for feed in (DataFeed.SIP, DataFeed.BOATS)
@@ -15094,7 +15199,7 @@ def run_execution(
     def _calibration_allows_entry() -> bool:
         if is_live:
             return cost_calibration_allows_entry(evidence_dir, environment="LIVE")
-        return cost_calibration_allows_entry(manifest_dir)
+        return _cost_calibration_allows_runtime_entry(manifest_dir, environment="PAPER")
 
     perf_manifest_path = manifest_dir / "paper_farm_live_performance_manifest.json"
     mtf_manifest_path = manifest_dir / "multi_interval_sota_decision_manifest.json"
@@ -18158,6 +18263,12 @@ def run_execution(
                             except Exception:
                                 supervision_faults["rest_poll"] += 1
                                 LOG.exception("REST latest-trade fallback failed")
+                        if time.monotonic() - last_report >= STATUS_HEARTBEAT_SECS:
+                            try:
+                                report(base_status)
+                            except Exception:
+                                supervision_faults["report"] += 1
+                                LOG.exception("Post-reconcile execution status heartbeat failed")
                         if (
                             is_live
                             and not entry_hold["held"]
@@ -18497,7 +18608,7 @@ def submit_confirmed_tv_preset_paper(
         origin = "TV_HALF_AUTO_CONFIRMED"
 
     farm = PaperFarmCoordinator(manifest_dir)
-    if not cost_calibration_allows_entry(manifest_dir):
+    if not _cost_calibration_allows_runtime_entry(manifest_dir, environment="PAPER"):
         raise PermissionError("TCA_RECALIBRATION_REQUIRED: cost calibration blocks new paper entry")
 
     def _evaluate_and_maybe_submit() -> dict[str, Any]:

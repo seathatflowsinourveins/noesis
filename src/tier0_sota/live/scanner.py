@@ -22,6 +22,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Final, Literal
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import alpaca.data as ad
@@ -749,6 +750,28 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
             raise
 
 
+def _is_alpaca_trading_url(url: Any) -> bool:
+    """Return True when ``url`` targets an Alpaca Trading/Broker host rather than Market Data."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    host = (urlparse(url.strip()).hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in {"api.alpaca.markets", "paper-api.alpaca.markets", "broker-api.alpaca.markets"}:
+        return True
+    return host.endswith(".alpaca.markets") and not host.startswith("data.")
+
+
+def _is_alpaca_trading_client(client: Any) -> bool:
+    """Return True when ``client`` is an Alpaca TradingClient (200 rpm trading family)."""
+    if client is None:
+        return False
+    if isinstance(client, at.TradingClient):
+        return True
+    base_url = getattr(client, "_base_url", None) or getattr(client, "base_url", None)
+    return _is_alpaca_trading_url(str(base_url) if base_url is not None else None)
+
+
 class AlgoTraderPlusBudgeter:
     """Dedicated 10,000 rpm Market Data REST budgeter decoupled from ProtectiveExitRateBudget."""
 
@@ -807,8 +830,16 @@ class AlgoTraderPlusBudgeter:
         *,
         status_code: int | None = None,
         now_wall_s: float | None = None,
+        url: str | None = None,
     ) -> None:
-        """Update quota & 429 reset epoch from Alpaca X-RateLimit-* response headers."""
+        """Update quota & 429 reset epoch from Alpaca Market Data X-RateLimit-* response headers.
+
+        Strictly ignores responses from Alpaca trading hosts (e.g. ``paper-api.alpaca.markets``
+        at 200 rpm) so a trading rate-limit header never overwrites the 10,000 rpm market-data
+        budgeter.
+        """
+        if _is_alpaca_trading_url(url):
+            return
         wall_now = self._wall_fn() if now_wall_s is None else float(now_wall_s)
         hdr_lower = (
             {str(k).strip().lower(): v for k, v in headers.items()}
@@ -858,8 +889,8 @@ class AlgoTraderPlusBudgeter:
                 self._rate_limited_until_s = max(self._rate_limited_until_s, until_s)
 
     def attach_to_client(self, client: Any) -> Any:
-        """Attach an Alpaca response hook via `_session.hooks['response']`."""
-        if client is None:
+        """Attach an Alpaca response hook via `_session.hooks['response']` on data clients."""
+        if client is None or _is_alpaca_trading_client(client):
             return client
         session: Any = getattr(client, "_session", None)
         if session is None:
@@ -890,9 +921,12 @@ class AlgoTraderPlusBudgeter:
         def _on_response(response: Any, *_args: Any, **_kwargs: Any) -> None:
             headers = getattr(response, "headers", None)
             status_code = getattr(response, "status_code", None)
+            req = getattr(response, "request", None)
+            resp_url = getattr(response, "url", None) or getattr(req, "url", None)
             self.update_from_headers(
                 headers if isinstance(headers, Mapping) else None,
                 status_code=int(status_code) if isinstance(status_code, int) else None,
+                url=str(resp_url) if resp_url is not None else None,
             )
 
         resp_hooks.append(_on_response)
@@ -6067,7 +6101,6 @@ class ExtremeMoverScanner:
             for client in (
                 scanner.data_client,
                 scanner.screener_client,
-                scanner.trading_client,
                 opt_cli,
                 news_cli,
                 ca_cli,
@@ -6075,6 +6108,8 @@ class ExtremeMoverScanner:
                 if client is not None:
                     budgeter.attach_to_client(client)
                     scanner.observer.mount(client)
+            if scanner.trading_client is not None:
+                scanner.observer.mount(scanner.trading_client)
         return scanner
 
     def _discover_raw(

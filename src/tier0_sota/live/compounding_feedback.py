@@ -1544,9 +1544,53 @@ def evaluate_symbol_feedback_gate(
     side: str | None = None,
     policy_override: Mapping[str, Any] | None = None,
     policy_snapshot: CompoundingFeedbackPolicySnapshot | None = None,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
     _allow_legacy_status_only: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate per-symbol (and optional per-lane / per-side) feedback gate fail-safe."""
+    """Evaluate per-symbol (and optional per-lane / per-side) feedback gate fail-safe.
+
+    When ``environment`` is ``"PAPER"`` or ``"SIM"``, quarantine signals are recorded strictly
+    as observations (``observational_only=True``, ``would_block=<bool>``, ``allowed=True``)
+    so PAPER/SIM execution stays un-gated while preserving strict fail-closed ``LIVE``
+    enforcement.
+    """
+    res = _evaluate_symbol_feedback_gate_core(
+        manifest_dir,
+        symbol,
+        lane_account=lane_account,
+        side=side,
+        policy_override=policy_override,
+        policy_snapshot=policy_snapshot,
+        _allow_legacy_status_only=_allow_legacy_status_only,
+    )
+    raw_allowed = res.get("allowed") is True
+    env_norm = str(environment or "").strip().upper()
+    if env_norm in {"PAPER", "SIM"}:
+        out = dict(res)
+        out["observational_only"] = True
+        out["would_block"] = not raw_allowed
+        if not raw_allowed:
+            out["allowed"] = True
+            if _to_dec_safe(out.get("notional_multiplier")) <= Decimal("0"):
+                out["notional_multiplier"] = Decimal("1")
+        return out
+    out = dict(res)
+    out["observational_only"] = False
+    out["would_block"] = not raw_allowed
+    return out
+
+
+def _evaluate_symbol_feedback_gate_core(
+    manifest_dir: Path | None,
+    symbol: str,
+    *,
+    lane_account: str | None = None,
+    side: str | None = None,
+    policy_override: Mapping[str, Any] | None = None,
+    policy_snapshot: CompoundingFeedbackPolicySnapshot | None = None,
+    _allow_legacy_status_only: bool = False,
+) -> dict[str, Any]:
+    """Core strict fail-closed evaluation for per-symbol/lane/side feedback gate."""
     if policy_override is not None:
         policy: Mapping[str, Any] | None = policy_override
         policy_state: Literal["ABSENT", "VALID", "CORRUPT"] = "VALID"

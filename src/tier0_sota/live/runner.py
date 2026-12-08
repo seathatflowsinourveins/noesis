@@ -666,10 +666,10 @@ def ibkr_health(
 
 
 def midpoint_asof(data: Any, symbol: str, at: datetime) -> Decimal | None:
-    """Return a strictly causal midpoint (or off-hours trade price) at or before ``at``."""
+    """Return a strictly causal midpoint (or causal trade price fallback) at or before ``at``."""
     session = engine.classify_us_equity_session_et(int(at.timestamp() * 1e9))
     feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
-    quote_lookback = 5 if session == "RTH" else 60
+    quote_lookback = 60
     quotes = data.get_stock_quotes(
         StockQuotesRequest(
             symbol_or_symbols=symbol,
@@ -687,7 +687,7 @@ def midpoint_asof(data: Any, symbol: str, at: datetime) -> Decimal | None:
             and 0 <= (at - quote.timestamp).total_seconds() <= quote_lookback
         ):
             return (Decimal(str(quote.bid_price)) + Decimal(str(quote.ask_price))) / 2
-    if session != "RTH" and hasattr(data, "get_stock_trades"):
+    if hasattr(data, "get_stock_trades"):
         trades = data.get_stock_trades(
             StockTradesRequest(
                 symbol_or_symbols=symbol,
@@ -759,7 +759,21 @@ def _build_exit_context_tuple(
     session = engine.classify_us_equity_session_et(int(ref_ts.timestamp() * 1e9))
     mid = midpoint_asof(data, order.symbol, ref_ts)
     if mid is None:
-        raise ValueError("Owned exit awaits a causal quote at broker submission")
+        oid = str(getattr(order, "id", "") or "")
+        ref_iso = ref_ts.isoformat() if isinstance(ref_ts, datetime) else str(ref_ts)
+        LOG.warning(
+            "Owned exit causal-quote deferral: order_id=%s symbol=%s ref_ts=%s "
+            "synthetic=%s session=%s",
+            oid,
+            order.symbol,
+            ref_iso,
+            synthetic,
+            session,
+        )
+        raise ValueError(
+            "Owned exit awaits a causal quote at broker submission "
+            f"(order_id={oid}, symbol={order.symbol}, ref_ts={ref_iso}, synthetic={synthetic})"
+        )
     side = "LONG" if order.side.value == "buy" else "SHORT"
     return (
         order.symbol,
@@ -880,10 +894,23 @@ def exit_context(
     return None
 
 
-def reconcile_fills(lane: AlpacaPaperLane, data: Any = None) -> int:
-    """Replay broker executions against recorded entry decisions, including partial fills."""
+def reconcile_fills(
+    lane: AlpacaPaperLane,
+    data: Any = None,
+    *,
+    max_pages: int | None = None,
+    deadline_mono: float | None = None,
+) -> int:
+    """Replay broker executions against recorded entry decisions, including partial fills.
+
+    Deduplicates against legacy ``execution_id IS NULL`` rows written by prior two-writer syncs
+    so FIFO round-trip attribution is never double-counted, tolerates 404 lookups on purged
+    broker orders, and honors optional ``max_pages`` / ``deadline_mono`` bounds so large backlogs
+    drain incrementally within bounded observer cycles.
+    """
     with open_bounded_duckdb(lane.duckdb_path) as conn:
-        if ("paper_entry_decisions",) not in conn.execute("SHOW TABLES").fetchall():
+        tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
+        if "paper_entry_decisions" not in tables:
             return 0
         decisions = {
             row[0]: row[1:]
@@ -894,11 +921,31 @@ def reconcile_fills(lane: AlpacaPaperLane, data: Any = None) -> int:
         }
         conn.execute(
             "CREATE TABLE IF NOT EXISTS paper_activity_cursor "
-            "(account VARCHAR PRIMARY KEY, page_token VARCHAR NOT NULL)"
+            "(account VARCHAR PRIMARY KEY, page_token VARCHAR NOT NULL, "
+            "updated_at_utc VARCHAR, last_tx_utc VARCHAR)"
+        )
+        conn.execute(
+            "ALTER TABLE paper_activity_cursor ADD COLUMN IF NOT EXISTS updated_at_utc VARCHAR"
+        )
+        conn.execute(
+            "ALTER TABLE paper_activity_cursor ADD COLUMN IF NOT EXISTS last_tx_utc VARCHAR"
         )
         cursor = conn.execute(
             "SELECT page_token FROM paper_activity_cursor WHERE account=?", [lane.account]
         ).fetchone()
+        legacy_null_exec_order_ids: set[str] = set()
+        if "paper_tca_fills" in tables:
+            tca_cols = {str(c).lower() for c in conn.table("paper_tca_fills").columns}
+            if "execution_id" in tca_cols and "broker_order_id" in tca_cols:
+                legacy_null_exec_order_ids = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT DISTINCT broker_order_id FROM paper_tca_fills "
+                        "WHERE account=? AND execution_id IS NULL AND broker_order_id IS NOT NULL",
+                        [lane.account],
+                    ).fetchall()
+                    if r and r[0]
+                }
     if not decisions:
         return 0
     broker = lane.trading_client
@@ -913,14 +960,35 @@ def reconcile_fills(lane: AlpacaPaperLane, data: Any = None) -> int:
     order_cache: dict[str, Any] = {}
     exit_ctx_cache: dict[str, tuple | None] = {}
     parent_cache: dict[str, Any] = {}
-    while activities := broker.get("/account/activities/FILL", params):
+    pages_processed = 0
+    while True:
+        if max_pages is not None and pages_processed >= max_pages:
+            break
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            break
+        activities = broker.get("/account/activities/FILL", params)
+        if not activities:
+            break
         for fill in activities:
             oid = fill["order_id"]
+            if oid in legacy_null_exec_order_ids:
+                lane.counters["legacy_null_exec_dedup_skips"] = (
+                    lane.counters.get("legacy_null_exec_dedup_skips", 0) + 1
+                )
+                continue
             if oid in order_cache:
                 order = order_cache[oid]
             else:
-                order = broker.get_order_by_id(oid)
+                try:
+                    order = broker.get_order_by_id(oid)
+                except APIError as exc:
+                    if exc.status_code == 404:
+                        order_cache[oid] = None
+                        continue
+                    raise
                 order_cache[oid] = order
+            if order is None:
+                continue
             context = decisions.get(order.client_order_id)
             if context is None:
                 if oid in exit_ctx_cache:
@@ -979,12 +1047,16 @@ def reconcile_fills(lane: AlpacaPaperLane, data: Any = None) -> int:
                 trade_date=datetime.fromisoformat(fill["transaction_time"]).astimezone(NY).date(),
             )
         token = activities[-1]["id"]
+        last_tx_utc = str(activities[-1].get("transaction_time") or "")
         if params.get("page_token") == token:
             raise RuntimeError("Alpaca returned a repeated activity page")
         params["page_token"] = token
+        pages_processed += 1
         with open_bounded_duckdb(lane.duckdb_path) as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO paper_activity_cursor VALUES (?,?)", [lane.account, token]
+                "INSERT OR REPLACE INTO paper_activity_cursor "
+                "(account, page_token, updated_at_utc, last_tx_utc) VALUES (?, ?, ?, ?)",
+                [lane.account, token, datetime.now(UTC).isoformat(), last_tx_utc or None],
             )
         if len(activities) < 100:
             break
@@ -1051,6 +1123,95 @@ def account_entry_gates(farm: PaperFarmCoordinator) -> dict[str, tuple[str, ...]
     return dict(_ENTRY_GATES.get(farm) or {})
 
 
+def _try_refresh_accounts_from_execution_manifests(
+    farm: PaperFarmCoordinator,
+    now: datetime,
+    session: str,
+    *,
+    publish: bool,
+    data_client: Any,
+    reconcile_deadline: float | None,
+) -> dict[str, dict[str, Any]] | None:
+    """Hydrate lane observation state from fresh execution manifests without broker REST calls."""
+    exec_doc = _read_json_dict(farm.manifest_dir / "paper_farm_execution_status.json")
+    if exec_doc.get("status") not in {"SUPERVISING", "ORDER_ACKNOWLEDGED"}:
+        return None
+    raw_gen = exec_doc.get("generated_at_utc")
+    if not isinstance(raw_gen, str) or not raw_gen.strip():
+        return None
+    try:
+        gen_dt = datetime.fromisoformat(raw_gen.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if gen_dt.tzinfo is None:
+        gen_dt = gen_dt.replace(tzinfo=UTC)
+    age_s = (now - gen_dt).total_seconds()
+    if not (-5.0 <= age_s < 90.0):
+        return None
+
+    lane_statuses: dict[str, dict[str, Any]] = {}
+    for acct, _lane in farm.lanes.items():
+        status_path = farm.manifest_dir / f"{acct.lower()}_live_automation_status.json"
+        doc = _read_json_dict(status_path)
+        if not doc or _positive_decimal(doc.get("equity")) is None:
+            return None
+        lane_statuses[acct] = doc
+
+    active_by_acct: dict[str, dict[str, Any]] = {acct: {} for acct in farm.lanes}
+    owners: dict[str, str] = {}
+    raw_active = exec_doc.get("active_positions")
+    if isinstance(raw_active, list):
+        for pos in raw_active:
+            if not isinstance(pos, dict):
+                continue
+            acct = str(pos.get("account") or "").strip().upper()
+            sym = str(pos.get("symbol") or "").strip().upper()
+            if acct in active_by_acct and sym:
+                active_by_acct[acct][sym] = pos
+                owners.setdefault(sym, acct)
+
+    now_et = now.astimezone(NY)
+    shared_data = data_client
+    for acct, lane in farm.lanes.items():
+        doc = lane_statuses[acct]
+        equity = _positive_decimal(doc.get("equity"))
+        if equity is not None:
+            lane.start_equity = equity
+        lane._refresh_readonly_daily_fuse(now_et, equity, equity)
+        lane.equity_verified_at = now.timestamp()
+        if publish:
+            if shared_data is None:
+                shared_data = ExtremeMoverScanner.from_env(lane.account).data_client
+            try:
+                if reconcile_deadline is not None:
+                    reconcile_fills(
+                        lane, shared_data, max_pages=2, deadline_mono=reconcile_deadline
+                    )
+                else:
+                    reconcile_fills(lane, shared_data)
+                if reconcile_deadline is None or time.monotonic() < reconcile_deadline:
+                    refresh_markouts(lane, shared_data)
+            except (APIError, ValueError) as exc:
+                if isinstance(exc, ValueError) and "causal quote" not in str(exc):
+                    raise
+                lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
+                LOG.warning(
+                    "Lane %s fill/markout reconciliation deferred (%s); "
+                    "continuing cycle so scanner stays fresh",
+                    lane.account,
+                    exc,
+                )
+            lane.write_status(
+                equity=float(equity) if equity is not None else None,
+                session=session,
+                open_positions_count=len(active_by_acct[acct]),
+                observation=True,
+            )
+            export_ui_snapshot(lane)
+    farm.symbol_lock.reconcile(owners)
+    return active_by_acct
+
+
 def refresh_accounts(
     farm: PaperFarmCoordinator,
     now: datetime,
@@ -1060,6 +1221,8 @@ def refresh_accounts(
     data_client: Any = None,
     record_fuse: bool = True,
     raw_snapshots: dict[str, tuple[list[Any], list[Any]]] | None = None,
+    prefer_execution_status: bool = False,
+    reconcile_timeout_secs: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Read every required account and return its positions (account -> symbol -> position).
 
@@ -1088,6 +1251,22 @@ def refresh_accounts(
             "Coordinator lanes do not match its required accounts: "
             + ", ".join(sorted(farm.required_accounts))
         )
+    reconcile_deadline = (
+        time.monotonic() + max(0.2, float(reconcile_timeout_secs))
+        if reconcile_timeout_secs is not None
+        else None
+    )
+    if prefer_execution_status and raw_snapshots is None:
+        manifest_inv = _try_refresh_accounts_from_execution_manifests(
+            farm,
+            now,
+            session,
+            publish=publish,
+            data_client=data_client,
+            reconcile_deadline=reconcile_deadline,
+        )
+        if manifest_inv is not None:
+            return manifest_inv
     lanes_list = list(farm.lanes.values())
     distinct_clients = len({id(lane.trading_client) for lane in lanes_list}) == len(lanes_list)
     if distinct_clients and len(lanes_list) > 1:
@@ -1142,8 +1321,14 @@ def refresh_accounts(
             if shared_data is None:
                 shared_data = ExtremeMoverScanner.from_env(lane.account).data_client
             try:
-                reconcile_fills(lane, shared_data)
-                refresh_markouts(lane, shared_data)
+                if reconcile_deadline is not None:
+                    reconcile_fills(
+                        lane, shared_data, max_pages=2, deadline_mono=reconcile_deadline
+                    )
+                else:
+                    reconcile_fills(lane, shared_data)
+                if reconcile_deadline is None or time.monotonic() < reconcile_deadline:
+                    refresh_markouts(lane, shared_data)
             except (APIError, ValueError) as exc:
                 if isinstance(exc, ValueError) and "causal quote" not in str(exc):
                     raise
@@ -1655,7 +1840,12 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
                         "account_refresh",
                         5.0,
                         lambda: refresh_accounts(
-                            farm, now, session, data_client=scanner.data_client
+                            farm,
+                            now,
+                            session,
+                            data_client=scanner.data_client,
+                            prefer_execution_status=True,
+                            reconcile_timeout_secs=3.5,
                         ),
                     )
                 scan = scanner.scan(top_k=top_k, output_path=movers_path)

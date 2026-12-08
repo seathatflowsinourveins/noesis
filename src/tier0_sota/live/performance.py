@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -488,9 +489,54 @@ def _populate_duckdb_counts(
             "AND order_type = 'LIMIT_EXTENDED'"
         ).fetchone()
         out["ext_orders_db"] = int(ext_row[0]) if ext_row else 0
-    elif "paper_entry_decisions" in tables:
-        ent_row = conn.execute("SELECT COUNT(*) FROM paper_entry_decisions").fetchone()
-        out["duckdb_entries"] = int(ent_row[0]) if ent_row else 0
+    if "paper_entry_decisions" in tables:
+        if "paper_wire_orders" not in tables:
+            ent_row = conn.execute("SELECT COUNT(*) FROM paper_entry_decisions").fetchone()
+            out["duckdb_entries"] = int(ent_row[0]) if ent_row else 0
+        ed_cols = {str(c).lower() for c in conn.table("paper_entry_decisions").columns}
+        if "side" in ed_cols:
+            sh_row = conn.execute(
+                "SELECT COUNT(*) FROM paper_entry_decisions "
+                "WHERE UPPER(COALESCE(side, '')) = 'SHORT'"
+            ).fetchone()
+            out["auto_shorts_db"] = int(sh_row[0]) if sh_row else 0
+        if "origin" in ed_cols:
+            rev_row = conn.execute(
+                "SELECT "
+                "COALESCE(SUM(CASE WHEN UPPER(COALESCE(origin, '')) LIKE '%AUTO_REVERSE%' "
+                "THEN 1 ELSE 0 END), 0), "
+                "COALESCE(SUM(CASE WHEN UPPER(COALESCE(origin, '')) LIKE '%REENTRY%' "
+                "THEN 1 ELSE 0 END), 0) "
+                "FROM paper_entry_decisions"
+            ).fetchone()
+            if rev_row is not None:
+                out["reverses_db"] = int(rev_row[0] or 0)
+                out["reentries_db"] = int(rev_row[1] or 0)
+    if "paper_activity_cursor" in tables:
+        cur_cols = {str(c).lower() for c in conn.table("paper_activity_cursor").columns}
+        cur_q = conn.execute("SELECT * FROM paper_activity_cursor LIMIT 1")
+        cur_row = cur_q.fetchone()
+        if cur_row is not None:
+            col_map = {desc[0].lower(): idx for idx, desc in enumerate(cur_q.description or ())}
+            out["activity_cursor_present"] = True
+            idx_u = col_map.get("updated_at_utc") if "updated_at_utc" in cur_cols else None
+            idx_t = col_map.get("last_tx_utc") if "last_tx_utc" in cur_cols else None
+            idx_tok = col_map.get("page_token")
+            ts_str = (cur_row[idx_u] if idx_u is not None else None) or (
+                cur_row[idx_t] if idx_t is not None else None
+            )
+            tok_val = cur_row[idx_tok] if idx_tok is not None else None
+            if isinstance(ts_str, str) and ts_str.strip():
+                out["activity_cursor_updated_at_utc"] = ts_str.strip()
+            elif isinstance(tok_val, str) and "::" in tok_val:
+                prefix = tok_val.split("::", 1)[0].strip()
+                if len(prefix) == 14 and prefix.isdigit():
+                    with contextlib.suppress(ValueError):
+                        out["activity_cursor_updated_at_utc"] = (
+                            datetime.strptime(prefix, "%Y%m%d%H%M%S")
+                            .replace(tzinfo=UTC)
+                            .isoformat()
+                        )
     if "paper_roundtrips" in tables:
         sql = (
             "SELECT COUNT(*), "
@@ -597,6 +643,11 @@ def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[s
         "ext_orders_db": 0,
         "ext_protected_db": 0,
         "breaker_latched_db": False,
+        "auto_shorts_db": 0,
+        "reverses_db": 0,
+        "reentries_db": 0,
+        "activity_cursor_present": False,
+        "activity_cursor_updated_at_utc": None,
     }
     if not duck_path.is_file():
         return out
@@ -1507,6 +1558,52 @@ class PaperPerformanceAggregator:
             if (equity_val is not None and equity_val > 0.0 and cash_val is not None)
             else None
         )
+        exec_doc_cached = _read_json_safe(self.manifest_dir / "paper_farm_execution_status.json")
+        rpm_per_acct = (
+            exec_doc_cached.get("rate_budget_live_rpm", {}).get("per_account", {})
+            if isinstance(exec_doc_cached.get("rate_budget_live_rpm"), Mapping)
+            else {}
+        )
+        lane_exec_counters = (
+            rpm_per_acct.get(account, {}).get("counters", {})
+            if isinstance(rpm_per_acct, Mapping) and isinstance(rpm_per_acct.get(account), Mapping)
+            else {}
+        )
+        if not isinstance(lane_exec_counters, Mapping):
+            lane_exec_counters = {}
+        auto_shorts_n = max(
+            int(status.get("auto_shorts") or 0),
+            int(lane_exec_counters.get("auto_shorts") or 0),
+            int(duck.get("auto_shorts_db") or 0),
+        )
+        reverses_n = max(
+            int(status.get("reverses") or 0),
+            int(lane_exec_counters.get("reverses") or 0),
+            int(lane_exec_counters.get("auto_reverses_dispatched") or 0),
+            int(duck.get("reverses_db") or 0),
+        )
+        reentries_n = max(
+            int(status.get("reentries") or 0),
+            int(lane_exec_counters.get("reentries") or 0),
+            int(lane_exec_counters.get("rapid_reentries_admitted") or 0),
+            int(duck.get("reentries_db") or 0),
+        )
+        stop_replaces_n = max(
+            int(status.get("stop_replaces") or 0),
+            int(lane_exec_counters.get("stop_replaces") or 0),
+        )
+        reconcile_faults_n = max(
+            int(status.get("reconcile_faults") or 0),
+            int(lane_exec_counters.get("reconcile_faults") or 0),
+        )
+        cursor_lag_secs: float | None = None
+        cursor_ts_raw = duck.get("activity_cursor_updated_at_utc")
+        if isinstance(cursor_ts_raw, str) and cursor_ts_raw.strip():
+            with contextlib.suppress(ValueError, TypeError):
+                c_dt = datetime.fromisoformat(cursor_ts_raw.replace("Z", "+00:00"))
+                if c_dt.tzinfo is None:
+                    c_dt = c_dt.replace(tzinfo=UTC)
+                cursor_lag_secs = round(max(0.0, (datetime.now(UTC) - c_dt).total_seconds()), 2)
         metrics = {
             "worker_fills": duck["worker_fills"],
             "account": account,
@@ -1555,10 +1652,12 @@ class PaperPerformanceAggregator:
             "extended_hours_protected": ext_protected,
             "extended_hours_protected_ratio": round(ext_ratio, 6),
             "submitted_vs_filled_ratio": round(sub_vs_fill_ratio, 6),
-            "auto_shorts": int(status.get("auto_shorts") or 0),
-            "reverses": int(status.get("reverses") or 0),
-            "reentries": int(status.get("reentries") or 0),
-            "stop_replaces": int(status.get("stop_replaces") or 0),
+            "auto_shorts": auto_shorts_n,
+            "reverses": reverses_n,
+            "reentries": reentries_n,
+            "stop_replaces": stop_replaces_n,
+            "reconcile_faults": reconcile_faults_n,
+            "activity_cursor_lag_secs": cursor_lag_secs,
             "fast_sells": fast_sells,
             "roundtrips": rts,
             "realized_pnl_usd": round(pnl_usd, 2),
@@ -1770,6 +1869,7 @@ class PaperPerformanceAggregator:
         ibkr = _read_json_safe(self.manifest_dir / "ibkr_du_4002_live_automation_status.json")
         ibkr_tcp_ok = ibkr.get("tcp_reachable") is True
         ibkr_ready = ibkr.get("ready") is True
+        cursor_max_lag_threshold = 600.0
         deployed_blockers: list[str] = []
         if not ibkr_tcp_ok:
             deployed_blockers.append("IBKR_DU_4002:tcp_unreachable")
@@ -1777,12 +1877,33 @@ class PaperPerformanceAggregator:
             deployed_blockers.append("IBKR_DU_4002:du_handshake_unverified")
         if not supervising:
             deployed_blockers.append(f"SUPERVISOR:{worker.get('status') or 'MISSING'}")
+        rec_health = worker.get("reconcile_health")
+        if (
+            isinstance(rec_health, Mapping)
+            and str(rec_health.get("status") or "").upper() == "FAILING"
+        ):
+            deployed_blockers.append("SUPERVISOR:reconcile_failing")
+        total_reconcile_faults = 0
+        max_cursor_lag_secs = 0.0
         for account in ALPACA_LANE_PROFILES:
-            if lanes.get(account, {}).get("worker_verified") is not True:
-                wf = int(lanes.get(account, {}).get("worker_fills") or 0)
+            lane_m = lanes.get(account, {})
+            if lane_m.get("worker_verified") is not True:
+                wf = int(lane_m.get("worker_fills") or 0)
                 deployed_blockers.append(f"{account}:worker_fills={wf}")
+            rf = int(lane_m.get("reconcile_faults") or 0)
+            total_reconcile_faults += rf
+            if rf > 0:
+                deployed_blockers.append(f"{account}:reconcile_faults={rf}")
+            c_lag = lane_m.get("activity_cursor_lag_secs")
+            if isinstance(c_lag, (int, float)) and not isinstance(c_lag, bool):
+                max_cursor_lag_secs = max(max_cursor_lag_secs, float(c_lag))
+                if float(c_lag) > cursor_max_lag_threshold:
+                    deployed_blockers.append(f"{account}:activity_cursor_stalled_{int(c_lag)}s")
+        combined["reconcile_faults_total"] = total_reconcile_faults
+        combined["max_activity_cursor_lag_secs"] = round(max_cursor_lag_secs, 2)
         deployed = (
-            ibkr_tcp_ok
+            not deployed_blockers
+            and ibkr_tcp_ok
             and ibkr_ready
             and all(
                 lanes.get(account, {}).get("worker_verified") is True
@@ -1854,6 +1975,7 @@ class PaperPerformanceAggregator:
         combined["avg_win_usd"] = combined_fifo["avg_win_usd"]
         combined["avg_loss_usd"] = combined_fifo["avg_loss_usd"]
         combined["expectancy_usd"] = combined_fifo["expectancy_usd"]
+        combined["rolling_mae_usd"] = abs(float(combined_fifo.get("avg_loss_usd") or 0.0))
         combined["per_symbol_roundtrip_pnl"] = combined_fifo["per_symbol_roundtrip_pnl"]
 
         live_tier1 = _collect_live_tier1_telemetry(self.manifest_dir)
@@ -2183,6 +2305,18 @@ def export_prometheus_metrics(
         labels,
         registry=reg,
     )
+    g_rec_faults = Gauge(
+        "tier0_paper_farm_reconcile_faults",
+        "Per-lane fill/markout reconciliation fault count",
+        labels,
+        registry=reg,
+    )
+    g_cursor_lag = Gauge(
+        "tier0_paper_farm_activity_cursor_lag_seconds",
+        "Per-lane paper_activity_cursor age in seconds",
+        labels,
+        registry=reg,
+    )
 
     per_lane = manifest.get("per_lane", {})
     for acct, row in per_lane.items():
@@ -2196,6 +2330,9 @@ def export_prometheus_metrics(
         g_borrow.labels(acct, lane_id).set(float(row.get("total_borrow_fee_usd") or 0.0))
         g_ext.labels(acct, lane_id).set(float(row.get("extended_hours_protected_ratio", 1.0)))
         g_fill_ratio.labels(acct, lane_id).set(float(row.get("submitted_vs_filled_ratio") or 0.0))
+        g_rec_faults.labels(acct, lane_id).set(float(row.get("reconcile_faults") or 0.0))
+        if row.get("activity_cursor_lag_secs") is not None:
+            g_cursor_lag.labels(acct, lane_id).set(float(row["activity_cursor_lag_secs"]))
         sub_n = int(row.get("orders_submitted") or 0)
         fill_n = int(row.get("fills") or 0)
         if sub_n > 0:
@@ -2209,6 +2346,46 @@ def export_prometheus_metrics(
         "Combined Paper Farm equity in USD",
         registry=reg,
     ).set(float(summary.get("combined_equity_usd") or 0.0))
+    Gauge(
+        "tier0_paper_farm_reconcile_faults_total",
+        "Combined Paper Farm fill/markout reconciliation fault count",
+        registry=reg,
+    ).set(float(summary.get("reconcile_faults_total") or 0.0))
+    Gauge(
+        "tier0_paper_farm_activity_cursor_max_lag_seconds",
+        "Maximum paper_activity_cursor lag across Paper Farm lanes in seconds",
+        registry=reg,
+    ).set(float(summary.get("max_activity_cursor_lag_secs") or 0.0))
+    Gauge(
+        "tier0_paper_farm_live_deployed",
+        "Anti-false-green Paper Farm live deployed indicator (1=healthy/unblocked, 0=blocked)",
+        registry=reg,
+    ).set(1.0 if manifest.get("paper_live_deployed") is True else 0.0)
+    Gauge(
+        "tier0_paper_farm_rolling_profit_factor",
+        "Combined Paper Farm rolling FIFO profit factor",
+        registry=reg,
+    ).set(float(summary.get("profit_factor") or 0.0))
+    Gauge(
+        "tier0_paper_farm_rolling_win_rate",
+        "Combined Paper Farm rolling FIFO win rate",
+        registry=reg,
+    ).set(float(summary.get("win_rate") or 0.0))
+    Gauge(
+        "tier0_paper_farm_rolling_mae_usd",
+        "Combined Paper Farm rolling mean adverse loss / MAE in USD",
+        registry=reg,
+    ).set(float(summary.get("rolling_mae_usd") or abs(float(summary.get("avg_loss_usd") or 0.0))))
+    Gauge(
+        "tier0_paper_farm_combined_tca_liquid_ge10_fills_count",
+        "Combined Paper Farm liquid >=$10 TCA fill count",
+        registry=reg,
+    ).set(float(summary.get("liquid_ge10_fills_count") or 0.0))
+    Gauge(
+        "tier0_paper_farm_combined_tca_liquid_ge10_orders_count",
+        "Combined Paper Farm liquid >=$10 TCA unique order count",
+        registry=reg,
+    ).set(float(summary.get("liquid_ge10_orders_count") or 0.0))
     Gauge(
         "tier0_paper_farm_combined_tca_mean_is_bps",
         "Combined Paper Farm mean implementation shortfall in bps",
