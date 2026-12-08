@@ -632,6 +632,9 @@ def resolve_session_market_feed(session: str, ts_utc_ns: int) -> DataFeed:
     return DataFeed.SIP
 
 
+ObserverRequestException = RequestException
+
+
 class ObserverCycle:
     """One activation's wall-clock evidence and monotonic I/O cutoff, shared by its workers."""
 
@@ -702,6 +705,13 @@ class ObserverCycle:
         client._session.hooks["response"].append(self._check_response)
 
     def _check_response(self, response: Response, **_ignored: Any) -> None:
+        if response.status_code == 404 and _is_alpaca_order_lookup_url(
+            str(getattr(response, "url", "") or "")
+        ):
+            # Exempt benign purged-order 404s on single-order Alpaca Trading lookups so
+            # alpaca-py converts them into APIError(404) without poisoning ObserverCycle.failure;
+            # non-order 404s and non-404 errors remain fail-closed.
+            return
         try:
             response.raise_for_status()
         except RequestException as exc:
@@ -758,6 +768,19 @@ def _is_alpaca_trading_url(url: Any) -> bool:
     if not host:
         return False
     return host.endswith(".alpaca.markets") and not host.startswith("data.")
+
+
+def _is_alpaca_order_lookup_url(url: str) -> bool:
+    """Return True only for single-order Alpaca Trading lookup endpoints."""
+    if not _is_alpaca_trading_url(url):
+        return False
+    path = (urlparse(url.strip()).path or "").rstrip("/")
+    if path == "/v2/orders:by_client_order_id":
+        return True
+    if path.startswith("/v2/orders/"):
+        segment = path[len("/v2/orders/") :]
+        return len(segment) > 0 and "/" not in segment
+    return False
 
 
 def _is_alpaca_trading_client(client: Any) -> bool:

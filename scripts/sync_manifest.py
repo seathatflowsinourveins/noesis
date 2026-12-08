@@ -2893,10 +2893,10 @@ def build_llm_harness_manifest(
             "wsl_workspaces_dir": "~/workspaces",
             "wsl_legacy_workspaces_dir": "/mnt/z/workspaces",
             "wsl_ext4_vhdx_path": "Z:\\WSL\\Noesis-SOTA\\ext4.vhdx",
-            "wsl_orca_serve_endpoint": "127.0.0.1:6768",
+            "wsl_orca_serve_endpoint": "127.0.0.1:16768",
             "wsl_orca_serve_profile": "~/.config/orca",
             "windows_orca_desktop_port": 6770,
-            "windows_orca_desktop_paired_to": "127.0.0.1:6768",
+            "windows_orca_desktop_paired_to": "127.0.0.1:16768",
             "wsl_orca_gui_profile": "~/.config/orca-wsl-gui",
             "wsl_orca_gui_retired": True,
             "wsl_orca_gui_network_pairings": 0,
@@ -2982,7 +2982,7 @@ def build_llm_harness_manifest(
             "tier1_cross_runtime": {
                 "runtime": "orca",
                 "version": "1.4.288",
-                "endpoint": "127.0.0.1:6768",
+                "endpoint": "127.0.0.1:16768",
                 "cli": "orca orchestration",
                 "primitives": [
                     "run-create",
@@ -3044,7 +3044,7 @@ def build_llm_harness_manifest(
             "control_plane": {
                 "governance_spine_role": "tier0-grand-central",
                 "agy_swarm_coordinator": "Antigravity /swarm",
-                "orca_orchestration": "127.0.0.1:6768",
+                "orca_orchestration": "127.0.0.1:16768",
                 "claude_main_lead": "/mnt/z/noesis (main)",
             },
             "worktree_base_path": "~/workspaces",

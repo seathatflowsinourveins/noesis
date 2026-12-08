@@ -535,7 +535,7 @@ def test_open_orca_wsl_recipe_fails_closed(tmp_path: Path) -> None:
         )
         assert retired.returncode == 1
         assert "retired and masked" in retired.stderr
-        assert "127.0.0.1:6768" in retired.stderr
+        assert "127.0.0.1:16768" in retired.stderr
         assert "ORCA_ALLOW_RETIRED_WSLG_GUI=1" in retired.stderr
 
     # Explicit break-glass dry-run succeeds with stub orca-ide binary and isolated profile.
