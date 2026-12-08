@@ -1,0 +1,133 @@
+{
+  "note": "Invented terminal-side comparison record. Its shape is proposed in PARITY.md and validates against nothing.",
+  "scan": {
+    "scan_generated_at_utc": "2026-12-07T15:00:05.123456+00:00",
+    "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+    "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+  },
+  "rows": [
+    {
+      "symbol": "FQZA",
+      "grand_rank": 1,
+      "eligible": true,
+      "disarmed": false,
+      "disarm_reasons": [],
+      "slots": {
+        "1m": {
+          "state": "CLOSED",
+          "reason": null
+        },
+        "5m": {
+          "state": "CLOSED",
+          "reason": null
+        },
+        "15m": {
+          "state": "CLOSED",
+          "reason": null
+        },
+        "1h": {
+          "state": "CLOSED",
+          "reason": null
+        },
+        "1D": {
+          "prior_state": "CLOSED",
+          "current_state": "PENDING",
+          "reason": null
+        }
+      }
+    },
+    {
+      "symbol": "FQZB",
+      "grand_rank": null,
+      "eligible": false,
+      "disarmed": true,
+      "disarm_reasons": [
+        "LOW_DECISIVE_SCORE(41.0<65)"
+      ],
+      "slots": {
+        "1m": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_FINALITY_NOT_ATTESTED"
+        },
+        "5m": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "15m": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "1h": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "1D": {
+          "prior_state": "UNAVAILABLE",
+          "current_state": "UNAVAILABLE",
+          "reason": "DEPENDS_ON_1M_UNAVAILABLE"
+        }
+      }
+    },
+    {
+      "symbol": "FQZC",
+      "grand_rank": 2,
+      "eligible": false,
+      "disarmed": false,
+      "disarm_reasons": [],
+      "slots": {
+        "1m": {
+          "state": "CLOSED",
+          "reason": null
+        },
+        "5m": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "15m": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "1h": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "1D": {
+          "prior_state": "CLOSED",
+          "current_state": "PENDING",
+          "reason": null
+        }
+      }
+    },
+    {
+      "symbol": "FQZD",
+      "grand_rank": 3,
+      "eligible": true,
+      "disarmed": false,
+      "disarm_reasons": [],
+      "slots": {
+        "1m": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_FINALITY_NOT_ATTESTED"
+        },
+        "5m": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "15m": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "1h": {
+          "state": "UNAVAILABLE",
+          "reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "1D": {
+          "prior_state": "UNAVAILABLE",
+          "current_state": "UNAVAILABLE",
+          "reason": "DEPENDS_ON_1M_UNAVAILABLE"
+        }
+      }
+    }
+  ],
+  "rows_outside_manifest_population": []
+}

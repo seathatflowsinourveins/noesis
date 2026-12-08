@@ -1,0 +1,326 @@
+{
+  "schema_version": "tier0.live-meta-trend.v1",
+  "publication": {
+    "output": "live_meta_trend_manifest.json",
+    "published_at_utc": "2026-12-07T15:00:42.500000+00:00",
+    "published_at_et": "2026-12-07T10:00:42.500000-05:00",
+    "max_age_secs": 60,
+    "publisher_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d"
+  },
+  "source_scan": {
+    "scan_generated_at_utc": "2026-12-07T15:00:05.123456+00:00",
+    "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+    "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+    "movers_schema_version": "tier0.whole-market-movers.v2",
+    "ranking_schema_version": "tier0.grand-market-ranking.v1",
+    "ranking_status": "CURRENT",
+    "unavailable_reason": null,
+    "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c",
+    "source_age_secs": 37.376544,
+    "max_source_age_secs": 180,
+    "active_session": "RTH",
+    "ranking_source": "EMBEDDED",
+    "ranking_file_sha256": null
+  },
+  "calibration": {
+    "LONG": {
+      "status": "UNAVAILABLE",
+      "evidence_id": null,
+      "evidence_sha256": null,
+      "data_cutoff_date": null,
+      "reason": "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
+      "qualified_count": null,
+      "cohort_count": null
+    },
+    "SHORT": {
+      "status": "UNAVAILABLE",
+      "evidence_id": null,
+      "evidence_sha256": null,
+      "data_cutoff_date": null,
+      "reason": "CALIBRATION_EVIDENCE_NOT_SUPPLIED",
+      "qualified_count": null,
+      "cohort_count": null
+    }
+  },
+  "safety": {
+    "paper_only": true,
+    "live_execution_enabled": false
+  },
+  "counts": {
+    "rows": 4,
+    "eligible": 2,
+    "disarmed": 1,
+    "eligible_disarmed": 0,
+    "unavailable": 0
+  },
+  "rows": [
+    {
+      "symbol": "FQZA",
+      "tv_symbol": "NASDAQ:FQZA",
+      "grand_rank": 1,
+      "disarmed": false,
+      "disarm_reasons": [],
+      "unavailable_reason": null,
+      "source_extreme_mover_eligible": true,
+      "eligible": true,
+      "timeframes": {
+        "1m": {
+          "vote": 1,
+          "source_vote": 1,
+          "bar_state": "CLOSED",
+          "bar_close_utc": "2026-12-07T15:00:00+00:00",
+          "source": "invented-finality:FQZA:1m",
+          "unavailable_reason": null
+        },
+        "5m": {
+          "vote": 1,
+          "source_vote": 1,
+          "bar_state": "CLOSED",
+          "bar_close_utc": "2026-12-07T15:00:00+00:00",
+          "source": "invented-finality:FQZA:5m",
+          "unavailable_reason": null
+        },
+        "15m": {
+          "vote": 1,
+          "source_vote": 1,
+          "bar_state": "CLOSED",
+          "bar_close_utc": "2026-12-07T15:00:00+00:00",
+          "source": "invented-finality:FQZA:15m",
+          "unavailable_reason": null
+        },
+        "1h": {
+          "vote": 1,
+          "source_vote": 1,
+          "bar_state": "CLOSED",
+          "bar_close_utc": "2026-12-07T15:00:00+00:00",
+          "source": "invented-finality:FQZA:1h",
+          "unavailable_reason": null
+        },
+        "1D": {
+          "vote": 1,
+          "source_vote": 1,
+          "vote_basis": "LAST_CLOSED_1M_VS_PRIOR_EXTENDED_SESSION_CLOSE",
+          "prior_bar_state": "CLOSED",
+          "prior_session_date": "2026-12-04",
+          "prior_close_utc": "2026-12-05T01:00:00+00:00",
+          "current_bar_state": "PENDING",
+          "current_session_date": "2026-12-07",
+          "source": "invented-finality:FQZA:1D",
+          "unavailable_reason": null
+        }
+      },
+      "meta_trend": {
+        "status": "SUBSTANTIATED",
+        "mega_trend_tier": "UNANIMOUS_5_OF_5_MEGA_TREND",
+        "direction": 1,
+        "substantiated_count": 5,
+        "aligned_intervals_count": 5,
+        "total_intervals": 5,
+        "unavailable_reason": null,
+        "inventory_complete": true
+      }
+    },
+    {
+      "symbol": "FQZB",
+      "tv_symbol": "NASDAQ:FQZB",
+      "grand_rank": null,
+      "disarmed": true,
+      "disarm_reasons": [
+        "LOW_DECISIVE_SCORE(41.0<65)"
+      ],
+      "unavailable_reason": null,
+      "source_extreme_mover_eligible": false,
+      "eligible": false,
+      "timeframes": {
+        "1m": {
+          "vote": null,
+          "source_vote": 1,
+          "bar_state": "UNAVAILABLE",
+          "bar_close_utc": null,
+          "source": null,
+          "source_bar_close_utc": "2026-12-07T15:00:00+00:00",
+          "unavailable_reason": "SOURCE_BAR_FINALITY_NOT_ATTESTED"
+        },
+        "5m": {
+          "vote": null,
+          "source_vote": null,
+          "bar_state": "UNAVAILABLE",
+          "bar_close_utc": null,
+          "source": null,
+          "unavailable_reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "15m": {
+          "vote": null,
+          "source_vote": null,
+          "bar_state": "UNAVAILABLE",
+          "bar_close_utc": null,
+          "source": null,
+          "unavailable_reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "1h": {
+          "vote": null,
+          "source_vote": null,
+          "bar_state": "UNAVAILABLE",
+          "bar_close_utc": null,
+          "source": null,
+          "unavailable_reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "1D": {
+          "vote": null,
+          "source_vote": null,
+          "vote_basis": "LAST_CLOSED_1M_VS_PRIOR_EXTENDED_SESSION_CLOSE",
+          "prior_bar_state": "UNAVAILABLE",
+          "prior_session_date": null,
+          "prior_close_utc": null,
+          "current_bar_state": "UNAVAILABLE",
+          "current_session_date": null,
+          "source": null,
+          "unavailable_reason": "DEPENDS_ON_1M_UNAVAILABLE"
+        }
+      },
+      "meta_trend": {
+        "status": "UNAVAILABLE",
+        "mega_trend_tier": null,
+        "direction": null,
+        "substantiated_count": 0,
+        "aligned_intervals_count": null,
+        "total_intervals": 5,
+        "unavailable_reason": "TIMEFRAME_EVIDENCE_INCOMPLETE",
+        "inventory_complete": true
+      }
+    },
+    {
+      "symbol": "FQZC",
+      "tv_symbol": "NASDAQ:FQZC",
+      "grand_rank": 2,
+      "disarmed": false,
+      "disarm_reasons": [],
+      "unavailable_reason": null,
+      "source_extreme_mover_eligible": false,
+      "eligible": false,
+      "timeframes": {
+        "1m": {
+          "vote": -1,
+          "source_vote": -1,
+          "bar_state": "CLOSED",
+          "bar_close_utc": "2026-12-07T15:00:00+00:00",
+          "source": "invented-finality:FQZC:1m",
+          "unavailable_reason": null
+        },
+        "5m": {
+          "vote": null,
+          "source_vote": -1,
+          "bar_state": "FORMING",
+          "bar_close_utc": null,
+          "source": null,
+          "unavailable_reason": "SOURCE_BAR_FORMING"
+        },
+        "15m": {
+          "vote": null,
+          "source_vote": null,
+          "bar_state": "UNAVAILABLE",
+          "bar_close_utc": null,
+          "source": null,
+          "unavailable_reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "1h": {
+          "vote": null,
+          "source_vote": null,
+          "bar_state": "UNAVAILABLE",
+          "bar_close_utc": null,
+          "source": null,
+          "unavailable_reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "1D": {
+          "vote": -1,
+          "source_vote": -1,
+          "vote_basis": "LAST_CLOSED_1M_VS_PRIOR_EXTENDED_SESSION_CLOSE",
+          "prior_bar_state": "CLOSED",
+          "prior_session_date": "2026-12-04",
+          "prior_close_utc": "2026-12-05T01:00:00+00:00",
+          "current_bar_state": "PENDING",
+          "current_session_date": "2026-12-07",
+          "source": "invented-finality:FQZC:1D",
+          "unavailable_reason": null
+        }
+      },
+      "meta_trend": {
+        "status": "UNAVAILABLE",
+        "mega_trend_tier": null,
+        "direction": null,
+        "substantiated_count": 2,
+        "aligned_intervals_count": null,
+        "total_intervals": 5,
+        "unavailable_reason": "TIMEFRAME_EVIDENCE_INCOMPLETE",
+        "inventory_complete": true
+      }
+    },
+    {
+      "symbol": "FQZD",
+      "tv_symbol": "NASDAQ:FQZD",
+      "grand_rank": 3,
+      "disarmed": false,
+      "disarm_reasons": [],
+      "unavailable_reason": null,
+      "source_extreme_mover_eligible": true,
+      "eligible": true,
+      "timeframes": {
+        "1m": {
+          "vote": null,
+          "source_vote": 1,
+          "bar_state": "UNAVAILABLE",
+          "bar_close_utc": null,
+          "source": null,
+          "source_bar_close_utc": "2026-12-07T15:00:00+00:00",
+          "unavailable_reason": "SOURCE_BAR_FINALITY_NOT_ATTESTED"
+        },
+        "5m": {
+          "vote": null,
+          "source_vote": null,
+          "bar_state": "UNAVAILABLE",
+          "bar_close_utc": null,
+          "source": null,
+          "unavailable_reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "15m": {
+          "vote": null,
+          "source_vote": null,
+          "bar_state": "UNAVAILABLE",
+          "bar_close_utc": null,
+          "source": null,
+          "unavailable_reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "1h": {
+          "vote": null,
+          "source_vote": null,
+          "bar_state": "UNAVAILABLE",
+          "bar_close_utc": null,
+          "source": null,
+          "unavailable_reason": "SOURCE_BAR_CLOSE_NOT_PUBLISHED"
+        },
+        "1D": {
+          "vote": null,
+          "source_vote": null,
+          "vote_basis": "LAST_CLOSED_1M_VS_PRIOR_EXTENDED_SESSION_CLOSE",
+          "prior_bar_state": "UNAVAILABLE",
+          "prior_session_date": null,
+          "prior_close_utc": null,
+          "current_bar_state": "UNAVAILABLE",
+          "current_session_date": null,
+          "source": null,
+          "unavailable_reason": "DEPENDS_ON_1M_UNAVAILABLE"
+        }
+      },
+      "meta_trend": {
+        "status": "UNAVAILABLE",
+        "mega_trend_tier": null,
+        "direction": null,
+        "substantiated_count": 0,
+        "aligned_intervals_count": null,
+        "total_intervals": 5,
+        "unavailable_reason": "TIMEFRAME_EVIDENCE_INCOMPLETE",
+        "inventory_complete": true
+      }
+    }
+  ]
+}

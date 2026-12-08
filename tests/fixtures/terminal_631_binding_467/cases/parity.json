@@ -1,0 +1,744 @@
+{
+  "note": "Invented parity cases. Expected results follow the rules of PARITY.md.",
+  "cases": [
+    {
+      "id": "P01",
+      "title": "Identical scan and rows",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P01.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "PASS",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1
+            },
+            "outside_not_compared": {
+              "rows": 0,
+              "eligible": 0,
+              "disarmed": 0
+            }
+          },
+          "differences": {
+            "only_in_manifest": 0,
+            "only_in_terminal": 0,
+            "outside_listed_in_manifest": 0,
+            "rank_differs": 0,
+            "eligibility_differs": 0,
+            "disarmed_flag_differs": 0,
+            "disarm_reasons_differ": 0,
+            "slot_state_differs_rows": 0,
+            "slot_state_differs_slots": 0,
+            "slot_reason_differs_slots": 0,
+            "counts_differ": 0
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    },
+    {
+      "id": "P02",
+      "title": "Membership differs: one row on each side only",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P02.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "MISMATCH",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1
+            },
+            "outside_not_compared": {
+              "rows": 0,
+              "eligible": 0,
+              "disarmed": 0
+            }
+          },
+          "differences": {
+            "only_in_manifest": 1,
+            "only_in_terminal": 1,
+            "outside_listed_in_manifest": 0,
+            "rank_differs": 0,
+            "eligibility_differs": 0,
+            "disarmed_flag_differs": 0,
+            "disarm_reasons_differ": 0,
+            "slot_state_differs_rows": 0,
+            "slot_state_differs_slots": 0,
+            "slot_reason_differs_slots": 0,
+            "counts_differ": 0
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    },
+    {
+      "id": "P03",
+      "title": "Order differs: two ranks swapped",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P03.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "MISMATCH",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1
+            },
+            "outside_not_compared": {
+              "rows": 0,
+              "eligible": 0,
+              "disarmed": 0
+            }
+          },
+          "differences": {
+            "only_in_manifest": 0,
+            "only_in_terminal": 0,
+            "outside_listed_in_manifest": 0,
+            "rank_differs": 2,
+            "eligibility_differs": 0,
+            "disarmed_flag_differs": 0,
+            "disarm_reasons_differ": 0,
+            "slot_state_differs_rows": 0,
+            "slot_state_differs_slots": 0,
+            "slot_reason_differs_slots": 0,
+            "counts_differ": 0
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    },
+    {
+      "id": "P04",
+      "title": "Eligibility differs on one row",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P04.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "MISMATCH",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 4,
+              "eligible": 1,
+              "disarmed": 1
+            },
+            "outside_not_compared": {
+              "rows": 0,
+              "eligible": 0,
+              "disarmed": 0
+            }
+          },
+          "differences": {
+            "only_in_manifest": 0,
+            "only_in_terminal": 0,
+            "outside_listed_in_manifest": 0,
+            "rank_differs": 0,
+            "eligibility_differs": 1,
+            "disarmed_flag_differs": 0,
+            "disarm_reasons_differ": 0,
+            "slot_state_differs_rows": 0,
+            "slot_state_differs_slots": 0,
+            "slot_reason_differs_slots": 0,
+            "counts_differ": 1
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    },
+    {
+      "id": "P05",
+      "title": "Disarm reasons differ on one row",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P05.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "MISMATCH",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1
+            },
+            "outside_not_compared": {
+              "rows": 0,
+              "eligible": 0,
+              "disarmed": 0
+            }
+          },
+          "differences": {
+            "only_in_manifest": 0,
+            "only_in_terminal": 0,
+            "outside_listed_in_manifest": 0,
+            "rank_differs": 0,
+            "eligibility_differs": 0,
+            "disarmed_flag_differs": 0,
+            "disarm_reasons_differ": 1,
+            "slot_state_differs_rows": 0,
+            "slot_state_differs_slots": 0,
+            "slot_reason_differs_slots": 0,
+            "counts_differ": 0
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    },
+    {
+      "id": "P06",
+      "title": "One intraday slot state differs on one row (its reason differs with it)",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P06.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "MISMATCH",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1
+            },
+            "outside_not_compared": {
+              "rows": 0,
+              "eligible": 0,
+              "disarmed": 0
+            }
+          },
+          "differences": {
+            "only_in_manifest": 0,
+            "only_in_terminal": 0,
+            "outside_listed_in_manifest": 0,
+            "rank_differs": 0,
+            "eligibility_differs": 0,
+            "disarmed_flag_differs": 0,
+            "disarm_reasons_differ": 0,
+            "slot_state_differs_rows": 1,
+            "slot_state_differs_slots": 1,
+            "slot_reason_differs_slots": 1,
+            "counts_differ": 0
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    },
+    {
+      "id": "P07",
+      "title": "Scan time differs: another scan",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P07.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "UNAVAILABLE",
+          "counts": null,
+          "differences": null,
+          "digests": null
+        },
+        "private_record": {
+          "unavailable_reason": "IDENTITY_NOT_MATCHED"
+        }
+      }
+    },
+    {
+      "id": "P08",
+      "title": "Source-file hash missing on the terminal side",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P08.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "UNAVAILABLE",
+          "counts": null,
+          "differences": null,
+          "digests": null
+        },
+        "private_record": {
+          "unavailable_reason": "IDENTITY_MISSING"
+        }
+      }
+    },
+    {
+      "id": "P09",
+      "title": "The publication is unavailable (stale source)",
+      "manifest": "manifest-stale.json",
+      "terminal": "terminal-P09.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "UNAVAILABLE",
+          "counts": null,
+          "differences": null,
+          "digests": null
+        },
+        "private_record": {
+          "unavailable_reason": "PUBLICATION_NOT_AVAILABLE"
+        }
+      }
+    },
+    {
+      "id": "P10",
+      "title": "The terminal lists two rows outside the manifest's population",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P10.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "PASS",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1
+            },
+            "outside_not_compared": {
+              "rows": 2,
+              "eligible": 0,
+              "disarmed": 1
+            }
+          },
+          "differences": {
+            "only_in_manifest": 0,
+            "only_in_terminal": 0,
+            "outside_listed_in_manifest": 0,
+            "rank_differs": 0,
+            "eligibility_differs": 0,
+            "disarmed_flag_differs": 0,
+            "disarm_reasons_differ": 0,
+            "slot_state_differs_rows": 0,
+            "slot_state_differs_slots": 0,
+            "slot_reason_differs_slots": 0,
+            "counts_differ": 0
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    },
+    {
+      "id": "P11",
+      "title": "A row disarmed in the manifest is shown armed by the terminal",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P11.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "MISMATCH",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 0
+            },
+            "outside_not_compared": {
+              "rows": 0,
+              "eligible": 0,
+              "disarmed": 0
+            }
+          },
+          "differences": {
+            "only_in_manifest": 0,
+            "only_in_terminal": 0,
+            "outside_listed_in_manifest": 0,
+            "rank_differs": 0,
+            "eligibility_differs": 0,
+            "disarmed_flag_differs": 1,
+            "disarm_reasons_differ": 1,
+            "slot_state_differs_rows": 0,
+            "slot_state_differs_slots": 0,
+            "slot_reason_differs_slots": 0,
+            "counts_differ": 1
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    },
+    {
+      "id": "P12",
+      "title": "Only a slot's reason differs; its state is the same",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P12.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "MISMATCH",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1
+            },
+            "outside_not_compared": {
+              "rows": 0,
+              "eligible": 0,
+              "disarmed": 0
+            }
+          },
+          "differences": {
+            "only_in_manifest": 0,
+            "only_in_terminal": 0,
+            "outside_listed_in_manifest": 0,
+            "rank_differs": 0,
+            "eligibility_differs": 0,
+            "disarmed_flag_differs": 0,
+            "disarm_reasons_differ": 0,
+            "slot_state_differs_rows": 0,
+            "slot_state_differs_slots": 0,
+            "slot_reason_differs_slots": 1,
+            "counts_differ": 0
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    },
+    {
+      "id": "P13",
+      "title": "The 1D slot's current state differs",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P13.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "MISMATCH",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1
+            },
+            "outside_not_compared": {
+              "rows": 0,
+              "eligible": 0,
+              "disarmed": 0
+            }
+          },
+          "differences": {
+            "only_in_manifest": 0,
+            "only_in_terminal": 0,
+            "outside_listed_in_manifest": 0,
+            "rank_differs": 0,
+            "eligibility_differs": 0,
+            "disarmed_flag_differs": 0,
+            "disarm_reasons_differ": 0,
+            "slot_state_differs_rows": 1,
+            "slot_state_differs_slots": 1,
+            "slot_reason_differs_slots": 0,
+            "counts_differ": 0
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    },
+    {
+      "id": "P14",
+      "title": "Scan code digest differs",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P14.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "UNAVAILABLE",
+          "counts": null,
+          "differences": null,
+          "digests": null
+        },
+        "private_record": {
+          "unavailable_reason": "IDENTITY_NOT_MATCHED"
+        }
+      }
+    },
+    {
+      "id": "P15",
+      "title": "Source-file hash differs",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P15.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "UNAVAILABLE",
+          "counts": null,
+          "differences": null,
+          "digests": null
+        },
+        "private_record": {
+          "unavailable_reason": "IDENTITY_NOT_MATCHED"
+        }
+      }
+    },
+    {
+      "id": "P16",
+      "title": "The same scan instant written with Z",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P16.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "PASS",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1
+            },
+            "outside_not_compared": {
+              "rows": 0,
+              "eligible": 0,
+              "disarmed": 0
+            }
+          },
+          "differences": {
+            "only_in_manifest": 0,
+            "only_in_terminal": 0,
+            "outside_listed_in_manifest": 0,
+            "rank_differs": 0,
+            "eligibility_differs": 0,
+            "disarmed_flag_differs": 0,
+            "disarm_reasons_differ": 0,
+            "slot_state_differs_rows": 0,
+            "slot_state_differs_slots": 0,
+            "slot_reason_differs_slots": 0,
+            "counts_differ": 0
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    },
+    {
+      "id": "P17",
+      "title": "The publication is CURRENT but its release digest does not match",
+      "manifest": "manifest-digest-mismatch.json",
+      "terminal": "terminal-P17.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "UNAVAILABLE",
+          "counts": null,
+          "differences": null,
+          "digests": null
+        },
+        "private_record": {
+          "unavailable_reason": "PUBLICATION_NOT_AVAILABLE"
+        }
+      }
+    },
+    {
+      "id": "P18",
+      "title": "A manifest row is listed as outside the population",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P18.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "MISMATCH",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 3,
+              "eligible": 2,
+              "disarmed": 0
+            },
+            "outside_not_compared": {
+              "rows": 1,
+              "eligible": 0,
+              "disarmed": 1
+            }
+          },
+          "differences": {
+            "only_in_manifest": 1,
+            "only_in_terminal": 0,
+            "outside_listed_in_manifest": 1,
+            "rank_differs": 0,
+            "eligibility_differs": 0,
+            "disarmed_flag_differs": 0,
+            "disarm_reasons_differ": 0,
+            "slot_state_differs_rows": 0,
+            "slot_state_differs_slots": 0,
+            "slot_reason_differs_slots": 0,
+            "counts_differ": 2
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    },
+    {
+      "id": "P19",
+      "title": "A row outside the population is shown eligible: it is counted and not compared",
+      "manifest": "manifest-current.json",
+      "terminal": "terminal-P19.json",
+      "expected": {
+        "shared_report": {
+          "disposition": "PASS",
+          "counts": {
+            "manifest": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1,
+              "unavailable": 0
+            },
+            "terminal": {
+              "rows": 4,
+              "eligible": 2,
+              "disarmed": 1
+            },
+            "outside_not_compared": {
+              "rows": 1,
+              "eligible": 1,
+              "disarmed": 0
+            }
+          },
+          "differences": {
+            "only_in_manifest": 0,
+            "only_in_terminal": 0,
+            "outside_listed_in_manifest": 0,
+            "rank_differs": 0,
+            "eligibility_differs": 0,
+            "disarmed_flag_differs": 0,
+            "disarm_reasons_differ": 0,
+            "slot_state_differs_rows": 0,
+            "slot_state_differs_slots": 0,
+            "slot_reason_differs_slots": 0,
+            "counts_differ": 0
+          },
+          "digests": {
+            "scan_code_digest": "6f12e45d1b2fcd3b5370faeef9b85e126683026b8e171b111016709075c5847d",
+            "source_file_sha256": "d5ade58d62e94aafd9e7136cc849ea7cc5a016b41fc21049ad452f0df85da47c"
+          }
+        },
+        "private_record": {
+          "unavailable_reason": null
+        }
+      }
+    }
+  ]
+}
