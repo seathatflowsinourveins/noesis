@@ -610,6 +610,10 @@ PY
 
 write_orca_systemd_dropins() {
   local unit_name="$1"
+  if [[ -z "${TAILSCALE_HOST:-}" || ! "$TAILSCALE_HOST" =~ ^[A-Za-z0-9.-]+$ || "$TAILSCALE_HOST" == "noesis.tailnet.example" || "$TAILSCALE_HOST" == *.example ]]; then
+    echo "FAIL-CLOSED: write_orca_systemd_dropins requires a validated non-placeholder TAILSCALE_HOST (got '${TAILSCALE_HOST:-unset}')" >&2
+    return 2
+  fi
   local user_systemd_dir="${TARGET_HOME}/.config/systemd/user"
   local dropin_dir="${user_systemd_dir}/${unit_name}.d"
   ORCA_SERVE_PROFILE="${ORCA_SERVE_PROFILE:-${TARGET_HOME}/.config/orca}"
@@ -619,6 +623,13 @@ write_orca_systemd_dropins() {
   ORCA_XERJ_URL_VALUE="${ORCA_XERJ_URL_VALUE:-http://127.0.0.1:19200}"
   local env_d_dir="${TARGET_HOME}/.config/environment.d"
   run_as_target mkdir -p "$dropin_dir" "$env_d_dir"
+  cat <<EOF | run_as_target tee "${env_d_dir}/50-tier0-wsl-endpoints.conf" >/dev/null
+XERJ_URL=${ORCA_XERJ_URL_VALUE}
+TIER0_XERJ_URL=${ORCA_XERJ_URL_VALUE}
+ORCA_SERVE_PORT=${ORCA_SERVE_PORT:-16768}
+TIER0_TAILSCALE_HOST=${TAILSCALE_HOST}
+EOF
+
   cat <<EOF | run_as_target tee "${dropin_dir}/05-orca-profile.conf" >/dev/null
 [Service]
 Environment=ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}
@@ -635,6 +646,10 @@ EOF
 Environment=ORCA_SERVE_BIND=127.0.0.1
 Environment=ORCA_SERVE_PORT=${ORCA_SERVE_PORT:-16768}
 Environment=ORCA_PAIRING_PORT=${ORCA_PAIRING_PORT:-6768}
+EnvironmentFile=%h/.config/environment.d/50-tier0-wsl-endpoints.conf
+ExecStartPre=/usr/bin/test -n "\${TIER0_TAILSCALE_HOST}"
+ExecStart=
+ExecStart=%h/.local/opt/orca-server/bin/orca-ide serve --port ${ORCA_SERVE_PORT:-16768} --bind 127.0.0.1 --pairing-address \${TIER0_TAILSCALE_HOST}:${ORCA_PAIRING_PORT:-6768} --refuse-public
 EOF
 
   cat <<EOF | run_as_target tee "${dropin_dir}/20-browser-provider.conf" >/dev/null
@@ -646,12 +661,6 @@ EOF
 [Service]
 Environment=XERJ_URL=${ORCA_XERJ_URL_VALUE}
 Environment=TIER0_XERJ_URL=${ORCA_XERJ_URL_VALUE}
-EOF
-
-  cat <<EOF | run_as_target tee "${env_d_dir}/50-tier0-wsl-endpoints.conf" >/dev/null
-XERJ_URL=${ORCA_XERJ_URL_VALUE}
-TIER0_XERJ_URL=${ORCA_XERJ_URL_VALUE}
-ORCA_SERVE_PORT=${ORCA_SERVE_PORT:-16768}
 EOF
 }
 
@@ -2648,7 +2657,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
   orca_loopback_dropin = 15-noesis-loopback-16768.conf (127.0.0.1:${ORCA_SERVE_PORT}; Tailscale TCP :${ORCA_PAIRING_PORT} -> 127.0.0.1:${ORCA_SERVE_PORT})
   cgroup_v2_limits     = ORCA_TERMINAL_MEMORY_MAX=${ORCA_TERMINAL_MEMORY_MAX_VALUE} ORCA_TERMINAL_MEMORY_SWAP_MAX=${ORCA_TERMINAL_MEMORY_SWAP_MAX_VALUE}
   browser_dropin       = 20-browser-provider.conf (Environment=DISPLAY=${ORCA_DISPLAY_VALUE})
-  xerj_dropin          = 25-xerj-endpoint.conf + 50-tier0-wsl-endpoints.conf (XERJ_URL=${ORCA_XERJ_URL_VALUE})
+  xerj_dropin          = 25-xerj-endpoint.conf + 50-tier0-wsl-endpoints.conf (XERJ_URL=${ORCA_XERJ_URL_VALUE}, TIER0_TAILSCALE_HOST=${TAILSCALE_HOST})
   workspaces_root      = ${WORKSPACES_ROOT} (native ext4 worktreeBasePath + settings.workspaceDir; legacy /mnt/z/workspaces drainable)
   orca_profile_db      = ${ORCA_PROFILE_DB} (exclusive O_CREAT|O_EXCL ${ORCA_LOCK_FILE} ownership across settings.workspaceDir & agentPermissionDefault convergence)
   agent_permission     = agentPermissionDefault=${ORCA_AGENT_PERMISSION_DEFAULT} (owner-approved WSL unattended-worker posture)

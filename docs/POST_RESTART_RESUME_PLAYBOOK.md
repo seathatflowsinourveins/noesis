@@ -142,15 +142,15 @@ Execute the cutover in **one coordinated quiet window** with `windows native ORC
    ```bash
    sudo systemctl stop tier0-workstation-sota-guard.timer
    ```
-2. **Stop / Re-Point Windows Tailscale Serve (Admin `pwsh`, `windows native ORCA MASTER`):**
+2. **Stop / Re-Point Windows Tailscale Serve (Admin PowerShell 7 `pwsh.exe` default, `windows native ORCA MASTER`):**
    ```powershell
-   pwsh -NoProfile -File Z:\noesis\scripts\remote\setup_noesis_windows_tailscale_serve.ps1
-   pwsh -NoProfile -File Z:\noesis\scripts\remote\setup_noesis_windows_tailscale_serve.ps1 -VerifyOnly
+   pwsh.exe -NoProfile -File \\wsl.localhost\Noesis-SOTA\home\sota\noesis\scripts\remote\setup_noesis_windows_tailscale_serve.ps1
+   pwsh.exe -NoProfile -File \\wsl.localhost\Noesis-SOTA\home\sota\noesis\scripts\remote\setup_noesis_windows_tailscale_serve.ps1 -VerifyOnly
    ```
-   Confirms stale `20128`, `9093`, `9200` are turned off and all `14` endpoints (`TCP 2222 -> 127.0.0.1:12222`, `TCP 6768 -> 127.0.0.1:16768`, plus `12` HTTPS `11420..19090`) are active with `Funnel=OFF` and `0` port overlap.
+   Run directly from the canonical live ext4 UNC path using PowerShell 7 (`pwsh.exe` default, keeping the Disk-Z `Z:\noesis` cold archive untouched). Confirms stale `20128`, `9093`, `9200` are turned off and all `14` endpoints (`TCP 2222 -> 127.0.0.1:12222`, `TCP 6768 -> 127.0.0.1:16768`, plus `12` HTTPS `11420..19090`) are active with `Funnel=OFF` and `0` port overlap.
 3. **Apply WSL2 Compose + Systemd Drop-Ins (`ssh.socket` `:12222` & `orca-serve` `:16768`):**
    - Install `docker/systemd/ssh.socket.d/10-noesis-loopback-12222.conf` -> `/etc/systemd/system/ssh.socket.d/10-noesis-loopback-12222.conf` and `/etc/ssh/sshd_config.d/99-noesis-tailnet.conf` (`ListenAddress 127.0.0.1`, `Port 12222`), then run `sudo /usr/sbin/sshd -t && sudo systemctl daemon-reload && sudo systemctl restart ssh.socket`.
-   - Apply `docker/systemd/orca-serve.service.d/15-noesis-loopback-16768.conf` (or run `bash scripts/remote/setup_noesis_wsl_remote_host.sh --tailscale-host "$TIER0_TAILSCALE_HOST"`) so `orca-serve.service` binds `127.0.0.1:16768` (`--pairing-address <TAILSCALE_HOST>:6768 --refuse-public`), and update native Windows Orca Desktop pairing to `127.0.0.1:16768`.
+   - Apply `docker/systemd/orca-serve.service.d/15-noesis-loopback-16768.conf` (after ensuring `TIER0_TAILSCALE_HOST` is populated in `~/.config/environment.d/50-tier0-wsl-endpoints.conf`, or run `bash scripts/remote/setup_noesis_wsl_remote_host.sh --tailscale-host "$TIER0_TAILSCALE_HOST"`) so `orca-serve.service` binds `127.0.0.1:16768` (`--pairing-address <TAILSCALE_HOST>:6768 --refuse-public`), and update native Windows Orca Desktop pairing to `127.0.0.1:16768`.
    - Re-apply `just docker-up` and `just finos-up` so all `12` HTTP portals bind strictly to `127.0.0.1:+10000`.
 4. **Verify `16/16` Guard, `11/11` Doctor & Mac Reachability:**
    - Re-enable the guard timer (`sudo systemctl enable --now tier0-workstation-sota-guard.timer`) and run `bash scripts/preflight_resume.sh` — require `16/16` gates `PASS` (including `local_portals_15` and `orca_wsl_runtime_readiness` on `127.0.0.1:16768`).

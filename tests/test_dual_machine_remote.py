@@ -8528,3 +8528,81 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
             _FakeControl("SET threads = 8"),
             mod_ui_dir,
         )
+
+
+def test_tier0_tailscale_host_loopback_16768_and_playbook_unc_contract(tmp_path: Path) -> None:
+    """PR #297: endpoints conf writes TIER0_TAILSCALE_HOST, drop-in fails closed, playbook UNC."""
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    setup_text = WSL_SETUP_SH.read_text(encoding="utf-8")
+    fn_match = re.search(
+        r"^write_orca_systemd_dropins\(\) \{.*?^\}",
+        setup_text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert fn_match is not None, "write_orca_systemd_dropins() not found in setup script"
+    fn_body = fn_match.group(0)
+
+    def _run_dropins(target_home: Path, tailscale_host: str) -> subprocess.CompletedProcess[str]:
+        harness = (
+            "set -euo pipefail\n"
+            'run_as_target() { "$@"; }\n'
+            f"{fn_body}\n"
+            'write_orca_systemd_dropins "orca-serve.service"\n'
+        )
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "TARGET_HOME": str(target_home),
+            "TAILSCALE_HOST": tailscale_host,
+        }
+        return subprocess.run(
+            [bash_bin, "-c", harness],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+
+    # Reject empty, placeholder, and invalid hostnames fail-closed (exit 2) without writing files.
+    for bad_host in ("", "noesis.tailnet.example", "bad.example", "bad host;id"):
+        bad_home = tmp_path / f"bad-{abs(hash(bad_host))}"
+        bad_home.mkdir(parents=True, exist_ok=True)
+        res = _run_dropins(bad_home, bad_host)
+        assert res.returncode == 2, (bad_host, res.returncode, res.stderr)
+        assert "FAIL-CLOSED:" in res.stderr
+        assert not (bad_home / ".config/environment.d/50-tier0-wsl-endpoints.conf").exists()
+
+    # Valid Tailscale host writes TIER0_TAILSCALE_HOST and matching fail-closed loopback drop-in.
+    ok_home = tmp_path / "ok-home"
+    ok_home.mkdir()
+    ok_res = _run_dropins(ok_home, "noesis-host.tail1234.ts.net")
+    assert ok_res.returncode == 0, ok_res.stderr
+
+    endpoints_conf = (ok_home / ".config/environment.d/50-tier0-wsl-endpoints.conf").read_text(
+        encoding="utf-8"
+    )
+    assert "TIER0_TAILSCALE_HOST=noesis-host.tail1234.ts.net" in endpoints_conf.splitlines()
+    assert "ORCA_SERVE_PORT=16768" in endpoints_conf.splitlines()
+
+    generated_dropin = (
+        ok_home / ".config/systemd/user/orca-serve.service.d/15-noesis-loopback-16768.conf"
+    ).read_text(encoding="utf-8")
+    template_path = REPO_ROOT / "docker/systemd/orca-serve.service.d/15-noesis-loopback-16768.conf"
+    template_text = template_path.read_text(encoding="utf-8")
+    template_body = "\n".join(
+        line for line in template_text.splitlines() if not line.startswith("#")
+    ).strip()
+
+    assert "EnvironmentFile=-%h/" not in template_text
+    assert "EnvironmentFile=%h/.config/environment.d/50-tier0-wsl-endpoints.conf" in template_body
+    assert 'ExecStartPre=/usr/bin/test -n "${TIER0_TAILSCALE_HOST}"' in template_body
+    assert generated_dropin.strip() == template_body
+
+    # Playbook invokes canonical ext4 UNC path via pwsh.exe, never Z:\noesis\.
+    playbook_text = (REPO_ROOT / "docs/POST_RESTART_RESUME_PLAYBOOK.md").read_text(encoding="utf-8")
+    expected_unc = (
+        r"\\wsl.localhost\Noesis-SOTA\home\sota\noesis"
+        r"\scripts\remote\setup_noesis_windows_tailscale_serve.ps1"
+    )
+    assert f"pwsh.exe -NoProfile -File {expected_unc}" in playbook_text
+    assert f"pwsh.exe -NoProfile -File {expected_unc} -VerifyOnly" in playbook_text
+    assert "Z:\\noesis\\" not in playbook_text
