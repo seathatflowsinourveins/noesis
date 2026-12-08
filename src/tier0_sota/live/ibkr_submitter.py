@@ -29,6 +29,7 @@ import gc
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -940,6 +941,17 @@ def _ns_to_iso_utc(ts_ns: Any) -> str:
     except (TypeError, ValueError, OSError):
         pass
     return datetime.now(UTC).isoformat()
+
+
+def _parse_iso_utc_or_now(ts_iso: str | None) -> datetime:
+    if isinstance(ts_iso, str) and ts_iso.strip():
+        try:
+            dt = datetime.fromisoformat(ts_iso.strip())
+        except ValueError:
+            dt = None
+        if dt is not None:
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    return datetime.now(UTC)
 
 
 def _extract_symbol(obj: Any) -> str:
@@ -2816,6 +2828,7 @@ class IbkrNativePaperSubmitter:
         self.entitlement_fault: bool = False
         self.entitlement_fault_reason: str | None = None
         self.last_read_fault: str | None = None
+        self.last_late_fill_fault: str | None = None
         self._acked_cids: set[str] = set()
         self.native_covered_shares: int = 0
         self.enforceable_managed_covered_shares: int = 0
@@ -2839,6 +2852,11 @@ class IbkrNativePaperSubmitter:
             "protective_exits_rejected": 0,
             "extended_hours_orders": 0,
             "extended_hours_protected": 0,
+            "late_fill_after_terminal": 0,
+            "late_fill_protections_rearmed": 0,
+            "late_fill_lock_collision_faults": 0,
+            "late_fill_rearm_faults": 0,
+            "late_fill_emergency_flattens": 0,
             "ibkr_error_100": 0,
             "ibkr_error_162": 0,
             "ibkr_error_201": 0,
@@ -2851,6 +2869,8 @@ class IbkrNativePaperSubmitter:
         self._exec_filled_qty_by_cid: dict[str, float] = {}
         self._event_fills_by_cid: dict[str, dict[str, float]] = {}
         self._armed_protections: dict[str, dict[str, Any]] = {}
+        self._released_protections_by_cid: dict[str, dict[str, Any]] = {}
+        self._late_fill_faults: list[dict[str, Any]] = []
         self._last_known_positions: dict[str, int] = {}
         self._last_known_position_sides: dict[str, str] = {}
         self._last_native_stop_qty_by_sym: dict[str, int] = {}
@@ -2887,13 +2907,22 @@ class IbkrNativePaperSubmitter:
                     omit_outside_rth BOOLEAN NOT NULL,
                     created_at_utc VARCHAR NOT NULL,
                     updated_at_utc VARCHAR NOT NULL,
-                    filled_qty DOUBLE NOT NULL DEFAULT 0.0
+                    filled_qty DOUBLE NOT NULL DEFAULT 0.0,
+                    stop_limit_price DOUBLE,
+                    limit_collar_bps DOUBLE NOT NULL DEFAULT 50.0
                 )
                 """
             )
             conn.execute(
                 "ALTER TABLE ibkr_paper_orders "
                 "ADD COLUMN IF NOT EXISTS filled_qty DOUBLE DEFAULT 0.0"
+            )
+            conn.execute(
+                "ALTER TABLE ibkr_paper_orders ADD COLUMN IF NOT EXISTS stop_limit_price DOUBLE"
+            )
+            conn.execute(
+                "ALTER TABLE ibkr_paper_orders "
+                "ADD COLUMN IF NOT EXISTS limit_collar_bps DOUBLE DEFAULT 50.0"
             )
             conn.execute(
                 """
@@ -2923,7 +2952,7 @@ class IbkrNativePaperSubmitter:
                 "SELECT client_order_id, venue_order_id, account_id, symbol, side, qty, session, "
                 "venue, order_type, limit_price, stop_price, is_exit, status, "
                 "protective_mechanism, omit_outside_rth, created_at_utc, updated_at_utc, "
-                "COALESCE(filled_qty, 0.0) "
+                "COALESCE(filled_qty, 0.0), stop_limit_price, COALESCE(limit_collar_bps, 50.0) "
                 "FROM ibkr_paper_orders"
             ).fetchall():
                 self._orders_by_cid[str(row[0])] = {
@@ -2939,6 +2968,8 @@ class IbkrNativePaperSubmitter:
                     "order_type": str(row[8]),
                     "limit_price": row[9],
                     "stop_price": row[10],
+                    "stop_limit_price": row[18],
+                    "limit_collar_bps": float(row[19] if row[19] is not None else 50.0),
                     "is_exit": bool(row[11]),
                     "status": str(row[12]),
                     "protective_exit_mechanism": str(row[13]),
@@ -2974,6 +3005,8 @@ class IbkrNativePaperSubmitter:
         self.counters["fills"] = max(self.counters["fills"], len(self._seen_exec_ids))
 
     def _persist_order(self, rec: Mapping[str, Any]) -> None:
+        raw_collar = rec.get("limit_collar_bps")
+        collar_val = float(raw_collar) if raw_collar is not None else 50.0
         with self._connect_db() as conn:
             conn.execute(
                 """
@@ -2981,9 +3014,9 @@ class IbkrNativePaperSubmitter:
                     client_order_id, venue_order_id, account_id, symbol, side, qty, session,
                     venue, order_type, limit_price, stop_price, is_exit, status,
                     protective_mechanism, omit_outside_rth, created_at_utc, updated_at_utc,
-                    filled_qty
+                    filled_qty, stop_limit_price, limit_collar_bps
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 [
@@ -3005,6 +3038,8 @@ class IbkrNativePaperSubmitter:
                     rec["created_at_utc"],
                     rec["updated_at_utc"],
                     float(rec.get("filled_qty") or 0.0),
+                    rec.get("stop_limit_price"),
+                    collar_val,
                 ],
             )
 
@@ -3128,6 +3163,539 @@ class IbkrNativePaperSubmitter:
             return True
         return sum(self._event_fills_by_cid.get(cid, {}).values()) > 0.0
 
+    def _resolve_entry_protection_params_locked(
+        self, cid: str, existing: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Recover persisted entry stop/protection metadata across 0-fill terminal transitions."""
+        saved = self._released_protections_by_cid.get(cid)
+        entry_side = str(existing.get("side") or "").strip().upper()
+        if entry_side in ("LONG", "SHORT"):
+            exit_side: rk.Side = "SHORT" if entry_side == "LONG" else "LONG"
+        elif saved is not None and str(saved.get("side") or "").upper() in ("LONG", "SHORT"):
+            exit_side = "SHORT" if str(saved["side"]).upper() == "SHORT" else "LONG"
+        else:
+            return None
+
+        if "stop_price" in existing:
+            raw_stop = existing.get("stop_price")
+        else:
+            raw_stop = saved.get("stop_price") if saved is not None else None
+        try:
+            stop_price_f = float(raw_stop) if raw_stop is not None else 0.0
+        except (TypeError, ValueError):
+            stop_price_f = 0.0
+        if not (stop_price_f > 0.0 and math.isfinite(stop_price_f)):
+            return None
+
+        raw_stop_lim = (
+            existing.get("stop_limit_price")
+            if existing.get("stop_limit_price") is not None
+            else (saved.get("stop_limit_price") if saved is not None else None)
+        )
+        stop_limit_f: float | None = None
+        if raw_stop_lim is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                val = float(raw_stop_lim)
+                if val > 0.0 and math.isfinite(val):
+                    stop_limit_f = val
+
+        raw_collar = (
+            existing.get("limit_collar_bps")
+            if existing.get("limit_collar_bps") is not None
+            else (saved.get("limit_collar_bps") if saved is not None else 50.0)
+        )
+        try:
+            collar_f = float(raw_collar) if raw_collar is not None else 50.0
+        except (TypeError, ValueError):
+            collar_f = 50.0
+        if not (collar_f > 0.0 and math.isfinite(collar_f)):
+            collar_f = 50.0
+
+        session_s = (
+            str(
+                existing.get("session")
+                or (saved.get("session") if saved is not None else None)
+                or "OVERNIGHT"
+            )
+            .strip()
+            .upper()
+        )
+        mode_s = str(
+            existing.get("protective_exit_mechanism")
+            or (saved.get("mode") if saved is not None else None)
+            or ""
+        ).strip()
+        is_synthetic = bool(
+            (saved is not None and saved.get("synthetic_armed") is True)
+            or session_s in ("EARLY", "OVERNIGHT")
+            or mode_s.startswith("SYNTHETIC_")
+        )
+        return {
+            "mode": mode_s
+            or (
+                "SYNTHETIC_SUPERVISOR_COLLARED_EARLY_LIMIT"
+                if session_s == "EARLY"
+                else "SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT"
+            ),
+            "side": exit_side,
+            "stop_price": stop_price_f,
+            "stop_limit_price": stop_limit_f if stop_limit_f is not None else stop_price_f,
+            "limit_collar_bps": collar_f,
+            "session": session_s,
+            "synthetic_armed": is_synthetic,
+        }
+
+    def _rearm_late_fill_protection_locked(
+        self,
+        *,
+        cid: str,
+        existing: Mapping[str, Any],
+        sym: str,
+        filled_shares: int,
+        ref_now: datetime,
+    ) -> tuple[bool, str | None]:
+        """Re-arm entry protection for late-filled shares; return (rearmed, failure_reason)."""
+        params = self._resolve_entry_protection_params_locked(cid, existing)
+        if params is None:
+            return False, "LATE_FILL_MISSING_STOP_PARAMS"
+
+        if params["synthetic_armed"]:
+            if (
+                not self._synthetic_heartbeat_explicit
+                and self._synthetic_supervisor_armed
+                and not self.entitlement_fault
+            ):
+                self._synthetic_heartbeat_utc = ref_now.isoformat()
+            if not self._is_synthetic_exit_route_verified_locked(ref_now):
+                return False, "LATE_FILL_SYNTHETIC_ROUTE_UNVERIFIED"
+            existing_armed = self._armed_protections.get(sym)
+            eff_qty = (
+                max(int(existing_armed.get("qty") or 0), filled_shares)
+                if existing_armed is not None and existing_armed.get("synthetic_armed") is True
+                else filled_shares
+            )
+            self._armed_protections[sym] = {
+                "mode": params["mode"],
+                "client_order_id": None,
+                "broker_order_id": None,
+                "stop_price": params["stop_price"],
+                "stop_limit_price": params["stop_limit_price"],
+                "limit_collar_bps": params["limit_collar_bps"],
+                "qty": eff_qty,
+                "side": params["side"],
+                "session": params["session"],
+                "synthetic_armed": True,
+                "rearmed_from_late_fill_cid": cid,
+            }
+            return True, None
+
+        contract = resolve_ibkr_session_order_contract(
+            params["session"],
+            now_utc=ref_now,
+            include_early_supported=self.include_early_supported,
+        )
+        if (
+            not contract.admitted
+            or not contract.resting_stop_supported
+            or contract.protective_order_type not in ("STOP_MARKET", "STOP_LIMIT")
+        ):
+            if self._is_synthetic_exit_route_verified_locked(ref_now):
+                self._armed_protections[sym] = {
+                    "mode": "SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT",
+                    "client_order_id": None,
+                    "broker_order_id": None,
+                    "stop_price": params["stop_price"],
+                    "stop_limit_price": params["stop_limit_price"],
+                    "limit_collar_bps": params["limit_collar_bps"],
+                    "qty": filled_shares,
+                    "side": params["side"],
+                    "session": params["session"],
+                    "synthetic_armed": True,
+                    "rearmed_from_late_fill_cid": cid,
+                }
+                return True, None
+            return False, "LATE_FILL_NATIVE_STOP_SESSION_UNAVAILABLE"
+
+        if not self.transport.is_connected() or self.reconnecting or self.entitlement_fault:
+            return False, "LATE_FILL_NATIVE_STOP_TRANSPORT_UNAVAILABLE"
+        if not self.rate_budget.try_consume(ref_now.timestamp(), is_exit=True):
+            return False, "LATE_FILL_NATIVE_STOP_EXIT_BUDGET_EXHAUSTED"
+
+        exit_side: rk.Side = "SHORT" if params["side"] == "SHORT" else "LONG"
+        stop_d = Decimal(str(params["stop_price"]))
+        stop_lim_d = (
+            Decimal(str(params["stop_limit_price"]))
+            if contract.protective_order_type == "STOP_LIMIT"
+            else None
+        )
+        prot_cid = _deterministic_ibkr_cid(
+            sym, exit_side, contract.ibkr_session, "LATE_STOP", f"{cid}:{filled_shares}"
+        )
+        prot_order = build_nautilus_ibkr_order(
+            symbol=sym,
+            side=exit_side,
+            qty=filled_shares,
+            contract=contract,
+            client_order_id=prot_cid,
+            limit_price=stop_lim_d,
+            stop_price=stop_d,
+            order_type=contract.protective_order_type,
+            is_exit=True,
+            client_id=self.client_id,
+            ts_init_ns=int(ref_now.timestamp() * 1_000_000_000),
+        )
+        self.counters["orders_submitted"] += 1
+        self.counters["protective_exits_submitted"] += 1
+        p_resp = self.broker_submit(prot_order, contract, is_exit=True)
+        p_status = str(p_resp.get("status") or "REJECTED").upper()
+        p_acked = p_status in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "FILLED")
+        p_routed = p_status == "SUBMITTED"
+        if not (p_acked or p_routed):
+            self.counters["orders_rejected"] += 1
+            self.counters["protective_exits_rejected"] += 1
+            return False, f"LATE_FILL_NATIVE_STOP_REJECTED:{p_status}"
+        if p_acked and prot_cid not in self._acked_cids:
+            self._acked_cids.add(prot_cid)
+            self.counters["orders_accepted"] += 1
+            self.counters["protective_exits_accepted"] += 1
+        prot_broker_id = str(p_resp.get("venue_order_id") or "")
+        stop_rec = {
+            "admitted": True,
+            "routed": True,
+            "broker_acked": p_acked,
+            "filled": p_status in ("PARTIALLY_FILLED", "FILLED"),
+            "account": IBKR_PAPER_ACCOUNT,
+            "account_id": self.account_id,
+            "client_order_id": prot_cid,
+            "broker_order_id": prot_broker_id,
+            "symbol": sym,
+            "side": exit_side,
+            "qty": filled_shares,
+            "session": contract.ibkr_session,
+            "venue": contract.venue,
+            "order_type": contract.protective_order_type,
+            "limit_price": float(stop_lim_d) if stop_lim_d is not None else None,
+            "stop_price": float(stop_d),
+            "stop_limit_price": float(stop_lim_d) if stop_lim_d is not None else None,
+            "limit_collar_bps": params["limit_collar_bps"],
+            "outside_rth": contract.outside_rth,
+            "omit_outside_rth": contract.omit_outside_rth,
+            "protective_exit_mechanism": contract.protective_exit_mechanism,
+            "status": p_status,
+            "is_exit": True,
+            "created_at_utc": ref_now.isoformat(),
+            "updated_at_utc": ref_now.isoformat(),
+        }
+        self._orders_by_cid[prot_cid] = stop_rec
+        self._persist_order(stop_rec)
+        self._armed_protections[sym] = {
+            "mode": contract.protective_exit_mechanism,
+            "client_order_id": prot_cid,
+            "broker_order_id": prot_broker_id,
+            "stop_price": float(stop_d),
+            "stop_limit_price": float(stop_lim_d) if stop_lim_d is not None else None,
+            "limit_collar_bps": params["limit_collar_bps"],
+            "qty": filled_shares,
+            "side": exit_side,
+            "session": contract.ibkr_session,
+            "rearmed_from_late_fill_cid": cid,
+        }
+        return True, None
+
+    def _submit_emergency_protective_flatten_locked(
+        self,
+        *,
+        cid: str,
+        existing: dict[str, Any],
+        qty: int,
+        ref_now: datetime,
+        fault_reason: str,
+        fill_price: float | None = None,
+    ) -> dict[str, Any]:
+        """Fail-closed emergency collared-LIMIT flatten for dual-claimed/unprotected late fills."""
+        sym = str(existing.get("symbol") or "").strip().upper()
+        entry_side = str(existing.get("side") or "").strip().upper()
+        pos_side: rk.Side = "LONG" if entry_side == "LONG" else "SHORT"
+        exit_side: rk.Side = "SHORT" if pos_side == "LONG" else "LONG"
+
+        mark_d: Decimal | None = None
+        for cand_px in (fill_price, existing.get("limit_price"), existing.get("stop_price")):
+            if cand_px is None:
+                continue
+            with contextlib.suppress(TypeError, ValueError):
+                px_f = float(cand_px)
+                if px_f > 0.0 and math.isfinite(px_f):
+                    mark_d = Decimal(str(px_f))
+                    break
+
+        if not sym or qty < 1 or mark_d is None:
+            self._pending_unprotected_shares += max(0, qty)
+            self._recompute_coverage_locked(ref_now)
+            return {
+                "admitted": False,
+                "triggered": True,
+                "status": "REFUSED",
+                "reason": "EMERGENCY_FLATTEN_NO_REFERENCE_PRICE",
+                "symbol": sym,
+            }
+
+        eff_session = str(existing.get("session") or "OVERNIGHT").strip().upper()
+        contract = resolve_ibkr_session_order_contract(
+            eff_session,
+            now_utc=ref_now,
+            include_early_supported=self.include_early_supported,
+        )
+        if not contract.admitted:
+            active_sess = _classify_active_ibkr_session_at_et(ref_now)
+            contract = resolve_ibkr_session_order_contract(
+                active_sess,
+                now_utc=ref_now,
+                include_early_supported=self.include_early_supported,
+            )
+        if not contract.admitted:
+            self._pending_unprotected_shares += qty
+            self._recompute_coverage_locked(ref_now)
+            return {
+                "admitted": False,
+                "triggered": True,
+                "status": "REFUSED",
+                "reason": contract.refusal_reason or "SESSION_CLOSED_NO_IBKR_ROUTE",
+                "symbol": sym,
+            }
+
+        if self.reconnecting or not self.transport.is_connected():
+            self._pending_unprotected_shares += qty
+            self._recompute_coverage_locked(ref_now)
+            return {
+                "admitted": False,
+                "triggered": True,
+                "status": "REFUSED",
+                "reason": (
+                    "IBKR_RECONNECTING" if self.reconnecting else "IBKR_TRANSPORT_DISCONNECTED"
+                ),
+                "symbol": sym,
+            }
+
+        if not self.rate_budget.try_consume(ref_now.timestamp(), is_exit=True):
+            self._pending_unprotected_shares += qty
+            self._recompute_coverage_locked(ref_now)
+            return {
+                "admitted": False,
+                "triggered": True,
+                "status": "REFUSED",
+                "reason": "EXIT_RATE_BUDGET_EXHAUSTED",
+                "symbol": sym,
+            }
+
+        collar_bps = float(existing.get("limit_collar_bps") or 50.0)
+        if not (collar_bps > 0.0 and math.isfinite(collar_bps)):
+            collar_bps = 50.0
+        collar_pct = Decimal(str(collar_bps)) / Decimal("10000")
+        exit_limit_d = eng.compute_collared_limit_price(mark_d, pos_side, collar_pct)
+        cum_tag = int(math.ceil(float(existing.get("filled_qty") or qty) - 1e-12))
+        exit_cid = _deterministic_ibkr_cid(
+            sym,
+            exit_side,
+            contract.ibkr_session,
+            "LATE_FLATTEN",
+            f"{cid}:{cum_tag}:{qty}:{ref_now.strftime('%Y%m%dT%H%M%S')}",
+        )
+        if exit_cid in self._orders_by_cid:
+            self.counters["duplicate_cids_suppressed"] += 1
+            return dict(self._orders_by_cid[exit_cid]) | {"idempotent_replay": True}
+
+        nt_order = build_nautilus_ibkr_order(
+            symbol=sym,
+            side=exit_side,
+            qty=qty,
+            contract=contract,
+            client_order_id=exit_cid,
+            limit_price=exit_limit_d,
+            order_type="LIMIT",
+            is_exit=True,
+            client_id=self.client_id,
+            ts_init_ns=int(ref_now.timestamp() * 1_000_000_000),
+        )
+        self.counters["orders_submitted"] += 1
+        self.counters["protective_exits_submitted"] += 1
+        self.counters["late_fill_emergency_flattens"] += 1
+        resp = self.broker_submit(nt_order, contract, is_exit=True)
+        status = str(resp.get("status") or "REJECTED").upper()
+        err_code = resp.get("error_code")
+        if err_code is not None:
+            self._record_error_locked(int(err_code), str(resp.get("error_message") or ""))
+        broker_acked = status in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "FILLED")
+        routed_pending = status == "SUBMITTED"
+        if broker_acked:
+            if exit_cid not in self._acked_cids:
+                self._acked_cids.add(exit_cid)
+                self.counters["orders_accepted"] += 1
+                self.counters["protective_exits_accepted"] += 1
+            self.synthetic_exit_demonstrated = True
+        elif not routed_pending:
+            self.counters["orders_rejected"] += 1
+            self.counters["protective_exits_rejected"] += 1
+        if status != "FILLED":
+            self._pending_unprotected_shares += qty
+        self._recompute_coverage_locked(ref_now)
+        exit_rec = {
+            "admitted": broker_acked or routed_pending,
+            "routed": broker_acked or routed_pending or bool(resp.get("routed", False)),
+            "broker_acked": broker_acked,
+            "filled": status in ("PARTIALLY_FILLED", "FILLED"),
+            "triggered": True,
+            "account": IBKR_PAPER_ACCOUNT,
+            "account_id": self.account_id,
+            "client_order_id": exit_cid,
+            "broker_order_id": str(resp.get("venue_order_id") or ""),
+            "emergency_flatten_for_cid": cid,
+            "reason": fault_reason,
+            "symbol": sym,
+            "side": exit_side,
+            "qty": qty,
+            "filled_qty": float(qty) if status == "FILLED" else 0.0,
+            "session": contract.ibkr_session,
+            "venue": contract.venue,
+            "order_type": "LIMIT",
+            "limit_price": float(exit_limit_d),
+            "stop_price": None,
+            "stop_limit_price": None,
+            "limit_collar_bps": collar_bps,
+            "outside_rth": contract.outside_rth,
+            "omit_outside_rth": contract.omit_outside_rth,
+            "tags": list(nt_order.tags or ()),
+            "protective_exit_mechanism": contract.protective_exit_mechanism,
+            "status": status,
+            "is_exit": True,
+            "created_at_utc": ref_now.isoformat(),
+            "updated_at_utc": ref_now.isoformat(),
+        }
+        self._orders_by_cid[exit_cid] = exit_rec
+        self._persist_order(exit_rec)
+        existing["emergency_flatten_client_order_id"] = exit_cid
+        existing["emergency_flatten_status"] = status
+        existing["emergency_flatten_reason"] = fault_reason
+        return exit_rec
+
+    def _recover_late_fill_entry_locked(
+        self,
+        *,
+        cid: str,
+        existing: dict[str, Any],
+        prev_filled: float,
+        cand_filled: float,
+        now_iso: str,
+        fill_price: float | None = None,
+    ) -> None:
+        """Re-claim symbol lock & re-arm protection after a late fill on a terminal entry order."""
+        sym = str(existing.get("symbol") or "").strip().upper()
+        if not sym:
+            return
+        ref_now = _parse_iso_utc_or_now(now_iso)
+        filled_shares = max(1, int(math.ceil(cand_filled - 1e-12)))
+        delta_shares = max(1, filled_shares - int(prev_filled))
+
+        owner = self.symbol_lock.snapshot().get(sym)
+        if owner == IBKR_PAPER_ACCOUNT:
+            lock_held = True
+        else:
+            lock_held = self.symbol_lock.try_claim(sym, IBKR_PAPER_ACCOUNT)
+            if not lock_held:
+                owner = self.symbol_lock.snapshot().get(sym)
+                lock_held = owner == IBKR_PAPER_ACCOUNT
+
+        if not lock_held:
+            other_owner = owner or "UNKNOWN"
+            fault_code = f"LATE_FILL_LOCK_COLLISION:{other_owner}"
+            fault_detail = (
+                f"LATE_FILL_LOCK_COLLISION:{sym}:owner={other_owner}:cid={cid}:qty={delta_shares}"
+            )
+            self.counters["late_fill_lock_collision_faults"] += 1
+            self.last_late_fill_fault = fault_detail
+            existing["late_fill_fault"] = fault_code
+            self._armed_protections.pop(sym, None)
+            LOG.error(
+                "IBKR late fill lock collision on %s (cid=%s, qty=%s, owner=%s); "
+                "triggering emergency protective flatten",
+                sym,
+                cid,
+                delta_shares,
+                other_owner,
+            )
+            flatten_res = self._submit_emergency_protective_flatten_locked(
+                cid=cid,
+                existing=existing,
+                qty=delta_shares,
+                ref_now=ref_now,
+                fault_reason=fault_code,
+                fill_price=fill_price,
+            )
+            self._late_fill_faults.append(
+                {
+                    "fault": fault_code,
+                    "detail": fault_detail,
+                    "symbol": sym,
+                    "client_order_id": cid,
+                    "lock_owner": other_owner,
+                    "qty": delta_shares,
+                    "flatten_admitted": bool(flatten_res.get("admitted", False)),
+                    "flatten_status": str(flatten_res.get("status") or ""),
+                    "flatten_client_order_id": flatten_res.get("client_order_id"),
+                    "flatten_reason": flatten_res.get("reason"),
+                    "ts_utc": ref_now.isoformat(),
+                }
+            )
+            return
+
+        rearmed, fail_reason = self._rearm_late_fill_protection_locked(
+            cid=cid,
+            existing=existing,
+            sym=sym,
+            filled_shares=filled_shares,
+            ref_now=ref_now,
+        )
+        if rearmed:
+            self.counters["late_fill_protections_rearmed"] += 1
+            existing["late_fill_protection_rearmed"] = True
+            self._recompute_coverage_locked(ref_now)
+            return
+
+        fault_code = fail_reason or "LATE_FILL_PROTECTION_REARM_FAILED"
+        fault_detail = f"{fault_code}:{sym}:cid={cid}:qty={delta_shares}"
+        self.counters["late_fill_rearm_faults"] += 1
+        self.last_late_fill_fault = fault_detail
+        existing["late_fill_fault"] = fault_code
+        LOG.error(
+            "IBKR late fill protection re-arm failed on %s (cid=%s, reason=%s); "
+            "triggering emergency protective flatten",
+            sym,
+            cid,
+            fault_code,
+        )
+        flatten_res = self._submit_emergency_protective_flatten_locked(
+            cid=cid,
+            existing=existing,
+            qty=delta_shares,
+            ref_now=ref_now,
+            fault_reason=fault_code,
+            fill_price=fill_price,
+        )
+        self._late_fill_faults.append(
+            {
+                "fault": fault_code,
+                "detail": fault_detail,
+                "symbol": sym,
+                "client_order_id": cid,
+                "lock_owner": IBKR_PAPER_ACCOUNT,
+                "qty": delta_shares,
+                "flatten_admitted": bool(flatten_res.get("admitted", False)),
+                "flatten_status": str(flatten_res.get("status") or ""),
+                "flatten_client_order_id": flatten_res.get("client_order_id"),
+                "flatten_reason": flatten_res.get("reason"),
+                "ts_utc": ref_now.isoformat(),
+            }
+        )
+
     def _apply_order_status_transition_locked(
         self,
         cid: str,
@@ -3137,6 +3705,7 @@ class IbkrNativePaperSubmitter:
         venue_order_id: str | None = None,
         reason: str | None = None,
         cum_filled_qty: float | None = None,
+        fill_price: float | None = None,
     ) -> bool:
         existing = self._orders_by_cid.get(cid)
         if existing is None:
@@ -3147,16 +3716,6 @@ class IbkrNativePaperSubmitter:
             return False
         terminal_non_fill = {"DENIED", "REJECTED", "CANCELED", "EXPIRED"}
         terminal_all = terminal_non_fill | {"FILLED"}
-        # Never regress an already terminal order back to a non-terminal status.
-        if prev_status in terminal_all and target_status not in terminal_all:
-            return False
-        # Never regress PARTIALLY_FILLED back to SUBMITTED/ACCEPTED/PRE_SUBMITTED.
-        if prev_status == "PARTIALLY_FILLED" and target_status in (
-            "SUBMITTED",
-            "ACCEPTED",
-            "PRE_SUBMITTED",
-        ):
-            target_status = prev_status
         prev_filled = float(existing.get("filled_qty") or 0.0)
         cand_filled = max(
             prev_filled,
@@ -3166,12 +3725,69 @@ class IbkrNativePaperSubmitter:
         )
         if target_status == "FILLED" and cand_filled <= 0.0:
             cand_filled = float(existing.get("qty") or 0.0)
+
+        late_fill_after_terminal = (
+            prev_status in terminal_non_fill and cand_filled > prev_filled + 1e-12
+        )
+
+        # Never regress an already terminal order back to a non-terminal status,
+        # EXCEPT when a late fill increases filled_qty on a terminal non-fill order
+        # (Nautilus 2.0.0rc9 LimitOrder FSM legitimately accepts fills after CANCELED/EXPIRED).
+        if (
+            not late_fill_after_terminal
+            and prev_status in terminal_all
+            and target_status not in terminal_all
+        ):
+            return False
+        # Never regress PARTIALLY_FILLED back to SUBMITTED/ACCEPTED/PRE_SUBMITTED.
+        if prev_status == "PARTIALLY_FILLED" and target_status in (
+            "SUBMITTED",
+            "ACCEPTED",
+            "PRE_SUBMITTED",
+        ):
+            target_status = prev_status
+        if late_fill_after_terminal:
+            ord_qty = float(existing.get("qty") or 0.0)
+            if target_status == "FILLED" or (ord_qty > 0.0 and cand_filled + 1e-12 >= ord_qty):
+                target_status = "FILLED"
+            else:
+                # Keep terminal status (e.g. CANCELED/EXPIRED) matching Nautilus rc9 FSM so
+                # pending_orders() does not treat a canceled/expired order as working.
+                target_status = prev_status
         existing["filled_qty"] = cand_filled
         existing["status"] = target_status
         if venue_order_id:
             existing["broker_order_id"] = str(venue_order_id)
         if reason:
             existing["reason"] = str(reason)
+        if late_fill_after_terminal:
+            self.counters["late_fill_after_terminal"] += 1
+            existing["admitted"] = True
+            existing["broker_acked"] = True
+            existing["late_fill_after_terminal"] = True
+            existing["late_fill_prior_status"] = prev_status
+            if target_status == "FILLED":
+                existing["filled"] = True
+            if cid not in self._acked_cids:
+                self._acked_cids.add(cid)
+                self.counters["orders_accepted"] += 1
+                if existing.get("is_exit"):
+                    self.counters["protective_exits_accepted"] += 1
+            existing["updated_at_utc"] = now_iso
+            self._persist_order(existing)
+            if not existing.get("is_exit"):
+                self._recover_late_fill_entry_locked(
+                    cid=cid,
+                    existing=existing,
+                    prev_filled=prev_filled,
+                    cand_filled=cand_filled,
+                    now_iso=now_iso,
+                    fill_price=fill_price,
+                )
+                existing["updated_at_utc"] = now_iso
+                self._persist_order(existing)
+            return True
+
         if target_status in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "FILLED"):
             existing["broker_acked"] = True
             if target_status == "FILLED":
@@ -3181,6 +3797,18 @@ class IbkrNativePaperSubmitter:
                 self.counters["orders_accepted"] += 1
                 if existing.get("is_exit"):
                     self.counters["protective_exits_accepted"] += 1
+            if (
+                existing.get("is_exit")
+                and existing.get("emergency_flatten_for_cid")
+                and cand_filled > prev_filled + 1e-12
+            ):
+                released_unprot = min(
+                    self._pending_unprotected_shares,
+                    max(0, int(math.ceil(cand_filled - 1e-12)) - int(prev_filled)),
+                )
+                if released_unprot > 0:
+                    self._pending_unprotected_shares -= released_unprot
+                    self._recompute_coverage_locked(_parse_iso_utc_or_now(now_iso))
         elif target_status in terminal_non_fill:
             if target_status in ("DENIED", "REJECTED"):
                 existing["admitted"] = False
@@ -3200,7 +3828,9 @@ class IbkrNativePaperSubmitter:
                 confirmed_flat = self._last_known_positions.get(sym, 0) <= 0
                 if sym and not has_fill and confirmed_flat:
                     self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
-                    self._armed_protections.pop(sym, None)
+                    dropped_prot = self._armed_protections.pop(sym, None)
+                    if dropped_prot is not None:
+                        self._released_protections_by_cid[cid] = dict(dropped_prot)
                 elif sym and has_fill and target_status in ("CANCELED", "EXPIRED"):
                     armed = self._armed_protections.get(sym)
                     filled_shares = int(cand_filled)
@@ -3224,6 +3854,13 @@ class IbkrNativePaperSubmitter:
         cum_raw = payload.get("cum_filled_qty")
         last_raw = payload.get("filled_qty")
         exec_id = str(payload.get("exec_id") or "").strip()
+        fill_price_raw = payload.get("fill_price")
+        fill_price: float | None = None
+        if fill_price_raw is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                fp_val = float(fill_price_raw)
+                if fp_val > 0.0 and math.isfinite(fp_val):
+                    fill_price = fp_val
         with self._lock:
             existing = self._orders_by_cid.get(cid)
             if existing is None:
@@ -3261,6 +3898,7 @@ class IbkrNativePaperSubmitter:
                 venue_order_id=vid,
                 reason=reason,
                 cum_filled_qty=cum_qty,
+                fill_price=fill_price,
             )
 
     def pending_orders(self) -> list[dict[str, Any]]:
@@ -3488,7 +4126,11 @@ class IbkrNativePaperSubmitter:
                             and self._last_known_positions.get(sym_err, 0) <= 0
                         ):
                             self.symbol_lock.release(sym_err, IBKR_PAPER_ACCOUNT)
-                            self._armed_protections.pop(sym_err, None)
+                            dropped_prot = self._armed_protections.pop(sym_err, None)
+                            if dropped_prot is not None:
+                                self._released_protections_by_cid[client_order_id] = dict(
+                                    dropped_prot
+                                )
             self._recompute_coverage_locked(ref_now)
         return {
             "error_code": int(error_code),
@@ -3748,6 +4390,7 @@ class IbkrNativePaperSubmitter:
                     "stop_limit_price": (
                         float(stop_limit_price) if stop_limit_price is not None else None
                     ),
+                    "limit_collar_bps": float(limit_collar_bps),
                     "outside_rth": contract.outside_rth,
                     "omit_outside_rth": contract.omit_outside_rth,
                     "protective_exit_mechanism": contract.protective_exit_mechanism,
@@ -4359,8 +5002,10 @@ class IbkrNativePaperSubmitter:
         self._last_known_position_sides = pos_sides
 
         # Pre-aggregate batch execution quantities per client_order_id so terminal CANCELED/EXPIRED
-        # order transitions observe partial fills even before execution rows are persisted.
+        # order transitions observe partial and late fills even before execution rows are persisted.
         batch_exec_qty_by_cid: dict[str, float] = {}
+        batch_new_exec_qty_by_cid: dict[str, float] = {}
+        batch_exec_price_by_cid: dict[str, float] = {}
         seen_batch_exec_for_cid: set[tuple[str, str]] = set()
         for ex in executions:
             ex_cid = str(ex.get("client_order_id") or "").strip()
@@ -4375,6 +5020,21 @@ class IbkrNativePaperSubmitter:
                 if ex_eid:
                     seen_batch_exec_for_cid.add((ex_cid, ex_eid))
                 batch_exec_qty_by_cid[ex_cid] = batch_exec_qty_by_cid.get(ex_cid, 0.0) + ex_qty
+                if not ex_eid or ex_eid not in self._seen_exec_ids:
+                    batch_new_exec_qty_by_cid[ex_cid] = (
+                        batch_new_exec_qty_by_cid.get(ex_cid, 0.0) + ex_qty
+                    )
+                with contextlib.suppress(TypeError, ValueError):
+                    ex_px = float(ex.get("fill_price") or ex.get("price") or 0.0)
+                    if ex_px > 0.0 and math.isfinite(ex_px):
+                        batch_exec_price_by_cid[ex_cid] = ex_px
+
+        projected_exec_qty_by_cid: dict[str, float] = {}
+        for ex_cid, b_qty in batch_exec_qty_by_cid.items():
+            projected = self._exec_filled_qty_by_cid.get(
+                ex_cid, 0.0
+            ) + batch_new_exec_qty_by_cid.get(ex_cid, 0.0)
+            projected_exec_qty_by_cid[ex_cid] = max(b_qty, projected)
 
         # Reconcile tracked orders against BOTH open orders AND full order history (incl. terminal
         # DENIED / REJECTED / CANCELED / EXPIRED / FILLED) so denied/terminal orders leave pending.
@@ -4399,7 +5059,7 @@ class IbkrNativePaperSubmitter:
             new_status = str(ord_row.get("status") or existing["status"]).upper()
             vid = str(ord_row.get("venue_order_id") or "").strip() or None
             reason = str(ord_row.get("reason") or "").strip() or None
-            ord_filled_candidates = [batch_exec_qty_by_cid.get(cid, 0.0)]
+            ord_filled_candidates = [projected_exec_qty_by_cid.get(cid, 0.0)]
             for fkey in ("cum_filled_qty", "filled_qty"):
                 fraw = ord_row.get(fkey)
                 if fraw is not None:
@@ -4413,6 +5073,31 @@ class IbkrNativePaperSubmitter:
                 venue_order_id=vid,
                 reason=reason,
                 cum_filled_qty=ord_cum_filled if ord_cum_filled > 0.0 else None,
+                fill_price=batch_exec_price_by_cid.get(cid),
+            ):
+                orders_synced += 1
+
+        # Also route execution-discovered late fills for tracked terminal orders absent from
+        # open_orders/all_orders through _apply_order_status_transition_locked BEFORE
+        # _persist_execution mutates filled_qty, preserving lock re-claim and protection re-arm.
+        for cid, exec_qty in projected_exec_qty_by_cid.items():
+            if cid in sync_by_cid or exec_qty <= 0.0:
+                continue
+            existing = self._orders_by_cid.get(cid)
+            if existing is None:
+                continue
+            prev_filled = float(existing.get("filled_qty") or 0.0)
+            prev_st = str(existing.get("status") or "").upper()
+            if (
+                prev_st in ("DENIED", "REJECTED", "CANCELED", "EXPIRED")
+                and exec_qty > (prev_filled + 1e-12)
+                and self._apply_order_status_transition_locked(
+                    cid,
+                    new_status=prev_st,
+                    now_iso=now_iso,
+                    cum_filled_qty=exec_qty,
+                    fill_price=batch_exec_price_by_cid.get(cid),
+                )
             ):
                 orders_synced += 1
 
@@ -4650,6 +5335,8 @@ class IbkrNativePaperSubmitter:
                 "entitlement_fault": self.entitlement_fault,
                 "entitlement_fault_reason": self.entitlement_fault_reason,
                 "last_read_fault": self.last_read_fault,
+                "last_late_fill_fault": self.last_late_fill_fault,
+                "late_fill_faults_count": len(self._late_fill_faults),
                 "early_permission_verified": self.early_permission_verified,
                 "overnight_permission_verified": self.overnight_permission_verified,
                 "native_covered_shares": self.native_covered_shares,

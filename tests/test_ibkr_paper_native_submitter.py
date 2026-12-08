@@ -39,6 +39,7 @@ from nautilus_trader.model import (
     OrderAccepted,
     OrderCanceled,
     OrderDenied,
+    OrderExpired,
     OrderFilled,
     OrderRejected,
     OrderSide,
@@ -2039,3 +2040,582 @@ def test_p1b_ibkr_tca_interrupted_mark_replay_idempotency_duckdb(
         (IBKR_PAPER_ACCOUNT, "IB-EXEC-REPLAY-001", "IB-1:IB-EXEC-REPLAY-001"),
         (IBKR_PAPER_ACCOUNT, "IB-EXEC-REPLAY-002", "IB-2:IB-EXEC-REPLAY-002"),
     ]
+
+
+def test_p1d_late_fill_after_zero_fill_cancel_and_expire_reclaims_lock_and_rearms(
+    tmp_path: Path,
+) -> None:
+    """P1-D: genuine Nautilus rc9 0-fill OrderCanceled/OrderExpired -> late OrderFilled."""
+    acct = _du_test_account("7788991")
+    ovn_now = datetime(2026, 12, 7, 2, 10, tzinfo=UTC)
+    t0_ns = int(ovn_now.timestamp() * 1_000_000_000)
+    inst_id = InstrumentId(Symbol("AMD"), Venue("OVERNIGHT"))
+    tid = TraderId("TIER0-P1D-001")
+    sid = StrategyId("TIER0-P1D-BRIDGE-001")
+    nt_acct = AccountId(f"INTERACTIVE_BROKERS-{acct}")
+
+    for mode in ("CANCELED", "EXPIRED"):
+        case_dir = tmp_path / f"p1d_{mode.lower()}"
+        lock = CrossLaneSymbolLock()
+        transport = _StubIbkrTransport()
+        adapter = IbkrPaperAdapter(
+            case_dir, port=4002, client_id=IBKR_NATIVE_CLIENT_ID, symbol_lock=lock
+        )
+        sub = adapter.attach_native_submitter(
+            account_id=acct,
+            transport=transport,
+            overnight_permission_verified=True,
+            synthetic_supervisor_armed=True,
+        )
+        sub.heartbeat_synthetic_supervisor(now_utc=ovn_now)
+
+        cid_str = f"cid-p1d-{mode.lower()}-001"
+        entry = sub.submit_entry(
+            symbol="AMD",
+            side="LONG",
+            qty=10,
+            limit_price=Decimal("150.00"),
+            stop_price=Decimal("146.50"),
+            stop_limit_price=Decimal("146.00"),
+            session="OVERNIGHT",
+            client_order_id=cid_str,
+            now_utc=ovn_now,
+            limit_collar_bps=60.0,
+        )
+        assert entry["admitted"] is True
+        assert lock.snapshot().get("AMD") == IBKR_PAPER_ACCOUNT
+        assert sub._armed_protections["AMD"]["qty"] == 10
+
+        bridge = IbkrPaperBridgeStrategy(
+            config=StrategyConfig(strategy_id=sid),
+            on_event=sub.handle_order_event,
+        )
+        cid_nt = ClientOrderId(cid_str)
+        vid_nt = VenueOrderId(f"IB-P1D-{mode}")
+
+        # Verify genuine Nautilus 2.0.0rc9 LimitOrder FSM accepts this exact event ordering.
+        nt_order = LimitOrder(
+            trader_id=tid,
+            strategy_id=sid,
+            instrument_id=inst_id,
+            client_order_id=cid_nt,
+            order_side=OrderSide.BUY,
+            quantity=Quantity.from_int(10),
+            price=Price.from_str("150.00"),
+            time_in_force=TimeInForce.DAY,
+            post_only=False,
+            reduce_only=False,
+            quote_quantity=False,
+            init_id=UUID4(),
+            ts_init=t0_ns,
+        )
+        ev_sub = OrderSubmitted(tid, sid, inst_id, cid_nt, nt_acct, UUID4(), t0_ns + 1, t0_ns + 1)
+        ev_acc = OrderAccepted(
+            tid, sid, inst_id, cid_nt, vid_nt, nt_acct, UUID4(), t0_ns + 2, t0_ns + 2, False
+        )
+        ev_term: OrderCanceled | OrderExpired
+        if mode == "CANCELED":
+            ev_term = OrderCanceled(
+                tid,
+                sid,
+                inst_id,
+                cid_nt,
+                UUID4(),
+                t0_ns + 1_000_000_000,
+                t0_ns + 1_000_000_000,
+                False,
+                vid_nt,
+                nt_acct,
+            )
+        else:
+            ev_term = OrderExpired(
+                tid,
+                sid,
+                inst_id,
+                cid_nt,
+                UUID4(),
+                t0_ns + 1_000_000_000,
+                t0_ns + 1_000_000_000,
+                False,
+                vid_nt,
+                nt_acct,
+            )
+        ev_late_fill_1 = OrderFilled(
+            tid,
+            sid,
+            inst_id,
+            cid_nt,
+            vid_nt,
+            nt_acct,
+            TradeId(f"EXEC-P1D-{mode}-1"),
+            OrderSide.BUY,
+            OrderType.LIMIT,
+            Quantity.from_int(3),
+            Price.from_str("149.95"),
+            Currency.from_str("USD"),
+            LiquiditySide.TAKER,
+            UUID4(),
+            t0_ns + 2_000_000_000,
+            t0_ns + 2_000_000_000,
+            False,
+            None,
+            None,
+        )
+        nt_order.apply(ev_sub)
+        nt_order.apply(ev_acc)
+        nt_order.apply(ev_term)
+        nt_order.apply(ev_late_fill_1)
+        assert str(nt_order.status) == mode
+        assert int(nt_order.filled_qty) == 3
+
+        # 1. Push Accepted + 0-fill terminal CANCELED/EXPIRED through bridge callbacks.
+        bridge.on_order_accepted(ev_acc)
+        if isinstance(ev_term, OrderCanceled):
+            bridge.on_order_canceled(ev_term)
+        else:
+            bridge.on_order_expired(ev_term)
+
+        # Zero-fill control invariant: while qty==0, lock is released and armed protection dropped.
+        assert lock.snapshot().get("AMD") is None
+        assert "AMD" not in sub._armed_protections
+        assert sub._orders_by_cid[cid_str]["status"] == mode
+        assert sub._orders_by_cid[cid_str]["filled_qty"] == 0.0
+
+        # 2. Push late OrderFilled (qty 3) through bridge callback.
+        bridge.on_order_filled(ev_late_fill_1)
+
+        assert sub._orders_by_cid[cid_str]["filled_qty"] == 3.0
+        assert sub._orders_by_cid[cid_str]["status"] == mode
+        assert sub._orders_by_cid[cid_str]["late_fill_after_terminal"] is True
+        assert sub.pending_orders() == []
+        # CrossLaneSymbolLock MUST be re-claimed; ALPACA_PA2 MUST be refused.
+        assert lock.snapshot().get("AMD") == IBKR_PAPER_ACCOUNT
+        assert lock.try_claim("AMD", "ALPACA_PA2") is False
+        # Armed protection MUST be re-armed with exact filled qty and preserved stop params.
+        assert "AMD" in sub._armed_protections
+        armed = sub._armed_protections["AMD"]
+        assert armed["synthetic_armed"] is True
+        assert armed["qty"] == 3
+        assert armed["side"] == "SHORT"
+        assert armed["stop_price"] == 146.50
+        assert armed["stop_limit_price"] == 146.00
+        assert armed["limit_collar_bps"] == 60.0
+        assert sub.counters["late_fill_after_terminal"] == 1
+        assert sub.counters["late_fill_protections_rearmed"] == 1
+        assert sub.counters["late_fill_lock_collision_faults"] == 0
+
+        # Persisted DuckDB order row reflects filled_qty == 3.0 and preserved stop params.
+        with duckdb.connect(str(sub.duckdb_path), read_only=True) as conn:
+            row = conn.execute(
+                "SELECT status, filled_qty, stop_price, stop_limit_price, limit_collar_bps "
+                "FROM ibkr_paper_orders WHERE client_order_id = ?",
+                [cid_str],
+            ).fetchone()
+        assert row == (mode, 3.0, 146.50, 146.00, 60.0)
+
+        # 3. Incremental second late fill (qty +2 -> total 5) MUST NOT false-collide lock and
+        #    MUST expand armed protection qty from 3 to 5.
+        ev_late_fill_2 = OrderFilled(
+            tid,
+            sid,
+            inst_id,
+            cid_nt,
+            vid_nt,
+            nt_acct,
+            TradeId(f"EXEC-P1D-{mode}-2"),
+            OrderSide.BUY,
+            OrderType.LIMIT,
+            Quantity.from_int(2),
+            Price.from_str("149.90"),
+            Currency.from_str("USD"),
+            LiquiditySide.TAKER,
+            UUID4(),
+            t0_ns + 3_000_000_000,
+            t0_ns + 3_000_000_000,
+            False,
+            None,
+            None,
+        )
+        bridge.on_order_filled(ev_late_fill_2)
+        assert sub._orders_by_cid[cid_str]["filled_qty"] == 5.0
+        assert lock.snapshot().get("AMD") == IBKR_PAPER_ACCOUNT
+        assert sub._armed_protections["AMD"]["qty"] == 5
+        assert sub.counters["late_fill_lock_collision_faults"] == 0
+
+        # 4. Reconcile broker state with LONG 5 position + both execs: 0 unprotected, TCA once.
+        execs = [
+            {
+                "exec_id": f"EXEC-P1D-{mode}-1",
+                "client_order_id": cid_str,
+                "venue_order_id": str(vid_nt),
+                "symbol": "AMD",
+                "side": "LONG",
+                "filled_qty": 3.0,
+                "fill_price": 149.95,
+                "commission_usd": 0.35,
+                "session": "OVERNIGHT",
+                "exec_time_utc": (ovn_now + timedelta(seconds=2)).isoformat(),
+            },
+            {
+                "exec_id": f"EXEC-P1D-{mode}-2",
+                "client_order_id": cid_str,
+                "venue_order_id": str(vid_nt),
+                "symbol": "AMD",
+                "side": "LONG",
+                "filled_qty": 2.0,
+                "fill_price": 149.90,
+                "commission_usd": 0.25,
+                "session": "OVERNIGHT",
+                "exec_time_utc": (ovn_now + timedelta(seconds=3)).isoformat(),
+            },
+        ]
+        rec = adapter.reconcile_broker_state(
+            open_orders=[],
+            executions=execs,
+            positions=[{"symbol": "AMD", "side": "LONG", "qty": 5}],
+            now_utc=ovn_now + timedelta(seconds=4),
+        )
+        assert rec["reconciled"] is True
+        assert rec["unprotected_shares_count"] == 0
+        assert rec["enforceable_managed_covered_shares"] == 5
+        assert rec["new_fills"] == 2
+        assert sub.is_ready(now_utc=ovn_now + timedelta(seconds=4)) is True
+        assert sub.block_reason(now_utc=ovn_now + timedelta(seconds=4)) is None
+        assert lock.snapshot().get("AMD") == IBKR_PAPER_ACCOUNT
+        assert lock.try_claim("AMD", "ALPACA_PA2") is False
+
+        # Replaying reconcile keeps TCA idempotent (0 duplicate rows).
+        rec_replay = adapter.reconcile_broker_state(
+            open_orders=[],
+            executions=execs,
+            positions=[{"symbol": "AMD", "side": "LONG", "qty": 5}],
+            now_utc=ovn_now + timedelta(seconds=5),
+        )
+        assert rec_replay["new_fills"] == 0
+        assert rec_replay["duplicate_execs_skipped"] == 2
+        assert rec_replay["unprotected_shares_count"] == 0
+        with duckdb.connect(str(adapter.duckdb_path), read_only=True) as conn:
+            tca_ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT execution_id FROM paper_tca_fills ORDER BY execution_id"
+                ).fetchall()
+            ]
+        assert tca_ids == [f"EXEC-P1D-{mode}-1", f"EXEC-P1D-{mode}-2"]
+
+
+def test_p1d_late_fill_after_cancel_dual_lane_collision_and_rearm_failure_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """P1-D: lock collision or missing stop params on late fill faults & triggers flatten."""
+    acct = _du_test_account("7788992")
+    ovn_now = datetime(2026, 12, 7, 2, 10, tzinfo=UTC)
+    t0_ns = int(ovn_now.timestamp() * 1_000_000_000)
+    inst_id = InstrumentId(Symbol("AMD"), Venue("OVERNIGHT"))
+    tid = TraderId("TIER0-P1D-COL-001")
+    sid = StrategyId("TIER0-P1D-COL-BRIDGE-001")
+    nt_acct = AccountId(f"INTERACTIVE_BROKERS-{acct}")
+
+    # --- Case 1: 0-fill OrderCanceled -> ALPACA_PA2 claims lock -> late OrderFilled qty 3 ---
+    col_dir = tmp_path / "p1d_collision"
+    lock = CrossLaneSymbolLock()
+    transport = _StubIbkrTransport()
+    sub = IbkrNativePaperSubmitter(
+        manifest_dir=col_dir,
+        duckdb_path=col_dir / "paper_lane_ibkr.duckdb",
+        account_id=acct,
+        transport=transport,
+        rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+        breaker=rk.DailyDrawdownBreaker(Decimal("200000"), Decimal("0.015")),
+        symbol_lock=lock,
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+    sub.heartbeat_synthetic_supervisor(now_utc=ovn_now)
+    cid_col = "cid-p1d-collision-001"
+    entry = sub.submit_entry(
+        symbol="AMD",
+        side="LONG",
+        qty=10,
+        limit_price=Decimal("150.00"),
+        stop_price=Decimal("146.50"),
+        stop_limit_price=Decimal("146.00"),
+        session="OVERNIGHT",
+        client_order_id=cid_col,
+        now_utc=ovn_now,
+    )
+    assert entry["admitted"] is True
+    assert len(transport.submitted) == 1
+
+    bridge = IbkrPaperBridgeStrategy(
+        config=StrategyConfig(strategy_id=sid),
+        on_event=sub.handle_order_event,
+    )
+    cid_nt = ClientOrderId(cid_col)
+    vid_nt = VenueOrderId("IB-P1D-COL-1")
+    bridge.on_order_accepted(
+        OrderAccepted(
+            tid, sid, inst_id, cid_nt, vid_nt, nt_acct, UUID4(), t0_ns + 1, t0_ns + 1, False
+        )
+    )
+    bridge.on_order_canceled(
+        OrderCanceled(
+            tid,
+            sid,
+            inst_id,
+            cid_nt,
+            UUID4(),
+            t0_ns + 1_000_000_000,
+            t0_ns + 1_000_000_000,
+            False,
+            vid_nt,
+            nt_acct,
+        )
+    )
+    assert lock.snapshot().get("AMD") is None
+    assert "AMD" not in sub._armed_protections
+
+    # Another lane legitimately claims AMD after IBKR 0-fill cancel released the lock.
+    assert lock.try_claim("AMD", "ALPACA_PA2") is True
+    assert lock.snapshot().get("AMD") == "ALPACA_PA2"
+
+    # Late fill arrives on IBKR for 3 shares while ALPACA_PA2 owns the lock.
+    bridge.on_order_filled(
+        OrderFilled(
+            tid,
+            sid,
+            inst_id,
+            cid_nt,
+            vid_nt,
+            nt_acct,
+            TradeId("EXEC-P1D-COL-1"),
+            OrderSide.BUY,
+            OrderType.LIMIT,
+            Quantity.from_int(3),
+            Price.from_str("150.00"),
+            Currency.from_str("USD"),
+            LiquiditySide.TAKER,
+            UUID4(),
+            t0_ns + 2_000_000_000,
+            t0_ns + 2_000_000_000,
+            False,
+            None,
+            None,
+        )
+    )
+
+    # Honest fill state + explicit fault + ALPACA_PA2 lock preserved + immediate protective flatten.
+    assert sub._orders_by_cid[cid_col]["filled_qty"] == 3.0
+    assert sub._orders_by_cid[cid_col]["late_fill_after_terminal"] is True
+    assert sub._orders_by_cid[cid_col]["late_fill_fault"] == "LATE_FILL_LOCK_COLLISION:ALPACA_PA2"
+    assert lock.snapshot().get("AMD") == "ALPACA_PA2"
+    assert "AMD" not in sub._armed_protections
+    assert sub.counters["late_fill_lock_collision_faults"] == 1
+    assert sub.counters["late_fill_emergency_flattens"] == 1
+    assert sub.counters["protective_exits_submitted"] == 1
+    assert sub.last_late_fill_fault is not None
+    assert "LATE_FILL_LOCK_COLLISION:AMD:owner=ALPACA_PA2" in sub.last_late_fill_fault
+    assert len(sub._late_fill_faults) == 1
+    assert sub._late_fill_faults[0]["flatten_admitted"] is True
+
+    # Verify the actual Nautilus protective flatten LIMIT SELL order submitted via transport.
+    assert len(transport.submitted) == 2
+    flat_order, _flat_contract, flat_acct, flat_is_exit = transport.submitted[-1]
+    assert flat_is_exit is True
+    assert flat_acct == acct
+    assert str(flat_order.side).endswith("SELL")
+    assert int(flat_order.quantity) == 3
+    exit_cid = str(flat_order.client_order_id)
+    assert sub._orders_by_cid[cid_col]["emergency_flatten_client_order_id"] == exit_cid
+    assert sub._orders_by_cid[exit_cid]["is_exit"] is True
+
+    # Fail-closed while emergency flatten is still working (not yet filled).
+    assert sub.unprotected_shares_count == 3
+    assert sub.is_ready(now_utc=ovn_now + timedelta(seconds=3)) is False
+
+    # Once emergency flatten fills & broker reconciles flat, 0 unprotected & ALPACA_PA2 keeps lock.
+    rec_flat = sub.reconcile_broker_state(
+        open_orders=[],
+        all_orders=[
+            {"client_order_id": cid_col, "status": "CANCELED", "filled_qty": 3.0},
+            {"client_order_id": exit_cid, "status": "FILLED", "filled_qty": 3.0},
+        ],
+        executions=[],
+        positions=[],
+        now_utc=ovn_now + timedelta(seconds=4),
+    )
+    assert rec_flat["unprotected_shares_count"] == 0
+    assert lock.snapshot().get("AMD") == "ALPACA_PA2"
+    assert sub.is_ready(now_utc=ovn_now + timedelta(seconds=4)) is True
+
+    # --- Case 2: Missing stop params on late fill -> fail-closed fault & emergency flatten ---
+    miss_dir = tmp_path / "p1d_missing_stop"
+    miss_lock = CrossLaneSymbolLock()
+    miss_transport = _StubIbkrTransport()
+    miss_sub = IbkrNativePaperSubmitter(
+        manifest_dir=miss_dir,
+        duckdb_path=miss_dir / "paper_lane_ibkr.duckdb",
+        account_id=acct,
+        transport=miss_transport,
+        rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+        breaker=rk.DailyDrawdownBreaker(Decimal("200000"), Decimal("0.015")),
+        symbol_lock=miss_lock,
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+    miss_sub.heartbeat_synthetic_supervisor(now_utc=ovn_now)
+    cid_miss = "cid-p1d-missing-stop-001"
+    miss_entry = miss_sub.submit_entry(
+        symbol="AMD",
+        side="LONG",
+        qty=10,
+        limit_price=Decimal("150.00"),
+        stop_price=Decimal("146.50"),
+        stop_limit_price=Decimal("146.00"),
+        session="OVERNIGHT",
+        client_order_id=cid_miss,
+        now_utc=ovn_now,
+    )
+    assert miss_entry["admitted"] is True
+    miss_bridge = IbkrPaperBridgeStrategy(
+        config=StrategyConfig(strategy_id=StrategyId("TIER0-P1D-MISS-001")),
+        on_event=miss_sub.handle_order_event,
+    )
+    cid_miss_nt = ClientOrderId(cid_miss)
+    vid_miss_nt = VenueOrderId("IB-P1D-MISS-1")
+    miss_bridge.on_order_canceled(
+        OrderCanceled(
+            tid,
+            StrategyId("TIER0-P1D-MISS-001"),
+            inst_id,
+            cid_miss_nt,
+            UUID4(),
+            t0_ns + 1_000_000_000,
+            t0_ns + 1_000_000_000,
+            False,
+            vid_miss_nt,
+            nt_acct,
+        )
+    )
+    # Simulate unavailable stop metadata before late fill arrives.
+    miss_sub._orders_by_cid[cid_miss]["stop_price"] = None
+    miss_sub._released_protections_by_cid.clear()
+    miss_bridge.on_order_filled(
+        OrderFilled(
+            tid,
+            StrategyId("TIER0-P1D-MISS-001"),
+            inst_id,
+            cid_miss_nt,
+            vid_miss_nt,
+            nt_acct,
+            TradeId("EXEC-P1D-MISS-1"),
+            OrderSide.BUY,
+            OrderType.LIMIT,
+            Quantity.from_int(4),
+            Price.from_str("150.00"),
+            Currency.from_str("USD"),
+            LiquiditySide.TAKER,
+            UUID4(),
+            t0_ns + 2_000_000_000,
+            t0_ns + 2_000_000_000,
+            False,
+            None,
+            None,
+        )
+    )
+    assert miss_sub.counters["late_fill_rearm_faults"] == 1
+    assert miss_sub.counters["late_fill_emergency_flattens"] == 1
+    assert miss_sub.counters["protective_exits_submitted"] == 1
+    assert miss_sub._orders_by_cid[cid_miss]["late_fill_fault"] == "LATE_FILL_MISSING_STOP_PARAMS"
+    assert len(miss_transport.submitted) == 2
+    assert miss_transport.submitted[-1][3] is True
+    assert int(miss_transport.submitted[-1][0].quantity) == 4
+    assert miss_sub.unprotected_shares_count == 4
+    assert miss_sub.is_ready(now_utc=ovn_now + timedelta(seconds=3)) is False
+
+    # --- Case 3: Restart after 0-fill cancel -> reconcile-discovered late fill re-arms from DB ---
+    rst_dir = tmp_path / "p1d_restart"
+    rst_lock_1 = CrossLaneSymbolLock()
+    rst_sub_1 = IbkrNativePaperSubmitter(
+        manifest_dir=rst_dir,
+        duckdb_path=rst_dir / "paper_lane_ibkr.duckdb",
+        account_id=acct,
+        transport=_StubIbkrTransport(),
+        rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+        breaker=rk.DailyDrawdownBreaker(Decimal("200000"), Decimal("0.015")),
+        symbol_lock=rst_lock_1,
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+    rst_sub_1.heartbeat_synthetic_supervisor(now_utc=ovn_now)
+    cid_rst = "cid-p1d-restart-001"
+    assert (
+        rst_sub_1.submit_entry(
+            symbol="AMD",
+            side="LONG",
+            qty=10,
+            limit_price=Decimal("150.00"),
+            stop_price=Decimal("146.50"),
+            stop_limit_price=Decimal("146.00"),
+            session="OVERNIGHT",
+            client_order_id=cid_rst,
+            now_utc=ovn_now,
+            limit_collar_bps=75.0,
+        )["admitted"]
+        is True
+    )
+    rst_sub_1.handle_order_event(
+        {
+            "client_order_id": cid_rst,
+            "status": "CANCELED",
+            "filled_qty": 0.0,
+            "cum_filled_qty": 0.0,
+            "ts_utc": (ovn_now + timedelta(seconds=1)).isoformat(),
+        }
+    )
+    assert rst_lock_1.snapshot().get("AMD") is None
+    assert "AMD" not in rst_sub_1._armed_protections
+
+    # Fresh submitter restarts from DuckDB only (in-memory _released_protections_by_cid is empty).
+    rst_lock_2 = CrossLaneSymbolLock()
+    rst_sub_2 = IbkrNativePaperSubmitter(
+        manifest_dir=rst_dir,
+        duckdb_path=rst_dir / "paper_lane_ibkr.duckdb",
+        account_id=acct,
+        transport=_StubIbkrTransport(),
+        rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+        breaker=rk.DailyDrawdownBreaker(Decimal("200000"), Decimal("0.015")),
+        symbol_lock=rst_lock_2,
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+    rst_sub_2.heartbeat_synthetic_supervisor(now_utc=ovn_now + timedelta(seconds=2))
+    rec_rst = rst_sub_2.reconcile_broker_state(
+        open_orders=[],
+        all_orders=[],
+        executions=[
+            {
+                "exec_id": "EXEC-P1D-RST-1",
+                "client_order_id": cid_rst,
+                "venue_order_id": "IB-RST-1",
+                "symbol": "AMD",
+                "side": "LONG",
+                "filled_qty": 3.0,
+                "fill_price": 149.95,
+                "commission_usd": 0.35,
+                "session": "OVERNIGHT",
+                "exec_time_utc": (ovn_now + timedelta(seconds=2)).isoformat(),
+            }
+        ],
+        positions=[{"symbol": "AMD", "side": "LONG", "qty": 3}],
+        now_utc=ovn_now + timedelta(seconds=2),
+    )
+    assert rec_rst["unprotected_shares_count"] == 0
+    assert rec_rst["enforceable_managed_covered_shares"] == 3
+    assert rst_sub_2.is_ready(now_utc=ovn_now + timedelta(seconds=2)) is True
+    assert rst_lock_2.snapshot().get("AMD") == IBKR_PAPER_ACCOUNT
+    assert rst_lock_2.try_claim("AMD", "ALPACA_PA2") is False
+    assert rst_sub_2._armed_protections["AMD"]["qty"] == 3
+    assert rst_sub_2._armed_protections["AMD"]["stop_price"] == 146.50
+    assert rst_sub_2._armed_protections["AMD"]["stop_limit_price"] == 146.00
+    assert rst_sub_2._armed_protections["AMD"]["limit_collar_bps"] == 75.0
