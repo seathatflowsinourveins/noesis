@@ -721,17 +721,20 @@ def refresh_markouts(lane: AlpacaPaperLane, data: Any) -> None:
             "AND CAST(ts_utc AS TIMESTAMPTZ) <= now()-INTERVAL '60 seconds'"
         ).fetchall()
     updates: list[tuple[Decimal, str, str]] = []
-    for eid, symbol, side, price, filled in pending:
-        mid = midpoint_asof(data, symbol, filled + timedelta(seconds=60))
-        if mid is not None:
-            sign = 1 if side == "BUY" else -1
-            updates.append((sign * (mid - price) / price * 10000, lane.account, eid))
-    if updates:
-        with open_bounded_duckdb(lane.duckdb_path) as conn:
-            conn.executemany(
-                "UPDATE paper_tca_fills SET markout_60s_bps=? WHERE account=? AND execution_id=?",
-                updates,
-            )
+    try:
+        for eid, symbol, side, price, filled in pending:
+            mid = midpoint_asof(data, symbol, filled + timedelta(seconds=60))
+            if mid is not None:
+                sign = 1 if side == "BUY" else -1
+                updates.append((sign * (mid - price) / price * 10000, lane.account, eid))
+    finally:
+        if updates:
+            with open_bounded_duckdb(lane.duckdb_path) as conn:
+                conn.executemany(
+                    "UPDATE paper_tca_fills SET markout_60s_bps=? "
+                    "WHERE account=? AND execution_id=?",
+                    updates,
+                )
 
 
 def _is_synthetic_exit_cid(order_cid: str | None, base_id: str) -> bool:
@@ -857,6 +860,19 @@ def last_reconcile_outcome(lane: AlpacaPaperLane) -> dict[str, Any] | None:
     return dict(entry[1])
 
 
+def _was_last_reconcile_deferred(lane: AlpacaPaperLane) -> bool:
+    """Return True when the latest ``reconcile_fills`` call deferred or left backlog."""
+    outcome = last_reconcile_outcome(lane)
+    if outcome is None:
+        return False
+    return bool(
+        outcome.get("deferred")
+        or outcome.get("zero_progress_deferral")
+        or outcome.get("backlog_remaining")
+        or outcome.get("reconcile_clean") is False
+    )
+
+
 def _http_status_code(exc: BaseException) -> int | None:
     """Return the HTTP status code attached to an alpaca-py or observer request error."""
     if isinstance(exc, APIError):
@@ -953,6 +969,28 @@ def _snapshot_observer_failures(*clients: Any) -> dict[int, tuple[Any, Any]]:
         id(cycle): (cycle, getattr(cycle, "failure", None))
         for cycle in _mounted_observer_cycles(*clients)
     }
+
+
+@contextlib.contextmanager
+def _clamp_observer_deadlines(
+    deadline_mono: float | None,
+    *clients: Any,
+) -> Generator[None]:
+    """Temporarily clamp mounted ObserverCycle deadlines to ``<= deadline_mono``."""
+    if deadline_mono is None:
+        yield
+        return
+    saved: list[tuple[Any, float]] = []
+    for cycle in _mounted_observer_cycles(*clients):
+        prior_deadline = getattr(cycle, "deadline", None)
+        if isinstance(prior_deadline, (int, float)):
+            saved.append((cycle, float(prior_deadline)))
+            cycle.deadline = min(float(prior_deadline), deadline_mono)
+    try:
+        yield
+    finally:
+        for cycle, prior_deadline in saved:
+            cycle.deadline = prior_deadline
 
 
 def _clear_handled_observer_failure(
@@ -1642,12 +1680,15 @@ def _try_refresh_accounts_from_execution_manifests(
             _clear_last_reconcile_outcome(lane)
             prior_observer_failures = _snapshot_observer_failures(lane.trading_client, shared_data)
             try:
-                if reconcile_deadline is not None:
-                    reconcile_fills(
-                        lane, shared_data, max_pages=2, deadline_mono=reconcile_deadline
-                    )
-                else:
-                    reconcile_fills(lane, shared_data)
+                with _clamp_observer_deadlines(
+                    reconcile_deadline, lane.trading_client, shared_data
+                ):
+                    if reconcile_deadline is not None:
+                        reconcile_fills(
+                            lane, shared_data, max_pages=2, deadline_mono=reconcile_deadline
+                        )
+                    else:
+                        reconcile_fills(lane, shared_data)
                 reconcile_outcome = last_reconcile_outcome(lane)
                 if reconcile_outcome is not None:
                     if reconcile_outcome.get("zero_progress_deferral"):
@@ -1657,8 +1698,13 @@ def _try_refresh_accounts_from_execution_manifests(
                         )[:240]
                     elif reconcile_outcome.get("backlog_remaining"):
                         lane_reconcile_clean = None
-                if reconcile_deadline is None or time.monotonic() < reconcile_deadline:
-                    refresh_markouts(lane, shared_data)
+                if not _was_last_reconcile_deferred(lane) and (
+                    reconcile_deadline is None or time.monotonic() < reconcile_deadline
+                ):
+                    with _clamp_observer_deadlines(
+                        reconcile_deadline, lane.trading_client, shared_data
+                    ):
+                        refresh_markouts(lane, shared_data)
             except (APIError, ObserverRequestException, ValueError) as exc:
                 if not _is_deferrable_reconcile_error(exc):
                     raise
@@ -1807,12 +1853,15 @@ def refresh_accounts(
             _clear_last_reconcile_outcome(lane)
             prior_observer_failures = _snapshot_observer_failures(lane.trading_client, shared_data)
             try:
-                if reconcile_deadline is not None:
-                    new_fills = reconcile_fills(
-                        lane, shared_data, max_pages=2, deadline_mono=reconcile_deadline
-                    )
-                else:
-                    new_fills = reconcile_fills(lane, shared_data)
+                with _clamp_observer_deadlines(
+                    reconcile_deadline, lane.trading_client, shared_data
+                ):
+                    if reconcile_deadline is not None:
+                        new_fills = reconcile_fills(
+                            lane, shared_data, max_pages=2, deadline_mono=reconcile_deadline
+                        )
+                    else:
+                        new_fills = reconcile_fills(lane, shared_data)
                 reconcile_outcome = last_reconcile_outcome(lane)
                 if reconcile_outcome is not None:
                     if reconcile_outcome.get("zero_progress_deferral"):
@@ -1826,8 +1875,13 @@ def refresh_accounts(
                     from tier0_sota.live.execution import refresh_paper_tca_calibration_manifest
 
                     refresh_paper_tca_calibration_manifest(lane.manifest_dir)
-                if reconcile_deadline is None or time.monotonic() < reconcile_deadline:
-                    refresh_markouts(lane, shared_data)
+                if not _was_last_reconcile_deferred(lane) and (
+                    reconcile_deadline is None or time.monotonic() < reconcile_deadline
+                ):
+                    with _clamp_observer_deadlines(
+                        reconcile_deadline, lane.trading_client, shared_data
+                    ):
+                        refresh_markouts(lane, shared_data)
             except (APIError, ObserverRequestException, ValueError) as exc:
                 if not _is_deferrable_reconcile_error(exc):
                     raise

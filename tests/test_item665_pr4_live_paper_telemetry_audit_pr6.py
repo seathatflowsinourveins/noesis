@@ -2926,3 +2926,322 @@ def test_item665_bug3_account_refresh_stage_budget_and_outer_deadline_headroom(
         record_fuse=False,
     )
     assert two_arg_called == ["ALPACA_PA1"]
+
+
+def _write_fresh_exec_manifest_for_bug4(tmp_path: Path, now: datetime) -> None:
+    (tmp_path / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "status": "SUPERVISING",
+                "generated_at_utc": (now - timedelta(seconds=5)).isoformat(),
+                "active_positions": [],
+                "account_equity_snapshots": {
+                    acct: {
+                        "equity": "100000.00",
+                        "last_equity": "100000.00",
+                        "synced_at_utc": (now - timedelta(seconds=5)).isoformat(),
+                        "source": "execution_supervisor_broker_refresh",
+                    }
+                    for acct in paper_farm.ALPACA_LANE_PROFILES
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("use_exec_manifest", [False, True])
+def test_item665_bug4_deferred_reconcile_skips_refresh_markouts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    use_exec_manifest: bool,
+) -> None:
+    """Item 665 Bug #4 (A): early deferred reconcile_fills skips refresh_markouts & returns ok."""
+    now = datetime(2026, 12, 8, 22, 5, 0, tzinfo=UTC)
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    brokers: dict[str, Any] = {}
+    for idx, acct in enumerate(paper_farm.ALPACA_LANE_PROFILES, start=1):
+        client = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+        cycle.mount(client)
+        stub = _make_acct_stub(f"acct-bug4-a-{idx}")
+        monkeypatch.setattr(client, "get_account", lambda _s=stub: _s)
+        monkeypatch.setattr(client, "get_all_positions", lambda: [])
+        monkeypatch.setattr(client, "get_orders", lambda *_a, **_k: [])
+        brokers[acct] = client
+
+    data_session = requests.Session()
+    shared_data = SimpleNamespace(_session=data_session)
+    cycle.mount(shared_data)
+
+    farm = paper_farm.PaperFarmCoordinator(manifest_dir=tmp_path, alpaca_clients=brokers)
+    if use_exec_manifest:
+        _write_fresh_exec_manifest_for_bug4(tmp_path, now)
+
+    markout_calls: list[str] = []
+
+    def _deferred_reconcile(
+        lane: Any,
+        _data: Any,
+        *,
+        max_pages: int | None = None,
+        deadline_mono: float | None = None,
+    ) -> int:
+        assert max_pages == 2
+        assert deadline_mono is not None and time.monotonic() < deadline_mono
+        if lane.account == "ALPACA_PA1":
+            runner._set_last_reconcile_outcome(
+                lane,
+                {
+                    "reconcile_clean": False,
+                    "backlog_remaining": True,
+                    "zero_progress_deferral": False,
+                    "deferred": True,
+                    "error": None,
+                },
+            )
+        elif lane.account == "ALPACA_PA2":
+            runner._set_last_reconcile_outcome(
+                lane,
+                {
+                    "reconcile_clean": False,
+                    "backlog_remaining": True,
+                    "zero_progress_deferral": True,
+                    "error": "reconcile lookup budget exhausted",
+                },
+            )
+        else:
+            runner._set_last_reconcile_outcome(
+                lane,
+                {
+                    "reconcile_clean": True,
+                    "backlog_remaining": False,
+                    "zero_progress_deferral": False,
+                    "error": None,
+                },
+            )
+        return 0
+
+    def _spy_markouts(lane: Any, _data: Any) -> None:
+        markout_calls.append(lane.account)
+
+    monkeypatch.setattr(runner, "reconcile_fills", _deferred_reconcile)
+    monkeypatch.setattr(runner, "refresh_markouts", _spy_markouts)
+    monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
+
+    cycle.call(
+        "account_refresh",
+        runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+        lambda: runner.refresh_accounts(
+            farm,
+            now,
+            "RTH",
+            publish=True,
+            data_client=shared_data,
+            record_fuse=False,
+            prefer_execution_status=use_exec_manifest,
+            reconcile_timeout_secs=runner._ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS,
+        ),
+    )
+    assert cycle.status["account_refresh"] == "ok"
+    assert cycle.failure is None
+    # Deferred PA1 (backlog_remaining/deferred) and PA2 (zero_progress_deferral) skip markouts;
+    # clean PA3 still refreshes markouts.
+    assert markout_calls == ["ALPACA_PA3"]
+
+
+@pytest.mark.parametrize("use_exec_manifest", [False, True])
+def test_item665_bug4_markouts_clamped_isolated_on_timeout_and_fail_closed_on_auth(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    use_exec_manifest: bool,
+) -> None:
+    """Item 665 Bug #4 (B): deadline clamped & restored; timeout isolates while 401/403 raises."""
+    now = datetime(2026, 12, 8, 22, 6, 0, tzinfo=UTC)
+
+    # Part 1: Clamped ObserverCycle.deadline during reconcile_fills & refresh_markouts,
+    # restored afterward, and markout Timeout degrades cleanly without aborting account_refresh.
+    timeout_dir = tmp_path / f"timeout_{int(use_exec_manifest)}"
+    timeout_dir.mkdir(parents=True, exist_ok=True)
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    brokers: dict[str, Any] = {}
+    for idx, acct in enumerate(paper_farm.ALPACA_LANE_PROFILES, start=1):
+        client = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+        cycle.mount(client)
+        stub = _make_acct_stub(f"acct-bug4-b-{idx}")
+        monkeypatch.setattr(client, "get_account", lambda _s=stub: _s)
+        monkeypatch.setattr(client, "get_all_positions", lambda: [])
+        monkeypatch.setattr(client, "get_orders", lambda *_a, **_k: [])
+        brokers[acct] = client
+
+    shared_data = SimpleNamespace(_session=requests.Session())
+    cycle.mount(shared_data)
+    farm = paper_farm.PaperFarmCoordinator(manifest_dir=timeout_dir, alpaca_clients=brokers)
+    if use_exec_manifest:
+        _write_fresh_exec_manifest_for_bug4(timeout_dir, now)
+
+    observed_reconcile_deadlines: list[tuple[str, float, float]] = []
+    observed_markout_deadlines: list[tuple[str, float]] = []
+    captured_outer_deadline: list[float] = []
+    captured_reconcile_deadline: list[float] = []
+
+    def _clean_reconcile(
+        lane: Any,
+        _data: Any,
+        *,
+        max_pages: int | None = None,
+        deadline_mono: float | None = None,
+    ) -> int:
+        assert max_pages == 2
+        assert deadline_mono is not None
+        captured_reconcile_deadline.append(deadline_mono)
+        observed_reconcile_deadlines.append((lane.account, cycle.deadline, deadline_mono))
+        runner._set_last_reconcile_outcome(
+            lane,
+            {
+                "reconcile_clean": True,
+                "backlog_remaining": False,
+                "zero_progress_deferral": False,
+                "error": None,
+            },
+        )
+        return 0
+
+    def _markout_timeout_on_pa1(lane: Any, _data: Any) -> None:
+        observed_markout_deadlines.append((lane.account, cycle.deadline))
+        if lane.account == "ALPACA_PA1":
+            timeout_exc = requests.exceptions.Timeout("Observer stage deadline expired")
+            cycle.failure = timeout_exc
+            raise timeout_exc
+
+    monkeypatch.setattr(runner, "reconcile_fills", _clean_reconcile)
+    monkeypatch.setattr(runner, "refresh_markouts", _markout_timeout_on_pa1)
+    monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
+
+    def _run_refresh() -> dict[str, dict[str, Any]]:
+        captured_outer_deadline.append(cycle.deadline)
+        result = runner.refresh_accounts(
+            farm,
+            now,
+            "RTH",
+            publish=True,
+            data_client=shared_data,
+            record_fuse=False,
+            prefer_execution_status=use_exec_manifest,
+            reconcile_timeout_secs=runner._ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS,
+        )
+        # Outer stage deadline must be restored immediately after refresh_accounts returns.
+        assert cycle.deadline == pytest.approx(captured_outer_deadline[0])
+        return result
+
+    cycle.call("account_refresh", runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS, _run_refresh)
+    assert cycle.status["account_refresh"] == "ok"
+    assert cycle.failure is None
+    assert len(observed_reconcile_deadlines) == 3
+    for _acct, seen_cycle_dl, rec_dl in observed_reconcile_deadlines:
+        assert seen_cycle_dl <= rec_dl + 1e-6
+        assert seen_cycle_dl < captured_outer_deadline[0]
+    assert [acct for acct, _ in observed_markout_deadlines] == list(paper_farm.ALPACA_LANE_PROFILES)
+    rec_dl_ref = captured_reconcile_deadline[0]
+    for _acct, seen_markout_dl in observed_markout_deadlines:
+        assert seen_markout_dl <= rec_dl_ref + 1e-6
+        assert seen_markout_dl < captured_outer_deadline[0]
+
+    # Part 2: Auth failure (401/403) inside refresh_markouts MUST fail closed AND restore deadline.
+    for auth_status in (401, 403):
+        auth_dir = tmp_path / f"auth_{auth_status}_{int(use_exec_manifest)}"
+        auth_dir.mkdir(parents=True, exist_ok=True)
+        auth_cycle = ObserverCycle(now, time.monotonic(), [])
+        auth_brokers: dict[str, Any] = {}
+        for idx, acct in enumerate(paper_farm.ALPACA_LANE_PROFILES, start=1):
+            client = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+            auth_cycle.mount(client)
+            stub = _make_acct_stub(f"acct-bug4-auth-{auth_status}-{idx}")
+            monkeypatch.setattr(client, "get_account", lambda _s=stub: _s)
+            monkeypatch.setattr(client, "get_all_positions", lambda: [])
+            monkeypatch.setattr(client, "get_orders", lambda *_a, **_k: [])
+            auth_brokers[acct] = client
+        auth_data = SimpleNamespace(_session=requests.Session())
+        auth_cycle.mount(auth_data)
+        auth_farm = paper_farm.PaperFarmCoordinator(
+            manifest_dir=auth_dir, alpaca_clients=auth_brokers
+        )
+        if use_exec_manifest:
+            _write_fresh_exec_manifest_for_bug4(auth_dir, now)
+
+        auth_outer_dl: list[float] = []
+
+        def _raise_auth_in_markouts(
+            _lane: Any,
+            _data: Any,
+            *,
+            _status: int = auth_status,
+            _cycle: ObserverCycle = auth_cycle,
+        ) -> None:
+            http_err = _make_http_error(_status, url="https://data.alpaca.markets/v2/stocks/quotes")
+            _cycle.failure = http_err
+            raise APIError('{"message":"unauthorized"}', http_error=http_err)
+
+        monkeypatch.setattr(runner, "refresh_markouts", _raise_auth_in_markouts)
+
+        def _run_auth_refresh(
+            _f: Any = auth_farm,
+            _d: Any = auth_data,
+            _c: ObserverCycle = auth_cycle,
+            _box: list[float] = auth_outer_dl,
+        ) -> dict[str, dict[str, Any]]:
+            _box.append(_c.deadline)
+            try:
+                return runner.refresh_accounts(
+                    _f,
+                    now,
+                    "RTH",
+                    publish=True,
+                    data_client=_d,
+                    record_fuse=False,
+                    prefer_execution_status=use_exec_manifest,
+                    reconcile_timeout_secs=runner._ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS,
+                )
+            finally:
+                assert _c.deadline == pytest.approx(_box[0])
+
+        with pytest.raises(APIError):
+            auth_cycle.call(
+                "account_refresh",
+                runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+                _run_auth_refresh,
+            )
+        assert auth_cycle.status["account_refresh"] == "unavailable"
+
+
+def test_item665_bug4_observer_cycle_io_budget_floor_at_late_ages() -> None:
+    """Item 665 Bug #4 (C): ObserverCycle io_budget floors at >=15.0s for 60s <= age < 90s."""
+    activated = datetime(2026, 12, 8, 22, 10, 0, tzinfo=UTC)
+    start = 1000.0
+
+    # Empirical Cycle 3 failure case: age=81s previously collapsed to (90-81)/3 = 3.0s.
+    prev_81s = (activated - timedelta(seconds=81)).isoformat()
+    cycle_81s = ObserverCycle(activated, start, [prev_81s])
+    budget_81s = cycle_81s.io_deadline - start
+    assert budget_81s >= 15.0
+    assert budget_81s == pytest.approx(15.0)
+
+    # Verify monotonicity and [15.0, 32.0] envelope across fresh, mid, late, and stale ages.
+    expected_by_age = [
+        (0.0, 32.0),
+        (26.0, 32.0),
+        (45.0, 15.0),
+        (60.0, 15.0),
+        (81.0, 15.0),
+        (89.9, 15.0),
+        (90.0, 15.0),
+        (120.0, 15.0),
+    ]
+    prev_budget = 32.0
+    for age_s, expected_budget in expected_by_age:
+        stamp = (activated - timedelta(seconds=age_s)).isoformat()
+        cycle = ObserverCycle(activated, start, [stamp])
+        budget = cycle.io_deadline - start
+        assert 15.0 <= budget <= 32.0
+        assert budget == pytest.approx(expected_budget)
+        assert budget <= prev_budget + 1e-9
+        prev_budget = budget
