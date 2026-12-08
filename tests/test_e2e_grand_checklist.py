@@ -2902,6 +2902,70 @@ def test_cli_fixture_mode_and_sysroot_gating_exit_codes(e2e_env: E2EFixtureEnv) 
     assert "FIXTURE_MODE=1 (NOT LIVE ACCEPTANCE EVIDENCE)" in ok_proc.stdout
 
 
+def test_cli_config_cannot_inject_fixture_sysroot_or_reserved_keys_without_fixture_mode(
+    e2e_env: E2EFixtureEnv, tmp_path: Path
+) -> None:
+    # Regression for Sentinel 593 F-1: a --config file setting FIXTURE_SYSROOT=<synthetic_dir>
+    # WITHOUT --fixture-mode MUST fail closed with exit 2 and NEVER return Live acceptance PASS (0).
+    injected_cfg = tmp_path / "injected_fixture_sysroot.env"
+    merged = {**e2e_env.config_values, "FIXTURE_SYSROOT": str(e2e_env.sysroot)}
+    e2e_env._write_config_file(injected_cfg, merged)
+
+    proc = e2e_env.run(
+        ["--config", str(injected_cfg)],
+        use_config=False,
+        use_sysroot=False,
+        fixture_mode=False,
+    )
+    assert proc.returncode == 2, (
+        f"Config-injected FIXTURE_SYSROOT without --fixture-mode must exit 2, "
+        f"got {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+    assert "Reserved/internal config key FIXTURE_SYSROOT" in proc.stderr
+    assert "=== E2E Gate Summary" not in proc.stdout
+
+    # Same bypass attempted via E2E_CHECKLIST_CONFIG env var MUST also fail closed with exit 2.
+    via_env_cfg = e2e_env.run(
+        extra_env={"E2E_CHECKLIST_CONFIG": str(injected_cfg)},
+        use_config=False,
+        use_sysroot=False,
+        fixture_mode=False,
+    )
+    assert via_env_cfg.returncode == 2
+    assert "Reserved/internal config key FIXTURE_SYSROOT" in via_env_cfg.stderr
+
+    # Other reserved/internal keys in --config MUST also fail closed with exit 2.
+    for key, val in (
+        ("FIXTURE_MODE", "1"),
+        ("CLI_WIN_HOST", WIN_HOST_SYNTH),
+        ("E2E_CHECKLIST_CONFIG", str(injected_cfg)),
+        ("MAC_ONLY", "1"),
+        ("MAC_LISTENER_ONLY", "1"),
+        ("WITH_LIVE_SMOKE", "1"),
+        ("PASS", "36"),
+        ("FAIL", "0"),
+        ("HOLD", "0"),
+        ("SKIP", "0"),
+        ("CANONICAL_GATE_IDS", "tampered"),
+    ):
+        reserved_cfg = tmp_path / f"reserved_{key.lower()}.env"
+        reserved_cfg.write_text(f'{key}="{val}"\n', encoding="utf-8")
+        res = e2e_env.run(
+            ["--config", str(reserved_cfg)],
+            use_config=False,
+            use_sysroot=False,
+            fixture_mode=False,
+        )
+        assert res.returncode == 2, f"Expected exit 2 for reserved key {key}, got {res.returncode}"
+        assert f"Reserved/internal config key {key}" in res.stderr
+
+    # Defense in depth: verify post-config fixture-sysroot guard remains after load_config_file.
+    script_txt = SCRIPT_PATH.read_text(encoding="utf-8")
+    load_idx = script_txt.index('load_config_file "$CONFIG_FILE"')
+    post_guard_idx = script_txt.index("validate_fixture_sysroot_guard", load_idx)
+    assert post_guard_idx > load_idx
+
+
 def test_cli_mac_listener_only_failure_exits_nonzero(e2e_env: E2EFixtureEnv) -> None:
     e2e_env.state["mac_serve_running"] = False
     proc = e2e_env.run(["--mac-listener-only"], use_sysroot=False)

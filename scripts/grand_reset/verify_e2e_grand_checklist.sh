@@ -177,6 +177,12 @@ load_config_file() {
       printf '[ERROR] Invalid config key %s on line %d of %s\n' "$key" "$line_no" "$cfg_path" >&2
       exit 2
     fi
+    case "$key" in
+      FIXTURE_*|CLI_*|E2E_*|CONFIG_FILE|WSLENV|MAC_ONLY|MAC_LISTENER_ONLY|WITH_LIVE_SMOKE|LIST_GATES_ONLY|WIN_HOST_CLI_SET|WSL_SSH_CLI_SET|PASS|HOLD|FAIL|SKIP|CANONICAL_GATE_IDS|PATH|IFS|HOME|SHELL|PWD|OLDPWD|TMPDIR|ENV|BASH_ENV|BASH_*|LD_*|DYLD_*|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|CDPATH|GLOBIGNORE|PROMPT_COMMAND|PS[0-9]|SHLVL|UID|EUID|PPID)
+        printf '[ERROR] Reserved/internal config key %s is not allowed on line %d of %s\n' "$key" "$line_no" "$cfg_path" >&2
+        exit 2
+        ;;
+    esac
     # Strip optional matching surrounding quotes
     if [[ "$val" =~ ^\"(.*)\"$ ]]; then
       val="${BASH_REMATCH[1]}"
@@ -188,6 +194,20 @@ load_config_file() {
       printf -v "$key" '%s' "$val"
     fi
   done < "$cfg_path"
+}
+
+validate_fixture_sysroot_guard() {
+  if [[ -n "$FIXTURE_SYSROOT" && "$FIXTURE_MODE" -ne 1 ]]; then
+    printf '[ERROR] --fixture-sysroot requires explicit --fixture-mode (offline fixture runs are not live acceptance evidence)\n' >&2
+    exit 2
+  fi
+
+  if [[ -n "$FIXTURE_SYSROOT" ]]; then
+    if [[ ! -d "${FIXTURE_SYSROOT}/proc" || ! -d "${FIXTURE_SYSROOT}/etc" || ! -d "${FIXTURE_SYSROOT}/sys" ]]; then
+      printf '[ERROR] --fixture-sysroot requires existing proc/, etc/, and sys/ subdirectories under %s\n' "$FIXTURE_SYSROOT" >&2
+      exit 2
+    fi
+  fi
 }
 
 parse_args() {
@@ -272,19 +292,12 @@ parse_args() {
     exit 0
   fi
 
-  if [[ -n "$FIXTURE_SYSROOT" && "$FIXTURE_MODE" -ne 1 ]]; then
-    printf '[ERROR] --fixture-sysroot requires explicit --fixture-mode (offline fixture runs are not live acceptance evidence)\n' >&2
-    exit 2
-  fi
-
-  if [[ -n "$FIXTURE_SYSROOT" ]]; then
-    if [[ ! -d "${FIXTURE_SYSROOT}/proc" || ! -d "${FIXTURE_SYSROOT}/etc" || ! -d "${FIXTURE_SYSROOT}/sys" ]]; then
-      printf '[ERROR] --fixture-sysroot requires existing proc/, etc/, and sys/ subdirectories under %s\n' "$FIXTURE_SYSROOT" >&2
-      exit 2
-    fi
-  fi
+  validate_fixture_sysroot_guard
 
   load_config_file "$CONFIG_FILE"
+
+  # Defense in depth: re-check fixture-sysroot gating after loading config file
+  validate_fixture_sysroot_guard
 
   # Apply explicit CLI overrides above both env and --config
   if [[ -n "$CLI_MAC_PEER_ENV" ]]; then MAC_PEER_ENV="$CLI_MAC_PEER_ENV"; fi
