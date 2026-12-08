@@ -106,6 +106,15 @@ DOSSIER_FILE: Final = "prewall_h109_falsification_dossier.json"
 CANONICAL_DOSSIER_FILE: Final = "dossiers/h109_prewall_dossier.json"
 CONVICTION_DOSSIER_FILE: Final = "dossiers/conviction_leverage_prewall_dossier.json"
 DOSSIER_SCHEMA: Final = "tier0.prewall-h109-falsification-dossier.v1"
+UNIFIED_DOSSIER_SCHEMA_V2: Final = "tier0.unified-sota-backtest-manifest.v2"
+IMMUTABLE_RISK_KERNEL_SHA256: Final = (
+    "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+)
+REQUIRED_CPCV_MIN_SAMPLES: Final = 48
+PREWALL_FIT_MAX_UTC_NS: Final = 1_790_899_199_999_999_999
+PREWALL_HOLDOUT_START_ISO: Final = "2026-10-02"
+PREWALL_HOLDOUT_END_ISO: Final = "2026-10-15"
+DEFAULT_FORWARD_AUDIT_FREEZE_UTC: Final = "2026-12-08T14:30:00+00:00"
 DOSSIER_GATES: Final[tuple[str, ...]] = (
     "1_hftbacktest_l1_markout",
     "2_cost_1x_2x_survival",
@@ -251,6 +260,9 @@ class LivePromotionThresholds(BaseModel):
     # round trips inside the shortfall bound. 0 disables the extra requirement.
     short_min_live_confirmed_round_trips: int = Field(default=10, ge=0, strict=True)
     demotion_cooloff_sessions: int = Field(default=5, ge=0, strict=True)
+    # Explicit UTC epoch floor excluding pre-fix corrupted December FIFO rows from PAPER Tier-3
+    # merit accumulation while preserving DuckDB audit history (ADR-0029 / Item 665 PR-4).
+    forward_audit_freeze_utc: str | None = Field(default=DEFAULT_FORWARD_AUDIT_FREEZE_UTC)
 
 
 class CapitalStep(BaseModel):
@@ -748,10 +760,96 @@ def _unit_interval(value: Any) -> Decimal | None:
     return number
 
 
+def _validate_v2_key_a_dossier(doc: Mapping[str, Any]) -> tuple[bool, str | None]:
+    """Enforce Joint Custodian Ruling 2(a): reject legacy H109/non-v2 dossiers fail-closed.
+
+    Requires a custodian-cleared ``UnifiedSotaBacktestManifestV2`` FIT-only (``<= 2026-10-01``,
+    ``holdout_rows_accessed == 0``, ``fit_end_ns <= 1790899199999999999``) plus authorized
+    single-shot D5 holdout (``2026-10-02..2026-10-15``, linked via ``parent_manifest_sha256``)
+    dossier satisfying ``cpcv_min_samples == 48``, exact ``hlz_t_hurdle(K)``, pinned
+    ``CANONICAL_COST_SCHEDULES_V2``, two-sided L1 Gate 1 eligibility, immutable ``risk.py``
+    SHA-256 (``ad8071dc...``), and Audit 539 clearance.
+    """
+    from tier0_sota.provenance import (
+        CANONICAL_COST_SCHEDULES_V2,
+        UnifiedSotaBacktestManifestV2,
+        hlz_t_hurdle_exact,
+    )
+
+    schema = doc.get("schema_version")
+    if schema == DOSSIER_SCHEMA:
+        return False, "LEGACY_PRE_SEAL_DOSSIER_REJECTED"
+    if schema != UNIFIED_DOSSIER_SCHEMA_V2:
+        return False, "NON_V2_DOSSIER_REJECTED"
+    if doc.get("dry_run") is not False:
+        return False, "DRY_RUN_DOSSIER_REJECTED"
+    if doc.get("risk_kernel_sha256") != IMMUTABLE_RISK_KERNEL_SHA256:
+        return False, "RISK_KERNEL_SHA256_MISMATCH"
+    if doc.get("audit_539_cleared") is not True:
+        return False, "AUDIT_539_NOT_CLEARED"
+    if doc.get("two_sided_l1_gate1_eligible") is not True:
+        return False, "L1_GATE1_NOT_TWO_SIDED"
+    if doc.get("holdout_start_iso") != PREWALL_HOLDOUT_START_ISO or (
+        doc.get("holdout_end_iso") != PREWALL_HOLDOUT_END_ISO
+    ):
+        return False, "HOLDOUT_WINDOW_DATES_INVALID"
+
+    fit_raw = doc.get("fit_manifest")
+    holdout_raw = doc.get("holdout_manifest")
+    if not isinstance(fit_raw, Mapping) or not isinstance(holdout_raw, Mapping):
+        return False, "UNIFIED_V2_MANIFEST_PAIR_MISSING"
+    try:
+        fit_m = UnifiedSotaBacktestManifestV2.model_validate(fit_raw)
+        holdout_m = UnifiedSotaBacktestManifestV2.model_validate(holdout_raw)
+    except Exception:  # noqa: BLE001
+        return False, "UNIFIED_V2_MANIFEST_SCHEMA_INVALID"
+
+    if fit_m.window != "FIT" or fit_m.holdout_rows_accessed != 0:
+        return False, "FIT_MANIFEST_HOLDOUT_CONTAMINATED"
+    if fit_m.fit_end_ns > PREWALL_FIT_MAX_UTC_NS:
+        return False, "FIT_END_NS_EXCEEDS_BOUNDARY"
+    if holdout_m.window != "HOLDOUT" or holdout_m.holdout_rows_accessed < 1:
+        return False, "HOLDOUT_MANIFEST_WINDOW_INVALID"
+    if not holdout_m.parent_manifest_sha256 or (
+        holdout_m.parent_manifest_sha256 != fit_m.manifest_sha256
+    ):
+        return False, "HOLDOUT_PARENT_SHA256_MISMATCH"
+    for label, mf in (("FIT", fit_m), ("HOLDOUT", holdout_m)):
+        if mf.thresholds.cpcv_min_samples != REQUIRED_CPCV_MIN_SAMPLES:
+            return False, f"{label}_CPCV_MIN_SAMPLES_MISMATCH"
+        if mf.cost_table_sha256 not in CANONICAL_COST_SCHEDULES_V2:
+            return False, f"{label}_COST_SCHEDULE_UNPINNED"
+        if mf.thresholds.hlz_t_hurdle != hlz_t_hurdle_exact(mf.n_trials_cumulative):
+            return False, f"{label}_HLZ_HURDLE_MISMATCH"
+    return True, None
+
+
+def _check_dossier_json(
+    source: _Source, missing_code: str, now: datetime, max_age: timedelta
+) -> _Checked:
+    """Validate Key A dossier strictly as custodian-cleared UnifiedSotaBacktestManifestV2."""
+    if not source.found:
+        return _Checked(source, "MISSING", None, missing_code)
+    if source.doc is None:
+        return _Checked(source, "UNREADABLE", None, missing_code)
+    ok_v2, v2_reason = _validate_v2_key_a_dossier(source.doc)
+    if not ok_v2:
+        return _Checked(
+            source, v2_reason or "DOSSIER_V2_REJECTED", None, "DOSSIER_LEGACY_OR_INVALID"
+        )
+    evidence_at = _parse_utc(source.doc.get("generated_at_utc"))
+    if evidence_at is None:
+        return _Checked(source, "TIMESTAMP_INVALID", None, missing_code)
+    return _Checked(source, _age_problem(evidence_at, now, max_age), evidence_at, missing_code)
+
+
 def _dossier_leg_block(dossier: _Checked, leg: str) -> Mapping[str, Any] | None:
-    """``holdout_six_gate[leg]`` of a usable, non-dry-run dossier; never the COMBINED block."""
+    """``holdout_six_gate[leg]`` of a usable, custodian-cleared v2 dossier; never COMBINED."""
     doc = dossier.source.doc
     if dossier.problem is not None or doc is None or doc.get("dry_run") is not False:
+        return None
+    ok_v2, _ = _validate_v2_key_a_dossier(doc)
+    if not ok_v2:
         return None
     holdout = doc.get("holdout_six_gate")
     block = holdout.get(leg) if isinstance(holdout, Mapping) else None
@@ -1029,10 +1127,20 @@ def _fills_linked(view: _LedgerView) -> bool:
     } <= set(view.fill_columns)
 
 
-def _shortfall_by_entry(view: _LedgerView) -> dict[tuple[Any, str], list[Decimal | None]]:
-    """Shortfall of every fill, keyed by (ledger, entry id): a fill never crosses ledgers."""
+def _shortfall_by_entry(
+    view: _LedgerView, *, forward_audit_freeze: datetime | None = None
+) -> dict[tuple[Any, str], list[Decimal | None]]:
+    """Shortfall of every fill, keyed by (ledger, entry id): a fill never crosses ledgers.
+
+    When ``forward_audit_freeze`` is set, fills strictly earlier than the freeze epoch are
+    excluded from PAPER Tier-3 merit accumulation while remaining preserved in DuckDB audit history.
+    """
     out: dict[tuple[Any, str], list[Decimal | None]] = {}
     for fill in view.fills:
+        if forward_audit_freeze is not None:
+            fill_ts = _parse_utc(fill.get("ts_utc"))
+            if fill_ts is None or fill_ts < forward_audit_freeze:
+                continue
         entry_id = fill.get("entry_client_order_id")
         if isinstance(entry_id, str) and entry_id:
             out.setdefault((fill.get(_LEDGER_KEY), entry_id), []).append(
@@ -1064,13 +1172,14 @@ def _leg_rows(
     authority: str,
     bound_to: str | None,
     floor: datetime | None,
+    forward_audit_freeze: datetime | None = None,
 ) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
     """(attributable rows, completed round trips oldest first) of one leg and entry authority.
 
     Evidence is dated by its rows: with a ``floor`` (the leg's latest demotion) only rows
-    decided after it are attributable, and a row without a decision time is never one. A round
-    trip is a row that closed, at or after its decision, with a harness close cause; an open
-    position, a cancelled entry and a manual close are not round trips.
+    decided after it are attributable; with ``forward_audit_freeze`` only rows decided at or
+    after the clean forward-audit epoch are attributable (excluding pre-fix corrupted FIFO rows).
+    A row without a decision time is never attributable.
     """
     rows: list[Mapping[str, Any]] = []
     dated: list[tuple[datetime, str, Mapping[str, Any]]] = []
@@ -1081,6 +1190,8 @@ def _leg_rows(
             continue
         decided = _from_epoch_us(row.get("decided_at_us"))
         if decided is None or (floor is not None and not decided > floor):
+            continue
+        if forward_audit_freeze is not None and decided < forward_audit_freeze:
             continue
         rows.append(row)
         closed = _from_epoch_us(row.get("closed_at_us"))
@@ -1153,12 +1264,31 @@ def _paper_criteria(
     hypothesis = doc.get("hypothesis_id") if doc is not None else None
     hypothesis = hypothesis if isinstance(hypothesis, str) and hypothesis else None
     bindable = "dossier_hypothesis_id" in view.entry_columns and hypothesis is not None
+    freeze_dt = (
+        _parse_utc(limits.forward_audit_freeze_utc)
+        if limits.forward_audit_freeze_utc is not None
+        else None
+    )
+    if limits.forward_audit_freeze_utc is not None and freeze_dt is None:
+        return (
+            {
+                name: missing(
+                    name,
+                    ["FORWARD_AUDIT_FREEZE_INVALID"],
+                    f"INVALID_FORWARD_AUDIT_FREEZE_UTC:{limits.forward_audit_freeze_utc}",
+                )
+                for name in fields
+            },
+            None,
+            [],
+        )
     rows, round_trips = _leg_rows(
         view,
         leg,
         authority=PAPER_ENTRY_AUTHORITY,
         bound_to=hypothesis if bindable else None,
         floor=floor,
+        forward_audit_freeze=freeze_dt,
     )
     unattributed = sum(1 for row in view.entries if _row_leg(row) is None)
     out: dict[str, dict[str, Any]] = {}
@@ -1241,7 +1371,9 @@ def _paper_criteria(
     if shortfall_gaps:
         out["paper_shortfall"] = missing("paper_shortfall", shortfall_gaps)
     else:
-        per_trip = _round_trip_shortfalls(round_trips, _shortfall_by_entry(view))
+        per_trip = _round_trip_shortfalls(
+            round_trips, _shortfall_by_entry(view, forward_audit_freeze=freeze_dt)
+        )
         covered = [values for values in per_trip if values is not None]
         if not round_trips or len(covered) != len(round_trips):
             out["paper_shortfall"] = missing(
@@ -1690,7 +1822,7 @@ def _evaluate(
 ) -> dict[str, Any]:
     """Pure evaluation of already-read evidence into the merit record."""
     max_age = timedelta(hours=limits.evidence_max_age_hours)
-    dossier = _check_json(evidence.dossier, DOSSIER_SCHEMA, "DOSSIER_MISSING", now, max_age)
+    dossier = _check_dossier_json(evidence.dossier, "DOSSIER_MISSING", now, max_age)
     stage4 = _check_json(evidence.stage4, STAGE4_SCHEMA, "STAGE4_DRILLS_MISSING", now, max_age)
     receipt = _check_json(
         evidence.reconciliation,

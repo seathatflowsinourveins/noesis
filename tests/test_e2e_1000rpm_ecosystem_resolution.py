@@ -52,6 +52,7 @@ from scripts import run_multi_runtime_convergence as convergence_mod
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim, SimSession
 
 from tier0_sota import engine, risk
+from tier0_sota import provenance as prov
 from tier0_sota.live import execution, merit, paper_farm, performance
 from tier0_sota.tv import bridge, tickets
 
@@ -358,6 +359,306 @@ def _build_synthetic_ecosystem_root(root: Path, *, now_utc: datetime | None = No
     return root
 
 
+def _e2e_v2_manifest_pair() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build a strictly schema-valid UnifiedSotaBacktestManifestV2 FIT+HOLDOUT pair."""
+    fit_start = prov.PREWALL_FIT_START_UTC_NS
+    fit_end = prov.PREWALL_FIT_MAX_UTC_NS
+    hold_start = prov.PREWALL_HOLDOUT_START_UTC_NS
+    wall = prov.PREWALL_WALL_UTC_NS
+
+    def _make_l1(side: str) -> dict[str, Any]:
+        orders = [
+            {
+                "symbol": "SOXL",
+                "side": side,
+                "entry_ts_ns": fit_end - 10_000_000_000_000 + i * 60_000_000_000,
+                "entry_outside_tape": False,
+                "passive_order_submitted": True,
+                "passive_filled": True,
+                "exec_qty": 1.0,
+                "markout_horizon_ns": 1_000_000_000,
+                "horizon_start_ts_ns": fit_end - 10_000_000_000_000 + i * 60_000_000_000,
+                "clock_after_order_submit_ns": (
+                    fit_end - 10_000_000_000_000 + i * 60_000_000_000 + 200_000
+                ),
+                "requested_horizon_end_ns": (
+                    fit_end - 10_000_000_000_000 + i * 60_000_000_000 + 1_000_000_000
+                ),
+                "replay_clock_end_ns": (
+                    fit_end - 10_000_000_000_000 + i * 60_000_000_000 + 1_000_000_000
+                ),
+                "initial_elapse_rc": 0,
+                "order_submit_rc": 0,
+                "final_elapse_rc": 0,
+                "horizon_best_bid": 40.0,
+                "horizon_best_ask": 40.02,
+                "exchange_model": "NoPartialFillExchange",
+                "failing_stage": None,
+                "end_of_data": False,
+                "engine_error": False,
+                "horizon_reached": True,
+                "gate1_eligible": True,
+                "gate1_ineligible_reason": None,
+            }
+            for i in range(16)
+        ]
+        rep = {
+            "side": side,
+            "queue_model": "RiskAdverseQueueModel",
+            "exchange_model": "NoPartialFillExchange",
+            "latency_model": "IntpOrderLatency(100000ns/100000ns)",
+            "passive_order_submitted": True,
+            "passive_orders_submitted": 16,
+            "orders_evaluated": 16,
+            "passive_fills": 16,
+            "passive_filled": 16,
+            "fill_rate": 1.0,
+            "markout_observable": True,
+            "observable_markout_fills": 16,
+            "markout_bps": 2.0,
+            "mean_markout_bps": 2.0,
+            "median_markout_bps": 2.0,
+            "events_replayed": 1280,
+            "markout_horizon_ns": 1_000_000_000,
+            "order_receipts": orders,
+        }
+        return {
+            "side": side,
+            "engine": "hftbacktest",
+            "engine_version": "2.4.4",
+            "queue_model": "RiskAdverseQueueModel",
+            "exchange_model": "NoPartialFillExchange",
+            "latency_model": "IntpOrderLatency(100000ns/100000ns)",
+            "passive_order_submitted": True,
+            "markout_bps": 2.0,
+            "mean_markout_bps": 2.0,
+            "median_markout_bps": 2.0,
+            "coverage_ratio": 1.0,
+            "events_replayed": 1280,
+            "replay_audit": prov.build_l1_replay_audit_v2(rep),
+        }
+
+    def _make_fals(side_cost: str, rt_cost: str) -> dict[str, Any]:
+        return {
+            "sharpe": 4.0,
+            "sharpe_unit": "PER_TRADE",
+            "n_obs": 64,
+            "skew": 0.0,
+            "kurtosis": 0.0,
+            "dsr": 0.99,
+            "dsr_trial_variance": 0.25,
+            "dsr_trial_variance_source": "empirical_cross_sectional",
+            "sr_trials_std": 0.5,
+            "min_trl_obs_ratio": 0.5,
+            "min_trl_unit": "FRACTION_OF_N_OBS",
+            "pbo": 0.1,
+            "pbo_method": "cpcv_split_mean_return_rank_ml4t",
+            "spa_p_consistent": 0.01,
+            "spa_p_upper": 0.02,
+            "spa_variance_estimator": "arch_kernel_lrv_stationary_bootstrap",
+            "spa_bootstrap": "stationary",
+            "spa_block_size": 2,
+            "spa_reps": 300,
+            "spa_seed": 42,
+            "hac_t_minus_hlz_hurdle": 1.5,
+            "hac_lags": 3,
+            "cost_bps_per_side": side_cost,
+            "cost_bps_round_trip": rt_cost,
+            "cost_table_source": "alpaca_sip_prewall_cost_table_v2",
+            "borrow_cost_bps": None,
+            "locate_model": "UNMODELED",
+            "fill_assumption": "nautilus_v2_collared_limit_oto_plus_hftbacktest_l1_queue",
+            "halt_handling": "luld_freeze_cancel_open_entries",
+            "gap_through_stop_handling": "adverse_open_fill_with_2pct_decimal_cap",
+        }
+
+    def _make_leg(direction: str, l1: dict[str, Any] | None) -> dict[str, Any]:
+        return {
+            "definition_id": f"e2e_merit_{direction.lower()}_v2",
+            "source_sha256": "1" * 64,
+            "params_sha256": "2" * 64,
+            "truth_definition_id": "nautilus_v2_backtest_engine_parity",
+            "timeframes": ["1m", "5m", "15m", "1h", "1D"],
+            "bar_source": "alpaca_sip_prewall_1m",
+            "all_triggers_scored": True,
+            "by_trigger_timeframe": {"1m": 64},
+            "causality_counts": {
+                "bar_close": {"checked": 64, "unchecked": 0, "violations": 0},
+                "finra_t1_lag": {"checked": 64, "unchecked": 0, "violations": 0},
+                "sec_acceptance": {"checked": 12, "unchecked": 0, "violations": 0},
+            },
+            "gate1_wrapper": {
+                "passed": True,
+                "min_l1_fills": 16,
+                "markout_floor_bps": -20.0,
+                "fail_closed_reason": None,
+            },
+            "l1": l1,
+            "cpcv": {
+                "n_groups": 8,
+                "n_test_groups": 3,
+                "n_oos_paths": 21,
+                "purge_observations": 2,
+                "embargo_observations": 2,
+                "purge_min_ns": 120_000_000_000,
+                "embargo_min_ns": 120_000_000_000,
+                "label_horizon_ns": 900_000_000_000,
+                "refit_per_fold": False,
+                "params_fitted": [],
+                "min_test_fold_obs_fraction": 0.375,
+                "cpcv_min_samples": 48,
+                "cpcv_min_samples_scope": "total_input_trades",
+                "observed_splits": 56,
+                "observed_oos_paths": 21,
+            },
+            "falsification_1x": _make_fals("4.00", "8.00"),
+            "falsification_2x": _make_fals("8.00", "16.00"),
+            "gates": {
+                "gate1": True,
+                "gate2": True,
+                "gate3": True,
+                "gate4": True,
+                "gate5": True,
+                "gate6": True,
+                "all_passed": True,
+            },
+            "risk_invariants": {
+                "stop_distance_unit": "USD_PER_SHARE",
+                "stop_frac": "0.0200",
+                "max_session_drawdown_pct": "-0.0150",
+                "protective_exit_rate_reserve_pct": "0.1000",
+            },
+            "early_entry_control": None,
+            "stress_regimes": {
+                "status": "UNAVAILABLE_NO_FIT_VINTAGE",
+                "vixcls_vintage": None,
+                "baml_hy_oas_vintage": None,
+                "regimes": {},
+            },
+            "eb_calibration": {
+                "k_prior": 15,
+                "min_events": 8,
+                "thin_history_max_scale": "0.50",
+                "applied": True,
+            },
+            "shadow": {
+                "engine": "mapie",
+                "version": "1.6.0",
+                "mode": "SHADOW_ONLY",
+                "harmful_shift_detected": False,
+                "coverage_target": 0.90,
+                "empirical_coverage": 0.91,
+            },
+            "joint_spa_member_1x": True,
+            "joint_spa_member_2x": True,
+            "promotion_eligible": True,
+        }
+
+    def _make_manifest(window: str, parent: str | None = None) -> dict[str, Any]:
+        max_ts = fit_end if window == "FIT" else wall
+        return prov.build_unified_sota_backtest_manifest_v2(
+            {
+                "schema_version": prov.UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA,
+                "study_id": "synthetic_e2e_merit_v2",
+                "git_commit": "a" * 40,
+                "risk_kernel_sha256": prov.EXPECTED_RISK_SHA256,
+                "prereg_sha256": "b" * 64,
+                "dataset_digest": "c" * 64,
+                "catalog_snapshot_sha256": "d" * 64,
+                "cost_table_sha256": prov.CANONICAL_COST_TABLE_4BPS_SHA256,
+                "split_config": {
+                    "prewall_cutoff": "2026-10-15",
+                    "cpcv_n_folds": 8,
+                    "cpcv_n_test_folds": 3,
+                    "cpcv_oos_paths": 21,
+                    "cpcv_min_samples": 48,
+                    "tuning_window": "2024-01-01..2026-10-01",
+                    "holdout_window": "2026-10-02..2026-10-15",
+                    "purge_gap_trading_days": 2,
+                },
+                "n_trials_cumulative": 128,
+                "window": window,
+                "synthetic": False,
+                "promotion_eligible": True,
+                "run_seq": 1 if window == "FIT" else 2,
+                "generated_at_ns": wall,
+                "producer_id": "test:e2e_1000rpm",
+                "universe_sha256": "e" * 64,
+                "universe_selected_at_ns": fit_end,
+                "parent_manifest_sha256": parent,
+                "fit_start_ns": fit_start,
+                "fit_end_ns": fit_end,
+                "holdout_start_ns": hold_start,
+                "holdout_end_ns": wall,
+                "wall_ns": wall,
+                "max_input_ts_ns": max_ts,
+                "max_label_end_ns": max_ts,
+                "mtf_asof_lag_ns": 60_000_000_000,
+                "holdout_rows_accessed": 0 if window == "FIT" else 64,
+                "post_wall_rows_accessed": 0,
+                "live_execution_enabled": False,
+                "offline_attestation": {
+                    "mlflow_endpoint_contacted": False,
+                    "xerj_endpoint_contacted": False,
+                    "network_isolated": True,
+                },
+                "thresholds": {
+                    "gate1_min_l1_fills": 16,
+                    "gate1_markout_floor_bps": -20.0,
+                    "cpcv_min_samples": 48,
+                    "cpcv_min_oos_paths": 16,
+                    "dsr_min": 0.95,
+                    "pbo_max": 0.50,
+                    "spa_alpha": 0.05,
+                    "hlz_t_hurdle": prov.hlz_t_hurdle_exact(128),
+                    "max_stop_loss_pct": "0.0200",
+                    "max_session_drawdown_pct": "-0.0150",
+                },
+                "joint_spa": {
+                    "1x": {
+                        "spa_panel_unit": "ET_TRADE_DATE",
+                        "spa_n_dates": 64,
+                        "spa_p_upper": 0.01,
+                        "spa_p_consistent_to_upper_ratio": 0.67,
+                        "spa_p_lower_to_consistent_ratio": 0.5,
+                        "spa_variance_estimator": "arch_kernel_lrv_stationary_bootstrap",
+                        "spa_bootstrap": "stationary",
+                        "spa_block_size": 2,
+                        "spa_reps": 300,
+                        "spa_seed": 42,
+                        "spa_studentize": True,
+                        "spa_nested": False,
+                    },
+                    "2x": {
+                        "spa_panel_unit": "ET_TRADE_DATE",
+                        "spa_n_dates": 64,
+                        "spa_p_upper": 0.0133,
+                        "spa_p_consistent_to_upper_ratio": 0.75,
+                        "spa_p_lower_to_consistent_ratio": 0.67,
+                        "spa_variance_estimator": "arch_kernel_lrv_stationary_bootstrap",
+                        "spa_bootstrap": "stationary",
+                        "spa_block_size": 2,
+                        "spa_reps": 300,
+                        "spa_seed": 42,
+                        "spa_studentize": True,
+                        "spa_nested": False,
+                    },
+                },
+                "legs": {
+                    "primary": {
+                        "LONG": _make_leg("LONG", _make_l1("BUY")),
+                        "SHORT": _make_leg("SHORT", _make_l1("SELL")),
+                        "COMBINED": _make_leg("COMBINED", None),
+                    }
+                },
+            }
+        )
+
+    fit_m = _make_manifest("FIT")
+    holdout_m = _make_manifest("HOLDOUT", parent=fit_m["manifest_sha256"])
+    return fit_m, holdout_m
+
+
 def _build_merit_evidence(
     root: Path,
     *,
@@ -406,15 +707,22 @@ def _build_merit_evidence(
         "promoted": passing,
         "verdict": "PROMOTE" if passing else "DISCARD",
     }
+    fit_m, holdout_m = _e2e_v2_manifest_pair()
     dossier_doc = {
-        "schema_version": merit.DOSSIER_SCHEMA,
+        "schema_version": merit.UNIFIED_DOSSIER_SCHEMA_V2,
         "generated_at_utc": (now_utc - timedelta(hours=1)).isoformat(),
         "hypothesis_id": hyp_id,
         "prewall_cutoff_iso": "2026-10-15",
+        "holdout_start_iso": merit.PREWALL_HOLDOUT_START_ISO,
+        "holdout_end_iso": merit.PREWALL_HOLDOUT_END_ISO,
+        "audit_539_cleared": True,
+        "two_sided_l1_gate1_eligible": True,
         "paper_only": True,
         "live_execution_enabled": False,
         "dry_run": dry_run,
-        "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+        "risk_kernel_sha256": merit.IMMUTABLE_RISK_KERNEL_SHA256,
+        "fit_manifest": fit_m,
+        "holdout_manifest": holdout_m,
         "trial_accounting": {"cumulative_trials_total": 128, "hlz_t_hurdle": 3.9},
         "tuning": {
             "selected_arm_id": "ARM_SYNTHETIC",

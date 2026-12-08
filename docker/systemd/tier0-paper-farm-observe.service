@@ -7,7 +7,10 @@ Type=oneshot
 User=sota
 WorkingDirectory=~
 Environment=PYTHONDONTWRITEBYTECODE=1
-Environment=TIER0_ALPACA_RPM=1000
+Environment=TIER0_ALPACA_RPM=200
+Environment=APCA_RETRY_MAX=3
+Environment=APCA_RETRY_WAIT=3
+Environment=APCA_RETRY_CODES=429,504
 Environment=OMP_NUM_THREADS=2
 Environment=OPENBLAS_NUM_THREADS=2
 CPUQuota=200%

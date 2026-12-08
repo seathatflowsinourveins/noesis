@@ -90,6 +90,50 @@ groups:
           summary: "Tier-0 TradingView Half-Auto DuckDB audit or coordination heartbeat stale"
           description: "TradingView Half-Auto DuckDB audit row telemetry or engine coordination count has been absent or zero for >15m."
 
+      - alert: Tier0PaperReconcileFaultsActive
+        expr: max(tier0_paper_farm_reconcile_faults) > 0 or max(tier0_paper_farm_reconcile_faults_total) > 0
+        for: 2m
+        labels:
+          severity: warning
+          category: risk_ops
+          lane: paper
+        annotations:
+          summary: "Tier-0 Paper Farm fill/markout reconciliation faults detected ({{ $value }})"
+          description: "At least one Paper Farm lane recorded reconcile_faults > 0; anti-false-green guard set paper_live_deployed=false."
+
+      - alert: Tier0PaperActivityCursorStalled
+        expr: max(tier0_paper_farm_activity_cursor_lag_seconds) > 600 or max(tier0_paper_farm_activity_cursor_max_lag_seconds) > 600
+        for: 5m
+        labels:
+          severity: critical
+          category: risk_ops
+          lane: paper
+        annotations:
+          summary: "Tier-0 Paper Farm paper_activity_cursor stalled ({{ $value }}s lag)"
+          description: "At least one Paper Farm lane activity cursor has not advanced for >600s; inspect runner.py reconcile_fills and causal-quote deferral logs."
+
+      - alert: Tier0PaperLiquidTcaFillCountStale
+        expr: absent(tier0_paper_farm_combined_tca_liquid_ge10_fills_count)
+        for: 10m
+        labels:
+          severity: warning
+          category: risk_ops
+          lane: paper
+        annotations:
+          summary: "Tier-0 Paper Farm liquid (>=$10) TCA fill count gauge absent"
+          description: "tier0_paper_farm_combined_tca_liquid_ge10_fills_count is missing for >10m; observability freshness cannot be verified."
+
+      - alert: Tier0PaperRollingProfitFactorDegraded
+        expr: max(tier0_paper_farm_rolling_profit_factor) > 0 and max(tier0_paper_farm_rolling_profit_factor) < 0.8
+        for: 30m
+        labels:
+          severity: warning
+          category: risk_ops
+          lane: paper
+        annotations:
+          summary: "Tier-0 Paper Farm rolling FIFO profit factor degraded below 0.80 ({{ $value }})"
+          description: "Rolling PAPER profit factor dropped below 0.80 for >30m; inspect FIFO attribution, churn cooldowns, and execution TCA."
+
   - name: tier0_sota_momentum_and_trailing_alerts
     interval: 30s
     rules:

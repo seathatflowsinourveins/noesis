@@ -6857,14 +6857,21 @@ def test_supervisor_r8_p1_4_breach_probe_recovers_unlinked_fill_after_six_histor
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 @pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+@pytest.mark.parametrize("live_rpm", [200, 1000])
+@pytest.mark.parametrize("free_exit_slots", [4, 6, 8, 10])
 def test_supervisor_r8_p1_5_unconfirmed_historical_reads_preserve_last_exit_slots(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     side: str,
     ordering: str,
+    live_rpm: int,
+    free_exit_slots: int,
 ) -> None:
-    # R8 P1-5: starting with 94 of 100 exit-reserve slots already spent (only 6 slots left),
-    # replaying 8 distinct historical 1-share stop fills must spend 0 of the final 6 slots so a
-    # subsequent tracked stop fill and breach still cancels the scale-out limit and flattens ±50.
+    # R8 P1-5 / Sentinel P1-2R: with only 4/6/8/10 exit-reserve slots left at either 200 or 1000
+    # RPM, replaying 8 distinct historical 1-share stop fills must preserve the scaled headroom
+    # floor (>= 4 final slots at 200 RPM, 10/6 at 1000 RPM) so a subsequent tracked stop fill and
+    # breach still cancels the scale-out limit and flattens ±50 with 0 unflattened shares.
+    monkeypatch.setenv("TIER0_ALPACA_LIVE_RPM", str(live_rpm))
     sign = 1 if side == "LONG" else -1
 
     def px(raw: str) -> Decimal:
@@ -6893,8 +6900,13 @@ def test_supervisor_r8_p1_5_unconfirmed_historical_reads_preserve_last_exit_slot
         lane = guard.lane
         assert str(guard.child.id) == str(real_stop.id)
         _spend_to_the_exit_reserve(lane)
-        for _ in range(94):
+        spend_count = lane.rate_budget.exit_reserve_rpm - free_exit_slots
+        assert spend_count >= 0
+        for _ in range(spend_count):
             assert lane.rate_budget.try_consume(time.time(), is_exit=True)
+        out["fallback_floor"] = execution._scaled_exit_headroom_slots(
+            lane.rate_budget, execution._SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS
+        )
         used_before_hist = len(lane.rate_budget._timestamps)
         sim.reset_call_log()
 
@@ -6933,7 +6945,15 @@ def test_supervisor_r8_p1_5_unconfirmed_historical_reads_preserve_last_exit_slot
         trade_updates=True,
         script={1: drive},
     )
-    assert out["hist_slots"] == 0
+    max_allowed_hist = min(
+        execution._FALLBACK_FILL_MAX_UNRESOLVED_READS_PER_GUARD,
+        max(0, free_exit_slots - out["fallback_floor"]),
+    )
+    assert out["fallback_floor"] >= 4
+    assert out["hist_slots"] <= max_allowed_hist
+    assert free_exit_slots - out["hist_slots"] >= 4
+    if free_exit_slots <= out["fallback_floor"]:
+        assert out["hist_slots"] == 0
     assert out["triggered"] is True
     assert out["limit_end"] == "canceled"
     assert out["pos_end"] == 0 and out["exits"] == [Decimal("50")]
@@ -7633,15 +7653,23 @@ def test_supervisor_r9_p1_5_two_breach_http_500s_do_not_exhaust_breach_probe(
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 @pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+@pytest.mark.parametrize("live_rpm", [200, 1000])
+@pytest.mark.parametrize("free_exit_slots", [4, 6, 8, 10])
 def test_supervisor_r9_p1_6_historical_fills_at_breach_preserve_final_exit_slots(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     side: str,
     ordering: str,
+    live_rpm: int,
+    free_exit_slots: int,
 ) -> None:
-    # R9 P1-6: starting with 6/100 exit-reserve slots remaining, delivering 8 distinct historical
-    # 1-share fills at 100 followed by 8 MORE distinct historical fills AT breached price 94/106
-    # while the tracked 50-share stop still works must consume 0 of the final 6 slots, leaving
-    # full capacity for the subsequent real tracked stop fill to cancel the limit and flatten ±50.
+    # R9 P1-6 / Sentinel P1-2R: starting with 4/6/8/10 exit-reserve slots remaining at 200 or 1000
+    # RPM, delivering 8 distinct historical 1-share fills at 100 followed by 8 MORE distinct
+    # historical fills AT breached price 94/106 while the tracked 50-share stop still works must
+    # preserve the scaled breach headroom floor (>= 4 final slots at 200 RPM, 6 at 1000 RPM),
+    # leaving full capacity for the subsequent real tracked stop fill to cancel the limit and
+    # flatten ±50 with 0 unflattened shares.
+    monkeypatch.setenv("TIER0_ALPACA_LIVE_RPM", str(live_rpm))
     sign = 1 if side == "LONG" else -1
 
     def px(raw: str) -> Decimal:
@@ -7670,8 +7698,13 @@ def test_supervisor_r9_p1_6_historical_fills_at_breach_preserve_final_exit_slots
         lane = guard.lane
         assert str(guard.child.id) == str(real_stop.id)
         _spend_to_the_exit_reserve(lane)
-        for _ in range(94):
+        spend_count = lane.rate_budget.exit_reserve_rpm - free_exit_slots
+        assert spend_count >= 0
+        for _ in range(spend_count):
             assert lane.rate_budget.try_consume(time.time(), is_exit=True)
+        out["breach_floor"] = execution._scaled_exit_headroom_slots(
+            lane.rate_budget, execution._BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS
+        )
         used_before_hist = len(lane.rate_budget._timestamps)
         sim.reset_call_log()
 
@@ -7718,7 +7751,11 @@ def test_supervisor_r9_p1_6_historical_fills_at_breach_preserve_final_exit_slots
         trade_updates=True,
         script={1: drive},
     )
-    assert out["hist_slots_spent"] == 0
+    assert out["breach_floor"] >= 4
+    assert out["hist_slots_spent"] <= max(0, free_exit_slots - out["breach_floor"])
+    assert free_exit_slots - out["hist_slots_spent"] >= 4
+    if free_exit_slots <= out["breach_floor"]:
+        assert out["hist_slots_spent"] == 0
     assert out["triggered"] is True
     assert out["limit_end"] == "canceled"
     assert out["pos_end"] == 0 and out["exits"] == [Decimal("50")]
@@ -9116,15 +9153,19 @@ def test_supervisor_r11_f4_stale_complete_book_never_retires_unresolved_position
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 @pytest.mark.parametrize("ordering", ["event_first", "print_first"])
+@pytest.mark.parametrize("live_rpm", [200, 1000])
 def test_supervisor_r11_f5_ninth_genuine_replacement_pair_reconciles_while_preserving_floor(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     side: str,
     ordering: str,
+    live_rpm: int,
 ) -> None:
     # R11 F5: after clear cap, probe EIGHT distinct historical replacement fills while A genuinely
     # works (attempts == 8, budget still ample), then replace A->B->C, fill C, withhold A->B, and
     # deliver the NINTH genuine (C, B) pair. The ninth pair must replenish a paced reconciliation
-    # opportunity, cancel the limit, and flatten 50 cleanly.
+    # opportunity, cancel the limit, and flatten 50 cleanly at both 200 and 1000 RPM.
+    monkeypatch.setenv("TIER0_ALPACA_LIVE_RPM", str(live_rpm))
     sign = 1 if side == "LONG" else -1
 
     def px(raw: str) -> Decimal:
