@@ -1474,7 +1474,7 @@ def prewall_backtest_suite_run(config: PrewallBacktestSetupConfig) -> dict[str, 
 
     from scripts.run_sim_backtest_tearsheet_suite import run_sim_backtest_tearsheet_suite
 
-    mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+    mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:15000")
     tearsheet_dir = manifests_dir / "tearsheets"
     suite_rep = run_sim_backtest_tearsheet_suite(
         data_root=data_root,
@@ -1608,7 +1608,7 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
         and measured_risk_sha == EXPECTED_RISK_SHA256
     )
 
-    mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+    mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:15000")
     offline = os.environ.get("TIER0_DAGSTER_OFFLINE", "0").strip() == "1"
     now_utc = datetime.now(UTC)
     generated_at_ns = int(now_utc.timestamp() * 1_000_000_000)
@@ -1731,7 +1731,7 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
             "quantconnect_lean": {
                 "report_present": qc_report_path.is_file(),
                 "report_bytes": qc_report_path.stat().st_size if qc_report_path.is_file() else 0,
-                "report_url": "http://127.0.0.1:8793/tearsheets/qc_lean_prewall_report.html",
+                "report_url": "http://127.0.0.1:18793/tearsheets/qc_lean_prewall_report.html",
                 "summary": qc_summary,
             },
             "tradingview_official_v4": {
@@ -1742,13 +1742,13 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
                 "mlflow": tv_v4.get("mlflow"),
             },
             "upstream_control_planes": {
-                "dagster_launchpad": "http://127.0.0.1:3000/locations/tier0_sota.definitions/jobs/prewall_backtest_launchpad_job/playground",
-                "mlflow_experiments": "http://127.0.0.1:5000/#/experiments/17",
-                "mlflow_tv_backtests": "http://127.0.0.1:5000/#/experiments/16",
-                "optuna_dashboard": "http://127.0.0.1:8080/dashboard",
-                "caddy_tearsheets": "http://127.0.0.1:8793/tearsheets/",
-                "grafana": "http://127.0.0.1:3001/d/tier0-sim-backtest-control-center",
-                "finos_workspace": "http://localhost:1420/",
+                "dagster_launchpad": "http://127.0.0.1:13000/locations/tier0_sota.definitions/jobs/prewall_backtest_launchpad_job/playground",
+                "mlflow_experiments": "http://127.0.0.1:15000/#/experiments/17",
+                "mlflow_tv_backtests": "http://127.0.0.1:15000/#/experiments/16",
+                "optuna_dashboard": "http://127.0.0.1:18080/dashboard",
+                "caddy_tearsheets": "http://127.0.0.1:18793/tearsheets/",
+                "grafana": "http://127.0.0.1:13001/d/tier0-sim-backtest-control-center",
+                "finos_workspace": "http://localhost:11420/",
             },
         }
     )
@@ -1840,7 +1840,7 @@ def persymbol_performance_manifest() -> dict[str, object]:
     out_manifest = manifests_dir / "persymbol_e2e_2020_2026_manifest.json"
     doc = build_persymbol_e2e_manifest(data_root=data_root, manifest_path=out_manifest)
 
-    mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+    mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:15000")
     mlflow_logged = False
     mlflow_run_id: str | None = None
     mlflow_error: str | None = None

@@ -45,6 +45,10 @@ from scripts import run_h117_prewall_study as opening  # noqa: E402
 from scripts import run_h119_prewall_study as h119  # noqa: E402
 from scripts import run_h122_prewall_study as h122  # noqa: E402
 from scripts import run_h123_upstream_tv_parity_study as h123  # noqa: E402
+from scripts.resolve_tailnet_host import (  # noqa: E402
+    resolve_mlflow_tracking_uri,
+    resolve_xerj_url,
+)
 from scripts.run_h118_prewall_study import positive_paths  # noqa: E402
 
 from tier0_sota import discovery as disc  # noqa: E402
@@ -66,6 +70,8 @@ DOSSIER = DOSSIER_DIR / "h124_h126_positive_skew_dossier.json"
 LEDGER = opening.LEDGER
 STAGE = MAN / "h124_h126_host_upload"
 SHEETS = MAN / "tearsheets/h124_h126"
+DEFAULT_MLFLOW_URI = resolve_mlflow_tracking_uri()
+DEFAULT_XERJ_URL = resolve_xerj_url()
 STOP_K = 1.5  # H123 replay binds NATR multiplier 1.5, so tape NATR = stop_pct / 1.5
 STOP_FLOOR = 0.01
 RULE_612_CAP = 0.02
@@ -783,9 +789,9 @@ def _push_xerj_lesson(xerj_url: str, dossier: dict[str, Any], dossier_sha: str) 
 def upload_host(
     *,
     optuna_db_path: Path | None = None,
-    mlflow_tracking_uri: str = "http://127.0.0.1:5000",
+    mlflow_tracking_uri: str | None = None,
     experiment_id: str = "17",
-    xerj_url: str = "http://127.0.0.1:9200",
+    xerj_url: str | None = None,
 ) -> dict[str, Any]:
     """Idempotently record sealed Optuna trials, the MLflow Exp 17 run, and the XERJ lesson."""
     import optuna
@@ -839,7 +845,9 @@ def upload_host(
                             value=d["arms"][r][b]["1x"]["mean_daily_net_usd"], user_attrs=attrs
                         )
                     )
-        client = MlflowClient(tracking_uri=mlflow_tracking_uri)
+        resolved_mlflow_uri = resolve_mlflow_tracking_uri(explicit=mlflow_tracking_uri)
+        resolved_xerj_url = resolve_xerj_url(explicit=xerj_url)
+        client = MlflowClient(tracking_uri=resolved_mlflow_uri)
         if client.get_experiment(experiment_id).lifecycle_stage != "active":
             raise ValueError(f"MLflow experiment {experiment_id} unavailable")
         hits = client.search_runs(
@@ -882,7 +890,7 @@ def upload_host(
             "mlflow_experiment_id": experiment_id,
             "mlflow_run_id": rid,
             "dossier_sha256": digest,
-            "xerj": _push_xerj_lesson(xerj_url, d, digest),
+            "xerj": _push_xerj_lesson(resolved_xerj_url, d, digest),
         }
 
 

@@ -55,6 +55,10 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 from scripts import run_h117_prewall_study as opening  # noqa: E402
 from scripts import run_h119_prewall_study as h119  # noqa: E402
 from scripts import run_h120_prewall_study as h120  # noqa: E402
+from scripts.resolve_tailnet_host import (  # noqa: E402
+    resolve_mlflow_tracking_uri,
+    resolve_xerj_url,
+)
 from scripts.run_h118_prewall_study import positive_paths  # noqa: E402
 
 from tier0_sota import discovery as disc  # noqa: E402
@@ -73,6 +77,8 @@ DATA = opening.DATA
 MAN = opening.MAN
 PREREG = MAN / "prewall_h121_prereg.json"
 DOSSIER = MAN / "h121_prewall_dossier.json"
+DEFAULT_MLFLOW_URI = resolve_mlflow_tracking_uri()
+DEFAULT_XERJ_URL = resolve_xerj_url()
 LEDGER = opening.LEDGER
 STAGE = MAN / "h121_host_upload"
 SHEETS = MAN / "tearsheets/h121"
@@ -1598,9 +1604,9 @@ def _push_xerj_h121_lesson(
 def upload_host(
     *,
     optuna_db_path: Path | None = None,
-    mlflow_tracking_uri: str = "http://127.0.0.1:5000",
+    mlflow_tracking_uri: str | None = None,
     experiment_id: str = "17",
-    xerj_url: str = "http://127.0.0.1:9200",
+    xerj_url: str | None = None,
 ) -> dict[str, Any]:
     """Idempotently record sealed H121 Optuna trials, MLflow Exp 17 run, and XERJ lesson."""
     import optuna
@@ -1662,7 +1668,9 @@ def upload_host(
                 if not existing:
                     study.add_trial(optuna.trial.create_trial(value=value, user_attrs=attrs))
 
-        client = MlflowClient(tracking_uri=mlflow_tracking_uri)
+        resolved_mlflow_uri = resolve_mlflow_tracking_uri(explicit=mlflow_tracking_uri)
+        resolved_xerj_url = resolve_xerj_url(explicit=xerj_url)
+        client = MlflowClient(tracking_uri=resolved_mlflow_uri)
         if client.get_experiment(experiment_id).lifecycle_stage != "active":
             raise ValueError(f"MLflow experiment {experiment_id} unavailable")
         hits = client.search_runs([experiment_id], filter_string=f"tags.h121_digest = '{digest}'")
@@ -1701,7 +1709,7 @@ def upload_host(
             client.set_terminated(rid)
             client.set_tag(rid, "h121_complete", digest)
 
-        xerj_res = _push_xerj_h121_lesson(xerj_url, d, digest)
+        xerj_res = _push_xerj_h121_lesson(resolved_xerj_url, d, digest)
         return {
             "optuna_study_id": study._study_id,
             "optuna_study_name": HID,

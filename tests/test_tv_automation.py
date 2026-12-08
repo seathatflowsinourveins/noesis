@@ -475,8 +475,8 @@ def test_tv_console_ps1_parses_cleanly_with_zero_cdp() -> None:
     assert "select_pooled_trailing_schedule" in src
     assert "get_session_protection_profile" in src
     assert "570 <= hm < 960" not in src
-    assert "http://localhost:1420/" in src
-    assert "http://127.0.0.1:1420/" not in src
+    assert "http://localhost:11420/" in src
+    assert "http://127.0.0.1:11420/" not in src
     assert "verify both receipts before import" in src
     assert "function tv-land" in src
     assert "1. Pine Editor Ctrl+V -> Save" in src
@@ -1844,8 +1844,8 @@ def test_tv_console_sh_syntax_shellcheck_and_ps1_extensions() -> None:
     sh_src = sh_path.read_text(encoding="utf-8")
     assert "9223" not in sh_src
     assert "semi_auto_confirmed=false" in sh_src
-    assert "http://localhost:1420/" in sh_src
-    assert "http://127.0.0.1:1420/" not in sh_src
+    assert "http://localhost:11420/" in sh_src
+    assert "http://127.0.0.1:11420/" not in sh_src
     for sh_tok in (
         "_tier0_read_clipboard()",
         "tv_ingest_clip()",
@@ -3250,7 +3250,7 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     cards_md = (out_dir / "TV_ORDER_PRESET_CARDS.md").read_text(encoding="utf-8")
     tickets_md = (out_dir / "LIVE_HALF_AUTO_ORDER_TICKETS.md").read_text(encoding="utf-8")
     assert "85.0%" in quick_md and "4/4 PASS" in quick_md
-    assert "http://127.0.0.1:6900/widgets.json" in quick_md
+    assert "http://127.0.0.1:16900/widgets.json" in quick_md
     assert "Dagster Asset Lineage" in quick_md
     assert "starred_frontier_landscape_manifest.json" in quick_md
     assert "l15_supply_chain_and_formal_audit.json" in quick_md
@@ -3712,8 +3712,8 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     assert receipt["live_execution_enabled"] is False
     assert receipt["quota_deferred"] is True
     assert receipt["primary_signout_proof_cockpit"] == {
-        "finos_workspace": "http://127.0.0.1:1420",
-        "openbb_backend": "http://127.0.0.1:6900",
+        "finos_workspace": "http://127.0.0.1:11420",
+        "openbb_backend": "http://127.0.0.1:16900",
         "chart_engine": "tradingview/lightweight-charts@5",
         "tv_role": "secondary_overlay_and_screener_alerts",
     }
