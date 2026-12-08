@@ -21,7 +21,7 @@ def test_dagster_definitions_schedule_and_risk_attestation() -> None:
     assert "compounding_reflection_job" in jobs_by_name
     assert "frontier_and_parity_job" in jobs_by_name
     assert "prewall_backtest_launchpad_job" in jobs_by_name
-    assert daily_compounding_reflection_schedule.default_status == DefaultScheduleStatus.STOPPED
+    assert daily_compounding_reflection_schedule.default_status == DefaultScheduleStatus.RUNNING
     assert daily_compounding_reflection_schedule.cron_schedule == "0 21 * * 1-5"
     assert daily_compounding_reflection_schedule.execution_timezone == "America/New_York"
     assert daily_frontier_and_parity_schedule.default_status == DefaultScheduleStatus.STOPPED
@@ -988,8 +988,9 @@ def test_paper_farm_performance_snapshot_sentinel590_companion_controls(
 def test_item678_dagster_schedules_stopped_offline_default_and_reflection_fit_pit_cutoff(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Item 678: BOTH schedules default STOPPED, reflection defaults offline outside
-    18:00-20:30 ET, and reflection rejects post-2026-10-01 sealed holdout inputs fail-closed."""
+    """Item 678 / Item 712: reflection schedule defaults RUNNING (FIT <= 2026-10-01, offline
+    default outside 18:00-20:30 ET, LIVE_EXECUTION_ENABLED=false guard), frontier schedule stays
+    STOPPED, and reflection rejects post-2026-10-01 sealed holdout inputs fail-closed."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
@@ -1004,8 +1005,9 @@ def test_item678_dagster_schedules_stopped_offline_default_and_reflection_fit_pi
     from tier0_sota.definitions import compounding_self_reflection_snapshot
     from tier0_sota.discovery import BAR_DURATION_NS, FIT_END_ISO, PreWallViolationError
 
-    # 1. Both Dagster schedules default STOPPED and reflection cron sits outside 18:00-20:30 ET.
-    assert daily_compounding_reflection_schedule.default_status == DefaultScheduleStatus.STOPPED
+    # 1. Reflection schedule defaults RUNNING (offline/FIT-only), frontier stays STOPPED,
+    #    and reflection cron sits outside 18:00-20:30 ET live trading exclusion window.
+    assert daily_compounding_reflection_schedule.default_status == DefaultScheduleStatus.RUNNING
     assert daily_frontier_and_parity_schedule.default_status == DefaultScheduleStatus.STOPPED
     minute_s, hour_s, *_ = str(daily_compounding_reflection_schedule.cron_schedule).split()
     cron_minutes = int(hour_s) * 60 + int(minute_s)
@@ -1014,10 +1016,15 @@ def test_item678_dagster_schedules_stopped_offline_default_and_reflection_fit_pi
         "falls inside 18:00-20:30 ET live trading exclusion window"
     )
 
-    # 2. compounding_self_reflection_snapshot defaults to offline when env is unset.
+    # 2. compounding_self_reflection_snapshot refuses LIVE_EXECUTION_ENABLED != false fail-closed
+    #    and defaults to offline when env is unset.
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
     monkeypatch.setenv("TIER0_DAGSTER_ACTIVE_REFLECT", "1")
     monkeypatch.delenv("TIER0_DAGSTER_OFFLINE", raising=False)
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "true")
+    with pytest.raises(PermissionError, match="LIVE_EXECUTION_ENABLED"):
+        compounding_self_reflection_snapshot()
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
     captured_kwargs: dict[str, object] = {}
 
     def _fake_reflection(**kwargs: object) -> dict[str, object]:
