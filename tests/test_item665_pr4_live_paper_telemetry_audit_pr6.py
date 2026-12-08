@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import time
@@ -20,7 +21,15 @@ from alpaca.trading.client import TradingClient
 from requests.adapters import HTTPAdapter
 
 from tier0_sota import risk
-from tier0_sota.live import compounding_feedback, execution, merit, paper_farm, performance, runner
+from tier0_sota.live import (
+    compounding_feedback,
+    execution,
+    merit,
+    paper_farm,
+    performance,
+    runner,
+    scanner,
+)
 from tier0_sota.live.scanner import AlgoTraderPlusBudgeter, ObserverCycle
 from tier0_sota.provenance import (
     CANONICAL_COST_SCHEDULES_V2,
@@ -2518,3 +2527,402 @@ def test_sentinel_r1_p2_1_nested_lookup_budget_and_nit2_strict_transport_filter(
             )
         assert cycle.status["account_refresh"] == "unavailable"
         assert fail_lane.counters.get("reconcile_faults", 0) == 0
+
+
+def _make_acct_stub(acct_id: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=acct_id,
+        equity="100000.00",
+        last_equity="100000.00",
+        buying_power="200000.00",
+        regt_buying_power="200000.00",
+        daytrading_buying_power="200000.00",
+        effective_buying_power="200000.00",
+        non_marginable_buying_power="100000.00",
+        initial_margin="0.00",
+        maintenance_margin="0.00",
+        multiplier="2",
+        account_blocked=False,
+        trading_blocked=False,
+        transfers_blocked=False,
+        trade_suspended_by_user=False,
+        status="ACTIVE",
+    )
+
+
+@pytest.mark.parametrize("use_exec_manifest", [False, True])
+def test_item665_bug3_pa1_wrapped_reconcile_failure_isolated_and_scanner_runs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    use_exec_manifest: bool,
+) -> None:
+    """Item 665 Bug #3 (A): PA1 wrapped reconcile failure clears latch so PA2/PA3 & scan succeed."""
+    now = datetime(2026, 12, 8, 18, 0, 0, tzinfo=UTC)
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    brokers: dict[str, Any] = {}
+    for idx, acct in enumerate(paper_farm.ALPACA_LANE_PROFILES, start=1):
+        client = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+        cycle.mount(client)
+        stub = _make_acct_stub(f"acct-bug3-{idx}")
+        monkeypatch.setattr(client, "get_account", lambda _s=stub: _s)
+        monkeypatch.setattr(client, "get_all_positions", lambda: [])
+        monkeypatch.setattr(client, "get_orders", lambda *_a, **_k: [])
+        brokers[acct] = client
+
+    farm = paper_farm.PaperFarmCoordinator(manifest_dir=tmp_path, alpaca_clients=brokers)
+    if use_exec_manifest:
+        (tmp_path / "paper_farm_execution_status.json").write_text(
+            json.dumps(
+                {
+                    "status": "SUPERVISING",
+                    "generated_at_utc": (now - timedelta(seconds=5)).isoformat(),
+                    "active_positions": [],
+                    "account_equity_snapshots": {
+                        acct: {
+                            "equity": "100000.00",
+                            "last_equity": "100000.00",
+                            "synced_at_utc": (now - timedelta(seconds=5)).isoformat(),
+                            "source": "execution_supervisor_broker_refresh",
+                        }
+                        for acct in paper_farm.ALPACA_LANE_PROFILES
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    seen_lanes: list[tuple[str, Any]] = []
+
+    def _pa1_wrapped_failure(lane: Any, _data: Any, **_kwargs: Any) -> int:
+        seen_lanes.append((lane.account, cycle.failure))
+        if lane.account == "ALPACA_PA1":
+            # Simulate ObserverCycle._check_response latching an inner HTTPError/Timeout while
+            # alpaca-py raises a wrapped APIError (distinct exception object from cycle.failure).
+            inner_http_err = _make_http_error(503)
+            cycle.failure = inner_http_err
+            raise APIError('{"message":"service unavailable"}', http_error=inner_http_err)
+        # Subsequent lanes must see an unpoisoned ObserverCycle.
+        assert cycle.remaining() > 0
+        return 0
+
+    monkeypatch.setattr(runner, "reconcile_fills", _pa1_wrapped_failure)
+    monkeypatch.setattr(runner, "refresh_markouts", lambda *_a, **_k: 0)
+    monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
+
+    inv = cycle.call(
+        "account_refresh",
+        runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+        lambda: runner.refresh_accounts(
+            farm,
+            now,
+            "RTH",
+            publish=True,
+            data_client=SimpleNamespace(),
+            record_fuse=False,
+            prefer_execution_status=use_exec_manifest,
+            reconcile_timeout_secs=runner._ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS,
+        ),
+    )
+    assert set(inv) == set(paper_farm.ALPACA_LANE_PROFILES)
+    assert cycle.status["account_refresh"] == "ok"
+    assert cycle.failure is None
+    assert [acct for acct, _ in seen_lanes] == list(paper_farm.ALPACA_LANE_PROFILES)
+    assert all(prior is None for _, prior in seen_lanes)
+
+    pa1_status = json.loads(farm.lanes["ALPACA_PA1"].status_path.read_text(encoding="utf-8"))
+    assert pa1_status["reconcile_status"] == "FAILING"
+    assert pa1_status["reconcile_faults"] == 1
+    for ok_acct in ("ALPACA_PA2", "ALPACA_PA3"):
+        lane_status = json.loads(farm.lanes[ok_acct].status_path.read_text(encoding="utf-8"))
+        assert lane_status["reconcile_status"] == "OK"
+        assert lane_status["reconcile_faults"] == 0
+
+    # Verify scanner.scan() runs cleanly right after account_refresh on the same ObserverCycle.
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    sc = scanner.ExtremeMoverScanner(
+        observer=cycle, pin_symbols=("NVDA",), enable_sec_pit_catalysts=False
+    )
+    raw = {"NVDA": {"price": 120.0, "move": 6.0, "volume": 5e6, "trade_count": 500, "tags": []}}
+    monkeypatch.setattr(scanner.ExtremeMoverScanner, "_discover_raw", lambda *_a, **_k: raw)
+    monkeypatch.setattr(
+        scanner.ExtremeMoverScanner,
+        "_sweep_full_market_movers",
+        lambda *_a, **_k: (
+            [],
+            [],
+            {"universe_scanned": 1},
+            {
+                "NVDA": {
+                    "symbol": "NVDA",
+                    "last_price": 120.0,
+                    "dollar_vol": 600_000_000.0,
+                    "spread_bps": 2.0,
+                    "daily_change_pct": 6.0,
+                }
+            },
+        ),
+    )
+    bar_start = datetime.now(UTC) - timedelta(minutes=30)
+    nvda_bars = [
+        SimpleNamespace(
+            timestamp=bar_start + timedelta(minutes=k),
+            open=round(115.0 + 0.15 * k, 2),
+            high=round(115.2 + 0.15 * k, 2),
+            low=round(114.8 + 0.15 * k, 2),
+            close=round(115.1 + 0.15 * k, 2),
+            volume=100_000.0,
+        )
+        for k in range(30)
+    ]
+    monkeypatch.setattr(
+        scanner.ExtremeMoverScanner, "_enrich_sip", lambda *_a, **_k: ({"NVDA": nvda_bars}, {})
+    )
+    monkeypatch.setattr(scanner.eng, "classify_us_equity_session_et", lambda *_a, **_k: "RTH")
+    movers_path = tmp_path / "live_whole_market_movers_manifest.json"
+    scan_doc = sc.scan(top_k=5, output_path=movers_path)
+    assert movers_path.is_file()
+    assert scan_doc["observer"]["stage_status"]["account_refresh"] == "ok"
+    assert scan_doc["observer"]["stage_status"]["sip"] == "ok"
+    assert cycle.failure is None
+
+
+def test_item665_bug3_genuine_account_fetch_observer_failure_stays_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Item 665 Bug #3 (B): genuine pre-reconcile or account-fetch observer failures fail closed."""
+    now = datetime(2026, 12, 8, 18, 5, 0, tzinfo=UTC)
+
+    # Case 1: Genuine failure latched during account/position refresh BEFORE best-effort reconcile
+    # MUST NOT be cleared even when best-effort reconcile catches a deferrable error.
+    cycle_pre = ObserverCycle(now, time.monotonic(), [])
+    client_pre = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+    cycle_pre.mount(client_pre)
+    genuine_err = requests.exceptions.ReadTimeout("account fetch transport failure")
+    stub_pre = _make_acct_stub("acct-bug3-genuine-pre")
+
+    def _get_account_latches_genuine() -> SimpleNamespace:
+        cycle_pre.failure = genuine_err
+        return stub_pre
+
+    monkeypatch.setattr(client_pre, "get_account", _get_account_latches_genuine)
+    monkeypatch.setattr(client_pre, "get_all_positions", lambda: [])
+    monkeypatch.setattr(client_pre, "get_orders", lambda *_a, **_k: [])
+
+    lane_pre = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=client_pre,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path / "pre",
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    farm_pre = paper_farm.PaperFarmCoordinator(
+        manifest_dir=tmp_path / "pre", alpaca_clients={"ALPACA_PA1": client_pre}
+    )
+    farm_pre.lanes = {"ALPACA_PA1": lane_pre}
+    farm_pre.required_accounts = ("ALPACA_PA1",)
+    farm_pre.symbol_lock = lane_pre.symbol_lock
+
+    def _reconcile_hits_latched(*_args: Any, **_kwargs: Any) -> int:
+        cycle_pre.remaining()
+        return 0
+
+    monkeypatch.setattr(runner, "reconcile_fills", _reconcile_hits_latched)
+    monkeypatch.setattr(runner, "refresh_markouts", lambda *_a, **_k: 0)
+    monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
+
+    with pytest.raises(requests.exceptions.ReadTimeout, match="account fetch transport failure"):
+        cycle_pre.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm_pre,
+                now,
+                "RTH",
+                publish=True,
+                data_client=SimpleNamespace(),
+                record_fuse=False,
+                reconcile_timeout_secs=runner._ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS,
+            ),
+        )
+    assert cycle_pre.status["account_refresh"] == "timeout"
+
+    # Case 2: Direct account/position fetch failure propagates fail-closed immediately.
+    cycle_direct = ObserverCycle(now, time.monotonic(), [])
+    client_direct = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+    cycle_direct.mount(client_direct)
+    pos_err = requests.exceptions.ConnectionError("positions endpoint unavailable")
+
+    def _positions_fail() -> list[Any]:
+        cycle_direct.failure = pos_err
+        raise pos_err
+
+    monkeypatch.setattr(client_direct, "get_account", lambda: _make_acct_stub("acct-bug3-direct"))
+    monkeypatch.setattr(client_direct, "get_all_positions", _positions_fail)
+    monkeypatch.setattr(client_direct, "get_orders", lambda *_a, **_k: [])
+
+    lane_direct = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=client_direct,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path / "direct",
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    farm_direct = paper_farm.PaperFarmCoordinator(
+        manifest_dir=tmp_path / "direct", alpaca_clients={"ALPACA_PA1": client_direct}
+    )
+    farm_direct.lanes = {"ALPACA_PA1": lane_direct}
+    farm_direct.required_accounts = ("ALPACA_PA1",)
+    farm_direct.symbol_lock = lane_direct.symbol_lock
+
+    with pytest.raises(requests.exceptions.ConnectionError, match="positions endpoint unavailable"):
+        cycle_direct.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm_direct,
+                now,
+                "RTH",
+                publish=True,
+                data_client=SimpleNamespace(),
+                record_fuse=False,
+                reconcile_timeout_secs=runner._ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS,
+            ),
+        )
+    assert cycle_direct.status["account_refresh"] == "unavailable"
+
+
+def test_item665_bug3_account_refresh_stage_budget_and_outer_deadline_headroom(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Item 665 Bug #3 (C): stage budget is 12.0s and reconcile deadline preserves 2.0s headroom."""
+    assert float(runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS) == pytest.approx(12.0)
+    assert (
+        runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS
+        > runner._ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS + runner._OBSERVER_RECONCILE_HEADROOM_SECS
+    )
+
+    # 1. Verify run_cycle passes 12.0s to ObserverCycle.call("account_refresh", ...) and 3.5s
+    # to refresh_accounts(..., reconcile_timeout_secs=3.5).
+    recorded_calls: list[tuple[str, float]] = []
+    recorded_reconcile_timeouts: list[float | None] = []
+    real_call = ObserverCycle.call
+
+    def _spy_call(self: ObserverCycle, name: str, seconds: float, fn: Any) -> Any:
+        recorded_calls.append((name, seconds))
+        return real_call(self, name, seconds, fn)
+
+    def _spy_refresh(*_args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
+        recorded_reconcile_timeouts.append(kwargs.get("reconcile_timeout_secs"))
+        return {}
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ObserverCycle, "call", _spy_call)
+        mp.setattr(runner, "verify_paper_environment", lambda: None)
+        mp.setattr(runner, "PaperFarmCoordinator", lambda _d: SimpleNamespace(lanes={}, ibkr=None))
+        mp.setattr(runner, "ibkr_health", lambda _ibkr: False)
+        mp.setattr(runner, "refresh_accounts", _spy_refresh)
+        mp.setattr(runner, "open_bounded_duckdb", lambda *_a, **_k: contextlib.nullcontext())
+        mp.setattr(
+            scanner.ExtremeMoverScanner,
+            "from_env",
+            lambda **kw: SimpleNamespace(
+                data_client=SimpleNamespace(),
+                scan=lambda **_sk: (_ for _ in ()).throw(RuntimeError("stop-after-refresh")),
+            ),
+        )
+        with pytest.raises(RuntimeError, match="stop-after-refresh"):
+            runner.run_cycle(tmp_path / "run_cycle_probe", top_k=5, pins=())
+    assert ("account_refresh", 12.0) in recorded_calls
+    assert recorded_reconcile_timeouts == [3.5]
+
+    # 2. Verify refresh_accounts caps reconcile_deadline to leave >= 2.0s headroom before a
+    # tighter outer cycle.deadline, and clamps >= mono_now when cycle.deadline - 2.0 < mono_now.
+    now = datetime(2026, 12, 8, 18, 10, 0, tzinfo=UTC)
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    client = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+    cycle.mount(client)
+    monkeypatch.setattr(client, "get_account", lambda: _make_acct_stub("acct-bug3-headroom"))
+    monkeypatch.setattr(client, "get_all_positions", lambda: [])
+    monkeypatch.setattr(client, "get_orders", lambda *_a, **_k: [])
+
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=client,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path / "headroom",
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    farm = paper_farm.PaperFarmCoordinator(
+        manifest_dir=tmp_path / "headroom", alpaca_clients={"ALPACA_PA1": client}
+    )
+    farm.lanes = {"ALPACA_PA1": lane}
+    farm.required_accounts = ("ALPACA_PA1",)
+    farm.symbol_lock = lane.symbol_lock
+
+    seen_deadlines: list[float | None] = []
+
+    def _capture_deadline(
+        _lane: Any, _data: Any, *, max_pages: int | None = None, deadline_mono: float | None = None
+    ) -> int:
+        assert max_pages == 2
+        seen_deadlines.append(deadline_mono)
+        return 0
+
+    monkeypatch.setattr(runner, "reconcile_fills", _capture_deadline)
+    monkeypatch.setattr(runner, "refresh_markouts", lambda *_a, **_k: 0)
+    monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
+
+    # Tight outer cycle.deadline (+3.0s) caps reconcile_timeout_secs=3.5 to <= deadline - 2.0s.
+    t0 = time.monotonic()
+    cycle.deadline = t0 + 3.0
+    runner.refresh_accounts(
+        farm,
+        now,
+        "RTH",
+        publish=True,
+        data_client=SimpleNamespace(),
+        record_fuse=False,
+        reconcile_timeout_secs=3.5,
+    )
+    assert seen_deadlines[-1] is not None
+    assert seen_deadlines[-1] <= cycle.deadline - 2.0 + 1e-6
+    assert seen_deadlines[-1] >= t0
+
+    # Very tight outer cycle.deadline (+0.5s) clamps reconcile_deadline >= mono_now.
+    t1 = time.monotonic()
+    cycle.deadline = t1 + 0.5
+    runner.refresh_accounts(
+        farm,
+        now,
+        "RTH",
+        publish=True,
+        data_client=SimpleNamespace(),
+        record_fuse=False,
+        reconcile_timeout_secs=3.5,
+    )
+    assert seen_deadlines[-1] is not None
+    assert seen_deadlines[-1] >= t1
+    assert seen_deadlines[-1] <= time.monotonic()
+
+    # 3. Verify 2-positional-arg monkeypatch compatibility when reconcile_timeout_secs is None.
+    two_arg_called: list[str] = []
+
+    def _two_arg_reconcile(target_lane: Any, _data: Any) -> int:
+        two_arg_called.append(target_lane.account)
+        return 0
+
+    monkeypatch.setattr(runner, "reconcile_fills", _two_arg_reconcile)
+    runner.refresh_accounts(
+        farm,
+        now,
+        "RTH",
+        publish=True,
+        data_client=SimpleNamespace(),
+        record_fuse=False,
+    )
+    assert two_arg_called == ["ALPACA_PA1"]
