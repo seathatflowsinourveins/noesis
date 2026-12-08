@@ -404,7 +404,10 @@ services:
     environment:
       - GOMAXPROCS=1
     depends_on:
-      - loki
+      loki:
+        condition: service_started
+      mlflow:
+        condition: service_healthy
     restart: unless-stopped
 
   # Strictly unmodified loopback-only Docker distroless container (AGPL-3.0-only carveout per
