@@ -2833,6 +2833,7 @@ class IbkrNativePaperSubmitter:
         self.native_covered_shares: int = 0
         self.enforceable_managed_covered_shares: int = 0
         self.unprotected_shares_count: int = 0
+        self.over_stacked_stop_shares: int = 0
         self._pending_unprotected_shares: int = 0
         now_init_iso = datetime.now(UTC).isoformat()
         self.last_heartbeat_utc: str = now_init_iso
@@ -2857,6 +2858,9 @@ class IbkrNativePaperSubmitter:
             "late_fill_lock_collision_faults": 0,
             "late_fill_rearm_faults": 0,
             "late_fill_emergency_flattens": 0,
+            "native_stops_canceled": 0,
+            "native_stop_cancel_failures": 0,
+            "over_stacked_stop_faults": 0,
             "ibkr_error_100": 0,
             "ibkr_error_162": 0,
             "ibkr_error_201": 0,
@@ -2870,10 +2874,14 @@ class IbkrNativePaperSubmitter:
         self._event_fills_by_cid: dict[str, dict[str, float]] = {}
         self._armed_protections: dict[str, dict[str, Any]] = {}
         self._released_protections_by_cid: dict[str, dict[str, Any]] = {}
+        self._canceled_native_stop_cids: set[str] = set()
+        self._reconcile_canceled_stop_cids: set[str] | None = None
+        self._reconcile_accepted_stops: dict[str, dict[str, Any]] | None = None
         self._late_fill_faults: list[dict[str, Any]] = []
         self._last_known_positions: dict[str, int] = {}
         self._last_known_position_sides: dict[str, str] = {}
         self._last_native_stop_qty_by_sym: dict[str, int] = {}
+        self._last_over_stacked_stops_by_sym: dict[str, dict[str, Any]] = {}
         self._last_coverage_by_symbol: dict[str, dict[str, Any]] = {}
         self._ensure_tables()
         self._load_persisted_state()
@@ -2984,6 +2992,20 @@ class IbkrNativePaperSubmitter:
                     "FILLED",
                 ):
                     self._acked_cids.add(str(row[0]))
+                if (
+                    bool(row[11])
+                    and str(row[8]).upper()
+                    in (
+                        "STOP_MARKET",
+                        "STOP_LIMIT",
+                        "STOPMARKETORDER",
+                        "STOPLIMITORDER",
+                        "STP",
+                        "STP LMT",
+                    )
+                    and str(row[12]).upper() in ("CANCELED", "EXPIRED", "REJECTED", "DENIED")
+                ):
+                    self._canceled_native_stop_cids.add(str(row[0]))
             for eid, cid_raw, f_qty, tca_done in conn.execute(
                 "SELECT exec_id, client_order_id, filled_qty, COALESCE(tca_recorded, FALSE) "
                 "FROM ibkr_paper_executions"
@@ -3144,6 +3166,85 @@ class IbkrNativePaperSubmitter:
         return self.transport.submit_order(
             order, contract, account_id=self.account_id, is_exit=is_exit
         )
+
+    def broker_cancel(
+        self,
+        client_order_id: str,
+        venue_order_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Single approved IBKR paper lane choke point for all broker order cancellations."""
+        validate_ibkr_paper_endpoint(
+            host=self.host,
+            port=self.port,
+            client_id=self.client_id,
+            account_id=self.account_id,
+            paper_only=self.paper_only,
+            live_execution_enabled=self.live_execution_enabled,
+        )
+        return self.transport.cancel_order(client_order_id, venue_order_id=venue_order_id)
+
+    @staticmethod
+    def _is_native_stop_order_type(order_type: Any) -> bool:
+        return str(order_type or "").strip().upper() in {
+            "STOP_MARKET",
+            "STOP_LIMIT",
+            "STOPMARKETORDER",
+            "STOPLIMITORDER",
+            "STP",
+            "STP LMT",
+        }
+
+    def _cancel_native_stop_locked(
+        self,
+        *,
+        stop_cid: str,
+        venue_order_id: str | None,
+        ref_now: datetime,
+    ) -> tuple[bool, str | None]:
+        """Cancel a resting native protective stop idempotently; fail closed on refusal."""
+        cid_s = str(stop_cid or "").strip()
+        if not cid_s:
+            return True, None
+        if cid_s in self._canceled_native_stop_cids:
+            if self._reconcile_canceled_stop_cids is not None:
+                self._reconcile_canceled_stop_cids.add(cid_s)
+            return True, None
+        tracked = self._orders_by_cid.get(cid_s)
+        if tracked is not None and str(tracked.get("status") or "").strip().upper() in (
+            "CANCELED",
+            "EXPIRED",
+            "REJECTED",
+            "DENIED",
+        ):
+            self._canceled_native_stop_cids.add(cid_s)
+            if self._reconcile_canceled_stop_cids is not None:
+                self._reconcile_canceled_stop_cids.add(cid_s)
+            return True, None
+        vid = (
+            str(venue_order_id or "").strip()
+            or (str(tracked.get("broker_order_id") or "").strip() if tracked is not None else "")
+            or None
+        )
+        if not self.transport.is_connected() or self.reconnecting:
+            self.counters["native_stop_cancel_failures"] += 1
+            return False, "NATIVE_STOP_CANCEL_TRANSPORT_UNAVAILABLE"
+        resp = self.broker_cancel(cid_s, venue_order_id=vid)
+        st = str(resp.get("status") or "REJECTED").strip().upper()
+        canceled_ok = bool(resp.get("canceled")) or st in ("CANCELED", "PENDING_CANCEL")
+        if not canceled_ok:
+            self.counters["native_stop_cancel_failures"] += 1
+            return False, str(resp.get("reason") or f"NATIVE_STOP_CANCEL_{st or 'FAILED'}")
+        self.counters["native_stops_canceled"] += 1
+        self._canceled_native_stop_cids.add(cid_s)
+        if self._reconcile_canceled_stop_cids is not None:
+            self._reconcile_canceled_stop_cids.add(cid_s)
+        if self._reconcile_accepted_stops is not None:
+            self._reconcile_accepted_stops.pop(cid_s, None)
+        if tracked is not None:
+            tracked["status"] = "CANCELED" if st == "CANCELED" else "PENDING_CANCEL"
+            tracked["updated_at_utc"] = ref_now.isoformat()
+            self._persist_order(tracked)
+        return True, None
 
     def _has_recorded_fill_for_cid_locked(
         self,
@@ -3331,6 +3432,84 @@ class IbkrNativePaperSubmitter:
         prot_cid = _deterministic_ibkr_cid(
             sym, exit_side, contract.ibkr_session, "LATE_STOP", f"{cid}:{filled_shares}"
         )
+
+        # Cancel all prior resting native exit stops for this symbol/entry (prior LATE_STOP and
+        # original deterministic entry STOP) so cumulative resting exit-stop qty strictly equals
+        # actual filled position qty and stops never stack across incremental RTH late fills.
+        prior_stops: dict[str, str | None] = {}
+
+        def _collect_prior_stop(cand_cid: Any, cand_vid: Any = None) -> None:
+            c_str = str(cand_cid or "").strip()
+            if not c_str or c_str == prot_cid or c_str in self._canceled_native_stop_cids:
+                return
+            v_str = str(cand_vid or "").strip() or None
+            if c_str not in prior_stops or (prior_stops[c_str] is None and v_str is not None):
+                prior_stops[c_str] = v_str
+
+        armed_prior = self._armed_protections.get(sym)
+        if armed_prior is not None and armed_prior.get("synthetic_armed") is not True:
+            _collect_prior_stop(
+                armed_prior.get("client_order_id"), armed_prior.get("broker_order_id")
+            )
+        rel_prior = self._released_protections_by_cid.get(cid)
+        if rel_prior is not None and rel_prior.get("synthetic_armed") is not True:
+            _collect_prior_stop(rel_prior.get("client_order_id"), rel_prior.get("broker_order_id"))
+        _collect_prior_stop(
+            existing.get("protective_client_order_id"),
+            existing.get("protective_broker_order_id"),
+        )
+        for sess_cand in dict.fromkeys((contract.ibkr_session, params["session"])):
+            orig_stop_cid = _deterministic_ibkr_cid(sym, exit_side, sess_cand, "STOP", cid)
+            orig_tracked = self._orders_by_cid.get(orig_stop_cid)
+            _collect_prior_stop(
+                orig_stop_cid,
+                orig_tracked.get("broker_order_id") if orig_tracked is not None else None,
+            )
+        for o_cid, o_rec in self._orders_by_cid.items():
+            if (
+                o_rec.get("is_exit")
+                and str(o_rec.get("symbol") or "").strip().upper() == sym
+                and str(o_rec.get("side") or "").strip().upper() == exit_side
+                and self._is_native_stop_order_type(o_rec.get("order_type"))
+                and str(o_rec.get("status") or "").strip().upper()
+                not in ("CANCELED", "EXPIRED", "REJECTED", "DENIED", "FILLED")
+            ):
+                _collect_prior_stop(o_cid, o_rec.get("broker_order_id"))
+
+        for prior_cid, prior_vid in prior_stops.items():
+            cancel_ok, cancel_err = self._cancel_native_stop_locked(
+                stop_cid=prior_cid,
+                venue_order_id=prior_vid,
+                ref_now=ref_now,
+            )
+            if not cancel_ok:
+                self.counters["over_stacked_stop_faults"] += 1
+                return (
+                    False,
+                    f"LATE_FILL_PRIOR_STOP_CANCEL_FAILED:{prior_cid}:{cancel_err or 'REJECTED'}",
+                )
+
+        existing_target_stop = self._orders_by_cid.get(prot_cid)
+        if (
+            existing_target_stop is not None
+            and prot_cid not in self._canceled_native_stop_cids
+            and str(existing_target_stop.get("status") or "").strip().upper()
+            in ("ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "SUBMITTED")
+        ):
+            self._armed_protections[sym] = {
+                "mode": contract.protective_exit_mechanism,
+                "client_order_id": prot_cid,
+                "broker_order_id": str(existing_target_stop.get("broker_order_id") or ""),
+                "stop_price": float(stop_d),
+                "stop_limit_price": float(stop_lim_d) if stop_lim_d is not None else None,
+                "limit_collar_bps": params["limit_collar_bps"],
+                "qty": filled_shares,
+                "side": exit_side,
+                "session": contract.ibkr_session,
+                "rearmed_from_late_fill_cid": cid,
+            }
+            return True, None
+
         prot_order = build_nautilus_ibkr_order(
             symbol=sym,
             side=exit_side,
@@ -3388,6 +3567,19 @@ class IbkrNativePaperSubmitter:
         }
         self._orders_by_cid[prot_cid] = stop_rec
         self._persist_order(stop_rec)
+        if p_acked and self._reconcile_accepted_stops is not None:
+            self._reconcile_accepted_stops[prot_cid] = {
+                "client_order_id": prot_cid,
+                "venue_order_id": prot_broker_id,
+                "account_id": self.account_id,
+                "symbol": sym,
+                "side": exit_side,
+                "qty": filled_shares,
+                "leaves_qty": filled_shares,
+                "order_type": contract.protective_order_type,
+                "is_exit": True,
+                "status": p_status,
+            }
         self._armed_protections[sym] = {
             "mode": contract.protective_exit_mechanism,
             "client_order_id": prot_cid,
@@ -3817,6 +4009,12 @@ class IbkrNativePaperSubmitter:
                     self.counters["orders_rejected"] += 1
                     if existing.get("is_exit"):
                         self.counters["protective_exits_rejected"] += 1
+            if existing.get("is_exit") and self._is_native_stop_order_type(
+                existing.get("order_type")
+            ):
+                self._canceled_native_stop_cids.add(cid)
+                if self._reconcile_canceled_stop_cids is not None:
+                    self._reconcile_canceled_stop_cids.add(cid)
             if not existing.get("is_exit"):
                 sym = str(existing.get("symbol") or "").strip().upper()
                 has_fill = self._has_recorded_fill_for_cid_locked(
@@ -3831,6 +4029,24 @@ class IbkrNativePaperSubmitter:
                     dropped_prot = self._armed_protections.pop(sym, None)
                     if dropped_prot is not None:
                         self._released_protections_by_cid[cid] = dict(dropped_prot)
+                        if dropped_prot.get("synthetic_armed") is not True and dropped_prot.get(
+                            "client_order_id"
+                        ):
+                            self._cancel_native_stop_locked(
+                                stop_cid=str(dropped_prot["client_order_id"]),
+                                venue_order_id=(
+                                    str(dropped_prot.get("broker_order_id") or "") or None
+                                ),
+                                ref_now=_parse_iso_utc_or_now(now_iso),
+                            )
+                    elif existing.get("protective_client_order_id"):
+                        self._cancel_native_stop_locked(
+                            stop_cid=str(existing["protective_client_order_id"]),
+                            venue_order_id=(
+                                str(existing.get("protective_broker_order_id") or "") or None
+                            ),
+                            ref_now=_parse_iso_utc_or_now(now_iso),
+                        )
                 elif sym and has_fill and target_status in ("CANCELED", "EXPIRED"):
                     armed = self._armed_protections.get(sym)
                     filled_shares = int(cand_filled)
@@ -3993,11 +4209,22 @@ class IbkrNativePaperSubmitter:
         total_native = 0
         total_managed = 0
         total_unprotected = 0
+        total_over_stacked = 0
+        over_stacked_by_sym: dict[str, dict[str, Any]] = {}
         coverage_by_symbol: dict[str, dict[str, Any]] = {}
         for p_sym, p_qty in sorted(self._last_known_positions.items()):
             if p_qty <= 0:
                 continue
-            native_cov = min(p_qty, self._last_native_stop_qty_by_sym.get(p_sym, 0))
+            raw_native_stop_qty = self._last_native_stop_qty_by_sym.get(p_sym, 0)
+            native_cov = min(p_qty, raw_native_stop_qty)
+            over_stacked = max(0, raw_native_stop_qty - p_qty)
+            if over_stacked > 0:
+                total_over_stacked += over_stacked
+                over_stacked_by_sym[p_sym] = {
+                    "position_qty": p_qty,
+                    "native_stop_qty": raw_native_stop_qty,
+                    "over_stacked_shares": over_stacked,
+                }
             remaining = p_qty - native_cov
             managed_cov = 0
             if remaining > 0 and route_ok:
@@ -4016,13 +4243,17 @@ class IbkrNativePaperSubmitter:
             total_unprotected += unprot
             coverage_by_symbol[p_sym] = {
                 "position_qty": p_qty,
+                "native_stop_qty": raw_native_stop_qty,
                 "native_covered_shares": native_cov,
+                "over_stacked_stop_shares": over_stacked,
                 "enforceable_managed_covered_shares": managed_cov,
                 "unprotected_shares": unprot,
             }
         self.native_covered_shares = total_native
         self.enforceable_managed_covered_shares = total_managed
         self.unprotected_shares_count = total_unprotected + self._pending_unprotected_shares
+        self.over_stacked_stop_shares = total_over_stacked
+        self._last_over_stacked_stops_by_sym = over_stacked_by_sym
         self._last_coverage_by_symbol = coverage_by_symbol
 
     def _is_ready_locked(self, ref_now: datetime) -> bool:
@@ -4037,7 +4268,7 @@ class IbkrNativePaperSubmitter:
             return False
         if self._last_known_positions:
             self._recompute_coverage_locked(ref_now)
-        if self.unprotected_shares_count > 0:
+        if self.unprotected_shares_count > 0 or self.over_stacked_stop_shares > 0:
             return False
         return (
             self.enforceable_managed_covered_shares == 0
@@ -4075,6 +4306,8 @@ class IbkrNativePaperSubmitter:
             self._recompute_coverage_locked(ref_now)
         if self.unprotected_shares_count > 0:
             return "IBKR_UNPROTECTED_SHARES_HOLD"
+        if self.over_stacked_stop_shares > 0:
+            return "IBKR_OVER_STACKED_NATIVE_STOPS_HOLD"
         if self.reconnecting:
             return "IBKR_RECONNECTING"
         if not self.transport.is_connected():
@@ -4455,6 +4688,42 @@ class IbkrNativePaperSubmitter:
                         self.counters["orders_accepted"] += 1
                         self.counters["protective_exits_accepted"] += 1
                     prot_broker_id = str(p_resp.get("venue_order_id") or "")
+                    stop_rec = {
+                        "admitted": True,
+                        "routed": True,
+                        "broker_acked": p_acked,
+                        "filled": p_status in ("PARTIALLY_FILLED", "FILLED"),
+                        "account": IBKR_PAPER_ACCOUNT,
+                        "account_id": self.account_id,
+                        "client_order_id": prot_cid,
+                        "broker_order_id": prot_broker_id,
+                        "symbol": sym,
+                        "side": exit_side,
+                        "qty": qty,
+                        "session": contract.ibkr_session,
+                        "venue": contract.venue,
+                        "order_type": contract.protective_order_type,
+                        "limit_price": (
+                            float(stop_limit_price)
+                            if contract.protective_order_type == "STOP_LIMIT"
+                            and stop_limit_price is not None
+                            else None
+                        ),
+                        "stop_price": float(stop_price),
+                        "stop_limit_price": (
+                            float(stop_limit_price) if stop_limit_price is not None else None
+                        ),
+                        "limit_collar_bps": float(limit_collar_bps),
+                        "outside_rth": contract.outside_rth,
+                        "omit_outside_rth": contract.omit_outside_rth,
+                        "protective_exit_mechanism": contract.protective_exit_mechanism,
+                        "status": p_status,
+                        "is_exit": True,
+                        "created_at_utc": ref_now.isoformat(),
+                        "updated_at_utc": ref_now.isoformat(),
+                    }
+                    self._orders_by_cid[prot_cid] = stop_rec
+                    self._persist_order(stop_rec)
                     self._armed_protections[sym] = {
                         "mode": contract.protective_exit_mechanism,
                         "client_order_id": prot_cid,
@@ -4868,6 +5137,8 @@ class IbkrNativePaperSubmitter:
                 "native_covered_shares": self.native_covered_shares,
                 "enforceable_managed_covered_shares": self.enforceable_managed_covered_shares,
                 "unprotected_shares_count": self.unprotected_shares_count,
+                "over_stacked_stop_shares": self.over_stacked_stop_shares,
+                "over_stacked_stops_by_symbol": dict(self._last_over_stacked_stops_by_sym),
                 "status": status,
                 "is_exit": True,
                 "created_at_utc": ref_now.isoformat(),
@@ -5036,243 +5307,273 @@ class IbkrNativePaperSubmitter:
             ) + batch_new_exec_qty_by_cid.get(ex_cid, 0.0)
             projected_exec_qty_by_cid[ex_cid] = max(b_qty, projected)
 
-        # Reconcile tracked orders against BOTH open orders AND full order history (incl. terminal
-        # DENIED / REJECTED / CANCELED / EXPIRED / FILLED) so denied/terminal orders leave pending.
-        sync_by_cid: dict[str, Mapping[str, Any]] = {}
-        terminal_statuses = {"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"}
-        for source_seq in (open_orders, all_orders or ()):
-            for ord_row in source_seq:
-                cid = str(ord_row.get("client_order_id") or "").strip()
-                if not cid:
+        # Track native stop cancellations & newly accepted LATE_STOPs triggered during this
+        # reconcile pass so coverage computation reflects post-rearm resting stops accurately.
+        self._reconcile_canceled_stop_cids = set()
+        self._reconcile_accepted_stops = {}
+        try:
+            # Reconcile tracked orders against BOTH open orders AND full order history
+            # (incl. terminal DENIED/REJECTED/CANCELED/EXPIRED/FILLED) so terminal orders settle.
+            sync_by_cid: dict[str, Mapping[str, Any]] = {}
+            terminal_statuses = {"DENIED", "REJECTED", "CANCELED", "EXPIRED", "FILLED"}
+            for source_seq in (open_orders, all_orders or ()):
+                for ord_row in source_seq:
+                    cid = str(ord_row.get("client_order_id") or "").strip()
+                    if not cid:
+                        continue
+                    prior = sync_by_cid.get(cid)
+                    new_st = str(ord_row.get("status") or "").upper()
+                    if prior is None or (
+                        new_st in terminal_statuses
+                        and str(prior.get("status") or "").upper() not in terminal_statuses
+                    ):
+                        sync_by_cid[cid] = ord_row
+            for cid, ord_row in sync_by_cid.items():
+                existing = self._orders_by_cid.get(cid)
+                if existing is None:
                     continue
-                prior = sync_by_cid.get(cid)
-                new_st = str(ord_row.get("status") or "").upper()
-                if prior is None or (
-                    new_st in terminal_statuses
-                    and str(prior.get("status") or "").upper() not in terminal_statuses
-                ):
-                    sync_by_cid[cid] = ord_row
-        for cid, ord_row in sync_by_cid.items():
-            existing = self._orders_by_cid.get(cid)
-            if existing is None:
-                continue
-            new_status = str(ord_row.get("status") or existing["status"]).upper()
-            vid = str(ord_row.get("venue_order_id") or "").strip() or None
-            reason = str(ord_row.get("reason") or "").strip() or None
-            ord_filled_candidates = [projected_exec_qty_by_cid.get(cid, 0.0)]
-            for fkey in ("cum_filled_qty", "filled_qty"):
-                fraw = ord_row.get(fkey)
-                if fraw is not None:
-                    with contextlib.suppress(TypeError, ValueError):
-                        ord_filled_candidates.append(float(fraw))
-            ord_cum_filled = max(ord_filled_candidates) if ord_filled_candidates else 0.0
-            if self._apply_order_status_transition_locked(
-                cid,
-                new_status=new_status,
-                now_iso=now_iso,
-                venue_order_id=vid,
-                reason=reason,
-                cum_filled_qty=ord_cum_filled if ord_cum_filled > 0.0 else None,
-                fill_price=batch_exec_price_by_cid.get(cid),
-            ):
-                orders_synced += 1
-
-        # Also route execution-discovered late fills for tracked terminal orders absent from
-        # open_orders/all_orders through _apply_order_status_transition_locked BEFORE
-        # _persist_execution mutates filled_qty, preserving lock re-claim and protection re-arm.
-        for cid, exec_qty in projected_exec_qty_by_cid.items():
-            if cid in sync_by_cid or exec_qty <= 0.0:
-                continue
-            existing = self._orders_by_cid.get(cid)
-            if existing is None:
-                continue
-            prev_filled = float(existing.get("filled_qty") or 0.0)
-            prev_st = str(existing.get("status") or "").upper()
-            if (
-                prev_st in ("DENIED", "REJECTED", "CANCELED", "EXPIRED")
-                and exec_qty > (prev_filled + 1e-12)
-                and self._apply_order_status_transition_locked(
+                new_status = str(ord_row.get("status") or existing["status"]).upper()
+                vid = str(ord_row.get("venue_order_id") or "").strip() or None
+                reason = str(ord_row.get("reason") or "").strip() or None
+                ord_filled_candidates = [projected_exec_qty_by_cid.get(cid, 0.0)]
+                for fkey in ("cum_filled_qty", "filled_qty"):
+                    fraw = ord_row.get(fkey)
+                    if fraw is not None:
+                        with contextlib.suppress(TypeError, ValueError):
+                            ord_filled_candidates.append(float(fraw))
+                ord_cum_filled = max(ord_filled_candidates) if ord_filled_candidates else 0.0
+                if self._apply_order_status_transition_locked(
                     cid,
-                    new_status=prev_st,
+                    new_status=new_status,
                     now_iso=now_iso,
-                    cum_filled_qty=exec_qty,
+                    venue_order_id=vid,
+                    reason=reason,
+                    cum_filled_qty=ord_cum_filled if ord_cum_filled > 0.0 else None,
                     fill_price=batch_exec_price_by_cid.get(cid),
-                )
-            ):
-                orders_synced += 1
+                ):
+                    orders_synced += 1
 
-        # Independently idempotent journal + TCA sinks: a transient TCA error NEVER traps an
-        # execId as permanently skipped on restart, while ordinary duplicate replays stay no-ops.
-        seen_in_batch: set[str] = set()
-        for ex in executions:
-            exec_id = str(ex.get("exec_id") or "").strip()
-            if not exec_id:
-                continue
-            seen_in_batch.add(exec_id)
-            cid = str(ex.get("client_order_id") or "").strip()
-            sym = str(ex.get("symbol") or "").strip().upper()
-            side = str(ex.get("side") or "LONG").strip().upper()
-            if side in ("BUY", "BOT"):
-                side = "LONG"
-            elif side in ("SELL", "SLD"):
-                side = "SHORT"
-            qty_val = Decimal(str(ex.get("filled_qty") or ex.get("qty") or "0"))
-            px_val = Decimal(str(ex.get("fill_price") or ex.get("price") or "0"))
-            if qty_val <= Decimal("0") or px_val <= Decimal("0") or not sym:
-                continue
-            comm = Decimal(str(ex.get("commission_usd") or "0"))
-            sess = str(ex.get("session") or "OVERNIGHT").strip().upper()
-            exec_ts = str(ex.get("exec_time_utc") or now_iso)
-            inserted = self._persist_execution(
-                {
-                    "exec_id": exec_id,
-                    "client_order_id": cid or exec_id,
-                    "broker_order_id": str(ex.get("venue_order_id") or ""),
-                    "symbol": sym,
-                    "side": side,
-                    "filled_qty": float(qty_val),
-                    "fill_price": float(px_val),
-                    "commission_usd": float(comm),
-                    "session": sess,
-                    "exec_time_utc": exec_ts,
-                }
-            )
-            if inserted:
-                new_fills += 1
-                self.counters["fills"] += 1
-            needs_tca = record_tca_fn is not None and exec_id not in self._tca_recorded_exec_ids
-            if not inserted and not needs_tca:
-                duplicate_execs += 1
-                continue
-            if needs_tca and record_tca_fn is not None:
-                tracked = self._orders_by_cid.get(cid, {})
-                arr_raw = ex.get("arrival_price") or tracked.get("limit_price") or px_val
-                arr_px = Decimal(str(arr_raw))
-                record_tca_fn(
-                    execution_id=exec_id,
-                    broker_order_id=f"{ex.get('venue_order_id') or cid}:{exec_id}",
-                    symbol=sym,
-                    side=side,
-                    order_qty=qty_val,
-                    filled_qty=qty_val,
-                    arrival_price=arr_px,
-                    fill_price=px_val,
-                    commission_usd=comm,
-                    session="OVERNIGHT" if sess == "EARLY" else sess,
-                    ts_utc=exec_ts,
+            # Also route execution-discovered late fills for tracked terminal orders absent from
+            # open_orders/all_orders through _apply_order_status_transition_locked BEFORE
+            # _persist_execution mutates filled_qty, preserving lock re-claim and protection re-arm.
+            for cid, exec_qty in projected_exec_qty_by_cid.items():
+                if cid in sync_by_cid or exec_qty <= 0.0:
+                    continue
+                existing = self._orders_by_cid.get(cid)
+                if existing is None:
+                    continue
+                prev_filled = float(existing.get("filled_qty") or 0.0)
+                prev_st = str(existing.get("status") or "").upper()
+                if (
+                    prev_st in ("DENIED", "REJECTED", "CANCELED", "EXPIRED")
+                    and exec_qty > (prev_filled + 1e-12)
+                    and self._apply_order_status_transition_locked(
+                        cid,
+                        new_status=prev_st,
+                        now_iso=now_iso,
+                        cum_filled_qty=exec_qty,
+                        fill_price=batch_exec_price_by_cid.get(cid),
+                    )
+                ):
+                    orders_synced += 1
+
+            # Independently idempotent journal + TCA sinks: a transient TCA error NEVER traps an
+            # execId as skipped on restart, while ordinary duplicate replays stay no-ops.
+            seen_in_batch: set[str] = set()
+            for ex in executions:
+                exec_id = str(ex.get("exec_id") or "").strip()
+                if not exec_id:
+                    continue
+                seen_in_batch.add(exec_id)
+                cid = str(ex.get("client_order_id") or "").strip()
+                sym = str(ex.get("symbol") or "").strip().upper()
+                side = str(ex.get("side") or "LONG").strip().upper()
+                if side in ("BUY", "BOT"):
+                    side = "LONG"
+                elif side in ("SELL", "SLD"):
+                    side = "SHORT"
+                qty_val = Decimal(str(ex.get("filled_qty") or ex.get("qty") or "0"))
+                px_val = Decimal(str(ex.get("fill_price") or ex.get("price") or "0"))
+                if qty_val <= Decimal("0") or px_val <= Decimal("0") or not sym:
+                    continue
+                comm = Decimal(str(ex.get("commission_usd") or "0"))
+                sess = str(ex.get("session") or "OVERNIGHT").strip().upper()
+                exec_ts = str(ex.get("exec_time_utc") or now_iso)
+                inserted = self._persist_execution(
+                    {
+                        "exec_id": exec_id,
+                        "client_order_id": cid or exec_id,
+                        "broker_order_id": str(ex.get("venue_order_id") or ""),
+                        "symbol": sym,
+                        "side": side,
+                        "filled_qty": float(qty_val),
+                        "fill_price": float(px_val),
+                        "commission_usd": float(comm),
+                        "session": sess,
+                        "exec_time_utc": exec_ts,
+                    }
                 )
-                self._mark_execution_tca_recorded(exec_id)
-                if not inserted:
+                if inserted:
+                    new_fills += 1
+                    self.counters["fills"] += 1
+                needs_tca = record_tca_fn is not None and exec_id not in self._tca_recorded_exec_ids
+                if not inserted and not needs_tca:
+                    duplicate_execs += 1
+                    continue
+                if needs_tca and record_tca_fn is not None:
+                    tracked = self._orders_by_cid.get(cid, {})
+                    arr_raw = ex.get("arrival_price") or tracked.get("limit_price") or px_val
+                    arr_px = Decimal(str(arr_raw))
+                    record_tca_fn(
+                        execution_id=exec_id,
+                        broker_order_id=f"{ex.get('venue_order_id') or cid}:{exec_id}",
+                        symbol=sym,
+                        side=side,
+                        order_qty=qty_val,
+                        filled_qty=qty_val,
+                        arrival_price=arr_px,
+                        fill_price=px_val,
+                        commission_usd=comm,
+                        session="OVERNIGHT" if sess == "EARLY" else sess,
+                        ts_utc=exec_ts,
+                    )
+                    self._mark_execution_tca_recorded(exec_id)
+                    if not inserted:
+                        tca_replayed += 1
+
+            # Replay any persisted journal executions whose TCA sink write was interrupted.
+            if record_tca_fn is not None:
+                for pending in self._pending_tca_executions():
+                    p_eid = pending["exec_id"]
+                    if p_eid in seen_in_batch or p_eid in self._tca_recorded_exec_ids:
+                        continue
+                    p_cid = pending["client_order_id"]
+                    p_qty = Decimal(str(pending["filled_qty"]))
+                    p_px = Decimal(str(pending["fill_price"]))
+                    p_comm = Decimal(str(pending["commission_usd"]))
+                    p_sess = str(pending["session"] or "OVERNIGHT").strip().upper()
+                    tracked = self._orders_by_cid.get(p_cid, {})
+                    arr_px = Decimal(str(tracked.get("limit_price") or p_px))
+                    record_tca_fn(
+                        execution_id=p_eid,
+                        broker_order_id=f"{pending.get('venue_order_id') or p_cid}:{p_eid}",
+                        symbol=pending["symbol"],
+                        side=pending["side"],
+                        order_qty=p_qty,
+                        filled_qty=p_qty,
+                        arrival_price=arr_px,
+                        fill_price=p_px,
+                        commission_usd=p_comm,
+                        session="OVERNIGHT" if p_sess == "EARLY" else p_sess,
+                        ts_utc=pending["exec_time_utc"],
+                    )
+                    self._mark_execution_tca_recorded(p_eid)
                     tca_replayed += 1
 
-        # Replay any previously persisted journal executions whose TCA sink write was interrupted.
-        if record_tca_fn is not None:
-            for pending in self._pending_tca_executions():
-                p_eid = pending["exec_id"]
-                if p_eid in seen_in_batch or p_eid in self._tca_recorded_exec_ids:
+            # Strict protective-exit native stop filter:
+            # Require matching open position ownership/symbol, closing/opposite side (SELL stop for
+            # LONG, BUY stop for SHORT; reject entry stops), working venue-acked status (reject
+            # unacknowledged SUBMITTED-only stops), and remaining open quantity (leaves_qty).
+            working_stop_statuses = {"ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "TRIGGERED"}
+            stop_order_types = {
+                "STOP_MARKET",
+                "STOP_LIMIT",
+                "STOPMARKETORDER",
+                "STOPLIMITORDER",
+                "STP",
+                "STP LMT",
+            }
+            effective_open_orders: list[Mapping[str, Any]] = []
+            seen_open_cids: set[str] = set()
+            for ord_row in open_orders:
+                o_cid_raw = str(ord_row.get("client_order_id") or "").strip()
+                if o_cid_raw and o_cid_raw in self._reconcile_canceled_stop_cids:
                     continue
-                p_cid = pending["client_order_id"]
-                p_qty = Decimal(str(pending["filled_qty"]))
-                p_px = Decimal(str(pending["fill_price"]))
-                p_comm = Decimal(str(pending["commission_usd"]))
-                p_sess = str(pending["session"] or "OVERNIGHT").strip().upper()
-                tracked = self._orders_by_cid.get(p_cid, {})
-                arr_px = Decimal(str(tracked.get("limit_price") or p_px))
-                record_tca_fn(
-                    execution_id=p_eid,
-                    broker_order_id=f"{pending.get('venue_order_id') or p_cid}:{p_eid}",
-                    symbol=pending["symbol"],
-                    side=pending["side"],
-                    order_qty=p_qty,
-                    filled_qty=p_qty,
-                    arrival_price=arr_px,
-                    fill_price=p_px,
-                    commission_usd=p_comm,
-                    session="OVERNIGHT" if p_sess == "EARLY" else p_sess,
-                    ts_utc=pending["exec_time_utc"],
-                )
-                self._mark_execution_tca_recorded(p_eid)
-                tca_replayed += 1
+                effective_open_orders.append(ord_row)
+                if o_cid_raw:
+                    seen_open_cids.add(o_cid_raw)
+            for acc_cid, acc_row in self._reconcile_accepted_stops.items():
+                if (
+                    acc_cid not in seen_open_cids
+                    and acc_cid not in self._reconcile_canceled_stop_cids
+                ):
+                    effective_open_orders.append(acc_row)
 
-        # Strict protective-exit native stop filter:
-        # Require matching open position ownership/symbol, closing/opposite side (SELL stop for
-        # LONG, BUY stop for SHORT; reject entry stops), working venue-acknowledged status
-        # (reject unacknowledged SUBMITTED-only stops), and remaining open quantity (leaves_qty).
-        working_stop_statuses = {"ACCEPTED", "PRE_SUBMITTED", "PARTIALLY_FILLED", "TRIGGERED"}
-        stop_order_types = {
-            "STOP_MARKET",
-            "STOP_LIMIT",
-            "STOPMARKETORDER",
-            "STOPLIMITORDER",
-            "STP",
-            "STP LMT",
-        }
-        open_stop_qty_by_sym: dict[str, int] = {}
-        for ord_row in open_orders:
-            o_sym = str(ord_row.get("symbol") or "").strip().upper()
-            if not o_sym or o_sym not in pos_sides:
-                continue
-            o_status = str(ord_row.get("status") or "").strip().upper()
-            o_type = str(ord_row.get("order_type") or "").strip().upper()
-            if o_status not in working_stop_statuses or o_type not in stop_order_types:
-                continue
-            raw_o_side = str(ord_row.get("side") or "").strip().upper()
-            if not raw_o_side:
-                continue
-            o_side = _normalize_nautilus_side(raw_o_side)
-            required_exit_side = "SHORT" if pos_sides[o_sym] == "LONG" else "LONG"
-            if o_side != required_exit_side:
-                continue
-            # Account ownership binding when account_id is present on the broker order row.
-            raw_o_acct = str(ord_row.get("account_id") or "").strip().upper()
-            if raw_o_acct:
-                o_acct_code = raw_o_acct.split("-")[-1] if "-" in raw_o_acct else raw_o_acct
-                if o_acct_code != self.account_id:
+            open_stop_qty_by_sym: dict[str, int] = {}
+            for ord_row in effective_open_orders:
+                o_sym = str(ord_row.get("symbol") or "").strip().upper()
+                if not o_sym or o_sym not in pos_sides:
                     continue
-            # Reject explicit entry stops; require exit ownership or reduce-only/EXIT_TAG.
-            if ord_row.get("is_exit") is False:
-                continue
-            o_cid = str(ord_row.get("client_order_id") or "").strip()
-            o_vid = str(ord_row.get("venue_order_id") or "").strip()
-            tracked = self._orders_by_cid.get(o_cid) if o_cid else None
-            if tracked is not None and tracked.get("is_exit") is False:
-                continue
-            tags_raw = ord_row.get("tags") or ()
-            tags = {str(t) for t in tags_raw} if not isinstance(tags_raw, (str, bytes)) else set()
-            armed = self._armed_protections.get(o_sym) or {}
-            owned_exit = (
-                ord_row.get("is_exit") is True
-                or ord_row.get("reduce_only") is True
-                or ord_row.get("is_reduce_only") is True
-                or eng.EXIT_TAG in tags
-                or (tracked is not None and tracked.get("is_exit") is True)
-                or (bool(o_cid) and o_cid == str(armed.get("client_order_id") or ""))
-                or (bool(o_vid) and o_vid == str(armed.get("broker_order_id") or ""))
-            )
-            if not owned_exit:
-                continue
-            # Remaining open quantity (so partially filled 8-remaining stop covers 8 of 8 shares).
-            rem_raw = ord_row.get("leaves_qty")
-            if rem_raw is None:
-                rem_raw = ord_row.get("remaining_qty")
-            if rem_raw is not None:
-                rem_qty = max(0, int(float(rem_raw)))
-            elif ord_row.get("filled_qty") is not None:
-                rem_qty = max(
-                    0,
-                    int(abs(float(ord_row.get("qty") or 0)) - abs(float(ord_row["filled_qty"]))),
+                o_status = str(ord_row.get("status") or "").strip().upper()
+                o_type = str(ord_row.get("order_type") or "").strip().upper()
+                if o_status not in working_stop_statuses or o_type not in stop_order_types:
+                    continue
+                raw_o_side = str(ord_row.get("side") or "").strip().upper()
+                if not raw_o_side:
+                    continue
+                o_side = _normalize_nautilus_side(raw_o_side)
+                required_exit_side = "SHORT" if pos_sides[o_sym] == "LONG" else "LONG"
+                if o_side != required_exit_side:
+                    continue
+                # Account ownership binding when account_id is present on the broker order row.
+                raw_o_acct = str(ord_row.get("account_id") or "").strip().upper()
+                if raw_o_acct:
+                    o_acct_code = raw_o_acct.split("-")[-1] if "-" in raw_o_acct else raw_o_acct
+                    if o_acct_code != self.account_id:
+                        continue
+                # Reject explicit entry stops; require exit ownership or reduce-only/EXIT_TAG.
+                if ord_row.get("is_exit") is False:
+                    continue
+                o_cid = str(ord_row.get("client_order_id") or "").strip()
+                o_vid = str(ord_row.get("venue_order_id") or "").strip()
+                tracked = self._orders_by_cid.get(o_cid) if o_cid else None
+                if tracked is not None and tracked.get("is_exit") is False:
+                    continue
+                tags_raw = ord_row.get("tags") or ()
+                tags = (
+                    {str(t) for t in tags_raw} if not isinstance(tags_raw, (str, bytes)) else set()
                 )
-            else:
-                rem_qty = max(0, int(abs(float(ord_row.get("qty") or 0))))
-            if rem_qty <= 0:
-                continue
-            open_stop_qty_by_sym[o_sym] = open_stop_qty_by_sym.get(o_sym, 0) + rem_qty
+                armed = self._armed_protections.get(o_sym) or {}
+                owned_exit = (
+                    ord_row.get("is_exit") is True
+                    or ord_row.get("reduce_only") is True
+                    or ord_row.get("is_reduce_only") is True
+                    or eng.EXIT_TAG in tags
+                    or (tracked is not None and tracked.get("is_exit") is True)
+                    or (bool(o_cid) and o_cid == str(armed.get("client_order_id") or ""))
+                    or (bool(o_vid) and o_vid == str(armed.get("broker_order_id") or ""))
+                )
+                if not owned_exit:
+                    continue
+                # Remaining open qty (so partially filled 8-remaining stop covers 8 of 8 shares).
+                rem_raw = ord_row.get("leaves_qty")
+                if rem_raw is None:
+                    rem_raw = ord_row.get("remaining_qty")
+                if rem_raw is not None:
+                    rem_qty = max(0, int(float(rem_raw)))
+                elif ord_row.get("filled_qty") is not None:
+                    rem_qty = max(
+                        0,
+                        int(
+                            abs(float(ord_row.get("qty") or 0)) - abs(float(ord_row["filled_qty"]))
+                        ),
+                    )
+                else:
+                    rem_qty = max(0, int(abs(float(ord_row.get("qty") or 0))))
+                if rem_qty <= 0:
+                    continue
+                open_stop_qty_by_sym[o_sym] = open_stop_qty_by_sym.get(o_sym, 0) + rem_qty
+        finally:
+            self._reconcile_canceled_stop_cids = None
+            self._reconcile_accepted_stops = None
 
         self.last_read_fault = None
         self._last_native_stop_qty_by_sym = open_stop_qty_by_sym
         self._last_known_positions = pos_map
         self._pending_unprotected_shares = 0
         self._recompute_coverage_locked(ref_now)
+        if self.over_stacked_stop_shares > 0:
+            self.counters["over_stacked_stop_faults"] += 1
         self.last_heartbeat_utc = now_iso
         route_ok = self._is_synthetic_exit_route_verified_locked(ref_now)
         first_qual = self._is_first_broker_exercise_qualified_locked(ref_now)
@@ -5285,6 +5586,7 @@ class IbkrNativePaperSubmitter:
             "native_covered_shares": self.native_covered_shares,
             "enforceable_managed_covered_shares": self.enforceable_managed_covered_shares,
             "unprotected_shares_count": self.unprotected_shares_count,
+            "over_stacked_stop_shares": self.over_stacked_stop_shares,
             "synthetic_exit_route_verified": route_ok,
             "synthetic_exit_demonstrated": self.synthetic_exit_demonstrated,
             "synthetic_supervisor_heartbeat_utc": self._synthetic_heartbeat_utc,
@@ -5342,6 +5644,8 @@ class IbkrNativePaperSubmitter:
                 "native_covered_shares": self.native_covered_shares,
                 "enforceable_managed_covered_shares": self.enforceable_managed_covered_shares,
                 "unprotected_shares_count": self.unprotected_shares_count,
+                "over_stacked_stop_shares": self.over_stacked_stop_shares,
+                "over_stacked_stops_by_symbol": dict(self._last_over_stacked_stops_by_sym),
                 "synthetic_supervisor_armed": self._synthetic_supervisor_armed,
                 "synthetic_exit_route_verified": route_ok,
                 "synthetic_exit_demonstrated": self.synthetic_exit_demonstrated,

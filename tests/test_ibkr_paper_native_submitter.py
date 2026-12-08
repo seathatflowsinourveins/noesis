@@ -115,10 +115,18 @@ class _FakeTradingClient:
 class _StubIbkrTransport:
     """Deterministic in-memory NautilusTrader IBKR transport (zero network/live broker calls)."""
 
-    def __init__(self, *, connected: bool = True, reject_code: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        connected: bool = True,
+        reject_code: int | None = None,
+        cancel_reject_cids: set[str] | None = None,
+    ) -> None:
         self.connected = connected
         self.reject_code = reject_code
+        self.cancel_reject_cids: set[str] = set(cancel_reject_cids or ())
         self.submitted: list[tuple[Any, IbkrSessionRouteContract, str, bool]] = []
+        self.canceled: list[tuple[str, str | None]] = []
         self.open_orders: list[dict[str, Any]] = []
         self.executions: list[dict[str, Any]] = []
         self.positions: list[dict[str, Any]] = []
@@ -161,8 +169,21 @@ class _StubIbkrTransport:
     def cancel_order(
         self, client_order_id: str, venue_order_id: str | None = None
     ) -> dict[str, Any]:
+        self.canceled.append((client_order_id, venue_order_id))
+        if client_order_id in self.cancel_reject_cids:
+            return {
+                "status": "REJECTED",
+                "canceled": False,
+                "reason": "STUB_CANCEL_REJECTED",
+                "client_order_id": client_order_id,
+                "venue_order_id": venue_order_id,
+            }
+        self.open_orders = [
+            o for o in self.open_orders if str(o.get("client_order_id") or "") != client_order_id
+        ]
         return {
             "status": "CANCELED",
+            "canceled": True,
             "client_order_id": client_order_id,
             "venue_order_id": venue_order_id,
         }
@@ -2619,3 +2640,245 @@ def test_p1d_late_fill_after_cancel_dual_lane_collision_and_rearm_failure_fail_c
     assert rst_sub_2._armed_protections["AMD"]["stop_price"] == 146.50
     assert rst_sub_2._armed_protections["AMD"]["stop_limit_price"] == 146.00
     assert rst_sub_2._armed_protections["AMD"]["limit_collar_bps"] == 75.0
+
+
+def test_p1e_rth_incremental_late_fill_cancels_prior_native_stops_and_guards_over_stacking(
+    tmp_path: Path,
+) -> None:
+    """P1-E: RTH late fills cancel prior native stops; cancel refusal & over-stack fail closed."""
+    acct = _du_test_account("7788995")
+    rth_now = datetime(2026, 12, 7, 15, 30, tzinfo=UTC)  # Monday 10:30 ET (RTH)
+
+    # --- Case 1: 0-fill cancel -> cancel orig STOP -> late fill 3 -> late fill 7 (7-sh stop) ---
+    ok_dir = tmp_path / "p1e_rth_ok"
+    lock = CrossLaneSymbolLock()
+    transport = _StubIbkrTransport()
+    sub = IbkrNativePaperSubmitter(
+        manifest_dir=ok_dir,
+        duckdb_path=ok_dir / "paper_lane_ibkr.duckdb",
+        account_id=acct,
+        transport=transport,
+        rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+        breaker=rk.DailyDrawdownBreaker(Decimal("200000"), Decimal("0.015")),
+        symbol_lock=lock,
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+    cid = "cid-p1e-rth-001"
+    entry = sub.submit_entry(
+        symbol="NVDA",
+        side="LONG",
+        qty=10,
+        limit_price=Decimal("140.00"),
+        stop_price=Decimal("136.50"),
+        stop_limit_price=Decimal("136.00"),
+        session="RTH",
+        client_order_id=cid,
+        now_utc=rth_now,
+    )
+    assert entry["admitted"] is True
+    orig_stop_cid = str(sub._armed_protections["NVDA"]["client_order_id"])
+    assert len(transport.submitted) == 2
+
+    # 0-fill CANCELED releases lock & cancels original 10-share native stop.
+    sub.handle_order_event(
+        {
+            "client_order_id": cid,
+            "status": "CANCELED",
+            "filled_qty": 0.0,
+            "cum_filled_qty": 0.0,
+            "ts_utc": (rth_now + timedelta(seconds=1)).isoformat(),
+        }
+    )
+    assert any(c_cid == orig_stop_cid for c_cid, _ in transport.canceled)
+    assert sub.counters["native_stops_canceled"] == 1
+    assert all(str(o.get("client_order_id")) != orig_stop_cid for o in transport.open_orders)
+
+    # Late fill #1: 3 shares arrive via broker execution -> arms 3-share LATE_STOP.
+    rec_1 = sub.reconcile_broker_state(
+        open_orders=transport.fetch_open_orders(),
+        all_orders=[{"client_order_id": cid, "status": "CANCELED", "filled_qty": 3.0}],
+        executions=[
+            {
+                "exec_id": "EXEC-P1E-1",
+                "client_order_id": cid,
+                "venue_order_id": "IB-P1E-1",
+                "symbol": "NVDA",
+                "side": "LONG",
+                "filled_qty": 3.0,
+                "fill_price": 139.90,
+                "commission_usd": 0.35,
+                "session": "RTH",
+                "exec_time_utc": (rth_now + timedelta(seconds=2)).isoformat(),
+            }
+        ],
+        positions=[{"symbol": "NVDA", "side": "LONG", "qty": 3}],
+        now_utc=rth_now + timedelta(seconds=2),
+    )
+    stop_3_cid = str(sub._armed_protections["NVDA"]["client_order_id"])
+    assert stop_3_cid != orig_stop_cid
+    assert rec_1["native_covered_shares"] == 3
+    assert rec_1["over_stacked_stop_shares"] == 0
+    assert rec_1["unprotected_shares_count"] == 0
+    assert sub.is_ready(now_utc=rth_now + timedelta(seconds=2)) is True
+
+    # Late fill #2: incremental +4 shares (total 7) -> cancels 3-sh stop & arms single 7-sh stop.
+    rec_2 = sub.reconcile_broker_state(
+        open_orders=transport.fetch_open_orders(),
+        all_orders=[{"client_order_id": cid, "status": "CANCELED", "filled_qty": 7.0}],
+        executions=[
+            {
+                "exec_id": "EXEC-P1E-2",
+                "client_order_id": cid,
+                "venue_order_id": "IB-P1E-1",
+                "symbol": "NVDA",
+                "side": "LONG",
+                "filled_qty": 4.0,
+                "fill_price": 139.95,
+                "commission_usd": 0.35,
+                "session": "RTH",
+                "exec_time_utc": (rth_now + timedelta(seconds=3)).isoformat(),
+            }
+        ],
+        positions=[{"symbol": "NVDA", "side": "LONG", "qty": 7}],
+        now_utc=rth_now + timedelta(seconds=3),
+    )
+    stop_7_cid = str(sub._armed_protections["NVDA"]["client_order_id"])
+    assert stop_7_cid != stop_3_cid
+    assert any(c_cid == stop_3_cid for c_cid, _ in transport.canceled)
+    assert sub.counters["native_stops_canceled"] == 2
+    assert rec_2["native_covered_shares"] == 7
+    assert rec_2["over_stacked_stop_shares"] == 0
+    assert rec_2["unprotected_shares_count"] == 0
+    assert sub.is_ready(now_utc=rth_now + timedelta(seconds=3)) is True
+
+    # --- Case 2: Cancel refusal on prior stop fails closed & triggers emergency flatten ---
+    ref_dir = tmp_path / "p1e_cancel_refused"
+    ref_transport = _StubIbkrTransport()
+    ref_sub = IbkrNativePaperSubmitter(
+        manifest_dir=ref_dir,
+        duckdb_path=ref_dir / "paper_lane_ibkr.duckdb",
+        account_id=acct,
+        transport=ref_transport,
+        rate_budget=rk.ProtectiveExitRateBudget(3000, rk.MIN_EXIT_RATE_RESERVE_FRACTION),
+        breaker=rk.DailyDrawdownBreaker(Decimal("200000"), Decimal("0.015")),
+        symbol_lock=CrossLaneSymbolLock(),
+        overnight_permission_verified=True,
+        synthetic_supervisor_armed=True,
+    )
+    cid_ref = "cid-p1e-refuse-001"
+    assert (
+        ref_sub.submit_entry(
+            symbol="AMD",
+            side="LONG",
+            qty=10,
+            limit_price=Decimal("150.00"),
+            stop_price=Decimal("146.50"),
+            stop_limit_price=Decimal("146.00"),
+            session="RTH",
+            client_order_id=cid_ref,
+            now_utc=rth_now,
+        )["admitted"]
+        is True
+    )
+    ref_sub.handle_order_event(
+        {
+            "client_order_id": cid_ref,
+            "status": "CANCELED",
+            "filled_qty": 0.0,
+            "cum_filled_qty": 0.0,
+            "ts_utc": (rth_now + timedelta(seconds=1)).isoformat(),
+        }
+    )
+    ref_sub.reconcile_broker_state(
+        open_orders=ref_transport.fetch_open_orders(),
+        all_orders=[{"client_order_id": cid_ref, "status": "CANCELED", "filled_qty": 3.0}],
+        executions=[
+            {
+                "exec_id": "EXEC-P1E-REF-1",
+                "client_order_id": cid_ref,
+                "venue_order_id": "IB-REF-1",
+                "symbol": "AMD",
+                "side": "LONG",
+                "filled_qty": 3.0,
+                "fill_price": 150.00,
+                "commission_usd": 0.35,
+                "session": "RTH",
+                "exec_time_utc": (rth_now + timedelta(seconds=2)).isoformat(),
+            }
+        ],
+        positions=[{"symbol": "AMD", "side": "LONG", "qty": 3}],
+        now_utc=rth_now + timedelta(seconds=2),
+    )
+    prior_stop_cid = str(ref_sub._armed_protections["AMD"]["client_order_id"])
+    ref_transport.cancel_reject_cids.add(prior_stop_cid)
+
+    ref_sub.reconcile_broker_state(
+        open_orders=ref_transport.fetch_open_orders(),
+        all_orders=[{"client_order_id": cid_ref, "status": "CANCELED", "filled_qty": 7.0}],
+        executions=[
+            {
+                "exec_id": "EXEC-P1E-REF-2",
+                "client_order_id": cid_ref,
+                "venue_order_id": "IB-REF-1",
+                "symbol": "AMD",
+                "side": "LONG",
+                "filled_qty": 4.0,
+                "fill_price": 150.05,
+                "commission_usd": 0.35,
+                "session": "RTH",
+                "exec_time_utc": (rth_now + timedelta(seconds=3)).isoformat(),
+            }
+        ],
+        positions=[{"symbol": "AMD", "side": "LONG", "qty": 7}],
+        now_utc=rth_now + timedelta(seconds=3),
+    )
+    assert ref_sub.counters["native_stop_cancel_failures"] >= 1
+    assert ref_sub.counters["over_stacked_stop_faults"] >= 1
+    assert ref_sub.counters["late_fill_rearm_faults"] >= 1
+    assert ref_sub.counters["late_fill_emergency_flattens"] >= 1
+    assert "LATE_FILL_PRIOR_STOP_CANCEL_FAILED" in str(
+        ref_sub._orders_by_cid[cid_ref].get("late_fill_fault") or ""
+    )
+    assert ref_sub.is_ready(now_utc=rth_now + timedelta(seconds=3)) is False
+
+    # --- Case 3: Broker-reported over-stacked native stops fail closed ---
+    rec_stack = sub.reconcile_broker_state(
+        open_orders=[
+            {
+                "client_order_id": "IB-STACK-STOP-1",
+                "venue_order_id": "V-STACK-1",
+                "account_id": acct,
+                "symbol": "NVDA",
+                "side": "SELL",
+                "qty": 5,
+                "leaves_qty": 5,
+                "order_type": "STOP_MARKET",
+                "is_exit": True,
+                "status": "ACCEPTED",
+            },
+            {
+                "client_order_id": "IB-STACK-STOP-2",
+                "venue_order_id": "V-STACK-2",
+                "account_id": acct,
+                "symbol": "NVDA",
+                "side": "SELL",
+                "qty": 3,
+                "leaves_qty": 3,
+                "order_type": "STOP_MARKET",
+                "is_exit": True,
+                "status": "ACCEPTED",
+            },
+        ],
+        all_orders=[],
+        executions=[],
+        positions=[{"symbol": "NVDA", "side": "LONG", "qty": 5}],
+        now_utc=rth_now + timedelta(seconds=5),
+    )
+    assert rec_stack["over_stacked_stop_shares"] == 3
+    assert sub.over_stacked_stop_shares == 3
+    assert sub.counters["over_stacked_stop_faults"] >= 1
+    assert sub.is_ready(now_utc=rth_now + timedelta(seconds=5)) is False
+    assert sub.block_reason(now_utc=rth_now + timedelta(seconds=5)) == (
+        "IBKR_OVER_STACKED_NATIVE_STOPS_HOLD"
+    )

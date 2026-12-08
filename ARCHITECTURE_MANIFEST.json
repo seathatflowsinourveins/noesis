@@ -466,7 +466,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "48/48",
+    "src_files_mapped_ratio": "49/49",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 57,
