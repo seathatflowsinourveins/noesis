@@ -9,6 +9,9 @@ Lightweight, zero-network-testable off-hot-path grading workflow combining:
 - Strictly zero LLM/agent/DBOS SDK imports inside `src/tier0_sota/live/` (adheres to
   `no-llm-on-execution-hot-path` AST rule; live Pydantic AI + DBOS classifiers are injected
   explicitly from off-hot-path entrypoints when live API credentials are supplied).
+- Delete-to-Add removal trigger: this stdlib `sqlite3` WAL checkpoint layer is a lightweight
+  zero-dependency daemon bridge slated for removal once the upstream `Pydantic AI + DBOS`
+  live workflow runtime (`Item 712`) replaces the standalone daemon grading loop.
 """
 
 from __future__ import annotations
@@ -261,11 +264,16 @@ class DurableAlertBatchGrader:
         verdict: PostAlertGradedVerdict,
         completed_classifier_calls: int,
     ) -> None:
+        if completed_classifier_calls < 0:
+            raise ValueError(
+                "completed_classifier_calls must be non-negative, "
+                f"got {completed_classifier_calls!r}"
+            )
         stored_payload = verdict.model_copy(update={"from_checkpoint": False}).model_dump_json()
         now_iso = datetime.now(tz=UTC).isoformat()
         con.execute(
             """
-            INSERT OR IGNORE INTO alert_grade_checkpoints (
+            INSERT INTO alert_grade_checkpoints (
                 workflow_id,
                 case_id,
                 r5_sha256,
@@ -274,6 +282,12 @@ class DurableAlertBatchGrader:
                 completed_classifier_calls,
                 created_at_utc
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(workflow_id, case_id, r5_sha256) DO UPDATE SET
+                verdict_json = excluded.verdict_json,
+                pregate_bypass = excluded.pregate_bypass,
+                completed_classifier_calls =
+                    alert_grade_checkpoints.completed_classifier_calls
+                    + excluded.completed_classifier_calls
             """,
             (
                 workflow_id,
@@ -286,6 +300,71 @@ class DurableAlertBatchGrader:
             ),
         )
         con.commit()
+
+    def _query_workflow_call_totals(
+        self,
+        con: sqlite3.Connection,
+        *,
+        workflow_id: str,
+    ) -> tuple[int, int]:
+        totals_row = con.execute(
+            """
+            SELECT
+                COALESCE(SUM(completed_classifier_calls), 0),
+                COALESCE(SUM(CASE WHEN completed_classifier_calls > 1
+                                  THEN completed_classifier_calls - 1 ELSE 0 END), 0)
+            FROM alert_grade_checkpoints
+            WHERE workflow_id = ? AND r5_sha256 = ?
+            """,
+            (workflow_id, self._r5_sha256),
+        ).fetchone()
+        total_completed = int(totals_row[0]) if totals_row is not None else 0
+        duplicate_calls = int(totals_row[1]) if totals_row is not None else 0
+        return total_completed, duplicate_calls
+
+    def record_classifier_verdict(
+        self,
+        *,
+        workflow_id: str,
+        verdict: PostAlertGradedVerdict,
+    ) -> int:
+        """Atomically record a completed classifier invocation and return its call count.
+
+        Used to persist real classifier completions via SQLite WAL UPSERT so duplicate
+        invocations for the same `(workflow_id, case_id, r5_sha256)` idempotency key
+        genuinely increment `completed_classifier_calls` above `1`.
+        """
+        if not workflow_id or not workflow_id.strip():
+            raise ValueError("workflow_id must be a non-empty string")
+        if verdict.pregate_bypass:
+            raise ValueError("Semantic classifier output must set pregate_bypass=False")
+
+        normalized = verdict.model_copy(
+            update={"r5_sha256": self._r5_sha256, "from_checkpoint": False}
+        )
+        with self._connect() as con:
+            self._store_checkpoint(
+                con,
+                workflow_id=workflow_id,
+                verdict=normalized,
+                completed_classifier_calls=1,
+            )
+            row = con.execute(
+                """
+                SELECT completed_classifier_calls
+                FROM alert_grade_checkpoints
+                WHERE workflow_id = ? AND case_id = ? AND r5_sha256 = ?
+                """,
+                (workflow_id, normalized.case_id, self._r5_sha256),
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+
+    def get_workflow_call_totals(self, *, workflow_id: str) -> tuple[int, int]:
+        """Return `(total_completed_classifier_calls, duplicate_classifier_calls)` for workflow."""
+        if not workflow_id or not workflow_id.strip():
+            raise ValueError("workflow_id must be a non-empty string")
+        with self._connect() as con:
+            return self._query_workflow_call_totals(con, workflow_id=workflow_id)
 
     def grade_batch(
         self,
@@ -389,19 +468,9 @@ class DurableAlertBatchGrader:
                 )
                 verdicts.append(final_verdict)
 
-            totals_row = con.execute(
-                """
-                SELECT
-                    COALESCE(SUM(completed_classifier_calls), 0),
-                    COALESCE(SUM(CASE WHEN completed_classifier_calls > 1
-                                      THEN completed_classifier_calls - 1 ELSE 0 END), 0)
-                FROM alert_grade_checkpoints
-                WHERE workflow_id = ? AND r5_sha256 = ?
-                """,
-                (workflow_id, self._r5_sha256),
-            ).fetchone()
-            total_completed = int(totals_row[0]) if totals_row is not None else 0
-            duplicate_calls = int(totals_row[1]) if totals_row is not None else 0
+            total_completed, duplicate_calls = self._query_workflow_call_totals(
+                con, workflow_id=workflow_id
+            )
 
         idempotency_ok = duplicate_calls == 0 and all(v.order_eligible is False for v in verdicts)
         return BatchGradeReport(

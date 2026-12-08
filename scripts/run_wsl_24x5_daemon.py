@@ -20,10 +20,11 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import duckdb
 import polars as pl
@@ -40,6 +41,7 @@ from tier0_sota.live.durable_alert_grader import (
     classify_r5_deterministic_offline,
 )
 from tier0_sota.live.sip_outcome_grader import (
+    AlertSide,
     SipAlertEvent,
     SipBar,
     SipCohortSummary,
@@ -61,6 +63,16 @@ EXPECTED_RISK_KERNEL_SHA256: Final[str] = (
 )
 PARITY_TOLERANCE: Final[float] = 1e-9
 _FALSEY_ENV_VALUES: Final[frozenset[str]] = frozenset({"", "false", "0", "no", "off"})
+
+DataSourceKind = Literal["offline_synthetic", "external_bars"]
+
+_SHORT_TRIGGER_FAMILIES: Final[frozenset[str]] = frozenset(
+    {
+        "PARABOLIC_PEAK_REVERSAL",
+        "H128_BLOWOFF_REVERSAL",
+        "BLOWOFF_REVERSAL",
+    }
+)
 
 OWNER_REQUIRED_ALERT_FIELDS: Final[tuple[str, ...]] = (
     "daily_change_pct",
@@ -153,9 +165,92 @@ def _build_offline_sample_bars(mode: PreGateMode) -> pl.DataFrame:
                     "prev_close": prev_close,
                     "session_open": session_open,
                     "xs_pct_rank_sec": rank_sec if mode == "prospective_paper" else None,
+                    "trigger_family": (
+                        "PARABOLIC_PEAK_REVERSAL" if sym == "SMCI" else "BREAKOUT_1M_V3"
+                    ),
                 }
             )
     return pl.DataFrame(rows)
+
+
+def derive_alert_side(
+    *,
+    explicit_side: str | None = None,
+    trigger_family: str = "",
+    h128_advisory_band: str = "",
+) -> AlertSide:
+    """Derive alert side from explicit metadata, trigger family, or H128 blowoff band.
+
+    Respects `"SHORT"` for explicit `side="SHORT"`, `PARABOLIC_PEAK_REVERSAL` / H128 blowoff
+    reversals, and `CLIMAX_CHASE_EXHAUSTION` bands; defaults to `"LONG"` only when unspecified.
+    """
+    if explicit_side is not None:
+        normalized_side = explicit_side.strip().upper()
+        if normalized_side == "SHORT":
+            return "SHORT"
+        if normalized_side == "LONG":
+            return "LONG"
+        raise ValueError(f"Unsupported explicit alert side: {explicit_side!r}")
+    normalized_family = trigger_family.strip().upper()
+    if (
+        normalized_family in _SHORT_TRIGGER_FAMILIES
+        or h128_advisory_band == "CLIMAX_CHASE_EXHAUSTION"
+    ):
+        return "SHORT"
+    return "LONG"
+
+
+def _normalize_bar_ts_utc(raw_ts: Any) -> datetime:
+    if not isinstance(raw_ts, datetime):
+        raise RuntimeError(f"Expected datetime for bar_ts_utc, got {raw_ts!r}")
+    return raw_ts.astimezone(UTC) if raw_ts.tzinfo else raw_ts.replace(tzinfo=UTC)
+
+
+def _canonicalize_json_value(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return _normalize_bar_ts_utc(value).isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    return value
+
+
+def _compute_input_provenance(
+    bars_df: pl.DataFrame,
+    sip_bars: Sequence[SipBar],
+) -> tuple[str, datetime]:
+    """Compute canonical SHA-256 input digest and newest UTC bar timestamp across all inputs."""
+    ordered_df = bars_df.sort(["bar_ts_utc", "symbol"])
+    snapshot_rows: list[dict[str, Any]] = []
+    all_timestamps: list[datetime] = []
+
+    for row in ordered_df.to_dicts():
+        bar_ts_utc = _normalize_bar_ts_utc(row["bar_ts_utc"])
+        all_timestamps.append(bar_ts_utc)
+        snapshot_rows.append({k: _canonicalize_json_value(v) for k, v in sorted(row.items())})
+
+    ordered_sip = sorted(sip_bars, key=lambda b: (b.bar_ts_utc, b.symbol, str(b.close)))
+    sip_rows: list[dict[str, Any]] = []
+    for bar in ordered_sip:
+        bar_ts_utc = bar.bar_ts_utc.astimezone(UTC)
+        all_timestamps.append(bar_ts_utc)
+        sip_rows.append(
+            {
+                "bar_ts_utc": bar_ts_utc.isoformat(),
+                "close": str(bar.close),
+                "symbol": bar.symbol,
+            }
+        )
+
+    if not all_timestamps:
+        raise RuntimeError("Cannot compute input provenance for an empty bar set")
+
+    canonical_json = json.dumps(
+        {"snapshot_bars": snapshot_rows, "sip_bars": sip_rows},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest_sha256 = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+    return digest_sha256, max(all_timestamps)
 
 
 def _compute_polars_duckdb_max_abs_diff(
@@ -186,14 +281,15 @@ def _compute_polars_duckdb_max_abs_diff(
 
 
 def _build_sip_bars_for_alerts(alerts: list[SipAlertEvent]) -> list[SipBar]:
-    """Build deterministic strictly-causal post-alert SIP bars (+5m, +15m, +60m)."""
+    """Build deterministic strictly-causal post-alert SIP bars (+1m, +5m, +15m, +60m)."""
     bars: list[SipBar] = []
     for idx, alert in enumerate(alerts):
         # Alternate modest gains and losses so cohort PF is finite and exact Decimal.
+        delta_1m = Decimal("0.0010") if idx % 2 == 0 else Decimal("-0.0005")
         delta_5m = Decimal("0.0040") if idx % 2 == 0 else Decimal("-0.0020")
         delta_15m = Decimal("0.0080") if idx % 2 == 0 else Decimal("-0.0040")
         delta_60m = Decimal("0.0120") if idx % 2 == 0 else Decimal("-0.0050")
-        for minutes, mult in ((5, delta_5m), (15, delta_15m), (60, delta_60m)):
+        for minutes, mult in ((1, delta_1m), (5, delta_5m), (15, delta_15m), (60, delta_60m)):
             bars.append(
                 SipBar(
                     symbol=alert.symbol,
@@ -231,13 +327,27 @@ def run_once(
     mode: PreGateMode = "prospective_paper",
     repo_root: Path | None = None,
     checkpoint_db_path: Path | None = None,
+    external_bars_df: pl.DataFrame | None = None,
+    external_sip_bars: Sequence[SipBar] | None = None,
+    now_utc: datetime | None = None,
 ) -> Path:
     """Execute one complete WSL-native 24/5 advisory cycle and publish atomic manifest."""
     resolved_root = resolve_repo_root(repo_root)
     risk_sha = verify_risk_kernel_sha256(resolved_root)
     enforce_live_execution_disabled()
 
-    bars_df = _build_offline_sample_bars(mode)
+    if external_bars_df is None:
+        bars_df = _build_offline_sample_bars(mode)
+        data_source: DataSourceKind = "offline_synthetic"
+        is_synthetic = True
+    else:
+        bars_df = external_bars_df
+        data_source = "external_bars"
+        is_synthetic = False
+
+    if bars_df.height == 0:
+        raise RuntimeError("Input bars_df is empty; refusing to publish advisory manifest.")
+
     polars_ranked = compute_xs_ranks_polars(bars_df, min_cohort_size=5)
 
     con = duckdb.connect(":memory:")
@@ -254,15 +364,22 @@ def run_once(
     latest_rows = polars_ranked.filter(pl.col("bar_ts_utc") == latest_ts).to_dicts()
 
     sample_alert_records: list[XsRankedAlertRecord] = []
+    sample_alert_sides: list[AlertSide] = []
     grader_payloads: list[dict[str, Any]] = []
     sip_alerts: list[SipAlertEvent] = []
 
     for row_idx, row in enumerate(latest_rows):
         sym = str(row["symbol"])
-        bar_ts = row["bar_ts_utc"]
-        if not isinstance(bar_ts, datetime):
-            raise RuntimeError(f"Expected datetime for bar_ts_utc, got {bar_ts!r}")
-        bar_ts_utc = bar_ts.astimezone(UTC) if bar_ts.tzinfo else bar_ts.replace(tzinfo=UTC)
+        bar_ts_utc = _normalize_bar_ts_utc(row["bar_ts_utc"])
+
+        raw_trigger = row.get("trigger_family")
+        trigger_family = (
+            str(raw_trigger).strip()
+            if isinstance(raw_trigger, str) and raw_trigger.strip()
+            else "BREAKOUT_1M_V3"
+        )
+        raw_side = row.get("side")
+        explicit_side = str(raw_side) if isinstance(raw_side, str) and raw_side.strip() else None
 
         xs_rank_1m = float(row["xs_pct_rank_1m"])
         xs_jump_3m = float(row["xs_rank_jump_3m"])
@@ -273,7 +390,7 @@ def run_once(
         crowding = 1 if row_idx < 3 else 2
 
         band = classify_h128_advisory_band(
-            trigger_family="BREAKOUT_1M_V3",
+            trigger_family=trigger_family,
             session_bucket="RTH_CORE",
             xs_pct_rank_1m=xs_rank_1m,
             xs_rank_jump_3m=xs_jump_3m,
@@ -282,12 +399,17 @@ def run_once(
             day_event_crowding_count=crowding,
             xs_pct_rank_sec=xs_rank_sec,
         )
+        alert_side = derive_alert_side(
+            explicit_side=explicit_side,
+            trigger_family=trigger_family,
+            h128_advisory_band=band,
+        )
 
         record = XsRankedAlertRecord(
             symbol=sym,
             bar_ts_utc=bar_ts_utc,
             session_bucket="RTH_CORE",
-            trigger_family="BREAKOUT_1M_V3",
+            trigger_family=trigger_family,
             daily_change_pct=float(row["daily_change_pct"]),
             ret_from_open_pct=float(row["ret_from_open_pct"]),
             upper_wick_frac=float(row["upper_wick_frac"]),
@@ -301,6 +423,7 @@ def run_once(
             order_eligible=False,
         )
         sample_alert_records.append(record)
+        sample_alert_sides.append(alert_side)
 
         case_id = f"wsl717_{mode}_{sym}_{row_idx}"
         grader_payloads.append(
@@ -311,7 +434,7 @@ def run_once(
                 "filed_at_utc": (bar_ts_utc - timedelta(minutes=10)).isoformat(),
                 "bar_ts_utc": bar_ts_utc.isoformat(),
                 "session_bucket": "RTH_CORE",
-                "trigger_family": "BREAKOUT_1M_V3",
+                "trigger_family": trigger_family,
                 "lane": ALLOWED_PAPER_LANE,
                 "xs_pct_rank_1m": xs_rank_1m,
                 "xs_rank_jump_3m": xs_jump_3m,
@@ -345,7 +468,7 @@ def run_once(
                 symbol=sym,
                 alert_ts_utc=bar_ts_utc,
                 entry_price=Decimal(str(row["close"])),
-                side="LONG",
+                side=alert_side,
             )
         )
 
@@ -356,7 +479,14 @@ def run_once(
         trap_payload["barstate_isconfirmed"] = False
         grader_payloads.append(trap_payload)
 
-    sip_bars = _build_sip_bars_for_alerts(sip_alerts)
+    if external_sip_bars is not None:
+        sip_bars = list(external_sip_bars)
+    elif is_synthetic:
+        sip_bars = _build_sip_bars_for_alerts(sip_alerts)
+    else:
+        sip_bars = []
+
+    input_digest_sha256, source_latest_bar_utc = _compute_input_provenance(bars_df, sip_bars)
     _, sip_summary = grade_sip_forward_outcomes(sip_alerts, sip_bars, mode=mode)
 
     db_path = (
@@ -375,13 +505,17 @@ def run_once(
 
     verdict_by_case = {v.case_id: v for v in batch_report.verdicts}
     sample_alerts_out: list[dict[str, Any]] = []
-    for idx, rec in enumerate(sample_alert_records):
+    for idx, (rec, alert_side) in enumerate(
+        zip(sample_alert_records, sample_alert_sides, strict=True)
+    ):
         cid = f"wsl717_{mode}_{rec.symbol}_{idx}"
         verdict = verdict_by_case[cid]
         alert_dict = {
             "case_id": cid,
             "symbol": rec.symbol,
             "bar_ts_utc": rec.bar_ts_utc.isoformat(),
+            "trigger_family": rec.trigger_family,
+            "side": alert_side,
             "daily_change_pct": rec.daily_change_pct,
             "ret_from_open_pct": rec.ret_from_open_pct,
             "upper_wick_frac": rec.upper_wick_frac,
@@ -396,10 +530,18 @@ def run_once(
         }
         sample_alerts_out.append(alert_dict)
 
+    generated_at_utc = datetime.now(tz=UTC) if now_utc is None else _normalize_bar_ts_utc(now_utc)
+    source_freshness_sec = max(0.0, (generated_at_utc - source_latest_bar_utc).total_seconds())
+
     manifest_payload: dict[str, Any] = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "host_mode": HOST_MODE,
-        "generated_at_utc": datetime.now(tz=UTC).isoformat(),
+        "generated_at_utc": generated_at_utc.isoformat(),
+        "data_source": data_source,
+        "is_synthetic": is_synthetic,
+        "input_digest_sha256": input_digest_sha256,
+        "source_latest_bar_utc": source_latest_bar_utc.isoformat(),
+        "source_freshness_sec": source_freshness_sec,
         "mode": mode,
         "live_execution_enabled": False,
         "order_eligible": False,

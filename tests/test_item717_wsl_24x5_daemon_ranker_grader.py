@@ -21,6 +21,8 @@ from scripts.run_wsl_24x5_daemon import (
     MANIFEST_FILENAME,
     MANIFEST_SCHEMA_VERSION,
     OWNER_REQUIRED_ALERT_FIELDS,
+    _build_offline_sample_bars,
+    derive_alert_side,
     enforce_live_execution_disabled,
     run_once,
     verify_risk_kernel_sha256,
@@ -873,3 +875,227 @@ def test_systemd_user_units_pinned_and_wsl_native() -> None:
     combined_lower = (service_text + "\n" + timer_text).lower()
     for forbidden_token in ("ssh ", "tailscale", "/users/", "/mnt/", "darwin", "macbook"):
         assert forbidden_token not in combined_lower
+
+
+# ---------------------------------------------------------------------------
+# Group 7: P2-1, P2-2, P2-3, P2-4 & NB-2 Sentinel R1 Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_sip_grader_truncated_feed_right_censors_and_flags_shortfall() -> None:
+    """P2-3: Truncated +1m feed populates +1m, right-censors +5m/+15m/+60m & flags shortfall."""
+    alert_ts = datetime(2026, 12, 8, 15, 0, 0, tzinfo=UTC)  # 10:00 EST (well before 16:00 EST)
+    alert = SipAlertEvent(
+        case_id="trunc_1m_only",
+        symbol="NVDA",
+        alert_ts_utc=alert_ts,
+        entry_price=Decimal("100.00"),
+        side="LONG",
+    )
+    bars_1m_only = [
+        SipBar(
+            symbol="NVDA",
+            bar_ts_utc=alert_ts + timedelta(minutes=1),
+            close=Decimal("101.00"),
+        )
+    ]
+
+    outcomes, summary = grade_sip_forward_outcomes(
+        [alert],
+        bars_1m_only,
+        mode="prospective_paper",
+    )
+    row = outcomes[0]
+    assert row.fwd_1m_bps == Decimal("100")
+    assert row.fwd_1m_bar_ts_utc == alert_ts + timedelta(minutes=1)
+    assert row.fwd_5m_bps is None
+    assert row.fwd_5m_bar_ts_utc is None
+    assert row.fwd_15m_bps is None
+    assert row.fwd_15m_bar_ts_utc is None
+    assert row.fwd_60m_bps is None
+    assert row.fwd_60m_bar_ts_utc is None
+    assert row.horizon_shortfall == ("+5m", "+15m", "+60m")
+    assert summary.n_horizon_shortfall == 1
+    assert summary.horizon_5m.n_graded == 0
+    assert summary.horizon_15m.n_graded == 0
+    assert summary.horizon_60m.n_graded == 0
+
+    # Partial feed (+1m and +5m within 60s tolerance) grades +5m while right-censoring +15m/+60m.
+    bars_partial = [
+        SipBar(symbol="NVDA", bar_ts_utc=alert_ts + timedelta(minutes=1), close=Decimal("100.50")),
+        SipBar(
+            symbol="NVDA",
+            bar_ts_utc=alert_ts + timedelta(minutes=4),  # exactly 60s tolerance before +5m
+            close=Decimal("102.00"),
+        ),
+    ]
+    partial_outcomes, partial_summary = grade_sip_forward_outcomes(
+        [alert],
+        bars_partial,
+        mode="prospective_paper",
+    )
+    partial_row = partial_outcomes[0]
+    assert partial_row.fwd_1m_bps == Decimal("50")
+    assert partial_row.fwd_5m_bps == Decimal("200")
+    assert partial_row.fwd_15m_bps is None
+    assert partial_row.fwd_60m_bps is None
+    assert partial_row.horizon_shortfall == ("+15m", "+60m")
+    assert partial_summary.horizon_5m.n_graded == 1
+    assert partial_summary.horizon_15m.n_graded == 0
+    assert partial_summary.horizon_60m.n_graded == 0
+
+    # 61 seconds before +5m (3m59s) exceeds 60s bar-spacing tolerance -> right-censored!
+    bars_too_early = [
+        SipBar(
+            symbol="NVDA",
+            bar_ts_utc=alert_ts + timedelta(minutes=3, seconds=59),
+            close=Decimal("103.00"),
+        )
+    ]
+    early_outcomes, _ = grade_sip_forward_outcomes(
+        [alert],
+        bars_too_early,
+        mode="prospective_paper",
+    )
+    assert early_outcomes[0].fwd_5m_bps is None
+    assert "+5m" in early_outcomes[0].horizon_shortfall
+
+
+def test_durable_batch_grader_counts_real_duplicate_classifier_invocations(tmp_path: Path) -> None:
+    """P2-2 & NB-2: Replay has 0 duplicates; forced second recording increments to 2 (1 dup)."""
+    from tier0_sota.live import durable_alert_grader as grader_module
+
+    assert grader_module.__doc__ is not None
+    assert "Item 712" in grader_module.__doc__
+    assert "Pydantic AI + DBOS" in grader_module.__doc__
+
+    db_path = tmp_path / "dup_detection.sqlite3"
+    payloads = [
+        _make_valid_packet_dict(case_id="dup_case_1", symbol="NVDA"),
+        _make_valid_packet_dict(case_id="dup_case_2", symbol="AMD"),
+    ]
+    grader = DurableAlertBatchGrader(
+        db_path,
+        mode="prospective_paper",
+        classifier=classify_r5_deterministic_offline,
+    )
+    wf_id = "wf_p2_2_dup_probe"
+
+    # First run + normal replay must keep duplicate_classifier_calls == 0.
+    first_report = grader.grade_batch(workflow_id=wf_id, payloads=payloads)
+    assert first_report.total_completed_classifier_calls == 2
+    assert first_report.duplicate_classifier_calls == 0
+    assert first_report.idempotency_verified is True
+
+    replay_report = grader.grade_batch(workflow_id=wf_id, payloads=payloads)
+    assert replay_report.classifier_calls_this_run == 0
+    assert replay_report.checkpoint_hits == 2
+    assert replay_report.total_completed_classifier_calls == 2
+    assert replay_report.duplicate_classifier_calls == 0
+    assert replay_report.idempotency_verified is True
+
+    # Deliberate second classifier recording for the same idempotency key increments counter to 2.
+    call_count_for_key = grader.record_classifier_verdict(
+        workflow_id=wf_id,
+        verdict=first_report.verdicts[0],
+    )
+    assert call_count_for_key == 2
+
+    total_calls, dup_calls = grader.get_workflow_call_totals(workflow_id=wf_id)
+    assert total_calls == 3
+    assert dup_calls == 1
+
+    # Subsequent batch report surfaces the real duplicate honestly and marks idempotency False.
+    post_dup_report = grader.grade_batch(workflow_id=wf_id, payloads=payloads)
+    assert post_dup_report.classifier_calls_this_run == 0
+    assert post_dup_report.checkpoint_hits == 2
+    assert post_dup_report.total_completed_classifier_calls == 3
+    assert post_dup_report.duplicate_classifier_calls == 1
+    assert post_dup_report.idempotency_verified is False
+
+
+def test_wsl_24x5_daemon_provenance_freshness_and_short_side_derivation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-1 & P2-4: Manifest provenance/freshness receipts and LONG/SHORT side derivation."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+
+    # P2-4 direct side derivation unit checks
+    assert derive_alert_side(trigger_family="PARABOLIC_PEAK_REVERSAL") == "SHORT"
+    assert derive_alert_side(h128_advisory_band="CLIMAX_CHASE_EXHAUSTION") == "SHORT"
+    assert derive_alert_side(explicit_side="SHORT", trigger_family="BREAKOUT_1M_V3") == "SHORT"
+    assert derive_alert_side(explicit_side="LONG", trigger_family="PARABOLIC_PEAK_REVERSAL") == (
+        "LONG"
+    )
+    assert derive_alert_side(trigger_family="BREAKOUT_1M_V3") == "LONG"
+    with pytest.raises(ValueError, match="Unsupported explicit alert side"):
+        derive_alert_side(explicit_side="SIDEWAYS")
+
+    # P2-1 + P2-4 offline synthetic run_once()
+    fixed_now = datetime(2026, 12, 8, 16, 34, 0, tzinfo=UTC)
+    syn_dir_1 = tmp_path / "syn_1"
+    syn_dir_2 = tmp_path / "syn_2"
+    p1 = run_once(
+        manifest_dir=syn_dir_1,
+        mode="prospective_paper",
+        repo_root=REPO_ROOT,
+        now_utc=fixed_now,
+    )
+    p2 = run_once(
+        manifest_dir=syn_dir_2,
+        mode="prospective_paper",
+        repo_root=REPO_ROOT,
+        now_utc=fixed_now,
+    )
+    d1 = json.loads(p1.read_text(encoding="utf-8"))
+    d2 = json.loads(p2.read_text(encoding="utf-8"))
+
+    assert d1["data_source"] == "offline_synthetic"
+    assert d1["is_synthetic"] is True
+    assert d1["live_execution_enabled"] is False
+    assert d1["order_eligible"] is False
+    assert len(d1["input_digest_sha256"]) == 64
+    assert all(ch in "0123456789abcdef" for ch in d1["input_digest_sha256"])
+    assert d1["input_digest_sha256"] == d2["input_digest_sha256"]
+
+    latest_bar_dt = datetime.fromisoformat(d1["source_latest_bar_utc"])
+    generated_dt = datetime.fromisoformat(d1["generated_at_utc"])
+    expected_freshness = max(0.0, (generated_dt - latest_bar_dt).total_seconds())
+    assert isinstance(d1["source_freshness_sec"], float)
+    assert d1["source_freshness_sec"] >= 0.0
+    assert abs(d1["source_freshness_sec"] - expected_freshness) < 1e-6
+    assert d1["sip_forward_summary"]["n_horizon_shortfall"] == 0
+
+    # P2-4: Both SHORT (PARABOLIC_PEAK_REVERSAL) and LONG candidates flow end-to-end
+    sides = {a["side"] for a in d1["sample_alerts"]}
+    assert sides == {"LONG", "SHORT"}
+    short_alerts = [a for a in d1["sample_alerts"] if a["side"] == "SHORT"]
+    assert any(a["trigger_family"] == "PARABOLIC_PEAK_REVERSAL" for a in short_alerts)
+
+    # P2-1 external_bars path sets data_source="external_bars" and is_synthetic=False
+    ext_bars = _build_offline_sample_bars("prospective_paper")
+    ext_latest_ts = ext_bars["bar_ts_utc"].max()
+    assert isinstance(ext_latest_ts, datetime)
+    ext_sip = [
+        SipBar(
+            symbol="NVDA",
+            bar_ts_utc=ext_latest_ts + timedelta(minutes=5),
+            close=Decimal("123.00"),
+        )
+    ]
+    ext_now = ext_latest_ts + timedelta(minutes=7)
+    ext_path = run_once(
+        manifest_dir=tmp_path / "ext_out",
+        mode="prospective_paper",
+        repo_root=REPO_ROOT,
+        external_bars_df=ext_bars,
+        external_sip_bars=ext_sip,
+        now_utc=ext_now,
+    )
+    ext_data = json.loads(ext_path.read_text(encoding="utf-8"))
+    assert ext_data["data_source"] == "external_bars"
+    assert ext_data["is_synthetic"] is False
+    assert ext_data["source_latest_bar_utc"] == (ext_latest_ts + timedelta(minutes=5)).isoformat()
+    assert abs(ext_data["source_freshness_sec"] - 120.0) < 1e-6
+    assert ext_data["input_digest_sha256"] != d1["input_digest_sha256"]

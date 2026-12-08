@@ -34,11 +34,12 @@ from tier0_sota.live.alert_pregate import (
 NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 RTH_CLOSE_HOUR: Final[int] = 16
 PREWALL_RIGHT_CENSOR_DATE: Final[date] = date(2026, 9, 24)
+HORIZON_BAR_SPACING_TOLERANCE: Final[timedelta] = timedelta(seconds=60)
 BPS_MULTIPLIER: Final[Decimal] = Decimal("10000")
 ZERO_DECIMAL: Final[Decimal] = Decimal("0")
 
 AlertSide = Literal["LONG", "SHORT"]
-HorizonMinutes = Literal[5, 15, 60]
+HorizonMinutes = Literal[1, 5, 15, 60]
 
 
 class SipHoldoutViolationError(ValueError):
@@ -142,15 +143,19 @@ class SipForwardOutcome(BaseModel):
     side: AlertSide
     entry_price: Decimal
     right_censored: bool
+    fwd_1m_bps: Decimal | None = None
     fwd_5m_bps: Decimal | None = None
     fwd_15m_bps: Decimal | None = None
     fwd_60m_bps: Decimal | None = None
+    fwd_1m_bar_ts_utc: datetime | None = None
     fwd_5m_bar_ts_utc: datetime | None = None
     fwd_15m_bar_ts_utc: datetime | None = None
     fwd_60m_bar_ts_utc: datetime | None = None
+    rth_clamped_1m: bool = False
     rth_clamped_5m: bool = False
     rth_clamped_15m: bool = False
     rth_clamped_60m: bool = False
+    horizon_shortfall: tuple[str, ...] = ()
     order_eligible: Literal[False] = False
 
 
@@ -177,6 +182,7 @@ class SipCohortSummary(BaseModel):
     mode: PreGateMode
     n_total: int
     n_right_censored: int
+    n_horizon_shortfall: int = 0
     horizon_5m: SipHorizonStats
     horizon_15m: SipHorizonStats
     horizon_60m: SipHorizonStats
@@ -225,26 +231,36 @@ def _select_causal_horizon_bar(
     horizon_minutes: HorizonMinutes,
     sorted_bar_ts: Sequence[datetime],
     sorted_bars: Sequence[SipBar],
-) -> tuple[SipBar | None, bool]:
-    """Select the latest bar strictly after `alert_ts_utc` and <= min(target, 16:00 ET)."""
+) -> tuple[SipBar | None, bool, bool]:
+    """Select the latest bar strictly after `alert_ts_utc` within 60s of `effective_target`.
+
+    Returns `(selected_bar, rth_clamped, horizon_shortfall)`.
+    If no strictly causal bar reaches within `HORIZON_BAR_SPACING_TOLERANCE` (60 seconds) of
+    `min(alert_ts_utc + delta, rth_close_utc)`, returns `(None, clamped, True)` so truncated
+    feeds right-censor missing horizons instead of duplicating an earlier bar.
+    """
     raw_target = alert_ts_utc + timedelta(minutes=horizon_minutes)
     clamped = raw_target > rth_close_utc or alert_ts_utc >= rth_close_utc
     effective_target = min(raw_target, rth_close_utc)
 
     if alert_ts_utc >= rth_close_utc:
-        return None, True
+        return None, True, True
 
     # Rightmost bar with bar_ts_utc <= effective_target.
     idx = bisect_right(sorted_bar_ts, effective_target) - 1
     if idx < 0:
-        return None, clamped
+        return None, clamped, True
 
     candidate = sorted_bars[idx]
     # STRICT causality: exclude same-bar (`bar_ts_utc == alert_ts_utc`) and any earlier bar.
     if candidate.bar_ts_utc <= alert_ts_utc:
-        return None, clamped
+        return None, clamped, True
 
-    return candidate, clamped
+    # Truncated-feed guard: bar must reach within one bar-spacing tolerance (60s) of target.
+    if candidate.bar_ts_utc < effective_target - HORIZON_BAR_SPACING_TOLERANCE:
+        return None, clamped, True
+
+    return candidate, clamped, False
 
 
 def grade_sip_forward_outcomes(
@@ -293,27 +309,42 @@ def grade_sip_forward_outcomes(
 
         ts_list, sym_bars = indexed_bars.get(alert.symbol, ([], []))
 
-        bar_5m, clamped_5m = _select_causal_horizon_bar(
+        bar_1m, clamped_1m, _ = _select_causal_horizon_bar(
+            alert_ts_utc=alert.alert_ts_utc,
+            rth_close_utc=rth_close_utc,
+            horizon_minutes=1,
+            sorted_bar_ts=ts_list,
+            sorted_bars=sym_bars,
+        )
+        bar_5m, clamped_5m, shortfall_5m = _select_causal_horizon_bar(
             alert_ts_utc=alert.alert_ts_utc,
             rth_close_utc=rth_close_utc,
             horizon_minutes=5,
             sorted_bar_ts=ts_list,
             sorted_bars=sym_bars,
         )
-        bar_15m, clamped_15m = _select_causal_horizon_bar(
+        bar_15m, clamped_15m, shortfall_15m = _select_causal_horizon_bar(
             alert_ts_utc=alert.alert_ts_utc,
             rth_close_utc=rth_close_utc,
             horizon_minutes=15,
             sorted_bar_ts=ts_list,
             sorted_bars=sym_bars,
         )
-        bar_60m, clamped_60m = _select_causal_horizon_bar(
+        bar_60m, clamped_60m, shortfall_60m = _select_causal_horizon_bar(
             alert_ts_utc=alert.alert_ts_utc,
             rth_close_utc=rth_close_utc,
             horizon_minutes=60,
             sorted_bar_ts=ts_list,
             sorted_bars=sym_bars,
         )
+
+        shortfalls: list[str] = []
+        if shortfall_5m:
+            shortfalls.append("+5m")
+        if shortfall_15m:
+            shortfalls.append("+15m")
+        if shortfall_60m:
+            shortfalls.append("+60m")
 
         outcomes.append(
             SipForwardOutcome(
@@ -324,6 +355,13 @@ def grade_sip_forward_outcomes(
                 side=alert.side,
                 entry_price=alert.entry_price,
                 right_censored=False,
+                fwd_1m_bps=(
+                    compute_exact_decimal_return_bps(
+                        alert.entry_price, bar_1m.close, side=alert.side
+                    )
+                    if bar_1m is not None
+                    else None
+                ),
                 fwd_5m_bps=(
                     compute_exact_decimal_return_bps(
                         alert.entry_price, bar_5m.close, side=alert.side
@@ -345,12 +383,15 @@ def grade_sip_forward_outcomes(
                     if bar_60m is not None
                     else None
                 ),
+                fwd_1m_bar_ts_utc=bar_1m.bar_ts_utc if bar_1m is not None else None,
                 fwd_5m_bar_ts_utc=bar_5m.bar_ts_utc if bar_5m is not None else None,
                 fwd_15m_bar_ts_utc=bar_15m.bar_ts_utc if bar_15m is not None else None,
                 fwd_60m_bar_ts_utc=bar_60m.bar_ts_utc if bar_60m is not None else None,
+                rth_clamped_1m=clamped_1m,
                 rth_clamped_5m=clamped_5m,
                 rth_clamped_15m=clamped_15m,
                 rth_clamped_60m=clamped_60m,
+                horizon_shortfall=tuple(shortfalls),
             )
         )
 
@@ -384,6 +425,9 @@ def grade_sip_forward_outcomes(
         mode=mode,
         n_total=len(outcomes),
         n_right_censored=sum(1 for r in outcomes if r.right_censored),
+        n_horizon_shortfall=sum(
+            1 for r in outcomes if (not r.right_censored) and bool(r.horizon_shortfall)
+        ),
         horizon_5m=_build_horizon_stats(5),
         horizon_15m=_build_horizon_stats(15),
         horizon_60m=_build_horizon_stats(60),
@@ -394,6 +438,7 @@ def grade_sip_forward_outcomes(
 __all__ = [
     "AlertSide",
     "BPS_MULTIPLIER",
+    "HORIZON_BAR_SPACING_TOLERANCE",
     "HorizonMinutes",
     "NY_TZ",
     "PREWALL_RIGHT_CENSOR_DATE",
