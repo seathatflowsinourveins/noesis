@@ -2,13 +2,20 @@
 	admin off
 }
 
-# Official upstream Caddy file server (:8793) for the manifests tree: the engine's create_tearsheet
-# pages, the interactive ml4t-diagnostic/skfolio report pages, Allure, and data files.
-http://127.0.0.1:8793, http://localhost:8793, http://{$TIER0_TAILSCALE_HOST:localhost}:8793 {
+# Official upstream Caddy file server (WSL loopback :18793; Tailscale Serve external :8793)
+# for the manifests tree: the engine's create_tearsheet pages, the interactive
+# ml4t-diagnostic/skfolio report pages, Allure, and data files.
+http://:18793 {
 	bind 127.0.0.1
-	root * /mnt/z/sota-data/manifests
-	file_server browse {
-		hide *.duckdb *.duckdb.wal *.duckdb.tmp *.tmp
+	@allowed_host expression `{http.request.hostport} in ["127.0.0.1:18793", "localhost:18793", "localhost:8793", "{$TIER0_TAILSCALE_HOST:localhost}:8793", "{$TIER0_TAILSCALE_HOST:localhost}"]`
+	handle @allowed_host {
+		root * /mnt/z/sota-data/manifests
+		file_server browse {
+			hide *.duckdb *.duckdb.wal *.duckdb.tmp *.tmp
+		}
+	}
+	handle {
+		respond "Forbidden Host" 403
 	}
 }
 

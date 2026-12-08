@@ -5298,7 +5298,7 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
 def log_extreme_mover_calibration_to_mlflow(
     manifest: Mapping[str, Any],
     *,
-    tracking_uri: str = "http://127.0.0.1:5000",
+    tracking_uri: str = "http://127.0.0.1:15000",
     experiment_name: str = "tier0-sota-extreme-mover-calibration",
 ) -> dict[str, Any]:
     """Log extreme-mover calibration & Nautilus v2 replay metrics via official MLflow SDK."""
@@ -5409,7 +5409,7 @@ def run_historical_extreme_mover_calibration(
     n_trials: int = 24,
     top_k: int = 15,
     venue_profile: str = "ALPACA_PAPER_1000",
-    mlflow_tracking_uri: str | None = "http://127.0.0.1:5000",
+    mlflow_tracking_uri: str | None = "http://127.0.0.1:15000",
     include_live_postwall_audit: bool = True,
     nvda_monday_date: str = "2026-11-23",
     current_week_end_date: str = "2026-11-26",
@@ -5775,7 +5775,7 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--mlflow-uri",
         type=str,
-        default=os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000"),
+        default=os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:15000"),
     )
     parser.add_argument("--no-mlflow", action="store_true", default=False)
     parser.add_argument("--no-postwall-audit", action="store_true", default=False)

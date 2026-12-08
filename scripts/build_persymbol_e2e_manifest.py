@@ -1793,12 +1793,12 @@ def discover_upstream_deep_links(
     data_root: Path,
     *,
     mlflow_meta_by_strategy: Mapping[str, Mapping[str, Any]],
-    tearsheets_base_url: str = "http://127.0.0.1:8793/tearsheets",
-    mlflow_base_url: str = "http://127.0.0.1:5000",
-    grafana_base_url: str = "http://127.0.0.1:3001",
-    optuna_base_url: str = "http://127.0.0.1:8080",
+    tearsheets_base_url: str = "http://127.0.0.1:18793/tearsheets",
+    mlflow_base_url: str = "http://127.0.0.1:15000",
+    grafana_base_url: str = "http://127.0.0.1:13001",
+    optuna_base_url: str = "http://127.0.0.1:18080",
     duckdb_ui_url: str = "http://127.0.0.1:4213",
-    marimo_url: str = "http://127.0.0.1:2718",
+    marimo_url: str = "http://127.0.0.1:12718",
 ) -> dict[str, Any]:
     """Index all unmodified Caddy HTML/.plotly.json tearsheets & upstream deep-link pointers."""
     ts_dir = data_root / "manifests" / "tearsheets"
@@ -2735,12 +2735,12 @@ def build_persymbol_e2e_manifest(
     manifest_path: Path | None = None,
     parquet_path: Path | None = None,
     summary_parquet_path: Path | None = None,
-    tearsheets_base_url: str = "http://127.0.0.1:8793/tearsheets",
-    mlflow_base_url: str = "http://127.0.0.1:5000",
-    grafana_base_url: str = "http://127.0.0.1:3001",
-    optuna_base_url: str = "http://127.0.0.1:8080",
+    tearsheets_base_url: str = "http://127.0.0.1:18793/tearsheets",
+    mlflow_base_url: str = "http://127.0.0.1:15000",
+    grafana_base_url: str = "http://127.0.0.1:13001",
+    optuna_base_url: str = "http://127.0.0.1:18080",
     duckdb_ui_url: str = "http://127.0.0.1:4213",
-    marimo_url: str = "http://127.0.0.1:2718",
+    marimo_url: str = "http://127.0.0.1:12718",
 ) -> dict[str, Any]:
     """Build and atomically write the unified Per-Symbol 2020-2026 E2E manifest + Parquets."""
     t0 = time.monotonic()

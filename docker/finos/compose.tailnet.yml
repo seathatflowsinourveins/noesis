@@ -4,7 +4,7 @@
 services:
   backend:
     environment:
-      BACKEND_CORS_ORIGINS: '${TIER0_FINOS_BACKEND_CORS_ORIGINS:-["http://localhost:3000","http://localhost:1420","http://127.0.0.1:3000","http://127.0.0.1:1420"]}'
+      BACKEND_CORS_ORIGINS: '${TIER0_FINOS_BACKEND_CORS_ORIGINS:-["http://localhost:3000","http://localhost:1420","http://localhost:11420","http://127.0.0.1:3000","http://127.0.0.1:1420","http://127.0.0.1:11420"]}'
       WIDGET_PLUGINS_PINS: '{"ag-grid@2.3.0":"sha256-p7q3yRGZ_kHqlEV795zh8fV64CQlEqEsUiMSPvlCxG8","plotly-charts@2.5.0":"sha256-COp1YPc6eSA5g_Qf3b-AXZOHRm08gdWmiO6dtKAuNHk","catalyst-schedule@1.0.0":"sha256-Icx_w8P9Dj-7yHbWzPnVqev3LfxtdikwWYO65NpvTAI"}'
       WIDGET_PLUGINS_REQUIRE_PINS: "true"
     ports: !override
@@ -23,4 +23,4 @@ services:
     volumes:
       - ${TIER0_REPO_ROOT:-../..}/docker/finos/vite.tailnet.config.mjs:/etc/tier0-finos/vite.tailnet.config.mjs:ro
     ports: !override
-      - "127.0.0.1:1420:1420"
+      - "127.0.0.1:11420:1420"

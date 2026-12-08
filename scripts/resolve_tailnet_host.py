@@ -14,6 +14,7 @@ import argparse
 import ipaddress
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -22,6 +23,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _PROFILE_EXPORT_RE = re.compile(
@@ -31,9 +33,15 @@ _WSL_WINDOWS_TAILSCALE_EXE = Path("/mnt/c/Program Files/Tailscale/tailscale.exe"
 _FINOS_LOOPBACK_CORS_ORIGINS: tuple[str, ...] = (
     "http://localhost:3000",
     "http://localhost:1420",
+    "http://localhost:11420",
     "http://127.0.0.1:3000",
     "http://127.0.0.1:1420",
+    "http://127.0.0.1:11420",
 )
+DEFAULT_MACOS_XERJ_URL = "http://127.0.0.1:9200"
+DEFAULT_WSL_XERJ_URL = "http://127.0.0.1:19200"
+DEFAULT_WSL_MLFLOW_URI = "http://127.0.0.1:15000"
+DEFAULT_WSL_TEARSHEETS_URL = "http://127.0.0.1:18793"
 
 
 @dataclass(frozen=True)
@@ -210,6 +218,77 @@ def query_tailscale_cli(
     return None
 
 
+def validate_http_endpoint_url(raw: str, *, label: str = "endpoint URL") -> str:
+    """Validate an http/https endpoint URL (fail-closed on empty/non-HTTP/malformed values)."""
+    value = raw.strip()
+    if not value or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"Invalid {label}: {raw!r}")
+    parsed = urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"Unsupported {label}: {raw!r}")
+    return value
+
+
+def resolve_xerj_url(
+    *,
+    env: Mapping[str, str] | None = None,
+    platform_system: str | None = None,
+    explicit: str | None = None,
+) -> str:
+    """Resolve host-neutral XERJ URL across macOS (:9200) and WSL2/Linux (:19200).
+
+    Precedence:
+    1. Explicit ``explicit`` argument override (when non-empty)
+    2. Explicit ``XERJ_URL`` env override
+    3. Explicit ``TIER0_XERJ_URL`` env override
+    4. OS default: ``http://127.0.0.1:9200`` on macOS/Darwin;
+       ``http://127.0.0.1:19200`` on WSL2/Linux/Windows.
+    """
+    if explicit is not None and explicit.strip():
+        return validate_http_endpoint_url(explicit, label="XERJ_URL")
+    active_env = os.environ if env is None else env
+    env_explicit = active_env.get("XERJ_URL", "").strip()
+    if env_explicit:
+        return validate_http_endpoint_url(env_explicit, label="XERJ_URL")
+    tier0_explicit = active_env.get("TIER0_XERJ_URL", "").strip()
+    if tier0_explicit:
+        return validate_http_endpoint_url(tier0_explicit, label="TIER0_XERJ_URL")
+    sys_name = (platform.system() if platform_system is None else platform_system).strip().lower()
+    if sys_name == "darwin":
+        return DEFAULT_MACOS_XERJ_URL
+    return DEFAULT_WSL_XERJ_URL
+
+
+def resolve_mlflow_tracking_uri(
+    *,
+    env: Mapping[str, str] | None = None,
+    explicit: str | None = None,
+) -> str:
+    """Resolve MLflow tracking URI: explicit arg -> MLFLOW_TRACKING_URI env -> :15000."""
+    if explicit is not None and explicit.strip():
+        return explicit.strip()
+    active_env = os.environ if env is None else env
+    env_uri = active_env.get("MLFLOW_TRACKING_URI", "").strip()
+    if env_uri:
+        return env_uri
+    return DEFAULT_WSL_MLFLOW_URI
+
+
+def resolve_tearsheets_base_url(
+    *,
+    env: Mapping[str, str] | None = None,
+    explicit: str | None = None,
+) -> str:
+    """Resolve Caddy tearsheets base URL: explicit arg -> TIER0_TEARSHEETS_URL env -> :18793."""
+    if explicit is not None and explicit.strip():
+        return validate_http_endpoint_url(explicit, label="TIER0_TEARSHEETS_URL").rstrip("/")
+    active_env = os.environ if env is None else env
+    env_url = active_env.get("TIER0_TEARSHEETS_URL", "").strip()
+    if env_url:
+        return validate_http_endpoint_url(env_url, label="TIER0_TEARSHEETS_URL").rstrip("/")
+    return DEFAULT_WSL_TEARSHEETS_URL
+
+
 def resolve_tailnet_identity(
     *,
     env: Mapping[str, str] | None = None,
@@ -283,7 +362,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--format",
-        choices=("shell", "lines", "json", "host"),
+        choices=("shell", "lines", "json", "host", "xerj-url"),
         default="shell",
         help="Output format (default: shell).",
     )
@@ -299,6 +378,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Disable invoking tailscale/tailscale.exe status --json.",
     )
     args = parser.parse_args(argv)
+
+    if args.format == "xerj-url":
+        try:
+            print(resolve_xerj_url())
+        except ValueError as exc:
+            print(f"FAIL-CLOSED: {exc}", file=sys.stderr)
+            return 2
+        return 0
 
     try:
         resolved = resolve_tailnet_identity(

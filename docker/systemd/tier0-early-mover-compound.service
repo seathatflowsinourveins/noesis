@@ -7,8 +7,8 @@ Type=oneshot
 User=sota
 WorkingDirectory=~
 Environment=PYTHONDONTWRITEBYTECODE=1
-Environment=MLFLOW_TRACKING_URI=http://127.0.0.1:5000
-Environment=TIER0_XERJ_URL=http://127.0.0.1:9200
+Environment=MLFLOW_TRACKING_URI=http://127.0.0.1:15000
+Environment=TIER0_XERJ_URL=http://127.0.0.1:19200
 Environment=OMP_NUM_THREADS=2
 Environment=OPENBLAS_NUM_THREADS=2
 Environment=MKL_NUM_THREADS=2
