@@ -730,9 +730,9 @@ def test_t1_f5_02_openbb_widget_and_apps_parity() -> None:
         }
 
     if is_live_mode():
-        status, body = _probe_loopback_http(6900, "/widgets.json")
+        status, body = _probe_loopback_http(16900, "/widgets.json")
         if is_live_strict_mode():
-            assert status == 200, f"OpenBB :6900/widgets.json returned {status}"
+            assert status == 200, f"OpenBB :16900/widgets.json returned {status}"
             assert "catalyst" in body.lower()
 
 
@@ -814,9 +814,9 @@ def test_t1_f5_03_finos_plugin_manifest_digest_and_lwc_v5_api(tmp_path: Path) ->
         assert report.criterion_scores["lwc_v5_and_plugin_contract"] >= 7, report.findings
 
     if is_live_mode():
-        status, _ = _probe_loopback_http(1420, "/")
+        status, _ = _probe_loopback_http(11420, "/")
         if is_live_strict_mode():
-            assert status in {200, 304}, f"FINOS Workspace :1420 returned {status}"
+            assert status in {200, 304}, f"FINOS Workspace :11420 returned {status}"
 
 
 def test_t1_f5_04_zensical_build_strict_and_headless_chrome_dom(tmp_path: Path) -> None:
@@ -847,9 +847,9 @@ def test_t1_f5_04_zensical_build_strict_and_headless_chrome_dom(tmp_path: Path) 
     assert "ADR-0043" in adr_probe.dom_html
 
     if is_live_mode():
-        status, _ = _probe_loopback_http(8010, "/adr/ADR-0043/")
+        status, _ = _probe_loopback_http(18010, "/adr/ADR-0043/")
         if is_live_strict_mode():
-            assert status == 200, f"Live Zensical :8010/adr/ADR-0043/ returned {status}"
+            assert status == 200, f"Live Zensical :18010/adr/ADR-0043/ returned {status}"
 
 
 def test_t1_f5_05_prometheus_catalyst_metrics_and_grafana_json() -> None:
@@ -876,8 +876,8 @@ def test_t1_f5_05_prometheus_catalyst_metrics_and_grafana_json() -> None:
     assert "tier0_catalyst_events_total" in cat_prom
 
     if is_live_mode():
-        p_stat, _ = _probe_loopback_http(9090, "/-/ready")
-        g_stat, _ = _probe_loopback_http(3001, "/api/health")
+        p_stat, _ = _probe_loopback_http(19090, "/-/ready")
+        g_stat, _ = _probe_loopback_http(13001, "/api/health")
         if is_live_strict_mode():
             assert p_stat == 200 and g_stat == 200
 

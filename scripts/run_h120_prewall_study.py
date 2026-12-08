@@ -43,6 +43,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 from scripts import run_h117_prewall_study as opening  # noqa: E402
 from scripts import run_h119_prewall_study as h119  # noqa: E402
+from scripts.resolve_tailnet_host import resolve_mlflow_tracking_uri  # noqa: E402
 from scripts.run_h118_prewall_study import positive_paths  # noqa: E402
 
 from tier0_sota import discovery as disc  # noqa: E402
@@ -63,6 +64,7 @@ PREREG = MAN / "prewall_h120_prereg.json"
 DOSSIER = MAN / "h120_prewall_dossier.json"
 LEDGER = opening.LEDGER
 STAGE = MAN / "h120_host_upload"
+DEFAULT_MLFLOW_URI = resolve_mlflow_tracking_uri()
 SHEETS = MAN / "tearsheets/h120"
 MINUTE = opening.MINUTE
 FEATURES = ["move", "rvol", "extension", "natr", "regime"]
@@ -921,7 +923,7 @@ def finalize():
 def upload_host(
     *,
     optuna_db_path: Path | None = None,
-    mlflow_tracking_uri: str = "http://127.0.0.1:5000",
+    mlflow_tracking_uri: str | None = None,
     experiment_id: str = "17",
 ) -> dict[str, Any]:
     """Idempotently record sealed H120 Optuna trials and MLflow 3 artifacts on host."""
@@ -986,7 +988,8 @@ def upload_host(
                 if not existing:
                     study.add_trial(optuna.trial.create_trial(value=value, user_attrs=attrs))
 
-        client = MlflowClient(tracking_uri=mlflow_tracking_uri)
+        resolved_mlflow_uri = resolve_mlflow_tracking_uri(explicit=mlflow_tracking_uri)
+        client = MlflowClient(tracking_uri=resolved_mlflow_uri)
         if client.get_experiment(experiment_id).lifecycle_stage != "active":
             raise ValueError(f"MLflow experiment {experiment_id} unavailable")
         hits = client.search_runs([experiment_id], filter_string=f"tags.h120_digest = '{digest}'")

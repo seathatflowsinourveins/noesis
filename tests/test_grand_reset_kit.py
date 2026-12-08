@@ -300,7 +300,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         r"binwiederhier/ntfy:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", ntfy_svc["image"]
     ), ntfy_svc["image"]
     assert ntfy_svc["profiles"] == ["alerting"]
-    assert ntfy_svc["ports"] == ["127.0.0.1:8090:8090"]
+    assert ntfy_svc["ports"] == ["127.0.0.1:18090:8090"]
     assert ntfy_svc["cpus"] == "0.25"
     assert ntfy_svc["mem_limit"] == "128m"
     assert ntfy_svc["restart"] == "unless-stopped"
@@ -346,7 +346,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     assert am_svc["profiles"] == ["alerting"]
     assert am_svc["cpus"] == "0.25"
     assert am_svc["mem_limit"] == "128m"
-    assert am_svc["ports"] == ["127.0.0.1:9093:9093"]
+    assert am_svc["ports"] == ["127.0.0.1:19093:9093"]
     assert "GOMAXPROCS=1" in am_svc["environment"]
     assert "./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro" in am_svc["volumes"]
     assert "ntfy" in am_svc.get("depends_on", [])
@@ -662,7 +662,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "tier0.workstation-preflight-resume.v1",
         "finish_post_restart_cleanup.ps1",
         "marimo-workbench",
-        "127.0.0.1:2718",
+        "127.0.0.1:12718",
     ):
         assert token in ps1_txt, f"preflight_resume.ps1 missing required token {token!r}"
     assert all(port in ps1_txt for port in LIVE_PORTS)
@@ -710,7 +710,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "WSL_AGY_MCP_PATH",
         "scope=wsl2_agy",
         "marimo-workbench",
-        "127.0.0.1:2718",
+        "127.0.0.1:12718",
         "tier0-marimo-workbench.service",
         "systemctl --user",
         "orca_wsl_runtime_readiness",
@@ -729,7 +729,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "uv tool run",
         "marimo[sql]==0.26.0",
         "--host 127.0.0.1",
-        "--port 2718",
+        "--port 12718",
         "--no-token",
         "LIVE_EXECUTION_ENABLED=false",
         "PAPER_ONLY=true",
@@ -1463,7 +1463,7 @@ def test_caddyfile_loopback_binding_and_duckdb_csrf_posture() -> None:
     global_blocks = [body for hdr, body in blocks if hdr == ""]
     site_blocks = [(hdr, body) for hdr, body in blocks if hdr != ""]
     assert global_blocks and "admin off" in global_blocks[0], "Caddy admin API must be disabled"
-    assert len(site_blocks) >= 2, f"Expected :8793 and :4213 site blocks, got {len(site_blocks)}"
+    assert len(site_blocks) >= 2, f"Expected :18793 and :4213 site blocks, got {len(site_blocks)}"
 
     by_port: dict[str, str] = {}
     for hdr, body in site_blocks:
@@ -1473,14 +1473,14 @@ def test_caddyfile_loopback_binding_and_duckdb_csrf_posture() -> None:
         assert not re.search(r"(?m)^bind\s+(?!127\.0\.0\.1$)", body), (
             f"Site block {hdr!r} has non-loopback bind directive"
         )
-        if ":8793" in hdr:
-            by_port["8793"] = body
+        if ":18793" in hdr:
+            by_port["18793"] = body
         if ":4213" in hdr:
             by_port["4213"] = body
 
-    assert set(by_port.keys()) == {"8793", "4213"}, f"Missing required ports: {sorted(by_port)}"
-    assert "file_server browse" in by_port["8793"]
-    assert "/mnt/z/sota-data/manifests" in by_port["8793"]
+    assert set(by_port.keys()) == {"18793", "4213"}, f"Missing required ports: {sorted(by_port)}"
+    assert "file_server browse" in by_port["18793"]
+    assert "/mnt/z/sota-data/manifests" in by_port["18793"]
 
     duck_body = by_port["4213"]
     expected_origin_rx = r"^http://(127\.0\.0\.1|localhost):4213$"
@@ -2289,30 +2289,30 @@ def test_compose_l6_portal_commands_and_loopback_ports() -> None:
                 "--workers": "1",
             },
             5000,
-            5000,
+            15000,
         ),
         "optuna-dashboard": (
             "optuna-dashboard",
             ["sqlite:////state/mlflow/optuna.db"],
             {"--host": any_host, "--port": "8080"},
             8080,
-            8080,
+            18080,
         ),
         "dagster-webserver": (
             "dagster-webserver",
             [],
             {"-w": "/var/dagster_home/workspace.yaml", "-h": any_host, "-p": "3000"},
             3000,
-            3000,
+            13000,
         ),
         "inspect-view": (
             "inspect",
             ["view", "start"],
             {"--host": any_host, "--port": "7575"},
             7575,
-            7575,
+            17575,
         ),
-        "zensical": ("zensical", ["serve"], {"--dev-addr": f"{any_host}:8000"}, 8000, 8010),
+        "zensical": ("zensical", ["serve"], {"--dev-addr": f"{any_host}:8000"}, 8000, 18010),
     }
     for name, (cli, words, flags, container_port, host_port) in portals.items():
         svc = services[name]
@@ -2337,7 +2337,7 @@ def test_compose_l6_portal_commands_and_loopback_ports() -> None:
     dockerfile = (REPO_ROOT / "docker" / "Dockerfile.xerj").read_text(encoding="utf-8")
     assert re.findall(r"(?m)^ENTRYPOINT\s+(.+?)\s*$", dockerfile) == ['["/usr/local/bin/xerj"]']
     assert xerj["command"][xerj["command"].index("--data-dir") + 1] == "/data"
-    assert xerj["ports"] == ["127.0.0.1:9200:9200"]
+    assert xerj["ports"] == ["127.0.0.1:19200:9200"]
     assert "http://127.0.0.1:9200/" in " ".join(xerj["healthcheck"]["test"])
 
 
@@ -3928,7 +3928,7 @@ def test_ibkr_up_and_prod_sync_fail_closed_novnc_2fa_recipes() -> None:
     ibkr_url_tuple = ("http", "127.0.0.1:6080", "/vnc.html", "autoconnect=true")
     tv_url_tuple = ("https", "www.tradingview.com", "/chart/", "")
     alpaca_url_tuple = ("https", "app.alpaca.markets", "/", "")
-    finos_url_tuple = ("http", "localhost:1420", "/", "")
+    finos_url_tuple = ("http", "localhost:11420", "/", "")
 
     for recipe_name in ("ibkr-up", "prod-sync"):
         bodies = _just_recipe_bodies(just_txt, recipe_name)
@@ -4800,7 +4800,7 @@ def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
     assert ("http", "127.0.0.1:6080", "/vnc.html", "autoconnect=true") in needed_urls
     assert ("https", "www.tradingview.com", "/chart/", "") in needed_urls
     assert ("https", "app.alpaca.markets", "/", "") in needed_urls
-    assert ("http", "localhost:1420", "/", "") not in needed_urls
+    assert ("http", "localhost:11420", "/", "") not in needed_urls
     assert "/mcp" in res_needed.stdout
     _assert_no_secrets(res_needed.stdout + res_needed.stderr)
     assert not browser_log.exists()
@@ -4812,7 +4812,7 @@ def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
         "LOGIN_LAUNCH_OK=1 mode=all dry_run=1 needed_count=3 targets=ibkr,tv,alpaca,finos"
         in res_all.stdout
     )
-    assert ("http", "localhost:1420", "/", "") in _extract_parsed_urls(res_all.stdout)
+    assert ("http", "localhost:11420", "/", "") in _extract_parsed_urls(res_all.stdout)
     _assert_no_secrets(res_all.stdout + res_all.stderr)
     assert not browser_log.exists()
 

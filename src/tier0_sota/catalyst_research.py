@@ -38,7 +38,7 @@ DEFAULT_OMNIROUTE_MODELS: Final[tuple[str, ...]] = (
     "openai/auto/best-reasoning",
     "openai/auto/best-coding",
 )
-DEFAULT_XERJ_URL: Final[str] = "http://127.0.0.1:9200"
+DEFAULT_XERJ_URL: Final[str] = "http://127.0.0.1:19200"
 
 ALLOWED_CATALYST_ARCHETYPES: Final[frozenset[str]] = frozenset(
     {

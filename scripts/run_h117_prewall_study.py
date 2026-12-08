@@ -39,6 +39,7 @@ from nautilus_trader.persistence import DataCatalogConfig, ParquetDataCatalog
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT)]
 
+from scripts.resolve_tailnet_host import resolve_mlflow_tracking_uri  # noqa: E402
 from scripts.run_h111_prewall_study import EXPECTED_RISK_SHA256, read_prior_ledger_cumulative_k  # noqa: E402
 from scripts.run_h114_prewall_study import (  # noqa: E402
     _extract_sim_modules_diagnostics,
@@ -58,6 +59,7 @@ SHEETS = MAN / "tearsheets/h117"
 PREREG = MAN / "prewall_h117_prereg.json"
 DOSSIER = MAN / "h117_prewall_dossier.json"
 LEDGER = MAN / "prewall_trial_ledger.jsonl"
+DEFAULT_MLFLOW_URI = resolve_mlflow_tracking_uri()
 DB = STAGE / "h117_optuna_stage.db"
 WALL = "2026-10-15"
 WINDOWS = {
@@ -1503,6 +1505,7 @@ def host_upload() -> None:
     import hashlib
     import json
     import math
+    import os
     from pathlib import Path
 
     import optuna
@@ -1526,7 +1529,13 @@ def host_upload() -> None:
     db = Path.home() / "tier0-sota-state/mlflow/optuna.db"
     if not db.is_file():
         raise FileNotFoundError("expected existing host Optuna database")
-    client = MlflowClient(tracking_uri="http://127.0.0.1:5000")
+    try:
+        from scripts.resolve_tailnet_host import resolve_mlflow_tracking_uri
+
+        tracking_uri = resolve_mlflow_tracking_uri()
+    except ImportError:
+        tracking_uri = os.environ.get("MLFLOW_TRACKING_URI", "").strip() or "http://127.0.0.1:15000"
+    client = MlflowClient(tracking_uri=tracking_uri)
     if client.get_experiment("17").lifecycle_stage != "active":
         raise RuntimeError("MLflow experiment 17 not active")
 

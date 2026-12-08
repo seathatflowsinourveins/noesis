@@ -7,14 +7,27 @@
     via `tailscale serve --bg`:
       - TCP  2222  -> tcp://127.0.0.1:2222  (WSL2 loopback-only OpenSSH)
       - TCP  6768  -> tcp://127.0.0.1:6768  (WSL2 headless Linux Orca Server)
-      - HTTPS port-matched -> http://127.0.0.1:<port> for:
-        8793, 5000, 8080, 3000, 3001, 8010, 9200, 2718, 20128, 7575, 6900, 1420, 9090, 9093, 8090
-        (incl. FINOS Workspace :1420, Prometheus :9090, Alertmanager :9093, and ntfy :8090;
-         CSRF-guarded DuckDB SQL UI :4213 and FINOS API :8000 remain loopback/SSH-tunnel-only
-         via `ssh -fN noesis-portals`)
+      - HTTPS external -> dedicated WSL2/Windows loopback targets:
+        8793  -> 18793 (Caddy tearsheets)
+        5000  -> 15000 (MLflow)
+        8080  -> 18080 (Optuna Dashboard)
+        3000  -> 13000 (Dagster)
+        3001  -> 13001 (Grafana)
+        8010  -> 18010 (Zensical)
+        9200  -> 19200 (Xerj)
+        2718  -> 12718 (Marimo)
+        20128 -> 20128 (native Windows OmniRoute)
+        7575  -> 17575 (Inspect View)
+        6900  -> 16900 (OpenBB backend)
+        1420  -> 11420 (FINOS Workspace frontend)
+        9090  -> 19090 (Prometheus)
+        9093  -> 19093 (Alertmanager)
+        8090  -> 18090 (ntfy)
+        (CSRF-guarded DuckDB SQL UI :4213, FINOS API :8000, OpenBB ODP :6901,
+         and openbb-mcp-513 :16905 remain loopback/SSH-tunnel-only via `ssh -fN noesis-portals`)
     Strictly enforces:
       - Zero Tailscale Funnel (public Internet exposure) on any port
-      - Zero live/paper broker ports (4001, 4002, 7496, 7497, 8796, 8798) in Tailscale Serve
+      - Zero live/paper broker, VNC, or CDP ports (4001, 4002, 5900, 6080, 7496, 7497, 8796, 8798, 9223) in Tailscale Serve
       - Zero forbidden live broker listeners (4001, 7496, 8798, 8796) on the workstation
       - Supports -VerifyOnly (read-only audit) and -DryRun (print commands without mutating)
 #>
@@ -29,14 +42,31 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $TcpServePorts = @(2222, 6768)
-$HttpsServePorts = @(8793, 5000, 8080, 3000, 3001, 8010, 9200, 2718, 20128, 7575, 6900, 1420, 9090, 9093, 8090)
+$HttpsServePortMap = [ordered]@{
+    8793  = 18793
+    5000  = 15000
+    8080  = 18080
+    3000  = 13000
+    3001  = 13001
+    8010  = 18010
+    9200  = 19200
+    2718  = 12718
+    20128 = 20128
+    7575  = 17575
+    6900  = 16900
+    1420  = 11420
+    9090  = 19090
+    9093  = 19093
+    8090  = 18090
+}
 $ForbiddenLiveBrokerPorts = @(4001, 7496, 8798, 8796)
 $ForbiddenTailscaleBrokerPorts = @(4001, 4002, 7496, 7497, 8796, 8798)
+$ForbiddenTailscaleExcludedPorts = @(4001, 4002, 5900, 6080, 7496, 7497, 8796, 8798, 9223)
 
-# 1. Fail-closed static sanity: never allow any broker port into Serve lists.
-foreach ($p in ($TcpServePorts + $HttpsServePorts)) {
-    if ($p -in $ForbiddenTailscaleBrokerPorts) {
-        throw "FAIL-CLOSED: broker port $p must never be configured in Tailscale Serve."
+# 1. Fail-closed static sanity: never allow any broker, VNC, or CDP port into Serve lists.
+foreach ($p in ($TcpServePorts + @($HttpsServePortMap.Keys) + @($HttpsServePortMap.Values))) {
+    if ($p -in $ForbiddenTailscaleExcludedPorts) {
+        throw "FAIL-CLOSED: excluded broker/VNC/CDP port $p must never be configured in Tailscale Serve."
     }
 }
 
@@ -92,12 +122,12 @@ function Test-TailscaleServeState {
         $webKeys = @($status.Web.PSObject.Properties.Name)
     }
 
-    foreach ($bp in $ForbiddenTailscaleBrokerPorts) {
+    foreach ($bp in $ForbiddenTailscaleExcludedPorts) {
         if (([string]$bp) -in $tcpKeys) {
-            throw "FAIL-CLOSED: forbidden broker port $bp is exposed in Tailscale Serve TCP."
+            throw "FAIL-CLOSED: forbidden broker/VNC/CDP port $bp is exposed in Tailscale Serve TCP."
         }
         if (@($webKeys | Where-Object { $_ -match ":${bp}$" }).Count -gt 0) {
-            throw "FAIL-CLOSED: forbidden broker port $bp is exposed in Tailscale Serve Web."
+            throw "FAIL-CLOSED: forbidden broker/VNC/CDP port $bp is exposed in Tailscale Serve Web."
         }
     }
 
@@ -115,10 +145,12 @@ function Test-TailscaleServeState {
     }
 
     $missingHttps = @()
-    foreach ($hp in $HttpsServePorts) {
-        $matched = @($webKeys | Where-Object { $_ -match ":${hp}$" })
+    foreach ($entry in $HttpsServePortMap.GetEnumerator()) {
+        $extPort = [int]$entry.Key
+        $targetPort = [int]$entry.Value
+        $matched = @($webKeys | Where-Object { $_ -match ":${extPort}$" })
         if ($matched.Count -eq 0) {
-            $missingHttps += $hp
+            $missingHttps += $extPort
             continue
         }
         $webEntry = $status.Web.($matched[0])
@@ -129,31 +161,34 @@ function Test-TailscaleServeState {
                 $proxyTarget = [string]$rootHandler.Proxy
             }
         }
-        if ($proxyTarget -ne "http://127.0.0.1:$hp") {
-            throw "FAIL-CLOSED: Tailscale Serve HTTPS :$hp proxies to '$proxyTarget' (expected 'http://127.0.0.1:$hp')."
+        $expectedProxy = "http://127.0.0.1:$targetPort"
+        if ($proxyTarget -ne $expectedProxy) {
+            throw "FAIL-CLOSED: Tailscale Serve HTTPS :$extPort proxies to '$proxyTarget' (expected '$expectedProxy')."
         }
     }
 
     return [ordered]@{
-        ok                  = ($missingTcp.Count -eq 0 -and $missingHttps.Count -eq 0)
-        funnel_off          = $true
-        broker_ports_zero   = $true
-        tcp_ports_expected  = $TcpServePorts.Count
-        tcp_ports_missing   = $missingTcp
-        https_ports_expected = $HttpsServePorts.Count
-        https_ports_missing = $missingHttps
+        ok                   = ($missingTcp.Count -eq 0 -and $missingHttps.Count -eq 0)
+        funnel_off           = $true
+        broker_ports_zero    = $true
+        tcp_ports_expected   = $TcpServePorts.Count
+        tcp_ports_missing    = $missingTcp
+        https_ports_expected = $HttpsServePortMap.Count
+        https_ports_missing  = $missingHttps
     }
 }
 
 if ($DryRun) {
-    Write-Host "[DRY-RUN] Noesis Windows Tailscale Serve Plan (ADR-0034; tailnet-only, zero Funnel, zero broker ports)" -ForegroundColor Cyan
+    Write-Host "[DRY-RUN] Noesis Windows Tailscale Serve Plan (ADR-0034; tailnet-only, zero Funnel, zero broker/VNC/CDP ports)" -ForegroundColor Cyan
     foreach ($tp in $TcpServePorts) {
         Write-Host "  tailscale serve --bg --tcp=$tp tcp://127.0.0.1:$tp" -ForegroundColor Gray
     }
-    foreach ($hp in $HttpsServePorts) {
-        Write-Host "  tailscale serve --bg --https=$hp http://127.0.0.1:$hp" -ForegroundColor Gray
+    foreach ($entry in $HttpsServePortMap.GetEnumerator()) {
+        $extPort = [int]$entry.Key
+        $targetPort = [int]$entry.Value
+        Write-Host "  tailscale serve --bg --https=$extPort http://127.0.0.1:$targetPort" -ForegroundColor Gray
     }
-    Write-Host "  Assert: tailscale funnel OFF on all ports; zero broker ports ($($ForbiddenTailscaleBrokerPorts -join ','))" -ForegroundColor Green
+    Write-Host "  Assert: tailscale funnel OFF on all ports; zero excluded broker/VNC/CDP ports ($($ForbiddenTailscaleExcludedPorts -join ','))" -ForegroundColor Green
     exit 0
 }
 
@@ -165,7 +200,7 @@ if ($VerifyOnly) {
     if (-not $report.ok) {
         throw "Tailscale Serve verification FAILED: missing_tcp=$($report.tcp_ports_missing -join ',') missing_https=$($report.https_ports_missing -join ',')"
     }
-    Write-Host "[VERDICT: PASS] Tailscale Serve verified ($($TcpServePorts.Count) TCP + $($HttpsServePorts.Count) HTTPS, funnel=OFF, broker_ports=0)." -ForegroundColor Green
+    Write-Host "[VERDICT: PASS] Tailscale Serve verified ($($TcpServePorts.Count) TCP + $($HttpsServePortMap.Count) HTTPS, funnel=OFF, broker_ports=0)." -ForegroundColor Green
     exit 0
 }
 
@@ -177,11 +212,13 @@ foreach ($tp in $TcpServePorts) {
     }
 }
 
-foreach ($hp in $HttpsServePorts) {
-    Write-Host "[SERVE HTTPS] --https=$hp -> http://127.0.0.1:$hp" -ForegroundColor Cyan
-    & $ResolvedExe serve --bg "--https=$hp" "http://127.0.0.1:$hp"
+foreach ($entry in $HttpsServePortMap.GetEnumerator()) {
+    $extPort = [int]$entry.Key
+    $targetPort = [int]$entry.Value
+    Write-Host "[SERVE HTTPS] --https=$extPort -> http://127.0.0.1:$targetPort" -ForegroundColor Cyan
+    & $ResolvedExe serve --bg "--https=$extPort" "http://127.0.0.1:$targetPort"
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to configure Tailscale Serve HTTPS :$hp (exit $LASTEXITCODE)"
+        throw "Failed to configure Tailscale Serve HTTPS :$extPort -> :$targetPort (exit $LASTEXITCODE)"
     }
 }
 
@@ -189,4 +226,4 @@ $finalReport = Test-TailscaleServeState -ExePath $ResolvedExe
 if (-not $finalReport.ok) {
     throw "Post-apply Tailscale Serve verification FAILED: missing_tcp=$($finalReport.tcp_ports_missing -join ',') missing_https=$($finalReport.https_ports_missing -join ',')"
 }
-Write-Host "[VERDICT: PASS] Noesis Windows Tailscale Serve configured ($($TcpServePorts.Count) TCP + $($HttpsServePorts.Count) HTTPS, funnel=OFF, broker_ports=0)." -ForegroundColor Green
+Write-Host "[VERDICT: PASS] Noesis Windows Tailscale Serve configured ($($TcpServePorts.Count) TCP + $($HttpsServePortMap.Count) HTTPS, funnel=OFF, broker_ports=0)." -ForegroundColor Green
