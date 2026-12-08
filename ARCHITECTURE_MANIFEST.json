@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "67826f3e6e2dd372508472a9a50e7dc60cd07553cdfec752983646f9fa83db95"
+    "corpus_sha256": "35aee095ea2fd942e8b4c3fc8db808933949b27a1939ef4d290d974c5b842d5c"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -466,7 +466,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "47/47",
+    "src_files_mapped_ratio": "48/48",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 57,
@@ -1337,6 +1337,7 @@
     "scripts/run_nonstop_compounding_loop.py",
     "scripts/run_sim_backtest_tearsheet_suite.py",
     "scripts/run_stage4_drills.py",
+    "scripts/sample_protection_gap_history.py",
     "scripts/setup_clean_ecosystem.ps1",
     "scripts/sync_manifest.py",
     "scripts/tv_console.ps1",
@@ -1361,6 +1362,7 @@
     "src/tier0_sota/live/node_pilot.py",
     "src/tier0_sota/live/paper_farm.py",
     "src/tier0_sota/live/performance.py",
+    "src/tier0_sota/live/protection_gap_sampler.py",
     "src/tier0_sota/live/ranking_contract.py",
     "src/tier0_sota/live/runner.py",
     "src/tier0_sota/live/scanner.py",
@@ -1562,6 +1564,7 @@
     "tests/test_prewall_h109.py",
     "tests/test_project_charter_instructions.py",
     "tests/test_prompt_cache_bank.py",
+    "tests/test_protection_gap_sampler.py",
     "tests/test_provenance_and_ducklake.py",
     "tests/test_quality_confidence_auto_leverage.py",
     "tests/test_quint_spec_parity.py",
