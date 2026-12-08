@@ -454,14 +454,44 @@ def _(build_duckdb_config, duckdb):
         }
     )
     _ETF_NAME_RE = _re.compile(
-        r"\b(?:etf|etp|etn|trust|fund|ishares|proshares|direxion|invesco|spdr|vanguard|"
-        r"graniteshares|defiance|yieldmax|grayscale|sprott|wisdomtree|vaneck|t-rex|"
-        r"ultrashort|leveraged|inverse|daily\s+bull|daily\s+bear|2x|3x|-2x|-3x)\b",
+        r"(?:\b(?:etf|etp|etn|etv|exchange[- ]traded|ishares|proshares|direxion|spdr|vanguard|"
+        r"graniteshares|defiance|yieldmax|grayscale|vaneck|t-rex|"
+        r"ultrashort|leveraged|inverse|daily\s+(?:bull|bear|target|long|short)|"
+        r"unit\s+investment\s+trust|closed[- ]end\s+fund|commodity\s+pool|"
+        r"index\s+tracking\s+fund|option\s+income\s+strategy)\b"
+        r"|(?:^|[\s(])-?[23]x\b"
+        r"|\b(?:invesco|wisdomtree|sprott)\b[^,\n]*\b(?:etf|etp|etn|fund|trust|shares|index|"
+        r"physical|commodity|currency|hedged|bulletshares|qqq|db)\b"
+        r"|\b(?:etf|index|bitcoin|ether(?:eum)?|crypto|gold|silver|platinum|palladium|physical|"
+        r"commodity|oil|natural\s+gas|currency|volatility|vix|treasury|bond|grantor)\s+trust\b"
+        r"|\b(?:etf|index|bull|bear|daily|2x|3x|commodity|oil|gas|corn|wheat|soybean|gold|silver|"
+        r"bond|treasury|income|tracking|closed[- ]end|exchange[- ]traded|mutual|money\s+market|"
+        r"crypto|bitcoin|ether(?:eum)?|hedged|dividend|sector|volatility|vix)\s+fund\b)",
         _re.IGNORECASE,
     )
     _ETF_ASSET_TYPE_RE = _re.compile(
-        r"\b(?:etf|etp|etn|fund|trust|index|crypto|commodity|closed[- ]end)\b",
+        r"\b(?:etf|etp|etn|etv|fund|trust|index|crypto|commodity|closed[- ]end)\b",
         _re.IGNORECASE,
+    )
+    _REIT_ASSET_TYPE_RE = _re.compile(
+        r"\b(?:reit|real\s+estate\s+investment\s+trust)\b",
+        _re.IGNORECASE,
+    )
+    _POSITIVE_STOCK_ASSET_TYPES: frozenset[str] = frozenset(
+        {"CS", "COMMON_STOCK", "COMMON STOCK", "ORDINARY_SHARE", "ORDINARY SHARE"}
+    )
+    _SEC_NON_OPERATING_ENTITY_TYPES: frozenset[str] = frozenset(
+        {
+            "investment",
+            "investment company",
+            "fund",
+            "trust",
+            "etf",
+            "etp",
+            "etn",
+            "etv",
+            "commodity",
+        }
     )
     _CRYPTO_PAIR_RE = _re.compile(
         r"^(?:BTC|ETH|SOL|DOGE|XRP|ADA|AVAX|DOT|LINK|LTC|SHIB|BNB|MATIC|UNI|ATOM|NEAR|SUI|PEPE)"
@@ -492,6 +522,8 @@ def _(build_duckdb_config, duckdb):
     _E2E_ROWS_SCHEMA = _pa.schema(
         [
             ("symbol", _pa.string()),
+            ("strategy_id", _pa.string()),
+            ("arm_id", _pa.string()),
             ("prewall_only", _pa.bool_()),
             ("postwall_observational", _pa.bool_()),
             ("leg", _pa.string()),
@@ -558,6 +590,8 @@ def _(build_duckdb_config, duckdb):
         SELECT
             UPPER(TRIM(symbol)) AS symbol,
             UPPER(TRIM(leg)) AS leg,
+            COALESCE(NULLIF(TRIM(strategy_id), ''), '') AS strategy_id,
+            COALESCE(NULLIF(TRIM(arm_id), ''), '') AS arm_id,
             COALESCE(trades_count, 0) AS trades_count,
             win_rate,
             profit_factor,
@@ -574,10 +608,12 @@ def _(build_duckdb_config, duckdb):
           AND COALESCE(postwall_observational, FALSE) = FALSE
           AND UPPER(TRIM(leg)) IN ('LONG', 'SHORT')
     ),
-    e2e_agg AS (
+    e2e_by_arm AS (
         SELECT
             symbol,
             leg,
+            strategy_id,
+            arm_id,
             CAST(SUM(trades_count) AS BIGINT) AS trades_count,
             CASE
                 WHEN SUM(CASE WHEN win_rate IS NOT NULL THEN trades_count ELSE 0 END) > 0
@@ -637,7 +673,69 @@ def _(build_duckdb_config, duckdb):
             MAX(tearsheet_html_url) AS tearsheet_html_url,
             MAX(mlflow_run_url) AS mlflow_run_url
         FROM e2e_prewall
-        GROUP BY symbol, leg
+        GROUP BY symbol, leg, strategy_id, arm_id
+    ),
+    e2e_ranked AS (
+        SELECT
+            symbol,
+            leg,
+            strategy_id,
+            arm_id,
+            trades_count,
+            win_rate,
+            profit_factor,
+            payoff_ratio,
+            expectancy_usd,
+            exit_nn_trail,
+            exit_kernel_stop,
+            exit_flip_flatten,
+            exit_eod_flatten,
+            tearsheet_html_url,
+            mlflow_run_url,
+            ROW_NUMBER() OVER (
+                PARTITION BY symbol, leg
+                ORDER BY
+                    CASE
+                        WHEN arm_id IN (
+                            'B1_PL_FIXED_OHLC_CENTRAL_ETB_ALL',
+                            'B1_AS_TRADED_REPLAYABLE|POP_PAPERLIKE|FIXED|CENTRAL|ETB_ALL'
+                        ) THEN 1
+                        WHEN arm_id IN (
+                            'B2_PL_FIXED_OHLC_CENTRAL_ETB_ALL',
+                            'B2_LEAK_FREE_VARIANT|POP_PAPERLIKE|FIXED|CENTRAL|ETB_ALL'
+                        ) THEN 2
+                        WHEN arm_id IN (
+                            'B1_FULL_FIXED_OHLC_LOW_ETB_ALL',
+                            'B1_AS_TRADED_REPLAYABLE|POP_FULL|FIXED|LOW|ETB_ALL'
+                        ) THEN 3
+                        WHEN arm_id <> '' THEN 4
+                        ELSE 5
+                    END ASC,
+                    trades_count DESC,
+                    strategy_id ASC,
+                    arm_id ASC
+            ) AS arm_rank
+        FROM e2e_by_arm
+    ),
+    e2e_agg AS (
+        SELECT
+            symbol,
+            leg,
+            NULLIF(strategy_id, '') AS strategy_id,
+            NULLIF(arm_id, '') AS arm_id,
+            trades_count,
+            win_rate,
+            profit_factor,
+            payoff_ratio,
+            expectancy_usd,
+            exit_nn_trail,
+            exit_kernel_stop,
+            exit_flip_flatten,
+            exit_eod_flatten,
+            tearsheet_html_url,
+            mlflow_run_url
+        FROM e2e_ranked
+        WHERE arm_rank = 1
     )
     SELECT
         m.symbol,
@@ -656,6 +754,7 @@ def _(build_duckdb_config, duckdb):
         m.mtf_alignment_score,
         m.source_buckets,
         m.matched_leg,
+        e_match.arm_id AS matched_arm_id,
         e_match.trades_count AS matched_trades_count,
         e_match.win_rate AS matched_win_rate,
         e_match.profit_factor AS matched_profit_factor,
@@ -668,6 +767,7 @@ def _(build_duckdb_config, duckdb):
         e_match.tearsheet_html_url AS matched_tearsheet_html_url,
         e_match.mlflow_run_url AS matched_mlflow_run_url,
         m.opposite_leg,
+        e_opp.arm_id AS opposite_arm_id,
         e_opp.trades_count AS opposite_trades_count,
         e_opp.win_rate AS opposite_win_rate,
         e_opp.profit_factor AS opposite_profit_factor,
@@ -946,38 +1046,85 @@ def _(build_duckdb_config, duckdb):
             index[sym.upper()] = (sic_clean, title_clean, etype_clean)
         return index, True, []
 
-    def is_pure_single_stock(
+    def _classify_mover_symbol(
         symbol: str,
         row: _Mapping[str, _Any] | None = None,
         sec_index: _Mapping[str, tuple[str, str, str]] | None = None,
-    ) -> bool:
-        """Return True iff symbol is a pure single operating stock (0 ETFs/ETPs/trusts/funds)."""
+    ) -> str:
+        """Classify symbol as 'pure_stock', 'excluded_etf', or 'unverified' (fail-closed)."""
         sym = str(symbol or "").strip().upper()
         if not sym or sym in _ETF_DENYLIST_SYMBOLS or _CRYPTO_PAIR_RE.match(sym):
-            return False
+            return "excluded_etf"
+
+        explicit_cs = False
         if row is not None:
             if (
                 _safe_bool(row.get("is_etf")) is True
                 or _safe_bool(row.get("is_inverse_etf")) is True
             ):
-                return False
-            for key in ("asset_class", "instrument_type", "security_type", "vehicle_type"):
+                return "excluded_etf"
+            for key in (
+                "asset_type",
+                "asset_class",
+                "instrument_type",
+                "security_type",
+                "vehicle_type",
+                "type",
+            ):
                 val = _safe_str(row.get(key))
-                if val and _ETF_ASSET_TYPE_RE.search(val):
-                    return False
+                if not val:
+                    continue
+                val_up = val.upper()
+                if val_up in _POSITIVE_STOCK_ASSET_TYPES:
+                    explicit_cs = True
+                    continue
+                if _REIT_ASSET_TYPE_RE.search(val):
+                    continue
+                if _ETF_ASSET_TYPE_RE.search(val):
+                    return "excluded_etf"
             for key in ("name", "company_name", "title", "security_name", "description"):
                 val = _safe_str(row.get(key))
                 if val and _ETF_NAME_RE.search(val):
-                    return False
-        if sec_index is not None and sym in sec_index:
-            sic_code, sec_name, entity_type = sec_index[sym]
-            if sic_code in _ETF_EXCLUDED_SICS:
-                return False
-            if sec_name and _ETF_NAME_RE.search(sec_name):
-                return False
-            if entity_type and _ETF_ASSET_TYPE_RE.search(entity_type):
-                return False
-        return True
+                    return "excluded_etf"
+
+        if sec_index:
+            if sym in sec_index:
+                sic_code, sec_name, entity_type = sec_index[sym]
+                if sic_code in _ETF_EXCLUDED_SICS:
+                    return "excluded_etf"
+                if entity_type and (
+                    entity_type in _SEC_NON_OPERATING_ENTITY_TYPES
+                    or _ETF_ASSET_TYPE_RE.search(entity_type)
+                ):
+                    return "excluded_etf"
+                if sec_name and _ETF_NAME_RE.search(sec_name):
+                    return "excluded_etf"
+                has_sec_operating = (
+                    entity_type == "operating"
+                    or (
+                        bool(sic_code)
+                        and sic_code.isdigit()
+                        and sic_code not in _ETF_EXCLUDED_SICS
+                        and entity_type in {"", "operating"}
+                    )
+                    or (bool(sec_name) and not entity_type)
+                )
+                if has_sec_operating or explicit_cs:
+                    return "pure_stock"
+                return "unverified"
+            if explicit_cs:
+                return "pure_stock"
+            return "unverified"
+
+        return "pure_stock"
+
+    def is_pure_single_stock(
+        symbol: str,
+        row: _Mapping[str, _Any] | None = None,
+        sec_index: _Mapping[str, tuple[str, str, str]] | None = None,
+    ) -> bool:
+        """Return True iff symbol is a verified pure single operating stock (0 ETFs/ETPs/trusts)."""
+        return _classify_mover_symbol(symbol, row, sec_index) == "pure_stock"
 
     def _empty_table(schema: _pa.Schema) -> _pa.Table:
         return _pa.Table.from_arrays(
@@ -1000,7 +1147,12 @@ def _(build_duckdb_config, duckdb):
         if err or doc is None:
             if err:
                 warnings.append(err)
-            return _empty_table(_MOVERS_SCHEMA), {}, {"excluded_etf_count": 0}, warnings
+            return (
+                _empty_table(_MOVERS_SCHEMA),
+                {},
+                {"excluded_etf_count": 0, "unverified_symbol_count": 0, "unverified_symbols": []},
+                warnings,
+            )
 
         _, ts_err = _validate_generated_at_utc(
             doc.get("generated_at_utc"),
@@ -1023,6 +1175,8 @@ def _(build_duckdb_config, duckdb):
                 "movers_generated_at_utc": _safe_str(doc.get("generated_at_utc")),
                 "movers_schema_version": _safe_str(doc.get("schema_version")),
                 "excluded_etf_count": 0,
+                "unverified_symbol_count": 0,
+                "unverified_symbols": [],
             }
             return _empty_table(_MOVERS_SCHEMA), {}, meta_err, warnings
 
@@ -1093,10 +1247,15 @@ def _(build_duckdb_config, duckdb):
             macro_regime = {**macro_regime, "benchmark_quotes": benchmark_quotes}
 
         excluded_etf_count = 0
+        unverified_symbols: list[str] = []
         rows_out: list[dict[str, _Any]] = []
         for sym_u, rec in merged.items():
-            if not is_pure_single_stock(sym_u, rec, sec_index):
+            verdict = _classify_mover_symbol(sym_u, rec, sec_index)
+            if verdict == "excluded_etf":
                 excluded_etf_count += 1
+                continue
+            if verdict != "pure_stock":
+                unverified_symbols.append(sym_u)
                 continue
             tod_rvol = _safe_float(
                 rec.get("tod_rvol") if rec.get("tod_rvol") is not None else rec.get("rvol")
@@ -1152,10 +1311,13 @@ def _(build_duckdb_config, duckdb):
             if rows_out
             else _empty_table(_MOVERS_SCHEMA)
         )
+        unverified_sorted = sorted(unverified_symbols)
         meta = {
             "movers_generated_at_utc": _safe_str(doc.get("generated_at_utc")),
             "movers_schema_version": _safe_str(doc.get("schema_version")),
             "excluded_etf_count": excluded_etf_count,
+            "unverified_symbol_count": len(unverified_sorted),
+            "unverified_symbols": unverified_sorted,
         }
         return table, macro_regime, meta, warnings
 
@@ -1191,6 +1353,8 @@ def _(build_duckdb_config, duckdb):
             norm_rows.append(
                 {
                     "symbol": sym.upper(),
+                    "strategy_id": _safe_str(r.get("strategy_id")) or "",
+                    "arm_id": _safe_str(r.get("arm_id")) or "",
                     "prewall_only": prewall_only,
                     "postwall_observational": postwall_obs,
                     "leg": leg,
@@ -1407,6 +1571,8 @@ def _(build_duckdb_config, duckdb):
             ),
             "pure_stock_count": joined_table.num_rows,
             "excluded_etf_count": movers_meta.get("excluded_etf_count", 0),
+            "unverified_symbol_count": movers_meta.get("unverified_symbol_count", 0),
+            "unverified_symbols": list(movers_meta.get("unverified_symbols") or []),
             "e2e_prewall_rows_loaded": e2e_prewall_count,
             "duckdb_settings": {
                 "enable_external_access": bool(guard_row["enable_external_access"]),
@@ -1429,10 +1595,23 @@ def _(build_duckdb_config, duckdb):
         sec_flag = provenance.get("sec_symbols_status") or (
             "loaded" if provenance.get("sec_symbols_loaded") else "optional-absent"
         )
+        unverified_count = int(provenance.get("unverified_symbol_count") or 0)
+        raw_unverified = provenance.get("unverified_symbols")
+        unverified_list = (
+            [str(s) for s in raw_unverified if s]
+            if isinstance(raw_unverified, (list, tuple))
+            else []
+        )
+        unverified_detail = (
+            f" [{', '.join(unverified_list[:10])}{'...' if len(unverified_list) > 10 else ''}]"
+            if unverified_list
+            else ""
+        )
         return (
             f"Pre-wall Provenance (prewall_cutoff_iso: {cutoff}) | "
             f"Pure single-stocks: {provenance.get('pure_stock_count', 0)} "
             f"(ETFs/ETPs/trusts excluded: {provenance.get('excluded_etf_count', 0)}, "
+            f"Unverified SEC-absent: {unverified_count}{unverified_detail}, "
             f"SEC SIC cross-check: {sec_flag}) | "
             f"E2E pre-wall rows: {provenance.get('e2e_prewall_rows_loaded', 0)} | "
             f"Movers snapshot: {movers_ts} | Playback snapshot: {pb_ts}"
@@ -1505,6 +1684,17 @@ def _(
     _macro_banner = format_macro_regime_banner(live_panel_snapshot["macro_regime"])
     if _macro_banner:
         _elements.append(mo.callout(mo.plain_text(_macro_banner), kind="neutral"))
+    _unverified = live_panel_snapshot["provenance"].get("unverified_symbols") or []
+    if _unverified:
+        _elements.append(
+            mo.callout(
+                mo.plain_text(
+                    "Unverified SEC-absent symbols held out of pure-stock table "
+                    f"({len(_unverified)}): {', '.join(str(s) for s in _unverified)}"
+                ),
+                kind="neutral",
+            )
+        )
     if live_panel_snapshot["warnings"]:
         _warn_lines = "\n".join(f"- {msg}" for msg in live_panel_snapshot["warnings"])
         _elements.append(

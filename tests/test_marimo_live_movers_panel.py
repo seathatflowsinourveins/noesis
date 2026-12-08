@@ -1157,3 +1157,334 @@ def test_finding_3c_sec_symbols_optional_absent_vs_present_corrupt(
     assert snap_missing_col["provenance"]["sec_symbols_loaded"] is False
     assert snap_missing_col["provenance"]["sec_symbols_status"] == "degraded"
     assert any("missing required 'symbol' column" in w for w in snap_missing_col["warnings"])
+
+
+def test_p1_1_fail_closed_unverified_sec_absent_leveraged_etfs_and_explicit_asset_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-1: Bare non-denylisted 2X ETFs absent from sec_symbols fail closed and surface."""
+    now = datetime.now(UTC)
+    _write_sample_fixture(tmp_path, include_sec_symbols=True, now_utc=now)
+
+    movers_path = tmp_path / "manifests" / "live_whole_market_movers_manifest.json"
+    movers_doc = json.loads(movers_path.read_text(encoding="utf-8"))
+    movers_doc["full_market_top_movers"].extend(
+        [
+            # Bare non-denylisted BATS 2X leveraged ETFs absent from sec_symbols & lacking metadata
+            {
+                "symbol": "CWVX",
+                "tod_rvol": 7.5,
+                "intraday_from_open_pct": 12.4,
+                "dollar_vol": 180_000_000.0,
+                "side": "LONG",
+            },
+            {
+                "symbol": "SNXX",
+                "tod_rvol": 6.8,
+                "intraday_from_open_pct": 9.1,
+                "dollar_vol": 140_000_000.0,
+                "side": "LONG",
+            },
+            {
+                "symbol": "CRDU",
+                "tod_rvol": 6.2,
+                "intraday_from_open_pct": 8.7,
+                "dollar_vol": 130_000_000.0,
+                "side": "LONG",
+            },
+            # Explicit upstream asset_type="CS" allowed even when SEC-absent (e.g. brand-new IPO)
+            {
+                "symbol": "NEWIPO",
+                "asset_type": "CS",
+                "tod_rvol": 5.2,
+                "intraday_from_open_pct": 6.0,
+                "dollar_vol": 160_000_000.0,
+                "side": "LONG",
+            },
+            # Explicit upstream asset_type="ETF" excluded as ETF (not unverified)
+            {
+                "symbol": "EXET",
+                "asset_type": "ETF",
+                "tod_rvol": 5.5,
+                "intraday_from_open_pct": 5.0,
+                "dollar_vol": 150_000_000.0,
+                "side": "LONG",
+            },
+        ]
+    )
+    movers_path.write_text(json.dumps(movers_doc), encoding="utf-8")
+
+    harness, ctx = _load_scratchpad(tmp_path, monkeypatch)
+    is_pure = ctx["is_pure_single_stock"]
+    sec_index = {"NVDA": ("3674", "NVIDIA Corp", "operating")}
+
+    for bare_etf in ("CWVX", "SNXX", "CRDU"):
+        assert is_pure(bare_etf, {"tod_rvol": 7.0}, sec_index) is False
+    assert is_pure("NEWIPO", {"asset_type": "CS"}, sec_index) is True
+    assert is_pure("EXET", {"asset_type": "ETF"}, sec_index) is False
+
+    snap = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+    assert snap["status"] == "OK"
+    table_syms = {r["symbol"] for r in snap["table"].to_pylist()}
+    assert table_syms == {"NVDA", "SMCI", "MRNA", "NEWIPO"}
+    for bare_etf in ("CWVX", "SNXX", "CRDU", "EXET"):
+        assert bare_etf not in table_syms
+
+    prov = snap["provenance"]
+    assert prov["unverified_symbol_count"] == 3
+    assert prov["unverified_symbols"] == ["CRDU", "CWVX", "SNXX"]
+    assert prov["excluded_etf_count"] == 14  # 13 baseline ETFs + EXET
+
+    banner = ctx["format_provenance"](prov)
+    assert "Unverified SEC-absent: 3 [CRDU, CWVX, SNXX]" in banner
+
+    # Display cell surfaces unverified symbols separately in native plain_text callout
+    ctx["display_cell"](
+        ctx["build_snapshot"],
+        ctx["format_macro"],
+        ctx["format_provenance"],
+        ctx["live_min_dollar_vol"],
+        ctx["live_refresh"],
+        ctx["live_side_filter"],
+        ctx["mo"],
+    )
+    assert any(
+        "Unverified SEC-absent" in txt and "CRDU" in txt and "CWVX" in txt and "SNXX" in txt
+        for txt in harness.plain_texts
+    )
+
+
+def test_p2_1_sec_verified_operating_companies_not_falsely_excluded_as_etfs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-1: NTRS, IVZ, WT, VNO, FRT pass pure-stock filter while real ETFs stay excluded."""
+    now = datetime(2026, 12, 7, 16, 0, 0, tzinfo=UTC)
+    _write_sample_fixture(tmp_path, include_sec_symbols=True, now_utc=now)
+
+    sec_path = tmp_path / "prewall-lake" / "public-tables" / "sec_symbols.parquet"
+    sec_rows = pq.read_table(sec_path).to_pylist()
+    operating_fixtures = [
+        {
+            "symbol": "NTRS",
+            "sic": "6022",
+            "name": "Northern Trust Corp",
+            "entity_type": "operating",
+        },
+        {"symbol": "IVZ", "sic": "6282", "name": "Invesco Ltd.", "entity_type": "operating"},
+        {"symbol": "WT", "sic": "6282", "name": "WisdomTree, Inc.", "entity_type": "operating"},
+        {
+            "symbol": "VNO",
+            "sic": "6798",
+            "name": "Vornado Realty Trust",
+            "entity_type": "operating",
+        },
+        {
+            "symbol": "FRT",
+            "sic": "6798",
+            "name": "Federal Realty Investment Trust",
+            "entity_type": "operating",
+        },
+    ]
+    pq.write_table(pa.Table.from_pylist([*sec_rows, *operating_fixtures]), sec_path)
+
+    movers_path = tmp_path / "manifests" / "live_whole_market_movers_manifest.json"
+    movers_doc = json.loads(movers_path.read_text(encoding="utf-8"))
+    movers_doc["full_market_top_movers"].extend(
+        [
+            {
+                "symbol": item["symbol"],
+                "name": item["name"],
+                "tod_rvol": 3.5,
+                "intraday_from_open_pct": 2.4,
+                "dollar_vol": 120_000_000.0,
+                "side": "LONG",
+            }
+            for item in operating_fixtures
+        ]
+        + [
+            # Genuine issuer-named ETF/Trust products MUST still be excluded
+            {
+                "symbol": "IVET",
+                "name": "Invesco Solar ETF",
+                "tod_rvol": 4.0,
+                "intraday_from_open_pct": 3.0,
+                "dollar_vol": 90_000_000.0,
+                "side": "LONG",
+            },
+            {
+                "symbol": "WCLD",
+                "name": "WisdomTree Cloud Computing Fund",
+                "tod_rvol": 4.1,
+                "intraday_from_open_pct": 3.1,
+                "dollar_vol": 85_000_000.0,
+                "side": "LONG",
+            },
+            {
+                "symbol": "PHYS",
+                "name": "Sprott Physical Gold Trust",
+                "tod_rvol": 3.2,
+                "intraday_from_open_pct": 1.2,
+                "dollar_vol": 110_000_000.0,
+                "side": "LONG",
+            },
+        ]
+    )
+    movers_path.write_text(json.dumps(movers_doc), encoding="utf-8")
+
+    _, ctx = _load_scratchpad(tmp_path, monkeypatch)
+    is_pure = ctx["is_pure_single_stock"]
+    sec_index = {
+        item["symbol"]: (item["sic"], item["name"], item["entity_type"])
+        for item in operating_fixtures
+    }
+
+    for item in operating_fixtures:
+        assert is_pure(item["symbol"], {"name": item["name"]}, sec_index) is True
+        assert is_pure(item["symbol"], {"name": item["name"]}, None) is True
+
+    assert is_pure("IVET", {"name": "Invesco Solar ETF"}, sec_index) is False
+    assert is_pure("WCLD", {"name": "WisdomTree Cloud Computing Fund"}, sec_index) is False
+    assert is_pure("PHYS", {"name": "Sprott Physical Gold Trust"}, sec_index) is False
+
+    snap = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+    assert snap["status"] == "OK"
+    table_syms = {r["symbol"] for r in snap["table"].to_pylist()}
+    for sym in ("NTRS", "IVZ", "WT", "VNO", "FRT"):
+        assert sym in table_syms, f"Operating company {sym} was falsely excluded as ETF"
+    for etf_sym in ("IVET", "WCLD", "PHYS"):
+        assert etf_sym not in table_syms
+
+
+def test_p2_2_e2e_agg_zero_cross_arm_trade_summing_and_pf_mixing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-2: e2e_agg selects one canonical S5 arm without summing across overlapping arms."""
+    now = datetime(2026, 12, 7, 16, 0, 0, tzinfo=UTC)
+    _write_sample_fixture(tmp_path, include_sec_symbols=True, now_utc=now)
+
+    e2e_rows = pa.Table.from_pylist(
+        [
+            # NVDA LONG: overlapping S5 arms (B1 as-traded 2024+2025, B2 leak-free, B1 full-pop)
+            {
+                "symbol": "NVDA",
+                "strategy_id": "S5_PAPER_RULE_REPLAY_V1",
+                "arm_id": "B1_PL_FIXED_OHLC_CENTRAL_ETB_ALL",
+                "prewall_only": True,
+                "postwall_observational": False,
+                "leg": "LONG",
+                "trades_count": 15,
+                "win_rate": 0.60,
+                "profit_factor": 2.00,
+                "payoff_ratio": 1.80,
+                "expectancy_usd": 100.0,
+                "exit_cause_dist_json": json.dumps({"NN_TRAIL": 9, "KERNEL_STOP": 6}),
+                "tearsheet_html_url": "http://127.0.0.1:8793/nvda_b1.html",
+                "mlflow_run_url": "http://127.0.0.1:5000/#/runs/nvda-b1-2024",
+            },
+            {
+                "symbol": "NVDA",
+                "strategy_id": "S5_PAPER_RULE_REPLAY_V1",
+                "arm_id": "B1_PL_FIXED_OHLC_CENTRAL_ETB_ALL",
+                "prewall_only": True,
+                "postwall_observational": False,
+                "leg": "LONG",
+                "trades_count": 25,
+                "win_rate": 0.68,
+                "profit_factor": 2.40,
+                "payoff_ratio": 2.00,
+                "expectancy_usd": 140.0,
+                "exit_cause_dist_json": json.dumps({"NN_TRAIL": 17, "KERNEL_STOP": 8}),
+                "tearsheet_html_url": "http://127.0.0.1:8793/nvda_b1.html",
+                "mlflow_run_url": "http://127.0.0.1:5000/#/runs/nvda-b1-2025",
+            },
+            {
+                "symbol": "NVDA",
+                "strategy_id": "S5_PAPER_RULE_REPLAY_V1",
+                "arm_id": "B2_PL_FIXED_OHLC_CENTRAL_ETB_ALL",
+                "prewall_only": True,
+                "postwall_observational": False,
+                "leg": "LONG",
+                "trades_count": 40,
+                "win_rate": 0.80,
+                "profit_factor": 4.50,
+                "payoff_ratio": 3.00,
+                "expectancy_usd": 350.0,
+                "exit_cause_dist_json": json.dumps({"NN_TRAIL": 32, "KERNEL_STOP": 8}),
+                "tearsheet_html_url": "http://127.0.0.1:8793/nvda_b2.html",
+                "mlflow_run_url": "http://127.0.0.1:5000/#/runs/nvda-b2",
+            },
+            {
+                "symbol": "NVDA",
+                "strategy_id": "S5_PAPER_RULE_REPLAY_V1",
+                "arm_id": "B1_FULL_FIXED_OHLC_LOW_ETB_ALL",
+                "prewall_only": True,
+                "postwall_observational": False,
+                "leg": "LONG",
+                "trades_count": 60,
+                "win_rate": 0.50,
+                "profit_factor": 1.20,
+                "payoff_ratio": 1.10,
+                "expectancy_usd": 20.0,
+                "exit_cause_dist_json": json.dumps({"NN_TRAIL": 30, "KERNEL_STOP": 30}),
+                "tearsheet_html_url": "http://127.0.0.1:8793/nvda_full.html",
+                "mlflow_run_url": "http://127.0.0.1:5000/#/runs/nvda-full",
+            },
+            # SMCI SHORT: canonical long-form B2 vs B1 full-pop (B2 paperlike wins over B1 full)
+            {
+                "symbol": "SMCI",
+                "strategy_id": "S5_PAPER_RULE_REPLAY_V1",
+                "arm_id": "B2_LEAK_FREE_VARIANT|POP_PAPERLIKE|FIXED|CENTRAL|ETB_ALL",
+                "prewall_only": True,
+                "postwall_observational": False,
+                "leg": "SHORT",
+                "trades_count": 18,
+                "win_rate": 0.61,
+                "profit_factor": 2.15,
+                "payoff_ratio": 1.70,
+                "expectancy_usd": 95.0,
+                "exit_cause_dist_json": json.dumps({"NN_TRAIL": 11, "KERNEL_STOP": 7}),
+                "tearsheet_html_url": "http://127.0.0.1:8793/smci_b2.html",
+                "mlflow_run_url": "http://127.0.0.1:5000/#/runs/smci-b2",
+            },
+            {
+                "symbol": "SMCI",
+                "strategy_id": "S5_PAPER_RULE_REPLAY_V1",
+                "arm_id": "B1_AS_TRADED_REPLAYABLE|POP_FULL|FIXED|LOW|ETB_ALL",
+                "prewall_only": True,
+                "postwall_observational": False,
+                "leg": "SHORT",
+                "trades_count": 55,
+                "win_rate": 0.45,
+                "profit_factor": 1.10,
+                "payoff_ratio": 1.05,
+                "expectancy_usd": 12.0,
+                "exit_cause_dist_json": json.dumps({"NN_TRAIL": 20, "KERNEL_STOP": 35}),
+                "tearsheet_html_url": "http://127.0.0.1:8793/smci_full.html",
+                "mlflow_run_url": "http://127.0.0.1:5000/#/runs/smci-full",
+            },
+        ]
+    )
+    pq.write_table(e2e_rows, tmp_path / "manifests" / "persymbol_e2e_2020_2026_rows.parquet")
+
+    _, ctx = _load_scratchpad(tmp_path, monkeypatch)
+    snap = ctx["build_snapshot"](data_root=tmp_path, now_utc=now)
+    assert snap["status"] == "OK"
+    by_sym = {r["symbol"]: r for r in snap["table"].to_pylist()}
+
+    # NVDA selects ONLY B1_PL_FIXED_OHLC_CENTRAL_ETB_ALL (15+25=40 trades, NOT 140!)
+    nvda = by_sym["NVDA"]
+    assert nvda["matched_arm_id"] == "B1_PL_FIXED_OHLC_CENTRAL_ETB_ALL"
+    assert nvda["matched_trades_count"] == 40
+    assert nvda["matched_win_rate"] == pytest.approx(0.65, abs=1e-4)
+    assert nvda["matched_profit_factor"] == pytest.approx(2.25, abs=1e-4)
+    assert nvda["matched_expectancy_usd"] == pytest.approx(125.0, abs=1e-4)
+    assert nvda["matched_exit_nn_trail"] == 26
+    assert nvda["matched_exit_kernel_stop"] == 14
+
+    # SMCI selects ONLY B2 paperlike arm (18 trades, NOT 18+55=73!)
+    smci = by_sym["SMCI"]
+    assert smci["matched_arm_id"] == "B2_LEAK_FREE_VARIANT|POP_PAPERLIKE|FIXED|CENTRAL|ETB_ALL"
+    assert smci["matched_trades_count"] == 18
+    assert smci["matched_profit_factor"] == pytest.approx(2.15, abs=1e-4)
+    assert smci["matched_exit_nn_trail"] == 11
+    assert smci["matched_exit_kernel_stop"] == 7
