@@ -923,9 +923,9 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
     for leg in ("long", "short", "combined"):
         assert {f"leg_{leg}_dsr", f"leg_{leg}_hac_t", f"leg_{leg}_spa_p"} <= set(run.data.metrics)
 
-    # Nothing left the process: XERJ got no write and the DSPy step found OmniRoute down.
+    # Nothing left the process: XERJ got no write and the DSPy step found the endpoint down.
     assert rep["xerj"]["pushed"] is False
-    assert rep["dspy"]["live_reflection"]["status"] == "omniroute_unreachable"
+    assert rep["dspy"]["live_reflection"]["status"] == "endpoint_unreachable"
     assert ("GET", health_url) in calls
     assert {method for method, _url in calls} == {"GET"}
 

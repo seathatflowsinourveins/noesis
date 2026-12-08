@@ -8,6 +8,7 @@ import sys
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 from evals.advisory_contract import (
@@ -238,9 +239,15 @@ def test_dspy_direct_cleanup_no_omniroute_and_pit_guard(monkeypatch: pytest.Monk
     assert configure_safe_dspy_cache() == {"enable_disk_cache": False, "enable_memory_cache": True}
     lm = build_direct_dspy_lm()
     assert lm.model == DEFAULT_DIRECT_MODEL
-    assert lm.kwargs.get("temperature") == 0.1
+    # Anthropic Claude 5.x models reject explicit temperature on the Messages API.
+    assert lm.kwargs.get("temperature") is None
 
-    # OpenAI reasoning models must receive temperature=None (non-reasoning keeps 0.1).
+    # Claude 5.x and OpenAI reasoning models must omit temperature (earlier models keep 0.1).
+    for claude5_model in ("anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5"):
+        c5_lm = build_direct_dspy_lm(model=claude5_model)
+        assert c5_lm.kwargs.get("temperature") is None
+    claude4_lm = build_direct_dspy_lm(model="anthropic/claude-sonnet-4-6")
+    assert claude4_lm.kwargs.get("temperature") == 0.1
     for reasoning_model in ("openai/o3-mini", "openai/gpt-5-mini", "openai/gpt-5.4"):
         r_lm = build_direct_dspy_lm(model=reasoning_model)
         assert r_lm.kwargs.get("temperature") is None
@@ -362,3 +369,24 @@ def test_cold_import_and_ast_isolation_zero_trading_imports() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_build_direct_dspy_lm_omits_temperature_for_claude_5_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dspy
+
+    captured: list[dict[str, Any]] = []
+    real_lm = dspy.LM
+
+    def _spy_lm(**kwargs: Any) -> dspy.LM:
+        captured.append(dict(kwargs))
+        return real_lm(**kwargs)
+
+    monkeypatch.setattr(dspy, "LM", _spy_lm)
+    lm = build_direct_dspy_lm(model="anthropic/claude-opus-5-5")
+    assert "temperature" not in captured[-1]
+    assert lm.kwargs.get("temperature") is None
+
+    build_direct_dspy_lm(model="anthropic/claude-sonnet-4-6")
+    assert captured[-1]["temperature"] == 0.1

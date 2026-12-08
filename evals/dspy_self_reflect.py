@@ -165,11 +165,20 @@ class Tier0SelfReflectionProgram(dspy.Module):
         )
 
 
+_ANTHROPIC_DEPRECATED_TEMPERATURE_RE = re.compile(r"^claude-[a-z]+-5(?:[.-]\d+)?(?:-.*)?$")
+
+
 def _resolve_direct_provider(model: str) -> Literal["anthropic", "openai"]:
     norm = model.strip().lower()
     if norm.startswith("anthropic/") or "claude" in norm:
         return "anthropic"
     return "openai"
+
+
+def _is_temperature_deprecated_anthropic_model(model: str) -> bool:
+    """Anthropic Claude 5.x models (e.g. claude-opus-5-5, claude-sonnet-5-5) reject temperature."""
+    model_family = model.split("/")[-1].strip().lower()
+    return _ANTHROPIC_DEPRECATED_TEMPERATURE_RE.match(model_family) is not None
 
 
 def build_direct_dspy_lm(
@@ -192,13 +201,16 @@ def build_direct_dspy_lm(
         else (DEFAULT_ANTHROPIC_API_BASE if provider == "anthropic" else DEFAULT_OPENAI_API_BASE)
     )
     endpoint = validate_provider_endpoint_url(resolved_base, provider=provider)
-    resolved_temp: float | None = None if _is_openai_reasoning_model(model) else 0.1
+    omit_temperature = _is_openai_reasoning_model(model) or (
+        _is_temperature_deprecated_anthropic_model(model)
+    )
     kwargs: dict[str, Any] = {
         "model": model,
         "api_base": endpoint.v1_base_url if provider == "openai" else endpoint.base_url,
-        "temperature": resolved_temp,
         "num_retries": 0,
     }
+    if not omit_temperature:
+        kwargs["temperature"] = 0.1
     if api_key is not None:
         kwargs["api_key"] = api_key
     return dspy.LM(**kwargs)
