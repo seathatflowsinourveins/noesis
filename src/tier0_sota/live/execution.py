@@ -1461,20 +1461,22 @@ def _scaled_exit_headroom_slots(
     rate_budget: Any,
     base_slots: int,
     *,
-    min_slots: int = 2,
+    min_slots: int = 4,
 ) -> int:
     """Scale speculative exit-headroom floor relative to lane ``exit_reserve_rpm``.
 
     At 1000 RPM (``exit_reserve_rpm == 100``), preserves the exact baseline thresholds
     (10 / 6). At 200 RPM (``exit_reserve_rpm == 20``), scales down proportionally with a
-    hard protective floor so speculative probes cannot starve genuine protective exits
-    (R11 F5) while keeping final cancel+flatten exit slots reserved.
+    hard >= 4-slot protective floor so speculative probes cannot starve genuine protective
+    exits (R11 F5 / Sentinel 708 R2 P1-2R) while keeping final cancel+flatten exit slots
+    reserved.
     """
     exit_reserve = int(getattr(rate_budget, "exit_reserve_rpm", 100) or 100)
     if exit_reserve >= 100:
         return int(base_slots)
     scaled = (int(base_slots) * exit_reserve) // 100
-    return max(int(min_slots), min(int(base_slots), scaled))
+    floor = max(4, int(min_slots))
+    return min(int(base_slots), max(floor, scaled))
 
 
 _BREACH_UNRESOLVED_FILL_MAX_CHECKS = 2
@@ -4430,7 +4432,7 @@ class Guard:
             now_breach_s,
             is_exit=True,
             slots=_scaled_exit_headroom_slots(
-                self.lane.rate_budget, _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=2
+                self.lane.rate_budget, _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=4
             )
             + 1,
         )
@@ -5407,7 +5409,7 @@ class Guard:
                     slots=_scaled_exit_headroom_slots(
                         self.lane.rate_budget,
                         _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS,
-                        min_slots=2,
+                        min_slots=4,
                     )
                     + 1,
                 )
@@ -5424,7 +5426,7 @@ class Guard:
                         slots=_scaled_exit_headroom_slots(
                             self.lane.rate_budget,
                             _SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS,
-                            min_slots=3,
+                            min_slots=4,
                         )
                         + 1,
                     )
@@ -8050,7 +8052,7 @@ def _verify_normalized_stop_child(
                 now_s,
                 is_exit=True,
                 slots=_scaled_exit_headroom_slots(
-                    lane.rate_budget, _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=2
+                    lane.rate_budget, _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=4
                 )
                 + 1,
             )
@@ -17735,7 +17737,7 @@ def run_execution(
                             slots=_scaled_exit_headroom_slots(
                                 guard.lane.rate_budget,
                                 _SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS,
-                                min_slots=3,
+                                min_slots=4,
                             )
                             + 1,
                         )

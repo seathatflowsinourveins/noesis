@@ -861,34 +861,52 @@ def test_p1_3_manifest_observer_never_masks_k2_drawdown_or_trusts_observer_docs(
 
 
 def test_p1_2_scaled_exit_headroom_preserves_1000_rpm_and_scales_200_20_rpm() -> None:
-    """Sentinel P1-2: headroom thresholds scale cleanly for 200/20 RPM while keeping 1000/100."""
+    """Sentinel P1-2 / P1-2R: headroom scales for 200/20 RPM with hard >= 4-slot floor."""
     rb_1000 = risk.ProtectiveExitRateBudget(1000, Decimal("0.10"))
+    rb_500 = risk.ProtectiveExitRateBudget(500, Decimal("0.10"))
     rb_200 = risk.ProtectiveExitRateBudget(200, Decimal("0.10"))
 
     assert (
         execution._scaled_exit_headroom_slots(
-            rb_1000, execution._SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS, min_slots=3
+            rb_1000, execution._SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS
         )
         == 10
     )
     assert (
         execution._scaled_exit_headroom_slots(
-            rb_1000, execution._BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=2
+            rb_1000, execution._BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS
         )
         == 6
     )
     assert (
         execution._scaled_exit_headroom_slots(
-            rb_200, execution._SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS, min_slots=3
+            rb_500, execution._SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS
         )
-        == 3
+        == 5
     )
     assert (
         execution._scaled_exit_headroom_slots(
-            rb_200, execution._BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=2
+            rb_500, execution._BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS
         )
-        == 2
+        == 4
     )
+    for caller_min in (2, 3, 4):
+        assert (
+            execution._scaled_exit_headroom_slots(
+                rb_200,
+                execution._SPECULATIVE_FALLBACK_MIN_EXIT_HEADROOM_SLOTS,
+                min_slots=caller_min,
+            )
+            == 4
+        )
+        assert (
+            execution._scaled_exit_headroom_slots(
+                rb_200,
+                execution._BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS,
+                min_slots=caller_min,
+            )
+            == 4
+        )
 
 
 def test_p2_5_sync_broker_fills_early_breaks_pagination_on_existing_ids(tmp_path: Path) -> None:
