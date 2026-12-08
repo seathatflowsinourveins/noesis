@@ -1486,7 +1486,14 @@ def test_verified_proxy_and_situation_lane_match_in_catalog_and_parquet(tmp_path
         {"symbol": "SQQQ", "preferred_side": "LONG", "natr_pct": 0.05},
     ]
     (manifests / "historical_extreme_mover_calibration_manifest.json").write_text(
-        json.dumps({"per_symbol_min_trailing_floor": calibration}), encoding="utf-8"
+        json.dumps(
+            {
+                "prewall_wall_date": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
+                "per_symbol_min_trailing_floor": calibration,
+            }
+        ),
+        encoding="utf-8",
     )
     movers = [
         {"symbol": "NVDA", "rvol_normalized": 4},

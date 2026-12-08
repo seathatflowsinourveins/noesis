@@ -45,6 +45,10 @@ from tier0_sota.live.paper_farm import (  # noqa: E402
     preferred_situation_lane_order,
 )
 from tier0_sota.live.performance import _summarize_tca_fill_details  # noqa: E402
+from tier0_sota.live.scanner import (  # noqa: E402
+    _calibration_cutoff_fields,
+    _validate_strict_fit_manifest,
+)
 from tier0_sota.provenance import (  # noqa: E402
     SplitConfigV1,
     build_provenance_bundle,
@@ -201,6 +205,7 @@ UNIFIED_SUMMARY_SCHEMA: dict[str, pl.DataType] = {
     "spread_bps": pl.Float64(),
     "ultra_liquid_tier": pl.Boolean(),
     "sim_prewall_only": pl.Boolean(),
+    "calibration_fit_valid": pl.Boolean(),
     "sim_strategies_count": pl.Int32(),
     "sim_rows_count": pl.Int32(),
     "sim_trades_count": pl.Int64(),
@@ -917,8 +922,53 @@ def aggregate_s5_paper_rule_replay_rows(
     return out_rows, meta
 
 
-def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str, Any]]:
-    """Join calibrated trailing floors (DuckDB/JSON) + full-prewall 60 + bear-2022 13 catalogs."""
+def _inspect_calibration_json_strict_fit(
+    manifests: Path,
+) -> tuple[Path | None, dict[str, Any] | None, bool, str | None]:
+    """Validate the primary/fallback calibration JSON manifest against strict FIT <= 2026-10-01."""
+    for name in (
+        "historical_extreme_mover_calibration_manifest.json",
+        "prewall_early_mover_calibration_manifest.json",
+    ):
+        cand = manifests / name
+        if not cand.is_file():
+            continue
+        try:
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            reason = "unreadable_or_invalid_json"
+            print(
+                f"[WARN] Refusing calibration JSON {cand} (strict FIT failed: {reason})",
+                file=sys.stderr,
+            )
+            return cand, None, False, reason
+        if not isinstance(raw, Mapping):
+            reason = "non_object_manifest"
+            print(
+                f"[WARN] Refusing calibration JSON {cand} (strict FIT failed: {reason})",
+                file=sys.stderr,
+            )
+            return cand, None, False, reason
+        ok_fit, _, reject_reason = _validate_strict_fit_manifest(
+            raw,
+            cutoff_fields=_calibration_cutoff_fields(raw),
+            require_split_bounds=False,
+        )
+        if ok_fit:
+            return cand, dict(raw), True, None
+        reason = reject_reason or "invalid_or_postwall_date:missing"
+        print(
+            f"[WARN] Refusing calibration JSON {cand} (strict FIT failed: {reason})",
+            file=sys.stderr,
+        )
+        return cand, None, False, reason
+    return None, None, True, None
+
+
+def _load_per_symbol_trailing_and_catalog_with_status(
+    data_root: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Join strict-FIT calibrated trailing floors (DuckDB/JSON) + full-prewall 60 + bear-2022 13."""
     manifests = data_root / "manifests"
     info: dict[str, dict[str, Any]] = {}
 
@@ -944,51 +994,115 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
             },
         )
 
-    # 1. Calibrated trailing floors & indicator profiles from DuckDB (read-only) with JSON fallback.
+    # 1. Calibrated trailing floors & indicator profiles from DuckDB (read-only) with JSON fallback,
+    #    gated fail-closed by `_validate_strict_fit_manifest` (strict FIT <= 2026-10-01).
     cal_loaded = False
+    _, valid_cal_json, cal_fit_valid, cal_rejected_reason = _inspect_calibration_json_strict_fit(
+        manifests
+    )
     cal_db = manifests / "historical_extreme_mover_calibration.duckdb"
-    if cal_db.is_file():
+    if cal_fit_valid and cal_db.is_file():
         cfg = duckdb_runtime_config(preserve_insertion_order=True)
+        q_rows: list[tuple[Any, ...]] = []
+        ind_rows: list[tuple[Any, ...]] = []
         try:
             with (
                 optional_duckdb_evidence(cal_db),
                 duckdb.connect(str(cal_db), read_only=True, config=dict(cfg)) as con,
             ):
                 tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-                mt_source = (
-                    "latest_per_symbol_min_trailing"
-                    if "latest_per_symbol_min_trailing" in tables
-                    else "per_symbol_min_trailing"
-                )
-                q_rows = con.execute(
-                    f"""
-                    SELECT symbol, category, archetype, preferred_side, natr_pct,
-                           rth_min_trailing_pct, premarket_min_trailing_pct,
-                           afterhours_min_trailing_pct, overnight_min_trailing_pct
-                    FROM {mt_source}
-                    """  # noqa: S608 - fixed allowlisted view/table name
-                ).fetchall()
-                ind_rows: list[tuple[Any, ...]] = []
-                ind_source = (
-                    "latest_per_symbol_indicator_profiles"
-                    if "latest_per_symbol_indicator_profiles" in tables
-                    else (
-                        "per_symbol_indicator_profiles"
-                        if "per_symbol_indicator_profiles" in tables
-                        else None
+                db_fit_ok = True
+                if "calibration_runs" in tables:
+                    run_cols = {
+                        str(r[1])
+                        for r in con.execute("PRAGMA table_info('calibration_runs')").fetchall()
+                    }
+                    sel_cols = ["prewall_wall_date"]
+                    if "fit_cutoff_iso" in run_cols:
+                        sel_cols.append("fit_cutoff_iso")
+                    db_fit_doc: dict[str, Any] = {}
+                    order_clause = (
+                        " ORDER BY snapshot_seq DESC" if "snapshot_seq" in run_cols else ""
                     )
-                )
-                if ind_source is not None:
-                    ind_rows = con.execute(
+                    run_rows = con.execute(
+                        f"SELECT {', '.join(sel_cols)} FROM calibration_runs{order_clause}"  # noqa: S608 - fixed allowlisted column names
+                    ).fetchall()
+                    if run_rows:
+                        latest_run = run_rows[0] if order_clause else run_rows[-1]
+                        for col_name, col_val in zip(sel_cols, latest_run, strict=True):
+                            if col_val is not None and str(col_val).strip():
+                                db_fit_doc[col_name] = str(col_val).strip()
+                    if (
+                        "fit_cutoff_iso" not in db_fit_doc
+                        and valid_cal_json is not None
+                        and valid_cal_json.get("fit_cutoff_iso") is not None
+                    ):
+                        db_fit_doc["fit_cutoff_iso"] = valid_cal_json["fit_cutoff_iso"]
+                    if "early_detection_latency" in tables:
+                        lat_row = con.execute(
+                            """
+                            SELECT MAX(trade_date)
+                            FROM early_detection_latency
+                            WHERE COALESCE(scope, '') NOT IN (
+                                'postwall_observational',
+                                'postwall_observational_current_week'
+                            )
+                            """
+                        ).fetchone()
+                        if (
+                            lat_row is not None
+                            and lat_row[0] is not None
+                            and str(lat_row[0]).strip()
+                        ):
+                            db_fit_doc["max_trade_date"] = str(lat_row[0]).strip()
+                    ok_db, _, db_reject = _validate_strict_fit_manifest(
+                        db_fit_doc,
+                        cutoff_fields=_calibration_cutoff_fields(db_fit_doc),
+                        require_split_bounds=False,
+                    )
+                    if not ok_db:
+                        db_fit_ok = False
+                        cal_fit_valid = False
+                        cal_rejected_reason = db_reject or "invalid_or_postwall_date:missing"
+                        print(
+                            f"[WARN] Refusing calibration DuckDB {cal_db} "
+                            f"(strict FIT failed: {cal_rejected_reason})",
+                            file=sys.stderr,
+                        )
+                if db_fit_ok:
+                    mt_source = (
+                        "latest_per_symbol_min_trailing"
+                        if "latest_per_symbol_min_trailing" in tables
+                        else "per_symbol_min_trailing"
+                    )
+                    q_rows = con.execute(
                         f"""
-                        SELECT symbol, primary_bar_interval, confirmation_bar_interval,
-                               atr_period, rvol_window_bars, r_lock_preset,
-                               min_reentry_lock_tier, reentry_cooldown_secs,
-                               rth_min_trailing_pct, adaptive_breakeven_trigger_pct,
-                               fast_sell_non_noise_reversal_pct, spread_bps, ultra_liquid_tier
-                        FROM {ind_source}
+                        SELECT symbol, category, archetype, preferred_side, natr_pct,
+                               rth_min_trailing_pct, premarket_min_trailing_pct,
+                               afterhours_min_trailing_pct, overnight_min_trailing_pct
+                        FROM {mt_source}
                         """  # noqa: S608 - fixed allowlisted view/table name
                     ).fetchall()
+                    ind_source = (
+                        "latest_per_symbol_indicator_profiles"
+                        if "latest_per_symbol_indicator_profiles" in tables
+                        else (
+                            "per_symbol_indicator_profiles"
+                            if "per_symbol_indicator_profiles" in tables
+                            else None
+                        )
+                    )
+                    if ind_source is not None:
+                        ind_rows = con.execute(
+                            f"""
+                            SELECT symbol, primary_bar_interval, confirmation_bar_interval,
+                                   atr_period, rvol_window_bars, r_lock_preset,
+                                   min_reentry_lock_tier, reentry_cooldown_secs,
+                                   rth_min_trailing_pct, adaptive_breakeven_trigger_pct,
+                                   fast_sell_non_noise_reversal_pct, spread_bps, ultra_liquid_tier
+                            FROM {ind_source}
+                            """  # noqa: S608 - fixed allowlisted view/table name
+                        ).fetchall()
         except CorruptDuckDBEvidence as exc:
             print(f"[WARN] Skipping unreadable optional DuckDB {cal_db}: {exc}", file=sys.stderr)
             q_rows, ind_rows = [], []
@@ -1028,16 +1142,9 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
             }
         cal_loaded = len(q_rows) > 0
 
-    if not cal_loaded:
-        cal_json = _load_first_json(
-            manifests,
-            (
-                "historical_extreme_mover_calibration_manifest.json",
-                "prewall_early_mover_calibration_manifest.json",
-            ),
-        )
-        ind_map_json = _as_dict(cal_json.get("per_symbol_indicator_interval_profiles"))
-        for item in cal_json.get("per_symbol_min_trailing_floor") or []:
+    if not cal_loaded and cal_fit_valid and valid_cal_json is not None:
+        ind_map_json = _as_dict(valid_cal_json.get("per_symbol_indicator_interval_profiles"))
+        for item in valid_cal_json.get("per_symbol_min_trailing_floor") or []:
             if not isinstance(item, Mapping):
                 continue
             sym = str(item.get("symbol") or "").strip().upper()
@@ -1065,6 +1172,7 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
             if isinstance(raw_ip, Mapping):
                 rec["indicator_interval_profile"] = dict(raw_ip)
             rec["in_calibrated_27"] = True
+        cal_loaded = any(rec.get("in_calibrated_27") for rec in info.values())
 
     # 2. Full pre-wall 60-symbol catalog manifest + mover scores.
     full_cat = _load_json_safe(manifests / "nautilus_full_prewall_catalog_manifest.json")
@@ -1089,6 +1197,17 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
         if sym and not is_crypto_symbol(sym):
             _entry(sym)["in_bear_2022_2023_13"] = True
 
+    status: dict[str, Any] = {
+        "calibration_fit_valid": cal_fit_valid,
+        "calibration_loaded": cal_loaded,
+        "calibration_rejected_reason": cal_rejected_reason,
+    }
+    return info, status
+
+
+def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str, Any]]:
+    """Join calibrated trailing floors (DuckDB/JSON) + full-prewall 60 + bear-2022 13 catalogs."""
+    info, _ = _load_per_symbol_trailing_and_catalog_with_status(data_root)
     return info
 
 
@@ -2404,13 +2523,17 @@ def _build_unified_summary_rows(
     by_sym_links: Mapping[str, Mapping[str, Any]],
     mlflow_links: Mapping[str, Mapping[str, Any]],
     h114: Mapping[str, Any],
+    calibration_fit_valid: bool = True,
 ) -> list[dict[str, Any]]:
     """Build flat 1-row-per-symbol summary across all 4 lanes + indicator profiles."""
     catalog_by_sym = {str(item["value"]): item for item in symbol_catalog}
     sim_by_sym: dict[str, list[Mapping[str, Any]]] = {}
+    all_sim_by_sym: dict[str, list[Mapping[str, Any]]] = {}
     for r in enriched_rows:
+        sym_r = str(r["symbol"])
+        all_sim_by_sym.setdefault(sym_r, []).append(r)
         if r.get("prewall_only") is True and not r.get("postwall_observational"):
-            sim_by_sym.setdefault(str(r["symbol"]), []).append(r)
+            sim_by_sym.setdefault(sym_r, []).append(r)
 
     h114_modules = list(_as_dict(h114.get("sim_modules_diagnostics")).get("active_modules") or [])
     h114_modules_json = json.dumps(h114_modules) if h114_modules else "[]"
@@ -2425,7 +2548,12 @@ def _build_unified_summary_rows(
     for sym in all_symbols:
         tinfo = trailing_map.get(sym, {})
         ip = _as_dict(tinfo.get("indicator_interval_profile"))
+        all_sym_sim_rows = all_sim_by_sym.get(sym, [])
         sim_rows = sim_by_sym.get(sym, [])
+        sim_prewall_only = all(
+            r.get("prewall_only") is True and not r.get("postwall_observational")
+            for r in all_sym_sim_rows
+        )
         n60_rows = [r for r in sim_rows if r.get("strategy_id") == "NAUTILUS_PREWALL_60D"]
         # Aggregate Sim E2E avoiding double-counting multiple S5 arms: prefer NAUTILUS_PREWALL_60D
         # or headline S5 arm B1_PL_FIXED_OHLC_CENTRAL_ETB_ALL, falling back to all sim rows.
@@ -2508,10 +2636,18 @@ def _build_unified_summary_rows(
                 "preferred_side": tinfo.get("preferred_side"),
                 "natr_pct": tinfo.get("natr_pct"),
                 "mover_score": tinfo.get("mover_score"),
-                "rth_min_trailing_pct": tinfo.get("rth_min_trailing_pct"),
-                "premarket_min_trailing_pct": tinfo.get("premarket_min_trailing_pct"),
-                "afterhours_min_trailing_pct": tinfo.get("afterhours_min_trailing_pct"),
-                "overnight_min_trailing_pct": tinfo.get("overnight_min_trailing_pct"),
+                "rth_min_trailing_pct": (
+                    tinfo.get("rth_min_trailing_pct") if calibration_fit_valid else None
+                ),
+                "premarket_min_trailing_pct": (
+                    tinfo.get("premarket_min_trailing_pct") if calibration_fit_valid else None
+                ),
+                "afterhours_min_trailing_pct": (
+                    tinfo.get("afterhours_min_trailing_pct") if calibration_fit_valid else None
+                ),
+                "overnight_min_trailing_pct": (
+                    tinfo.get("overnight_min_trailing_pct") if calibration_fit_valid else None
+                ),
                 "primary_bar_interval": ip.get("primary_bar_interval"),
                 "confirmation_bar_interval": ip.get("confirmation_bar_interval"),
                 "atr_period": _clean_int(ip.get("atr_period")),
@@ -2529,7 +2665,8 @@ def _build_unified_summary_rows(
                 "ultra_liquid_tier": (
                     bool(ip["ultra_liquid_tier"]) if "ultra_liquid_tier" in ip else None
                 ),
-                "sim_prewall_only": True,
+                "sim_prewall_only": sim_prewall_only,
+                "calibration_fit_valid": bool(calibration_fit_valid),
                 "sim_strategies_count": len({str(r["strategy_id"]) for r in sim_rows}),
                 "sim_rows_count": len(sim_rows),
                 "sim_trades_count": tot_trades,
@@ -2646,7 +2783,7 @@ def build_persymbol_e2e_manifest(
         arm_keys=s5_arm_keys,
         cutoff_iso=cutoff_date.isoformat(),
     )
-    trailing_map = load_per_symbol_trailing_and_catalog(root)
+    trailing_map, cal_fit_status = _load_per_symbol_trailing_and_catalog_with_status(root)
     postwall_tca = load_postwall_paper_tca_by_symbol(root)
     per_symbol_tca_parity = load_per_symbol_tca_parity(root, postwall_tca)
     per_symbol_live_tier1 = load_per_symbol_live_tier1(root)
@@ -2898,6 +3035,7 @@ def build_persymbol_e2e_manifest(
         by_sym_links=by_sym_links,
         mlflow_links=mlflow_links,
         h114=h114,
+        calibration_fit_valid=bool(cal_fit_status["calibration_fit_valid"]),
     )
     if summary_rows:
         summary_df = pl.DataFrame(summary_rows, schema=UNIFIED_SUMMARY_SCHEMA)
@@ -2942,6 +3080,12 @@ def build_persymbol_e2e_manifest(
         "risk_kernel_sha256": risk_sha,
         "risk_kernel_sha256_match": risk_sha == EXPECTED_RISK_SHA256,
         "causal_pit_enforced": True,
+        "calibration_fit_valid": bool(cal_fit_status["calibration_fit_valid"]),
+        **(
+            {"calibration_fit_rejected_reason": cal_fit_status["calibration_rejected_reason"]}
+            if cal_fit_status.get("calibration_rejected_reason") is not None
+            else {}
+        ),
         "prewall_cutoff_iso": cutoff_date.isoformat(),
         "asset_classes": ["US_EQUITIES", "US_OPTIONS"],
         "crypto_excluded": True,
