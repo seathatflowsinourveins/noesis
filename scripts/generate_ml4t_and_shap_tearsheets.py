@@ -41,7 +41,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 RISK_KERNEL_PATH = REPO_ROOT / "src" / "tier0_sota" / "risk.py"
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 
-DEFAULT_DATA_ROOT = Path("/mnt/z/sota-data")
+DEFAULT_DATA_ROOT = Path(
+    os.environ.get("TIER0_DATA_ROOT", "").strip()
+    or (r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data"))
+)
 DEFAULT_MANIFEST_DIR = DEFAULT_DATA_ROOT / "manifests"
 DEFAULT_TEARSHEET_DIR = DEFAULT_MANIFEST_DIR / "tearsheets"
 DEFAULT_CPCV_DIR = DEFAULT_DATA_ROOT / "cpcv-artifacts"

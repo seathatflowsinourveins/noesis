@@ -39,7 +39,10 @@ EXPECTED_RISK_KERNEL_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c22003
 PREWALL_CUTOFF_MAX_ISO = "2026-10-15"
 FORBIDDEN_LIVE_PORTS: tuple[int, ...] = (4001, 7496, 8798, 8796)
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DATA_ROOT = Path(os.environ.get("TIER0_DATA_ROOT", "/mnt/z/sota-data"))
+DEFAULT_DATA_ROOT = Path(
+    os.environ.get("TIER0_DATA_ROOT", "").strip()
+    or (r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data"))
+)
 DEFAULT_MANIFEST_DIR = DEFAULT_DATA_ROOT / "manifests"
 STATUS_FILENAME = "nonstop_compounding_loop_status.json"
 LOCK_REL_PATH = Path("state") / "nonstop_compounding_loop.lock"

@@ -41,8 +41,8 @@ from tier0_sota.live.compounding_feedback import atomic_write_json, atomic_write
 from tier0_sota.live.node_data import RecordedBarFactory, RecordedFeed, ReplayConfig
 from tier0_sota.provenance import compute_canonical_sha256
 
-DEFAULT_RECEIPT_DIR = Path("/mnt/z/sota-data/manifests/node_pilot")
-DEFAULT_SIP_LAKE_ROOT = Path("/mnt/z/sota-data/prewall-lake/alpaca-sip/raw/bars-1min")
+DEFAULT_RECEIPT_DIR = disc.DEFAULT_DATA_ROOT / "manifests" / "node_pilot"
+DEFAULT_SIP_LAKE_ROOT = disc.DEFAULT_MARKET_DATA_ROOT / "alpaca-sip" / "raw" / "bars-1min"
 PREWALL_CUTOFF_DATE: date = conv.PREWALL_CUTOFF_DATE
 PREWALL_CUTOFF_ISO: str = conv.PREWALL_CUTOFF_ISO
 PREWALL_CUTOFF_UTC_NS: int = conv.PREWALL_CUTOFF_UTC_NS

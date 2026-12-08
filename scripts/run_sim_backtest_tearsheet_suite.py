@@ -60,7 +60,7 @@ SCHEMA_VERSION = "tier0.sim-backtest-coverage-manifest.v1"
 
 
 def _resolve_data_root() -> Path:
-    default_root = r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data"
+    default_root = r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data")
     return Path(os.environ.get("TIER0_DATA_ROOT", "").strip() or default_root)
 
 

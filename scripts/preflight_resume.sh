@@ -71,6 +71,21 @@ count_peer_worktrees() {
   printf '%s\n' "${#peers[@]}"
 }
 
+github_project_id_from_origin() {
+  local url="$1" slug=""
+  url="${url%/}"
+  if [[ "$url" =~ ^https?://[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm]/([^/]+/[^/]+)$ ]]; then
+    slug="${BASH_REMATCH[1]}"
+  elif [[ "$url" =~ ^(ssh://)?git@[Gg][Ii][Tt][Hh][Uu][Bb]\.[Cc][Oo][Mm][:/]([^/]+/[^/]+)$ ]]; then
+    slug="${BASH_REMATCH[2]}"
+  else
+    return 1
+  fi
+  slug="${slug%.git}"
+  [[ "$slug" =~ ^[^/]+/[^/]+$ ]] || return 1
+  printf 'github:%s\n' "${slug,,}"
+}
+
 report_tmpfs_usage() {
   local path=$1 fs used user pct
   TMP_USED_PCT=null; TMP_PCT_STATUS=df_probe_error
@@ -653,7 +668,56 @@ for tmr in "${SYSTEMD_TIMERS[@]}"; do
           TMR_HELD+=("$tmr(frozen)")
           TMR_OK=$((TMR_OK + 1))
         else
-          TMR_ISSUES+=("$tmr(research frozen,active=$tstate,enabled=$tenabled,svc_state=$sactive,load=$sload)")
+          sresult_rc=0
+          sresult="$(systemctl show -p Result --value "$svc" 2>/dev/null)" || { sresult="unknown"; sresult_rc=1; }
+          scond_rc=0
+          scond_result="$(systemctl show -p ConditionResult --value "$svc" 2>/dev/null)" || { scond_result="unknown"; scond_rc=1; }
+          cond_dbus_ok=false
+          cond_reason="not_checked"
+          if [[ "$sactive_rc" -ne 0 || "$sload_rc" -ne 0 || "$sactive" != inactive || "$sload" != loaded ]]; then
+            cond_reason="svc_state_or_load_invalid"
+          elif [[ "$sresult_rc" -ne 0 || ( "$sresult" != "success" && -n "$sresult" ) ]]; then
+            cond_reason="svc_result_invalid"
+          elif [[ "$scond_rc" -ne 0 || ( "$scond_result" != "no" && -n "$scond_result" ) ]]; then
+            cond_reason="condition_result_invalid"
+          elif ! command -v busctl >/dev/null 2>&1; then
+            cond_reason="busctl_unavailable"
+          else
+            obj_json=""
+            obj=""
+            cond_json=""
+            if ! obj_json="$(busctl --json=short call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "$svc" 2>/dev/null)"; then
+              cond_reason="busctl_get_unit_failed"
+            elif ! obj="$(jq -r 'if (.data | type == "array") and (.data[0] | type == "string") and (.data[0] | startswith("/")) then .data[0] else empty end' <<<"$obj_json" 2>/dev/null)" || [[ -z "$obj" ]]; then
+              cond_reason="busctl_get_unit_invalid"
+            elif ! cond_json="$(busctl --json=short get-property org.freedesktop.systemd1 "$obj" org.freedesktop.systemd1.Unit Conditions 2>/dev/null)" || [[ -z "$cond_json" ]]; then
+              cond_reason="busctl_get_conditions_failed"
+            elif ! jq -e '
+              .type == "a(sbbsi)"
+              and (.data | type == "array")
+              and any(
+                .data[]?;
+                (type == "array")
+                and (length == 5)
+                and (.[0] == "ConditionPathExists")
+                and (.[1] == false)
+                and (.[2] == false)
+                and (.[3] == "/etc/noesis/item111-d5-research-authorized")
+                and ((.[4] | type == "number") and (.[4] <= 0))
+              )
+            ' <<<"$cond_json" >/dev/null 2>&1; then
+              cond_reason="dbus_condition_missing_or_met"
+            else
+              cond_dbus_ok=true
+              cond_reason="ok"
+            fi
+          fi
+          if [[ "$cond_dbus_ok" == "true" ]]; then
+            TMR_HELD+=("$tmr(frozen-condition)")
+            TMR_OK=$((TMR_OK + 1))
+          else
+            TMR_ISSUES+=("$tmr(research frozen,active=$tstate,enabled=$tenabled,svc_state=$sactive,load=$sload,svc_result=${sresult:-empty},cond_result=${scond_result:-empty},cond_dbus=$cond_reason)")
+          fi
         fi
         continue
       fi ;;
@@ -1007,10 +1071,13 @@ for cand in "${ORCA_CLI_COMMAND:-}" "${HOME}/.local/opt/orca-server/bin/orca-ide
   fi
 done
 ORCA_UNIT_FILE="${HOME}/.config/systemd/user/orca-serve.service"
+ORCA_INSTALLED=false
 ORCA_NOESIS_WT_BASE=""
+ORCA_WT_BASE_REASON="unconfigured"
 if [[ -z "$ORCA_CLI_BIN" && ! -f "$ORCA_UNIT_FILE" ]]; then
   record_gate "orca_wsl_runtime_readiness" "true" "orca_not_installed_ci_skip"
 else
+  ORCA_INSTALLED=true
   ORCA_UNIT_STATE="$(systemctl --user is-active orca-serve.service 2>/dev/null || echo inactive)"
   ORCA_SS_OUT="$(ss -lntH 2>/dev/null || true)"
   ORCA_PORT_LOOPBACK=false
@@ -1041,7 +1108,47 @@ else
   fi
   # Capture the active base once; do not infer a migration from mkdir alone.
   if [[ -n "$ORCA_SETUPS_JSON" ]] && jq -e '.ok == true' <<<"$ORCA_SETUPS_JSON" >/dev/null 2>&1; then
-    ORCA_NOESIS_WT_BASE="$(jq -r --arg repo "$REPO_ROOT" '([.result.setups[]? | select(.path == $repo) | .worktreeBasePath] | unique | if length == 1 then .[0] else empty end) // empty' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || true)"
+    ORCA_EXACT_MATCH_COUNT="$(jq -r --arg repo "$REPO_ROOT" '
+      [.result.setups[]?
+        | select(.path == $repo and ((.hostId // "local") == "local") and (.worktreeBasePath | type == "string" and length > 0))
+        | .worktreeBasePath]
+      | unique | length
+    ' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || echo "0")"
+    if [[ "$ORCA_EXACT_MATCH_COUNT" == "1" ]]; then
+      ORCA_NOESIS_WT_BASE="$(jq -r --arg repo "$REPO_ROOT" '
+        ([.result.setups[]?
+          | select(.path == $repo and ((.hostId // "local") == "local") and (.worktreeBasePath | type == "string" and length > 0))
+          | .worktreeBasePath]
+         | unique
+         | if length == 1 then .[0] else empty end) // empty
+      ' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || true)"
+    elif [[ "$ORCA_EXACT_MATCH_COUNT" =~ ^[0-9]+$ && "$ORCA_EXACT_MATCH_COUNT" -gt 1 ]]; then
+      ORCA_WT_BASE_REASON="conflicting"
+    elif [[ "$ORCA_EXACT_MATCH_COUNT" == "0" ]]; then
+      ORCA_PROJECT_ID=""
+      if ORCA_ORIGIN_URL="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null)" && [[ -n "$ORCA_ORIGIN_URL" ]]; then
+        ORCA_PROJECT_ID="$(github_project_id_from_origin "$ORCA_ORIGIN_URL" || true)"
+      fi
+      if [[ -n "$ORCA_PROJECT_ID" ]]; then
+        ORCA_PROJECT_MATCH_COUNT="$(jq -r --arg project_id "$ORCA_PROJECT_ID" '
+          [.result.setups[]?
+            | select(((.hostId // "local") == "local") and (.projectId == $project_id) and (.worktreeBasePath | type == "string" and length > 0))
+            | .worktreeBasePath]
+          | unique | length
+        ' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || echo "0")"
+        if [[ "$ORCA_PROJECT_MATCH_COUNT" == "1" ]]; then
+          ORCA_NOESIS_WT_BASE="$(jq -r --arg project_id "$ORCA_PROJECT_ID" '
+            ([.result.setups[]?
+              | select(((.hostId // "local") == "local") and (.projectId == $project_id) and (.worktreeBasePath | type == "string" and length > 0))
+              | .worktreeBasePath]
+             | unique
+             | if length == 1 then .[0] else empty end) // empty
+          ' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || true)"
+        elif [[ "$ORCA_PROJECT_MATCH_COUNT" =~ ^[0-9]+$ && "$ORCA_PROJECT_MATCH_COUNT" -gt 1 ]]; then
+          ORCA_WT_BASE_REASON="conflicting"
+        fi
+      fi
+    fi
   fi
   if [[ "$ORCA_UNIT_STATE" == "active" \
       && "$ORCA_PORT_LOOPBACK" == "true" \
@@ -1056,12 +1163,25 @@ else
 fi
 legacy_workspaces=""
 if [[ $layout == disk_z ]]; then legacy_workspaces="${REPO_ROOT%/*}/workspaces"; fi
-workspace_posture "$ORCA_NOESIS_WT_BASE" "$legacy_workspaces"
-case $WORKSPACE_STATUS in
-  native_ext4) workspace_ok=true ;;
-  legacy_9p_migration_pending) workspace_ok=true; log_line WARN "Orca workspace migration pending: $WORKSPACE_BASE" ;;
-  *) workspace_ok=false ;;
-esac
+if [[ "$ORCA_INSTALLED" == "true" && -z "$ORCA_NOESIS_WT_BASE" ]]; then
+  WORKSPACE_BASE=""
+  WORKSPACE_STATUS="$ORCA_WT_BASE_REASON"
+  workspace_ok=false
+else
+  workspace_posture "$ORCA_NOESIS_WT_BASE" "$legacy_workspaces"
+  case $WORKSPACE_STATUS in
+    native_ext4) workspace_ok=true ;;
+    legacy_9p_migration_pending)
+      if [[ $layout == disk_z ]]; then
+        workspace_ok=true
+        log_line WARN "Orca workspace migration pending: $WORKSPACE_BASE"
+      else
+        workspace_ok=false
+      fi
+      ;;
+    *) workspace_ok=false ;;
+  esac
+fi
 record_gate workspace_storage "$workspace_ok" "base=$WORKSPACE_BASE status=$WORKSPACE_STATUS"
 
 # Atomically write workstation_preflight_resume_manifest.json

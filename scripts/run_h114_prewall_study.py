@@ -110,10 +110,10 @@ SCHEMA_VERSION = "tier0.prewall-h114-falsification-dossier.v1"
 PREREG_SCHEMA_VERSION = "tier0.prewall-h114-prereg.v1"
 MAX_H114_ARMS = 6
 
-DEFAULT_DOSSIER_PATH = Path("/mnt/z/sota-data/manifests/h114_prewall_dossier.json")
-DEFAULT_PREREG_SNAPSHOT_PATH = Path("/mnt/z/sota-data/manifests/prewall_h114_prereg.json")
-DEFAULT_CALIBRATION_DB_PATH = Path(
-    "/mnt/z/sota-data/manifests/historical_extreme_mover_calibration.duckdb"
+DEFAULT_DOSSIER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "h114_prewall_dossier.json"
+DEFAULT_PREREG_SNAPSHOT_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_h114_prereg.json"
+DEFAULT_CALIBRATION_DB_PATH = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "historical_extreme_mover_calibration.duckdb"
 )
 DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-h114-falsification"

@@ -391,7 +391,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--manifests-dir",
         type=Path,
-        default=Path(os.getenv("TIER0_DATA_ROOT", "/mnt/z/sota-data")) / "manifests",
+        default=Path(
+            os.getenv("TIER0_DATA_ROOT", "").strip()
+            or (r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data"))
+        )
+        / "manifests",
     )
     parser.add_argument("--summary", action="store_true")
     args = parser.parse_args()

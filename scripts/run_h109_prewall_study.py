@@ -41,10 +41,12 @@ RISK_KERNEL_PATH = REPO_ROOT / "src" / "tier0_sota" / "risk.py"
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 
 DEFAULT_PREREG_PATH = REPO_ROOT / "evals" / "prewall_h109_multifeed_prereg.json"
-DEFAULT_LAKE_ROOT = Path("/mnt/z/sota-data/prewall-lake")
-DEFAULT_TCA_MANIFEST_PATH = Path("/mnt/z/sota-data/manifests/tca_calibration_manifest.json")
-DEFAULT_DOSSIER_PATH = Path("/mnt/z/sota-data/manifests/prewall_h109_falsification_dossier.json")
-DEFAULT_LEDGER_PATH = Path("/mnt/z/sota-data/manifests/prewall_trial_ledger.jsonl")
+DEFAULT_LAKE_ROOT = disc.DEFAULT_MARKET_DATA_ROOT
+DEFAULT_TCA_MANIFEST_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "tca_calibration_manifest.json"
+DEFAULT_DOSSIER_PATH = (
+    disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_h109_falsification_dossier.json"
+)
+DEFAULT_LEDGER_PATH = disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_trial_ledger.jsonl"
 DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "").strip() or "http://127.0.0.1:15000"
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-h109-falsification"
 DEFAULT_XERJ_URL = (

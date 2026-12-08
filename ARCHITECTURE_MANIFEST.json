@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 45,
+    "total_adrs": 46,
     "counts_by_status": {
-      "accepted": 41,
+      "accepted": 42,
       "superseded": 4
     },
     "supersession_edges": [
@@ -223,7 +223,8 @@
         "ADR-0033",
         "ADR-0034",
         "ADR-0041",
-        "ADR-0048"
+        "ADR-0048",
+        "ADR-0049"
       ],
       "L1": [
         "ADR-0001",
@@ -256,7 +257,8 @@
         "ADR-0042",
         "ADR-0043",
         "ADR-0044",
-        "ADR-0045"
+        "ADR-0045",
+        "ADR-0049"
       ],
       "L11": [
         "ADR-0001",
@@ -354,7 +356,8 @@
         "ADR-0044",
         "ADR-0045",
         "ADR-0047",
-        "ADR-0048"
+        "ADR-0048",
+        "ADR-0049"
       ],
       "L5": [
         "ADR-0001",
@@ -398,7 +401,8 @@
         "ADR-0039",
         "ADR-0042",
         "ADR-0043",
-        "ADR-0048"
+        "ADR-0048",
+        "ADR-0049"
       ],
       "L7": [
         "ADR-0001",
@@ -417,7 +421,8 @@
         "ADR-0033",
         "ADR-0043",
         "ADR-0044",
-        "ADR-0048"
+        "ADR-0048",
+        "ADR-0049"
       ],
       "L8": [
         "ADR-0001",
@@ -449,9 +454,9 @@
         "ADR-0048"
       ]
     },
-    "fitness_bound_accepted_ratio": "41/41",
+    "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "e63765d2295ca9bddd9d17dcac3ff7b964b4a8a5ff03f0c3b0823c1035bd0dd1"
+    "corpus_sha256": "67826f3e6e2dd372508472a9a50e7dc60cd07553cdfec752983646f9fa83db95"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -461,11 +466,11 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "35/35",
+    "src_files_mapped_ratio": "47/47",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 55,
-      "imported_packages_count": 43,
+      "checked_default_packages": 57,
+      "imported_packages_count": 45,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
         "dagster-webserver",
@@ -757,7 +762,8 @@
         "docs/adr/ADR-0044.md",
         "docs/adr/ADR-0045.md",
         "docs/adr/ADR-0047.md",
-        "docs/adr/ADR-0048.md"
+        "docs/adr/ADR-0048.md",
+        "docs/adr/ADR-0049.md"
       ]
     },
     "L7": {
@@ -1020,6 +1026,7 @@
     ".agents/plugins.json",
     ".agents/plugins/github-review/mcp_config.json",
     ".agents/plugins/github-review/plugin.json",
+    ".agents/rules/project-charter.md",
     ".agents/skills.json",
     ".claude/agents/code-intel-redteam.md",
     ".claude/agents/memory-rag-evolution.md",
@@ -1102,6 +1109,7 @@
     "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
     "UPSTREAM_SKILLS_LOCK.json",
     "docker/Caddyfile",
+    "docker/Dockerfile.ibkr-paper",
     "docker/Dockerfile.research",
     "docker/Dockerfile.sandbox",
     "docker/Dockerfile.xerj",
@@ -1203,8 +1211,13 @@
     "docs/adr/ADR-0045.md",
     "docs/adr/ADR-0047.md",
     "docs/adr/ADR-0048.md",
+    "docs/adr/ADR-0049.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
+    "docs/evidence/prewall-early-entry/data_wall_receipt.json",
+    "docs/evidence/prewall-early-entry/evidence.json",
+    "docs/evidence/prewall-early-entry/favorable_first_sensitivity.json",
+    "docs/evidence/prewall-early-entry/run-20261202.md",
     "docs/evidence/sizing-calibration/dry-run-20261201T203336Z.json",
     "docs/evidence/trading-performance/triage-20261201.md",
     "docs/index.md",
@@ -1260,11 +1273,14 @@
     "policy/tests/test_live_surface_policy.py",
     "pyproject.toml",
     "rules/zero_self_invention.yml",
+    "schemas/decision_quality_scorecard.v2.schema.json",
+    "schemas/lossless_24x5_preset_calibration.v2.schema.json",
     "schemas/unified_sota_backtest_manifest.v2.schema.json",
     "scripts/archive_worktree_env.sh",
     "scripts/backfill_extreme_mover_lake.py",
     "scripts/bootstrap_env.ps1",
     "scripts/bootstrap_env.sh",
+    "scripts/build_decision_quality_and_24x5_preset_manifest.py",
     "scripts/build_persymbol_e2e_manifest.py",
     "scripts/build_persymbol_mtf_playback_manifest.py",
     "scripts/build_sizing_calibration.py",
@@ -1273,6 +1289,7 @@
     "scripts/check.sh",
     "scripts/check_sizing_calibration_consumer.py",
     "scripts/configure_paper_farm_ui.sh",
+    "scripts/enrich_table2_playback_events.py",
     "scripts/generate_1000rpm_lossless_manifest.py",
     "scripts/generate_l15_audit.py",
     "scripts/generate_ledger_broker_reconciliation.py",
@@ -1331,6 +1348,7 @@
     "src/tier0_sota/catalyst_research.py",
     "src/tier0_sota/catalysts.py",
     "src/tier0_sota/conviction.py",
+    "src/tier0_sota/decision_quality_calibration.py",
     "src/tier0_sota/definitions.py",
     "src/tier0_sota/discovery.py",
     "src/tier0_sota/engine.py",
@@ -1348,13 +1366,25 @@
     "src/tier0_sota/live/scanner.py",
     "src/tier0_sota/live/stage_manifest.py",
     "src/tier0_sota/live/tca_parity.py",
+    "src/tier0_sota/live/terminal_feed_store.py",
     "src/tier0_sota/live/workflow_manifest.py",
+    "src/tier0_sota/openbb_backend/__init__.py",
+    "src/tier0_sota/openbb_backend/apps.json",
+    "src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py",
+    "src/tier0_sota/openbb_backend/main.py",
     "src/tier0_sota/provenance.py",
     "src/tier0_sota/release_digest.py",
     "src/tier0_sota/research.py",
     "src/tier0_sota/risk.py",
     "src/tier0_sota/sim_modules.py",
     "src/tier0_sota/sizing.py",
+    "src/tier0_sota/table2_event_enrichment.py",
+    "src/tier0_sota/terminal/__init__.py",
+    "src/tier0_sota/terminal/manifest.py",
+    "src/tier0_sota/terminal/overlays.py",
+    "src/tier0_sota/terminal/parity.py",
+    "src/tier0_sota/terminal/radar.py",
+    "src/tier0_sota/terminal/router.py",
     "src/tier0_sota/tv/__init__.py",
     "src/tier0_sota/tv/audit_status.py",
     "src/tier0_sota/tv/bridge.py",
@@ -1425,6 +1455,31 @@
     "tests/fixtures/stage_manifest/scan_release_fixtures/scan_missing_digest.json",
     "tests/fixtures/stage_manifest/scan_release_fixtures/scan_row_conflict.json",
     "tests/fixtures/stage_manifest/schema.v1.json",
+    "tests/fixtures/terminal_631_binding_467/cases/controls.json",
+    "tests/fixtures/terminal_631_binding_467/cases/controls.r1.json",
+    "tests/fixtures/terminal_631_binding_467/cases/parity.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/manifest-current.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/manifest-digest-mismatch.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/manifest-stale.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P01.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P02.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P03.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P04.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P05.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P06.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P07.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P08.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P09.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P10.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P11.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P12.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P13.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P14.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P15.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P16.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P17.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P18.json",
+    "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P19.json",
     "tests/live_launch_flags.py",
     "tests/test_1000rpm_lossless_workflow_manifest.py",
     "tests/test_adr0040_real_order_e2e.py",
@@ -1445,6 +1500,7 @@
     "tests/test_conviction_leverage.py",
     "tests/test_conviction_wave_d_bridge.py",
     "tests/test_core_engine.py",
+    "tests/test_decision_quality_and_24x5_presets.py",
     "tests/test_decision_quality_foundation.py",
     "tests/test_definitions.py",
     "tests/test_dual_machine_remote.py",
@@ -1456,6 +1512,7 @@
     "tests/test_execution_auto_reverse_reentry.py",
     "tests/test_execution_closed_loop_gates.py",
     "tests/test_extreme_mover_calibration.py",
+    "tests/test_finos_live_tier1.py",
     "tests/test_formal_and_evals.py",
     "tests/test_gate1_fail_closed_and_manifest_v2.py",
     "tests/test_github_landing_governance.py",
@@ -1483,6 +1540,7 @@
     "tests/test_live_merit.py",
     "tests/test_live_package_exports.py",
     "tests/test_live_perf_early_entry_and_leverage.py",
+    "tests/test_live_release.py",
     "tests/test_live_runner_modes.py",
     "tests/test_live_tier1_telemetry_reconciliation.py",
     "tests/test_live_tiers.py",
@@ -1502,6 +1560,7 @@
     "tests/test_phase_b_order_lifecycle.py",
     "tests/test_pine_darkpool_parity.py",
     "tests/test_prewall_h109.py",
+    "tests/test_project_charter_instructions.py",
     "tests/test_prompt_cache_bank.py",
     "tests/test_provenance_and_ducklake.py",
     "tests/test_quality_confidence_auto_leverage.py",
@@ -1522,9 +1581,12 @@
     "tests/test_stage4_drills.py",
     "tests/test_stage_manifest.py",
     "tests/test_starred_frontier_landscape.py",
+    "tests/test_table2_event_enrichment.py",
     "tests/test_table2_playback_event_export.py",
     "tests/test_tailnet_dashboard_hosts.py",
     "tests/test_tca_parity.py",
+    "tests/test_terminal_467_binding.py",
+    "tests/test_terminal_629a.py",
     "tests/test_trading_perf_wave1_fixes.py",
     "tests/test_trial_ledger_lock.py",
     "tests/test_tv_8pm_e2e_readiness.py",
