@@ -1215,6 +1215,60 @@ def test_p0_665_observer_hook_exempts_404_and_reconciles_cleanly(
     )
     assert any("/v2/orders/22222222-2222-2222-2222-222222222222" in u for u in seen_urls)
 
+    # PR #327 R3: a purged order is no open fault (asserted above), and its fill is no silent
+    # skip either. Both fills are terminal paper_parked_fills rows with their reason, written
+    # with the cursor move, and the lane status counts them.
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        terminal_rows = con.execute(
+            "SELECT execution_id, order_id, reason, resolution_reason, "
+            "resolved_at_utc IS NOT NULL, details_json FROM paper_parked_fills "
+            "WHERE lane = 'ALPACA_PA1' ORDER BY execution_id"
+        ).fetchall()
+        cursor_row = con.execute(
+            "SELECT page_token, last_reconcile_ok_utc FROM paper_activity_cursor "
+            "WHERE account = 'ALPACA_PA1'"
+        ).fetchone()
+    finally:
+        con.close()
+    assert [row[:5] for row in terminal_rows] == [
+        (
+            "20261208120000::exec-purged",
+            "22222222-2222-2222-2222-222222222222",
+            "unattributable_order_404",
+            "unattributable_order_404",
+            True,
+        ),
+        (
+            "20261208120001::exec-exit",
+            "11111111-1111-1111-1111-111111111111",
+            "unattributable_parent_404",
+            "unattributable_parent_404",
+            True,
+        ),
+    ]
+    assert json.loads(terminal_rows[0][5]) == {
+        "missing_order_id": "22222222-2222-2222-2222-222222222222"
+    }
+    assert json.loads(terminal_rows[1][5]) == {
+        "missing_order_ids": ["cid-purged-parent"],
+        "client_order_id": "unmatched-exit-cid",
+    }
+    assert cursor_row is not None
+    assert cursor_row[0] == "20261208120001::exec-exit" and cursor_row[1] is not None
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_clean"] is True
+    assert outcome["reconcile_parked_fills_count"] == 0
+    status = lane.write_status(equity=100000.0, observation=True, reconcile_clean=True)
+    assert status["unattributable_fills_count"] == 2
+    assert status["unattributable_fills_by_reason"] == {
+        "unattributable_parent_404": 1,
+        "unattributable_ancestor_404": 0,
+        "unattributable_order_404": 1,
+    }
+    assert status["unresolved_parked_fills_count"] == 0
+    assert status["reconcile_status"] == "OK"
+
 
 @pytest.mark.parametrize("fail_status", [401, 403, 429, 500])
 def test_p0_665_raw_httperror_404_handled_and_non_404_fails_closed(
