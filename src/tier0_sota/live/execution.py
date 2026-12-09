@@ -2398,7 +2398,7 @@ class Guard:
         return Decimal(str(trail_spec["non_noise_min_trail_pct"]))
 
     def is_rapid_reentry_ready(self, now_utc: datetime | None = None) -> bool:
-        if not self.lane.daily_breaker_allows_entry():
+        if not _lane_daily_breaker_allows_entry(self.lane):
             return False
         if (self.lane.rate_budget.max_rpm - self.lane.rate_budget.exit_reserve_rpm) <= 0:
             return False
@@ -13671,6 +13671,18 @@ class RapidReentryCooldown:
         }
 
 
+def _lane_daily_breaker_allows_entry(lane: Any) -> bool:
+    """Return daily-breaker admission with fail-closed fallback for lightweight stubs."""
+    checker = getattr(lane, "daily_breaker_allows_entry", None)
+    if callable(checker):
+        return bool(checker())
+    breaker = getattr(lane, "breaker", None)
+    allow_fn = getattr(breaker, "allow_entry", None)
+    if callable(allow_fn):
+        return bool(allow_fn())
+    return False
+
+
 def is_rapid_reentry_ready_for_lane(
     lane: AlpacaPaperLane,
     cooldown: RapidReentryCooldown | None,
@@ -13681,7 +13693,7 @@ def is_rapid_reentry_ready_for_lane(
 ) -> tuple[bool, str]:
     """Enforce Guard.is_rapid_reentry_ready() semantics for same-side and opposite-side cooldown."""
     lane.assert_integrity()
-    if not lane.daily_breaker_allows_entry():
+    if not _lane_daily_breaker_allows_entry(lane):
         return False, "BREAKER_TRIPPED"
     now = now_utc or datetime.now(UTC)
     if not _lane_exit_reserve_intact(lane, now.timestamp()):
