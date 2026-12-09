@@ -1347,9 +1347,28 @@ def test_execution_normal_entry_ibkr_positive_and_unavailable_controls(
         def get_clock(self) -> Any:
             return SimpleNamespace(is_open=False)
 
-    def _run_once(case_dir: Path, *, wire_ibkr: bool) -> tuple[dict[str, Any], _StubIbkrTransport]:
+    orig_resolve_feed = execution.resolve_session_market_feed
+    sun_2110_utc = datetime(2026, 12, 7, 2, 10, tzinfo=UTC)  # Sun 2026-12-06 21:10 ET (SIP)
+    mon_2030_utc = datetime(2026, 12, 8, 1, 30, tzinfo=UTC)  # Mon 2026-12-07 20:30 ET (BOATS)
+    assert (
+        orig_resolve_feed("OVERNIGHT", int(sun_2110_utc.timestamp() * 1_000_000_000))
+        == DataFeed.SIP
+    )
+    assert (
+        orig_resolve_feed("OVERNIGHT", int(mon_2030_utc.timestamp() * 1_000_000_000))
+        == DataFeed.BOATS
+    )
+
+    def _run_once(
+        case_dir: Path,
+        *,
+        wire_ibkr: bool,
+        pinned_now_utc: datetime = sun_2110_utc,
+        inject_feed: DataFeed = DataFeed.SIP,
+    ) -> tuple[dict[str, Any], _StubIbkrTransport]:
         now = datetime.now(UTC)
         now_iso = now.isoformat()
+        pinned_ts_ns = int(pinned_now_utc.timestamp() * 1_000_000_000)
         clients = {
             a: _FakePaperClient(f"00000000-0000-4000-8000-{idx:012d}")
             for idx, a in enumerate(ALPACA_LANE_PROFILES, start=1)
@@ -1414,11 +1433,11 @@ def test_execution_normal_entry_ibkr_positive_and_unavailable_controls(
 
             def subscribe_trades(self, callback: Any, *symbols: str) -> None:
                 self.callback = callback
-                if self.feed == DataFeed.SIP and "NVDA" in symbols:
+                if self.feed == inject_feed and "NVDA" in symbols:
                     subscribed.set()
 
             def run(self) -> None:
-                if self.feed == DataFeed.SIP:
+                if self.feed == inject_feed:
                     if wire_ibkr:
                         assert subscribed.wait(10)
                         asyncio.run(
@@ -1444,21 +1463,24 @@ def test_execution_normal_entry_ibkr_positive_and_unavailable_controls(
         monkeypatch.setattr(farm, "trade_update_streams", lambda: {})
         monkeypatch.setattr(eng, "classify_us_equity_session_et", lambda _: "OVERNIGHT")
         monkeypatch.setattr(
+            execution,
+            "resolve_session_market_feed",
+            lambda sess, _ts_ns, _pinned=pinned_ts_ns: orig_resolve_feed(sess, _pinned),
+        )
+        monkeypatch.setattr(
             execution.ExtremeMoverScanner,
             "from_env",
             lambda: SimpleNamespace(data_client=_FakeQuoteClient()),
         )
-        # Ensure submitter session contract resolves OVERNIGHT regardless of wall-clock ET hour.
-        ovn_contract = resolve_ibkr_session_order_contract(
-            "OVERNIGHT", now_utc=datetime(2026, 12, 7, 2, 10, tzinfo=UTC)
-        )
+        # Ensure submitter session contract resolves deterministically at pinned_now_utc.
+        session_contract = resolve_ibkr_session_order_contract("OVERNIGHT", now_utc=pinned_now_utc)
         monkeypatch.setattr(
             "tier0_sota.live.paper_farm.resolve_ibkr_session_order_contract",
-            lambda *_a, **_kw: ovn_contract,
+            lambda *_a, **_kw: session_contract,
         )
         monkeypatch.setattr(
             "tier0_sota.live.ibkr_submitter.resolve_ibkr_session_order_contract",
-            lambda *_a, **_kw: ovn_contract,
+            lambda *_a, **_kw: session_contract,
         )
         publisher = Mock(spec=execution.ValkeyExecutionPublisher)
         publisher.publish.side_effect = lambda doc: (
@@ -1471,16 +1493,26 @@ def test_execution_normal_entry_ibkr_positive_and_unavailable_controls(
         assert all(not c.submitted_requests for c in clients.values())
         return status, transport
 
-    # 1. Positive control: wired IBKR submitter submits natively on tick with zero Alpaca leak.
-    pos_status, pos_transport = _run_once(tmp_path / "pos", wire_ibkr=True)
+    # 1. Positive control (post-21:00 ET): wired IBKR submits natively on SIP with zero Alpaca leak.
+    pos_status, pos_transport = _run_once(
+        tmp_path / "pos",
+        wire_ibkr=True,
+        pinned_now_utc=sun_2110_utc,
+        inject_feed=DataFeed.SIP,
+    )
     assert len(pos_transport.submitted) == 1
     assert (
         pos_status["paper_lane_assignments"]["candidates"]["NVDA"]["account"] == IBKR_PAPER_ACCOUNT
     )
     assert pos_status["paper_lane_assignments"]["candidates"]["NVDA"]["plan_only"] is False
 
-    # 2. Unavailable control: unarmed IBKR submitter holds fail-closed with zero orders.
-    unarmed_status, unarmed_transport = _run_once(tmp_path / "unarmed", wire_ibkr=False)
+    # 2. Unavailable control (post-21:00 ET): unarmed IBKR holds fail-closed with zero orders.
+    unarmed_status, unarmed_transport = _run_once(
+        tmp_path / "unarmed",
+        wire_ibkr=False,
+        pinned_now_utc=sun_2110_utc,
+        inject_feed=DataFeed.SIP,
+    )
     assert len(unarmed_transport.submitted) == 0
     assert (
         unarmed_status["paper_lane_assignments"]["candidates"]["NVDA"]["account"]
@@ -1490,6 +1522,33 @@ def test_execution_normal_entry_ibkr_positive_and_unavailable_controls(
     queue = {row["symbol"]: row for row in unarmed_status["next_mover_rotation_queue"]}
     assert queue["NVDA"]["hold_reason"] == "IBKR_SUBMITTER_UNARMED"
     assert queue["NVDA"]["actionable_now"] is False
+
+    # 3. SIP-dark rejecting control (20:00-21:00 ET): wrong DataFeed.SIP tick drops fail-closed.
+    dark_sip_status, dark_sip_transport = _run_once(
+        tmp_path / "sip_dark_reject_sip",
+        wire_ibkr=True,
+        pinned_now_utc=mon_2030_utc,
+        inject_feed=DataFeed.SIP,
+    )
+    assert len(dark_sip_transport.submitted) == 0
+    assert (
+        dark_sip_status["paper_lane_assignments"]["candidates"]["NVDA"]["account"]
+        == IBKR_PAPER_ACCOUNT
+    )
+
+    # 4. SIP-dark passing control (20:00-21:00 ET): authoritative DataFeed.BOATS submits natively.
+    dark_boats_status, dark_boats_transport = _run_once(
+        tmp_path / "sip_dark_pass_boats",
+        wire_ibkr=True,
+        pinned_now_utc=mon_2030_utc,
+        inject_feed=DataFeed.BOATS,
+    )
+    assert len(dark_boats_transport.submitted) == 1
+    assert (
+        dark_boats_status["paper_lane_assignments"]["candidates"]["NVDA"]["account"]
+        == IBKR_PAPER_ACCOUNT
+    )
+    assert dark_boats_status["paper_lane_assignments"]["candidates"]["NVDA"]["plan_only"] is False
 
 
 def test_single_writer_flock_exclusivity_and_fail_closed_owner_checks(
