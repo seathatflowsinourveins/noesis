@@ -124,6 +124,11 @@ class _Broker:
 
     def get_order_by_client_id(self, cid: str) -> SimpleNamespace:
         self.calls.append(("get_order_by_client_id", cid))
+        if cid in self.errors:
+            raise self.errors[cid]
+        for order in self.orders.values():
+            if getattr(order, "client_order_id", None) == cid:
+                return order
         raise _http_error(404)
 
 
@@ -1791,6 +1796,44 @@ def _seed_decision_rows(db: Path, rows: list[tuple[Any, ...]]) -> None:
         con.close()
 
 
+def _set_breaker_override(db: Path, cid: str, flag: bool) -> None:
+    con = duckdb.connect(str(db))
+    try:
+        con.execute(
+            "ALTER TABLE paper_entry_decisions "
+            "ADD COLUMN IF NOT EXISTS taken_under_paper_breaker_override BOOLEAN DEFAULT FALSE"
+        )
+        con.execute(
+            "UPDATE paper_entry_decisions SET taken_under_paper_breaker_override = ? "
+            "WHERE client_order_id = ?",
+            [flag, cid],
+        )
+    finally:
+        con.close()
+
+
+def _tca_rows(db: Path) -> dict[str, dict[str, Any]]:
+    cols = (
+        "broker_order_id",
+        "side",
+        "decision_price",
+        "arrival_price",
+        "fill_price",
+        "filled_qty",
+        "taken_under_paper_breaker_override",
+    )
+    con = duckdb.connect(str(db))
+    try:
+        rows = con.execute(
+            "SELECT execution_id, broker_order_id, side, decision_price, arrival_price, "
+            "fill_price, filled_qty, taken_under_paper_breaker_override FROM paper_tca_fills "
+            "ORDER BY execution_id"
+        ).fetchall()
+    finally:
+        con.close()
+    return {str(r[0]): dict(zip(cols, r[1:], strict=True)) for r in rows}
+
+
 def _repeg_chain(side: str) -> dict[str, SimpleNamespace]:
     """Root ``noesis-`` entry repegged twice; each replacement gets a random UUID cid."""
     return {
@@ -1814,6 +1857,7 @@ def test_multi_hop_replaced_entry_repeg_is_owned_recorded(
     broker = _Broker(_repeg_chain(order_side), [_fill("ex-repeg", HOP2_UUID, side=fill_side)])
     lane = _lane(tmp_path, broker)
     _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", dec_side, origin)])
+    _set_breaker_override(lane.duckdb_path, ROOT_CID, True)
     _seed_parked(lane.duckdb_path, [("ex-repeg", HOP2_UUID, NOW)])
 
     out = _adjudicate(lane, tmp_path)  # real, un-monkeypatched exit_context
@@ -1824,36 +1868,76 @@ def test_multi_hop_replaced_entry_repeg_is_owned_recorded(
     # The chain walk reached the root decision through both hops.
     fetched = [c[1] for c in broker.calls if c[0] == "get_order_by_id"]
     assert fetched == [HOP2_UUID, HOP1_UUID, ROOT_UUID]
-
-
-def test_multi_hop_repeg_with_mismatched_side_is_not_owned(tmp_path: Path) -> None:
-    # A SELL fill whose chain reaches a LONG (buy) decision is not that entry's repeg.
-    chain = {
-        ROOT_UUID: _order(ROOT_UUID, ROOT_CID, side="buy"),
-        HOP1_UUID: _order(HOP1_UUID, REPEG_CID_1, side="sell", replaces=ROOT_UUID),
+    # The owning decision is the chain root, not the fill's broker-assigned cid.
+    (row,) = out["outcomes"]
+    assert row["owner_cid"] == ROOT_CID and row["detail"] == f"owner_cid={ROOT_CID}"
+    # Exact TCA row: the decision's side and benchmarks, the owner's breaker-override tag.
+    assert _tca_rows(lane.duckdb_path) == {
+        "ex-repeg": {
+            "broker_order_id": HOP2_UUID,
+            "side": "BUY" if dec_side == "LONG" else "SELL",
+            "decision_price": Decimal("120.000000"),
+            "arrival_price": Decimal("120.000000"),
+            "fill_price": Decimal("120.000000"),
+            "filled_qty": Decimal("1.000000"),
+            "taken_under_paper_breaker_override": True,
+        }
     }
-    broker = _Broker(chain, [_fill("ex-x", HOP1_UUID, side="sell")])
+
+
+@pytest.mark.parametrize(
+    ("chain_side", "fill_side", "expected"),
+    [
+        ("sell", "sell", "left_parked_replaced_unproven"),
+        ("buy", "buy", "owned_recorded"),
+    ],
+    ids=["sell_chain_vs_long_decision", "control_buy_chain_owned"],
+)
+def test_multi_hop_repeg_with_mismatched_side_is_not_owned(
+    tmp_path: Path, chain_side: str, fill_side: str, expected: str
+) -> None:
+    # A SELL chain whose root carries a LONG (buy) decision's cid is not that entry's repeg;
+    # the BUY control proves the side check (not anything else) is what refuses it.
+    chain = {
+        ROOT_UUID: _order(ROOT_UUID, ROOT_CID, side=chain_side),
+        HOP1_UUID: _order(HOP1_UUID, REPEG_CID_1, side=chain_side, replaces=ROOT_UUID),
+    }
+    broker = _Broker(chain, [_fill("ex-x", HOP1_UUID, side=fill_side)])
     lane = _lane(tmp_path, broker)
     _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
     _seed_parked(lane.duckdb_path, [("ex-x", HOP1_UUID, NOW)])
 
     out = _adjudicate(lane, tmp_path)
-    assert out["owned_recorded"] == 0
-    assert _tca_exec_ids(lane.duckdb_path) == []
+    assert [o["outcome"] for o in out["outcomes"]] == [expected]
+    assert out["adjudicated_unowned"] == 0
+    if expected == "owned_recorded":
+        assert _tca_exec_ids(lane.duckdb_path) == ["ex-x"]
+    else:
+        # Re-priced and unproven: never written off, never recorded, still parked.
+        assert _tca_exec_ids(lane.duckdb_path) == []
+        assert _parked(lane.duckdb_path)["ex-x"] == (None, None, None)
 
 
 def _fast_exit_setup(
-    tmp_path: Path, chain: dict[str, SimpleNamespace]
+    tmp_path: Path,
+    chain: dict[str, SimpleNamespace],
+    *,
+    exit_cid: str = f"exit-{HOP2_UUID}",
+    exit_side: str = "sell",
+    dec_side: str = "LONG",
+    origin: str = "TREND_ALIGNED_LONG",
+    stop_price: Decimal | None = None,
 ) -> tuple[_OwnedExitBroker, paper_farm.AlpacaPaperLane]:
-    synth = _order("ord-fast", f"exit-{HOP2_UUID}", side="sell")
+    synth = _order("ord-fast", exit_cid, side=exit_side)
     synth.submitted_at = NOW  # STOP_MARKET_FAST_EXIT: no stop_price, benchmark is active_stop
+    synth.stop_price = stop_price
     broker = _OwnedExitBroker(
         {**chain, "ord-fast": synth},
-        [_fill("ex-fast", "ord-fast", side="sell")],
+        [_fill("ex-fast", "ord-fast", side=exit_side)],
         by_cid={},
     )
     lane = _lane(tmp_path, broker)
-    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", dec_side, origin)])
     _seed_parked(lane.duckdb_path, [("ex-fast", "ord-fast", NOW)])
     return broker, lane
 
@@ -1953,7 +2037,640 @@ def test_malformed_backfill_order_ids_rejected_at_parse_time(
 
 
 def test_canonical_backfill_order_ids_parse() -> None:
+    # Uppercase ids are normalized to the broker's lowercase form, then deduplicated.
     assert runner._parse_backfill_order_ids(f"{ROOT_UUID}, {HOP1_UUID.upper()}") == [
         ROOT_UUID,
-        HOP1_UUID.upper(),
+        HOP1_UUID,
     ]
+    assert runner._parse_backfill_order_ids(
+        f"{ROOT_UUID.upper()},{ROOT_UUID},{HOP1_UUID},{HOP1_UUID.upper()}"
+    ) == [ROOT_UUID, HOP1_UUID]
+
+
+def test_uppercase_backfill_order_id_recovers_lowercase_broker_order(tmp_path: Path) -> None:
+    order = _order(HOP1_UUID, "cid-up")
+    order.filled_qty = "1"
+    broker = _Broker({HOP1_UUID: order}, [_fill("ex-up", HOP1_UUID)])
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-up"])
+
+    order_ids = runner._parse_backfill_order_ids(HOP1_UUID.upper())
+    assert order_ids == [HOP1_UUID]
+    out = runner.backfill_skipped_fills(
+        lane,
+        None,
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        order_ids=order_ids,
+        lock_attempts=1,
+        now_utc=NOW,
+    )
+    assert ("get_order_by_id", HOP1_UUID) in broker.calls
+    assert ("get_order_by_id", HOP1_UUID.upper()) not in broker.calls
+    (outcome,) = out["backfill_order_outcomes"]
+    assert outcome["order_id"] == HOP1_UUID and outcome["status"] == "fetched"
+    assert outcome["qty_mismatch"] is False
+    assert out["backfill_order_ids_not_seen"] == []
+    assert out["backfill_orders_not_found_404"] == [] and out["backfill_order_errors"] == []
+    assert out["owned_recorded"] == 1
+    assert _tca_exec_ids(lane.duckdb_path) == ["ex-up"]
+
+
+def _tca_override_flags(db: Path) -> dict[str, bool]:
+    con = duckdb.connect(str(db))
+    try:
+        return {
+            str(r[0]): bool(r[1])
+            for r in con.execute(
+                "SELECT execution_id, taken_under_paper_breaker_override FROM paper_tca_fills"
+            ).fetchall()
+        }
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("override", [True, False], ids=["override", "no_override"])
+def test_repeg_owner_cid_carries_breaker_override_tag(tmp_path: Path, override: bool) -> None:
+    broker = _Broker(_repeg_chain("buy"), [_fill("ex-repeg", HOP2_UUID)])
+    lane = _lane(tmp_path, broker)
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        con.execute(
+            "ALTER TABLE paper_entry_decisions "
+            "ADD COLUMN taken_under_paper_breaker_override BOOLEAN DEFAULT FALSE"
+        )
+        con.execute(
+            "UPDATE paper_entry_decisions SET taken_under_paper_breaker_override = ? "
+            "WHERE client_order_id = ?",
+            [override, ROOT_CID],
+        )
+    finally:
+        con.close()
+    _seed_parked(lane.duckdb_path, [("ex-repeg", HOP2_UUID, NOW)])
+
+    out = _adjudicate(lane, tmp_path)
+    assert out["owned_recorded"] == 1, out["outcomes"]
+    # The fill's own cid is the broker-assigned REPEG_CID_2; the tag comes from the owner.
+    assert _tca_override_flags(lane.duckdb_path) == {"ex-repeg": override}
+
+
+@pytest.mark.parametrize(
+    ("exit_cid", "chain_side", "exit_side", "dec_side", "origin", "stop_price"),
+    [
+        (f"stop-{HOP2_UUID}-deadbeef", "buy", "sell", "LONG", "TREND_ALIGNED_LONG", None),
+        (
+            f"stop-{HOP2_UUID}-deadbeef",
+            "buy",
+            "sell",
+            "LONG",
+            "TREND_ALIGNED_LONG",
+            Decimal("118.50"),
+        ),
+        (f"exit-{HOP2_UUID}", "sell", "buy", "SHORT", "DIRECT_SHORT_ETB", None),
+        (
+            f"stop-{HOP2_UUID}-deadbeef",
+            "sell",
+            "buy",
+            "SHORT",
+            "DIRECT_SHORT_ETB",
+            Decimal("121.50"),
+        ),
+    ],
+    ids=["stop_long_fast", "stop_long_priced", "exit_short", "stop_short_priced"],
+)
+def test_stop_and_short_exits_of_replaced_entry_are_owned(
+    tmp_path: Path,
+    exit_cid: str,
+    chain_side: str,
+    exit_side: str,
+    dec_side: str,
+    origin: str,
+    stop_price: Decimal | None,
+) -> None:
+    broker, lane = _fast_exit_setup(
+        tmp_path,
+        _repeg_chain(chain_side),
+        exit_cid=exit_cid,
+        exit_side=exit_side,
+        dec_side=dec_side,
+        origin=origin,
+        stop_price=stop_price,
+    )
+
+    out = runner.adjudicate_parked_fills(
+        lane,
+        _QuoteData(),
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        lock_attempts=1,
+        now_utc=NOW + timedelta(hours=1),
+    )
+    assert out["owned_recorded"] == 1, out["outcomes"]
+    assert out["adjudicated_unowned"] == 0
+    assert _parked(lane.duckdb_path)["ex-fast"][1:] == ("owned_recorded", AUDIT)
+    assert _tca_exec_ids(lane.duckdb_path) == ["ex-fast"]
+    for oid in (HOP2_UUID, HOP1_UUID, ROOT_UUID):
+        assert ("get_order_by_id", oid) in broker.calls
+
+
+def test_exit_parent_side_disagreeing_with_decision_is_not_owned(tmp_path: Path) -> None:
+    # A LONG decision whose cid sits on a SELL parent: a BUY exit of it is not that entry's exit.
+    parent = _order(ROOT_UUID, ROOT_CID, side="sell")
+    broker, lane = _fast_exit_setup(
+        tmp_path, {ROOT_UUID: parent}, exit_cid=f"exit-{ROOT_UUID}", exit_side="buy"
+    )
+
+    out = _adjudicate(lane, tmp_path)
+    assert out["owned_recorded"] == 0 and out["left_parked_value_error"] == 0, out["outcomes"]
+    # The named parent is rejected as an owner, so only the candidate-parent fallback runs
+    # (its by-cid lookup 404s here) instead of claiming the exit for the LONG decision.
+    assert out["outcomes"][0]["outcome"] == "left_parked_parent_404"
+    assert ("get_order_by_client_id", ROOT_CID) in broker.calls
+    assert _parked(lane.duckdb_path)["ex-fast"] == (None, None, None)
+    assert _tca_exec_ids(lane.duckdb_path) == []
+
+
+class _OnceFailingBroker(_Broker):
+    """Raises each injected order error once, then serves the order (a cleared transient)."""
+
+    def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+        if oid in self.errors:
+            self.calls.append(("get_order_by_id", oid))
+            raise self.errors.pop(oid)
+        return super().get_order_by_id(oid, _req)
+
+
+@pytest.mark.parametrize("status", [503, 429])
+def test_transient_ancestor_failure_is_not_negatively_cached(tmp_path: Path, status: int) -> None:
+    fills = [
+        _fill("ex-t0", HOP2_UUID, tx=NOW),
+        _fill("ex-t1", HOP2_UUID, tx=NOW + timedelta(seconds=1)),
+    ]
+    broker = _OnceFailingBroker(_repeg_chain("buy"), fills, errors={ROOT_UUID: _http_error(status)})
+    lane = _lane(tmp_path, broker)
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+    _seed_parked(
+        lane.duckdb_path,
+        [("ex-t0", HOP2_UUID, NOW), ("ex-t1", HOP2_UUID, NOW + timedelta(seconds=1))],
+    )
+
+    out = _adjudicate(lane, tmp_path)
+    by_eid = {o["execution_id"]: o["outcome"] for o in out["outcomes"]}
+    assert by_eid == {"ex-t0": "left_parked_transient", "ex-t1": "owned_recorded"}, out
+    # The transient root failure was not memoized: the next row in the same run re-fetched it.
+    assert [c for c in broker.calls if c == ("get_order_by_id", ROOT_UUID)] == [
+        ("get_order_by_id", ROOT_UUID),
+        ("get_order_by_id", ROOT_UUID),
+    ]
+    assert _parked(lane.duckdb_path)["ex-t0"] == (None, None, None)
+    assert _attempts(lane.duckdb_path)["ex-t0"][1] == 1
+    assert _tca_exec_ids(lane.duckdb_path) == ["ex-t1"]
+
+    retry = _adjudicate(lane, tmp_path)
+    assert retry["owned_recorded"] == 1, retry["outcomes"]
+    assert _parked(lane.duckdb_path)["ex-t0"][1:] == ("owned_recorded", AUDIT)
+    assert _tca_exec_ids(lane.duckdb_path) == ["ex-t0", "ex-t1"]
+
+
+class _StampFailBroker(_Broker):
+    """Arms ``fail_stamp`` on the order lookup, so the next attempt-stamp DuckDB open fails."""
+
+    fail_stamp = False
+
+    def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+        self.fail_stamp = True
+        return super().get_order_by_id(oid, _req)
+
+
+@pytest.mark.parametrize("status", [401, 503])
+def test_attempt_stamp_failure_never_masks_primary_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    broker = _StampFailBroker({}, [_fill("ex-s", "ord-s")], errors={"ord-s": _http_error(status)})
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-own"])
+    _seed_parked(lane.duckdb_path, [("ex-s", "ord-s", NOW)])
+    real_open = runner.open_bounded_duckdb
+
+    def _open(*a: Any, **k: Any) -> Any:
+        if broker.fail_stamp:
+            raise RuntimeError("attempt stamp DuckDB open failed")
+        return real_open(*a, **k)
+
+    monkeypatch.setattr(runner, "open_bounded_duckdb", _open)
+    if status == 401:
+        # The primary auth failure propagates; the stamp failure is only logged.
+        with pytest.raises(requests.exceptions.HTTPError):
+            _adjudicate(lane, tmp_path)
+    else:
+        # No primary exception (the row stays parked as transient): the stamp failure surfaces.
+        with pytest.raises(RuntimeError, match="attempt stamp"):
+            _adjudicate(lane, tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# PR #327 R2: OTO re-price stop legs (replaced_by forward), the replaced-chain safety net,
+# re-priced exit-<parent> / stop-<parent> exits and reconcile_fills parking of unproven fills
+# ---------------------------------------------------------------------------
+
+LEG_UUID = "0a1b2c3d-0000-4000-8000-0000000000c1"
+LEG_CID = "5d1e9a77-0000-4000-8000-0000000000c1"  # broker-assigned OTO leg cid
+EXIT1_UUID = "0a1b2c3d-0000-4000-8000-0000000000e1"
+EXIT2_UUID = "0a1b2c3d-0000-4000-8000-0000000000e2"
+
+
+class _EchoQuoteData:
+    """A causal quote stamped at the request's ``end`` for whichever symbol is asked."""
+
+    def get_stock_quotes(self, req: Any) -> SimpleNamespace:
+        ts = req.end if req.end.tzinfo is not None else req.end.replace(tzinfo=UTC)
+        quote = SimpleNamespace(bid_price=119.9, ask_price=120.1, timestamp=ts)
+        return SimpleNamespace(data={str(req.symbol_or_symbols): [quote]})
+
+
+def _sim_lane(tmp_path: Path, sim: FaultInjectingAlpacaSim) -> paper_farm.AlpacaPaperLane:
+    lane = _lane(tmp_path, sim, ledger=False)
+    _seed_ledger_identity(lane.duckdb_path, str(sim.get_account().id))
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+    _set_breaker_override(lane.duckdb_path, ROOT_CID, True)
+    return lane
+
+
+def _sim_oto_reprice_then_stop_out(
+    sim: FaultInjectingAlpacaSim,
+) -> tuple[Any, Any, Any, list[dict[str, Any]]]:
+    """Submit an OTO entry, re-price its parent, fill it, then let the native stop leg fill."""
+    from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
+    from alpaca.trading.requests import (
+        GetOrderByIdRequest,
+        LimitOrderRequest,
+        ReplaceOrderRequest,
+        StopLossRequest,
+    )
+
+    sim.set_price("NVDA", "120")
+    root = sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=1,
+            side=OrderSide.BUY,
+            limit_price=119.0,
+            time_in_force=TimeInForce.GTC,
+            client_order_id=ROOT_CID,
+            order_class=OrderClass.OTO,
+            stop_loss=StopLossRequest(stop_price=115.0),
+        )
+    )
+    repriced = sim.replace_order_by_id(root.id, ReplaceOrderRequest(limit_price=120.5))
+    sim.advance(1)  # the re-priced parent fills at 120
+    sim.set_price("NVDA", "114")
+    sim.advance(1)  # the native stop leg triggers and fills
+    nested = GetOrderByIdRequest(nested=True)
+    old = sim.get_order_by_id(root.id, nested)
+    new = sim.get_order_by_id(repriced.id, nested)
+    fills = sim.get("/account/activities/FILL", {"direction": "asc"})
+    assert isinstance(fills, list)
+    return old, new, repriced, [dict(f) for f in fills]
+
+
+def test_sim_oto_parent_replace_mirrors_legs_on_root_and_replacement() -> None:
+    # The receipt shape observed on paper: root ``replaced``, replacement ``filled``, and the
+    # identical stop leg (same id and client_order_id) listed under both.
+    sim = FaultInjectingAlpacaSim(replace_pending="never")
+    old, new, repriced, fills = _sim_oto_reprice_then_stop_out(sim)
+    assert str(old.status.value) == "replaced" and old.replaced_by == repriced.id
+    assert str(new.status.value) == "filled" and new.replaces == old.id
+    assert new.client_order_id != ROOT_CID  # the replacement's cid is broker-assigned
+    (old_leg,) = old.legs or []
+    (new_leg,) = new.legs or []
+    assert (old_leg.id, old_leg.client_order_id) == (new_leg.id, new_leg.client_order_id)
+    assert str(new_leg.status.value) == "filled"
+    assert [(f["side"], f["order_id"]) for f in fills] == [
+        ("buy", str(repriced.id)),
+        ("sell", str(new_leg.id)),
+    ]
+    assert sim.inspect_position("NVDA") is None
+
+
+def _net_long_qty(db: Path) -> Decimal:
+    con = duckdb.connect(str(db))
+    try:
+        row = con.execute(
+            "SELECT COALESCE(SUM(CASE WHEN side = 'BUY' THEN filled_qty ELSE -filled_qty END), 0) "
+            "FROM paper_tca_fills WHERE symbol = 'NVDA'"
+        ).fetchone()
+    finally:
+        con.close()
+    assert row is not None
+    return Decimal(row[0])
+
+
+def test_sim_oto_reprice_stop_leg_adjudicated_end_to_end(tmp_path: Path) -> None:
+    sim = FaultInjectingAlpacaSim(replace_pending="never")
+    _old, _new, repriced, fills = _sim_oto_reprice_then_stop_out(sim)
+    lane = _sim_lane(tmp_path, sim)
+    _seed_parked(
+        lane.duckdb_path,
+        [(f["id"], f["order_id"], datetime.fromisoformat(f["transaction_time"])) for f in fills],
+    )
+
+    out = runner.adjudicate_parked_fills(
+        lane,
+        _EchoQuoteData(),
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        lock_attempts=1,
+        now_utc=sim.now,
+    )
+    by_order = {o["order_id"]: o for o in out["outcomes"]}
+    entry, stop = fills
+    assert by_order[entry["order_id"]]["outcome"] == "owned_recorded", out["outcomes"]
+    assert by_order[entry["order_id"]]["owner_cid"] == ROOT_CID
+    assert by_order[stop["order_id"]]["outcome"] == "owned_recorded", out["outcomes"]
+    assert out["adjudicated_unowned"] == 0 and out["unresolved_parked_fills_remaining"] == 0
+    rows = _tca_rows(lane.duckdb_path)
+    assert rows[entry["id"]]["side"] == "BUY"
+    assert rows[entry["id"]]["broker_order_id"] == str(repriced.id)
+    assert rows[entry["id"]]["taken_under_paper_breaker_override"] is True
+    assert rows[stop["id"]]["side"] == "SELL"  # the protective SELL exit
+    assert rows[stop["id"]]["decision_price"] == Decimal("115.000000")  # the leg's stop
+    assert rows[stop["id"]]["fill_price"] == Decimal("114.000000")
+    assert _net_long_qty(lane.duckdb_path) == 0
+
+
+def test_sim_reconcile_fills_through_an_oto_reprice_records_both_fills(tmp_path: Path) -> None:
+    sim = FaultInjectingAlpacaSim(replace_pending="never")
+    _old, _new, repriced, fills = _sim_oto_reprice_then_stop_out(sim)
+    lane = _sim_lane(tmp_path, sim)
+
+    runner.reconcile_fills(lane, _EchoQuoteData())
+    rows = _tca_rows(lane.duckdb_path)
+    entry, stop = fills
+    assert set(rows) == {entry["id"], stop["id"]}
+    assert rows[entry["id"]]["side"] == "BUY" and rows[stop["id"]]["side"] == "SELL"
+    assert rows[entry["id"]]["broker_order_id"] == str(repriced.id)
+    assert _net_long_qty(lane.duckdb_path) == 0
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        parked = con.execute("SELECT COUNT(*) FROM paper_parked_fills").fetchone()
+    finally:
+        con.close()
+    assert parked == (0,)
+
+
+def _oto_stub_chain(layout: str) -> dict[str, SimpleNamespace]:
+    """A re-priced OTO entry whose native stop leg ``LEG_UUID`` sits where ``layout`` says."""
+    leg = SimpleNamespace(id=LEG_UUID, client_order_id=LEG_CID)
+    root = _order(ROOT_UUID, ROOT_CID, side="buy")
+    hop1 = _order(HOP1_UUID, REPEG_CID_1, side="buy", replaces=ROOT_UUID)
+    hop2 = _order(HOP2_UUID, REPEG_CID_2, side="buy", replaces=HOP1_UUID)
+    root.replaced_by = HOP1_UUID
+    if layout == "mirrored":  # the observed receipt: the same leg under root and replacement
+        root.legs, hop1.legs = [leg], [leg]
+        chain = {ROOT_UUID: root, HOP1_UUID: hop1}
+    elif layout == "moved":  # defensive: only the replacement lists the leg
+        root.legs, hop1.legs = [], [leg]
+        chain = {ROOT_UUID: root, HOP1_UUID: hop1}
+    else:  # "moved_two_hops": re-priced twice, only the last replacement lists the leg
+        hop1.replaced_by = HOP2_UUID
+        root.legs, hop1.legs, hop2.legs = [], [], [leg]
+        chain = {ROOT_UUID: root, HOP1_UUID: hop1, HOP2_UUID: hop2}
+    stop_leg = _order(LEG_UUID, LEG_CID, side="sell")
+    stop_leg.stop_price = Decimal("118.50")
+    return {**chain, LEG_UUID: stop_leg}
+
+
+@pytest.mark.parametrize("layout", ["mirrored", "moved", "moved_two_hops"])
+def test_native_oto_stop_leg_of_repriced_entry_follows_replaced_by(
+    tmp_path: Path, layout: str
+) -> None:
+    chain = _oto_stub_chain(layout)
+    broker = _OwnedExitBroker(
+        chain,
+        [_fill("ex-leg", LEG_UUID, side="sell")],
+        by_cid={ROOT_CID: chain[ROOT_UUID]},
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+    _seed_parked(lane.duckdb_path, [("ex-leg", LEG_UUID, NOW)])
+
+    out = runner.adjudicate_parked_fills(
+        lane,
+        _QuoteData(),
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        lock_attempts=1,
+        now_utc=NOW + timedelta(hours=1),
+    )
+    assert [o["outcome"] for o in out["outcomes"]] == ["owned_recorded"], out["outcomes"]
+    assert out["adjudicated_unowned"] == 0
+    assert _tca_rows(lane.duckdb_path)["ex-leg"]["side"] == "SELL"
+    fetched = [c[1] for c in broker.calls if c[0] == "get_order_by_id"]
+    expected_successors = {
+        "mirrored": [],
+        "moved": [HOP1_UUID],
+        "moved_two_hops": [HOP1_UUID, HOP2_UUID],
+    }[layout]
+    # Mirrored legs prove ownership on the root itself; moved legs are found forward.
+    assert [oid for oid in fetched if oid in {HOP1_UUID, HOP2_UUID}] == expected_successors
+
+
+def test_replaced_candidate_parent_successor_404_stays_parked(tmp_path: Path) -> None:
+    chain = _oto_stub_chain("moved")
+    del chain[HOP1_UUID]  # the replacement is gone at the broker
+    broker = _OwnedExitBroker(
+        chain, [_fill("ex-leg", LEG_UUID, side="sell")], by_cid={ROOT_CID: chain[ROOT_UUID]}
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+    _seed_parked(lane.duckdb_path, [("ex-leg", LEG_UUID, NOW)])
+
+    out = _adjudicate(lane, tmp_path)
+    assert [o["outcome"] for o in out["outcomes"]] == ["left_parked_parent_404"]
+    assert out["outcomes"][0]["detail"] == HOP1_UUID
+    assert _parked(lane.duckdb_path)["ex-leg"] == (None, None, None)
+    assert _tca_exec_ids(lane.duckdb_path) == []
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("order_replaces", "left_parked_replaced_unproven"),
+        ("candidate_replaced", "left_parked_replaced_unproven"),
+        ("control_unreplaced", "adjudicated_unowned"),
+    ],
+)
+def test_replaced_chain_unproven_fill_stays_parked_never_unowned(
+    tmp_path: Path, case: str, expected: str
+) -> None:
+    # A manual SELL on a symbol with a LONG decision. Only the control (no replacement anywhere)
+    # is definitely "not ours"; a re-priced fill or a replaced candidate parent stays parked.
+    root = _order(ROOT_UUID, ROOT_CID, side="buy")
+    root.legs = []
+    orders: dict[str, SimpleNamespace] = {ROOT_UUID: root}
+    manual = _order("ord-man", "manual-sell-2", side="sell")
+    if case == "order_replaces":
+        manual.replaces = "ord-man-0"
+        orders["ord-man-0"] = _order("ord-man-0", "manual-sell-1", side="sell")
+    elif case == "candidate_replaced":
+        root.replaced_by = HOP1_UUID
+        hop1 = _order(HOP1_UUID, REPEG_CID_1, side="buy", replaces=ROOT_UUID)
+        hop1.legs = []
+        orders[HOP1_UUID] = hop1
+    orders["ord-man"] = manual
+    broker = _OwnedExitBroker(
+        orders, [_fill("ex-man", "ord-man", side="sell")], by_cid={ROOT_CID: root}
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+    _seed_parked(lane.duckdb_path, [("ex-man", "ord-man", NOW)])
+
+    out = _adjudicate(lane, tmp_path)
+    assert [o["outcome"] for o in out["outcomes"]] == [expected], out["outcomes"]
+    assert _tca_exec_ids(lane.duckdb_path) == []
+    if expected == "adjudicated_unowned":
+        assert _parked(lane.duckdb_path)["ex-man"][1] == "adjudicated_unowned"
+    else:
+        assert out["adjudicated_unowned"] == 0
+        assert _parked(lane.duckdb_path)["ex-man"] == (None, None, None)  # resolved_at IS NULL
+        assert _attempts(lane.duckdb_path)["ex-man"][1] == 1
+
+
+def test_replaced_fill_without_same_symbol_decision_is_never_unowned(tmp_path: Path) -> None:
+    # Safety net (a) holds even with no same-symbol decision to test against.
+    manual = _order("ord-amd", "manual-2", symbol="AMD", side="sell", replaces="ord-amd-0")
+    broker = _Broker({"ord-amd": manual}, [_fill("ex-amd", "ord-amd", symbol="AMD", side="sell")])
+    lane = _lane(tmp_path, broker)
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+    _seed_parked(lane.duckdb_path, [("ex-amd", "ord-amd", NOW)])
+
+    out = _adjudicate(lane, tmp_path)
+    assert [o["outcome"] for o in out["outcomes"]] == ["left_parked_replaced_unproven"]
+    assert _parked(lane.duckdb_path)["ex-amd"] == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    "exit1_cid",
+    [f"exit-{HOP2_UUID}", f"stop-{HOP2_UUID}-deadbeef"],
+    ids=["exit_parent", "stop_parent"],
+)
+def test_repriced_exit_of_replaced_entry_resolves_through_ancestor_cid(
+    tmp_path: Path, exit1_cid: str
+) -> None:
+    # The harness exit (exit-<parent> / stop-<parent>-<hex>) was itself re-priced: the fill's
+    # order carries a broker-assigned cid, and only its ``replaces`` ancestor names the parent.
+    exit1 = _order(EXIT1_UUID, exit1_cid, side="sell")
+    exit2 = _order(EXIT2_UUID, "9c0ffee0-0000-4000-8000-0000000000e2", side="sell")
+    exit2.replaces = EXIT1_UUID
+    exit2.submitted_at = NOW
+    broker = _OwnedExitBroker(
+        {**_repeg_chain("buy"), EXIT1_UUID: exit1, EXIT2_UUID: exit2},
+        [_fill("ex-rp", EXIT2_UUID, side="sell")],
+        by_cid={},  # the candidate fallback cannot prove it: only the ancestor cid can
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+    _seed_parked(lane.duckdb_path, [("ex-rp", EXIT2_UUID, NOW)])
+
+    out = runner.adjudicate_parked_fills(
+        lane,
+        _QuoteData(),
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        lock_attempts=1,
+        now_utc=NOW + timedelta(hours=1),
+    )
+    assert [o["outcome"] for o in out["outcomes"]] == ["owned_recorded"], out["outcomes"]
+    row = _tca_rows(lane.duckdb_path)["ex-rp"]
+    # Recorded as the protective exit of the LONG (active_stop benchmark), never as an entry.
+    assert row["side"] == "SELL" and row["decision_price"] == Decimal("118.500000")
+    for oid in (EXIT1_UUID, HOP2_UUID, HOP1_UUID, ROOT_UUID):
+        assert ("get_order_by_id", oid) in broker.calls
+
+
+def test_replaced_exit_is_not_mistaken_for_an_entry_repeg(tmp_path: Path) -> None:
+    # A re-priced SELL (a manual exit chain) on a symbol with a LONG entry decision: the walk
+    # reaches no entry decision, so it is neither an entry repeg nor written off as unowned.
+    exit1 = _order(EXIT1_UUID, "manual-exit-1", side="sell")
+    exit2 = _order(EXIT2_UUID, "9c0ffee0-0000-4000-8000-0000000000e2", side="sell")
+    exit2.replaces = EXIT1_UUID
+    root = _order(ROOT_UUID, ROOT_CID, side="buy")
+    root.legs = []
+    broker = _OwnedExitBroker(
+        {ROOT_UUID: root, EXIT1_UUID: exit1, EXIT2_UUID: exit2},
+        [_fill("ex-ne", EXIT2_UUID, side="sell")],
+        by_cid={ROOT_CID: root},
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+    _seed_parked(lane.duckdb_path, [("ex-ne", EXIT2_UUID, NOW)])
+
+    out = _adjudicate(lane, tmp_path)
+    assert [o["outcome"] for o in out["outcomes"]] == ["left_parked_replaced_unproven"]
+    assert out["owned_recorded"] == 0 and out["adjudicated_unowned"] == 0
+    assert out["outcomes"][0]["owner_cid"] is None
+    assert _tca_exec_ids(lane.duckdb_path) == []
+    assert ("get_order_by_id", EXIT1_UUID) in broker.calls
+
+
+def _parked_reasons(db: Path) -> dict[str, tuple[str, dict[str, Any]]]:
+    con = duckdb.connect(str(db))
+    try:
+        return {
+            str(r[0]): (str(r[1]), json.loads(r[2]) if r[2] else {})
+            for r in con.execute(
+                "SELECT execution_id, reason, details_json FROM paper_parked_fills "
+                "WHERE resolved_at_utc IS NULL ORDER BY execution_id"
+            ).fetchall()
+        }
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("case", ["ancestor_404", "parent_404", "replaced_unproven"])
+def test_reconcile_fills_parks_unproven_fills_and_advances(tmp_path: Path, case: str) -> None:
+    if case == "ancestor_404":
+        # A re-priced fill whose ``replaces`` ancestor is gone at the broker.
+        orders = {HOP2_UUID: _repeg_chain("buy")[HOP2_UUID]}
+        fill = _fill("ex-rc", HOP2_UUID)
+        by_cid: dict[str, SimpleNamespace] = {}
+        expected = ("replaces_ancestor_404", {"missing_order_id": HOP1_UUID})
+    elif case == "parent_404":
+        # An exit whose candidate parent (the decision's order) is gone at the broker.
+        exit_order = _order("ord-x", "manual-stop-r3", side="sell")
+        exit_order.stop_price = Decimal("118.50")
+        orders, fill, by_cid = {"ord-x": exit_order}, _fill("ex-rc", "ord-x", side="sell"), {}
+        expected = ("parent_order_404", {"missing_order_ids": [ROOT_CID]})
+    else:
+        # A manual sell while the candidate entry was replaced and lists no leg of it.
+        root = _order(ROOT_UUID, ROOT_CID, side="buy")
+        root.legs, root.replaced_by = [], HOP1_UUID
+        hop1 = _order(HOP1_UUID, REPEG_CID_1, side="buy", replaces=ROOT_UUID)
+        hop1.legs = []
+        manual = _order("ord-x", "manual-sell", side="sell")
+        orders = {ROOT_UUID: root, HOP1_UUID: hop1, "ord-x": manual}
+        fill, by_cid = _fill("ex-rc", "ord-x", side="sell"), {ROOT_CID: root}
+        expected = (
+            "replaced_chain_unproven",
+            {"replaces_order_ids": [], "replaced_parent_cids": [ROOT_CID]},
+        )
+    broker = _OwnedExitBroker(orders, [fill], by_cid=by_cid)
+    lane = _lane(tmp_path, broker)
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+
+    runner.reconcile_fills(lane, _QuoteData())
+    reason, details = _parked_reasons(lane.duckdb_path)["ex-rc"]
+    assert (reason, {k: v for k, v in details.items() if k != "client_order_id"}) == expected
+    assert _tca_exec_ids(lane.duckdb_path) == []
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_parked_fills_count"] == 1
+    assert outcome["reconcile_clean"] is False
+    cursor = duckdb.connect(str(lane.duckdb_path))
+    try:
+        token = cursor.execute(
+            "SELECT page_token FROM paper_activity_cursor WHERE account = ?", [LANE]
+        ).fetchone()
+    finally:
+        cursor.close()
+    assert token == ("ex-rc",)  # the cursor advanced past the durably parked fill

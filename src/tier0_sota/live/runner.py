@@ -990,6 +990,27 @@ class _ExitContextParentOrderNotFound:
         self.missing_order_ids = tuple(missing_order_ids)
 
 
+class _ExitContextReplacedChainUnproven:
+    """Sentinel returned (with ``return_deferred_sentinel``) instead of a "not ours" ``None``.
+
+    Ownership was neither proven nor definitely disproven, yet replacement is in play: the
+    fill's own order has ``replaces`` ancestry, or a same-symbol candidate parent was replaced
+    (``replaced_by``). A re-priced order's fill is therefore never silently written off.
+    """
+
+    def __init__(
+        self, *, replaces_order_ids: Sequence[str], replaced_parent_cids: Sequence[str]
+    ) -> None:
+        self.replaces_order_ids = tuple(replaces_order_ids)
+        self.replaced_parent_cids = tuple(replaced_parent_cids)
+
+    def detail(self) -> str:
+        return (
+            f"replaces={','.join(self.replaces_order_ids)};"
+            f"replaced_parents={','.join(self.replaced_parent_cids)}"
+        )
+
+
 class _OwnedEntryRepegContext(tuple):
     """An entry decision context proven through a ``replaces`` chain (Alpaca repeg).
 
@@ -1345,6 +1366,13 @@ def _resolve_order_ref_ts(
     return None
 
 
+def _order_ref_value(raw: Any) -> str | None:
+    """Return a broker order id reference (``replaces`` / ``replaced_by``) or ``None``."""
+    if isinstance(raw, (str, uuid.UUID)) and str(raw).strip():
+        return str(raw).strip()
+    return None
+
+
 @overload
 def exit_context(
     lane: AlpacaPaperLane,
@@ -1391,6 +1419,7 @@ def exit_context(
     | _ExitContextReplacesChainLimited
     | _ExitContextReplacesAncestorNotFound
     | _ExitContextParentOrderNotFound
+    | _ExitContextReplacedChainUnproven
     | None
 ): ...
 
@@ -1419,15 +1448,19 @@ def exit_context(
     | _ExitContextReplacesChainLimited
     | _ExitContextReplacesAncestorNotFound
     | _ExitContextParentOrderNotFound
+    | _ExitContextReplacedChainUnproven
     | None
 ):
     """Prove exit ownership by its parent or replacement ancestry before attributing a fill.
 
     With ``return_deferred_sentinel=True`` and ``return_parent_404_sentinel=True`` (the parked-fill
-    adjudicator only), a broker 404 on a parent the exit names or on a candidate parent (a fresh
-    404 or a memoized ``None`` in ``parent_cache``) is remembered; the remaining candidates are
-    still tried, and only the final "no parent matched" ``None`` becomes
-    ``_ExitContextParentOrderNotFound``. ``reconcile_fills`` never opts in.
+    adjudicator and ``reconcile_fills``), a broker 404 on a parent the exit names, on a candidate
+    parent (a fresh 404 or a memoized ``None`` in ``parent_cache``) or on a candidate's
+    ``replaced_by`` successor is remembered; the remaining candidates are still tried, and only
+    the final "no parent matched" ``None`` becomes ``_ExitContextParentOrderNotFound``. With
+    ``return_deferred_sentinel=True`` that final ``None`` instead becomes
+    ``_ExitContextReplacedChainUnproven`` when the fill's order has ``replaces`` ancestry or a
+    same-symbol candidate parent was replaced: replacement makes "not ours" unprovable.
 
     ``mutate_counters=False`` (the adjudicator's dry run) leaves ``lane.counters`` untouched; the
     owned-exit benchmark read always opens DuckDB read-only.
@@ -1436,9 +1469,14 @@ def exit_context(
     through ``replaces`` ancestry: a fill whose chain reaches an entry decision with the same
     symbol and entry side is that entry's repeg (returned as ``_OwnedEntryRepegContext``), and an
     ``exit-<id>`` / ``stop-<id>-<hex>`` exit whose named parent is a repegged entry walks the
-    parent's chain to the owning decision. Every walk shares the cycle, hop, budget, deadline and
-    404 guards. Fetched ``replaces`` ancestors are memoized in ``parent_cache`` (``order:<id>``,
-    404 as ``None``) so one run never re-fetches the same immutable replaced order.
+    parent's chain to the owning decision. The exit's own ``replaces`` ancestors' client order
+    ids are honored too, so a re-priced ``exit-<parent>`` / ``stop-<parent>-<hex>`` exit still
+    names its parent. A candidate parent that was replaced (an OTO entry re-price) is followed
+    forward through ``replaced_by``, checking every successor's ``legs`` for the fill. Every
+    walk shares one hop counter (``max_replaces_hops`` bounds the sum) and the cycle, budget,
+    deadline and 404 guards. Fetched ``replaces`` ancestors are memoized in ``parent_cache``
+    (``order:<id>``, 404 as ``None``) and nested parents/successors as ``id:<id>``, so one run
+    never re-fetches the same order.
     """
     broker = lane.trading_client
     parents = [cid for cid, ctx in decisions.items() if ctx[0] == order.symbol]
@@ -1446,12 +1484,16 @@ def exit_context(
         return None
     strict_parent_404 = return_deferred_sentinel and return_parent_404_sentinel
     missing_parent_ids: list[str] = []
+    replaced_parent_cids: list[str] = []
 
     def _note_missing_parent(ref: str) -> None:
         if strict_parent_404 and ref not in missing_parent_ids:
             missing_parent_ids.append(ref)
 
     lookups_used = 0
+    # One hop counter shared by every ``replaces`` / ``replaced_by`` walk of this call (the
+    # fill's own chain, a named parent's chain and every candidate parent's successors).
+    hops_used = 0
     deferred: _ExitContextDeferred | None = (
         _EXIT_CONTEXT_DEFERRED if return_deferred_sentinel else None
     )
@@ -1472,6 +1514,14 @@ def exit_context(
     def _side_value(obj: Any) -> str:
         raw = getattr(obj, "side", None)
         return str(getattr(raw, "value", raw) or "").strip().lower()
+
+    def _hop_limited(*, cyclic: bool) -> Any:
+        """The sentinel (or non-sentinel stop) for a cyclic or hop-capped chain walk."""
+        if return_deferred_sentinel:
+            return _ExitContextReplacesChainLimited(hops=hops_used, cyclic=cyclic)
+        if cyclic:
+            raise ValueError("Cyclic paper order replacement chain")
+        return None
 
     order_side = _side_value(order)
 
@@ -1494,36 +1544,35 @@ def exit_context(
         return fetched
 
     def _walk_replaces(
-        start: Any, seen: set[str], match: Callable[[Any], Any]
+        start: Any, match: Callable[[Any], Any], visited: list[Any] | None = None
     ) -> tuple[Literal["match", "root", "stop"], Any]:
-        """Walk ``start.replaces`` under the shared guards.
+        """Walk ``start.replaces`` under the shared hop counter and the shared guards.
 
         Returns ``("match", hit)`` once ``match(ancestor)`` is not ``None``, ``("root", root)``
         when the chain ends unmatched, or ``("stop", sentinel_or_none)`` on a cycle, hop cap,
-        exhausted budget/deadline or ancestor 404.
+        exhausted budget/deadline or ancestor 404. Every fetched ancestor is appended to
+        ``visited`` (nearest first) when given.
         """
+        nonlocal hops_used
+        seen: set[str] = set()
         node = start
-        while getattr(node, "replaces", None):
-            if node.id in seen:
-                if return_deferred_sentinel:
-                    return "stop", _ExitContextReplacesChainLimited(hops=len(seen), cyclic=True)
-                raise ValueError("Cyclic paper order replacement chain")
-            if max_replaces_hops is not None and len(seen) >= max_replaces_hops:
-                if return_deferred_sentinel:
-                    return "stop", _ExitContextReplacesChainLimited(hops=len(seen), cyclic=False)
-                return "stop", None
-            seen.add(node.id)
-            missing_ancestor_id = str(node.replaces)
-            fetched = _fetch_replaced_ancestor(missing_ancestor_id)
+        while (ref := _order_ref_value(getattr(node, "replaces", None))) is not None:
+            if str(node.id) in seen:
+                return "stop", _hop_limited(cyclic=True)
+            if max_replaces_hops is not None and hops_used >= max_replaces_hops:
+                return "stop", _hop_limited(cyclic=False)
+            seen.add(str(node.id))
+            hops_used += 1
+            fetched = _fetch_replaced_ancestor(ref)
             if fetched is _REPLACES_LOOKUP_DEFERRED:
                 return "stop", deferred
             if fetched is None:
                 if return_deferred_sentinel:
-                    return "stop", _ExitContextReplacesAncestorNotFound(
-                        missing_order_id=missing_ancestor_id
-                    )
+                    return "stop", _ExitContextReplacesAncestorNotFound(missing_order_id=ref)
                 return "stop", None
             node = fetched
+            if visited is not None:
+                visited.append(node)
             hit = match(node)
             if hit is not None:
                 return "match", hit
@@ -1541,32 +1590,61 @@ def exit_context(
             return None
         return _OwnedEntryRepegContext(ctx, owner_cid=cid)
 
+    parent_owner_memo: dict[str, Any] = {}
+
     def _exit_parent_owner_cid(parent_ord: Any) -> Any:
         """Return the decision cid owning ``parent_ord`` (directly or via its ``replaces``).
 
         ``None`` when nothing matched (or a non-sentinel walk stopped); otherwise the cid, or the
-        walk's sentinel (cycle/hop cap/deferred/ancestor 404) for the caller to return.
+        walk's sentinel (cycle/hop cap/deferred/ancestor 404) for the caller to return. The
+        parent side must be a real entry side that agrees with the owning decision's side
+        (``LONG`` <-> ``buy``, ``SHORT`` <-> ``sell``) and oppose the exit's side. One parent is
+        walked at most once per call.
         """
+        memo_key = str(getattr(parent_ord, "id", "") or "")
+        if memo_key and memo_key in parent_owner_memo:
+            return parent_owner_memo[memo_key]
         parent_side = _side_value(parent_ord)
-        if parent_side == order_side:
+        if parent_side not in {"buy", "sell"} or parent_side == order_side:
             return None
 
         def _owner(node: Any) -> str | None:
             cid = getattr(node, "client_order_id", None)
-            if (
-                cid in decisions
-                and decisions[cid][0] == order.symbol
-                and _side_value(node) == parent_side
-            ):
+            if cid not in decisions or decisions[cid][0] != order.symbol:
+                return None
+            dec_side = str(decisions[cid][1] or "").strip().upper()
+            if {"LONG": "buy", "SHORT": "sell"}.get(dec_side) == parent_side and _side_value(
+                node
+            ) == parent_side:
                 return str(cid)
             return None
 
-        if (direct := _owner(parent_ord)) is not None:
-            return direct
-        kind, walked = _walk_replaces(parent_ord, set(), _owner)
-        if kind == "match" or (kind == "stop" and walked is not None):
-            return walked
-        return None
+        result: Any = _owner(parent_ord)
+        if result is None:
+            kind, walked = _walk_replaces(parent_ord, _owner)
+            if kind == "match" or (kind == "stop" and walked is not None):
+                result = walked
+        if memo_key:
+            parent_owner_memo[memo_key] = result
+        return result
+
+    def _fetch_nested_parent(ref: str) -> Any:
+        """Return the nested parent order, ``None`` on a (memoized) 404, or the deferred mark."""
+        cache_key = f"id:{ref}"
+        if parent_cache is not None and cache_key in parent_cache:
+            return parent_cache[cache_key]
+        if not _can_lookup():
+            return _REPLACES_LOOKUP_DEFERRED
+        _consume_lookup()
+        try:
+            fetched = broker.get_order_by_id(ref, GetOrderByIdRequest(nested=True))
+        except (APIError, ObserverRequestException) as exc:
+            if not _is_http_404_error(exc):
+                raise
+            fetched = None
+        if parent_cache is not None:
+            parent_cache[cache_key] = fetched
+        return fetched
 
     def _resolve_harness_stop_cid(cid_to_parse: str | None) -> Any:
         parsed = _parse_harness_stop_parent_ref(cid_to_parse)
@@ -1578,16 +1656,9 @@ def exit_context(
             if ref_val not in decisions or decisions[ref_val][0] != order.symbol:
                 return _HARNESS_STOP_UNMATCHED
             dec_side = str(decisions[ref_val][1] or "").strip().upper()
-            ord_side = (
-                str(
-                    getattr(getattr(order, "side", None), "value", getattr(order, "side", "")) or ""
-                )
-                .strip()
-                .lower()
-            )
             if not (
-                (dec_side == "LONG" and ord_side == "sell")
-                or (dec_side == "SHORT" and ord_side == "buy")
+                (dec_side == "LONG" and order_side == "sell")
+                or (dec_side == "SHORT" and order_side == "buy")
             ):
                 return _HARNESS_STOP_UNMATCHED
             return _build_exit_context_tuple(
@@ -1597,36 +1668,23 @@ def exit_context(
                 data=data,
                 synthetic=use_synthetic,
             )
-        cache_key = f"id:{ref_val}"
-        parent_ord: Any = None
-        if parent_cache is not None and cache_key in parent_cache:
-            parent_ord = parent_cache[cache_key]
-        else:
-            if not _can_lookup():
-                return deferred
-            _consume_lookup()
-            try:
-                parent_ord = broker.get_order_by_id(ref_val, GetOrderByIdRequest(nested=True))
-            except (APIError, ObserverRequestException) as exc:
-                if not _is_http_404_error(exc):
-                    raise
-                parent_ord = None
-            if parent_cache is not None:
-                parent_cache[cache_key] = parent_ord
+        parent_ord = _fetch_nested_parent(str(ref_val))
+        if parent_ord is _REPLACES_LOOKUP_DEFERRED:
+            return deferred
         if parent_ord is None:
             _note_missing_parent(str(ref_val))
-        if parent_ord is not None:
-            owner = _exit_parent_owner_cid(parent_ord)
-            if isinstance(owner, str):
-                return _build_exit_context_tuple(
-                    lane=lane,
-                    order=order,
-                    cid=owner,
-                    data=data,
-                    synthetic=use_synthetic,
-                )
-            if owner is not None:
-                return owner
+            return _HARNESS_STOP_UNMATCHED
+        owner = _exit_parent_owner_cid(parent_ord)
+        if isinstance(owner, str):
+            return _build_exit_context_tuple(
+                lane=lane,
+                order=order,
+                cid=owner,
+                data=data,
+                synthetic=use_synthetic,
+            )
+        if owner is not None:
+            return owner
         return _HARNESS_STOP_UNMATCHED
 
     order_cid = getattr(order, "client_order_id", None)
@@ -1634,48 +1692,54 @@ def exit_context(
     if harness_direct is not _HARNESS_STOP_UNMATCHED:
         return harness_direct
 
-    seen: set[str] = set()
-    walk_kind, walked = _walk_replaces(order, seen, _replaced_entry_context)
+    # The fill's own ``replaces`` chain (nearest ancestor first): an entry repeg is owned here;
+    # every ancestor's client order id is kept, so a re-priced harness ``stop-<parent>-<hex>`` or
+    # ``exit-<parent>`` exit is still resolved through its original (root) client order id.
+    order_chain: list[Any] = []
+    walk_kind, walked = _walk_replaces(order, _replaced_entry_context, order_chain)
     if walk_kind != "root":
         return walked
     ancestor = walked
+    chain_cids: list[str | None] = [
+        order_cid,
+        *(getattr(node, "client_order_id", None) for node in order_chain),
+    ]
+    chain_ids = {str(order.id), *(str(node.id) for node in order_chain)}
 
-    if ancestor is not order:
-        ancestor_match = _resolve_harness_stop_cid(getattr(ancestor, "client_order_id", None))
+    for node in order_chain:
+        ancestor_match = _resolve_harness_stop_cid(getattr(node, "client_order_id", None))
         if ancestor_match is not _HARNESS_STOP_UNMATCHED:
             return ancestor_match
 
-    if parent_id := _extract_synthetic_parent_id(order_cid):
-        cache_key = f"id:{parent_id}"
-        parent: Any = None
-        if parent_cache is not None and cache_key in parent_cache:
-            parent = parent_cache[cache_key]
-        else:
-            if not _can_lookup():
-                return deferred
-            _consume_lookup()
-            try:
-                parent = broker.get_order_by_id(parent_id, GetOrderByIdRequest(nested=True))
-            except (APIError, ObserverRequestException) as exc:
-                if not _is_http_404_error(exc):
-                    raise
-                parent = None
-            if parent_cache is not None:
-                parent_cache[cache_key] = parent
+    def _named_exit_of(parent_id: str) -> bool:
+        """Whether the fill or any ``replaces`` ancestor carries ``exit-<parent_id>``."""
+        return any(_is_synthetic_exit_cid(cid, f"exit-{parent_id}") for cid in chain_cids)
+
+    tried_synthetic_parents: set[str] = set()
+    for chain_cid in chain_cids:
+        parent_id = _extract_synthetic_parent_id(chain_cid)
+        if parent_id is None or parent_id in tried_synthetic_parents:
+            continue
+        tried_synthetic_parents.add(parent_id)
+        parent = _fetch_nested_parent(parent_id)
+        if parent is _REPLACES_LOOKUP_DEFERRED:
+            return deferred
         if parent is None:
             _note_missing_parent(str(parent_id))
-        if parent is not None and _is_synthetic_exit_cid(order_cid, f"exit-{parent.id}"):
-            owner = _exit_parent_owner_cid(parent)
-            if isinstance(owner, str):
-                return _build_exit_context_tuple(
-                    lane=lane,
-                    order=order,
-                    cid=owner,
-                    data=data,
-                    synthetic=True,
-                )
-            if owner is not None:
-                return owner
+            continue
+        if not _is_synthetic_exit_cid(chain_cid, f"exit-{parent.id}"):
+            continue
+        owner = _exit_parent_owner_cid(parent)
+        if isinstance(owner, str):
+            return _build_exit_context_tuple(
+                lane=lane,
+                order=order,
+                cid=owner,
+                data=data,
+                synthetic=True,
+            )
+        if owner is not None:
+            return owner
 
     def _decided_desc_key(cid: str) -> tuple[int, float]:
         ctx = decisions[cid]
@@ -1688,7 +1752,7 @@ def exit_context(
     ordered_parents = sorted(parents, key=_decided_desc_key)
     for cid in ordered_parents:
         if str(cid).startswith("adopted-"):
-            if not _is_synthetic_exit_cid(order_cid, f"exit-{cid}"):
+            if not _named_exit_of(cid):
                 continue
             return _build_exit_context_tuple(
                 lane=lane,
@@ -1756,6 +1820,58 @@ def exit_context(
         candidate_lookups_used += 1
         _consume_lookup()
 
+    def _owns_fill(parent_ord: Any) -> bool:
+        """Whether ``parent_ord`` names the fill as an ``exit-<id>`` or lists it as a leg."""
+        if _named_exit_of(str(parent_ord.id)):
+            return True
+        return any(str(getattr(leg, "id", "")) in chain_ids for leg in parent_ord.legs or [])
+
+    def _successor_owns_fill(parent_ord: Any) -> Any:
+        """Follow ``replaced_by`` forward from a replaced candidate parent (OTO re-price).
+
+        Alpaca mirrors an OTO stop leg on the replaced parent and its replacement, but a
+        replacement that alone lists the leg must still prove ownership. Shares the hop
+        counter, cycle, budget, deadline, candidate cap and 404 guards; nested successors are
+        memoized in ``parent_cache`` (``id:<id>``). Returns ``True``/``False`` or a sentinel.
+        """
+        nonlocal hops_used
+        seen_fwd = {str(parent_ord.id)}
+        node = parent_ord
+        while (succ_ref := _order_ref_value(getattr(node, "replaced_by", None))) is not None:
+            if succ_ref in seen_fwd:
+                return _hop_limited(cyclic=True) if return_deferred_sentinel else False
+            if max_replaces_hops is not None and hops_used >= max_replaces_hops:
+                return _hop_limited(cyclic=False) if return_deferred_sentinel else False
+            seen_fwd.add(succ_ref)
+            hops_used += 1
+            cache_key = f"id:{succ_ref}"
+            if parent_cache is not None and cache_key in parent_cache:
+                succ = parent_cache[cache_key]
+            else:
+                status = _check_candidate_lookup(required_candidate_lookups=1)
+                if status == "capped":
+                    return capped
+                if status == "deferred":
+                    return deferred
+                _consume_candidate_lookup()
+                try:
+                    succ = broker.get_order_by_id(succ_ref, GetOrderByIdRequest(nested=True))
+                except (APIError, ObserverRequestException) as exc:
+                    if not _is_http_404_error(exc):
+                        raise
+                    succ = None
+                if parent_cache is not None:
+                    parent_cache[cache_key] = succ
+            if succ is None:
+                _note_missing_parent(succ_ref)
+                return False
+            if _side_value(succ) != _side_value(parent_ord):
+                return False
+            if _owns_fill(succ):
+                return True
+            node = succ
+        return False
+
     for cid in candidate_parents:
         if parent_cache is not None and cid in parent_cache:
             parent = parent_cache[cid]
@@ -1788,10 +1904,17 @@ def exit_context(
                 parent_cache[cid] = parent
         if parent is None or parent.side == order.side:
             continue
-        synthetic = _is_synthetic_exit_cid(order_cid, f"exit-{parent.id}")
-        legs = parent.legs or []
-        if not synthetic and not any(leg.id in {order.id, ancestor.id, *seen} for leg in legs):
-            continue
+        synthetic = _named_exit_of(str(parent.id))
+        if not synthetic and not _owns_fill(parent):
+            if _order_ref_value(getattr(parent, "replaced_by", None)) is None:
+                continue
+            if str(cid) not in replaced_parent_cids:
+                replaced_parent_cids.append(str(cid))
+            forward = _successor_owns_fill(parent)
+            if forward is False:
+                continue
+            if forward is not True:
+                return forward
         return _build_exit_context_tuple(
             lane=lane,
             order=order,
@@ -1801,6 +1924,13 @@ def exit_context(
         )
     if missing_parent_ids:
         return _ExitContextParentOrderNotFound(missing_order_ids=missing_parent_ids)
+    if return_deferred_sentinel and (order_chain or replaced_parent_cids):
+        # Ownership was neither proven nor definitely disproven: the fill's order was re-priced,
+        # or a same-symbol entry it could belong to was replaced. Never call that "not ours".
+        return _ExitContextReplacedChainUnproven(
+            replaces_order_ids=[str(node.id) for node in order_chain],
+            replaced_parent_cids=replaced_parent_cids,
+        )
     return None
 
 
@@ -1869,6 +1999,7 @@ _PARKED_ADJUDICATION_OUTCOMES: tuple[str, ...] = (
     "replaces_ancestor_404",
     "left_parked_order_404",
     "left_parked_parent_404",
+    "left_parked_replaced_unproven",
     "left_parked_broker_4xx",
     "left_parked_value_error",
     "left_parked_deferred",
@@ -1877,11 +2008,14 @@ _PARKED_ADJUDICATION_OUTCOMES: tuple[str, ...] = (
 )
 # Outcomes that stamp ``resolved_at_utc``; every other outcome leaves the row parked. A 404 on the
 # order itself, on a (candidate) parent or on a ``replaces`` ancestor never resolves: it does not
-# disprove ownership, so ``replaces_ancestor_404`` is a distinct label that stays parked.
+# disprove ownership, so ``replaces_ancestor_404`` is a distinct label that stays parked; so does
+# ``left_parked_replaced_unproven`` (a re-priced order or a replaced candidate parent, unproven).
 _PARKED_RESOLVING_OUTCOMES = frozenset(
     {"owned_recorded", "owned_already_recorded", "adjudicated_unowned"}
 )
 _DEFAULT_ADJUDICATE_MAX_ROWS = 50
+# An entry repeg recorded through ``replaces`` ancestry reports its owning decision this way.
+_OWNER_CID_DETAIL_PREFIX = "owner_cid="
 _PARKED_SELECT_WHERE = (
     "SELECT execution_id, order_id, tx_time FROM paper_parked_fills "
     "WHERE lane = ? AND resolved_at_utc IS NULL "
@@ -2206,12 +2340,20 @@ def _adjudicate_one_parked_fill(
                 return "replaces_ancestor_404", ctx.missing_order_id
             if isinstance(ctx, _ExitContextParentOrderNotFound):
                 return "left_parked_parent_404", ",".join(ctx.missing_order_ids)[:240]
+            if isinstance(ctx, _ExitContextReplacedChainUnproven):
+                return "left_parked_replaced_unproven", ctx.detail()[:240]
             if ctx is None:
+                if _order_ref_value(getattr(order, "replaces", None)) is not None:
+                    # A re-priced order is never written off as "not ours" unproven.
+                    return "left_parked_replaced_unproven", f"replaces={order.replaces}"[:240]
                 return "adjudicated_unowned", None
             context = ctx
         record_kwargs = _owned_broker_fill_record_kwargs(fill, order, context, override_by_cid)
         if not dry_run:
             lane.record_broker_fill(**record_kwargs)
+        owner_cid = getattr(context, "owner_cid", None)
+        if owner_cid is not None:
+            return "owned_recorded", f"{_OWNER_CID_DETAIL_PREFIX}{owner_cid}"
     except ValueError as exc:
         return "left_parked_value_error", str(exc)[:240]
     except (APIError, ObserverRequestException, TimeoutError, ConnectionError) as exc:
@@ -2335,15 +2477,29 @@ def _adjudicate_parked_fills_locked(
             finally:
                 # Any attempted row that did not resolve (including one that raised) is stamped,
                 # so an unexpected error can never wedge the head of the queue. Rows never tried
-                # (budget/deadline hit before them) keep their place in the queue.
+                # (budget/deadline hit before them) keep their place in the queue. A stamp failure
+                # while a primary exception (e.g. HTTP 401/403) unwinds never masks it.
                 if not resolved_row and has_attempt_cols and not dry_run:
+                    primary_exc = sys.exc_info()[1]
                     attempt_at = (now_utc or datetime.now(UTC)).astimezone(UTC).replace(tzinfo=None)
-                    with open_bounded_duckdb(lane.duckdb_path) as conn:
-                        conn.execute(
-                            "UPDATE paper_parked_fills SET last_adjudication_attempt_utc = ?, "
-                            "adjudication_attempts = COALESCE(adjudication_attempts, 0) + 1 "
-                            "WHERE lane = ? AND execution_id = ? AND resolved_at_utc IS NULL",
-                            [attempt_at, lane.account, eid],
+                    try:
+                        with open_bounded_duckdb(lane.duckdb_path) as conn:
+                            conn.execute(
+                                "UPDATE paper_parked_fills SET last_adjudication_attempt_utc = ?, "
+                                "adjudication_attempts = COALESCE(adjudication_attempts, 0) + 1 "
+                                "WHERE lane = ? AND execution_id = ? AND resolved_at_utc IS NULL",
+                                [attempt_at, lane.account, eid],
+                            )
+                    except Exception:
+                        if primary_exc is None:
+                            raise
+                        LOG.warning(
+                            "Lane %s failed to stamp the adjudication attempt of execution_id=%s "
+                            "while unwinding primary exception %r; preserving primary exception",
+                            lane.account,
+                            eid,
+                            primary_exc,
+                            exc_info=True,
                         )
         would_resolve = outcome in _PARKED_RESOLVING_OUTCOMES
         if would_resolve and not dry_run:
@@ -2366,6 +2522,13 @@ def _adjudicate_parked_fills_locked(
             "would_resolve": would_resolve,
             "dry_run": dry_run,
             "detail": detail,
+            "owner_cid": (
+                detail.removeprefix(_OWNER_CID_DETAIL_PREFIX)
+                if outcome == "owned_recorded"
+                and detail is not None
+                and detail.startswith(_OWNER_CID_DETAIL_PREFIX)
+                else None
+            ),
             "audit_ref": audit_ref,
             "row_index": idx,
             "attempt_stamped": attempted and has_attempt_cols and not dry_run and not would_resolve,
@@ -2992,6 +3155,22 @@ def _record_owned_broker_fill(
     )
 
 
+def _reconcile_unproven_park(
+    ctx: _ExitContextReplacesAncestorNotFound
+    | _ExitContextParentOrderNotFound
+    | _ExitContextReplacedChainUnproven,
+) -> tuple[str, dict[str, Any]]:
+    """Return the ``paper_parked_fills`` reason and details for an unproven-ownership sentinel."""
+    if isinstance(ctx, _ExitContextReplacesAncestorNotFound):
+        return "replaces_ancestor_404", {"missing_order_id": ctx.missing_order_id}
+    if isinstance(ctx, _ExitContextParentOrderNotFound):
+        return "parent_order_404", {"missing_order_ids": list(ctx.missing_order_ids)}
+    return "replaced_chain_unproven", {
+        "replaces_order_ids": list(ctx.replaces_order_ids),
+        "replaced_parent_cids": list(ctx.replaced_parent_cids),
+    }
+
+
 def reconcile_fills(
     lane: AlpacaPaperLane,
     data: Any = None,
@@ -3006,8 +3185,10 @@ def reconcile_fills(
 
     Deduplicates against legacy ``execution_id IS NULL`` rows written by prior two-writer syncs
     so FIFO round-trip attribution is never double-counted, tolerates 404 lookups on purged
-    broker orders, durably parks fills that hit candidate-parent fan-out or replaces-chain bounds
-    into ``paper_parked_fills`` before advancing the cursor, and honors optional ``max_pages`` /
+    broker orders, durably parks fills that hit candidate-parent fan-out or replaces-chain bounds,
+    a ``replaces`` ancestor / (candidate) parent 404, or a re-price whose ownership stays
+    unproven into ``paper_parked_fills`` before advancing the cursor (never skipping them as
+    "not ours"), and honors optional ``max_pages`` /
     ``deadline_mono`` / ``max_lookups`` bounds so large backlogs drain incrementally.
     """
     with open_bounded_duckdb(lane.duckdb_path) as conn:
@@ -3163,6 +3344,7 @@ def reconcile_fills(
         | _ExitContextReplacesChainLimited
         | _ExitContextReplacesAncestorNotFound
         | _ExitContextParentOrderNotFound
+        | _ExitContextReplacedChainUnproven
         | None,
     ] = {(lane_cache_id, p_oid): sentinel for p_oid, sentinel in preseeded_parked_outcomes.items()}
     exit_ctx_cache_hits = 0
@@ -3313,6 +3495,7 @@ def reconcile_fills(
                             lookup_budget=lookup_budget,
                             causal_dropped_out=cycle_causal_dropped,
                             return_deferred_sentinel=True,
+                            return_parent_404_sentinel=True,
                         )
                         if isinstance(exit_ctx, _ExitContextDeferred):
                             stopped_early = True
@@ -3419,10 +3602,55 @@ def reconcile_fills(
                         )
                         last_completed_fill = fill
                         continue
-                    if cached_ctx is None or isinstance(
+                    if isinstance(
                         cached_ctx,
-                        (_ExitContextReplacesAncestorNotFound, _ExitContextParentOrderNotFound),
+                        (
+                            _ExitContextReplacesAncestorNotFound,
+                            _ExitContextParentOrderNotFound,
+                            _ExitContextReplacedChainUnproven,
+                        ),
                     ):
+                        # Ownership was never disproven (an ancestor or parent is gone at the
+                        # broker, or a re-price left it unproven): park durably, never skip.
+                        fill_token = str(fill["id"])
+                        if page_start_token is not None and fill_token == page_start_token:
+                            raise RuntimeError("Alpaca returned a repeated activity page")
+                        park_reason, park_details = _reconcile_unproven_park(cached_ctx)
+                        unresolved_parked = _commit_reconcile_checkpoint(
+                            lane.duckdb_path,
+                            lane_account=lane.account,
+                            cursor_fill=fill,
+                            parked_fills=[
+                                (
+                                    fill,
+                                    order,
+                                    park_reason,
+                                    {
+                                        **park_details,
+                                        "client_order_id": getattr(order, "client_order_id", None),
+                                    },
+                                )
+                            ],
+                            mark_clean_ok=False,
+                        )
+                        lane.counters["reconcile_parked_fills_count"] = unresolved_parked
+                        committed_token = fill_token
+                        existing_token = fill_token
+                        page_had_parked = True
+                        LOG.warning(
+                            "Lane %s exit_context left ownership unproven (%s, memoized=%s) for "
+                            "order_id=%s execution_id=%s symbol=%s; durably parked fill and "
+                            "advanced cursor",
+                            lane.account,
+                            park_reason,
+                            exit_ctx_cache_hit,
+                            oid,
+                            fill.get("id"),
+                            getattr(order, "symbol", ""),
+                        )
+                        last_completed_fill = fill
+                        continue
+                    if cached_ctx is None:
                         last_completed_fill = fill
                         continue
                     context = cached_ctx
@@ -5350,6 +5578,7 @@ def _parse_backfill_order_ids(raw: str | None) -> list[str] | None:
     ids = [part.strip() for part in text.split(",") if part.strip()]
     if not ids:
         raise ValueError("--backfill-order-ids holds no non-empty order id")
+    canonical_ids: list[str] = []
     for oid in ids:
         try:
             canonical = str(uuid.UUID(oid))
@@ -5360,7 +5589,10 @@ def _parse_backfill_order_ids(raw: str | None) -> list[str] | None:
                 f"--backfill-order-ids holds a non-UUID broker order id: {oid!r} "
                 "(expected the canonical hyphenated form)"
             )
-    return ids
+        canonical_ids.append(canonical)
+    # Broker order ids are lowercase; legacy_orders, window and order-id matching are
+    # case-sensitive, so an uppercase id is normalized (and deduplicated) here.
+    return list(dict.fromkeys(canonical_ids))
 
 
 def _bind_request_deadline(client: Any, deadline_mono: float, *, name: str) -> None:
