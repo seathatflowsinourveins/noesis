@@ -41,10 +41,12 @@ $SystemdUnits = @(
     "tier0-duckdb-ui",
     "tier0-openbb-backend",
     "tier0-openbb-odp",
-    "tier0-openbb-odp-docker-bridge",
     "tier0-ollama-docker-bridge",
-    "tier0-openbb-docker-bridge",
     "tier0-paper-farm-execution"
+)
+$RetiredSystemdUnits = @(
+    "tier0-openbb-docker-bridge",
+    "tier0-openbb-odp-docker-bridge"
 )
 $SystemdTimers = @(
     "tier0-compounding-loop.timer",
@@ -390,24 +392,34 @@ exit 1
 # 5. Verify WSL2 systemd services & Docker Compose stack
 $SystemdStates = [ordered]@{}
 $SystemdActiveCount = 0
+$RetiredSystemdStates = [ordered]@{}
+$RetiredInactiveCount = 0
 if ($WslCheckOk) {
-    $unitStatusCmd = ($SystemdUnits | ForEach-Object { "printf '%s=%s\n' '$_' `"`$(systemctl is-active '$_' 2>/dev/null || echo inactive)`"" }) -join "; "
+    $allCheckedUnits = @($SystemdUnits) + @($RetiredSystemdUnits)
+    $unitStatusCmd = ($allCheckedUnits | ForEach-Object { "printf '%s=%s\n' '$_' `"`$(systemctl is-active '$_' 2>/dev/null || echo inactive)`"" }) -join "; "
     $unitLines = @(& wsl.exe -d $ExpectedWslDistro -- bash -lc $unitStatusCmd 2>&1)
     foreach ($ul in $unitLines) {
         if ([string]$ul -match '^([A-Za-z0-9_.-]+)=([A-Za-z0-9_.-]+)$') {
             $uName = $Matches[1]
             $uState = $Matches[2]
-            $SystemdStates[$uName] = $uState
-            if ($uState -eq "active") {
-                $SystemdActiveCount++
+            if ($RetiredSystemdUnits -contains $uName) {
+                $RetiredSystemdStates[$uName] = $uState
+                if ($uState -eq "inactive") {
+                    $RetiredInactiveCount++
+                }
+            } else {
+                $SystemdStates[$uName] = $uState
+                if ($uState -eq "active") {
+                    $SystemdActiveCount++
+                }
             }
         }
     }
 }
 Record-Gate -Name "wsl_systemd_services" `
-    -Passed ($SystemdActiveCount -eq $SystemdUnits.Count) `
-    -Detail "active=$SystemdActiveCount/$($SystemdUnits.Count)" `
-    -Meta @{ units = $SystemdStates }
+    -Passed (($SystemdActiveCount -eq $SystemdUnits.Count) -and ($RetiredInactiveCount -eq $RetiredSystemdUnits.Count)) `
+    -Detail "active=$SystemdActiveCount/$($SystemdUnits.Count) retired_inactive=$RetiredInactiveCount/$($RetiredSystemdUnits.Count)" `
+    -Meta @{ units = $SystemdStates; retired_units = $RetiredSystemdStates }
 
 $TimerStates = [ordered]@{}
 $TimerHealthyCount = 0

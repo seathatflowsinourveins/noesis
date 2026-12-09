@@ -38,8 +38,8 @@ receivers:
       load: {}
   filelog:
     include:
-      - /mnt/z/sota-data/manifests/paper_farm_execution.log
-      - /mnt/z/sota-data/live/manifests/*.log
+      - /sota-data/manifests/paper_farm_execution.log
+      - /sota-data/live/manifests/*.log
     start_at: end
     include_file_path: true
     include_file_name: true

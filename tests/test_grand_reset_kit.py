@@ -239,7 +239,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         assert "${TIER0_REPO_ROOT:-..}:/workspace:ro" in services[ro_svc].get("volumes", []), ro_svc
     assert services["dagster-code-server"]["mem_limit"] == "4g"
     assert (
-        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/nautilus-catalog:/mnt/z/sota-data/nautilus-catalog"
+        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/nautilus-catalog:/sota-data/nautilus-catalog"
         in services["dagster-code-server"]["volumes"]
     )
     for hardened_name, hardened_svc in services.items():
@@ -250,7 +250,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         assert hardened_svc.get("stop_grace_period") == "30s", hardened_name
     assert "alertmanager_data:/alertmanager" in services["alertmanager"].get("volumes", [])
     assert (
-        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/live/manifests:/mnt/z/sota-data/live/manifests:ro"
+        "${TIER0_DATA_ROOT:-${HOME}/sota-data}/live/manifests:/sota-data/live/manifests:ro"
         in services["telemetry-exporter"].get("volumes", [])
     )
     telem_deps = services["telemetry-exporter"].get("depends_on", {})
@@ -259,7 +259,8 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     assert "loki" in telem_deps
 
     raw_text = compose_path.read_text(encoding="utf-8")
-    assert "/mnt/z/sota-data" in raw_text
+    assert "/sota-data" in raw_text
+    assert "/mnt/z/sota-data" not in raw_text
     for bad in ("sk-", "PK", "AKIA", "-----BEGIN"):
         assert bad not in raw_text
 
@@ -445,7 +446,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     assert "resource/filelog" in logs_pipe["processors"]
     assert "otlp_http/loki" in logs_pipe["exporters"]
     assert otel_cfg["exporters"]["otlp_http/loki"]["endpoint"] == "http://loki:3100/otlp"
-    assert "/mnt/z/sota-data/live/manifests/*.log" in otel_cfg["receivers"]["filelog"]["include"]
+    assert "/sota-data/live/manifests/*.log" in otel_cfg["receivers"]["filelog"]["include"]
     assert otel_cfg["processors"]["resource/filelog"]["attributes"] == [
         {"key": "service.name", "value": "tier0-paper-farm", "action": "insert"}
     ]
@@ -1500,7 +1501,7 @@ def test_caddyfile_loopback_binding_and_duckdb_csrf_posture() -> None:
 
     assert set(by_port.keys()) == {"18793", "4213"}, f"Missing required ports: {sorted(by_port)}"
     assert "file_server browse" in by_port["18793"]
-    assert "/mnt/z/sota-data/manifests" in by_port["18793"]
+    assert "/sota-data/manifests" in by_port["18793"]
 
     duck_body = by_port["4213"]
     expected_origin_rx = r"^http://(127\.0\.0\.1|localhost):4213$"

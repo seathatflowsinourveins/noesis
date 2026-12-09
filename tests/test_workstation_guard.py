@@ -39,7 +39,7 @@ case "$*" in
   *is-active*)
     if [[ "$unit" == "$REPAIR_TIMER" && ! -e /fixture/started ]]; then echo inactive; exit 3; fi
     case "$unit" in
-      tier0-openbb-docker-bridge|tier0-openbb-docker-bridge.service)
+      tier0-openbb-docker-bridge|tier0-openbb-docker-bridge.service|tier0-openbb-odp-docker-bridge|tier0-openbb-odp-docker-bridge.service)
         if [[ "$ACTIVE_RETIRED" == yes ]]; then echo active; else echo inactive; exit 3; fi ;;
       tier0-compounding-loop.timer|tier0-early-mover-compound.timer|tier0-workstation-sota-guard.timer|tier0-multi-runtime-convergence.timer)
         if [[ "$unit" == "$ACTIVE_FROZEN" ]]; then echo active; else echo inactive; exit 3; fi ;;
@@ -371,7 +371,7 @@ case "$*" in
       echo inactive; exit 3
     fi
     case "$unit" in
-      tier0-openbb-docker-bridge|tier0-openbb-docker-bridge.service)
+      tier0-openbb-docker-bridge|tier0-openbb-docker-bridge.service|tier0-openbb-odp-docker-bridge|tier0-openbb-odp-docker-bridge.service)
         if [[ "${BRIDGE_STATE:-inactive}" == "active" ]]; then
           echo active
         else
@@ -431,16 +431,19 @@ case "$*" in
     fi ;;
   *"show -p RefuseManualStart"*)
     case "$unit" in
-      tier0-openbb-docker-bridge|tier0-openbb-docker-bridge.service) echo yes ;;
+      tier0-openbb-docker-bridge|tier0-openbb-docker-bridge.service|\
+      tier0-openbb-odp-docker-bridge|tier0-openbb-odp-docker-bridge.service)
+        echo yes ;;
       *) echo no ;;
     esac ;;
   *"show -p ExecMainStartTimestampMonotonic"*) echo 0 ;;
   *"show -p Environment"*) echo "" ;;
   *"start "*|*"enable "*)
-    if [[ "$unit" == tier0-openbb-docker-bridge* ]]; then
-      echo "RefuseManualStart=yes: cannot start $unit" >&2
-      exit 1
-    fi
+    case "$unit" in
+      tier0-openbb-docker-bridge*|tier0-openbb-odp-docker-bridge*)
+        echo "RefuseManualStart=yes: cannot start $unit" >&2
+        exit 1 ;;
+    esac
     if [[ -n "${REPAIR_TIMER:-}" && "$unit" == "$REPAIR_TIMER" ]]; then
       touch "$STARTED_FILE"
     fi ;;
@@ -787,10 +790,14 @@ def test_preflight_entry_retired_openbb_bridge_inactive_passes_without_start(
     assert receipt["gates_passed"] == receipt["gates_total"] == 16
     svc_gate = receipt["gates"]["wsl_systemd_services"]
     assert svc_gate["ok"] is True
-    assert "active=6/6" in svc_gate["detail"]
-    assert "retired=tier0-openbb-docker-bridge=retired" in svc_gate["detail"]
+    assert "active=5/5" in svc_gate["detail"]
+    assert (
+        "retired=tier0-openbb-docker-bridge=retired tier0-openbb-odp-docker-bridge=retired"
+        in svc_gate["detail"]
+    )
     assert not any(
-        "tier0-openbb-docker-bridge" in cmd and (" start " in cmd or " enable " in cmd)
+        ("tier0-openbb-docker-bridge" in cmd or "tier0-openbb-odp-docker-bridge" in cmd)
+        and (" start " in cmd or " enable " in cmd)
         for cmd in calls
     )
     assert not any(" enable " in cmd or " start " in cmd for cmd in calls)
@@ -808,7 +815,7 @@ def test_preflight_entry_required_unit_stopped_fails_closed(
     assert receipt["verdict"] == "FAIL"
     svc_gate = receipt["gates"]["wsl_systemd_services"]
     assert svc_gate["ok"] is False
-    assert "active=5/6" in svc_gate["detail"]
+    assert "active=4/5" in svc_gate["detail"]
     assert f"{stopped_unit}=inactive" in svc_gate["detail"]
     assert not any(" enable " in cmd or " start " in cmd for cmd in calls)
 
@@ -820,6 +827,7 @@ def test_preflight_entry_retired_bridge_active_fails_closed(preflight_entry) -> 
     svc_gate = receipt["gates"]["wsl_systemd_services"]
     assert svc_gate["ok"] is False
     assert "tier0-openbb-docker-bridge=active(retired_must_be_inactive)" in svc_gate["detail"]
+    assert "tier0-openbb-odp-docker-bridge=active(retired_must_be_inactive)" in svc_gate["detail"]
 
 
 def test_preflight_entry_frozen_research_surfaces_load_state(preflight_entry) -> None:

@@ -192,7 +192,7 @@ test-report *args:
     export TMPDIR=/tmp
     renice -n 5 $$ >/dev/null 2>&1 || true
     if [[ "${TIER0_COMPUTE_MODE:-}" == "multi" && -z "${TIER0_PYTEST_MAXPROCESSES:-}" ]]; then export TIER0_PYTEST_MAXPROCESSES=8; fi
-    data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     report_root="${data_root}/manifests/test-reports"
     allure_out="${report_root}/allure"
     allure_res="$(mktemp -d)"
@@ -259,14 +259,14 @@ tv-tickets:
 
 # Run one-shot live SIP scan + preset bundle + tv_sota_pack watchlists & order cards (paper-only, zero 60s gap)
 tv-sync: paper-farm
-    @echo 'TV_SYNC_OK=1 watchlist={{env("TIER0_DATA_ROOT", if os_family() == "windows" { "Z:/sota-data" } else { "/mnt/z/sota-data" }) / "manifests/tv_sota_pack/tier0_sota_tv_movers_first_live.txt"}}'
+    @echo 'TV_SYNC_OK=1 watchlist={{env("TIER0_DATA_ROOT", if os_family() == "windows" { "Z:/sota-data" } else { home_directory() / "sota-data" }) / "manifests/tv_sota_pack/tier0_sota_tv_movers_first_live.txt"}}'
 
 # Run one-command live TradingView E2E landing (live SIP/BOATS scan -> TV pack & Pine sync -> DuckDB audit)
 [unix]
 tv-land venue="ALPACA": scan
-    TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" bash scripts/tv_console.sh tickets "{{venue}}" >/dev/null
-    TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" bash scripts/tv_console.sh sync-pine
-    TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" bash scripts/tv_console.sh audit
+    TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" bash scripts/tv_console.sh tickets "{{venue}}" >/dev/null
+    TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" bash scripts/tv_console.sh sync-pine
+    TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" bash scripts/tv_console.sh audit
 
 # Run one-command live TradingView E2E landing (live SIP/BOATS scan -> TV pack & Pine sync -> DuckDB audit)
 [windows]
@@ -276,7 +276,7 @@ tv-land venue="ALPACA": scan
 # Run unified 24/5 Half-Auto Order Preset setup (prune stale/executed alerts -> refresh 4-session presets -> stage fresh unlocked movers)
 [unix]
 tv-preset-setup venue="ALPACA":
-    TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" bash scripts/tv_console.sh preset-setup "{{venue}}"
+    TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" bash scripts/tv_console.sh preset-setup "{{venue}}"
 
 # Run unified 24/5 Half-Auto Order Preset setup (prune stale/executed alerts -> refresh 4-session presets -> stage fresh unlocked movers)
 [windows]
@@ -309,7 +309,7 @@ pine-ci:
 [unix]
 tv-confirm-paper alert_id *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
-    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -B -m tier0_sota.live.runner --confirm-tv-alert "$@"
+    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -B -m tier0_sota.live.runner --confirm-tv-alert "$@"
 
 # Confirm a staged TradingView alert into the Alpaca PAPER farm via encrypted fnox paper profile (never live)
 [windows]
@@ -327,7 +327,7 @@ tv-confirm-live alert_id *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
     cd "$release"
     PYTHONPATH="$PWD/src" "{{wsl_venv}}/bin/python" -P -B -c 'import importlib.util as u, os, sys; sys.exit(not os.path.realpath(u.find_spec(sys.argv[1]).origin).startswith(os.path.realpath(sys.argv[2]) + os.sep))' tier0_sota src
-    FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --confirm-tv-alert-live "$@"
+    FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --confirm-tv-alert-live "$@"
 
 # Confirm a staged TradingView alert into the Alpaca LIVE lane (ADR-0029 Tier 2, 4-session lossless preset) via frozen release + encrypted fnox live profile
 [windows]
@@ -559,7 +559,7 @@ compose-config:
 stack-status:
     #!/usr/bin/env bash
     set -euo pipefail
-    data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     fmt='table {{ "{{.Name}}" }}\t{{ "{{.State}}" }}\t{{ "{{.Status}}" }}'
     echo "=== [1/3] SOTA Stack (-p docker) ==="
     docker compose -p docker -f docker/compose.sota.yml ps --format "${fmt}"
@@ -609,7 +609,7 @@ stack-logs svc="all" *args:
     #!/usr/bin/env bash
     set -euo pipefail
     svc="{{svc}}"
-    data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     if [[ "$svc" == "ibkr-paper" ]]; then
       exec docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml logs --tail=100 {{args}} ibkr-paper
     elif [[ "$svc" == finos-* || "$svc" == "frontend" || "$svc" == "backend" || "$svc" == "backend-worker" || "$svc" == "mysql" ]]; then
@@ -936,7 +936,7 @@ ibkr-ps:
 finos-up:
     #!/usr/bin/env bash
     set -euo pipefail
-    finos_dir="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/finos-workspace/local"
+    finos_dir="${TIER0_DATA_ROOT:-$HOME/sota-data}/finos-workspace/local"
     [[ -f "${finos_dir}/compose.yaml" ]] || { echo "finos-up FAIL: missing ${finos_dir}/compose.yaml" >&2; exit 1; }
     if [[ -f "${PWD}/docker/finos/compose.tailnet.yml" ]]; then
       repo_root="$PWD"
@@ -973,7 +973,7 @@ finos-up:
 finos-ps:
     #!/usr/bin/env bash
     set -euo pipefail
-    finos_dir="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/finos-workspace/local"
+    finos_dir="${TIER0_DATA_ROOT:-$HOME/sota-data}/finos-workspace/local"
     [[ -f "${finos_dir}/compose.yaml" ]] || { echo "finos-ps FAIL: missing ${finos_dir}/compose.yaml" >&2; exit 1; }
     finos_args=(-p workspace-local -f "${finos_dir}/compose.yaml")
     [[ -f "${finos_dir}/compose.loopback.yaml" ]] && finos_args+=(-f "${finos_dir}/compose.loopback.yaml")
@@ -1692,7 +1692,7 @@ preflight *args:
 premarket-wsl:
     source scripts/preflight_resume.sh
     repo="${TIER0_PROD_REPO:-/mnt/z/noesis}"
-    data="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    data="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
     check_wsl_audit_safety "$repo"
     status=$(git --no-optional-locks -c core.fsmonitor=false -C "$repo" status --porcelain --untracked-files=normal)
@@ -1720,7 +1720,7 @@ premarket-wsl:
 eod-audit-wsl:
     source scripts/preflight_resume.sh
     check_wsl_audit_safety "$PWD"
-    live_receipt="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/live/manifests/lossless_coverage_manifest.json"
+    live_receipt="${TIER0_DATA_ROOT:-$HOME/sota-data}/live/manifests/lossless_coverage_manifest.json"
     check_lossless_coverage LIVE "$live_receipt"
     echo "live_receipt_execution_enabled=false"
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
@@ -1758,7 +1758,7 @@ cockpit:
     session="noesis-sota-cockpit"
     target="=${session}"
     repo="${TIER0_REPO_ROOT:-/mnt/z/noesis}"
-    data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     manifests="${data_root}/manifests"
     cockpit_path="${HOME}/.local/share/mise/shims:${HOME}/.local/bin:${HOME}/.local/npm-global/bin:${HOME}/.local/node/bin:${HOME}/noesis/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     if ! command -v tmux >/dev/null 2>&1; then
@@ -1956,7 +1956,7 @@ login-launch mode="needed" *args:
       echo "login-launch FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
       exit 1
     fi
-    data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     manifests="${data_root}/manifests"
     exec_status_path="${manifests}/paper_farm_execution_status.json"
     tv_receipt_path="${manifests}/tv_sota_pack/tv_mcp_sync_receipt.json"
@@ -3692,7 +3692,7 @@ persymbol-inspect symbol="NVDA":
     sym = (sys.argv[1] if len(sys.argv) > 1 else "NVDA").strip().upper()
     root = Path(
         os.environ.get("TIER0_DATA_ROOT", "").strip()
-        or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+        or (r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data"))
     )
     manifests = root / "manifests"
     m_path = manifests / "persymbol_e2e_2020_2026_manifest.json"
@@ -3828,7 +3828,7 @@ paper-farm *args:
 
 # Run deterministic offline ADR-0040 pre-wall playback, auto-leverage & FaultInjectingAlpacaSim E2E proof
 e2e-sim *args:
-    {{uv_run}} python scripts/run_adr0040_real_order_e2e.py --mode sim --output-path {{quote(env("TIER0_DATA_ROOT", if os_family() == "windows" { "Z:/sota-data" } else { "/mnt/z/sota-data" }) / "manifests/adr0040_sim_e2e_manifest.json")}} {{args}}
+    {{uv_run}} python scripts/run_adr0040_real_order_e2e.py --mode sim --output-path {{quote(env("TIER0_DATA_ROOT", if os_family() == "windows" { "Z:/sota-data" } else { home_directory() / "sota-data" }) / "manifests/adr0040_sim_e2e_manifest.json")}} {{args}}
 
 # Run 24x5 session-aware ADR-0040 real Alpaca Paper E2E via encrypted fnox paper profile (zero live/CDP ports)
 [unix]
@@ -3888,7 +3888,7 @@ live-self-check *args:
     bash scripts/live_release.sh --verify
     test -z "$(ss -lntH | grep -E ':(4001|7496|8798|8796)\b' || true)"
     cd "$(readlink -f "$HOME/tier0-live-releases/current")" && PYTHONPATH="$PWD/src" "{{wsl_venv}}/bin/python" -P -B -c 'import importlib.util as u, os, sys; sys.exit(not os.path.realpath(u.find_spec(sys.argv[1]).origin).startswith(os.path.realpath(sys.argv[2]) + os.sep))' tier0_sota src
-    cd "$(readlink -f "$HOME/tier0-live-releases/current")" && FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --live-self-check {{args}}
+    cd "$(readlink -f "$HOME/tier0-live-releases/current")" && FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --live-self-check {{args}}
 
 # Run the live lane's self-check from the current frozen release under the fnox live profile (reads only, places nothing)
 [windows]
@@ -3940,7 +3940,7 @@ live-down:
 live-telemetry:
     #!/usr/bin/env bash
     set -eu
-    data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     observer="$data_root/manifests/live_account_tier1_telemetry_manifest.json"
     status=0
     echo "=== Tier-1 read-only broker observer: $observer ==="
@@ -3982,7 +3982,7 @@ live-telemetry:
 # Inspect ADR-0029 Tier-3 per-leg paper merit (Key A), demotion latch & owner opt-in posture (Key B) read-only (contacts no broker, decrypts nothing)
 [unix]
 live-tier3 *args:
-    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" {{uv_run}} python -B -m tier0_sota.live.runner --live-tier3-status {{args}}
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" {{uv_run}} python -B -m tier0_sota.live.runner --live-tier3-status {{args}}
 
 # Inspect ADR-0029 Tier-3 per-leg paper merit (Key A), demotion latch & owner opt-in posture (Key B) read-only (contacts no broker, decrypts nothing)
 [windows]

@@ -9,7 +9,7 @@ http://:18793 {
 	bind 127.0.0.1
 	@allowed_host expression `{http.request.hostport} in ["127.0.0.1:18793", "localhost:18793", "localhost:8793", "{$TIER0_TAILSCALE_HOST:localhost}:8793", "{$TIER0_TAILSCALE_HOST:localhost}"]`
 	handle @allowed_host {
-		root * /mnt/z/sota-data/manifests
+		root * /sota-data/manifests
 		file_server browse {
 			hide *.duckdb *.duckdb.wal *.duckdb.tmp *.tmp
 		}
