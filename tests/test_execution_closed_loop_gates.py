@@ -519,7 +519,7 @@ def test_live_and_paper_entry_admission_pyramid_and_guard_on_price(tmp_path: Pat
     assert crwv_plan.auto_leverage is None
     assert crwv_plan.opportunity_leverage is None
 
-    # Direct lane submit_guarded_entry blocks QUARANTINED fail-closed.
+    # Direct lane submit_guarded_entry: QUARANTINED is record-only on PAPER (Dec 8/9 mandate).
     pa1_lane = coord.lanes["ALPACA_PA1"]
     blocked_res = pa1_lane.submit_guarded_entry(
         symbol="ANDD",
@@ -529,8 +529,9 @@ def test_live_and_paper_entry_admission_pyramid_and_guard_on_price(tmp_path: Pat
         origin="EXTREME_MOVER_LONG",
         natr_pct=Decimal("0.015"),
     )
-    assert blocked_res is None
-    assert pa1_lane.counters.get("compounding_bleed_quarantine_blocks", 0) >= 1
+    assert blocked_res is not None
+    assert blocked_res["compounding_feedback_status"] == "QUARANTINED"
+    assert blocked_res["compounding_feedback_observational_would_block"] is True
 
     # 3. Guard.on_price holds T1 BE promotion below breathing threshold when policy active,
     #    and promotes to >= session BE+fee floor once reached.
