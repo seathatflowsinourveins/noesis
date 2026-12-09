@@ -1224,7 +1224,7 @@ def test_fnox_age_secret_profiles_and_wsl_bootstrap_convergence() -> None:
     assert ".gemini/config/skills.json" in wsl_sh
     assert ".pi/agent/mcp.json" in wsl_sh and ".pi/mcp.json" in wsl_sh
     for token in (
-        "/mnt/z/workspaces",
+        "$HOME/orca/workspaces",
         "safe.directory",
         "environment.d",
         "99-tier0-sota-runtime.conf",
@@ -1953,7 +1953,7 @@ def test_grand_reset_writes_agy_skills_json_with_repo_path() -> None:
             ), script
 
     bootstrap = (reset_dir / "01_wsl_bootstrap.sh").read_text(encoding="utf-8")
-    assert 'REPO_ROOT="${1:-${TIER0_REPO_ROOT:-/mnt/z/noesis}}"' in bootstrap
+    assert 'REPO_ROOT="${1:-${TIER0_REPO_ROOT:-$HOME/noesis}}"' in bootstrap
     assert 'SKILLS_JSON="$HOME/.gemini/config/skills.json"' in bootstrap
     printf = re.search(
         r"""(?m)^printf '(\{"entries":.*\})\\n' "\$\{REPO_ROOT%/\}" >"\$SKILLS_TMP"$""", bootstrap

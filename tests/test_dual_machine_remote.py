@@ -959,8 +959,9 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
     )
 
     ws_root = (fake_home / "workspaces").as_posix()
+    repo_root = (fake_home / "noesis").as_posix()
     setups_payload = json.dumps(
-        {"ok": True, "result": {"setups": [{"path": "/mnt/z/noesis", "worktreeBasePath": ws_root}]}}
+        {"ok": True, "result": {"setups": [{"path": repo_root, "worktreeBasePath": ws_root}]}}
     )
     status_payload = json.dumps(
         {
@@ -1079,6 +1080,7 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
             PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
         )
         env.pop("NOESIS_WORKSPACES_ROOT", None)
+        env.pop("NOESIS_REPO_ROOT", None)
         env.pop("TIER0_WORKSPACES_DIR", None)
         if allow_tmpfs:
             env["NOESIS_TEST_ALLOW_TMPFS_WORKSPACES"] = "1"
@@ -1103,7 +1105,7 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
         eff_setups = (
             setups_override
             if setups_override is not None
-            else [{"path": "/mnt/z/noesis", "worktreeBasePath": ws_root}]
+            else [{"path": repo_root, "worktreeBasePath": ws_root}]
         )
         eff_status = (
             status_override
@@ -1327,14 +1329,14 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
         {
             "id": "remote-1",
             "displayName": "noesis",
-            "path": "/mnt/z/noesis",
+            "path": repo_root,
             "connectionId": "conn-mac",
             "worktreeBasePath": ws_root,
         },
         {
             "id": "real-noesis",
             "displayName": "noesis",
-            "path": "/mnt/z/noesis",
+            "path": repo_root,
             "worktreeBasePath": "/mnt/z/workspaces",
         },
     ]
@@ -1365,14 +1367,14 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
                 "id": f"local-noesis-{repo_kind}",
                 "hostId": "local",
                 "kind": repo_kind,
-                "path": "/mnt/z/noesis",
+                "path": repo_root,
                 "worktreeBasePath": ws_root,
             },
             {
                 "id": f"ssh-noesis-{repo_kind}",
                 "hostId": "ssh:mac",
                 "kind": repo_kind,
-                "path": "/mnt/z/noesis",
+                "path": repo_root,
                 "worktreeBasePath": "/mnt/z/workspaces",
             },
         ]
@@ -1401,7 +1403,7 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
             {
                 "id": "local-noesis",
                 "hostId": "local",
-                "path": "/mnt/z/noesis",
+                "path": repo_root,
                 "worktreeBasePath": "/mnt/z/workspaces",
             }
         ],
@@ -1434,7 +1436,7 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
             {
                 "id": "local-noesis",
                 "hostId": "local",
-                "path": "/mnt/z/noesis",
+                "path": repo_root,
                 "worktreeBasePath": ws_root,
             }
         ],
@@ -6190,8 +6192,9 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     (doc_home / ".bash_profile").write_text('source "$HOME/.profile"\n', encoding="utf-8")
 
     doc_ws = (doc_home / "workspaces").as_posix()
+    doc_repo = (doc_home / "noesis").as_posix()
     doc_setups = json.dumps(
-        {"ok": True, "result": {"setups": [{"path": "/mnt/z/noesis", "worktreeBasePath": doc_ws}]}}
+        {"ok": True, "result": {"setups": [{"path": doc_repo, "worktreeBasePath": doc_ws}]}}
     )
     doc_status = json.dumps(
         {
@@ -6344,6 +6347,7 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
             NOESIS_TEST_ALLOW_TMPFS_WORKSPACES="1",
         )
         env.pop("NOESIS_WORKSPACES_ROOT", None)
+        env.pop("NOESIS_REPO_ROOT", None)
         env.pop("TIER0_WORKSPACES_DIR", None)
         env.pop("NOESIS_ORCA_AGENT_PERMISSION_DEFAULT", None)
         if extra_env:
@@ -6371,6 +6375,7 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
             home_override / ".config" / "orca" / "profiles" / "local-default" / "profile-state.db"
         )
         home_ws_str = (home_override / "workspaces").as_posix()
+        home_repo_str = (home_override / "noesis").as_posix()
         stop_d = threading.Event()
         with (
             _pinned_orca_socket_ctx(
@@ -6429,7 +6434,7 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
                                 "ok": True,
                                 "result": {
                                     "setups": [
-                                        {"path": "/mnt/z/noesis", "worktreeBasePath": home_ws_str}
+                                        {"path": home_repo_str, "worktreeBasePath": home_ws_str}
                                     ]
                                 },
                             }
@@ -6859,11 +6864,12 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     (sym_doc_home / ".profile").write_text(f'export PATH="{doc_profile_path}"\n', encoding="utf-8")
     (sym_doc_home / ".bash_profile").write_text('source "$HOME/.profile"\n', encoding="utf-8")
     sym_doc_ws = (sym_doc_home / "workspaces").as_posix()
+    sym_doc_repo = (sym_doc_home / "noesis").as_posix()
     sym_doc_orca = sym_doc_home / ".local" / "opt" / "orca-server" / "bin" / "orca-ide"
     sym_doc_setups = json.dumps(
         {
             "ok": True,
-            "result": {"setups": [{"path": "/mnt/z/noesis", "worktreeBasePath": sym_doc_ws}]},
+            "result": {"setups": [{"path": sym_doc_repo, "worktreeBasePath": sym_doc_ws}]},
         }
     )
     sym_doc_orca.write_text(
@@ -7253,9 +7259,7 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
                                     "id": req.get("id"),
                                     "ok": True,
                                     "result": {
-                                        "setups": [
-                                            {"path": "/mnt/z/noesis", "worktreeBasePath": doc_ws}
-                                        ]
+                                        "setups": [{"path": doc_repo, "worktreeBasePath": doc_ws}]
                                     },
                                 }
                             elif m_name == "settings.get":
@@ -7350,10 +7354,11 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
         )
         (sp_home / ".bash_profile").write_text('source "$HOME/.profile"\n', encoding="utf-8")
         sp_ws = (sp_home / "workspaces").as_posix()
+        sp_repo = (sp_home / "noesis").as_posix()
         sp_setups = json.dumps(
             {
                 "ok": True,
-                "result": {"setups": [{"path": "/mnt/z/noesis", "worktreeBasePath": sp_ws}]},
+                "result": {"setups": [{"path": sp_repo, "worktreeBasePath": sp_ws}]},
             }
         )
         sp_orca = sp_home / ".local" / "opt" / "orca-server" / "bin" / "orca-ide"
@@ -7403,10 +7408,11 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
     (long_doc_home / ".profile").write_text(f'export PATH="{doc_profile_path}"\n', encoding="utf-8")
     (long_doc_home / ".bash_profile").write_text('source "$HOME/.profile"\n', encoding="utf-8")
     long_doc_ws = (long_doc_home / "workspaces").as_posix()
+    long_doc_repo = (long_doc_home / "noesis").as_posix()
     long_doc_setups = json.dumps(
         {
             "ok": True,
-            "result": {"setups": [{"path": "/mnt/z/noesis", "worktreeBasePath": long_doc_ws}]},
+            "result": {"setups": [{"path": long_doc_repo, "worktreeBasePath": long_doc_ws}]},
         }
     )
     long_doc_orca = long_doc_home / ".local" / "opt" / "orca-server" / "bin" / "orca-ide"
@@ -7476,9 +7482,7 @@ def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path
                             "id": req.get("id"),
                             "ok": True,
                             "result": {
-                                "setups": [
-                                    {"path": "/mnt/z/noesis", "worktreeBasePath": long_doc_ws}
-                                ]
+                                "setups": [{"path": long_doc_repo, "worktreeBasePath": long_doc_ws}]
                             },
                         }
                     elif m_name == "settings.get":

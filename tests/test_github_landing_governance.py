@@ -3412,7 +3412,7 @@ def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -
     cockpit_win = _extract_just_os_recipe(just_text, "cockpit", "windows")
     assert "wsl.exe" in cockpit_win and "just cockpit" in cockpit_win
     assert "--cd '{{justfile_directory()}}'" in cockpit_win
-    assert "-e bash -lc" in cockpit_win and "TIER0_REPO_ROOT=/mnt/z/noesis" in cockpit_win
+    assert "-e bash -lc" in cockpit_win and 'TIER0_REPO_ROOT="$HOME/noesis"' in cockpit_win
     assert "noesis-sota-cockpit" in cockpit_unix
     assert 'target="=${session}"' in cockpit_unix
     assert "noesis-24x5" not in cockpit_unix

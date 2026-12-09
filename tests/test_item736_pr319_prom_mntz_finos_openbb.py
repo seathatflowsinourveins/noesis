@@ -177,6 +177,33 @@ def test_sweep_a2_prometheus_and_otel_export_reconcile_and_cursor_lag_healthy_an
     assert fail_pa1_faults == [1.0]
     assert fail_pa1_lag == [725.0]
 
+    # Non-numeric / missing cursor lag must not raise or silently emit fake 0.0.
+    bad_lag_manifest: dict[str, Any] = {
+        "paper_live_deployed": False,
+        "per_lane": {
+            "ALPACA_PA1": {
+                "lane_id": "PA1",
+                "equity": 100_000.0,
+                "activity_cursor_lag_secs": "not-a-number",
+            },
+            "ALPACA_PA2": {
+                "lane_id": "PA2",
+                "equity": 100_000.0,
+                "activity_cursor_lag_secs": None,
+            },
+        },
+        "summary": {
+            "combined_equity_usd": 200_000.0,
+            "max_activity_cursor_lag_secs": "nan",
+        },
+    }
+    _, bad_prom = perf.export_prometheus_metrics(bad_lag_manifest)
+    assert "tier0_paper_farm_activity_cursor_lag_seconds{" not in bad_prom
+    assert "tier0_paper_farm_activity_cursor_max_lag_seconds " not in bad_prom
+    bad_otel = _collect_otel_points(bad_lag_manifest)
+    assert "tier0.paper_farm.activity_cursor_lag_seconds" not in bad_otel
+    assert "tier0.paper_farm.activity_cursor_max_lag_seconds" not in bad_otel
+
 
 def test_sweep_17_peer_worktrees_and_runtime_units_scrub_mnt_z(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
