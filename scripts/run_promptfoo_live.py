@@ -6,7 +6,7 @@ Invoked off the execution hot path:
 - Preserves CI `--network none` offline default via `--offline` (zero paid API calls).
 - Sets `PROMPTFOO_DISABLE_TELEMETRY=1` and `PROMPTFOO_DISABLE_UPDATE=1`.
 - Parses exact Promptfoo pass/fail counts and token usage via `evals.decimal_meter`.
-- Logs live MLflow `:5000` run (rejects `sqlite:`/`file:`) and emits real OTel `gen_ai.*`
+- Logs live MLflow `:15000` run (rejects `sqlite:`/`file:`) and emits real OTel `gen_ai.*`
   spans to `:4318/v1/traces` and metrics to `:4318/v1/metrics` when live telemetry is enabled.
 """
 
@@ -33,7 +33,7 @@ import yaml
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.sdk.metrics.export import MetricReader, PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
@@ -54,10 +54,11 @@ DEFAULT_LIVE_CONFIG: Path = REPO_ROOT / "evals" / "promptfoo_live" / "promptfooc
 DEFAULT_OFFLINE_CONFIG: Path = (
     REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.offline.yaml"
 )
-DEFAULT_MLFLOW_URI: str = "http://127.0.0.1:5000"
+DEFAULT_MLFLOW_URI: str = "http://127.0.0.1:15000"
 DEFAULT_OTEL_TRACES_URL: str = "http://127.0.0.1:4318/v1/traces"
 DEFAULT_OTEL_METRICS_URL: str = "http://127.0.0.1:4318/v1/metrics"
 DEFAULT_EXPERIMENT_NAME: str = "noesis-promptfoo-live-regression"
+FRAMEWORK_LABEL: str = "promptfoo"
 DEFAULT_MODEL_ID: str = "claude-opus-5-5"
 DEFAULT_MAX_OUTPUT_TOKENS_PER_CASE: int = 512
 
@@ -260,8 +261,9 @@ def emit_promptfoo_telemetry(
     otel_metrics_url: str = DEFAULT_OTEL_METRICS_URL,
     emit_live: bool = False,
     span_exporter: SpanExporter | None = None,
+    metric_reader: MetricReader | None = None,
 ) -> dict[str, Any]:
-    """Emit OTel gen_ai.* span/metrics and optionally log run to live MLflow :5000."""
+    """Emit OTel gen_ai.* span/metrics and optionally log run to live MLflow :15000."""
     resolved_uri = resolve_live_mlflow_uri(mlflow_uri)
     tel = summary.get("telemetry") or {}
     usage_measured = bool(tel.get("usage_measured"))
@@ -325,6 +327,7 @@ def emit_promptfoo_telemetry(
     with tracer.start_as_current_span("gen_ai.promptfoo.live_regression") as span:
         span.set_attribute("gen_ai.system", provider)
         span.set_attribute("gen_ai.request.model", canonical_model)
+        span.set_attribute("noesis.framework", FRAMEWORK_LABEL)
         span.set_attribute("noesis.usage_status", usage_status)
         span.set_attribute("noesis.usage_measured", usage_measured)
         if in_tok is not None:
@@ -340,14 +343,19 @@ def emit_promptfoo_telemetry(
     tp.shutdown()
 
     metrics_flushed: bool | None = None
-    if emit_live:
-        m_exp = OTLPMetricExporter(endpoint=otel_metrics_url, timeout=10)
+    if emit_live or metric_reader is not None:
+        if metric_reader is not None:
+            active_reader: MetricReader = metric_reader
+        else:
+            m_exp = OTLPMetricExporter(endpoint=otel_metrics_url, timeout=10)
+            active_reader = PeriodicExportingMetricReader(m_exp, export_interval_millis=60000)
         mp = MeterProvider(
             resource=resource,
-            metric_readers=[PeriodicExportingMetricReader(m_exp, export_interval_millis=60000)],
+            metric_readers=[active_reader],
         )
         meter = mp.get_meter("noesis.promptfoo_live", "1.0.0")
         tok_counter = meter.create_counter("gen_ai_client_token_usage")
+        cost_counter = meter.create_counter("gen_ai_client_cost_usd")
         if in_tok is not None:
             tok_counter.add(
                 in_tok,
@@ -355,6 +363,7 @@ def emit_promptfoo_telemetry(
                     "gen_ai.system": provider,
                     "gen_ai.token.type": "input",
                     "gen_ai.request.model": canonical_model,
+                    "noesis.framework": FRAMEWORK_LABEL,
                 },
             )
         if out_tok is not None:
@@ -364,6 +373,17 @@ def emit_promptfoo_telemetry(
                     "gen_ai.system": provider,
                     "gen_ai.token.type": "output",
                     "gen_ai.request.model": canonical_model,
+                    "noesis.framework": FRAMEWORK_LABEL,
+                },
+            )
+        if cost_usd is not None:
+            cost_counter.add(
+                cost_usd,
+                {
+                    "gen_ai.system": provider,
+                    "gen_ai.token.type": "total",
+                    "gen_ai.request.model": canonical_model,
+                    "noesis.framework": FRAMEWORK_LABEL,
                 },
             )
         metrics_flushed = bool(mp.force_flush(5000))
@@ -432,6 +452,7 @@ def run_promptfoo_suite(
     max_concurrency: int = 1,
     promptfoo_bin: str | None = None,
     span_exporter: SpanExporter | None = None,
+    metric_reader: MetricReader | None = None,
 ) -> dict[str, Any]:
     """Pre-flight budget-check and run Promptfoo 0.126.0 suite (offline default for CI)."""
     resolved_budget = _validate_required_daily_budget_usd(daily_budget_usd)
@@ -528,6 +549,7 @@ def run_promptfoo_suite(
         otel_metrics_url=otel_metrics_url,
         emit_live=emit_live_telemetry and not offline,
         span_exporter=span_exporter,
+        metric_reader=metric_reader,
     )
     if summary["malformed_output"] or summary["total_cases"] == 0:
         status = "MALFORMED_OUTPUT"
