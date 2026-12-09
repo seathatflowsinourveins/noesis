@@ -129,6 +129,16 @@ def _mean_decimal(values: list[Decimal]) -> Decimal:
     return sum(values, _DEC_ZERO) / Decimal(len(values))
 
 
+def _parse_optional_finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
 def _to_dec(val: Any) -> Decimal:
     if isinstance(val, Decimal):
         return val
@@ -2515,8 +2525,9 @@ def export_prometheus_metrics(
         g_parked_fills.labels(acct, lane_id).set(
             float(row.get("reconcile_parked_fills_count") or 0.0)
         )
-        if row.get("activity_cursor_lag_secs") is not None:
-            g_cursor_lag.labels(acct, lane_id).set(float(row["activity_cursor_lag_secs"]))
+        lane_cursor_lag = _parse_optional_finite_float(row.get("activity_cursor_lag_secs"))
+        if lane_cursor_lag is not None:
+            g_cursor_lag.labels(acct, lane_id).set(lane_cursor_lag)
         sub_n = int(row.get("orders_submitted") or 0)
         fill_n = int(row.get("fills") or 0)
         if sub_n > 0:
@@ -2525,6 +2536,29 @@ def export_prometheus_metrics(
             c_fills.labels(acct, lane_id).inc(fill_n)
 
     summary = manifest.get("summary", {})
+    reconcile_faults_total = summary.get("reconcile_faults_total")
+    if reconcile_faults_total is None:
+        reconcile_faults_total = sum(
+            float(r.get("reconcile_faults") or 0.0)
+            for r in per_lane.values()
+            if isinstance(r, Mapping)
+        )
+    reconcile_parked_fills_total = summary.get("reconcile_parked_fills_total")
+    if reconcile_parked_fills_total is None:
+        reconcile_parked_fills_total = sum(
+            float(r.get("reconcile_parked_fills_count") or 0.0)
+            for r in per_lane.values()
+            if isinstance(r, Mapping)
+        )
+    max_cursor_lag = _parse_optional_finite_float(summary.get("max_activity_cursor_lag_secs"))
+    if max_cursor_lag is None:
+        lane_lags = [
+            lag
+            for r in per_lane.values()
+            if isinstance(r, Mapping)
+            and (lag := _parse_optional_finite_float(r.get("activity_cursor_lag_secs"))) is not None
+        ]
+        max_cursor_lag = max(lane_lags) if lane_lags else None
     Gauge(
         "tier0_paper_farm_combined_equity_usd",
         "Combined Paper Farm equity in USD",
@@ -2534,17 +2568,18 @@ def export_prometheus_metrics(
         "tier0_paper_farm_reconcile_faults_total",
         "Combined Paper Farm fill/markout reconciliation fault count",
         registry=reg,
-    ).set(float(summary.get("reconcile_faults_total") or 0.0))
+    ).set(float(reconcile_faults_total or 0.0))
     Gauge(
         "tier0_paper_farm_reconcile_parked_fills_total",
         "Combined Paper Farm unresolved parked fills count",
         registry=reg,
-    ).set(float(summary.get("reconcile_parked_fills_total") or 0.0))
-    Gauge(
-        "tier0_paper_farm_activity_cursor_max_lag_seconds",
-        "Maximum paper_activity_cursor lag across Paper Farm lanes in seconds",
-        registry=reg,
-    ).set(float(summary.get("max_activity_cursor_lag_secs") or 0.0))
+    ).set(float(reconcile_parked_fills_total or 0.0))
+    if max_cursor_lag is not None:
+        Gauge(
+            "tier0_paper_farm_activity_cursor_max_lag_seconds",
+            "Maximum paper_activity_cursor lag across Paper Farm lanes in seconds",
+            registry=reg,
+        ).set(max_cursor_lag)
     Gauge(
         "tier0_paper_farm_live_deployed",
         "Anti-false-green Paper Farm live deployed indicator (1=healthy/unblocked, 0=blocked)",
@@ -3073,11 +3108,22 @@ def collect_workstation_resource_telemetry(*, probe_gpu: bool = True) -> dict[st
         pass
 
     wt_dirs: set[Path] = set()
-    for base, pattern in (
-        (Path("/mnt/z/workspaces/noesis"), "*"),
-        (Path("/mnt/z/workspaces"), "noesis-*"),
-        (Path("/mnt/z"), "noesis-wt-*"),
-    ):
+    workspaces_env = os.environ.get("NOESIS_WORKSPACES_ROOT", "").strip()
+    if workspaces_env:
+        wt_root = Path(workspaces_env).expanduser()
+        wt_globs: tuple[tuple[Path, str], ...] = (
+            (wt_root / "noesis", "*"),
+            (wt_root, "noesis-*"),
+        )
+    else:
+        home_dir = Path.home()
+        wt_globs = (
+            (home_dir / "orca" / "workspaces" / "noesis", "*"),
+            (home_dir / "orca" / "workspaces", "noesis-*"),
+            (home_dir / "workspaces" / "noesis", "*"),
+            (home_dir / "workspaces", "noesis-*"),
+        )
+    for base, pattern in wt_globs:
         try:
             if base.is_dir():
                 for candidate in base.glob(pattern):
@@ -3171,8 +3217,12 @@ def record_otel_metrics(
         g_fill_ratio = meter.create_gauge("tier0.paper_farm.submitted_vs_filled_ratio", unit="1")
         c_sub = meter.create_counter("tier0.paper_farm.orders_submitted", unit="1")
         c_fills = meter.create_counter("tier0.paper_farm.fills_confirmed", unit="1")
+        g_rec_faults = meter.create_gauge("tier0.paper_farm.reconcile_faults", unit="")
+        g_parked_fills = meter.create_gauge("tier0.paper_farm.reconcile_parked_fills", unit="")
+        g_cursor_lag = meter.create_gauge("tier0.paper_farm.activity_cursor_lag_seconds", unit="")
 
-        for acct, row in manifest.get("per_lane", {}).items():
+        per_lane_ot = manifest.get("per_lane", {})
+        for acct, row in per_lane_ot.items():
             attrs = {"account": str(acct), "lane_id": str(row.get("lane_id", acct))}
             if row.get("equity") is not None:
                 g_eq.set(float(row["equity"]), attrs)
@@ -3187,6 +3237,11 @@ def record_otel_metrics(
             g_borrow.set(float(row.get("total_borrow_fee_usd") or 0.0), attrs)
             g_ext.set(float(row.get("extended_hours_protected_ratio", 1.0)), attrs)
             g_fill_ratio.set(float(row.get("submitted_vs_filled_ratio") or 0.0), attrs)
+            g_rec_faults.set(float(row.get("reconcile_faults") or 0.0), attrs)
+            g_parked_fills.set(float(row.get("reconcile_parked_fills_count") or 0.0), attrs)
+            lane_cursor_lag = _parse_optional_finite_float(row.get("activity_cursor_lag_secs"))
+            if lane_cursor_lag is not None:
+                g_cursor_lag.set(lane_cursor_lag, attrs)
             sub_n = int(row.get("orders_submitted") or 0)
             fill_n = int(row.get("fills") or 0)
             c_sub.add(sub_n, attrs)
@@ -3239,6 +3294,54 @@ def record_otel_metrics(
         )
         meter.create_gauge("tier0.paper_farm.combined_submitted_vs_filled_ratio", unit="").set(
             float(summary.get("submitted_vs_filled_ratio") or 0.0), sum_attrs
+        )
+        ot_reconcile_faults_total = summary.get("reconcile_faults_total")
+        if ot_reconcile_faults_total is None:
+            ot_reconcile_faults_total = sum(
+                float(r.get("reconcile_faults") or 0.0)
+                for r in per_lane_ot.values()
+                if isinstance(r, Mapping)
+            )
+        ot_reconcile_parked_fills_total = summary.get("reconcile_parked_fills_total")
+        if ot_reconcile_parked_fills_total is None:
+            ot_reconcile_parked_fills_total = sum(
+                float(r.get("reconcile_parked_fills_count") or 0.0)
+                for r in per_lane_ot.values()
+                if isinstance(r, Mapping)
+            )
+        ot_max_cursor_lag = _parse_optional_finite_float(
+            summary.get("max_activity_cursor_lag_secs")
+        )
+        if ot_max_cursor_lag is None:
+            ot_lane_lags = [
+                lag
+                for r in per_lane_ot.values()
+                if isinstance(r, Mapping)
+                and (lag := _parse_optional_finite_float(r.get("activity_cursor_lag_secs")))
+                is not None
+            ]
+            ot_max_cursor_lag = max(ot_lane_lags) if ot_lane_lags else None
+        meter.create_gauge("tier0.paper_farm.reconcile_faults_total", unit="").set(
+            float(ot_reconcile_faults_total or 0.0), sum_attrs
+        )
+        meter.create_gauge("tier0.paper_farm.reconcile_parked_fills_total", unit="").set(
+            float(ot_reconcile_parked_fills_total or 0.0), sum_attrs
+        )
+        if ot_max_cursor_lag is not None:
+            meter.create_gauge("tier0.paper_farm.activity_cursor_max_lag_seconds", unit="").set(
+                ot_max_cursor_lag, sum_attrs
+            )
+        meter.create_gauge("tier0.paper_farm.live_deployed", unit="").set(
+            1.0 if manifest.get("paper_live_deployed") is True else 0.0, sum_attrs
+        )
+        meter.create_gauge("tier0.paper_farm.rolling_profit_factor", unit="").set(
+            float(summary.get("profit_factor") or 0.0), sum_attrs
+        )
+        meter.create_gauge("tier0.paper_farm.combined_tca_liquid_ge10_fills_count", unit="").set(
+            float(summary.get("liquid_ge10_fills_count") or 0.0), sum_attrs
+        )
+        meter.create_gauge("tier0.paper_farm.combined_tca_liquid_ge10_orders_count", unit="").set(
+            float(summary.get("liquid_ge10_orders_count") or 0.0), sum_attrs
         )
 
         tv_doc = manifest.get("tv_half_auto", {})

@@ -140,13 +140,13 @@ select = ["E", "F", "UP", "B", "SIM", "I", "S"]
 exclude = ["src/tier0_sota/risk.py"]
 
 [tool.ty.src]
-exclude = [".claude/skills/**"]
+exclude = [".claude/skills/**", "ops/openbb-odp/**"]
 
 [tool.deptry]
 known_first_party = ["tier0_sota", "evals", "scripts"]
 ignore_notebooks = true
-# The marimo service installs its PEP 723 dependencies in its own uv tool environment.
-extend_exclude = ["\\.claude/skills", "site", "^docker/marimo/scratchpad\\.py$"]
+# Isolated off-hot-path services install dependencies in their own locked uv environments.
+extend_exclude = ["\\.claude/skills", "site", "^docker/marimo/scratchpad\\.py$", "^ops/openbb-odp/"]
 non_dev_dependency_groups = ["evals"]
 
 [tool.deptry.package_module_name_map]

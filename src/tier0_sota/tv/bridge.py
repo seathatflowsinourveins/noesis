@@ -46,7 +46,7 @@ from tier0_sota.live.stage_manifest import is_valid_sha256_hex as _is_valid_sha2
 DEFAULT_MANIFEST_DIR = (
     Path(
         os.environ.get("TIER0_DATA_ROOT")
-        or ("Z:/sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+        or ("Z:/sota-data" if os.name == "nt" else str(Path.home() / "sota-data"))
     )
     / "manifests"
 )

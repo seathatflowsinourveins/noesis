@@ -1224,7 +1224,7 @@ def test_fnox_age_secret_profiles_and_wsl_bootstrap_convergence() -> None:
     assert ".gemini/config/skills.json" in wsl_sh
     assert ".pi/agent/mcp.json" in wsl_sh and ".pi/mcp.json" in wsl_sh
     for token in (
-        "/mnt/z/workspaces",
+        "$HOME/orca/workspaces",
         "safe.directory",
         "environment.d",
         "99-tier0-sota-runtime.conf",
@@ -1953,7 +1953,7 @@ def test_grand_reset_writes_agy_skills_json_with_repo_path() -> None:
             ), script
 
     bootstrap = (reset_dir / "01_wsl_bootstrap.sh").read_text(encoding="utf-8")
-    assert 'REPO_ROOT="${1:-${TIER0_REPO_ROOT:-/mnt/z/noesis}}"' in bootstrap
+    assert 'REPO_ROOT="${1:-${TIER0_REPO_ROOT:-$HOME/noesis}}"' in bootstrap
     assert 'SKILLS_JSON="$HOME/.gemini/config/skills.json"' in bootstrap
     printf = re.search(
         r"""(?m)^printf '(\{"entries":.*\})\\n' "\$\{REPO_ROOT%/\}" >"\$SKILLS_TMP"$""", bootstrap
@@ -2366,8 +2366,10 @@ def test_duckdb_ui_dropin_binds_ledgers_read_only() -> None:
     """The DuckDB UI unit sees the paper ledgers only as read-only view catalogs."""
     from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES, _duckdb_filename
 
-    manifests = "/mnt/z/sota-data/manifests"
+    manifests = "@TIER0_DATA_ROOT@/manifests"
     dropin = (REPO_ROOT / "docker" / "duckdb-ui" / "paper-farm.conf").read_text(encoding="utf-8")
+    assert "%h" not in dropin
+    assert "/mnt/z" not in dropin
     lines = [
         line.strip()
         for line in dropin.splitlines()
@@ -3708,7 +3710,7 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
         just_text
     )
     assert (
-        "docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting"
+        'docker compose -p docker -f \\"$HOME/noesis/docker/compose.sota.yml\\" --profile alerting'
         in (just_text)
     )
     assert "--profile '*'" in just_text
@@ -3780,9 +3782,9 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
     assert 'config get "$k"' in guard_text
     assert '[ "$val" = "false" ] || "$cbm" config set "$k" false' in guard_text
     duckdb_unit = (systemd_dir / "tier0-duckdb-ui.service").read_text(encoding="utf-8")
-    assert "BindReadOnlyPaths=-/mnt/z/sota-data/manifests/paper_farm_ui/tv_audit.duckdb:" in (
-        duckdb_unit
-    )
+    assert "%h" not in duckdb_unit
+    assert "scripts/configure_paper_farm_ui.sh" in duckdb_unit
+    assert "docker/duckdb-ui/paper-farm.conf" in duckdb_unit
 
     sa_exe = shutil.which("systemd-analyze")
     if os.name != "nt" and sa_exe is not None:

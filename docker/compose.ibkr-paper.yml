@@ -101,7 +101,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "pgrep -f 'ibcalpha\\.ibc\\.IbcGateway' >/dev/null && pgrep -x openbox >/dev/null && pgrep -x x11vnc >/dev/null && pgrep -f 'socat TCP-LISTEN:4004' >/dev/null && grep -Eiq '[[:space:]][0-9A-F]+:0FA2[[:space:]]+[0-9A-F]+:0000[[:space:]]+0A[[:space:]]' /proc/net/tcp /proc/net/tcp6",
+          "pgrep -f 'ibcalpha\\.ibc\\.IbcGateway' >/dev/null && pgrep -x openbox >/dev/null && pgrep -x x11vnc >/dev/null && pgrep -f 'socat TCP-LISTEN:4004' >/dev/null && grep -Eiq '[[:space:]][0-9A-F]+:0FA2[[:space:]]+[0-9A-F]+:0000[[:space:]]+0A[[:space:]]' /proc/net/tcp /proc/net/tcp6 && python3 -c \"import socket,struct,sys; s=socket.create_connection(('127.0.0.1',4004),timeout=3.0); p=b'v100..176'; s.sendall(b'API\\x00'+struct.pack('>I',len(p))+p); h=s.recv(4); n=struct.unpack('>I',h)[0] if len(h)==4 else 0; b=b'';\nwhile 4<=n<=256 and len(b)<n:\n c=s.recv(n-len(b))\n if not c: break\n b+=c\ns.close(); parts=b.split(b'\\x00'); sys.exit(0 if len(parts)>=2 and parts[0].isdigit() and int(parts[0])>=100 and bool(parts[1]) else 1)\"",
         ]
       interval: 30s
       start_interval: 5s

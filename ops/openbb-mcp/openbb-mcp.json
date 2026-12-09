@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "openbb": {
+      "command": "openbb-mcp",
+      "args": [
+        "--transport",
+        "stdio",
+        "--config-file",
+        "./openbb.toml"
+      ],
+      "env": {
+        "DO_NOT_TRACK": "1",
+        "FASTMCP_SHOW_SERVER_BANNER": "false"
+      },
+      "include_tags": [
+        "health",
+        "tier0"
+      ]
+    }
+  }
+}

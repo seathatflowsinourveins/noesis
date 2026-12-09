@@ -137,8 +137,11 @@ REFUTATION_CAVEATS: Final[dict[str, str]] = {
     ),
 }
 
-DEFAULT_COVERAGE_PATH: Final[Path] = Path(
-    "/mnt/z/sota-data/live/manifests/lossless_coverage_manifest.json"
+DEFAULT_COVERAGE_PATH: Final[Path] = (
+    Path(os.environ.get("TIER0_DATA_ROOT") or str(Path.home() / "sota-data"))
+    / "live"
+    / "manifests"
+    / "lossless_coverage_manifest.json"
 )
 DEFAULT_EXPECTED_ENVIRONMENT: Final[Literal["LIVE", "PAPER"]] = "LIVE"
 DUCKDB_COPY_ONLY_SAFETY: Final[bool] = True

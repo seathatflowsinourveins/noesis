@@ -4,6 +4,17 @@ set -euo pipefail
 export LIVE_EXECUTION_ENABLED="false"
 export GOMAXPROCS="${GOMAXPROCS:-2}"
 export RESTIC_REPOSITORY="${RESTIC_REPOSITORY:-/mnt/z/sota-data/backups/restic-ext4}"
+SECONDARY_REPO="${TIER0_RESTIC_SECONDARY_REPOSITORY:-}"
+if [[ -z "$SECONDARY_REPO" ]]; then
+  shopt -s nullglob
+  for _cand in /mnt/c/U*/*/sota-backups/restic-ext4; do
+    if [[ -f "$_cand/config" ]]; then
+      SECONDARY_REPO="$_cand"
+      break
+    fi
+  done
+  shopt -u nullglob
+fi
 export RESTIC_PASSWORD_FILE="${RESTIC_PASSWORD_FILE:-$HOME/.config/noesis/restic.pass}"
 RECEIPT_PATH="${TIER0_RESTIC_RECEIPT_PATH:-$HOME/.local/state/noesis/restic-backup-latest.json}"
 REPO_ROOT="${TIER0_REPO_ROOT:-$HOME/noesis}"
@@ -13,7 +24,11 @@ if [[ ! -r "$RESTIC_PASSWORD_FILE" ]]; then
   exit 1
 fi
 if [[ ! -f "$RESTIC_REPOSITORY/config" ]]; then
-  echo "RESTIC_BACKUP_FAIL: restic repository not initialized at $RESTIC_REPOSITORY" >&2
+  echo "RESTIC_BACKUP_FAIL: primary restic repository not initialized at $RESTIC_REPOSITORY" >&2
+  exit 1
+fi
+if [[ ! -f "$SECONDARY_REPO/config" ]]; then
+  echo "RESTIC_BACKUP_FAIL: secondary restic repository not initialized at $SECONDARY_REPO" >&2
   exit 1
 fi
 
@@ -141,19 +156,43 @@ if [[ "$SRC_SHA_MANIFEST" != "$RES_SHA_MANIFEST" ]] || [[ "$SRC_SHA_NOTE" != "$R
 fi
 rm -rf "$RESTORE_DIR"
 
-# Integrity check on restic repository
+# Integrity check & retention on primary Z: repository
 nice -n 19 restic check >/dev/null
-
-# Retention policy (keep 14 daily, 8 weekly, 6 monthly; fast prune)
 nice -n 19 restic forget --tag tier0-ext4 --keep-daily 14 --keep-weekly 8 --keep-monthly 6 --prune >/dev/null
+PRIMARY_FINISHED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-FINISHED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# Replicate snapshot to separate physical drive C: secondary repository + integrity check + retention
+COPY_STARTED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+nice -n 19 restic -r "$SECONDARY_REPO" --password-file "$RESTIC_PASSWORD_FILE" copy \
+  --from-repo "$RESTIC_REPOSITORY" \
+  --from-password-file "$RESTIC_PASSWORD_FILE" \
+  "$SNAPSHOT_ID" >/dev/null
+nice -n 19 restic -r "$SECONDARY_REPO" --password-file "$RESTIC_PASSWORD_FILE" check >/dev/null
+nice -n 19 restic -r "$SECONDARY_REPO" --password-file "$RESTIC_PASSWORD_FILE" forget \
+  --tag tier0-ext4 --keep-daily 14 --keep-weekly 8 --keep-monthly 6 --prune >/dev/null
+SECONDARY_SNAPSHOT_JSON="$WORK_TMP/secondary_snapshots.json"
+nice -n 19 restic -r "$SECONDARY_REPO" --password-file "$RESTIC_PASSWORD_FILE" snapshots --latest 1 --json > "$SECONDARY_SNAPSHOT_JSON"
+SECONDARY_SNAPSHOT_ID="$("$REPO_ROOT/.venv/bin/python" -B -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    snaps = json.load(fh)
+if not snaps:
+    raise SystemExit("No secondary snapshots found")
+print(snaps[-1]["id"])
+' "$SECONDARY_SNAPSHOT_JSON")"
+SECONDARY_FINISHED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+FINISHED_UTC="$SECONDARY_FINISHED_UTC"
 IFS= read -r RESTIC_VER < <(restic version)
 RISK_SHA="$(sha256sum "$REPO_ROOT/src/tier0_sota/risk.py" | awk '{print $1}')"
 
 "$REPO_ROOT/.venv/bin/python" -B -c '
-import json, os, sys
+import json, os, re, sys
 from pathlib import Path
+def _sanitize_path(p: str) -> str:
+    p = re.sub(r"^/mnt/([A-Za-z])/[Uu]sers/[^/]+/", r"~win-\1/", p)
+    p = re.sub(r"^/home/[^/]+/", "~/", p)
+    return p
 summary = {}
 with open(sys.argv[1], encoding="utf-8") as fh:
     lines = [x.strip() for x in fh if x.strip()]
@@ -163,11 +202,28 @@ for line in reversed(lines):
         summary = obj
         break
 receipt = {
-    "schema_version": "tier0.restic-ext4-backup-receipt.v1",
+    "schema_version": "tier0.restic-ext4-backup-receipt.v2",
     "started_at_utc": sys.argv[2],
     "finished_at_utc": sys.argv[3],
     "snapshot_id": sys.argv[4],
     "repo_path": sys.argv[5],
+    "primary_z": {
+        "status": "OK",
+        "repo_path": sys.argv[5],
+        "snapshot_id": sys.argv[4],
+        "finished_at_utc": sys.argv[12],
+        "verified_restore_ok": True,
+        "restic_check_ok": True,
+    },
+    "secondary_c": {
+        "status": "OK",
+        "repo_path": _sanitize_path(sys.argv[13]),
+        "snapshot_id": sys.argv[14],
+        "copy_started_at_utc": sys.argv[15],
+        "finished_at_utc": sys.argv[16],
+        "restic_copy_ok": True,
+        "restic_check_ok": True,
+    },
     "restic_version": sys.argv[6],
     "live_execution_enabled": False,
     "risk_kernel_sha256": sys.argv[7],
@@ -207,4 +263,9 @@ print(json.dumps(receipt, indent=2, sort_keys=True))
   "$SRC_SHA_MANIFEST" \
   "$SRC_SHA_NOTE" \
   "$SRC_SHA_DUCKDB" \
-  "$RECEIPT_PATH"
+  "$RECEIPT_PATH" \
+  "$PRIMARY_FINISHED_UTC" \
+  "$SECONDARY_REPO" \
+  "$SECONDARY_SNAPSHOT_ID" \
+  "$COPY_STARTED_UTC" \
+  "$SECONDARY_FINISHED_UTC"
