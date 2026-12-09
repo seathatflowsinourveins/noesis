@@ -272,9 +272,10 @@ def test_paper_farm_pa1_sizing_and_feedback_gates(tmp_path: Path) -> None:
         manifest_dir=tmp_path,
         lane_account="ALPACA_PA1",
     )
-    assert soxl_pa1_dec["admitted"] is False
-    assert soxl_pa1_dec["confidence_tier"] == "DISARMED_FALSE_ALARM"
-    assert "COMPOUNDING_BLEED_QUARANTINE" in soxl_pa1_dec["disarm_reasons"]
+    # Dec 8/9 PAPER-un-gated mandate: PAPER quarantine is record-only, tagged would-block.
+    assert soxl_pa1_dec["compounding_feedback_observational_would_block"] is True
+    assert soxl_pa1_dec["admitted"] is True
+    assert soxl_pa1_dec["compounding_feedback_status"] == "QUARANTINED"
 
     soxl_pa2_dec = paper_farm.evaluate_mtf_decisive_entry(
         _strong_row("SOXL", price=30.0),
@@ -513,13 +514,14 @@ def test_live_and_paper_entry_admission_pyramid_and_guard_on_price(tmp_path: Pat
     andd_row = _strong_row("ANDD", price=25.0)
     crwv_row = _strong_row("CRWV", price=80.0)
     rows = {"ANDD": andd_row, "CRWV": crwv_row}
-    assert coord.route_situations(andd_row, rows, macro_regime=1, session="RTH") is None
+    # Dec 8/9 PAPER-un-gated mandate: ANDD quarantine is record-only on PAPER (LIVE blocks above).
+    assert coord.route_situations(andd_row, rows, macro_regime=1, session="RTH") is not None
     crwv_plan = coord.route_situations(crwv_row, rows, macro_regime=1, session="RTH")
     assert isinstance(crwv_plan, paper_farm.PaperLaneEntryPlan)
     assert crwv_plan.auto_leverage is None
     assert crwv_plan.opportunity_leverage is None
 
-    # Direct lane submit_guarded_entry blocks QUARANTINED fail-closed.
+    # Direct lane submit_guarded_entry: QUARANTINED is record-only on PAPER (Dec 8/9 mandate).
     pa1_lane = coord.lanes["ALPACA_PA1"]
     blocked_res = pa1_lane.submit_guarded_entry(
         symbol="ANDD",
@@ -529,8 +531,9 @@ def test_live_and_paper_entry_admission_pyramid_and_guard_on_price(tmp_path: Pat
         origin="EXTREME_MOVER_LONG",
         natr_pct=Decimal("0.015"),
     )
-    assert blocked_res is None
-    assert pa1_lane.counters.get("compounding_bleed_quarantine_blocks", 0) >= 1
+    assert blocked_res is not None
+    assert blocked_res["compounding_feedback_status"] == "QUARANTINED"
+    assert blocked_res["compounding_feedback_observational_would_block"] is True
 
     # 3. Guard.on_price holds T1 BE promotion below breathing threshold when policy active,
     #    and promotes to >= session BE+fee floor once reached.
