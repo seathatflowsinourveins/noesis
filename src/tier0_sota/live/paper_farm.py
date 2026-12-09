@@ -2475,7 +2475,6 @@ def resolve_paper_auto_buy_mode(
     bp_stage = str(meta.get("breaking_point_stage") or "").strip().upper()
     if (
         meta.get("mode3_mtf_extreme_early") is True
-        or meta.get("early_second_signal") is not None
         or bp_stage in {"EARLY_IGNITION", "CRITICAL_BREAKOUT"}
         or bool(ctx.get("early_momentum_rocket"))
         or arch_u in {"EARLY_MOMENTUM_ROCKET", "RETO_ROCKET"}
@@ -3059,12 +3058,9 @@ def resolve_dynamic_confidence_sizing(
         fb_would_block = bool(
             decision.get("compounding_feedback_observational_would_block", raw_quarantined)
         )
-        if env_u == "PAPER":
-            fb_allowed = True
-            if fb_mult <= _DEC_ZERO:
-                fb_mult = _DEC_ONE
-        else:
-            fb_allowed = not raw_quarantined
+        # Record-only quarantine never gates PAPER; an explicit multiplier <= 0 still holds
+        # fail-closed below (FEEDBACK_NOTIONAL_ZERO), never rewritten to 1.
+        fb_allowed = True if env_u == "PAPER" else not raw_quarantined
         fb_reasons = list(decision.get("compounding_feedback_reasons") or ())
 
     conf_tier = str(decision.get("confidence_tier") or "DISARMED_FALSE_ALARM").strip().upper()
