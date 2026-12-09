@@ -83,11 +83,14 @@ __all__ = [
     "IBKR_PAPER_ACCOUNT",
     "IBKR_PAPER_MAX_RPM",
     "INVERSE_HEDGE_SYMBOLS",
+    "LANE_AGGRESSIVENESS_PROFILES",
     "LIVE_LINEAGE_ENTRIES_ENABLED",
     "MAX_RTH_ENTRY_COLLAR_PCT",
     "MICRO_LIVE_MAX_QTY",
     "MICRO_LIVE_ORIGIN_PREFIX",
     "PAPER_ALPACA_ENDPOINT",
+    "PAPER_AUTO_BUY_MODES",
+    "PROSPECTIVE_PAPER_UNFITTED_PRIOR",
     "RTH_ENTRY_COLLAR_PCT",
     "SESSIONS_24X5",
     "SINGLE_STOCK_INVERSE_ETF_MAP",
@@ -106,6 +109,8 @@ __all__ = [
     "EntryAuthority",
     "ExtendedHoursStopSupervision",
     "IbkrPaperAdapter",
+    "LaneAggressivenessProfile",
+    "PaperAutoBuyMode",
     "PaperFarmCoordinator",
     "PaperLaneEntryPlan",
     "ProtectiveStopMode",
@@ -115,6 +120,7 @@ __all__ = [
     "build_alpaca_live_clients",
     "build_alpaca_rth_trailing_stop_request",
     "build_conviction_signal_from_mover_row",
+    "build_deterministic_paper_client_order_id",
     "build_grand_ranking_auto_leverage_fields",
     "build_live_venue_coordinator",
     "build_opportunity_from_mover_row",
@@ -122,6 +128,7 @@ __all__ = [
     "classify_symbol_liquidity_quality",
     "compute_dynamic_lossless_profit_stop",
     "compute_fast_reverse_trigger",
+    "compute_potential_priority_score",
     "compute_short_borrow_accrual",
     "compute_symbol_min_trailing_pct",
     "compute_tca_record",
@@ -137,14 +144,18 @@ __all__ = [
     "is_causal_neutral_admission",
     "is_confidence_scaled_live_origin",
     "is_early_stage_explosive_runner",
+    "is_in_est_exclusion_window",
     "is_large_cap_opening_spike",
     "is_live_auto_leverage_high_confidence_enabled",
     "is_live_dynamic_confidence_sizing_enabled",
     "is_live_micro_1share_enabled",
+    "is_paper_24x5_exempt_exclusion_enabled",
     "is_prewall_paper_only_signal",
+    "is_session_entry_blocked_by_exclusion_window",
     "resolve_dynamic_confidence_sizing",
     "resolve_effective_rpm_governor",
     "resolve_live_confidence_bounds",
+    "resolve_paper_auto_buy_mode",
     "is_micro_live_origin",
     "join_fills_with_quotes_asof",
     "load_adverse_selection_tca_map",
@@ -194,6 +205,142 @@ _DEFAULT_LIVE_MAX_NOTIONAL_PCT = Decimal("0.20")
 _DEFAULT_LIVE_RISK_PER_TRADE_PCT = Decimal("0.0050")
 _DEFAULT_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT = Decimal("0.60")
 _NON_PAPER_REFUSAL = "Refused non-paper execution; paper_only=True required."
+PROSPECTIVE_PAPER_UNFITTED_PRIOR = "PROSPECTIVE_PAPER_UNFITTED_PRIOR"
+# Synthetic unit-test clocks (e.g. now_s=5 -> 1969-12-31 19:00 EST) must not trip
+# real-calendar 18:00-20:30 EST session exclusion checks.
+_MIN_EXCLUSION_EPOCH_SECS = 1_577_836_800.0  # 2020-01-01T00:00:00Z
+
+PaperAutoBuyMode = Literal[
+    "PAPER_MODE1_EARLY_MOMENTUM",
+    "PAPER_MODE2_META_TREND_LEADER",
+    "PAPER_MODE3_MTF_EXTREME_EARLY",
+    "PAPER_MODE4_CONSEC_CONCESSION_VOL_BUYIN",
+]
+LaneAggressivenessProfile = Literal[
+    "PA1_AGGRESSIVE_EARLY_IGNITION",
+    "PA2_BALANCED_META_TREND_LEVERAGE",
+    "PA3_SURGICAL_CONCESSION_ABSORPTION",
+    "IBKR_OVERFLOW_NATIVE_V2",
+]
+PAPER_AUTO_BUY_MODES: tuple[PaperAutoBuyMode, ...] = (
+    "PAPER_MODE1_EARLY_MOMENTUM",
+    "PAPER_MODE2_META_TREND_LEADER",
+    "PAPER_MODE3_MTF_EXTREME_EARLY",
+    "PAPER_MODE4_CONSEC_CONCESSION_VOL_BUYIN",
+)
+LANE_AGGRESSIVENESS_PROFILES: dict[str, LaneAggressivenessProfile] = {
+    "ALPACA_PA1": "PA1_AGGRESSIVE_EARLY_IGNITION",
+    "ALPACA_PA2": "PA2_BALANCED_META_TREND_LEVERAGE",
+    "ALPACA_PA3": "PA3_SURGICAL_CONCESSION_ABSORPTION",
+    IBKR_PAPER_ACCOUNT: "IBKR_OVERFLOW_NATIVE_V2",
+}
+_PAPER_FEEDBACK_ONLY_DISARM_REASONS: frozenset[str] = frozenset(
+    {
+        "COMPOUNDING_BLEED_QUARANTINE",
+        "FEEDBACK_NOTIONAL_ZERO",
+        "POLICY_CORRUPT_FAIL_CLOSED",
+    }
+)
+_HARD_STRUCTURAL_DISARM_REASONS: frozenset[str] = frozenset(
+    {
+        "NEGATIVE_PREWALL_EDGE",
+        "DILUTION_RISK",
+        "RULE612_BOUNDARY_CROSSED",
+        "LOW_FUNDAMENTAL_QUALITY",
+        "MICRO_CAP_BELOW_250M",
+        "MTF_GREEN_TAPE_COUNTERTREND",
+        "ADVERSE_SELECTION_NO_TRIGGER",
+        "WIDE_SPREAD",
+    }
+)
+
+
+def is_paper_24x5_exempt_exclusion_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True only when PAPER exemption from 18:00-20:30 EST exclusion is opted in."""
+    source = os.environ if env is None else env
+    return str(source.get("TIER0_PAPER_24X5_EXEMPT_EXCLUSION", "")).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def is_in_est_exclusion_window(now_utc: datetime) -> bool:
+    """Return True iff ``now_utc`` falls inside the 18:00-20:30 America/New_York window."""
+    if now_utc.tzinfo is None:
+        raise ValueError("now_utc must be timezone-aware")
+    local_dt = now_utc.astimezone(_NY_TZ)
+    minutes_et = local_dt.hour * 60 + local_dt.minute
+    return (18 * 60) <= minutes_et < (20 * 60 + 30)
+
+
+def is_session_entry_blocked_by_exclusion_window(
+    now_utc: datetime | None,
+    *,
+    environment: Literal["PAPER", "LIVE", "SIM"] = "PAPER",
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Preserve 18:00-20:30 EST exclusion; PAPER opt-in via TIER0_PAPER_24X5_EXEMPT_EXCLUSION.
+
+    LIVE entries are ALWAYS blocked inside 18:00-20:30 EST regardless of env flags.
+    PAPER entries default to blocked until ``TIER0_PAPER_24X5_EXEMPT_EXCLUSION=true``.
+    """
+    if now_utc is None or not is_in_est_exclusion_window(now_utc):
+        return False
+    if str(environment).strip().upper() == "LIVE":
+        return True
+    return not is_paper_24x5_exempt_exclusion_enabled(env)
+
+
+def build_deterministic_paper_client_order_id(
+    symbol: str,
+    trigger_iv: str,
+    mtf_bar_close_utc: str,
+    side: str,
+) -> str:
+    """Build deterministic pre-submit PAPER ownership ID (``noesis-pmtf-<24-hex>``)."""
+    sym = str(symbol or "").strip().upper()
+    iv = str(trigger_iv or "1m").strip()
+    bar_ts = str(mtf_bar_close_utc or "").strip()
+    side_u = str(side or "").strip().upper()
+    if not sym or not bar_ts or not side_u:
+        raise ValueError(
+            "Deterministic paper client_order_id requires non-empty symbol, "
+            "mtf_bar_close_utc, and side"
+        )
+    digest = hashlib.sha256(f"{sym}:{iv}:{bar_ts}:{side_u}".encode()).hexdigest()[:24]
+    return f"noesis-pmtf-{digest}"
+
+
+def _resolve_feedback_env(
+    *,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
+    lane_account: str | None = None,
+    meta: Mapping[str, Any] | None = None,
+) -> Literal["PAPER", "LIVE", "SIM"]:
+    """Resolve feedback-gate environment: PAPER/SIM record-only, LIVE strictly fail-closed."""
+    if environment is not None:
+        env_u = str(environment).strip().upper()
+        if env_u == "LIVE":
+            return "LIVE"
+        if env_u == "SIM":
+            return "SIM"
+        return "PAPER"
+    if isinstance(meta, Mapping):
+        meta_env = str(meta.get("environment") or "").strip().upper()
+        if meta_env == "LIVE":
+            return "LIVE"
+        if meta_env == "SIM":
+            return "SIM"
+        if meta_env == "PAPER":
+            return "PAPER"
+        if meta.get("live_execution_enabled") is True or meta.get("paper_only") is False:
+            return "LIVE"
+    acct_u = str(lane_account or "").strip().upper()
+    if acct_u in ALPACA_LIVE_LANE_PROFILES or acct_u.startswith("ALPACA_LIVE"):
+        return "LIVE"
+    return "PAPER"
 
 
 def is_live_auto_leverage_high_confidence_enabled(
@@ -530,6 +677,7 @@ TcaSide = Literal["BUY", "SELL"]
 ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
     "ALPACA_PA1": {
         "lane_id": "L1_ORB_BURST",
+        "aggressiveness_profile": "PA1_AGGRESSIVE_EARLY_IGNITION",
         "handbook_variant": "AGGRESSIVE_ORB_BURST_AUTO_LEVERAGE",
         "risk_per_trade_pct": Decimal("0.0090"),
         "max_notional_pct": Decimal("0.75"),
@@ -546,6 +694,7 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
     },
     "ALPACA_PA2": {
         "lane_id": "L2_STRUCTURAL_TREND",
+        "aggressiveness_profile": "PA2_BALANCED_META_TREND_LEVERAGE",
         "handbook_variant": "STRUCTURAL_AVWAP_CATALYST_RUNNER",
         "risk_per_trade_pct": Decimal("0.0050"),
         "max_notional_pct": Decimal("0.35"),
@@ -562,6 +711,7 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
     },
     "ALPACA_PA3": {
         "lane_id": "L3_AVWAP_TIGHT_LOCK",
+        "aggressiveness_profile": "PA3_SURGICAL_CONCESSION_ABSORPTION",
         "handbook_variant": "TIGHT_LOSSLESS_CLIMAX_REVERSE_HEDGE",
         "risk_per_trade_pct": Decimal("0.0040"),
         "max_notional_pct": Decimal("0.25"),
@@ -1296,6 +1446,23 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ADD COLUMN IF NOT EXISTS adverse_cut_excursion_bps DECIMAL(18,6)",
     "ALTER TABLE paper_entry_decisions "
     "ADD COLUMN IF NOT EXISTS adverse_cut_elapsed_secs DECIMAL(18,6)",
+    # Item 785 Wave 2B: pre-submit deterministic ownership & prospective PAPER provenance.
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS auto_buy_mode VARCHAR",
+    "ALTER TABLE paper_entry_decisions "
+    "ADD COLUMN IF NOT EXISTS lane_aggressiveness_profile VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS mode4_subpattern VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS buy_vol_source VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS consec_buyin_bars INTEGER",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS potential_priority_score DOUBLE",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS parameter_provenance VARCHAR",
+    "ALTER TABLE paper_entry_decisions "
+    "ADD COLUMN IF NOT EXISTS observational_postwall_paper BOOLEAN DEFAULT true",
+    "ALTER TABLE paper_entry_decisions "
+    "ADD COLUMN IF NOT EXISTS excluded_from_fit BOOLEAN DEFAULT true",
+    "ALTER TABLE paper_entry_decisions "
+    "ADD COLUMN IF NOT EXISTS compounding_feedback_status VARCHAR",
+    "ALTER TABLE paper_entry_decisions "
+    "ADD COLUMN IF NOT EXISTS compounding_feedback_observational_would_block BOOLEAN DEFAULT false",
 )
 
 
@@ -1918,6 +2085,7 @@ def classify_symbol_liquidity_quality(
     *,
     manifest_dir: Path | None = None,
     lane_account: str | None = None,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
 ) -> dict[str, Any]:
     """Classify liquidity & fundamental quality into TIER_1/2/3 using exact Decimal bounds."""
     row: Mapping[str, Any] = meta or {}
@@ -2019,14 +2187,20 @@ def classify_symbol_liquidity_quality(
     raw_policy = row.get("compounding_feedback_policy")
     policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
     eff_lane = lane_account or (str(row.get("lane_account") or "").strip() or None)
+    eff_env = _resolve_feedback_env(environment=environment, lane_account=eff_lane, meta=row)
     quarantined = False
+    fb_status_qual = "NEUTRAL"
+    fb_would_block_qual = False
     if manifest_dir is not None or policy_override is not None:
         gate = evaluate_symbol_feedback_gate(
             manifest_dir,
             sym,
             lane_account=eff_lane,
             policy_override=policy_override,
+            environment=eff_env,
         )
+        fb_status_qual = str(gate.get("status") or "NEUTRAL")
+        fb_would_block_qual = bool(gate.get("would_block", False))
         if gate.get("allowed") is not True:
             quarantined = True
             reasons.append("COMPOUNDING_BLEED_QUARANTINE")
@@ -2101,6 +2275,8 @@ def classify_symbol_liquidity_quality(
         "dilution_risk_flag": fund_dilution,
         "rule612_boundary_crossed": r612_crossed,
         "max_leverage_cap": max_leverage_cap,
+        "compounding_feedback_status": fb_status_qual,
+        "compounding_feedback_observational_would_block": fb_would_block_qual,
         "reasons": reasons,
     }
 
@@ -2110,7 +2286,7 @@ def _resolve_wave3_mega_trend_context(
     *,
     decisive_decision: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Resolve Wave-3 5/5 MTF mega-trend, early-momentum-rocket, and cadence policy."""
+    """Resolve Wave-3 4/5 & 5/5 MTF mega-trend, early-momentum-rocket, and cadence policy."""
     row: Mapping[str, Any] = meta or {}
     raw_memberships = row.get("list_memberships")
     memberships = (
@@ -2120,7 +2296,26 @@ def _resolve_wave3_mega_trend_context(
     )
     raw_mega = row.get("mtf_mega_trend")
     mega_map = raw_mega if isinstance(raw_mega, Mapping) else {}
-    aligned_cnt = _opt_dec(mega_map.get("aligned_intervals_count"))
+    raw_mtf = row.get("mtf_summary")
+    mtf_map = raw_mtf if isinstance(raw_mtf, Mapping) else {}
+    aligned_cnt = _opt_dec(
+        mega_map.get("aligned_intervals_count")
+        if mega_map.get("aligned_intervals_count") is not None
+        else (
+            row.get("mtf_aligned_count")
+            if row.get("mtf_aligned_count") is not None
+            else mtf_map.get("mtf_aligned_count")
+        )
+    )
+    subst_cnt = _opt_dec(
+        mega_map.get("substantiated_count")
+        if mega_map.get("substantiated_count") is not None
+        else (
+            row.get("substantiated_count")
+            if row.get("substantiated_count") is not None
+            else mtf_map.get("substantiated_count")
+        )
+    )
     mega_tier_u = str(mega_map.get("mega_trend_tier") or "").strip().upper()
     mtf_5_of_5 = bool(
         (
@@ -2130,7 +2325,43 @@ def _resolve_wave3_mega_trend_context(
                 or mega_tier_u == "UNANIMOUS_5_OF_5_MEGA_TREND"
             )
         )
+        or (
+            mega_map.get("unanimous_five_of_five") is True
+            and (subst_cnt is None or subst_cnt >= Decimal("5"))
+        )
         or "MEGA_TREND_MTF_UNANIMOUS" in memberships
+    )
+    raw_side = str(row.get("side") or "LONG").strip().upper()
+    eff_side: rk.Side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
+    raw_iv = row.get("intervals")
+    raw_votes = mtf_map.get("per_interval_votes")
+    iv_map: Mapping[str, Any] = (
+        raw_iv
+        if isinstance(raw_iv, Mapping)
+        else (raw_votes if isinstance(raw_votes, Mapping) else {})
+    )
+    daily_vote = iv_map.get("1D") if isinstance(iv_map, Mapping) else None
+    if daily_vote is None:
+        daily_vote = row.get("mtf_1d")
+    daily_aligned = bool(
+        mega_map.get("daily_aligned") is True
+        or row.get("daily_aligned") is True
+        or (daily_vote is not None and _interval_direction_matches(daily_vote, eff_side))
+    )
+    subst_ok_4 = subst_cnt is None or subst_cnt >= Decimal("4")
+    mtf_strong_4_of_5 = bool(
+        not mtf_5_of_5
+        and subst_ok_4
+        and (
+            mega_map.get("four_of_five_actionable") is True
+            or row.get("four_of_five_actionable") is True
+            or mega_tier_u == "STRONG_4_OF_5_MEGA_TREND"
+            or (
+                aligned_cnt is not None
+                and aligned_cnt >= Decimal("4")
+                and (daily_aligned or mega_map.get("aligned") is True)
+            )
+        )
     )
     arch_u = str(row.get("archetype") or row.get("setup_archetype") or "").strip().upper()
     early_rocket = bool(
@@ -2138,7 +2369,7 @@ def _resolve_wave3_mega_trend_context(
         or "LANDSCAPE_EXTREME_MOVERS" in memberships
         or arch_u in {"EARLY_MOMENTUM_ROCKET", "RETO_ROCKET"}
     )
-    qual = classify_symbol_liquidity_quality(row)
+    qual = classify_symbol_liquidity_quality(row, environment="PAPER")
     dec_qual = (
         str(decisive_decision.get("symbol_quality_tier") or "").strip().upper()
         if isinstance(decisive_decision, Mapping)
@@ -2155,19 +2386,201 @@ def _resolve_wave3_mega_trend_context(
         ratchet_cadence = plan_cadence
     elif early_rocket:
         ratchet_cadence = Decimal("0.60")
-    elif mtf_5_of_5 and eff_qual_tier in (_QUALITY_TIER_1, _QUALITY_TIER_2):
+    elif (mtf_5_of_5 or mtf_strong_4_of_5) and eff_qual_tier in (_QUALITY_TIER_1, _QUALITY_TIER_2):
         ratchet_cadence = Decimal("0.75")
     else:
         ratchet_cadence = None
 
     return {
         "mtf_mega_trend_5_of_5": mtf_5_of_5,
+        "mtf_strong_4_of_5": mtf_strong_4_of_5,
+        "mtf_alignment_count": int(aligned_cnt) if aligned_cnt is not None else None,
+        "substantiated_count": int(subst_cnt) if subst_cnt is not None else None,
+        "daily_aligned": daily_aligned,
         "early_momentum_rocket": early_rocket,
         "symbol_quality_tier": eff_qual_tier,
         "thin_prior_adv20": bool(qual.get("thin_prior_adv20")),
         "ratchet_cadence_secs": ratchet_cadence,
         "list_memberships": sorted(memberships),
     }
+
+
+def resolve_paper_auto_buy_mode(
+    row: Mapping[str, Any] | None,
+    *,
+    archetype: str = "",
+    origin: str = "",
+    side: rk.Side = "LONG",
+    wave3_ctx: Mapping[str, Any] | None = None,
+) -> tuple[PaperAutoBuyMode, str | None]:
+    """Resolve canonical Item 785 PAPER auto-buy mode and optional Mode-4 subpattern."""
+    meta: Mapping[str, Any] = row or {}
+    ctx = wave3_ctx if wave3_ctx is not None else _resolve_wave3_mega_trend_context(meta)
+    explicit_sub = str(meta.get("mode4_subpattern") or "").strip().upper() or None
+    if explicit_sub not in {"CONSEC_BUYIN_WAVE", "CONCESSION_ABSORPTION_BUYIN"}:
+        explicit_sub = None
+    explicit_mode = str(meta.get("auto_buy_mode") or "").strip().upper()
+    if explicit_mode == "PAPER_MODE1_EARLY_MOMENTUM":
+        return "PAPER_MODE1_EARLY_MOMENTUM", None
+    if explicit_mode == "PAPER_MODE2_META_TREND_LEADER":
+        if str(ctx.get("symbol_quality_tier") or "").strip().upper() == _QUALITY_TIER_3:
+            return "PAPER_MODE1_EARLY_MOMENTUM", None
+        return "PAPER_MODE2_META_TREND_LEADER", None
+    if explicit_mode == "PAPER_MODE3_MTF_EXTREME_EARLY":
+        return "PAPER_MODE3_MTF_EXTREME_EARLY", None
+    if explicit_mode == "PAPER_MODE4_CONSEC_CONCESSION_VOL_BUYIN":
+        sub = explicit_sub or (
+            "CONCESSION_ABSORPTION_BUYIN"
+            if (
+                meta.get("concession_absorption_buyin") is True
+                or meta.get("concession_reclaim") is True
+            )
+            else "CONSEC_BUYIN_WAVE"
+        )
+        return "PAPER_MODE4_CONSEC_CONCESSION_VOL_BUYIN", sub
+
+    consec_bars_dec = _opt_dec(meta.get("consec_buyin_bars"))
+    if explicit_sub is not None:
+        return "PAPER_MODE4_CONSEC_CONCESSION_VOL_BUYIN", explicit_sub
+    if meta.get("concession_absorption_buyin") is True or meta.get("concession_reclaim") is True:
+        return "PAPER_MODE4_CONSEC_CONCESSION_VOL_BUYIN", "CONCESSION_ABSORPTION_BUYIN"
+    if meta.get("consec_buyin_wave") is True or (
+        consec_bars_dec is not None and consec_bars_dec >= Decimal("2")
+    ):
+        return "PAPER_MODE4_CONSEC_CONCESSION_VOL_BUYIN", "CONSEC_BUYIN_WAVE"
+
+    arch_raw = archetype or meta.get("archetype") or meta.get("setup_archetype") or ""
+    arch_u = str(arch_raw).strip().upper()
+    bp_stage = str(meta.get("breaking_point_stage") or "").strip().upper()
+    if (
+        meta.get("mode3_mtf_extreme_early") is True
+        or meta.get("early_second_signal") is not None
+        or bp_stage in {"EARLY_IGNITION", "CRITICAL_BREAKOUT"}
+        or bool(ctx.get("early_momentum_rocket"))
+        or arch_u in {"EARLY_MOMENTUM_ROCKET", "RETO_ROCKET"}
+    ):
+        return "PAPER_MODE3_MTF_EXTREME_EARLY", None
+
+    qual_u = str(ctx.get("symbol_quality_tier") or "").strip().upper()
+    memberships = set(ctx.get("list_memberships") or ())
+    if qual_u in (_QUALITY_TIER_1, _QUALITY_TIER_2) and (
+        bool(ctx.get("mtf_mega_trend_5_of_5"))
+        or bool(ctx.get("mtf_strong_4_of_5"))
+        or "LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS" in memberships
+        or "MEGA_TREND_MTF_UNANIMOUS" in memberships
+        or arch_u.startswith(("VCP", "PEAD"))
+        or arch_u in {"STAGE2_VOL_MARGIN", "LONG_TERM_CONVICTION_LEADER", "SWING_CONVICTION"}
+    ):
+        return "PAPER_MODE2_META_TREND_LEADER", None
+
+    _ = (origin, side)
+    return "PAPER_MODE1_EARLY_MOMENTUM", None
+
+
+def compute_potential_priority_score(row: Mapping[str, Any]) -> float:
+    """Compute causal 0..100 priority score (zero xs_pct_rank_*, zero TradingView inputs)."""
+    explicit = _opt_dec(row.get("potential_priority_score"))
+    if explicit is not None and _DEC_ZERO <= explicit <= Decimal("100"):
+        return round(float(explicit), 4)
+
+    score = 0.0
+    # 1. Ignition & velocity (0..25)
+    rvol = _opt_dec(
+        row.get("tod_rvol")
+        if row.get("tod_rvol") is not None
+        else (
+            row.get("rvol_normalized")
+            if row.get("rvol_normalized") is not None
+            else row.get("rvol")
+        )
+    )
+    chg = _opt_dec(
+        row.get("daily_change_pct")
+        if row.get("daily_change_pct") is not None
+        else row.get("session_move_pct")
+    )
+    ign_pts = 0.0
+    if rvol is not None:
+        if rvol >= Decimal("5.0"):
+            ign_pts += 12.0
+        elif rvol >= Decimal("2.5"):
+            ign_pts += 8.0
+        elif rvol >= Decimal("1.5"):
+            ign_pts += 5.0
+    if chg is not None:
+        abs_chg = abs(chg)
+        if Decimal("1.0") <= abs_chg <= Decimal("25.0"):
+            ign_pts += min(8.0, float(abs_chg) * 0.8)
+    if (
+        row.get("early_ignition_detected") is True
+        or row.get("first_hint_uv_ignition") is True
+        or row.get("early_momentum_rocket") is True
+    ):
+        ign_pts += 5.0
+    score += min(25.0, ign_pts)
+
+    # 2. Mode 4 buy-in volume intensity (0..20)
+    vol_pts = 0.0
+    consec_bars = _opt_dec(row.get("consec_buyin_bars"))
+    buy_share = _opt_dec(row.get("buy_vol_share"))
+    bvr = _opt_dec(row.get("bar_vol_ratio"))
+    vbr = _opt_dec(row.get("vol_buildup_ratio"))
+    if consec_bars is not None and consec_bars >= Decimal("2"):
+        vol_pts += min(10.0, float(consec_bars) * 3.0)
+    if buy_share is not None and buy_share >= Decimal("0.58"):
+        vol_pts += 5.0
+    if row.get("mode4_subpattern") in ("CONSEC_BUYIN_WAVE", "CONCESSION_ABSORPTION_BUYIN"):
+        vol_pts += 5.0
+    if bvr is not None and bvr >= Decimal("2.0"):
+        vol_pts += 4.0
+    if vbr is not None and vbr >= Decimal("1.5"):
+        vol_pts += 3.0
+    score += min(20.0, vol_pts)
+
+    # 3. MTF alignment (0..25)
+    ctx = _resolve_wave3_mega_trend_context(row)
+    aligned_n = ctx.get("mtf_alignment_count")
+    if ctx.get("mtf_mega_trend_5_of_5"):
+        score += 25.0
+    elif ctx.get("mtf_strong_4_of_5") or (aligned_n is not None and aligned_n >= 4):
+        score += 20.0
+    elif aligned_n is not None and aligned_n >= 3:
+        score += 12.0
+    elif aligned_n is not None and aligned_n >= 2:
+        score += 6.0
+
+    # 4. Quality tier (0..15)
+    qual_u = str(ctx.get("symbol_quality_tier") or "").strip().upper()
+    if qual_u == _QUALITY_TIER_1:
+        score += 15.0
+    elif qual_u == _QUALITY_TIER_2:
+        score += 10.0
+    else:
+        score += 4.0
+
+    # 5. Microstructure spread/NBBO (0..10)
+    spread = _opt_dec(row.get("spread_bps"))
+    if spread is not None:
+        if spread <= Decimal("5"):
+            score += 10.0
+        elif spread <= Decimal("10"):
+            score += 8.0
+        elif spread <= Decimal("18"):
+            score += 5.0
+        elif spread <= Decimal("35"):
+            score += 2.0
+
+    # 6. Anti-climax / fresh-fire hygiene (0..5)
+    fire_n = _opt_dec(row.get("same_session_fire_number"))
+    h128_band = str(row.get("h128_advisory_band") or "").strip().upper()
+    climax_chase = h128_band == "CLIMAX_CHASE_EXHAUSTION"
+    if not climax_chase:
+        if fire_n is None or fire_n <= _DEC_ZERO:
+            score += 5.0
+        elif fire_n == _DEC_ONE:
+            score += 2.0
+
+    return round(max(0.0, min(100.0, score)), 4)
 
 
 def _interval_direction_matches(val: Any, side: rk.Side) -> bool:
@@ -2194,6 +2607,7 @@ def evaluate_mtf_decisive_entry(
     side: rk.Side | None = None,
     manifest_dir: Path | None = None,
     lane_account: str | None = None,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
 ) -> dict[str, Any]:
     """Score 1m/5m/15m/1h/1D decisive-moment quality (0..100) and disarm weak false alarms."""
     row: Mapping[str, Any] = meta or {}
@@ -2201,31 +2615,51 @@ def evaluate_mtf_decisive_entry(
     raw_policy = row.get("compounding_feedback_policy")
     policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
     eff_lane = lane_account or (str(row.get("lane_account") or "").strip() or None)
+    eff_env = _resolve_feedback_env(environment=environment, lane_account=eff_lane, meta=row)
     fb_gate = evaluate_symbol_feedback_gate(
         manifest_dir,
         sym,
         lane_account=eff_lane,
         policy_override=policy_override,
+        environment=eff_env,
     )
     fb_blocked = bool(fb_gate.get("allowed") is not True)
+    fb_would_block = bool(fb_gate.get("would_block", False))
     fb_meta: dict[str, Any] = {
         "symbol": sym,
         "compounding_feedback_status": str(fb_gate["status"]),
+        "compounding_feedback_observational_would_block": fb_would_block,
         "compounding_notional_multiplier": fb_gate["notional_multiplier"],
         "compounding_auto_leverage_allowed": bool(fb_gate["auto_leverage_allowed"]),
         "compounding_feedback_reasons": list(fb_gate.get("reasons") or ()),
     }
     raw_side = str(side or row.get("side") or "BUY").strip().upper()
     eff_side: rk.Side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
-    qual = classify_symbol_liquidity_quality(row, manifest_dir=manifest_dir, lane_account=eff_lane)
+    qual = classify_symbol_liquidity_quality(
+        row,
+        manifest_dir=manifest_dir,
+        lane_account=eff_lane,
+        environment=eff_env,
+    )
     quality_tier = str(qual["symbol_quality_tier"])
 
     raw_upstream_disarm = row.get("disarm_reasons")
-    upstream_disarm = [
+    upstream_disarm_all = [
         str(r).strip().upper()
         for r in (raw_upstream_disarm if isinstance(raw_upstream_disarm, (list, tuple)) else ())
         if str(r).strip()
     ]
+    if eff_env in {"PAPER", "SIM"}:
+        if any(r in _PAPER_FEEDBACK_ONLY_DISARM_REASONS for r in upstream_disarm_all):
+            fb_would_block = True
+            fb_meta["compounding_feedback_observational_would_block"] = True
+        upstream_disarm = [
+            r for r in upstream_disarm_all if r not in _PAPER_FEEDBACK_ONLY_DISARM_REASONS
+        ]
+        had_only_feedback_upstream_disarm = bool(upstream_disarm_all) and not upstream_disarm
+    else:
+        upstream_disarm = upstream_disarm_all
+        had_only_feedback_upstream_disarm = False
     if fb_blocked and "COMPOUNDING_BLEED_QUARANTINE" not in upstream_disarm:
         upstream_disarm.append("COMPOUNDING_BLEED_QUARANTINE")
     upstream_mode = str(row.get("decisive_setup_mode") or "").strip().upper()
@@ -2233,10 +2667,14 @@ def evaluate_mtf_decisive_entry(
     upstream_score = _opt_dec(row.get("decisive_confidence_score"))
     upstream_disarmed = (
         fb_blocked
-        or upstream_mode == "DISARMED_FALSE_ALARM"
-        or upstream_conf_tier == "DISARMED_FALSE_ALARM"
+        or (not had_only_feedback_upstream_disarm and upstream_mode == "DISARMED_FALSE_ALARM")
+        or (not had_only_feedback_upstream_disarm and upstream_conf_tier == "DISARMED_FALSE_ALARM")
         or bool(upstream_disarm)
-        or (upstream_score is not None and upstream_score < Decimal("65"))
+        or (
+            not had_only_feedback_upstream_disarm
+            and upstream_score is not None
+            and upstream_score < Decimal("65")
+        )
     )
 
     rich_keys_present = any(k in row and row[k] is not None for k in _MTF_EXPLICIT_KEYS) or (
@@ -2573,17 +3011,14 @@ def resolve_dynamic_confidence_sizing(
             eff_sym,
             lane_account=eff_lane,
             policy_override=eff_policy,
-            environment=(
-                "PAPER"
-                if (env_u == "PAPER" and _paper_observational_feedback_enabled(env))
-                else "LIVE"
-            ),
+            environment=("PAPER" if env_u == "PAPER" else "LIVE"),
         )
         fb_present = bool(fb_gate.get("policy_present"))
         fb_status = str(fb_gate["status"])
         fb_mult = _to_finite_decimal(fb_gate["notional_multiplier"], "notional_multiplier")
         fb_auto_lev = bool(fb_gate["auto_leverage_allowed"])
         fb_allowed = bool(fb_gate["allowed"])
+        fb_would_block = bool(fb_gate.get("would_block", False))
         fb_reasons = list(fb_gate.get("reasons") or ())
     else:
         fb_present = False
@@ -2595,7 +3030,16 @@ def resolve_dynamic_confidence_sizing(
             else _to_finite_decimal(raw_fb_mult, "notional_multiplier")
         )
         fb_auto_lev = bool(decision.get("compounding_auto_leverage_allowed", True))
-        fb_allowed = fb_status not in ("QUARANTINED", "POLICY_CORRUPT_FAIL_CLOSED")
+        raw_quarantined = fb_status in ("QUARANTINED", "POLICY_CORRUPT_FAIL_CLOSED")
+        fb_would_block = bool(
+            decision.get("compounding_feedback_observational_would_block", raw_quarantined)
+        )
+        if env_u == "PAPER":
+            fb_allowed = True
+            if fb_mult <= _DEC_ZERO:
+                fb_mult = _DEC_ONE
+        else:
+            fb_allowed = not raw_quarantined
         fb_reasons = list(decision.get("compounding_feedback_reasons") or ())
 
     conf_tier = str(decision.get("confidence_tier") or "DISARMED_FALSE_ALARM").strip().upper()
@@ -2622,6 +3066,7 @@ def resolve_dynamic_confidence_sizing(
             "disarm_reasons": disarm_list,
             "auto_leverage_allowed": False,
             "compounding_feedback_status": fb_status,
+            "compounding_feedback_observational_would_block": fb_would_block,
             "compounding_notional_multiplier": fb_mult,
             "compounding_feedback_reasons": fb_reasons,
         }
@@ -2676,6 +3121,7 @@ def resolve_dynamic_confidence_sizing(
             "disarm_reasons": [],
             "auto_leverage_allowed": fb_auto_lev,
             "compounding_feedback_status": fb_status,
+            "compounding_feedback_observational_would_block": fb_would_block,
             "compounding_notional_multiplier": fb_mult,
             "compounding_feedback_reasons": fb_reasons,
         }
@@ -3233,12 +3679,18 @@ def preferred_situation_lane_order(
     ibkr_ready: bool = False,
     early_momentum_rocket: bool = False,
     mtf_mega_trend_5_of_5: bool = False,
+    mtf_strong_4_of_5: bool = False,
     symbol_quality_tier: str | None = None,
+    auto_buy_mode: str | None = None,
+    mode4_subpattern: str | None = None,
+    ibkr_overflow_qualified: bool = False,
 ) -> tuple[str, ...]:
-    """Rank venues by session constraints, explicit setup, then NATR and RVOL."""
+    """Rank venues by session constraints, auto-buy mode, explicit setup, then NATR and RVOL."""
     stage = (conviction_stage or "").strip().upper()
     arch = archetype.strip().upper() or stage
     qual_u = (symbol_quality_tier or "").strip().upper()
+    mode_u = (auto_buy_mode or "").strip().upper()
+    mode4_u = (mode4_subpattern or "").strip().upper()
     inverse = any(
         tag.startswith(("INVERSE_HEDGE_", "CONVICTION_INVERSE_HEDGE"))
         or tag in ("CRASH_INVERSE_HEDGE", "CRASH_HEDGE_INVERSE")
@@ -3253,8 +3705,15 @@ def preferred_situation_lane_order(
         return (IBKR_PAPER_ACCOUNT, *fallback) if ibkr_ready else fallback
     natr = _parse_optional_decimal(natr_pct)
     rvol = _parse_optional_decimal(rvol_normalized)
-    if inverse or arch.startswith("EXHAUSTION"):
+    if inverse or arch.startswith("EXHAUSTION") or "CLIMAX_REVERSE" in arch:
         preferred = "ALPACA_PA3"
+    elif mode4_u == "CONCESSION_ABSORPTION_BUYIN":
+        preferred = "ALPACA_PA3" if (natr is None or natr <= TIGHT_NATR_MAX) else "ALPACA_PA2"
+    elif mode_u == "PAPER_MODE3_MTF_EXTREME_EARLY" or (
+        mode_u == "PAPER_MODE4_CONSEC_CONCESSION_VOL_BUYIN"
+        and mode4_u != "CONCESSION_ABSORPTION_BUYIN"
+    ):
+        preferred = "ALPACA_PA1"
     elif early_rocket := bool(
         early_momentum_rocket or arch in ("EARLY_MOMENTUM_ROCKET", "RETO_ROCKET")
     ):
@@ -3269,7 +3728,11 @@ def preferred_situation_lane_order(
     ):
         preferred = "ALPACA_PA1"
     elif (
-        (mtf_mega_trend_5_of_5 and qual_u in (_QUALITY_TIER_1, _QUALITY_TIER_2))
+        mode_u == "PAPER_MODE2_META_TREND_LEADER"
+        or (
+            (mtf_mega_trend_5_of_5 or mtf_strong_4_of_5)
+            and qual_u in (_QUALITY_TIER_1, _QUALITY_TIER_2)
+        )
         or arch.startswith(("VCP", "PEAD"))
         or arch
         in (
@@ -3281,13 +3744,23 @@ def preferred_situation_lane_order(
         preferred = "ALPACA_PA2"
     elif natr is not None and natr <= TIGHT_NATR_MAX:
         preferred = "ALPACA_PA3"
-    elif (rvol is not None and rvol >= HIGH_RVOL_MIN) or (
-        natr is not None and natr > WIDE_NATR_MIN
+    elif (
+        mode_u == "PAPER_MODE1_EARLY_MOMENTUM"
+        or (rvol is not None and rvol >= HIGH_RVOL_MIN)
+        or (natr is not None and natr > WIDE_NATR_MIN)
     ):
         preferred = "ALPACA_PA1"
     else:
         preferred = "ALPACA_PA2"
-    return _LANE_FALLBACK_ORDER[preferred]
+    order = _LANE_FALLBACK_ORDER[preferred]
+    if (
+        mode_u == "PAPER_MODE3_MTF_EXTREME_EARLY"
+        and sess_u == "RTH"
+        and ibkr_ready
+        and ibkr_overflow_qualified
+    ):
+        return (*order, IBKR_PAPER_ACCOUNT)
+    return order
 
 
 def select_situation_lane(
@@ -3304,7 +3777,11 @@ def select_situation_lane(
     ibkr_ready: bool = False,
     early_momentum_rocket: bool = False,
     mtf_mega_trend_5_of_5: bool = False,
+    mtf_strong_4_of_5: bool = False,
     symbol_quality_tier: str | None = None,
+    auto_buy_mode: str | None = None,
+    mode4_subpattern: str | None = None,
+    ibkr_overflow_qualified: bool = False,
 ) -> AlpacaPaperLane | None:
     """Select an available Alpaca lane; the IBKR adapter is handled by the paper planner."""
     if not lanes:
@@ -3320,7 +3797,11 @@ def select_situation_lane(
         ibkr_ready=ibkr_ready,
         early_momentum_rocket=early_momentum_rocket,
         mtf_mega_trend_5_of_5=mtf_mega_trend_5_of_5,
+        mtf_strong_4_of_5=mtf_strong_4_of_5,
         symbol_quality_tier=symbol_quality_tier,
+        auto_buy_mode=auto_buy_mode,
+        mode4_subpattern=mode4_subpattern,
+        ibkr_overflow_qualified=ibkr_overflow_qualified,
     )
     if (
         fallback_index is not None
@@ -3328,6 +3809,9 @@ def select_situation_lane(
         and not conviction_stage
         and not early_momentum_rocket
         and not mtf_mega_trend_5_of_5
+        and not mtf_strong_4_of_5
+        and not auto_buy_mode
+        and not mode4_subpattern
         and not origin.strip().upper().startswith(("INVERSE_HEDGE_", "CONVICTION_INVERSE_HEDGE"))
         and not (session.upper() == "OVERNIGHT" and side.upper() in ("SHORT", "SELL"))
         and _parse_optional_decimal(natr_pct) is None
@@ -3389,6 +3873,19 @@ class PaperLaneEntryPlan(BaseModel):
     catalyst_leverage_cap: Decimal | None = None
     catalyst_trailing_mult: Decimal | None = None
     catalyst_factor: PrePlannedCatalystFactorV1 | None = None
+    auto_buy_mode: PaperAutoBuyMode | None = None
+    lane_aggressiveness_profile: LaneAggressivenessProfile | None = None
+    mode4_subpattern: str | None = None
+    buy_vol_source: str | None = None
+    consec_buyin_bars: int | None = None
+    potential_priority_score: Decimal | None = None
+    mtf_alignment_count: int | None = None
+    four_of_five_entry_scale: Decimal | None = None
+    compounding_feedback_status: str | None = None
+    compounding_feedback_observational_would_block: bool = False
+    parameter_provenance: str = PROSPECTIVE_PAPER_UNFITTED_PRIOR
+    observational_postwall_paper: bool = True
+    excluded_from_fit: bool = True
     paper_only: Literal[True] = True
     live_execution_enabled: Literal[False] = False
 
@@ -3439,7 +3936,7 @@ def _paper_scanner_rows(
     *,
     rank_path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Join current per-leg quotes to the PIT research rank, never to historical share counts."""
+    """Merge all scanner/ranking pools without 15-entry starvation and sort by priority."""
     scan_time = datetime.fromisoformat(doc["generated_at_utc"])
     if scan_time.tzinfo is None:
         raise ValueError("Scanner generated_at_utc must be timezone-aware")
@@ -3449,33 +3946,235 @@ def _paper_scanner_rows(
     raw_doc_catalysts: Mapping[str, Any] = (
         raw_doc_catalysts_val if isinstance(raw_doc_catalysts_val, Mapping) else {}
     )
+    active_session = str(doc.get("active_session") or "").strip().upper() or None
+
+    grand_rank_raw = doc.get("grand_market_ranking")
+    valid_grand_rank: Mapping[str, Any] | None = None
+    if isinstance(grand_rank_raw, Mapping) and (
+        grand_rank_raw.get("schema_version") == "tier0.grand-market-ranking.v1"
+    ):
+        if (
+            grand_rank_raw.get("paper_only") is not True
+            or grand_rank_raw.get("live_execution_enabled") is not False
+            or grand_rank_raw.get("risk_kernel_sha256") != conviction.RISK_KERNEL_SHA256
+        ):
+            raise PermissionError("Refused non-paper or unverified grand_market_ranking")
+        valid_grand_rank = grand_rank_raw
+
+    enrich_fields: tuple[str, ...] = (
+        "grand_rank",
+        "grand_rank_score",
+        "opportunity_track",
+        "confidence_score",
+        "confidence_tier",
+        "opportunity_quality_score",
+        "symbol_quality_tier",
+        "playback_scarcity",
+        "volume_breakpoint",
+        "reversal_convergence",
+        "auto_leverage_plan",
+        "lossless_protection",
+        "mtf_mega_trend",
+        "mtf_summary",
+        "mtf_aligned_count",
+        "four_of_five_actionable",
+        "substantiated_count",
+        "daily_aligned",
+        "list_memberships",
+        "early_momentum_rocket",
+        "early_ignition_detected",
+        "first_hint_uv_ignition",
+        "lossless_1000rpm_plan",
+        "prior_adv20_shares",
+        "prior_adv20_dollar_vol",
+        "thin_prior_adv20",
+        "potential_priority_score",
+        "auto_buy_mode",
+        "mode4_subpattern",
+        "buy_vol_source",
+        "consec_buyin_bars",
+        "buy_vol_share",
+        "tod_rvol",
+        "rvol_normalized",
+        "bar_vol_ratio",
+        "vol_buildup_ratio",
+        "dollar_vol",
+        "spread_bps",
+        "daily_change_pct",
+        "natr_pct",
+        "trigger_iv",
+        "mtf_bar_close_utc",
+        "bar_close_utc",
+        "side",
+        "session",
+        "historical_context",
+    )
+
     rows: dict[str, dict[str, Any]] = {}
-    for raw_entry in doc["entries"]:
-        row = dict(raw_entry)
-        # Never accept unverified leverage signals directly from raw mover entries.
-        row.pop("conviction_signal", None)
-        row.pop("conviction_leverage_ceiling", None)
+
+    def _validate_and_attach_catalyst(row: dict[str, Any], sym: str) -> None:
         raw_cf = row.pop("catalyst_factor", None)
         if raw_cf is None:
-            raw_cf = raw_doc_catalysts.get(row["symbol"])
+            raw_cf = raw_doc_catalysts.get(sym)
         if raw_cf is not None:
             cf = (
                 raw_cf
                 if isinstance(raw_cf, PrePlannedCatalystFactorV1)
                 else PrePlannedCatalystFactorV1.model_validate(raw_cf)
             )
-            if cf.symbol not in (row["symbol"], "*") or not cf.prewall_enforced:
+            if cf.symbol not in (sym, "*") or not cf.prewall_enforced:
                 raise ValueError(
-                    f"Catalyst factor symbol/prewall mismatch for {row['symbol']!r}: {cf.symbol!r}"
+                    f"Catalyst factor symbol/prewall mismatch for {sym!r}: {cf.symbol!r}"
                 )
             assert_catalyst_pit_safe(
                 known_at_ns=cf.known_at_ns,
                 as_of_ns=scan_time_ns,
                 prewall_enforced=True,
-                context=f"paper_scanner:{row['symbol']}",
+                context=f"paper_scanner:{sym}",
             )
             row["catalyst_factor"] = cf
-        rows[row["symbol"]] = row
+
+    def _ingest_pool(items: Any, *, pool_name: str, is_primary: bool = False) -> None:
+        if not isinstance(items, (list, tuple)):
+            return
+        for raw_entry in items:
+            if not isinstance(raw_entry, Mapping):
+                continue
+            sym = str(raw_entry.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+            existing = rows.get(sym)
+            if existing is None:
+                row = dict(raw_entry)
+                row["symbol"] = sym
+                # Never accept unverified leverage signals directly from raw mover entries.
+                row.pop("conviction_signal", None)
+                row.pop("conviction_leverage_ceiling", None)
+                if not is_primary:
+                    px_val = _opt_dec(
+                        row.get("last_price")
+                        if row.get("last_price") is not None
+                        else (
+                            row.get("price") if row.get("price") is not None else row.get("close")
+                        )
+                    )
+                    if px_val is None or px_val <= _DEC_ZERO:
+                        continue
+                    if row.get("last_price") is None:
+                        row["last_price"] = float(px_val)
+                    if row.get("extreme_mover_eligible") is None:
+                        row["extreme_mover_eligible"] = True
+                    if row.get("session") is None and active_session is not None:
+                        row["session"] = active_session
+                _validate_and_attach_catalyst(row, sym)
+                row["scanner_source_pools"] = [pool_name]
+                rows[sym] = row
+            else:
+                pools = existing.setdefault("scanner_source_pools", [])
+                if pool_name not in pools:
+                    pools.append(pool_name)
+                for field_name in enrich_fields:
+                    if field_name in raw_entry and raw_entry[field_name] is not None:
+                        existing.setdefault(field_name, raw_entry[field_name])
+
+    # 1. Unified multi-pool merge: primary entries + early-ignition + first-hint UV + MTF-50 +
+    #    validated grand_market_ranking leaders (zero 15-entry cap / zero silent drops).
+    _ingest_pool(doc.get("entries") or (), pool_name="entries", is_primary=True)
+    _ingest_pool(doc.get("early_stage_ignition_movers"), pool_name="early_stage_ignition_movers")
+    _ingest_pool(
+        doc.get("first_hint_unusual_volume_movers"),
+        pool_name="first_hint_unusual_volume_movers",
+    )
+    _ingest_pool(doc.get("early_momentum_movers"), pool_name="early_momentum_movers")
+    _ingest_pool(doc.get("fast_snapshot_top_movers"), pool_name="fast_snapshot_top_movers")
+    _ingest_pool(doc.get("mtf_50") or doc.get("mtf_50_candidates"), pool_name="mtf_50")
+
+    if valid_grand_rank is not None:
+        tracks_raw = valid_grand_rank.get("tracks")
+        tracks_m = tracks_raw if isinstance(tracks_raw, Mapping) else {}
+        grand_pools: tuple[tuple[str, Any], ...] = (
+            ("grand_top_candidates", valid_grand_rank.get("top_candidates")),
+            ("grand_mega_trend_mtf_unanimous", tracks_m.get("mega_trend_mtf_unanimous")),
+            ("grand_strong_4_of_5_mega_trend", tracks_m.get("strong_4_of_5_mega_trend")),
+            ("grand_early_ignition", tracks_m.get("early_ignition")),
+            ("grand_consec_concession_buyin", tracks_m.get("consec_concession_buyin")),
+            ("grand_landscape_extreme_movers", valid_grand_rank.get("landscape_extreme_movers")),
+            (
+                "grand_lossless_high_liq_mid_large_caps",
+                valid_grand_rank.get("lossless_high_liq_mid_large_caps"),
+            ),
+            (
+                "grand_mtf_50",
+                valid_grand_rank.get("mtf_50") or valid_grand_rank.get("mtf_50_candidates"),
+            ),
+        )
+        for pool_label, coll in grand_pools:
+            _ingest_pool(coll, pool_name=pool_label)
+
+        # PAPER_NEVER_GATED disarmed_candidates handling: preserve genuine structural disarms
+        # (e.g. NEGATIVE_PREWALL_EDGE, DILUTION_RISK) while never starving PAPER on feedback-only
+        # quarantine or strong live movers disarmed solely by sparse/score artifacts.
+        for dis_item in valid_grand_rank.get("disarmed_candidates") or ():
+            if not isinstance(dis_item, Mapping):
+                continue
+            d_sym = str(dis_item.get("symbol") or "").strip().upper()
+            if d_sym not in rows:
+                continue
+            target_row = rows[d_sym]
+            dis_reasons = {
+                str(r).strip().upper()
+                for r in (
+                    dis_item.get("disarm_reasons")
+                    if isinstance(dis_item.get("disarm_reasons"), (list, tuple))
+                    else ()
+                )
+                if str(r).strip()
+            }
+            if dis_reasons & _PAPER_FEEDBACK_ONLY_DISARM_REASONS or (
+                str(dis_item.get("compounding_feedback_status") or "").strip().upper()
+                == "QUARANTINED"
+            ):
+                target_row["compounding_feedback_observational_would_block"] = True
+            non_feedback_reasons = dis_reasons - _PAPER_FEEDBACK_ONLY_DISARM_REASONS
+            has_hard_structural = bool(non_feedback_reasons & _HARD_STRUCTURAL_DISARM_REASONS)
+            if has_hard_structural:
+                target_row["extreme_mover_eligible"] = False
+                continue
+            if dis_reasons and not non_feedback_reasons:
+                # Feedback-only quarantine on PAPER: strictly observational, never disarm!
+                target_row["paper_disarm_bypass_reasons"] = sorted(dis_reasons)
+                continue
+            # Strong live mover (e.g., RVOL >= 2.0, dvol >= $5M, spread <= 18 bps, |chg| >= 1%)
+            # disarmed solely by transient score/MTF-sparse artifacts stays eligible on PAPER.
+            eff_dvol = _effective_liquidity_dollar_vol(target_row)
+            eff_rvol = _opt_dec(
+                target_row.get("tod_rvol")
+                if target_row.get("tod_rvol") is not None
+                else target_row.get("rvol_normalized", target_row.get("rvol"))
+            )
+            eff_spread = _opt_dec(target_row.get("spread_bps"))
+            eff_chg = _opt_dec(
+                target_row.get("daily_change_pct")
+                if target_row.get("daily_change_pct") is not None
+                else target_row.get("session_move_pct")
+            )
+            strong_live_mover = bool(
+                (eff_dvol is not None and eff_dvol >= Decimal("5000000"))
+                and (eff_rvol is not None and eff_rvol >= Decimal("2.0"))
+                and (eff_spread is None or eff_spread <= Decimal("18"))
+                and (eff_chg is not None and abs(eff_chg) >= Decimal("1.0"))
+            )
+            if strong_live_mover and non_feedback_reasons <= {
+                "SCORE_BELOW_65",
+                "HOLD_SPARSE_EVIDENCE",
+                "MTF_CONFLUENCE_WEAK",
+                "UPSTREAM_SCANNER_DISARMED",
+                "LOW_VOLUME_CONVICTION",
+            }:
+                target_row["paper_disarm_bypass_reasons"] = sorted(dis_reasons)
+            elif non_feedback_reasons or not dis_reasons:
+                target_row["extreme_mover_eligible"] = False
+
     macro = doc["macro_regime"]
     raw_vix_level = _parse_optional_decimal(macro.get("stress_vix_level"))
     vixy_pct = _parse_optional_decimal(macro.get("vix_proxy_daily_pct"))
@@ -3495,6 +4194,7 @@ def _paper_scanner_rows(
             row["stress_vix_level"] = inferred_stress_vix
         if "crash_detected" in macro:
             row["crash_detected"] = macro["crash_detected"]
+
     embedded_rank = doc.get("conviction_universe_rank")
     rank_raw: Any = embedded_rank
     from_separate_file = False
@@ -3582,61 +4282,39 @@ def _paper_scanner_rows(
                     conviction_leverage_ceiling=prior.leverage_factor,
                 )
 
-    grand_rank_raw = doc.get("grand_market_ranking")
-    if isinstance(grand_rank_raw, Mapping) and (
-        grand_rank_raw.get("schema_version") == "tier0.grand-market-ranking.v1"
-    ):
-        if (
-            grand_rank_raw.get("paper_only") is not True
-            or grand_rank_raw.get("live_execution_enabled") is not False
-            or grand_rank_raw.get("risk_kernel_sha256") != conviction.RISK_KERNEL_SHA256
+    def _priority_sort_key(item_pair: tuple[str, dict[str, Any]]) -> tuple[Any, ...]:
+        sym_k, row_k = item_pair
+        prio_score = compute_potential_priority_score(row_k)
+        row_k.setdefault("potential_priority_score", prio_score)
+        ctx_k = _resolve_wave3_mega_trend_context(row_k)
+        if row_k.get("extreme_mover_eligible") is False:
+            mtf_rank = 9
+        elif ctx_k["mtf_mega_trend_5_of_5"]:
+            mtf_rank = 0
+        elif ctx_k["mtf_strong_4_of_5"]:
+            mtf_rank = 1
+        elif (
+            ctx_k["early_momentum_rocket"]
+            or row_k.get("early_ignition_detected") is True
+            or row_k.get("first_hint_uv_ignition") is True
+            or row_k.get("mode4_subpattern") in ("CONSEC_BUYIN_WAVE", "CONCESSION_ABSORPTION_BUYIN")
         ):
-            raise PermissionError("Refused non-paper or unverified grand_market_ranking")
-        for dis_item in grand_rank_raw.get("disarmed_candidates") or ():
-            if isinstance(dis_item, Mapping):
-                d_sym = str(dis_item.get("symbol") or "").strip().upper()
-                if d_sym in rows:
-                    rows[d_sym]["extreme_mover_eligible"] = False
-        tracks_raw = grand_rank_raw.get("tracks")
-        tracks_m = tracks_raw if isinstance(tracks_raw, Mapping) else {}
-        rank_collections = (
-            grand_rank_raw.get("top_candidates") or (),
-            tracks_m.get("mega_trend_mtf_unanimous") or (),
-            grand_rank_raw.get("landscape_extreme_movers") or (),
-            grand_rank_raw.get("lossless_high_liq_mid_large_caps") or (),
+            mtf_rank = 2
+        else:
+            mtf_rank = 3
+        qual_u = str(ctx_k["symbol_quality_tier"]).upper()
+        qual_rank = 0 if qual_u == _QUALITY_TIER_1 else (1 if qual_u == _QUALITY_TIER_2 else 2)
+        spread_d = _opt_dec(row_k.get("spread_bps"))
+        spread_val = float(spread_d) if spread_d is not None else 999.0
+        rvol_d = _opt_dec(
+            row_k.get("tod_rvol")
+            if row_k.get("tod_rvol") is not None
+            else row_k.get("rvol_normalized", row_k.get("rvol"))
         )
-        for coll in rank_collections:
-            for top_item in coll:
-                if not isinstance(top_item, Mapping):
-                    continue
-                t_sym = str(top_item.get("symbol") or "").strip().upper()
-                row = rows.get(t_sym)
-                if row is None:
-                    continue
-                for field_name in (
-                    "grand_rank",
-                    "grand_rank_score",
-                    "opportunity_track",
-                    "confidence_score",
-                    "confidence_tier",
-                    "opportunity_quality_score",
-                    "symbol_quality_tier",
-                    "playback_scarcity",
-                    "volume_breakpoint",
-                    "reversal_convergence",
-                    "auto_leverage_plan",
-                    "lossless_protection",
-                    "mtf_mega_trend",
-                    "list_memberships",
-                    "early_momentum_rocket",
-                    "lossless_1000rpm_plan",
-                    "prior_adv20_shares",
-                    "prior_adv20_dollar_vol",
-                    "thin_prior_adv20",
-                ):
-                    if field_name in top_item and top_item[field_name] is not None:
-                        row.setdefault(field_name, top_item[field_name])
-    return rows
+        rvol_val = float(rvol_d) if rvol_d is not None else 0.0
+        return (mtf_rank, -round(prio_score, 4), qual_rank, spread_val, -rvol_val, sym_k)
+
+    return dict(sorted(rows.items(), key=_priority_sort_key))
 
 
 def build_grand_ranking_auto_leverage_fields(
@@ -4434,6 +5112,15 @@ def resolve_lane_entry_plan(
     now = time.time() if now_s is None else now_s
     if not math.isfinite(now) or now < 0:
         raise ValueError("Paper assignment requires a finite non-negative clock")
+    eff_env = _resolve_feedback_env(environment=environment)
+    if (
+        now_s is not None
+        and now_s >= _MIN_EXCLUSION_EPOCH_SECS
+        and is_session_entry_blocked_by_exclusion_window(
+            datetime.fromtimestamp(now_s, tz=UTC), environment=eff_env
+        )
+    ):
+        return None
     available = {k: v for k, v in lanes.items() if _paper_lane_available(v, now)}
     if session not in (*SESSIONS_24X5, "EARLY"):
         return None
@@ -4622,14 +5309,34 @@ def resolve_lane_entry_plan(
         raw_natr = eff_signal.natr_pct
     natr = _to_finite_decimal(raw_natr if raw_natr is not None else "0.015", "natr_pct")
     selected_lane: AlpacaPaperLane | None = None
-    if use_ibkr and ibkr is not None:
-        ibkr_now = datetime.fromtimestamp(now_s, tz=UTC) if now_s is not None else None
-        ibkr_equity = ibkr.verified_equity(now_utc=ibkr_now)
-        if ibkr_equity is None or ibkr_equity <= 0:
-            return None
-        account, lane_id, venue = IBKR_PAPER_ACCOUNT, "IBKR_SMART_24X5", "IBKR_PAPER_4002"
-        equity, risk_pct, notional = ibkr_equity, Decimal("0.005"), Decimal("0.20")
-    else:
+    combined_row = dict(src_row) | dict(row)
+    auto_buy_mode, mode4_subpattern = resolve_paper_auto_buy_mode(
+        combined_row,
+        archetype=archetype,
+        origin=origin,
+        side=effective_side,
+        wave3_ctx=wave3_ctx,
+    )
+    ibkr_now = datetime.fromtimestamp(now_s, tz=UTC) if now_s is not None else None
+    ibkr_overflow_qualified = bool(
+        ibkr is not None
+        and ibkr.port in (4002, 7497)
+        and _paper_lane_available(ibkr, now)
+        and ibkr.is_overflow_qualified(now_utc=ibkr_now)
+    )
+    # Only pass explicit mode routing hints into select_situation_lane when the row carries
+    # explicit mode/Mode-4/4-of-5 evidence; ordinary calls keep legacy NATR/RVOL/archetype routing.
+    explicit_mode_hint = (
+        auto_buy_mode
+        if (
+            src_row.get("auto_buy_mode") is not None
+            or row.get("auto_buy_mode") is not None
+            or mode4_subpattern is not None
+            or auto_buy_mode in ("PAPER_MODE2_META_TREND_LEADER", "PAPER_MODE3_MTF_EXTREME_EARLY")
+        )
+        else None
+    )
+    if not use_ibkr:
         selected_lane = select_situation_lane(
             available,
             origin=origin,
@@ -4643,8 +5350,27 @@ def resolve_lane_entry_plan(
             fallback_index=fallback_index,
             early_momentum_rocket=bool(wave3_ctx["early_momentum_rocket"]),
             mtf_mega_trend_5_of_5=bool(wave3_ctx["mtf_mega_trend_5_of_5"]),
+            mtf_strong_4_of_5=bool(wave3_ctx["mtf_strong_4_of_5"]),
             symbol_quality_tier=eff_qual_tier,
+            auto_buy_mode=explicit_mode_hint,
+            mode4_subpattern=mode4_subpattern,
+            ibkr_overflow_qualified=ibkr_overflow_qualified,
         )
+        if (
+            selected_lane is None
+            and auto_buy_mode == "PAPER_MODE3_MTF_EXTREME_EARLY"
+            and session == "RTH"
+            and ibkr_overflow_qualified
+            and ibkr is not None
+        ):
+            use_ibkr = True
+    if use_ibkr and ibkr is not None:
+        ibkr_equity = ibkr.verified_equity(now_utc=ibkr_now)
+        if ibkr_equity is None or ibkr_equity <= 0:
+            return None
+        account, lane_id, venue = IBKR_PAPER_ACCOUNT, "IBKR_SMART_24X5", "IBKR_PAPER_4002"
+        equity, risk_pct, notional = ibkr_equity, Decimal("0.005"), Decimal("0.20")
+    else:
         if selected_lane is None:
             return None
         account, lane_id, venue = (
@@ -4690,17 +5416,16 @@ def resolve_lane_entry_plan(
         target,
         lane_account=account,
         policy_override=fb_policy_ovr,
-        environment=(
-            "PAPER"
-            if (
-                str(environment or "").upper() == "PAPER"
-                and _paper_observational_feedback_enabled()
-            )
-            else None
-        ),
+        environment=eff_env,
     )
     if fb_gate.get("allowed") is not True:
         return None
+    fb_status_plan = str(fb_gate.get("status") or "NEUTRAL")
+    fb_would_block_plan = bool(fb_gate.get("would_block", False))
+    if decisive_decision is not None and decisive_decision.get(
+        "compounding_feedback_observational_would_block"
+    ):
+        fb_would_block_plan = True
     fb_auto_lev_ok = bool(fb_gate.get("auto_leverage_allowed", True))
     fb_mult = _to_finite_decimal(
         fb_gate.get("notional_multiplier", _DEC_ONE), "notional_multiplier"
@@ -4749,6 +5474,21 @@ def resolve_lane_entry_plan(
     if is_tier3_capped:
         risk_pct = min(risk_pct, Decimal("0.0040"))
         notional = min(notional, Decimal("0.10"))
+    # Desk Refinement C (H130 Arm A): Mode 2 Tier-1/2 liquid leaders enter at 0.50x base size
+    # with ZERO pyramiding on STRONG_4_OF_5_MEGA_TREND and escalate to 1.00x + house-money on 5/5.
+    four_of_five_scale: Decimal | None = None
+    mode2_four_of_five_cap = bool(
+        auto_buy_mode == "PAPER_MODE2_META_TREND_LEADER"
+        and wave3_ctx["mtf_strong_4_of_5"]
+        and not wave3_ctx["mtf_mega_trend_5_of_5"]
+        and (dec_qual_tier or eff_qual_tier) in (_QUALITY_TIER_1, _QUALITY_TIER_2)
+    )
+    if mode2_four_of_five_cap:
+        four_of_five_scale = Decimal("0.50")
+        notional = (notional * four_of_five_scale).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR)
+        max_margin = min(max_margin, _DEC_ONE)
+    elif auto_buy_mode == "PAPER_MODE2_META_TREND_LEADER" and wave3_ctx["mtf_mega_trend_5_of_5"]:
+        four_of_five_scale = _DEC_ONE
     notional = min(_DEC_ONE, notional * prof.max_notional_scale)
     if not dyn_applied and (fb_gate.get("policy_present") and fb_mult < _DEC_ONE):
         notional = _feedback_notional(notional, fb_mult)
@@ -4840,9 +5580,9 @@ def resolve_lane_entry_plan(
             return None
         if leverage_ceiling is not None and opp_leverage.leverage_factor > leverage_ceiling:
             return None
-        if paper_record_only_trip:
-            # Base 1.0x plan metadata to match the clamped base 1.0x size: no pyramid arming
-            # and no cumulative/permitted leverage above 1.0x while the PAPER breaker is tripped.
+        if paper_record_only_trip or mode2_four_of_five_cap:
+            # Base 1.0x plan metadata (and zero pyramid arming on tripped PAPER K2 or Mode 2 4/5):
+            # no pyramid arming and no cumulative/permitted leverage above 1.0x.
             opp_leverage = opp_leverage.model_copy(
                 update={
                     "arm_house_money_pyramid": False,
@@ -5012,6 +5752,17 @@ def resolve_lane_entry_plan(
         mtf_mega_trend_5_of_5=bool(wave3_ctx["mtf_mega_trend_5_of_5"]),
         lane_id=lane_id,
     )
+    raw_buy_vol_src = (
+        str(row.get("buy_vol_source") or src_row.get("buy_vol_source") or "").strip().upper()
+        or None
+    )
+    raw_consec_bars = _opt_dec(
+        row.get("consec_buyin_bars")
+        if row.get("consec_buyin_bars") is not None
+        else src_row.get("consec_buyin_bars")
+    )
+    prio_score_dec = Decimal(str(compute_potential_priority_score(combined_row)))
+    lane_aggr_profile = LANE_AGGRESSIVENESS_PROFILES.get(account)
     return PaperLaneEntryPlan(
         account=account,
         lane_id=lane_id,
@@ -5044,6 +5795,19 @@ def resolve_lane_entry_plan(
         catalyst_leverage_cap=(eff_cf.auto_leverage_multiplier_cap if eff_cf is not None else None),
         catalyst_trailing_mult=(eff_cf.trailing_tightness_mult if eff_cf is not None else None),
         catalyst_factor=eff_cf,
+        auto_buy_mode=auto_buy_mode,
+        lane_aggressiveness_profile=lane_aggr_profile,
+        mode4_subpattern=mode4_subpattern,
+        buy_vol_source=raw_buy_vol_src,
+        consec_buyin_bars=int(raw_consec_bars) if raw_consec_bars is not None else None,
+        potential_priority_score=prio_score_dec,
+        mtf_alignment_count=wave3_ctx["mtf_alignment_count"],
+        four_of_five_entry_scale=four_of_five_scale,
+        compounding_feedback_status=fb_status_plan,
+        compounding_feedback_observational_would_block=fb_would_block_plan,
+        parameter_provenance=PROSPECTIVE_PAPER_UNFITTED_PRIOR,
+        observational_postwall_paper=True,
+        excluded_from_fit=True,
     )
 
 
@@ -5899,6 +6663,17 @@ class AlpacaPaperLane:
         confidence_risk_pct: Decimal | None = None,
         confidence_notional_pct: Decimal | None = None,
         symbol_quality_tier: str | None = None,
+        trigger_iv: str | None = None,
+        mtf_bar_close_utc: str | None = None,
+        auto_buy_mode: PaperAutoBuyMode | None = None,
+        lane_aggressiveness_profile: LaneAggressivenessProfile | None = None,
+        mode4_subpattern: str | None = None,
+        buy_vol_source: str | None = None,
+        consec_buyin_bars: int | None = None,
+        potential_priority_score: Decimal | float | None = None,
+        parameter_provenance: str | None = None,
+        observational_postwall_paper: bool | None = None,
+        excluded_from_fit: bool | None = None,
     ) -> dict[str, Any] | None:
         """Submit a Rule-612 stop-protected entry if tier, lock, breaker, and RPM allow.
 
@@ -5965,6 +6740,17 @@ class AlpacaPaperLane:
         if alpaca_session == "OVERNIGHT" and (side == "SHORT" or not overnight_tradable):
             return None
         if (
+            now_s is not None
+            and now_s >= _MIN_EXCLUSION_EPOCH_SECS
+            and is_session_entry_blocked_by_exclusion_window(
+                datetime.fromtimestamp(now_s, tz=UTC), environment=self.environment
+            )
+        ):
+            self.counters["exclusion_window_entry_holds"] = (
+                self.counters.get("exclusion_window_entry_holds", 0) + 1
+            )
+            return None
+        if (
             alpaca_session not in ("RTH", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT")
             or not self.daily_breaker_allows_entry()
         ):
@@ -5999,17 +6785,11 @@ class AlpacaPaperLane:
             self.manifest_dir,
             sym,
             lane_account=self.account,
-            environment=(
-                "PAPER"
-                if (self.environment == "PAPER" and _paper_observational_feedback_enabled())
-                else "LIVE"
-            ),
+            environment=("PAPER" if self.environment == "PAPER" else "LIVE"),
         )
-        if (
-            fb_gate.get("would_block")
-            and fb_gate.get("observational_only")
-            and self.environment == "PAPER"
-        ):
+        fb_status_str = str(fb_gate.get("status") or "NEUTRAL")
+        fb_would_block = bool(fb_gate.get("would_block", False))
+        if fb_would_block and fb_gate.get("observational_only") and self.environment == "PAPER":
             self.counters["compounding_bleed_quarantine_observations"] = (
                 self.counters.get("compounding_bleed_quarantine_observations", 0) + 1
             )
@@ -6195,7 +6975,22 @@ class AlpacaPaperLane:
             "time_in_force": TimeInForce.DAY if is_ext else TimeInForce.GTC,
             "extended_hours": is_ext,
         }
-        client_order_id = client_order_id or f"noesis-{uuid4().hex}"
+        if client_order_id:
+            resolved_cid = client_order_id
+        elif (
+            self.environment == "PAPER"
+            and mtf_bar_close_utc is not None
+            and str(mtf_bar_close_utc).strip()
+        ):
+            resolved_cid = build_deterministic_paper_client_order_id(
+                sym,
+                str(trigger_iv or "1m"),
+                str(mtf_bar_close_utc),
+                side,
+            )
+        else:
+            resolved_cid = f"noesis-{uuid4().hex}"
+        client_order_id = resolved_cid
         req_kw["client_order_id"] = client_order_id
         protective_stop_mode: ProtectiveStopMode
         stop_limit_d: Decimal | None = None
@@ -6206,6 +7001,81 @@ class AlpacaPaperLane:
         else:
             stop_limit_d = eng.compute_collared_limit_price(stop_d, side, prof.limit_collar_pct)
             protective_stop_mode = "COLLARED_STOP_LIMIT_SUPERVISED"
+
+        is_paper_env = self.environment == "PAPER"
+        eff_auto_buy_mode = (
+            auto_buy_mode
+            if auto_buy_mode is not None
+            else (entry_plan.auto_buy_mode if entry_plan is not None else None)
+        )
+        eff_aggr_profile: str | None = (
+            lane_aggressiveness_profile
+            if lane_aggressiveness_profile is not None
+            else (
+                entry_plan.lane_aggressiveness_profile
+                if (entry_plan is not None and entry_plan.lane_aggressiveness_profile is not None)
+                else (LANE_AGGRESSIVENESS_PROFILES.get(self.account) if is_paper_env else None)
+            )
+        )
+        eff_mode4_sub = (
+            mode4_subpattern
+            if mode4_subpattern is not None
+            else (entry_plan.mode4_subpattern if entry_plan is not None else None)
+        )
+        eff_buy_vol_src = (
+            buy_vol_source
+            if buy_vol_source is not None
+            else (entry_plan.buy_vol_source if entry_plan is not None else None)
+        )
+        eff_consec_bars = (
+            consec_buyin_bars
+            if consec_buyin_bars is not None
+            else (entry_plan.consec_buyin_bars if entry_plan is not None else None)
+        )
+        raw_prio = (
+            potential_priority_score
+            if potential_priority_score is not None
+            else (entry_plan.potential_priority_score if entry_plan is not None else None)
+        )
+        eff_prio_float = float(raw_prio) if raw_prio is not None else None
+        eff_provenance = (
+            parameter_provenance
+            if parameter_provenance is not None
+            else (
+                entry_plan.parameter_provenance
+                if entry_plan is not None
+                else (PROSPECTIVE_PAPER_UNFITTED_PRIOR if is_paper_env else None)
+            )
+        )
+        eff_obs_postwall = (
+            bool(observational_postwall_paper)
+            if observational_postwall_paper is not None
+            else (
+                bool(entry_plan.observational_postwall_paper)
+                if entry_plan is not None
+                else is_paper_env
+            )
+        )
+        eff_excl_fit = (
+            bool(excluded_from_fit)
+            if excluded_from_fit is not None
+            else (bool(entry_plan.excluded_from_fit) if entry_plan is not None else is_paper_env)
+        )
+        eff_fb_status = (
+            fb_status_str
+            if fb_gate.get("policy_present")
+            else (
+                entry_plan.compounding_feedback_status
+                if (entry_plan is not None and entry_plan.compounding_feedback_status is not None)
+                else fb_status_str
+            )
+        )
+        eff_fb_would_block = bool(
+            fb_would_block
+            or (
+                entry_plan is not None and entry_plan.compounding_feedback_observational_would_block
+            )
+        )
 
         request = LimitOrderRequest(**req_kw)
         entry_params = (
@@ -6231,22 +7101,56 @@ class AlpacaPaperLane:
             if reverse_decision is not None
             else None,
             taken_under_override,
+            eff_auto_buy_mode,
+            eff_aggr_profile,
+            eff_mode4_sub,
+            eff_buy_vol_src,
+            eff_consec_bars,
+            eff_prio_float,
+            eff_provenance,
+            eff_obs_postwall,
+            eff_excl_fit,
+            eff_fb_status,
+            eff_fb_would_block,
         )
         entry_sql = (
             "INSERT INTO paper_entry_decisions "
             "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
             "annual_rate,prior_close,initial_stop,natr_pct,entry_authority,lineage_root_id,"
             "lineage_parent_id,lineage_depth,entry_qty,macro_regime,strategy_assignment,"
-            "reconcile_reverse_state,taken_under_paper_breaker_override) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "reconcile_reverse_state,taken_under_paper_breaker_override,"
+            "auto_buy_mode,lane_aggressiveness_profile,mode4_subpattern,buy_vol_source,"
+            "consec_buyin_bars,potential_priority_score,parameter_provenance,"
+            "observational_postwall_paper,excluded_from_fit,compounding_feedback_status,"
+            "compounding_feedback_observational_would_block) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
+        duplicate_det_cid = False
         if self._batch_conn is not None:
-            self._batch_conn.execute(entry_sql, entry_params)
+            if client_order_id.startswith("noesis-pmtf-"):
+                existing_row = self._batch_conn.execute(
+                    "SELECT 1 FROM paper_entry_decisions WHERE client_order_id = ? LIMIT 1",
+                    [client_order_id],
+                ).fetchone()
+                duplicate_det_cid = existing_row is not None
+            if not duplicate_det_cid:
+                self._batch_conn.execute(entry_sql, entry_params)
         else:
             self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
             with open_bounded_duckdb(self.duckdb_path) as conn:
                 _ensure_entry_decisions_table(conn)
-                conn.execute(entry_sql, entry_params)
+                if client_order_id.startswith("noesis-pmtf-"):
+                    existing_row = conn.execute(
+                        "SELECT 1 FROM paper_entry_decisions WHERE client_order_id = ? LIMIT 1",
+                        [client_order_id],
+                    ).fetchone()
+                    duplicate_det_cid = existing_row is not None
+                if not duplicate_det_cid:
+                    conn.execute(entry_sql, entry_params)
+        if duplicate_det_cid:
+            self.symbol_lock.release(sym, self.account)
+            return None
         order = self.broker_submit(
             request,
             intent=intent,
@@ -6337,6 +7241,7 @@ class AlpacaPaperLane:
             self._record_order(order_row)
         return {
             "broker_order_id": broker_order_id,
+            "client_order_id": client_order_id,
             "status": order_status,
             "session": session,
             "symbol": sym,
@@ -6348,6 +7253,13 @@ class AlpacaPaperLane:
             "protective_stop_mode": protective_stop_mode,
             "supervised_stop": supervision.model_dump(mode="json") if supervision else None,
             "taken_under_paper_breaker_override": taken_under_override,
+            "auto_buy_mode": eff_auto_buy_mode,
+            "lane_aggressiveness_profile": eff_aggr_profile,
+            "parameter_provenance": eff_provenance,
+            "observational_postwall_paper": eff_obs_postwall,
+            "excluded_from_fit": eff_excl_fit,
+            "compounding_feedback_status": eff_fb_status,
+            "compounding_feedback_observational_would_block": eff_fb_would_block,
         }
 
     def trigger_supervised_stop(
@@ -6973,11 +7885,14 @@ class AlpacaPaperLane:
         reconcile_cycle: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         eq_val = float(equity if equity is not None else self.start_equity)
-        prior = (
-            json.loads(self.status_path.read_text("utf-8"))
-            if observation and self.status_path.is_file()
-            else {}
-        )
+        prior: dict[str, Any] = {}
+        if observation and self.status_path.is_file():
+            try:
+                raw_prior = json.loads(self.status_path.read_text("utf-8"))
+                if isinstance(raw_prior, dict):
+                    prior = raw_prior
+            except (OSError, json.JSONDecodeError):
+                prior = {}
         pos_count = (
             int(prior.get("open_positions_count") or 0)
             if open_positions_count is None
@@ -6985,6 +7900,25 @@ class AlpacaPaperLane:
         )
         is_paper = self.environment == "PAPER"
         now_iso = datetime.now(UTC).isoformat()
+        prior_writer_pid = prior.get("writer_pid")
+        has_prior_writer_pid = (
+            isinstance(prior_writer_pid, int)
+            and not isinstance(prior_writer_pid, bool)
+            and prior_writer_pid > 0
+        )
+        if observation and has_prior_writer_pid:
+            eff_writer_pid: int = prior_writer_pid
+            eff_runner_id: Any = prior.get("runner_id")
+            eff_heartbeat_utc: str = (
+                str(prior["heartbeat_utc"])
+                if isinstance(prior.get("heartbeat_utc"), str)
+                and str(prior["heartbeat_utc"]).strip()
+                else now_iso
+            )
+        else:
+            eff_writer_pid = os.getpid()
+            eff_runner_id = _PAPER_FARM_RUNNER_ID
+            eff_heartbeat_utc = now_iso
         cur_reconcile_faults = int(self.counters.get("reconcile_faults", 0))
         prior_cum = int(
             prior.get("reconcile_faults_cumulative", prior.get("reconcile_faults", 0)) or 0
@@ -7007,7 +7941,7 @@ class AlpacaPaperLane:
                 "tier0.alpaca-paper-lane.v1" if is_paper else "tier0.alpaca-live-lane.v1"
             ),
             "generated_at_utc": now_iso,
-            "heartbeat_utc": now_iso,
+            "heartbeat_utc": eff_heartbeat_utc,
             "account_alias": self.account,
             "lane_id": self.profile["lane_id"],
             "venue_profile": self.venue_profile,
@@ -7024,8 +7958,16 @@ class AlpacaPaperLane:
             "daily_drawdown_pct": float(self.breaker.drawdown_pct),
             "breaker_tripped": not self.breaker.allow_entry(),
             "paper_breaker_record_only": self.paper_breaker_record_only,
-            "writer_pid": os.getpid(),
-            "runner_id": _PAPER_FARM_RUNNER_ID,
+            "writer_pid": eff_writer_pid,
+            "runner_id": eff_runner_id,
+            **(
+                {
+                    "last_observer_pid": os.getpid(),
+                    "last_observer_utc": now_iso,
+                }
+                if observation
+                else {}
+            ),
             **{
                 k: max(v, int(prior.get(k, 0)))
                 for k, v in self.counters.items()
@@ -7354,6 +8296,26 @@ class IbkrPaperAdapter:
             and self.is_gateway_ready(max_age_secs=max_age_secs, now_utc=now_utc)
         )
 
+    def is_overflow_qualified(
+        self,
+        *,
+        max_age_secs: float = 300.0,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """True iff IBKR Paper overflow is strictly backed by first_broker_exercise_qualified."""
+        if self.submitter is not None:
+            if not self.is_submitter_ready(max_age_secs=max_age_secs, now_utc=now_utc):
+                return False
+            snap = self.submitter.telemetry_snapshot(now_utc=now_utc)
+            return bool(snap.get("first_broker_exercise_qualified") is True)
+        doc = self._read_verified_status_doc(max_age_secs=max_age_secs, now_utc=now_utc)
+        if doc is None:
+            return False
+        return bool(
+            doc.get("native_submitter_wired") is True
+            and doc.get("first_broker_exercise_qualified") is True
+        )
+
     def submitter_block_reason(self, *, now_utc: datetime | None = None) -> str | None:
         """Return explicit fail-closed reason why native IBKR submission is unavailable."""
         if self.submitter is None:
@@ -7556,6 +8518,17 @@ class IbkrPaperAdapter:
             }
         ref_now = now_utc or datetime.now(UTC)
         sym = symbol.strip().upper()
+        if now_utc is not None and is_session_entry_blocked_by_exclusion_window(
+            now_utc, environment="PAPER"
+        ):
+            return {
+                "admitted": False,
+                "status": "REFUSED",
+                "reason": "EST_EXCLUSION_WINDOW_1800_2030",
+                "account": IBKR_PAPER_ACCOUNT,
+                "symbol": sym,
+                "side": side,
+            }
         ref_d = _to_finite_decimal(ref_price, "ref_price")
         natr_d = _to_finite_decimal(natr_pct, "natr_pct")
         risk_d = _to_finite_decimal(risk_per_trade_pct, "risk_per_trade_pct")
@@ -8001,6 +8974,18 @@ class IbkrPaperAdapter:
             for k, v in self.counters.items()
         }
         status_ts = (now_utc or datetime.now(UTC)).isoformat()
+        prior_writer_pid = prior.get("writer_pid")
+        has_prior_writer_pid = (
+            isinstance(prior_writer_pid, int)
+            and not isinstance(prior_writer_pid, bool)
+            and prior_writer_pid > 0
+        )
+        if observation and has_prior_writer_pid:
+            eff_writer_pid: int = prior_writer_pid
+            eff_runner_id: Any = prior.get("runner_id")
+        else:
+            eff_writer_pid = os.getpid()
+            eff_runner_id = self.runner_id
         payload: dict[str, Any] = {
             **(prior if observation else {}),
             "schema_version": "tier0.ibkr-paper-lane.v1",
@@ -8020,8 +9005,16 @@ class IbkrPaperAdapter:
             "rate_budget_max_rpm": self.rate_budget_max_rpm,
             "exit_reserve_rpm": self.rate_budget.exit_reserve_rpm,
             "entry_modify_rpm_budget": self.rate_budget.max_rpm - self.rate_budget.exit_reserve_rpm,
-            "writer_pid": os.getpid(),
-            "runner_id": self.runner_id,
+            "writer_pid": eff_writer_pid,
+            "runner_id": eff_runner_id,
+            **(
+                {
+                    "last_observer_pid": os.getpid(),
+                    "last_observer_utc": status_ts,
+                }
+                if observation
+                else {}
+            ),
             "native_submitter_wired": bool(sub_snap is not None),
             "worker_active": bool(sub_snap["worker_active"]) if sub_snap is not None else False,
             "worker_client_id": int(sub_snap["worker_client_id"]) if sub_snap is not None else None,
@@ -8493,6 +9486,7 @@ class PaperFarmCoordinator:
             market_rows=market_rows,
             side=side,
             manifest_dir=self.manifest_dir,
+            environment=self.environment,
         )
         if not decisive["admitted"]:
             return None
@@ -8586,6 +9580,7 @@ class PaperFarmCoordinator:
             catalyst_factor=plan_cf,
             underlying_symbol=(source if target != source else None),
             manifest_dir=self.manifest_dir,
+            environment=self.environment,
         )
 
         return (
@@ -8649,6 +9644,8 @@ class PaperFarmCoordinator:
                         now_s=now_s,
                     )
             else:
+                raw_bar_close = target.get("mtf_bar_close_utc") or target.get("bar_close_utc")
+                raw_trig_iv = target.get("trigger_iv")
                 res = self.lanes[plan.account].submit_guarded_entry(
                     symbol=plan.symbol,
                     side=plan.side,
@@ -8656,10 +9653,13 @@ class PaperFarmCoordinator:
                     natr_pct=plan.natr_pct,
                     session=session,
                     origin=plan.origin,
+                    now_s=now_s,
                     entry_plan=plan,
                     overnight_tradable=target.get("overnight_tradable") is True,
                     prior_close=_parse_optional_decimal(target.get("prior_close")),
                     annual_borrow_rate=_parse_optional_decimal(target.get("annual_borrow_rate")),
+                    trigger_iv=str(raw_trig_iv) if raw_trig_iv is not None else None,
+                    mtf_bar_close_utc=str(raw_bar_close) if raw_bar_close is not None else None,
                 )
             if res is not None:
                 routed.append(
