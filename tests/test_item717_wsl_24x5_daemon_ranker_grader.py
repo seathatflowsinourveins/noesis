@@ -865,7 +865,9 @@ def test_systemd_user_units_pinned_and_wsl_native() -> None:
         assert f"Environment={thread_var}" in service_text
 
     assert (
-        "ExecStart=%h/noesis/.venv/bin/python %h/noesis/scripts/run_wsl_24x5_daemon.py --once"
+        "ExecStart=%h/.local/share/mise/shims/fnox exec --profile paper -- "
+        "%h/noesis/.venv/bin/python %h/noesis/scripts/run_wsl_24x5_daemon.py --once "
+        "--bars-source alpaca_sip"
     ) in service_text
 
     assert "Unit=tier0-wsl-24x5-daemon.service" in timer_text
@@ -1074,7 +1076,10 @@ def test_wsl_24x5_daemon_provenance_freshness_and_short_side_derivation(
     assert any(a["trigger_family"] == "PARABOLIC_PEAK_REVERSAL" for a in short_alerts)
 
     # P2-1 external_bars path sets data_source="external_bars" and is_synthetic=False
-    ext_bars = _build_offline_sample_bars("prospective_paper")
+    # External bars must carry volume: rvol_at_time is bar-derived (Item 736 Finding #17).
+    ext_bars = _build_offline_sample_bars("prospective_paper").with_columns(
+        pl.lit(1_000.0).alias("volume")
+    )
     ext_latest_ts = ext_bars["bar_ts_utc"].max()
     assert isinstance(ext_latest_ts, datetime)
     ext_sip = [
