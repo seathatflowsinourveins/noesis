@@ -2599,7 +2599,7 @@ class EarlySecondBreakingPointSignal(BaseModel):
     symbol: str
     side: _risk.Side = "LONG"
     session: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"] = "RTH"
-    trigger_interval: Literal["1s", "5s", "15s", "1m"] = "1s"
+    trigger_interval: Literal["1s", "5s", "15s", "30s", "1m"] = "1s"
     breaking_point_stage: Literal[
         "EARLY_IGNITION", "CRITICAL_BREAKOUT", "POST_CRITICAL_CONTINUATION"
     ] = "EARLY_IGNITION"
@@ -2633,6 +2633,23 @@ class EarlySecondBreakingPointSignal(BaseModel):
     as_of_ns: int | None = Field(default=None, gt=0)
     as_of_date: str | None = None
     enforce_prewall: bool = True
+    # Item 785 Wave 2A (PAPER, PROSPECTIVE_PAPER_UNFITTED_PRIOR): optional observational
+    # metadata with backward-compatible defaults; none of these alter existing gating.
+    mode4_subpattern: Literal["CONSEC_BUYIN_WAVE", "CONCESSION_ABSORPTION_BUYIN"] | None = None
+    buy_vol_source: Literal["LEE_READY_QUOTE", "TICK_RULE", "BAR_PROXY"] | None = None
+    consec_buyin_bars: int = Field(default=0, ge=0)
+    potential_priority_score: float | None = Field(
+        default=None, ge=0.0, le=100.0, allow_inf_nan=False
+    )
+    choppiness_index: float | None = Field(default=None, allow_inf_nan=False)
+    fractal_efficiency: float | None = Field(default=None, allow_inf_nan=False)
+    tsmom_20d_aligned: bool | None = None
+    parameter_provenance: str | None = None
+    vel_15s_per_min: float | None = Field(default=None, allow_inf_nan=False)
+    vel_5m_per_min: float | None = Field(default=None, allow_inf_nan=False)
+    velocity_accelerating: bool | None = None
+    vwap_dist_natr: float | None = Field(default=None, allow_inf_nan=False)
+    upper_wick_frac: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
 
     @field_validator("symbol", mode="before")
     @classmethod
@@ -3024,7 +3041,7 @@ class SymbolPlaybackQualityInput(BaseModel):
     research_conviction_score: Decimal = Field(
         default=Decimal("70.00"), ge=_ZERO, le=Decimal("100"), allow_inf_nan=False
     )
-    trigger_interval: Literal["1s", "5s", "15s", "1m"] | None = None
+    trigger_interval: Literal["1s", "5s", "15s", "30s", "1m"] | None = None
     breaking_point_stage: (
         Literal["EARLY_IGNITION", "CRITICAL_BREAKOUT", "POST_CRITICAL_CONTINUATION"] | None
     ) = None
@@ -3103,6 +3120,10 @@ class SymbolOpportunityConfidence(BaseModel):
         "MAX_AUTO_LEVERAGE_EXTREME_VOLUME",
     ]
     reasons: tuple[str, ...]
+    # Desk Refinement A (PAPER opt-in): when True, SEC filing/dilution attributes are kept
+    # strictly as observational metadata and are not order-eligible gating inputs.
+    sec_advisory_only: bool = False
+    sec_flags_order_eligible: bool = True
 
 
 class MaxAutoLeverageDecision(BaseModel):
@@ -3269,8 +3290,15 @@ def evaluate_symbol_opportunity_confidence(
     *,
     hit_1r_is_posterior: bool = False,
     survival_is_posterior: bool = False,
+    sec_advisory_only: bool = False,
 ) -> SymbolOpportunityConfidence:
-    """Evaluate Empirical-Bayes playback confidence and early-extreme-volume tier."""
+    """Evaluate Empirical-Bayes playback confidence and early-extreme-volume tier.
+
+    `sec_advisory_only=True` (PAPER opt-in, Desk Refinement A) decouples SEC filing/dilution
+    attributes from automated entry gating: they never derate, disqualify or zero-out the
+    opportunity and are returned only as observational metadata. The default `False` keeps
+    the existing (LIVE) behavior byte-for-byte unchanged.
+    """
     reasons: list[str] = []
     n_ign = Decimal(inp.n_ignition_events)
     scarcity_weight = (n_ign / (n_ign + DEFAULT_SCARCITY_PRIOR_STRENGTH)).quantize(
@@ -3405,6 +3433,8 @@ def evaluate_symbol_opportunity_confidence(
     dilution_risk_flag = (
         inp.fundamental_quality.dilution_risk_flag if inp.fundamental_quality is not None else False
     )
+    # SEC dilution only gates when not decoupled into advisory-only metadata.
+    dilution_gate = dilution_risk_flag and not sec_advisory_only
     l1_depth_thin = (
         inp.liquidity_quality is not None
         and inp.liquidity_quality.l1_depth_usd is not None
@@ -3435,7 +3465,9 @@ def evaluate_symbol_opportunity_confidence(
     if inp.session == "CLOSED":
         reasons.append("SESSION_CLOSED")
     if dilution_risk_flag:
-        reasons.append("DILUTION_RISK_FLAGGED")
+        reasons.append(
+            "DILUTION_RISK_ADVISORY_ONLY" if sec_advisory_only else "DILUTION_RISK_FLAGGED"
+        )
     if inp.rule612_boundary_crossed:
         reasons.append("RULE612_BOUNDARY_CROSSED")
     if l1_depth_thin:
@@ -3566,7 +3598,7 @@ def evaluate_symbol_opportunity_confidence(
             Decimal("100"),
         ).quantize(_Q4, rounding=ROUND_HALF_UP)
 
-        dilution_mult = Decimal("0.65") if dilution_risk_flag else _ONE
+        dilution_mult = Decimal("0.65") if dilution_gate else _ONE
         r612_mult = Decimal("0.75") if inp.rule612_boundary_crossed else _ONE
         raw_symbol_quality = (
             Decimal("0.35") * fundamental_score
@@ -3602,7 +3634,7 @@ def evaluate_symbol_opportunity_confidence(
             or (not spread_ok)
             or (not stress_ok)
             or inp.session == "CLOSED"
-            or dilution_risk_flag
+            or dilution_gate
             or inp.rule612_boundary_crossed
             or l1_depth_thin
             or fundamental_score < Decimal("35")
@@ -3615,7 +3647,7 @@ def evaluate_symbol_opportunity_confidence(
         )
 
     low_quality_gate = calibrated_m3_mode and (
-        dilution_risk_flag
+        dilution_gate
         or inp.rule612_boundary_crossed
         or l1_depth_thin
         or fundamental_score < Decimal("35")
@@ -3627,7 +3659,7 @@ def evaluate_symbol_opportunity_confidence(
         and liquidity_score >= Decimal("75")
         and technical_score >= Decimal("75")
         and playback_edge_confidence >= Decimal("0.35")
-        and not dilution_risk_flag
+        and not dilution_gate
         and not inp.rule612_boundary_crossed
         and not l1_depth_thin
     )
@@ -3688,6 +3720,8 @@ def evaluate_symbol_opportunity_confidence(
         n_reconcile_events=inp.n_reconcile_events,
         leverage_tier=leverage_tier,
         reasons=tuple(reasons),
+        sec_advisory_only=bool(sec_advisory_only),
+        sec_flags_order_eligible=not sec_advisory_only,
     )
 
 
@@ -3705,8 +3739,16 @@ def resolve_quality_confidence_auto_leverage(
     max_risk_per_trade_pct: Decimal = Decimal("0.0090"),
     base_max_notional_pct: Decimal = Decimal("0.20"),
     max_single_tranche_notional_pct: Decimal = Decimal("1.00"),
+    sec_advisory_only: bool = False,
 ) -> MaxAutoLeverageDecision:
-    """Resolve quality & confidence auto-leverage strictly within risk.py & FINRA 4210 bounds."""
+    """Resolve quality & confidence auto-leverage strictly within risk.py & FINRA 4210 bounds.
+
+    `sec_advisory_only=True` (PAPER opt-in) or an opportunity evaluated with it keeps SEC
+    dilution flags out of the scarce-tier notional derate; the default leaves LIVE unchanged.
+    """
+    sec_gate_dilution = opportunity.dilution_risk_flag and not (
+        sec_advisory_only or opportunity.sec_advisory_only
+    )
     # A CLOSED signal always resolves DISARMED regardless of the opportunity's session.
     if signal.side != opportunity.side or (
         signal.session != "CLOSED" and signal.session != opportunity.session
@@ -3779,7 +3821,7 @@ def resolve_quality_confidence_auto_leverage(
             Decimal("0.10"),
             Decimal("0.50"),
         ).quantize(_Q4, rounding=ROUND_HALF_UP)
-        if opportunity.dilution_risk_flag or opportunity.fundamental_score < Decimal("35"):
+        if sec_gate_dilution or opportunity.fundamental_score < Decimal("35"):
             eff_notional_pct = min(
                 Decimal("1.00"),
                 (base_max_notional_pct * Decimal("0.50")),

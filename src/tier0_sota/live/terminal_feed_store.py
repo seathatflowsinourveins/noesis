@@ -385,7 +385,7 @@ def _atomic_write_json_ordered(
     resolved.parent.mkdir(parents=True, exist_ok=True)
 
     # Serialize and stage into a unique isolated temporary file BEFORE acquiring the commit lock.
-    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    serialized = json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n"
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -534,8 +534,14 @@ def build_symbol_clocks_and_closed_bars_snapshot(
     subscribed_symbols: Sequence[str] | None = None,
     revising_buckets: Mapping[tuple[str, str, int], Mapping[str, Any]] | None = None,
     provider_bars: Mapping[tuple[str, str], Mapping[int, Mapping[str, Any]]] | None = None,
+    max_emitted_bars: int = 30,
 ) -> dict[str, Any]:
-    """Assemble per-symbol clocks, closed grid-aligned bars, and revision state from a buffer."""
+    """Assemble per-symbol clocks, closed grid-aligned bars, and revision state from a buffer.
+
+    ``max_emitted_bars`` caps the most recent closed bars emitted per ``(symbol, interval)``.
+    """
+    if max_emitted_bars < 1:
+        raise ValueError(f"max_emitted_bars must be >= 1, got {max_emitted_bars}")
     cutoff_dt = _parse_utc_instant(as_of_utc) if as_of_utc is not None else None
     cutoff_ns = int(cutoff_dt.timestamp() * 1_000_000_000) if cutoff_dt is not None else None
     sub_set = {str(s).strip().upper() for s in (subscribed_symbols or ()) if str(s or "").strip()}
@@ -628,7 +634,8 @@ def build_symbol_clocks_and_closed_bars_snapshot(
                     }
                 )
             if iv_list:
-                closed_bars[iv] = iv_list
+                iv_list.sort(key=lambda item: int(item["bucket_start_ns"]))
+                closed_bars[iv] = iv_list[-max_emitted_bars:]
             if iv_rev_list:
                 revising_buckets_out[iv] = iv_rev_list
                 latest_rev = iv_rev_list[-1]

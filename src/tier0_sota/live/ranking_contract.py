@@ -1470,9 +1470,12 @@ def evaluate_mtf_bar_inventory(
     the others. A record marked ``placeholder`` is decided as an absent slot.
 
     In a complete inventory ``substantiated_count`` counts the slots that carry a vote, a
-    substantiated neutral vote included. A tier exists only when all five are substantiated:
-    ``mega_trend_unanimous`` needs five agreeing directional votes, and four agreeing of five
-    substantiated is reported as ``four_of_five_observed`` and is never actionable.
+    substantiated neutral vote included. ``mega_trend_unanimous`` and
+    ``can_emit_unanimity_entry`` remain strictly ``5/5`` (all five slots substantiated and
+    agreeing directionally). ``four_of_five_actionable`` reflects causal
+    ``STRONG_4_OF_5_MEGA_TREND``: True only when ``inventory_complete`` is True,
+    ``substantiated_count >= 4``, at least four attested closed bars agree directionally, and
+    the ``1D`` slot is aligned in that same direction; fail-closed False otherwise.
     """
     given: Mapping[str, Any] = slots if isinstance(slots, Mapping) else {}
     unaccounted = [
@@ -1506,14 +1509,25 @@ def evaluate_mtf_bar_inventory(
     substantiated: int | None = None
     aligned: int | None = None
     direction: int | None = None
+    four_of_five_actionable = False
     if complete:
         votes = [decided[interval]["vote"] for interval in MTF_TIMEFRAME_SLOTS]
         substantiated = sum(1 for vote in votes if vote is not None)
+        daily_vote = decided[DAILY_TIMEFRAME_SLOT]["vote"]
         if substantiated == len(MTF_TIMEFRAME_SLOTS):
             long_n = sum(1 for vote in votes if vote == 1)
             short_n = sum(1 for vote in votes if vote == -1)
             aligned = max(long_n, short_n)
             direction = (1 if long_n > short_n else -1) if aligned >= 4 else 0
+            four_of_five_actionable = bool(
+                aligned >= 4 and direction in (1, -1) and daily_vote == direction
+            )
+        elif substantiated >= 4 and daily_vote in (1, -1):
+            long_n = sum(1 for vote in votes if vote == 1)
+            short_n = sum(1 for vote in votes if vote == -1)
+            best = max(long_n, short_n)
+            best_dir = (1 if long_n > short_n else -1) if best >= 4 else 0
+            four_of_five_actionable = bool(best >= 4 and best_dir == daily_vote)
     unanimous = aligned == len(MTF_TIMEFRAME_SLOTS)
     return {
         "substantiated_count": substantiated,
@@ -1525,7 +1539,7 @@ def evaluate_mtf_bar_inventory(
         "mega_trend_unanimous": unanimous,
         "can_emit_unanimity_entry": unanimous,
         "four_of_five_observed": aligned == 4,
-        "four_of_five_actionable": False,
+        "four_of_five_actionable": four_of_five_actionable,
         "slots": decided,
     }
 
