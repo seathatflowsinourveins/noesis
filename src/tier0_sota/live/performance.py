@@ -535,27 +535,48 @@ def _populate_duckdb_counts(
             idx_u = col_map.get("updated_at_utc") if "updated_at_utc" in cur_cols else None
             idx_t = col_map.get("last_tx_utc") if "last_tx_utc" in cur_cols else None
             idx_tok = col_map.get("page_token")
-            ts_candidates = (
-                cur_row[idx_ok] if idx_ok is not None else None,
-                cur_row[idx_u] if idx_u is not None else None,
-                cur_row[idx_t] if idx_t is not None else None,
-            )
-            ts_str = next(
-                (val.strip() for val in ts_candidates if isinstance(val, str) and val.strip()),
-                None,
-            )
-            tok_val = cur_row[idx_tok] if idx_tok is not None else None
-            if ts_str is not None:
-                out["activity_cursor_updated_at_utc"] = ts_str
-            elif isinstance(tok_val, str) and "::" in tok_val:
-                prefix = tok_val.split("::", 1)[0].strip()
-                if len(prefix) == 14 and prefix.isdigit():
-                    with contextlib.suppress(ValueError):
-                        out["activity_cursor_updated_at_utc"] = (
-                            datetime.strptime(prefix, "%Y%m%d%H%M%S")
-                            .replace(tzinfo=UTC)
-                            .isoformat()
-                        )
+
+            def _parse_cursor_ts(raw_val: Any) -> tuple[datetime, str] | None:
+                if not isinstance(raw_val, str) or not raw_val.strip():
+                    return None
+                cleaned = raw_val.strip()
+                try:
+                    dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+                except ValueError:
+                    return None
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=UTC)
+                return dt.astimezone(UTC), cleaned
+
+            # Prefer the freshest of cursor advancement (updated_at_utc, including durable
+            # mid-page Bug #7 checkpoints) and clean idle reconciliation (last_reconcile_ok_utc).
+            # Only fall back to historical fill time (last_tx_utc) or page_token prefix when
+            # neither progress timestamp is recorded.
+            progress_parsed = [
+                parsed
+                for raw_v in (
+                    cur_row[idx_ok] if idx_ok is not None else None,
+                    cur_row[idx_u] if idx_u is not None else None,
+                )
+                if (parsed := _parse_cursor_ts(raw_v)) is not None
+            ]
+            if progress_parsed:
+                _best_dt, best_str = max(progress_parsed, key=lambda item: item[0])
+                out["activity_cursor_updated_at_utc"] = best_str
+            else:
+                tx_parsed = _parse_cursor_ts(cur_row[idx_t] if idx_t is not None else None)
+                tok_val = cur_row[idx_tok] if idx_tok is not None else None
+                if tx_parsed is not None:
+                    out["activity_cursor_updated_at_utc"] = tx_parsed[1]
+                elif isinstance(tok_val, str) and "::" in tok_val:
+                    prefix = tok_val.split("::", 1)[0].strip()
+                    if len(prefix) == 14 and prefix.isdigit():
+                        with contextlib.suppress(ValueError):
+                            out["activity_cursor_updated_at_utc"] = (
+                                datetime.strptime(prefix, "%Y%m%d%H%M%S")
+                                .replace(tzinfo=UTC)
+                                .isoformat()
+                            )
     if "paper_roundtrips" in tables:
         sql = (
             "SELECT COUNT(*), "
@@ -1457,10 +1478,13 @@ class PaperPerformanceAggregator:
         matches = sorted(self.manifest_dir.glob(pattern))
         return matches[0] if matches else primary
 
-    def _collect_lane_with_samples(self, account: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _collect_lane_with_samples(
+        self, account: str, *, now_utc: datetime | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
         slug = account.lower()
         status = _read_json_safe(self.manifest_dir / f"{slug}_live_automation_status.json")
-        today_et = datetime.now(_NY_TZ).date()
+        today_et = ref_now.astimezone(_NY_TZ).date()
         duck = _read_duckdb_counts(self._resolve_duckdb_path(account), today_et)
         default_lane = (
             ALPACA_LANE_PROFILES[account]["lane_id"]
@@ -1656,7 +1680,7 @@ class PaperPerformanceAggregator:
                 c_dt = datetime.fromisoformat(cursor_ts_raw.replace("Z", "+00:00"))
                 if c_dt.tzinfo is None:
                     c_dt = c_dt.replace(tzinfo=UTC)
-                cursor_lag_secs = round(max(0.0, (datetime.now(UTC) - c_dt).total_seconds()), 2)
+                cursor_lag_secs = round(max(0.0, (ref_now - c_dt).total_seconds()), 2)
         metrics = {
             "worker_fills": duck["worker_fills"],
             "account": account,
@@ -1722,6 +1746,7 @@ class PaperPerformanceAggregator:
             "reconcile_causal_filter_dropped": int(
                 status.get("reconcile_causal_filter_dropped") or 0
             ),
+            "activity_cursor_updated_at_utc": cursor_ts_raw,
             "activity_cursor_lag_secs": cursor_lag_secs,
             "fast_sells": fast_sells,
             "roundtrips": rts,
@@ -1788,7 +1813,7 @@ class PaperPerformanceAggregator:
         total_borrow_usd = _DEC_ZERO
 
         for acct in accounts:
-            metrics, samples = self._collect_lane_with_samples(acct)
+            metrics, samples = self._collect_lane_with_samples(acct, now_utc=ref_now)
             lanes[acct] = metrics
             is_s = samples["is_bps"]
             net_s = samples["net_bps"]
