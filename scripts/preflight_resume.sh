@@ -251,6 +251,87 @@ print(f"schema={schema} generated_at_utc={stamp} age_s={age:.1f}")
 ' "$1" "${PAPER_FARM_MANIFEST_MAX_AGE_SECONDS:-600}"
 }
 
+check_paper_farm_reconcile_health() {
+  python3 -I -S -c '
+import json
+from pathlib import Path
+import sys
+
+manifests_dir = Path(sys.argv[1])
+perf_path = manifests_dir / "paper_farm_live_performance_manifest.json"
+lane_specs = (
+    ("ALPACA_PA1", manifests_dir / "alpaca_pa1_live_automation_status.json"),
+    ("ALPACA_PA2", manifests_dir / "alpaca_pa2_live_automation_status.json"),
+    ("ALPACA_PA3", manifests_dir / "alpaca_pa3_live_automation_status.json"),
+)
+present_lanes = [(alias, p) for alias, p in lane_specs if p.is_file()]
+if not perf_path.is_file() and not present_lanes:
+    print("reconcile_health=skipped_absent")
+    raise SystemExit(0)
+
+issues = []
+degraded_lanes = []
+blockers_out = []
+deployed_state = "unset"
+
+if perf_path.is_file():
+    try:
+        perf_doc = json.loads(perf_path.read_bytes())
+    except (OSError, ValueError) as exc:
+        issues.append(f"perf_manifest_parse_error={exc}")
+    else:
+        if not isinstance(perf_doc, dict):
+            issues.append("perf_manifest_not_object")
+        else:
+            deployed = perf_doc.get("paper_live_deployed")
+            if deployed is False:
+                deployed_state = "false"
+                issues.append("paper_live_deployed=false")
+                raw_blockers = perf_doc.get("paper_live_deployed_blockers")
+                if isinstance(raw_blockers, list):
+                    blockers_out = [str(b) for b in raw_blockers if b is not None]
+            elif deployed is True:
+                deployed_state = "true"
+            elif deployed is not None:
+                deployed_state = "invalid"
+                issues.append(f"paper_live_deployed_invalid={deployed!r}")
+
+for default_alias, lane_path in present_lanes:
+    try:
+        lane_doc = json.loads(lane_path.read_bytes())
+    except (OSError, ValueError) as exc:
+        degraded_lanes.append(f"{default_alias}(parse_error={exc})")
+        continue
+    if not isinstance(lane_doc, dict):
+        degraded_lanes.append(f"{default_alias}(invalid_json_object)")
+        continue
+    lane_name = str(lane_doc.get("account_alias") or default_alias).strip() or default_alias
+    rec_status = str(lane_doc.get("reconcile_status") or "").strip().upper()
+    raw_parked = lane_doc.get("reconcile_parked_fills_count")
+    try:
+        parked = int(raw_parked) if raw_parked is not None and not isinstance(raw_parked, bool) else 0
+    except (TypeError, ValueError):
+        parked = -1
+    if rec_status == "FAILING":
+        degraded_lanes.append(
+            f"{lane_name}(reconcile_status={rec_status},reconcile_parked_fills_count={parked})"
+        )
+
+if issues or degraded_lanes:
+    parts = ["DEGRADED"]
+    if issues:
+        parts.extend(issues)
+    if degraded_lanes:
+        parts.append("lanes=" + ";".join(degraded_lanes))
+    if blockers_out:
+        parts.append("blockers=" + ",".join(blockers_out[:12]))
+    print(" ".join(parts))
+    raise SystemExit(1)
+
+print(f"reconcile_health=ok lanes_checked={len(present_lanes)} paper_live_deployed={deployed_state}")
+' "$1"
+}
+
 probe_all_portals() {
   local -a PORTAL_SPECS=(
     "xerj|http://127.0.0.1:19200/"
@@ -1099,11 +1180,14 @@ fi
 
 PF_OK=false
 PF_OUT="python_venv_missing"
-PERF_MANIFEST="${DATA_ROOT}/manifests/paper_farm_live_performance_manifest.json"
+PAPER_MANIFESTS_DIR="${TIER0_PAPER_MANIFESTS_DIR:-${DATA_ROOT}/manifests}"
+PERF_MANIFEST="${PAPER_MANIFESTS_DIR}/paper_farm_live_performance_manifest.json"
 PERF_OK=false
 PERF_DETAIL="manifest_missing"
+RECONCILE_HEALTH_OK=false
+RECONCILE_HEALTH_DETAIL="not_checked"
 if [[ -n "$PY_BIN" ]]; then
-  if PF_OUT=$(paper_farm_preflight "$PY_BIN" "$REPO_ROOT" "$DATA_ROOT/manifests" 2>&1); then
+  if PF_OUT=$(paper_farm_preflight "$PY_BIN" "$REPO_ROOT" "$PAPER_MANIFESTS_DIR" 2>&1); then
     PF_OK=true
   fi
 fi
@@ -1112,10 +1196,13 @@ if [[ -f "$PERF_MANIFEST" ]]; then
     PERF_OK=true
   fi
 fi
-if [[ "$PF_OK" == "true" && "$PERF_OK" == "true" ]]; then
-  record_gate "paper_farm_preflight" "true" "preflight=true manifest_safe=true manifest=${PERF_DETAIL} output=${PF_OUT}"
+if RECONCILE_HEALTH_DETAIL=$(check_paper_farm_reconcile_health "$PAPER_MANIFESTS_DIR" 2>&1); then
+  RECONCILE_HEALTH_OK=true
+fi
+if [[ "$PF_OK" == "true" && "$PERF_OK" == "true" && "$RECONCILE_HEALTH_OK" == "true" ]]; then
+  record_gate "paper_farm_preflight" "true" "preflight=true manifest_safe=true reconcile_health=true manifest=${PERF_DETAIL} reconcile=${RECONCILE_HEALTH_DETAIL} output=${PF_OUT}"
 else
-  record_gate "paper_farm_preflight" "false" "preflight=${PF_OK} manifest_safe=${PERF_OK} manifest=${PERF_DETAIL} output=${PF_OUT}"
+  record_gate "paper_farm_preflight" "false" "preflight=${PF_OK} manifest_safe=${PERF_OK} reconcile_health=${RECONCILE_HEALTH_OK} manifest=${PERF_DETAIL} reconcile=${RECONCILE_HEALTH_DETAIL} output=${PF_OUT}"
 fi
 
 # 12. OmniRoute local router (:20128)
