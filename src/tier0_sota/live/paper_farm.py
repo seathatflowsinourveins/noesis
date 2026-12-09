@@ -735,6 +735,7 @@ class TcaFillRecord(BaseModel):
     borrow_days: int
     markout_60s_bps: Decimal | None = None
     execution_id: str | None = None
+    taken_under_paper_breaker_override: bool = False
 
 
 def _to_finite_decimal(value: Decimal | float | int | str, name: str) -> Decimal:
@@ -851,6 +852,7 @@ def compute_tca_record(
     markout_60s_bps: Decimal | None = None,
     ts_utc: str | None = None,
     execution_id: str | None = None,
+    taken_under_paper_breaker_override: bool = False,
 ) -> TcaFillRecord:
     """Compute an exact Decimal Perold (1988) TCA record for a confirmed fill."""
     tca_side, sign = _normalize_tca_side(side)
@@ -938,6 +940,7 @@ def compute_tca_record(
         borrow_days=days,
         markout_60s_bps=mk60,
         execution_id=execution_id.strip() if execution_id and execution_id.strip() else None,
+        taken_under_paper_breaker_override=bool(taken_under_paper_breaker_override),
     )
 
 
@@ -1146,6 +1149,10 @@ def ensure_tca_table(conn: duckdb.DuckDBPyConnection) -> None:
     )
     conn.execute("ALTER TABLE paper_tca_fills ADD COLUMN IF NOT EXISTS execution_id VARCHAR")
     conn.execute(
+        "ALTER TABLE paper_tca_fills "
+        "ADD COLUMN IF NOT EXISTS taken_under_paper_breaker_override BOOLEAN DEFAULT false"
+    )
+    conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS paper_fill_execution "
         "ON paper_tca_fills(account, execution_id)"
     )
@@ -1177,9 +1184,10 @@ def persist_tca_record_duckdb(duckdb_path: Path, record: TcaFillRecord) -> bool:
             "fill_price, horizon_price, delay_bps, execution_bps, implementation_shortfall_bps, "
             "commission_usd, commission_bps, borrow_fee_usd, borrow_bps, opportunity_bps, "
             "total_net_cost_bps, total_is_usd, borrow_tier, borrow_days, markout_60s_bps, "
-            "execution_id"
+            "execution_id, taken_under_paper_breaker_override"
             ") VALUES ("
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT (account, execution_id) DO NOTHING RETURNING broker_order_id",
             (
                 record.ts_utc,
@@ -1211,6 +1219,7 @@ def persist_tca_record_duckdb(duckdb_path: Path, record: TcaFillRecord) -> bool:
                 record.borrow_days,
                 record.markout_60s_bps,
                 record.execution_id,
+                bool(record.taken_under_paper_breaker_override),
             ),
         )
         inserted = conn.fetchone() is not None
@@ -1233,6 +1242,8 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ADD COLUMN IF NOT EXISTS adoption_anchor_price DECIMAL(18,6)",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS reconcile_reverse_state VARCHAR",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS reverse_queue_state VARCHAR",
+    "ALTER TABLE paper_entry_decisions "
+    "ADD COLUMN IF NOT EXISTS taken_under_paper_breaker_override BOOLEAN DEFAULT false",
 )
 
 
@@ -3279,7 +3290,7 @@ def select_situation_lane(
         (
             lanes[k]
             for k in order
-            if k != IBKR_PAPER_ACCOUNT and k in lanes and lanes[k].breaker.allow_entry()
+            if k != IBKR_PAPER_ACCOUNT and k in lanes and lanes[k].daily_breaker_allows_entry()
         ),
         None,
     )
@@ -3367,7 +3378,7 @@ def _lane_exit_reserve_intact(
 def _paper_lane_available(lane: AlpacaPaperLane | IbkrPaperAdapter, now_s: float) -> bool:
     if lane.paper_only is not True or lane.live_execution_enabled is not False:
         raise PermissionError(_NON_PAPER_REFUSAL)
-    return lane.breaker.allow_entry() and _lane_exit_reserve_intact(lane, now_s)
+    return lane.daily_breaker_allows_entry() and _lane_exit_reserve_intact(lane, now_s)
 
 
 def _paper_scanner_rows(
@@ -5054,6 +5065,7 @@ class AlpacaPaperLane:
     _interim: _InterimEquity | None = field(default=None, init=False)
     # The public breaker may also hold entries for a temporary account restriction.
     _drawdown_tripped: bool = field(default=False, init=False)
+    _account_entries_gated: bool = field(default=False, init=False)
     supervised_stops: dict[str, ExtendedHoursStopSupervision] = field(default_factory=dict)
     counters: dict[str, int] = field(
         default_factory=lambda: {
@@ -5071,6 +5083,7 @@ class AlpacaPaperLane:
             "margin_affordability_caps": 0,
             "entry_repegs": 0,
             "passive_entry_fills": 0,
+            "paper_entries_under_breaker_record_only_total": 0,
         }
     )
     _activity_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -5252,6 +5265,37 @@ class AlpacaPaperLane:
     def environment(self) -> Literal["PAPER", "LIVE"]:
         """``LIVE`` for a live lane account, else ``PAPER``: from the account, not from a flag."""
         return "LIVE" if self.account in ALPACA_LIVE_LANE_PROFILES else "PAPER"
+
+    @property
+    def paper_breaker_record_only(self) -> bool:
+        """PAPER K2 daily drawdown stop is record-only; LIVE remains 100% hard-enforced."""
+        return (
+            self.environment == "PAPER"
+            and self.paper_only is True
+            and self.live_execution_enabled is False
+        )
+
+    @property
+    def is_under_paper_breaker_override(self) -> bool:
+        """True iff this PAPER lane has tripped K2 (not an account gate) and admits record-only."""
+        return (
+            self.paper_breaker_record_only
+            and not self._account_entries_gated
+            and not self.breaker.allow_entry()
+        )
+
+    def daily_breaker_allows_entry(self) -> bool:
+        """Return whether daily drawdown gating permits a new entry on this lane.
+
+        Account restrictions / incomplete book gates always block entries. On PAPER lanes,
+        K2 daily drawdown trips are record-only (logged & tagged, never blocking). On LIVE
+        lanes, K2 daily drawdown trips remain 100% hard-blocking.
+        """
+        if self._account_entries_gated:
+            return False
+        if self.breaker.allow_entry():
+            return True
+        return self.paper_breaker_record_only
 
     def _assert_live_integrity(self) -> None:
         try:
@@ -5811,9 +5855,18 @@ class AlpacaPaperLane:
             return None
         if (
             alpaca_session not in ("RTH", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT")
-            or not self.breaker.allow_entry()
+            or not self.daily_breaker_allows_entry()
         ):
             return None
+        taken_under_override = self.is_under_paper_breaker_override
+        if taken_under_override:
+            logging.getLogger(__name__).warning(
+                "PAPER daily drawdown breaker tripped (record-only); admitting %s %s on %s "
+                "with taken_under_paper_breaker_override=True",
+                symbol.strip().upper(),
+                side,
+                self.account,
+            )
         if entry_plan and entry_plan.auto_leverage and origin.startswith("INVERSE_HEDGE_"):
             annual_borrow_rate = entry_plan.auto_leverage.cost_model.annual_expense_rate
         if origin.startswith("INVERSE_HEDGE_") and (
@@ -6066,14 +6119,15 @@ class AlpacaPaperLane:
             json.dumps({"reconcile_reverse_decision": reverse_decision})
             if reverse_decision is not None
             else None,
+            taken_under_override,
         )
         entry_sql = (
             "INSERT INTO paper_entry_decisions "
             "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
             "annual_rate,prior_close,initial_stop,natr_pct,entry_authority,lineage_root_id,"
             "lineage_parent_id,lineage_depth,entry_qty,macro_regime,strategy_assignment,"
-            "reconcile_reverse_state) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "reconcile_reverse_state,taken_under_paper_breaker_override) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         if self._batch_conn is not None:
             self._batch_conn.execute(entry_sql, entry_params)
@@ -6102,6 +6156,10 @@ class AlpacaPaperLane:
         self.counters["auto_shorts"] += int(side == "SHORT")
         self.counters["reverses"] += int("REVERSE" in origin)
         self.counters["reentries"] += int("REENTRY" in origin)
+        if taken_under_override:
+            self.counters["paper_entries_under_breaker_record_only_total"] = (
+                self.counters.get("paper_entries_under_breaker_record_only_total", 0) + 1
+            )
         self.record_rpm_activity("entries", ts_s)
         if is_micro_live_request:
             self.counters["micro_live_1share_entries"] = (
@@ -6178,6 +6236,7 @@ class AlpacaPaperLane:
             "stop_limit_price": float(stop_limit_d) if stop_limit_d is not None else None,
             "protective_stop_mode": protective_stop_mode,
             "supervised_stop": supervision.model_dump(mode="json") if supervision else None,
+            "taken_under_paper_breaker_override": taken_under_override,
         }
 
     def trigger_supervised_stop(
@@ -6339,8 +6398,14 @@ class AlpacaPaperLane:
         protective_stop_mode: str | None = None,
         markout_60s_bps: Decimal | None = None,
         ts_utc: str | None = None,
+        taken_under_paper_breaker_override: bool | None = None,
     ) -> TcaFillRecord:
         """Confirm a broker fill, increment confirmed fill counter, and persist TCA to DuckDB."""
+        eff_override = (
+            self.is_under_paper_breaker_override
+            if taken_under_paper_breaker_override is None
+            else bool(taken_under_paper_breaker_override)
+        )
         sup = self.supervised_stops.get(broker_order_id)
         resolved_mode = protective_stop_mode or (
             sup.protective_stop_mode if sup is not None else "NATIVE_OTO_STOP"
@@ -6376,6 +6441,7 @@ class AlpacaPaperLane:
             protective_stop_mode=resolved_mode,
             markout_60s_bps=markout_60s_bps,
             ts_utc=ts_utc,
+            taken_under_paper_breaker_override=eff_override,
         )
         if execution_id:
             record = record.model_copy(update={"execution_id": execution_id})
@@ -6397,6 +6463,28 @@ class AlpacaPaperLane:
                 return {str(r[0]) for r in rows if r and r[0] is not None}
         except (OSError, duckdb.Error):
             return set()
+
+    def _entry_decision_override_map(self) -> dict[str, bool]:
+        if not self.duckdb_path.is_file():
+            return {}
+        try:
+            with open_bounded_duckdb(self.duckdb_path, read_only=True) as conn:
+                tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
+                if "paper_entry_decisions" not in tables:
+                    return {}
+                cols = {
+                    str(r[1]).lower()
+                    for r in conn.execute("PRAGMA table_info('paper_entry_decisions')").fetchall()
+                }
+                if "taken_under_paper_breaker_override" not in cols:
+                    return {}
+                rows = conn.execute(
+                    "SELECT client_order_id, COALESCE(taken_under_paper_breaker_override, FALSE) "
+                    "FROM paper_entry_decisions"
+                ).fetchall()
+                return {str(r[0]): bool(r[1]) for r in rows if r and r[0] is not None}
+        except (OSError, duckdb.Error):
+            return {}
 
     def _evaluate_daily_fuse(
         self,
@@ -6532,6 +6620,7 @@ class AlpacaPaperLane:
 
         positions = list(self.trading_client.get_all_positions() or ())
         existing_ids = self._existing_tca_order_ids()
+        override_by_cid = self._entry_decision_override_map()
         closed_orders: list[Any] = []
         seen_closed_ids: set[str] = set()
         page_limit = max(1, min(500, int(limit)))
@@ -6711,6 +6800,7 @@ class AlpacaPaperLane:
                 if is_ext
                 else ("NATIVE_OTO_STOP" if "stop" not in ord_type else "NATIVE_STOP_EXIT")
             )
+            order_cid = str(getattr(order, "client_order_id", "") or "").strip()
             self.record_broker_fill(
                 broker_order_id=oid,
                 symbol=sym,
@@ -6724,6 +6814,7 @@ class AlpacaPaperLane:
                 protective_stop_mode=prot_mode,
                 markout_60s_bps=markout_60s,
                 ts_utc=filled_at.isoformat(),
+                taken_under_paper_breaker_override=override_by_cid.get(order_cid, False),
             )
             existing_ids.add(oid)
             newly_recorded += 1
@@ -6820,6 +6911,7 @@ class AlpacaPaperLane:
             "open_positions_count": pos_count,
             "daily_drawdown_pct": float(self.breaker.drawdown_pct),
             "breaker_tripped": not self.breaker.allow_entry(),
+            "paper_breaker_record_only": self.paper_breaker_record_only,
             "writer_pid": os.getpid(),
             "runner_id": _PAPER_FARM_RUNNER_ID,
             **{
@@ -6908,7 +7000,24 @@ class IbkrPaperAdapter:
             "ibkr_error_201": 0,
             "ibkr_error_354": 0,
             "ibkr_error_10311": 0,
+            "paper_entries_under_breaker_record_only_total": 0,
         }
+
+    @property
+    def paper_breaker_record_only(self) -> bool:
+        """PAPER K2 daily drawdown stop is record-only; IBKR is strictly paper-only."""
+        return self.paper_only is True and self.live_execution_enabled is False
+
+    @property
+    def is_under_paper_breaker_override(self) -> bool:
+        """True iff IBKR PAPER adapter has tripped K2 and is admitting record-only."""
+        return self.paper_breaker_record_only and not self.breaker.allow_entry()
+
+    def daily_breaker_allows_entry(self) -> bool:
+        """PAPER IBKR K2 daily drawdown stop is record-only (logged & tagged, never blocking)."""
+        if self.breaker.allow_entry():
+            return True
+        return self.paper_breaker_record_only
 
     def attach_native_submitter(
         self,
@@ -7144,8 +7253,16 @@ class IbkrPaperAdapter:
             raise PermissionError(f"Refused IBKR port {self.port}; Paper permits :4002 / :7497.")
         if session not in ("RTH", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT", "EARLY"):
             return None
-        if not is_exit and not self.breaker.allow_entry():
+        if not is_exit and not self.daily_breaker_allows_entry():
             return None
+        if not is_exit and self.is_under_paper_breaker_override:
+            logging.getLogger(__name__).warning(
+                "PAPER daily drawdown breaker tripped (record-only); planning %s %s on %s "
+                "with taken_under_paper_breaker_override=True",
+                symbol.strip().upper(),
+                side,
+                IBKR_PAPER_ACCOUNT,
+            )
         sym = symbol.strip().upper()
         if not sym:
             return None
@@ -7374,6 +7491,17 @@ class IbkrPaperAdapter:
         if res.get("admitted") is True:
             if side == "SHORT":
                 self.counters["auto_shorts"] += 1
+            if self.is_under_paper_breaker_override:
+                self.counters["paper_entries_under_breaker_record_only_total"] = (
+                    self.counters.get("paper_entries_under_breaker_record_only_total", 0) + 1
+                )
+                logging.getLogger(__name__).warning(
+                    "PAPER daily drawdown breaker tripped (record-only); admitted %s %s on %s "
+                    "with taken_under_paper_breaker_override=True",
+                    sym,
+                    side,
+                    IBKR_PAPER_ACCOUNT,
+                )
             if "REVERSE" in origin.upper():
                 self.counters["reverses"] += 1
             self.write_status(
@@ -7576,8 +7704,14 @@ class IbkrPaperAdapter:
         markout_60s_bps: Decimal | None = None,
         ts_utc: str | None = None,
         execution_id: str | None = None,
+        taken_under_paper_breaker_override: bool | None = None,
     ) -> TcaFillRecord:
         """Persist a confirmed IBKR Paper fill into isolated `paper_lane_ibkr.duckdb`."""
+        eff_override = (
+            self.is_under_paper_breaker_override
+            if taken_under_paper_breaker_override is None
+            else bool(taken_under_paper_breaker_override)
+        )
         record = compute_tca_record(
             account=IBKR_PAPER_ACCOUNT,
             lane_id="IBKR_SMART_24X5",
@@ -7605,6 +7739,7 @@ class IbkrPaperAdapter:
             markout_60s_bps=markout_60s_bps,
             ts_utc=ts_utc,
             execution_id=execution_id,
+            taken_under_paper_breaker_override=eff_override,
         )
         persist_tca_record_duckdb(self.duckdb_path, record)
         return record
@@ -7742,6 +7877,7 @@ class IbkrPaperAdapter:
             "equity": eff_equity,
             "daily_drawdown_pct": float(self.breaker.drawdown_pct),
             "breaker_tripped": not self.breaker.allow_entry(),
+            "paper_breaker_record_only": self.paper_breaker_record_only,
             "rate_budget_max_rpm": self.rate_budget_max_rpm,
             "exit_reserve_rpm": self.rate_budget.exit_reserve_rpm,
             "entry_modify_rpm_budget": self.rate_budget.max_rpm - self.rate_budget.exit_reserve_rpm,

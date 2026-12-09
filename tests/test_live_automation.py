@@ -1702,20 +1702,28 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
     )
     assert pa2_struct is not None and pa2_struct.account == "ALPACA_PA2"
 
-    # 2. Deterministic fallback when preferred lane is tripped or missing.
+    # 2. PAPER K2 record-only stays on preferred lane; account gates enforce deterministic fallback.
     coord.lanes["ALPACA_PA1"].breaker.tripped = True
+    assert coord.lanes["ALPACA_PA1"].is_under_paper_breaker_override is True
+    pa1_override = select_situation_lane(
+        coord.lanes, origin="TREND_ALIGNED_LONG", natr_pct=0.040, rvol_normalized=4.0
+    )
+    assert pa1_override is not None and pa1_override.account == "ALPACA_PA1"
+    coord.lanes["ALPACA_PA1"].breaker.tripped = False
+
+    coord.lanes["ALPACA_PA1"]._account_entries_gated = True
     fb1 = select_situation_lane(
         coord.lanes, origin="TREND_ALIGNED_LONG", natr_pct=0.040, rvol_normalized=4.0
     )
     assert fb1 is not None and fb1.account == "ALPACA_PA2"
 
-    coord.lanes["ALPACA_PA2"].breaker.tripped = True
+    coord.lanes["ALPACA_PA2"]._account_entries_gated = True
     fb2 = select_situation_lane(
         coord.lanes, origin="TREND_ALIGNED_LONG", natr_pct=0.040, rvol_normalized=4.0
     )
     assert fb2 is not None and fb2.account == "ALPACA_PA3"
 
-    coord.lanes["ALPACA_PA3"].breaker.tripped = True
+    coord.lanes["ALPACA_PA3"]._account_entries_gated = True
     assert (
         select_situation_lane(
             coord.lanes, origin="INVERSE_HEDGE_SQQQ", natr_pct=0.020, rvol_normalized=2.0
@@ -1723,19 +1731,19 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
         is None
     )
 
-    # Reset breakers and check PA3 -> PA2 and PA2 -> PA3 fallback directions.
+    # Reset account gates and check PA3 -> PA2 and PA2 -> PA3 fallback directions.
     for lane in coord.lanes.values():
-        lane.breaker.tripped = False
-    coord.lanes["ALPACA_PA3"].breaker.tripped = True
+        lane._account_entries_gated = False
+    coord.lanes["ALPACA_PA3"]._account_entries_gated = True
     fb_inv = select_situation_lane(coord.lanes, origin="INVERSE_HEDGE_SOXS", natr_pct=0.012)
     assert fb_inv is not None and fb_inv.account == "ALPACA_PA2"
-    coord.lanes["ALPACA_PA3"].breaker.tripped = False
-    coord.lanes["ALPACA_PA2"].breaker.tripped = True
+    coord.lanes["ALPACA_PA3"]._account_entries_gated = False
+    coord.lanes["ALPACA_PA2"]._account_entries_gated = True
     fb_struct = select_situation_lane(
         coord.lanes, origin="TREND_ALIGNED_LONG", natr_pct=0.022, rvol_normalized=2.0
     )
     assert fb_struct is not None and fb_struct.account == "ALPACA_PA3"
-    coord.lanes["ALPACA_PA2"].breaker.tripped = False
+    coord.lanes["ALPACA_PA2"]._account_entries_gated = False
 
     # 3. Coordinator dispatch_movers routes by situation & preserves CrossLaneSymbolLock.
     etb = {
@@ -1784,7 +1792,11 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
         ("MSFT", "ALPACA_PA3"),
     }
 
-    # 4. Execution worker honors liquid_ge10 TCA pass & falls back from tripped PA1 -> PA2.
+    # 4. Execution worker honors liquid_ge10 TCA pass, keeps PAPER K2 record-only on PA1,
+    # and falls back PA1 -> PA2 when PA1's entry RPM reserve is exhausted (without tripping
+    # farm-wide R9 account gating across healthy PA2/PA3).
+    from tier0_sota import risk as rk
+
     exec_dir = tmp_path / "exec_route"
     exec_dir.mkdir()
     stop = threading.Event()
@@ -1837,13 +1849,15 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
                 filled_avg_price=None,
             )
 
-    # PA1 tripped (-2% drawdown), PA2 & PA3 healthy.
+    # PA1 tripped (-2% K2 drawdown, PAPER record-only) with entry RPM reserve exhausted;
+    # PA2 & PA3 healthy so routing falls back cleanly PA1 -> PA2 without farm-wide R9 gating.
     brokers = {
         "ALPACA_PA1": _RoutedBroker("98000"),
         "ALPACA_PA2": _RoutedBroker("100000"),
         "ALPACA_PA3": _RoutedBroker("100000"),
     }
     farm = PaperFarmCoordinator(exec_dir, alpaca_clients=brokers)
+    farm.lanes["ALPACA_PA1"].rate_budget = rk.ProtectiveExitRateBudget(1)
 
     # Pin to 10:00 ET RTH so refresh_accounts evaluates the settled daily fuse rather than the
     # 00:00-04:00 ET pre-settlement interim baseline window.
@@ -1873,13 +1887,18 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
                 self.subscribed.set()
 
         def run(self) -> None:
-            assert self.subscribed.wait(15)
-            if self.feed.value == "sip":
-                asyncio.run(
-                    self.callback(SimpleNamespace(symbol="SMCI", price=50.01, timestamp=rth_now))
-                )
+            try:
+                assert self.subscribed.wait(15)
+                if self.feed.value == "sip":
+                    asyncio.run(
+                        self.callback(
+                            SimpleNamespace(symbol="SMCI", price=50.01, timestamp=rth_now)
+                        )
+                    )
+                    stop.set()
+                assert stop.wait(15)
+            finally:
                 stop.set()
-            assert stop.wait(15)
 
         def stop(self) -> None:
             stop.set()
@@ -1932,6 +1951,9 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
     monkeypatch.setattr(execution, "datetime", _RthClock)
     monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _: "RTH")
     execution.run_execution(exec_dir, stop=stop)
+    assert farm.lanes["ALPACA_PA1"].breaker.tripped is True
+    assert farm.lanes["ALPACA_PA1"].is_under_paper_breaker_override is True
+    assert farm.lanes["ALPACA_PA2"]._account_entries_gated is False
     assert len(brokers["ALPACA_PA1"].orders) == 0
     assert len(brokers["ALPACA_PA2"].orders) == 1
     assert len(brokers["ALPACA_PA3"].orders) == 0
@@ -3829,14 +3851,22 @@ def test_phase3_1000rpm_3000rpm_venue_handles_tv_coordination_and_mcp(
     )
     brk_doc = reconcile_staged_tv_presets_for_engine(tmp_path, coord, "RTH", tca_allows_entry=True)
     assert brk_doc["any_breaker_tripped"] is True
+    assert brk_doc["coordination_decisions"][0]["discipline_gate"] == "READY_FOR_OPERATOR_CONFIRM"
+    # Strict rejecting control: active PAPER account gates across all lanes block entry.
+    for lane in coord.lanes.values():
+        lane._account_entries_gated = True
+    gated_doc = reconcile_staged_tv_presets_for_engine(
+        tmp_path, coord, "RTH", tca_allows_entry=True
+    )
     assert (
-        brk_doc["coordination_decisions"][0]["discipline_gate"]
+        gated_doc["coordination_decisions"][0]["discipline_gate"]
         == "ALL_ALPACA_LANES_BREAKER_TRIPPED_OR_UNAVAILABLE"
     )
 
     # Restore RTH manifest for performance + MCP verification.
     for lane in coord.lanes.values():
         lane.breaker.tripped = False
+        lane._account_entries_gated = False
     (pack_dir / "staged_tv_presets.json").write_text(
         json.dumps(
             {
@@ -6706,8 +6736,7 @@ def test_confirm_tv_alert_optional_account_lane_target_and_fail_closed(
     with pytest.raises(ValueError, match="--account is only supported with --confirm-tv-alert"):
         runner.main()
 
-    # Fail-closed refusal when the requested lane's daily drawdown breaker is tripped
-    # (never silently fall back to another lane).
+    # PAPER K2 record-only admits target_account="ALPACA_PA1" even when daily drawdown is tripped.
     class _TrippedBroker(_TvConfirmBroker):
         def get_account(self) -> SimpleNamespace:
             return SimpleNamespace(
@@ -6730,6 +6759,42 @@ def test_confirm_tv_alert_optional_account_lane_target_and_fail_closed(
         "PaperFarmCoordinator",
         lambda mdir: PaperFarmCoordinator(mdir, alpaca_clients=tripped_brokers),
     )
+    tripped_preview = execution.submit_confirmed_tv_preset_paper(
+        tmp_path,
+        alert_id=str(sqqq["alert_id"]),
+        qty=1,
+        dry_run=True,
+        now_utc=pre_now,
+        target_account="ALPACA_PA1",
+    )
+    assert tripped_preview["ok"] is True and tripped_preview["dry_run"] is True
+    assert tripped_preview["lane_account"] == "ALPACA_PA1"
+    assert all(len(b.orders) == 0 for b in tripped_brokers.values())
+
+    # Strict fail-closed refusal when the requested lane is account-gated/trading_blocked
+    # (never silently fall back to another lane).
+    class _BlockedBroker(_TvConfirmBroker):
+        def get_account(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                id=self.identity,
+                status=SimpleNamespace(value="ACTIVE"),
+                account_blocked=False,
+                trading_blocked=True,
+                trade_suspended_by_user=False,
+                equity="100000",
+                last_equity="100000",
+            )
+
+    blocked_brokers = {
+        "ALPACA_PA1": _BlockedBroker(),
+        "ALPACA_PA2": _TvConfirmBroker(),
+        "ALPACA_PA3": _TvConfirmBroker(),
+    }
+    monkeypatch.setattr(
+        execution,
+        "PaperFarmCoordinator",
+        lambda mdir: PaperFarmCoordinator(mdir, alpaca_clients=blocked_brokers),
+    )
     with pytest.raises(PermissionError, match="ALPACA_PA1 unavailable or daily drawdown breaker"):
         execution.submit_confirmed_tv_preset_paper(
             tmp_path,
@@ -6741,6 +6806,7 @@ def test_confirm_tv_alert_optional_account_lane_target_and_fail_closed(
         )
     assert all(len(b.orders) == 0 for b in brokers.values())
     assert all(len(b.orders) == 0 for b in tripped_brokers.values())
+    assert all(len(b.orders) == 0 for b in blocked_brokers.values())
 
 
 def test_reconcile_fills_accepts_etb_reentry_and_auto_reverse_and_fails_closed_unverified(

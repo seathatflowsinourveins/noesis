@@ -5229,3 +5229,95 @@ def test_item665_bug7_observer_adapter_read_timeout_and_deadline_bounds(
     assert runner._is_reconcile_timeout_error(requests.exceptions.ReadTimeout("read")) is True
     assert runner._is_reconcile_timeout_error(_make_http_error(401)) is False
     assert runner._is_reconcile_timeout_error(_make_http_error(500)) is False
+
+
+def test_item665_bug7_finally_checkpoint_error_does_not_mask_primary_http_403(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Sentinel P2-1: DuckDB error in finally checkpoint must never mask unwinding HTTP 403."""
+    now = datetime(2026, 12, 8, 17, 25, 0, tzinfo=UTC)
+    exec_1 = "20261208172501::exec-bug7-mask-1"
+    exec_2 = "20261208172502::exec-bug7-mask-2"
+
+    class _Fill1OkFill2Http403Broker:
+        def get(self, _path: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": exec_1,
+                    "order_id": "ord-mask-1",
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "120.00",
+                    "transaction_time": now.isoformat(),
+                },
+                {
+                    "id": exec_2,
+                    "order_id": "ord-mask-2",
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "120.50",
+                    "transaction_time": (now + timedelta(seconds=1)).isoformat(),
+                },
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> Any:
+            if oid == "ord-mask-1":
+                return SimpleNamespace(
+                    id=oid,
+                    client_order_id="cid-mask-1",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="buy"),
+                    replaces=None,
+                )
+            raise _make_http_error(403)
+
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=_Fill1OkFill2Http403Broker(),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(
+        lane.duckdb_path,
+        {
+            "cid-mask-1": (
+                "NVDA",
+                "LONG",
+                Decimal("120.00"),
+                Decimal("120.00"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                now - timedelta(minutes=5),
+            )
+        },
+    )
+
+    ckpt_calls: list[dict[str, Any]] = []
+
+    def _boom_checkpoint(*args: Any, **kwargs: Any) -> int:
+        ckpt_calls.append({"args": args, "kwargs": kwargs})
+        raise duckdb.IOException("simulated duckdb checkpoint failure")
+
+    monkeypatch.setattr(runner, "_commit_reconcile_checkpoint", _boom_checkpoint)
+
+    with (
+        caplog.at_level(logging.ERROR, logger=runner.LOG.name),
+        pytest.raises(requests.exceptions.HTTPError) as exc_info,
+    ):
+        runner.reconcile_fills(lane, data=None)
+
+    assert getattr(exc_info.value.response, "status_code", None) == 403
+    assert len(ckpt_calls) == 1
+    assert ckpt_calls[0]["kwargs"]["mark_clean_ok"] is False
+    assert ckpt_calls[0]["kwargs"]["cursor_fill"]["id"] == exec_1
+    assert any("preserving primary exception" in rec.message for rec in caplog.records)

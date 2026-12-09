@@ -512,6 +512,14 @@ def _populate_duckdb_counts(
             if rev_row is not None:
                 out["reverses_db"] = int(rev_row[0] or 0)
                 out["reentries_db"] = int(rev_row[1] or 0)
+        if "taken_under_paper_breaker_override" in ed_cols:
+            ovr_rows = conn.execute(
+                "SELECT COUNT(*) FROM paper_entry_decisions "
+                "WHERE COALESCE(taken_under_paper_breaker_override, FALSE) = TRUE"
+            ).fetchall()
+            out["paper_entries_under_breaker_record_only_db"] = (
+                int(ovr_rows[0][0]) if ovr_rows and ovr_rows[0] else 0
+            )
     if "paper_activity_cursor" in tables:
         cur_cols = {str(c).lower() for c in conn.table("paper_activity_cursor").columns}
         cur_q = conn.execute("SELECT * FROM paper_activity_cursor LIMIT 1")
@@ -581,6 +589,7 @@ def _populate_duckdb_counts(
         borrow_bps_vals: list[Decimal] = []
         mk60_vals: list[Decimal] = []
         fill_details: list[dict[str, Any]] = []
+        override_fills_n = 0
 
         def _col(row: tuple[Any, ...], name: str, default: Any = None) -> Any:
             idx = col_idx.get(name)
@@ -603,6 +612,9 @@ def _populate_duckdb_counts(
             exec_v = _col(row, "execution_bps")
             delay_v = _col(row, "delay_bps")
             comm_v = _col(row, "commission_usd")
+            ovr_flag = bool(_col(row, "taken_under_paper_breaker_override", False))
+            if ovr_flag:
+                override_fills_n += 1
             fill_details.append(
                 {
                     "ts_utc": str(_col(row, "ts_utc") or ""),
@@ -617,6 +629,7 @@ def _populate_duckdb_counts(
                     "commission_usd": _to_dec(comm_v) if comm_v is not None else _DEC_ZERO,
                     "borrow_fee_usd": _to_dec(borrow_v) if borrow_v is not None else _DEC_ZERO,
                     "is_bps": is_d,
+                    "taken_under_paper_breaker_override": ovr_flag,
                 }
             )
         out["tca_is_bps"] = is_vals
@@ -625,6 +638,7 @@ def _populate_duckdb_counts(
         out["tca_borrow_bps"] = borrow_bps_vals
         out["tca_markout_60s_bps"] = mk60_vals
         out["tca_fill_details"] = fill_details
+        out["tca_fills_under_breaker_override_count"] = override_fills_n
     if "paper_supervised_stops" in tables:
         sup_row = conn.execute(
             "SELECT COUNT(DISTINCT broker_order_id) FROM paper_supervised_stops "
@@ -660,6 +674,8 @@ def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[s
         "ext_orders_db": 0,
         "ext_protected_db": 0,
         "breaker_latched_db": False,
+        "paper_entries_under_breaker_record_only_db": 0,
+        "tca_fills_under_breaker_override_count": 0,
         "auto_shorts_db": 0,
         "reverses_db": 0,
         "reentries_db": 0,
@@ -1611,6 +1627,11 @@ class PaperPerformanceAggregator:
             int(status.get("stop_replaces") or 0),
             int(lane_exec_counters.get("stop_replaces") or 0),
         )
+        paper_entries_under_breaker_record_only_n = max(
+            int(status.get("paper_entries_under_breaker_record_only_total") or 0),
+            int(lane_exec_counters.get("paper_entries_under_breaker_record_only_total") or 0),
+            int(duck.get("paper_entries_under_breaker_record_only_db") or 0),
+        )
         parked_fills_n = (
             int(duck.get("reconcile_parked_fills_count") or 0)
             if duck.get("parked_fills_table_present") is True
@@ -1651,6 +1672,13 @@ class PaperPerformanceAggregator:
             "open_positions_count": int(status.get("open_positions_count") or 0),
             "drawdown_pct": dd_pct,
             "breaker_latched": breaker_latched,
+            "paper_breaker_record_only": True,
+            "paper_entries_under_breaker_record_only_total": (
+                paper_entries_under_breaker_record_only_n
+            ),
+            "tca_fills_under_breaker_override_count": int(
+                duck.get("tca_fills_under_breaker_override_count") or 0
+            ),
             "entries": entries,
             "entries_60s": entries_60s,
             "orders_submitted": orders_submitted,
@@ -1840,6 +1868,13 @@ class PaperPerformanceAggregator:
             "accounts_with_equity": sum(m["equity"] is not None for m in lanes.values()),
             "max_drawdown_pct": round(max_dd, 6),
             "any_breaker_latched": any(bool(m.get("breaker_latched")) for m in lanes.values()),
+            "paper_breaker_record_only": True,
+            "paper_entries_under_breaker_record_only_total": int(
+                df["paper_entries_under_breaker_record_only_total"].sum()
+            ),
+            "tca_fills_under_breaker_override_count": int(
+                df["tca_fills_under_breaker_override_count"].sum()
+            ),
             "entries": int(df["entries"].sum()),
             "orders_submitted": total_submitted,
             "fills": total_fills,
@@ -2359,6 +2394,18 @@ def export_prometheus_metrics(
         labels,
         registry=reg,
     )
+    g_paper_breaker_record_only = Gauge(
+        "paper_breaker_record_only",
+        "Per-lane PAPER daily drawdown stop record-only mode (1=record-only, 0=enforcing)",
+        labels,
+        registry=reg,
+    )
+    c_paper_breaker_override = Counter(
+        "paper_entries_under_breaker_record_only_total",
+        "Per-lane PAPER entries admitted while daily drawdown breaker was latched (record-only)",
+        labels,
+        registry=reg,
+    )
     g_is_mean = Gauge(
         "tier0_paper_farm_tca_mean_is_bps",
         "Per-lane mean implementation shortfall in bps",
@@ -2427,6 +2474,13 @@ def export_prometheus_metrics(
             g_eq.labels(acct, lane_id).set(float(row["equity"]))
         g_dd.labels(acct, lane_id).set(float(row.get("drawdown_pct") or 0.0))
         g_breaker.labels(acct, lane_id).set(1.0 if row.get("breaker_latched") else 0.0)
+        g_paper_breaker_record_only.labels(acct, lane_id).set(
+            1.0 if row.get("paper_breaker_record_only", True) else 0.0
+        )
+        ovr_n = int(row.get("paper_entries_under_breaker_record_only_total") or 0)
+        ovr_child = c_paper_breaker_override.labels(acct, lane_id)
+        if ovr_n > 0:
+            ovr_child.inc(ovr_n)
         g_is_mean.labels(acct, lane_id).set(float(row.get("mean_is_bps") or 0.0))
         g_is_p95.labels(acct, lane_id).set(float(row.get("p95_is_bps") or 0.0))
         g_borrow.labels(acct, lane_id).set(float(row.get("total_borrow_fee_usd") or 0.0))
@@ -3081,6 +3135,10 @@ def record_otel_metrics(
         g_eq = meter.create_gauge("tier0.paper_farm.equity_usd", unit="USD")
         g_dd = meter.create_gauge("tier0.paper_farm.drawdown_pct", unit="")
         g_breaker = meter.create_gauge("tier0.drawdown_breaker.latched", unit="")
+        g_paper_brk_ro = meter.create_gauge("tier0.paper_farm.paper_breaker_record_only", unit="")
+        c_paper_brk_ovr = meter.create_counter(
+            "tier0.paper_farm.paper_entries_under_breaker_record_only_total", unit="1"
+        )
         g_is_mean = meter.create_gauge("tier0.paper_farm.tca.mean_is_bps", unit="bps")
         g_is_p95 = meter.create_gauge("tier0.paper_farm.tca.p95_is_bps", unit="bps")
         g_borrow = meter.create_gauge("tier0.paper_farm.tca.borrow_fee_usd", unit="USD")
@@ -3095,6 +3153,10 @@ def record_otel_metrics(
                 g_eq.set(float(row["equity"]), attrs)
             g_dd.set(float(row.get("drawdown_pct") or 0.0), attrs)
             g_breaker.set(1.0 if row.get("breaker_latched") else 0.0, attrs)
+            g_paper_brk_ro.set(1.0 if row.get("paper_breaker_record_only", True) else 0.0, attrs)
+            c_paper_brk_ovr.add(
+                int(row.get("paper_entries_under_breaker_record_only_total") or 0), attrs
+            )
             g_is_mean.set(float(row.get("mean_is_bps") or 0.0), attrs)
             g_is_p95.set(float(row.get("p95_is_bps") or 0.0), attrs)
             g_borrow.set(float(row.get("total_borrow_fee_usd") or 0.0), attrs)
@@ -3110,6 +3172,12 @@ def record_otel_metrics(
         g_eq.set(float(summary.get("combined_equity_usd") or 0.0), sum_attrs)
         g_dd.set(float(summary.get("max_drawdown_pct") or 0.0), sum_attrs)
         g_breaker.set(1.0 if summary.get("any_breaker_latched") else 0.0, sum_attrs)
+        g_paper_brk_ro.set(
+            1.0 if summary.get("paper_breaker_record_only", True) else 0.0, sum_attrs
+        )
+        c_paper_brk_ovr.add(
+            int(summary.get("paper_entries_under_breaker_record_only_total") or 0), sum_attrs
+        )
         g_is_mean.set(float(summary.get("mean_is_bps") or 0.0), sum_attrs)
         g_is_p95.set(float(summary.get("p95_is_bps") or 0.0), sum_attrs)
         g_borrow.set(float(summary.get("total_borrow_fee_usd") or 0.0), sum_attrs)

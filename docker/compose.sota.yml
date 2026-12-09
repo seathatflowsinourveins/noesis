@@ -153,6 +153,7 @@ services:
       TIER0_DATA_ROOT: /sota-data
       TIER0_MARKET_DATA_ROOT: /sota-data/prewall-lake
       MLFLOW_TRACKING_URI: http://mlflow:5000
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://telemetry-exporter:4318
       XERJ_URL: http://xerj:9200
       PYTHONPATH: /workspace/src:/workspace
       OMP_NUM_THREADS: "2"
@@ -258,6 +259,7 @@ services:
       TIER0_DATA_ROOT: /sota-data
       TIER0_MARKET_DATA_ROOT: /sota-data/prewall-lake
       MLFLOW_TRACKING_URI: http://mlflow:5000
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://telemetry-exporter:4318
       XERJ_URL: http://xerj:9200
       PYTHONPATH: /workspace/src:/workspace
     depends_on:

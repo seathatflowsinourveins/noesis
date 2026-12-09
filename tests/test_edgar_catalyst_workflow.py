@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -82,7 +83,7 @@ def test_edgar_catalyst_workflow_passing_dbos_testmodel_and_dedup(tmp_path: Path
         emit_live_telemetry=False,
         out_receipt_path=receipt_path,
     )
-    mock_model = test_model_cls(custom_output_args=_mock_brief_args())
+    mock_model = test_model_cls(custom_output_text=json.dumps(_mock_brief_args()))
     digest = _sample_digest()
 
     res = run_edgar_catalyst_workflow(
