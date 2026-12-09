@@ -1563,6 +1563,7 @@
     "tests/test_item665_pr4_live_paper_telemetry_audit_pr6.py",
     "tests/test_item667_fit_boundary_and_scanner_truth.py",
     "tests/test_item717_wsl_24x5_daemon_ranker_grader.py",
+    "tests/test_item736_early_below_entry_autosell.py",
     "tests/test_item736_paper_k2_record_only.py",
     "tests/test_item736_sota_dagster_otel.py",
     "tests/test_live_8pm_transition_drill.py",

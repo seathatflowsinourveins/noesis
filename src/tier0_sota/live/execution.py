@@ -170,7 +170,39 @@ DEFAULT_VALKEY_PORT = 6379
 DEFAULT_VALKEY_EXECUTION_CHANNEL = "tier0:live:execution"
 _VALKEY_FORBIDDEN_PORTS = frozenset({4001, 7496, 8798, 8796})
 ADVERSE_BELOW_ENTRY_MIN_TICKS = 3
+# Owner 2026-12-08 20:08 EST (Item 736, spec early-entry-below-entry-autosell-spec-v1 §1):
+# PAPER-only early-entry below-entry auto-sell. Off by default; hard-ignored on any LIVE lane.
+PAPER_EARLY_BELOW_ENTRY_AUTOSELL_ENV = "TIER0_PAPER_EARLY_BELOW_ENTRY_AUTOSELL_ENABLED"
+ADVERSE_CUT_MODE_EARLY_V1 = "EARLY_BELOW_ENTRY_V1"
+ADVERSE_CUT_MODE_LEGACY = "LEGACY_NON_NOISE_TRAIL"
+EARLY_BELOW_ENTRY_GRACE_SECS = Decimal("5.0")
+EARLY_BELOW_ENTRY_MIN_TICKS = 2
+EARLY_BELOW_ENTRY_SHARP_FAILURE_MULT = Decimal("2")
+EARLY_BELOW_ENTRY_NBBO_MAX_AGE_SECS = 5.0
+# (floor, cap, fallback when no spread is known) for the spread tolerance, per session class.
+EARLY_BELOW_ENTRY_RTH_TOLERANCE = (Decimal("0.0005"), Decimal("0.0020"), Decimal("0.0010"))
+EARLY_BELOW_ENTRY_EXT_TOLERANCE = (Decimal("0.0010"), Decimal("0.0035"), Decimal("0.0020"))
+# ``Guard.spread_bps`` default: a guard still at it has no measured spread.
+_GUARD_DEFAULT_SPREAD_BPS = Decimal("5")
 LIVE_TCA_SYNC_INTERVAL_SECS = 30.0
+
+
+def paper_early_below_entry_autosell_enabled(lane: Any) -> bool:
+    """True only for a PAPER, paper-only, non-live lane with the env flag set to true.
+
+    The lane is checked before the flag, so a LIVE lane or one with ``live_execution_enabled``
+    never takes the early cut whatever the environment says. Missing attributes fail closed.
+    """
+    if lane is None:
+        return False
+    if getattr(lane, "environment", None) != "PAPER":
+        return False
+    if getattr(lane, "paper_only", False) is not True:
+        return False
+    if getattr(lane, "live_execution_enabled", True) is not False:
+        return False
+    raw = os.environ.get(PAPER_EARLY_BELOW_ENTRY_AUTOSELL_ENV, "")
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _merge_scanner_candidate_rows(
@@ -2161,6 +2193,19 @@ class Guard:
     adverse_macro_regime: int | None = None
     adverse_below_entry_cut: bool = False
     adverse_cut_trigger_px: Decimal | None = None
+    # Spec §3.1 attribution of an ADVERSE_BELOW_ENTRY_CUT (unset while no cut has fired).
+    adverse_cut_mode: str | None = None
+    adverse_cut_tolerance_bps: Decimal | None = None
+    adverse_cut_entry_px: Decimal | None = None
+    adverse_cut_excursion_bps: Decimal | None = None
+    adverse_cut_elapsed_secs: Decimal | None = None
+    # The attribution of the last evaluation that said "cut"; applied only when the cut latches.
+    _adverse_cut_candidate: dict[str, Any] | None = field(default=None, repr=False)
+    # Newest NBBO seen for this symbol: (bid, ask, received monotonic, exchange time). One tuple,
+    # assigned whole, because the quote stream writes it outside the supervisor lock.
+    nbbo_quote: tuple[Decimal, Decimal, float, datetime | None] | None = field(
+        default=None, repr=False
+    )
     regt_trim_target_qty: int | None = None
     regt_trim_reserved_exit_ts: float | None = None
     last_pyramid_mono: float = 0.0
@@ -3199,11 +3244,7 @@ class Guard:
             ),
             "adverse_below_entry_cut": bool(self.adverse_below_entry_cut),
             "adverse_below_entry_ticks": int(self.adverse_below_entry_ticks),
-            "adverse_cut_trigger_px": (
-                float(self.adverse_cut_trigger_px)
-                if self.adverse_cut_trigger_px is not None
-                else None
-            ),
+            **self.adverse_cut_attribution(),
         }
 
     def save(self, *, reverse_intent: PendingReverseCandidate | None = None) -> None:
@@ -3227,12 +3268,33 @@ class Guard:
                 ).fetchone()
                 if row is None:
                     raise RuntimeError(f"Missing reverse source lifecycle: {self.client_id}")
+                self._persist_adverse_cut_attribution(db)
                 return
             db.execute(
                 "UPDATE paper_entry_decisions SET active_stop=?,exit_triggered=?,"
                 "reconcile_reverse_state=? WHERE client_order_id=?",
                 (self.stop, self.triggered, reconcile_json, self.client_id),
             )
+            self._persist_adverse_cut_attribution(db)
+
+    def _persist_adverse_cut_attribution(self, db: Any) -> None:
+        """Write the §3.1 cut attribution onto this lifecycle's row once a cut has latched."""
+        if not self.adverse_cut_mode:
+            return
+        db.execute(
+            "UPDATE paper_entry_decisions SET adverse_cut_mode=?,adverse_cut_tolerance_bps=?,"
+            "adverse_cut_entry_px=?,adverse_cut_trigger_px=?,adverse_cut_excursion_bps=?,"
+            "adverse_cut_elapsed_secs=? WHERE client_order_id=?",
+            (
+                self.adverse_cut_mode,
+                self.adverse_cut_tolerance_bps,
+                self.adverse_cut_entry_px,
+                self.adverse_cut_trigger_px,
+                self.adverse_cut_excursion_bps,
+                self.adverse_cut_elapsed_secs,
+                self.client_id,
+            ),
+        )
 
     def _sync_supervised_stop_floor(
         self,
@@ -5634,6 +5696,91 @@ class Guard:
             if self.lock_tier >= 1:
                 self.fast_sell_armed = True
 
+    def note_nbbo_quote(
+        self,
+        bid: Any,
+        ask: Any,
+        *,
+        quote_ts: Any = None,
+        now_mono: float | None = None,
+    ) -> bool:
+        """Cache one valid NBBO (positive bid <= ask) for the early below-entry corroboration."""
+        bid_d = _parse_positive_decimal(bid)
+        ask_d = _parse_positive_decimal(ask)
+        if bid_d is None or ask_d is None or bid_d > ask_d:
+            return False
+        self.nbbo_quote = (
+            bid_d,
+            ask_d,
+            time.monotonic() if now_mono is None else now_mono,
+            _as_utc(quote_ts),
+        )
+        return True
+
+    def _fresh_nbbo(self, now_mono: float | None = None) -> tuple[Decimal, Decimal] | None:
+        """The cached NBBO when at most 5 s old by receipt and by exchange time vs the print."""
+        quote = self.nbbo_quote
+        if quote is None:
+            return None
+        bid, ask, recv_mono, quote_ts = quote
+        now = time.monotonic() if now_mono is None else now_mono
+        if not 0.0 <= now - recv_mono <= EARLY_BELOW_ENTRY_NBBO_MAX_AGE_SECS:
+            return None
+        if quote_ts is not None and self.last_trade_ts is not None:
+            gap = abs((self.last_trade_ts - quote_ts).total_seconds())
+            if gap > EARLY_BELOW_ENTRY_NBBO_MAX_AGE_SECS:
+                return None
+        return bid, ask
+
+    def _early_below_entry_v1_eligible(self) -> bool:
+        """Spec §1.1: flag on a PAPER non-live lane, and a lifecycle the harness opened itself."""
+        if not paper_early_below_entry_autosell_enabled(self.lane):
+            return False
+        return not (
+            self.adopted_external
+            or self._synthetic_parent
+            or self.entry_origin == _ADOPTED_EXTERNAL_ORIGIN
+            or self.adoption_anchor_price is not None
+            or str(self.client_id).startswith("adopted-")
+        )
+
+    def _early_below_entry_elapsed_secs(self) -> Decimal | None:
+        """Seconds from the broker fill to the print being judged; None when unknowable.
+
+        The print's exchange time is the clock when the guard has one, so a skewed host clock
+        cannot shorten the grace. A missing, naive or future ``filled_at`` gives None.
+        """
+        filled_at = getattr(self.parent, "filled_at", None)
+        if not isinstance(filled_at, datetime) or filled_at.tzinfo is None:
+            return None
+        now_ref = self.last_trade_ts or datetime.now(UTC)
+        elapsed = Decimal(str((now_ref - filled_at).total_seconds()))
+        return elapsed if elapsed >= Decimal("0") else None
+
+    def _early_below_entry_tolerance_pct(
+        self, session: str, nbbo: tuple[Decimal, Decimal] | None
+    ) -> Decimal:
+        """Spec §1.3 spread tolerance, clamped to ``min(non_noise_min_trail_pct, 2.00 %)``."""
+        floor, cap, fallback = (
+            EARLY_BELOW_ENTRY_RTH_TOLERANCE if session == "RTH" else EARLY_BELOW_ENTRY_EXT_TOLERANCE
+        )
+        spread_pct: Decimal | None = None
+        if nbbo is not None:
+            bid, ask = nbbo
+            mid = (bid + ask) / Decimal("2")
+            if mid > Decimal("0"):
+                spread_pct = (ask - bid) / mid
+        elif (
+            self.spread_bps.is_finite()
+            and self.spread_bps > Decimal("0")
+            and self.spread_bps != _GUARD_DEFAULT_SPREAD_BPS
+        ):
+            spread_pct = self.spread_bps / Decimal("10000")
+        tolerance = (
+            fallback if spread_pct is None else max(floor, min(cap, Decimal("1.0") * spread_pct))
+        )
+        return min(tolerance, self.non_noise_min_trail_pct, risk.MAX_STOP_LOSS_PCT)
+
     def _evaluate_adverse_below_entry_cut(
         self,
         price: Decimal,
@@ -5641,8 +5788,18 @@ class Guard:
         *,
         eff_lock_tier: int,
         filled: Decimal,
+        session: str = "RTH",
     ) -> bool:
-        """Causal early cut before full initial stop when lock_tier == 0 and adverse holds."""
+        """Causal early cut before the full initial stop while lock_tier == 0.
+
+        ``EARLY_BELOW_ENTRY_V1`` (PAPER flag, harness-opened lifecycles): a spread tolerance
+        under the broker fill price, after a 5 s settle grace, confirmed by two prints, one
+        print with the macro regime against the position, or one print at twice the tolerance.
+        Everything else keeps ``LEGACY_NON_NOISE_TRAIL``: ``non_noise_min_trail_pct`` and three
+        prints (or one with the regime against). Neither path touches the resting broker stop;
+        the exit goes through ``_run_exit_ladder``.
+        """
+        self._adverse_cut_candidate = None
         if (
             self.triggered
             or filled <= Decimal("0")
@@ -5655,15 +5812,100 @@ class Guard:
             self.adverse_below_entry_ticks = 0
             return False
         long = self.side == "LONG"
+        opposing_regime = self.adverse_macro_regime is not None and (
+            (long and self.adverse_macro_regime < 0) or (not long and self.adverse_macro_regime > 0)
+        )
+        if self._early_below_entry_v1_eligible():
+            fill_px = self._filled_entry_price()
+            if fill_px is None:
+                self.adverse_below_entry_ticks = 0
+                return False
+            if self.last_price_source == "REST_QUOTE":
+                # A protective NBBO mark from the REST keepalive is not a trade print: it
+                # neither confirms nor resets the early cut (its quote refreshed the NBBO).
+                return False
+            elapsed = self._early_below_entry_elapsed_secs()
+            if elapsed is None or elapsed < EARLY_BELOW_ENTRY_GRACE_SECS:
+                self.adverse_below_entry_ticks = 0
+                return False
+            nbbo = self._fresh_nbbo()
+            tolerance = self._early_below_entry_tolerance_pct(session, nbbo)
+            if long:
+                adverse_pct = (fill_px - price) / fill_px
+                adverse = price <= fill_px * (Decimal("1") - tolerance) and (
+                    nbbo is None or nbbo[0] <= fill_px
+                )
+            else:
+                adverse_pct = (price - fill_px) / fill_px
+                adverse = price >= fill_px * (Decimal("1") + tolerance) and (
+                    nbbo is None or nbbo[1] >= fill_px
+                )
+            if not adverse:
+                self.adverse_below_entry_ticks = 0
+                return False
+            self.adverse_below_entry_ticks += 1
+            fired = (
+                self.adverse_below_entry_ticks >= EARLY_BELOW_ENTRY_MIN_TICKS
+                or opposing_regime
+                or adverse_pct >= EARLY_BELOW_ENTRY_SHARP_FAILURE_MULT * tolerance
+            )
+            if fired:
+                self._adverse_cut_candidate = {
+                    "mode": ADVERSE_CUT_MODE_EARLY_V1,
+                    "tolerance_pct": tolerance,
+                    "entry_px": fill_px,
+                    "adverse_pct": adverse_pct,
+                    "elapsed_secs": elapsed,
+                }
+            return fired
         adverse_pct = (entry_px - price) / entry_px if long else (price - entry_px) / entry_px
         if adverse_pct < self.non_noise_min_trail_pct:
             self.adverse_below_entry_ticks = 0
             return False
         self.adverse_below_entry_ticks += 1
-        opposing_regime = self.adverse_macro_regime is not None and (
-            (long and self.adverse_macro_regime < 0) or (not long and self.adverse_macro_regime > 0)
+        fired = opposing_regime or self.adverse_below_entry_ticks >= ADVERSE_BELOW_ENTRY_MIN_TICKS
+        if fired:
+            self._adverse_cut_candidate = {
+                "mode": ADVERSE_CUT_MODE_LEGACY,
+                "tolerance_pct": self.non_noise_min_trail_pct,
+                "entry_px": entry_px,
+                "adverse_pct": adverse_pct,
+                "elapsed_secs": self._early_below_entry_elapsed_secs(),
+            }
+        return fired
+
+    def _latch_adverse_cut_attribution(self, price: Decimal) -> None:
+        """Record the §3.1 attribution of the cut that just latched ``ADVERSE_BELOW_ENTRY_CUT``."""
+        cand = self._adverse_cut_candidate or {}
+        bps = Decimal("10000")
+        q = Decimal("0.0001")
+        self.adverse_cut_mode = str(cand.get("mode") or ADVERSE_CUT_MODE_LEGACY)
+        tol = cand.get("tolerance_pct")
+        self.adverse_cut_tolerance_bps = (tol * bps).quantize(q) if tol is not None else None
+        self.adverse_cut_entry_px = cand.get("entry_px")
+        adv = cand.get("adverse_pct")
+        self.adverse_cut_excursion_bps = (adv * bps).quantize(q) if adv is not None else None
+        elapsed = cand.get("elapsed_secs")
+        self.adverse_cut_elapsed_secs = (
+            elapsed.quantize(Decimal("0.001")) if elapsed is not None else None
         )
-        return opposing_regime or self.adverse_below_entry_ticks >= ADVERSE_BELOW_ENTRY_MIN_TICKS
+        self.adverse_cut_trigger_px = price
+        self._adverse_cut_candidate = None
+
+    def adverse_cut_attribution(self) -> dict[str, Any]:
+        """The §3.1 attribution fields as JSON-safe values (all None while no cut fired)."""
+
+        def _f(val: Decimal | None) -> float | None:
+            return float(val) if val is not None else None
+
+        return {
+            "adverse_cut_mode": self.adverse_cut_mode,
+            "adverse_cut_tolerance_bps": _f(self.adverse_cut_tolerance_bps),
+            "adverse_cut_entry_px": _f(self.adverse_cut_entry_px),
+            "adverse_cut_trigger_px": _f(self.adverse_cut_trigger_px),
+            "adverse_cut_excursion_bps": _f(self.adverse_cut_excursion_bps),
+            "adverse_cut_elapsed_secs": _f(self.adverse_cut_elapsed_secs),
+        }
 
     def on_price(
         self,
@@ -6089,6 +6331,7 @@ class Guard:
                 entry_px,
                 eff_lock_tier=eff_lock_tier,
                 filled=filled,
+                session=session,
             )
         )
         force_exit = self.reverse_flatten
@@ -6574,10 +6817,14 @@ class Guard:
             elif adverse_cut_fired:
                 self.trigger_cause = "ADVERSE_BELOW_ENTRY_CUT"
                 self.adverse_below_entry_cut = True
-                self.adverse_cut_trigger_px = price
+                self._latch_adverse_cut_attribution(price)
                 self.lane.counters["adverse_below_entry_cuts"] = (
                     self.lane.counters.get("adverse_below_entry_cuts", 0) + 1
                 )
+                if self.adverse_cut_mode == ADVERSE_CUT_MODE_EARLY_V1:
+                    self.lane.counters["early_below_entry_v1_cuts"] = (
+                        self.lane.counters.get("early_below_entry_v1_cuts", 0) + 1
+                    )
             else:
                 self.trigger_cause = "REVERSE_FLATTEN"
             self.save()
@@ -13014,6 +13261,14 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     )
     if guard.adverse_cut_trigger_px is None:
         guard.adverse_cut_trigger_px = prev.adverse_cut_trigger_px
+    if guard.adverse_cut_mode is None and prev.adverse_cut_mode is not None:
+        guard.adverse_cut_mode = prev.adverse_cut_mode
+        guard.adverse_cut_tolerance_bps = prev.adverse_cut_tolerance_bps
+        guard.adverse_cut_entry_px = prev.adverse_cut_entry_px
+        guard.adverse_cut_excursion_bps = prev.adverse_cut_excursion_bps
+        guard.adverse_cut_elapsed_secs = prev.adverse_cut_elapsed_secs
+    if guard.nbbo_quote is None:
+        guard.nbbo_quote = prev.nbbo_quote
     return guard
 
 
@@ -18935,7 +19190,31 @@ def run_execution(
             sess_now, time.time_ns() + clock_offset_ns
         ):
             mtf_sync_buffer.on_quote(quote, feed=feed)
+            note_guard_nbbo(quote)
             _emit_terminal_feed_update(sess_now, immediate=False)
+
+    def note_guard_nbbo(quote: Any) -> None:
+        """Cache the stream NBBO on the symbol's guard for the early below-entry corroboration.
+
+        Runs outside ``lock``: the guard takes the quote as one tuple assignment.
+        """
+        raw_sym = (
+            quote.get("symbol") or quote.get("S")
+            if isinstance(quote, Mapping)
+            else getattr(quote, "symbol", None)
+        )
+        guard = guards.get(str(raw_sym or "").strip().upper())
+        if guard is None or guard.lifecycle_closed:
+            return
+        if isinstance(quote, Mapping):
+            bid = quote.get("bid_price", quote.get("bp"))
+            ask = quote.get("ask_price", quote.get("ap"))
+            q_ts = quote.get("timestamp") or quote.get("t")
+        else:
+            bid = getattr(quote, "bid_price", None)
+            ask = getattr(quote, "ask_price", None)
+            q_ts = getattr(quote, "timestamp", None)
+        guard.note_nbbo_quote(bid, ask, quote_ts=q_ts)
 
     def callback(feed: DataFeed):
         async def on_trade(trade):
@@ -19249,6 +19528,11 @@ def run_execution(
                         guard = guards.get(sym)
                         if quote is None or guard is None:
                             continue
+                        guard.note_nbbo_quote(
+                            getattr(quote, "bid_price", None),
+                            getattr(quote, "ask_price", None),
+                            quote_ts=getattr(quote, "timestamp", None),
+                        )
                         mark = _select_causal_nbbo_mark(quote, guard.side)
                         if mark is None:
                             continue
