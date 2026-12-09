@@ -1571,7 +1571,9 @@ def evaluate_symbol_feedback_gate(
         out = dict(res)
         out["observational_only"] = True
         out["would_block"] = not raw_allowed
-        if not raw_allowed:
+        # POLICY_CORRUPT_FAIL_CLOSED and explicit multiplier <= 0 hold on every env.
+        hard_hold = str(out.get("status") or "").strip().upper() == "POLICY_CORRUPT_FAIL_CLOSED"
+        if not raw_allowed and not hard_hold:
             out["allowed"] = True
             if _to_dec_safe(out.get("notional_multiplier")) <= Decimal("0"):
                 out["notional_multiplier"] = Decimal("1")

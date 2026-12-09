@@ -51,6 +51,7 @@ from tier0_sota.live.paper_farm import (
     ALPACA_LANE_PROFILES,
     IBKR_PAPER_ACCOUNT,
     _duckdb_filename,
+    count_non_tca_resolved_parked_fills,
     daily_fuse_tripped,
     default_manifest_dir,
     open_bounded_duckdb,
@@ -62,6 +63,28 @@ PAPER_FARM_PERFORMANCE_DIGEST_FIELD = "payload_sha256"
 LIVE_LANE_PERFORMANCE_MANIFEST_SCHEMA = "tier0.live-lane-performance-manifest.v1"
 LIVE_LANE_PERFORMANCE_MANIFEST_FILENAME = "live_lane_performance_manifest.json"
 _DEC_ZERO = Decimal("0")
+# Item 665 Bug 9 P1-3: (summary key, per-lane key, Prometheus name, help) for combined totals of
+# parked fills adjudicated without a TCA row and of transient markout deferrals.
+_NON_TCA_TOTAL_METRICS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "adjudicated_unowned_fills_total",
+        "adjudicated_unowned_fills_count",
+        "tier0_paper_farm_adjudicated_unowned_fills_total",
+        "Combined parked fills adjudicated as unowned (no TCA row written)",
+    ),
+    (
+        "non_tca_resolved_parked_fills_total",
+        "non_tca_resolved_parked_fills_count",
+        "tier0_paper_farm_non_tca_resolved_parked_fills_total",
+        "Combined resolved parked fills without a TCA row",
+    ),
+    (
+        "markout_refresh_deferrals_total",
+        "markout_refresh_deferrals",
+        "tier0_paper_farm_markout_refresh_deferrals_total",
+        "Combined transient markout refresh deferrals",
+    ),
+)
 
 
 def compute_paper_farm_performance_payload_sha256(payload: Mapping[str, Any]) -> str:
@@ -542,6 +565,7 @@ def _populate_duckdb_counts(
                 if "last_reconcile_ok_utc" in cur_cols
                 else None
             )
+            idx_cu = col_map.get("last_caught_up_utc") if "last_caught_up_utc" in cur_cols else None
             idx_u = col_map.get("updated_at_utc") if "updated_at_utc" in cur_cols else None
             idx_t = col_map.get("last_tx_utc") if "last_tx_utc" in cur_cols else None
             idx_tok = col_map.get("page_token")
@@ -559,14 +583,17 @@ def _populate_duckdb_counts(
                 return dt.astimezone(UTC), cleaned
 
             # Prefer the freshest of cursor advancement (updated_at_utc, including durable
-            # mid-page Bug #7 checkpoints) and clean idle reconciliation (last_reconcile_ok_utc).
+            # mid-page Bug #7 checkpoints), clean idle reconciliation (last_reconcile_ok_utc) and
+            # a pass that reached broker head with parked faults outstanding (last_caught_up_utc,
+            # Item 665 Bug 9: a quiet caught-up lane is not a stalled cursor).
             # Only fall back to historical fill time (last_tx_utc) or page_token prefix when
-            # neither progress timestamp is recorded.
+            # no progress timestamp is recorded.
             progress_parsed = [
                 parsed
                 for raw_v in (
                     cur_row[idx_ok] if idx_ok is not None else None,
                     cur_row[idx_u] if idx_u is not None else None,
+                    cur_row[idx_cu] if idx_cu is not None else None,
                 )
                 if (parsed := _parse_cursor_ts(raw_v)) is not None
             ]
@@ -684,6 +711,15 @@ def _populate_duckdb_counts(
             "SELECT COUNT(*) FROM paper_parked_fills WHERE resolved_at_utc IS NULL"
         ).fetchall()
         out["reconcile_parked_fills_count"] = int(pk_rows[0][0]) if pk_rows else 0
+        lane_rows = conn.execute("SELECT DISTINCT lane FROM paper_parked_fills").fetchall()
+        non_tca = dict.fromkeys(("adjudicated_unowned",), 0)
+        for (lane_v,) in lane_rows:
+            for reason, n in count_non_tca_resolved_parked_fills(conn, str(lane_v)).items():
+                non_tca[reason] = non_tca.get(reason, 0) + n
+        # Item 665 Bug 9 P1-3: resolved-as-unowned / 404 parked fills never wrote TCA rows.
+        out["adjudicated_unowned_fills_count"] = non_tca["adjudicated_unowned"]
+        out["non_tca_resolved_parked_fills_count"] = sum(non_tca.values())
+        out["non_tca_resolved_parked_fills_by_reason"] = non_tca
 
 
 def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[str, Any]:
@@ -714,6 +750,9 @@ def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[s
         "activity_cursor_updated_at_utc": None,
         "parked_fills_table_present": False,
         "reconcile_parked_fills_count": 0,
+        "adjudicated_unowned_fills_count": 0,
+        "non_tca_resolved_parked_fills_count": 0,
+        "non_tca_resolved_parked_fills_by_reason": {},
     }
     if not duck_path.is_file():
         return out
@@ -1683,6 +1722,9 @@ class PaperPerformanceAggregator:
                 int(lane_exec_counters.get("reconcile_faults") or 0),
                 1 if parked_fills_n > 0 else 0,
             )
+        raw_record_only = status.get("paper_breaker_record_only")
+        # Read the runtime value back; a paper lane with no status row is record-only by policy.
+        record_only_flag = raw_record_only if isinstance(raw_record_only, bool) else True
         cursor_lag_secs: float | None = None
         cursor_ts_raw = duck.get("activity_cursor_updated_at_utc")
         if isinstance(cursor_ts_raw, str) and cursor_ts_raw.strip():
@@ -1706,7 +1748,7 @@ class PaperPerformanceAggregator:
             "open_positions_count": int(status.get("open_positions_count") or 0),
             "drawdown_pct": dd_pct,
             "breaker_latched": breaker_latched,
-            "paper_breaker_record_only": True,
+            "paper_breaker_record_only": record_only_flag,
             "paper_entries_under_breaker_record_only_total": (
                 paper_entries_under_breaker_record_only_n
             ),
@@ -1752,6 +1794,27 @@ class PaperPerformanceAggregator:
             "stop_replaces": stop_replaces_n,
             "reconcile_faults": reconcile_faults_n,
             "reconcile_parked_fills_count": parked_fills_n,
+            "unresolved_parked_fills_count": parked_fills_n,
+            "adjudicated_unowned_fills_count": int(
+                (
+                    duck.get("adjudicated_unowned_fills_count")
+                    if duck.get("parked_fills_table_present") is True
+                    else status.get("adjudicated_unowned_fills_count")
+                )
+                or 0
+            ),
+            "non_tca_resolved_parked_fills_count": int(
+                (
+                    duck.get("non_tca_resolved_parked_fills_count")
+                    if duck.get("parked_fills_table_present") is True
+                    else status.get("non_tca_resolved_parked_fills_count")
+                )
+                or 0
+            ),
+            "markout_refresh_deferrals": max(
+                int(status.get("markout_refresh_deferrals") or 0),
+                int(lane_exec_counters.get("markout_refresh_deferrals") or 0),
+            ),
             "reconcile_exit_context_capped": int(status.get("reconcile_exit_context_capped") or 0),
             "reconcile_causal_filter_dropped": int(
                 status.get("reconcile_causal_filter_dropped") or 0
@@ -1903,12 +1966,23 @@ class PaperPerformanceAggregator:
             "accounts_with_equity": sum(m["equity"] is not None for m in lanes.values()),
             "max_drawdown_pct": round(max_dd, 6),
             "any_breaker_latched": any(bool(m.get("breaker_latched")) for m in lanes.values()),
-            "paper_breaker_record_only": True,
+            "paper_breaker_record_only": all(
+                m.get("paper_breaker_record_only") is not False for m in lanes.values()
+            ),
             "paper_entries_under_breaker_record_only_total": int(
                 df["paper_entries_under_breaker_record_only_total"].sum()
             ),
             "tca_fills_under_breaker_override_count": int(
                 df["tca_fills_under_breaker_override_count"].sum()
+            ),
+            "adjudicated_unowned_fills_total": sum(
+                int(m.get("adjudicated_unowned_fills_count") or 0) for m in lanes.values()
+            ),
+            "non_tca_resolved_parked_fills_total": sum(
+                int(m.get("non_tca_resolved_parked_fills_count") or 0) for m in lanes.values()
+            ),
+            "markout_refresh_deferrals_total": sum(
+                int(m.get("markout_refresh_deferrals") or 0) for m in lanes.values()
             ),
             "entries": int(df["entries"].sum()),
             "orders_submitted": total_submitted,
@@ -2501,6 +2575,24 @@ def export_prometheus_metrics(
         labels,
         registry=reg,
     )
+    g_adj_unowned = Gauge(
+        "tier0_paper_farm_adjudicated_unowned_fills",
+        "Per-lane parked fills adjudicated as unowned (no TCA row written)",
+        labels,
+        registry=reg,
+    )
+    g_non_tca_resolved = Gauge(
+        "tier0_paper_farm_non_tca_resolved_parked_fills",
+        "Per-lane resolved parked fills without a TCA row (unowned, replaces/order 404)",
+        labels,
+        registry=reg,
+    )
+    g_markout_deferrals = Gauge(
+        "tier0_paper_farm_markout_refresh_deferrals",
+        "Per-lane transient markout refresh deferrals (429/5xx/timeout)",
+        labels,
+        registry=reg,
+    )
 
     per_lane = manifest.get("per_lane", {})
     for acct, row in per_lane.items():
@@ -2528,6 +2620,15 @@ def export_prometheus_metrics(
         lane_cursor_lag = _parse_optional_finite_float(row.get("activity_cursor_lag_secs"))
         if lane_cursor_lag is not None:
             g_cursor_lag.labels(acct, lane_id).set(lane_cursor_lag)
+        g_adj_unowned.labels(acct, lane_id).set(
+            float(row.get("adjudicated_unowned_fills_count") or 0.0)
+        )
+        g_non_tca_resolved.labels(acct, lane_id).set(
+            float(row.get("non_tca_resolved_parked_fills_count") or 0.0)
+        )
+        g_markout_deferrals.labels(acct, lane_id).set(
+            float(row.get("markout_refresh_deferrals") or 0.0)
+        )
         sub_n = int(row.get("orders_submitted") or 0)
         fill_n = int(row.get("fills") or 0)
         if sub_n > 0:
@@ -2574,6 +2675,13 @@ def export_prometheus_metrics(
         "Combined Paper Farm unresolved parked fills count",
         registry=reg,
     ).set(float(reconcile_parked_fills_total or 0.0))
+    for total_key, lane_key, prom_name, prom_help in _NON_TCA_TOTAL_METRICS:
+        total_v = summary.get(total_key)
+        if total_v is None:
+            total_v = sum(
+                float(r.get(lane_key) or 0.0) for r in per_lane.values() if isinstance(r, Mapping)
+            )
+        Gauge(prom_name, prom_help, registry=reg).set(float(total_v or 0.0))
     if max_cursor_lag is not None:
         Gauge(
             "tier0_paper_farm_activity_cursor_max_lag_seconds",
@@ -3220,6 +3328,13 @@ def record_otel_metrics(
         g_rec_faults = meter.create_gauge("tier0.paper_farm.reconcile_faults", unit="")
         g_parked_fills = meter.create_gauge("tier0.paper_farm.reconcile_parked_fills", unit="")
         g_cursor_lag = meter.create_gauge("tier0.paper_farm.activity_cursor_lag_seconds", unit="")
+        g_adj_unowned = meter.create_gauge("tier0.paper_farm.adjudicated_unowned_fills", unit="")
+        g_non_tca_resolved = meter.create_gauge(
+            "tier0.paper_farm.non_tca_resolved_parked_fills", unit=""
+        )
+        g_markout_deferrals = meter.create_gauge(
+            "tier0.paper_farm.markout_refresh_deferrals", unit=""
+        )
 
         per_lane_ot = manifest.get("per_lane", {})
         for acct, row in per_lane_ot.items():
@@ -3242,6 +3357,11 @@ def record_otel_metrics(
             lane_cursor_lag = _parse_optional_finite_float(row.get("activity_cursor_lag_secs"))
             if lane_cursor_lag is not None:
                 g_cursor_lag.set(lane_cursor_lag, attrs)
+            g_adj_unowned.set(float(row.get("adjudicated_unowned_fills_count") or 0.0), attrs)
+            g_non_tca_resolved.set(
+                float(row.get("non_tca_resolved_parked_fills_count") or 0.0), attrs
+            )
+            g_markout_deferrals.set(float(row.get("markout_refresh_deferrals") or 0.0), attrs)
             sub_n = int(row.get("orders_submitted") or 0)
             fill_n = int(row.get("fills") or 0)
             c_sub.add(sub_n, attrs)
@@ -3327,6 +3447,17 @@ def record_otel_metrics(
         meter.create_gauge("tier0.paper_farm.reconcile_parked_fills_total", unit="").set(
             float(ot_reconcile_parked_fills_total or 0.0), sum_attrs
         )
+        for total_key, lane_key, prom_name, _help in _NON_TCA_TOTAL_METRICS:
+            ot_total = summary.get(total_key)
+            if ot_total is None:
+                ot_total = sum(
+                    float(r.get(lane_key) or 0.0)
+                    for r in per_lane_ot.values()
+                    if isinstance(r, Mapping)
+                )
+            meter.create_gauge(
+                prom_name.replace("tier0_paper_farm_", "tier0.paper_farm."), unit=""
+            ).set(float(ot_total or 0.0), sum_attrs)
         if ot_max_cursor_lag is not None:
             meter.create_gauge("tier0.paper_farm.activity_cursor_max_lag_seconds", unit="").set(
                 ot_max_cursor_lag, sum_attrs

@@ -216,6 +216,10 @@ Refusal bodies
 Replace
 -------
 * ``PATCH`` returns a new order with a new id; the old order ends as ``replaced``. ``[API]``
+* Replacing an OTO parent mirrors its legs: a ``nested=true`` read of the replaced parent and
+  of its replacement both list the same legs (identical ``id`` and ``client_order_id``), which
+  now belong to the replacement. Observed on a paper account; a replaced parent's legs never
+  match a status filter on its behalf ``[assumed]``.
 * An order in status ``accepted``, ``pending_new``, ``pending_cancel`` or ``pending_replace``
   cannot be replaced (422) ``[API]`` (the "Orders at Alpaca" page is silent on this). A ``held``
   leg cannot either, nor an order with an accepted, unapplied cancel request ``[assumed]``.
@@ -1907,10 +1911,12 @@ class FaultInjectingAlpacaSim(TradingClient):
         if new.type == _TRAILING:
             new.hwm = self._successor_mark(old)
             new.stop_price = None if new.hwm is None else self._trailing_stop_price(new, new.hwm)
+        # Observed on paper (nested=true): the replaced parent and its replacement both list
+        # the same legs (identical id and client_order_id); the legs now belong to the
+        # replacement, so only its fill or close releases or cancels them.
         new.leg_ids = list(old.leg_ids)
         for leg_id in new.leg_ids:
             self._orders[leg_id].parent_id = new.id
-        old.leg_ids = []
         new.status = old.status
         new.updated_at = now
         old.status = "replaced"
@@ -2577,7 +2583,10 @@ class FaultInjectingAlpacaSim(TradingClient):
         def keep(order: _SimOrder) -> bool:
             if nested and order.parent_id is not None:
                 return False
-            members = [order, *(self._orders[i] for i in order.leg_ids)] if nested else [order]
+            # A replaced parent still lists its (mirrored) legs, but they belong to the
+            # replacement, so they never pull the replaced parent into a status filter.
+            legs = order.leg_ids if nested and order.status != "replaced" else []
+            members = [order, *(self._orders[i] for i in legs)]
             if not any(self._status_matches(member, status) for member in members):
                 return False
             if side and order.side != side:
