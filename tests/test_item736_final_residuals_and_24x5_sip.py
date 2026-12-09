@@ -1,6 +1,7 @@
 """Item 736 final residuals: live 24/5 Alpaca SIP bars source, restic backup-age gate, units.
 
-Offline only: the Alpaca SIP fetcher is exercised through an injected `http_get` fake, and the
+Offline only: the Alpaca SIP fetcher is exercised through an injected fake of the official
+`StockHistoricalDataClient` (via `bars_client_factory`), and the
 restic receipt gate is exercised by sourcing `scripts/preflight_resume.sh` (which returns before
 `set -euo pipefail` when sourced) and calling `check_restic_backup_receipt` directly.
 """
@@ -11,16 +12,22 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
-import requests
+from alpaca.common.exceptions import APIError
+from alpaca.data.enums import Adjustment, DataFeed
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.requests import StockBarsRequest
+from alpaca.data.timeframe import TimeFrameUnit
 from scripts.run_wsl_24x5_daemon import (
-    ALPACA_DATA_BARS_URL,
+    ALPACA_MAX_BARS,
     BARS_SOURCE_ENV,
+    DEFAULT_MAX_BAR_AGE_SEC,
+    MAX_BAR_AGE_ENV,
     AlpacaSipBarsError,
     _parse_args,
     classify_session_bucket_et,
@@ -92,32 +99,30 @@ def _fake_bars_payload() -> dict[str, Any]:
     return {"bars": bars, "next_page_token": None}
 
 
-class _FakeResp:
-    def __init__(self, status_code: int, payload: Any) -> None:
-        self.status_code = status_code
-        self._payload = payload
+class _FakeBarsClient:
+    """Offline stand-in for `StockHistoricalDataClient(raw_data=True).get_stock_bars`."""
 
-    def json(self) -> Any:
-        return self._payload
+    def __init__(self, payload: Any = None, exc: BaseException | None = None) -> None:
+        self.payload = _fake_bars_payload()["bars"] if payload is None else payload
+        self.exc = exc
+        self.creds: list[tuple[str, str]] = []
+        self.requests: list[StockBarsRequest] = []
+
+    def factory(self, api_key: str, secret_key: str) -> _FakeBarsClient:
+        self.creds.append((api_key, secret_key))
+        return self
+
+    def get_stock_bars(self, request_params: StockBarsRequest) -> Any:
+        self.requests.append(request_params)
+        if self.exc is not None:
+            raise self.exc
+        return self.payload
 
 
-class _FakeGet:
-    def __init__(self, status_code: int = 200, payload: Any = None) -> None:
-        self.status_code = status_code
-        self.payload = _fake_bars_payload() if payload is None else payload
-        self.calls: list[dict[str, Any]] = []
-
-    def __call__(
-        self,
-        url: str,
-        *,
-        params: Mapping[str, str],
-        headers: Mapping[str, str],
-        timeout: tuple[float, float],
-    ) -> _FakeResp:
-        self.calls.append({"url": url, "params": dict(params), "headers": dict(headers)})
-        assert timeout[0] > 0 and timeout[1] > 0
-        return _FakeResp(self.status_code, self.payload)
+def _fetch(fake: _FakeBarsClient, **kwargs: Any) -> Any:
+    return fetch_alpaca_sip_bars(
+        SYMBOLS, now_utc=kwargs.pop("now_utc", NOW_UTC), bars_client_factory=fake.factory, **kwargs
+    )
 
 
 @pytest.fixture
@@ -163,7 +168,7 @@ def test_offline_synthetic_default_never_touches_network(
     def _no_network(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("offline_synthetic must not perform HTTP")
 
-    monkeypatch.setattr(requests.Session, "get", _no_network)
+    monkeypatch.setattr(StockHistoricalDataClient, "get_stock_bars", _no_network)
     path = run_once(manifest_dir=tmp_path, mode="prospective_paper", repo_root=REPO_ROOT)
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["data_source"] == "offline_synthetic"
@@ -176,16 +181,21 @@ def test_offline_synthetic_default_never_touches_network(
 
 
 def test_alpaca_sip_fetch_shapes_bars_and_uses_readonly_sip_request(paper_creds: None) -> None:
-    fake = _FakeGet()
-    bars_df, sip_bars = fetch_alpaca_sip_bars(SYMBOLS, now_utc=NOW_UTC, http_get=fake)
-    assert len(fake.calls) == 1
-    call = fake.calls[0]
-    assert call["url"] == ALPACA_DATA_BARS_URL
-    assert call["params"]["feed"] == "sip"
-    assert call["params"]["timeframe"] == "1Min"
-    assert call["params"]["symbols"] == ",".join(SYMBOLS)
-    assert call["params"]["end"] == _iso_z(NOW_UTC)
-    assert call["headers"]["APCA-API-KEY-ID"] == "PKFIXTUREKEY"
+    fake = _FakeBarsClient()
+    bars_df, sip_bars = _fetch(fake)
+    assert fake.creds == [("PKFIXTUREKEY", "fixture-secret")]
+    assert len(fake.requests) == 1
+    req = fake.requests[0]
+    assert isinstance(req, StockBarsRequest)
+    assert req.feed == DataFeed.SIP
+    assert req.adjustment == Adjustment.RAW
+    assert req.timeframe.amount_value == 1 and req.timeframe.unit_value == TimeFrameUnit.Minute
+    assert req.symbol_or_symbols == list(SYMBOLS)
+    # alpaca-py normalizes tz-aware datetimes to naive UTC on the request model.
+    assert req.end is not None and req.end.replace(tzinfo=UTC) == NOW_UTC
+    assert req.limit == ALPACA_MAX_BARS
+    fields = req.to_request_fields()
+    assert fields["symbols"] == ",".join(SYMBOLS)
     assert set(bars_df["symbol"].unique().to_list()) == set(SYMBOLS)
     assert {"volume", "vwap", "prev_close", "session_open"} <= set(bars_df.columns)
     nvda = bars_df.filter(bars_df["symbol"] == "NVDA").sort("bar_ts_utc")
@@ -199,7 +209,7 @@ def test_alpaca_sip_fetch_shapes_bars_and_uses_readonly_sip_request(paper_creds:
 def test_alpaca_sip_run_once_uses_bar_derived_metrics_and_real_session(
     tmp_path: Path, paper_creds: None
 ) -> None:
-    bars_df, sip_bars = fetch_alpaca_sip_bars(SYMBOLS, now_utc=NOW_UTC, http_get=_FakeGet())
+    bars_df, sip_bars = _fetch(_FakeBarsClient())
     path = run_once(
         manifest_dir=tmp_path,
         mode="prospective_paper",
@@ -242,7 +252,7 @@ def test_classify_session_bucket_et_real_buckets() -> None:
 
 
 def test_derive_bar_metrics_fails_closed_without_volume(paper_creds: None) -> None:
-    bars_df, _ = fetch_alpaca_sip_bars(SYMBOLS, now_utc=NOW_UTC, http_get=_FakeGet())
+    bars_df, _ = _fetch(_FakeBarsClient())
     with pytest.raises(RuntimeError, match="volume"):
         derive_bar_metrics(bars_df.drop("volume"), symbol="NVDA", asof_utc=NOW_UTC)
 
@@ -253,34 +263,88 @@ def test_derive_bar_metrics_fails_closed_without_volume(paper_creds: None) -> No
 def test_alpaca_sip_missing_creds_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in _CRED_ENV:
         monkeypatch.delenv(name, raising=False)
-    fake = _FakeGet()
+    fake = _FakeBarsClient()
     with pytest.raises(AlpacaSipBarsError, match="Missing ALPACA_PA1"):
-        fetch_alpaca_sip_bars(SYMBOLS, now_utc=NOW_UTC, http_get=fake)
-    assert fake.calls == []
+        _fetch(fake)
+    assert fake.creds == [] and fake.requests == []
 
 
 @pytest.mark.parametrize("status", [401, 403, 429, 500])
-def test_alpaca_sip_http_error_fails_closed(paper_creds: None, status: int) -> None:
-    with pytest.raises(AlpacaSipBarsError, match=f"HTTP status {status}"):
-        fetch_alpaca_sip_bars(SYMBOLS, now_utc=NOW_UTC, http_get=_FakeGet(status_code=status))
+def test_alpaca_sip_sdk_api_error_fails_closed(paper_creds: None, status: int) -> None:
+    # APIError only reads `http_error.response.status_code`; a namespace stub keeps tests offline.
+    http_error = SimpleNamespace(response=SimpleNamespace(status_code=status), request=None)
+    fake = _FakeBarsClient(exc=APIError('{"code": 40010001, "message": "fixture"}', http_error))
+    with pytest.raises(AlpacaSipBarsError, match="APIError") as info:
+        _fetch(fake)
+    assert isinstance(info.value.__cause__, APIError)
+    assert info.value.__cause__.status_code == status
 
 
-def test_alpaca_sip_transport_error_fails_closed(paper_creds: None) -> None:
-    def _boom(*_a: Any, **_k: Any) -> Any:
-        raise requests.ConnectTimeout("fixture timeout")
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ConnectionError("fixture connection reset"),
+        TimeoutError("fixture timeout"),
+        ValueError("The data in response does not match any known keys."),
+    ],
+)
+def test_alpaca_sip_transport_and_malformed_errors_fail_closed(
+    paper_creds: None, exc: BaseException
+) -> None:
+    with pytest.raises(AlpacaSipBarsError, match=type(exc).__name__):
+        _fetch(_FakeBarsClient(exc=exc))
 
-    with pytest.raises(AlpacaSipBarsError, match="ConnectTimeout"):
-        fetch_alpaca_sip_bars(SYMBOLS, now_utc=NOW_UTC, http_get=_boom)
+
+def test_alpaca_sip_non_mapping_and_unrequested_symbol_fail_closed(paper_creds: None) -> None:
+    with pytest.raises(AlpacaSipBarsError, match="not a symbol->bars mapping"):
+        _fetch(_FakeBarsClient(payload=[]))
+    payload = _fake_bars_payload()["bars"]
+    payload["GME"] = payload["NVDA"]
+    with pytest.raises(AlpacaSipBarsError, match="unrequested symbol"):
+        _fetch(_FakeBarsClient(payload=payload))
 
 
 def test_alpaca_sip_empty_and_thin_cohort_fail_closed(paper_creds: None) -> None:
     with pytest.raises(AlpacaSipBarsError, match="zero bars"):
-        fetch_alpaca_sip_bars(SYMBOLS, now_utc=NOW_UTC, http_get=_FakeGet(payload={"bars": {}}))
-    thin = _fake_bars_payload()
+        _fetch(_FakeBarsClient(payload={}))
+    thin = _fake_bars_payload()["bars"]
     for sym in ("AMD", "MU"):
-        thin["bars"].pop(sym)
+        thin.pop(sym)
     with pytest.raises(AlpacaSipBarsError, match="need 5"):
-        fetch_alpaca_sip_bars(SYMBOLS, now_utc=NOW_UTC, http_get=_FakeGet(payload=thin))
+        _fetch(_FakeBarsClient(payload=thin))
+
+
+def test_alpaca_sip_bar_cap_reached_fails_closed_as_truncated(paper_creds: None) -> None:
+    with pytest.raises(AlpacaSipBarsError, match="truncated"):
+        _fetch(_FakeBarsClient(), max_bars=50)
+
+
+# --- Sentinel R1 P2-1: stale live SIP bars fail closed ----------------------------------------
+
+
+def test_alpaca_sip_stale_newest_bar_fails_closed(paper_creds: None) -> None:
+    # Newest fixture bar is at NOW_UTC; 10 minutes later it is 600s old (> 300s default).
+    with pytest.raises(AlpacaSipBarsError, match="refusing stale bars"):
+        _fetch(_FakeBarsClient(), now_utc=NOW_UTC + timedelta(minutes=10))
+    # Within the configured ceiling the same bars pass.
+    bars_df, _ = _fetch(
+        _FakeBarsClient(), now_utc=NOW_UTC + timedelta(minutes=10), max_bar_age_sec=900
+    )
+    assert bars_df.height > 0
+    for bad in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(AlpacaSipBarsError, match="max_bar_age_sec"):
+            _fetch(_FakeBarsClient(), max_bar_age_sec=bad)
+
+
+def test_max_bar_age_cli_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(MAX_BAR_AGE_ENV, raising=False)
+    assert _parse_args(["--once"]).max_bar_age_sec == float(DEFAULT_MAX_BAR_AGE_SEC)
+    assert _parse_args(["--once", "--max-bar-age-sec", "120"]).max_bar_age_sec == 120.0
+    monkeypatch.setenv(MAX_BAR_AGE_ENV, "45")
+    assert _parse_args(["--once"]).max_bar_age_sec == 45.0
+    for bad in ("0", "-3", "abc", "nan"):
+        with pytest.raises(SystemExit):
+            _parse_args(["--once", "--max-bar-age-sec", bad])
 
 
 def test_main_alpaca_sip_without_creds_exits_2_and_writes_nothing(
@@ -291,8 +355,83 @@ def test_main_alpaca_sip_without_creds_exits_2_and_writes_nothing(
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
     rc = main(["--once", "--bars-source", "alpaca_sip", "--manifest-dir", str(tmp_path)])
     assert rc == 2
-    assert "FAIL-CLOSED bars_source=alpaca_sip" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "FAIL-CLOSED bars_source=alpaca_sip" in err
+    record = json.loads(err.strip().splitlines()[-1])
+    assert record["status"] == "FAIL-CLOSED" and record["stage"] == "fetch"
+    assert record["error_type"] == "AlpacaSipBarsError" and record["exit_code"] == 2
     assert list(tmp_path.iterdir()) == []
+
+
+# --- Sentinel R1 P2-2: CLOSED session / degenerate cross-section exits 2 cleanly -------------
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Bar 2026-12-05T15:00:00+00:00 falls in a CLOSED US equity session; refusing to bucket.",
+        "Need at least 5 symbols with a bar at the latest timestamp",
+    ],
+)
+def test_main_run_once_runtime_error_exits_2_with_structured_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    message: str,
+) -> None:
+    import scripts.run_wsl_24x5_daemon as daemon
+
+    def _raise(**_kwargs: Any) -> Path:
+        raise RuntimeError(message)
+
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.setattr(daemon, "run_once", _raise)
+    rc = main(["--once", "--manifest-dir", str(tmp_path)])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    record = json.loads(err.strip().splitlines()[-1])
+    assert record["event"] == "wsl_24x5_daemon_fail_closed"
+    assert record["stage"] == "run_once" and record["error_type"] == "RuntimeError"
+    assert record["error"] == message and record["manifest_published"] is False
+    assert record["bars_source"] == "offline_synthetic"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_main_closed_session_real_bars_exit_2_without_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A weekend (CLOSED) external cross-section is refused by run_once and main exits 2."""
+    import scripts.run_wsl_24x5_daemon as daemon
+
+    weekend = datetime(2026, 12, 5, 16, 30, tzinfo=UTC)  # Saturday
+    rows = [
+        {
+            "symbol": sym,
+            "bar_ts_utc": weekend,
+            "open": 10.0 + i,
+            "high": 10.5 + i,
+            "low": 9.5 + i,
+            "close": 10.2 + i,
+            "volume": 1_000.0,
+            "vwap": 10.1 + i,
+            "prev_close": 10.0 + i,
+            "session_open": 10.0 + i,
+        }
+        for i, sym in enumerate(SYMBOLS)
+    ]
+    import polars as pl
+
+    def _fake_fetch(*_a: Any, **_k: Any) -> Any:
+        return pl.DataFrame(rows, schema_overrides={"bar_ts_utc": pl.Datetime("us", "UTC")}), []
+
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.setattr(daemon, "fetch_alpaca_sip_bars", _fake_fetch)
+    rc = main(["--once", "--bars-source", "alpaca_sip", "--manifest-dir", str(tmp_path / "out")])
+    assert rc == 2
+    record = json.loads(capsys.readouterr().err.strip().splitlines()[-1])
+    assert record["stage"] == "run_once" and record["error_type"] == "RuntimeError"
+    assert not (tmp_path / "out" / "wsl_24x5_daemon_manifest.json").exists()
 
 
 # --- Daemon systemd unit contract ------------------------------------------------------------

@@ -29,13 +29,16 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Final, Literal, NamedTuple
+from typing import Any, Final, Literal, NamedTuple, Protocol
 from zoneinfo import ZoneInfo
 
 import duckdb
 import polars as pl
-import requests
-from requests.adapters import HTTPAdapter
+from alpaca.common.enums import Sort
+from alpaca.data.enums import Adjustment, DataFeed
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.requests import StockBarsRequest
+from alpaca.data.timeframe import TimeFrame
 
 from tier0_sota import engine as eng
 from tier0_sota.discovery import get_xnys_calendar
@@ -81,12 +84,16 @@ BARS_SOURCES: Final[tuple[str, ...]] = ("offline_synthetic", "alpaca_sip")
 BARS_SOURCE_ENV: Final[str] = "TIER0_WSL_24X5_BARS_SOURCE"
 SYMBOLS_ENV: Final[str] = "TIER0_WSL_24X5_SYMBOLS"
 DEFAULT_SIP_SYMBOLS: Final[tuple[str, ...]] = ("NVDA", "SMCI", "PLTR", "AMD", "MU", "TSLA")
-ALPACA_DATA_BARS_URL: Final[str] = "https://data.alpaca.markets/v2/stocks/bars"
 ALPACA_SIP_ACCOUNT: Final[str] = "ALPACA_PA1"
-# (connect, read) seconds per request; the systemd unit allows 60s for the whole cycle.
-ALPACA_HTTP_TIMEOUT_SEC: Final[tuple[float, float]] = (3.05, 10.0)
+# Total-bar cap for one cycle (20 SDK pages of 10k). The SDK paginates internally; a result
+# that reaches the cap may be truncated and fails closed. The official client sets no request
+# timeout and retries 429/504 up to 3x; the systemd unit's TimeoutStartSec=60 bounds the cycle.
 ALPACA_MAX_PAGES: Final[int] = 20
 ALPACA_PAGE_LIMIT: Final[int] = 10_000
+ALPACA_MAX_BARS: Final[int] = ALPACA_MAX_PAGES * ALPACA_PAGE_LIMIT
+# Live SIP freshness ceiling: the newest bar across the universe must be at most this old.
+MAX_BAR_AGE_ENV: Final[str] = "TIER0_WSL_24X5_MAX_BAR_AGE_SEC"
+DEFAULT_MAX_BAR_AGE_SEC: Final[int] = 300
 MIN_COHORT_SIZE: Final[int] = 5
 NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 # A same-label run of bars broken by a longer gap starts a new session segment.
@@ -114,7 +121,14 @@ _ALERT_VALUE_COLUMNS: Final[tuple[str, ...]] = (
     "upper_wick_frac",
 )
 
-HttpGet = Callable[..., Any]
+
+class StockBarsClient(Protocol):
+    """The read-only slice of `alpaca.data.historical.StockHistoricalDataClient` used here."""
+
+    def get_stock_bars(self, request_params: StockBarsRequest) -> Any: ...
+
+
+BarsClientFactory = Callable[[str, str], StockBarsClient]
 
 
 class AlpacaSipBarsError(RuntimeError):
@@ -538,19 +552,9 @@ def _select_alert_cross_section(ranked: pl.DataFrame) -> tuple[datetime, list[di
     return latest_ts, valid.filter(pl.col("bar_ts_utc") == latest_ts).to_dicts()
 
 
-def _default_http_get(
-    url: str,
-    *,
-    params: Mapping[str, str],
-    headers: Mapping[str, str],
-    timeout: tuple[float, float],
-) -> Any:
-    """Single read-only GET with zero transport retries (fail-closed, never retried silently)."""
-    with requests.Session() as session:
-        session.mount("https://", HTTPAdapter(max_retries=0))
-        return session.get(
-            url, params=dict(params), headers=dict(headers), timeout=timeout, allow_redirects=False
-        )
+def _default_bars_client(api_key: str, secret_key: str) -> StockBarsClient:
+    """Official typed read-only market-data client; `raw_data=True` keeps the wire bar shape."""
+    return StockHistoricalDataClient(api_key=api_key, secret_key=secret_key, raw_data=True)
 
 
 def _parse_alpaca_ts(raw: Any) -> datetime:
@@ -597,20 +601,28 @@ def fetch_alpaca_sip_bars(
     *,
     now_utc: datetime,
     account: str = ALPACA_SIP_ACCOUNT,
-    http_get: HttpGet | None = None,
-    timeout: tuple[float, float] = ALPACA_HTTP_TIMEOUT_SEC,
-    max_pages: int = ALPACA_MAX_PAGES,
+    bars_client_factory: BarsClientFactory | None = None,
+    max_bars: int = ALPACA_MAX_BARS,
+    max_bar_age_sec: float = DEFAULT_MAX_BAR_AGE_SEC,
 ) -> tuple[pl.DataFrame, list[SipBar]]:
     """Fetch read-only Alpaca SIP 1m bars and shape them for `run_once()` (fail-closed).
 
-    Credentials come only from process env via `resolve_alpaca_env_creds` (inject them with
-    `fnox exec --profile paper --`). The window reaches back past the previous XNYS regular
-    close so `prev_close` is the last print before that close and `session_open` is the first
-    print of the current session segment. Any missing credential, transport error, non-200
-    status, malformed bar, pagination overrun or empty result raises `AlpacaSipBarsError`.
+    Uses the official `StockHistoricalDataClient` with `StockBarsRequest(feed=DataFeed.SIP,
+    adjustment=Adjustment.RAW)`; no trading client is constructed. Credentials come only from
+    process env via `resolve_alpaca_env_creds` (inject them with `fnox exec --profile paper --`).
+    The window reaches back past the previous XNYS regular close so `prev_close` is the last
+    print before that close and `session_open` is the first print of the current session
+    segment. Any missing credential, SDK/transport error, malformed bar, bar-cap overrun, empty
+    result or newest bar older than `max_bar_age_sec` raises `AlpacaSipBarsError`.
     """
     universe = normalize_symbols(symbols)
     now = _normalize_bar_ts_utc(now_utc)
+    if not math.isfinite(max_bar_age_sec) or max_bar_age_sec <= 0:
+        raise AlpacaSipBarsError(
+            f"max_bar_age_sec must be a positive finite number, got {max_bar_age_sec!r}"
+        )
+    if max_bars <= 0:
+        raise AlpacaSipBarsError(f"max_bars must be positive, got {max_bars!r}")
     key, secret = resolve_alpaca_env_creds(account)
     if not key or not secret:
         raise AlpacaSipBarsError(
@@ -623,60 +635,46 @@ def fetch_alpaca_sip_bars(
     except Exception as exc:
         raise AlpacaSipBarsError(f"XNYS previous close unavailable for {now}: {exc}") from exc
     start = prev_close_utc - timedelta(minutes=30)
-    getter = http_get if http_get is not None else _default_http_get
-    headers = {
-        "APCA-API-KEY-ID": key,
-        "APCA-API-SECRET-KEY": secret,
-        "Accept": "application/json",
-    }
-    base_params = {
-        "symbols": ",".join(universe),
-        "timeframe": "1Min",
-        "start": start.isoformat().replace("+00:00", "Z"),
-        "end": now.isoformat().replace("+00:00", "Z"),
-        "feed": "sip",
-        "adjustment": "raw",
-        "sort": "asc",
-        "limit": str(ALPACA_PAGE_LIMIT),
-    }
+    request = StockBarsRequest(
+        symbol_or_symbols=list(universe),
+        timeframe=TimeFrame.Minute,
+        start=start,
+        end=now,
+        limit=max_bars,
+        feed=DataFeed.SIP,
+        adjustment=Adjustment.RAW,
+        sort=Sort.ASC,
+    )
+    factory = bars_client_factory if bars_client_factory is not None else _default_bars_client
+    try:
+        client = factory(key, secret)
+        raw_bars = client.get_stock_bars(request)
+    except Exception as exc:
+        # SDK APIError (HTTP status), requests transport errors and malformed-body ValueErrors
+        # all fail closed; the secret-bearing request is never echoed.
+        raise AlpacaSipBarsError(
+            f"Alpaca SIP bars request failed: {type(exc).__name__}: {exc}"
+        ) from exc
+    if not isinstance(raw_bars, Mapping):
+        raise AlpacaSipBarsError(
+            f"Alpaca SIP bars response is not a symbol->bars mapping: {type(raw_bars).__name__}"
+        )
 
     raw_by_symbol: dict[str, list[Mapping[str, Any]]] = {}
-    page_token: str | None = None
-    for _ in range(max_pages):
-        params = dict(base_params)
-        if page_token is not None:
-            params["page_token"] = page_token
-        try:
-            resp = getter(ALPACA_DATA_BARS_URL, params=params, headers=headers, timeout=timeout)
-        except requests.RequestException as exc:
-            raise AlpacaSipBarsError(
-                f"Alpaca SIP bars request failed: {type(exc).__name__}"
-            ) from exc
-        status = getattr(resp, "status_code", None)
-        if status != 200:
-            raise AlpacaSipBarsError(f"Alpaca SIP bars HTTP status {status!r} (expected 200)")
-        try:
-            payload = resp.json()
-        except ValueError as exc:
-            raise AlpacaSipBarsError("Alpaca SIP bars response is not JSON") from exc
-        if not isinstance(payload, Mapping):
-            raise AlpacaSipBarsError("Alpaca SIP bars response root is not an object")
-        bars_obj = payload.get("bars") or {}
-        if not isinstance(bars_obj, Mapping):
-            raise AlpacaSipBarsError("Alpaca SIP bars payload 'bars' is not an object")
-        for raw_sym, items in bars_obj.items():
-            sym = str(raw_sym).strip().upper()
-            if sym not in universe:
-                raise AlpacaSipBarsError(f"Alpaca returned unrequested symbol {raw_sym!r}")
-            if not isinstance(items, list):
-                raise AlpacaSipBarsError(f"Alpaca bars for {sym} are not a list")
-            raw_by_symbol.setdefault(sym, []).extend(items)
-        next_token = payload.get("next_page_token")
-        if not next_token:
-            break
-        page_token = str(next_token)
-    else:
-        raise AlpacaSipBarsError(f"Alpaca SIP bars exceeded the {max_pages}-page cap")
+    total_bars = 0
+    for raw_sym, items in raw_bars.items():
+        sym = str(raw_sym).strip().upper()
+        if sym not in universe:
+            raise AlpacaSipBarsError(f"Alpaca returned unrequested symbol {raw_sym!r}")
+        if not isinstance(items, list):
+            raise AlpacaSipBarsError(f"Alpaca bars for {sym} are not a list")
+        raw_by_symbol.setdefault(sym, []).extend(items)
+        total_bars += len(items)
+    if total_bars >= max_bars:
+        raise AlpacaSipBarsError(
+            f"Alpaca SIP bars reached the {max_bars}-bar cap ({ALPACA_MAX_PAGES} pages); "
+            "result may be truncated"
+        )
 
     parsed: dict[str, list[dict[str, Any]]] = {}
     for sym, items in raw_by_symbol.items():
@@ -706,6 +704,12 @@ def fetch_alpaca_sip_bars(
         raise AlpacaSipBarsError("Alpaca SIP returned zero bars for the requested universe")
 
     latest_ts = max(row["bar_ts_utc"] for rows in parsed.values() for row in rows)
+    bar_age_sec = (now - latest_ts).total_seconds()
+    if bar_age_sec > max_bar_age_sec:
+        raise AlpacaSipBarsError(
+            f"Alpaca SIP newest bar {latest_ts.isoformat()} is {bar_age_sec:.0f}s old "
+            f"(> max_bar_age_sec={max_bar_age_sec:g}); refusing stale bars"
+        )
     segment_start = _session_segment_start(
         [row["bar_ts_utc"] for rows in parsed.values() for row in rows], latest_ts
     )
@@ -1088,7 +1092,25 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get(SYMBOLS_ENV, "").strip() or ",".join(DEFAULT_SIP_SYMBOLS),
         help=f"Comma-separated alpaca_sip advisory universe (>= 5). Env: {SYMBOLS_ENV}.",
     )
+    parser.add_argument(
+        "--max-bar-age-sec",
+        default=os.environ.get(MAX_BAR_AGE_ENV, "").strip() or str(DEFAULT_MAX_BAR_AGE_SEC),
+        help=(
+            "alpaca_sip freshness ceiling: fail closed when the newest SIP bar is older than "
+            f"this many seconds (default {DEFAULT_MAX_BAR_AGE_SEC}). Env: {MAX_BAR_AGE_ENV}."
+        ),
+    )
     args = parser.parse_args(argv)
+    try:
+        max_bar_age = float(args.max_bar_age_sec)
+    except ValueError:
+        max_bar_age = float("nan")
+    if not math.isfinite(max_bar_age) or max_bar_age <= 0:
+        parser.error(
+            f"--max-bar-age-sec/{MAX_BAR_AGE_ENV}={args.max_bar_age_sec!r} must be a positive "
+            "number of seconds"
+        )
+    args.max_bar_age_sec = max_bar_age
     if args.bars_source not in BARS_SOURCES:
         parser.error(
             f"{BARS_SOURCE_ENV}={args.bars_source!r} is not one of {', '.join(BARS_SOURCES)}"
@@ -1100,6 +1122,31 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     except ValueError as exc:
         parser.error(str(exc))
     return args
+
+
+FAIL_CLOSED_EXIT_CODE: Final[int] = 2
+
+
+def _fail_closed(*, stage: str, bars_source: str, mode: str, exc: BaseException) -> int:
+    """Emit one structured JSON fail-closed record on stderr and return exit code 2."""
+    record = {
+        "event": "wsl_24x5_daemon_fail_closed",
+        "status": "FAIL-CLOSED",
+        "stage": stage,
+        "bars_source": bars_source,
+        "mode": mode,
+        "error_type": type(exc).__name__,
+        "error": str(exc),
+        "exit_code": FAIL_CLOSED_EXIT_CODE,
+        "manifest_published": False,
+        "generated_at_utc": datetime.now(tz=UTC).isoformat(),
+    }
+    sys.stderr.write(
+        f"FAIL-CLOSED bars_source={bars_source} stage={stage}: {exc}\n"
+        + json.dumps(record, sort_keys=True)
+        + "\n"
+    )
+    return FAIL_CLOSED_EXIT_CODE
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1115,20 +1162,28 @@ def main(argv: list[str] | None = None) -> int:
         enforce_live_execution_disabled()
         try:
             external_bars_df, external_sip_bars = fetch_alpaca_sip_bars(
-                args.symbols, now_utc=datetime.now(tz=UTC)
+                args.symbols,
+                now_utc=datetime.now(tz=UTC),
+                max_bar_age_sec=args.max_bar_age_sec,
             )
         except (AlpacaSipBarsError, PermissionError) as exc:
-            sys.stderr.write(f"FAIL-CLOSED bars_source=alpaca_sip: {exc}\n")
-            return 2
-    manifest_path = run_once(
-        manifest_dir=args.manifest_dir,
-        mode=args.mode,
-        repo_root=args.repo_root,
-        checkpoint_db_path=args.checkpoint_db,
-        external_bars_df=external_bars_df,
-        external_sip_bars=external_sip_bars,
-        bars_source=args.bars_source,
-    )
+            return _fail_closed(
+                stage="fetch", bars_source=args.bars_source, mode=args.mode, exc=exc
+            )
+    try:
+        manifest_path = run_once(
+            manifest_dir=args.manifest_dir,
+            mode=args.mode,
+            repo_root=args.repo_root,
+            checkpoint_db_path=args.checkpoint_db,
+            external_bars_df=external_bars_df,
+            external_sip_bars=external_sip_bars,
+            bars_source=args.bars_source,
+        )
+    except RuntimeError as exc:
+        # CLOSED-session bars, degenerate cross-sections and parity/provenance violations
+        # refuse to publish; exit 2 with a structured record instead of a traceback.
+        return _fail_closed(stage="run_once", bars_source=args.bars_source, mode=args.mode, exc=exc)
     sys.stdout.write(f"Wrote {manifest_path}\n")
     return 0
 
