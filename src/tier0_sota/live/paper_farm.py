@@ -1158,6 +1158,19 @@ def ensure_tca_table(conn: duckdb.DuckDBPyConnection) -> None:
     )
 
 
+def ensure_parked_fills_table(conn: duckdb.DuckDBPyConnection) -> None:
+    """Create the idempotent durable parked-fills table for unresolved reconcile fills."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS paper_parked_fills ("
+        "lane VARCHAR NOT NULL, execution_id VARCHAR NOT NULL, "
+        "order_id VARCHAR NOT NULL, symbol VARCHAR, side VARCHAR, "
+        "qty DOUBLE, price DOUBLE, tx_time VARCHAR, "
+        "reason VARCHAR NOT NULL, parked_at_utc VARCHAR NOT NULL, "
+        "resolved_at_utc VARCHAR, details_json VARCHAR, "
+        "PRIMARY KEY (lane, execution_id))"
+    )
+
+
 def persist_tca_record_duckdb(duckdb_path: Path, record: TcaFillRecord) -> bool:
     """Persist a validated TcaFillRecord into isolated lane DuckDB `paper_tca_fills`."""
     duckdb_path.parent.mkdir(parents=True, exist_ok=True)
@@ -6845,6 +6858,7 @@ class AlpacaPaperLane:
         observation: bool = False,
         reconcile_clean: bool | None = None,
         last_reconcile_error: str | None = None,
+        reconcile_parked_fills_count: int | None = None,
     ) -> dict[str, Any]:
         eq_val = float(equity if equity is not None else self.start_equity)
         prior = (
@@ -6864,6 +6878,12 @@ class AlpacaPaperLane:
             prior.get("reconcile_faults_cumulative", prior.get("reconcile_faults", 0)) or 0
         )
         reconcile_faults_cumulative = max(cur_reconcile_faults, prior_cum)
+        if reconcile_parked_fills_count is not None:
+            eff_parked_count = max(0, int(reconcile_parked_fills_count))
+        elif "reconcile_parked_fills_count" in self.counters:
+            eff_parked_count = max(0, int(self.counters["reconcile_parked_fills_count"]))
+        else:
+            eff_parked_count = max(0, int(prior.get("reconcile_parked_fills_count") or 0))
         eff_last_err = (
             last_reconcile_error
             if last_reconcile_error is not None
@@ -6894,17 +6914,33 @@ class AlpacaPaperLane:
             "paper_breaker_record_only": self.paper_breaker_record_only,
             "writer_pid": os.getpid(),
             "runner_id": _PAPER_FARM_RUNNER_ID,
-            **{k: max(v, int(prior.get(k, 0))) for k, v in self.counters.items()},
+            **{
+                k: max(v, int(prior.get(k, 0)))
+                for k, v in self.counters.items()
+                if k != "reconcile_parked_fills_count"
+            },
+            "reconcile_parked_fills_count": eff_parked_count,
+            "reconcile_exit_context_capped": max(
+                int(self.counters.get("reconcile_exit_context_capped", 0)),
+                int(prior.get("reconcile_exit_context_capped") or 0),
+            ),
+            "reconcile_causal_filter_dropped": max(
+                int(self.counters.get("reconcile_causal_filter_dropped", 0)),
+                int(prior.get("reconcile_causal_filter_dropped") or 0),
+            ),
             "reconcile_faults_cumulative": reconcile_faults_cumulative,
         }
         if eff_last_err is not None:
             payload["last_reconcile_error"] = eff_last_err
-        if reconcile_clean is True:
+        effective_clean = False if eff_parked_count > 0 else reconcile_clean
+        if effective_clean is True:
             payload["reconcile_faults"] = 0
             payload["reconcile_status"] = "OK"
-        elif reconcile_clean is False:
+        elif effective_clean is False:
             payload["reconcile_faults"] = max(1, cur_reconcile_faults)
             payload["reconcile_status"] = "FAILING"
+            if eff_parked_count > 0 and not payload.get("last_reconcile_error"):
+                payload["last_reconcile_error"] = f"unresolved_parked_fills={eff_parked_count}"
         _atomic_write_json(self.status_path, payload)
         return payload
 

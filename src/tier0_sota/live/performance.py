@@ -647,6 +647,12 @@ def _populate_duckdb_counts(
         out["ext_protected_db"] = int(sup_row[0]) if sup_row else 0
     if "paper_daily_fuse" in tables:
         out["breaker_latched_db"] = daily_fuse_tripped(conn, today_et)
+    if "paper_parked_fills" in tables:
+        out["parked_fills_table_present"] = True
+        pk_rows = conn.execute(
+            "SELECT COUNT(*) FROM paper_parked_fills WHERE resolved_at_utc IS NULL"
+        ).fetchall()
+        out["reconcile_parked_fills_count"] = int(pk_rows[0][0]) if pk_rows else 0
 
 
 def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[str, Any]:
@@ -675,6 +681,8 @@ def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[s
         "reentries_db": 0,
         "activity_cursor_present": False,
         "activity_cursor_updated_at_utc": None,
+        "parked_fills_table_present": False,
+        "reconcile_parked_fills_count": 0,
     }
     if not duck_path.is_file():
         return out
@@ -1624,15 +1632,22 @@ class PaperPerformanceAggregator:
             int(lane_exec_counters.get("paper_entries_under_breaker_record_only_total") or 0),
             int(duck.get("paper_entries_under_breaker_record_only_db") or 0),
         )
+        parked_fills_n = (
+            int(duck.get("reconcile_parked_fills_count") or 0)
+            if duck.get("parked_fills_table_present") is True
+            else int(status.get("reconcile_parked_fills_count") or 0)
+        )
         if (
             str(status.get("reconcile_status") or "").strip().upper() == "OK"
             and int(status.get("reconcile_faults") or 0) == 0
+            and parked_fills_n == 0
         ):
             reconcile_faults_n = 0
         else:
             reconcile_faults_n = max(
                 int(status.get("reconcile_faults") or 0),
                 int(lane_exec_counters.get("reconcile_faults") or 0),
+                1 if parked_fills_n > 0 else 0,
             )
         cursor_lag_secs: float | None = None
         cursor_ts_raw = duck.get("activity_cursor_updated_at_utc")
@@ -1702,6 +1717,11 @@ class PaperPerformanceAggregator:
             "reentries": reentries_n,
             "stop_replaces": stop_replaces_n,
             "reconcile_faults": reconcile_faults_n,
+            "reconcile_parked_fills_count": parked_fills_n,
+            "reconcile_exit_context_capped": int(status.get("reconcile_exit_context_capped") or 0),
+            "reconcile_causal_filter_dropped": int(
+                status.get("reconcile_causal_filter_dropped") or 0
+            ),
             "activity_cursor_lag_secs": cursor_lag_secs,
             "fast_sells": fast_sells,
             "roundtrips": rts,
@@ -1989,6 +2009,7 @@ class PaperPerformanceAggregator:
         ):
             deployed_blockers.append("SUPERVISOR:reconcile_failing")
         total_reconcile_faults = 0
+        total_reconcile_parked_fills = 0
         max_cursor_lag_secs = 0.0
         for account in ALPACA_LANE_PROFILES:
             lane_m = lanes.get(account, {})
@@ -1999,12 +2020,17 @@ class PaperPerformanceAggregator:
             total_reconcile_faults += rf
             if rf > 0:
                 deployed_blockers.append(f"{account}:reconcile_faults={rf}")
+            pf = int(lane_m.get("reconcile_parked_fills_count") or 0)
+            total_reconcile_parked_fills += pf
+            if pf > 0:
+                deployed_blockers.append(f"{account}:reconcile_parked_fills={pf}")
             c_lag = lane_m.get("activity_cursor_lag_secs")
             if isinstance(c_lag, (int, float)) and not isinstance(c_lag, bool):
                 max_cursor_lag_secs = max(max_cursor_lag_secs, float(c_lag))
                 if float(c_lag) > cursor_max_lag_threshold:
                     deployed_blockers.append(f"{account}:activity_cursor_stalled_{int(c_lag)}s")
         combined["reconcile_faults_total"] = total_reconcile_faults
+        combined["reconcile_parked_fills_total"] = total_reconcile_parked_fills
         combined["max_activity_cursor_lag_secs"] = round(max_cursor_lag_secs, 2)
         deployed = (
             not deployed_blockers
@@ -2428,6 +2454,12 @@ def export_prometheus_metrics(
         labels,
         registry=reg,
     )
+    g_parked_fills = Gauge(
+        "tier0_paper_farm_reconcile_parked_fills",
+        "Per-lane unresolved parked fills count in paper_parked_fills",
+        labels,
+        registry=reg,
+    )
     g_cursor_lag = Gauge(
         "tier0_paper_farm_activity_cursor_lag_seconds",
         "Per-lane paper_activity_cursor age in seconds",
@@ -2455,6 +2487,9 @@ def export_prometheus_metrics(
         g_ext.labels(acct, lane_id).set(float(row.get("extended_hours_protected_ratio", 1.0)))
         g_fill_ratio.labels(acct, lane_id).set(float(row.get("submitted_vs_filled_ratio") or 0.0))
         g_rec_faults.labels(acct, lane_id).set(float(row.get("reconcile_faults") or 0.0))
+        g_parked_fills.labels(acct, lane_id).set(
+            float(row.get("reconcile_parked_fills_count") or 0.0)
+        )
         if row.get("activity_cursor_lag_secs") is not None:
             g_cursor_lag.labels(acct, lane_id).set(float(row["activity_cursor_lag_secs"]))
         sub_n = int(row.get("orders_submitted") or 0)
@@ -2475,6 +2510,11 @@ def export_prometheus_metrics(
         "Combined Paper Farm fill/markout reconciliation fault count",
         registry=reg,
     ).set(float(summary.get("reconcile_faults_total") or 0.0))
+    Gauge(
+        "tier0_paper_farm_reconcile_parked_fills_total",
+        "Combined Paper Farm unresolved parked fills count",
+        registry=reg,
+    ).set(float(summary.get("reconcile_parked_fills_total") or 0.0))
     Gauge(
         "tier0_paper_farm_activity_cursor_max_lag_seconds",
         "Maximum paper_activity_cursor lag across Paper Farm lanes in seconds",
