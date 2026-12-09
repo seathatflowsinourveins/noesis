@@ -988,3 +988,54 @@ def test_paper_fb_policy_does_not_skip_lossless_stop_and_qty_resize_not_throttle
     assert m4["triggered"] is True
     assert m4["mode4_subpattern"] == "CONSEC_BUYIN_WAVE"
     assert m4["buy_vol_source"] == "LEE_READY_QUOTE"
+
+
+def test_wildcard_bar_gating_eviction_and_entry_clock_env_wiring() -> None:
+    """Audit P1 fixes: wildcard bars('*') never flood buffer; entry sites pass now_s & env."""
+    keep_set = {"NVDA", "MOD", "SPY", "QQQ"}
+    t0 = datetime(2026, 12, 9, 15, 0, 0, tzinfo=UTC)
+    buf = execution.LiveMTFSyncBuffer()
+    # Simulate 300 wildcard bars arriving while split_wildcard_active=True on PAPER.
+    for idx in range(300):
+        sym = "NVDA" if idx == 0 else f"WILD{idx:03d}"
+        bar = {
+            "symbol": sym,
+            "open": 10.0,
+            "high": 10.2,
+            "low": 9.9,
+            "close": 10.1,
+            "volume": 1000.0,
+            "timestamp": t0,
+        }
+        if execution.should_buffer_stream_bar(
+            bar, active_symbols=keep_set, split_wildcard_active=True
+        ):
+            buf.on_bar(bar, interval="1m", feed=DataFeed.SIP, is_updated=False)
+    assert buf.snapshot_summary()["symbols_count"] == 1
+    snap = buf.snapshot_symbol_clocks_and_closed_bars(
+        as_of_utc=(t0 + timedelta(minutes=2)).isoformat(),
+        subscribed_symbols=sorted(keep_set),
+    )
+    assert set(snap["symbols"].keys()) <= keep_set
+
+    # When split_wildcard_active=False, non-split bars still buffer normally.
+    assert (
+        execution.should_buffer_stream_bar(
+            {"symbol": "OTHER"}, active_symbols=keep_set, split_wildcard_active=False
+        )
+        is True
+    )
+
+    # Verify run_execution wires:
+    # 1. should_buffer_stream_bar in process_bar and unconditional PAPER evict_unsubscribed.
+    # 2. now_s=now.timestamp() on both farm.route_situations and lane.submit_guarded_entry.
+    # 3. environment context into evaluate_mtf_decisive_entry.
+    src = inspect.getsource(execution.run_execution)
+    assert "should_buffer_stream_bar(" in src
+    assert "if not is_live or applied_removed:" in src
+    assert 'dict(row, environment="LIVE" if is_live else "PAPER")' in src
+    idx_route2 = src.index("entry_plan = farm.route_situations(")
+    assert "now_s=now.timestamp()" in src[idx_route2 : idx_route2 + 650]
+    idx_submit = src.index("res = lane.submit_guarded_entry(")
+    idx_submit_end = src.index("except APIError as exc:", idx_submit)
+    assert "now_s=now.timestamp()" in src[idx_submit:idx_submit_end]

@@ -1333,6 +1333,24 @@ def select_bounded_ws_symbols(
     return pinned | set(ranked[:remaining])
 
 
+def should_buffer_stream_bar(
+    bar: Any,
+    *,
+    active_symbols: AbstractSet[str],
+    split_wildcard_active: bool,
+) -> bool:
+    """Gate wildcard ``bars('*')`` buffering on PAPER to the bounded active keep set."""
+    if not split_wildcard_active:
+        return True
+    raw_sym = (
+        bar.get("symbol") or bar.get("S")
+        if isinstance(bar, Mapping)
+        else getattr(bar, "symbol", None)
+    )
+    sym = str(raw_sym or "").strip().upper()
+    return bool(sym and sym in active_symbols)
+
+
 def should_veto_h130_same_session_fire(
     same_session_fire_number: int,
     *,
@@ -18255,7 +18273,7 @@ def run_execution(
                 )
                 continue
             decisive_row = evaluate_mtf_decisive_entry(
-                row,
+                dict(row, environment="LIVE" if is_live else "PAPER"),
                 mtf_sync=mtf_sync_doc,
                 market_rows=rows,
                 manifest_dir=evidence_dir,
@@ -19138,7 +19156,9 @@ def run_execution(
         # merit + Key B opt-in. When TIER0_LIVE_MICRO_1SHARE_ENABLED=true, scanner entries,
         # reverses, and 60s re-entries route via Tier-2 OPERATOR_CONFIRMED_ENTRY capped at qty=1.
         decisive = row.get("_decisive_decision") or evaluate_mtf_decisive_entry(
-            dict(row.get("_source_row") or row) | dict(row),
+            dict(row.get("_source_row") or row)
+            | dict(row)
+            | {"environment": "LIVE" if is_live else "PAPER"},
             mtf_sync=row.get("_mtf_sync_doc"),
             side=side,
             manifest_dir=evidence_dir,
@@ -19378,6 +19398,7 @@ def run_execution(
                 macro_regime=row["_macro_regime"],
                 session=session,
                 ibkr_ready=ibkr_ready,
+                now_s=now.timestamp(),
                 adverse_watch_symbols=adverse_watch_symbols,
                 market_indicator_mtf_sync=row.get("_mtf_sync_doc"),
                 entry_collar_override=(
@@ -19453,6 +19474,7 @@ def run_execution(
                 confidence_risk_pct=submit_conf_risk_pct,
                 confidence_notional_pct=submit_conf_notional_pct,
                 symbol_quality_tier=submit_quality_tier,
+                now_s=now.timestamp(),
             )
         except APIError as exc:
             reject_code = _entry_refusal_http(exc)
@@ -20050,6 +20072,15 @@ def run_execution(
         if sess_now != "CLOSED" and feed == resolve_session_market_feed(
             sess_now, time.time_ns() + clock_offset_ns
         ):
+            with lock:
+                keep_syms = set(watching) | set(guards) | set(pending_reverses) | base_watch
+                split_wc = bool(not is_live and mtf_watch_wildcard["enabled"])
+            if not should_buffer_stream_bar(
+                bar,
+                active_symbols=keep_syms,
+                split_wildcard_active=split_wc,
+            ):
+                return
             mtf_sync_buffer.on_bar(bar, interval="1m", feed=feed, is_updated=False)
             _emit_terminal_feed_update(sess_now, immediate=False)
 
@@ -20173,10 +20204,10 @@ def run_execution(
             with lock:
                 watching.update(applied_added)
                 watching.difference_update(applied_removed)
-            if applied_removed:
-                mtf_sync_buffer.evict_unsubscribed(
-                    watching | set(guards) | set(pending_reverses) | base_watch
-                )
+        if not is_live or applied_removed:
+            with lock:
+                keep_now = set(watching) | set(guards) | set(pending_reverses) | base_watch
+            mtf_sync_buffer.evict_unsubscribed(keep_now)
         if sync_errors:
             first_err = sync_errors[0]
             now_iso = datetime.now(UTC).isoformat()
