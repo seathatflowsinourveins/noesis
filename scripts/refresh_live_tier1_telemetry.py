@@ -565,22 +565,173 @@ def _summarize_movers_for_tier1(manifest_dir: Path) -> dict[str, Any]:
     }
 
 
-def _summarize_compounding_for_tier1(manifest_dir: Path) -> dict[str, Any]:
+def _parse_iso_utc(raw_ts: Any) -> datetime | None:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    cleaned = raw_ts.strip()
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def _detect_compounding_loop_held(
+    systemd_unit_dir: Path | None = None,
+) -> tuple[bool, str | None]:
+    """Observe whether tier0-compounding-loop is held by ConditionPathExists or disabled timer."""
+    unit_dir = systemd_unit_dir if systemd_unit_dir is not None else Path("/etc/systemd/system")
+    unit_files: list[Path] = []
+    base_svc = unit_dir / "tier0-compounding-loop.service"
+    if base_svc.is_file():
+        unit_files.append(base_svc)
+    dropin_dir = unit_dir / "tier0-compounding-loop.service.d"
+    if dropin_dir.is_dir():
+        unit_files.extend(sorted(p for p in dropin_dir.glob("*.conf") if p.is_file()))
+
+    conditions: list[tuple[bool, bool, str]] = []
+    for unit_path in unit_files:
+        try:
+            text = unit_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        in_unit = False
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_unit = line == "[Unit]"
+                continue
+            if not in_unit or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key.strip() != "ConditionPathExists":
+                continue
+            val = val.strip()
+            if val == "":
+                conditions.clear()
+                continue
+            triggering = False
+            negated = False
+            while val and val[0] in ("|", "!"):
+                if val[0] == "|":
+                    triggering = True
+                elif val[0] == "!":
+                    negated = True
+                val = val[1:]
+            if val:
+                conditions.append((triggering, negated, val))
+
+    if conditions:
+        triggering_results: list[bool] = []
+        for triggering, negated, cond_path in conditions:
+            exists = Path(cond_path).exists()
+            ok = (not exists) if negated else exists
+            if triggering:
+                triggering_results.append(ok)
+            elif not ok:
+                return True, "condition_path_exists_unmet"
+        if triggering_results and not any(triggering_results):
+            return True, "condition_path_exists_unmet"
+
+    timer_file = unit_dir / "tier0-compounding-loop.timer"
+    wants_dir = unit_dir / "timers.target.wants"
+    if (
+        timer_file.is_file()
+        and wants_dir.is_dir()
+        and not (wants_dir / "tier0-compounding-loop.timer").exists()
+    ):
+        return True, "timer_disabled"
+
+    return False, None
+
+
+def _summarize_compounding_for_tier1(
+    manifest_dir: Path,
+    *,
+    now_utc: datetime | None = None,
+    compounding_unit_held: bool | None = None,
+    systemd_unit_dir: Path | None = None,
+) -> dict[str, Any]:
     doc = _read_json_dict(manifest_dir / "nonstop_compounding_loop_status.json")
     if doc is None:
-        return {"present": False, "overall_verdict": None, "cycles_completed": 0}
+        return {
+            "present": False,
+            "overall_verdict": None,
+            "raw_overall_verdict": None,
+            "stale": False,
+            "held": False,
+            "stale_age_secs": None,
+            "cycles_completed": 0,
+        }
+    ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
     raw_totals = doc.get("compounding_totals")
     totals: Mapping[str, Any] = raw_totals if isinstance(raw_totals, Mapping) else {}
+    completed_str = str(doc.get("completed_at_utc") or "") or None
+    next_str = str(doc.get("next_scheduled_utc") or "") or None
+    interval_secs = _safe_nonneg_int(doc.get("interval_secs"))
+    raw_verdict = (
+        str(doc.get("overall_verdict")) if isinstance(doc.get("overall_verdict"), str) else None
+    )
+
+    completed_dt = _parse_iso_utc(completed_str)
+    next_dt = _parse_iso_utc(next_str)
+    overdue_secs: float | None
+    if next_dt is not None:
+        overdue_secs = (ref_now - next_dt).total_seconds()
+        overdue = overdue_secs > 0.0
+    elif completed_dt is not None:
+        expected_interval = max(interval_secs or 0, 3600)
+        overdue_secs = (ref_now - completed_dt).total_seconds() - float(expected_interval)
+        overdue = overdue_secs > 0.0
+    else:
+        overdue_secs = None
+        overdue = True
+
+    held_reason: str | None = None
+    if doc.get("held") is True or doc.get("unit_held") is True:
+        held = True
+        held_reason = "manifest_held"
+    elif compounding_unit_held is not None:
+        held = bool(compounding_unit_held)
+        held_reason = "systemd_unit_held" if held else None
+    else:
+        held, held_reason = _detect_compounding_loop_held(systemd_unit_dir)
+
+    stale = bool(overdue or held)
+    if held:
+        effective_verdict: str | None = "HELD"
+    elif overdue:
+        effective_verdict = "STALE"
+    else:
+        effective_verdict = raw_verdict
+
+    stale_age_secs: float | None
+    if overdue and overdue_secs is not None:
+        stale_age_secs = round(max(0.0, overdue_secs), 1)
+    elif held and completed_dt is not None:
+        stale_age_secs = round(max(0.0, (ref_now - completed_dt).total_seconds()), 1)
+    elif not stale:
+        stale_age_secs = 0.0
+    else:
+        stale_age_secs = None
+
     return {
         "present": True,
         "schema_version": str(doc.get("schema_version") or "") or None,
-        "completed_at_utc": str(doc.get("completed_at_utc") or "") or None,
-        "next_scheduled_utc": str(doc.get("next_scheduled_utc") or "") or None,
-        "interval_secs": _safe_nonneg_int(doc.get("interval_secs")),
+        "completed_at_utc": completed_str,
+        "next_scheduled_utc": next_str,
+        "interval_secs": interval_secs,
         "iteration": _safe_int(doc.get("iteration"), 0),
-        "overall_verdict": (
-            str(doc.get("overall_verdict")) if isinstance(doc.get("overall_verdict"), str) else None
-        ),
+        "raw_overall_verdict": raw_verdict,
+        "overall_verdict": effective_verdict,
+        "stale": stale,
+        "held": held,
+        "held_reason": held_reason,
+        "stale_age_secs": stale_age_secs,
         "cycles_completed": _safe_int(totals.get("cycles_completed"), 0),
         "optuna_trials_total": _safe_int(totals.get("optuna_trials_total"), 0),
         "mlflow_runs_logged": _safe_int(totals.get("mlflow_runs_logged"), 0),
@@ -600,6 +751,8 @@ def build_tier1_telemetry_manifest_from_snapshot(
     risk_sha: str | None = None,
     max_supervisor_age_secs: float = DEFAULT_SUPERVISOR_MAX_AGE_SECS,
     broker_ratelimit_headers: Mapping[str, Any] | None = None,
+    compounding_unit_held: bool | None = None,
+    systemd_unit_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Reconcile broker snapshot with fresh live supervisor coverage & stop telemetry."""
     ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
@@ -921,7 +1074,12 @@ def build_tier1_telemetry_manifest_from_snapshot(
         exec_doc=exec_doc,
     )
     market_scanner_summary = _summarize_movers_for_tier1(manifest_dir)
-    compounding_loop_summary = _summarize_compounding_for_tier1(manifest_dir)
+    compounding_loop_summary = _summarize_compounding_for_tier1(
+        manifest_dir,
+        now_utc=ref_now,
+        compounding_unit_held=compounding_unit_held,
+        systemd_unit_dir=systemd_unit_dir,
+    )
 
     return {
         "schema_version": "tier0.live-account-tier1-telemetry.v1",

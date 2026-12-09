@@ -1,0 +1,16 @@
+[Unit]
+Description=Tier-0 SOTA Daily Off-Hot-Path Restic Ext4 Backup & Verified Restore Check
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+Environment=LIVE_EXECUTION_ENABLED=false
+Environment=GOMAXPROCS=2
+Environment=RESTIC_REPOSITORY=/mnt/z/sota-data/backups/restic-ext4
+Environment=RESTIC_PASSWORD_FILE=%h/.config/noesis/restic.pass
+Environment=TIER0_RESTIC_RECEIPT_PATH=%h/.local/state/noesis/restic-backup-latest.json
+Environment=TIER0_REPO_ROOT=%h/noesis
+ExecStart=%h/.local/bin/tier0-ext4-restic-backup.sh
+TimeoutStartSec=1200
