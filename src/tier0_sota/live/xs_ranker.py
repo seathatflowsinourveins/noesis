@@ -1,7 +1,7 @@
 """Vectorized Polars & DuckDB Whole-Market Cross-Sectional Ranker (Item 717 / H128).
 
 Strictly advisory, off-order-path cross-sectional telemetry & anti-chase regime tagging:
-- Locked `H128` Sign-Inversion Rule (`e545ec4d`, IC=-0.01116, HAC t=-13.86):
+- Locked H128 Sign-Inversion Rule (strict FIT <= 2026-10-01 anti-chase orientation):
   `xs_pct_rank_1m` and `xs_rank_jump` / `xs_rank_jump_3m` are STRICTLY anti-chase / blowoff
   exhaustion mean-reversion signals — NEVER a 1m momentum-chase trigger or score booster.
 - Deterministic Polars (`compute_xs_ranks_polars`) and DuckDB (`compute_xs_ranks_duckdb`)

@@ -1169,6 +1169,47 @@ def ensure_parked_fills_table(conn: duckdb.DuckDBPyConnection) -> None:
         "resolved_at_utc VARCHAR, details_json VARCHAR, "
         "PRIMARY KEY (lane, execution_id))"
     )
+    # Item 665 Bug 9: auditable adjudication columns. ``resolved_at_utc IS NULL`` is the one
+    # unresolved predicate; these record why and under which audit a parked row was adjudicated.
+    # ``last_adjudication_attempt_utc`` (naive UTC) / ``adjudication_attempts`` rotate rows that
+    # stay parked behind never-tried ones, so a stuck head never starves the rest across runs.
+    for col_ddl in (
+        "resolution_reason VARCHAR",
+        "resolution_audit_ref VARCHAR",
+        "last_adjudication_attempt_utc TIMESTAMP",
+        "adjudication_attempts INTEGER DEFAULT 0",
+    ):
+        conn.execute(f"ALTER TABLE paper_parked_fills ADD COLUMN IF NOT EXISTS {col_ddl}")
+
+
+# Item 665 Bug 9: adjudicated parked-fill dispositions that never wrote a ``paper_tca_fills`` row.
+# ``replaces_ancestor_404`` no longer resolves a row (R4); it stays listed for legacy stamped rows.
+NON_TCA_PARKED_RESOLUTION_REASONS: tuple[str, ...] = (
+    "adjudicated_unowned",
+    "replaces_ancestor_404",
+    "order_not_found_404",
+)
+
+
+def count_non_tca_resolved_parked_fills(
+    conn: duckdb.DuckDBPyConnection, lane_account: str
+) -> dict[str, int]:
+    """Per-reason counts of resolved parked fills adjudicated without a TCA row for one lane."""
+    out = dict.fromkeys(NON_TCA_PARKED_RESOLUTION_REASONS, 0)
+    tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
+    if "paper_parked_fills" not in tables:
+        return out
+    cols = {str(c).lower() for c in conn.table("paper_parked_fills").columns}
+    if "resolution_reason" not in cols:
+        return out
+    for reason, n in conn.execute(
+        "SELECT resolution_reason, COUNT(*) FROM paper_parked_fills "
+        "WHERE lane = ? AND resolved_at_utc IS NOT NULL "
+        "AND list_contains(CAST(? AS VARCHAR[]), resolution_reason) GROUP BY 1",
+        [lane_account, list(NON_TCA_PARKED_RESOLUTION_REASONS)],
+    ).fetchall():
+        out[str(reason)] = int(n)
+    return out
 
 
 def persist_tca_record_duckdb(duckdb_path: Path, record: TcaFillRecord) -> bool:
@@ -4722,14 +4763,31 @@ def resolve_lane_entry_plan(
             )
         elif eff_cf.auto_leverage_multiplier_cap < _DEC_ONE:
             notional = notional * eff_cf.auto_leverage_multiplier_cap
+    # Item 665 Bug 9 D(ii): a PAPER lane whose K2 daily breaker tripped admits entries
+    # record-only. Its opportunity resolver then runs without the breaker (which would deny
+    # every entry) but with the boost bounds pinned to the base risk/notional, so the scarcity
+    # 0.5x derate, CLOSED / identity denials, the session stop cap and the reanchored-stop
+    # resize all still apply, and the final size is clamped to the base 1.0x path below: a
+    # tripped PAPER breaker never sizes larger or more leveraged than an untripped one. LIVE
+    # lanes never report the override, so a tripped LIVE breaker still returns None. It is
+    # evaluated before both resolvers so the two-stage resolver never picks an ETF proxy or
+    # >1.0x margin and the plan metadata never arms a pyramid while tripped.
+    breaker_owner: Any = ibkr if use_ibkr and ibkr is not None else selected_lane
+    paper_record_only_trip = (
+        breaker_owner is not None
+        and getattr(breaker_owner, "environment", "PAPER") == "PAPER"
+        and getattr(breaker_owner, "is_under_paper_breaker_override", False) is True
+    )
+    two_stage_prefer_proxy = prefer_proxy and not paper_record_only_trip
+    two_stage_max_margin = min(max_margin, _DEC_ONE) if paper_record_only_trip else max_margin
     noise_floor = max(spec["fee_and_spread_noise_floor"], spec["two_tick_pct"])
     if eff_signal is not None and fb_auto_lev_ok:
         leverage = conviction.resolve_two_stage_auto_leverage(
             eff_signal.model_copy(
                 update={"entry_price": limit, "equity_usd": equity, "desired_stop_price": None}
             ),
-            prefer_etf_proxy=prefer_proxy,
-            max_margin_leverage=max_margin,
+            prefer_etf_proxy=two_stage_prefer_proxy,
+            max_margin_leverage=two_stage_max_margin,
             base_trail_pct=trail,
             min_trail_floor_pct=(
                 noise_floor
@@ -4743,6 +4801,7 @@ def resolve_lane_entry_plan(
             return None
         trail = leverage.beta_scaled_trailing_pct
 
+    base_notional_cap = min(_DEC_ONE, notional)
     if opportunity is not None and eff_signal is not None and fb_auto_lev_ok:
         raw_policy = row.get("asset_margin_policy")
         asset_pol = raw_policy if isinstance(raw_policy, conviction.AssetMarginPolicy) else None
@@ -4752,6 +4811,15 @@ def resolve_lane_entry_plan(
             if is_tier3_capped
             else min(_DEC_ONE, max(notional, prof.max_notional_scale))
         )
+        opp_breaker: rk.DailyDrawdownBreaker | None = (
+            ibkr.breaker
+            if use_ibkr and ibkr is not None
+            else (selected_lane.breaker if selected_lane is not None else None)
+        )
+        if paper_record_only_trip:
+            opp_breaker = None
+            max_opp_risk = min(max_opp_risk, risk_pct)
+            max_opp_notional = min(max_opp_notional, base_notional_cap)
         opp_leverage = conviction.resolve_quality_confidence_auto_leverage(
             eff_signal.model_copy(
                 update={"entry_price": limit, "equity_usd": equity, "desired_stop_price": None}
@@ -4759,23 +4827,34 @@ def resolve_lane_entry_plan(
             opportunity,
             margin_snapshot=selected_lane.margin_snapshot if selected_lane is not None else None,
             asset_policy=asset_pol,
-            drawdown_breaker=(
-                ibkr.breaker
-                if use_ibkr and ibkr is not None
-                else (selected_lane.breaker if selected_lane is not None else None)
-            ),
+            drawdown_breaker=opp_breaker,
             rate_budget=None,
             now_s=now,
-            prefer_etf_proxy=prefer_proxy,
+            prefer_etf_proxy=prefer_proxy and not paper_record_only_trip,
             base_risk_per_trade_pct=risk_pct,
             max_risk_per_trade_pct=max_opp_risk,
-            base_max_notional_pct=min(_DEC_ONE, notional),
+            base_max_notional_pct=base_notional_cap,
             max_single_tranche_notional_pct=max_opp_notional,
         )
         if not opp_leverage.entry_allowed or opp_leverage.sized_shares < 1:
             return None
         if leverage_ceiling is not None and opp_leverage.leverage_factor > leverage_ceiling:
             return None
+        if paper_record_only_trip:
+            # Base 1.0x plan metadata to match the clamped base 1.0x size: no pyramid arming
+            # and no cumulative/permitted leverage above 1.0x while the PAPER breaker is tripped.
+            opp_leverage = opp_leverage.model_copy(
+                update={
+                    "arm_house_money_pyramid": False,
+                    "arm_rth_pyramid_on_open": False,
+                    "target_cumulative_notional_mult": min(
+                        opp_leverage.target_cumulative_notional_mult, _DEC_ONE
+                    ),
+                    "rth_pyramid_target_mult": min(opp_leverage.rth_pyramid_target_mult, _DEC_ONE),
+                    "max_permitted_leverage": min(opp_leverage.max_permitted_leverage, _DEC_ONE),
+                    "leverage_factor": min(opp_leverage.leverage_factor, _DEC_ONE),
+                }
+            )
         leverage = opp_leverage.base_resolution if leverage is None else leverage
         desired_opp_stop = _reanchor_desired_stop_for_limit(
             limit,
@@ -4830,6 +4909,19 @@ def resolve_lane_entry_plan(
                 risk_per_trade_pct=risk_pct,
                 max_notional_pct=notional,
             )
+        )
+    if paper_record_only_trip:
+        # Base 1.0x clamp under a tripped PAPER breaker: base risk and at most 1.0x notional, so
+        # no margin, confidence or proxy boost can size above the untripped base path.
+        qty = min(
+            qty,
+            rk.size_position_by_risk(
+                equity=equity,
+                entry_price=limit,
+                stop_price=stop,
+                risk_per_trade_pct=risk_pct,
+                max_notional_pct=base_notional_cap,
+            ),
         )
 
     qual_row = dict(row)
@@ -4905,7 +4997,15 @@ def resolve_lane_entry_plan(
         non_noise_min_trail_pct=trail,
         resolved_symbol=target,
         leverage_stage=conviction_stage,
-        leverage_factor=leverage.leverage_factor if leverage is not None else _DEC_ONE,
+        leverage_factor=(
+            (
+                min(leverage.leverage_factor, _DEC_ONE)
+                if paper_record_only_trip
+                else leverage.leverage_factor
+            )
+            if leverage is not None
+            else _DEC_ONE
+        ),
         ratchet_cadence_secs=wave3_ctx["ratchet_cadence_secs"],
         symbol_quality_tier=dec_qual_tier or eff_qual_tier,
         early_momentum_rocket=bool(wave3_ctx["early_momentum_rocket"]),
@@ -6870,6 +6970,7 @@ class AlpacaPaperLane:
         reconcile_clean: bool | None = None,
         last_reconcile_error: str | None = None,
         reconcile_parked_fills_count: int | None = None,
+        reconcile_cycle: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         eq_val = float(equity if equity is not None else self.start_equity)
         prior = (
@@ -6943,6 +7044,33 @@ class AlpacaPaperLane:
         }
         if eff_last_err is not None:
             payload["last_reconcile_error"] = eff_last_err
+        # Item 665 Bug 9: the ``reconcile_*`` counters above are max-latched across one-shot
+        # observer processes, so they read as "ever happened". These fields state this cycle.
+        payload["unresolved_parked_fills_count"] = eff_parked_count
+        if reconcile_cycle is not None:
+            payload["reconcile_cycle_over_budget_deferred"] = bool(
+                reconcile_cycle.get("zero_progress_deferral")
+            )
+            payload["reconcile_cycle_deferred_by_deadline"] = bool(
+                reconcile_cycle.get("reconcile_deferred_by_deadline")
+            )
+            payload["reconcile_cycle_backlog_remaining"] = bool(
+                reconcile_cycle.get("backlog_remaining")
+            )
+            payload["reconcile_caught_up"] = bool(reconcile_cycle.get("reconcile_caught_up"))
+        payload["markout_refresh_deferrals"] = max(
+            int(self.counters.get("markout_refresh_deferrals", 0)),
+            int(prior.get("markout_refresh_deferrals") or 0),
+        )
+        # Item 665 Bug 9 P1-3: parked fills adjudicated without a TCA row stay visible. Read on
+        # the observer path only, which owns no long-lived lane connection; the performance
+        # aggregator reads the same counts straight from DuckDB for Prometheus/OTel.
+        if observation and self.duckdb_path.is_file():
+            with open_bounded_duckdb(self.duckdb_path) as conn:
+                non_tca = count_non_tca_resolved_parked_fills(conn, self.account)
+            payload["adjudicated_unowned_fills_count"] = non_tca["adjudicated_unowned"]
+            payload["non_tca_resolved_parked_fills_count"] = sum(non_tca.values())
+            payload["non_tca_resolved_parked_fills_by_reason"] = non_tca
         effective_clean = False if eff_parked_count > 0 else reconcile_clean
         if effective_clean is True:
             payload["reconcile_faults"] = 0
