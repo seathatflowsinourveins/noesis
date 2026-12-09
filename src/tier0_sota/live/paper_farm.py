@@ -8538,17 +8538,6 @@ class IbkrPaperAdapter:
             }
         ref_now = now_utc or datetime.now(UTC)
         sym = symbol.strip().upper()
-        if now_utc is not None and is_session_entry_blocked_by_exclusion_window(
-            now_utc, environment="PAPER"
-        ):
-            return {
-                "admitted": False,
-                "status": "REFUSED",
-                "reason": "EST_EXCLUSION_WINDOW_1800_2030",
-                "account": IBKR_PAPER_ACCOUNT,
-                "symbol": sym,
-                "side": side,
-            }
         ref_d = _to_finite_decimal(ref_price, "ref_price")
         natr_d = _to_finite_decimal(natr_pct, "natr_pct")
         risk_d = _to_finite_decimal(risk_per_trade_pct, "risk_per_trade_pct")
