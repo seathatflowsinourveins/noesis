@@ -104,13 +104,13 @@ ts_ip="${TIER0_TAILSCALE_IP:-$(read_pv TIER0_TAILSCALE_IP)}"
 ts_host="${ts_host:-localhost}"
 ts_short="${ts_short:-${ts_host%%.*}}"
 ts_ip="${ts_ip:-127.0.0.1}"
-TIER0_REPO_ROOT=/mnt/z/noesis \
-  TIER0_DATA_ROOT=/mnt/z/sota-data \
+TIER0_REPO_ROOT="$HOME/noesis" \
+  TIER0_DATA_ROOT="$HOME/sota-data" \
   TIER0_STATE_ROOT="$HOME/tier0-sota-state" \
   TIER0_TAILSCALE_HOST="$ts_host" \
   TIER0_TAILSCALE_SHORT="$ts_short" \
   TIER0_TAILSCALE_IP="$ts_ip" \
-  docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d --remove-orphans --wait --wait-timeout 90
+  docker compose -p docker -f "$HOME/noesis/docker/compose.sota.yml" --profile alerting up -d --remove-orphans --wait --wait-timeout 90
 '@
         & wsl.exe -d Noesis-SOTA -- bash -lc $wslComposeCmd
         if ($LASTEXITCODE -ne 0) {

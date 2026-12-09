@@ -1,0 +1,14 @@
+[Unit]
+Description=OpenBB MCP (fastmcp streamable-http, 127.0.0.1:16905, repo SSOT ops/openbb-mcp)
+After=network-online.target
+
+[Service]
+NoNewPrivileges=yes
+UMask=0077
+WorkingDirectory=%h/noesis/ops/openbb-mcp
+ExecStart="/usr/bin/env" "-i" "HOME=%h/.local/state/noesis/mcp-513/runtime-home" "PATH=%h/.local/state/noesis/mcp-513/.venv/bin:/usr/bin:/bin" "DO_NOT_TRACK=1" "FASTMCP_ENABLE_RICH_LOGGING=false" "%h/.local/state/noesis/mcp-513/.venv/bin/fastmcp" "run" "%h/noesis/ops/openbb-mcp/openbb-mcp.json" "--transport" "streamable-http" "--host" "127.0.0.1" "--port" "16905" "--path" "/mcp" "--stateless" "--no-banner"
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

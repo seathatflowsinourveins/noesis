@@ -1,0 +1,27 @@
+[project]
+name = "noesis-openbb-odp"
+version = "0.1.0"
+description = "Locked official Apache-2.0 OpenBB Open Data Platform adapter (:6901, FINOS widget-type mapper)"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "openbb-bls==2.0.0",
+    "openbb-cboe==2.0.0",
+    "openbb-charting==4.0.0",
+    "openbb-core==2.0.1",
+    "openbb-derivatives==2.0.0",
+    "openbb-econometrics==2.0.0",
+    "openbb-equity==2.0.0",
+    "openbb-federal-reserve==2.0.0",
+    "openbb-finra==2.0.0",
+    "openbb-fred==2.0.0",
+    "openbb-nasdaq==2.0.0",
+    "openbb-platform-api==2.0.1",
+    "openbb-quantitative==2.0.0",
+    "openbb-sec==2.0.0",
+    "openbb-technical==2.0.1",
+    "uvicorn==0.55.0",
+]
+
+[tool.uv]
+package = false
+exclude-newer = "7 days"

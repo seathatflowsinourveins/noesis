@@ -1,0 +1,11 @@
+# Repo-tracked immutable @sha256 image digest overlay for off-repo FINOS Workspace (-p workspace-local).
+# Applied by `just finos-up` after compose.yaml, compose.loopback.yaml, and docker/finos/compose.tailnet.yml.
+# Digests verified against local pulled Docker RepoDigests on 2026-12-08 (zero floating upstream tags).
+# Scheduled MySQL 8.0 -> 8.4 LTS migration plan: docs/ops/MYSQL_84_MIGRATION_PLAN.md (Dec 12-15, 2026).
+services:
+  mysql:
+    image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
+  valkey:
+    image: valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11
+  frontend:
+    image: node:26.12.1@sha256:97fa0f1b59035c6072721a88d55be1371c7cb1cc942b521e1cc5c72ec87655f4

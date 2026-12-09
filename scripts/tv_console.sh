@@ -6,7 +6,7 @@
 set -euo pipefail
 
 TIER0_REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-${HOME}/sota-data}"
 TIER0_MANIFEST_DIR="${TIER0_MANIFEST_DIR:-${TIER0_DATA_ROOT}/manifests}"
 TIER0_PACK_DIR="${TIER0_PACK_DIR:-${TIER0_MANIFEST_DIR}/tv_sota_pack}"
 

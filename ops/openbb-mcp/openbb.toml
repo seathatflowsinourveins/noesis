@@ -1,0 +1,11 @@
+[mcp]
+allowed_tool_categories = ["health", "tier0"]
+default_tool_categories = ["all"]
+tool_discovery = false
+enable_cli_tools = false
+skills_providers = []
+default_skills_dir = ""
+
+[mcp.spec]
+path = "./openbb-readonly.spec"
+content_sha256 = "4080e5fc2c07eb8b1cd349a2b6e7b5264efc589751e928a92adb772ccb395844"

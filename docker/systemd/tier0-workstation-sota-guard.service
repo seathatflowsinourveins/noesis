@@ -14,9 +14,8 @@ IOSchedulingClass=idle
 CPUQuota=50%
 MemoryMax=512M
 TimeoutStartSec=120
-# Native deployment defaults to the service user's checkout ($HOME/noesis).
-# A legacy Disk-Z host must place its TIER0_REPO_ROOT=/mnt/z/noesis site
-# drop-in before installing or starting this unit.
+# Native ext4 deployment defaults to the service user's checkout ($HOME/noesis).
+# Place a TIER0_REPO_ROOT site drop-in only if overriding the checkout path.
 ExecStartPre=/usr/bin/bash -eu -c 'cd -- "$${TIER0_REPO_ROOT:-$$HOME/noesis}"; hits="$$(ss -Htan "( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )")"; test -z "$$hits"; echo "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847  src/tier0_sota/risk.py" | sha256sum --check --status'
 ExecStart=/usr/bin/bash -eu -c 'cd -- "$${TIER0_REPO_ROOT:-$$HOME/noesis}"; export PATH="$$HOME/.local/share/mise/shims:$$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; /usr/bin/bash scripts/preflight_resume.sh || exec /usr/bin/bash scripts/preflight_resume.sh --reconcile'
 ExecStartPost=-/usr/bin/bash -ec 'cd -- "$${TIER0_REPO_ROOT:-$$HOME/noesis}"; rm -rf -- .ruff_cache .hypothesis .pytest_cache'

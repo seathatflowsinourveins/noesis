@@ -1,0 +1,21 @@
+[Unit]
+Description=Tier-0 Official Apache-2.0 OpenBB Open Data Platform API (:6901, FINOS type-mapped, repo SSOT ops/openbb-odp)
+After=network.target
+
+[Service]
+Type=simple
+User=sota
+NoNewPrivileges=yes
+WorkingDirectory=%h/noesis/ops/openbb-odp
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HOME=%h
+ExecStart=%h/sota-data/openbb-odp-venv/bin/uvicorn app:app --host 127.0.0.1 --port 6901
+Restart=on-failure
+RestartSec=3
+CPUQuota=150%
+MemoryHigh=768M
+MemoryMax=1G
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

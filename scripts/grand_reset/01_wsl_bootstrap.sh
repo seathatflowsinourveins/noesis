@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="${1:-${TIER0_REPO_ROOT:-/mnt/z/noesis}}"
-DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
-WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-/mnt/z/workspaces}"
+REPO_ROOT="${1:-${TIER0_REPO_ROOT:-$HOME/noesis}}"
+DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-$HOME/orca/workspaces}"
 WSL_DISTRO="${TIER0_WSL_DISTRO:-Noesis-SOTA}"
 DRY_RUN="${DRY_RUN:-0}"
 export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.local/npm-global/bin:$PATH"
@@ -17,20 +17,18 @@ for port in 4001 7496 8798 8796; do
 done
 
 if [[ "$DRY_RUN" == "1" ]]; then
-  echo "[DRY-RUN] Would ensure $HOME/.config/fnox (chmod 700), retire legacy lane env wrapper, ensure ${WORKSPACES_ROOT} + git safe.directory (/mnt/z/noesis, /mnt/z/workspaces/*), write ext4 ~/.config/environment.d/99-tier0-sota-runtime.conf, migrate V1 ~/.config/opencode/opencode.json to V2, sync zero-copy WSL2 ~/.gemini/config/skills.json, provision ~/.gemini/antigravity-cli/settings.json (Orchestrator Neon, preserving user keys), provision ~/.pi/agent/mcp.json from $REPO_ROOT/.pi/mcp.json, align canonical PATH order, and sync uv Python 3.13 venv at ${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv} from $REPO_ROOT"
+  echo "[DRY-RUN] Would ensure $HOME/.config/fnox (chmod 700), retire legacy lane env wrapper, ensure ${WORKSPACES_ROOT} + git safe.directory ($REPO_ROOT, ${WORKSPACES_ROOT}/*), write ext4 ~/.config/environment.d/99-tier0-sota-runtime.conf, migrate V1 ~/.config/opencode/opencode.json to V2, sync zero-copy WSL2 ~/.gemini/config/skills.json, provision ~/.gemini/antigravity-cli/settings.json (Orchestrator Neon, preserving user keys), provision ~/.pi/agent/mcp.json from $REPO_ROOT/.pi/mcp.json, align canonical PATH order, and sync uv Python 3.13 venv at ${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv} from $REPO_ROOT"
   exit 0
 fi
 
 mkdir -p "$HOME/.config/fnox"
 chmod 700 "$HOME/.config/fnox"
 
-# Ensure Disk-Z shared workspaces root and idempotent git safe.directory entries.
-if [[ -d "/mnt/z" ]]; then
-  mkdir -p "$WORKSPACES_ROOT"
-fi
+# Ensure native ext4 workspaces root and idempotent git safe.directory entries.
+mkdir -p "$WORKSPACES_ROOT"
 if command -v git >/dev/null 2>&1; then
   EXISTING_SAFE="$(git config --global --get-all safe.directory 2>/dev/null || true)"
-  for safe_entry in "/mnt/z/noesis" "/mnt/z/workspaces/*"; do
+  for safe_entry in "$REPO_ROOT" "${WORKSPACES_ROOT}/*"; do
     if ! grep -Fqx "$safe_entry" <<<"$EXISTING_SAFE"; then
       git config --global --add safe.directory "$safe_entry"
     fi

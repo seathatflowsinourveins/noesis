@@ -1,0 +1,16 @@
+[project]
+name = "noesis-openbb-mcp"
+version = "0.1.0"
+description = "Locked read-only OpenBB MCP streamable-http runtime (127.0.0.1:16905)"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastmcp==4.2.6",
+    "openbb-cli==2.0.1",
+    "openbb-core==2.0.1",
+    "openbb-mcp-server==2.0.1",
+    "uvicorn==0.55.0",
+]
+
+[tool.uv]
+package = false
+exclude-newer = "7 days"

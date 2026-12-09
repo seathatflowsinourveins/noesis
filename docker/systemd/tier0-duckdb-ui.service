@@ -14,10 +14,10 @@ Environment=OMP_NUM_THREADS=2
 Environment=OPENBLAS_NUM_THREADS=2
 # Only the UI's mount namespace sees the read-only catalogs of published Parquet views.
 # Leading '-' tolerates unprovisioned catalogs on fresh workstations until configure_paper_farm_ui.sh runs.
-BindReadOnlyPaths=-/mnt/z/sota-data/manifests/paper_farm_ui/pa1.duckdb:/mnt/z/sota-data/manifests/paper_lane_pa1.duckdb
-BindReadOnlyPaths=-/mnt/z/sota-data/manifests/paper_farm_ui/pa2.duckdb:/mnt/z/sota-data/manifests/paper_lane_pa2.duckdb
-BindReadOnlyPaths=-/mnt/z/sota-data/manifests/paper_farm_ui/pa3.duckdb:/mnt/z/sota-data/manifests/paper_lane_pa3.duckdb
-BindReadOnlyPaths=-/mnt/z/sota-data/manifests/paper_farm_ui/tv_audit.duckdb:/mnt/z/sota-data/manifests/tv_sota_pack/tv_half_auto_audit.duckdb
+BindReadOnlyPaths=-%h/sota-data/manifests/paper_farm_ui/pa1.duckdb:%h/sota-data/manifests/paper_lane_pa1.duckdb
+BindReadOnlyPaths=-%h/sota-data/manifests/paper_farm_ui/pa2.duckdb:%h/sota-data/manifests/paper_lane_pa2.duckdb
+BindReadOnlyPaths=-%h/sota-data/manifests/paper_farm_ui/pa3.duckdb:%h/sota-data/manifests/paper_lane_pa3.duckdb
+BindReadOnlyPaths=-%h/sota-data/manifests/paper_farm_ui/tv_audit.duckdb:%h/sota-data/manifests/tv_sota_pack/tv_half_auto_audit.duckdb
 ExecStart=/usr/bin/env bash -lc 'exec "$HOME/noesis/.venv/bin/python" -u "$HOME/sota-data/run_duckdb_ui.py"'
 Restart=on-failure
 RestartSec=5

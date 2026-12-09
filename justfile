@@ -523,7 +523,7 @@ docker-up:
 
 # Start L14 profile-gated Prometheus Alertmanager (:9093) for 24/5 alert routing (-p docker --profile alerting)
 alerting-up:
-    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d alertmanager'" } else { "TIER0_REPO_ROOT=\"${TIER0_REPO_ROOT:-$PWD}\" TIER0_DATA_ROOT=\"${TIER0_DATA_ROOT:-$HOME/sota-data}\" TIER0_STATE_ROOT=\"${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}\" docker compose -p docker -f docker/compose.sota.yml --profile alerting up -d alertmanager" } }}
+    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=\"$HOME/noesis\" TIER0_DATA_ROOT=\"$HOME/sota-data\" TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f \"$HOME/noesis/docker/compose.sota.yml\" --profile alerting up -d alertmanager'" } else { "TIER0_REPO_ROOT=\"${TIER0_REPO_ROOT:-$PWD}\" TIER0_DATA_ROOT=\"${TIER0_DATA_ROOT:-$HOME/sota-data}\" TIER0_STATE_ROOT=\"${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}\" docker compose -p docker -f docker/compose.sota.yml --profile alerting up -d alertmanager" } }}
 
 # Stop hosted SOTA research stack (-p docker across all profiles)
 [unix]
@@ -533,7 +533,7 @@ docker-down:
 # Stop hosted SOTA research stack (-p docker across all profiles)
 [windows]
 docker-down:
-    wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT="$HOME/tier0-sota-state" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile "*" down'; exit $LASTEXITCODE
+    wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT="$HOME/noesis" TIER0_DATA_ROOT="$HOME/sota-data" TIER0_STATE_ROOT="$HOME/tier0-sota-state" docker compose -p docker -f "$HOME/noesis/docker/compose.sota.yml" --profile "*" down'; exit $LASTEXITCODE
 
 # Build custom Docker images for SOTA research stack via Buildx Bake
 [unix]
@@ -543,11 +543,11 @@ docker-build *args:
 # Build custom Docker images for SOTA research stack via Buildx Bake
 [windows]
 docker-build *args:
-    wsl.exe -d Noesis-SOTA -- bash -lc 'COMPOSE_BAKE=true TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT="$HOME/tier0-sota-state" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml build {{args}}'; exit $LASTEXITCODE
+    wsl.exe -d Noesis-SOTA -- bash -lc 'COMPOSE_BAKE=true TIER0_REPO_ROOT="$HOME/noesis" TIER0_DATA_ROOT="$HOME/sota-data" TIER0_STATE_ROOT="$HOME/tier0-sota-state" docker compose -p docker -f "$HOME/noesis/docker/compose.sota.yml" build {{args}}'; exit $LASTEXITCODE
 
 # Show hosted SOTA research stack status
 docker-ps:
-    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml ps'" } else { "docker compose -p docker -f docker/compose.sota.yml ps" } }}
+    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=\"$HOME/noesis\" TIER0_DATA_ROOT=\"$HOME/sota-data\" TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f \"$HOME/noesis/docker/compose.sota.yml\" ps'" } else { "docker compose -p docker -f docker/compose.sota.yml ps" } }}
 
 # Validate Docker Compose manifests cleanly across all profiles (ADR-0032 container proof)
 compose-config:
@@ -958,6 +958,7 @@ finos-up:
     finos_args=(-p workspace-local -f "${finos_dir}/compose.yaml")
     [[ -f "${finos_dir}/compose.loopback.yaml" ]] && finos_args+=(-f "${finos_dir}/compose.loopback.yaml")
     [[ -f "${repo_root}/docker/finos/compose.tailnet.yml" ]] && finos_args+=(-f "${repo_root}/docker/finos/compose.tailnet.yml")
+    [[ -f "${repo_root}/docker/finos/compose.digests.yml" ]] && finos_args+=(-f "${repo_root}/docker/finos/compose.digests.yml")
     TIER0_REPO_ROOT="$repo_root" \
       TIER0_TAILSCALE_HOST="$ts_host" \
       TIER0_FINOS_BACKEND_CORS_ORIGINS="$finos_cors" \
@@ -1691,7 +1692,7 @@ preflight *args:
 [script("bash", "-euo", "pipefail")]
 premarket-wsl:
     source scripts/preflight_resume.sh
-    repo="${TIER0_PROD_REPO:-/mnt/z/noesis}"
+    repo="${TIER0_PROD_REPO:-$HOME/noesis}"
     data="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
     check_wsl_audit_safety "$repo"
@@ -1744,7 +1745,7 @@ orca-doctor *args:
 # Run read-only Noesis WSL2 remote & Orca readiness doctor via WSL2 Noesis-SOTA (11/11 checks, ADR-0034)
 [windows]
 orca-doctor *args:
-    wsl.exe -d Noesis-SOTA -- bash -lc 'cd /mnt/z/noesis && bash scripts/remote/noesis_remote_doctor.sh {{args}}'
+    wsl.exe -d Noesis-SOTA -- bash -lc 'cd "$HOME/noesis" && bash scripts/remote/noesis_remote_doctor.sh {{args}}'
 
 # Reconcile WSL2 systemd services + Docker Compose stack and verify 15/15 portals post-restart
 resume *args:
@@ -1757,7 +1758,7 @@ cockpit:
     set -euo pipefail
     session="noesis-sota-cockpit"
     target="=${session}"
-    repo="${TIER0_REPO_ROOT:-/mnt/z/noesis}"
+    repo="${TIER0_REPO_ROOT:-$HOME/noesis}"
     data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
     manifests="${data_root}/manifests"
     cockpit_path="${HOME}/.local/share/mise/shims:${HOME}/.local/bin:${HOME}/.local/npm-global/bin:${HOME}/.local/node/bin:${HOME}/noesis/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -1926,7 +1927,7 @@ cockpit:
 # Ensure idempotent 4-window SOTA tmux cockpit in WSL2 and print local portal URLs
 [windows]
 cockpit:
-    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -e bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"; TIER0_REPO_ROOT=/mnt/z/noesis just cockpit'
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -e bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"; TIER0_REPO_ROOT="$HOME/noesis" just cockpit'
 
 # Auto-launch needed (or all) human-login portals & dashboards (IBKR 2FA noVNC, TradingView, Alpaca, FINOS) fail-closed
 [unix]
@@ -3909,7 +3910,7 @@ live-up *args:
       sudo systemctl start tier0-live-supervisor.service
       systemctl is-active tier0-live-supervisor.service
     else
-      exec env FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY LIVE_EXECUTION_ENABLED=false TIER0_LIVE_MICRO_1SHARE_ENABLED=true TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=false TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED=false TIER0_LIVE_MAX_NOTIONAL_PCT=0.20 TIER0_LIVE_RISK_PER_TRADE_PCT=0.0050 TIER0_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT=0.60 "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --supervise-live {{args}}
+      exec env FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY LIVE_EXECUTION_ENABLED=false TIER0_LIVE_MICRO_1SHARE_ENABLED=true TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=false TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED=false TIER0_LIVE_MAX_NOTIONAL_PCT=0.20 TIER0_LIVE_RISK_PER_TRADE_PCT=0.0050 TIER0_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT=0.60 "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --supervise-live {{args}}
     fi
 
 # Start the live Tier-1 supervisor from the current frozen release
@@ -4007,7 +4008,7 @@ automate: resume scan paper-farm reflect check
 open-agy:
     & (Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe') --new-window $PWD.Path
 
-# Show the Windows launch instructions when called from WSL (e.g. /mnt/z/noesis)
+# Show the Windows launch instructions when called from WSL (e.g. $HOME/noesis)
 [unix]
 open-agy:
     @echo "open-agy is Windows-only; run 'just open-agy' from Windows pwsh."
