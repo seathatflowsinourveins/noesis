@@ -1799,6 +1799,48 @@ def reconcile_fills(
                     ).fetchall()
                     if r and r[0]
                 }
+        preseeded_parked_outcomes: dict[
+            str, _ExitContextCapped | _ExitContextReplacesChainLimited
+        ] = {}
+        parked_order_rows = conn.execute(
+            "SELECT order_id, reason, details_json FROM paper_parked_fills "
+            "WHERE lane=? AND resolved_at_utc IS NULL "
+            "AND order_id IS NOT NULL AND order_id <> ''",
+            [lane.account],
+        ).fetchall()
+        for p_oid_raw, p_reason_raw, p_details_raw in parked_order_rows:
+            p_oid = str(p_oid_raw).strip()
+            p_reason = str(p_reason_raw or "").strip()
+            if not p_oid or p_oid in preseeded_parked_outcomes:
+                continue
+            p_details: dict[str, Any] = {}
+            if isinstance(p_details_raw, str) and p_details_raw.strip():
+                with contextlib.suppress(ValueError, TypeError):
+                    parsed_d = json.loads(p_details_raw)
+                    if isinstance(parsed_d, dict):
+                        p_details = parsed_d
+            if p_reason == "candidate_parent_fanout_capped":
+                rec_cap = p_details.get("max_candidate_lookups")
+                if (
+                    max_exit_context_lookups_per_order is not None
+                    and isinstance(rec_cap, int)
+                    and not isinstance(rec_cap, bool)
+                    and rec_cap >= max(0, int(max_exit_context_lookups_per_order))
+                ):
+                    preseeded_parked_outcomes[p_oid] = _EXIT_CONTEXT_CAPPED
+            elif p_reason == "replaces_chain_limit":
+                rec_lim = p_details.get("chain_limit")
+                if (
+                    max_replaces_hops is not None
+                    and isinstance(rec_lim, int)
+                    and not isinstance(rec_lim, bool)
+                    and rec_lim >= max(0, int(max_replaces_hops))
+                ):
+                    rec_hops = int(p_details.get("hops") or rec_lim)
+                    rec_cyclic = bool(p_details.get("cyclic") is True)
+                    preseeded_parked_outcomes[p_oid] = _ExitContextReplacesChainLimited(
+                        hops=rec_hops, cyclic=rec_cyclic
+                    )
     broker = lane.trading_client
     params = {
         "after": min(d[-1] for d in decisions.values()).isoformat(),
@@ -1808,10 +1850,13 @@ def reconcile_fills(
     if existing_token:
         params["page_token"] = existing_token
     initial = lane.counters["fills"]
-    order_cache: dict[str, Any] = {}
+    lane_cache_id = str((getattr(lane, "profile", None) or {}).get("lane_id") or lane.account)
+    order_cache: dict[tuple[str, str], Any] = {}
     exit_ctx_cache: dict[
-        str, tuple | _ExitContextCapped | _ExitContextReplacesChainLimited | None
-    ] = {}
+        tuple[str, str],
+        tuple | _ExitContextCapped | _ExitContextReplacesChainLimited | None,
+    ] = {(lane_cache_id, p_oid): sentinel for p_oid, sentinel in preseeded_parked_outcomes.items()}
+    exit_ctx_cache_hits = 0
     parent_cache: dict[str, Any] = {}
     lookup_budget: list[int] | None = (
         [max(0, int(max_lookups))] if max_lookups is not None else None
@@ -1907,15 +1952,16 @@ def reconcile_fills(
                             f"reconcile deadline exhausted before order_id={fill.get('order_id')}"
                         )
                         break
-                oid = fill["order_id"]
+                oid = str(fill["order_id"])
+                oid_cache_key = (lane_cache_id, oid)
                 if oid in legacy_null_exec_order_ids:
                     lane.counters["legacy_null_exec_dedup_skips"] = (
                         lane.counters.get("legacy_null_exec_dedup_skips", 0) + 1
                     )
                     last_completed_fill = fill
                     continue
-                if oid in order_cache:
-                    order = order_cache[oid]
+                if oid_cache_key in order_cache:
+                    order = order_cache[oid_cache_key]
                 else:
                     if lookup_budget is not None and lookup_budget[0] <= 0:
                         stopped_early = True
@@ -1927,18 +1973,20 @@ def reconcile_fills(
                         order = broker.get_order_by_id(oid)
                     except (APIError, ObserverRequestException) as exc:
                         if _is_http_404_error(exc):
-                            order_cache[oid] = None
+                            order_cache[oid_cache_key] = None
                             last_completed_fill = fill
                             continue
                         raise
-                    order_cache[oid] = order
+                    order_cache[oid_cache_key] = order
                 if order is None:
                     last_completed_fill = fill
                     continue
                 context = decisions.get(order.client_order_id)
                 if context is None:
-                    if oid in exit_ctx_cache:
-                        cached_ctx = exit_ctx_cache[oid]
+                    exit_ctx_cache_hit = oid_cache_key in exit_ctx_cache
+                    if exit_ctx_cache_hit:
+                        cached_ctx = exit_ctx_cache[oid_cache_key]
+                        exit_ctx_cache_hits += 1
                     else:
                         exit_ctx = exit_context(
                             lane,
@@ -1971,7 +2019,7 @@ def reconcile_fills(
                                 )
                             break
                         cached_ctx = exit_ctx
-                        exit_ctx_cache[oid] = cached_ctx
+                        exit_ctx_cache[oid_cache_key] = cached_ctx
                     if isinstance(cached_ctx, _ExitContextCapped):
                         fill_token = str(fill["id"])
                         if page_start_token is not None and fill_token == page_start_token:
@@ -2003,13 +2051,14 @@ def reconcile_fills(
                         page_had_parked = True
                         LOG.warning(
                             "Lane %s exit_context candidate-parent fan-out capped at %s lookups "
-                            "for order_id=%s execution_id=%s symbol=%s; durably parked fill and "
-                            "advanced cursor",
+                            "for order_id=%s execution_id=%s symbol=%s (memoized=%s); durably "
+                            "parked fill and advanced cursor",
                             lane.account,
                             per_order_candidate_cap,
                             oid,
                             fill.get("id"),
                             getattr(order, "symbol", ""),
+                            exit_ctx_cache_hit,
                         )
                         last_completed_fill = fill
                         continue
@@ -2046,12 +2095,13 @@ def reconcile_fills(
                         page_had_parked = True
                         LOG.warning(
                             "Lane %s exit_context replaces-chain bounded (hops=%d, cyclic=%s, "
-                            "limit=%s) for order_id=%s execution_id=%s symbol=%s; durably parked "
-                            "fill and advanced cursor",
+                            "limit=%s, memoized=%s) for order_id=%s execution_id=%s symbol=%s; "
+                            "durably parked fill and advanced cursor",
                             lane.account,
                             cached_ctx.hops,
                             cached_ctx.cyclic,
                             max_replaces_hops,
+                            exit_ctx_cache_hit,
                             oid,
                             fill.get("id"),
                             getattr(order, "symbol", ""),
@@ -2230,6 +2280,7 @@ def reconcile_fills(
                 "reconcile_deferred_by_deadline": deferred_by_deadline,
                 "reconcile_parked_fills_count": unresolved_parked,
                 "reconcile_exit_context_capped": cycle_capped,
+                "reconcile_exit_context_cache_hits": exit_ctx_cache_hits,
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "error": deferral_reason,
@@ -2250,6 +2301,7 @@ def reconcile_fills(
                 "reconcile_deferred_by_deadline": deferred_by_deadline,
                 "reconcile_parked_fills_count": unresolved_parked,
                 "reconcile_exit_context_capped": cycle_capped,
+                "reconcile_exit_context_cache_hits": exit_ctx_cache_hits,
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "error": parked_err,
@@ -2265,6 +2317,7 @@ def reconcile_fills(
                 "reconcile_deferred_by_deadline": deferred_by_deadline,
                 "reconcile_parked_fills_count": unresolved_parked,
                 "reconcile_exit_context_capped": cycle_capped,
+                "reconcile_exit_context_cache_hits": exit_ctx_cache_hits,
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "error": None,
@@ -2280,6 +2333,7 @@ def reconcile_fills(
                 "reconcile_deferred_by_deadline": False,
                 "reconcile_parked_fills_count": 0,
                 "reconcile_exit_context_capped": 0,
+                "reconcile_exit_context_cache_hits": exit_ctx_cache_hits,
                 "reconcile_replaces_chain_limited": 0,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "error": None,

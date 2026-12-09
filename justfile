@@ -1707,7 +1707,7 @@ premarket-wsl:
     source scripts/bootstrap_env.sh
     repo_env=$(resolve_wsl_uv_project_env "$repo" "")
     python=
-    for venv in "$UV_PROJECT_ENVIRONMENT" "$repo_env" "$HOME/noesis/.venv"; do
+    for venv in "${UV_PROJECT_ENVIRONMENT:-$PWD/.venv}" "$repo_env" "$HOME/noesis/.venv"; do
         if [[ -f $venv/bin/python && -x $venv/bin/python ]]; then python="$venv/bin/python"; break; fi
     done
     [[ -n $python ]] || { echo "FAIL no executable Python in the caller, audited ($repo), or shared venv" >&2; exit 1; }
@@ -1733,7 +1733,11 @@ eod-audit-wsl:
     scratch=$(mktemp -d /tmp/noesis-eod.XXXXXXXX)
     trap 'rm -rf -- "$scratch"' EXIT
     cp -R -- zensical.toml docs "$scratch/"
-    (cd "$scratch" && "$UV_PROJECT_ENVIRONMENT/bin/zensical" build --strict)
+    uv_env="${UV_PROJECT_ENVIRONMENT:-$PWD/.venv}"
+    if [[ ! -x "$uv_env/bin/zensical" && -x "$HOME/noesis/.venv/bin/zensical" ]]; then
+        uv_env="$HOME/noesis/.venv"
+    fi
+    (cd "$scratch" && "$uv_env/bin/zensical" build --strict)
     gitleaks git --redact --config .gitleaks.toml --log-opts="-m --since=24.hours.ago HEAD" .
     zizmor --offline --persona=pedantic .github/workflows
 

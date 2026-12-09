@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily 04:15 ET Off-Hot-Path Restic Ext4 Backup Timer
+
+[Timer]
+OnCalendar=*-*-* 04:15:00 America/New_York
+Persistent=true
+AccuracySec=2m
+Unit=tier0-ext4-restic-backup.service
+
+[Install]
+WantedBy=timers.target
