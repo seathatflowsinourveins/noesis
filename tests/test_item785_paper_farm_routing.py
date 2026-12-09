@@ -22,6 +22,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
+import time
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -1000,3 +1002,382 @@ def test_p0_live_est_exclusion_is_helper_only_not_a_paper_farm_entry_gate() -> N
         is False
     )
     assert "is_session_entry_blocked_by_exclusion_window" in pf.__all__
+
+
+# ---------------------------------------------------------------------------
+# 7. PR #329 R3: P1-1 hard feedback holds, P1-2 lock rollback, P1-3 status flock
+# ---------------------------------------------------------------------------
+
+
+def _scanner_doc(movers: list[dict[str, Any]], disarmed: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "generated_at_utc": _RTH_NOW.isoformat(),
+        "active_session": "RTH",
+        "macro_regime": {"regime": 1, "vix_available": True, "stress_vix_level": 17.5},
+        "entries": movers,
+        "grand_market_ranking": {
+            "schema_version": "tier0.grand-market-ranking.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "risk_kernel_sha256": _RISK_PY_SHA256,
+            "top_candidates": [],
+            "disarmed_candidates": disarmed,
+        },
+    }
+
+
+def _strong_mover(symbol: str) -> dict[str, Any]:
+    return {
+        "symbol": symbol,
+        "side": "BUY",
+        "session": "RTH",
+        "last_price": 150.0,
+        "dollar_vol": 4_320_000_000.0,
+        "spread_bps": 1.6,
+        "daily_change_pct": 23.0,
+        "tod_rvol": 28.7,
+        "extreme_mover_eligible": True,
+    }
+
+
+def test_r3_p1_1_corrupt_policy_and_zero_notional_hold_on_paper(tmp_path: Path) -> None:
+    row = _strong_leader_row("NVDA")
+    base = pf.evaluate_mtf_decisive_entry(row, lane_account="ALPACA_PA1", environment="PAPER")
+    assert base["admitted"] is True
+
+    # Corrupt manifest on disk -> POLICY_CORRUPT_FAIL_CLOSED holds on PAPER and SIM.
+    corrupt_dir = tmp_path / "corrupt"
+    corrupt_dir.mkdir()
+    (corrupt_dir / compounding_feedback.COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).write_text(
+        "{not json", encoding="utf-8"
+    )
+    for env in ("PAPER", "SIM"):
+        dec = pf.evaluate_mtf_decisive_entry(
+            row, manifest_dir=corrupt_dir, lane_account="ALPACA_PA1", environment=env
+        )
+        assert dec["admitted"] is False
+        assert dec["compounding_feedback_status"] == "POLICY_CORRUPT_FAIL_CLOSED"
+
+    # Upstream hard feedback reasons / status are never stripped on PAPER.
+    for hard in ("POLICY_CORRUPT_FAIL_CLOSED", "FEEDBACK_NOTIONAL_ZERO"):
+        dec = pf.evaluate_mtf_decisive_entry(
+            row | {"disarm_reasons": [hard]}, lane_account="ALPACA_PA1", environment="PAPER"
+        )
+        assert dec["admitted"] is False
+        assert hard in dec["disarm_reasons"]
+    dec_status = pf.evaluate_mtf_decisive_entry(
+        row | {"compounding_feedback_status": "POLICY_CORRUPT_FAIL_CLOSED"},
+        lane_account="ALPACA_PA1",
+        environment="PAPER",
+    )
+    assert dec_status["admitted"] is False
+
+    # Ordinary record-only quarantine stays admitted on PAPER.
+    dec_q = pf.evaluate_mtf_decisive_entry(
+        row | {"disarm_reasons": ["COMPOUNDING_BLEED_QUARANTINE"]},
+        lane_account="ALPACA_PA1",
+        environment="PAPER",
+    )
+    assert dec_q["admitted"] is True
+    assert dec_q["compounding_feedback_observational_would_block"] is True
+
+    # Pre-evaluated decision dict (no manifest_dir) in resolve_dynamic_confidence_sizing.
+    def _size(**overrides: Any) -> dict[str, Any]:
+        return pf.resolve_dynamic_confidence_sizing(
+            base | overrides,
+            environment="PAPER",
+            lane_profile=pf.ALPACA_LANE_PROFILES["ALPACA_PA1"],
+            equity=D("100000"),
+        )
+
+    corrupt_sz = _size(compounding_feedback_status="POLICY_CORRUPT_FAIL_CLOSED")
+    assert corrupt_sz["admitted"] is False and corrupt_sz["qty_cap"] == 0
+    assert "POLICY_CORRUPT_FAIL_CLOSED" in corrupt_sz["disarm_reasons"]
+    zero_status_sz = _size(compounding_feedback_status="FEEDBACK_NOTIONAL_ZERO")
+    assert zero_status_sz["admitted"] is False
+    zero_mult_sz = _size(compounding_feedback_status="NEUTRAL", compounding_notional_multiplier=0)
+    assert zero_mult_sz["admitted"] is False
+    assert zero_mult_sz["disarm_reasons"] == ["FEEDBACK_NOTIONAL_ZERO"]
+    quarantined_sz = _size(
+        compounding_feedback_status="QUARANTINED", compounding_notional_multiplier=1
+    )
+    assert quarantined_sz["admitted"] is True
+    assert quarantined_sz["compounding_feedback_status"] == "QUARANTINED"
+
+    # _paper_scanner_rows: hard feedback reasons disarm even strong live movers on PAPER.
+    rows = pf._paper_scanner_rows(
+        _scanner_doc(
+            [_strong_mover(s) for s in ("CORR", "ZERO", "STAT", "QUAR")],
+            [
+                {"symbol": "CORR", "disarm_reasons": ["POLICY_CORRUPT_FAIL_CLOSED"]},
+                {"symbol": "ZERO", "disarm_reasons": ["FEEDBACK_NOTIONAL_ZERO"]},
+                {
+                    "symbol": "STAT",
+                    "compounding_feedback_status": "POLICY_CORRUPT_FAIL_CLOSED",
+                    "disarm_reasons": ["SCORE_BELOW_65"],
+                },
+                {
+                    "symbol": "QUAR",
+                    "compounding_feedback_status": "QUARANTINED",
+                    "disarm_reasons": ["COMPOUNDING_BLEED_QUARANTINE"],
+                },
+            ],
+        ),
+        {},
+    )
+    for sym in ("CORR", "ZERO", "STAT"):
+        assert rows[sym]["extreme_mover_eligible"] is False
+    assert rows["QUAR"]["extreme_mover_eligible"] is True
+    assert rows["QUAR"]["compounding_feedback_observational_would_block"] is True
+
+
+def _journal_row_count(lane: Any, cid: str) -> int:
+    if not lane.duckdb_path.is_file():
+        return 0
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as conn:
+        tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
+        if "paper_entry_decisions" not in tables:
+            return 0
+        found = conn.execute(
+            "SELECT count(*) FROM paper_entry_decisions WHERE client_order_id = ?", [cid]
+        ).fetchone()
+        return int(found[0]) if found else 0
+
+
+def test_r3_p1_2_pre_submit_failures_never_leak_symbol_lock_or_orphan_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    farm, clients = _make_farm(tmp_path)
+    bar_ts = "2026-12-09T15:30:15+00:00"
+    cid = pf.build_deterministic_paper_client_order_id("NVDA", "15s", bar_ts, "LONG")
+    row = _strong_leader_row("NVDA", trigger_iv="15s", mtf_bar_close_utc=bar_ts)
+    plan = pf.resolve_lane_entry_plan(
+        farm.lanes, symbol="NVDA", side="LONG", session="RTH", market_rows={"NVDA": row}
+    )
+    assert plan is not None
+    lane = farm.lanes[plan.account]
+    sim = clients[plan.account]
+    submits: list[str] = []
+    orig_submit = sim.submit_order
+
+    def _spy_submit(order_data: Any) -> Any:
+        submits.append(str(order_data.client_order_id))
+        return orig_submit(order_data)
+
+    sim.submit_order = _spy_submit  # type: ignore[assignment]
+    kw: dict[str, Any] = {
+        "symbol": "NVDA",
+        "side": "LONG",
+        "ref_price": plan.ref_price,
+        "natr_pct": plan.natr_pct,
+        "session": "RTH",
+        "origin": plan.origin,
+        "entry_plan": plan,
+        "trigger_iv": "15s",
+        "mtf_bar_close_utc": bar_ts,
+    }
+
+    with pytest.raises(ValueError, match="symbol"):
+        lane.submit_guarded_entry(symbol="   ", side="LONG", ref_price=D("140"), session="RTH")
+    with pytest.raises(ValueError, match="now_s"):
+        lane.submit_guarded_entry(**kw, now_s=float("nan"))
+    bad_prios: tuple[Any, ...] = (D("NaN"), float("inf"), "not-a-score")
+    for bad_prio in bad_prios:
+        with pytest.raises(ValueError):
+            lane.submit_guarded_entry(**kw, potential_priority_score=bad_prio)
+    assert farm.symbol_lock.snapshot() == {}
+    assert _journal_row_count(lane, cid) == 0
+
+    # Pre-flight broker refusal (before trading_client.submit_order): claim + row rolled back.
+    def _refuse(*_a: Any, **_k: Any) -> None:
+        raise PermissionError("pre-flight refusal")
+
+    monkeypatch.setattr(lane, "_authorize_broker_mutation", _refuse)
+    with pytest.raises(PermissionError, match="pre-flight"):
+        lane.submit_guarded_entry(**kw)
+    monkeypatch.undo()
+    assert farm.symbol_lock.snapshot() == {}
+    assert _journal_row_count(lane, cid) == 0
+    assert submits == []
+
+    # Interleaved writer committed the same deterministic id first: idempotent None, no
+    # ConstraintException, zero leaked claims, zero broker submits.
+    with pf.open_bounded_duckdb(lane.duckdb_path) as conn:
+        pf._ensure_entry_decisions_table(conn)
+        conn.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, symbol) VALUES (?, ?)",
+            [cid, "NVDA"],
+        )
+    assert lane.submit_guarded_entry(**kw) is None
+    assert farm.symbol_lock.snapshot() == {}
+    assert _journal_row_count(lane, cid) == 1
+    assert submits == []
+
+
+def test_r3_p1_2_ambiguous_submit_failure_keeps_claim_for_reconcile(tmp_path: Path) -> None:
+    farm, clients = _make_farm(tmp_path)
+    bar_ts = "2026-12-09T15:31:00+00:00"
+    cid = pf.build_deterministic_paper_client_order_id("NVDA", "1m", bar_ts, "LONG")
+    row = _strong_leader_row("NVDA", mtf_bar_close_utc=bar_ts)
+    plan = pf.resolve_lane_entry_plan(
+        farm.lanes, symbol="NVDA", side="LONG", session="RTH", market_rows={"NVDA": row}
+    )
+    assert plan is not None
+    lane = farm.lanes[plan.account]
+
+    def _timeout(order_data: Any) -> Any:
+        raise TimeoutError(f"broker timeout after send: {order_data.client_order_id}")
+
+    clients[plan.account].submit_order = _timeout  # type: ignore[assignment]
+    with pytest.raises(TimeoutError):
+        lane.submit_guarded_entry(
+            symbol="NVDA",
+            side="LONG",
+            ref_price=plan.ref_price,
+            natr_pct=plan.natr_pct,
+            session="RTH",
+            origin=plan.origin,
+            entry_plan=plan,
+            mtf_bar_close_utc=bar_ts,
+        )
+    # submit_order ran: the broker may hold the order, so the claim and journal row stay.
+    assert farm.symbol_lock.snapshot() == {"NVDA": plan.account}
+    assert _journal_row_count(lane, cid) == 1
+
+
+def test_r3_p1_2_concurrent_deterministic_journal_insert_is_atomic(tmp_path: Path) -> None:
+    farm, _ = _make_farm(tmp_path)
+    lane = farm.lanes["ALPACA_PA2"]
+    cid = pf.build_deterministic_paper_client_order_id(
+        "NVDA", "1m", "2026-12-09T15:32:00+00:00", "LONG"
+    )
+    with pf.open_bounded_duckdb(lane.duckdb_path) as conn:
+        pf._ensure_entry_decisions_table(conn)
+    sql = "INSERT INTO paper_entry_decisions (client_order_id, symbol) VALUES (?, ?)"
+    n = 8
+    barrier = threading.Barrier(n)
+    results: list[bool] = []
+    errors: list[BaseException] = []
+    guard = threading.Lock()
+
+    def _worker() -> None:
+        barrier.wait()
+        try:
+            res = lane._journal_entry_decision(cid, sql, (cid, "NVDA"))
+        except BaseException as exc:  # noqa: BLE001 - surfaced via assertion below
+            with guard:
+                errors.append(exc)
+            return
+        with guard:
+            results.append(res)
+
+    threads = [threading.Thread(target=_worker) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert sorted(results) == [False] * (n - 1) + [True]
+    assert _journal_row_count(lane, cid) == 1
+
+
+def test_r3_p1_3_ibkr_observer_preserves_submitter_telemetry(tmp_path: Path) -> None:
+    farm, _ = _make_farm(tmp_path)
+    ibkr = farm.ibkr
+    assert ibkr.submitter is None
+    ibkr.write_status(gateway_ready=True, equity=200_000.0, observation=False, now_utc=_RTH_NOW)
+    seeded = json.loads(ibkr.status_path.read_text("utf-8")) | {
+        "native_submitter_wired": True,
+        "first_broker_exercise_qualified": True,
+        "worker_active": True,
+        "worker_client_id": 7,
+        "unprotected_shares_count": 0,
+    }
+    ibkr.status_path.write_text(json.dumps(seeded), encoding="utf-8")
+    assert ibkr.is_overflow_qualified(now_utc=_RTH_NOW) is True
+
+    obs = ibkr.write_status(gateway_ready=True, equity=None, observation=True, now_utc=_RTH_NOW)
+    persisted = json.loads(ibkr.status_path.read_text("utf-8"))
+    for doc in (obs, persisted):
+        assert doc["native_submitter_wired"] is True
+        assert doc["first_broker_exercise_qualified"] is True
+        assert doc["worker_active"] is True
+        assert doc["worker_client_id"] == 7
+    assert ibkr.is_overflow_qualified(now_utc=_RTH_NOW) is True
+    assert ibkr.status_path.with_name(f"{ibkr.status_path.name}.lock").is_file()
+
+
+def test_r3_p1_3_concurrent_status_writes_never_revert_newer_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    daemon_farm, _ = _make_farm(tmp_path)
+    observer_farm, _ = _make_farm(tmp_path)
+    orig_write = pf._atomic_write_json
+
+    def _slow_write(path: Path, payload: dict[str, Any]) -> None:
+        time.sleep(0.002)  # widen the read -> write window so an unlocked RMW would revert
+        orig_write(path, payload)
+
+    monkeypatch.setattr(pf, "_atomic_write_json", _slow_write)
+    n = 25
+
+    def _run(daemon_tick: Any, observer_tick: Any) -> None:
+        done = threading.Event()
+        errors: list[BaseException] = []
+
+        def _daemon() -> None:
+            try:
+                for i in range(1, n + 1):
+                    daemon_tick(i)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                done.set()
+
+        def _observer() -> None:
+            try:
+                extra = 0
+                while extra < 5:
+                    observer_tick()
+                    if done.is_set():
+                        extra += 1
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_daemon), threading.Thread(target=_observer)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+
+    # Alpaca: daemon owns heartbeat / orders_submitted / open_positions_count.
+    daemon_pa1 = daemon_farm.lanes["ALPACA_PA1"]
+    observer_pa1 = observer_farm.lanes["ALPACA_PA1"]
+    last_alpaca: dict[str, Any] = {}
+
+    def _alpaca_daemon(i: int) -> None:
+        daemon_pa1.counters["orders_submitted"] = i
+        last_alpaca.update(daemon_pa1.write_status(open_positions_count=i, observation=False))
+
+    _run(_alpaca_daemon, lambda: observer_pa1.write_status(observation=True))
+    final = json.loads(daemon_pa1.status_path.read_text("utf-8"))
+    assert final["orders_submitted"] == n
+    assert final["open_positions_count"] == n
+    assert final["heartbeat_utc"] == last_alpaca["heartbeat_utc"]
+
+    # IBKR: same invariant for orders_submitted under overlapping observer ticks.
+    daemon_ibkr = daemon_farm.ibkr
+    observer_ibkr = observer_farm.ibkr
+
+    def _ibkr_daemon(i: int) -> None:
+        daemon_ibkr.counters["orders_submitted"] = i
+        daemon_ibkr.write_status(gateway_ready=True, equity=200_000.0, observation=False)
+
+    _run(
+        _ibkr_daemon,
+        lambda: observer_ibkr.write_status(gateway_ready=True, equity=None, observation=True),
+    )
+    final_ibkr = json.loads(daemon_ibkr.status_path.read_text("utf-8"))
+    assert final_ibkr["orders_submitted"] == n
+    assert final_ibkr["equity"] == 200_000.0

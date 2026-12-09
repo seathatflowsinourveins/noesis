@@ -29,6 +29,11 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+try:  # POSIX advisory locks; Windows hosts fall back to atomic replace only.
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None
+
 import alpaca.data as ad
 import alpaca.trading as at
 import duckdb
@@ -149,7 +154,6 @@ __all__ = [
     "is_live_auto_leverage_high_confidence_enabled",
     "is_live_dynamic_confidence_sizing_enabled",
     "is_live_micro_1share_enabled",
-    "is_paper_24x5_exempt_exclusion_enabled",
     "is_prewall_paper_only_signal",
     "is_session_entry_blocked_by_exclusion_window",
     "resolve_dynamic_confidence_sizing",
@@ -206,9 +210,6 @@ _DEFAULT_LIVE_RISK_PER_TRADE_PCT = Decimal("0.0050")
 _DEFAULT_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT = Decimal("0.60")
 _NON_PAPER_REFUSAL = "Refused non-paper execution; paper_only=True required."
 PROSPECTIVE_PAPER_UNFITTED_PRIOR = "PROSPECTIVE_PAPER_UNFITTED_PRIOR"
-# Synthetic unit-test clocks (e.g. now_s=5 -> 1969-12-31 19:00 EST) must not trip
-# real-calendar 18:00-20:30 EST session exclusion checks.
-_MIN_EXCLUSION_EPOCH_SECS = 1_577_836_800.0  # 2020-01-01T00:00:00Z
 
 PaperAutoBuyMode = Literal[
     "PAPER_MODE1_EARLY_MOMENTUM",
@@ -237,9 +238,37 @@ LANE_AGGRESSIVENESS_PROFILES: dict[str, LaneAggressivenessProfile] = {
 _PAPER_FEEDBACK_ONLY_DISARM_REASONS: frozenset[str] = frozenset(
     {
         "COMPOUNDING_BLEED_QUARANTINE",
+    }
+)
+# Corrupt policy and explicit zero multiplier are hard holds on every env (PAPER/SIM too).
+_FEEDBACK_HARD_HOLD_REASONS: frozenset[str] = frozenset(
+    {
         "FEEDBACK_NOTIONAL_ZERO",
         "POLICY_CORRUPT_FAIL_CLOSED",
     }
+)
+# Submitter telemetry an IBKR observer without a submitter preserves from the prior status.
+_IBKR_SUBMITTER_TELEMETRY_KEYS: tuple[str, ...] = (
+    "native_submitter_wired",
+    "worker_active",
+    "worker_client_id",
+    "worker_heartbeat_utc",
+    "reconnecting",
+    "entitlement_fault",
+    "entitlement_fault_reason",
+    "last_read_fault",
+    "early_permission_verified",
+    "overnight_permission_verified",
+    "native_covered_shares",
+    "enforceable_managed_covered_shares",
+    "unprotected_shares_count",
+    "synthetic_supervisor_armed",
+    "synthetic_exit_route_verified",
+    "synthetic_exit_demonstrated",
+    "synthetic_supervisor_heartbeat_utc",
+    "first_broker_exercise_qualified",
+    "adapter_capabilities",
+    "account_id",
 )
 _HARD_STRUCTURAL_DISARM_REASONS: frozenset[str] = frozenset(
     {
@@ -253,17 +282,6 @@ _HARD_STRUCTURAL_DISARM_REASONS: frozenset[str] = frozenset(
         "WIDE_SPREAD",
     }
 )
-
-
-def is_paper_24x5_exempt_exclusion_enabled(env: Mapping[str, str] | None = None) -> bool:
-    """Return True only when PAPER exemption from 18:00-20:30 EST exclusion is opted in."""
-    source = os.environ if env is None else env
-    return str(source.get("TIER0_PAPER_24X5_EXEMPT_EXCLUSION", "")).strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
 
 
 def is_in_est_exclusion_window(now_utc: datetime) -> bool:
@@ -1643,6 +1661,28 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     atomic_write_json(path, payload)
 
 
+@contextmanager
+def _status_file_lock(status_path: Path) -> Generator[None]:
+    """Hold an exclusive advisory ``flock`` on ``<status_path>.lock`` for a status RMW.
+
+    Serializes read -> merge -> temp-write -> ``os.replace`` across overlapping observer and
+    daemon ticks (threads or processes) so a stale read never reverts newer fields.
+    """
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = status_path.with_name(f"{status_path.name}.lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 class CrossLaneSymbolLock:
     """Thread-safe cross-lane symbol claim registry guaranteeing zero overlap."""
 
@@ -2702,6 +2742,9 @@ def evaluate_mtf_decisive_entry(
         for r in (raw_upstream_disarm if isinstance(raw_upstream_disarm, (list, tuple)) else ())
         if str(r).strip()
     ]
+    row_fb_status = str(row.get("compounding_feedback_status") or "").strip().upper()
+    if row_fb_status in _FEEDBACK_HARD_HOLD_REASONS and row_fb_status not in upstream_disarm_all:
+        upstream_disarm_all.append(row_fb_status)
     if eff_env in {"PAPER", "SIM"}:
         if any(r in _PAPER_FEEDBACK_ONLY_DISARM_REASONS for r in upstream_disarm_all):
             fb_would_block = True
@@ -3087,9 +3130,13 @@ def resolve_dynamic_confidence_sizing(
         fb_would_block = bool(
             decision.get("compounding_feedback_observational_would_block", raw_quarantined)
         )
-        # Record-only quarantine never gates PAPER; an explicit multiplier <= 0 still holds
-        # fail-closed below (FEEDBACK_NOTIONAL_ZERO), never rewritten to 1.
-        fb_allowed = True if env_u == "PAPER" else not raw_quarantined
+        # Record-only quarantine never gates PAPER; corrupt policy / explicit zero multiplier
+        # hold fail-closed on every env (FEEDBACK_NOTIONAL_ZERO), never rewritten to 1.
+        fb_allowed = (
+            fb_status not in _FEEDBACK_HARD_HOLD_REASONS
+            if env_u == "PAPER"
+            else not raw_quarantined and fb_status not in _FEEDBACK_HARD_HOLD_REASONS
+        )
         fb_reasons = list(decision.get("compounding_feedback_reasons") or ())
 
     conf_tier = str(decision.get("confidence_tier") or "DISARMED_FALSE_ALARM").strip().upper()
@@ -3125,6 +3172,8 @@ def resolve_dynamic_confidence_sizing(
         reasons = list(decision.get("disarm_reasons") or ["SCORE_BELOW_65"])
         if not fb_allowed and "COMPOUNDING_BLEED_QUARANTINE" not in reasons:
             reasons.append("COMPOUNDING_BLEED_QUARANTINE")
+        if fb_status in _FEEDBACK_HARD_HOLD_REASONS and fb_status not in reasons:
+            reasons.append(fb_status)
         return hold(reasons)
     if fb_mult <= _DEC_ZERO:
         return hold(["FEEDBACK_NOTIONAL_ZERO"])
@@ -4186,7 +4235,13 @@ def _paper_scanner_rows(
             ):
                 target_row["compounding_feedback_observational_would_block"] = True
             non_feedback_reasons = dis_reasons - _PAPER_FEEDBACK_ONLY_DISARM_REASONS
-            has_hard_structural = bool(non_feedback_reasons & _HARD_STRUCTURAL_DISARM_REASONS)
+            has_hard_structural = bool(
+                non_feedback_reasons
+                & (_HARD_STRUCTURAL_DISARM_REASONS | _FEEDBACK_HARD_HOLD_REASONS)
+            ) or (
+                str(dis_item.get("compounding_feedback_status") or "").strip().upper()
+                in _FEEDBACK_HARD_HOLD_REASONS
+            )
             if has_hard_structural:
                 target_row["extreme_mover_eligible"] = False
                 continue
@@ -6453,6 +6508,61 @@ class AlpacaPaperLane:
                     f"qty {req_qty} exceeds risk.size_position_by_risk bound {max_risk_qty}"
                 )
 
+    def _journal_entry_decision(
+        self, client_order_id: str, entry_sql: str, entry_params: tuple[Any, ...]
+    ) -> bool:
+        """Insert the entry journal row; return False on a duplicate deterministic id.
+
+        Deterministic ``noesis-pmtf-*`` ids use one atomic ``INSERT ... ON CONFLICT DO NOTHING
+        RETURNING`` statement (no SELECT-then-INSERT TOCTOU window).
+        """
+        deterministic = client_order_id.startswith("noesis-pmtf-")
+        sql = (
+            f"{entry_sql} ON CONFLICT (client_order_id) DO NOTHING RETURNING client_order_id"
+            if deterministic
+            else entry_sql
+        )
+
+        def _run(conn: duckdb.DuckDBPyConnection) -> bool:
+            if not deterministic:
+                conn.execute(sql, entry_params)
+                return True
+            try:
+                return conn.execute(sql, entry_params).fetchone() is not None
+            except (duckdb.ConstraintException, duckdb.TransactionException):
+                # A concurrent writer committed the same deterministic id first.
+                return False
+
+        if self._batch_conn is not None:
+            return _run(self._batch_conn)
+        self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+        with open_bounded_duckdb(self.duckdb_path) as conn:
+            _ensure_entry_decisions_table(conn)
+            return _run(conn)
+
+    def _rollback_unsubmitted_entry(
+        self, symbol: str, client_order_id: str, *, delete_journal_row: bool
+    ) -> None:
+        """Release the symbol claim and drop this call's never-submitted journal row."""
+        try:
+            if delete_journal_row:
+                with (
+                    nullcontext(self._batch_conn)
+                    if self._batch_conn is not None
+                    else open_bounded_duckdb(self.duckdb_path)
+                ) as db:
+                    db.execute(
+                        "DELETE FROM paper_entry_decisions WHERE client_order_id=? AND symbol=? "
+                        "AND closed_at IS NULL",
+                        [client_order_id, symbol],
+                    )
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Rollback of unsubmitted entry journal row %s failed", client_order_id
+            )
+        finally:
+            self.symbol_lock.release(symbol, self.account)
+
     def broker_submit(
         self,
         request: Any,
@@ -6826,6 +6936,8 @@ class AlpacaPaperLane:
                 f"rth_entry_collar_pct out of [0, {MAX_RTH_ENTRY_COLLAR_PCT}]: {rth_collar}"
             )
         sym = symbol.strip().upper()
+        if not sym:
+            raise ValueError(f"symbol must be a non-empty ticker, got {symbol!r}")
         fb_gate = evaluate_symbol_feedback_gate(
             self.manifest_dir,
             sym,
@@ -7003,14 +7115,11 @@ class AlpacaPaperLane:
             if qty < 1:
                 return None
 
-        if not self.symbol_lock.try_claim(sym, self.account):
-            return None
-        ts_s = now_s if now_s is not None else datetime.now(UTC).timestamp()
-        with self._budget_lock:
-            allowed_rpm = self.rate_budget.try_consume(ts_s, is_exit=False)
-        if not allowed_rpm:
-            self.symbol_lock.release(sym, self.account)
-            return None
+        # Validate every pre-submit input BEFORE claiming the cross-lane symbol lock so a bad
+        # input can never leak a claim (P1-2).
+        ts_s = float(now_s) if now_s is not None else datetime.now(UTC).timestamp()
+        if not math.isfinite(ts_s):
+            raise ValueError(f"now_s must be finite, got {now_s!r}")
 
         req_kw: dict[str, Any] = {
             "symbol": sym,
@@ -7083,6 +7192,8 @@ class AlpacaPaperLane:
             else (entry_plan.potential_priority_score if entry_plan is not None else None)
         )
         eff_prio_float = float(raw_prio) if raw_prio is not None else None
+        if eff_prio_float is not None and not math.isfinite(eff_prio_float):
+            raise ValueError(f"potential_priority_score must be finite, got {raw_prio!r}")
         eff_provenance = (
             parameter_provenance
             if parameter_provenance is not None
@@ -7171,43 +7282,43 @@ class AlpacaPaperLane:
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
             "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
-        duplicate_det_cid = False
-        if self._batch_conn is not None:
-            if client_order_id.startswith("noesis-pmtf-"):
-                existing_row = self._batch_conn.execute(
-                    "SELECT 1 FROM paper_entry_decisions WHERE client_order_id = ? LIMIT 1",
-                    [client_order_id],
-                ).fetchone()
-                duplicate_det_cid = existing_row is not None
-            if not duplicate_det_cid:
-                self._batch_conn.execute(entry_sql, entry_params)
-        else:
-            self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
-            with open_bounded_duckdb(self.duckdb_path) as conn:
-                _ensure_entry_decisions_table(conn)
-                if client_order_id.startswith("noesis-pmtf-"):
-                    existing_row = conn.execute(
-                        "SELECT 1 FROM paper_entry_decisions WHERE client_order_id = ? LIMIT 1",
-                        [client_order_id],
-                    ).fetchone()
-                    duplicate_det_cid = existing_row is not None
-                if not duplicate_det_cid:
-                    conn.execute(entry_sql, entry_params)
-        if duplicate_det_cid:
-            self.symbol_lock.release(sym, self.account)
+        if not self.symbol_lock.try_claim(sym, self.account):
             return None
-        order = self.broker_submit(
-            request,
-            intent=intent,
-            leg_merit=leg_merit,
-            journaled_entry=True,
-            micro_live_1share=is_micro_live_request,
-            entry_origin=raw_origin,
-            entry_price=lim_d,
-            stop_price=stop_d,
-            live_max_notional_pct=notional if is_confidence_scaled_live_request else None,
-            symbol_quality_tier=eff_quality_tier if is_confidence_scaled_live_request else None,
-        )
+        attempts_before_submit = self.broker_mutation_attempts
+        row_inserted = False
+        try:
+            with self._budget_lock:
+                allowed_rpm = self.rate_budget.try_consume(ts_s, is_exit=False)
+            if not allowed_rpm:
+                self.symbol_lock.release(sym, self.account)
+                return None
+            row_inserted = self._journal_entry_decision(client_order_id, entry_sql, entry_params)
+            if not row_inserted:
+                # Idempotent duplicate deterministic client_order_id: never resubmit.
+                self.symbol_lock.release(sym, self.account)
+                return None
+            order = self.broker_submit(
+                request,
+                intent=intent,
+                leg_merit=leg_merit,
+                journaled_entry=True,
+                micro_live_1share=is_micro_live_request,
+                entry_origin=raw_origin,
+                entry_price=lim_d,
+                stop_price=stop_d,
+                live_max_notional_pct=notional if is_confidence_scaled_live_request else None,
+                symbol_quality_tier=eff_quality_tier if is_confidence_scaled_live_request else None,
+            )
+        except BaseException:
+            # Roll back only when trading_client.submit_order was never invoked (pre-flight
+            # refusal, DuckDB error, ...). Once submit_order ran the broker may hold the order,
+            # so the claim and journal row stay for reconcile (definitive HTTP refusals are
+            # settled inside broker_submit).
+            if self.broker_mutation_attempts == attempts_before_submit:
+                self._rollback_unsubmitted_entry(
+                    sym, client_order_id, delete_journal_row=row_inserted
+                )
+            raise
         now_iso = datetime.now(UTC).isoformat()
         broker_order_id = str(getattr(order, "id", ""))
         order_status = str(getattr(order, "status", "SUBMITTED"))
@@ -7928,6 +8039,30 @@ class AlpacaPaperLane:
         last_reconcile_error: str | None = None,
         reconcile_parked_fills_count: int | None = None,
         reconcile_cycle: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with _status_file_lock(self.status_path):
+            return self._write_status_locked(
+                equity=equity,
+                session=session,
+                open_positions_count=open_positions_count,
+                observation=observation,
+                reconcile_clean=reconcile_clean,
+                last_reconcile_error=last_reconcile_error,
+                reconcile_parked_fills_count=reconcile_parked_fills_count,
+                reconcile_cycle=reconcile_cycle,
+            )
+
+    def _write_status_locked(
+        self,
+        *,
+        equity: float | None,
+        session: str,
+        open_positions_count: int | None,
+        observation: bool,
+        reconcile_clean: bool | None,
+        last_reconcile_error: str | None,
+        reconcile_parked_fills_count: int | None,
+        reconcile_cycle: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
         eq_val = float(equity if equity is not None else self.start_equity)
         prior: dict[str, Any] = {}
@@ -8990,6 +9125,24 @@ class IbkrPaperAdapter:
         observation: bool = False,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
+        with _status_file_lock(self.status_path):
+            return self._write_status_locked(
+                gateway_ready=gateway_ready,
+                equity=equity,
+                tcp_reachable=tcp_reachable,
+                observation=observation,
+                now_utc=now_utc,
+            )
+
+    def _write_status_locked(
+        self,
+        *,
+        gateway_ready: bool,
+        equity: float | None,
+        tcp_reachable: bool | None,
+        observation: bool,
+        now_utc: datetime | None,
+    ) -> dict[str, Any]:
         prior: dict[str, Any] = {}
         if self.status_path.is_file():
             try:
@@ -9107,6 +9260,12 @@ class IbkrPaperAdapter:
         }
         if sub_snap is not None and sub_snap.get("account_id"):
             payload["account_id"] = sub_snap["account_id"]
+        if observation and sub_snap is None:
+            # A submitter-less observer tick must never disarm telemetry persisted by the
+            # daemon that owns the native submitter (e.g. native_submitter_wired=True).
+            for key in _IBKR_SUBMITTER_TELEMETRY_KEYS:
+                if key in prior:
+                    payload[key] = prior[key]
         _atomic_write_json(self.status_path, payload)
         return payload
 

@@ -274,6 +274,8 @@ def test_paper_farm_pa1_sizing_and_feedback_gates(tmp_path: Path) -> None:
     )
     # Dec 8/9 PAPER-un-gated mandate: PAPER quarantine is record-only, tagged would-block.
     assert soxl_pa1_dec["compounding_feedback_observational_would_block"] is True
+    assert soxl_pa1_dec["admitted"] is True
+    assert soxl_pa1_dec["compounding_feedback_status"] == "QUARANTINED"
 
     soxl_pa2_dec = paper_farm.evaluate_mtf_decisive_entry(
         _strong_row("SOXL", price=30.0),
