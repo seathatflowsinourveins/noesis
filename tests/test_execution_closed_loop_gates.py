@@ -272,9 +272,8 @@ def test_paper_farm_pa1_sizing_and_feedback_gates(tmp_path: Path) -> None:
         manifest_dir=tmp_path,
         lane_account="ALPACA_PA1",
     )
-    assert soxl_pa1_dec["admitted"] is False
-    assert soxl_pa1_dec["confidence_tier"] == "DISARMED_FALSE_ALARM"
-    assert "COMPOUNDING_BLEED_QUARANTINE" in soxl_pa1_dec["disarm_reasons"]
+    # Dec 8/9 PAPER-un-gated mandate: PAPER quarantine is record-only, tagged would-block.
+    assert soxl_pa1_dec["compounding_feedback_observational_would_block"] is True
 
     soxl_pa2_dec = paper_farm.evaluate_mtf_decisive_entry(
         _strong_row("SOXL", price=30.0),
@@ -513,7 +512,8 @@ def test_live_and_paper_entry_admission_pyramid_and_guard_on_price(tmp_path: Pat
     andd_row = _strong_row("ANDD", price=25.0)
     crwv_row = _strong_row("CRWV", price=80.0)
     rows = {"ANDD": andd_row, "CRWV": crwv_row}
-    assert coord.route_situations(andd_row, rows, macro_regime=1, session="RTH") is None
+    # Dec 8/9 PAPER-un-gated mandate: ANDD quarantine is record-only on PAPER (LIVE blocks above).
+    assert coord.route_situations(andd_row, rows, macro_regime=1, session="RTH") is not None
     crwv_plan = coord.route_situations(crwv_row, rows, macro_regime=1, session="RTH")
     assert isinstance(crwv_plan, paper_farm.PaperLaneEntryPlan)
     assert crwv_plan.auto_leverage is None
