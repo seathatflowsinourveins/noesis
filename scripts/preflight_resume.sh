@@ -439,6 +439,79 @@ probe_all_portals() {
   done
 }
 
+# Owner backup gate (Item 736 Finding #4): the ext4 restic job's latest receipt must report a
+# zero exit, a verified test restore and finished_at_utc within TIER0_RESTIC_BACKUP_MAX_AGE_SECS.
+# Dual-drive (PR #317 R1 P1-2): when the receipt carries per-repo entries (producer v2
+# `primary_z` / `secondary_c`, or `secondary_repo` / `repos[]`), every present entry must be an
+# object with status "OK", restic_check_ok true, any restic_copy_ok / verified_restore_ok true
+# (secondaries must carry restic_copy_ok true) and its own fresh UTC finished_at_utc; a configured
+# secondary physical-drive copy that failed or is stale fails the gate closed.
+check_restic_backup_receipt() {
+  python3 -I -S -c '
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sys
+
+path, max_age = sys.argv[1:]
+def unsafe(reason):
+    sys.exit(f"invalid or stale restic backup receipt: {reason}")
+
+if not max_age.isascii() or not max_age.isdecimal() or int(max_age) <= 0:
+    unsafe("TIER0_RESTIC_BACKUP_MAX_AGE_SECS must be a positive integer")
+try:
+    doc = json.loads(Path(path).read_bytes())
+except (OSError, ValueError) as exc:
+    unsafe(f"{path}: {exc}")
+if not isinstance(doc, dict):
+    unsafe("receipt root must be a JSON object")
+
+def fresh_age(label, stamp):
+    if not isinstance(stamp, str) or not stamp or stamp != stamp.strip():
+        unsafe(f"missing or invalid {label}finished_at_utc")
+    try:
+        finished = datetime.fromisoformat(stamp[:-1] + "+00:00" if stamp.endswith(("Z", "z")) else stamp)
+    except ValueError:
+        unsafe(f"{label}finished_at_utc must be an ISO-8601 timestamp")
+    if finished.tzinfo is None or finished.utcoffset() != timedelta(0):
+        unsafe(f"{label}finished_at_utc must be a UTC ISO-8601 timestamp")
+    age = (datetime.now(timezone.utc) - finished).total_seconds()
+    if not -60 <= age <= int(max_age):
+        unsafe(f"{label}receipt age {age:.0f}s outside [-60, {max_age}] seconds")
+    return age
+
+code = doc.get("exit_code")
+if type(code) is not int or code != 0:
+    unsafe(f"exit_code must be integer 0, got {code!r}")
+if doc.get("verified_restore_ok") is not True:
+    unsafe("verified_restore_ok must be true")
+stamp = doc.get("finished_at_utc")
+age = fresh_age("", stamp)
+
+entries = [(k, doc[k], k != "primary_z") for k in ("primary_z", "secondary_c", "secondary_repo") if k in doc]
+if "repos" in doc:
+    repos = doc["repos"]
+    if not isinstance(repos, list) or not repos:
+        unsafe("repos must be a non-empty JSON array when present")
+    entries += [(f"repos[{i}]", entry, False) for i, entry in enumerate(repos)]
+for label, entry, is_copy in entries:
+    if not isinstance(entry, dict):
+        unsafe(f"{label} must be a JSON object")
+    if entry.get("status") != "OK":
+        status = entry.get("status")
+        unsafe(f"{label}.status must be OK, got {status!r}")
+    if entry.get("restic_check_ok") is not True:
+        unsafe(f"{label}.restic_check_ok must be true")
+    for flag in ("restic_copy_ok", "verified_restore_ok"):
+        required = is_copy and flag == "restic_copy_ok"
+        if (required or flag in entry) and entry.get(flag) is not True:
+            unsafe(f"{label}.{flag} must be true")
+    fresh_age(f"{label}.", entry.get("finished_at_utc"))
+dual = ",".join(label for label, _, _ in entries) or "absent"
+print(f"exit_code=0 verified_restore_ok=true finished_at_utc={stamp} age_s={age:.0f} dual_drive={dual}")
+' "$1" "${TIER0_RESTIC_BACKUP_MAX_AGE_SECS:-129600}"
+}
+
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -euo pipefail
 
@@ -474,6 +547,10 @@ SYSTEMD_TIMERS=(
   "tier0-multi-runtime-convergence.timer"
   "tier0-paper-farm-observe.timer"
   "tier0-workstation-sota-guard.timer"
+)
+# Item 736 Finding #13: tier0-wsl-cache-reclaim.timer is retired from the required set. It is
+# observed and reported (optional=...) but never counted, required or started on --reconcile.
+OPTIONAL_SYSTEMD_TIMERS=(
   "tier0-wsl-cache-reclaim.timer"
 )
 
@@ -625,7 +702,7 @@ if [[ "$RECONCILE" == "true" ]]; then
   else
     SYS_OK=true
     RECONCILE_NOTES=()
-    for tmr in tier0-live-tier1-telemetry.timer tier0-paper-farm-observe.timer tier0-wsl-cache-reclaim.timer; do
+    for tmr in tier0-live-tier1-telemetry.timer tier0-paper-farm-observe.timer; do
       tenabled_rc=0
       tenabled_state="$(systemctl is-enabled "$tmr" 2>/dev/null)" || tenabled_rc=$?
       if [[ "$tenabled_rc" -ne 0 || ( "$tenabled_state" != "enabled" && "$tenabled_state" != "enabled-runtime" ) ]]; then
@@ -838,10 +915,16 @@ for tmr in "${SYSTEMD_TIMERS[@]}"; do
     TMR_ISSUES+=("${tmr}(timer_active=${tstate},enabled=${tenabled},load=${sload},active=${sactive},svc_result=${sresult},exec_ts=${sexec_ts}${show_err})")
   fi
 done
+TMR_OPTIONAL=()
+for tmr in "${OPTIONAL_SYSTEMD_TIMERS[@]}"; do
+  ostate="$(systemctl is-active "$tmr" 2>/dev/null)" || :
+  oenabled="$(systemctl is-enabled "$tmr" 2>/dev/null)" || :
+  TMR_OPTIONAL+=("${tmr}(active=${ostate:-unknown},enabled=${oenabled:-unknown})")
+done
 if [[ "$TMR_OK" -eq "${#SYSTEMD_TIMERS[@]}" ]]; then
-  record_gate "wsl_systemd_timers" "true" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]} held=${TMR_HELD[*]:-none}"
+  record_gate "wsl_systemd_timers" "true" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]} held=${TMR_HELD[*]:-none} optional=${TMR_OPTIONAL[*]:-none}"
 else
-  record_gate "wsl_systemd_timers" "false" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]} held=${TMR_HELD[*]:-none} issues=${TMR_ISSUES[*]}"
+  record_gate "wsl_systemd_timers" "false" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]} held=${TMR_HELD[*]:-none} optional=${TMR_OPTIONAL[*]:-none} issues=${TMR_ISSUES[*]}"
 fi
 
 # 4. Verify Docker Compose stack
@@ -1275,15 +1358,42 @@ else
 fi
 record_gate workspace_storage "$workspace_ok" "base=$WORKSPACE_BASE status=$WORKSPACE_STATUS"
 
+# Owner backup gate: fail closed on a missing, stale or unverified ext4 restic receipt. Only an
+# explicit TIER0_RESTIC_BACKUP_GATE=disabled (offline fixtures) skips it, and loudly.
+RESTIC_RECEIPT="${TIER0_RESTIC_BACKUP_RECEIPT:-$HOME/.local/state/noesis/restic-backup-latest.json}"
+case "${TIER0_RESTIC_BACKUP_GATE:-enforced}" in
+  enforced)
+    if RESTIC_DETAIL=$(check_restic_backup_receipt "$RESTIC_RECEIPT" 2>&1); then
+      record_gate restic_backup_fresh true "receipt=$RESTIC_RECEIPT $RESTIC_DETAIL"
+    else
+      record_gate restic_backup_fresh false "receipt=$RESTIC_RECEIPT $RESTIC_DETAIL"
+    fi
+    ;;
+  disabled)
+    log_line WARN "restic_backup_fresh gate disabled by TIER0_RESTIC_BACKUP_GATE=disabled (receipt=$RESTIC_RECEIPT)"
+    ;;
+  *)
+    record_gate restic_backup_fresh false "unsupported TIER0_RESTIC_BACKUP_GATE=${TIER0_RESTIC_BACKUP_GATE} (expected enforced|disabled)"
+    ;;
+esac
+
 # Atomically write workstation_preflight_resume_manifest.json
 FAIL_COUNT="$(jq 'length' <<<"$FAILURES_JSON")"
-if [[ "$FAIL_COUNT" -eq 0 ]]; then
+if [[ "$FAIL_COUNT" -eq 0 && "$GATES_TOTAL" -gt 0 ]]; then
   VERDICT="PASS"
   PASSED_BOOL="true"
+  READY_LANES_JSON='["sim-backtest","paper","half-auto-tv","live"]'
 else
   VERDICT="FAIL"
   PASSED_BOOL="false"
+  READY_LANES_JSON='[]'
 fi
+# Finding #4: lanes are ready only on PASS; zero ready lanes can never publish PASS.
+if [[ "$(jq 'length' <<<"$READY_LANES_JSON")" -eq 0 ]]; then
+  VERDICT="FAIL"
+  PASSED_BOOL="false"
+fi
+READY_LANES_CSV="$(jq -r 'if length == 0 then "none" else join(",") end' <<<"$READY_LANES_JSON")"
 
 read_cgroup_int_or_null() {
   local p="$1"
@@ -1410,6 +1520,7 @@ MANIFEST_CONTENT="$(jq -n \
   --argjson reconcile_actions "$ACTIONS_JSON" \
   --argjson failures "$FAILURES_JSON" \
   --argjson gates "$GATES_JSON" \
+  --argjson ready_lanes "$READY_LANES_JSON" \
   --argjson workstation_resource_profile "$WORKSTATION_RESOURCE_PROFILE" \
   '{
     schema_version: $schema_version,
@@ -1426,7 +1537,7 @@ MANIFEST_CONTENT="$(jq -n \
     paper_only: true,
     gates_passed: $gates_passed,
     gates_total: $gates_total,
-    ready_lanes: ["sim-backtest", "paper", "half-auto-tv", "live"],
+    ready_lanes: $ready_lanes,
     portals_healthy: $portals_healthy,
     portals_total: $portals_total,
     portals: $portals,
@@ -1447,8 +1558,8 @@ mv -f "$TMP_MANIFEST" "$MANIFEST_PATH"
 if [[ "$JSON_OUT" == "true" ]]; then
   printf '%s\n' "$MANIFEST_CONTENT"
 else
-  printf '[VERDICT: %s] Workstation Preflight & Resume (%d/%d gates, %d/15 portals, lanes=sim-backtest,paper,half-auto-tv,live) -> %s\n' \
-    "$VERDICT" "$GATES_PASSED" "$GATES_TOTAL" "$PORTALS_HEALTHY" "$MANIFEST_PATH"
+  printf '[VERDICT: %s] Workstation Preflight & Resume (%d/%d gates, %d/15 portals, lanes=%s) -> %s\n' \
+    "$VERDICT" "$GATES_PASSED" "$GATES_TOTAL" "$PORTALS_HEALTHY" "$READY_LANES_CSV" "$MANIFEST_PATH"
 fi
 
 if [[ "$VERDICT" != "PASS" ]]; then

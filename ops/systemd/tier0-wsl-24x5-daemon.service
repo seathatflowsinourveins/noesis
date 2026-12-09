@@ -15,10 +15,15 @@ Environment=MKL_NUM_THREADS=1
 Environment=NUMEXPR_NUM_THREADS=1
 Environment=POLARS_MAX_THREADS=1
 Environment=RAYON_NUM_THREADS=1
+# Item 736 Finding #17: read-only Alpaca SIP 1m bars. fnox injects the PA1 paper data creds
+# into the child process only; this unit carries no secret values (age key path only).
+Environment=PATH=%h/.local/share/mise/shims:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=FNOX_AGE_KEY_FILE=%h/.config/fnox/age.txt
+Environment=TIER0_WSL_24X5_BARS_SOURCE=alpaca_sip
 Nice=19
 IOSchedulingClass=idle
 TimeoutStartSec=60
-ExecStart=%h/noesis/.venv/bin/python %h/noesis/scripts/run_wsl_24x5_daemon.py --once
+ExecStart=%h/.local/share/mise/shims/fnox exec --profile paper -- %h/noesis/.venv/bin/python %h/noesis/scripts/run_wsl_24x5_daemon.py --once --bars-source alpaca_sip
 
 [Install]
 WantedBy=default.target

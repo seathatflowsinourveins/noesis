@@ -225,6 +225,7 @@ def workstation(tmp_path):
             ACTIVE_RETIRED="no",
             HOLD_UI="no",
             REPAIR_TIMER="",
+            TIER0_RESTIC_BACKUP_GATE="disabled",
         )
         env.update(overrides)
         recipe = "resume" if reconcile else "preflight"
@@ -324,7 +325,7 @@ def test_guard_unit_uses_selected_root(workstation, base):
 
 
 def test_guard_repairs_only_an_enabled_operational_timer(workstation):
-    timer = "tier0-wsl-cache-reclaim.timer"
+    timer = "tier0-paper-farm-observe.timer"
     proc, receipt, calls = workstation("/home/fixture", False, REPAIR_TIMER=timer)
     assert proc.returncode == 1 and not receipt["gates"]["wsl_systemd_timers"]["ok"]
     assert not any(" start " in cmd for cmd in calls)
@@ -740,6 +741,7 @@ def preflight_entry(tmp_path: Path):
                 "STOPPED_UNIT": "",
                 "MISSING_LOAD_SVC": "",
                 "REPAIR_TIMER": "",
+                "TIER0_RESTIC_BACKUP_GATE": "disabled",
                 "D5_TIMERS_ACTIVE": "no",
                 "TIMER_ENABLED_OVERRIDE": "",
                 "IS_ACTIVE_ERR_UNIT": "",
@@ -967,7 +969,7 @@ def test_reconcile_refuses_start_on_is_active_read_error(
 
 @pytest.mark.parametrize(
     "timer",
-    ["tier0-wsl-cache-reclaim.timer", "tier0-paper-farm-observe.timer"],
+    ["tier0-live-tier1-telemetry.timer", "tier0-paper-farm-observe.timer"],
 )
 def test_reconcile_starts_enabled_inactive_timer_with_clear_ports_and_skips_disabled_control(
     preflight_entry, timer: str
@@ -1007,7 +1009,7 @@ def test_reconcile_starts_enabled_inactive_timer_with_clear_ports_and_skips_disa
 def test_operational_timer_rejects_not_found_load_and_unknown_active_with_cached_success(
     preflight_entry,
 ) -> None:
-    svc = "tier0-wsl-cache-reclaim.service"
+    svc = "tier0-paper-farm-observe.service"
     proc, receipt, _ = preflight_entry(
         reconcile=False,
         SVC_LOAD_OVERRIDE=f"{svc}:not-found:0",
@@ -1030,7 +1032,7 @@ def test_operational_timer_rejects_not_found_load_and_unknown_active_with_cached
 def test_operational_timer_rejects_unsuccessful_systemctl_show_read(
     preflight_entry, override_key: str
 ) -> None:
-    svc = "tier0-wsl-cache-reclaim.service"
+    svc = "tier0-paper-farm-observe.service"
     proc, receipt, _ = preflight_entry(
         reconcile=False,
         **{override_key: f"{svc}::1"},
@@ -1047,7 +1049,7 @@ def test_operational_timer_rejects_unsuccessful_systemctl_show_read(
 def test_operational_timer_passes_with_loaded_service_and_clean_active_state(
     preflight_entry, active_state: str
 ) -> None:
-    svc = "tier0-wsl-cache-reclaim.service"
+    svc = "tier0-paper-farm-observe.service"
     proc, receipt, _ = preflight_entry(
         reconcile=False,
         SVC_LOAD_OVERRIDE=f"{svc}:loaded:0",
@@ -1215,7 +1217,7 @@ def test_d5_typed_dbus_conditions_positive_passes_with_frozen_condition_and_no_s
     assert receipt["gates_passed"] == receipt["gates_total"] == 16
     timer_gate = receipt["gates"]["wsl_systemd_timers"]
     assert timer_gate["ok"] is True
-    assert "healthy=7/7" in timer_gate["detail"]
+    assert "healthy=6/6" in timer_gate["detail"]
     assert "tier0-compounding-loop.timer(frozen-condition)" in timer_gate["detail"]
     assert "tier0-early-mover-compound.timer(frozen-condition)" in timer_gate["detail"]
     assert any("busctl --json=short get-property" in cmd for cmd in calls)
@@ -1603,3 +1605,62 @@ def test_orca_guard_requires_16768_loopback_and_rejects_6768_or_wildcard(
         proc_bad, receipt_bad, _ = preflight_entry(reconcile=False, SS_ORCA_OUTPUT=bad_ss)
         assert proc_bad.returncode == 1, label
         assert receipt_bad["gates"]["orca_wsl_runtime_readiness"]["ok"] is False, label
+
+
+# --- Item 736 Finding #13 + owner restic backup-age gate (end-to-end preflight) ---
+
+
+@pytest.mark.parametrize("reconcile", [False, True])
+def test_retired_cache_reclaim_timer_is_optional_and_never_started(
+    preflight_entry, reconcile: bool
+) -> None:
+    timer = "tier0-wsl-cache-reclaim.timer"
+    proc, receipt, calls = preflight_entry(
+        reconcile=reconcile,
+        REPAIR_TIMER=timer,
+        TIMER_ENABLED_OVERRIDE=f"{timer}:disabled:1",
+    )
+    assert proc.returncode == 0, (receipt.get("failures"), proc.stderr)
+    assert receipt["verdict"] == "PASS"
+    assert receipt["gates_passed"] == receipt["gates_total"] == 16
+    timer_gate = receipt["gates"]["wsl_systemd_timers"]
+    assert timer_gate["ok"] is True
+    assert "healthy=6/6" in timer_gate["detail"]
+    assert f"optional={timer}(active=inactive,enabled=disabled)" in timer_gate["detail"]
+    assert not any(timer in cmd for cmd in calls if " start " in f" {cmd} ")
+
+
+def test_restic_gate_enforced_missing_receipt_fails_closed_with_zero_ready_lanes(
+    preflight_entry, tmp_path: Path
+) -> None:
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        TIER0_RESTIC_BACKUP_GATE="enforced",
+        TIER0_RESTIC_BACKUP_RECEIPT=str(tmp_path / "absent-restic.json"),
+    )
+    assert proc.returncode == 1
+    assert receipt["verdict"] == "FAIL" and receipt["passed"] is False
+    assert receipt["gates_passed"] == 16 and receipt["gates_total"] == 17
+    assert receipt["gates"]["restic_backup_fresh"]["ok"] is False
+    assert receipt["ready_lanes"] == []
+
+
+def test_restic_gate_enforced_fresh_receipt_passes_with_all_ready_lanes(
+    preflight_entry, tmp_path: Path
+) -> None:
+    receipt_path = tmp_path / "restic-backup-latest.json"
+    finished = (datetime.now(tz=UTC) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    receipt_path.write_text(
+        json.dumps({"exit_code": 0, "verified_restore_ok": True, "finished_at_utc": finished}),
+        encoding="utf-8",
+    )
+    proc, receipt, _ = preflight_entry(
+        reconcile=False,
+        TIER0_RESTIC_BACKUP_GATE="enforced",
+        TIER0_RESTIC_BACKUP_RECEIPT=str(receipt_path),
+    )
+    assert proc.returncode == 0, (receipt.get("failures"), proc.stderr)
+    assert receipt["verdict"] == "PASS"
+    assert receipt["gates_passed"] == receipt["gates_total"] == 17
+    assert receipt["gates"]["restic_backup_fresh"]["ok"] is True
+    assert receipt["ready_lanes"] == ["sim-backtest", "paper", "half-auto-tv", "live"]
