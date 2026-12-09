@@ -34,6 +34,7 @@ from tier0_sota.live import paper_farm, performance, runner
 
 LANE = "ALPACA_PA1"
 AUDIT = "AUDIT-665-R2"
+ACCOUNT_ID = "4c1f2a9e-0000-4000-8000-000000000665"
 NOW = datetime(2026, 12, 8, 15, 30, tzinfo=UTC)  # 10:30 ET (RTH)
 
 
@@ -100,9 +101,18 @@ class _Broker:
         self.fills = fills
         self.errors = errors or {}
         self.calls: list[tuple[str, str]] = []
+        self.params: list[dict[str, Any]] = []
+        self.account_id = ACCOUNT_ID
 
-    def get(self, path: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+    def get_account(self) -> SimpleNamespace:
+        self.calls.append(("get_account", ""))
+        return SimpleNamespace(id=self.account_id)
+
+    def get(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         self.calls.append(("get", path))
+        self.params.append(dict(params))
+        if path in self.errors:
+            raise self.errors[path]
         return [dict(f) for f in self.fills]
 
     def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
@@ -113,13 +123,28 @@ class _Broker:
             raise _http_error(404)
         return self.orders[oid]
 
-    def get_order_by_client_id(self, _cid: str) -> SimpleNamespace:
-        self.calls.append(("get_order_by_client_id", _cid))
+    def get_order_by_client_id(self, cid: str) -> SimpleNamespace:
+        self.calls.append(("get_order_by_client_id", cid))
         raise _http_error(404)
 
 
-def _lane(tmp_path: Path, broker: Any) -> paper_farm.AlpacaPaperLane:
-    return paper_farm.AlpacaPaperLane(
+def _seed_ledger_identity(db: Path, account_id: str = ACCOUNT_ID) -> None:
+    con = duckdb.connect(str(db))
+    try:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS paper_daily_fuse "
+            "(day DATE PRIMARY KEY, account_id UUID, tripped BOOLEAN)"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO paper_daily_fuse VALUES (?, ?, FALSE)",
+            [NOW.date(), account_id],
+        )
+    finally:
+        con.close()
+
+
+def _lane(tmp_path: Path, broker: Any, *, ledger: bool = True) -> paper_farm.AlpacaPaperLane:
+    lane = paper_farm.AlpacaPaperLane(
         account=LANE,
         trading_client=broker,
         symbol_lock=paper_farm.CrossLaneSymbolLock(),
@@ -127,6 +152,9 @@ def _lane(tmp_path: Path, broker: Any) -> paper_farm.AlpacaPaperLane:
         paper_only=True,
         live_execution_enabled=False,
     )
+    if ledger:
+        _seed_ledger_identity(lane.duckdb_path)
+    return lane
 
 
 _DECISION = (
@@ -233,9 +261,9 @@ def test_adjudicator_owned_fill_recorded_idempotently(tmp_path: Path) -> None:
     con.execute("UPDATE paper_parked_fills SET resolved_at_utc = NULL, resolution_reason = NULL")
     con.close()
     again = _adjudicate(lane, tmp_path)
-    assert again["owned_recorded"] == 1
+    assert again["owned_already_recorded"] == 1 and again["owned_recorded"] == 0
     assert _tca_exec_ids(lane.duckdb_path) == ["ex-own"]
-    assert _parked(lane.duckdb_path)["ex-own"][1] == "owned_recorded"
+    assert _parked(lane.duckdb_path)["ex-own"][1] == "owned_already_recorded"
 
 
 def test_adjudicator_proven_unowned_never_writes_tca_and_is_exported(tmp_path: Path) -> None:
@@ -312,16 +340,21 @@ def test_adjudicator_replaces_ancestor_404_distinct_from_unowned(tmp_path: Path)
     }
 
 
-def test_adjudicator_direct_order_404(tmp_path: Path) -> None:
-    broker = _Broker({}, [])
+def test_adjudicator_direct_order_404_stays_parked(tmp_path: Path) -> None:
+    broker = _Broker({}, [_fill("ex-404", "ord-purged")])
     lane = _lane(tmp_path, broker)
     _seed_decisions(lane.duckdb_path, ["cid-own"])
     _seed_parked(lane.duckdb_path, [("ex-404", "ord-purged", NOW)])
 
     out = _adjudicate(lane, tmp_path)
-    assert out["order_not_found_404"] == 1
-    assert _parked(lane.duckdb_path)["ex-404"][1:] == ("order_not_found_404", AUDIT)
-    assert ("get", "/account/activities/FILL") not in broker.calls
+    assert out["left_parked_order_404"] == 1
+    assert out["outcomes"][0]["resolved"] is False
+    assert _parked(lane.duckdb_path)["ex-404"] == (None, None, None)  # resolved_at_utc IS NULL
+    assert out["unresolved_parked_fills_remaining"] == 1
+    assert _tca_exec_ids(lane.duckdb_path) == []
+    # The FILL activity is re-fetched before the order lookup.
+    lookups = [c for c in broker.calls if c[0] != "get_account"]
+    assert lookups == [("get", "/account/activities/FILL"), ("get_order_by_id", "ord-purged")]
 
 
 def test_adjudicator_owned_path_value_error_leaves_row_parked(
@@ -377,7 +410,7 @@ def test_adjudicator_deferred_and_capped_leave_row_parked(
 def test_adjudicator_missing_fill_and_transient_leave_parked_auth_raises(tmp_path: Path) -> None:
     broker = _Broker(
         {"ord-nofill": _order("ord-nofill", "cid-own")},
-        [],
+        [_fill("ex-503", "ord-503", tx=NOW + timedelta(seconds=1))],
         errors={"ord-503": _http_error(503)},
     )
     lane = _lane(tmp_path, broker)
@@ -390,7 +423,7 @@ def test_adjudicator_missing_fill_and_transient_leave_parked_auth_raises(tmp_pat
     assert out["left_parked_deferred"] == 1 and out["left_parked_transient"] == 1
     assert all(r[0] is None for r in _parked(lane.duckdb_path).values())
 
-    broker.errors = {"ord-nofill": _http_error(401)}
+    broker.errors = {"ord-503": _http_error(401)}
     with pytest.raises(requests.exceptions.HTTPError):
         _adjudicate(lane, tmp_path)
     assert all(r[0] is None for r in _parked(lane.duckdb_path).values())
@@ -408,7 +441,7 @@ def test_adjudicator_budget_and_deadline_leave_rows_parked(tmp_path: Path) -> No
     assert out["left_parked_budget_or_deadline"] == 1
     out = _adjudicate(lane, tmp_path, max_rows=0)
     assert out["rows_loaded"] == 0
-    assert broker.calls == []
+    assert [c for c in broker.calls if c[0] != "get_account"] == []
     assert _parked(lane.duckdb_path)["ex-own"] == (None, None, None)
     assert _tca_exec_ids(lane.duckdb_path) == []
 
@@ -434,9 +467,9 @@ def test_adjudicator_refuses_non_paper_lane_and_empty_audit_ref(tmp_path: Path) 
     lane = _lane(tmp_path, _Broker({}, []))
     with pytest.raises(ValueError, match="audit_ref"):
         runner.adjudicate_parked_fills(lane, None, manifest_dir=tmp_path, audit_ref="  ")
-    fake = SimpleNamespace(account="ALPACA_LIVE1", environment="LIVE")
+    fake: Any = SimpleNamespace(account="ALPACA_LIVE1", environment="LIVE")
     with pytest.raises(PermissionError):
-        runner.adjudicate_parked_fills(fake, None, manifest_dir=tmp_path, audit_ref=AUDIT)  # type: ignore[arg-type]
+        runner.adjudicate_parked_fills(fake, None, manifest_dir=tmp_path, audit_ref=AUDIT)
 
 
 # ---------------------------------------------------------------------------
@@ -537,6 +570,7 @@ def test_backfill_13_orders_skips_recorded_parks_and_adjudicates(tmp_path: Path)
 def test_backfill_window_fails_closed(tmp_path: Path) -> None:
     lane = _lane(tmp_path, _Broker({}, []))
     kw: dict[str, Any] = {"manifest_dir": tmp_path, "audit_ref": AUDIT}
+    kw["order_ids"] = ["ord-1"]
     with pytest.raises(ValueError):
         runner.backfill_skipped_fills(
             lane, None, window_start="2026-12-08T00:00:00", window_end="2026-12-08T01:00:00Z", **kw
@@ -545,6 +579,9 @@ def test_backfill_window_fails_closed(tmp_path: Path) -> None:
         runner.backfill_skipped_fills(
             lane, None, window_start="2026-12-08T00:00:00Z", window_end="2026-12-09T01:00:00Z", **kw
         )
+    with pytest.raises(ValueError, match="both"):
+        runner.backfill_skipped_fills(lane, None, window_start="2026-12-08T00:00:00Z", **kw)
+    del kw["order_ids"]
     with pytest.raises(ValueError):
         runner.backfill_skipped_fills(
             lane,
@@ -566,7 +603,34 @@ def test_backfill_window_fails_closed(tmp_path: Path) -> None:
             ValueError,
         ),
         (
-            ["--resolve-parked-fills", LANE, "--audit-ref", AUDIT, "--backfill-order-ids", "a"],
+            ["--resolve-parked-fills", LANE, "--audit-ref", AUDIT, "--backfill-order-ids", " , "],
+            ValueError,
+        ),
+        (
+            [
+                "--resolve-parked-fills",
+                LANE,
+                "--audit-ref",
+                AUDIT,
+                "--backfill-window-start",
+                "2026-12-08T14:00:00Z",
+                "--backfill-window-end",
+                "2026-12-08T17:00:00Z",
+            ],
+            ValueError,
+        ),
+        (["--resolve-parked-fills", "", "--audit-ref", AUDIT], ValueError),
+        (["--resolve-parked-fills", "   ", "--audit-ref", AUDIT], ValueError),
+        (
+            ["--resolve-parked-fills", LANE, "--audit-ref", AUDIT, "--deadline-secs", "121"],
+            ValueError,
+        ),
+        (
+            ["--resolve-parked-fills", LANE, "--audit-ref", AUDIT, "--deadline-secs", "0"],
+            ValueError,
+        ),
+        (
+            ["--resolve-parked-fills", LANE, "--audit-ref", AUDIT, "--deadline-secs", "nan"],
             ValueError,
         ),
     ],
@@ -632,7 +696,7 @@ def test_reconcile_deferral_or_exception_never_stamps_caught_up(
     tmp_path: Path, err: BaseException
 ) -> None:
     class _FailingBroker(_Broker):
-        def get(self, path: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        def get(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
             self.calls.append(("get", path))
             raise err
 
@@ -937,3 +1001,391 @@ def test_paper_record_only_trip_sizes_on_base_path_and_keeps_denials(
         paper_farm.AlpacaPaperLane, "paper_breaker_record_only", property(lambda _s: False)
     )
     assert _plan(farm, "MRNA") is None
+
+
+def test_paper_record_only_trip_suppresses_proxy_margin_and_pyramid_metadata(
+    tmp_path: Path,
+) -> None:
+    farm = _quality_farm(tmp_path)
+    _trip_all(farm)
+    for symbol in ("MRNA", "SLGL"):
+        plan = _plan(farm, symbol)
+        assert plan is not None and plan.symbol == symbol  # no ETF proxy substitution
+        if plan.auto_leverage is not None:
+            assert plan.auto_leverage.leverage_stage != "STAGE1_ETF_PROXY"
+            assert plan.auto_leverage.leverage_factor <= Decimal("1.0")
+        opp = plan.opportunity_leverage
+        assert opp is not None
+        assert opp.arm_house_money_pyramid is False
+        assert opp.arm_rth_pyramid_on_open is False
+        assert opp.target_cumulative_notional_mult <= Decimal("1.0")
+        assert opp.rth_pyramid_target_mult <= Decimal("1.0")
+        assert opp.max_permitted_leverage <= Decimal("1.0")
+        lev_plan = plan.auto_leverage_plan
+        target = (
+            lev_plan.get("target_leverage_factor")
+            if isinstance(lev_plan, dict)
+            else getattr(lev_plan, "target_leverage_factor", None)
+        )
+        assert target is None or Decimal(str(target)) <= Decimal("1.0")
+
+
+# ---------------------------------------------------------------------------
+# R3: fail-closed identity/decisions, legacy dedup, 404/4xx parking, dry-run, bounds
+# ---------------------------------------------------------------------------
+
+
+class _OwnedExitBroker(_Broker):
+    """Resolves candidate parents by client order id (the real ``exit_context`` lookup path)."""
+
+    def __init__(self, *args: Any, by_cid: dict[str, SimpleNamespace], **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self.by_cid = by_cid
+
+    def get_order_by_client_id(self, cid: str) -> SimpleNamespace:
+        self.calls.append(("get_order_by_client_id", cid))
+        if cid in self.errors:
+            raise self.errors[cid]
+        if cid not in self.by_cid:
+            raise _http_error(404)
+        return self.by_cid[cid]
+
+
+class _QuoteData:
+    def get_stock_quotes(self, _req: Any) -> SimpleNamespace:
+        quote = SimpleNamespace(
+            bid_price=119.9, ask_price=120.1, timestamp=NOW - timedelta(seconds=1)
+        )
+        return SimpleNamespace(data={"NVDA": [quote]})
+
+
+def _owned_exit_setup(tmp_path: Path) -> tuple[_OwnedExitBroker, paper_farm.AlpacaPaperLane]:
+    exit_order = _order("ord-exit", "manual-stop-r3", side="sell")
+    exit_order.stop_price = Decimal("118.50")
+    entry = _order("ord-ent", "cid-ent", side="buy")
+    entry.legs = [SimpleNamespace(id="ord-exit")]
+    broker = _OwnedExitBroker(
+        {"ord-exit": exit_order, "ord-ent": entry},
+        [_fill("ex-exit", "ord-exit", side="sell")],
+        by_cid={"cid-ent": entry},
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-ent"])
+    _seed_parked(lane.duckdb_path, [("ex-exit", "ord-exit", NOW)])
+    return broker, lane
+
+
+def _db_fingerprint(db: Path) -> tuple[bytes, bool]:
+    import hashlib
+
+    wal = db.with_name(db.name + ".wal")
+    return hashlib.sha256(db.read_bytes()).digest(), wal.exists()
+
+
+def test_real_exit_context_owned_path_dry_run_then_record_and_idempotent(tmp_path: Path) -> None:
+    broker, lane = _owned_exit_setup(tmp_path)
+    before = _db_fingerprint(lane.duckdb_path)
+
+    dry = runner.adjudicate_parked_fills(
+        lane,
+        _QuoteData(),
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        lock_attempts=1,
+        now_utc=NOW + timedelta(hours=1),
+        dry_run=True,
+    )
+    assert dry["dry_run"] is True and dry["owned_recorded"] == 1 and dry["rows_would_resolve"] == 1
+    row = dry["outcomes"][0]
+    assert row["outcome"] == "owned_recorded" and row["would_resolve"] is True
+    assert row["resolved"] is False and row["dry_run"] is True
+    assert _db_fingerprint(lane.duckdb_path) == before  # zero DuckDB writes
+    assert _tca_exec_ids(lane.duckdb_path) == []
+    assert _parked(lane.duckdb_path)["ex-exit"] == (None, None, None)
+    assert ("get_order_by_client_id", "cid-ent") in broker.calls  # real exit_context ran
+
+    live = runner.adjudicate_parked_fills(
+        lane,
+        _QuoteData(),
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        lock_attempts=1,
+        now_utc=NOW + timedelta(hours=1),
+    )
+    assert live["owned_recorded"] == 1
+    assert _tca_exec_ids(lane.duckdb_path) == ["ex-exit"]
+    assert _parked(lane.duckdb_path)["ex-exit"][1:] == ("owned_recorded", AUDIT)
+
+    con = duckdb.connect(str(lane.duckdb_path))
+    con.execute("UPDATE paper_parked_fills SET resolved_at_utc = NULL, resolution_reason = NULL")
+    con.close()
+    calls_before = len(broker.calls)
+    again = runner.adjudicate_parked_fills(
+        lane, _QuoteData(), manifest_dir=tmp_path, audit_ref=AUDIT, lock_attempts=1
+    )
+    assert again["owned_already_recorded"] == 1 and again["owned_recorded"] == 0
+    assert _tca_exec_ids(lane.duckdb_path) == ["ex-exit"]
+    assert [c[0] for c in broker.calls[calls_before:]] == ["get_account"]  # no re-lookup
+
+
+def test_parent_404_stays_parked_never_unowned(tmp_path: Path) -> None:
+    exit_order = _order("ord-exit", "manual-stop-r3", side="sell")
+    exit_order.stop_price = Decimal("118.50")
+    broker = _OwnedExitBroker(
+        {"ord-exit": exit_order}, [_fill("ex-exit", "ord-exit", side="sell")], by_cid={}
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-gone"])
+    _seed_parked(lane.duckdb_path, [("ex-exit", "ord-exit", NOW)])
+
+    out = _adjudicate(lane, tmp_path)
+    assert out["left_parked_parent_404"] == 1 and out["adjudicated_unowned"] == 0
+    assert out["outcomes"][0]["detail"] == "cid-gone"
+    assert _parked(lane.duckdb_path)["ex-exit"] == (None, None, None)
+
+
+@pytest.mark.parametrize("ledger", ["mismatch", "missing"])
+def test_account_identity_fails_closed_before_any_lookup(tmp_path: Path, ledger: str) -> None:
+    broker = _Broker({"ord-own": _order("ord-own", "cid-own")}, [_fill("ex-own", "ord-own")])
+    lane = _lane(tmp_path, broker, ledger=ledger == "mismatch")
+    if ledger == "mismatch":
+        broker.account_id = "00000000-0000-4000-8000-000000000999"
+    _seed_decisions(lane.duckdb_path, ["cid-own"])
+    _seed_parked(lane.duckdb_path, [("ex-own", "ord-own", NOW)])
+
+    with pytest.raises(PermissionError):
+        _adjudicate(lane, tmp_path)
+    with pytest.raises(PermissionError):
+        runner.backfill_skipped_fills(
+            lane,
+            None,
+            manifest_dir=tmp_path,
+            audit_ref=AUDIT,
+            order_ids=["ord-own"],
+            lock_attempts=1,
+        )
+    assert [c for c in broker.calls if c[0] != "get_account"] == []
+    assert _parked(lane.duckdb_path)["ex-own"] == (None, None, None)
+
+
+@pytest.mark.parametrize("decisions", ["missing", "empty"])
+def test_missing_or_empty_entry_decisions_fail_closed(tmp_path: Path, decisions: str) -> None:
+    broker = _Broker(
+        {"ord-amd": _order("ord-amd", "x", symbol="AMD")}, [_fill("ex-amd", "ord-amd")]
+    )
+    lane = _lane(tmp_path, broker)
+    if decisions == "empty":
+        _seed_decisions(lane.duckdb_path, [])
+    _seed_parked(lane.duckdb_path, [("ex-amd", "ord-amd", NOW)])
+
+    with pytest.raises(RuntimeError, match="paper_entry_decisions"):
+        _adjudicate(lane, tmp_path)
+    with pytest.raises(RuntimeError, match="paper_entry_decisions"):
+        runner.backfill_skipped_fills(
+            lane,
+            None,
+            manifest_dir=tmp_path,
+            audit_ref=AUDIT,
+            order_ids=["ord-amd"],
+            lock_attempts=1,
+        )
+    assert [c for c in broker.calls if c[0] != "get_account"] == []
+    assert _parked(lane.duckdb_path)["ex-amd"] == (None, None, None)
+
+
+def test_legacy_null_execution_id_never_double_inserts(tmp_path: Path) -> None:
+    broker = _Broker({"ord-leg": _order("ord-leg", "cid-leg")}, [_fill("ex-leg", "ord-leg")])
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-leg"])
+    lane.record_broker_fill(
+        execution_id="legacy-tmp",
+        broker_order_id="ord-leg",
+        symbol="NVDA",
+        side="LONG",
+        order_qty=Decimal(1),
+        filled_qty=Decimal(1),
+        decision_price=Decimal("120"),
+        arrival_price=Decimal("120"),
+        fill_price=Decimal("120"),
+        ts_utc=NOW.isoformat(),
+        trade_date=date(2026, 12, 8),
+    )
+    con = duckdb.connect(str(lane.duckdb_path))
+    con.execute("UPDATE paper_tca_fills SET execution_id = NULL")
+    con.close()
+    _seed_parked(lane.duckdb_path, [("ex-leg", "ord-leg", NOW)])
+
+    out = _adjudicate(lane, tmp_path)
+    assert out["owned_already_recorded"] == 1 and out["owned_recorded"] == 0
+    assert _parked(lane.duckdb_path)["ex-leg"][1] == "owned_already_recorded"
+    con = duckdb.connect(str(lane.duckdb_path))
+    n = con.execute("SELECT COUNT(*) FROM paper_tca_fills").fetchone()
+    con.close()
+    assert n == (1,)
+    assert [c for c in broker.calls if c[0] != "get_account"] == []
+
+    # The order-id backfill skips the legacy order before any lookup.
+    bf = runner.backfill_skipped_fills(
+        lane, None, manifest_dir=tmp_path, audit_ref=AUDIT, order_ids=["ord-leg"], lock_attempts=1
+    )
+    assert bf["backfill_orders_legacy_skipped"] == ["ord-leg"]
+    assert bf["backfill_parked_or_pending"] == 0
+    assert [c for c in broker.calls if c[0] != "get_account"] == []
+
+
+def test_backfill_direct_order_ids_without_window(tmp_path: Path) -> None:
+    filled = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)  # older than any 24h window from now
+    order = _order("ord-old", "cid-old")
+    order.submitted_at, order.filled_at = filled - timedelta(seconds=30), filled
+    broker = _Broker(
+        {"ord-old": order},
+        [_fill("ex-old", "ord-old", tx=filled), _fill("ex-noise", "ord-noise", tx=filled)],
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-old"])
+
+    with pytest.raises(ValueError, match="non-empty order_ids"):
+        runner.backfill_skipped_fills(
+            lane, None, manifest_dir=tmp_path, audit_ref=AUDIT, order_ids=[], lock_attempts=1
+        )
+    with pytest.raises(ValueError, match="non-empty order_ids"):
+        runner.backfill_skipped_fills(
+            lane, None, manifest_dir=tmp_path, audit_ref=AUDIT, order_ids=None, lock_attempts=1
+        )
+    assert broker.calls == []
+
+    dry = runner.backfill_skipped_fills(
+        lane,
+        None,
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        order_ids=["ord-old", "ord-404"],
+        lock_attempts=1,
+        dry_run=True,
+    )
+    assert dry["backfill_mode"] == "order_ids" and dry["dry_run"] is True
+    assert dry["backfill_orders_not_found_404"] == ["ord-404"]
+    assert dry["backfill_parked_or_pending"] == 1 and dry["owned_recorded"] == 1
+    con = duckdb.connect(str(lane.duckdb_path))
+    tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+    con.close()
+    assert "paper_parked_fills" not in tables  # dry run parks (and creates) nothing
+    assert _tca_exec_ids(lane.duckdb_path) == []
+    first = broker.params[0]
+    assert first["after"] == (filled - timedelta(seconds=32)).isoformat()
+    assert first["until"] == (filled + timedelta(seconds=2)).isoformat()
+
+    out = runner.backfill_skipped_fills(
+        lane,
+        None,
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        order_ids=["ord-old"],
+        lock_attempts=1,
+        now_utc=NOW,
+    )
+    assert out["owned_recorded"] == 1 and out["backfill_fills_seen"] == 1
+    assert sorted(_parked(lane.duckdb_path)) == ["ex-old"]  # the noise fill is never parked
+    assert _tca_exec_ids(lane.duckdb_path) == ["ex-old"]
+
+
+def test_non_auth_4xx_skips_row_and_auth_raises(tmp_path: Path) -> None:
+    broker = _Broker(
+        {"ord-own": _order("ord-own", "cid-own")},
+        [_fill("ex-422", "ord-422"), _fill("ex-own", "ord-own", tx=NOW + timedelta(seconds=1))],
+        errors={"ord-422": _http_error(422)},
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-own"])
+    _seed_parked(
+        lane.duckdb_path,
+        [("ex-422", "ord-422", NOW), ("ex-own", "ord-own", NOW + timedelta(seconds=1))],
+    )
+    out = _adjudicate(lane, tmp_path)
+    assert out["left_parked_broker_4xx"] == 1 and out["owned_recorded"] == 1
+    assert _parked(lane.duckdb_path)["ex-422"] == (None, None, None)
+
+    broker.errors = {"ord-422": _http_error(403)}
+    with pytest.raises(requests.exceptions.HTTPError):
+        _adjudicate(lane, tmp_path)
+
+
+class _PagedBroker(_Broker):
+    def get(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        self.calls.append(("get", path))
+        self.params.append(dict(params))
+        filler = [_fill(f"ex-fill-{i:03d}", "ord-other") for i in range(100)]
+        return filler if "page_token" not in params else [dict(f) for f in self.fills]
+
+
+def test_parked_fill_activity_paginates(tmp_path: Path) -> None:
+    broker = _PagedBroker({"ord-own": _order("ord-own", "cid-own")}, [_fill("ex-own", "ord-own")])
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-own"])
+    _seed_parked(lane.duckdb_path, [("ex-own", "ord-own", NOW)])
+
+    out = _adjudicate(lane, tmp_path)
+    assert out["owned_recorded"] == 1
+    assert [p.get("page_token") for p in broker.params] == [None, "ex-fill-099"]
+
+    # max_pages bounds the pages; a budget of one page cannot reach the fill.
+    budget = [1]
+    assert (
+        runner._fetch_parked_fill_activity(
+            broker,
+            execution_id="ex-own",
+            order_id="ord-own",
+            tx_time=NOW,
+            lookup_budget=budget,
+            deadline_mono=time.monotonic() + 30,
+        )
+        is None
+    )
+    assert budget == [0]
+
+
+def test_cli_dry_run_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    broker = _Broker({"ord-own": _order("ord-own", "cid-own")}, [_fill("ex-own", "ord-own")])
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-own"])
+    _seed_parked(lane.duckdb_path, [("ex-own", "ord-own", NOW)])
+    before = _db_fingerprint(lane.duckdb_path)
+    seen: dict[str, Any] = {}
+
+    def _build(_mdir: Path, acct: str, *, deadline_mono: float, dry_run: bool) -> Any:
+        seen.update(acct=acct, dry_run=dry_run, remaining=deadline_mono - time.monotonic())
+        return lane, None
+
+    monkeypatch.setattr(runner, "_build_paper_adjudication_lane", _build)
+    argv = ["--resolve-parked-fills", LANE.lower(), "--audit-ref", AUDIT, "--dry-run"]
+    argv += ["--deadline-secs", "30"]
+    monkeypatch.setattr("sys.argv", ["runner", "--manifest-dir", str(tmp_path), *argv])
+    runner.main()
+    summary = json.loads(capsys.readouterr().out)
+    assert seen["acct"] == LANE and seen["dry_run"] is True and 0 < seen["remaining"] <= 30
+    assert summary["dry_run"] is True and summary["owned_recorded"] == 1
+    assert summary["outcomes"][0]["resolved"] is False
+    assert _db_fingerprint(lane.duckdb_path) == before
+    assert _parked(lane.duckdb_path)["ex-own"] == (None, None, None)
+
+
+def test_request_timeout_clamped_to_deadline() -> None:
+    sent: list[dict[str, Any]] = []
+    session = SimpleNamespace(request=lambda _m, _u, **kw: sent.append(kw) or "ok")
+    client = SimpleNamespace(_session=session)
+    runner._bind_request_deadline(client, time.monotonic() + 3.0, name="t")
+    assert session.request("GET", "https://x/v2/orders") == "ok"
+    assert 0 < sent[0]["timeout"] <= 3.0
+
+    far = SimpleNamespace(_session=SimpleNamespace(request=lambda _m, _u, **kw: kw["timeout"]))
+    runner._bind_request_deadline(far, time.monotonic() + 600.0, name="t")
+    assert far._session.request("GET", "u") == 10.0
+
+    gone = SimpleNamespace(_session=SimpleNamespace(request=lambda *_a, **_k: "sent"))
+    runner._bind_request_deadline(gone, time.monotonic() - 1.0, name="t")
+    with pytest.raises(TimeoutError):
+        gone._session.request("GET", "u")
+    with pytest.raises(RuntimeError):
+        runner._bind_request_deadline(SimpleNamespace(), time.monotonic() + 5, name="t")

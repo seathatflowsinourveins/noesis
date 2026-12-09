@@ -4755,14 +4755,31 @@ def resolve_lane_entry_plan(
             )
         elif eff_cf.auto_leverage_multiplier_cap < _DEC_ONE:
             notional = notional * eff_cf.auto_leverage_multiplier_cap
+    # Item 665 Bug 9 D(ii): a PAPER lane whose K2 daily breaker tripped admits entries
+    # record-only. Its opportunity resolver then runs without the breaker (which would deny
+    # every entry) but with the boost bounds pinned to the base risk/notional, so the scarcity
+    # 0.5x derate, CLOSED / identity denials, the session stop cap and the reanchored-stop
+    # resize all still apply, and the final size is clamped to the base 1.0x path below: a
+    # tripped PAPER breaker never sizes larger or more leveraged than an untripped one. LIVE
+    # lanes never report the override, so a tripped LIVE breaker still returns None. It is
+    # evaluated before both resolvers so the two-stage resolver never picks an ETF proxy or
+    # >1.0x margin and the plan metadata never arms a pyramid while tripped.
+    breaker_owner: Any = ibkr if use_ibkr and ibkr is not None else selected_lane
+    paper_record_only_trip = (
+        breaker_owner is not None
+        and getattr(breaker_owner, "environment", "PAPER") == "PAPER"
+        and getattr(breaker_owner, "is_under_paper_breaker_override", False) is True
+    )
+    two_stage_prefer_proxy = prefer_proxy and not paper_record_only_trip
+    two_stage_max_margin = min(max_margin, _DEC_ONE) if paper_record_only_trip else max_margin
     noise_floor = max(spec["fee_and_spread_noise_floor"], spec["two_tick_pct"])
     if eff_signal is not None and fb_auto_lev_ok:
         leverage = conviction.resolve_two_stage_auto_leverage(
             eff_signal.model_copy(
                 update={"entry_price": limit, "equity_usd": equity, "desired_stop_price": None}
             ),
-            prefer_etf_proxy=prefer_proxy,
-            max_margin_leverage=max_margin,
+            prefer_etf_proxy=two_stage_prefer_proxy,
+            max_margin_leverage=two_stage_max_margin,
             base_trail_pct=trail,
             min_trail_floor_pct=(
                 noise_floor
@@ -4776,19 +4793,6 @@ def resolve_lane_entry_plan(
             return None
         trail = leverage.beta_scaled_trailing_pct
 
-    # Item 665 Bug 9 D(ii): a PAPER lane whose K2 daily breaker tripped admits entries
-    # record-only. Its opportunity resolver then runs without the breaker (which would deny
-    # every entry) but with the boost bounds pinned to the base risk/notional, so the scarcity
-    # 0.5x derate, CLOSED / identity denials, the session stop cap and the reanchored-stop
-    # resize all still apply, and the final size is clamped to the base 1.0x path below: a
-    # tripped PAPER breaker never sizes larger or more leveraged than an untripped one. LIVE
-    # lanes never report the override, so a tripped LIVE breaker still returns None.
-    breaker_owner: Any = ibkr if use_ibkr and ibkr is not None else selected_lane
-    paper_record_only_trip = (
-        breaker_owner is not None
-        and getattr(breaker_owner, "environment", "PAPER") == "PAPER"
-        and getattr(breaker_owner, "is_under_paper_breaker_override", False) is True
-    )
     base_notional_cap = min(_DEC_ONE, notional)
     if opportunity is not None and eff_signal is not None and fb_auto_lev_ok:
         raw_policy = row.get("asset_margin_policy")
@@ -4828,6 +4832,21 @@ def resolve_lane_entry_plan(
             return None
         if leverage_ceiling is not None and opp_leverage.leverage_factor > leverage_ceiling:
             return None
+        if paper_record_only_trip:
+            # Base 1.0x plan metadata to match the clamped base 1.0x size: no pyramid arming
+            # and no cumulative/permitted leverage above 1.0x while the PAPER breaker is tripped.
+            opp_leverage = opp_leverage.model_copy(
+                update={
+                    "arm_house_money_pyramid": False,
+                    "arm_rth_pyramid_on_open": False,
+                    "target_cumulative_notional_mult": min(
+                        opp_leverage.target_cumulative_notional_mult, _DEC_ONE
+                    ),
+                    "rth_pyramid_target_mult": min(opp_leverage.rth_pyramid_target_mult, _DEC_ONE),
+                    "max_permitted_leverage": min(opp_leverage.max_permitted_leverage, _DEC_ONE),
+                    "leverage_factor": min(opp_leverage.leverage_factor, _DEC_ONE),
+                }
+            )
         leverage = opp_leverage.base_resolution if leverage is None else leverage
         desired_opp_stop = _reanchor_desired_stop_for_limit(
             limit,
@@ -4970,7 +4989,15 @@ def resolve_lane_entry_plan(
         non_noise_min_trail_pct=trail,
         resolved_symbol=target,
         leverage_stage=conviction_stage,
-        leverage_factor=leverage.leverage_factor if leverage is not None else _DEC_ONE,
+        leverage_factor=(
+            (
+                min(leverage.leverage_factor, _DEC_ONE)
+                if paper_record_only_trip
+                else leverage.leverage_factor
+            )
+            if leverage is not None
+            else _DEC_ONE
+        ),
         ratchet_cadence_secs=wave3_ctx["ratchet_cadence_secs"],
         symbol_quality_tier=dec_qual_tier or eff_qual_tier,
         early_momentum_rocket=bool(wave3_ctx["early_momentum_rocket"]),
