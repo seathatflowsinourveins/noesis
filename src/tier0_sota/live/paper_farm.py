@@ -1171,11 +1171,19 @@ def ensure_parked_fills_table(conn: duckdb.DuckDBPyConnection) -> None:
     )
     # Item 665 Bug 9: auditable adjudication columns. ``resolved_at_utc IS NULL`` is the one
     # unresolved predicate; these record why and under which audit a parked row was adjudicated.
-    for col_ddl in ("resolution_reason VARCHAR", "resolution_audit_ref VARCHAR"):
+    # ``last_adjudication_attempt_utc`` (naive UTC) / ``adjudication_attempts`` rotate rows that
+    # stay parked behind never-tried ones, so a stuck head never starves the rest across runs.
+    for col_ddl in (
+        "resolution_reason VARCHAR",
+        "resolution_audit_ref VARCHAR",
+        "last_adjudication_attempt_utc TIMESTAMP",
+        "adjudication_attempts INTEGER DEFAULT 0",
+    ):
         conn.execute(f"ALTER TABLE paper_parked_fills ADD COLUMN IF NOT EXISTS {col_ddl}")
 
 
 # Item 665 Bug 9: adjudicated parked-fill dispositions that never wrote a ``paper_tca_fills`` row.
+# ``replaces_ancestor_404`` no longer resolves a row (R4); it stays listed for legacy stamped rows.
 NON_TCA_PARKED_RESOLUTION_REASONS: tuple[str, ...] = (
     "adjudicated_unowned",
     "replaces_ancestor_404",

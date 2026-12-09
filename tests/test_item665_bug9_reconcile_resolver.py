@@ -6,7 +6,6 @@ flock, the aggregator and the Prometheus/OTel exporters) with offline broker stu
 
 from __future__ import annotations
 
-import contextlib
 import json
 import time
 from datetime import UTC, date, datetime, timedelta
@@ -317,7 +316,7 @@ def test_adjudicator_proven_unowned_never_writes_tca_and_is_exported(tmp_path: P
     assert points["tier0.paper_farm.adjudicated_unowned_fills_total"] == [1.0]
 
 
-def test_adjudicator_replaces_ancestor_404_distinct_from_unowned(tmp_path: Path) -> None:
+def test_adjudicator_replaces_ancestor_404_stays_parked(tmp_path: Path) -> None:
     broker = _Broker(
         {"ord-rep": _order("ord-rep", "stop-repl", side="sell", replaces="ord-gone")},
         [_fill("ex-rep", "ord-rep", side="sell")],
@@ -328,14 +327,18 @@ def test_adjudicator_replaces_ancestor_404_distinct_from_unowned(tmp_path: Path)
 
     out = _adjudicate(lane, tmp_path)
     assert out["replaces_ancestor_404"] == 1 and out["adjudicated_unowned"] == 0
-    assert out["outcomes"][0]["detail"] == "ord-gone"
-    assert _parked(lane.duckdb_path)["ex-rep"][1] == "replaces_ancestor_404"
+    row = out["outcomes"][0]
+    assert row["detail"] == "ord-gone"
+    # A missing ancestor never disproves ownership: the row is NOT resolved.
+    assert row["resolved"] is False and row["would_resolve"] is False
+    assert out["rows_would_resolve"] == 0 and out["unresolved_parked_fills_remaining"] == 1
+    assert _parked(lane.duckdb_path)["ex-rep"] == (None, None, None)  # resolved_at_utc IS NULL
     assert _tca_exec_ids(lane.duckdb_path) == []
     with paper_farm.open_bounded_duckdb(lane.duckdb_path) as con:
         counts = paper_farm.count_non_tca_resolved_parked_fills(con, LANE)
     assert counts == {
         "adjudicated_unowned": 0,
-        "replaces_ancestor_404": 1,
+        "replaces_ancestor_404": 0,
         "order_not_found_404": 0,
     }
 
@@ -633,6 +636,20 @@ def test_backfill_window_fails_closed(tmp_path: Path) -> None:
             ["--resolve-parked-fills", LANE, "--audit-ref", AUDIT, "--deadline-secs", "nan"],
             ValueError,
         ),
+        (["--resolve-parked-fills", LANE, "--audit-ref", AUDIT, "--offset", "-1"], ValueError),
+        (
+            [
+                "--resolve-parked-fills",
+                LANE,
+                "--audit-ref",
+                AUDIT,
+                "--offset",
+                "1",
+                "--backfill-order-ids",
+                "ord-1",
+            ],
+            ValueError,
+        ),
     ],
 )
 def test_resolver_cli_fails_closed_before_any_broker(
@@ -703,10 +720,24 @@ def test_reconcile_deferral_or_exception_never_stamps_caught_up(
     broker = _FailingBroker({}, [])
     lane = _lane(tmp_path, broker)
     _seed_decisions(lane.duckdb_path, ["cid-own"])
-    with contextlib.suppress(RuntimeError, requests.exceptions.RequestException):
+    con = duckdb.connect(str(lane.duckdb_path))
+    con.execute(
+        "CREATE TABLE paper_activity_cursor (account VARCHAR PRIMARY KEY, page_token VARCHAR "
+        "NOT NULL, updated_at_utc VARCHAR, last_tx_utc VARCHAR, last_reconcile_ok_utc VARCHAR, "
+        "last_caught_up_utc VARCHAR)"
+    )
+    con.execute(
+        "INSERT INTO paper_activity_cursor VALUES (?, 'tok-1', ?, NULL, NULL, NULL)",
+        [LANE, "2026-12-08T15:00:00+00:00"],
+    )
+    con.close()
+    # Pre-condition: a real cursor row exists and carries no caught-up or clean stamp.
+    assert _cursor(lane.duckdb_path) == (None, None)
+
+    with pytest.raises(type(err), match=str(err)):
         runner.reconcile_fills(lane)
-    row = _cursor(lane.duckdb_path)
-    assert row is None or row[0] is None
+    assert broker.calls == [("get", "/account/activities/FILL")]  # the broker page was reached
+    assert _cursor(lane.duckdb_path) == (None, None)  # the row survives, never stamped
 
 
 @pytest.mark.parametrize("flag", [True, False])
@@ -1354,8 +1385,8 @@ def test_cli_dry_run_writes_nothing(
     before = _db_fingerprint(lane.duckdb_path)
     seen: dict[str, Any] = {}
 
-    def _build(_mdir: Path, acct: str, *, deadline_mono: float, dry_run: bool) -> Any:
-        seen.update(acct=acct, dry_run=dry_run, remaining=deadline_mono - time.monotonic())
+    def _build(_mdir: Path, acct: str, *, deadline_mono: float) -> Any:
+        seen.update(acct=acct, remaining=deadline_mono - time.monotonic())
         return lane, None
 
     monkeypatch.setattr(runner, "_build_paper_adjudication_lane", _build)
@@ -1364,7 +1395,7 @@ def test_cli_dry_run_writes_nothing(
     monkeypatch.setattr("sys.argv", ["runner", "--manifest-dir", str(tmp_path), *argv])
     runner.main()
     summary = json.loads(capsys.readouterr().out)
-    assert seen["acct"] == LANE and seen["dry_run"] is True and 0 < seen["remaining"] <= 30
+    assert seen["acct"] == LANE and 0 < seen["remaining"] <= 30
     assert summary["dry_run"] is True and summary["owned_recorded"] == 1
     assert summary["outcomes"][0]["resolved"] is False
     assert _db_fingerprint(lane.duckdb_path) == before
@@ -1389,3 +1420,336 @@ def test_request_timeout_clamped_to_deadline() -> None:
         gone._session.request("GET", "u")
     with pytest.raises(RuntimeError):
         runner._bind_request_deadline(SimpleNamespace(), time.monotonic() + 5, name="t")
+
+
+# ---------------------------------------------------------------------------
+# R4: anti-starvation rotation, read-only dry run, parent 404s, crash recovery, identity,
+# backfill quantity reconciliation, GTC window and per-order error isolation
+# ---------------------------------------------------------------------------
+
+ENTRY_UUID = "0a1b2c3d-0000-4000-8000-000000000001"
+GONE_UUID = "0a1b2c3d-0000-4000-8000-0000000000aa"
+
+
+def _attempts(db: Path) -> dict[str, tuple[Any, ...]]:
+    con = duckdb.connect(str(db))
+    try:
+        return {
+            str(r[0]): (r[1], r[2])
+            for r in con.execute(
+                "SELECT execution_id, last_adjudication_attempt_utc, adjudication_attempts "
+                "FROM paper_parked_fills ORDER BY execution_id"
+            ).fetchall()
+        }
+    finally:
+        con.close()
+
+
+def test_stuck_parked_rows_rotate_so_later_rows_are_reached(tmp_path: Path) -> None:
+    broker = _Broker(
+        {"ord-own": _order("ord-own", "cid-own")},
+        [
+            _fill("ex-a", "ord-a"),
+            _fill("ex-b", "ord-b", tx=NOW + timedelta(seconds=1)),
+            _fill("ex-c", "ord-own", tx=NOW + timedelta(seconds=2)),
+        ],
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-own"])
+    _seed_parked(
+        lane.duckdb_path,
+        [
+            ("ex-a", "ord-a", NOW),
+            ("ex-b", "ord-b", NOW + timedelta(seconds=1)),
+            ("ex-c", "ord-own", NOW + timedelta(seconds=2)),
+        ],
+    )
+    assert _attempts(lane.duckdb_path) == {e: (None, 0) for e in ("ex-a", "ex-b", "ex-c")}
+
+    # Read-only paging: --offset skips rows without stamping anything.
+    with pytest.raises(ValueError, match="offset"):
+        _adjudicate(lane, tmp_path, offset=-1)
+    before = _db_fingerprint(lane.duckdb_path)
+    paged = _adjudicate(lane, tmp_path, max_rows=1, offset=1, dry_run=True)
+    assert [o["execution_id"] for o in paged["outcomes"]] == ["ex-b"] and paged["offset"] == 1
+    assert _db_fingerprint(lane.duckdb_path) == before
+
+    seen: list[str] = []
+    for hour in (1, 2, 3, 4):
+        out = _adjudicate(lane, tmp_path, max_rows=1, now_utc=NOW + timedelta(hours=hour))
+        (row,) = out["outcomes"]
+        seen.append(f"{row['execution_id']}:{row['outcome']}")
+    # A stuck head (404s) no longer starves ex-c; the oldest attempt comes round again last.
+    assert seen == [
+        "ex-a:left_parked_order_404",
+        "ex-b:left_parked_order_404",
+        "ex-c:owned_recorded",
+        "ex-a:left_parked_order_404",
+    ]
+    attempts = _attempts(lane.duckdb_path)
+    naive = NOW.replace(tzinfo=None)
+    assert attempts["ex-a"] == (naive + timedelta(hours=4), 2)
+    assert attempts["ex-b"] == (naive + timedelta(hours=2), 1)
+    assert attempts["ex-c"] == (None, 0)  # resolved rows are stamped resolved, not attempted
+    parked = _parked(lane.duckdb_path)
+    assert parked["ex-a"] == (None, None, None) and parked["ex-b"] == (None, None, None)
+    assert parked["ex-c"][1:] == ("owned_recorded", AUDIT)
+    assert _tca_exec_ids(lane.duckdb_path) == ["ex-c"]
+
+
+def test_pre_migration_ledger_dry_run_runs_no_ddl(tmp_path: Path) -> None:
+    broker = _Broker({}, [_fill("ex-a", "ord-a")])
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-own"])
+    _seed_parked(lane.duckdb_path, [("ex-a", "ord-a", NOW)])
+    con = duckdb.connect(str(lane.duckdb_path))
+    con.execute("ALTER TABLE paper_parked_fills DROP COLUMN last_adjudication_attempt_utc")
+    con.execute("ALTER TABLE paper_parked_fills DROP COLUMN adjudication_attempts")
+    con.close()
+    before = _db_fingerprint(lane.duckdb_path)
+
+    out = _adjudicate(lane, tmp_path, dry_run=True)
+    assert out["left_parked_order_404"] == 1 and out["outcomes"][0]["attempt_stamped"] is False
+    assert _db_fingerprint(lane.duckdb_path) == before  # no ADD COLUMN, no attempt stamp
+    con = duckdb.connect(str(lane.duckdb_path))
+    cols = {str(c) for c in con.table("paper_parked_fills").columns}
+    con.close()
+    assert "last_adjudication_attempt_utc" not in cols
+
+    live = _adjudicate(lane, tmp_path)  # the write path migrates, then stamps the attempt
+    assert live["outcomes"][0]["attempt_stamped"] is True
+    assert _attempts(lane.duckdb_path)["ex-a"][1] == 1
+
+
+def test_dry_run_synthetic_exit_and_causal_drop_is_byte_identical(tmp_path: Path) -> None:
+    entry = _order(ENTRY_UUID, "cid-ent", side="buy")
+    synth = _order("ord-syn", f"exit-{ENTRY_UUID}", side="sell")
+    synth.submitted_at = NOW  # synthetic exit: stop_price is None, benchmark is active_stop
+    manual = _order("ord-man", "manual-cd", side="sell")
+    manual.stop_price = Decimal("118.50")
+    broker = _OwnedExitBroker(
+        {ENTRY_UUID: entry, "ord-syn": synth, "ord-man": manual},
+        [
+            _fill("ex-syn", "ord-syn", side="sell"),
+            _fill("ex-man", "ord-man", side="sell", tx=NOW + timedelta(seconds=1)),
+        ],
+        by_cid={"cid-ent": entry},
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-ent", "cid-late"])
+    con = duckdb.connect(str(lane.duckdb_path))
+    con.execute("ALTER TABLE paper_entry_decisions ADD COLUMN active_stop DECIMAL(18,6)")
+    con.execute("UPDATE paper_entry_decisions SET active_stop = 118.5")
+    # cid-late was decided an hour after the manual exit: the causal guard must drop it.
+    con.execute(
+        "UPDATE paper_entry_decisions SET decided_at = ? WHERE client_order_id = 'cid-late'",
+        [NOW + timedelta(hours=1)],
+    )
+    con.close()
+    _seed_parked(
+        lane.duckdb_path,
+        [("ex-syn", "ord-syn", NOW), ("ex-man", "ord-man", NOW + timedelta(seconds=1))],
+    )
+    before = _db_fingerprint(lane.duckdb_path)
+    counters_before = dict(lane.counters)
+    assert "reconcile_causal_filter_dropped" not in counters_before
+
+    dry = runner.adjudicate_parked_fills(
+        lane,
+        _QuoteData(),
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        lock_attempts=1,
+        now_utc=NOW + timedelta(hours=1),
+        dry_run=True,
+    )
+    by_eid = {o["execution_id"]: o for o in dry["outcomes"]}
+    assert by_eid["ex-syn"]["outcome"] == "owned_recorded" and by_eid["ex-syn"]["would_resolve"]
+    assert by_eid["ex-man"]["resolved"] is False
+    assert all(o["attempt_stamped"] is False for o in dry["outcomes"])
+    assert _db_fingerprint(lane.duckdb_path) == before  # identical bytes, no WAL
+    assert dict(lane.counters) == counters_before  # causal drop never touched the counters
+    assert _tca_exec_ids(lane.duckdb_path) == []
+
+    live = runner.adjudicate_parked_fills(
+        lane,
+        _QuoteData(),
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        lock_attempts=1,
+        now_utc=NOW + timedelta(hours=1),
+    )
+    assert {o["execution_id"]: o["outcome"] for o in live["outcomes"]}["ex-syn"] == (
+        "owned_recorded"
+    )
+    assert lane.counters["reconcile_causal_filter_dropped"] == 1  # the drop path really ran
+    assert _tca_exec_ids(lane.duckdb_path) == ["ex-syn"]
+
+
+@pytest.mark.parametrize(
+    ("cid", "stop_price"),
+    [(f"stop-{GONE_UUID}-deadbeef", Decimal("118.50")), (f"exit-{GONE_UUID}", None)],
+    ids=["named_client_order_id", "exit_uuid"],
+)
+def test_named_and_synthetic_parent_404_stay_parked(
+    tmp_path: Path, cid: str, stop_price: Decimal | None
+) -> None:
+    exit_order = _order("ord-exit", cid, side="sell")
+    exit_order.stop_price = stop_price
+    entry = _order(ENTRY_UUID, "cid-ent", side="buy")
+    broker = _OwnedExitBroker(
+        {"ord-exit": exit_order, ENTRY_UUID: entry},
+        [_fill("ex-exit", "ord-exit", side="sell")],
+        by_cid={"cid-ent": entry},
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-ent"])
+    _seed_parked(lane.duckdb_path, [("ex-exit", "ord-exit", NOW)])
+
+    out = _adjudicate(lane, tmp_path)
+    assert out["left_parked_parent_404"] == 1 and out["adjudicated_unowned"] == 0
+    assert GONE_UUID in out["outcomes"][0]["detail"]
+    assert ("get_order_by_id", GONE_UUID) in broker.calls
+    assert _parked(lane.duckdb_path)["ex-exit"] == (None, None, None)  # resolved_at_utc IS NULL
+    assert _attempts(lane.duckdb_path)["ex-exit"][1] == 1
+    assert _tca_exec_ids(lane.duckdb_path) == []
+
+
+def test_crash_between_tca_write_and_stamp_recovers_idempotently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = _Broker({"ord-own": _order("ord-own", "cid-own")}, [_fill("ex-own", "ord-own")])
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-own"])
+    _seed_parked(lane.duckdb_path, [("ex-own", "ord-own", NOW)])
+    real_record = lane.record_broker_fill
+
+    def _record_then_crash(**kw: Any) -> Any:
+        real_record(**kw)
+        raise RuntimeError("injected crash after the TCA write, before the parked stamp")
+
+    monkeypatch.setattr(lane, "record_broker_fill", _record_then_crash)
+    with pytest.raises(RuntimeError, match="injected crash"):
+        _adjudicate(lane, tmp_path)
+    assert _tca_exec_ids(lane.duckdb_path) == ["ex-own"]
+    assert _parked(lane.duckdb_path)["ex-own"] == (None, None, None)  # still parked
+
+    monkeypatch.setattr(lane, "record_broker_fill", real_record)
+    out = _adjudicate(lane, tmp_path)
+    assert out["owned_already_recorded"] == 1 and out["owned_recorded"] == 0
+    con = duckdb.connect(str(lane.duckdb_path))
+    n = con.execute("SELECT COUNT(*) FROM paper_tca_fills").fetchone()
+    con.close()
+    assert n == (1,)  # zero duplicate TCA rows
+    stamped = _parked(lane.duckdb_path)["ex-own"]
+    assert stamped[0] is not None and stamped[1:] == ("owned_already_recorded", AUDIT)
+
+
+@pytest.mark.parametrize("case", ["empty_broker_id", "ledger_db_missing", "null_ledger_id"])
+def test_identity_check_fail_closed_branches(tmp_path: Path, case: str) -> None:
+    broker = _Broker({"ord-own": _order("ord-own", "cid-own")}, [_fill("ex-own", "ord-own")])
+    lane = _lane(tmp_path, broker, ledger=case == "empty_broker_id")
+    if case == "empty_broker_id":
+        broker.account_id = "   "
+    if case == "null_ledger_id":
+        _seed_decisions(lane.duckdb_path, ["cid-own"])
+        con = duckdb.connect(str(lane.duckdb_path))
+        con.execute("CREATE TABLE paper_daily_fuse (day DATE, account_id UUID, tripped BOOLEAN)")
+        con.execute("INSERT INTO paper_daily_fuse VALUES (?, NULL, FALSE)", [NOW.date()])
+        con.close()
+    if case == "ledger_db_missing":
+        assert not Path(lane.duckdb_path).exists()  # pre-condition: no ledger file at all
+
+    with pytest.raises(PermissionError):
+        _adjudicate(lane, tmp_path)
+    with pytest.raises(PermissionError):
+        runner.backfill_skipped_fills(
+            lane,
+            None,
+            manifest_dir=tmp_path,
+            audit_ref=AUDIT,
+            order_ids=["ord-own"],
+            lock_attempts=1,
+        )
+    assert [c for c in broker.calls if c[0] != "get_account"] == []
+    if case == "ledger_db_missing":
+        assert not Path(lane.duckdb_path).exists()  # the read-only check never creates it
+
+
+def test_backfill_qty_mismatch_and_gtc_window(tmp_path: Path) -> None:
+    filled = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+    gtc = _order("ord-gtc", "cid-gtc")
+    gtc.submitted_at, gtc.filled_at, gtc.filled_qty = filled - timedelta(days=3), filled, "3"
+    ok = _order("ord-ok", "cid-ok")
+    ok.submitted_at, ok.filled_at, ok.filled_qty = filled - timedelta(seconds=30), filled, "1"
+    broker = _Broker(
+        {"ord-gtc": gtc, "ord-ok": ok},
+        [_fill("ex-gtc", "ord-gtc", tx=filled), _fill("ex-ok", "ord-ok", tx=filled)],
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-gtc", "cid-ok"])
+
+    out = runner.backfill_skipped_fills(
+        lane,
+        None,
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        order_ids=["ord-gtc", "ord-ok"],
+        lock_attempts=1,
+        dry_run=True,
+    )
+    # A GTC order submitted >24h before its fill pages the full trailing 24h window.
+    assert broker.params[0]["after"] == (filled - timedelta(hours=24, seconds=2)).isoformat()
+    assert broker.params[0]["until"] == (filled + timedelta(seconds=2)).isoformat()
+    assert broker.params[1]["after"] == (filled - timedelta(seconds=32)).isoformat()
+    by_oid = {o["order_id"]: o for o in out["backfill_order_outcomes"]}
+    assert by_oid["ord-gtc"]["recovered_qty"] == "1"
+    assert by_oid["ord-gtc"]["order_filled_qty"] == "3"
+    assert by_oid["ord-gtc"]["qty_mismatch"] is True
+    assert by_oid["ord-ok"]["qty_mismatch"] is False
+    assert out["backfill_qty_mismatches"] == ["ord-gtc"]
+    assert out["backfill_order_errors"] == []
+
+
+def test_backfill_non_auth_order_error_skips_and_auth_raises(tmp_path: Path) -> None:
+    broker = _Broker(
+        {"ord-ok": _order("ord-ok", "cid-ok")},
+        [_fill("ex-ok", "ord-ok")],
+        errors={
+            "ord-422": _http_error(422),
+            "ord-conn": requests.exceptions.ConnectionError("connection reset"),
+        },
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decisions(lane.duckdb_path, ["cid-ok"])
+    before = _db_fingerprint(lane.duckdb_path)
+
+    out = runner.backfill_skipped_fills(
+        lane,
+        None,
+        manifest_dir=tmp_path,
+        audit_ref=AUDIT,
+        order_ids=["ord-422", "ord-conn", "ord-ok"],
+        lock_attempts=1,
+        dry_run=True,
+    )
+    errors = {e["order_id"]: e for e in out["backfill_order_errors"]}
+    assert sorted(errors) == ["ord-422", "ord-conn"]
+    assert errors["ord-422"]["http_status"] == 422 and errors["ord-conn"]["http_status"] is None
+    by_oid = {o["order_id"]: o["status"] for o in out["backfill_order_outcomes"]}
+    assert by_oid == {"ord-422": "error", "ord-conn": "error", "ord-ok": "fetched"}
+    assert out["owned_recorded"] == 1  # the order after the failures still ran
+    assert ("get_order_by_id", "ord-ok") in broker.calls
+    assert _db_fingerprint(lane.duckdb_path) == before
+
+    broker.errors = {"ord-422": _http_error(401)}
+    with pytest.raises(requests.exceptions.HTTPError):
+        runner.backfill_skipped_fills(
+            lane,
+            None,
+            manifest_dir=tmp_path,
+            audit_ref=AUDIT,
+            order_ids=["ord-422", "ord-ok"],
+            lock_attempts=1,
+            dry_run=True,
+        )

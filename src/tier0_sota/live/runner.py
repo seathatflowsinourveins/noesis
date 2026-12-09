@@ -887,7 +887,7 @@ def _build_exit_context_tuple(
 ) -> tuple:
     """Resolve decision benchmark and causal arrival midpoint for an owned exit order."""
     if synthetic:
-        with open_bounded_duckdb(lane.duckdb_path) as db:
+        with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
             row = db.execute(
                 "SELECT active_stop FROM paper_entry_decisions WHERE client_order_id=?", [cid]
             ).fetchone()
@@ -1342,6 +1342,7 @@ def exit_context(
     deadline_mono: float | None = None,
     lookup_budget: list[int] | None = None,
     causal_dropped_out: list[int] | None = None,
+    mutate_counters: bool = True,
     return_deferred_sentinel: Literal[False] = False,
     return_parent_404_sentinel: Literal[False] = False,
 ) -> tuple | None: ...
@@ -1362,6 +1363,7 @@ def exit_context(
     deadline_mono: float | None = None,
     lookup_budget: list[int] | None = None,
     causal_dropped_out: list[int] | None = None,
+    mutate_counters: bool = True,
     return_deferred_sentinel: Literal[True],
     return_parent_404_sentinel: bool = False,
 ) -> (
@@ -1389,6 +1391,7 @@ def exit_context(
     deadline_mono: float | None = None,
     lookup_budget: list[int] | None = None,
     causal_dropped_out: list[int] | None = None,
+    mutate_counters: bool = True,
     return_deferred_sentinel: bool = False,
     return_parent_404_sentinel: bool = False,
 ) -> (
@@ -1407,6 +1410,9 @@ def exit_context(
     404 or a memoized ``None`` in ``parent_cache``) is remembered; the remaining candidates are
     still tried, and only the final "no parent matched" ``None`` becomes
     ``_ExitContextParentOrderNotFound``. ``reconcile_fills`` never opts in.
+
+    ``mutate_counters=False`` (the adjudicator's dry run) leaves ``lane.counters`` untouched; the
+    owned-exit benchmark read always opens DuckDB read-only.
     """
     broker = lane.trading_client
     parents = [cid for cid, ctx in decisions.items() if ctx[0] == order.symbol]
@@ -1611,9 +1617,10 @@ def exit_context(
                     continue
         candidate_parents.append(cid)
     if causal_dropped > 0:
-        lane.counters["reconcile_causal_filter_dropped"] = (
-            lane.counters.get("reconcile_causal_filter_dropped", 0) + causal_dropped
-        )
+        if mutate_counters:
+            lane.counters["reconcile_causal_filter_dropped"] = (
+                lane.counters.get("reconcile_causal_filter_dropped", 0) + causal_dropped
+            )
         if causal_dropped_out is not None:
             causal_dropped_out[0] += causal_dropped
         LOG.info(
@@ -1770,11 +1777,28 @@ _PARKED_ADJUDICATION_OUTCOMES: tuple[str, ...] = (
     "left_parked_transient",
 )
 # Outcomes that stamp ``resolved_at_utc``; every other outcome leaves the row parked. A 404 on the
-# order itself or on a (candidate) parent never resolves: it does not disprove ownership.
+# order itself, on a (candidate) parent or on a ``replaces`` ancestor never resolves: it does not
+# disprove ownership, so ``replaces_ancestor_404`` is a distinct label that stays parked.
 _PARKED_RESOLVING_OUTCOMES = frozenset(
-    {"owned_recorded", "owned_already_recorded", "adjudicated_unowned", "replaces_ancestor_404"}
+    {"owned_recorded", "owned_already_recorded", "adjudicated_unowned"}
 )
 _DEFAULT_ADJUDICATE_MAX_ROWS = 50
+_PARKED_SELECT_WHERE = (
+    "SELECT execution_id, order_id, tx_time FROM paper_parked_fills "
+    "WHERE lane = ? AND resolved_at_utc IS NULL "
+    "AND (CAST(? AS VARCHAR[]) IS NULL OR list_contains(CAST(? AS VARCHAR[]), execution_id)) "
+)
+# Least-recently-attempted first, so rows that stayed parked rotate behind never-tried ones.
+_PARKED_SELECT_ROTATING = (
+    _PARKED_SELECT_WHERE
+    + "ORDER BY COALESCE(last_adjudication_attempt_utc, TIMESTAMP '1970-01-01 00:00:00') ASC, "
+    "TRY_CAST(tx_time AS TIMESTAMPTZ) ASC NULLS LAST, execution_id ASC LIMIT ? OFFSET ?"
+)
+# Pre-migration ledger (read-only dry run only): no attempt columns, plain oldest-first order.
+_PARKED_SELECT_LEGACY = (
+    _PARKED_SELECT_WHERE
+    + "ORDER BY TRY_CAST(tx_time AS TIMESTAMPTZ) ASC NULLS LAST, execution_id ASC LIMIT ? OFFSET ?"
+)
 _DEFAULT_ADJUDICATE_MAX_LOOKUPS = 400
 _DEFAULT_ADJUDICATE_DEADLINE_SECS = 120.0
 _MAX_ADJUDICATE_DEADLINE_SECS = 120.0
@@ -1816,13 +1840,13 @@ def _validate_paper_adjudication_lane(lane: AlpacaPaperLane, audit_ref: str) -> 
     return audit_s
 
 
-def _verify_paper_lane_broker_identity(lane: AlpacaPaperLane, *, read_only: bool) -> str:
+def _verify_paper_lane_broker_identity(lane: AlpacaPaperLane) -> str:
     """Fail closed unless the broker account id matches the lane's persisted ledger identity.
 
     The ledger identity is the one the observe cycle enforces in
     ``AlpacaPaperLane._record_daily_fuse``: the newest ``paper_daily_fuse.account_id``. An empty
     broker id, a missing ledger row or a mismatch raises ``PermissionError`` before any order or
-    activity lookup.
+    activity lookup. The ledger is only read, so DuckDB is always opened read-only.
     """
     acct = lane.trading_client.get_account()
     live_id = str(getattr(acct, "id", "") or "").strip().lower()
@@ -1831,7 +1855,7 @@ def _verify_paper_lane_broker_identity(lane: AlpacaPaperLane, *, read_only: bool
     db = Path(lane.duckdb_path)
     row: tuple[Any, ...] | None = None
     if db.exists():
-        with open_bounded_duckdb(db, read_only=read_only) as conn:
+        with open_bounded_duckdb(db, read_only=True) as conn:
             tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
             if "paper_daily_fuse" in tables:
                 row = conn.execute(
@@ -2059,6 +2083,7 @@ def _adjudicate_one_parked_fill(
                 order_ref_ts=_normalize_utc_dt(fill.get("transaction_time")),
                 deadline_mono=deadline_mono,
                 lookup_budget=lookup_budget,
+                mutate_counters=not dry_run,
                 return_deferred_sentinel=True,
                 return_parent_404_sentinel=True,
             )
@@ -2104,18 +2129,29 @@ def _adjudicate_parked_fills_locked(
     now_utc: datetime | None,
     dry_run: bool,
     pending_rows: Sequence[tuple[str, str, Any]] | None = None,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """Body of ``adjudicate_parked_fills``; the caller holds the observe-cycle lock.
 
     ``pending_rows`` (dry-run backfill only) adjudicates fills that were never parked, minus any
     execution id already resolved in ``paper_parked_fills``. With ``dry_run`` every DuckDB
-    connection is read-only and nothing is written.
+    connection is read-only and nothing is written (no DDL, no attempt stamp, no counter).
+
+    Unresolved rows are taken least-recently-attempted first (``last_adjudication_attempt_utc``
+    NULLs first, then ``tx_time``, ``execution_id``), skipping ``offset`` rows; a pre-migration
+    ledger without that column (read-only dry run) falls back to ``tx_time`` order. A row that
+    was attempted and stays parked gets ``last_adjudication_attempt_utc``/``adjudication_attempts``
+    stamped, so the next run reaches rows past ``max_rows`` instead of retrying the same head.
     """
+    off = int(offset)
+    if off < 0:
+        raise ValueError(f"offset must be >= 0, got {offset!r}")
     summary: dict[str, Any] = dict.fromkeys(_PARKED_ADJUDICATION_OUTCOMES, 0)
     ids: list[str] | None = None
     if execution_ids is not None:
         ids = sorted({str(e).strip() for e in execution_ids if str(e).strip()})
     row_cap = max(0, int(max_rows))
+    has_attempt_cols = False
     with open_bounded_duckdb(lane.duckdb_path, read_only=dry_run) as conn:
         if not dry_run:
             ensure_parked_fills_table(conn)
@@ -2135,18 +2171,19 @@ def _adjudicate_parked_fills_locked(
                         [lane.account],
                     ).fetchall()
                 }
-            rows = [r for r in pending_rows if str(r[0]) not in resolved_ids][:row_cap]
+            unresolved = [r for r in pending_rows if str(r[0]) not in resolved_ids]
+            rows = unresolved[off : off + row_cap]
         elif not has_parked or (execution_ids is not None and not ids):
             rows = []
         else:
+            parked_cols = {str(c).lower() for c in conn.table("paper_parked_fills").columns}
+            has_attempt_cols = {
+                "last_adjudication_attempt_utc",
+                "adjudication_attempts",
+            } <= parked_cols
             rows = conn.execute(
-                "SELECT execution_id, order_id, tx_time FROM paper_parked_fills "
-                "WHERE lane = ? AND resolved_at_utc IS NULL "
-                "AND (CAST(? AS VARCHAR[]) IS NULL "
-                "OR list_contains(CAST(? AS VARCHAR[]), execution_id)) "
-                "ORDER BY TRY_CAST(tx_time AS TIMESTAMPTZ) ASC NULLS LAST, execution_id "
-                "LIMIT ?",
-                [lane.account, ids, ids, row_cap],
+                _PARKED_SELECT_ROTATING if has_attempt_cols else _PARKED_SELECT_LEGACY,
+                [lane.account, ids, ids, row_cap, off],
             ).fetchall()
     lookup_budget = [max(0, int(max_lookups))]
     parent_cache: dict[str, Any] = {}
@@ -2155,6 +2192,7 @@ def _adjudicate_parked_fills_locked(
         eid, oid = str(eid_raw), str(oid_raw or "")
         outcome: str
         detail: str | None
+        attempted = False
         if eid in recorded_exec:
             outcome, detail = "owned_already_recorded", "execution_id already in paper_tca_fills"
         elif oid and oid in legacy_orders:
@@ -2166,6 +2204,7 @@ def _adjudicate_parked_fills_locked(
             outcome = "left_parked_budget_or_deadline"
             detail = "adjudicator max_lookups or deadline reached before this row"
         else:
+            attempted = True
             outcome, detail = _adjudicate_one_parked_fill(
                 lane,
                 data,
@@ -2191,6 +2230,16 @@ def _adjudicate_parked_fills_locked(
                     "WHERE lane = ? AND execution_id = ? AND resolved_at_utc IS NULL",
                     [stamp, outcome, audit_ref, lane.account, eid],
                 )
+        elif attempted and has_attempt_cols and not dry_run:
+            # Rows never tried (budget/deadline hit before them) keep their place in the queue.
+            attempt_at = (now_utc or datetime.now(UTC)).astimezone(UTC).replace(tzinfo=None)
+            with open_bounded_duckdb(lane.duckdb_path) as conn:
+                conn.execute(
+                    "UPDATE paper_parked_fills SET last_adjudication_attempt_utc = ?, "
+                    "adjudication_attempts = COALESCE(adjudication_attempts, 0) + 1 "
+                    "WHERE lane = ? AND execution_id = ? AND resolved_at_utc IS NULL",
+                    [attempt_at, lane.account, eid],
+                )
         summary[outcome] += 1
         record = {
             "event": "parked_fill_adjudication",
@@ -2204,6 +2253,7 @@ def _adjudicate_parked_fills_locked(
             "detail": detail,
             "audit_ref": audit_ref,
             "row_index": idx,
+            "attempt_stamped": attempted and has_attempt_cols and not dry_run and not would_resolve,
         }
         outcomes.append(record)
         LOG.warning("%s", json.dumps(record, sort_keys=True))
@@ -2217,6 +2267,7 @@ def _adjudicate_parked_fills_locked(
             "audit_ref": audit_ref,
             "dry_run": dry_run,
             "rows_loaded": len(rows),
+            "offset": off,
             "rows_would_resolve": sum(1 for o in outcomes if o["would_resolve"]),
             "lookups_used": max(0, int(max_lookups)) - lookup_budget[0],
             "unresolved_parked_fills_remaining": remaining,
@@ -2249,13 +2300,15 @@ def adjudicate_parked_fills(
     dry_run: bool = False,
     lock_attempts: int = 30,
     lock_retry_base_sec: float = 0.1,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """Broker-backed, locked, bounded adjudication of one PAPER lane's unresolved parked fills.
 
     Holds ``.paper_farm_observe_cycle.lock`` so it never races ``--observe``. Before the first
     lookup it verifies the broker account id against the lane's ledger identity and refuses a
     missing or empty ``paper_entry_decisions``. For each row with ``resolved_at_utc IS NULL``
-    (oldest first, at most ``max_rows``) it routes strictly:
+    (least-recently-attempted, then oldest first; ``offset`` rows skipped, at most ``max_rows``)
+    it routes strictly:
 
     * already in ``paper_tca_fills`` (same ``execution_id``, or a legacy NULL-``execution_id``
       row for the order): ``owned_already_recorded``, no second TCA insert;
@@ -2264,17 +2317,22 @@ def adjudicate_parked_fills(
       ``record_broker_fill`` writes TCA (idempotent on ``(account, execution_id)``), then the row
       is stamped ``owned_recorded``;
     * ``exit_context`` returned ``None`` (no candidate parent matched, none 404ed):
-      ``adjudicated_unowned``; a ``replaces`` ancestor 404: ``replaces_ancestor_404``;
-    * the order itself 404 (``left_parked_order_404``), a (candidate) parent 404
+      ``adjudicated_unowned``;
+    * a ``replaces`` ancestor 404 (``replaces_ancestor_404``, a distinct label that never
+      resolves), the order itself 404 (``left_parked_order_404``), a (candidate) parent 404
       (``left_parked_parent_404``), a permanent non-auth 4xx (``left_parked_broker_4xx``),
       ``ValueError``, a deferred, capped or cyclic ``exit_context``, a missing FILL activity, a
       transient broker fault, or the ``max_lookups``/``deadline_mono`` bound: the row stays
-      parked.
+      parked; an attempted row that stays parked is stamped with its attempt time and count so
+      later runs rotate past it.
 
     Auth (401/403) and other permanent broker errors raise. With ``dry_run`` the full routing
-    runs but nothing is written to DuckDB. Returns a structured summary with per-row outcomes.
+    runs but nothing is written to DuckDB (every connection read-only, no DDL) and
+    ``lane.counters`` is untouched. Returns a structured summary with per-row outcomes.
     """
     audit_s = _validate_paper_adjudication_lane(lane, audit_ref)
+    if int(offset) < 0:
+        raise ValueError(f"offset must be >= 0, got {offset!r}")
     eff_deadline = (
         deadline_mono
         if deadline_mono is not None
@@ -2285,7 +2343,7 @@ def adjudicate_parked_fills(
         attempts=lock_attempts,
         retry_base_sec=lock_retry_base_sec,
     ):
-        _verify_paper_lane_broker_identity(lane, read_only=dry_run)
+        _verify_paper_lane_broker_identity(lane)
         return _adjudicate_parked_fills_locked(
             lane,
             data,
@@ -2296,14 +2354,16 @@ def adjudicate_parked_fills(
             execution_ids=execution_ids,
             now_utc=now_utc,
             dry_run=dry_run,
+            offset=offset,
         )
 
 
 def _order_activity_window(order: Any) -> tuple[datetime, datetime] | None:
-    """Return a tight FILL-activity window for one order, or None without a fill timestamp.
+    """Return a FILL-activity window for one order, or None without a fill timestamp.
 
     It ends just after ``filled_at`` (else ``updated_at``) and starts just before
-    ``submitted_at`` when that is within 24h, so partial fills are covered.
+    ``submitted_at``, clamped to the trailing 24h before the end, so partial fills of a
+    long-lived (e.g. GTC) order spread over time are still covered.
     """
     end = _normalize_utc_dt(getattr(order, "filled_at", None)) or _normalize_utc_dt(
         getattr(order, "updated_at", None)
@@ -2312,12 +2372,41 @@ def _order_activity_window(order: Any) -> tuple[datetime, datetime] | None:
         return None
     submitted = _normalize_utc_dt(getattr(order, "submitted_at", None))
     start = (
-        submitted
-        if submitted is not None and end - _BACKFILL_MAX_WINDOW <= submitted <= end
+        max(submitted, end - _BACKFILL_MAX_WINDOW)
+        if submitted is not None and submitted <= end
         else end
     )
     pad = timedelta(seconds=_PARKED_FILL_ACTIVITY_WINDOW_SECS)
     return start - pad, end + pad
+
+
+def _backfill_qty_outcome(
+    order_id: str,
+    fills: Sequence[Mapping[str, Any]],
+    order_filled_qty: Decimal | None,
+    *,
+    truncated: bool,
+) -> dict[str, Any]:
+    """Sum one order's recovered FILL quantities and compare them with the order's ``filled_qty``.
+
+    ``qty_mismatch`` is None when the order's ``filled_qty`` is unknown (window mode, or a
+    non-numeric broker value), else True whenever the recovered executions do not add up to it,
+    so a partial fill outside the paged window is reported instead of silently missed.
+    """
+    by_exec: dict[str, Decimal] = {}
+    for fill in fills:
+        eid = str(fill.get("id") or "").strip()
+        by_exec[eid] = _finite_decimal(fill.get("qty")) or Decimal(0)
+    recovered = sum(by_exec.values(), Decimal(0))
+    return {
+        "order_id": order_id,
+        "status": "fetched",
+        "fills": len(by_exec),
+        "recovered_qty": str(recovered),
+        "order_filled_qty": str(order_filled_qty) if order_filled_qty is not None else None,
+        "qty_mismatch": None if order_filled_qty is None else recovered != order_filled_qty,
+        "truncated": truncated,
+    }
 
 
 def backfill_skipped_fills(
@@ -2345,9 +2434,12 @@ def backfill_skipped_fills(
     after the ledger identity check and the ``paper_entry_decisions`` fail-closed check:
 
     * without a window, each order is fetched by id (bounded by ``max_lookups`` and
-      ``deadline_mono``) and its FILL activities are paged in a tight window around
-      ``filled_at``/``updated_at``; an order with a legacy NULL-``execution_id`` TCA row is
-      skipped before any lookup;
+      ``deadline_mono``) and its FILL activities are paged from ``submitted_at`` (clamped to the
+      24h before the fill) to ``filled_at``/``updated_at``; an order with a legacy
+      NULL-``execution_id`` TCA row is skipped before any lookup; the recovered quantities are
+      summed per order against ``filled_qty`` (``backfill_qty_mismatches``); a non-auth broker
+      or transport error on one order is recorded in ``backfill_order_errors`` and the remaining
+      orders still run, while 401/403 raises;
     * with ``window_start``/``window_end`` (both, ``start < end``, at most 24h) the window's
       FILL activities are paged and filtered to ``order_ids``.
 
@@ -2384,7 +2476,7 @@ def backfill_skipped_fills(
         attempts=lock_attempts,
         retry_base_sec=lock_retry_base_sec,
     ):
-        _verify_paper_lane_broker_identity(lane, read_only=dry_run)
+        _verify_paper_lane_broker_identity(lane)
         with open_bounded_duckdb(lane.duckdb_path, read_only=dry_run) as conn:
             _load_adjudication_decisions(conn)
             recorded_exec, legacy_orders = _load_recorded_tca_keys(conn, lane.account)
@@ -2396,6 +2488,8 @@ def backfill_skipped_fills(
         orders_not_found: list[str] = []
         orders_without_fill_time: list[str] = []
         orders_not_reached: list[str] = []
+        order_errors: list[dict[str, Any]] = []
+        order_outcomes: dict[str, dict[str, Any]] = {}
         if window is not None:
             window_fills, pages, truncated = _fetch_fill_activity_pages(
                 broker,
@@ -2406,38 +2500,70 @@ def backfill_skipped_fills(
                 max_pages=max_pages,
             )
             fetched = [f for f in window_fills if str(f.get("order_id") or "") in id_filter]
+            for oid in id_list:
+                order_outcomes[oid] = _backfill_qty_outcome(
+                    oid,
+                    [f for f in fetched if str(f.get("order_id") or "") == oid],
+                    None,
+                    truncated=truncated,
+                )
         else:
             for oid in id_list:
                 if oid in legacy_orders:
                     orders_legacy_skipped.append(oid)
+                    order_outcomes[oid] = {"order_id": oid, "status": "legacy_skipped"}
                     continue
                 if budget[0] < _ADJUDICATE_LOOKUPS_PER_ROW_MIN or time.monotonic() >= eff_deadline:
                     truncated = True
                     orders_not_reached.append(oid)
+                    order_outcomes[oid] = {"order_id": oid, "status": "not_reached"}
                     continue
                 budget[0] -= 1
                 try:
                     order = broker.get_order_by_id(oid)
-                except (APIError, ObserverRequestException) as exc:
-                    if _is_http_404_error(exc):
-                        orders_not_found.append(oid)
+                    bounds = _order_activity_window(order)
+                    if bounds is None:
+                        orders_without_fill_time.append(oid)
+                        order_outcomes[oid] = {"order_id": oid, "status": "no_fill_time"}
                         continue
-                    raise
-                bounds = _order_activity_window(order)
-                if bounds is None:
-                    orders_without_fill_time.append(oid)
+                    order_fills, order_pages, order_truncated = _fetch_fill_activity_pages(
+                        broker,
+                        after=bounds[0],
+                        until=bounds[1],
+                        lookup_budget=budget,
+                        deadline_mono=eff_deadline,
+                        max_pages=max_pages,
+                    )
+                except (APIError, ObserverRequestException, TimeoutError, ConnectionError) as exc:
+                    # Auth fails closed for the whole backfill; any other broker/transport fault
+                    # on one order is recorded and the remaining requested orders still run.
+                    if _is_fail_closed_auth_error(exc):
+                        raise
+                    status = _http_status_code(exc)
+                    if status == 404:
+                        orders_not_found.append(oid)
+                    err = {
+                        "order_id": oid,
+                        "http_status": status,
+                        "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                    }
+                    order_errors.append(err)
+                    order_outcomes[oid] = {
+                        "order_id": oid,
+                        "status": "not_found_404" if status == 404 else "error",
+                        "error": err["error"],
+                    }
                     continue
-                order_fills, order_pages, order_truncated = _fetch_fill_activity_pages(
-                    broker,
-                    after=bounds[0],
-                    until=bounds[1],
-                    lookup_budget=budget,
-                    deadline_mono=eff_deadline,
-                    max_pages=max_pages,
-                )
                 pages += order_pages
                 truncated = truncated or order_truncated
-                fetched.extend(f for f in order_fills if str(f.get("order_id") or "") == oid)
+                own_fills = [f for f in order_fills if str(f.get("order_id") or "") == oid]
+                fetched.extend(own_fills)
+                order_outcomes[oid] = _backfill_qty_outcome(
+                    oid,
+                    own_fills,
+                    _finite_decimal(getattr(order, "filled_qty", None)),
+                    truncated=order_truncated,
+                )
         seen_order_ids = {str(f.get("order_id") or "") for f in fetched}
         pending: dict[str, dict[str, Any]] = {}
         already_recorded = 0
@@ -2504,6 +2630,11 @@ def backfill_skipped_fills(
             "backfill_orders_not_reached": orders_not_reached,
             "backfill_order_ids_not_seen": sorted(
                 id_filter - seen_order_ids - set(orders_legacy_skipped)
+            ),
+            "backfill_order_errors": order_errors,
+            "backfill_order_outcomes": [order_outcomes[o] for o in id_list if o in order_outcomes],
+            "backfill_qty_mismatches": sorted(
+                o for o, rec in order_outcomes.items() if rec.get("qty_mismatch") is True
             ),
         }
     )
@@ -5129,12 +5260,12 @@ def _bind_request_deadline(client: Any, deadline_mono: float, *, name: str) -> N
 
 
 def _build_paper_adjudication_lane(
-    manifest_dir: Path, lane_account: str, *, deadline_mono: float, dry_run: bool
+    manifest_dir: Path, lane_account: str, *, deadline_mono: float
 ) -> tuple[Any, Any]:
     """Build one validated Alpaca PAPER lane and its market-data client for adjudication.
 
-    Both clients are bound to ``deadline_mono`` and the broker account id is verified against
-    the lane's ledger identity before the lane is returned.
+    Both clients are bound to ``deadline_mono``. The broker account identity is verified only
+    under the observe-cycle lock, by ``adjudicate_parked_fills`` / ``backfill_skipped_fills``.
     """
     verify_paper_environment()
     farm = PaperFarmCoordinator(manifest_dir)
@@ -5145,7 +5276,6 @@ def _build_paper_adjudication_lane(
     _bind_request_deadline(lane.trading_client, deadline_mono, name="trading client")
     if data is not None:
         _bind_request_deadline(data, deadline_mono, name="market-data client")
-    _verify_paper_lane_broker_identity(lane, read_only=dry_run)
     return lane, data
 
 
@@ -5153,8 +5283,9 @@ def _run_resolve_parked_fills_cli(args: argparse.Namespace) -> dict[str, Any]:
     """Dispatch ``--resolve-parked-fills LANE`` to the adjudicator or the backfill + adjudicator.
 
     Every argument check runs before any broker call: an empty LANE, a missing audit ref, a
-    ``--deadline-secs`` outside ``(0, 120]``, a half window, a window without
-    ``--backfill-order-ids`` or an empty order-id list all fail closed.
+    ``--deadline-secs`` outside ``(0, 120]``, a negative ``--offset`` (or one combined with
+    backfill), a half window, a window without ``--backfill-order-ids`` or an empty order-id list
+    all fail closed.
     """
     raw_lane = str(args.resolve_parked_fills or "").strip()
     if not raw_lane:
@@ -5182,11 +5313,16 @@ def _run_resolve_parked_fills_cli(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("A backfill window requires --backfill-order-ids")
     if backfill and args.activity_id:
         raise ValueError("--activity-id selects parked rows; it cannot be combined with backfill")
+    offset = int(args.offset)
+    if offset < 0:
+        raise ValueError(f"--offset must be >= 0, got {args.offset!r}")
+    if backfill and offset:
+        raise ValueError("--offset pages parked rows; it cannot be combined with backfill")
     order_ids = _parse_backfill_order_ids(args.backfill_order_ids) if backfill else None
     dry_run = bool(args.dry_run)
     deadline = time.monotonic() + deadline_secs
     lane, data = _build_paper_adjudication_lane(
-        args.manifest_dir, lane_acct, deadline_mono=deadline, dry_run=dry_run
+        args.manifest_dir, lane_acct, deadline_mono=deadline
     )
     if backfill:
         return backfill_skipped_fills(
@@ -5212,6 +5348,7 @@ def _run_resolve_parked_fills_cli(args: argparse.Namespace) -> dict[str, Any]:
         deadline_mono=deadline,
         execution_ids=args.activity_id,
         dry_run=dry_run,
+        offset=offset,
     )
 
 
@@ -5294,6 +5431,12 @@ def main() -> None:
     p.add_argument("--audit-ref", default=None)
     p.add_argument("--activity-id", action="append", default=None)
     p.add_argument("--max-rows", type=int, default=_DEFAULT_ADJUDICATE_MAX_ROWS)
+    p.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="Skip this many least-recently-attempted unresolved parked rows (>= 0)",
+    )
     p.add_argument("--max-lookups", type=int, default=_DEFAULT_ADJUDICATE_MAX_LOOKUPS)
     p.add_argument("--deadline-secs", type=float, default=_DEFAULT_ADJUDICATE_DEADLINE_SECS)
     p.add_argument("--backfill-window-start", default=None)
