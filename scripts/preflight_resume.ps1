@@ -54,9 +54,10 @@ $SystemdTimers = @(
     "tier0-live-tier1-telemetry.timer",
     "tier0-multi-runtime-convergence.timer",
     "tier0-paper-farm-observe.timer",
-    "tier0-workstation-sota-guard.timer",
-    "tier0-wsl-cache-reclaim.timer"
+    "tier0-workstation-sota-guard.timer"
 )
+# Item 736 Finding #13: tier0-wsl-cache-reclaim.timer is retired from the required timer set
+# (never counted or enable --now'd here); scripts/preflight_resume.sh reports it as optional.
 $ReadyLanes = @("sim-backtest", "paper", "half-auto-tv", "live")
 $CleanupScriptPath = "Z:\workspaces\finish_post_restart_cleanup.ps1"
 

@@ -11,6 +11,9 @@ with zero Mac SSH/uptime dependency and zero polling loops:
 - Strict-causal SIP forward outcome grader (+5m/+15m/+60m, ET 16:00 RTH clamp, exact `Decimal` PF).
 - SQLite WAL durable batch grader pinned to frozen `R5` (`0f8160b7...`, `order_eligible=False`).
 - Atomic JSON manifest emission (`wsl_24x5_daemon_manifest.json`).
+- Item 736 Finding #17: opt-in read-only Alpaca SIP 1m bars (`--bars-source alpaca_sip`) with
+  bar-derived `vwap_dist_atr` / `rvol_at_time` and real ET session buckets. The default
+  `offline_synthetic` source never touches the network.
 """
 
 from __future__ import annotations
@@ -18,17 +21,24 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
+import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, NamedTuple
+from zoneinfo import ZoneInfo
 
 import duckdb
 import polars as pl
+import requests
+from requests.adapters import HTTPAdapter
 
+from tier0_sota import engine as eng
+from tier0_sota.discovery import get_xnys_calendar
 from tier0_sota.live.alert_pregate import (
     ALERT_PACKET_V3_SCHEMA,
     ALLOWED_PAPER_LANE,
@@ -40,6 +50,7 @@ from tier0_sota.live.durable_alert_grader import (
     DurableAlertBatchGrader,
     classify_r5_deterministic_offline,
 )
+from tier0_sota.live.scanner import resolve_alpaca_env_creds
 from tier0_sota.live.sip_outcome_grader import (
     AlertSide,
     SipAlertEvent,
@@ -65,6 +76,58 @@ PARITY_TOLERANCE: Final[float] = 1e-9
 _FALSEY_ENV_VALUES: Final[frozenset[str]] = frozenset({"", "false", "0", "no", "off"})
 
 DataSourceKind = Literal["offline_synthetic", "external_bars"]
+BarsSource = Literal["offline_synthetic", "alpaca_sip"]
+BARS_SOURCES: Final[tuple[str, ...]] = ("offline_synthetic", "alpaca_sip")
+BARS_SOURCE_ENV: Final[str] = "TIER0_WSL_24X5_BARS_SOURCE"
+SYMBOLS_ENV: Final[str] = "TIER0_WSL_24X5_SYMBOLS"
+DEFAULT_SIP_SYMBOLS: Final[tuple[str, ...]] = ("NVDA", "SMCI", "PLTR", "AMD", "MU", "TSLA")
+ALPACA_DATA_BARS_URL: Final[str] = "https://data.alpaca.markets/v2/stocks/bars"
+ALPACA_SIP_ACCOUNT: Final[str] = "ALPACA_PA1"
+# (connect, read) seconds per request; the systemd unit allows 60s for the whole cycle.
+ALPACA_HTTP_TIMEOUT_SEC: Final[tuple[float, float]] = (3.05, 10.0)
+ALPACA_MAX_PAGES: Final[int] = 20
+ALPACA_PAGE_LIMIT: Final[int] = 10_000
+MIN_COHORT_SIZE: Final[int] = 5
+NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
+# A same-label run of bars broken by a longer gap starts a new session segment.
+SESSION_SEGMENT_MAX_GAP: Final[timedelta] = timedelta(hours=4)
+RTH_EDGE_WINDOW: Final[timedelta] = timedelta(minutes=30)
+ATR_PERIOD: Final[int] = 14
+RVOL_LOOKBACK_BARS: Final[int] = 30
+VWAP_DIST_ATR_BOUND: Final[float] = 20.0
+RVOL_CAP: Final[float] = 50.0
+SESSION_BUCKETS: Final[tuple[str, ...]] = (
+    "PRE_MARKET",
+    "RTH_OPEN",
+    "RTH_CORE",
+    "RTH_CLOSE",
+    "AFTER_HOURS",
+    "OVERNIGHT",
+)
+_SYMBOL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z][A-Z0-9.]{0,9}$")
+_ALERT_VALUE_COLUMNS: Final[tuple[str, ...]] = (
+    "xs_pct_rank_1m",
+    "xs_rank_jump_3m",
+    "xs_rank_jump",
+    "daily_change_pct",
+    "ret_from_open_pct",
+    "upper_wick_frac",
+)
+
+HttpGet = Callable[..., Any]
+
+
+class AlpacaSipBarsError(RuntimeError):
+    """Fail-closed error for the read-only Alpaca SIP bars source (never falls back)."""
+
+
+class BarDerivedMetrics(NamedTuple):
+    """Per-symbol advisory inputs derived from 1m OHLCV bars at the alert bar."""
+
+    vwap_dist_atr: float
+    rvol_at_time: float
+    session_bucket: str
+
 
 _SHORT_TRIGGER_FAMILIES: Final[frozenset[str]] = frozenset(
     {
@@ -321,6 +384,380 @@ def _atomic_write_json(target_path: Path, payload: dict[str, Any]) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
+def _ts_utc_ns(ts_utc: datetime) -> int:
+    utc_dt = _normalize_bar_ts_utc(ts_utc)
+    return int(utc_dt.timestamp()) * 1_000_000_000 + utc_dt.microsecond * 1_000
+
+
+def classify_session_bucket_et(ts_utc: datetime) -> str:
+    """Classify a UTC bar timestamp into its real ET 24/5 session bucket (fail-closed).
+
+    Uses the engine's upstream-calendar session clock, then splits regular hours with that
+    day's XNYS open/close (early-close aware) into `RTH_OPEN` / `RTH_CORE` / `RTH_CLOSE`.
+    """
+    utc_dt = _normalize_bar_ts_utc(ts_utc)
+    label = eng.classify_us_equity_session_et(_ts_utc_ns(utc_dt))
+    if label == "CLOSED":
+        raise RuntimeError(
+            f"Bar {utc_dt.isoformat()} falls in a CLOSED US equity session; refusing to bucket."
+        )
+    if label != "RTH":
+        return str(label)
+    day = utc_dt.astimezone(NY_TZ).date().isoformat()
+    try:
+        cal = get_xnys_calendar()
+        rth_open = cal.session_open(day).to_pydatetime().astimezone(UTC)
+        rth_close = cal.session_close(day).to_pydatetime().astimezone(UTC)
+    except Exception as exc:
+        raise RuntimeError(f"XNYS session bounds unavailable for {day}: {exc}") from exc
+    if utc_dt < rth_open + RTH_EDGE_WINDOW:
+        return "RTH_OPEN"
+    if utc_dt >= rth_close - RTH_EDGE_WINDOW:
+        return "RTH_CLOSE"
+    return "RTH_CORE"
+
+
+def _session_segment_start(timestamps_utc: Sequence[datetime], asof_utc: datetime) -> datetime:
+    """Return the first bar timestamp of the contiguous same-session run ending at `asof_utc`."""
+    ordered = sorted({_normalize_bar_ts_utc(ts) for ts in timestamps_utc if ts <= asof_utc})
+    if not ordered or ordered[-1] != asof_utc:
+        raise RuntimeError(f"Session anchor {asof_utc.isoformat()} missing from bar timestamps")
+    anchor_label = eng.classify_us_equity_session_et(_ts_utc_ns(asof_utc))
+    start = ordered[-1]
+    for prev in reversed(ordered[:-1]):
+        if start - prev > SESSION_SEGMENT_MAX_GAP:
+            break
+        if eng.classify_us_equity_session_et(_ts_utc_ns(prev)) != anchor_label:
+            break
+        start = prev
+    return start
+
+
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def derive_bar_metrics(
+    bars_df: pl.DataFrame, *, symbol: str, asof_utc: datetime
+) -> BarDerivedMetrics:
+    """Derive bounded `vwap_dist_atr`, `rvol_at_time` and ET session bucket from 1m bars.
+
+    Strictly causal (bars at or before `asof_utc` only):
+    - `vwap_dist_atr` = (close - session VWAP) / ATR(14 true ranges), clamped to +/-20; the
+      VWAP covers the current session segment, weighting each bar's `vwap` (typical price when
+      absent) by `volume`. Zero ATR or zero session volume yields 0.0.
+    - `rvol_at_time` = alert-bar volume / mean volume of up to 30 prior bars, capped at 50.
+      No prior bars yields 0.0 (no relative-volume evidence).
+    Fails closed when `volume` is missing or any OHLCV value is non-finite.
+    """
+    if "volume" not in bars_df.columns:
+        raise RuntimeError(
+            "external_bars_df lacks a 'volume' column; refusing to fabricate rvol_at_time."
+        )
+    asof = _normalize_bar_ts_utc(asof_utc)
+    sym_rows = (
+        bars_df.filter((pl.col("symbol") == symbol) & (pl.col("bar_ts_utc") <= asof))
+        .sort("bar_ts_utc")
+        .to_dicts()
+    )
+    if not sym_rows or _normalize_bar_ts_utc(sym_rows[-1]["bar_ts_utc"]) != asof:
+        raise RuntimeError(f"No {symbol} bar at {asof.isoformat()} for bar-derived metrics")
+
+    has_vwap = "vwap" in bars_df.columns
+    parsed: list[tuple[datetime, float, float, float, float, float]] = []
+    for row in sym_rows:
+        high = _finite_float(row["high"])
+        low = _finite_float(row["low"])
+        close = _finite_float(row["close"])
+        volume = _finite_float(row["volume"])
+        if high is None or low is None or close is None or volume is None or volume < 0.0:
+            raise RuntimeError(f"Non-finite OHLCV for {symbol} at {row['bar_ts_utc']!r}")
+        bar_vwap = _finite_float(row["vwap"]) if has_vwap else None
+        price = bar_vwap if bar_vwap is not None and bar_vwap > 0.0 else (high + low + close) / 3
+        parsed.append((_normalize_bar_ts_utc(row["bar_ts_utc"]), high, low, close, volume, price))
+
+    true_ranges: list[float] = []
+    for idx in range(max(1, len(parsed) - ATR_PERIOD), len(parsed)):
+        _, high, low, _, _, _ = parsed[idx]
+        prev_close = parsed[idx - 1][3]
+        true_ranges.append(max(high - low, abs(high - prev_close), abs(low - prev_close)))
+    if not true_ranges:
+        _, high, low, _, _, _ = parsed[-1]
+        true_ranges.append(high - low)
+    atr = sum(true_ranges) / len(true_ranges)
+
+    segment_start = _session_segment_start(bars_df["bar_ts_utc"].to_list(), asof)
+    segment = [bar for bar in parsed if bar[0] >= segment_start]
+    seg_volume = sum(bar[4] for bar in segment)
+    close_now = parsed[-1][3]
+    if atr > 0.0 and seg_volume > 0.0:
+        session_vwap = sum(bar[5] * bar[4] for bar in segment) / seg_volume
+        raw_dist = (close_now - session_vwap) / atr
+        vwap_dist_atr = max(-VWAP_DIST_ATR_BOUND, min(VWAP_DIST_ATR_BOUND, raw_dist))
+    else:
+        vwap_dist_atr = 0.0
+
+    prior_volumes = [bar[4] for bar in parsed[-1 - RVOL_LOOKBACK_BARS : -1]]
+    latest_volume = parsed[-1][4]
+    if not prior_volumes:
+        rvol_at_time = 0.0
+    else:
+        mean_prior = sum(prior_volumes) / len(prior_volumes)
+        if mean_prior > 0.0:
+            rvol_at_time = min(RVOL_CAP, latest_volume / mean_prior)
+        else:
+            rvol_at_time = RVOL_CAP if latest_volume > 0.0 else 0.0
+
+    return BarDerivedMetrics(
+        vwap_dist_atr=float(vwap_dist_atr),
+        rvol_at_time=float(rvol_at_time),
+        session_bucket=classify_session_bucket_et(asof),
+    )
+
+
+def _select_alert_cross_section(ranked: pl.DataFrame) -> tuple[datetime, list[dict[str, Any]]]:
+    """Pick the newest timestamp with a valid cohort and fully populated alert fields."""
+    valid = ranked.filter(
+        pl.col("cohort_valid")
+        & pl.all_horizontal([pl.col(c).is_not_null() for c in _ALERT_VALUE_COLUMNS])
+    )
+    if valid.height == 0:
+        raise RuntimeError(
+            "No bar timestamp has a valid cross-sectional cohort with populated alert fields; "
+            "refusing to publish advisory manifest."
+        )
+    latest_ts = valid["bar_ts_utc"].max()
+    if not isinstance(latest_ts, datetime):
+        raise RuntimeError(f"Unexpected cross-section timestamp {latest_ts!r}")
+    return latest_ts, valid.filter(pl.col("bar_ts_utc") == latest_ts).to_dicts()
+
+
+def _default_http_get(
+    url: str,
+    *,
+    params: Mapping[str, str],
+    headers: Mapping[str, str],
+    timeout: tuple[float, float],
+) -> Any:
+    """Single read-only GET with zero transport retries (fail-closed, never retried silently)."""
+    with requests.Session() as session:
+        session.mount("https://", HTTPAdapter(max_retries=0))
+        return session.get(
+            url, params=dict(params), headers=dict(headers), timeout=timeout, allow_redirects=False
+        )
+
+
+def _parse_alpaca_ts(raw: Any) -> datetime:
+    if not isinstance(raw, str) or not raw:
+        raise AlpacaSipBarsError(f"Alpaca bar timestamp missing or invalid: {raw!r}")
+    text = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise AlpacaSipBarsError(f"Alpaca bar timestamp unparseable: {raw!r}") from exc
+    if parsed.tzinfo is None:
+        raise AlpacaSipBarsError(f"Alpaca bar timestamp lacks a timezone: {raw!r}")
+    return parsed.astimezone(UTC)
+
+
+def _positive_price(item: Mapping[str, Any], key: str, symbol: str) -> float:
+    value = _finite_float(item.get(key))
+    if value is None or value <= 0.0:
+        raise AlpacaSipBarsError(f"Alpaca bar {symbol} has invalid {key}={item.get(key)!r}")
+    return value
+
+
+def normalize_symbols(raw_symbols: Sequence[str]) -> tuple[str, ...]:
+    """Upper-case, de-duplicate and validate the advisory universe (min cohort 5)."""
+    out: list[str] = []
+    for raw in raw_symbols:
+        sym = raw.strip().upper()
+        if not sym:
+            continue
+        if not _SYMBOL_RE.fullmatch(sym):
+            raise ValueError(f"Invalid equity symbol {raw!r}")
+        if sym not in out:
+            out.append(sym)
+    if len(out) < MIN_COHORT_SIZE:
+        raise ValueError(
+            f"Need at least {MIN_COHORT_SIZE} distinct symbols for a cross-sectional cohort, "
+            f"got {len(out)}"
+        )
+    return tuple(out)
+
+
+def fetch_alpaca_sip_bars(
+    symbols: Sequence[str],
+    *,
+    now_utc: datetime,
+    account: str = ALPACA_SIP_ACCOUNT,
+    http_get: HttpGet | None = None,
+    timeout: tuple[float, float] = ALPACA_HTTP_TIMEOUT_SEC,
+    max_pages: int = ALPACA_MAX_PAGES,
+) -> tuple[pl.DataFrame, list[SipBar]]:
+    """Fetch read-only Alpaca SIP 1m bars and shape them for `run_once()` (fail-closed).
+
+    Credentials come only from process env via `resolve_alpaca_env_creds` (inject them with
+    `fnox exec --profile paper --`). The window reaches back past the previous XNYS regular
+    close so `prev_close` is the last print before that close and `session_open` is the first
+    print of the current session segment. Any missing credential, transport error, non-200
+    status, malformed bar, pagination overrun or empty result raises `AlpacaSipBarsError`.
+    """
+    universe = normalize_symbols(symbols)
+    now = _normalize_bar_ts_utc(now_utc)
+    key, secret = resolve_alpaca_env_creds(account)
+    if not key or not secret:
+        raise AlpacaSipBarsError(
+            f"Missing {account} Alpaca paper credentials in process env; run under "
+            "`fnox exec --profile paper --`."
+        )
+
+    try:
+        prev_close_utc = get_xnys_calendar().previous_close(now).to_pydatetime().astimezone(UTC)
+    except Exception as exc:
+        raise AlpacaSipBarsError(f"XNYS previous close unavailable for {now}: {exc}") from exc
+    start = prev_close_utc - timedelta(minutes=30)
+    getter = http_get if http_get is not None else _default_http_get
+    headers = {
+        "APCA-API-KEY-ID": key,
+        "APCA-API-SECRET-KEY": secret,
+        "Accept": "application/json",
+    }
+    base_params = {
+        "symbols": ",".join(universe),
+        "timeframe": "1Min",
+        "start": start.isoformat().replace("+00:00", "Z"),
+        "end": now.isoformat().replace("+00:00", "Z"),
+        "feed": "sip",
+        "adjustment": "raw",
+        "sort": "asc",
+        "limit": str(ALPACA_PAGE_LIMIT),
+    }
+
+    raw_by_symbol: dict[str, list[Mapping[str, Any]]] = {}
+    page_token: str | None = None
+    for _ in range(max_pages):
+        params = dict(base_params)
+        if page_token is not None:
+            params["page_token"] = page_token
+        try:
+            resp = getter(ALPACA_DATA_BARS_URL, params=params, headers=headers, timeout=timeout)
+        except requests.RequestException as exc:
+            raise AlpacaSipBarsError(
+                f"Alpaca SIP bars request failed: {type(exc).__name__}"
+            ) from exc
+        status = getattr(resp, "status_code", None)
+        if status != 200:
+            raise AlpacaSipBarsError(f"Alpaca SIP bars HTTP status {status!r} (expected 200)")
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise AlpacaSipBarsError("Alpaca SIP bars response is not JSON") from exc
+        if not isinstance(payload, Mapping):
+            raise AlpacaSipBarsError("Alpaca SIP bars response root is not an object")
+        bars_obj = payload.get("bars") or {}
+        if not isinstance(bars_obj, Mapping):
+            raise AlpacaSipBarsError("Alpaca SIP bars payload 'bars' is not an object")
+        for raw_sym, items in bars_obj.items():
+            sym = str(raw_sym).strip().upper()
+            if sym not in universe:
+                raise AlpacaSipBarsError(f"Alpaca returned unrequested symbol {raw_sym!r}")
+            if not isinstance(items, list):
+                raise AlpacaSipBarsError(f"Alpaca bars for {sym} are not a list")
+            raw_by_symbol.setdefault(sym, []).extend(items)
+        next_token = payload.get("next_page_token")
+        if not next_token:
+            break
+        page_token = str(next_token)
+    else:
+        raise AlpacaSipBarsError(f"Alpaca SIP bars exceeded the {max_pages}-page cap")
+
+    parsed: dict[str, list[dict[str, Any]]] = {}
+    for sym, items in raw_by_symbol.items():
+        for item in items:
+            if not isinstance(item, Mapping):
+                raise AlpacaSipBarsError(f"Alpaca bar for {sym} is not an object")
+            bar_ts = _parse_alpaca_ts(item.get("t"))
+            if bar_ts > now:
+                raise AlpacaSipBarsError(f"Alpaca bar {sym} at {bar_ts} is after now={now}")
+            volume = _finite_float(item.get("v"))
+            if volume is None or volume < 0.0:
+                raise AlpacaSipBarsError(f"Alpaca bar {sym} has invalid v={item.get('v')!r}")
+            vwap = _finite_float(item.get("vw"))
+            parsed.setdefault(sym, []).append(
+                {
+                    "symbol": sym,
+                    "bar_ts_utc": bar_ts,
+                    "open": _positive_price(item, "o", sym),
+                    "high": _positive_price(item, "h", sym),
+                    "low": _positive_price(item, "l", sym),
+                    "close": _positive_price(item, "c", sym),
+                    "volume": volume,
+                    "vwap": vwap if vwap is not None and vwap > 0.0 else None,
+                }
+            )
+    if not parsed:
+        raise AlpacaSipBarsError("Alpaca SIP returned zero bars for the requested universe")
+
+    latest_ts = max(row["bar_ts_utc"] for rows in parsed.values() for row in rows)
+    segment_start = _session_segment_start(
+        [row["bar_ts_utc"] for rows in parsed.values() for row in rows], latest_ts
+    )
+    rows_out: list[dict[str, Any]] = []
+    dropped: list[str] = []
+    for sym in universe:
+        sym_rows = sorted(parsed.get(sym, []), key=lambda r: r["bar_ts_utc"])
+        before_close = [r for r in sym_rows if r["bar_ts_utc"] < prev_close_utc]
+        in_segment = [r for r in sym_rows if r["bar_ts_utc"] >= segment_start]
+        if not before_close or not in_segment:
+            dropped.append(sym)
+            continue
+        prev_close = before_close[-1]["close"]
+        session_open = in_segment[0]["open"]
+        for row in sym_rows:
+            rows_out.append({**row, "prev_close": prev_close, "session_open": session_open})
+    retained = len(universe) - len(dropped)
+    if retained < MIN_COHORT_SIZE:
+        raise AlpacaSipBarsError(
+            f"Only {retained} symbols carry a previous close and current-session bar "
+            f"(dropped={dropped}); need {MIN_COHORT_SIZE}."
+        )
+
+    bars_df = pl.DataFrame(
+        rows_out,
+        schema={
+            "symbol": pl.String,
+            "bar_ts_utc": pl.Datetime("us", "UTC"),
+            "open": pl.Float64,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+            "volume": pl.Float64,
+            "vwap": pl.Float64,
+            "prev_close": pl.Float64,
+            "session_open": pl.Float64,
+        },
+    )
+    try:
+        sip_bars = [
+            SipBar(
+                symbol=row["symbol"],
+                bar_ts_utc=row["bar_ts_utc"],
+                close=Decimal(str(row["close"])),
+            )
+            for row in rows_out
+        ]
+    except (InvalidOperation, ValueError) as exc:
+        raise AlpacaSipBarsError(f"Alpaca SIP bar close invalid for grading: {exc}") from exc
+    return bars_df, sip_bars
+
+
 def run_once(
     *,
     manifest_dir: Path,
@@ -330,6 +767,7 @@ def run_once(
     external_bars_df: pl.DataFrame | None = None,
     external_sip_bars: Sequence[SipBar] | None = None,
     now_utc: datetime | None = None,
+    bars_source: BarsSource | None = None,
 ) -> Path:
     """Execute one complete WSL-native 24/5 advisory cycle and publish atomic manifest."""
     resolved_root = resolve_repo_root(repo_root)
@@ -360,8 +798,11 @@ def run_once(
     max_abs_diff = _compute_polars_duckdb_max_abs_diff(polars_ranked, duckdb_ranked)
 
     # Extract latest cross-sectional timestamp rows (where 3m rank jumps are populated).
-    latest_ts = polars_ranked["bar_ts_utc"].max()
-    latest_rows = polars_ranked.filter(pl.col("bar_ts_utc") == latest_ts).to_dicts()
+    if is_synthetic:
+        latest_ts = polars_ranked["bar_ts_utc"].max()
+        latest_rows = polars_ranked.filter(pl.col("bar_ts_utc") == latest_ts).to_dicts()
+    else:
+        latest_ts, latest_rows = _select_alert_cross_section(polars_ranked)
 
     sample_alert_records: list[XsRankedAlertRecord] = []
     sample_alert_sides: list[AlertSide] = []
@@ -385,13 +826,20 @@ def run_once(
         xs_jump_3m = float(row["xs_rank_jump_3m"])
         xs_jump = float(row["xs_rank_jump"])
         xs_rank_sec = None if row["xs_pct_rank_sec"] is None else float(row["xs_pct_rank_sec"])
-        vwap_dist_atr = 2.10 if sym == "SMCI" else 0.45
-        rvol_at_time = 3.80 if sym == "SMCI" else 2.80
+        if is_synthetic:
+            vwap_dist_atr = 2.10 if sym == "SMCI" else 0.45
+            rvol_at_time = 3.80 if sym == "SMCI" else 2.80
+            session_bucket = "RTH_CORE"
+        else:
+            metrics = derive_bar_metrics(bars_df, symbol=sym, asof_utc=bar_ts_utc)
+            vwap_dist_atr = metrics.vwap_dist_atr
+            rvol_at_time = metrics.rvol_at_time
+            session_bucket = metrics.session_bucket
         crowding = 1 if row_idx < 3 else 2
 
         band = classify_h128_advisory_band(
             trigger_family=trigger_family,
-            session_bucket="RTH_CORE",
+            session_bucket=session_bucket,
             xs_pct_rank_1m=xs_rank_1m,
             xs_rank_jump_3m=xs_jump_3m,
             vwap_dist_atr=vwap_dist_atr,
@@ -408,7 +856,7 @@ def run_once(
         record = XsRankedAlertRecord(
             symbol=sym,
             bar_ts_utc=bar_ts_utc,
-            session_bucket="RTH_CORE",
+            session_bucket=session_bucket,
             trigger_family=trigger_family,
             daily_change_pct=float(row["daily_change_pct"]),
             ret_from_open_pct=float(row["ret_from_open_pct"]),
@@ -433,7 +881,7 @@ def run_once(
                 "symbol": sym,
                 "filed_at_utc": (bar_ts_utc - timedelta(minutes=10)).isoformat(),
                 "bar_ts_utc": bar_ts_utc.isoformat(),
-                "session_bucket": "RTH_CORE",
+                "session_bucket": session_bucket,
                 "trigger_family": trigger_family,
                 "lane": ALLOWED_PAPER_LANE,
                 "xs_pct_rank_1m": xs_rank_1m,
@@ -504,6 +952,7 @@ def run_once(
     batch_report = grader.grade_batch(workflow_id=workflow_id, payloads=grader_payloads)
 
     verdict_by_case = {v.case_id: v for v in batch_report.verdicts}
+    payload_by_case = {str(p["case_id"]): p for p in grader_payloads}
     sample_alerts_out: list[dict[str, Any]] = []
     for idx, (rec, alert_side) in enumerate(
         zip(sample_alert_records, sample_alert_sides, strict=True)
@@ -514,6 +963,9 @@ def run_once(
             "case_id": cid,
             "symbol": rec.symbol,
             "bar_ts_utc": rec.bar_ts_utc.isoformat(),
+            "session_bucket": rec.session_bucket,
+            "vwap_dist_atr": payload_by_case[cid]["vwap_dist_atr"],
+            "rvol_at_time": payload_by_case[cid]["rvol_at_time"],
             "trigger_family": rec.trigger_family,
             "side": alert_side,
             "daily_change_pct": rec.daily_change_pct,
@@ -538,6 +990,8 @@ def run_once(
         "host_mode": HOST_MODE,
         "generated_at_utc": generated_at_utc.isoformat(),
         "data_source": data_source,
+        "bars_source": bars_source if bars_source is not None else data_source,
+        "alert_cross_section_utc": _normalize_bar_ts_utc(latest_ts).isoformat(),
         "is_synthetic": is_synthetic,
         "input_digest_sha256": input_digest_sha256,
         "source_latest_bar_utc": source_latest_bar_utc.isoformat(),
@@ -619,7 +1073,33 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional SQLite WAL checkpoint DB path.",
     )
-    return parser.parse_args(argv)
+    env_bars_source = os.environ.get(BARS_SOURCE_ENV, "").strip() or "offline_synthetic"
+    parser.add_argument(
+        "--bars-source",
+        choices=BARS_SOURCES,
+        default=env_bars_source,
+        help=(
+            "Bar input: offline_synthetic (default, no network) or alpaca_sip (read-only "
+            f"Alpaca SIP 1m bars; creds via fnox exec --profile paper). Env: {BARS_SOURCE_ENV}."
+        ),
+    )
+    parser.add_argument(
+        "--symbols",
+        default=os.environ.get(SYMBOLS_ENV, "").strip() or ",".join(DEFAULT_SIP_SYMBOLS),
+        help=f"Comma-separated alpaca_sip advisory universe (>= 5). Env: {SYMBOLS_ENV}.",
+    )
+    args = parser.parse_args(argv)
+    if args.bars_source not in BARS_SOURCES:
+        parser.error(
+            f"{BARS_SOURCE_ENV}={args.bars_source!r} is not one of {', '.join(BARS_SOURCES)}"
+        )
+    if args.bars_source == "alpaca_sip" and args.mode != "prospective_paper":
+        parser.error("--bars-source alpaca_sip requires --mode prospective_paper")
+    try:
+        args.symbols = normalize_symbols(args.symbols.split(","))
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -628,11 +1108,26 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError(
             "Polling loops are prohibited; invoke with --once (systemd timer drives cadence)."
         )
+    external_bars_df: pl.DataFrame | None = None
+    external_sip_bars: list[SipBar] | None = None
+    if args.bars_source == "alpaca_sip":
+        verify_risk_kernel_sha256(resolve_repo_root(args.repo_root))
+        enforce_live_execution_disabled()
+        try:
+            external_bars_df, external_sip_bars = fetch_alpaca_sip_bars(
+                args.symbols, now_utc=datetime.now(tz=UTC)
+            )
+        except (AlpacaSipBarsError, PermissionError) as exc:
+            sys.stderr.write(f"FAIL-CLOSED bars_source=alpaca_sip: {exc}\n")
+            return 2
     manifest_path = run_once(
         manifest_dir=args.manifest_dir,
         mode=args.mode,
         repo_root=args.repo_root,
         checkpoint_db_path=args.checkpoint_db,
+        external_bars_df=external_bars_df,
+        external_sip_bars=external_sip_bars,
+        bars_source=args.bars_source,
     )
     sys.stdout.write(f"Wrote {manifest_path}\n")
     return 0
