@@ -13,7 +13,7 @@ Verifies:
    `first_broker_exercise_qualified` gating for IBKR overflow.
 5. Pre-submit deterministic ownership (`noesis-pmtf-<sha256[:24]>`) & provenance persistence into
    `paper_entry_decisions` BEFORE broker submit (zero parked-fill orphans, dedup on replay).
-6. 24/5 session hygiene (`18:00-20:30 EST` exclusion gated by `TIER0_PAPER_24X5_EXEMPT_EXCLUSION`,
+6. 24/5 session hygiene (`18:00-20:30 EST` exclusion LIVE-only; PAPER 24/5, SIM deterministic,
    zero overnight shorting on Alpaca, `LIVE_EXECUTION_ENABLED=false`, immutable `risk.py` SHA-256).
 """
 
@@ -853,28 +853,20 @@ def test_24x5_session_hygiene_exclusion_flag_overnight_short_and_live_refusal(
     farm, _ = _make_farm(tmp_path)
     row = _strong_leader_row("NVDA", session="AFTER_HOURS")
 
-    # 18:00-20:30 EST exclusion: default False blocks PAPER; opt-in admits PAPER; LIVE blocked.
+    # 18:00-20:30 EST exclusion is LIVE-only: PAPER 24/5 and SIM never gated, no env coupling.
     monkeypatch.delenv("TIER0_PAPER_24X5_EXEMPT_EXCLUSION", raising=False)
     assert pf.is_in_est_exclusion_window(_EST_EXCLUSION_NOW) is True
     assert pf.is_in_est_exclusion_window(_EST_POST_EXCLUSION_NOW) is False
-    assert (
-        pf.is_session_entry_blocked_by_exclusion_window(_EST_EXCLUSION_NOW, environment="PAPER")
-        is True
-    )
+    for paper_env in ("PAPER", "SIM"):
+        assert (
+            pf.is_session_entry_blocked_by_exclusion_window(
+                _EST_EXCLUSION_NOW, environment=paper_env
+            )
+            is False
+        )
     assert (
         pf.is_session_entry_blocked_by_exclusion_window(_EST_EXCLUSION_NOW, environment="LIVE")
         is True
-    )
-    assert (
-        pf.resolve_lane_entry_plan(
-            farm.lanes,
-            symbol="NVDA",
-            side="LONG",
-            session="AFTER_HOURS",
-            market_rows={"NVDA": row},
-            now_s=_EST_EXCLUSION_NOW.timestamp(),
-        )
-        is None
     )
 
     monkeypatch.setenv("TIER0_PAPER_24X5_EXEMPT_EXCLUSION", "true")

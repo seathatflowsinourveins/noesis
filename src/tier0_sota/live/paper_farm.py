@@ -281,16 +281,14 @@ def is_session_entry_blocked_by_exclusion_window(
     environment: Literal["PAPER", "LIVE", "SIM"] = "PAPER",
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Preserve 18:00-20:30 EST exclusion; PAPER opt-in via TIER0_PAPER_24X5_EXEMPT_EXCLUSION.
+    """Scope the 18:00-20:30 EST entry exclusion strictly to LIVE.
 
-    LIVE entries are ALWAYS blocked inside 18:00-20:30 EST regardless of env flags.
-    PAPER entries default to blocked until ``TIER0_PAPER_24X5_EXEMPT_EXCLUSION=true``.
+    PAPER stays 24/5 active and SIM stays deterministic; neither reads host env vars.
     """
     if now_utc is None or not is_in_est_exclusion_window(now_utc):
         return False
-    if str(environment).strip().upper() == "LIVE":
-        return True
-    return not is_paper_24x5_exempt_exclusion_enabled(env)
+    del env  # PAPER/SIM never gated: zero host env-var coupling (owner 24/5 PAPER directive)
+    return str(environment).strip().upper() == "LIVE"
 
 
 def build_deterministic_paper_client_order_id(
