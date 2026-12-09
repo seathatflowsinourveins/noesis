@@ -542,6 +542,7 @@ def _populate_duckdb_counts(
                 if "last_reconcile_ok_utc" in cur_cols
                 else None
             )
+            idx_cu = col_map.get("last_caught_up_utc") if "last_caught_up_utc" in cur_cols else None
             idx_u = col_map.get("updated_at_utc") if "updated_at_utc" in cur_cols else None
             idx_t = col_map.get("last_tx_utc") if "last_tx_utc" in cur_cols else None
             idx_tok = col_map.get("page_token")
@@ -559,14 +560,17 @@ def _populate_duckdb_counts(
                 return dt.astimezone(UTC), cleaned
 
             # Prefer the freshest of cursor advancement (updated_at_utc, including durable
-            # mid-page Bug #7 checkpoints) and clean idle reconciliation (last_reconcile_ok_utc).
+            # mid-page Bug #7 checkpoints), clean idle reconciliation (last_reconcile_ok_utc) and
+            # a pass that reached broker head with parked faults outstanding (last_caught_up_utc,
+            # Item 665 Bug 9: a quiet caught-up lane is not a stalled cursor).
             # Only fall back to historical fill time (last_tx_utc) or page_token prefix when
-            # neither progress timestamp is recorded.
+            # no progress timestamp is recorded.
             progress_parsed = [
                 parsed
                 for raw_v in (
                     cur_row[idx_ok] if idx_ok is not None else None,
                     cur_row[idx_u] if idx_u is not None else None,
+                    cur_row[idx_cu] if idx_cu is not None else None,
                 )
                 if (parsed := _parse_cursor_ts(raw_v)) is not None
             ]
@@ -1683,6 +1687,9 @@ class PaperPerformanceAggregator:
                 int(lane_exec_counters.get("reconcile_faults") or 0),
                 1 if parked_fills_n > 0 else 0,
             )
+        raw_record_only = status.get("paper_breaker_record_only")
+        # Read the runtime value back; a paper lane with no status row is record-only by policy.
+        record_only_flag = raw_record_only if isinstance(raw_record_only, bool) else True
         cursor_lag_secs: float | None = None
         cursor_ts_raw = duck.get("activity_cursor_updated_at_utc")
         if isinstance(cursor_ts_raw, str) and cursor_ts_raw.strip():
@@ -1706,7 +1713,7 @@ class PaperPerformanceAggregator:
             "open_positions_count": int(status.get("open_positions_count") or 0),
             "drawdown_pct": dd_pct,
             "breaker_latched": breaker_latched,
-            "paper_breaker_record_only": True,
+            "paper_breaker_record_only": record_only_flag,
             "paper_entries_under_breaker_record_only_total": (
                 paper_entries_under_breaker_record_only_n
             ),
@@ -1752,6 +1759,7 @@ class PaperPerformanceAggregator:
             "stop_replaces": stop_replaces_n,
             "reconcile_faults": reconcile_faults_n,
             "reconcile_parked_fills_count": parked_fills_n,
+            "unresolved_parked_fills_count": parked_fills_n,
             "reconcile_exit_context_capped": int(status.get("reconcile_exit_context_capped") or 0),
             "reconcile_causal_filter_dropped": int(
                 status.get("reconcile_causal_filter_dropped") or 0
@@ -1903,7 +1911,9 @@ class PaperPerformanceAggregator:
             "accounts_with_equity": sum(m["equity"] is not None for m in lanes.values()),
             "max_drawdown_pct": round(max_dd, 6),
             "any_breaker_latched": any(bool(m.get("breaker_latched")) for m in lanes.values()),
-            "paper_breaker_record_only": True,
+            "paper_breaker_record_only": all(
+                m.get("paper_breaker_record_only") is not False for m in lanes.values()
+            ),
             "paper_entries_under_breaker_record_only_total": int(
                 df["paper_entries_under_breaker_record_only_total"].sum()
             ),

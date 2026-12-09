@@ -1169,6 +1169,14 @@ def ensure_parked_fills_table(conn: duckdb.DuckDBPyConnection) -> None:
         "resolved_at_utc VARCHAR, details_json VARCHAR, "
         "PRIMARY KEY (lane, execution_id))"
     )
+    # Item 665 Bug 9: auditable adjudication columns. ``resolved_at_utc IS NULL`` stays the one
+    # unresolved predicate; these record who adjudicated a parked row and why, never deleting it.
+    for col_ddl in (
+        "resolved BOOLEAN DEFAULT FALSE",
+        "resolution_reason VARCHAR",
+        "resolution_audit_ref VARCHAR",
+    ):
+        conn.execute(f"ALTER TABLE paper_parked_fills ADD COLUMN IF NOT EXISTS {col_ddl}")
 
 
 def persist_tca_record_duckdb(duckdb_path: Path, record: TcaFillRecord) -> bool:
@@ -4743,7 +4751,21 @@ def resolve_lane_entry_plan(
             return None
         trail = leverage.beta_scaled_trailing_pct
 
-    if opportunity is not None and eff_signal is not None and fb_auto_lev_ok:
+    # Item 665 Bug 9 D(ii): a PAPER lane whose K2 daily breaker tripped admits entries
+    # record-only, so the opportunity auto-leverage resolver (which denies on any tripped
+    # breaker) is skipped and the entry sizes on the base 1.0x path instead of being dropped.
+    # LIVE lanes never report the override, so a tripped LIVE breaker still returns None.
+    breaker_owner: Any = ibkr if use_ibkr and ibkr is not None else selected_lane
+    paper_record_only_trip = (
+        breaker_owner is not None
+        and getattr(breaker_owner, "is_under_paper_breaker_override", False) is True
+    )
+    if (
+        opportunity is not None
+        and eff_signal is not None
+        and fb_auto_lev_ok
+        and not paper_record_only_trip
+    ):
         raw_policy = row.get("asset_margin_policy")
         asset_pol = raw_policy if isinstance(raw_policy, conviction.AssetMarginPolicy) else None
         max_opp_risk = Decimal("0.0040") if is_tier3_capped else max(risk_pct, Decimal("0.0090"))
@@ -6870,6 +6892,7 @@ class AlpacaPaperLane:
         reconcile_clean: bool | None = None,
         last_reconcile_error: str | None = None,
         reconcile_parked_fills_count: int | None = None,
+        reconcile_cycle: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         eq_val = float(equity if equity is not None else self.start_equity)
         prior = (
@@ -6943,6 +6966,20 @@ class AlpacaPaperLane:
         }
         if eff_last_err is not None:
             payload["last_reconcile_error"] = eff_last_err
+        # Item 665 Bug 9: the ``reconcile_*`` counters above are max-latched across one-shot
+        # observer processes, so they read as "ever happened". These fields state this cycle.
+        payload["unresolved_parked_fills_count"] = eff_parked_count
+        if reconcile_cycle is not None:
+            payload["reconcile_cycle_over_budget_deferred"] = bool(
+                reconcile_cycle.get("zero_progress_deferral")
+            )
+            payload["reconcile_cycle_deferred_by_deadline"] = bool(
+                reconcile_cycle.get("reconcile_deferred_by_deadline")
+            )
+            payload["reconcile_cycle_backlog_remaining"] = bool(
+                reconcile_cycle.get("backlog_remaining")
+            )
+            payload["reconcile_caught_up"] = bool(reconcile_cycle.get("reconcile_caught_up"))
         effective_clean = False if eff_parked_count > 0 else reconcile_clean
         if effective_clean is True:
             payload["reconcile_faults"] = 0

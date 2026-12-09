@@ -742,12 +742,32 @@ def midpoint_asof(
     return None
 
 
-def refresh_markouts(lane: AlpacaPaperLane, data: Any) -> None:
+_DEFAULT_MARKOUT_MAX_FILLS_PER_LANE = 16
+
+
+def refresh_markouts(
+    lane: AlpacaPaperLane,
+    data: Any,
+    *,
+    max_fills: int | None = _DEFAULT_MARKOUT_MAX_FILLS_PER_LANE,
+) -> None:
+    """Fill 60s markouts newest-first, at most ``max_fills`` quote lookups per call.
+
+    Newest-first keeps fresh attributed fills current while an old NULL-markout backlog drains a
+    bounded slice per cycle instead of blowing the observer's per-lane deadline.
+    """
+    limit_sql = ""
+    params: list[Any] = []
+    if max_fills is not None:
+        limit_sql = " LIMIT ?"
+        params.append(max(0, int(max_fills)))
     with open_bounded_duckdb(lane.duckdb_path) as conn:
         pending = conn.execute(
             "SELECT execution_id,symbol,side,fill_price,CAST(ts_utc AS TIMESTAMPTZ) "
             "FROM paper_tca_fills WHERE execution_id IS NOT NULL AND markout_60s_bps IS NULL "
-            "AND CAST(ts_utc AS TIMESTAMPTZ) <= now()-INTERVAL '60 seconds'"
+            "AND CAST(ts_utc AS TIMESTAMPTZ) <= now()-INTERVAL '60 seconds' "
+            "ORDER BY CAST(ts_utc AS TIMESTAMPTZ) DESC" + limit_sql,
+            params,
         ).fetchall()
     updates: list[tuple[Decimal, str, str]] = []
     try:
@@ -764,6 +784,40 @@ def refresh_markouts(lane: AlpacaPaperLane, data: Any) -> None:
                     "WHERE account=? AND execution_id=?",
                     updates,
                 )
+
+
+def _refresh_markouts_best_effort(
+    lane: AlpacaPaperLane,
+    data: Any,
+    lane_deadline: float | None,
+    prior_observer_failures: Any,
+) -> None:
+    """Refresh markouts under the lane deadline; a transient markout fault never fails reconcile.
+
+    Markouts are TCA enrichment, not fill attribution: a deferrable timeout/transport fault is
+    counted in ``markout_refresh_deferrals`` and the bounded partial progress already written is
+    kept. Auth (401/403) and any non-deferrable error still raise and fail closed.
+    """
+    try:
+        with _clamp_observer_deadlines(lane_deadline, lane.trading_client, data):
+            refresh_markouts(lane, data)
+    except (APIError, ObserverRequestException) as exc:
+        if not _is_deferrable_reconcile_error(exc):
+            raise
+        _clear_handled_observer_failure(
+            lane.trading_client,
+            data,
+            prior_failures=prior_observer_failures,
+            exc=exc,
+        )
+        lane.counters["markout_refresh_deferrals"] = (
+            lane.counters.get("markout_refresh_deferrals", 0) + 1
+        )
+        LOG.warning(
+            "Lane %s markout refresh deferred (%s); reconcile outcome unchanged",
+            lane.account,
+            exc,
+        )
 
 
 def _is_synthetic_exit_cid(order_cid: str | None, base_id: str) -> bool:
@@ -909,8 +963,12 @@ def last_reconcile_outcome(lane: AlpacaPaperLane) -> dict[str, Any] | None:
     return dict(entry[1])
 
 
-def _was_last_reconcile_deferred(lane: AlpacaPaperLane) -> bool:
-    """Return True when the latest ``reconcile_fills`` call deferred or left backlog."""
+def _reconcile_blocks_markout_refresh(lane: AlpacaPaperLane) -> bool:
+    """Return True only when the latest reconcile deferred or left backlog this cycle.
+
+    Unresolved historical parked fills keep ``reconcile_status=FAILING`` but must never starve
+    markout refresh of fresh, already-attributed fills (Item 665 Bug 9).
+    """
     outcome = last_reconcile_outcome(lane)
     if outcome is None:
         return False
@@ -918,7 +976,6 @@ def _was_last_reconcile_deferred(lane: AlpacaPaperLane) -> bool:
         outcome.get("deferred")
         or outcome.get("zero_progress_deferral")
         or outcome.get("backlog_remaining")
-        or outcome.get("reconcile_clean") is False
     )
 
 
@@ -1582,6 +1639,137 @@ def _count_unresolved_parked_fills(conn: Any, lane_account: str) -> int:
     return int(rows[0][0]) if rows else 0
 
 
+def _parse_resolution_cutoff(before_utc: datetime | str | None) -> datetime | None:
+    """Parse ``--before-utc`` into an aware UTC datetime; naive or garbled input fails closed."""
+    if before_utc is None:
+        return None
+    if isinstance(before_utc, datetime):
+        cutoff = before_utc
+    else:
+        raw = str(before_utc).strip()
+        if not raw:
+            raise ValueError("before_utc must be a non-empty ISO-8601 UTC timestamp")
+        cutoff = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if cutoff.tzinfo is None:
+        raise ValueError("before_utc must be timezone-aware (UTC)")
+    return cutoff.astimezone(UTC)
+
+
+def resolve_parked_fills(
+    duckdb_path: Path,
+    *,
+    lane_account: str,
+    reason: str,
+    audit_ref: str,
+    before_utc: datetime | str | None = None,
+    activity_ids: Sequence[str] | None = None,
+    now_utc: datetime | None = None,
+) -> list[str]:
+    """Mark adjudicated ``paper_parked_fills`` rows resolved, auditably and transactionally.
+
+    Fail-closed: ``reason`` and ``audit_ref`` are required, and at least one explicit selector
+    (``before_utc`` on the broker ``tx_time``, or ``activity_ids``) must narrow the set so a bare
+    call can never sweep faults parked after the audit. Rows are only UPDATEd (never inserted or
+    deleted): ``resolved=TRUE``, ``resolved_at_utc``, ``resolution_reason`` and
+    ``resolution_audit_ref`` are stamped on still-unresolved rows. Named ``activity_ids`` that are
+    missing or already resolved abort the whole call with nothing written. Returns the sorted
+    execution ids that were resolved.
+    """
+    reason_s = str(reason or "").strip()
+    audit_s = str(audit_ref or "").strip()
+    lane_s = str(lane_account or "").strip().upper()
+    if not reason_s:
+        raise ValueError("resolve_parked_fills requires a non-empty reason")
+    if not audit_s:
+        raise ValueError("resolve_parked_fills requires a non-empty audit_ref")
+    if not lane_s:
+        raise ValueError("resolve_parked_fills requires a lane account")
+    cutoff = _parse_resolution_cutoff(before_utc)
+    ids: list[str] | None = None
+    if activity_ids is not None:
+        ids = sorted({str(a).strip() for a in activity_ids if str(a).strip()})
+        if not ids:
+            raise ValueError("activity_ids was given but holds no non-empty execution id")
+    if cutoff is None and ids is None:
+        raise ValueError("resolve_parked_fills requires before_utc and/or activity_ids")
+    stamp = (now_utc or datetime.now(UTC)).astimezone(UTC).isoformat()
+    if not Path(duckdb_path).is_file():
+        raise FileNotFoundError(f"Lane DuckDB not found: {duckdb_path}")
+    with open_bounded_duckdb(Path(duckdb_path)) as conn:
+        ensure_parked_fills_table(conn)
+        conn.begin()
+        try:
+            cutoff_iso = cutoff.isoformat() if cutoff is not None else None
+            matched = sorted(
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT execution_id FROM paper_parked_fills "
+                    "WHERE lane = ? AND resolved_at_utc IS NULL "
+                    "AND (CAST(? AS VARCHAR) IS NULL OR ("
+                    "TRY_CAST(tx_time AS TIMESTAMPTZ) IS NOT NULL "
+                    "AND TRY_CAST(tx_time AS TIMESTAMPTZ) < CAST(? AS TIMESTAMPTZ))) "
+                    "AND (CAST(? AS VARCHAR[]) IS NULL "
+                    "OR list_contains(CAST(? AS VARCHAR[]), execution_id))",
+                    [lane_s, cutoff_iso, cutoff_iso, ids, ids],
+                ).fetchall()
+            )
+            if ids is not None:
+                missing = sorted(set(ids) - set(matched))
+                if missing:
+                    raise ValueError(
+                        "activity_ids not found as unresolved parked fills for "
+                        f"{lane_s} (or outside before_utc): {missing}"
+                    )
+            if matched:
+                conn.execute(
+                    "UPDATE paper_parked_fills SET resolved = TRUE, resolved_at_utc = ?, "
+                    "resolution_reason = ?, resolution_audit_ref = ? "
+                    "WHERE lane = ? AND resolved_at_utc IS NULL "
+                    "AND list_contains(CAST(? AS VARCHAR[]), execution_id)",
+                    [stamp, reason_s, audit_s, lane_s, matched],
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    LOG.warning(
+        "Resolved %d parked fill(s) on %s (audit_ref=%s, before_utc=%s, activity_ids=%s)",
+        len(matched),
+        lane_s,
+        audit_s,
+        cutoff.isoformat() if cutoff is not None else None,
+        len(ids) if ids is not None else None,
+    )
+    return matched
+
+
+def _stamp_activity_cursor_caught_up(
+    conn: Any,
+    account: str,
+    existing_token: str | None,
+    now_iso: str,
+) -> None:
+    """Stamp ``last_caught_up_utc`` when a pass reached broker head, even with parked faults.
+
+    Liveness only: it never claims a clean reconcile (``last_reconcile_ok_utc`` stays gated on
+    zero unresolved parked fills), so a quiet caught-up lane stops reading as a stalled cursor.
+    """
+    if existing_token is not None:
+        conn.execute(
+            "UPDATE paper_activity_cursor SET last_caught_up_utc=? WHERE account=?",
+            [now_iso, account],
+        )
+    else:
+        conn.execute(
+            "INSERT INTO paper_activity_cursor "
+            "(account, page_token, updated_at_utc, last_tx_utc, last_reconcile_ok_utc, "
+            "last_caught_up_utc) VALUES (?, '', NULL, NULL, NULL, ?) "
+            "ON CONFLICT(account) DO UPDATE SET "
+            "last_caught_up_utc = EXCLUDED.last_caught_up_utc",
+            [account, now_iso],
+        )
+
+
 def _commit_reconcile_checkpoint(
     duckdb_path: Path,
     *,
@@ -1692,6 +1880,7 @@ def reconcile_fills(
                     "reconcile_exit_context_capped": 0,
                     "reconcile_replaces_chain_limited": 0,
                     "reconcile_causal_filter_dropped": 0,
+                    "reconcile_caught_up": True,
                     "error": (
                         f"unresolved_parked_fills={unresolved_parked_initial}"
                         if unresolved_parked_initial > 0
@@ -1755,15 +1944,18 @@ def reconcile_fills(
             "ALTER TABLE paper_activity_cursor "
             "ADD COLUMN IF NOT EXISTS last_reconcile_ok_utc VARCHAR"
         )
+        conn.execute(
+            "ALTER TABLE paper_activity_cursor ADD COLUMN IF NOT EXISTS last_caught_up_utc VARCHAR"
+        )
         cursor_rows = conn.execute(
             "SELECT page_token FROM paper_activity_cursor WHERE account=?", [lane.account]
         ).fetchall()
         existing_token: str | None = str(cursor_rows[0][0]) if cursor_rows else None
         if not decisions:
+            now_nd = datetime.now(UTC).isoformat()
+            _stamp_activity_cursor_caught_up(conn, lane.account, existing_token, now_nd)
             if unresolved_parked_initial == 0:
-                _touch_activity_cursor_ok(
-                    conn, lane.account, existing_token, datetime.now(UTC).isoformat()
-                )
+                _touch_activity_cursor_ok(conn, lane.account, existing_token, now_nd)
             else:
                 lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
             lane.counters["reconcile_parked_fills_count"] = unresolved_parked_initial
@@ -1778,6 +1970,7 @@ def reconcile_fills(
                     "reconcile_exit_context_capped": 0,
                     "reconcile_replaces_chain_limited": 0,
                     "reconcile_causal_filter_dropped": 0,
+                    "reconcile_caught_up": True,
                     "error": (
                         f"unresolved_parked_fills={unresolved_parked_initial}"
                         if unresolved_parked_initial > 0
@@ -1870,6 +2063,7 @@ def reconcile_fills(
     backlog_remaining = False
     zero_progress_deferral = False
     deferred_by_deadline = False
+    caught_up = False
     deferral_reason: str | None = None
     cycle_capped = 0
     cycle_replaces_limited = 0
@@ -1923,12 +2117,13 @@ def reconcile_fills(
                 break
             raise
         if not activities:
+            caught_up = True
             with open_bounded_duckdb(lane.duckdb_path) as conn:
                 unresolved_parked = _count_unresolved_parked_fills(conn, lane.account)
+                now_empty = datetime.now(UTC).isoformat()
+                _stamp_activity_cursor_caught_up(conn, lane.account, existing_token, now_empty)
                 if unresolved_parked == 0 and cycle_capped == 0 and cycle_replaces_limited == 0:
-                    _touch_activity_cursor_ok(
-                        conn, lane.account, existing_token, datetime.now(UTC).isoformat()
-                    )
+                    _touch_activity_cursor_ok(conn, lane.account, existing_token, now_empty)
             break
         page_start_token: str | None = params.get("page_token")
         committed_token: str | None = existing_token
@@ -2251,6 +2446,11 @@ def reconcile_fills(
             backlog_remaining = True
             break
         if len(activities) < 100:
+            caught_up = True
+            with open_bounded_duckdb(lane.duckdb_path) as conn:
+                _stamp_activity_cursor_caught_up(
+                    conn, lane.account, existing_token, datetime.now(UTC).isoformat()
+                )
             break
     with open_bounded_duckdb(lane.duckdb_path) as conn:
         unresolved_parked = _count_unresolved_parked_fills(conn, lane.account)
@@ -2283,6 +2483,7 @@ def reconcile_fills(
                 "reconcile_exit_context_cache_hits": exit_ctx_cache_hits,
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
+                "reconcile_caught_up": caught_up,
                 "error": deferral_reason,
             },
         )
@@ -2304,6 +2505,7 @@ def reconcile_fills(
                 "reconcile_exit_context_cache_hits": exit_ctx_cache_hits,
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
+                "reconcile_caught_up": caught_up,
                 "error": parked_err,
             },
         )
@@ -2320,6 +2522,7 @@ def reconcile_fills(
                 "reconcile_exit_context_cache_hits": exit_ctx_cache_hits,
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
+                "reconcile_caught_up": caught_up,
                 "error": None,
             },
         )
@@ -2336,6 +2539,7 @@ def reconcile_fills(
                 "reconcile_exit_context_cache_hits": exit_ctx_cache_hits,
                 "reconcile_replaces_chain_limited": 0,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
+                "reconcile_caught_up": caught_up,
                 "error": None,
             },
         )
@@ -2532,11 +2736,12 @@ def _try_refresh_accounts_from_execution_manifests(
                         )[:240]
                     elif reconcile_outcome.get("backlog_remaining"):
                         lane_reconcile_clean = None
-                if not _was_last_reconcile_deferred(lane) and (
+                if not _reconcile_blocks_markout_refresh(lane) and (
                     lane_deadline is None or time.monotonic() < lane_deadline
                 ):
-                    with _clamp_observer_deadlines(lane_deadline, lane.trading_client, shared_data):
-                        refresh_markouts(lane, shared_data)
+                    _refresh_markouts_best_effort(
+                        lane, shared_data, lane_deadline, prior_observer_failures
+                    )
             except (APIError, ObserverRequestException, ValueError) as exc:
                 if not _is_deferrable_reconcile_error(exc):
                     raise
@@ -2563,6 +2768,7 @@ def _try_refresh_accounts_from_execution_manifests(
                 reconcile_clean=lane_reconcile_clean,
                 last_reconcile_error=lane_reconcile_err,
                 reconcile_parked_fills_count=lane_parked_count,
+                reconcile_cycle=last_reconcile_outcome(lane),
             )
             export_ui_snapshot(lane)
     farm.symbol_lock.reconcile(owners)
@@ -2730,11 +2936,12 @@ def refresh_accounts(
                     from tier0_sota.live.execution import refresh_paper_tca_calibration_manifest
 
                     refresh_paper_tca_calibration_manifest(lane.manifest_dir)
-                if not _was_last_reconcile_deferred(lane) and (
+                if not _reconcile_blocks_markout_refresh(lane) and (
                     lane_deadline is None or time.monotonic() < lane_deadline
                 ):
-                    with _clamp_observer_deadlines(lane_deadline, lane.trading_client, shared_data):
-                        refresh_markouts(lane, shared_data)
+                    _refresh_markouts_best_effort(
+                        lane, shared_data, lane_deadline, prior_observer_failures
+                    )
             except (APIError, ObserverRequestException, ValueError) as exc:
                 if not _is_deferrable_reconcile_error(exc):
                     raise
@@ -2763,6 +2970,7 @@ def refresh_accounts(
                 reconcile_clean=lane_reconcile_clean,
                 last_reconcile_error=lane_reconcile_err,
                 reconcile_parked_fills_count=lane_parked_count,
+                reconcile_cycle=last_reconcile_outcome(lane),
             )
             export_ui_snapshot(lane)
     farm.symbol_lock.reconcile(owners)
@@ -4129,7 +4337,49 @@ def main() -> None:
         action="store_true",
         help="Audit Tier-3 (Stage 5) Key A per-leg merit and Key B opt-in status; places nothing",
     )
+    mode.add_argument(
+        "--resolve-parked-fills",
+        metavar="LANE",
+        help=(
+            "Item 665 Bug 9: mark adjudicated paper_parked_fills rows of one paper LANE "
+            "resolved (UPDATE-only; requires --reason, --audit-ref and --before-utc and/or "
+            "--activity-id); places nothing"
+        ),
+    )
+    p.add_argument("--duckdb-path", type=Path, default=None)
+    p.add_argument("--reason", default=None)
+    p.add_argument("--audit-ref", default=None)
+    p.add_argument("--before-utc", default=None)
+    p.add_argument("--activity-id", action="append", default=None)
     args = p.parse_args()
+    if args.resolve_parked_fills:
+        lane_acct = str(args.resolve_parked_fills).strip().upper()
+        if lane_acct not in ALPACA_LANE_PROFILES:
+            allowed = ", ".join(sorted(ALPACA_LANE_PROFILES))
+            raise PermissionError(
+                f"Refused non-paper or unknown lane {args.resolve_parked_fills!r}; "
+                f"allowed paper lanes: {allowed}"
+            )
+        if args.duckdb_path is None:
+            raise ValueError("--resolve-parked-fills requires --duckdb-path")
+        resolved_ids = resolve_parked_fills(
+            args.duckdb_path,
+            lane_account=lane_acct,
+            reason=args.reason or "",
+            audit_ref=args.audit_ref or "",
+            before_utc=args.before_utc,
+            activity_ids=args.activity_id,
+        )
+        print(
+            json.dumps(
+                {
+                    "lane": lane_acct,
+                    "resolved_count": len(resolved_ids),
+                    "resolved_execution_ids": resolved_ids,
+                }
+            )
+        )
+        return
     if (
         args.supervise_live
         or args.live_self_check

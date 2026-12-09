@@ -1576,6 +1576,7 @@
     "tests/test_h124_h126_study.py",
     "tests/test_ibkr_paper_native_submitter.py",
     "tests/test_item501_observer_bounded_timeout.py",
+    "tests/test_item665_bug9_reconcile_resolver.py",
     "tests/test_item665_pr4_live_paper_telemetry_audit_pr6.py",
     "tests/test_item667_fit_boundary_and_scanner_truth.py",
     "tests/test_item717_wsl_24x5_daemon_ranker_grader.py",
