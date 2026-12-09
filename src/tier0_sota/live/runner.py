@@ -46,6 +46,7 @@ from tier0_sota.live.paper_farm import (
     IbkrPaperAdapter,
     PaperFarmCoordinator,
     _atomic_write_json,
+    _order_group_key,
     _scan_forbidden_live_ports,
     build_live_venue_coordinator,
     compute_symbol_min_trailing_pct,
@@ -1409,6 +1410,7 @@ def exit_context(
     lookup_budget: list[int] | None = None,
     causal_dropped_out: list[int] | None = None,
     mutate_counters: bool = True,
+    group_owners: Mapping[str, str] | None = None,
     return_deferred_sentinel: Literal[False] = False,
     return_parent_404_sentinel: Literal[False] = False,
 ) -> tuple | None: ...
@@ -1430,6 +1432,7 @@ def exit_context(
     lookup_budget: list[int] | None = None,
     causal_dropped_out: list[int] | None = None,
     mutate_counters: bool = True,
+    group_owners: Mapping[str, str] | None = None,
     return_deferred_sentinel: Literal[True],
     return_parent_404_sentinel: bool = False,
 ) -> (
@@ -1459,6 +1462,7 @@ def exit_context(
     lookup_budget: list[int] | None = None,
     causal_dropped_out: list[int] | None = None,
     mutate_counters: bool = True,
+    group_owners: Mapping[str, str] | None = None,
     return_deferred_sentinel: bool = False,
     return_parent_404_sentinel: bool = False,
 ) -> (
@@ -1487,6 +1491,19 @@ def exit_context(
     ``mutate_counters=False`` (the adjudicator's dry run) leaves ``lane.counters`` untouched; the
     owned-exit benchmark read always opens DuckDB read-only.
 
+    ``group_owners`` (``_load_decision_group_owners``: broker order group id -> decision client
+    order id) attributes a native stop leg at no broker lookup: the entry of an OTO order, every
+    replacement of it and every stop leg (resized or renamed ones too) carry one ``group_id``. A
+    fill is owned through it only when its order's group is in the map, the decision is on the
+    order's symbol, the sides oppose (a LONG decision with a sell, a SHORT decision with a buy),
+    the order's ``group_role`` is ``stop_loss`` and the decision was not made later than the
+    order's own reference time plus the causal skew the candidate walk allows. Anything else
+    falls through to the walk below unchanged: a miss in the map never means "not ours".
+
+    Both the group shortcut and the drop of same-side candidates before any lookup (a decision
+    whose entry side equals the fill order's side can never be the entry that fill exits) apply
+    on a PAPER lane only; on a LIVE lane every candidate is looked up as before.
+
     Alpaca gives a replaced order a random UUID ``client_order_id``, so ownership is also proven
     through ``replaces`` ancestry: a fill whose chain reaches an entry decision with the same
     symbol and entry side is that entry's repeg (returned as ``_OwnedEntryRepegContext``), and an
@@ -1508,6 +1525,9 @@ def exit_context(
     ``id:<id>``, so one run never re-fetches the same order.
     """
     broker = lane.trading_client
+    # Fail closed: the group shortcut and the pre-lookup side filter need a lane that positively
+    # says PAPER; a LIVE lane (real money) keeps the behaviour it had.
+    paper_lane = getattr(lane, "environment", None) == "PAPER"
     order_replaced_by = _order_ref_value(getattr(order, "replaced_by", None))
     parents = [cid for cid, ctx in decisions.items() if ctx[0] == order.symbol]
     if not parents:
@@ -1565,6 +1585,23 @@ def exit_context(
         return None
 
     order_side = _side_value(order)
+
+    def _causal_cutoff(ref_ts: datetime | None) -> datetime | None:
+        """The latest decision time an order with reference time ``ref_ts`` can exit."""
+        if ref_ts is None:
+            return None
+        return ref_ts + timedelta(seconds=_EXIT_CONTEXT_CAUSAL_SKEW_SECS)
+
+    def _decided_after(cid: Any, cutoff: datetime | None) -> bool:
+        """The causal clock guard: whether decision ``cid`` was decided later than ``cutoff``.
+
+        ``False`` without a cutoff or for a decision tuple that carries no decision time.
+        """
+        ctx = decisions[cid]
+        if cutoff is None or len(ctx) < 9:
+            return False
+        decided_dt = _normalize_utc_dt(ctx[-1])
+        return decided_dt is not None and decided_dt > cutoff
 
     def _fetch_replaced_ancestor(ref: str) -> Any:
         """Return the ``replaces`` ancestor, ``None`` on a (memoized) 404, or the deferred mark."""
@@ -1724,6 +1761,37 @@ def exit_context(
             return owner
         return _HARNESS_STOP_UNMATCHED
 
+    if paper_lane and group_owners:
+        # Before the harness-name branch: a resized leg can be named ``stop-<uuid>-<8hex>``, and
+        # that branch may answer with a purged ancestor of the named parent first. No broker
+        # call and no write happen here.
+        group_cid = group_owners.get(_order_group_key(order))
+        group_role = getattr(order, "group_role", None)
+        if (
+            group_cid is not None
+            and group_cid in decisions
+            and decisions[group_cid][0] == order.symbol
+            and (_decision_entry_side(group_cid), order_side) in {("buy", "sell"), ("sell", "buy")}
+            and getattr(group_role, "value", group_role) == "stop_loss"
+            # The candidate walk's causal clock guard, with the same skew: a decision made
+            # later than this order's own reference time cannot be the entry it exits. No
+            # lookup is spent here, so the time is the one the fill's own order states (the
+            # walk reads a replaced order's root for it; for an order that replaces none the
+            # two cutoffs are identical).
+            and not _decided_after(
+                group_cid, _causal_cutoff(_resolve_order_ref_ts(order, fallback_ts=order_ref_ts))
+            )
+        ):
+            # A native stop leg, benchmarked as the candidate walk benchmarks a listed leg: on
+            # its own ``stop_price`` at its fill time (never the synthetic ``active_stop``).
+            return _build_exit_context_tuple(
+                lane=lane,
+                order=order,
+                cid=group_cid,
+                data=data,
+                synthetic=False,
+            )
+
     order_cid = getattr(order, "client_order_id", None)
     harness_direct = _resolve_harness_stop_cid(order_cid)
     if harness_direct is not _HARNESS_STOP_UNMATCHED:
@@ -1804,21 +1872,20 @@ def exit_context(
             )
 
     ref_ts = _resolve_order_ref_ts(order, ancestor=ancestor, fallback_ts=order_ref_ts)
-    causal_cutoff = (
-        ref_ts + timedelta(seconds=_EXIT_CONTEXT_CAUSAL_SKEW_SECS) if ref_ts is not None else None
-    )
+    causal_cutoff = _causal_cutoff(ref_ts)
     candidate_parents: list[str] = []
     causal_dropped = 0
     for cid in ordered_parents:
         if str(cid).startswith("adopted-"):
             continue
-        if causal_cutoff is not None:
-            ctx = decisions[cid]
-            if len(ctx) >= 9:
-                decided_dt = _normalize_utc_dt(ctx[-1])
-                if decided_dt is not None and decided_dt > causal_cutoff:
-                    causal_dropped += 1
-                    continue
+        if _decided_after(cid, causal_cutoff):
+            causal_dropped += 1
+            continue
+        if paper_lane and len(decisions[cid]) > 1 and _decision_entry_side(cid) == order_side:
+            # The entry of this decision trades the fill's own side (LONG buys, SHORT sells), so
+            # its order can never be the parent this fill exits: no lookup is spent on it. A
+            # decision tuple without a side element stays a candidate.
+            continue
         candidate_parents.append(cid)
     if causal_dropped > 0:
         if mutate_counters:
@@ -2359,6 +2426,7 @@ def _adjudicate_one_parked_fill(
     deadline_mono: float,
     parent_cache: dict[str, Any],
     dry_run: bool,
+    group_owners: Mapping[str, str] | None = None,
 ) -> tuple[str, str | None]:
     """Adjudicate one parked fill against the broker; returns ``(outcome, detail)``.
 
@@ -2414,6 +2482,7 @@ def _adjudicate_one_parked_fill(
                 deadline_mono=deadline_mono,
                 lookup_budget=lookup_budget,
                 mutate_counters=not dry_run,
+                group_owners=group_owners,
                 return_deferred_sentinel=True,
                 return_parent_404_sentinel=True,
             )
@@ -2496,6 +2565,7 @@ def _adjudicate_parked_fills_locked(
         if not dry_run:
             ensure_parked_fills_table(conn)
         decisions, override_by_cid = _load_adjudication_decisions(conn)
+        group_owners = _load_decision_group_owners(conn, decisions)
         recorded_exec, legacy_orders = _load_recorded_tca_keys(conn, lane.account)
         tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
         has_parked = "paper_parked_fills" in tables
@@ -2559,6 +2629,7 @@ def _adjudicate_parked_fills_locked(
                     deadline_mono=deadline_mono,
                     parent_cache=parent_cache,
                     dry_run=dry_run,
+                    group_owners=group_owners,
                 )
                 if outcome == "owned_recorded":
                     recorded_exec.add(eid)
@@ -3205,6 +3276,39 @@ def _load_reconcile_decisions(
     return decisions, override_by_cid
 
 
+def _load_decision_group_owners(
+    conn: Any, decisions: Mapping[str, tuple[Any, ...]]
+) -> dict[str, str]:
+    """Map each entry decision's broker order group id to its client order id.
+
+    Read-only and DDL-free. A ledger without a ``paper_entry_decisions`` table (a fresh or
+    empty file) and one without the ``oto_group_id`` column (created before it existed) both
+    yield ``{}`` without raising, and behave as before. A group id is kept only when exactly one
+    decision row carries it and that decision is in ``decisions`` (so not a rejected entry) and
+    is not an ``adopted-`` one. Everything left out is a miss, and a miss only means the normal
+    walk attributes the fill.
+    """
+    tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
+    if "paper_entry_decisions" not in tables:
+        return {}
+    cols = {str(c).lower() for c in conn.table("paper_entry_decisions").columns}
+    if "oto_group_id" not in cols:
+        return {}
+    cids_by_group: dict[str, list[str]] = {}
+    for raw_group, cid in conn.execute(
+        "SELECT oto_group_id, client_order_id FROM paper_entry_decisions "
+        "WHERE oto_group_id IS NOT NULL"
+    ).fetchall():
+        key = str(raw_group or "").strip().lower()
+        if key:
+            cids_by_group.setdefault(key, []).append(str(cid))
+    return {
+        key: cids[0]
+        for key, cids in cids_by_group.items()
+        if len(cids) == 1 and cids[0] in decisions and not cids[0].startswith("adopted-")
+    }
+
+
 def _owned_broker_fill_record_kwargs(
     fill: Mapping[str, Any],
     order: Any,
@@ -3362,6 +3466,7 @@ def reconcile_fills(
             )
             return 0
         decisions, override_by_cid = _load_reconcile_decisions(conn)
+        group_owners = _load_decision_group_owners(conn, decisions)
         conn.execute(
             "CREATE TABLE IF NOT EXISTS paper_activity_cursor "
             "(account VARCHAR PRIMARY KEY, page_token VARCHAR NOT NULL, "
@@ -3661,6 +3766,7 @@ def reconcile_fills(
                             deadline_mono=deadline_mono,
                             lookup_budget=lookup_budget,
                             causal_dropped_out=cycle_causal_dropped,
+                            group_owners=group_owners,
                             return_deferred_sentinel=True,
                             return_parent_404_sentinel=True,
                         )

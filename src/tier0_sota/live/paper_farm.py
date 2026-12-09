@@ -1515,7 +1515,20 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ADD COLUMN IF NOT EXISTS compounding_feedback_status VARCHAR",
     "ALTER TABLE paper_entry_decisions "
     "ADD COLUMN IF NOT EXISTS compounding_feedback_observational_would_block BOOLEAN DEFAULT false",
+    # The broker's order group id of an OTO entry (``_order_group_key``): the entry, each of its
+    # replacements and every stop leg carry the same id, so a stop-leg fill finds its decision
+    # without a broker lookup. NULL when the submit response did not state one.
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS oto_group_id VARCHAR",
 )
+
+
+def _order_group_key(obj: Any) -> str:
+    """The broker's order group id of ``obj`` as a comparable key (``""`` when it has none).
+
+    ``Order.group_id`` is a ``UUID`` in alpaca-py and a string in some fakes; the write
+    (``broker_submit``) and the read (``runner``) both go through this one normal form.
+    """
+    return str(getattr(obj, "group_id", None) or "").strip().lower()
 
 
 def _ensure_entry_decisions_table(conn: duckdb.DuckDBPyConnection) -> None:
@@ -6596,7 +6609,7 @@ class AlpacaPaperLane:
         )
         try:
             self.broker_mutation_attempts += 1
-            return self.trading_client.submit_order(request)
+            order = self.trading_client.submit_order(request)
         except APIError as exc:
             if journaled_entry and intent in _ENTRY_INTENTS and (code := _entry_refusal_http(exc)):
                 # All entry paths (scanner, reverse, TV and batch) journal before sending.
@@ -6627,6 +6640,63 @@ class AlpacaPaperLane:
                         code,
                     )
             raise
+        self._remember_entry_group_id(
+            request, order, intent=intent, journaled_entry=journaled_entry
+        )
+        return order
+
+    def _remember_entry_group_id(
+        self, request: Any, order: Any, *, intent: Any, journaled_entry: bool
+    ) -> None:
+        """Store the broker's order group id of a journaled PAPER entry on its decision row.
+
+        Bookkeeping after the order is at the broker, so it never raises and never retries: any
+        failure is logged and counted (``oto_group_id_write_failures``) and the caller still gets
+        its order. ``oto_group_id_missing_on_submit`` means one thing: an id that would have been
+        stored was missing, that is, a journaled OTO entry on a PAPER lane whose submit response
+        states no group id. Its decision keeps a NULL and its stop-leg fills are attributed by
+        the candidate walk, as before. Any other submit, and a LIVE lane, counts and writes
+        nothing here.
+        """
+        try:
+            if (
+                self.environment != "PAPER"
+                or not journaled_entry
+                or not (isinstance(intent, str) and intent in _ENTRY_INTENTS)
+            ):
+                return
+            key = _order_group_key(order)
+            if not key:
+                order_class = getattr(request, "order_class", None)
+                if str(getattr(order_class, "value", order_class) or "").lower() == "oto":
+                    self.counters["oto_group_id_missing_on_submit"] = (
+                        self.counters.get("oto_group_id_missing_on_submit", 0) + 1
+                    )
+                return
+            sql = (
+                "UPDATE paper_entry_decisions SET oto_group_id=? "
+                "WHERE client_order_id=? AND symbol=? AND oto_group_id IS NULL"
+            )
+            params = [key, request.client_order_id, request.symbol]
+            if self._batch_conn is not None:
+                # The burst's own connection: use it, never close it.
+                self._batch_conn.execute(sql, params)
+            else:
+                # One attempt: the order is already sent, so this must not wait on a lock.
+                with open_bounded_duckdb(self.duckdb_path, lock_attempts=1) as db:
+                    db.execute(sql, params)
+        except Exception:
+            self.counters["oto_group_id_write_failures"] = (
+                self.counters.get("oto_group_id_write_failures", 0) + 1
+            )
+            logging.getLogger(__name__).warning(
+                "Lane %s could not store the order group id of entry %s (%s); its stop-leg "
+                "fills fall back to the candidate walk",
+                self.account,
+                getattr(request, "client_order_id", None),
+                getattr(request, "symbol", None),
+                exc_info=True,
+            )
 
     def broker_replace(
         self, order_id: Any, request: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE"
@@ -8184,6 +8254,14 @@ class AlpacaPaperLane:
             int(self.counters.get("markout_refresh_deferrals", 0)),
             int(prior.get("markout_refresh_deferrals") or 0),
         )
+        if is_paper:
+            # Always stated on a paper lane, also at zero: after the first OTO entries they tell
+            # whether the broker's submit response carries the order group id and whether it
+            # reached the ledger.
+            for group_counter in ("oto_group_id_missing_on_submit", "oto_group_id_write_failures"):
+                payload[group_counter] = max(
+                    int(self.counters.get(group_counter, 0)), int(prior.get(group_counter) or 0)
+                )
         # Item 665 Bug 9 P1-3: parked fills adjudicated without a TCA row stay visible. Read on
         # the observer path only, which owns no long-lived lane connection; the performance
         # aggregator reads the same counts straight from DuckDB for Prometheus/OTel.
