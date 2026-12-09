@@ -1244,6 +1244,17 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS reverse_queue_state VARCHAR",
     "ALTER TABLE paper_entry_decisions "
     "ADD COLUMN IF NOT EXISTS taken_under_paper_breaker_override BOOLEAN DEFAULT false",
+    # Item 736 spec §3.1: attribution of an ADVERSE_BELOW_ENTRY_CUT (NULL when none fired).
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS adverse_cut_mode VARCHAR",
+    "ALTER TABLE paper_entry_decisions "
+    "ADD COLUMN IF NOT EXISTS adverse_cut_tolerance_bps DECIMAL(18,6)",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS adverse_cut_entry_px DECIMAL(18,6)",
+    "ALTER TABLE paper_entry_decisions "
+    "ADD COLUMN IF NOT EXISTS adverse_cut_trigger_px DECIMAL(18,6)",
+    "ALTER TABLE paper_entry_decisions "
+    "ADD COLUMN IF NOT EXISTS adverse_cut_excursion_bps DECIMAL(18,6)",
+    "ALTER TABLE paper_entry_decisions "
+    "ADD COLUMN IF NOT EXISTS adverse_cut_elapsed_secs DECIMAL(18,6)",
 )
 
 
