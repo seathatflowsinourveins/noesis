@@ -2398,7 +2398,7 @@ class Guard:
         return Decimal(str(trail_spec["non_noise_min_trail_pct"]))
 
     def is_rapid_reentry_ready(self, now_utc: datetime | None = None) -> bool:
-        if not self.lane.breaker.allow_entry():
+        if not _lane_daily_breaker_allows_entry(self.lane):
             return False
         if (self.lane.rate_budget.max_rpm - self.lane.rate_budget.exit_reserve_rpm) <= 0:
             return False
@@ -2681,9 +2681,23 @@ class Guard:
                 f"ExtremeVolumeReconcileInput ({req.symbol}/{req.position_side}) does not match "
                 f"Guard ({guard_sym}/{self.side})"
             )
+        paper_breaker_override = (
+            drawdown_breaker is not None
+            and not drawdown_breaker.allow_entry()
+            and self.lane.paper_breaker_record_only
+            and not self.lane._account_entries_gated
+        )
+        if paper_breaker_override:
+            LOG.warning(
+                "PAPER daily drawdown breaker tripped (record-only); permitting reconcile "
+                "reverse evaluation for %s %s on %s",
+                guard_sym,
+                self.side,
+                self.lane.account,
+            )
         decision = conviction.evaluate_extreme_volume_reconcile_reverse(
             req,
-            drawdown_breaker=drawdown_breaker,
+            drawdown_breaker=None if paper_breaker_override else drawdown_breaker,
             rate_budget=rate_budget,
             now_s=now_s,
         )
@@ -2720,6 +2734,7 @@ class Guard:
             "unprotected_shares_count": 0,
             "paper_only": bool(cand.get("paper_only", self.lane.environment == "PAPER")),
             "live_execution_enabled": bool(cand.get("live_execution_enabled", False)),
+            "taken_under_paper_breaker_override": paper_breaker_override,
             "reasons": list(decision.reasons),
         }
         enriched = dict(cand)
@@ -13656,6 +13671,18 @@ class RapidReentryCooldown:
         }
 
 
+def _lane_daily_breaker_allows_entry(lane: Any) -> bool:
+    """Return daily-breaker admission with fail-closed fallback for lightweight stubs."""
+    checker = getattr(lane, "daily_breaker_allows_entry", None)
+    if callable(checker):
+        return bool(checker())
+    breaker = getattr(lane, "breaker", None)
+    allow_fn = getattr(breaker, "allow_entry", None)
+    if callable(allow_fn):
+        return bool(allow_fn())
+    return False
+
+
 def is_rapid_reentry_ready_for_lane(
     lane: AlpacaPaperLane,
     cooldown: RapidReentryCooldown | None,
@@ -13666,7 +13693,7 @@ def is_rapid_reentry_ready_for_lane(
 ) -> tuple[bool, str]:
     """Enforce Guard.is_rapid_reentry_ready() semantics for same-side and opposite-side cooldown."""
     lane.assert_integrity()
-    if not lane.breaker.allow_entry():
+    if not _lane_daily_breaker_allows_entry(lane):
         return False, "BREAKER_TRIPPED"
     now = now_utc or datetime.now(UTC)
     if not _lane_exit_reserve_intact(lane, now.timestamp()):
@@ -13962,7 +13989,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             and session == "OVERNIGHT"
             and prev_guard.side == "LONG"
             and farm.ibkr.is_gateway_ready(now_utc=now)
-            and farm.ibkr.breaker.allow_entry()
+            and farm.ibkr.daily_breaker_allows_entry()
             and _lane_exit_reserve_intact(farm.ibkr, now.timestamp())
         ):
             rev_sym, rev_side, rev_origin = sym, "SHORT", "DIRECT_SHORT_ETB"
@@ -14089,7 +14116,7 @@ def _select_reverse_lane(
     any_breaker_ok = False
     for lane in ordered:
         lane.assert_integrity()
-        if not lane.breaker.allow_entry():
+        if not lane.daily_breaker_allows_entry():
             continue
         any_breaker_ok = True
         if _lane_exit_reserve_intact(lane, now_s):
@@ -14192,7 +14219,7 @@ def admit_pending_reverse_on_tick(
         and pending_rev.source_side == "LONG"
         and farm.ibkr.is_gateway_ready(now_utc=now)
         and not farm.ibkr.is_submitter_ready(now_utc=now)
-        and farm.ibkr.breaker.allow_entry()
+        and farm.ibkr.daily_breaker_allows_entry()
         and _lane_exit_reserve_intact(farm.ibkr, now.timestamp())
     ):
         return False, farm.ibkr.submitter_block_reason(now_utc=now) or "IBKR_SUBMITTER_UNARMED"
@@ -14218,7 +14245,7 @@ def admit_pending_reverse_on_tick(
         and session == "OVERNIGHT"
         and pending_rev.source_side == "LONG"
         and farm.ibkr.is_gateway_ready(now_utc=now)
-        and farm.ibkr.breaker.allow_entry()
+        and farm.ibkr.daily_breaker_allows_entry()
         and _lane_exit_reserve_intact(farm.ibkr, now.timestamp())
     )
     if (
@@ -17887,7 +17914,7 @@ def run_execution(
             )
             _record_tick_skip("OPPOSING_INVERSE_PAIR_POST_REFRESH")
             return
-        if not lane.breaker.allow_entry():
+        if not lane.daily_breaker_allows_entry():
             fallback = select_situation_lane(
                 farm.lanes,
                 origin=origin,
@@ -19810,7 +19837,7 @@ def submit_confirmed_tv_preset_paper(
             )
         if normalized_account is not None:
             lane = farm.lanes.get(normalized_account)
-            if lane is None or not lane.breaker.allow_entry():
+            if lane is None or not lane.daily_breaker_allows_entry():
                 raise PermissionError(
                     f"Requested Alpaca paper lane {normalized_account} unavailable "
                     "or daily drawdown breaker tripped"
@@ -20068,14 +20095,24 @@ def submit_confirmed_tv_preset_paper(
             req_kw["stop_loss"] = StopLossRequest(stop_price=float(stop_price))
         request = LimitOrderRequest(**req_kw)
 
+        taken_under_override = lane.is_under_paper_breaker_override
+        if taken_under_override:
+            LOG.warning(
+                "PAPER daily drawdown breaker tripped (record-only); admitting confirmed TV "
+                "preset %s %s on %s with taken_under_paper_breaker_override=True",
+                sym,
+                route_side,
+                lane.account,
+            )
         lane.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
         with open_bounded_duckdb(lane.duckdb_path) as conn:
             _ensure_entry_decisions_table(conn)
             conn.execute(
                 "INSERT INTO paper_entry_decisions "
                 "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
-                "annual_rate,prior_close,initial_stop,natr_pct,strategy_assignment) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "annual_rate,prior_close,initial_stop,natr_pct,strategy_assignment,"
+                "taken_under_paper_breaker_override) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     cid,
                     sym,
@@ -20089,9 +20126,14 @@ def submit_confirmed_tv_preset_paper(
                     stop_price,
                     natr_d,
                     plan.model_dump_json(),
+                    taken_under_override,
                 ),
             )
         order = lane.broker_submit(request, intent="OPERATOR_CONFIRMED_ENTRY", journaled_entry=True)
+        if taken_under_override:
+            lane.counters["paper_entries_under_breaker_record_only_total"] = (
+                lane.counters.get("paper_entries_under_breaker_record_only_total", 0) + 1
+            )
         now_iso = now.isoformat()
         broker_order_id = str(getattr(order, "id", ""))
         order_status = str(getattr(order, "status", "SUBMITTED"))

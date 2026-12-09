@@ -151,23 +151,64 @@ def test_ready_overnight_etb_or_inverse_fallback(farm):
     assert farm.symbol_lock.try_claim("NVDA", "ALPACA_PA1")
     assert route(False) is None
     farm.symbol_lock.release("NVDA", "ALPACA_PA1")
-    for ready in (False, True):
-        if ready:
-            assert not farm.ibkr.breaker.update(realized_pnl=D("-1500"))
-        fallback = route(ready)
-        assert (
-            fallback.account,
-            fallback.lane_id,
-            fallback.symbol,
-            fallback.side,
-            fallback.ref_price,
-        ) == (
-            "ALPACA_PA3",
-            "L3_AVWAP_TIGHT_LOCK",
-            "NVDS",
-            "LONG",
-            D("23"),
-        )
+    fallback_not_ready = route(False)
+    assert fallback_not_ready is not None
+    assert (
+        fallback_not_ready.account,
+        fallback_not_ready.lane_id,
+        fallback_not_ready.symbol,
+        fallback_not_ready.side,
+        fallback_not_ready.ref_price,
+    ) == (
+        "ALPACA_PA3",
+        "L3_AVWAP_TIGHT_LOCK",
+        "NVDS",
+        "LONG",
+        D("23"),
+    )
+    # Owner 20:08 EST PAPER K2 record-only: tripped IBKR PAPER breaker logs/tags override
+    # while still routing to IBKR_PAPER_ACCOUNT when gateway is ready.
+    assert not farm.ibkr.breaker.update(realized_pnl=D("-1500"))
+    assert farm.ibkr.breaker.tripped is True
+    assert farm.ibkr.is_under_paper_breaker_override is True
+    override_plan = route(True)
+    assert override_plan is not None
+    assert (
+        override_plan.account,
+        override_plan.lane_id,
+        override_plan.symbol,
+        override_plan.side,
+        override_plan.ref_price,
+    ) == (
+        IBKR_PAPER_ACCOUNT,
+        "IBKR_SMART_24X5",
+        "NVDA",
+        "SHORT",
+        D("145"),
+    )
+    # Rejecting control: when IBKR's entry RPM reserve is exhausted, ready=True falls back cleanly.
+    saved_ibkr_budget = farm.ibkr.rate_budget
+    farm.ibkr.rate_budget = risk.ProtectiveExitRateBudget(10)
+    for _ in range(9):
+        assert farm.ibkr.rate_budget.try_consume(5, is_exit=False)
+    fallback_exhausted = farm.route_situations(
+        rows["NVDA"], rows, macro_regime=-1, session="OVERNIGHT", ibkr_ready=True, now_s=5
+    )
+    assert fallback_exhausted is not None
+    assert (
+        fallback_exhausted.account,
+        fallback_exhausted.lane_id,
+        fallback_exhausted.symbol,
+        fallback_exhausted.side,
+        fallback_exhausted.ref_price,
+    ) == (
+        "ALPACA_PA3",
+        "L3_AVWAP_TIGHT_LOCK",
+        "NVDS",
+        "LONG",
+        D("23"),
+    )
+    farm.ibkr.rate_budget = saved_ibkr_budget
     del rows["NVDS"]
     assert route(False) is None  # never price the hedge at its underlying
 
@@ -287,6 +328,13 @@ def test_exit_slots_and_daily_fuse_are_never_entries(farm):
     assert lane.rate_budget.try_consume(5, is_exit=True)
     for ln in farm.lanes.values():
         assert not ln.breaker.update(realized_pnl=D("-1500"))
+        assert ln.breaker.tripped is True
+        assert ln.is_under_paper_breaker_override is True
+    override_plan = resolve_lane_entry_plan(farm.lanes, **req)
+    assert override_plan is not None and override_plan.account == "ALPACA_PA2"
+    # Strict fail-closed rejecting control: PAPER account gates hard-block entries across all lanes.
+    for ln in farm.lanes.values():
+        ln._account_entries_gated = True
     assert resolve_lane_entry_plan(farm.lanes, **req) is None
 
 
