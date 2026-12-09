@@ -1346,11 +1346,22 @@ NON_TCA_PARKED_RESOLUTION_REASONS: tuple[str, ...] = (
 )
 
 
-def count_non_tca_resolved_parked_fills(
-    conn: duckdb.DuckDBPyConnection, lane_account: str
+# PR #327 R3: fills ``reconcile_fills`` can never attribute because a broker order is gone for good
+# (HTTP 404 on a candidate parent, on a ``replaces`` ancestor or on the fill's own order). No code
+# can resolve a purged order, so such a fill is written as a terminal row (``resolved_at_utc`` set
+# at insert, one of these as ``resolution_reason``): counted and visible, never an open fault.
+UNATTRIBUTABLE_FILL_RESOLUTION_REASONS: tuple[str, ...] = (
+    "unattributable_parent_404",
+    "unattributable_ancestor_404",
+    "unattributable_order_404",
+)
+
+
+def _count_resolved_parked_fills_by_reason(
+    conn: duckdb.DuckDBPyConnection, lane_account: str, reasons: tuple[str, ...]
 ) -> dict[str, int]:
-    """Per-reason counts of resolved parked fills adjudicated without a TCA row for one lane."""
-    out = dict.fromkeys(NON_TCA_PARKED_RESOLUTION_REASONS, 0)
+    """Per-reason counts of one lane's resolved ``paper_parked_fills`` rows among ``reasons``."""
+    out = dict.fromkeys(reasons, 0)
     tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
     if "paper_parked_fills" not in tables:
         return out
@@ -1361,10 +1372,28 @@ def count_non_tca_resolved_parked_fills(
         "SELECT resolution_reason, COUNT(*) FROM paper_parked_fills "
         "WHERE lane = ? AND resolved_at_utc IS NOT NULL "
         "AND list_contains(CAST(? AS VARCHAR[]), resolution_reason) GROUP BY 1",
-        [lane_account, list(NON_TCA_PARKED_RESOLUTION_REASONS)],
+        [lane_account, list(reasons)],
     ).fetchall():
         out[str(reason)] = int(n)
     return out
+
+
+def count_non_tca_resolved_parked_fills(
+    conn: duckdb.DuckDBPyConnection, lane_account: str
+) -> dict[str, int]:
+    """Per-reason counts of resolved parked fills adjudicated without a TCA row for one lane."""
+    return _count_resolved_parked_fills_by_reason(
+        conn, lane_account, NON_TCA_PARKED_RESOLUTION_REASONS
+    )
+
+
+def count_unattributable_fills(
+    conn: duckdb.DuckDBPyConnection, lane_account: str
+) -> dict[str, int]:
+    """Per-reason counts of one lane's terminal unattributable-fill rows (purged broker orders)."""
+    return _count_resolved_parked_fills_by_reason(
+        conn, lane_account, UNATTRIBUTABLE_FILL_RESOLUTION_REASONS
+    )
 
 
 def persist_tca_record_duckdb(duckdb_path: Path, record: TcaFillRecord) -> bool:
@@ -8026,9 +8055,14 @@ class AlpacaPaperLane:
         if observation and self.duckdb_path.is_file():
             with open_bounded_duckdb(self.duckdb_path) as conn:
                 non_tca = count_non_tca_resolved_parked_fills(conn, self.account)
+                unattributable = count_unattributable_fills(conn, self.account)
             payload["adjudicated_unowned_fills_count"] = non_tca["adjudicated_unowned"]
             payload["non_tca_resolved_parked_fills_count"] = sum(non_tca.values())
             payload["non_tca_resolved_parked_fills_by_reason"] = non_tca
+            # Fills of purged broker orders (terminal rows written by ``reconcile_fills``): never
+            # a reconcile fault, but never invisible either.
+            payload["unattributable_fills_count"] = sum(unattributable.values())
+            payload["unattributable_fills_by_reason"] = unattributable
         effective_clean = False if eff_parked_count > 0 else reconcile_clean
         if effective_clean is True:
             payload["reconcile_faults"] = 0
