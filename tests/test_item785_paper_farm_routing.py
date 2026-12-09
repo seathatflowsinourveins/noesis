@@ -918,3 +918,137 @@ def test_24x5_session_hygiene_exclusion_flag_overnight_short_and_live_refusal(
     # Immutable risk.py SHA-256 intact.
     risk_sha = hashlib.sha256(Path(risk.__file__).read_bytes()).hexdigest()
     assert risk_sha == _RISK_PY_SHA256
+
+
+# ---------------------------------------------------------------------------
+# 7. Gate-verifier P0 fail-closed guards (env default LIVE, borrow_status, LIVE exclusion)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_feedback_env_fails_closed_to_live_when_omitted_or_conflicting(tmp_path: Path) -> None:
+    _write_quarantine_policy(tmp_path, "NVDA")
+    row = _strong_leader_row("NVDA")
+
+    # Omitting both environment and lane_account MUST fail closed to LIVE (never open to PAPER).
+    qual_default = pf.classify_symbol_liquidity_quality(row, manifest_dir=tmp_path)
+    assert qual_default["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+    assert "COMPOUNDING_BLEED_QUARANTINE" in qual_default["reasons"]
+
+    dec_default = pf.evaluate_mtf_decisive_entry(row, manifest_dir=tmp_path)
+    assert dec_default["admitted"] is False
+    assert "COMPOUNDING_BLEED_QUARANTINE" in dec_default["disarm_reasons"]
+
+    # LIVE always wins on conflict (e.g. environment="PAPER" + lane_account="ALPACA_LIVE1").
+    dec_conflict = pf.evaluate_mtf_decisive_entry(
+        row, manifest_dir=tmp_path, lane_account="ALPACA_LIVE1", environment="PAPER"
+    )
+    assert dec_conflict["admitted"] is False
+    assert "COMPOUNDING_BLEED_QUARANTINE" in dec_conflict["disarm_reasons"]
+
+    # Explicit PAPER lane_account or meta["environment"]="PAPER" stays record-only.
+    dec_paper_lane = pf.evaluate_mtf_decisive_entry(
+        row, manifest_dir=tmp_path, lane_account="ALPACA_PA2"
+    )
+    assert dec_paper_lane["admitted"] is True
+    assert dec_paper_lane["compounding_feedback_observational_would_block"] is True
+
+
+def test_p0_verified_etb_enforces_borrow_status_allowlist_fail_closed(tmp_path: Path) -> None:
+    farm, _ = _make_farm(tmp_path)
+    base_short = _strong_leader_row(
+        "AAPL",
+        last_price=220.0,
+        natr_pct=0.012,
+        shortable=True,
+        easy_to_borrow=True,
+        borrow_source="alpaca_paper_asset",
+        mtf_mega_trend={},
+        mtf_aligned_count=3,
+    )
+    for bad_bs in ("HARD_TO_BORROW", "UNKNOWN", "", "HTB", "   "):
+        bad_row = base_short | {"borrow_status": bad_bs}
+        assert pf._verified_etb(bad_row) is False
+        assert (
+            pf.resolve_lane_entry_plan(
+                farm.lanes,
+                symbol="AAPL",
+                side="SHORT",
+                session="RTH",
+                market_rows={"AAPL": bad_row},
+            )
+            is None
+        )
+
+    for good_bs in ("ETB", "EASY_TO_BORROW", "easy_to_borrow"):
+        good_row = base_short | {"borrow_status": good_bs}
+        assert pf._verified_etb(good_row) is True
+        plan = pf.resolve_lane_entry_plan(
+            farm.lanes,
+            symbol="AAPL",
+            side="SHORT",
+            session="RTH",
+            market_rows={"AAPL": good_row},
+        )
+        assert plan is not None and plan.account == "ALPACA_PA3" and plan.side == "SHORT"
+
+
+def test_p0_live_submit_blocked_in_est_exclusion_even_with_now_s_none_and_paper_exempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return _EST_EXCLUSION_NOW.astimezone(tz) if tz is not None else _EST_EXCLUSION_NOW
+
+    monkeypatch.setenv("TIER0_PAPER_24X5_EXEMPT_EXCLUSION", "true")
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setattr(pf, "datetime", _FixedDateTime)
+
+    live = _live_lane(tmp_path / "live_excl")
+    live.equity_verified_at = _EST_EXCLUSION_NOW.timestamp()
+    live.trading_client.set_price("NVDA", "140.00")
+    assert live.entry_hold_reason("OPERATOR_CONFIRMED_ENTRY", leg_merit=True) is None
+
+    # LIVE AFTER_HOURS with now_s=None MUST still fail closed inside 18:00-20:30 EST!
+    res_none = live.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=D("140.00"),
+        session="AFTER_HOURS",
+        origin="OWNER_1SHARE_MICRO_LIVE_EXCL",
+        entry_authority="OPERATOR_CONFIRMED",
+        leg_merit=True,
+        max_qty=1,
+        now_s=None,
+    )
+    assert res_none is None
+    assert live.counters.get("exclusion_window_entry_holds", 0) == 1
+
+    # Explicit now_s inside 18:00-20:30 EST is also blocked on LIVE even with paper exempt flag.
+    res_explicit = live.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=D("140.00"),
+        session="AFTER_HOURS",
+        origin="OWNER_1SHARE_MICRO_LIVE_EXCL",
+        entry_authority="OPERATOR_CONFIRMED",
+        leg_merit=True,
+        max_qty=1,
+        now_s=_EST_EXCLUSION_NOW.timestamp(),
+    )
+    assert res_explicit is None
+    assert live.counters.get("exclusion_window_entry_holds", 0) == 2
+
+    # Positive control: exact same LIVE micro-1share call at 20:30 EST (outside exclusion) admits.
+    res_outside = live.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=D("140.00"),
+        session="AFTER_HOURS",
+        origin="OWNER_1SHARE_MICRO_LIVE_EXCL",
+        entry_authority="OPERATOR_CONFIRMED",
+        leg_merit=True,
+        max_qty=1,
+        now_s=_EST_POST_EXCLUSION_NOW.timestamp(),
+    )
+    assert res_outside is not None and res_outside["qty"] == 1

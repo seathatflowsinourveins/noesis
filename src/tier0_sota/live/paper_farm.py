@@ -319,28 +319,35 @@ def _resolve_feedback_env(
     lane_account: str | None = None,
     meta: Mapping[str, Any] | None = None,
 ) -> Literal["PAPER", "LIVE", "SIM"]:
-    """Resolve feedback-gate environment: PAPER/SIM record-only, LIVE strictly fail-closed."""
-    if environment is not None:
-        env_u = str(environment).strip().upper()
-        if env_u == "LIVE":
-            return "LIVE"
-        if env_u == "SIM":
-            return "SIM"
-        return "PAPER"
-    if isinstance(meta, Mapping):
-        meta_env = str(meta.get("environment") or "").strip().upper()
-        if meta_env == "LIVE":
-            return "LIVE"
-        if meta_env == "SIM":
-            return "SIM"
-        if meta_env == "PAPER":
-            return "PAPER"
-        if meta.get("live_execution_enabled") is True or meta.get("paper_only") is False:
-            return "LIVE"
+    """Resolve feedback-gate environment fail-closed to LIVE (LIVE always wins on conflict)."""
+    if environment is not None and str(environment).strip().upper() == "LIVE":
+        return "LIVE"
     acct_u = str(lane_account or "").strip().upper()
     if acct_u in ALPACA_LIVE_LANE_PROFILES or acct_u.startswith("ALPACA_LIVE"):
         return "LIVE"
-    return "PAPER"
+    meta_env = ""
+    if isinstance(meta, Mapping):
+        meta_env = str(meta.get("environment") or "").strip().upper()
+        if (
+            meta_env == "LIVE"
+            or meta.get("live_execution_enabled") is True
+            or meta.get("paper_only") is False
+        ):
+            return "LIVE"
+    if environment is not None:
+        env_u = str(environment).strip().upper()
+        if env_u == "SIM":
+            return "SIM"
+        if env_u == "PAPER":
+            return "PAPER"
+        return "LIVE"
+    if meta_env == "SIM":
+        return "SIM"
+    if meta_env == "PAPER":
+        return "PAPER"
+    if acct_u in ALPACA_LANE_PROFILES or acct_u == IBKR_PAPER_ACCOUNT:
+        return "PAPER"
+    return "LIVE"
 
 
 def is_live_auto_leverage_high_confidence_enabled(
@@ -1639,15 +1646,25 @@ class CrossLaneSymbolLock:
             self._owners = dict(verified_owners)
 
 
+_ALLOWED_SHORT_BORROW_STATUSES: frozenset[str] = frozenset({"ETB", "EASY_TO_BORROW"})
+
+
 def _verified_etb(meta: Mapping[str, Any], *, allow_ibkr: bool = False) -> bool:
     allowed_sources = (
         ("alpaca_paper_asset", "ibkr_paper_4002") if allow_ibkr else ("alpaca_paper_asset",)
     )
-    return (
+    if not (
         meta.get("shortable") is True
         and meta.get("easy_to_borrow") is True
         and meta.get("borrow_source") in allowed_sources
-    )
+    ):
+        return False
+    raw_bs = meta.get("borrow_status")
+    if raw_bs is not None:
+        bs_norm = str(getattr(raw_bs, "value", raw_bs) or "").strip().upper()
+        if bs_norm not in _ALLOWED_SHORT_BORROW_STATUSES:
+            return False
+    return True
 
 
 def _parse_finite_float(raw: Any) -> float | None:
@@ -2285,6 +2302,7 @@ def _resolve_wave3_mega_trend_context(
     meta: Mapping[str, Any] | None,
     *,
     decisive_decision: Mapping[str, Any] | None = None,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
 ) -> dict[str, Any]:
     """Resolve Wave-3 4/5 & 5/5 MTF mega-trend, early-momentum-rocket, and cadence policy."""
     row: Mapping[str, Any] = meta or {}
@@ -2369,7 +2387,7 @@ def _resolve_wave3_mega_trend_context(
         or "LANDSCAPE_EXTREME_MOVERS" in memberships
         or arch_u in {"EARLY_MOMENTUM_ROCKET", "RETO_ROCKET"}
     )
-    qual = classify_symbol_liquidity_quality(row, environment="PAPER")
+    qual = classify_symbol_liquidity_quality(row, environment=environment)
     dec_qual = (
         str(decisive_decision.get("symbol_quality_tier") or "").strip().upper()
         if isinstance(decisive_decision, Mapping)
@@ -2412,10 +2430,15 @@ def resolve_paper_auto_buy_mode(
     origin: str = "",
     side: rk.Side = "LONG",
     wave3_ctx: Mapping[str, Any] | None = None,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = "PAPER",
 ) -> tuple[PaperAutoBuyMode, str | None]:
     """Resolve canonical Item 785 PAPER auto-buy mode and optional Mode-4 subpattern."""
     meta: Mapping[str, Any] = row or {}
-    ctx = wave3_ctx if wave3_ctx is not None else _resolve_wave3_mega_trend_context(meta)
+    ctx = (
+        wave3_ctx
+        if wave3_ctx is not None
+        else _resolve_wave3_mega_trend_context(meta, environment=environment)
+    )
     explicit_sub = str(meta.get("mode4_subpattern") or "").strip().upper() or None
     if explicit_sub not in {"CONSEC_BUYIN_WAVE", "CONCESSION_ABSORPTION_BUYIN"}:
         explicit_sub = None
@@ -2477,7 +2500,11 @@ def resolve_paper_auto_buy_mode(
     return "PAPER_MODE1_EARLY_MOMENTUM", None
 
 
-def compute_potential_priority_score(row: Mapping[str, Any]) -> float:
+def compute_potential_priority_score(
+    row: Mapping[str, Any],
+    *,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = "PAPER",
+) -> float:
     """Compute causal 0..100 priority score (zero xs_pct_rank_*, zero TradingView inputs)."""
     explicit = _opt_dec(row.get("potential_priority_score"))
     if explicit is not None and _DEC_ZERO <= explicit <= Decimal("100"):
@@ -2538,7 +2565,7 @@ def compute_potential_priority_score(row: Mapping[str, Any]) -> float:
     score += min(20.0, vol_pts)
 
     # 3. MTF alignment (0..25)
-    ctx = _resolve_wave3_mega_trend_context(row)
+    ctx = _resolve_wave3_mega_trend_context(row, environment=environment)
     aligned_n = ctx.get("mtf_alignment_count")
     if ctx.get("mtf_mega_trend_5_of_5"):
         score += 25.0
@@ -4284,9 +4311,9 @@ def _paper_scanner_rows(
 
     def _priority_sort_key(item_pair: tuple[str, dict[str, Any]]) -> tuple[Any, ...]:
         sym_k, row_k = item_pair
-        prio_score = compute_potential_priority_score(row_k)
+        prio_score = compute_potential_priority_score(row_k, environment="PAPER")
         row_k.setdefault("potential_priority_score", prio_score)
-        ctx_k = _resolve_wave3_mega_trend_context(row_k)
+        ctx_k = _resolve_wave3_mega_trend_context(row_k, environment="PAPER")
         if row_k.get("extreme_mover_eligible") is False:
             mtf_rank = 9
         elif ctx_k["mtf_mega_trend_5_of_5"]:
@@ -5112,13 +5139,26 @@ def resolve_lane_entry_plan(
     now = time.time() if now_s is None else now_s
     if not math.isfinite(now) or now < 0:
         raise ValueError("Paper assignment requires a finite non-negative clock")
-    eff_env = _resolve_feedback_env(environment=environment)
-    if (
-        now_s is not None
-        and now_s >= _MIN_EXCLUSION_EPOCH_SECS
-        and is_session_entry_blocked_by_exclusion_window(
-            datetime.fromtimestamp(now_s, tz=UTC), environment=eff_env
-        )
+    all_lanes_paper = bool(lanes) and all(
+        lane.environment == "PAPER"
+        and lane.paper_only is True
+        and lane.live_execution_enabled is False
+        for lane in lanes.values()
+    )
+    eff_env: Literal["PAPER", "LIVE", "SIM"] = (
+        _resolve_feedback_env(environment=environment)
+        if environment is not None
+        else ("PAPER" if all_lanes_paper else "LIVE")
+    )
+    if not all_lanes_paper:
+        eff_env = "LIVE"
+    plan_excl_dt: datetime | None = None
+    if now_s is not None and now_s >= _MIN_EXCLUSION_EPOCH_SECS:
+        plan_excl_dt = datetime.fromtimestamp(now_s, tz=UTC)
+    elif now_s is None and eff_env == "LIVE" and session in ("AFTER_HOURS", "OVERNIGHT", "EARLY"):
+        plan_excl_dt = datetime.now(UTC)
+    if plan_excl_dt is not None and is_session_entry_blocked_by_exclusion_window(
+        plan_excl_dt, environment=eff_env
     ):
         return None
     available = {k: v for k, v in lanes.items() if _paper_lane_available(v, now)}
@@ -5201,7 +5241,9 @@ def resolve_lane_entry_plan(
     ):
         raise ValueError("Opportunity confidence does not match requested symbol, side and session")
     src_row = market_rows.get(source, {})
-    wave3_ctx = _resolve_wave3_mega_trend_context(src_row, decisive_decision=decisive_decision)
+    wave3_ctx = _resolve_wave3_mega_trend_context(
+        src_row, decisive_decision=decisive_decision, environment=eff_env
+    )
     eff_qual_tier = str(wave3_ctx["symbol_quality_tier"])
     if decisive_decision is not None and (
         decisive_decision.get("legacy_fallback") or decisive_decision.get("admitted") is not True
@@ -5700,7 +5742,7 @@ def resolve_lane_entry_plan(
         )
     )
     if explicit_quality_present:
-        row_qual = classify_symbol_liquidity_quality(qual_row)
+        row_qual = classify_symbol_liquidity_quality(qual_row, environment=eff_env)
         if dec_qual_tier is None:
             dec_qual_tier = str(row_qual["symbol_quality_tier"])
         if row_qual["live_qty_cap_one"] and (
@@ -6739,12 +6781,17 @@ class AlpacaPaperLane:
         alpaca_session = "OVERNIGHT" if session == "EARLY" else session
         if alpaca_session == "OVERNIGHT" and (side == "SHORT" or not overnight_tradable):
             return None
-        if (
-            now_s is not None
-            and now_s >= _MIN_EXCLUSION_EPOCH_SECS
-            and is_session_entry_blocked_by_exclusion_window(
-                datetime.fromtimestamp(now_s, tz=UTC), environment=self.environment
-            )
+        submit_excl_dt: datetime | None = None
+        if now_s is not None and now_s >= _MIN_EXCLUSION_EPOCH_SECS:
+            submit_excl_dt = datetime.fromtimestamp(now_s, tz=UTC)
+        elif (
+            now_s is None
+            and self.environment == "LIVE"
+            and session in ("AFTER_HOURS", "OVERNIGHT", "EARLY")
+        ):
+            submit_excl_dt = datetime.now(UTC)
+        if submit_excl_dt is not None and is_session_entry_blocked_by_exclusion_window(
+            submit_excl_dt, environment=self.environment
         ):
             self.counters["exclusion_window_entry_holds"] = (
                 self.counters.get("exclusion_window_entry_holds", 0) + 1
