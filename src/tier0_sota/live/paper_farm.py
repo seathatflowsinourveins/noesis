@@ -6652,13 +6652,17 @@ class AlpacaPaperLane:
 
         Bookkeeping after the order is at the broker, so it never raises and never retries: any
         failure is logged and counted (``oto_group_id_write_failures``) and the caller still gets
-        its order. A PAPER OTO entry whose submit response states no group id is counted
-        (``oto_group_id_missing_on_submit``); the decision then keeps a NULL and its stop-leg
-        fills are attributed by the candidate walk, as before. A LIVE lane writes nothing here.
+        its order. ``oto_group_id_missing_on_submit`` means one thing: an id that would have been
+        stored was missing, that is, a journaled OTO entry on a PAPER lane whose submit response
+        states no group id. Its decision keeps a NULL and its stop-leg fills are attributed by
+        the candidate walk, as before. Any other submit, and a LIVE lane, counts and writes
+        nothing here.
         """
         try:
-            if self.environment != "PAPER" or not (
-                isinstance(intent, str) and intent in _ENTRY_INTENTS
+            if (
+                self.environment != "PAPER"
+                or not journaled_entry
+                or not (isinstance(intent, str) and intent in _ENTRY_INTENTS)
             ):
                 return
             key = _order_group_key(order)
@@ -6668,8 +6672,6 @@ class AlpacaPaperLane:
                     self.counters["oto_group_id_missing_on_submit"] = (
                         self.counters.get("oto_group_id_missing_on_submit", 0) + 1
                     )
-                return
-            if not journaled_entry:
                 return
             sql = (
                 "UPDATE paper_entry_decisions SET oto_group_id=? "

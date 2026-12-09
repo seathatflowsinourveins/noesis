@@ -4097,6 +4097,63 @@ def test_ledger_written_before_the_group_column_behaves_as_before(
     assert _candidate_lookups(broker)[3:] == list(reversed(GROUP_CIDS))
 
 
+def _ledger_tables(db: Path) -> set[str]:
+    con = duckdb.connect(str(db))
+    try:
+        return {str(r[0]).lower() for r in con.execute("SHOW TABLES").fetchall()}
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("parked", [False, True])
+def test_ledger_without_a_decisions_table_has_no_group_owners_and_never_raises_for_it(
+    tmp_path: Path, parked: bool
+) -> None:
+    # A fresh ledger file: no ``paper_entry_decisions`` table at all. The group map of such a
+    # ledger is empty, read-only, and its loader does not raise.
+    leg = _group_leg(LEG_UUID, LEG_CID)
+    broker = _OwnedExitBroker(
+        {LEG_UUID: leg}, [_fill("ex-grp", LEG_UUID, side="sell", price="117.25")], by_cid={}
+    )
+    lane = _lane(tmp_path, broker)
+    if parked:
+        _seed_parked(lane.duckdb_path, [("ex-grp", LEG_UUID, NOW)])
+    assert "paper_entry_decisions" not in _ledger_tables(lane.duckdb_path)
+    con = duckdb.connect(str(lane.duckdb_path), read_only=True)
+    try:
+        assert runner._load_decision_group_owners(con, {}) == {}
+        assert runner._load_decision_group_owners(con, {ROOT_CID: ("NVDA", "LONG")}) == {}
+    finally:
+        con.close()
+
+    # The adjudicator's dry run keeps the answer it gave such a ledger before: its own stated
+    # refusal (no decisions, so ownership cannot be judged), raised before the group map is
+    # loaded, with or without a parked row. No catalog error escapes and no byte is written.
+    before = _db_fingerprint(lane.duckdb_path)
+    with pytest.raises(
+        RuntimeError, match="adjudication refused: paper_entry_decisions is missing"
+    ):
+        _adjudicate_with_quotes(lane, tmp_path, dry_run=True)
+    assert _db_fingerprint(lane.duckdb_path) == before
+    assert "paper_entry_decisions" not in _ledger_tables(lane.duckdb_path)
+
+    # ``reconcile_fills`` returns without reading a fill, as before, and creates no such table.
+    assert runner.reconcile_fills(lane, _QuoteData()) == 0
+    assert "paper_entry_decisions" not in _ledger_tables(lane.duckdb_path)
+    assert _order_lookups(broker) == []
+    assert _tca_exec_ids_or_none(lane.duckdb_path) in (None, [])
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_clean"] is (not parked)
+    assert outcome["reconcile_parked_fills_count"] == int(parked)
+
+
+def _tca_exec_ids_or_none(db: Path) -> list[str] | None:
+    """The recorded execution ids, or ``None`` when the ledger has no TCA table yet."""
+    if "paper_tca_fills" not in _ledger_tables(db):
+        return None
+    return _tca_exec_ids(db)
+
+
 @pytest.mark.parametrize(
     "miss",
     [
@@ -4108,6 +4165,7 @@ def test_ledger_written_before_the_group_column_behaves_as_before(
         "group_on_two_decisions",
         "adopted_decision",
         "rejected_decision",
+        "decided_after_the_fill_order",
     ],
 )
 def test_group_miss_falls_through_to_the_candidate_walk(tmp_path: Path, miss: str) -> None:
@@ -4140,9 +4198,15 @@ def test_group_miss_falls_through_to_the_candidate_walk(tmp_path: Path, miss: st
     elif miss == "adopted_decision":
         rows.append((ADOPTED_CID, "NVDA", "LONG"))
         groups = {ADOPTED_CID: GROUP_UUID}
-    else:  # "rejected_decision": the group's decision is not among the admitted ones
+    elif miss == "rejected_decision":  # the group's decision is not among the admitted ones
         rows.append((GROUP_CIDS[1], "NVDA", "LONG"))
         groups = {GROUP_CIDS[1]: GROUP_UUID}
+    else:
+        # "decided_after_the_fill_order": the group's decision was made ten minutes after the
+        # leg was submitted, far past the skew the walk allows. The walk drops it for the same
+        # reason and reads the older decision only.
+        rows.insert(0, (GROUP_CIDS[1], "NVDA", "LONG"))
+        walked = [GROUP_CIDS[1]]
     orders, by_cid = _entries_with_own_legs(rows)
     leg = _group_leg(LEG_UUID, LEG_CID, **leg_kwargs)  # no entry lists it
     broker = _OwnedExitBroker(
@@ -4152,13 +4216,20 @@ def test_group_miss_falls_through_to_the_candidate_walk(tmp_path: Path, miss: st
     )
     lane = _lane(tmp_path, broker)
     _seed_group_decisions(lane.duckdb_path, rows, groups)
-    if miss == "rejected_decision":
+    if miss in {"rejected_decision", "decided_after_the_fill_order"}:
         con = duckdb.connect(str(lane.duckdb_path))
         try:
-            con.execute(
-                "UPDATE paper_entry_decisions SET close_cause = ? WHERE client_order_id = ?",
-                [f"{runner._ENTRY_REJECT_CAUSE_PREFIX}422", GROUP_CIDS[1]],
-            )
+            if miss == "rejected_decision":
+                con.execute(
+                    "UPDATE paper_entry_decisions SET close_cause = ? WHERE client_order_id = ?",
+                    [f"{runner._ENTRY_REJECT_CAUSE_PREFIX}422", GROUP_CIDS[1]],
+                )
+            else:
+                assert leg.submitted_at == NOW - timedelta(seconds=5)
+                con.execute(
+                    "UPDATE paper_entry_decisions SET decided_at = ? WHERE client_order_id = ?",
+                    [NOW + timedelta(minutes=10), ROOT_CID],
+                )
         finally:
             con.close()
 
@@ -4168,6 +4239,7 @@ def test_group_miss_falls_through_to_the_candidate_walk(tmp_path: Path, miss: st
     assert _candidate_lookups(broker) == walked
     outcome = runner.last_reconcile_outcome(lane)
     assert outcome is not None and outcome["reconcile_clean"] is True
+    assert outcome["reconcile_causal_filter_dropped"] == int(miss == "decided_after_the_fill_order")
     assert lane.counters.get("reconcile_faults", 0) == 0
 
 
@@ -4288,6 +4360,10 @@ def test_paper_oto_entry_submit_stores_the_order_group_id(tmp_path: Path) -> Non
         ("not_journaled", None, 0),
         ("protective_intent", None, 0),
         ("no_group_in_response", None, 1),
+        # The counter means "an id we would have stored was missing": a submit that would not
+        # have stored one leaves it at 0, whatever its response states.
+        ("not_journaled_no_group_in_response", None, 0),
+        ("protective_intent_no_group_in_response", None, 0),
         ("already_stored", str(OTHER_GROUP_UUID), 0),
     ],
 )
@@ -4299,8 +4375,9 @@ def test_paper_submit_that_must_not_store_a_group_id_leaves_the_row_alone(
     missing_counted: int,
 ) -> None:
     sim, lane = _submit_lane(tmp_path)
-    intent: Any = "PROTECTIVE" if case == "protective_intent" else "AUTONOMOUS_ENTRY"
-    if case == "no_group_in_response":
+    intent: Any = "PROTECTIVE" if case.startswith("protective_intent") else "AUTONOMOUS_ENTRY"
+    no_group = case.endswith("no_group_in_response")
+    if no_group:
         _strip_group_from_submit_response(sim, monkeypatch)
     elif case == "already_stored":  # the first stored id is kept
         con = duckdb.connect(str(lane.duckdb_path))
@@ -4310,15 +4387,18 @@ def test_paper_submit_that_must_not_store_a_group_id_leaves_the_row_alone(
             con.close()
 
     order = lane.broker_submit(
-        _oto_entry_request(), intent=intent, journaled_entry=case != "not_journaled"
+        _oto_entry_request(), intent=intent, journaled_entry=not case.startswith("not_journaled")
     )
     assert order.client_order_id == ROOT_CID
-    assert (order.group_id is None) == (case == "no_group_in_response")
+    assert (order.group_id is None) == no_group
     assert _stored_group(lane.duckdb_path, ROOT_CID) == stored
     assert _group_counters(lane) == (missing_counted, 0)
 
 
-def test_paper_entry_without_an_order_group_is_not_a_missing_group(tmp_path: Path) -> None:
+@pytest.mark.parametrize("journaled", [True, False])
+def test_paper_entry_without_an_order_group_is_not_a_missing_group(
+    tmp_path: Path, journaled: bool
+) -> None:
     # A plain entry (no OTO class) never has a group: nothing is stored and nothing is counted.
     from alpaca.trading.enums import OrderSide, TimeInForce
     from alpaca.trading.requests import LimitOrderRequest
@@ -4332,8 +4412,8 @@ def test_paper_entry_without_an_order_group_is_not_a_missing_group(tmp_path: Pat
         time_in_force=TimeInForce.DAY,
         client_order_id=ROOT_CID,
     )
-    order = lane.broker_submit(plain, intent="AUTONOMOUS_ENTRY", journaled_entry=True)
-    assert order.group_id is None
+    order = lane.broker_submit(plain, intent="AUTONOMOUS_ENTRY", journaled_entry=journaled)
+    assert order.group_id is None and order.client_order_id == ROOT_CID
     assert _stored_group(lane.duckdb_path, ROOT_CID) is None
     assert _group_counters(lane) == (0, 0)
 

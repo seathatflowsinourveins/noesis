@@ -1495,9 +1495,10 @@ def exit_context(
     order id) attributes a native stop leg at no broker lookup: the entry of an OTO order, every
     replacement of it and every stop leg (resized or renamed ones too) carry one ``group_id``. A
     fill is owned through it only when its order's group is in the map, the decision is on the
-    order's symbol, the sides oppose (a LONG decision with a sell, a SHORT decision with a buy)
-    and the order's ``group_role`` is ``stop_loss``. Anything else falls through to the walk
-    below unchanged: a miss in the map never means "not ours".
+    order's symbol, the sides oppose (a LONG decision with a sell, a SHORT decision with a buy),
+    the order's ``group_role`` is ``stop_loss`` and the decision was not made later than the
+    order's own reference time plus the causal skew the candidate walk allows. Anything else
+    falls through to the walk below unchanged: a miss in the map never means "not ours".
 
     Both the group shortcut and the drop of same-side candidates before any lookup (a decision
     whose entry side equals the fill order's side can never be the entry that fill exits) apply
@@ -1584,6 +1585,23 @@ def exit_context(
         return None
 
     order_side = _side_value(order)
+
+    def _causal_cutoff(ref_ts: datetime | None) -> datetime | None:
+        """The latest decision time an order with reference time ``ref_ts`` can exit."""
+        if ref_ts is None:
+            return None
+        return ref_ts + timedelta(seconds=_EXIT_CONTEXT_CAUSAL_SKEW_SECS)
+
+    def _decided_after(cid: Any, cutoff: datetime | None) -> bool:
+        """The causal clock guard: whether decision ``cid`` was decided later than ``cutoff``.
+
+        ``False`` without a cutoff or for a decision tuple that carries no decision time.
+        """
+        ctx = decisions[cid]
+        if cutoff is None or len(ctx) < 9:
+            return False
+        decided_dt = _normalize_utc_dt(ctx[-1])
+        return decided_dt is not None and decided_dt > cutoff
 
     def _fetch_replaced_ancestor(ref: str) -> Any:
         """Return the ``replaces`` ancestor, ``None`` on a (memoized) 404, or the deferred mark."""
@@ -1755,6 +1773,14 @@ def exit_context(
             and decisions[group_cid][0] == order.symbol
             and (_decision_entry_side(group_cid), order_side) in {("buy", "sell"), ("sell", "buy")}
             and getattr(group_role, "value", group_role) == "stop_loss"
+            # The candidate walk's causal clock guard, with the same skew: a decision made
+            # later than this order's own reference time cannot be the entry it exits. No
+            # lookup is spent here, so the time is the one the fill's own order states (the
+            # walk reads a replaced order's root for it; for an order that replaces none the
+            # two cutoffs are identical).
+            and not _decided_after(
+                group_cid, _causal_cutoff(_resolve_order_ref_ts(order, fallback_ts=order_ref_ts))
+            )
         ):
             # A native stop leg, benchmarked as the candidate walk benchmarks a listed leg: on
             # its own ``stop_price`` at its fill time (never the synthetic ``active_stop``).
@@ -1846,21 +1872,15 @@ def exit_context(
             )
 
     ref_ts = _resolve_order_ref_ts(order, ancestor=ancestor, fallback_ts=order_ref_ts)
-    causal_cutoff = (
-        ref_ts + timedelta(seconds=_EXIT_CONTEXT_CAUSAL_SKEW_SECS) if ref_ts is not None else None
-    )
+    causal_cutoff = _causal_cutoff(ref_ts)
     candidate_parents: list[str] = []
     causal_dropped = 0
     for cid in ordered_parents:
         if str(cid).startswith("adopted-"):
             continue
-        if causal_cutoff is not None:
-            ctx = decisions[cid]
-            if len(ctx) >= 9:
-                decided_dt = _normalize_utc_dt(ctx[-1])
-                if decided_dt is not None and decided_dt > causal_cutoff:
-                    causal_dropped += 1
-                    continue
+        if _decided_after(cid, causal_cutoff):
+            causal_dropped += 1
+            continue
         if paper_lane and len(decisions[cid]) > 1 and _decision_entry_side(cid) == order_side:
             # The entry of this decision trades the fill's own side (LONG buys, SHORT sells), so
             # its order can never be the parent this fill exits: no lookup is spent on it. A
@@ -3261,12 +3281,16 @@ def _load_decision_group_owners(
 ) -> dict[str, str]:
     """Map each entry decision's broker order group id to its client order id.
 
-    Read-only and DDL-free: a ledger without the ``oto_group_id`` column (created before it
-    existed) yields ``{}`` and behaves as before. A group id is kept only when exactly one
+    Read-only and DDL-free. A ledger without a ``paper_entry_decisions`` table (a fresh or
+    empty file) and one without the ``oto_group_id`` column (created before it existed) both
+    yield ``{}`` without raising, and behave as before. A group id is kept only when exactly one
     decision row carries it and that decision is in ``decisions`` (so not a rejected entry) and
     is not an ``adopted-`` one. Everything left out is a miss, and a miss only means the normal
     walk attributes the fill.
     """
+    tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
+    if "paper_entry_decisions" not in tables:
+        return {}
     cols = {str(c).lower() for c in conn.table("paper_entry_decisions").columns}
     if "oto_group_id" not in cols:
         return {}
