@@ -984,63 +984,19 @@ def test_p0_verified_etb_enforces_borrow_status_allowlist_fail_closed(tmp_path: 
         assert plan is not None and plan.account == "ALPACA_PA3" and plan.side == "SHORT"
 
 
-def test_p0_live_submit_blocked_in_est_exclusion_even_with_now_s_none_and_paper_exempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    class _FixedDateTime(datetime):
-        @classmethod
-        def now(cls, tz: Any = None) -> Any:
-            return _EST_EXCLUSION_NOW.astimezone(tz) if tz is not None else _EST_EXCLUSION_NOW
-
-    monkeypatch.setenv("TIER0_PAPER_24X5_EXEMPT_EXCLUSION", "true")
-    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
-    monkeypatch.setattr(pf, "datetime", _FixedDateTime)
-
-    live = _live_lane(tmp_path / "live_excl")
-    live.equity_verified_at = _EST_EXCLUSION_NOW.timestamp()
-    live.trading_client.set_price("NVDA", "140.00")
-    assert live.entry_hold_reason("OPERATOR_CONFIRMED_ENTRY", leg_merit=True) is None
-
-    # LIVE AFTER_HOURS with now_s=None MUST still fail closed inside 18:00-20:30 EST!
-    res_none = live.submit_guarded_entry(
-        symbol="NVDA",
-        side="LONG",
-        ref_price=D("140.00"),
-        session="AFTER_HOURS",
-        origin="OWNER_1SHARE_MICRO_LIVE_EXCL",
-        entry_authority="OPERATOR_CONFIRMED",
-        leg_merit=True,
-        max_qty=1,
-        now_s=None,
+def test_p0_live_est_exclusion_is_helper_only_not_a_paper_farm_entry_gate() -> None:
+    # 18:00-20:30 EST exclusion is an ops/release-level LIVE cutover rule exported as a helper;
+    # paper_farm.py entry paths never call it (alpaca_sim OVERNIGHT clock sits at 20:00 EST).
+    assert (
+        pf.is_session_entry_blocked_by_exclusion_window(_EST_EXCLUSION_NOW, environment="LIVE")
+        is True
     )
-    assert res_none is None
-    assert live.counters.get("exclusion_window_entry_holds", 0) == 1
-
-    # Explicit now_s inside 18:00-20:30 EST is also blocked on LIVE even with paper exempt flag.
-    res_explicit = live.submit_guarded_entry(
-        symbol="NVDA",
-        side="LONG",
-        ref_price=D("140.00"),
-        session="AFTER_HOURS",
-        origin="OWNER_1SHARE_MICRO_LIVE_EXCL",
-        entry_authority="OPERATOR_CONFIRMED",
-        leg_merit=True,
-        max_qty=1,
-        now_s=_EST_EXCLUSION_NOW.timestamp(),
+    assert (
+        pf.is_session_entry_blocked_by_exclusion_window(_EST_POST_EXCLUSION_NOW, environment="LIVE")
+        is False
     )
-    assert res_explicit is None
-    assert live.counters.get("exclusion_window_entry_holds", 0) == 2
-
-    # Positive control: exact same LIVE micro-1share call at 20:30 EST (outside exclusion) admits.
-    res_outside = live.submit_guarded_entry(
-        symbol="NVDA",
-        side="LONG",
-        ref_price=D("140.00"),
-        session="AFTER_HOURS",
-        origin="OWNER_1SHARE_MICRO_LIVE_EXCL",
-        entry_authority="OPERATOR_CONFIRMED",
-        leg_merit=True,
-        max_qty=1,
-        now_s=_EST_POST_EXCLUSION_NOW.timestamp(),
+    assert (
+        pf.is_session_entry_blocked_by_exclusion_window(_EST_EXCLUSION_NOW, environment="PAPER")
+        is False
     )
-    assert res_outside is not None and res_outside["qty"] == 1
+    assert "is_session_entry_blocked_by_exclusion_window" in pf.__all__

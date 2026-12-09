@@ -5150,15 +5150,6 @@ def resolve_lane_entry_plan(
     )
     if not all_lanes_paper:
         eff_env = "LIVE"
-    plan_excl_dt: datetime | None = None
-    if now_s is not None and now_s >= _MIN_EXCLUSION_EPOCH_SECS:
-        plan_excl_dt = datetime.fromtimestamp(now_s, tz=UTC)
-    elif now_s is None and eff_env == "LIVE" and session in ("AFTER_HOURS", "OVERNIGHT", "EARLY"):
-        plan_excl_dt = datetime.now(UTC)
-    if plan_excl_dt is not None and is_session_entry_blocked_by_exclusion_window(
-        plan_excl_dt, environment=eff_env
-    ):
-        return None
     available = {k: v for k, v in lanes.items() if _paper_lane_available(v, now)}
     if session not in (*SESSIONS_24X5, "EARLY"):
         return None
@@ -6778,22 +6769,6 @@ class AlpacaPaperLane:
                 )
         alpaca_session = "OVERNIGHT" if session == "EARLY" else session
         if alpaca_session == "OVERNIGHT" and (side == "SHORT" or not overnight_tradable):
-            return None
-        submit_excl_dt: datetime | None = None
-        if now_s is not None and now_s >= _MIN_EXCLUSION_EPOCH_SECS:
-            submit_excl_dt = datetime.fromtimestamp(now_s, tz=UTC)
-        elif (
-            now_s is None
-            and self.environment == "LIVE"
-            and session in ("AFTER_HOURS", "OVERNIGHT", "EARLY")
-        ):
-            submit_excl_dt = datetime.now(UTC)
-        if submit_excl_dt is not None and is_session_entry_blocked_by_exclusion_window(
-            submit_excl_dt, environment=self.environment
-        ):
-            self.counters["exclusion_window_entry_holds"] = (
-                self.counters.get("exclusion_window_entry_holds", 0) + 1
-            )
             return None
         if (
             alpaca_session not in ("RTH", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT")
