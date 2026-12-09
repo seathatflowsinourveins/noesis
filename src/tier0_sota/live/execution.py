@@ -1364,6 +1364,21 @@ def should_veto_h130_same_session_fire(
     return int(same_session_fire_number) >= PAPER_H130_MAX_SAME_SESSION_FIRES
 
 
+def _resolve_ibkr_routing_ready(
+    ibkr: Any, *, is_live: bool, session: str, now_utc: datetime
+) -> bool:
+    """PAPER-only IBKR routing readiness for a session (LIVE and Alpaca sessions: ``False``).
+
+    EARLY requires an armed native submitter (no gateway-only plan_only trap); OVERNIGHT
+    keeps the gateway-ready contract its submitter auto-attach and plan path rely on.
+    """
+    if is_live or session not in ("OVERNIGHT", "EARLY"):
+        return False
+    if session == "EARLY":
+        return bool(ibkr.is_submitter_ready(now_utc=now_utc))
+    return bool(ibkr.is_gateway_ready(now_utc=now_utc))
+
+
 def resolve_cached_asset_entry_eligibility(
     broker: Any,
     symbol: str,
@@ -8213,6 +8228,9 @@ def _measure_broker_clock_skew(broker: Any) -> Decimal | None:
     """
     skew, _ = _measure_broker_clock_skew_and_open(broker)
     return skew
+
+
+_DEFAULT_MEASURE_BROKER_CLOCK_SKEW = _measure_broker_clock_skew
 
 
 def _exit_collar_mult(attempt: int, refusals: int) -> int:
@@ -17044,7 +17062,13 @@ def run_execution(
         lane = next(iter(farm.lanes.values()), None)
         if lane is None or not _consume_read_slot(lane, time.time()):
             return
-        skew, is_open = _measure_broker_clock_skew_and_open(lane.trading_client)
+        if _measure_broker_clock_skew is _DEFAULT_MEASURE_BROKER_CLOCK_SKEW:
+            skew, is_open = _measure_broker_clock_skew_and_open(lane.trading_client)
+        else:
+            # A substituted skew probe (tests, alternate brokers) is honoured verbatim; it
+            # states no market-open flag, so the cached open state is left untouched.
+            skew = _measure_broker_clock_skew(lane.trading_client)
+            is_open = None
         if is_open is not None:
             clock_state["is_open"] = is_open
             clock_state["checked_mono"] = time.monotonic()
@@ -18047,7 +18071,9 @@ def run_execution(
         open_sides_refresh = _collect_open_symbol_sides(farm, guards=guards)
         if not is_live and farm.ibkr.submitter is None and farm.ibkr.is_gateway_ready(now_utc=now):
             farm.ibkr.auto_attach_native_submitter()
-        ibkr_ready = (not is_live) and farm.ibkr.is_submitter_ready(now_utc=now)
+        ibkr_ready = _resolve_ibkr_routing_ready(
+            farm.ibkr, is_live=is_live, session=session, now_utc=now
+        )
         if not is_live:
             rows = _paper_scanner_rows(
                 doc,
@@ -19385,7 +19411,9 @@ def run_execution(
             if not src_bar_ok:
                 _record_tick_skip("SOURCE_BAR_STALE_OR_MISSING")
                 return
-            ibkr_ready = farm.ibkr.is_submitter_ready(now_utc=now)
+            ibkr_ready = _resolve_ibkr_routing_ready(
+                farm.ibkr, is_live=False, session=session, now_utc=now
+            )
             entry_plan = farm.route_situations(
                 row["_source_row"],
                 {

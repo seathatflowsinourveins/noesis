@@ -5031,7 +5031,7 @@ def detect_consec_concession_volume_buyin(
 
     # --- 4B CONCESSION_ABSORPTION_BUYIN ---------------------------------------------------
     r = last
-    while r >= 1 and share[r] >= 0.60 and c[r] > o[r] and wick[r] <= 0.35:
+    while r >= 1 and share[r] >= 0.60 and c[r] > o[r] and wick[r] <= 0.35 and tc[r] >= min_tc:
         r -= 1
     reclaim_start = r + 1
     reclaim_len = last - reclaim_start + 1
@@ -5063,6 +5063,7 @@ def detect_consec_concession_volume_buyin(
         float(np.mean(v[conc_red])) if conc_red else float(np.mean(v[conc_start : conc_end + 1]))
     )
     reclaim_vol = float(np.mean(v[reclaim_start : last + 1]))
+    reclaim_dollar_vol = float(np.sum(v[reclaim_start : last + 1] * c[reclaim_start : last + 1]))
     ind = compute_high_technical_leader_indicators(
         work.select("open", "high", "low", "close", "volume")
     )
@@ -5074,6 +5075,7 @@ def detect_consec_concession_volume_buyin(
         c[last] >= max(vwap[last], avwap[last])
         and c[last] >= ema5[last]
         and reclaim_vol >= 1.5 * conc_red_vol
+        and reclaim_dollar_vol >= 250_000.0
         and obv_s is not None
         and obv_s > 0.0
         and adosc_v is not None
@@ -5089,6 +5091,7 @@ def detect_consec_concession_volume_buyin(
             "retrace_frac": retrace_frac,
             "concession_bars": conc_len,
             "reclaim_bars": reclaim_len,
+            "reclaim_dollar_vol": reclaim_dollar_vol,
             "obv_slope_3": obv_s,
             "adosc": adosc_v,
             "cmf_20": cmf_v,
@@ -5192,6 +5195,15 @@ def compute_potential_priority_score(
 
     total = p1 + p2 + p3 + p4 + p5 + p6
     return float(max(0.0, min(100.0, total)))
+
+
+def _velocity_accelerating(vel_15s: float, vel_5m: float, *, is_long: bool) -> bool:
+    """Side-aware acceleration: the 15s velocity leads the 5m velocity in the trade direction.
+
+    Velocities are signed (negative while falling), so a SHORT accelerates when the 15s
+    velocity is at least as negative as the 5m velocity.
+    """
+    return bool((vel_15s >= vel_5m) if is_long else (-vel_15s >= -vel_5m))
 
 
 def detect_early_second_breaking_points(
@@ -5805,7 +5817,7 @@ def detect_early_second_breaking_points(
                     tsmom_20d_aligned=tsmom_aligned_i,
                     vel_15s_per_min=round(vel_15s, 6),
                     vel_5m_per_min=round(vel_5m, 6),
-                    velocity_accelerating=bool(vel_15s >= vel_5m),
+                    velocity_accelerating=_velocity_accelerating(vel_15s, vel_5m, is_long=is_long),
                     vwap_dist_natr=round(vwap_dist_natr_i, 6),
                     upper_wick_frac=round(min(1.0, upper_wick_i), 6),
                 )

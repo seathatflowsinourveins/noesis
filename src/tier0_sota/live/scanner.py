@@ -4093,6 +4093,62 @@ def _compute_scarcity_and_playback_stats(
     )
 
 
+_TRUE_AVWAP_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "is_true_anchored_vwap",
+        "vwap_anchor_kind",
+        "avwap_trigger_price",
+        "avwap_price",
+        "avwap_dist_pct",
+    }
+)
+
+
+def _apply_closed_bar_true_avwap_upgrades(
+    snap_meta: Mapping[str, dict[str, Any]],
+    bars_map: Mapping[str, Any],
+    row_lists: Sequence[Sequence[Any]] = (),
+) -> None:
+    """Upgrade snap_meta to a true closed-1m AVWAP and sync all 5 fields onto sweep rows.
+
+    ``avwap_price``/``avwap_dist_pct`` follow the upgraded anchor so no consumer sees a true
+    anchor flag next to a stale daily-VWAP price; rows without attested bars stay untouched.
+    """
+    upgrades: dict[str, dict[str, Any]] = {}
+    for av_sym, av_meta in snap_meta.items():
+        av_px = compute_closed_bar_true_avwap(
+            bars_map.get(av_sym),
+            prior_close=_safe_finite(av_meta.get("prev_close")),
+            move_pct=_safe_finite(av_meta.get("daily_change_pct")),
+        )
+        if av_px is None:
+            continue
+        last_px = _safe_finite(av_meta.get("last_price"))
+        dist = (
+            round((last_px / av_px - 1.0) * 100.0, 3)
+            if last_px is not None and last_px > 0.0 and av_px > 0.0
+            else None
+        )
+        fields = {
+            "is_true_anchored_vwap": True,
+            "vwap_anchor_kind": "SWING_EXTREME_AVWAP_CLOSED_1M",
+            "avwap_trigger_price": av_px,
+            "avwap_price": av_px,
+            "avwap_dist_pct": dist,
+        }
+        av_meta.update(fields)
+        upgrades[str(av_sym).strip().upper()] = fields
+    if not upgrades:
+        return
+    for rows in row_lists:
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            fields_for_row = upgrades.get(str(row.get("symbol") or "").strip().upper())
+            if fields_for_row is not None:
+                row.update(fields_for_row)
+
+
 def _merge_first_hint_rows(
     candidates: Sequence[Mapping[str, Any]],
     snap_meta: Mapping[str, Mapping[str, Any]] | None,
@@ -4112,7 +4168,14 @@ def _merge_first_hint_rows(
             continue
         base = merged.get(sym, {})
         combined = dict(base)
+        # Never downgrade an attested true AVWAP back to a daily-VWAP proxy from a later hint.
+        protect_avwap = (
+            base.get("is_true_anchored_vwap") is True
+            and row.get("is_true_anchored_vwap") is not True
+        )
         for k, v in row.items():
+            if protect_avwap and k in _TRUE_AVWAP_KEYS:
+                continue
             if v is not None or k not in combined:
                 combined[k] = v
         combined["symbol"] = sym
@@ -7528,23 +7591,23 @@ class ExtremeMoverScanner:
             mode4: dict[str, Any] = {}
             aligned = 1 if chg != 0.0 else 0
             if closed:
-                frame = pl.DataFrame(
-                    {
-                        "timestamp_ns": [
-                            int(_ga(b, "timestamp").timestamp() * 1e9) for b in closed
-                        ],
-                        "t_close_ns": [
-                            int(_ga(b, "timestamp").timestamp() * 1e9) + 60_000_000_000
-                            for b in closed
-                        ],
-                        "open": [_f(_ga(b, "open")) for b in closed],
-                        "high": [_f(_ga(b, "high")) for b in closed],
-                        "low": [_f(_ga(b, "low")) for b in closed],
-                        "close": [_f(_ga(b, "close")) for b in closed],
-                        "volume": [max(0.0, _f(_ga(b, "volume"))) for b in closed],
-                        "trade_count": [int(_f(_ga(b, "trade_count"), 0.0)) for b in closed],
-                    }
-                )
+                frame_cols: dict[str, list[Any]] = {
+                    "timestamp_ns": [int(_ga(b, "timestamp").timestamp() * 1e9) for b in closed],
+                    "t_close_ns": [
+                        int(_ga(b, "timestamp").timestamp() * 1e9) + 60_000_000_000 for b in closed
+                    ],
+                    "open": [_f(_ga(b, "open")) for b in closed],
+                    "high": [_f(_ga(b, "high")) for b in closed],
+                    "low": [_f(_ga(b, "low")) for b in closed],
+                    "close": [_f(_ga(b, "close")) for b in closed],
+                    "volume": [max(0.0, _f(_ga(b, "volume"))) for b in closed],
+                }
+                # Never fabricate trade_count=0: a missing/invalid count drops the column so
+                # Mode 4 fails closed with TRADE_COUNT_UNAVAILABLE.
+                tcs = [_safe_finite(_ga(b, "trade_count")) for b in closed]
+                if all(tc_v is not None and tc_v >= 0.0 for tc_v in tcs):
+                    frame_cols["trade_count"] = [int(tc_v or 0.0) for tc_v in tcs]
+                frame = pl.DataFrame(frame_cols)
                 if frame.height >= 2:
                     tech = disc.compute_high_technical_leader_indicators(frame, side=side)
                 if side == "LONG":
@@ -7984,16 +8047,9 @@ class ExtremeMoverScanner:
             raise RuntimeError("Required SIP bars unavailable")
         # Item 785: upgrade the daily-VWAP proxy to a true causal swing-extreme AVWAP wherever
         # attested CLOSED 1m bars exist; otherwise keep the honest dvwap fallback (False).
-        for av_sym, av_meta in sweep_snap_meta.items():
-            av_px = compute_closed_bar_true_avwap(
-                bars_map.get(av_sym),
-                prior_close=_safe_finite(av_meta.get("prev_close")),
-                move_pct=_safe_finite(av_meta.get("daily_change_pct")),
-            )
-            if av_px is not None:
-                av_meta["avwap_trigger_price"] = av_px
-                av_meta["vwap_anchor_kind"] = "SWING_EXTREME_AVWAP_CLOSED_1M"
-                av_meta["is_true_anchored_vwap"] = True
+        _apply_closed_bar_true_avwap_upgrades(
+            sweep_snap_meta, bars_map, (full_market_top, early_stage_top)
+        )
 
         prev_closes: dict[str, float] = {
             sym: float(m["prev_close"])

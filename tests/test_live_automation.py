@@ -11477,6 +11477,7 @@ def test_wave12e_broker_owned_native_stop_fill_and_latest_close_cause_regression
         lambda *_a, **_kw: SimpleNamespace(data_client=_NvdaQuoteData()),
     )
     monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _ns: "RTH")
+    monkeypatch.setattr(execution, "PAPER_H130_MAX_SAME_SESSION_FIRES", 3)
     execution.run_execution(lat_dir, stop=lat_stop)
 
     assert lat_pa1.counters["rapid_reentries_admitted"] == 1

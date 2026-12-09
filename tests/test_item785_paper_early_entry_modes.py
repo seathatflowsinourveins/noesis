@@ -21,6 +21,7 @@ from tier0_sota.live import compounding_feedback as cf
 from tier0_sota.live import execution
 from tier0_sota.live import paper_farm as pf
 from tier0_sota.live import ranking_contract as rc
+from tier0_sota.live import scanner as sc
 from tier0_sota.live import terminal_feed_store as tfs
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -658,10 +659,34 @@ def test_ibkr_ready_headroom_rpm_admission_and_h130_fire_cap(tmp_path: Path) -> 
     )
     assert execution.should_veto_h130_same_session_fire(3, is_climax_reverse=True) is False
 
-    # Verify execution.py uses is_submitter_ready for ibkr_ready (no gateway-only plan_only trap).
+    # IBKR routing readiness: EARLY needs an armed submitter (no gateway-only plan_only trap),
+    # OVERNIGHT keeps the gateway-ready contract, Alpaca sessions and LIVE never route to IBKR.
+    now = datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+
+    def _ibkr(*, gateway: bool, submitter: bool) -> Any:
+        return SimpleNamespace(
+            is_gateway_ready=lambda *, now_utc: gateway,
+            is_submitter_ready=lambda *, now_utc: submitter,
+        )
+
+    gw_only = _ibkr(gateway=True, submitter=False)
+    armed = _ibkr(gateway=True, submitter=True)
+    resolve = execution._resolve_ibkr_routing_ready
+    for sess in ("RTH", "PRE_MARKET", "AFTER_HOURS"):
+        assert resolve(armed, is_live=False, session=sess, now_utc=now) is False
+    assert resolve(gw_only, is_live=False, session="EARLY", now_utc=now) is False
+    assert resolve(armed, is_live=False, session="EARLY", now_utc=now) is True
+    assert resolve(gw_only, is_live=False, session="OVERNIGHT", now_utc=now) is True
+    assert (
+        resolve(
+            _ibkr(gateway=False, submitter=True), is_live=False, session="OVERNIGHT", now_utc=now
+        )
+        is False
+    )
+    assert resolve(armed, is_live=True, session="OVERNIGHT", now_utc=now) is False
+    assert resolve(armed, is_live=True, session="EARLY", now_utc=now) is False
     src = inspect.getsource(execution.run_execution)
-    assert "ibkr_ready = farm.ibkr.is_submitter_ready(now_utc=now)" in src
-    assert "ibkr_ready = (not is_live) and farm.ibkr.is_submitter_ready(now_utc=now)" in src
+    assert src.count("_resolve_ibkr_routing_ready(") == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1039,3 +1064,284 @@ def test_wildcard_bar_gating_eviction_and_entry_clock_env_wiring() -> None:
     idx_submit = src.index("res = lane.submit_guarded_entry(")
     idx_submit_end = src.index("except APIError as exc:", idx_submit)
     assert "now_s=now.timestamp()" in src[idx_submit:idx_submit_end]
+
+
+# ---------------------------------------------------------------------------
+# 9. R2 fix pass: R1 P1-1..P1-5 + CI-regression helpers (offline, behavioral)
+# ---------------------------------------------------------------------------
+
+
+def _feed_bars(sym: str, iv: str, count: int) -> dict[int, dict[str, Any]]:
+    iv_ns = tfs.INTRADAY_INTERVAL_SECONDS[iv] * 1_000_000_000
+    t0_ns = int(datetime(2026, 12, 7, 14, 30, tzinfo=UTC).timestamp() * 1e9)
+    return {
+        t0_ns + i * iv_ns: {
+            "open": 10.0,
+            "high": 10.2,
+            "low": 9.9,
+            "close": 10.1,
+            "volume": 1000.0,
+            "_pv": 10_100.0,
+            "trade_count": 25,
+            "feed": "sip",
+            "finality_source": "alpaca_stream_closed_bar",
+        }
+        for i in range(count)
+    }
+
+
+def _feed_snapshot(max_emitted_bars: Any = None) -> dict[str, Any]:
+    bars = {("NVDA", iv): _feed_bars("NVDA", iv, 150) for iv in tfs.INTRADAY_TIMEFRAME_SLOTS}
+    kwargs: dict[str, Any] = {}
+    if max_emitted_bars is not None:
+        kwargs["max_emitted_bars"] = max_emitted_bars
+    return tfs.build_symbol_clocks_and_closed_bars_snapshot(
+        bars=bars,
+        quotes={},
+        last_feed_event={},
+        last_trade_utc={},
+        last_quote_utc={},
+        last_bar_utc={},
+        symbol_feed={"NVDA": "sip"},
+        revising_slots={},
+        interval_ns_map={
+            iv: secs * 1_000_000_000 for iv, secs in tfs.INTRADAY_INTERVAL_SECONDS.items()
+        },
+        **kwargs,
+    )
+
+
+def _closed_counts(snap: dict[str, Any]) -> dict[str, int]:
+    closed = snap["symbols"]["NVDA"]["closed_bars"]
+    return {iv: len(closed.get(iv, ())) for iv in tfs.INTRADAY_TIMEFRAME_SLOTS}
+
+
+def test_p1_1_terminal_feed_keeps_120_closed_1m_bars_for_closed_1h_rollup() -> None:
+    # Default: 1m keeps 120 bars (two full CLOSED hours of 1m), coarser intervals stay bounded.
+    assert _closed_counts(_feed_snapshot()) == {"1m": 120, "5m": 48, "15m": 32, "1h": 30}
+    closed_1m = _feed_snapshot()["symbols"]["NVDA"]["closed_bars"]["1m"]
+    # The most recent bars survive and >= 60 contiguous 1m bars cover a full CLOSED 1h.
+    assert closed_1m[-1]["bucket_start_ns"] - closed_1m[-60]["bucket_start_ns"] == 59 * 60 * 10**9
+    # A scalar cap still applies to every interval; a mapping overrides only listed intervals.
+    assert _closed_counts(_feed_snapshot(7)) == {"1m": 7, "5m": 7, "15m": 7, "1h": 7}
+    assert _closed_counts(_feed_snapshot({"1h": 5})) == {"1m": 120, "5m": 48, "15m": 32, "1h": 5}
+    for bad in (0, -1, {"1m": 0}, {"5m": True}):
+        with pytest.raises(ValueError, match="max_emitted_bars"):
+            _feed_snapshot(bad)
+
+
+def _mode4b_frame(
+    *, vol_scale: float = 1.0, reclaim_tc: int = 40, with_tc: bool = True
+) -> pl.DataFrame:
+    t0 = int(datetime(2026, 12, 9, 15, 0, tzinfo=UTC).timestamp() * 1e9)
+    rows: list[tuple[float, float, float, float, float, int]] = []
+    px = 100.0
+    for i in range(20):  # impulse leg: alternating up/down, net higher
+        o = px
+        if i % 2 == 0:
+            px += 0.35
+            rows.append((o, px + 0.02, o - 0.02, px, 10_000.0, 40))
+        else:
+            px -= 0.15
+            rows.append((o, o + 0.02, px - 0.02, px, 9_000.0, 40))
+    for _ in range(2):  # controlled concession on contracting volume
+        o = px
+        px -= 0.20
+        rows.append((o, o + 0.02, px - 0.02, px, 4_000.0, 40))
+    for _ in range(3):  # reclaim bars closing near their highs
+        o = px
+        px += 0.30
+        rows.append((o, px + 0.01, o - 0.01, px, 12_000.0, reclaim_tc))
+    data: list[dict[str, Any]] = []
+    for i, (o, h, lo, c, v, tc) in enumerate(rows):
+        rec: dict[str, Any] = {
+            "timestamp_ns": t0 + i * 60_000_000_000,
+            "t_close_ns": t0 + (i + 1) * 60_000_000_000,
+            "open": o,
+            "high": h,
+            "low": lo,
+            "close": c,
+            "volume": v * vol_scale,
+        }
+        if with_tc:
+            rec["trade_count"] = tc
+        data.append(rec)
+    return pl.DataFrame(data)
+
+
+def test_p1_2_mode4b_requires_min_trade_count_and_reclaim_dollar_volume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Isolate the 4B structural gates under test from the OBV/ADOSC/CMF/MFI flow confirmations.
+    monkeypatch.setattr(
+        discovery,
+        "compute_high_technical_leader_indicators",
+        lambda *_a, **_kw: {"obv_slope_3": 1.0, "adosc": 1.0, "cmf_20": 0.2, "mfi": 60.0},
+    )
+    ok = discovery.detect_consec_concession_volume_buyin(_mode4b_frame(), interval="1m")
+    assert ok["triggered"] is True
+    assert ok["mode4_subpattern"] == "CONCESSION_ABSORPTION_BUYIN"
+    assert ok["reclaim_dollar_vol"] >= 250_000.0
+
+    # Same geometry at 5% of the volume: reclaim dollar volume < $250k fails closed.
+    thin = discovery.detect_consec_concession_volume_buyin(
+        _mode4b_frame(vol_scale=0.05), interval="1m"
+    )
+    assert thin["triggered"] is False
+    assert 0.0 < thin["reclaim_dollar_vol"] < 250_000.0
+    assert "MODE4B_NOT_MET" in thin["reasons"]
+
+    # Reclaim bars below the 1m min trade count (10) never count as reclaim bars.
+    low_tc = discovery.detect_consec_concession_volume_buyin(
+        _mode4b_frame(reclaim_tc=5), interval="1m"
+    )
+    assert low_tc["triggered"] is False
+    assert low_tc["reasons"][-1] == "MODE4B_NOT_MET"
+    assert "reclaim_dollar_vol" not in low_tc
+
+    # Missing trade_count fails closed instead of being fabricated.
+    no_tc = discovery.detect_consec_concession_volume_buyin(
+        _mode4b_frame(with_tc=False), interval="1m"
+    )
+    assert no_tc["triggered"] is False
+    assert no_tc["reasons"] == ["TRADE_COUNT_UNAVAILABLE"]
+
+    # The scanner radar only forwards trade_count when every closed bar attests a valid one.
+    src = inspect.getsource(sc.ExtremeMoverScanner)
+    assert '"trade_count": [int(_f(_ga(b, "trade_count"), 0.0)) for b in closed]' not in src
+    assert 'frame_cols["trade_count"]' in src
+
+
+def test_p1_3_true_avwap_upgrade_propagates_and_merge_never_downgrades(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        sc,
+        "compute_closed_bar_true_avwap",
+        lambda bars, **_kw: 100.0 if bars else None,
+    )
+    snap_meta: dict[str, dict[str, Any]] = {
+        "NVDA": {"last_price": 102.0, "prev_close": 95.0, "daily_change_pct": 7.4},
+        "AMD": {"last_price": 50.0, "prev_close": 48.0, "daily_change_pct": 4.2},
+    }
+    full_top = [
+        {"symbol": "NVDA", "is_true_anchored_vwap": False, "avwap_price": 99.0},
+        {"symbol": "AMD", "is_true_anchored_vwap": False, "avwap_price": 49.0},
+    ]
+    early_top = [{"symbol": "NVDA", "is_true_anchored_vwap": False}]
+    sc._apply_closed_bar_true_avwap_upgrades(
+        snap_meta, {"NVDA": [object()], "AMD": []}, (full_top, early_top)
+    )
+    expected = {
+        "is_true_anchored_vwap": True,
+        "vwap_anchor_kind": "SWING_EXTREME_AVWAP_CLOSED_1M",
+        "avwap_trigger_price": 100.0,
+        "avwap_price": 100.0,
+        "avwap_dist_pct": 2.0,
+    }
+    for row in (snap_meta["NVDA"], full_top[0], early_top[0]):
+        assert {k: row[k] for k in expected} == expected
+    # No attested bars: the honest dvwap fallback stays untouched everywhere.
+    assert "vwap_anchor_kind" not in snap_meta["AMD"]
+    assert full_top[1] == {"symbol": "AMD", "is_true_anchored_vwap": False, "avwap_price": 49.0}
+
+    # A later daily-VWAP hint row never downgrades the true AVWAP fields; others still merge.
+    merged = sc._merge_first_hint_rows(
+        [
+            {
+                "symbol": "nvda",
+                "is_true_anchored_vwap": False,
+                "vwap_anchor_kind": "DAILY_VWAP_PROXY",
+                "avwap_price": 99.0,
+                "avwap_dist_pct": 3.0,
+                "score": 88.0,
+            }
+        ],
+        snap_meta,
+    )
+    assert {k: merged["NVDA"][k] for k in expected} == expected
+    assert merged["NVDA"]["score"] == 88.0
+    # A hint that is itself a true AVWAP may refresh the fields.
+    refreshed = sc._merge_first_hint_rows(
+        [{"symbol": "NVDA", "is_true_anchored_vwap": True, "avwap_price": 100.5}], snap_meta
+    )
+    assert refreshed["NVDA"]["avwap_price"] == 100.5
+
+
+def test_p1_4_short_velocity_accelerating_is_side_aware() -> None:
+    # SHORT: signed velocities are negative while falling; a faster 15s drop accelerates.
+    assert discovery._velocity_accelerating(-3.0, -1.0, is_long=False) is True
+    assert discovery._velocity_accelerating(-0.5, -1.0, is_long=False) is False
+    # LONG is unchanged.
+    assert discovery._velocity_accelerating(3.0, 1.0, is_long=True) is True
+    assert discovery._velocity_accelerating(0.5, 1.0, is_long=True) is False
+    src = inspect.getsource(discovery.detect_early_second_breaking_points)
+    assert "velocity_accelerating=_velocity_accelerating(vel_15s, vel_5m, is_long=is_long)" in src
+
+
+def test_p1_5_sec_advisory_only_preserves_smid_conviction_while_live_demotes() -> None:
+    fq = conviction.compute_fundamental_quality_profile(
+        filer_category="Non-accelerated Filer",
+        public_float_usd=400_000_000,
+        shares_outstanding=50_000_000,
+        market_cap_usd=900_000_000,
+        ref_price=18,
+        sec_pit_filings_count=4,
+        recent_filing_forms=["S-1", "424B3"],
+        dilution_risk_flag=True,
+        as_of_ns=int(datetime(2026, 9, 15, 15, 0, tzinfo=UTC).timestamp() * 1e9),
+    )
+    assert fq.dilution_risk_flag is True
+    pb = conviction.SymbolPlaybackQualityInput(
+        symbol="SMID",
+        side="LONG",
+        session="RTH",
+        n_ignition_events=12,
+        n_reconcile_events=12,
+        ignition_1r_hit_rate=Decimal("0.65"),
+        ignition_stop_survival_rate=Decimal("0.70"),
+        research_conviction_score=Decimal("80"),
+        fundamental_quality=fq,
+    )
+    live_opp = conviction.evaluate_symbol_opportunity_confidence(pb, sec_advisory_only=False)
+    paper_opp = conviction.evaluate_symbol_opportunity_confidence(pb, sec_advisory_only=True)
+    # LIVE keeps the SEC-penalized fundamental score and demotes to the scarce tier.
+    assert live_opp.fundamental_score == fq.fundamental_quality_score
+    assert live_opp.fundamental_score < Decimal("80")
+    assert live_opp.leverage_tier == "SCARCE_OR_LOW_CONFIDENCE"
+    # PAPER advisory-only: dilution hygiene never leaks into fundamental_score / confidence.
+    assert paper_opp.fundamental_score == Decimal("80.0000")
+    assert paper_opp.leverage_tier != "SCARCE_OR_LOW_CONFIDENCE"
+    assert paper_opp.confidence_score > live_opp.confidence_score
+    assert paper_opp.symbol_quality_score > live_opp.symbol_quality_score
+
+    # A sub-35 fundamental profile still demotes LIVE but not PAPER advisory-only.
+    low_fq = pb.model_copy(
+        update={
+            "fundamental_quality": fq.model_copy(
+                update={"fundamental_quality_score": Decimal("20")}
+            )
+        }
+    )
+    live_low = conviction.evaluate_symbol_opportunity_confidence(low_fq, sec_advisory_only=False)
+    paper_low = conviction.evaluate_symbol_opportunity_confidence(low_fq, sec_advisory_only=True)
+    assert live_low.fundamental_score == Decimal("20")
+    assert live_low.confidence_score <= Decimal("0.42")
+    assert paper_low.fundamental_score == Decimal("80.0000")
+    assert paper_low.confidence_score == paper_opp.confidence_score
+
+
+def test_check_clock_honors_substituted_broker_clock_skew_probe() -> None:
+    # The default probe reads skew and the market-open flag in one broker call.
+    assert execution._DEFAULT_MEASURE_BROKER_CLOCK_SKEW is execution._measure_broker_clock_skew
+    clock = SimpleNamespace(timestamp=datetime.now(UTC), is_open=True)
+    broker = SimpleNamespace(get_clock=lambda: clock)
+    skew, is_open = execution._measure_broker_clock_skew_and_open(broker)
+    assert is_open is True and skew is not None and abs(skew) < Decimal("1")
+    assert execution._measure_broker_clock_skew(broker) is not None
+    # check_clock() dispatches to a monkeypatched module-level probe instead of bypassing it.
+    src = inspect.getsource(execution.run_execution)
+    idx = src.index("def check_clock()")
+    body = src[idx : src.index("def _file_stat_sig", idx)]
+    assert "if _measure_broker_clock_skew is _DEFAULT_MEASURE_BROKER_CLOCK_SKEW:" in body
+    assert "skew = _measure_broker_clock_skew(lane.trading_client)" in body

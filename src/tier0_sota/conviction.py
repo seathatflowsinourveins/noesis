@@ -3557,9 +3557,11 @@ def evaluate_symbol_opportunity_confidence(
             )
         )
         liquidity_score = liq_prof.liquidity_quality_score
+        # PAPER sec_advisory_only: SEC filing/dilution hygiene penalties baked into
+        # fundamental_quality never leak into fundamental_score (LIVE stays unchanged).
         fundamental_score = (
             inp.fundamental_quality.fundamental_quality_score
-            if inp.fundamental_quality is not None
+            if inp.fundamental_quality is not None and not sec_advisory_only
             else inp.research_conviction_score.quantize(_Q4, rounding=ROUND_HALF_UP)
         )
         eff_impulse = (
@@ -3637,7 +3639,7 @@ def evaluate_symbol_opportunity_confidence(
             or dilution_gate
             or inp.rule612_boundary_crossed
             or l1_depth_thin
-            or fundamental_score < Decimal("35")
+            or (fundamental_score < Decimal("35") and not sec_advisory_only)
             or liquidity_score < Decimal("35")
             or low_playback_edge
         ):
@@ -3650,7 +3652,7 @@ def evaluate_symbol_opportunity_confidence(
         dilution_gate
         or inp.rule612_boundary_crossed
         or l1_depth_thin
-        or fundamental_score < Decimal("35")
+        or (fundamental_score < Decimal("35") and not sec_advisory_only)
         or liquidity_score < Decimal("35")
         or low_playback_edge
     )
@@ -3821,7 +3823,10 @@ def resolve_quality_confidence_auto_leverage(
             Decimal("0.10"),
             Decimal("0.50"),
         ).quantize(_Q4, rounding=ROUND_HALF_UP)
-        if sec_gate_dilution or opportunity.fundamental_score < Decimal("35"):
+        if sec_gate_dilution or (
+            opportunity.fundamental_score < Decimal("35")
+            and not (sec_advisory_only or opportunity.sec_advisory_only)
+        ):
             eff_notional_pct = min(
                 Decimal("1.00"),
                 (base_max_notional_pct * Decimal("0.50")),
