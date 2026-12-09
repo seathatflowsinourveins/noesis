@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -18,6 +20,7 @@ from typing import Any
 import duckdb
 import pytest
 import requests
+from alpaca.trading.enums import OrderGroupRole
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
 from tests.alpaca_sim import FaultInjectingAlpacaSim
@@ -2218,18 +2221,20 @@ def test_stop_and_short_exits_of_replaced_entry_are_owned(
         assert ("get_order_by_id", oid) in broker.calls
 
 
-def test_exit_parent_side_disagreeing_with_decision_is_not_owned(tmp_path: Path) -> None:
-    # A LONG decision whose cid sits on a SELL parent: a BUY ``exit-<parent>`` of it is not that
-    # entry's exit. The parent resolves both by id (the named-parent path) and by client order id
-    # (the candidate path), so only the side rule keeps it from being claimed: a parent's side
-    # must be the entry side of its decision (LONG buys, SHORT sells).
+@pytest.mark.parametrize("exit_side", ["buy", "sell"])
+def test_exit_parent_side_disagreeing_with_decision_is_not_owned(
+    tmp_path: Path, exit_side: str
+) -> None:
+    # A LONG decision whose cid sits on a SELL parent: an ``exit-<parent>`` of it is not that
+    # entry's exit, whichever side the exit has. A parent's side must be the entry side of its
+    # decision (LONG buys, SHORT sells) and the opposite of the fill's side.
     parent = _order(ROOT_UUID, ROOT_CID, side="sell")
     parent.legs = []
     broker, lane = _fast_exit_setup(
         tmp_path,
         {ROOT_UUID: parent},
         exit_cid=f"exit-{ROOT_UUID}",
-        exit_side="buy",
+        exit_side=exit_side,
         by_cid={ROOT_CID: parent},
     )
 
@@ -2242,9 +2247,13 @@ def test_exit_parent_side_disagreeing_with_decision_is_not_owned(tmp_path: Path)
         now_utc=NOW + timedelta(hours=1),
     )
     assert out["owned_recorded"] == 0 and out["left_parked_value_error"] == 0, out["outcomes"]
-    # Both paths read the parent and refused it; nothing is replaced, so it is a definite "no".
-    assert ("get_order_by_client_id", ROOT_CID) in broker.calls
+    # The named-parent path read the parent and refused it. The candidate path refuses it too:
+    # a BUY cannot exit a LONG decision, so that candidate is dropped before any lookup; a SELL
+    # could, so the parent is read by client order id and refused for its own side. Nothing is
+    # replaced, so either way it is a definite "no".
     assert ("get_order_by_id", ROOT_UUID) in broker.calls
+    by_cid_lookups = [c for c in broker.calls if c[0] == "get_order_by_client_id"]
+    assert by_cid_lookups == ([] if exit_side == "buy" else [("get_order_by_client_id", ROOT_CID)])
     assert [o["outcome"] for o in out["outcomes"]] == ["adjudicated_unowned"]
     assert _parked(lane.duckdb_path)["ex-fast"][1:] == ("adjudicated_unowned", AUDIT)
     assert _tca_exec_ids(lane.duckdb_path) == []
@@ -2358,8 +2367,12 @@ def _sim_lane(tmp_path: Path, sim: FaultInjectingAlpacaSim) -> paper_farm.Alpaca
 
 def _sim_oto_reprice_then_stop_out(
     sim: FaultInjectingAlpacaSim,
+    submit: Callable[[Any], Any] | None = None,
 ) -> tuple[Any, Any, Any, list[dict[str, Any]]]:
-    """Submit an OTO entry, re-price its parent, fill it, then let the native stop leg fill."""
+    """Submit an OTO entry, re-price its parent, fill it, then let the native stop leg fill.
+
+    ``submit`` sends the entry (the simulator's own ``submit_order`` when not given).
+    """
     from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
     from alpaca.trading.requests import (
         GetOrderByIdRequest,
@@ -2369,7 +2382,7 @@ def _sim_oto_reprice_then_stop_out(
     )
 
     sim.set_price("NVDA", "120")
-    root = sim.submit_order(
+    root = (submit or sim.submit_order)(
         LimitOrderRequest(
             symbol="NVDA",
             qty=1,
@@ -3715,3 +3728,815 @@ def test_sim_reconcile_fills_through_a_named_market_exit_of_a_repriced_oto_entry
     # A second pass finds nothing new and writes nothing twice.
     assert runner.reconcile_fills(lane, _EchoQuoteData()) == 0
     _assert_sim_named_exit_rows(lane.duckdb_path, new, exit_order, fills)
+
+
+# ---------------------------------------------------------------------------
+# Stop-leg attribution through the broker's order group id, at no candidate lookup
+# ---------------------------------------------------------------------------
+
+GROUP_UUID = uuid.UUID("6f0e1d2c-0000-4000-8000-0000000000a1")  # the owner's OTO group
+OTHER_GROUP_UUID = uuid.UUID("6f0e1d2c-0000-4000-8000-0000000000a2")
+FOREIGN_GROUP_UUID = uuid.UUID("6f0e1d2c-0000-4000-8000-0000000000ff")  # a bracket placed by hand
+GROUP_CIDS = [f"noesis-2a200407-g{n}" for n in range(1, 6)]  # g1 is the oldest decision
+SHORT_CID = "noesis-2a200407-short"
+ADOPTED_CID = "adopted-NVDA-2a200407"
+L0_UUID = "0a1b2c3d-0000-4000-8000-0000000003a0"  # a stop leg before it was resized
+L1_UUID = "0a1b2c3d-0000-4000-8000-0000000003a1"  # the order that replaced it
+PYR_UUID = "0a1b2c3d-0000-4000-8000-0000000004a0"
+
+_GROUP_LEG_ROW = {
+    "side": "SELL",
+    "decision_price": Decimal("118.250000"),  # the leg's own stop_price
+    "arrival_price": QUOTE_MID_PX,
+    "fill_price": Decimal("117.250000"),
+    "filled_qty": Decimal("1.000000"),
+    "taken_under_paper_breaker_override": False,
+}
+
+
+def _entry_uuid(n: int) -> str:
+    return f"0a1b2c3d-0000-4000-8000-0000000002{n}0"
+
+
+def _leg_uuid(n: int) -> str:
+    return f"0a1b2c3d-0000-4000-8000-0000000002{n}9"
+
+
+def _group_leg(
+    oid: str,
+    cid: str,
+    *,
+    group: uuid.UUID | None = GROUP_UUID,
+    role: Any = OrderGroupRole.STOP_LOSS,
+    side: str = "sell",
+    replaces: str | None = None,
+) -> SimpleNamespace:
+    """A native stop-leg order as the broker states it when read by its own id."""
+    leg = _order(oid, cid, side=side, replaces=replaces)
+    leg.stop_price = Decimal("118.25")
+    leg.group_id, leg.group_role = group, role
+    return leg
+
+
+def _entries_with_own_legs(
+    rows: list[tuple[str, str, str]],
+) -> tuple[dict[str, SimpleNamespace], dict[str, SimpleNamespace]]:
+    """One OTO entry per decision ``(cid, symbol, side)``, each listing a stop leg of its own.
+
+    The n-th decision's entry is ``_entry_uuid(n)`` and its leg ``_leg_uuid(n)`` (n from 1).
+    """
+    orders: dict[str, SimpleNamespace] = {}
+    by_cid: dict[str, SimpleNamespace] = {}
+    for n, (cid, symbol, side) in enumerate(rows, start=1):
+        entry = _order(_entry_uuid(n), cid, symbol=symbol, side="buy" if side == "LONG" else "sell")
+        entry.legs = [SimpleNamespace(id=_leg_uuid(n))]
+        orders[entry.id] = entry
+        by_cid[cid] = entry
+    return orders, by_cid
+
+
+def _seed_group_decisions(
+    db: Path, rows: list[tuple[str, str, str]], groups: dict[str, Any] | None
+) -> None:
+    """Seed decisions ``(cid, symbol, side)``, oldest first, and store order group ids.
+
+    ``groups=None`` leaves the table as a ledger written before the column existed. Otherwise the
+    lane's own migration adds the column and each ``cid -> group id`` is stored on its row.
+    """
+    _seed_decision_rows(
+        db,
+        [
+            (cid, symbol, side, "TREND_ALIGNED_LONG" if side == "LONG" else "DIRECT_SHORT_ETB")
+            for cid, symbol, side in rows
+        ],
+    )
+    con = duckdb.connect(str(db))
+    try:
+        for n, (cid, _symbol, _side) in enumerate(rows):
+            con.execute(
+                "UPDATE paper_entry_decisions SET decided_at = ? WHERE client_order_id = ?",
+                [NOW - timedelta(minutes=30 - n), cid],
+            )
+        if groups is not None:
+            paper_farm._ensure_entry_decisions_table(con)
+            # Already there after the migration (asserted by its own test below). Stated again
+            # so that this helper stores the id on any code base and the tests using it show
+            # the attribution behaviour itself.
+            con.execute(
+                "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS oto_group_id VARCHAR"
+            )
+            for cid, group in groups.items():
+                con.execute(
+                    "UPDATE paper_entry_decisions SET oto_group_id = ? WHERE client_order_id = ?",
+                    [str(group), cid],
+                )
+    finally:
+        con.close()
+
+
+def _order_lookups(broker: _Broker) -> list[tuple[str, str]]:
+    return [c for c in broker.calls if c[0].startswith("get_order")]
+
+
+def _candidate_lookups(broker: _Broker) -> list[str]:
+    """The decision cids whose order was looked up as a candidate parent, in call order."""
+    return [c[1] for c in broker.calls if c[0] == "get_order_by_client_id"]
+
+
+def _decision_columns(db: Path) -> list[tuple[str, str]]:
+    con = duckdb.connect(str(db))
+    try:
+        described = con.execute("DESCRIBE paper_entry_decisions").fetchall()
+    finally:
+        con.close()
+    return [(str(r[0]), str(r[1])) for r in described]
+
+
+def _stored_group(db: Path, cid: str) -> str | None:
+    con = duckdb.connect(str(db))
+    try:
+        row = con.execute(
+            "SELECT oto_group_id FROM paper_entry_decisions WHERE client_order_id = ?", [cid]
+        ).fetchone()
+    finally:
+        con.close()
+    assert row is not None
+    return row[0]
+
+
+def _five_long_decisions_oldest_owns(
+    tmp_path: Path, *, groups: dict[str, Any] | None, n_decisions: int = 5
+) -> tuple[_PagedFillBroker, paper_farm.AlpacaPaperLane, SimpleNamespace]:
+    """LONG decisions on one symbol, newest first g5..g1; the stop leg of the OLDEST fills."""
+    rows = [(cid, "NVDA", "LONG") for cid in GROUP_CIDS[:n_decisions]]
+    orders, by_cid = _entries_with_own_legs(rows)
+    leg = _group_leg(_leg_uuid(1), LEG_CID)  # a random client order id, as the broker assigns
+    broker = _PagedFillBroker(
+        {**orders, leg.id: leg},
+        [_fill("ex-grp", leg.id, side="sell", price="117.25")],
+        by_cid=by_cid,
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_group_decisions(lane.duckdb_path, rows, groups)
+    return broker, lane, leg
+
+
+def test_stop_leg_of_the_oldest_of_five_decisions_is_attributed_by_its_group_id(
+    tmp_path: Path,
+) -> None:
+    # Candidates are tried newest first at two lookups each under a cap of six, so the walk
+    # never reaches the oldest of five decisions. Its stored order group id names it directly.
+    broker, lane, leg = _five_long_decisions_oldest_owns(
+        tmp_path, groups={GROUP_CIDS[0]: GROUP_UUID}
+    )
+
+    assert runner.reconcile_fills(lane, _QuoteData()) == 1
+    assert _tca_rows(lane.duckdb_path) == {"ex-grp": {"broker_order_id": leg.id, **_GROUP_LEG_ROW}}
+    assert _parked_rows(lane.duckdb_path) == {}
+    # The fetch of the fill's own order is the only broker lookup.
+    assert _order_lookups(broker) == [("get_order_by_id", leg.id)]
+    assert _candidate_lookups(broker) == []
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_clean"] is True
+    assert outcome["reconcile_exit_context_capped"] == 0
+    assert lane.counters.get("reconcile_faults", 0) == 0
+    cursor = _cursor_token(lane.duckdb_path)
+    assert cursor is not None and cursor[0] == "ex-grp" and cursor[1] is not None
+    # A second pass finds nothing new: still exactly one row.
+    assert runner.reconcile_fills(lane, _QuoteData()) == 0
+    assert _tca_exec_ids(lane.duckdb_path) == ["ex-grp"]
+
+
+@pytest.mark.parametrize("variant", ["resized", "renamed_parent_ancestor_gone"])
+def test_resized_stop_leg_is_attributed_by_group_without_reading_another_order(
+    tmp_path: Path, variant: str
+) -> None:
+    # A resized stop leg is a new order (L1 replaces L0) in the same group.
+    if variant == "resized":
+        # The replaced leg L0 is never read, although the fill's order names it in ``replaces``.
+        entry = _order(ROOT_UUID, ROOT_CID, side="buy")
+        entry.legs = [SimpleNamespace(id=L1_UUID)]
+        leg = _group_leg(L1_UUID, LEG_CID, replaces=L0_UUID)
+        orders = {ROOT_UUID: entry, L0_UUID: _group_leg(L0_UUID, MANUAL_CID), L1_UUID: leg}
+        by_cid = {ROOT_CID: entry}
+        stored: Any = str(GROUP_UUID).upper()  # compared in one normal form
+    else:
+        # The resized leg carries a harness name ``stop-<entry id>-<8hex>`` after a re-priced
+        # entry whose replaced root is gone at the broker (404), and so is L0. The name alone
+        # would end at the purged ancestor; the group needs neither order.
+        entry = _order(HOP1_UUID, REPEG_CID_1, side="buy", replaces=ROOT_UUID)
+        entry.legs = [SimpleNamespace(id=L1_UUID)]
+        leg = _group_leg(L1_UUID, f"stop-{HOP1_UUID}-0a1b2c3d", role="stop_loss", replaces=L0_UUID)
+        orders = {HOP1_UUID: entry, L1_UUID: leg}
+        by_cid = {}
+        stored = GROUP_UUID
+    broker = _PagedFillBroker(
+        orders, [_fill("ex-grp", L1_UUID, side="sell", price="117.25")], by_cid=by_cid
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_group_decisions(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG")], {ROOT_CID: stored})
+
+    assert runner.reconcile_fills(lane, _QuoteData()) == 1
+    assert _tca_rows(lane.duckdb_path) == {"ex-grp": {"broker_order_id": L1_UUID, **_GROUP_LEG_ROW}}
+    assert _parked_rows(lane.duckdb_path) == {}
+    assert _order_lookups(broker) == [("get_order_by_id", L1_UUID)]
+    assert lane.counters.get("reconcile_faults", 0) == 0
+
+
+def test_stop_leg_of_a_repriced_entry_is_attributed_by_group_at_no_candidate_lookup(
+    tmp_path: Path,
+) -> None:
+    # The observed receipt: the replaced root and its replacement both list the leg, and the
+    # leg states the group both of them carry.
+    chain = _oto_stub_chain("mirrored")
+    chain[LEG_UUID].group_id, chain[LEG_UUID].group_role = GROUP_UUID, OrderGroupRole.STOP_LOSS
+    broker = _PagedFillBroker(
+        chain,
+        [_fill("ex-leg", LEG_UUID, side="sell", price="117.25")],
+        by_cid={ROOT_CID: chain[ROOT_UUID]},
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_group_decisions(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG")], {ROOT_CID: GROUP_UUID})
+
+    assert runner.reconcile_fills(lane, _QuoteData()) == 1
+    assert _tca_rows(lane.duckdb_path) == {
+        "ex-leg": {
+            "broker_order_id": LEG_UUID,
+            **_GROUP_LEG_ROW,
+            "decision_price": Decimal("118.500000"),  # this leg's own stop_price
+        }
+    }
+    assert _parked_rows(lane.duckdb_path) == {}
+    assert _candidate_lookups(broker) == []
+    assert _order_lookups(broker) == [("get_order_by_id", LEG_UUID)]
+    assert runner.reconcile_fills(lane, _QuoteData()) == 0
+    assert _tca_exec_ids(lane.duckdb_path) == ["ex-leg"]
+
+
+def _migrate_decisions(db: Path) -> None:
+    """Bring ``paper_entry_decisions`` to the lane's current columns, as its journal step does."""
+    con = duckdb.connect(str(db))
+    try:
+        paper_farm._ensure_entry_decisions_table(con)
+    finally:
+        con.close()
+
+
+def test_lane_migration_adds_a_nullable_group_column_to_the_decisions_table(tmp_path: Path) -> None:
+    lane = _lane(tmp_path, _Broker({}, []))
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+    before = _decision_columns(lane.duckdb_path)
+    assert "oto_group_id" not in dict(before)
+
+    _migrate_decisions(lane.duckdb_path)
+    after = _decision_columns(lane.duckdb_path)
+    assert dict(after)["oto_group_id"] == "VARCHAR"
+    assert after[: len(before)] == before  # the existing columns and their order are untouched
+    assert _stored_group(lane.duckdb_path, ROOT_CID) is None  # nullable, NULL on old rows
+    _migrate_decisions(lane.duckdb_path)  # idempotent
+    assert _decision_columns(lane.duckdb_path) == after
+
+
+def _strip_group_from_submit_response(
+    sim: FaultInjectingAlpacaSim, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Make the simulator's submit response state no order group.
+
+    Whether the broker's POST response carries ``group_id`` is not confirmed; every later read
+    of the order does, and the simulator keeps doing so.
+    """
+    real_submit = sim.submit_order
+
+    def _submit(request: Any) -> Any:
+        return real_submit(request).model_copy(update={"group_id": None, "group_role": None})
+
+    monkeypatch.setattr(sim, "submit_order", _submit)
+
+
+@pytest.mark.parametrize("submit_states_group", [True, False])
+def test_sim_oto_entry_sent_through_the_lane_gets_its_stop_leg_attributed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, submit_states_group: bool
+) -> None:
+    # End to end on the simulator's real ``Order`` models (``group_id`` a UUID, ``group_role`` an
+    # enum): the lane's choke point sends the journaled OTO entry and stores its group, the
+    # entry is re-priced, the native stop leg fills. When the submit response states no group
+    # the miss is counted and the same rows are written through the candidate walk.
+    sim = FaultInjectingAlpacaSim(replace_pending="never")
+    lane = _sim_lane(tmp_path, sim)
+    _migrate_decisions(lane.duckdb_path)
+    if not submit_states_group:
+        _strip_group_from_submit_response(sim, monkeypatch)
+
+    def _send(request: Any) -> Any:
+        return lane.broker_submit(request, intent="AUTONOMOUS_ENTRY", journaled_entry=True)
+
+    old, new, repriced, fills = _sim_oto_reprice_then_stop_out(sim, _send)
+    (leg,) = new.legs or []
+    assert isinstance(old.group_id, uuid.UUID) and old.group_id == new.group_id == leg.group_id
+    assert (old.group_role, new.group_role, leg.group_role) == (
+        OrderGroupRole.ENTRY,
+        OrderGroupRole.ENTRY,
+        OrderGroupRole.STOP_LOSS,
+    )
+    stored = _stored_group(lane.duckdb_path, ROOT_CID)
+    assert stored == (str(old.group_id) if submit_states_group else None)
+    assert lane.counters.get("oto_group_id_missing_on_submit", 0) == int(not submit_states_group)
+    assert lane.counters.get("oto_group_id_write_failures", 0) == 0
+
+    sim.reset_call_log()
+    assert runner.reconcile_fills(lane, _EchoQuoteData()) == 2
+    _assert_sim_stop_leg_rows(lane.duckdb_path, repriced, fills)
+    assert _parked_rows(lane.duckdb_path) == {}
+    # With the stored group the stop leg costs no candidate lookup: the three reads are each
+    # fill's own order and the re-priced entry's ``replaces`` ancestor. Without it the walk pays
+    # the two lookups of the one decision.
+    by_cid_reads = len(sim.calls("get_order_by_client_id"))
+    by_id_reads = len(sim.calls("get_order_by_id"))
+    assert (by_cid_reads, by_id_reads) == ((0, 3) if submit_states_group else (1, 4))
+    status = lane.write_status(equity=100000.0, observation=True, reconcile_clean=True)
+    assert status["oto_group_id_missing_on_submit"] == int(not submit_states_group)
+    assert status["oto_group_id_write_failures"] == 0
+    assert status["unresolved_parked_fills_count"] == 0
+
+
+@pytest.mark.parametrize(("n_decisions", "recorded"), [(1, True), (5, False)])
+def test_ledger_written_before_the_group_column_behaves_as_before(
+    tmp_path: Path, n_decisions: int, recorded: bool
+) -> None:
+    # No ``oto_group_id`` column: none is added, the group the order states is ignored and the
+    # candidate walk decides. One decision is reached; with five the oldest is not, and the fill
+    # is parked under the cap exactly as before.
+    broker, lane, leg = _five_long_decisions_oldest_owns(
+        tmp_path, groups=None, n_decisions=n_decisions
+    )
+    columns_before = _decision_columns(lane.duckdb_path)
+    assert "oto_group_id" not in dict(columns_before)
+
+    assert runner.reconcile_fills(lane, _QuoteData()) == int(recorded)
+    assert _decision_columns(lane.duckdb_path) == columns_before
+    assert _candidate_lookups(broker) == list(reversed(GROUP_CIDS[:n_decisions]))[:3]
+    if recorded:
+        assert _tca_rows(lane.duckdb_path) == {
+            "ex-grp": {"broker_order_id": leg.id, **_GROUP_LEG_ROW}
+        }
+        assert _parked_rows(lane.duckdb_path) == {}
+        return
+    assert _tca_exec_ids(lane.duckdb_path) == []
+    parked = _parked_rows(lane.duckdb_path)["ex-grp"]
+    assert (parked["reason"], parked["resolved_at_utc"]) == ("candidate_parent_fanout_capped", None)
+    assert parked["details"]["max_candidate_lookups"] == 6
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_exit_context_capped"] == 1
+    # The adjudicator's dry run on the same ledger adds no column either and, uncapped, still
+    # finds the owner by walking all five decisions.
+    before = _db_fingerprint(lane.duckdb_path)
+    dry = _adjudicate_with_quotes(lane, tmp_path, dry_run=True)
+    assert dry["rows_would_resolve"] == 1 and dry["outcomes"][0]["outcome"] == "owned_recorded"
+    assert _db_fingerprint(lane.duckdb_path) == before
+    assert _decision_columns(lane.duckdb_path) == columns_before
+    assert _candidate_lookups(broker)[3:] == list(reversed(GROUP_CIDS))
+
+
+@pytest.mark.parametrize(
+    "miss",
+    [
+        "unknown_group",
+        "other_symbol",
+        "same_side",
+        "role_entry",
+        "role_absent",
+        "group_on_two_decisions",
+        "adopted_decision",
+        "rejected_decision",
+    ],
+)
+def test_group_miss_falls_through_to_the_candidate_walk(tmp_path: Path, miss: str) -> None:
+    # One broken condition each. Every case has a decision on the fill's symbol whose entry does
+    # not list the leg, so the walk runs, reads that entry and finishes with "not ours": the
+    # group never writes a row on its own here.
+    rows = [(ROOT_CID, "NVDA", "LONG")]
+    groups: dict[str, Any] = {ROOT_CID: GROUP_UUID}
+    leg_kwargs: dict[str, Any] = {}
+    walked = [ROOT_CID]
+    if miss == "unknown_group":
+        groups = {ROOT_CID: OTHER_GROUP_UUID}
+    elif miss == "other_symbol":
+        rows.append((OTHER_CID, "AMD", "LONG"))
+        groups = {OTHER_CID: GROUP_UUID}
+    elif miss == "same_side":
+        # The group's decision is LONG and the fill is a BUY. The LONG decision is not a
+        # candidate either (dropped for its side before any lookup); a SHORT one is.
+        rows.append((SHORT_CID, "NVDA", "SHORT"))
+        leg_kwargs = {"side": "buy"}
+        walked = [SHORT_CID]
+    elif miss == "role_entry":
+        leg_kwargs = {"role": OrderGroupRole.ENTRY}
+    elif miss == "role_absent":
+        leg_kwargs = {"role": None}
+    elif miss == "group_on_two_decisions":
+        rows.append((GROUP_CIDS[1], "NVDA", "LONG"))
+        groups = {ROOT_CID: GROUP_UUID, GROUP_CIDS[1]: GROUP_UUID}
+        walked = [GROUP_CIDS[1], ROOT_CID]  # newest first
+    elif miss == "adopted_decision":
+        rows.append((ADOPTED_CID, "NVDA", "LONG"))
+        groups = {ADOPTED_CID: GROUP_UUID}
+    else:  # "rejected_decision": the group's decision is not among the admitted ones
+        rows.append((GROUP_CIDS[1], "NVDA", "LONG"))
+        groups = {GROUP_CIDS[1]: GROUP_UUID}
+    orders, by_cid = _entries_with_own_legs(rows)
+    leg = _group_leg(LEG_UUID, LEG_CID, **leg_kwargs)  # no entry lists it
+    broker = _OwnedExitBroker(
+        {**orders, LEG_UUID: leg},
+        [_fill("ex-miss", LEG_UUID, side=leg.side.value, price="117.25")],
+        by_cid=by_cid,
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_group_decisions(lane.duckdb_path, rows, groups)
+    if miss == "rejected_decision":
+        con = duckdb.connect(str(lane.duckdb_path))
+        try:
+            con.execute(
+                "UPDATE paper_entry_decisions SET close_cause = ? WHERE client_order_id = ?",
+                [f"{runner._ENTRY_REJECT_CAUSE_PREFIX}422", GROUP_CIDS[1]],
+            )
+        finally:
+            con.close()
+
+    assert runner.reconcile_fills(lane, _QuoteData()) == 0
+    assert _tca_exec_ids(lane.duckdb_path) == []
+    assert _parked_rows(lane.duckdb_path) == {}
+    assert _candidate_lookups(broker) == walked
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_clean"] is True
+    assert lane.counters.get("reconcile_faults", 0) == 0
+
+
+@pytest.mark.parametrize("foreign_group", [FOREIGN_GROUP_UUID, None])
+def test_foreign_fill_is_neither_recorded_nor_parked_whatever_group_it_states(
+    tmp_path: Path, foreign_group: uuid.UUID | None
+) -> None:
+    # Not the engine's order: the stop leg of a bracket placed by hand (a group of its own) or
+    # a plain order (no group). Both decisions on the symbol have stored groups.
+    rows = [(cid, "NVDA", "LONG") for cid in GROUP_CIDS[:2]]
+    orders, by_cid = _entries_with_own_legs(rows)
+    foreign = _group_leg(
+        MANUAL_UUID,
+        MANUAL_CID,
+        group=foreign_group,
+        role=OrderGroupRole.STOP_LOSS if foreign_group is not None else None,
+    )
+    broker = _OwnedExitBroker(
+        {**orders, MANUAL_UUID: foreign},
+        [_fill("ex-man", MANUAL_UUID, side="sell", price="117.25")],
+        by_cid=by_cid,
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_group_decisions(
+        lane.duckdb_path, rows, {GROUP_CIDS[0]: GROUP_UUID, GROUP_CIDS[1]: OTHER_GROUP_UUID}
+    )
+
+    assert runner.reconcile_fills(lane, _QuoteData()) == 0
+    assert _tca_exec_ids(lane.duckdb_path) == []
+    assert _parked_rows(lane.duckdb_path) == {}
+    assert _candidate_lookups(broker) == [GROUP_CIDS[1], GROUP_CIDS[0]]
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_clean"] is True
+
+
+def test_adjudicator_dry_run_resolves_a_parked_stop_leg_through_its_group(tmp_path: Path) -> None:
+    broker, lane, leg = _five_long_decisions_oldest_owns(
+        tmp_path, groups={GROUP_CIDS[0]: GROUP_UUID}
+    )
+    _seed_parked(lane.duckdb_path, [("ex-grp", leg.id, NOW)])
+    before = _db_fingerprint(lane.duckdb_path)
+
+    dry = _adjudicate_with_quotes(lane, tmp_path, dry_run=True)
+    assert dry["dry_run"] is True and dry["rows_would_resolve"] == 1
+    (row,) = dry["outcomes"]
+    assert row["outcome"] == "owned_recorded" and row["would_resolve"] is True
+    assert row["resolved"] is False and row["dry_run"] is True
+    assert _db_fingerprint(lane.duckdb_path) == before  # zero DuckDB writes
+    assert _tca_exec_ids(lane.duckdb_path) == []
+    assert _parked(lane.duckdb_path)["ex-grp"] == (None, None, None)
+    assert _candidate_lookups(broker) == []
+    assert _order_lookups(broker) == [("get_order_by_id", leg.id)]
+
+    # The real run writes the same fill once, still at no candidate lookup.
+    out = _adjudicate_with_quotes(lane, tmp_path)
+    assert out["owned_recorded"] == 1 and out["unresolved_parked_fills_remaining"] == 0
+    assert _tca_rows(lane.duckdb_path) == {"ex-grp": {"broker_order_id": leg.id, **_GROUP_LEG_ROW}}
+    assert _parked(lane.duckdb_path)["ex-grp"][1:] == ("owned_recorded", AUDIT)
+    assert _candidate_lookups(broker) == []
+
+
+# ---------------------------------------------------------------------------
+# ``broker_submit`` stores the order group id of a journaled PAPER entry
+# ---------------------------------------------------------------------------
+
+
+def _oto_entry_request(cid: str = ROOT_CID) -> Any:
+    from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
+    from alpaca.trading.requests import LimitOrderRequest, StopLossRequest
+
+    return LimitOrderRequest(
+        symbol="NVDA",
+        qty=1,
+        side=OrderSide.BUY,
+        limit_price=119.0,
+        time_in_force=TimeInForce.GTC,
+        client_order_id=cid,
+        order_class=OrderClass.OTO,
+        stop_loss=StopLossRequest(stop_price=115.0),
+    )
+
+
+def _submit_lane(tmp_path: Path) -> tuple[FaultInjectingAlpacaSim, paper_farm.AlpacaPaperLane]:
+    """A PAPER lane on the simulator with the journaled decision ``ROOT_CID`` in its ledger."""
+    sim = FaultInjectingAlpacaSim(replace_pending="never")
+    sim.set_price("NVDA", "120")
+    lane = _sim_lane(tmp_path, sim)
+    _migrate_decisions(lane.duckdb_path)
+    return sim, lane
+
+
+def _group_counters(lane: paper_farm.AlpacaPaperLane) -> tuple[int, int]:
+    """``(missing on submit, write failures)`` as the lane status states them."""
+    status = lane.write_status(equity=100000.0, observation=True, reconcile_clean=True)
+    stated = (status["oto_group_id_missing_on_submit"], status["oto_group_id_write_failures"])
+    assert stated == (
+        lane.counters.get("oto_group_id_missing_on_submit", 0),
+        lane.counters.get("oto_group_id_write_failures", 0),
+    )
+    return stated
+
+
+def test_paper_oto_entry_submit_stores_the_order_group_id(tmp_path: Path) -> None:
+    sim, lane = _submit_lane(tmp_path)
+
+    order = lane.broker_submit(
+        _oto_entry_request(), intent="AUTONOMOUS_ENTRY", journaled_entry=True
+    )
+    assert order.client_order_id == ROOT_CID and isinstance(order.group_id, uuid.UUID)
+    assert _stored_group(lane.duckdb_path, ROOT_CID) == str(order.group_id)
+    assert _group_counters(lane) == (0, 0)
+    assert len(sim.calls("submit_order")) == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "stored", "missing_counted"),
+    [
+        ("not_journaled", None, 0),
+        ("protective_intent", None, 0),
+        ("no_group_in_response", None, 1),
+        ("already_stored", str(OTHER_GROUP_UUID), 0),
+    ],
+)
+def test_paper_submit_that_must_not_store_a_group_id_leaves_the_row_alone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    stored: str | None,
+    missing_counted: int,
+) -> None:
+    sim, lane = _submit_lane(tmp_path)
+    intent: Any = "PROTECTIVE" if case == "protective_intent" else "AUTONOMOUS_ENTRY"
+    if case == "no_group_in_response":
+        _strip_group_from_submit_response(sim, monkeypatch)
+    elif case == "already_stored":  # the first stored id is kept
+        con = duckdb.connect(str(lane.duckdb_path))
+        try:
+            con.execute("UPDATE paper_entry_decisions SET oto_group_id = ?", [stored])
+        finally:
+            con.close()
+
+    order = lane.broker_submit(
+        _oto_entry_request(), intent=intent, journaled_entry=case != "not_journaled"
+    )
+    assert order.client_order_id == ROOT_CID
+    assert (order.group_id is None) == (case == "no_group_in_response")
+    assert _stored_group(lane.duckdb_path, ROOT_CID) == stored
+    assert _group_counters(lane) == (missing_counted, 0)
+
+
+def test_paper_entry_without_an_order_group_is_not_a_missing_group(tmp_path: Path) -> None:
+    # A plain entry (no OTO class) never has a group: nothing is stored and nothing is counted.
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import LimitOrderRequest
+
+    _sim, lane = _submit_lane(tmp_path)
+    plain = LimitOrderRequest(
+        symbol="NVDA",
+        qty=1,
+        side=OrderSide.BUY,
+        limit_price=119.0,
+        time_in_force=TimeInForce.DAY,
+        client_order_id=ROOT_CID,
+    )
+    order = lane.broker_submit(plain, intent="AUTONOMOUS_ENTRY", journaled_entry=True)
+    assert order.group_id is None
+    assert _stored_group(lane.duckdb_path, ROOT_CID) is None
+    assert _group_counters(lane) == (0, 0)
+
+
+def test_group_id_write_that_cannot_open_the_ledger_still_returns_the_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sim, lane = _submit_lane(tmp_path)
+    opened: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def _locked(*args: Any, **kwargs: Any) -> Any:
+        opened.append((args, kwargs))
+        raise duckdb.IOException("IO Error: Could not set lock on file: Conflicting lock is held")
+
+    monkeypatch.setattr(paper_farm, "open_bounded_duckdb", _locked)
+    with caplog.at_level(logging.WARNING, logger=paper_farm.__name__):
+        order = lane.broker_submit(
+            _oto_entry_request(), intent="AUTONOMOUS_ENTRY", journaled_entry=True
+        )
+    monkeypatch.undo()
+
+    # The order is at the broker and is returned; the write was tried once and never waited.
+    assert order.client_order_id == ROOT_CID and isinstance(order.group_id, uuid.UUID)
+    assert len(sim.calls("submit_order")) == 1
+    assert opened == [((lane.duckdb_path,), {"lock_attempts": 1})]
+    assert _stored_group(lane.duckdb_path, ROOT_CID) is None
+    assert _group_counters(lane) == (0, 1)
+    (line,) = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.levelno == logging.WARNING and "order group id" in rec.getMessage()
+    ]
+    assert LANE in line and ROOT_CID in line
+
+
+def test_group_id_write_under_the_batch_connection_keeps_it_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim = FaultInjectingAlpacaSim(replace_pending="never")
+    sim.set_price("NVDA", "120")
+    lane = _sim_lane(tmp_path, sim)  # its decisions table has no group column yet
+
+    def _no_second_open(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("a second ledger connection was opened under the batch connection")
+
+    # The burst's connection brings the table to the current columns (the group column too).
+    with lane.batch_ledger_conn() as conn:
+        monkeypatch.setattr(paper_farm, "open_bounded_duckdb", _no_second_open)
+        order = lane.broker_submit(
+            _oto_entry_request(), intent="AUTONOMOUS_ENTRY", journaled_entry=True
+        )
+        monkeypatch.undo()
+        # Written through the batch connection, which is still open and still writes.
+        select = "SELECT oto_group_id, active_stop FROM paper_entry_decisions"
+        assert conn.execute(select).fetchall() == [(str(order.group_id), Decimal("118.500000"))]
+        conn.execute("UPDATE paper_entry_decisions SET active_stop = 117.0")
+        assert conn.execute(select).fetchall() == [(str(order.group_id), Decimal("117.000000"))]
+    assert isinstance(order.group_id, uuid.UUID)
+    assert _stored_group(lane.duckdb_path, ROOT_CID) == str(order.group_id)
+    assert _group_counters(lane) == (0, 0)
+
+
+def test_live_lane_stores_no_group_id_and_attributes_exactly_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real money: the submit writes nothing to the ledger, a matching group in the map is
+    # ignored and a same-side candidate is still looked up.
+    sim = FaultInjectingAlpacaSim(paper=False, replace_pending="never")
+    sim.set_price("NVDA", "120")
+    lane = paper_farm.AlpacaPaperLane(
+        account=next(iter(paper_farm.ALPACA_LIVE_LANE_PROFILES)),
+        trading_client=sim,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=False,
+        venue_profile=paper_farm.eng.LIVE_TIERED_VENUE_ID,
+    )
+    assert lane.environment == "LIVE"
+    lane.equity_verified_at = time.time()
+    _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
+    _migrate_decisions(lane.duckdb_path)
+    opened: list[Any] = []
+    real_open = paper_farm.open_bounded_duckdb
+
+    def _counting_open(*args: Any, **kwargs: Any) -> Any:
+        opened.append(args)
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(paper_farm, "open_bounded_duckdb", _counting_open)
+    entry = lane.broker_submit(
+        _oto_entry_request(), intent="OPERATOR_CONFIRMED_ENTRY", journaled_entry=True
+    )
+    monkeypatch.undo()
+    assert isinstance(entry.group_id, uuid.UUID)
+    assert opened == []  # no ledger access at all
+    assert _stored_group(lane.duckdb_path, ROOT_CID) is None
+    assert "oto_group_id_missing_on_submit" not in lane.counters
+    assert "oto_group_id_write_failures" not in lane.counters
+
+    from alpaca.trading.requests import GetOrderByIdRequest
+
+    sim.advance(1)  # the entry fills at 119
+    sim.set_price("NVDA", "114")
+    sim.advance(1)  # its native stop leg fills
+    (leg_ref,) = sim.get_order_by_id(entry.id, GetOrderByIdRequest(nested=True)).legs or []
+    leg = sim.get_order_by_id(leg_ref.id)
+    assert leg.group_id == entry.group_id and leg.group_role == OrderGroupRole.STOP_LOSS
+    decisions = {ROOT_CID: ("NVDA", "LONG", *_DECISION[2:])}
+    owners = {str(entry.group_id): ROOT_CID}
+
+    sim.reset_call_log()
+    ctx = runner.exit_context(lane, leg, decisions, _EchoQuoteData(), group_owners=owners)
+    assert ctx is not None and ctx[:3] == ("NVDA", "SHORT", Decimal("115.0"))
+    # Owned through the candidate walk, at its two lookups: the map was not used.
+    assert len(sim.calls("get_order_by_client_id")) == 1
+    assert len(sim.calls("get_order_by_id")) == 1
+
+    sim.reset_call_log()
+    filled_entry = sim.get_order_by_id(entry.id)
+    stranger = filled_entry.model_copy(update={"client_order_id": "noesis-pyr-2a200407-1"})
+    sim.reset_call_log()
+    assert runner.exit_context(lane, stranger, decisions, _EchoQuoteData()) is None
+    assert len(sim.calls("get_order_by_client_id")) == 1  # a BUY against a LONG decision
+
+
+# ---------------------------------------------------------------------------
+# A candidate that cannot own the fill for its side costs no lookup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ledger", ["pre_column", "with_column"])
+def test_buy_fill_on_a_symbol_with_five_long_decisions_costs_no_candidate_lookup(
+    tmp_path: Path, ledger: str
+) -> None:
+    # A pyramid add (``noesis-pyr-...``, a BUY) is no decision's own order. No LONG decision can
+    # be the entry a BUY exits, so none is looked up; before, three of them used up the cap of
+    # six and the fill was parked.
+    rows = [(cid, "NVDA", "LONG") for cid in GROUP_CIDS]
+    orders, by_cid = _entries_with_own_legs(rows)
+    add = _order(PYR_UUID, "noesis-pyr-2a200407-1", side="buy")
+    broker = _OwnedExitBroker({**orders, PYR_UUID: add}, [_fill("ex-pyr", PYR_UUID)], by_cid=by_cid)
+    lane = _lane(tmp_path, broker)
+    _seed_group_decisions(lane.duckdb_path, rows, None if ledger == "pre_column" else {})
+
+    assert runner.reconcile_fills(lane, _QuoteData()) == 0
+    assert _candidate_lookups(broker) == []
+    assert _order_lookups(broker) == [("get_order_by_id", PYR_UUID)]
+    assert _tca_exec_ids(lane.duckdb_path) == []
+    assert _parked_rows(lane.duckdb_path) == {}
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_clean"] is True
+    assert outcome["reconcile_exit_context_capped"] == 0
+    cursor = _cursor_token(lane.duckdb_path)
+    assert cursor is not None and cursor[0] == "ex-pyr" and cursor[1] is not None
+
+
+def test_sell_stop_leg_reaches_the_third_long_decision_past_three_short_ones(
+    tmp_path: Path,
+) -> None:
+    # Three LONG and three SHORT decisions on one symbol, newest first s3, l3, s2, l2, s1, l1.
+    # No group is stored, so the walk attributes the SELL stop leg of the oldest LONG decision.
+    # The SHORT decisions cannot be the entry a SELL exits and cost nothing, so the cap of six
+    # lookups reaches the third LONG one; before, it was spent on s3, l3 and s2.
+    rows: list[tuple[str, str, str]] = []
+    for n in (1, 2, 3):
+        rows += [
+            (f"noesis-2a200407-l{n}", "NVDA", "LONG"),
+            (f"noesis-2a200407-s{n}", "NVDA", "SHORT"),
+        ]
+    orders, by_cid = _entries_with_own_legs(rows)
+    leg = _group_leg(_leg_uuid(1), LEG_CID)  # listed by the entry of l1
+    broker = _OwnedExitBroker(
+        {**orders, leg.id: leg},
+        [_fill("ex-grp", leg.id, side="sell", price="117.25")],
+        by_cid=by_cid,
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_group_decisions(lane.duckdb_path, rows, {})
+
+    assert runner.reconcile_fills(lane, _QuoteData()) == 1
+    assert _tca_rows(lane.duckdb_path) == {"ex-grp": {"broker_order_id": leg.id, **_GROUP_LEG_ROW}}
+    assert _parked_rows(lane.duckdb_path) == {}
+    assert _candidate_lookups(broker) == [f"noesis-2a200407-l{n}" for n in (3, 2, 1)]
+    assert len(_order_lookups(broker)) - 1 == runner._DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS_PER_ORDER
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_exit_context_capped"] == 0
+
+
+@pytest.mark.parametrize(("leg_side", "owned"), [("sell", True), ("buy", False)])
+def test_decision_tuple_without_a_side_element_stays_a_candidate(
+    tmp_path: Path, leg_side: str, owned: bool
+) -> None:
+    # A symbol-only decision tuple states no side, so it cannot be dropped for one: its entry is
+    # looked up whichever side the fill has, and judged on the order's own side as before.
+    entry = _order(ROOT_UUID, ROOT_CID, side="buy")
+    entry.legs = [SimpleNamespace(id=LEG_UUID)]
+    leg = _group_leg(LEG_UUID, LEG_CID, side=leg_side)
+    broker = _OwnedExitBroker({ROOT_UUID: entry, LEG_UUID: leg}, [], by_cid={ROOT_CID: entry})
+    lane = _lane(tmp_path, broker)
+
+    ctx = runner.exit_context(lane, leg, {ROOT_CID: ("NVDA",)}, _QuoteData())
+    assert _candidate_lookups(broker) == [ROOT_CID]
+    if owned:
+        assert ctx is not None and ctx[:4] == ("NVDA", "SHORT", Decimal("118.25"), QUOTE_MID_PX)
+    else:
+        assert ctx is None
