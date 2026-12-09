@@ -993,21 +993,24 @@ class _ExitContextParentOrderNotFound:
 class _ExitContextReplacedChainUnproven:
     """Sentinel returned (with ``return_deferred_sentinel``) instead of a "not ours" ``None``.
 
-    Ownership was neither proven nor definitely disproven, yet replacement is in play: the
-    fill's own order has ``replaces`` ancestry, or a same-symbol candidate parent was replaced
-    (``replaced_by``). A re-priced order's fill is therefore never silently written off.
+    Every candidate was checked to the end and none owns the fill, yet the fill's OWN order is
+    one hop of a replacement chain: it has ``replaces`` ancestry, or it was itself replaced (its
+    own ``replaced_by``: a fill that came before the re-price). Such a fill is never silently
+    written off. A re-priced candidate parent does not make a fill unproven: a candidate whose
+    check finished without owning the fill is a "no" like any other, and a check that could
+    not finish has its own sentinel (cap, deadline, budget, hop limit, cycle, 404).
     """
 
     def __init__(
-        self, *, replaces_order_ids: Sequence[str], replaced_parent_cids: Sequence[str]
+        self, *, replaces_order_ids: Sequence[str], replaced_by_order_id: str | None = None
     ) -> None:
         self.replaces_order_ids = tuple(replaces_order_ids)
-        self.replaced_parent_cids = tuple(replaced_parent_cids)
+        self.replaced_by_order_id = replaced_by_order_id
 
     def detail(self) -> str:
         return (
             f"replaces={','.join(self.replaces_order_ids)};"
-            f"replaced_parents={','.join(self.replaced_parent_cids)}"
+            f"replaced_by={self.replaced_by_order_id or ''}"
         )
 
 
@@ -1373,6 +1376,23 @@ def _order_ref_value(raw: Any) -> str | None:
     return None
 
 
+def _replaced_chain_unproven_net(order: Any) -> _ExitContextReplacedChainUnproven | None:
+    """The unproven sentinel for an order that is one hop of a replacement chain, else ``None``.
+
+    The safety net under every "not ours" verdict: an order that replaces another (``replaces``)
+    or was itself replaced (``replaced_by``, e.g. it filled partly and was then re-priced) is
+    never written off while its ownership is unproven.
+    """
+    replaces = _order_ref_value(getattr(order, "replaces", None))
+    replaced_by = _order_ref_value(getattr(order, "replaced_by", None))
+    if replaces is None and replaced_by is None:
+        return None
+    return _ExitContextReplacedChainUnproven(
+        replaces_order_ids=[replaces] if replaces is not None else [],
+        replaced_by_order_id=replaced_by,
+    )
+
+
 @overload
 def exit_context(
     lane: AlpacaPaperLane,
@@ -1459,8 +1479,10 @@ def exit_context(
     ``replaced_by`` successor is remembered; the remaining candidates are still tried, and only
     the final "no parent matched" ``None`` becomes ``_ExitContextParentOrderNotFound``. With
     ``return_deferred_sentinel=True`` that final ``None`` instead becomes
-    ``_ExitContextReplacedChainUnproven`` when the fill's order has ``replaces`` ancestry or a
-    same-symbol candidate parent was replaced: replacement makes "not ours" unprovable.
+    ``_ExitContextReplacedChainUnproven`` when the fill's OWN order is one hop of a replacement
+    chain (``replaces`` ancestry, or its own ``replaced_by``), also when the symbol has no
+    decision at all. A re-priced candidate whose check finished without owning the fill is a
+    plain "no"; a check that could not finish returns its own sentinel.
 
     ``mutate_counters=False`` (the adjudicator's dry run) leaves ``lane.counters`` untouched; the
     owned-exit benchmark read always opens DuckDB read-only.
@@ -1471,20 +1493,30 @@ def exit_context(
     ``exit-<id>`` / ``stop-<id>-<hex>`` exit whose named parent is a repegged entry walks the
     parent's chain to the owning decision. The exit's own ``replaces`` ancestors' client order
     ids are honored too, so a re-priced ``exit-<parent>`` / ``stop-<parent>-<hex>`` exit still
-    names its parent. A candidate parent that was replaced (an OTO entry re-price) is followed
-    forward through ``replaced_by``, checking every successor's ``legs`` for the fill. Every
-    walk shares one hop counter (``max_replaces_hops`` bounds the sum) and the cycle, budget,
-    deadline and 404 guards. Fetched ``replaces`` ancestors are memoized in ``parent_cache``
-    (``order:<id>``, 404 as ``None``) and nested parents/successors as ``id:<id>``, so one run
-    never re-fetches the same order.
+    names its parent, and the order that replaced the fill's own order (``replaced_by``) counts
+    as the same leg at no lookup. A candidate parent only qualifies when its side is the entry
+    side of its decision (LONG buys, SHORT sells) and the opposite of the fill's side.
+
+    A candidate parent that was replaced (an OTO entry re-price) and does not own the fill on its
+    root is followed forward through ``replaced_by`` only when ``max_candidate_lookups`` is
+    ``None`` (the adjudicator); every successor must be a member of the parent's chain. Under the
+    per-order candidate cap (``reconcile_fills``) the root alone is judged, at the two lookups
+    any candidate costs: the broker lists an OTO stop leg on the replaced root as well as on its
+    replacement. Every walk shares one hop counter (``max_replaces_hops`` bounds the sum) and
+    the cycle, budget, deadline and 404 guards. Fetched ``replaces`` ancestors are memoized in
+    ``parent_cache`` (``order:<id>``, 404 as ``None``) and nested parents/successors as
+    ``id:<id>``, so one run never re-fetches the same order.
     """
     broker = lane.trading_client
+    order_replaced_by = _order_ref_value(getattr(order, "replaced_by", None))
     parents = [cid for cid, ctx in decisions.items() if ctx[0] == order.symbol]
     if not parents:
-        return None
+        # No same-symbol decision to test against. That is "not ours" only for an order outside
+        # any replacement chain: a re-priced order (``replaces``) or one that was itself
+        # replaced (``replaced_by``) stays unproven.
+        return _replaced_chain_unproven_net(order) if return_deferred_sentinel else None
     strict_parent_404 = return_deferred_sentinel and return_parent_404_sentinel
     missing_parent_ids: list[str] = []
-    replaced_parent_cids: list[str] = []
 
     def _note_missing_parent(ref: str) -> None:
         if strict_parent_404 and ref not in missing_parent_ids:
@@ -1514,6 +1546,15 @@ def exit_context(
     def _side_value(obj: Any) -> str:
         raw = getattr(obj, "side", None)
         return str(getattr(raw, "value", raw) or "").strip().lower()
+
+    def _decision_entry_side(cid: Any) -> str | None:
+        """The broker order side an entry of decision ``cid`` has: LONG buys, SHORT sells.
+
+        ``None`` when the decision carries no side element or a side that is neither.
+        """
+        ctx = decisions[cid]
+        dec_side = str(ctx[1] or "").strip().upper() if len(ctx) > 1 else ""
+        return {"LONG": "buy", "SHORT": "sell"}.get(dec_side)
 
     def _hop_limited(*, cyclic: bool) -> Any:
         """The sentinel (or non-sentinel stop) for a cyclic or hop-capped chain walk."""
@@ -1584,8 +1625,7 @@ def exit_context(
         ctx = decisions.get(cid)
         if ctx is None or ctx[0] != order.symbol:
             return None
-        dec_side = str(ctx[1] or "").strip().upper()
-        expected = {"LONG": "buy", "SHORT": "sell"}.get(dec_side)
+        expected = _decision_entry_side(cid)
         if expected is None or order_side != expected or _side_value(node) != expected:
             return None
         return _OwnedEntryRepegContext(ctx, owner_cid=cid)
@@ -1612,10 +1652,7 @@ def exit_context(
             cid = getattr(node, "client_order_id", None)
             if cid not in decisions or decisions[cid][0] != order.symbol:
                 return None
-            dec_side = str(decisions[cid][1] or "").strip().upper()
-            if {"LONG": "buy", "SHORT": "sell"}.get(dec_side) == parent_side and _side_value(
-                node
-            ) == parent_side:
+            if _decision_entry_side(cid) == parent_side and _side_value(node) == parent_side:
                 return str(cid)
             return None
 
@@ -1705,6 +1742,10 @@ def exit_context(
         *(getattr(node, "client_order_id", None) for node in order_chain),
     ]
     chain_ids = {str(order.id), *(str(node.id) for node in order_chain)}
+    if order_replaced_by is not None:
+        # One hop forward at no lookup: the order that replaced the fill's own order took its
+        # place, so a parent that lists only that successor as its leg owned the replaced leg.
+        chain_ids.add(order_replaced_by)
 
     for node in order_chain:
         ancestor_match = _resolve_harness_stop_cid(getattr(node, "client_order_id", None))
@@ -1820,19 +1861,26 @@ def exit_context(
         candidate_lookups_used += 1
         _consume_lookup()
 
-    def _owns_fill(parent_ord: Any) -> bool:
-        """Whether ``parent_ord`` names the fill as an ``exit-<id>`` or lists it as a leg."""
+    def _fill_link(parent_ord: Any) -> Literal["synthetic", "leg"] | None:
+        """How ``parent_ord`` owns the fill: named ``exit-<id>`` exit, listed leg, or not at all."""
         if _named_exit_of(str(parent_ord.id)):
-            return True
-        return any(str(getattr(leg, "id", "")) in chain_ids for leg in parent_ord.legs or [])
+            return "synthetic"
+        if any(str(getattr(leg, "id", "")) in chain_ids for leg in parent_ord.legs or []):
+            return "leg"
+        return None
 
-    def _successor_owns_fill(parent_ord: Any) -> Any:
+    def _successor_owns_fill(parent_ord: Any, parent_cid: str) -> Any:
         """Follow ``replaced_by`` forward from a replaced candidate parent (OTO re-price).
 
         Alpaca mirrors an OTO stop leg on the replaced parent and its replacement, but a
         replacement that alone lists the leg must still prove ownership. Shares the hop
         counter, cycle, budget, deadline, candidate cap and 404 guards; nested successors are
-        memoized in ``parent_cache`` (``id:<id>``). Returns ``True``/``False`` or a sentinel.
+        memoized in ``parent_cache`` (``id:<id>``). A successor only counts as this parent's
+        re-price when it is a member of its chain: same symbol and side, a ``replaces`` back-link
+        that (when the broker states one) names the order it was reached from, and no other
+        entry decision's client order id. Returns how the matching successor owns the fill
+        (``"synthetic"`` for a named ``exit-<successor id>``, ``"leg"`` for a listed leg),
+        ``False`` when no successor does, or a sentinel.
         """
         nonlocal hops_used
         seen_fwd = {str(parent_ord.id)}
@@ -1865,10 +1913,19 @@ def exit_context(
             if succ is None:
                 _note_missing_parent(succ_ref)
                 return False
-            if _side_value(succ) != _side_value(parent_ord):
+            succ_replaces = _order_ref_value(getattr(succ, "replaces", None))
+            succ_cid = getattr(succ, "client_order_id", None)
+            if (
+                _side_value(succ) != _side_value(parent_ord)
+                or getattr(succ, "symbol", None) != order.symbol
+                or (succ_replaces is not None and succ_replaces != str(node.id))
+                or (succ_cid in decisions and succ_cid != parent_cid)
+            ):
+                # Not a member of this parent's replacement chain: it proves nothing.
                 return False
-            if _owns_fill(succ):
-                return True
+            succ_link = _fill_link(succ)
+            if succ_link is not None:
+                return succ_link
             node = succ
         return False
 
@@ -1902,34 +1959,54 @@ def exit_context(
                 raise
             if parent_cache is not None:
                 parent_cache[cid] = parent
-        if parent is None or parent.side == order.side:
+        if parent is None:
             continue
-        synthetic = _named_exit_of(str(parent.id))
-        if not synthetic and not _owns_fill(parent):
-            if _order_ref_value(getattr(parent, "replaced_by", None)) is None:
+        parent_side = _side_value(parent)
+        if parent_side == order_side or (
+            len(decisions[cid]) > 1 and _decision_entry_side(cid) != parent_side
+        ):
+            # Not an entry this fill can exit: the parent's side must be the opposite of the
+            # fill's side and the entry side of its decision (LONG buys, SHORT sells). Only a
+            # decision tuple without a side element (symbol only) cannot be held to the latter.
+            continue
+        link = _fill_link(parent)
+        if link is None:
+            if (
+                max_candidate_lookups is not None
+                or _order_ref_value(getattr(parent, "replaced_by", None)) is None
+            ):
+                # A finished "no". Under the per-order candidate cap (the observe path) a
+                # re-priced candidate is judged on its root alone and costs what any other
+                # candidate costs: the broker lists an OTO stop leg on the replaced root as well
+                # as on its replacement, so the forward walk could only spend lookups there.
                 continue
-            if str(cid) not in replaced_parent_cids:
-                replaced_parent_cids.append(str(cid))
-            forward = _successor_owns_fill(parent)
+            forward = _successor_owns_fill(parent, str(cid))
             if forward is False:
                 continue
-            if forward is not True:
+            if forward == "synthetic":
+                link = "synthetic"
+            elif forward == "leg":
+                link = "leg"
+            else:
                 return forward
+        # A named ``exit-<id>`` exit (of the parent or of its re-priced successor) is benchmarked
+        # on the decision's ``active_stop``; a listed leg on its own ``stop_price``.
         return _build_exit_context_tuple(
             lane=lane,
             order=order,
             cid=cid,
             data=data,
-            synthetic=synthetic,
+            synthetic=link == "synthetic",
         )
     if missing_parent_ids:
         return _ExitContextParentOrderNotFound(missing_order_ids=missing_parent_ids)
-    if return_deferred_sentinel and (order_chain or replaced_parent_cids):
-        # Ownership was neither proven nor definitely disproven: the fill's order was re-priced,
-        # or a same-symbol entry it could belong to was replaced. Never call that "not ours".
+    if return_deferred_sentinel and (order_chain or order_replaced_by is not None):
+        # Every candidate check finished and none owns the fill, but the fill's own order was
+        # re-priced (``replaces``) or was itself replaced after it filled (``replaced_by``).
+        # Never call that "not ours". A re-priced candidate alone does not get here.
         return _ExitContextReplacedChainUnproven(
             replaces_order_ids=[str(node.id) for node in order_chain],
-            replaced_parent_cids=replaced_parent_cids,
+            replaced_by_order_id=order_replaced_by,
         )
     return None
 
@@ -1942,8 +2019,15 @@ def _park_reconcile_fill(
     order: Any | None,
     reason: str,
     details: Mapping[str, Any] | None = None,
-) -> None:
-    """Persist an unresolved reconcile fill durably into ``paper_parked_fills`` (idempotent)."""
+    resolution_reason: str | None = None,
+) -> bool:
+    """Persist a reconcile fill durably into ``paper_parked_fills`` (idempotent).
+
+    Without ``resolution_reason`` the row is unresolved (an open fault). With it the row is
+    terminal from birth: ``resolved_at_utc`` is set at insert, for a fill no code can ever
+    attribute (a purged broker order). Returns True when a row was inserted, False when
+    ``(lane, execution_id)`` already had one (which is left untouched).
+    """
     ensure_parked_fills_table(conn)
     execution_id = str(fill.get("id") or "").strip()
     order_id = str(fill.get("order_id") or getattr(order, "id", "") or "").strip()
@@ -1958,12 +2042,12 @@ def _park_reconcile_fill(
     details_json = (
         json.dumps(dict(details), sort_keys=True, default=str) if details is not None else None
     )
-    conn.execute(
+    inserted = conn.execute(
         "INSERT INTO paper_parked_fills ("
         "lane, execution_id, order_id, symbol, side, qty, price, tx_time, "
-        "reason, parked_at_utc, resolved_at_utc, details_json"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) "
-        "ON CONFLICT (lane, execution_id) DO NOTHING",
+        "reason, parked_at_utc, resolved_at_utc, details_json, resolution_reason"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT (lane, execution_id) DO NOTHING RETURNING execution_id",
         [
             lane_account,
             execution_id,
@@ -1975,9 +2059,12 @@ def _park_reconcile_fill(
             tx_time,
             reason,
             parked_at_utc,
+            parked_at_utc if resolution_reason is not None else None,
             details_json,
+            resolution_reason,
         ],
-    )
+    ).fetchall()
+    return bool(inserted)
 
 
 def _count_unresolved_parked_fills(conn: Any, lane_account: str) -> int:
@@ -2343,9 +2430,11 @@ def _adjudicate_one_parked_fill(
             if isinstance(ctx, _ExitContextReplacedChainUnproven):
                 return "left_parked_replaced_unproven", ctx.detail()[:240]
             if ctx is None:
-                if _order_ref_value(getattr(order, "replaces", None)) is not None:
-                    # A re-priced order is never written off as "not ours" unproven.
-                    return "left_parked_replaced_unproven", f"replaces={order.replaces}"[:240]
+                unproven = _replaced_chain_unproven_net(order)
+                if unproven is not None:
+                    # An order in a replacement chain (it replaces another, or was itself
+                    # replaced after a fill) is never written off as "not ours" unproven.
+                    return "left_parked_replaced_unproven", unproven.detail()[:240]
                 return "adjudicated_unowned", None
             context = ctx
         record_kwargs = _owned_broker_fill_record_kwargs(fill, order, context, override_by_cid)
@@ -2709,7 +2798,8 @@ def backfill_skipped_fills(
     """Recover broker fills of explicit orders a past reconcile skipped, never moving the cursor.
 
     ``order_ids`` is required and non-empty (``ValueError`` before any broker call), so a
-    backfill can never park every unrecorded fill of a window. Under the observe-cycle lock,
+    backfill can never park every unrecorded fill of a window; the ids are lowercased here (the
+    broker's form), so no caller can miss on case. Under the observe-cycle lock,
     after the ledger identity check and the ``paper_entry_decisions`` fail-closed check:
 
     * without a window, each order is fetched by id (bounded by ``max_lookups`` and
@@ -2728,7 +2818,11 @@ def backfill_skipped_fills(
     nothing is parked or written; the would-be outcomes are reported.
     """
     audit_s = _validate_paper_adjudication_lane(lane, audit_ref)
-    id_list = list(dict.fromkeys(str(o).strip() for o in (order_ids or ()) if str(o).strip()))
+    # Broker order ids are lowercase; every comparison below (the legacy skip, the FILL filter)
+    # uses that form, whatever case the caller passed.
+    id_list = list(
+        dict.fromkeys(str(o).strip().lower() for o in (order_ids or ()) if str(o).strip())
+    )
     if not id_list:
         raise ValueError(
             "Backfill requires a non-empty order_ids list; it never parks every unrecorded "
@@ -2959,12 +3053,23 @@ def _commit_reconcile_checkpoint(
     lane_account: str,
     cursor_fill: Mapping[str, Any],
     parked_fills: Sequence[tuple[Mapping[str, Any], Any | None, str, Mapping[str, Any]]] = (),
+    unattributable_fills: Sequence[
+        tuple[Mapping[str, Any], Any | None, str, Mapping[str, Any]]
+    ] = (),
     mark_clean_ok: bool = False,
 ) -> int:
-    """Atomically persist any pending parked fills and advance ``paper_activity_cursor``."""
+    """Atomically persist any pending parked fills and advance ``paper_activity_cursor``.
+
+    ``unattributable_fills`` (``(fill, order, resolution_reason, details)``) are fills of purged
+    broker orders: each is inserted in the same transaction as a terminal row
+    (``resolved_at_utc`` set, idempotent on ``(lane, execution_id)``), so it is never counted
+    as unresolved and never withholds ``last_reconcile_ok_utc``. One WARNING is logged per row
+    actually inserted, after the commit.
+    """
     token = str(cursor_fill["id"])
     last_tx_utc = str(cursor_fill.get("transaction_time") or "")
     now_iso = datetime.now(UTC).isoformat()
+    recorded_unattributable: list[tuple[str, str, str]] = []
     with open_bounded_duckdb(duckdb_path) as conn:
         conn.begin()
         try:
@@ -2977,6 +3082,19 @@ def _commit_reconcile_checkpoint(
                     reason=p_reason,
                     details=p_details,
                 )
+            for u_fill, u_order, u_reason, u_details in unattributable_fills:
+                if _park_reconcile_fill(
+                    conn,
+                    lane_account=lane_account,
+                    fill=u_fill,
+                    order=u_order,
+                    reason=u_reason,
+                    details=u_details,
+                    resolution_reason=u_reason,
+                ):
+                    recorded_unattributable.append(
+                        (str(u_fill.get("id") or ""), str(u_fill.get("order_id") or ""), u_reason)
+                    )
             unresolved_parked = _count_unresolved_parked_fills(conn, lane_account)
             if mark_clean_ok and unresolved_parked == 0 and not parked_fills:
                 conn.execute(
@@ -3000,6 +3118,16 @@ def _commit_reconcile_checkpoint(
         except Exception:
             conn.rollback()
             raise
+    for u_eid, u_oid, u_reason in recorded_unattributable:
+        LOG.warning(
+            "Lane %s recorded unattributable fill execution_id=%s order_id=%s reason=%s: the "
+            "broker order is gone (HTTP 404), so the fill is a terminal paper_parked_fills row "
+            "and not a reconcile fault",
+            lane_account,
+            u_eid,
+            u_oid,
+            u_reason,
+        )
     return unresolved_parked
 
 
@@ -3155,20 +3283,26 @@ def _record_owned_broker_fill(
     )
 
 
-def _reconcile_unproven_park(
-    ctx: _ExitContextReplacesAncestorNotFound
-    | _ExitContextParentOrderNotFound
-    | _ExitContextReplacedChainUnproven,
+def _reconcile_unattributable_404(
+    ctx: _ExitContextReplacesAncestorNotFound | _ExitContextParentOrderNotFound,
 ) -> tuple[str, dict[str, Any]]:
-    """Return the ``paper_parked_fills`` reason and details for an unproven-ownership sentinel."""
+    """Return the terminal ``resolution_reason`` and details for a purged-order (404) sentinel.
+
+    The labels are ``UNATTRIBUTABLE_FILL_RESOLUTION_REASONS`` (``paper_farm``); the fill's own
+    order 404 is ``unattributable_order_404``.
+    """
     if isinstance(ctx, _ExitContextReplacesAncestorNotFound):
-        return "replaces_ancestor_404", {"missing_order_id": ctx.missing_order_id}
-    if isinstance(ctx, _ExitContextParentOrderNotFound):
-        return "parent_order_404", {"missing_order_ids": list(ctx.missing_order_ids)}
-    return "replaced_chain_unproven", {
-        "replaces_order_ids": list(ctx.replaces_order_ids),
-        "replaced_parent_cids": list(ctx.replaced_parent_cids),
+        return "unattributable_ancestor_404", {"missing_order_id": ctx.missing_order_id}
+    return "unattributable_parent_404", {"missing_order_ids": list(ctx.missing_order_ids)}
+
+
+def _replacement_ref_details(order: Any) -> dict[str, Any]:
+    """The order's own ``replaces`` / ``replaced_by`` references (only those set), for audit."""
+    refs = {
+        "replaces": _order_ref_value(getattr(order, "replaces", None)),
+        "replaced_by": _order_ref_value(getattr(order, "replaced_by", None)),
     }
+    return {key: ref for key, ref in refs.items() if ref is not None}
 
 
 def reconcile_fills(
@@ -3184,12 +3318,20 @@ def reconcile_fills(
     """Replay broker executions against recorded entry decisions, including partial fills.
 
     Deduplicates against legacy ``execution_id IS NULL`` rows written by prior two-writer syncs
-    so FIFO round-trip attribution is never double-counted, tolerates 404 lookups on purged
-    broker orders, durably parks fills that hit candidate-parent fan-out or replaces-chain bounds,
-    a ``replaces`` ancestor / (candidate) parent 404, or a re-price whose ownership stays
-    unproven into ``paper_parked_fills`` before advancing the cursor (never skipping them as
-    "not ours"), and honors optional ``max_pages`` /
-    ``deadline_mono`` / ``max_lookups`` bounds so large backlogs drain incrementally.
+    so FIFO round-trip attribution is never double-counted, durably parks fills that hit
+    candidate-parent fan-out or replaces-chain bounds, or whose order is one hop of a
+    replacement chain (``replaces`` / ``replaced_by``) with ownership unproven, into
+    ``paper_parked_fills`` as open faults before advancing the cursor (never skipping them as
+    "not ours"), and honors optional ``max_pages`` / ``deadline_mono`` / ``max_lookups`` bounds
+    so large backlogs drain incrementally.
+
+    A fill whose own order, ``replaces`` ancestor or (candidate) parent is gone at the broker
+    (HTTP 404) can never be attributed by any later pass. It is neither skipped silently nor
+    held as an open fault: it is written as a terminal ``paper_parked_fills`` row
+    (``resolved_at_utc`` set at insert, ``resolution_reason`` ``unattributable_order_404`` /
+    ``unattributable_ancestor_404`` / ``unattributable_parent_404``) in the checkpoint
+    transaction that moves the cursor past it, counted in the lane status
+    (``unattributable_fills_count``) and logged, and the pass stays clean.
     """
     with open_bounded_duckdb(lane.duckdb_path) as conn:
         tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
@@ -3368,6 +3510,28 @@ def reconcile_fills(
     cycle_causal_dropped = [0]
     unresolved_parked = unresolved_parked_initial
     prior_observer_failures = _snapshot_observer_failures(lane.trading_client, data)
+    # Fills of purged broker orders (404) seen since the last checkpoint. Every checkpoint writes
+    # them as terminal rows in the transaction that moves the cursor past them; a pass that
+    # raises before its next checkpoint leaves the cursor behind them, so they are seen again.
+    pending_unattributable: list[tuple[Mapping[str, Any], Any | None, str, Mapping[str, Any]]] = []
+
+    def _checkpoint(
+        cursor_fill: Mapping[str, Any],
+        *,
+        parked_fills: Sequence[tuple[Mapping[str, Any], Any | None, str, Mapping[str, Any]]] = (),
+        mark_clean_ok: bool = False,
+    ) -> int:
+        unresolved = _commit_reconcile_checkpoint(
+            lane.duckdb_path,
+            lane_account=lane.account,
+            cursor_fill=cursor_fill,
+            parked_fills=parked_fills,
+            unattributable_fills=tuple(pending_unattributable),
+            mark_clean_ok=mark_clean_ok,
+        )
+        pending_unattributable.clear()
+        return unresolved
+
     while True:
         if max_pages is not None and pages_processed >= max_pages:
             backlog_remaining = True
@@ -3465,13 +3629,16 @@ def reconcile_fills(
                     try:
                         order = broker.get_order_by_id(oid)
                     except (APIError, ObserverRequestException) as exc:
-                        if _is_http_404_error(exc):
-                            order_cache[oid_cache_key] = None
-                            last_completed_fill = fill
-                            continue
-                        raise
+                        if not _is_http_404_error(exc):
+                            raise
+                        order = None
                     order_cache[oid_cache_key] = order
                 if order is None:
+                    # The fill's own order is gone at the broker for good, so ownership can
+                    # never be tested: a terminal, counted row (not a silent skip, not a fault).
+                    pending_unattributable.append(
+                        (fill, None, "unattributable_order_404", {"missing_order_id": oid})
+                    )
                     last_completed_fill = fill
                     continue
                 context = decisions.get(order.client_order_id)
@@ -3522,10 +3689,8 @@ def reconcile_fills(
                         lane.counters["reconcile_exit_context_capped"] = (
                             lane.counters.get("reconcile_exit_context_capped", 0) + 1
                         )
-                        unresolved_parked = _commit_reconcile_checkpoint(
-                            lane.duckdb_path,
-                            lane_account=lane.account,
-                            cursor_fill=fill,
+                        unresolved_parked = _checkpoint(
+                            fill,
                             parked_fills=[
                                 (
                                     fill,
@@ -3564,10 +3729,8 @@ def reconcile_fills(
                         lane.counters["reconcile_replaces_chain_limited"] = (
                             lane.counters.get("reconcile_replaces_chain_limited", 0) + 1
                         )
-                        unresolved_parked = _commit_reconcile_checkpoint(
-                            lane.duckdb_path,
-                            lane_account=lane.account,
-                            cursor_fill=fill,
+                        unresolved_parked = _checkpoint(
+                            fill,
                             parked_fills=[
                                 (
                                     fill,
@@ -3602,31 +3765,65 @@ def reconcile_fills(
                         )
                         last_completed_fill = fill
                         continue
+                    purged_parent_ids: list[str] = []
+                    if isinstance(cached_ctx, _ExitContextParentOrderNotFound):
+                        own_chain = _replaced_chain_unproven_net(order)
+                        if own_chain is not None:
+                            # The fill's own order is one hop of a replacement chain. A purged
+                            # (candidate) parent does not settle that: the unproven re-price
+                            # outranks the 404 and stays an open fault (parked below).
+                            purged_parent_ids = list(cached_ctx.missing_order_ids)
+                            cached_ctx = own_chain
                     if isinstance(
                         cached_ctx,
-                        (
-                            _ExitContextReplacesAncestorNotFound,
-                            _ExitContextParentOrderNotFound,
-                            _ExitContextReplacedChainUnproven,
-                        ),
+                        (_ExitContextReplacesAncestorNotFound, _ExitContextParentOrderNotFound),
                     ):
-                        # Ownership was never disproven (an ancestor or parent is gone at the
-                        # broker, or a re-price left it unproven): park durably, never skip.
+                        # A ``replaces`` ancestor or a (candidate) parent is gone at the broker
+                        # for good: ownership can never be tested by any later pass, so this is
+                        # a terminal, counted row (written by the next checkpoint together with
+                        # the cursor move), not an open fault and not a silent skip.
+                        gone_reason, gone_details = _reconcile_unattributable_404(cached_ctx)
+                        pending_unattributable.append(
+                            (
+                                fill,
+                                order,
+                                gone_reason,
+                                {
+                                    **gone_details,
+                                    **_replacement_ref_details(order),
+                                    "client_order_id": getattr(order, "client_order_id", None),
+                                },
+                            )
+                        )
+                        last_completed_fill = fill
+                        continue
+                    if cached_ctx is None:
+                        # "Not ours" stands only for an order outside any replacement chain: an
+                        # order that replaces another or was itself replaced (``replaced_by``)
+                        # is parked below, whatever ``exit_context`` concluded.
+                        cached_ctx = _replaced_chain_unproven_net(order)
+                    if isinstance(cached_ctx, _ExitContextReplacedChainUnproven):
+                        # Every order was readable, yet a re-price left ownership unproven. That
+                        # may be our own attribution gap, so it stays visible as an open fault:
+                        # park durably, never skip.
                         fill_token = str(fill["id"])
                         if page_start_token is not None and fill_token == page_start_token:
                             raise RuntimeError("Alpaca returned a repeated activity page")
-                        park_reason, park_details = _reconcile_unproven_park(cached_ctx)
-                        unresolved_parked = _commit_reconcile_checkpoint(
-                            lane.duckdb_path,
-                            lane_account=lane.account,
-                            cursor_fill=fill,
+                        unresolved_parked = _checkpoint(
+                            fill,
                             parked_fills=[
                                 (
                                     fill,
                                     order,
-                                    park_reason,
+                                    "replaced_chain_unproven",
                                     {
-                                        **park_details,
+                                        "replaces_order_ids": list(cached_ctx.replaces_order_ids),
+                                        "replaced_by_order_id": cached_ctx.replaced_by_order_id,
+                                        **(
+                                            {"missing_order_ids": purged_parent_ids}
+                                            if purged_parent_ids
+                                            else {}
+                                        ),
                                         "client_order_id": getattr(order, "client_order_id", None),
                                     },
                                 )
@@ -3638,11 +3835,10 @@ def reconcile_fills(
                         existing_token = fill_token
                         page_had_parked = True
                         LOG.warning(
-                            "Lane %s exit_context left ownership unproven (%s, memoized=%s) for "
-                            "order_id=%s execution_id=%s symbol=%s; durably parked fill and "
-                            "advanced cursor",
+                            "Lane %s exit_context left ownership unproven "
+                            "(replaced_chain_unproven, memoized=%s) for order_id=%s "
+                            "execution_id=%s symbol=%s; durably parked fill and advanced cursor",
                             lane.account,
-                            park_reason,
                             exit_ctx_cache_hit,
                             oid,
                             fill.get("id"),
@@ -3655,6 +3851,18 @@ def reconcile_fills(
                         continue
                     context = cached_ctx
                 _record_owned_broker_fill(lane, fill, order, context, override_by_cid)
+                fill_owner_cid = getattr(context, "owner_cid", None)
+                if fill_owner_cid is not None and fill_owner_cid != order.client_order_id:
+                    LOG.info(
+                        "Lane %s recorded fill execution_id=%s order_id=%s for owner_cid=%s: the "
+                        "order's own client_order_id=%s is a re-price owned through its replaces "
+                        "chain",
+                        lane.account,
+                        fill.get("id"),
+                        oid,
+                        fill_owner_cid,
+                        order.client_order_id,
+                    )
                 last_completed_fill = fill
         except ObserverRequestException as exc:
             has_page_progress = last_completed_fill is not None and (
@@ -3693,12 +3901,7 @@ def reconcile_fills(
                 ):
                     unwinding_exc = sys.exc_info()[1]
                     try:
-                        unresolved_parked = _commit_reconcile_checkpoint(
-                            lane.duckdb_path,
-                            lane_account=lane.account,
-                            cursor_fill=last_completed_fill,
-                            mark_clean_ok=False,
-                        )
+                        unresolved_parked = _checkpoint(last_completed_fill, mark_clean_ok=False)
                     except Exception:
                         if unwinding_exc is not None:
                             LOG.exception(
@@ -3728,12 +3931,7 @@ def reconcile_fills(
         existing_token = token
         pages_processed += 1
         if token != committed_token:
-            unresolved_parked = _commit_reconcile_checkpoint(
-                lane.duckdb_path,
-                lane_account=lane.account,
-                cursor_fill=cursor_fill,
-                mark_clean_ok=not page_had_parked,
-            )
+            unresolved_parked = _checkpoint(cursor_fill, mark_clean_ok=not page_had_parked)
             committed_token = token
             lane.counters["reconcile_parked_fills_count"] = unresolved_parked
         if stopped_early:
