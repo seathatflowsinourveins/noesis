@@ -17,9 +17,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import weakref
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
@@ -841,7 +842,8 @@ _DEFAULT_RECONCILE_MAX_LOOKUPS_PER_LANE = 32
 _ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS = 12.0
 _ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS = 3.5
 _OBSERVER_RECONCILE_HEADROOM_SECS = 2.0
-_LANE_RECONCILE_REQUEST_TIMEOUT_FRACTION = 0.75
+_LANE_RECONCILE_REQUEST_TIMEOUT_FRACTION = 1.0
+_RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS = 0.25
 _RECONCILE_LANE_ROTATION_FILENAME = ".reconcile_lane_rotation.json"
 
 
@@ -939,6 +941,19 @@ def _is_http_404_error(exc: BaseException) -> bool:
 def _is_fail_closed_auth_error(exc: BaseException) -> bool:
     """Return True for HTTP 401/403 authentication or authorization failures."""
     return _http_status_code(exc) in {401, 403}
+
+
+def _is_reconcile_timeout_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` is a pure observer/requests timeout (never HTTP 4xx/5xx)."""
+    if _http_status_code(exc) is not None:
+        return False
+    if isinstance(exc, TimeoutError):
+        return True
+    return any(
+        cls.__name__ in {"Timeout", "ConnectTimeout", "ReadTimeout"}
+        and cls.__module__.startswith("requests.")
+        for cls in type(exc).__mro__
+    )
 
 
 def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> bool:
@@ -1082,7 +1097,6 @@ def _clamp_observer_deadlines(
     if slice_secs > 0.0:
         req_cap = min(
             2.0,
-            slice_secs * 0.9,
             max(0.02, slice_secs * _LANE_RECONCILE_REQUEST_TIMEOUT_FRACTION),
         )
     else:
@@ -1568,6 +1582,56 @@ def _count_unresolved_parked_fills(conn: Any, lane_account: str) -> int:
     return int(rows[0][0]) if rows else 0
 
 
+def _commit_reconcile_checkpoint(
+    duckdb_path: Path,
+    *,
+    lane_account: str,
+    cursor_fill: Mapping[str, Any],
+    parked_fills: Sequence[tuple[Mapping[str, Any], Any | None, str, Mapping[str, Any]]] = (),
+    mark_clean_ok: bool = False,
+) -> int:
+    """Atomically persist any pending parked fills and advance ``paper_activity_cursor``."""
+    token = str(cursor_fill["id"])
+    last_tx_utc = str(cursor_fill.get("transaction_time") or "")
+    now_iso = datetime.now(UTC).isoformat()
+    with open_bounded_duckdb(duckdb_path) as conn:
+        conn.begin()
+        try:
+            for p_fill, p_order, p_reason, p_details in parked_fills:
+                _park_reconcile_fill(
+                    conn,
+                    lane_account=lane_account,
+                    fill=p_fill,
+                    order=p_order,
+                    reason=p_reason,
+                    details=p_details,
+                )
+            unresolved_parked = _count_unresolved_parked_fills(conn, lane_account)
+            if mark_clean_ok and unresolved_parked == 0 and not parked_fills:
+                conn.execute(
+                    "INSERT OR REPLACE INTO paper_activity_cursor "
+                    "(account, page_token, updated_at_utc, last_tx_utc, last_reconcile_ok_utc) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [lane_account, token, now_iso, last_tx_utc or None, now_iso],
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO paper_activity_cursor "
+                    "(account, page_token, updated_at_utc, last_tx_utc, last_reconcile_ok_utc) "
+                    "VALUES (?, ?, ?, ?, NULL) "
+                    "ON CONFLICT(account) DO UPDATE SET "
+                    "page_token = EXCLUDED.page_token, "
+                    "updated_at_utc = EXCLUDED.updated_at_utc, "
+                    "last_tx_utc = EXCLUDED.last_tx_utc",
+                    [lane_account, token, now_iso, last_tx_utc or None],
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return unresolved_parked
+
+
 def _touch_activity_cursor_ok(
     conn: Any,
     account: str,
@@ -1623,6 +1687,7 @@ def reconcile_fills(
                     "reconcile_clean": unresolved_parked_initial == 0,
                     "backlog_remaining": False,
                     "zero_progress_deferral": False,
+                    "reconcile_deferred_by_deadline": False,
                     "reconcile_parked_fills_count": unresolved_parked_initial,
                     "reconcile_exit_context_capped": 0,
                     "reconcile_replaces_chain_limited": 0,
@@ -1708,6 +1773,7 @@ def reconcile_fills(
                     "reconcile_clean": unresolved_parked_initial == 0,
                     "backlog_remaining": False,
                     "zero_progress_deferral": False,
+                    "reconcile_deferred_by_deadline": False,
                     "reconcile_parked_fills_count": unresolved_parked_initial,
                     "reconcile_exit_context_capped": 0,
                     "reconcile_replaces_chain_limited": 0,
@@ -1758,28 +1824,59 @@ def reconcile_fills(
     pages_processed = 0
     backlog_remaining = False
     zero_progress_deferral = False
+    deferred_by_deadline = False
     deferral_reason: str | None = None
     cycle_capped = 0
     cycle_replaces_limited = 0
     cycle_causal_dropped = [0]
     unresolved_parked = unresolved_parked_initial
+    prior_observer_failures = _snapshot_observer_failures(lane.trading_client, data)
     while True:
         if max_pages is not None and pages_processed >= max_pages:
             backlog_remaining = True
             break
-        if deadline_mono is not None and time.monotonic() >= deadline_mono:
-            backlog_remaining = True
-            if pages_processed == 0:
-                zero_progress_deferral = True
-                deferral_reason = "reconcile deadline exhausted before fetching activity page"
-            break
+        if deadline_mono is not None:
+            remaining_dl = deadline_mono - time.monotonic()
+            if remaining_dl <= 0.0 or (
+                pages_processed > 0 and remaining_dl < _RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS
+            ):
+                backlog_remaining = True
+                if pages_processed == 0:
+                    zero_progress_deferral = True
+                    deferral_reason = "reconcile deadline exhausted before fetching activity page"
+                else:
+                    deferred_by_deadline = True
+                break
         if lookup_budget is not None and lookup_budget[0] <= 0:
             backlog_remaining = True
             if pages_processed == 0:
                 zero_progress_deferral = True
                 deferral_reason = "reconcile lookup budget exhausted before fetching activity page"
             break
-        activities = broker.get("/account/activities/FILL", params)
+        try:
+            activities = broker.get("/account/activities/FILL", params)
+        except ObserverRequestException as exc:
+            if _is_reconcile_timeout_error(exc) and pages_processed > 0:
+                _clear_handled_observer_failure(
+                    lane.trading_client,
+                    data,
+                    prior_failures=prior_observer_failures,
+                    exc=exc,
+                )
+                backlog_remaining = True
+                deferred_by_deadline = True
+                deferral_reason = (
+                    f"reconcile observer timeout fetching next page after durable progress ({exc})"
+                )
+                LOG.warning(
+                    "Lane %s fill reconciliation paused between pages after durable progress (%s); "
+                    "cursor checkpointed at %s",
+                    lane.account,
+                    exc,
+                    existing_token,
+                )
+                break
+            raise
         if not activities:
             with open_bounded_duckdb(lane.duckdb_path) as conn:
                 unresolved_parked = _count_unresolved_parked_fills(conn, lane.account)
@@ -1788,195 +1885,296 @@ def reconcile_fills(
                         conn, lane.account, existing_token, datetime.now(UTC).isoformat()
                     )
             break
+        page_start_token: str | None = params.get("page_token")
+        committed_token: str | None = existing_token
         stopped_early = False
         stop_reason: str | None = None
         last_completed_fill: dict[str, Any] | None = None
-        page_parked_fills: list[tuple[Mapping[str, Any], Any | None, str, dict[str, Any]]] = []
-        for fill in activities:
-            if deadline_mono is not None and time.monotonic() >= deadline_mono:
-                stopped_early = True
-                stop_reason = f"reconcile deadline exhausted before order_id={fill.get('order_id')}"
-                break
-            oid = fill["order_id"]
-            if oid in legacy_null_exec_order_ids:
-                lane.counters["legacy_null_exec_dedup_skips"] = (
-                    lane.counters.get("legacy_null_exec_dedup_skips", 0) + 1
-                )
-                last_completed_fill = fill
-                continue
-            if oid in order_cache:
-                order = order_cache[oid]
-            else:
-                if lookup_budget is not None and lookup_budget[0] <= 0:
-                    stopped_early = True
-                    stop_reason = f"reconcile lookup budget exhausted before order_id={oid}"
-                    break
-                if lookup_budget is not None:
-                    lookup_budget[0] -= 1
-                try:
-                    order = broker.get_order_by_id(oid)
-                except (APIError, ObserverRequestException) as exc:
-                    if _is_http_404_error(exc):
-                        order_cache[oid] = None
+        page_had_parked = False
+        page_aborted = False
+        try:
+            for fill in activities:
+                if deadline_mono is not None:
+                    remaining_dl = deadline_mono - time.monotonic()
+                    if remaining_dl <= 0.0 or (
+                        last_completed_fill is not None
+                        and remaining_dl < _RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS
+                    ):
+                        stopped_early = True
+                        if last_completed_fill is not None:
+                            deferred_by_deadline = True
+                        stop_reason = (
+                            f"reconcile deadline exhausted before order_id={fill.get('order_id')}"
+                        )
+                        break
+                oid = fill["order_id"]
+                if oid in legacy_null_exec_order_ids:
+                    lane.counters["legacy_null_exec_dedup_skips"] = (
+                        lane.counters.get("legacy_null_exec_dedup_skips", 0) + 1
+                    )
+                    last_completed_fill = fill
+                    continue
+                if oid in order_cache:
+                    order = order_cache[oid]
+                else:
+                    if lookup_budget is not None and lookup_budget[0] <= 0:
+                        stopped_early = True
+                        stop_reason = f"reconcile lookup budget exhausted before order_id={oid}"
+                        break
+                    if lookup_budget is not None:
+                        lookup_budget[0] -= 1
+                    try:
+                        order = broker.get_order_by_id(oid)
+                    except (APIError, ObserverRequestException) as exc:
+                        if _is_http_404_error(exc):
+                            order_cache[oid] = None
+                            last_completed_fill = fill
+                            continue
+                        raise
+                    order_cache[oid] = order
+                if order is None:
+                    last_completed_fill = fill
+                    continue
+                context = decisions.get(order.client_order_id)
+                if context is None:
+                    if oid in exit_ctx_cache:
+                        cached_ctx = exit_ctx_cache[oid]
+                    else:
+                        exit_ctx = exit_context(
+                            lane,
+                            order,
+                            decisions,
+                            data,
+                            parent_cache=parent_cache,
+                            max_lookups=None,
+                            max_candidate_lookups=per_order_candidate_cap,
+                            max_replaces_hops=max_replaces_hops,
+                            order_ref_ts=_normalize_utc_dt(fill.get("transaction_time")),
+                            deadline_mono=deadline_mono,
+                            lookup_budget=lookup_budget,
+                            causal_dropped_out=cycle_causal_dropped,
+                            return_deferred_sentinel=True,
+                        )
+                        if isinstance(exit_ctx, _ExitContextDeferred):
+                            stopped_early = True
+                            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                                if last_completed_fill is not None:
+                                    deferred_by_deadline = True
+                                stop_reason = (
+                                    "reconcile deadline exhausted during exit_context "
+                                    f"for order_id={oid}"
+                                )
+                            else:
+                                stop_reason = (
+                                    "reconcile lookup budget exhausted during exit_context "
+                                    f"for order_id={oid}"
+                                )
+                            break
+                        cached_ctx = exit_ctx
+                        exit_ctx_cache[oid] = cached_ctx
+                    if isinstance(cached_ctx, _ExitContextCapped):
+                        fill_token = str(fill["id"])
+                        if page_start_token is not None and fill_token == page_start_token:
+                            raise RuntimeError("Alpaca returned a repeated activity page")
+                        cycle_capped += 1
+                        lane.counters["reconcile_exit_context_capped"] = (
+                            lane.counters.get("reconcile_exit_context_capped", 0) + 1
+                        )
+                        unresolved_parked = _commit_reconcile_checkpoint(
+                            lane.duckdb_path,
+                            lane_account=lane.account,
+                            cursor_fill=fill,
+                            parked_fills=[
+                                (
+                                    fill,
+                                    order,
+                                    "candidate_parent_fanout_capped",
+                                    {
+                                        "max_candidate_lookups": per_order_candidate_cap,
+                                        "client_order_id": getattr(order, "client_order_id", None),
+                                    },
+                                )
+                            ],
+                            mark_clean_ok=False,
+                        )
+                        lane.counters["reconcile_parked_fills_count"] = unresolved_parked
+                        committed_token = fill_token
+                        existing_token = fill_token
+                        page_had_parked = True
+                        LOG.warning(
+                            "Lane %s exit_context candidate-parent fan-out capped at %s lookups "
+                            "for order_id=%s execution_id=%s symbol=%s; durably parked fill and "
+                            "advanced cursor",
+                            lane.account,
+                            per_order_candidate_cap,
+                            oid,
+                            fill.get("id"),
+                            getattr(order, "symbol", ""),
+                        )
                         last_completed_fill = fill
                         continue
-                    raise
-                order_cache[oid] = order
-            if order is None:
+                    if isinstance(cached_ctx, _ExitContextReplacesChainLimited):
+                        fill_token = str(fill["id"])
+                        if page_start_token is not None and fill_token == page_start_token:
+                            raise RuntimeError("Alpaca returned a repeated activity page")
+                        cycle_replaces_limited += 1
+                        lane.counters["reconcile_replaces_chain_limited"] = (
+                            lane.counters.get("reconcile_replaces_chain_limited", 0) + 1
+                        )
+                        unresolved_parked = _commit_reconcile_checkpoint(
+                            lane.duckdb_path,
+                            lane_account=lane.account,
+                            cursor_fill=fill,
+                            parked_fills=[
+                                (
+                                    fill,
+                                    order,
+                                    "replaces_chain_limit",
+                                    {
+                                        "chain_limit": max_replaces_hops,
+                                        "hops": cached_ctx.hops,
+                                        "cyclic": cached_ctx.cyclic,
+                                        "client_order_id": getattr(order, "client_order_id", None),
+                                    },
+                                )
+                            ],
+                            mark_clean_ok=False,
+                        )
+                        lane.counters["reconcile_parked_fills_count"] = unresolved_parked
+                        committed_token = fill_token
+                        existing_token = fill_token
+                        page_had_parked = True
+                        LOG.warning(
+                            "Lane %s exit_context replaces-chain bounded (hops=%d, cyclic=%s, "
+                            "limit=%s) for order_id=%s execution_id=%s symbol=%s; durably parked "
+                            "fill and advanced cursor",
+                            lane.account,
+                            cached_ctx.hops,
+                            cached_ctx.cyclic,
+                            max_replaces_hops,
+                            oid,
+                            fill.get("id"),
+                            getattr(order, "symbol", ""),
+                        )
+                        last_completed_fill = fill
+                        continue
+                    context = cached_ctx
+                    if context is None:
+                        last_completed_fill = fill
+                        continue
+                sym, side, decision, arrival, session, origin, rate, prior_close, _ = context
+                expected = "buy" if side == "LONG" else "sell"
+                if (
+                    fill["symbol"] != sym
+                    or order.side.value != expected
+                    or fill["side"].removesuffix("_short") != expected
+                    or not fill["id"]
+                ):
+                    raise ValueError("Broker execution disagrees with stored entry decision")
+                qty = Decimal(fill["qty"])
+                cumulative = Decimal(fill["cum_qty"])
+                if not 0 < qty <= cumulative:
+                    raise ValueError("Invalid broker execution quantity")
+                if (
+                    side == "SHORT"
+                    and origin not in _DIRECT_SHORT_ETB_ORIGINS
+                    and origin != "PROTECTIVE_EXIT"
+                ):
+                    raise ValueError("Short borrow evidence missing")
+                # ETB Trading API shares have zero borrow fee. Never infer an HTB rate.
+                # Use executed shares for each fill slice; each activity has its own price.
+                taken_override = override_by_cid.get(
+                    str(getattr(order, "client_order_id", "") or ""), False
+                )
+                lane.record_broker_fill(
+                    execution_id=fill["id"],
+                    broker_order_id=fill["order_id"],
+                    symbol=sym,
+                    side=side,
+                    order_qty=qty,
+                    filled_qty=qty,
+                    decision_price=decision,
+                    arrival_price=arrival,
+                    fill_price=Decimal(fill["price"]),
+                    borrow_tier=(
+                        "ETB"
+                        if origin in _DIRECT_SHORT_ETB_ORIGINS
+                        else "INVERSE_ETF"
+                        if origin.startswith("INVERSE_HEDGE_")
+                        else "NONE"
+                    ),
+                    annual_borrow_rate=rate,
+                    prior_close=prior_close,
+                    borrow_qty=round_lot_up(cumulative) - round_lot_up(cumulative - qty),
+                    session=session,
+                    ts_utc=fill["transaction_time"],
+                    protective_stop_mode=(
+                        "NATIVE_OTO_STOP" if session == "RTH" else "COLLARED_STOP_LIMIT_SUPERVISED"
+                    ),
+                    trade_date=datetime.fromisoformat(fill["transaction_time"])
+                    .astimezone(NY)
+                    .date(),
+                    taken_under_paper_breaker_override=taken_override,
+                )
                 last_completed_fill = fill
-                continue
-            context = decisions.get(order.client_order_id)
-            if context is None:
-                if oid in exit_ctx_cache:
-                    cached_ctx = exit_ctx_cache[oid]
-                else:
-                    exit_ctx = exit_context(
-                        lane,
-                        order,
-                        decisions,
-                        data,
-                        parent_cache=parent_cache,
-                        max_lookups=None,
-                        max_candidate_lookups=per_order_candidate_cap,
-                        max_replaces_hops=max_replaces_hops,
-                        order_ref_ts=_normalize_utc_dt(fill.get("transaction_time")),
-                        deadline_mono=deadline_mono,
-                        lookup_budget=lookup_budget,
-                        causal_dropped_out=cycle_causal_dropped,
-                        return_deferred_sentinel=True,
-                    )
-                    if isinstance(exit_ctx, _ExitContextDeferred):
-                        stopped_early = True
-                        if deadline_mono is not None and time.monotonic() >= deadline_mono:
-                            stop_reason = (
-                                "reconcile deadline exhausted during exit_context "
-                                f"for order_id={oid}"
+        except ObserverRequestException as exc:
+            has_page_progress = last_completed_fill is not None and (
+                page_start_token is None or str(last_completed_fill["id"]) != page_start_token
+            )
+            if _is_reconcile_timeout_error(exc) and (has_page_progress or pages_processed > 0):
+                _clear_handled_observer_failure(
+                    lane.trading_client,
+                    data,
+                    prior_failures=prior_observer_failures,
+                    exc=exc,
+                )
+                stopped_early = True
+                deferred_by_deadline = True
+                stop_reason = f"reconcile observer timeout after durable progress ({exc})"
+                LOG.warning(
+                    "Lane %s fill reconciliation paused mid-page after durable progress (%s); "
+                    "cursor checkpointed at %s",
+                    lane.account,
+                    exc,
+                    str(last_completed_fill["id"])
+                    if last_completed_fill is not None
+                    else existing_token,
+                )
+            else:
+                page_aborted = True
+                raise
+        except Exception:
+            page_aborted = True
+            raise
+        finally:
+            if page_aborted and last_completed_fill is not None:
+                lc_token = str(last_completed_fill["id"])
+                if lc_token != committed_token and (
+                    page_start_token is None or lc_token != page_start_token
+                ):
+                    unwinding_exc = sys.exc_info()[1]
+                    try:
+                        unresolved_parked = _commit_reconcile_checkpoint(
+                            lane.duckdb_path,
+                            lane_account=lane.account,
+                            cursor_fill=last_completed_fill,
+                            mark_clean_ok=False,
+                        )
+                    except Exception:
+                        if unwinding_exc is not None:
+                            LOG.exception(
+                                "Lane %s failed to commit reconcile checkpoint at %s while "
+                                "unwinding primary exception %r; preserving primary exception",
+                                lane.account,
+                                lc_token,
+                                unwinding_exc,
                             )
                         else:
-                            stop_reason = (
-                                "reconcile lookup budget exhausted during exit_context "
-                                f"for order_id={oid}"
-                            )
-                        break
-                    cached_ctx = exit_ctx
-                    exit_ctx_cache[oid] = cached_ctx
-                if isinstance(cached_ctx, _ExitContextCapped):
-                    cycle_capped += 1
-                    lane.counters["reconcile_exit_context_capped"] = (
-                        lane.counters.get("reconcile_exit_context_capped", 0) + 1
-                    )
-                    page_parked_fills.append(
-                        (
-                            fill,
-                            order,
-                            "candidate_parent_fanout_capped",
-                            {
-                                "max_candidate_lookups": per_order_candidate_cap,
-                                "client_order_id": getattr(order, "client_order_id", None),
-                            },
-                        )
-                    )
-                    LOG.warning(
-                        "Lane %s exit_context candidate-parent fan-out capped at %s lookups "
-                        "for order_id=%s execution_id=%s symbol=%s; durably parking fill before "
-                        "advancing cursor",
-                        lane.account,
-                        per_order_candidate_cap,
-                        oid,
-                        fill.get("id"),
-                        getattr(order, "symbol", ""),
-                    )
-                    last_completed_fill = fill
-                    continue
-                if isinstance(cached_ctx, _ExitContextReplacesChainLimited):
-                    cycle_replaces_limited += 1
-                    lane.counters["reconcile_replaces_chain_limited"] = (
-                        lane.counters.get("reconcile_replaces_chain_limited", 0) + 1
-                    )
-                    page_parked_fills.append(
-                        (
-                            fill,
-                            order,
-                            "replaces_chain_limit",
-                            {
-                                "chain_limit": max_replaces_hops,
-                                "hops": cached_ctx.hops,
-                                "cyclic": cached_ctx.cyclic,
-                                "client_order_id": getattr(order, "client_order_id", None),
-                            },
-                        )
-                    )
-                    LOG.warning(
-                        "Lane %s exit_context replaces-chain bounded (hops=%d, cyclic=%s, "
-                        "limit=%s) for order_id=%s execution_id=%s symbol=%s; durably parking fill "
-                        "before advancing cursor",
-                        lane.account,
-                        cached_ctx.hops,
-                        cached_ctx.cyclic,
-                        max_replaces_hops,
-                        oid,
-                        fill.get("id"),
-                        getattr(order, "symbol", ""),
-                    )
-                    last_completed_fill = fill
-                    continue
-                context = cached_ctx
-                if context is None:
-                    last_completed_fill = fill
-                    continue
-            sym, side, decision, arrival, session, origin, rate, prior_close, _ = context
-            expected = "buy" if side == "LONG" else "sell"
-            if (
-                fill["symbol"] != sym
-                or order.side.value != expected
-                or fill["side"].removesuffix("_short") != expected
-                or not fill["id"]
-            ):
-                raise ValueError("Broker execution disagrees with stored entry decision")
-            qty = Decimal(fill["qty"])
-            cumulative = Decimal(fill["cum_qty"])
-            if not 0 < qty <= cumulative:
-                raise ValueError("Invalid broker execution quantity")
-            if (
-                side == "SHORT"
-                and origin not in _DIRECT_SHORT_ETB_ORIGINS
-                and origin != "PROTECTIVE_EXIT"
-            ):
-                raise ValueError("Short borrow evidence missing")
-            # ETB Trading API shares have zero borrow fee. Never infer an HTB rate.
-            # Use executed shares for each fill slice; each activity has its own price.
-            taken_override = override_by_cid.get(
-                str(getattr(order, "client_order_id", "") or ""), False
-            )
-            lane.record_broker_fill(
-                execution_id=fill["id"],
-                broker_order_id=fill["order_id"],
-                symbol=sym,
-                side=side,
-                order_qty=qty,
-                filled_qty=qty,
-                decision_price=decision,
-                arrival_price=arrival,
-                fill_price=Decimal(fill["price"]),
-                borrow_tier=(
-                    "ETB"
-                    if origin in _DIRECT_SHORT_ETB_ORIGINS
-                    else "INVERSE_ETF"
-                    if origin.startswith("INVERSE_HEDGE_")
-                    else "NONE"
-                ),
-                annual_borrow_rate=rate,
-                prior_close=prior_close,
-                borrow_qty=round_lot_up(cumulative) - round_lot_up(cumulative - qty),
-                session=session,
-                ts_utc=fill["transaction_time"],
-                protective_stop_mode=(
-                    "NATIVE_OTO_STOP" if session == "RTH" else "COLLARED_STOP_LIMIT_SUPERVISED"
-                ),
-                trade_date=datetime.fromisoformat(fill["transaction_time"]).astimezone(NY).date(),
-                taken_under_paper_breaker_override=taken_override,
-            )
-            last_completed_fill = fill
+                            raise
+                    else:
+                        committed_token = lc_token
+                        existing_token = lc_token
+                        lane.counters["reconcile_parked_fills_count"] = unresolved_parked
         cursor_fill = last_completed_fill if stopped_early else activities[-1]
         if cursor_fill is None:
             backlog_remaining = True
@@ -1984,45 +2182,21 @@ def reconcile_fills(
                 zero_progress_deferral = True
                 deferral_reason = stop_reason or "reconcile deferred with zero completed fills"
             break
-        token = cursor_fill["id"]
-        last_tx_utc = str(cursor_fill.get("transaction_time") or "")
-        if params.get("page_token") == token:
+        token = str(cursor_fill["id"])
+        if page_start_token == token:
             raise RuntimeError("Alpaca returned a repeated activity page")
         params["page_token"] = token
         existing_token = token
         pages_processed += 1
-        now_iso = datetime.now(UTC).isoformat()
-        with open_bounded_duckdb(lane.duckdb_path) as conn:
-            conn.begin()
-            for p_fill, p_order, p_reason, p_details in page_parked_fills:
-                _park_reconcile_fill(
-                    conn,
-                    lane_account=lane.account,
-                    fill=p_fill,
-                    order=p_order,
-                    reason=p_reason,
-                    details=p_details,
-                )
-            unresolved_parked = _count_unresolved_parked_fills(conn, lane.account)
-            if unresolved_parked == 0 and not page_parked_fills:
-                conn.execute(
-                    "INSERT OR REPLACE INTO paper_activity_cursor "
-                    "(account, page_token, updated_at_utc, last_tx_utc, last_reconcile_ok_utc) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    [lane.account, token, now_iso, last_tx_utc or None, now_iso],
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO paper_activity_cursor "
-                    "(account, page_token, updated_at_utc, last_tx_utc, last_reconcile_ok_utc) "
-                    "VALUES (?, ?, ?, ?, NULL) "
-                    "ON CONFLICT(account) DO UPDATE SET "
-                    "page_token = EXCLUDED.page_token, "
-                    "updated_at_utc = EXCLUDED.updated_at_utc, "
-                    "last_tx_utc = EXCLUDED.last_tx_utc",
-                    [lane.account, token, now_iso, last_tx_utc or None],
-                )
-            conn.commit()
+        if token != committed_token:
+            unresolved_parked = _commit_reconcile_checkpoint(
+                lane.duckdb_path,
+                lane_account=lane.account,
+                cursor_fill=cursor_fill,
+                mark_clean_ok=not page_had_parked,
+            )
+            committed_token = token
+            lane.counters["reconcile_parked_fills_count"] = unresolved_parked
         if stopped_early:
             backlog_remaining = True
             break
@@ -2031,6 +2205,10 @@ def reconcile_fills(
     with open_bounded_duckdb(lane.duckdb_path) as conn:
         unresolved_parked = _count_unresolved_parked_fills(conn, lane.account)
     lane.counters["reconcile_parked_fills_count"] = unresolved_parked
+    if deferred_by_deadline:
+        lane.counters["reconcile_deferred_by_deadline"] = (
+            lane.counters.get("reconcile_deferred_by_deadline", 0) + 1
+        )
     has_parked_fault = unresolved_parked > 0 or cycle_capped > 0 or cycle_replaces_limited > 0
     if zero_progress_deferral:
         lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
@@ -2049,6 +2227,7 @@ def reconcile_fills(
                 "reconcile_clean": False,
                 "backlog_remaining": True,
                 "zero_progress_deferral": True,
+                "reconcile_deferred_by_deadline": deferred_by_deadline,
                 "reconcile_parked_fills_count": unresolved_parked,
                 "reconcile_exit_context_capped": cycle_capped,
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
@@ -2068,6 +2247,7 @@ def reconcile_fills(
                 "reconcile_clean": False,
                 "backlog_remaining": backlog_remaining,
                 "zero_progress_deferral": False,
+                "reconcile_deferred_by_deadline": deferred_by_deadline,
                 "reconcile_parked_fills_count": unresolved_parked,
                 "reconcile_exit_context_capped": cycle_capped,
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
@@ -2082,6 +2262,7 @@ def reconcile_fills(
                 "reconcile_clean": False,
                 "backlog_remaining": True,
                 "zero_progress_deferral": False,
+                "reconcile_deferred_by_deadline": deferred_by_deadline,
                 "reconcile_parked_fills_count": unresolved_parked,
                 "reconcile_exit_context_capped": cycle_capped,
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
@@ -2096,6 +2277,7 @@ def reconcile_fills(
                 "reconcile_clean": True,
                 "backlog_remaining": False,
                 "zero_progress_deferral": False,
+                "reconcile_deferred_by_deadline": False,
                 "reconcile_parked_fills_count": 0,
                 "reconcile_exit_context_capped": 0,
                 "reconcile_replaces_chain_limited": 0,

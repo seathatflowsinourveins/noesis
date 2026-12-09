@@ -4805,3 +4805,519 @@ def test_item665_bug6_causal_filter_dropped_counter_surfaces_in_lane_status_and_
     status_clean, lane_clean = _run_case(tmp_path / "clean", future_decoys=0)
     assert status_clean["reconcile_causal_filter_dropped"] == 0
     assert lane_clean["reconcile_causal_filter_dropped"] == 0
+
+
+def test_item665_bug7_mid_page_observer_timeout_commits_parked_and_resumes_cleanly(
+    tmp_path: Path,
+) -> None:
+    """Item 665 Bug #7 (1): mid-page timeout preserves recorded + parked fills and resumes at #3."""
+    now = datetime(2026, 12, 8, 17, 0, 0, tzinfo=UTC)
+    exec_1 = "20261208170001::exec-bug7-1"
+    exec_2 = "20261208170002::exec-bug7-2"
+    exec_3 = "20261208170003::exec-bug7-3"
+
+    decisions: dict[str, tuple[Any, ...]] = {
+        "cid-bug7-fill1": (
+            "NVDA",
+            "LONG",
+            Decimal("120.00"),
+            Decimal("120.00"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=30),
+        ),
+        "cid-bug7-fill3": (
+            "AAPL",
+            "LONG",
+            Decimal("200.00"),
+            Decimal("200.00"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("199.00"),
+            now - timedelta(minutes=25),
+        ),
+    }
+    for i in range(10):
+        decisions[f"cid-bug7-decoy-{i:02d}"] = (
+            "NVDA",
+            "LONG",
+            Decimal("120.50"),
+            Decimal("120.50"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=20 - i),
+        )
+
+    fill_1 = {
+        "id": exec_1,
+        "order_id": "ord-bug7-fill1",
+        "symbol": "NVDA",
+        "side": "buy",
+        "qty": "3",
+        "cum_qty": "3",
+        "price": "120.10",
+        "transaction_time": (now - timedelta(seconds=30)).isoformat(),
+    }
+    fill_2 = {
+        "id": exec_2,
+        "order_id": "ord-bug7-fill2",
+        "symbol": "NVDA",
+        "side": "sell",
+        "qty": "2",
+        "cum_qty": "2",
+        "price": "121.25",
+        "transaction_time": (now - timedelta(seconds=20)).isoformat(),
+    }
+    fill_3 = {
+        "id": exec_3,
+        "order_id": "ord-bug7-fill3",
+        "symbol": "AAPL",
+        "side": "buy",
+        "qty": "4",
+        "cum_qty": "4",
+        "price": "200.15",
+        "transaction_time": (now - timedelta(seconds=10)).isoformat(),
+    }
+
+    cycle = ObserverCycle(now, time.monotonic(), [])
+
+    class _MidPageTimeoutBroker:
+        def __init__(self) -> None:
+            self._session = requests.Session()
+            self.fail_fill3 = True
+            self.seen_page_tokens: list[str | None] = []
+            self.order_lookups: list[str] = []
+
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            tok = params.get("page_token")
+            self.seen_page_tokens.append(tok)
+            if tok is None:
+                return [fill_1, fill_2, fill_3]
+            if tok == exec_2:
+                return [fill_3]
+            return []
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            self.order_lookups.append(oid)
+            if oid == "ord-bug7-fill1":
+                return SimpleNamespace(
+                    id=oid,
+                    client_order_id="cid-bug7-fill1",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="buy"),
+                    replaces=None,
+                    submitted_at=now - timedelta(seconds=35),
+                    filled_at=now - timedelta(seconds=30),
+                )
+            if oid == "ord-bug7-fill2":
+                return SimpleNamespace(
+                    id=oid,
+                    client_order_id="manual-orphan-bug7-fill2",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="sell"),
+                    replaces=None,
+                    stop_price=Decimal("121.00"),
+                    submitted_at=now - timedelta(seconds=25),
+                    filled_at=now - timedelta(seconds=20),
+                )
+            if oid == "ord-bug7-fill3":
+                if self.fail_fill3:
+                    exc = requests.exceptions.Timeout("Observer response body timed out")
+                    cycle.failure = exc
+                    raise exc
+                return SimpleNamespace(
+                    id=oid,
+                    client_order_id="cid-bug7-fill3",
+                    symbol="AAPL",
+                    side=SimpleNamespace(value="buy"),
+                    replaces=None,
+                    submitted_at=now - timedelta(seconds=15),
+                    filled_at=now - timedelta(seconds=10),
+                )
+            raise _make_http_error(404)
+
+        def get_order_by_client_id(self, _cid: str) -> Any:
+            raise _make_http_error(404)
+
+    broker = _MidPageTimeoutBroker()
+    cycle.mount(broker)
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(lane.duckdb_path, decisions)
+
+    # Cycle 1: fill #1 recorded, fill #2 parked durably, fill #3 triggers mid-page observer timeout.
+    assert runner.reconcile_fills(lane, data=None) == 1
+    outcome_1 = runner.last_reconcile_outcome(lane)
+    assert outcome_1 is not None
+    assert outcome_1["reconcile_clean"] is False
+    assert outcome_1["backlog_remaining"] is True
+    assert outcome_1["zero_progress_deferral"] is False
+    assert outcome_1["reconcile_deferred_by_deadline"] is True
+    assert outcome_1["reconcile_parked_fills_count"] == 1
+    assert lane.counters["reconcile_deferred_by_deadline"] == 1
+    assert lane.counters["reconcile_parked_fills_count"] == 1
+    assert cycle.failure is None
+
+    con = duckdb.connect(str(lane.duckdb_path), read_only=True)
+    try:
+        tca_execs_1 = [
+            r[0]
+            for r in con.execute(
+                "SELECT execution_id FROM paper_tca_fills ORDER BY execution_id"
+            ).fetchall()
+        ]
+        parked_rows_1 = con.execute(
+            "SELECT lane, execution_id, order_id, symbol, reason, resolved_at_utc "
+            "FROM paper_parked_fills WHERE lane='ALPACA_PA1'"
+        ).fetchall()
+        cursor_1 = con.execute(
+            "SELECT page_token FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
+        ).fetchall()
+    finally:
+        con.close()
+    assert tca_execs_1 == [exec_1]
+    assert len(parked_rows_1) == 1
+    assert parked_rows_1 == [
+        ("ALPACA_PA1", exec_2, "ord-bug7-fill2", "NVDA", "candidate_parent_fanout_capped", None)
+    ]
+    assert cursor_1 == [(exec_2,)]
+
+    # Cycle 2: resumes strictly at exec_2 -> processes fill #3 without re-parking fill #2.
+    broker.fail_fill3 = False
+    lookups_before_c2 = list(broker.order_lookups)
+    assert runner.reconcile_fills(lane, data=None) == 1
+    lookups_c2 = broker.order_lookups[len(lookups_before_c2) :]
+    assert "ord-bug7-fill2" not in lookups_c2
+    assert lookups_c2 == ["ord-bug7-fill3"]
+    assert exec_2 in broker.seen_page_tokens
+
+    con = duckdb.connect(str(lane.duckdb_path), read_only=True)
+    try:
+        tca_execs_2 = [
+            r[0]
+            for r in con.execute(
+                "SELECT execution_id FROM paper_tca_fills ORDER BY execution_id"
+            ).fetchall()
+        ]
+        parked_total_2 = con.execute(
+            "SELECT COUNT(*) FROM paper_parked_fills WHERE lane='ALPACA_PA1' "
+            "AND resolved_at_utc IS NULL"
+        ).fetchone()
+        cursor_2 = con.execute(
+            "SELECT page_token FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
+        ).fetchall()
+    finally:
+        con.close()
+    assert tca_execs_2 == [exec_1, exec_3]
+    assert parked_total_2 == (1,)
+    assert cursor_2 == [(exec_3,)]
+
+
+def test_item665_bug7_zero_progress_observer_timeout_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Item 665 Bug #7 (2): timeout on fill #1 keeps cursor unadvanced, parked=0, status FAILING."""
+    now = datetime(2026, 12, 8, 17, 10, 0, tzinfo=UTC)
+    exec_prev = "20261208170900::exec-bug7-prev"
+    exec_1 = "20261208171001::exec-bug7-zp-1"
+
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    brokers: dict[str, Any] = {}
+    for idx, acct in enumerate(paper_farm.ALPACA_LANE_PROFILES, start=1):
+        c = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+        cycle.mount(c)
+        stub = _make_acct_stub(f"acct-bug7-zp-{idx}")
+        monkeypatch.setattr(c, "get_account", lambda _s=stub: _s)
+        monkeypatch.setattr(c, "get_all_positions", lambda: [])
+        monkeypatch.setattr(c, "get_orders", lambda *_a, **_k: [])
+        monkeypatch.setattr(c, "get", lambda *_a, **_k: [])
+        brokers[acct] = c
+    client = brokers["ALPACA_PA1"]
+
+    def _get_activities(_path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        assert params.get("page_token") == exec_prev
+        return [
+            {
+                "id": exec_1,
+                "order_id": "ord-bug7-zp-1",
+                "symbol": "NVDA",
+                "side": "buy",
+                "qty": "1",
+                "cum_qty": "1",
+                "price": "120.00",
+                "transaction_time": now.isoformat(),
+            }
+        ]
+
+    def _timeout_on_first_fill(_oid: str, _req: Any = None) -> Any:
+        exc = requests.exceptions.Timeout("Observer response body timed out")
+        cycle.failure = exc
+        raise exc
+
+    monkeypatch.setattr(client, "get", _get_activities)
+    monkeypatch.setattr(client, "get_order_by_id", _timeout_on_first_fill)
+
+    farm = paper_farm.PaperFarmCoordinator(
+        manifest_dir=tmp_path,
+        alpaca_clients=brokers,
+    )
+    lane = farm.lanes["ALPACA_PA1"]
+    _seed_reconcile_decisions_db(
+        lane.duckdb_path,
+        {
+            "cid-bug7-zp-1": (
+                "NVDA",
+                "LONG",
+                Decimal("120.00"),
+                Decimal("120.00"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                now - timedelta(minutes=5),
+            )
+        },
+    )
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS paper_activity_cursor ("
+            "account VARCHAR PRIMARY KEY, page_token VARCHAR NOT NULL, "
+            "updated_at_utc VARCHAR, last_tx_utc VARCHAR, last_reconcile_ok_utc VARCHAR)"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO paper_activity_cursor VALUES (?, ?, ?, ?, ?)",
+            ["ALPACA_PA1", exec_prev, now.isoformat(), now.isoformat(), now.isoformat()],
+        )
+    finally:
+        con.close()
+
+    # Direct reconcile_fills MUST fail closed (re-raise Timeout) when zero progress was made.
+    with pytest.raises(requests.exceptions.Timeout, match="Observer response body timed out"):
+        runner.reconcile_fills(lane, data=None)
+    assert cycle.failure is not None
+    cycle.failure = None
+
+    # Via refresh_accounts: lane status MUST record FAILING + reconcile_faults >= 1, cursor static.
+    shared_data = SimpleNamespace(_session=requests.Session())
+    cycle.mount(shared_data)
+    monkeypatch.setattr(runner, "refresh_markouts", lambda *_a, **_k: 0)
+    monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
+
+    cycle.call(
+        "account_refresh",
+        runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+        lambda: runner.refresh_accounts(
+            farm,
+            now,
+            "RTH",
+            publish=True,
+            data_client=shared_data,
+            record_fuse=False,
+            reconcile_timeout_secs=3.0,
+        ),
+    )
+    assert cycle.status["account_refresh"] == "ok"
+    assert cycle.failure is None
+
+    status_doc = json.loads(lane.status_path.read_text())
+    assert status_doc["reconcile_status"] == "FAILING"
+    assert status_doc["reconcile_faults"] >= 1
+    assert lane.counters["reconcile_faults"] >= 1
+    assert status_doc["reconcile_parked_fills_count"] == 0
+    assert "Observer response body timed out" in str(status_doc.get("last_reconcile_error") or "")
+
+    con = duckdb.connect(str(lane.duckdb_path), read_only=True)
+    try:
+        cursor_rows = con.execute(
+            "SELECT page_token FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
+        ).fetchall()
+        parked_total = con.execute(
+            "SELECT COUNT(*) FROM paper_parked_fills WHERE lane='ALPACA_PA1' "
+            "AND resolved_at_utc IS NULL"
+        ).fetchone()
+        tca_total = con.execute("SELECT COUNT(*) FROM paper_tca_fills").fetchone()
+    finally:
+        con.close()
+    assert cursor_rows == [(exec_prev,)]
+    assert parked_total == (0,)
+    assert tca_total == (0,)
+
+
+def test_item665_bug7_observer_adapter_read_timeout_and_deadline_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 665 Bug #7 (3): observer adapter connect/read split and deadline/timeout controls."""
+    now = datetime(2026, 12, 8, 17, 20, 0, tzinfo=UTC)
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    session = requests.Session()
+    session.trust_env = False
+    client = SimpleNamespace(_session=session)
+    cycle.mount(client)
+
+    # Passing control: clamped slice allocates <=25% connect and >=75% read, then restores caps.
+    captured_timeouts: list[tuple[float, float]] = []
+
+    def _ok_send(_self: HTTPAdapter, _request: Any, _stream: bool, timeout: Any, *_a: Any) -> Any:
+        captured_timeouts.append(timeout)
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = b'{"ok":true}'
+        resp._content_consumed = True
+        return resp
+
+    monkeypatch.setattr(HTTPAdapter, "send", _ok_send)
+    outer_deadline = time.monotonic() + 8.0
+    cycle.deadline = outer_deadline
+    assert cycle.request_timeout_cap is None
+    lane_deadline = time.monotonic() + 1.2
+    with runner._clamp_observer_deadlines(lane_deadline, client):
+        assert cycle.deadline == pytest.approx(lane_deadline, abs=0.02)
+        assert cycle.request_timeout_cap is not None
+        assert cycle.request_timeout_cap == pytest.approx(1.2, abs=0.05)
+        resp = session.get("https://paper-api.alpaca.markets/v2/account/activities/FILL")
+        assert resp.status_code == 200
+    assert cycle.deadline == pytest.approx(outer_deadline, abs=1e-6)
+    assert cycle.request_timeout_cap is None
+    assert cycle.failure is None
+    assert len(captured_timeouts) == 1
+    conn_t, read_t = captured_timeouts[0]
+    total_t = conn_t + read_t
+    assert conn_t <= total_t * 0.25 + 1e-6
+    assert read_t >= total_t * 0.75 - 1e-6
+
+    # Failing control A: body TimeoutError before deadline -> "Observer response body timed out".
+    cycle.deadline = time.monotonic() + 10.0
+
+    def _body_timeout_send(*_a: Any, **_k: Any) -> Any:
+        raise requests.exceptions.ConnectionError("body read stalled") from TimeoutError(
+            "timed out"
+        )
+
+    monkeypatch.setattr(HTTPAdapter, "send", _body_timeout_send)
+    with pytest.raises(requests.exceptions.Timeout, match="Observer response body timed out"):
+        session.get("https://paper-api.alpaca.markets/v2/orders/ord-1")
+    assert isinstance(cycle.failure, requests.exceptions.Timeout)
+    assert str(cycle.failure) == "Observer response body timed out"
+    cycle.failure = None
+
+    # Failing control B: TimeoutError past deadline -> "Observer stage deadline expired".
+    def _expired_timeout_send(*_a: Any, **_k: Any) -> Any:
+        cycle.deadline = time.monotonic() - 0.01
+        raise requests.exceptions.ConnectionError("deadline hit") from TimeoutError("timed out")
+
+    monkeypatch.setattr(HTTPAdapter, "send", _expired_timeout_send)
+    with pytest.raises(requests.exceptions.Timeout, match="Observer stage deadline expired"):
+        session.get("https://paper-api.alpaca.markets/v2/orders/ord-2")
+    assert isinstance(cycle.failure, requests.exceptions.Timeout)
+    assert str(cycle.failure) == "Observer stage deadline expired"
+
+    # Classifier control: pure timeouts return True; HTTP 4xx/5xx return False.
+    assert runner._is_reconcile_timeout_error(TimeoutError("raw")) is True
+    assert runner._is_reconcile_timeout_error(requests.exceptions.Timeout("body")) is True
+    assert runner._is_reconcile_timeout_error(requests.exceptions.ReadTimeout("read")) is True
+    assert runner._is_reconcile_timeout_error(_make_http_error(401)) is False
+    assert runner._is_reconcile_timeout_error(_make_http_error(500)) is False
+
+
+def test_item665_bug7_finally_checkpoint_error_does_not_mask_primary_http_403(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Sentinel P2-1: DuckDB error in finally checkpoint must never mask unwinding HTTP 403."""
+    now = datetime(2026, 12, 8, 17, 25, 0, tzinfo=UTC)
+    exec_1 = "20261208172501::exec-bug7-mask-1"
+    exec_2 = "20261208172502::exec-bug7-mask-2"
+
+    class _Fill1OkFill2Http403Broker:
+        def get(self, _path: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": exec_1,
+                    "order_id": "ord-mask-1",
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "120.00",
+                    "transaction_time": now.isoformat(),
+                },
+                {
+                    "id": exec_2,
+                    "order_id": "ord-mask-2",
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "120.50",
+                    "transaction_time": (now + timedelta(seconds=1)).isoformat(),
+                },
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> Any:
+            if oid == "ord-mask-1":
+                return SimpleNamespace(
+                    id=oid,
+                    client_order_id="cid-mask-1",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="buy"),
+                    replaces=None,
+                )
+            raise _make_http_error(403)
+
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=_Fill1OkFill2Http403Broker(),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(
+        lane.duckdb_path,
+        {
+            "cid-mask-1": (
+                "NVDA",
+                "LONG",
+                Decimal("120.00"),
+                Decimal("120.00"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                now - timedelta(minutes=5),
+            )
+        },
+    )
+
+    ckpt_calls: list[dict[str, Any]] = []
+
+    def _boom_checkpoint(*args: Any, **kwargs: Any) -> int:
+        ckpt_calls.append({"args": args, "kwargs": kwargs})
+        raise duckdb.IOException("simulated duckdb checkpoint failure")
+
+    monkeypatch.setattr(runner, "_commit_reconcile_checkpoint", _boom_checkpoint)
+
+    with (
+        caplog.at_level(logging.ERROR, logger=runner.LOG.name),
+        pytest.raises(requests.exceptions.HTTPError) as exc_info,
+    ):
+        runner.reconcile_fills(lane, data=None)
+
+    assert getattr(exc_info.value.response, "status_code", None) == 403
+    assert len(ckpt_calls) == 1
+    assert ckpt_calls[0]["kwargs"]["mark_clean_ok"] is False
+    assert ckpt_calls[0]["kwargs"]["cursor_fill"]["id"] == exec_1
+    assert any("preserving primary exception" in rec.message for rec in caplog.records)

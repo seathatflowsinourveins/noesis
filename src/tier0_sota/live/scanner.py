@@ -746,9 +746,10 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
             else remaining
         )
         # Allocate both phases from one absolute budget. Explicit shorter caller
-        # timeouts must also survive the mount.
+        # timeouts must also survive the mount. Cap connect at 25% of the budget so
+        # keep-alive pooled API reads retain >= 75% of tight per-lane slices.
         connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
-        connect = min(2.0, eff_remaining / 3, connect if connect is not None else eff_remaining)
+        connect = min(2.0, eff_remaining / 4, connect if connect is not None else eff_remaining)
         read = min(5.0, eff_remaining - connect, read if read is not None else eff_remaining)
         try:
             response = super().send(request, stream, (connect, read), verify, cert, proxies)
@@ -761,7 +762,12 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
             cause: BaseException | None = exc
             while cause is not None:
                 if isinstance(cause, TimeoutError):
-                    self.cycle.failure = Timeout("Observer response body timed out")
+                    msg = (
+                        "Observer stage deadline expired"
+                        if time.monotonic() >= self.cycle.deadline
+                        else "Observer response body timed out"
+                    )
+                    self.cycle.failure = Timeout(msg)
                     raise self.cycle.failure from exc
                 cause = cause.__cause__ or cause.__context__
             self.cycle.failure = exc
