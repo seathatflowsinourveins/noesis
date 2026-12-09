@@ -360,6 +360,11 @@ probe_all_portals() {
 
 # Owner backup gate (Item 736 Finding #4): the ext4 restic job's latest receipt must report a
 # zero exit, a verified test restore and finished_at_utc within TIER0_RESTIC_BACKUP_MAX_AGE_SECS.
+# Dual-drive (PR #317 R1 P1-2): when the receipt carries per-repo entries (producer v2
+# `primary_z` / `secondary_c`, or `secondary_repo` / `repos[]`), every present entry must be an
+# object with status "OK", restic_check_ok true, any restic_copy_ok / verified_restore_ok true
+# (secondaries must carry restic_copy_ok true) and its own fresh UTC finished_at_utc; a configured
+# secondary physical-drive copy that failed or is stale fails the gate closed.
 check_restic_backup_receipt() {
   python3 -I -S -c '
 from datetime import datetime, timedelta, timezone
@@ -379,24 +384,50 @@ except (OSError, ValueError) as exc:
     unsafe(f"{path}: {exc}")
 if not isinstance(doc, dict):
     unsafe("receipt root must be a JSON object")
+
+def fresh_age(label, stamp):
+    if not isinstance(stamp, str) or not stamp or stamp != stamp.strip():
+        unsafe(f"missing or invalid {label}finished_at_utc")
+    try:
+        finished = datetime.fromisoformat(stamp[:-1] + "+00:00" if stamp.endswith(("Z", "z")) else stamp)
+    except ValueError:
+        unsafe(f"{label}finished_at_utc must be an ISO-8601 timestamp")
+    if finished.tzinfo is None or finished.utcoffset() != timedelta(0):
+        unsafe(f"{label}finished_at_utc must be a UTC ISO-8601 timestamp")
+    age = (datetime.now(timezone.utc) - finished).total_seconds()
+    if not -60 <= age <= int(max_age):
+        unsafe(f"{label}receipt age {age:.0f}s outside [-60, {max_age}] seconds")
+    return age
+
 code = doc.get("exit_code")
 if type(code) is not int or code != 0:
     unsafe(f"exit_code must be integer 0, got {code!r}")
 if doc.get("verified_restore_ok") is not True:
     unsafe("verified_restore_ok must be true")
 stamp = doc.get("finished_at_utc")
-if not isinstance(stamp, str) or not stamp or stamp != stamp.strip():
-    unsafe("missing or invalid finished_at_utc")
-try:
-    finished = datetime.fromisoformat(stamp[:-1] + "+00:00" if stamp.endswith(("Z", "z")) else stamp)
-except ValueError:
-    unsafe("finished_at_utc must be an ISO-8601 timestamp")
-if finished.tzinfo is None or finished.utcoffset() != timedelta(0):
-    unsafe("finished_at_utc must be a UTC ISO-8601 timestamp")
-age = (datetime.now(timezone.utc) - finished).total_seconds()
-if not -60 <= age <= int(max_age):
-    unsafe(f"receipt age {age:.0f}s outside [-60, {max_age}] seconds")
-print(f"exit_code=0 verified_restore_ok=true finished_at_utc={stamp} age_s={age:.0f}")
+age = fresh_age("", stamp)
+
+entries = [(k, doc[k], k != "primary_z") for k in ("primary_z", "secondary_c", "secondary_repo") if k in doc]
+if "repos" in doc:
+    repos = doc["repos"]
+    if not isinstance(repos, list) or not repos:
+        unsafe("repos must be a non-empty JSON array when present")
+    entries += [(f"repos[{i}]", entry, False) for i, entry in enumerate(repos)]
+for label, entry, is_copy in entries:
+    if not isinstance(entry, dict):
+        unsafe(f"{label} must be a JSON object")
+    if entry.get("status") != "OK":
+        status = entry.get("status")
+        unsafe(f"{label}.status must be OK, got {status!r}")
+    if entry.get("restic_check_ok") is not True:
+        unsafe(f"{label}.restic_check_ok must be true")
+    for flag in ("restic_copy_ok", "verified_restore_ok"):
+        required = is_copy and flag == "restic_copy_ok"
+        if (required or flag in entry) and entry.get(flag) is not True:
+            unsafe(f"{label}.{flag} must be true")
+    fresh_age(f"{label}.", entry.get("finished_at_utc"))
+dual = ",".join(label for label, _, _ in entries) or "absent"
+print(f"exit_code=0 verified_restore_ok=true finished_at_utc={stamp} age_s={age:.0f} dual_drive={dual}")
 ' "$1" "${TIER0_RESTIC_BACKUP_MAX_AGE_SECS:-129600}"
 }
 
