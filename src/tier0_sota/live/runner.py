@@ -36,6 +36,7 @@ from alpaca.trading.requests import GetOrderByIdRequest, GetOrdersRequest
 
 from tier0_sota import conviction, engine, risk
 from tier0_sota.live.paper_farm import (
+    _ENTRY_REJECT_CAUSE_PREFIX,
     ALPACA_LANE_PROFILES,
     IBKR_PAPER_ACCOUNT,
     PAPER_ALPACA_ENDPOINT,
@@ -47,6 +48,7 @@ from tier0_sota.live.paper_farm import (
     build_live_venue_coordinator,
     compute_symbol_min_trailing_pct,
     default_manifest_dir,
+    ensure_parked_fills_table,
     ensure_tca_table,
     ensure_wire_table,
     open_bounded_duckdb,
@@ -82,9 +84,13 @@ _IBKR_HEALTH_TIMEOUT_SECS = 4.0
 _IBKR_HEALTH_TTL_SECS_DEFAULT = 600.0
 _IBKR_ERROR_BACKOFF_SECS_DEFAULT = 300.0
 _IBKR_TRANSIENT_BACKOFF_PREFIXES = ("balance_timeout", "node_exited:")
-_SYNTHETIC_EXIT_PARENT_UUID_RE = re.compile(
-    r"^exit-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
-    r"(?:-\d+)?$"
+_UUID_RE_STR = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_SYNTHETIC_EXIT_PARENT_UUID_RE = re.compile(rf"^exit-({_UUID_RE_STR})(?:-\d+)?$")
+_HARNESS_STOP_PARENT_UUID_RE = re.compile(
+    rf"^(?:stop|regt-stop|regt-trail|exit-regt-trim)-({_UUID_RE_STR})-[0-9a-fA-F]{{8}}$"
+)
+_HARNESS_STOP_ADOPTED_CID_RE = re.compile(
+    r"^(?:stop|regt-stop|regt-trail|exit-regt-trim)-(adopted-[A-Za-z0-9._-]+)-[0-9a-fA-F]{8}$"
 )
 
 
@@ -93,6 +99,28 @@ def _extract_synthetic_parent_id(client_order_id: str | None) -> str | None:
     raw = str(client_order_id or "").strip()
     match = _SYNTHETIC_EXIT_PARENT_UUID_RE.fullmatch(raw)
     return match.group(1) if match is not None else None
+
+
+def _parse_harness_stop_parent_ref(
+    client_order_id: str | None,
+) -> tuple[Literal["broker_id", "decision_cid"], str] | None:
+    """Extract parent broker UUID or adopted decision CID from a harness stop/exit CID.
+
+    Matches harness-emitted protective stop and RegT exit client_order_ids:
+    - ``stop-<uuid>-<8hex>``, ``regt-stop-<uuid>-<8hex>``,
+      ``regt-trail-<uuid>-<8hex>``, ``exit-regt-trim-<uuid>-<8hex>``
+      -> ``("broker_id", <uuid>)``
+    - ``stop-<adopted_cid>-<8hex>`` (and the same RegT prefixes)
+      -> ``("decision_cid", <adopted_cid>)``
+    """
+    raw = str(client_order_id or "").strip()
+    if not raw:
+        return None
+    if match := _HARNESS_STOP_PARENT_UUID_RE.fullmatch(raw):
+        return ("broker_id", match.group(1))
+    if match := _HARNESS_STOP_ADOPTED_CID_RE.fullmatch(raw):
+        return ("decision_cid", match.group(1))
+    return None
 
 
 def _is_transient_ibkr_probe_error(err_raw: str) -> bool:
@@ -807,11 +835,14 @@ def _build_exit_context_tuple(
 
 _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS = 16
 _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS_PER_ORDER = 6
+_DEFERRED_OWNER_CHAIN_LIMIT = 8
 _EXIT_CONTEXT_CAUSAL_SKEW_SECS = 60.0
 _DEFAULT_RECONCILE_MAX_LOOKUPS_PER_LANE = 32
 _ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS = 12.0
 _ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS = 3.5
 _OBSERVER_RECONCILE_HEADROOM_SECS = 2.0
+_LANE_RECONCILE_REQUEST_TIMEOUT_FRACTION = 0.75
+_RECONCILE_LANE_ROTATION_FILENAME = ".reconcile_lane_rotation.json"
 
 
 class _ExitContextDeferred:
@@ -822,8 +853,17 @@ class _ExitContextCapped:
     """Sentinel returned when candidate-parent fan-out hits the per-order lookup cap."""
 
 
+class _ExitContextReplacesChainLimited:
+    """Sentinel returned when a replaces-chain hits _DEFERRED_OWNER_CHAIN_LIMIT or cycles."""
+
+    def __init__(self, *, hops: int, cyclic: bool = False) -> None:
+        self.hops = hops
+        self.cyclic = cyclic
+
+
 _EXIT_CONTEXT_DEFERRED = _ExitContextDeferred()
 _EXIT_CONTEXT_CAPPED = _ExitContextCapped()
+_HARNESS_STOP_UNMATCHED = object()
 _LAST_RECONCILE_OUTCOME: dict[int, tuple[weakref.ref[AlpacaPaperLane], dict[str, Any]]] = {}
 _TRANSIENT_OBSERVER_TRANSPORT_ERROR_NAMES = frozenset(
     {
@@ -970,6 +1010,56 @@ def _bounded_reconcile_deadline(
     return deadline
 
 
+def _lane_reconcile_deadline(
+    overall_deadline_mono: float | None,
+    *,
+    remaining_lanes: int,
+    now_mono: float | None = None,
+) -> float | None:
+    """Allocate a fair per-lane deadline slice so early lanes cannot starve later lanes."""
+    if overall_deadline_mono is None:
+        return None
+    now = time.monotonic() if now_mono is None else now_mono
+    remaining_budget = max(0.0, overall_deadline_mono - now)
+    if remaining_lanes <= 1:
+        return overall_deadline_mono
+    return now + (remaining_budget / remaining_lanes)
+
+
+def _consume_reconcile_rotation_index(
+    manifest_dir: Path,
+    lane_count: int,
+    *,
+    explicit_index: int | None = None,
+) -> int:
+    """Return the deterministic round-robin starting lane index and persist the next offset."""
+    if lane_count <= 1:
+        return 0
+    if explicit_index is not None:
+        return int(explicit_index) % lane_count
+    state_path = manifest_dir / _RECONCILE_LANE_ROTATION_FILENAME
+    current = 0
+    if state_path.is_file():
+        prev = _read_json_dict(state_path)
+        raw_idx = prev.get("next_start_index")
+        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and raw_idx >= 0:
+            current = raw_idx % lane_count
+    next_idx = (current + 1) % lane_count
+    with contextlib.suppress(OSError):
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(
+            state_path,
+            {
+                "schema_version": "tier0.reconcile-lane-rotation.v1",
+                "last_start_index": current,
+                "next_start_index": next_idx,
+                "lane_count": lane_count,
+                "updated_at_utc": datetime.now(UTC).isoformat(),
+            },
+        )
+    return current
+
+
 def _snapshot_observer_failures(*clients: Any) -> dict[int, tuple[Any, Any]]:
     """Capture ``(cycle, prior_failure)`` for every mounted ObserverCycle on ``clients``."""
     return {
@@ -983,21 +1073,49 @@ def _clamp_observer_deadlines(
     deadline_mono: float | None,
     *clients: Any,
 ) -> Generator[None]:
-    """Temporarily clamp mounted ObserverCycle deadlines to ``<= deadline_mono``."""
+    """Temporarily clamp ObserverCycle deadlines & per-request caps to ``<= deadline_mono``."""
     if deadline_mono is None:
         yield
         return
-    saved: list[tuple[Any, float]] = []
+    mono_now = time.monotonic()
+    slice_secs = max(0.0, deadline_mono - mono_now)
+    if slice_secs > 0.0:
+        req_cap = min(
+            2.0,
+            slice_secs * 0.9,
+            max(0.02, slice_secs * _LANE_RECONCILE_REQUEST_TIMEOUT_FRACTION),
+        )
+    else:
+        req_cap = 0.02
+    saved: list[tuple[Any, float, float | None]] = []
     for cycle in _mounted_observer_cycles(*clients):
         prior_deadline = getattr(cycle, "deadline", None)
+        prior_cap = getattr(cycle, "request_timeout_cap", None)
         if isinstance(prior_deadline, (int, float)):
-            saved.append((cycle, float(prior_deadline)))
+            saved.append(
+                (
+                    cycle,
+                    float(prior_deadline),
+                    float(prior_cap)
+                    if isinstance(prior_cap, (int, float)) and not isinstance(prior_cap, bool)
+                    else None,
+                )
+            )
             cycle.deadline = min(float(prior_deadline), deadline_mono)
+            eff_cap = (
+                min(float(prior_cap), req_cap)
+                if isinstance(prior_cap, (int, float))
+                and not isinstance(prior_cap, bool)
+                and prior_cap > 0
+                else req_cap
+            )
+            cycle.request_timeout_cap = eff_cap
     try:
         yield
     finally:
-        for cycle, prior_deadline in saved:
+        for cycle, prior_deadline, prior_cap in saved:
             cycle.deadline = prior_deadline
+            cycle.request_timeout_cap = prior_cap
 
 
 def _clear_handled_observer_failure(
@@ -1076,9 +1194,11 @@ def exit_context(
     parent_cache: dict[str, Any] | None = None,
     max_lookups: int | None = _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS,
     max_candidate_lookups: int | None = None,
+    max_replaces_hops: int | None = _DEFERRED_OWNER_CHAIN_LIMIT,
     order_ref_ts: datetime | None = None,
     deadline_mono: float | None = None,
     lookup_budget: list[int] | None = None,
+    causal_dropped_out: list[int] | None = None,
     return_deferred_sentinel: Literal[False] = False,
 ) -> tuple | None: ...
 
@@ -1093,11 +1213,15 @@ def exit_context(
     parent_cache: dict[str, Any] | None = None,
     max_lookups: int | None = _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS,
     max_candidate_lookups: int | None = None,
+    max_replaces_hops: int | None = _DEFERRED_OWNER_CHAIN_LIMIT,
     order_ref_ts: datetime | None = None,
     deadline_mono: float | None = None,
     lookup_budget: list[int] | None = None,
+    causal_dropped_out: list[int] | None = None,
     return_deferred_sentinel: Literal[True],
-) -> tuple | _ExitContextDeferred | _ExitContextCapped | None: ...
+) -> (
+    tuple | _ExitContextDeferred | _ExitContextCapped | _ExitContextReplacesChainLimited | None
+): ...
 
 
 def exit_context(
@@ -1109,11 +1233,13 @@ def exit_context(
     parent_cache: dict[str, Any] | None = None,
     max_lookups: int | None = _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS,
     max_candidate_lookups: int | None = None,
+    max_replaces_hops: int | None = _DEFERRED_OWNER_CHAIN_LIMIT,
     order_ref_ts: datetime | None = None,
     deadline_mono: float | None = None,
     lookup_budget: list[int] | None = None,
+    causal_dropped_out: list[int] | None = None,
     return_deferred_sentinel: bool = False,
-) -> tuple | _ExitContextDeferred | _ExitContextCapped | None:
+) -> tuple | _ExitContextDeferred | _ExitContextCapped | _ExitContextReplacesChainLimited | None:
     """Prove exit ownership by its parent or replacement ancestry before attributing a fill."""
     broker = lane.trading_client
     parents = [cid for cid, ctx in decisions.items() if ctx[0] == order.symbol]
@@ -1137,11 +1263,83 @@ def exit_context(
         if lookup_budget is not None:
             lookup_budget[0] -= 1
 
+    def _resolve_harness_stop_cid(cid_to_parse: str | None) -> Any:
+        parsed = _parse_harness_stop_parent_ref(cid_to_parse)
+        if parsed is None:
+            return _HARNESS_STOP_UNMATCHED
+        ref_kind, ref_val = parsed
+        use_synthetic = getattr(order, "stop_price", None) is None
+        if ref_kind == "decision_cid":
+            if ref_val not in decisions or decisions[ref_val][0] != order.symbol:
+                return _HARNESS_STOP_UNMATCHED
+            dec_side = str(decisions[ref_val][1] or "").strip().upper()
+            ord_side = (
+                str(
+                    getattr(getattr(order, "side", None), "value", getattr(order, "side", "")) or ""
+                )
+                .strip()
+                .lower()
+            )
+            if not (
+                (dec_side == "LONG" and ord_side == "sell")
+                or (dec_side == "SHORT" and ord_side == "buy")
+            ):
+                return _HARNESS_STOP_UNMATCHED
+            return _build_exit_context_tuple(
+                lane=lane,
+                order=order,
+                cid=ref_val,
+                data=data,
+                synthetic=use_synthetic,
+            )
+        cache_key = f"id:{ref_val}"
+        parent_ord: Any = None
+        if parent_cache is not None and cache_key in parent_cache:
+            parent_ord = parent_cache[cache_key]
+        else:
+            if not _can_lookup():
+                return deferred
+            _consume_lookup()
+            try:
+                parent_ord = broker.get_order_by_id(ref_val, GetOrderByIdRequest(nested=True))
+            except (APIError, ObserverRequestException) as exc:
+                if not _is_http_404_error(exc):
+                    raise
+                parent_ord = None
+            if parent_cache is not None:
+                parent_cache[cache_key] = parent_ord
+        if parent_ord is not None:
+            parent_cid = getattr(parent_ord, "client_order_id", None)
+            if (
+                parent_cid in decisions
+                and decisions[parent_cid][0] == order.symbol
+                and parent_ord.side != order.side
+            ):
+                return _build_exit_context_tuple(
+                    lane=lane,
+                    order=order,
+                    cid=str(parent_cid),
+                    data=data,
+                    synthetic=use_synthetic,
+                )
+        return _HARNESS_STOP_UNMATCHED
+
+    order_cid = getattr(order, "client_order_id", None)
+    harness_direct = _resolve_harness_stop_cid(order_cid)
+    if harness_direct is not _HARNESS_STOP_UNMATCHED:
+        return harness_direct
+
     ancestor = order
-    seen = set()
+    seen: set[str] = set()
     while ancestor.replaces:
         if ancestor.id in seen:
+            if return_deferred_sentinel:
+                return _ExitContextReplacesChainLimited(hops=len(seen), cyclic=True)
             raise ValueError("Cyclic paper order replacement chain")
+        if max_replaces_hops is not None and len(seen) >= max_replaces_hops:
+            if return_deferred_sentinel:
+                return _ExitContextReplacesChainLimited(hops=len(seen), cyclic=False)
+            return None
         if not _can_lookup():
             return deferred
         seen.add(ancestor.id)
@@ -1153,7 +1351,11 @@ def exit_context(
                 return None
             raise
 
-    order_cid = getattr(order, "client_order_id", None)
+    if ancestor is not order:
+        ancestor_match = _resolve_harness_stop_cid(getattr(ancestor, "client_order_id", None))
+        if ancestor_match is not _HARNESS_STOP_UNMATCHED:
+            return ancestor_match
+
     if parent_id := _extract_synthetic_parent_id(order_cid):
         cache_key = f"id:{parent_id}"
         parent: Any = None
@@ -1213,6 +1415,7 @@ def exit_context(
         ref_ts + timedelta(seconds=_EXIT_CONTEXT_CAUSAL_SKEW_SECS) if ref_ts is not None else None
     )
     candidate_parents: list[str] = []
+    causal_dropped = 0
     for cid in ordered_parents:
         if str(cid).startswith("adopted-"):
             continue
@@ -1221,21 +1424,42 @@ def exit_context(
             if len(ctx) >= 9:
                 decided_dt = _normalize_utc_dt(ctx[-1])
                 if decided_dt is not None and decided_dt > causal_cutoff:
+                    causal_dropped += 1
                     continue
         candidate_parents.append(cid)
+    if causal_dropped > 0:
+        lane.counters["reconcile_causal_filter_dropped"] = (
+            lane.counters.get("reconcile_causal_filter_dropped", 0) + causal_dropped
+        )
+        if causal_dropped_out is not None:
+            causal_dropped_out[0] += causal_dropped
+        LOG.info(
+            "Lane %s exit_context causal clock guard filtered %d candidate parent(s) "
+            "for order_id=%s symbol=%s (cutoff=%s)",
+            lane.account,
+            causal_dropped,
+            getattr(order, "id", ""),
+            getattr(order, "symbol", ""),
+            causal_cutoff.isoformat() if causal_cutoff is not None else "",
+        )
 
     candidate_lookups_used = 0
     capped: _ExitContextCapped | None = _EXIT_CONTEXT_CAPPED if return_deferred_sentinel else None
 
-    def _check_candidate_lookup() -> Literal["ok", "deferred", "capped"]:
+    def _check_candidate_lookup(
+        *, required_candidate_lookups: int = 1
+    ) -> Literal["ok", "deferred", "capped"]:
         if deadline_mono is not None and time.monotonic() >= deadline_mono:
             return "deferred"
-        if max_candidate_lookups is not None and candidate_lookups_used >= max_candidate_lookups:
-            return "capped"
         if max_lookups is not None and lookups_used >= max_lookups:
             return "deferred"
         if lookup_budget is not None and lookup_budget[0] <= 0:
             return "deferred"
+        if (
+            max_candidate_lookups is not None
+            and candidate_lookups_used + required_candidate_lookups > max_candidate_lookups
+        ):
+            return "capped"
         return "ok"
 
     def _consume_candidate_lookup() -> None:
@@ -1247,7 +1471,7 @@ def exit_context(
         if parent_cache is not None and cid in parent_cache:
             parent = parent_cache[cid]
         else:
-            candidate_status = _check_candidate_lookup()
+            candidate_status = _check_candidate_lookup(required_candidate_lookups=2)
             if candidate_status == "capped":
                 return capped
             if candidate_status == "deferred":
@@ -1255,7 +1479,7 @@ def exit_context(
             _consume_candidate_lookup()
             try:
                 parent = broker.get_order_by_client_id(cid)
-                nested_status = _check_candidate_lookup()
+                nested_status = _check_candidate_lookup(required_candidate_lookups=1)
                 if nested_status == "capped":
                     return capped
                 if nested_status == "deferred":
@@ -1284,6 +1508,64 @@ def exit_context(
             synthetic=synthetic,
         )
     return None
+
+
+def _park_reconcile_fill(
+    conn: Any,
+    *,
+    lane_account: str,
+    fill: Mapping[str, Any],
+    order: Any | None,
+    reason: str,
+    details: Mapping[str, Any] | None = None,
+) -> None:
+    """Persist an unresolved reconcile fill durably into ``paper_parked_fills`` (idempotent)."""
+    ensure_parked_fills_table(conn)
+    execution_id = str(fill.get("id") or "").strip()
+    order_id = str(fill.get("order_id") or getattr(order, "id", "") or "").strip()
+    symbol = str(fill.get("symbol") or getattr(order, "symbol", "") or "").strip() or None
+    side = str(fill.get("side") or "").strip() or None
+    qty_d = _finite_decimal(fill.get("qty"))
+    price_d = _finite_decimal(fill.get("price"))
+    qty = float(qty_d) if qty_d is not None else None
+    price = float(price_d) if price_d is not None else None
+    tx_time = str(fill.get("transaction_time") or "").strip() or None
+    parked_at_utc = datetime.now(UTC).isoformat()
+    details_json = (
+        json.dumps(dict(details), sort_keys=True, default=str) if details is not None else None
+    )
+    conn.execute(
+        "INSERT INTO paper_parked_fills ("
+        "lane, execution_id, order_id, symbol, side, qty, price, tx_time, "
+        "reason, parked_at_utc, resolved_at_utc, details_json"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?) "
+        "ON CONFLICT (lane, execution_id) DO NOTHING",
+        [
+            lane_account,
+            execution_id,
+            order_id,
+            symbol,
+            side,
+            qty,
+            price,
+            tx_time,
+            reason,
+            parked_at_utc,
+            details_json,
+        ],
+    )
+
+
+def _count_unresolved_parked_fills(conn: Any, lane_account: str) -> int:
+    """Return the cumulative unresolved parked-fill count for ``lane_account``."""
+    tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
+    if "paper_parked_fills" not in tables:
+        return 0
+    rows = conn.execute(
+        "SELECT COUNT(*) FROM paper_parked_fills WHERE lane = ? AND resolved_at_utc IS NULL",
+        [lane_account],
+    ).fetchall()
+    return int(rows[0][0]) if rows else 0
 
 
 def _touch_activity_cursor_ok(
@@ -1317,34 +1599,72 @@ def reconcile_fills(
     deadline_mono: float | None = None,
     max_lookups: int | None = _DEFAULT_RECONCILE_MAX_LOOKUPS_PER_LANE,
     max_exit_context_lookups_per_order: int | None = (_DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS_PER_ORDER),
+    max_replaces_hops: int | None = _DEFERRED_OWNER_CHAIN_LIMIT,
 ) -> int:
     """Replay broker executions against recorded entry decisions, including partial fills.
 
     Deduplicates against legacy ``execution_id IS NULL`` rows written by prior two-writer syncs
     so FIFO round-trip attribution is never double-counted, tolerates 404 lookups on purged
-    broker orders, and honors optional ``max_pages`` / ``deadline_mono`` / ``max_lookups``
-    bounds so large backlogs drain incrementally within bounded observer cycles.
+    broker orders, durably parks fills that hit candidate-parent fan-out or replaces-chain bounds
+    into ``paper_parked_fills`` before advancing the cursor, and honors optional ``max_pages`` /
+    ``deadline_mono`` / ``max_lookups`` bounds so large backlogs drain incrementally.
     """
     with open_bounded_duckdb(lane.duckdb_path) as conn:
         tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
+        ensure_parked_fills_table(conn)
+        unresolved_parked_initial = _count_unresolved_parked_fills(conn, lane.account)
         if "paper_entry_decisions" not in tables:
+            lane.counters["reconcile_parked_fills_count"] = unresolved_parked_initial
+            if unresolved_parked_initial > 0:
+                lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
             _set_last_reconcile_outcome(
                 lane,
                 {
-                    "reconcile_clean": True,
+                    "reconcile_clean": unresolved_parked_initial == 0,
                     "backlog_remaining": False,
                     "zero_progress_deferral": False,
-                    "error": None,
+                    "reconcile_parked_fills_count": unresolved_parked_initial,
+                    "reconcile_exit_context_capped": 0,
+                    "reconcile_replaces_chain_limited": 0,
+                    "reconcile_causal_filter_dropped": 0,
+                    "error": (
+                        f"unresolved_parked_fills={unresolved_parked_initial}"
+                        if unresolved_parked_initial > 0
+                        else None
+                    ),
                 },
             )
             return 0
-        decisions = {
-            row[0]: row[1:]
-            for row in conn.execute(
+        ed_cols = {str(c).lower() for c in conn.table("paper_entry_decisions").columns}
+        has_close_cause = "close_cause" in ed_cols
+        has_status = "status" in ed_cols
+        if has_close_cause and has_status:
+            decision_rows = conn.execute(
+                "SELECT client_order_id,symbol,side,decision_price,arrival_price,session,"
+                "origin,annual_rate,prior_close,decided_at FROM paper_entry_decisions "
+                "WHERE (close_cause IS NULL OR NOT starts_with(close_cause, ?)) "
+                "AND (status IS NULL OR lower(status) NOT IN ('rejected', 'entry_rejected'))",
+                [_ENTRY_REJECT_CAUSE_PREFIX],
+            ).fetchall()
+        elif has_close_cause:
+            decision_rows = conn.execute(
+                "SELECT client_order_id,symbol,side,decision_price,arrival_price,session,"
+                "origin,annual_rate,prior_close,decided_at FROM paper_entry_decisions "
+                "WHERE (close_cause IS NULL OR NOT starts_with(close_cause, ?))",
+                [_ENTRY_REJECT_CAUSE_PREFIX],
+            ).fetchall()
+        elif has_status:
+            decision_rows = conn.execute(
+                "SELECT client_order_id,symbol,side,decision_price,arrival_price,session,"
+                "origin,annual_rate,prior_close,decided_at FROM paper_entry_decisions "
+                "WHERE (status IS NULL OR lower(status) NOT IN ('rejected', 'entry_rejected'))"
+            ).fetchall()
+        else:
+            decision_rows = conn.execute(
                 "SELECT client_order_id,symbol,side,decision_price,arrival_price,session,"
                 "origin,annual_rate,prior_close,decided_at FROM paper_entry_decisions"
             ).fetchall()
-        }
+        decisions = {row[0]: row[1:] for row in decision_rows}
         conn.execute(
             "CREATE TABLE IF NOT EXISTS paper_activity_cursor "
             "(account VARCHAR PRIMARY KEY, page_token VARCHAR NOT NULL, "
@@ -1360,21 +1680,33 @@ def reconcile_fills(
             "ALTER TABLE paper_activity_cursor "
             "ADD COLUMN IF NOT EXISTS last_reconcile_ok_utc VARCHAR"
         )
-        cursor = conn.execute(
+        cursor_rows = conn.execute(
             "SELECT page_token FROM paper_activity_cursor WHERE account=?", [lane.account]
-        ).fetchone()
-        existing_token: str | None = str(cursor[0]) if cursor is not None else None
+        ).fetchall()
+        existing_token: str | None = str(cursor_rows[0][0]) if cursor_rows else None
         if not decisions:
-            _touch_activity_cursor_ok(
-                conn, lane.account, existing_token, datetime.now(UTC).isoformat()
-            )
+            if unresolved_parked_initial == 0:
+                _touch_activity_cursor_ok(
+                    conn, lane.account, existing_token, datetime.now(UTC).isoformat()
+                )
+            else:
+                lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
+            lane.counters["reconcile_parked_fills_count"] = unresolved_parked_initial
             _set_last_reconcile_outcome(
                 lane,
                 {
-                    "reconcile_clean": True,
+                    "reconcile_clean": unresolved_parked_initial == 0,
                     "backlog_remaining": False,
                     "zero_progress_deferral": False,
-                    "error": None,
+                    "reconcile_parked_fills_count": unresolved_parked_initial,
+                    "reconcile_exit_context_capped": 0,
+                    "reconcile_replaces_chain_limited": 0,
+                    "reconcile_causal_filter_dropped": 0,
+                    "error": (
+                        f"unresolved_parked_fills={unresolved_parked_initial}"
+                        if unresolved_parked_initial > 0
+                        else None
+                    ),
                 },
             )
             return 0
@@ -1401,7 +1733,9 @@ def reconcile_fills(
         params["page_token"] = existing_token
     initial = lane.counters["fills"]
     order_cache: dict[str, Any] = {}
-    exit_ctx_cache: dict[str, tuple | None] = {}
+    exit_ctx_cache: dict[
+        str, tuple | _ExitContextCapped | _ExitContextReplacesChainLimited | None
+    ] = {}
     parent_cache: dict[str, Any] = {}
     lookup_budget: list[int] | None = (
         [max(0, int(max_lookups))] if max_lookups is not None else None
@@ -1415,6 +1749,10 @@ def reconcile_fills(
     backlog_remaining = False
     zero_progress_deferral = False
     deferral_reason: str | None = None
+    cycle_capped = 0
+    cycle_replaces_limited = 0
+    cycle_causal_dropped = [0]
+    unresolved_parked = unresolved_parked_initial
     while True:
         if max_pages is not None and pages_processed >= max_pages:
             backlog_remaining = True
@@ -1434,13 +1772,16 @@ def reconcile_fills(
         activities = broker.get("/account/activities/FILL", params)
         if not activities:
             with open_bounded_duckdb(lane.duckdb_path) as conn:
-                _touch_activity_cursor_ok(
-                    conn, lane.account, existing_token, datetime.now(UTC).isoformat()
-                )
+                unresolved_parked = _count_unresolved_parked_fills(conn, lane.account)
+                if unresolved_parked == 0 and cycle_capped == 0 and cycle_replaces_limited == 0:
+                    _touch_activity_cursor_ok(
+                        conn, lane.account, existing_token, datetime.now(UTC).isoformat()
+                    )
             break
         stopped_early = False
         stop_reason: str | None = None
         last_completed_fill: dict[str, Any] | None = None
+        page_parked_fills: list[tuple[Mapping[str, Any], Any | None, str, dict[str, Any]]] = []
         for fill in activities:
             if deadline_mono is not None and time.monotonic() >= deadline_mono:
                 stopped_early = True
@@ -1477,7 +1818,7 @@ def reconcile_fills(
             context = decisions.get(order.client_order_id)
             if context is None:
                 if oid in exit_ctx_cache:
-                    context = exit_ctx_cache[oid]
+                    cached_ctx = exit_ctx_cache[oid]
                 else:
                     exit_ctx = exit_context(
                         lane,
@@ -1487,9 +1828,11 @@ def reconcile_fills(
                         parent_cache=parent_cache,
                         max_lookups=None,
                         max_candidate_lookups=per_order_candidate_cap,
+                        max_replaces_hops=max_replaces_hops,
                         order_ref_ts=_normalize_utc_dt(fill.get("transaction_time")),
                         deadline_mono=deadline_mono,
                         lookup_budget=lookup_budget,
+                        causal_dropped_out=cycle_causal_dropped,
                         return_deferred_sentinel=True,
                     )
                     if isinstance(exit_ctx, _ExitContextDeferred):
@@ -1505,23 +1848,69 @@ def reconcile_fills(
                                 f"for order_id={oid}"
                             )
                         break
-                    if isinstance(exit_ctx, _ExitContextCapped):
-                        lane.counters["reconcile_exit_context_capped"] = (
-                            lane.counters.get("reconcile_exit_context_capped", 0) + 1
+                    cached_ctx = exit_ctx
+                    exit_ctx_cache[oid] = cached_ctx
+                if isinstance(cached_ctx, _ExitContextCapped):
+                    cycle_capped += 1
+                    lane.counters["reconcile_exit_context_capped"] = (
+                        lane.counters.get("reconcile_exit_context_capped", 0) + 1
+                    )
+                    page_parked_fills.append(
+                        (
+                            fill,
+                            order,
+                            "candidate_parent_fanout_capped",
+                            {
+                                "max_candidate_lookups": per_order_candidate_cap,
+                                "client_order_id": getattr(order, "client_order_id", None),
+                            },
                         )
-                        LOG.warning(
-                            "Lane %s exit_context candidate-parent fan-out capped at %s lookups "
-                            "for order_id=%s symbol=%s; advancing cursor to prevent livelock",
-                            lane.account,
-                            per_order_candidate_cap,
-                            oid,
-                            getattr(order, "symbol", ""),
+                    )
+                    LOG.warning(
+                        "Lane %s exit_context candidate-parent fan-out capped at %s lookups "
+                        "for order_id=%s execution_id=%s symbol=%s; durably parking fill before "
+                        "advancing cursor",
+                        lane.account,
+                        per_order_candidate_cap,
+                        oid,
+                        fill.get("id"),
+                        getattr(order, "symbol", ""),
+                    )
+                    last_completed_fill = fill
+                    continue
+                if isinstance(cached_ctx, _ExitContextReplacesChainLimited):
+                    cycle_replaces_limited += 1
+                    lane.counters["reconcile_replaces_chain_limited"] = (
+                        lane.counters.get("reconcile_replaces_chain_limited", 0) + 1
+                    )
+                    page_parked_fills.append(
+                        (
+                            fill,
+                            order,
+                            "replaces_chain_limit",
+                            {
+                                "chain_limit": max_replaces_hops,
+                                "hops": cached_ctx.hops,
+                                "cyclic": cached_ctx.cyclic,
+                                "client_order_id": getattr(order, "client_order_id", None),
+                            },
                         )
-                        context = None
-                        exit_ctx_cache[oid] = None
-                    else:
-                        context = exit_ctx
-                        exit_ctx_cache[oid] = context
+                    )
+                    LOG.warning(
+                        "Lane %s exit_context replaces-chain bounded (hops=%d, cyclic=%s, "
+                        "limit=%s) for order_id=%s execution_id=%s symbol=%s; durably parking fill "
+                        "before advancing cursor",
+                        lane.account,
+                        cached_ctx.hops,
+                        cached_ctx.cyclic,
+                        max_replaces_hops,
+                        oid,
+                        fill.get("id"),
+                        getattr(order, "symbol", ""),
+                    )
+                    last_completed_fill = fill
+                    continue
+                context = cached_ctx
                 if context is None:
                     last_completed_fill = fill
                     continue
@@ -1590,17 +1979,45 @@ def reconcile_fills(
         pages_processed += 1
         now_iso = datetime.now(UTC).isoformat()
         with open_bounded_duckdb(lane.duckdb_path) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO paper_activity_cursor "
-                "(account, page_token, updated_at_utc, last_tx_utc, last_reconcile_ok_utc) "
-                "VALUES (?, ?, ?, ?, ?)",
-                [lane.account, token, now_iso, last_tx_utc or None, now_iso],
-            )
+            conn.begin()
+            for p_fill, p_order, p_reason, p_details in page_parked_fills:
+                _park_reconcile_fill(
+                    conn,
+                    lane_account=lane.account,
+                    fill=p_fill,
+                    order=p_order,
+                    reason=p_reason,
+                    details=p_details,
+                )
+            unresolved_parked = _count_unresolved_parked_fills(conn, lane.account)
+            if unresolved_parked == 0 and not page_parked_fills:
+                conn.execute(
+                    "INSERT OR REPLACE INTO paper_activity_cursor "
+                    "(account, page_token, updated_at_utc, last_tx_utc, last_reconcile_ok_utc) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [lane.account, token, now_iso, last_tx_utc or None, now_iso],
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO paper_activity_cursor "
+                    "(account, page_token, updated_at_utc, last_tx_utc, last_reconcile_ok_utc) "
+                    "VALUES (?, ?, ?, ?, NULL) "
+                    "ON CONFLICT(account) DO UPDATE SET "
+                    "page_token = EXCLUDED.page_token, "
+                    "updated_at_utc = EXCLUDED.updated_at_utc, "
+                    "last_tx_utc = EXCLUDED.last_tx_utc",
+                    [lane.account, token, now_iso, last_tx_utc or None],
+                )
+            conn.commit()
         if stopped_early:
             backlog_remaining = True
             break
         if len(activities) < 100:
             break
+    with open_bounded_duckdb(lane.duckdb_path) as conn:
+        unresolved_parked = _count_unresolved_parked_fills(conn, lane.account)
+    lane.counters["reconcile_parked_fills_count"] = unresolved_parked
+    has_parked_fault = unresolved_parked > 0 or cycle_capped > 0 or cycle_replaces_limited > 0
     if zero_progress_deferral:
         lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
         lane.counters["reconcile_over_budget_deferrals"] = (
@@ -1618,7 +2035,30 @@ def reconcile_fills(
                 "reconcile_clean": False,
                 "backlog_remaining": True,
                 "zero_progress_deferral": True,
+                "reconcile_parked_fills_count": unresolved_parked,
+                "reconcile_exit_context_capped": cycle_capped,
+                "reconcile_replaces_chain_limited": cycle_replaces_limited,
+                "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "error": deferral_reason,
+            },
+        )
+    elif has_parked_fault:
+        lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
+        parked_err = (
+            f"unresolved_parked_fills={unresolved_parked} "
+            f"(capped={cycle_capped}, replaces_limited={cycle_replaces_limited})"
+        )
+        _set_last_reconcile_outcome(
+            lane,
+            {
+                "reconcile_clean": False,
+                "backlog_remaining": backlog_remaining,
+                "zero_progress_deferral": False,
+                "reconcile_parked_fills_count": unresolved_parked,
+                "reconcile_exit_context_capped": cycle_capped,
+                "reconcile_replaces_chain_limited": cycle_replaces_limited,
+                "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
+                "error": parked_err,
             },
         )
     elif backlog_remaining:
@@ -1628,6 +2068,10 @@ def reconcile_fills(
                 "reconcile_clean": False,
                 "backlog_remaining": True,
                 "zero_progress_deferral": False,
+                "reconcile_parked_fills_count": unresolved_parked,
+                "reconcile_exit_context_capped": cycle_capped,
+                "reconcile_replaces_chain_limited": cycle_replaces_limited,
+                "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "error": None,
             },
         )
@@ -1638,6 +2082,10 @@ def reconcile_fills(
                 "reconcile_clean": True,
                 "backlog_remaining": False,
                 "zero_progress_deferral": False,
+                "reconcile_parked_fills_count": 0,
+                "reconcile_exit_context_capped": 0,
+                "reconcile_replaces_chain_limited": 0,
+                "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "error": None,
             },
         )
@@ -1779,7 +2227,12 @@ def _try_refresh_accounts_from_execution_manifests(
 
     now_et = now.astimezone(NY)
     shared_data = data_client
-    for acct, lane in farm.lanes.items():
+    lane_items = list(farm.lanes.items())
+    if publish and len(lane_items) > 1:
+        rot_idx = _consume_reconcile_rotation_index(farm.manifest_dir, len(lane_items))
+        lane_items = lane_items[rot_idx:] + lane_items[:rot_idx]
+    total_lanes = len(lane_items)
+    for lane_pos, (acct, lane) in enumerate(lane_items):
         equity, last_equity, synced_dt = lane_snaps[acct]
         lane.start_equity = equity
         lane.broker_last_equity = last_equity
@@ -1790,37 +2243,49 @@ def _try_refresh_accounts_from_execution_manifests(
             with open_bounded_duckdb(lane.duckdb_path) as conn:
                 ensure_tca_table(conn)
                 ensure_wire_table(conn)
+                ensure_parked_fills_table(conn)
             if shared_data is None:
                 shared_data = ExtremeMoverScanner.from_env(lane.account).data_client
+            lane_deadline = _lane_reconcile_deadline(
+                reconcile_deadline,
+                remaining_lanes=total_lanes - lane_pos,
+            )
             lane_reconcile_clean: bool | None = True
             lane_reconcile_err: str | None = None
+            lane_parked_count: int | None = None
             _clear_last_reconcile_outcome(lane)
             prior_observer_failures = _snapshot_observer_failures(lane.trading_client, shared_data)
             try:
-                with _clamp_observer_deadlines(
-                    reconcile_deadline, lane.trading_client, shared_data
-                ):
-                    if reconcile_deadline is not None:
-                        reconcile_fills(
-                            lane, shared_data, max_pages=2, deadline_mono=reconcile_deadline
-                        )
+                with _clamp_observer_deadlines(lane_deadline, lane.trading_client, shared_data):
+                    if lane_deadline is not None:
+                        reconcile_fills(lane, shared_data, max_pages=2, deadline_mono=lane_deadline)
                     else:
                         reconcile_fills(lane, shared_data)
                 reconcile_outcome = last_reconcile_outcome(lane)
                 if reconcile_outcome is not None:
+                    if "reconcile_parked_fills_count" in reconcile_outcome:
+                        lane_parked_count = int(
+                            reconcile_outcome.get("reconcile_parked_fills_count") or 0
+                        )
+                    parked_n = lane_parked_count or 0
+                    capped_n = int(reconcile_outcome.get("reconcile_exit_context_capped") or 0)
+                    replaces_n = int(reconcile_outcome.get("reconcile_replaces_chain_limited") or 0)
                     if reconcile_outcome.get("zero_progress_deferral"):
                         lane_reconcile_clean = False
                         lane_reconcile_err = str(
                             reconcile_outcome.get("error") or "reconcile_over_budget_deferral"
                         )[:240]
+                    elif parked_n > 0 or capped_n > 0 or replaces_n > 0:
+                        lane_reconcile_clean = False
+                        lane_reconcile_err = str(
+                            reconcile_outcome.get("error") or f"unresolved_parked_fills={parked_n}"
+                        )[:240]
                     elif reconcile_outcome.get("backlog_remaining"):
                         lane_reconcile_clean = None
                 if not _was_last_reconcile_deferred(lane) and (
-                    reconcile_deadline is None or time.monotonic() < reconcile_deadline
+                    lane_deadline is None or time.monotonic() < lane_deadline
                 ):
-                    with _clamp_observer_deadlines(
-                        reconcile_deadline, lane.trading_client, shared_data
-                    ):
+                    with _clamp_observer_deadlines(lane_deadline, lane.trading_client, shared_data):
                         refresh_markouts(lane, shared_data)
             except (APIError, ObserverRequestException, ValueError) as exc:
                 if not _is_deferrable_reconcile_error(exc):
@@ -1847,6 +2312,7 @@ def _try_refresh_accounts_from_execution_manifests(
                 observation=True,
                 reconcile_clean=lane_reconcile_clean,
                 last_reconcile_error=lane_reconcile_err,
+                reconcile_parked_fills_count=lane_parked_count,
             )
             export_ui_snapshot(lane)
     farm.symbol_lock.reconcile(owners)
@@ -1939,7 +2405,12 @@ def refresh_accounts(
 
     shared_data = data_client
     now_et = now.astimezone(NY)
-    for lane, (account, positions, _orders) in zip(lanes_list, snapshots, strict=True):
+    lane_snap_pairs = list(zip(lanes_list, snapshots, strict=True))
+    if publish and len(lane_snap_pairs) > 1:
+        rot_idx = _consume_reconcile_rotation_index(farm.manifest_dir, len(lane_snap_pairs))
+        lane_snap_pairs = lane_snap_pairs[rot_idx:] + lane_snap_pairs[:rot_idx]
+    total_lanes = len(lane_snap_pairs)
+    for lane_pos, (lane, (account, positions, _orders)) in enumerate(lane_snap_pairs):
         inventory[lane.account] = {p.symbol: p for p in positions}
         lane.margin_snapshot = conviction.extract_broker_margin_snapshot(account)
         equity = _positive_decimal(account.equity)
@@ -1954,6 +2425,7 @@ def refresh_accounts(
             with open_bounded_duckdb(lane.duckdb_path) as conn:
                 ensure_tca_table(conn)
                 ensure_wire_table(conn)
+                ensure_parked_fills_table(conn)
                 lane._record_daily_fuse(conn, now_et, equity, yesterday, str(account.id))
         else:
             lane._refresh_readonly_daily_fuse(now_et, equity, yesterday)
@@ -1965,26 +2437,41 @@ def refresh_accounts(
         if publish:
             if shared_data is None:
                 shared_data = ExtremeMoverScanner.from_env(lane.account).data_client
+            lane_deadline = _lane_reconcile_deadline(
+                reconcile_deadline,
+                remaining_lanes=total_lanes - lane_pos,
+            )
             lane_reconcile_clean: bool | None = True
             lane_reconcile_err: str | None = None
+            lane_parked_count: int | None = None
             _clear_last_reconcile_outcome(lane)
             prior_observer_failures = _snapshot_observer_failures(lane.trading_client, shared_data)
             try:
-                with _clamp_observer_deadlines(
-                    reconcile_deadline, lane.trading_client, shared_data
-                ):
-                    if reconcile_deadline is not None:
+                with _clamp_observer_deadlines(lane_deadline, lane.trading_client, shared_data):
+                    if lane_deadline is not None:
                         new_fills = reconcile_fills(
-                            lane, shared_data, max_pages=2, deadline_mono=reconcile_deadline
+                            lane, shared_data, max_pages=2, deadline_mono=lane_deadline
                         )
                     else:
                         new_fills = reconcile_fills(lane, shared_data)
                 reconcile_outcome = last_reconcile_outcome(lane)
                 if reconcile_outcome is not None:
+                    if "reconcile_parked_fills_count" in reconcile_outcome:
+                        lane_parked_count = int(
+                            reconcile_outcome.get("reconcile_parked_fills_count") or 0
+                        )
+                    parked_n = lane_parked_count or 0
+                    capped_n = int(reconcile_outcome.get("reconcile_exit_context_capped") or 0)
+                    replaces_n = int(reconcile_outcome.get("reconcile_replaces_chain_limited") or 0)
                     if reconcile_outcome.get("zero_progress_deferral"):
                         lane_reconcile_clean = False
                         lane_reconcile_err = str(
                             reconcile_outcome.get("error") or "reconcile_over_budget_deferral"
+                        )[:240]
+                    elif parked_n > 0 or capped_n > 0 or replaces_n > 0:
+                        lane_reconcile_clean = False
+                        lane_reconcile_err = str(
+                            reconcile_outcome.get("error") or f"unresolved_parked_fills={parked_n}"
                         )[:240]
                     elif reconcile_outcome.get("backlog_remaining"):
                         lane_reconcile_clean = None
@@ -1993,11 +2480,9 @@ def refresh_accounts(
 
                     refresh_paper_tca_calibration_manifest(lane.manifest_dir)
                 if not _was_last_reconcile_deferred(lane) and (
-                    reconcile_deadline is None or time.monotonic() < reconcile_deadline
+                    lane_deadline is None or time.monotonic() < lane_deadline
                 ):
-                    with _clamp_observer_deadlines(
-                        reconcile_deadline, lane.trading_client, shared_data
-                    ):
+                    with _clamp_observer_deadlines(lane_deadline, lane.trading_client, shared_data):
                         refresh_markouts(lane, shared_data)
             except (APIError, ObserverRequestException, ValueError) as exc:
                 if not _is_deferrable_reconcile_error(exc):
@@ -2026,6 +2511,7 @@ def refresh_accounts(
                 observation=True,
                 reconcile_clean=lane_reconcile_clean,
                 last_reconcile_error=lane_reconcile_err,
+                reconcile_parked_fills_count=lane_parked_count,
             )
             export_ui_snapshot(lane)
     farm.symbol_lock.reconcile(owners)

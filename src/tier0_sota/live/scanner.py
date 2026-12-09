@@ -654,6 +654,7 @@ class ObserverCycle:
         self.status: dict[str, str] = {}
         self.visible: dict[str, str] = {}
         self.failure: RequestException | None = None
+        self.request_timeout_cap: float | None = None
 
     def remaining(self) -> float:
         if self.failure is not None:
@@ -738,11 +739,17 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
         if request.method != "GET":
             raise PermissionError("Observer transport accepts only read-only GET requests")
         remaining = self.cycle.remaining()
+        req_cap = getattr(self.cycle, "request_timeout_cap", None)
+        eff_remaining = (
+            min(remaining, float(req_cap))
+            if isinstance(req_cap, (int, float)) and not isinstance(req_cap, bool) and req_cap > 0
+            else remaining
+        )
         # Allocate both phases from one absolute budget. Explicit shorter caller
         # timeouts must also survive the mount.
         connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
-        connect = min(2.0, remaining / 3, connect if connect is not None else remaining)
-        read = min(5.0, remaining - connect, read if read is not None else remaining)
+        connect = min(2.0, eff_remaining / 3, connect if connect is not None else eff_remaining)
+        read = min(5.0, eff_remaining - connect, read if read is not None else eff_remaining)
         try:
             response = super().send(request, stream, (connect, read), verify, cert, proxies)
             if not stream:

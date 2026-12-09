@@ -1981,16 +1981,22 @@ def test_sentinel_r1_p1_1_reconcile_attributes_deep_replaces_chain_ge_16_hops(
     _seed_reconcile_decisions_db(lane.duckdb_path, decisions)
     quote_data = _CausalQuoteData("NVDA", now)
 
-    # Direct exit_context preserves the default 16-lookup cap and returns None.
+    # Direct exit_context preserves the default 16-lookup cap when replaces limit is lifted.
     assert (
-        runner.exit_context(lane, orders_by_id[f"ord-exit-{hops:02d}"], decisions, data=quote_data)
+        runner.exit_context(
+            lane,
+            orders_by_id[f"ord-exit-{hops:02d}"],
+            decisions,
+            data=quote_data,
+            max_replaces_hops=None,
+        )
         is None
     )
     assert broker.order_id_calls == runner._DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS
 
     # reconcile_fills passes max_lookups=None (lane budget=32 sole bound): 1+18+2=21 lookups -> OK.
     broker.order_id_calls = 0
-    assert runner.reconcile_fills(lane, data=quote_data) == 1
+    assert runner.reconcile_fills(lane, data=quote_data, max_replaces_hops=None) == 1
     con = duckdb.connect(str(lane.duckdb_path))
     try:
         tca_rows = con.execute("SELECT COUNT(*) FROM paper_tca_fills").fetchone()
@@ -2257,6 +2263,12 @@ def test_sentinel_r1_p1_1_zero_progress_over_budget_defers_loudly_and_recovers(
     farm.symbol_lock = lane.symbol_lock
 
     quote_data = _CausalQuoteData("NVDA", now)
+    orig_reconcile = runner.reconcile_fills
+    monkeypatch.setattr(
+        runner,
+        "reconcile_fills",
+        lambda *a, **kw: orig_reconcile(*a, max_replaces_hops=None, **kw),
+    )
     monkeypatch.setattr(runner, "refresh_markouts", lambda *_a, **_k: 0)
     monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
 
@@ -3133,13 +3145,13 @@ def test_item665_bug4_markouts_clamped_isolated_on_timeout_and_fail_closed_on_au
     assert cycle.status["account_refresh"] == "ok"
     assert cycle.failure is None
     assert len(observed_reconcile_deadlines) == 3
+    rec_dl_by_acct = {acct: rec_dl for acct, _seen, rec_dl in observed_reconcile_deadlines}
     for _acct, seen_cycle_dl, rec_dl in observed_reconcile_deadlines:
         assert seen_cycle_dl <= rec_dl + 1e-6
         assert seen_cycle_dl < captured_outer_deadline[0]
     assert [acct for acct, _ in observed_markout_deadlines] == list(paper_farm.ALPACA_LANE_PROFILES)
-    rec_dl_ref = captured_reconcile_deadline[0]
-    for _acct, seen_markout_dl in observed_markout_deadlines:
-        assert seen_markout_dl <= rec_dl_ref + 1e-6
+    for acct, seen_markout_dl in observed_markout_deadlines:
+        assert seen_markout_dl <= rec_dl_by_acct[acct] + 1e-6
         assert seen_markout_dl < captured_outer_deadline[0]
 
     # Part 2: Auth failure (401/403) inside refresh_markouts MUST fail closed AND restore deadline.
@@ -3563,26 +3575,33 @@ def test_item665_bug5_per_order_cap_prevents_hol_livelock_and_preserves_syntheti
     finally:
         con.close()
 
-    # Default mode: fill-1 caps at 6 candidate lookups & advances; fill-2 (synthetic) & fill-3
-    # (8-hop replaces) both attribute in the same cycle!
+    # Default mode: fill-1 caps before redundant 6th lookup, durably parks into paper_parked_fills
+    # & advances; fill-2 (synthetic) & fill-3 (8-hop replaces) both attribute in the same cycle!
     assert runner.reconcile_fills(lane, data=_MultiSymbolQuoteData()) == 2
     nvda_decoys_queried = [c for c in broker.client_ids_queried if c.startswith("cid-nvda-decoy-")]
-    assert len(nvda_decoys_queried) == runner._DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS_PER_ORDER
-    assert nvda_decoys_queried == [f"cid-nvda-decoy-{i:02d}" for i in range(11, 5, -1)]
+    assert len(nvda_decoys_queried) == runner._DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS_PER_ORDER - 1
+    assert nvda_decoys_queried == [f"cid-nvda-decoy-{i:02d}" for i in range(11, 6, -1)]
     assert lane.counters["reconcile_exit_context_capped"] == 1
-    assert lane.counters.get("reconcile_faults", 0) == 0
+    assert lane.counters["reconcile_parked_fills_count"] == 1
+    assert lane.counters.get("reconcile_faults", 0) == 1
     outcome = runner.last_reconcile_outcome(lane)
-    assert outcome is not None and outcome["reconcile_clean"] is True
+    assert outcome is not None and outcome["reconcile_clean"] is False
+    assert outcome["reconcile_parked_fills_count"] == 1
     con = duckdb.connect(str(lane.duckdb_path))
     try:
-        tca_rows = con.execute("SELECT COUNT(*) FROM paper_tca_fills").fetchone()
+        tca_rows = con.execute("SELECT COUNT(*) FROM paper_tca_fills").fetchall()
         cur_row = con.execute(
             "SELECT page_token FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
-        ).fetchone()
+        ).fetchall()
+        parked_rows = con.execute(
+            "SELECT execution_id, reason FROM paper_parked_fills "
+            "WHERE lane='ALPACA_PA1' AND resolved_at_utc IS NULL"
+        ).fetchall()
     finally:
         con.close()
-    assert tca_rows is not None and tca_rows[0] == 2
-    assert cur_row is not None and cur_row[0] == exec_3
+    assert tca_rows and tca_rows[0][0] == 2
+    assert cur_row and cur_row[0][0] == exec_3
+    assert parked_rows == [(exec_1, "candidate_parent_fanout_capped")]
 
 
 def test_item665_bug5_cycle_budget_and_deadline_still_defer_fail_closed_in_default_mode(
@@ -3712,18 +3731,1077 @@ def test_item665_bug5_cycle_budget_and_deadline_still_defer_fail_closed_in_defau
     finally:
         con.close()
 
-    # Retrying Part B with ample deadline hits per-order cap=6 and advances cursor cleanly.
+    # Retrying Part B with ample deadline hits per-order cap pre-check, durably parks, & advances.
     broker_dl.client_id_calls = 0
     assert runner.reconcile_fills(lane_dl, data=None, deadline_mono=300.0) == 0
-    assert broker_dl.client_id_calls == runner._DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS_PER_ORDER
+    assert broker_dl.client_id_calls == runner._DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS_PER_ORDER - 1
     assert lane_dl.counters["reconcile_exit_context_capped"] == 1
+    assert lane_dl.counters["reconcile_parked_fills_count"] == 1
     out_recovered = runner.last_reconcile_outcome(lane_dl)
-    assert out_recovered is not None and out_recovered["reconcile_clean"] is True
+    assert out_recovered is not None and out_recovered["reconcile_clean"] is False
+    assert out_recovered["reconcile_parked_fills_count"] == 1
     con = duckdb.connect(str(lane_dl.duckdb_path))
     try:
         cur_row = con.execute(
             "SELECT page_token FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
-        ).fetchone()
+        ).fetchall()
+        parked_rows = con.execute(
+            "SELECT execution_id, reason FROM paper_parked_fills WHERE lane='ALPACA_PA1'"
+        ).fetchall()
     finally:
         con.close()
-    assert cur_row is not None and cur_row[0] == exec_id
+    assert cur_row and cur_row[0][0] == exec_id
+    assert parked_rows == [(exec_id, "candidate_parent_fanout_capped")]
+
+
+def test_item665_bug6_durable_parked_fills_fail_closed_and_clean_recovery(
+    tmp_path: Path,
+) -> None:
+    """Item 665 Bug #6 (1): capped fill parks idempotently, fails closed, recovers when resolved."""
+    _seed_healthy_paper_farm(tmp_path)
+    now = datetime(2026, 12, 8, 16, 0, 0, tzinfo=UTC)
+    exec_id = "20261208160000::exec-park-1"
+
+    # Seed 10 same-symbol decoys on PA1 so orphan exit hits per-order fan-out cap.
+    db_path = tmp_path / "paper_lane_pa1.duckdb"
+    con = duckdb.connect(str(db_path))
+    try:
+        for i in range(10):
+            con.execute(
+                "INSERT INTO paper_entry_decisions VALUES "
+                "(?, 'NVDA', 'LONG', 120.0, 120.0, 'RTH', 'TREND_ALIGNED_LONG', 0.0, 119.0, ?)",
+                [f"cid-park-decoy-{i:02d}", now - timedelta(minutes=20 - i)],
+            )
+    finally:
+        con.close()
+
+    class _ParkBroker:
+        def __init__(self) -> None:
+            self.served = False
+
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if self.served or params.get("page_token") == exec_id:
+                return []
+            self.served = True
+            return [
+                {
+                    "id": exec_id,
+                    "order_id": "ord-orphan-park",
+                    "symbol": "NVDA",
+                    "side": "sell",
+                    "qty": "2",
+                    "cum_qty": "2",
+                    "price": "121.25",
+                    "transaction_time": now.isoformat(),
+                }
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            if oid == "ord-orphan-park":
+                return SimpleNamespace(
+                    id=oid,
+                    client_order_id="manual-orphan-park",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="sell"),
+                    replaces=None,
+                    stop_price=Decimal("121.00"),
+                    submitted_at=now - timedelta(seconds=5),
+                    filled_at=now,
+                )
+            raise _make_http_error(404)
+
+        def get_order_by_client_id(self, _cid: str) -> Any:
+            raise _make_http_error(404)
+
+    broker = _ParkBroker()
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    assert runner.reconcile_fills(lane, data=None) == 0
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None
+    assert outcome["reconcile_clean"] is False
+    assert outcome["reconcile_parked_fills_count"] == 1
+    assert lane.counters["reconcile_parked_fills_count"] == 1
+    assert lane.counters["reconcile_faults"] >= 1
+
+    # Verify durable row in paper_parked_fills and PK idempotency on duplicate park insert.
+    con = duckdb.connect(str(db_path))
+    try:
+        runner._park_reconcile_fill(
+            con,
+            lane_account="ALPACA_PA1",
+            fill={
+                "id": exec_id,
+                "order_id": "ord-orphan-park",
+                "symbol": "NVDA",
+                "side": "sell",
+                "qty": "2",
+                "price": "121.25",
+                "transaction_time": now.isoformat(),
+            },
+            order=None,
+            reason="candidate_parent_fanout_capped",
+            details={"duplicate_probe": True},
+        )
+        rows = con.execute(
+            "SELECT lane, execution_id, order_id, symbol, reason, resolved_at_utc "
+            "FROM paper_parked_fills WHERE lane='ALPACA_PA1'"
+        ).fetchall()
+    finally:
+        con.close()
+    assert rows == [
+        ("ALPACA_PA1", exec_id, "ord-orphan-park", "NVDA", "candidate_parent_fanout_capped", None)
+    ]
+
+    # write_status MUST fail closed even if caller passes reconcile_clean=True while parked > 0.
+    status_fail = lane.write_status(
+        equity=100000.0,
+        session="RTH",
+        open_positions_count=0,
+        observation=True,
+        reconcile_clean=True,
+        reconcile_parked_fills_count=1,
+    )
+    assert status_fail["reconcile_status"] == "FAILING"
+    assert status_fail["reconcile_faults"] >= 1
+    assert status_fail["reconcile_parked_fills_count"] == 1
+
+    agg = performance.PaperPerformanceAggregator(tmp_path)
+    manifest_fail = agg.aggregate(accounts=tuple(paper_farm.ALPACA_LANE_PROFILES))
+    assert manifest_fail["paper_live_deployed"] is False
+    assert manifest_fail["per_lane"]["ALPACA_PA1"]["reconcile_parked_fills_count"] == 1
+    assert manifest_fail["summary"]["reconcile_parked_fills_total"] == 1
+    assert any(
+        "ALPACA_PA1:reconcile_parked_fills=1" in b
+        for b in manifest_fail["paper_live_deployed_blockers"]
+    )
+    _, prom_text = performance.export_prometheus_metrics(manifest_fail)
+    assert "tier0_paper_farm_reconcile_parked_fills" in prom_text
+    assert "tier0_paper_farm_reconcile_parked_fills_total" in prom_text
+
+    # Passing control: once resolved_at_utc is stamped, reconcile + aggregator recover to OK / 0.
+    con = duckdb.connect(str(db_path))
+    try:
+        con.execute(
+            "UPDATE paper_parked_fills SET resolved_at_utc=? WHERE lane='ALPACA_PA1'",
+            [datetime.now(UTC).isoformat()],
+        )
+    finally:
+        con.close()
+
+    assert runner.reconcile_fills(lane, data=None) == 0
+    outcome_ok = runner.last_reconcile_outcome(lane)
+    assert outcome_ok is not None
+    assert outcome_ok["reconcile_clean"] is True
+    assert outcome_ok["reconcile_parked_fills_count"] == 0
+    status_ok = lane.write_status(
+        equity=100000.0,
+        session="RTH",
+        open_positions_count=0,
+        observation=True,
+        reconcile_clean=True,
+        reconcile_parked_fills_count=0,
+    )
+    assert status_ok["reconcile_status"] == "OK"
+    assert status_ok["reconcile_faults"] == 0
+    assert status_ok["reconcile_parked_fills_count"] == 0
+    manifest_ok = agg.aggregate(accounts=tuple(paper_farm.ALPACA_LANE_PROFILES))
+    assert manifest_ok["per_lane"]["ALPACA_PA1"]["reconcile_parked_fills_count"] == 0
+    assert manifest_ok["per_lane"]["ALPACA_PA1"]["reconcile_faults"] == 0
+    assert manifest_ok["summary"]["reconcile_parked_fills_total"] == 0
+    assert manifest_ok["paper_live_deployed"] is True
+
+
+def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Item 665 Bug #6 (2): PA1 timeout/budget exhaustion leaves PA2 & PA3 advancing cursors."""
+    now = datetime(2026, 12, 8, 16, 10, 0, tzinfo=UTC)
+
+    # Verify fair per-lane deadline slicing arithmetic directly.
+    dl_3 = runner._lane_reconcile_deadline(103.0, remaining_lanes=3, now_mono=100.0)
+    dl_2 = runner._lane_reconcile_deadline(103.0, remaining_lanes=2, now_mono=101.0)
+    dl_1 = runner._lane_reconcile_deadline(103.0, remaining_lanes=1, now_mono=102.0)
+    assert dl_3 == pytest.approx(101.0)
+    assert dl_2 == pytest.approx(102.0)
+    assert dl_1 == pytest.approx(103.0)
+
+    cycle = ObserverCycle(now, time.monotonic(), [])
+    brokers: dict[str, Any] = {}
+    for idx, acct in enumerate(paper_farm.ALPACA_LANE_PROFILES, start=1):
+        client = TradingClient("synthetic-key", "synthetic-secret", paper=True)
+        cycle.mount(client)
+        stub = _make_acct_stub(f"acct-bug6-rot-{idx}")
+        monkeypatch.setattr(client, "get_account", lambda _s=stub: _s)
+        monkeypatch.setattr(client, "get_all_positions", lambda: [])
+        monkeypatch.setattr(client, "get_orders", lambda *_a, **_k: [])
+        brokers[acct] = client
+
+    shared_data = SimpleNamespace(_session=requests.Session())
+    cycle.mount(shared_data)
+    farm = paper_farm.PaperFarmCoordinator(manifest_dir=tmp_path, alpaca_clients=brokers)
+
+    cycle_orders: list[list[str]] = []
+    seen_req_caps: list[float | None] = []
+    current_order: list[str] = []
+
+    def _mock_reconcile(
+        lane: paper_farm.AlpacaPaperLane,
+        _data: Any,
+        *,
+        max_pages: int | None = None,
+        deadline_mono: float | None = None,
+    ) -> int:
+        assert max_pages == 2
+        assert deadline_mono is not None
+        current_order.append(lane.account)
+        seen_req_caps.append(cycle.request_timeout_cap)
+        # In cycle 1, PA1 times out and exhausts its own slice; PA2 & PA3 must still advance!
+        if len(cycle_orders) == 0 and lane.account == "ALPACA_PA1":
+            timeout_exc = requests.exceptions.Timeout("PA1 slice timeout")
+            cycle.failure = timeout_exc
+            raise timeout_exc
+        token = f"20261208161000::tok-{lane.account}-c{len(cycle_orders)}"
+        con = duckdb.connect(str(lane.duckdb_path))
+        try:
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS paper_activity_cursor "
+                "(account VARCHAR PRIMARY KEY, page_token VARCHAR NOT NULL, "
+                "updated_at_utc VARCHAR, last_reconcile_ok_utc VARCHAR)"
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO paper_activity_cursor VALUES (?, ?, ?, ?)",
+                [lane.account, token, now.isoformat(), now.isoformat()],
+            )
+        finally:
+            con.close()
+        runner._set_last_reconcile_outcome(
+            lane,
+            {
+                "reconcile_clean": True,
+                "backlog_remaining": False,
+                "zero_progress_deferral": False,
+                "reconcile_parked_fills_count": 0,
+                "error": None,
+            },
+        )
+        return 0
+
+    monkeypatch.setattr(runner, "reconcile_fills", _mock_reconcile)
+    monkeypatch.setattr(runner, "refresh_markouts", lambda *_a, **_k: 0)
+    monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
+
+    for _cycle_idx in range(3):
+        current_order = []
+        cycle_run = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_run.mount(client)
+        cycle_run.mount(shared_data)
+        cycle = cycle_run
+        cycle_run.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert cycle_run.status["account_refresh"] == "ok"
+        assert cycle_run.failure is None
+        assert cycle_run.request_timeout_cap is None
+        cycle_orders.append(list(current_order))
+
+        # Immediately after cycle 1 (where PA1 timed out), PA2 & PA3 cursors MUST have advanced.
+        if len(cycle_orders) == 1:
+            for acct in ("ALPACA_PA2", "ALPACA_PA3"):
+                con = duckdb.connect(str(farm.lanes[acct].duckdb_path), read_only=True)
+                try:
+                    rows = con.execute(
+                        "SELECT page_token FROM paper_activity_cursor WHERE account=?", [acct]
+                    ).fetchall()
+                finally:
+                    con.close()
+                assert rows == [(f"20261208161000::tok-{acct}-c0",)]
+
+    assert cycle_orders == [
+        ["ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3"],
+        ["ALPACA_PA2", "ALPACA_PA3", "ALPACA_PA1"],
+        ["ALPACA_PA3", "ALPACA_PA1", "ALPACA_PA2"],
+    ]
+    assert all(isinstance(cap, float) and 0.02 <= cap <= 2.0 for cap in seen_req_caps)
+
+
+def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(
+    tmp_path: Path,
+) -> None:
+    """Item 665 Bug #6 (3): rejected decisions skipped from fan-out; filled owner resolves."""
+    now = datetime(2026, 12, 8, 16, 20, 0, tzinfo=UTC)
+    exec_id = "20261208162000::exec-reject-filter"
+
+    exit_order = SimpleNamespace(
+        id="ord-exit-legit",
+        client_order_id="stop-leg-legit",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        replaces=None,
+        stop_price=Decimal("121.00"),
+        submitted_at=now - timedelta(seconds=5),
+        filled_at=now,
+    )
+    parent_order = SimpleNamespace(
+        id="ord-parent-legit",
+        client_order_id="cid-filled-owner",
+        symbol="NVDA",
+        side=SimpleNamespace(value="buy"),
+        legs=[SimpleNamespace(id="ord-exit-legit")],
+    )
+
+    class _RejectFilterBroker:
+        def __init__(self) -> None:
+            self.queried_cids: list[str] = []
+
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token") == exec_id:
+                return []
+            return [
+                {
+                    "id": exec_id,
+                    "order_id": "ord-exit-legit",
+                    "symbol": "NVDA",
+                    "side": "sell",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "121.00",
+                    "transaction_time": now.isoformat(),
+                }
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            if oid == "ord-exit-legit":
+                return exit_order
+            if oid == "ord-parent-legit":
+                return parent_order
+            raise _make_http_error(404)
+
+        def get_order_by_client_id(self, cid: str) -> SimpleNamespace:
+            self.queried_cids.append(cid)
+            if cid == "cid-filled-owner":
+                return SimpleNamespace(
+                    id="ord-parent-legit",
+                    client_order_id="cid-filled-owner",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="buy"),
+                    legs=None,
+                )
+            raise _make_http_error(404)
+
+    broker = _RejectFilterBroker()
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    con = duckdb.connect(str(lane.duckdb_path))
+    try:
+        con.execute(
+            "CREATE TABLE paper_entry_decisions ("
+            "client_order_id VARCHAR PRIMARY KEY, symbol VARCHAR, side VARCHAR, "
+            "decision_price DECIMAL(18,6), arrival_price DECIMAL(18,6), session VARCHAR, "
+            "origin VARCHAR, annual_rate DECIMAL(18,10), prior_close DECIMAL(18,6), "
+            "decided_at TIMESTAMPTZ, close_cause VARCHAR, status VARCHAR)"
+        )
+        # Genuine older filled owner.
+        con.execute(
+            "INSERT INTO paper_entry_decisions VALUES "
+            "('cid-filled-owner', 'NVDA', 'LONG', 120.0, 120.0, 'RTH', "
+            "'TREND_ALIGNED_LONG', 0.0, 119.0, ?, NULL, 'filled')",
+            [now - timedelta(minutes=30)],
+        )
+        # 10 newer rejected entries (both _ENTRY_REJECT_CAUSE_PREFIX and status='rejected').
+        for i in range(5):
+            con.execute(
+                "INSERT INTO paper_entry_decisions VALUES "
+                "(?, 'NVDA', 'LONG', 120.5, 120.5, 'RTH', "
+                "'TREND_ALIGNED_LONG', 0.0, 119.0, ?, ?, NULL)",
+                [
+                    f"cid-rej-cause-{i:02d}",
+                    now - timedelta(minutes=10 - i),
+                    f"{paper_farm._ENTRY_REJECT_CAUSE_PREFIX}403",
+                ],
+            )
+            con.execute(
+                "INSERT INTO paper_entry_decisions VALUES "
+                "(?, 'NVDA', 'LONG', 120.5, 120.5, 'RTH', "
+                "'TREND_ALIGNED_LONG', 0.0, 119.0, ?, NULL, 'rejected')",
+                [f"cid-rej-status-{i:02d}", now - timedelta(minutes=5 - i)],
+            )
+    finally:
+        con.close()
+
+    assert runner.reconcile_fills(lane, data=_CausalQuoteData("NVDA", now)) == 1
+    assert broker.queried_cids == ["cid-filled-owner"]
+    assert lane.counters.get("reconcile_exit_context_capped", 0) == 0
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_clean"] is True
+
+
+def test_item665_bug6_fanout_cap_check_executes_before_redundant_lookups(tmp_path: Path) -> None:
+    """Item 665 Bug #6 (4): cap pre-check blocks doomed 1-remaining lookup, admits exact 6."""
+    now = datetime(2026, 12, 8, 16, 25, 0, tzinfo=UTC)
+    decisions: dict[str, tuple[Any, ...]] = {
+        f"cid-cand-{i:02d}": (
+            "NVDA",
+            "LONG",
+            Decimal("120.00"),
+            Decimal("120.00"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=20 - i),
+        )
+        for i in range(10)
+    }
+    exit_order = SimpleNamespace(
+        id="ord-exit-cap",
+        client_order_id="manual-exit-cap",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        replaces=None,
+        stop_price=Decimal("121.00"),
+        submitted_at=now - timedelta(seconds=5),
+        filled_at=now,
+    )
+
+    class _CapProbeBroker:
+        def __init__(self, match_cid: str | None = None) -> None:
+            self.match_cid = match_cid
+            self.client_id_calls: list[str] = []
+            self.order_id_calls: list[str] = []
+
+        def get_order_by_client_id(self, cid: str) -> SimpleNamespace:
+            self.client_id_calls.append(cid)
+            if cid == self.match_cid:
+                return SimpleNamespace(
+                    id="ord-parent-hit",
+                    client_order_id=cid,
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="buy"),
+                    legs=None,
+                )
+            raise _make_http_error(404)
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            self.order_id_calls.append(oid)
+            if oid == "ord-parent-hit":
+                return SimpleNamespace(
+                    id=oid,
+                    client_order_id=self.match_cid,
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="buy"),
+                    legs=[SimpleNamespace(id="ord-exit-cap")],
+                )
+            raise _make_http_error(404)
+
+    # Negative fixture 1: max_candidate_lookups=6 with all 404s stops at 5 (never wastes 6th).
+    broker_neg = _CapProbeBroker(match_cid=None)
+    lane_neg = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker_neg,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path / "neg6",
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    res_neg = runner.exit_context(
+        lane_neg,
+        exit_order,
+        decisions,
+        data=_CausalQuoteData("NVDA", now),
+        max_candidate_lookups=6,
+        return_deferred_sentinel=True,
+    )
+    assert isinstance(res_neg, runner._ExitContextCapped)
+    assert len(broker_neg.client_id_calls) == 5
+    assert broker_neg.order_id_calls == []
+
+    # Negative fixture 2: max_candidate_lookups=1 issues 0 doomed lookups before capping.
+    broker_one = _CapProbeBroker(match_cid="cid-cand-09")
+    lane_one = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker_one,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path / "neg1",
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    res_one = runner.exit_context(
+        lane_one,
+        exit_order,
+        decisions,
+        data=_CausalQuoteData("NVDA", now),
+        max_candidate_lookups=1,
+        return_deferred_sentinel=True,
+    )
+    assert isinstance(res_one, runner._ExitContextCapped)
+    assert broker_one.client_id_calls == []
+
+    # Passing control: 4x 404 + 5th candidate hits (4 + 2 = 6 lookups == cap) -> resolves cleanly!
+    broker_ok = _CapProbeBroker(match_cid="cid-cand-05")
+    lane_ok = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker_ok,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path / "pos6",
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    res_ok = runner.exit_context(
+        lane_ok,
+        exit_order,
+        decisions,
+        data=_CausalQuoteData("NVDA", now),
+        max_candidate_lookups=6,
+        return_deferred_sentinel=True,
+    )
+    assert isinstance(res_ok, tuple)
+    assert len(broker_ok.client_id_calls) == 5
+    assert broker_ok.order_id_calls == ["ord-parent-hit"]
+
+
+def test_item665_bug6_harness_stop_client_order_id_local_parse_and_negative_fixtures(
+    tmp_path: Path,
+) -> None:
+    """Item 665 Bug #6 (5): harness stop CID resolves locally without fan-out; malformed ignored."""
+    parent_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    for prefix in ("stop", "regt-stop", "regt-trail", "exit-regt-trim"):
+        assert runner._parse_harness_stop_parent_ref(f"{prefix}-{parent_uuid}-a1b2c3d4") == (
+            "broker_id",
+            parent_uuid,
+        )
+        assert runner._parse_harness_stop_parent_ref(f"{prefix}-adopted-nvda-1-deadbeef") == (
+            "decision_cid",
+            "adopted-nvda-1",
+        )
+    # Malformed / non-harness negative fixtures must return None.
+    for bad_cid in (
+        None,
+        "",
+        "manual-exit-nvda",
+        f"exit-{parent_uuid}",
+        f"stop-{parent_uuid}-short",
+        "stop-not-a-uuid-12345678",
+        f"unknown-{parent_uuid}-12345678",
+    ):
+        assert runner._parse_harness_stop_parent_ref(bad_cid) is None
+
+    now = datetime(2026, 12, 8, 16, 30, 0, tzinfo=UTC)
+    decisions: dict[str, tuple[Any, ...]] = {
+        "cid-harness-owner": (
+            "NVDA",
+            "LONG",
+            Decimal("120.00"),
+            Decimal("120.00"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=40),
+        ),
+        "adopted-nvda-1": (
+            "NVDA",
+            "LONG",
+            Decimal("120.00"),
+            Decimal("120.00"),
+            "RTH",
+            "ADOPTED_EXTERNAL",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=35),
+        ),
+    }
+    for i in range(12):
+        decisions[f"cid-decoy-{i:02d}"] = (
+            "NVDA",
+            "LONG",
+            Decimal("120.50"),
+            Decimal("120.50"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=15 - i),
+        )
+
+    exec_1 = "20261208163000::exec-hstop-uuid"
+    exec_2 = "20261208163001::exec-hstop-adopted"
+
+    class _HarnessStopBroker:
+        def __init__(self) -> None:
+            self.client_id_calls: list[str] = []
+            self.order_id_calls: list[str] = []
+
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token") == exec_2:
+                return []
+            return [
+                {
+                    "id": exec_1,
+                    "order_id": "ord-hstop-1",
+                    "symbol": "NVDA",
+                    "side": "sell",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "121.00",
+                    "transaction_time": (now - timedelta(seconds=2)).isoformat(),
+                },
+                {
+                    "id": exec_2,
+                    "order_id": "ord-hstop-2",
+                    "symbol": "NVDA",
+                    "side": "sell",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "121.00",
+                    "transaction_time": now.isoformat(),
+                },
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            self.order_id_calls.append(oid)
+            if oid == "ord-hstop-1":
+                return SimpleNamespace(
+                    id=oid,
+                    client_order_id=f"stop-{parent_uuid}-a1b2c3d4",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="sell"),
+                    replaces=None,
+                    stop_price=Decimal("121.00"),
+                    submitted_at=now - timedelta(seconds=5),
+                    filled_at=now,
+                )
+            if oid == "ord-hstop-2":
+                return SimpleNamespace(
+                    id=oid,
+                    client_order_id="regt-stop-adopted-nvda-1-deadbeef",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="sell"),
+                    replaces=None,
+                    stop_price=Decimal("121.00"),
+                    submitted_at=now - timedelta(seconds=4),
+                    filled_at=now,
+                )
+            if oid == parent_uuid:
+                return SimpleNamespace(
+                    id=parent_uuid,
+                    client_order_id="cid-harness-owner",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="buy"),
+                    legs=[],
+                )
+            raise _make_http_error(404)
+
+        def get_order_by_client_id(self, cid: str) -> Any:
+            self.client_id_calls.append(cid)
+            raise _make_http_error(404)
+
+    broker = _HarnessStopBroker()
+    lane = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(lane.duckdb_path, decisions)
+
+    assert runner.reconcile_fills(lane, data=_CausalQuoteData("NVDA", now)) == 2
+    assert broker.client_id_calls == []
+    assert parent_uuid in broker.order_id_calls
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_clean"] is True
+
+    # Negative fixture: wrong-side adopted harness stop MUST NOT match LONG decision.
+    wrong_side_order = SimpleNamespace(
+        id="ord-wrong-side",
+        client_order_id="regt-stop-adopted-nvda-1-deadbeef",
+        symbol="NVDA",
+        side=SimpleNamespace(value="buy"),
+        replaces=None,
+        stop_price=Decimal("121.00"),
+        submitted_at=now,
+        filled_at=now,
+    )
+    assert (
+        runner.exit_context(
+            lane,
+            wrong_side_order,
+            {"adopted-nvda-1": decisions["adopted-nvda-1"]},
+            data=_CausalQuoteData("NVDA", now),
+        )
+        is None
+    )
+
+
+def test_item665_bug6_replaces_chain_limit_and_cycle_detection_park_durably(
+    tmp_path: Path,
+) -> None:
+    """Item 665 Bug #6 (6): >8 replaces hops or cycle parks durably; <=8 hops attributes cleanly."""
+    now = datetime(2026, 12, 8, 16, 35, 0, tzinfo=UTC)
+    decisions = {
+        "cid-owner": (
+            "NVDA",
+            "LONG",
+            Decimal("120.00"),
+            Decimal("120.00"),
+            "RTH",
+            "TREND_ALIGNED_LONG",
+            Decimal("0.0"),
+            Decimal("119.00"),
+            now - timedelta(minutes=30),
+        )
+    }
+
+    # Case A: 10-hop chain (> _DEFERRED_OWNER_CHAIN_LIMIT=8) terminates & parks durably.
+    long_hops = runner._DEFERRED_OWNER_CHAIN_LIMIT + 2
+    long_orders = {
+        f"ord-long-{step:02d}": SimpleNamespace(
+            id=f"ord-long-{step:02d}",
+            client_order_id=f"stop-long-{step:02d}",
+            symbol="NVDA",
+            side=SimpleNamespace(value="sell"),
+            replaces=f"ord-long-{step - 1:02d}" if step > 0 else None,
+            stop_price=Decimal("121.00"),
+            submitted_at=now - timedelta(seconds=5),
+            filled_at=now,
+        )
+        for step in range(long_hops + 1)
+    }
+    exec_long = "20261208163500::exec-replaces-long"
+
+    class _ChainBroker:
+        def __init__(
+            self,
+            orders: dict[str, SimpleNamespace],
+            exec_id: str,
+            top_oid: str,
+            parent_leg_id: str | None = None,
+        ) -> None:
+            self.orders = orders
+            self.exec_id = exec_id
+            self.top_oid = top_oid
+            self.parent_leg_id = parent_leg_id
+            self.order_id_calls = 0
+
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token") == self.exec_id:
+                return []
+            return [
+                {
+                    "id": self.exec_id,
+                    "order_id": self.top_oid,
+                    "symbol": "NVDA",
+                    "side": "sell",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "121.00",
+                    "transaction_time": now.isoformat(),
+                }
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            self.order_id_calls += 1
+            if oid == "ord-parent-chain" and self.parent_leg_id is not None:
+                return SimpleNamespace(
+                    id="ord-parent-chain",
+                    client_order_id="cid-owner",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="buy"),
+                    legs=[SimpleNamespace(id=self.parent_leg_id)],
+                )
+            if oid in self.orders:
+                return self.orders[oid]
+            raise _make_http_error(404)
+
+        def get_order_by_client_id(self, cid: str) -> SimpleNamespace:
+            if cid == "cid-owner" and self.parent_leg_id is not None:
+                return SimpleNamespace(
+                    id="ord-parent-chain",
+                    client_order_id="cid-owner",
+                    symbol="NVDA",
+                    side=SimpleNamespace(value="buy"),
+                    legs=None,
+                )
+            raise _make_http_error(404)
+
+    long_dir = tmp_path / "long_chain"
+    long_dir.mkdir()
+    broker_long = _ChainBroker(long_orders, exec_long, f"ord-long-{long_hops:02d}")
+    lane_long = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker_long,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=long_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(lane_long.duckdb_path, decisions)
+    assert runner.reconcile_fills(lane_long, data=_CausalQuoteData("NVDA", now)) == 0
+    assert broker_long.order_id_calls == 1 + runner._DEFERRED_OWNER_CHAIN_LIMIT
+    assert lane_long.counters["reconcile_replaces_chain_limited"] == 1
+    assert lane_long.counters["reconcile_parked_fills_count"] == 1
+    out_long = runner.last_reconcile_outcome(lane_long)
+    assert out_long is not None and out_long["reconcile_clean"] is False
+    con = duckdb.connect(str(lane_long.duckdb_path), read_only=True)
+    try:
+        parked_long = con.execute(
+            "SELECT execution_id, reason, details_json FROM paper_parked_fills"
+        ).fetchall()
+        cur_long = con.execute(
+            "SELECT page_token FROM paper_activity_cursor WHERE account='ALPACA_PA1'"
+        ).fetchall()
+    finally:
+        con.close()
+    assert len(parked_long) == 1
+    assert parked_long[0][0] == exec_long
+    assert parked_long[0][1] == "replaces_chain_limit"
+    assert json.loads(parked_long[0][2])["cyclic"] is False
+    assert cur_long == [(exec_long,)]
+
+    # Case B: Cyclic chain (A -> B -> A) terminates & parks durably with cyclic=True.
+    cyclic_orders = {
+        "ord-cyc-a": SimpleNamespace(
+            id="ord-cyc-a",
+            client_order_id="stop-cyc-a",
+            symbol="NVDA",
+            side=SimpleNamespace(value="sell"),
+            replaces="ord-cyc-b",
+            stop_price=Decimal("121.00"),
+            submitted_at=now - timedelta(seconds=5),
+            filled_at=now,
+        ),
+        "ord-cyc-b": SimpleNamespace(
+            id="ord-cyc-b",
+            client_order_id="stop-cyc-b",
+            symbol="NVDA",
+            side=SimpleNamespace(value="sell"),
+            replaces="ord-cyc-a",
+            stop_price=Decimal("121.00"),
+            submitted_at=now - timedelta(seconds=5),
+            filled_at=now,
+        ),
+    }
+    exec_cyc = "20261208163501::exec-replaces-cyclic"
+    cyc_dir = tmp_path / "cyclic_chain"
+    cyc_dir.mkdir()
+    broker_cyc = _ChainBroker(cyclic_orders, exec_cyc, "ord-cyc-a")
+    lane_cyc = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker_cyc,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=cyc_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(lane_cyc.duckdb_path, decisions)
+    assert runner.reconcile_fills(lane_cyc, data=_CausalQuoteData("NVDA", now)) == 0
+    assert lane_cyc.counters["reconcile_replaces_chain_limited"] == 1
+    out_cyc = runner.last_reconcile_outcome(lane_cyc)
+    assert out_cyc is not None and out_cyc["reconcile_clean"] is False
+    con = duckdb.connect(str(lane_cyc.duckdb_path), read_only=True)
+    try:
+        parked_cyc = con.execute(
+            "SELECT execution_id, reason, details_json FROM paper_parked_fills"
+        ).fetchall()
+    finally:
+        con.close()
+    assert len(parked_cyc) == 1
+    assert parked_cyc[0][0] == exec_cyc
+    assert parked_cyc[0][1] == "replaces_chain_limit"
+    assert json.loads(parked_cyc[0][2])["cyclic"] is True
+    # Direct non-sentinel exit_context still raises ValueError on cyclic chain.
+    with pytest.raises(ValueError, match="Cyclic paper order replacement chain"):
+        runner.exit_context(
+            lane_cyc,
+            cyclic_orders["ord-cyc-a"],
+            decisions,
+            data=_CausalQuoteData("NVDA", now),
+            return_deferred_sentinel=False,
+        )
+
+    # Passing control: 4-hop chain (<= _DEFERRED_OWNER_CHAIN_LIMIT) attributes cleanly, 0 parked.
+    short_hops = 4
+    short_orders = {
+        f"ord-short-{step:02d}": SimpleNamespace(
+            id=f"ord-short-{step:02d}",
+            client_order_id=f"stop-short-{step:02d}",
+            symbol="NVDA",
+            side=SimpleNamespace(value="sell"),
+            replaces=f"ord-short-{step - 1:02d}" if step > 0 else None,
+            stop_price=Decimal("121.00"),
+            submitted_at=now - timedelta(seconds=5),
+            filled_at=now,
+        )
+        for step in range(short_hops + 1)
+    }
+    exec_short = "20261208163502::exec-replaces-short"
+    short_dir = tmp_path / "short_chain"
+    short_dir.mkdir()
+    broker_short = _ChainBroker(
+        short_orders, exec_short, f"ord-short-{short_hops:02d}", parent_leg_id="ord-short-00"
+    )
+    lane_short = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker_short,
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=short_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(lane_short.duckdb_path, decisions)
+    assert runner.reconcile_fills(lane_short, data=_CausalQuoteData("NVDA", now)) == 1
+    out_short = runner.last_reconcile_outcome(lane_short)
+    assert out_short is not None and out_short["reconcile_clean"] is True
+    assert lane_short.counters["reconcile_parked_fills_count"] == 0
+
+
+def test_item665_bug6_causal_filter_dropped_counter_surfaces_in_lane_status_and_telemetry(
+    tmp_path: Path,
+) -> None:
+    """Item 665 Bug #6 (7): causal filter drop counter increments on post-fill, 0 on pre-fill."""
+    now = datetime(2026, 12, 8, 16, 40, 0, tzinfo=UTC)
+    order_submitted = now - timedelta(seconds=5)
+
+    def _run_case(case_dir: Path, *, future_decoys: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        case_dir.mkdir(parents=True, exist_ok=True)
+        exec_id = f"20261208164000::exec-causal-{future_decoys}"
+        decisions: dict[str, tuple[Any, ...]] = {
+            "cid-owner": (
+                "NVDA",
+                "LONG",
+                Decimal("120.00"),
+                Decimal("120.00"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                order_submitted - timedelta(minutes=10),
+            )
+        }
+        for i in range(future_decoys):
+            decisions[f"cid-post-fill-{i:02d}"] = (
+                "NVDA",
+                "LONG",
+                Decimal("120.50"),
+                Decimal("120.50"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                order_submitted + timedelta(seconds=90 + i * 30),
+            )
+        exit_ord = SimpleNamespace(
+            id="ord-exit-c",
+            client_order_id="stop-leg-c",
+            symbol="NVDA",
+            side=SimpleNamespace(value="sell"),
+            replaces=None,
+            stop_price=Decimal("121.00"),
+            submitted_at=order_submitted,
+            filled_at=now,
+        )
+        parent_ord = SimpleNamespace(
+            id="ord-parent-c",
+            client_order_id="cid-owner",
+            symbol="NVDA",
+            side=SimpleNamespace(value="buy"),
+            legs=[SimpleNamespace(id="ord-exit-c")],
+        )
+
+        class _Broker:
+            def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+                if params.get("page_token") == exec_id:
+                    return []
+                return [
+                    {
+                        "id": exec_id,
+                        "order_id": "ord-exit-c",
+                        "symbol": "NVDA",
+                        "side": "sell",
+                        "qty": "1",
+                        "cum_qty": "1",
+                        "price": "121.00",
+                        "transaction_time": now.isoformat(),
+                    }
+                ]
+
+            def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+                if oid == "ord-exit-c":
+                    return exit_ord
+                if oid == "ord-parent-c":
+                    return parent_ord
+                raise _make_http_error(404)
+
+            def get_order_by_client_id(self, cid: str) -> SimpleNamespace:
+                if cid == "cid-owner":
+                    return SimpleNamespace(
+                        id="ord-parent-c",
+                        client_order_id="cid-owner",
+                        symbol="NVDA",
+                        side=SimpleNamespace(value="buy"),
+                        legs=None,
+                    )
+                raise _make_http_error(404)
+
+        lane = paper_farm.AlpacaPaperLane(
+            account="ALPACA_PA1",
+            trading_client=_Broker(),
+            symbol_lock=paper_farm.CrossLaneSymbolLock(),
+            manifest_dir=case_dir,
+            paper_only=True,
+            live_execution_enabled=False,
+        )
+        _seed_reconcile_decisions_db(lane.duckdb_path, decisions)
+        assert runner.reconcile_fills(lane, data=_CausalQuoteData("NVDA", now)) == 1
+        outcome = runner.last_reconcile_outcome(lane)
+        assert outcome is not None
+        assert outcome["reconcile_clean"] is True
+        assert outcome["reconcile_causal_filter_dropped"] == future_decoys
+        assert lane.counters.get("reconcile_causal_filter_dropped", 0) == future_decoys
+        status_doc = lane.write_status(
+            equity=100000.0,
+            session="RTH",
+            open_positions_count=0,
+            observation=True,
+            reconcile_clean=True,
+            reconcile_parked_fills_count=0,
+        )
+        manifest = performance.PaperPerformanceAggregator(case_dir).aggregate(
+            accounts=("ALPACA_PA1",)
+        )
+        return status_doc, manifest["per_lane"]["ALPACA_PA1"]
+
+    # Negative/skew fixture: 3 post-fill candidates dropped & surfaced in status + telemetry.
+    status_drop, lane_drop = _run_case(tmp_path / "dropped", future_decoys=3)
+    assert status_drop["reconcile_causal_filter_dropped"] == 3
+    assert lane_drop["reconcile_causal_filter_dropped"] == 3
+
+    # Passing control: valid pre-fill candidates only -> stays 0.
+    status_clean, lane_clean = _run_case(tmp_path / "clean", future_decoys=0)
+    assert status_clean["reconcile_causal_filter_dropped"] == 0
+    assert lane_clean["reconcile_causal_filter_dropped"] == 0
