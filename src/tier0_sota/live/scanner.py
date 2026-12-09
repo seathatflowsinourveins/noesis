@@ -10474,7 +10474,11 @@ def build_live_lane_preset_bundle(
             if candidate is None:
                 continue
             breaker = getattr(candidate, "breaker", None)
-            if breaker is not None and not breaker.allow_entry():
+            allows_fn = getattr(candidate, "daily_breaker_allows_entry", None)
+            if callable(allows_fn):
+                if not allows_fn():
+                    continue
+            elif breaker is not None and not breaker.allow_entry():
                 continue
             lane_account = acct
             if isinstance(candidate, Mapping):

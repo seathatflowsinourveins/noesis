@@ -4938,7 +4938,9 @@ class IbkrNativePaperSubmitter:
             return "IBKR_RECONNECTING"
         if not self.transport.is_connected():
             return "IBKR_TRANSPORT_DISCONNECTED"
-        if not self.breaker.allow_entry():
+        if not self.breaker.allow_entry() and not (
+            self.paper_only is True and self.live_execution_enabled is False
+        ):
             return "IBKR_DRAWDOWN_BREAKER_TRIPPED"
         return None
 

@@ -91,6 +91,7 @@ __all__ = [
     "merge_leg_demotion_state",
     "next_promotion_state",
     "persist_promotion_state_locked",
+    "summarize_paper_breaker_cohorts",
     "validate_live_evidence_freshness",
 ]
 
@@ -1215,15 +1216,60 @@ def _counted_days(round_trips: Iterable[Mapping[str, Any]]) -> dict[str, set[dat
     return out
 
 
+def _is_breaker_override_row(row: Mapping[str, Any]) -> bool:
+    return bool(row.get("taken_under_paper_breaker_override") is True)
+
+
+def summarize_paper_breaker_cohorts(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    round_trips: Sequence[Mapping[str, Any]] | None = None,
+    fills: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, dict[str, int]]:
+    """Separate all PAPER trades from strictly K2-clean trades (excluding override rows).
+
+    Preserves honest observability for PAPER record-only daily drawdown admission without
+    altering ``paper_daily_fuse`` or ``breaker_trips`` counting.
+    """
+    rts = list(round_trips) if round_trips is not None else []
+    fill_list = list(fills) if fills is not None else []
+    ovr_entries = sum(1 for row in entries if _is_breaker_override_row(row))
+    ovr_rts = sum(1 for row in rts if _is_breaker_override_row(row))
+    ovr_fills = sum(1 for row in fill_list if _is_breaker_override_row(row))
+    all_trades: dict[str, int] = {
+        "entries_count": len(entries),
+        "round_trips_count": len(rts),
+        "override_entries_count": ovr_entries,
+        "override_round_trips_count": ovr_rts,
+    }
+    strict_trades: dict[str, int] = {
+        "entries_count": len(entries) - ovr_entries,
+        "round_trips_count": len(rts) - ovr_rts,
+        "excluded_override_entries_count": ovr_entries,
+        "excluded_override_round_trips_count": ovr_rts,
+    }
+    if fills is not None:
+        all_trades["tca_fills_count"] = len(fill_list)
+        all_trades["override_tca_fills_count"] = ovr_fills
+        strict_trades["tca_fills_count"] = len(fill_list) - ovr_fills
+        strict_trades["excluded_override_tca_fills_count"] = ovr_fills
+    return {
+        "all_paper_trades": all_trades,
+        "strict_k2_filtered_paper_trades": strict_trades,
+    }
+
+
 def _paper_criteria(
     leg: str,
     view: _LedgerView,
     dossier: _Checked,
     limits: LivePromotionThresholds,
     floor: datetime | None,
-) -> tuple[dict[str, dict[str, Any]], int | None, list[Mapping[str, Any]]]:
-    """The paper-ledger criteria of one leg, the count of rows that belong to no leg, and the
-    round trips that were counted (empty when nothing could be counted)."""
+) -> tuple[
+    dict[str, dict[str, Any]], int | None, list[Mapping[str, Any]], dict[str, dict[str, int]]
+]:
+    """The paper-ledger criteria of one leg, the count of rows that belong to no leg, the
+    round trips that were counted, and the breaker-override cohort separation."""
     ledgers = "+".join(PAPER_LEDGERS.values())
     entry = "paper_entry_decisions"
     where = f"side={leg}, origin in LEG_ENTRY_ORIGINS, entry_authority={PAPER_ENTRY_AUTHORITY}"
@@ -1253,7 +1299,12 @@ def _paper_criteria(
         return _criterion("missing", reasons=reasons, detail=detail, **common(name))
 
     if view.reasons:
-        return {name: missing(name, view.reasons, view.detail) for name in fields}, None, []
+        return (
+            {name: missing(name, view.reasons, view.detail) for name in fields},
+            None,
+            [],
+            summarize_paper_breaker_cohorts(()),
+        )
 
     base: list[str] = []
     if "entry_authority" not in view.entry_columns:
@@ -1281,6 +1332,7 @@ def _paper_criteria(
             },
             None,
             [],
+            summarize_paper_breaker_cohorts(()),
         )
     rows, round_trips = _leg_rows(
         view,
@@ -1397,7 +1449,9 @@ def _paper_criteria(
                 },
                 **common("paper_shortfall"),
             )
-    return out, unattributed, [] if counted_gaps else round_trips
+    counted_rts = [] if counted_gaps else round_trips
+    cohorts = summarize_paper_breaker_cohorts(rows, round_trips=counted_rts)
+    return out, unattributed, counted_rts, cohorts
 
 
 def _fuse_day(value: Any) -> date | None:
@@ -1848,13 +1902,17 @@ def _evaluate(
     common_times = manifest_times + [ledger.evidence_at for ledger in paper]
 
     priors = {leg: _prior_leg(prior_state, leg, now) for leg in LEGS}
-    paper_found: dict[str, tuple[dict[str, dict[str, Any]], int | None]] = {}
+    paper_found: dict[
+        str, tuple[dict[str, dict[str, Any]], int | None, dict[str, dict[str, int]]]
+    ] = {}
     counted: dict[str, set[date]] = {}
+    all_counted_rts: list[Mapping[str, Any]] = []
     for leg in LEGS:
-        criteria, unattributed, round_trips = _paper_criteria(
+        criteria, unattributed, round_trips, leg_cohorts = _paper_criteria(
             leg, view, dossier, limits, priors[leg].floor()
         )
-        paper_found[leg] = (criteria, unattributed)
+        paper_found[leg] = (criteria, unattributed, leg_cohorts)
+        all_counted_rts.extend(round_trips)
         for name, days in _counted_days(round_trips).items():
             counted.setdefault(name, set()).update(days)
     harness = {
@@ -1866,7 +1924,7 @@ def _evaluate(
     legs: dict[str, dict[str, Any]] = {}
     for leg in LEGS:
         prior = priors[leg]
-        paper_criteria, unattributed = paper_found[leg]
+        paper_criteria, unattributed, leg_cohorts = paper_found[leg]
         found = {**_dossier_criteria(leg, dossier, limits), **paper_criteria, **harness}
         times = list(common_times)
         if leg == "SHORT":
@@ -1896,8 +1954,13 @@ def _evaluate(
             "evidence_oldest_at": _iso(evidence_oldest_at),
             "evidence_floor": _iso(prior.floor()),
             "unattributed_ledger_rows": unattributed,
+            "all_paper_trades": leg_cohorts["all_paper_trades"],
+            "strict_k2_filtered_paper_trades": leg_cohorts["strict_k2_filtered_paper_trades"],
         }
 
+    overall_cohorts = summarize_paper_breaker_cohorts(
+        view.entries, round_trips=all_counted_rts, fills=view.fills
+    )
     inputs = [source.descriptor() for source in evidence.sources()]
     # The record expires when the oldest evidence behind a passing leg goes stale. With no
     # passing leg the date is informational: the oldest evidence that could be dated at all.
@@ -1920,6 +1983,8 @@ def _evaluate(
         # the record only together with that same state.
         "prior_state_sha256": None if prior_state is None else _canonical_sha256(prior_state),
         "legs": legs,
+        "all_paper_trades": overall_cohorts["all_paper_trades"],
+        "strict_k2_filtered_paper_trades": overall_cohorts["strict_k2_filtered_paper_trades"],
     }
     record["record_sha256"] = _record_digest(record)
     return record

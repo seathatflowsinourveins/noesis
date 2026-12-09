@@ -1345,6 +1345,20 @@ def reconcile_fills(
                 "origin,annual_rate,prior_close,decided_at FROM paper_entry_decisions"
             ).fetchall()
         }
+        ed_cols = {
+            str(r[1]).lower()
+            for r in conn.execute("PRAGMA table_info('paper_entry_decisions')").fetchall()
+        }
+        override_by_cid: dict[str, bool] = {}
+        if "taken_under_paper_breaker_override" in ed_cols:
+            override_by_cid = {
+                str(r[0]): bool(r[1])
+                for r in conn.execute(
+                    "SELECT client_order_id, COALESCE(taken_under_paper_breaker_override, FALSE) "
+                    "FROM paper_entry_decisions"
+                ).fetchall()
+                if r and r[0] is not None
+            }
         conn.execute(
             "CREATE TABLE IF NOT EXISTS paper_activity_cursor "
             "(account VARCHAR PRIMARY KEY, page_token VARCHAR NOT NULL, "
@@ -1546,6 +1560,9 @@ def reconcile_fills(
                 raise ValueError("Short borrow evidence missing")
             # ETB Trading API shares have zero borrow fee. Never infer an HTB rate.
             # Use executed shares for each fill slice; each activity has its own price.
+            taken_override = override_by_cid.get(
+                str(getattr(order, "client_order_id", "") or ""), False
+            )
             lane.record_broker_fill(
                 execution_id=fill["id"],
                 broker_order_id=fill["order_id"],
@@ -1572,6 +1589,7 @@ def reconcile_fills(
                     "NATIVE_OTO_STOP" if session == "RTH" else "COLLARED_STOP_LIMIT_SUPERVISED"
                 ),
                 trade_date=datetime.fromisoformat(fill["transaction_time"]).astimezone(NY).date(),
+                taken_under_paper_breaker_override=taken_override,
             )
             last_completed_fill = fill
         cursor_fill = last_completed_fill if stopped_early else activities[-1]
@@ -1959,6 +1977,7 @@ def refresh_accounts(
             lane._refresh_readonly_daily_fuse(now_et, equity, yesterday)
         # The entries-only gate, after the fuse row is written and never through it: the fuse
         # latches for the day, an account restriction must not.
+        lane._account_entries_gated = entries_gated
         if entries_gated:
             lane.breaker.tripped = True
         lane.equity_verified_at = None if entries_gated else now.timestamp()
@@ -2247,7 +2266,7 @@ def reconcile_staged_tv_presets_for_engine(
         if resolved_vp == "IBKR_PAPER_4002":
             target_account = IBKR_PAPER_ACCOUNT
             target_lane_id = "IBKR_SMART_24X5"
-            if not farm.ibkr.breaker.allow_entry():
+            if not farm.ibkr.daily_breaker_allows_entry():
                 reasons.append("IBKR_DAILY_DRAWDOWN_BREAKER_TRIPPED")
             if not ibkr_ready and not ibkr_tcp_ok:
                 reasons.append("IBKR_PAPER_4002_SOCKET_UNAVAILABLE")

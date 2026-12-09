@@ -18,11 +18,12 @@ import pytest
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.trading.requests import LimitOrderRequest
-from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim
 
 from tier0_sota import engine, risk
 from tier0_sota.live import execution
 from tier0_sota.live.paper_farm import (
+    AlpacaLiveVenueCoordinator,
     PaperFarmCoordinator,
     _ensure_entry_decisions_table,
     open_bounded_duckdb,
@@ -822,16 +823,18 @@ def test_fail_closed_breaker_exit_reserve_tca_quote_and_live_refusal(tmp_path: P
     )
     assert (ok_opp, r_opp) == (True, "NO_SAME_SIDE_COOLDOWN")
 
-    # 2. -1.50% daily drawdown breaker tripped across all lanes blocks BOTH reverse & re-entry.
+    # 2. -1.50% daily drawdown breaker: PAPER is record-only (Owner 2026-12-08 20:08 EST, Item 736),
+    # while LIVE remains strictly fail-closed and blocks BOTH reverse & re-entry.
     for lane in farm.lanes.values():
         lane.trading_client.equity = "98400"
         lane.breaker.update(realized_pnl=Decimal("-1600"))
         assert lane.breaker.allow_entry() is False
+        assert lane.is_under_paper_breaker_override is True
 
-    ok_brk, r_brk = execution.is_rapid_reentry_ready_for_lane(
+    ok_brk_paper, r_brk_paper = execution.is_rapid_reentry_ready_for_lane(
         farm.lanes["ALPACA_PA1"], cooldown, side="LONG", now_utc=now + timedelta(seconds=65)
     )
-    assert (ok_brk, r_brk) == (False, "BREAKER_TRIPPED")
+    assert (ok_brk_paper, r_brk_paper) == (True, "RAPID_REENTRY_READY")
 
     pending = {
         "NVDA": execution.PendingReverseCandidate(
@@ -851,15 +854,75 @@ def test_fail_closed_breaker_exit_reserve_tca_quote_and_live_refusal(tmp_path: P
             preferred_account="ALPACA_PA1",
         )
     }
-    ok_rev_brk, r_rev_brk = execution.admit_pending_reverse_on_tick(
+    paper_rev_guards: dict[str, execution.Guard] = {}
+    ok_rev_paper, r_rev_paper = execution.admit_pending_reverse_on_tick(
         farm=farm,
         manifest_dir=tmp_path,
         data=data,
         trade=SimpleNamespace(symbol="NVDA", price=140.00, timestamp=now),
         feed=DataFeed.SIP,
         session="RTH",
-        guards={},
+        guards=paper_rev_guards,
         pending_reverses=dict(pending),
+        reentry_cooldowns={},
+        now_utc=now,
+    )
+    assert (ok_rev_paper, r_rev_paper) == (True, "AUTO_REVERSE_DISPATCHED")
+    with open_bounded_duckdb(farm.lanes["ALPACA_PA1"].duckdb_path, read_only=True) as conn:
+        ovr_rows = conn.execute(
+            "SELECT taken_under_paper_breaker_override FROM paper_entry_decisions "
+            "WHERE symbol = 'NVDA'"
+        ).fetchall()
+    assert ovr_rows and all(row[0] is True for row in ovr_rows)
+
+    live_brk_dir = tmp_path / "live_breaker_hard_block"
+    live_brk_dir.mkdir(parents=True, exist_ok=True)
+    _write_clean_tca_manifest(live_brk_dir, allow=True)
+    live_sim = FaultInjectingAlpacaSim(paper=False, start=now, equity="250000")
+    live_sim._cash = Decimal("246000")
+    live_sim._last_equity = Decimal("250000")
+    live_sim.set_asset("NVDA", shortable=True, marginable=True)
+    live_sim.set_price("NVDA", "140.00")
+    live_farm = AlpacaLiveVenueCoordinator(live_brk_dir, trading_client=live_sim)
+    live_lane = live_farm.lanes["ALPACA_LIVE1"]
+    live_lane.breaker.update(realized_pnl=Decimal("-4000"))
+    assert live_lane.paper_breaker_record_only is False
+    assert live_lane.breaker.allow_entry() is False
+
+    ok_brk, r_brk = execution.is_rapid_reentry_ready_for_lane(
+        live_lane, cooldown, side="LONG", now_utc=now + timedelta(seconds=65)
+    )
+    assert (ok_brk, r_brk) == (False, "BREAKER_TRIPPED")
+
+    live_pending = {
+        "NVDA": execution.PendingReverseCandidate(
+            source_symbol="NVDA",
+            source_side="LONG",
+            source_client_id="cid-live-1",
+            reverse_symbol="NVDA",
+            reverse_side="SHORT",
+            reverse_origin="DIRECT_SHORT_ETB",
+            fallback_inverse_symbol="NVDS",
+            session="RTH",
+            natr_pct=Decimal("0.02"),
+            spread_bps=Decimal("5"),
+            trigger_px=Decimal("140.00"),
+            armed_at_utc=now.isoformat(),
+            enqueued_at_utc=now.isoformat(),
+            preferred_account="ALPACA_LIVE1",
+            paper_only=False,
+            entry_authority="OWNER_LINEAGE",
+        )
+    }
+    ok_rev_brk, r_rev_brk = execution.admit_pending_reverse_on_tick(
+        farm=live_farm,
+        manifest_dir=live_brk_dir,
+        data=data,
+        trade=SimpleNamespace(symbol="NVDA", price=140.00, timestamp=now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=dict(live_pending),
         reentry_cooldowns={},
         now_utc=now,
     )
