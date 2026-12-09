@@ -761,19 +761,21 @@ def test_subsecond_event_driven_ws_push_reconnect_and_idle_staleness(tmp_path: P
 
     # 3. Idle staleness re-evaluation: no further writes -> WS pushes STALE autonomously
     stale_dir = tmp_path / "idle_stale"
-    now_idle = datetime.now(UTC)
-    _seed_fully_evidenced_workspace(stale_dir, asof_dt=now_idle, feed_age_sec=0.7)
+    idle_clock = [datetime(2026, 10, 15, 14, 30, 0, tzinfo=UTC)]
+    _seed_fully_evidenced_workspace(stale_dir, asof_dt=idle_clock[0], feed_age_sec=0.5)
     app_idle = create_terminal_app(
         manifest_dir=stale_dir,
+        asof_utc_provider=lambda: idle_clock[0].isoformat(),
         max_allowed_staleness_sec=1,
         ws_poll_interval_sec=0.02,
-        ws_idle_reval_sec=0.1,
+        ws_idle_reval_sec=0.05,
         ws_valkey_enabled=False,
     )
     client_idle = TestClient(app_idle)
     with client_idle.websocket_connect("/ws/terminal?symbol=NVDA") as ws_idle:
         m_init = ws_idle.receive_json()
         assert m_init["feed_status"] == "CURRENT"
+        idle_clock[0] = idle_clock[0] + timedelta(seconds=1.0)
         m_stale = ws_idle.receive_json()
         assert m_stale["feed_status"] == "STALE"
         assert m_stale["push_reason"] == "idle_freshness"
