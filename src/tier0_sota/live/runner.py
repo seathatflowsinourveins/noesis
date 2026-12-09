@@ -806,6 +806,8 @@ def _build_exit_context_tuple(
 
 
 _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS = 16
+_DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS_PER_ORDER = 6
+_EXIT_CONTEXT_CAUSAL_SKEW_SECS = 60.0
 _DEFAULT_RECONCILE_MAX_LOOKUPS_PER_LANE = 32
 _ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS = 12.0
 _ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS = 3.5
@@ -816,7 +818,12 @@ class _ExitContextDeferred:
     """Sentinel returned when exit_context hits bounds without proving non-ownership."""
 
 
+class _ExitContextCapped:
+    """Sentinel returned when candidate-parent fan-out hits the per-order lookup cap."""
+
+
 _EXIT_CONTEXT_DEFERRED = _ExitContextDeferred()
+_EXIT_CONTEXT_CAPPED = _ExitContextCapped()
 _LAST_RECONCILE_OUTCOME: dict[int, tuple[weakref.ref[AlpacaPaperLane], dict[str, Any]]] = {}
 _TRANSIENT_OBSERVER_TRANSPORT_ERROR_NAMES = frozenset(
     {
@@ -1022,6 +1029,43 @@ def _clear_handled_observer_failure(
             cycle.failure = None
 
 
+def _normalize_utc_dt(value: Any) -> datetime | None:
+    """Return a timezone-aware UTC datetime from a datetime or ISO-8601 string."""
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw:
+            try:
+                dt = datetime.fromisoformat(raw)
+                return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+            except ValueError:
+                return None
+    return None
+
+
+def _resolve_order_ref_ts(
+    order: Any,
+    *,
+    ancestor: Any | None = None,
+    fallback_ts: datetime | None = None,
+) -> datetime | None:
+    """Return the causal reference timestamp for an exit order."""
+    candidates: tuple[Any, ...] = (
+        getattr(ancestor, "submitted_at", None) if ancestor is not None else None,
+        getattr(ancestor, "created_at", None) if ancestor is not None else None,
+        getattr(order, "submitted_at", None),
+        getattr(order, "created_at", None),
+        getattr(order, "filled_at", None),
+        fallback_ts,
+    )
+    for raw in candidates:
+        dt = _normalize_utc_dt(raw)
+        if dt is not None:
+            return dt
+    return None
+
+
 @overload
 def exit_context(
     lane: AlpacaPaperLane,
@@ -1031,6 +1075,8 @@ def exit_context(
     *,
     parent_cache: dict[str, Any] | None = None,
     max_lookups: int | None = _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS,
+    max_candidate_lookups: int | None = None,
+    order_ref_ts: datetime | None = None,
     deadline_mono: float | None = None,
     lookup_budget: list[int] | None = None,
     return_deferred_sentinel: Literal[False] = False,
@@ -1046,10 +1092,12 @@ def exit_context(
     *,
     parent_cache: dict[str, Any] | None = None,
     max_lookups: int | None = _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS,
+    max_candidate_lookups: int | None = None,
+    order_ref_ts: datetime | None = None,
     deadline_mono: float | None = None,
     lookup_budget: list[int] | None = None,
     return_deferred_sentinel: Literal[True],
-) -> tuple | _ExitContextDeferred | None: ...
+) -> tuple | _ExitContextDeferred | _ExitContextCapped | None: ...
 
 
 def exit_context(
@@ -1060,10 +1108,12 @@ def exit_context(
     *,
     parent_cache: dict[str, Any] | None = None,
     max_lookups: int | None = _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS,
+    max_candidate_lookups: int | None = None,
+    order_ref_ts: datetime | None = None,
     deadline_mono: float | None = None,
     lookup_budget: list[int] | None = None,
     return_deferred_sentinel: bool = False,
-) -> tuple | _ExitContextDeferred | None:
+) -> tuple | _ExitContextDeferred | _ExitContextCapped | None:
     """Prove exit ownership by its parent or replacement ancestry before attributing a fill."""
     broker = lane.trading_client
     parents = [cid for cid, ctx in decisions.items() if ctx[0] == order.symbol]
@@ -1145,7 +1195,8 @@ def exit_context(
             return (0, -ts)
         return (1, 0.0)
 
-    for cid in sorted(parents, key=_decided_desc_key):
+    ordered_parents = sorted(parents, key=_decided_desc_key)
+    for cid in ordered_parents:
         if str(cid).startswith("adopted-"):
             if not _is_synthetic_exit_cid(order_cid, f"exit-{cid}"):
                 continue
@@ -1156,17 +1207,60 @@ def exit_context(
                 data=data,
                 synthetic=True,
             )
+
+    ref_ts = _resolve_order_ref_ts(order, ancestor=ancestor, fallback_ts=order_ref_ts)
+    causal_cutoff = (
+        ref_ts + timedelta(seconds=_EXIT_CONTEXT_CAUSAL_SKEW_SECS) if ref_ts is not None else None
+    )
+    candidate_parents: list[str] = []
+    for cid in ordered_parents:
+        if str(cid).startswith("adopted-"):
+            continue
+        if causal_cutoff is not None:
+            ctx = decisions[cid]
+            if len(ctx) >= 9:
+                decided_dt = _normalize_utc_dt(ctx[-1])
+                if decided_dt is not None and decided_dt > causal_cutoff:
+                    continue
+        candidate_parents.append(cid)
+
+    candidate_lookups_used = 0
+    capped: _ExitContextCapped | None = _EXIT_CONTEXT_CAPPED if return_deferred_sentinel else None
+
+    def _check_candidate_lookup() -> Literal["ok", "deferred", "capped"]:
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            return "deferred"
+        if max_candidate_lookups is not None and candidate_lookups_used >= max_candidate_lookups:
+            return "capped"
+        if max_lookups is not None and lookups_used >= max_lookups:
+            return "deferred"
+        if lookup_budget is not None and lookup_budget[0] <= 0:
+            return "deferred"
+        return "ok"
+
+    def _consume_candidate_lookup() -> None:
+        nonlocal candidate_lookups_used
+        candidate_lookups_used += 1
+        _consume_lookup()
+
+    for cid in candidate_parents:
         if parent_cache is not None and cid in parent_cache:
             parent = parent_cache[cid]
         else:
-            if not _can_lookup():
+            candidate_status = _check_candidate_lookup()
+            if candidate_status == "capped":
+                return capped
+            if candidate_status == "deferred":
                 return deferred
-            _consume_lookup()
+            _consume_candidate_lookup()
             try:
                 parent = broker.get_order_by_client_id(cid)
-                if not _can_lookup():
+                nested_status = _check_candidate_lookup()
+                if nested_status == "capped":
+                    return capped
+                if nested_status == "deferred":
                     return deferred
-                _consume_lookup()
+                _consume_candidate_lookup()
                 parent = broker.get_order_by_id(parent.id, GetOrderByIdRequest(nested=True))
             except (APIError, ObserverRequestException) as exc:
                 if _is_http_404_error(exc):
@@ -1222,6 +1316,7 @@ def reconcile_fills(
     max_pages: int | None = None,
     deadline_mono: float | None = None,
     max_lookups: int | None = _DEFAULT_RECONCILE_MAX_LOOKUPS_PER_LANE,
+    max_exit_context_lookups_per_order: int | None = (_DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS_PER_ORDER),
 ) -> int:
     """Replay broker executions against recorded entry decisions, including partial fills.
 
@@ -1311,6 +1406,11 @@ def reconcile_fills(
     lookup_budget: list[int] | None = (
         [max(0, int(max_lookups))] if max_lookups is not None else None
     )
+    per_order_candidate_cap: int | None = (
+        max(0, int(max_exit_context_lookups_per_order))
+        if max_exit_context_lookups_per_order is not None
+        else None
+    )
     pages_processed = 0
     backlog_remaining = False
     zero_progress_deferral = False
@@ -1386,6 +1486,8 @@ def reconcile_fills(
                         data,
                         parent_cache=parent_cache,
                         max_lookups=None,
+                        max_candidate_lookups=per_order_candidate_cap,
+                        order_ref_ts=_normalize_utc_dt(fill.get("transaction_time")),
                         deadline_mono=deadline_mono,
                         lookup_budget=lookup_budget,
                         return_deferred_sentinel=True,
@@ -1403,8 +1505,23 @@ def reconcile_fills(
                                 f"for order_id={oid}"
                             )
                         break
-                    context = exit_ctx
-                    exit_ctx_cache[oid] = context
+                    if isinstance(exit_ctx, _ExitContextCapped):
+                        lane.counters["reconcile_exit_context_capped"] = (
+                            lane.counters.get("reconcile_exit_context_capped", 0) + 1
+                        )
+                        LOG.warning(
+                            "Lane %s exit_context candidate-parent fan-out capped at %s lookups "
+                            "for order_id=%s symbol=%s; advancing cursor to prevent livelock",
+                            lane.account,
+                            per_order_candidate_cap,
+                            oid,
+                            getattr(order, "symbol", ""),
+                        )
+                        context = None
+                        exit_ctx_cache[oid] = None
+                    else:
+                        context = exit_ctx
+                        exit_ctx_cache[oid] = context
                 if context is None:
                     last_completed_fill = fill
                     continue
