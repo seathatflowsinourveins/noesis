@@ -88,7 +88,7 @@ jobs:
           exit-code: "1"
           format: "table"
           skip-dirs: ".venv,.git,site,.claude/skills,.cache,.ruff_cache,.pytest_cache,.hypothesis"
-          version: "v0.76.2"
+          version: "v0.77.0"
 
   zizmor:
     name: Workflow Security Audit (zizmor)
@@ -164,9 +164,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version: "0.13.10"
+          version: "0.13.11"
           enable-cache: true
           cache-dependency-glob: "uv.lock"
 
@@ -184,7 +184,7 @@ jobs:
           format: "table"
           skip-dirs: ".venv,.git,site,.claude/skills,.cache,.ruff_cache,.pytest_cache,.hypothesis"
           trivy-config: ".github/trivy-license-fs.yaml"
-          version: "v0.76.2"
+          version: "v0.77.0"
 
       - name: Resolve synced site-packages path
         id: venv
@@ -202,4 +202,4 @@ jobs:
           exit-code: "1"
           format: "table"
           trivy-config: ".github/trivy-license-rootfs.yaml"
-          version: "v0.76.2"
+          version: "v0.77.0"
