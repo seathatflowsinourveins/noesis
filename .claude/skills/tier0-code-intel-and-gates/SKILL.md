@@ -1,6 +1,6 @@
 ---
 name: tier0-code-intel-and-gates
-description: Run zero-overlap code intelligence (codebase-memory-mcp), structural AST rules (ast-grep), static/security verification (ruff incl. S, ty, deptry, prek, gitleaks, zizmor, trivy, syft, shellcheck, zensical), Z3 formal proofs, and upstream evals (Inspect AI, DSPy, Promptfoo, SkillEvaluator, Harbor).
+description: Run zero-overlap code intelligence (codebase-memory-mcp), structural AST rules (ast-grep), static/security verification (ruff incl. S, ty, deptry, prek, gitleaks, zizmor, trivy, syft, shellcheck, zensical), Z3 formal proofs, and upstream evals (Inspect AI, DSPy, Promptfoo, SkillEvaluator).
 ---
 
 # Tier-0 Code Intelligence & Disjoint Verification Directive
@@ -15,5 +15,5 @@ description: Run zero-overlap code intelligence (codebase-memory-mcp), structura
    - `shellcheck` -> strict POSIX/Bash verification across repository shell scripts.
    - `uv run --no-sync zensical build --clean --strict` -> strict static docs portal integrity.
    - `uv run --no-sync pytest -q` -> unit, `Hypothesis` fuzzing, `NautilusTrader v2`, `hftbacktest`, `skfolio` `8/3` CPCV (`21` OOS paths, `cpcv_min_samples = 48`), `Dagster`, `Preflight/Failover`, `Z3`, `Inspect AI`, and `DSPy` verification; `just crosshair` (symbolic contracts), `just test-report` (`Allure 3` `:8793/test-reports/allure/`), and `just mutate-risk` (WSL isolated temp-copy `mutmut` on `risk.py`).
-   - `evals/formal_risk_z3.py` (`5/5` UNSAT), `evals/tier0_inspect_eval.py` (`7/7` invariants), `evals/dspy_self_reflect.py`, `SkillEvaluator`, `Promptfoo`, and `Harbor` offline oracle.
+   - `evals/formal_risk_z3.py` (`5/5` UNSAT), `evals/tier0_inspect_eval.py` (`7/7` invariants), `evals/dspy_self_reflect.py`, `SkillEvaluator`, and `Promptfoo`.
    - `gitleaks`, `zizmor --offline --persona=pedantic .github/workflows`, `trivy fs`, `syft` (CycloneDX SBOM on release), plus GitHub native `CodeQL` & `Dependabot`.
