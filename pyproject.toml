@@ -108,6 +108,11 @@ artifacts = ["src/tier0_sota/openbb_backend/apps.json"]
 
 [tool.uv]
 default-groups = ["dev", "research", "evals", "portals", "observability"]
+# 2026-12-08: Item 736 Finding #11 — 7-day release cooldown matching mac-sota-ecosystem#60 & agy-sota-convergence#74
+exclude-newer = "7 days"
+# 2026-12-08: Grandfather the 6 off-hot-path-llm packages already locked in origin/main (Item 678)
+# so global 7-day cooldown causes zero uv.lock downgrades; remove once all 6 age past 7 days (2026-12-15).
+exclude-newer-package = { anthropic = "2026-12-08T00:00:00Z", genai-prices = "2026-12-08T00:00:00Z", logfire-api = "2026-12-08T00:00:00Z", openai = "2026-12-08T00:00:00Z", pydantic-ai-slim = "2026-12-08T00:00:00Z", pydantic-graph = "2026-12-08T00:00:00Z" }
 # 2026-11-29: doubleml>=0.11.2 lists mypy>=1.18.0 in requires_dist; exclude banned mypy so uv.lock stays Astral ty-only
 exclude-dependencies = ["mypy"]
 # 2026-12-04: edgartools[ai] (research) pins mcp<2 while readonly-mcp needs SDK 2.3.0; uv locks both as separate forks
