@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "230b307e3389b4cce12777df258088251c15aa1cbefa851a3dd8876e029f9d16"
+    "corpus_sha256": "64cc042b6ea91ae88c52bcaaa16928c2e369521b35248c3187a7794bdabb6995"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1564,6 +1564,7 @@
     "tests/test_item667_fit_boundary_and_scanner_truth.py",
     "tests/test_item717_wsl_24x5_daemon_ranker_grader.py",
     "tests/test_item736_paper_k2_record_only.py",
+    "tests/test_item736_sota_dagster_otel.py",
     "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_alpaca_ws_resilience.py",
     "tests/test_live_automation.py",

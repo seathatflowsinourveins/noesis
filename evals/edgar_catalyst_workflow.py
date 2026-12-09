@@ -9,7 +9,7 @@ Strictly off the synchronous NautilusTrader v2 / Decimal risk execution hot path
   via `evals.pit_seal` and exact Decimal daily USD budget gating via `evals.decimal_meter`.
 - Emits real OpenTelemetry `gen_ai.*` spans to `http://127.0.0.1:4318/v1/traces` with
   `x-mlflow-experiment-id` / `x-mlflow-run-id` headers, metrics to `:4318/v1/metrics`,
-  and live MLflow `:5000` run records (fail-closed on `sqlite:`/`file:` URIs).
+  and live MLflow `:15000` run records (fail-closed on `sqlite:`/`file:` URIs).
 - All outputs are frozen Pydantic v2 `CatalystTriageBrief` (`advisory_only=True`,
   `order_eligible=False`, `broker_eligible=False`, `live_risk_mutation_allowed=False`).
 """
@@ -30,12 +30,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.sdk.metrics.export import MetricReader, PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
@@ -73,10 +73,11 @@ from evals.prompt_cache_bank import (
 )
 
 DEFAULT_MODEL_ID: str = "claude-opus-5-5"
-DEFAULT_MLFLOW_URI: str = "http://127.0.0.1:5000"
+DEFAULT_MLFLOW_URI: str = "http://127.0.0.1:15000"
 DEFAULT_OTEL_TRACES_URL: str = "http://127.0.0.1:4318/v1/traces"
 DEFAULT_OTEL_METRICS_URL: str = "http://127.0.0.1:4318/v1/metrics"
 DEFAULT_EXPERIMENT_NAME: str = "noesis-edgar-catalyst-workflow"
+FRAMEWORK_LABEL: str = "pydantic_ai_dbos"
 POOL_FLOOR_USD: Decimal = Decimal("25.00")
 
 
@@ -264,6 +265,22 @@ def _preflight_validate(
     }
 
 
+def build_submit_model_settings(config: WorkflowRunConfig) -> Mapping[str, Any]:
+    """Build provider-specific Pydantic AI model settings (no temperature on Anthropic)."""
+    if config.provider == "anthropic":
+        anthropic_settings_cls = importlib.import_module(
+            "pydantic_ai.models.anthropic"
+        ).AnthropicModelSettings
+        return cast(
+            Mapping[str, Any],
+            anthropic_settings_cls(
+                max_tokens=config.max_output_tokens,
+                anthropic_cache_instructions="1h",
+            ),
+        )
+    return {"max_tokens": config.max_output_tokens}
+
+
 def _build_live_pydantic_ai_model(config: WorkflowRunConfig, api_key: str | None = None) -> Any:
     """Build strict Pydantic AI 2.79.0 model over httpx2 + official SDK with max_retries=0."""
     http_client = _build_strict_async_sdk_http_client(config.timeout_seconds)
@@ -371,9 +388,10 @@ def _emit_otel_and_mlflow(
     idem_digest: str,
     brief: CatalystTriageBrief,
     span_exporter: SpanExporter | None = None,
+    metric_reader: MetricReader | None = None,
     mlflow_logger: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Emit OTLP gen_ai.* span/metrics and log live MLflow :5000 run when enabled."""
+    """Emit OTLP gen_ai.* span/metrics and log live MLflow :15000 run when enabled."""
     mlflow_uri = resolve_live_mlflow_tracking_uri(config.mlflow_tracking_uri)
     exp_id = "offline"
     run_id = "offline"
@@ -449,6 +467,7 @@ def _emit_otel_and_mlflow(
     with tracer.start_as_current_span("gen_ai.pydantic_ai.dbos.edgar_catalyst") as span:
         span.set_attribute("gen_ai.system", config.provider)
         span.set_attribute("gen_ai.request.model", canonical_model)
+        span.set_attribute("noesis.framework", FRAMEWORK_LABEL)
         span.set_attribute("noesis.usage_status", telemetry.usage_status)
         span.set_attribute("noesis.usage_measured", telemetry.usage_measured)
         if telemetry.total_input_tokens is not None:
@@ -474,14 +493,19 @@ def _emit_otel_and_mlflow(
     tp.shutdown()
 
     metrics_flushed: bool | None = None
-    if config.emit_live_telemetry:
-        m_exp = OTLPMetricExporter(endpoint=config.otel_metrics_url, timeout=10)
+    if config.emit_live_telemetry or metric_reader is not None:
+        if metric_reader is not None:
+            active_reader: MetricReader = metric_reader
+        else:
+            m_exp = OTLPMetricExporter(endpoint=config.otel_metrics_url, timeout=10)
+            active_reader = PeriodicExportingMetricReader(m_exp, export_interval_millis=60000)
         mp = MeterProvider(
             resource=resource,
-            metric_readers=[PeriodicExportingMetricReader(m_exp, export_interval_millis=60000)],
+            metric_readers=[active_reader],
         )
         meter = mp.get_meter("noesis.edgar_catalyst_workflow", "1.0.0")
         tok_counter = meter.create_counter("gen_ai_client_token_usage")
+        cost_counter = meter.create_counter("gen_ai_client_cost_usd")
         if telemetry.total_input_tokens is not None:
             tok_counter.add(
                 int(telemetry.total_input_tokens),
@@ -489,6 +513,7 @@ def _emit_otel_and_mlflow(
                     "gen_ai.system": config.provider,
                     "gen_ai.token.type": "input",
                     "gen_ai.request.model": canonical_model,
+                    "noesis.framework": FRAMEWORK_LABEL,
                 },
             )
         if telemetry.output_tokens is not None:
@@ -498,6 +523,40 @@ def _emit_otel_and_mlflow(
                     "gen_ai.system": config.provider,
                     "gen_ai.token.type": "output",
                     "gen_ai.request.model": canonical_model,
+                    "noesis.framework": FRAMEWORK_LABEL,
+                },
+            )
+        if telemetry.cache_read_input_tokens is not None and telemetry.cache_read_input_tokens > 0:
+            tok_counter.add(
+                int(telemetry.cache_read_input_tokens),
+                {
+                    "gen_ai.system": config.provider,
+                    "gen_ai.token.type": "cache_read",
+                    "gen_ai.request.model": canonical_model,
+                    "noesis.framework": FRAMEWORK_LABEL,
+                },
+            )
+        if (
+            telemetry.cache_creation_input_tokens is not None
+            and telemetry.cache_creation_input_tokens > 0
+        ):
+            tok_counter.add(
+                int(telemetry.cache_creation_input_tokens),
+                {
+                    "gen_ai.system": config.provider,
+                    "gen_ai.token.type": "cache_creation",
+                    "gen_ai.request.model": canonical_model,
+                    "noesis.framework": FRAMEWORK_LABEL,
+                },
+            )
+        if telemetry.estimated_total_cost_usd is not None:
+            cost_counter.add(
+                float(telemetry.estimated_total_cost_usd),
+                {
+                    "gen_ai.system": config.provider,
+                    "gen_ai.token.type": "total",
+                    "gen_ai.request.model": canonical_model,
+                    "noesis.framework": FRAMEWORK_LABEL,
                 },
             )
         metrics_flushed = bool(mp.force_flush(5000))
@@ -542,6 +601,7 @@ class _WorkflowRuntimeContext:
     model_override: Any
     api_key: str | None
     span_exporter: SpanExporter | None
+    metric_reader: MetricReader | None
     mlflow_logger: Callable[[dict[str, Any]], tuple[str, str]] | None
     use_dbos: bool
 
@@ -566,7 +626,9 @@ def _run_preflight_step_impl(run_token: str) -> dict[str, Any]:
 
 def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
     ctx = _ACTIVE_WORKFLOW_CONTEXTS[run_token]
-    agent_cls = importlib.import_module("pydantic_ai").Agent
+    pydantic_ai_mod = importlib.import_module("pydantic_ai")
+    agent_cls = pydantic_ai_mod.Agent
+    prompted_output_cls = pydantic_ai_mod.PromptedOutput
     resolved_model = (
         ctx.model_override
         if ctx.model_override is not None
@@ -574,7 +636,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
     )
     agent: Any = agent_cls(
         model=resolved_model,
-        output_type=CatalystTriageBrief,
+        output_type=prompted_output_cls(CatalystTriageBrief),
         retries=0,
         system_prompt=(
             "You are an off-hot-path SEC catalyst & dilution triage verifier. "
@@ -592,7 +654,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
     )
     result = agent.run_sync(
         prompt,
-        model_settings={"max_tokens": ctx.config.max_output_tokens, "temperature": 0.0},
+        model_settings=build_submit_model_settings(ctx.config),
     )
     brief = result.output
     if not isinstance(brief, CatalystTriageBrief):
@@ -622,6 +684,7 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         idem_digest=ctx.idem_digest,
         brief=brief,
         span_exporter=ctx.span_exporter,
+        metric_reader=ctx.metric_reader,
         mlflow_logger=ctx.mlflow_logger,
     )
     receipt = {
@@ -670,6 +733,7 @@ def run_edgar_catalyst_workflow(
     model_override: Any = None,
     api_key: str | None = None,
     span_exporter: SpanExporter | None = None,
+    metric_reader: MetricReader | None = None,
     mlflow_logger: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
     use_dbos: bool = True,
 ) -> dict[str, Any]:
@@ -712,6 +776,7 @@ def run_edgar_catalyst_workflow(
             model_override=model_override,
             api_key=api_key,
             span_exporter=span_exporter,
+            metric_reader=metric_reader,
             mlflow_logger=mlflow_logger,
             use_dbos=use_dbos,
         )
@@ -755,10 +820,12 @@ __all__ = [
     "DEFAULT_OTEL_METRICS_URL",
     "DEFAULT_OTEL_TRACES_URL",
     "DailyBudgetExceededError",
+    "FRAMEWORK_LABEL",
     "IdempotencyRegister",
     "POOL_FLOOR_USD",
     "PreWallViolationError",
     "WorkflowRunConfig",
+    "build_submit_model_settings",
     "compute_filing_idempotency_digest",
     "extract_usage_for_decimal_meter",
     "resolve_live_mlflow_tracking_uri",
