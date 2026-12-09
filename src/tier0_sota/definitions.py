@@ -22,6 +22,8 @@ from dagster import (
     ScheduleDefinition,
     asset,
     define_asset_job,
+    job,
+    op,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -2008,6 +2010,380 @@ daily_frontier_and_parity_schedule = ScheduleDefinition(
     default_status=DefaultScheduleStatus.STOPPED,
 )
 
+_DEFAULT_OFF_HOT_PATH_MLFLOW_URI = "http://127.0.0.1:15000"
+_DEFAULT_OFF_HOT_PATH_OTEL_ENDPOINT = "http://127.0.0.1:4318"
+_BANKED_API_POOL_FLOOR_USD = Decimal("25.00")
+_BANKED_API_CARD_LIABILITY_USD = Decimal("0.00")
+
+
+def _resolve_off_hot_path_mlflow_uri(explicit: str = "") -> str:
+    """Resolve live HTTP(S) MLflow URI (defaults to +10000 loopback :15000); reject sqlite/file."""
+    from urllib.parse import urlsplit
+
+    candidate = explicit.strip() or os.environ.get("MLFLOW_TRACKING_URI", "").strip()
+    if not candidate:
+        candidate = _DEFAULT_OFF_HOT_PATH_MLFLOW_URI
+    parsed = urlsplit(candidate)
+    if (parsed.scheme or "").lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(
+            f"Off-hot-path MLflow URI must be http(s):// (got {candidate!r}); "
+            "sqlite:/file: URIs are prohibited"
+        )
+    return candidate.rstrip("/")
+
+
+def _resolve_off_hot_path_otel_endpoints(explicit: str = "") -> tuple[str, str, str]:
+    """Resolve OTLP HTTP base endpoint + /v1/traces + /v1/metrics (defaults to 127.0.0.1:4318)."""
+    from urllib.parse import urlsplit
+
+    base = (
+        explicit.strip()
+        or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
+        or _DEFAULT_OFF_HOT_PATH_OTEL_ENDPOINT
+    ).rstrip("/")
+    parsed = urlsplit(base)
+    if (parsed.scheme or "").lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Off-hot-path OTel endpoint must be http(s):// (got {base!r})")
+    return base, f"{base}/v1/traces", f"{base}/v1/metrics"
+
+
+def _assert_off_hot_path_banked_api_guards(
+    *,
+    provider: Literal["anthropic", "openai"],
+    budget_raw: str,
+    budget_env_var: str,
+    pool_headroom_raw: str = "",
+) -> tuple[Decimal, Decimal | None]:
+    """Enforce fail-closed off-hot-path safety, explicit budget cap, $25 floor, and credentials."""
+    from evals.decimal_meter import (
+        DailyBudgetExceededError,
+        _validate_required_daily_budget_usd,
+    )
+
+    live_flag = os.environ.get("LIVE_EXECUTION_ENABLED", "false").strip().lower()
+    if live_flag != "false":
+        raise PermissionError(
+            "Off-hot-path Dagster eval schedules require LIVE_EXECUTION_ENABLED=false "
+            f"(got {live_flag!r})"
+        )
+
+    raw_budget = budget_raw.strip() or os.environ.get(budget_env_var, "").strip()
+    if not raw_budget:
+        raise DailyBudgetExceededError(
+            f"Missing mandatory explicit daily budget cap: set {budget_env_var} or op config "
+            "daily_budget_usd (fail-closed; zero paid-card fallback)"
+        )
+    try:
+        parsed_budget = Decimal(raw_budget)
+    except Exception as exc:
+        raise DailyBudgetExceededError(
+            f"Invalid daily_budget_usd {raw_budget!r} for {budget_env_var}"
+        ) from exc
+    resolved_budget = _validate_required_daily_budget_usd(parsed_budget)
+
+    env_key = "ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY"
+    if not os.environ.get(env_key, "").strip():
+        raise PermissionError(
+            f"Missing banked-API credential {env_key} for provider={provider!r} "
+            "(fail-closed; zero paid-card fallback and zero silent fake-green)"
+        )
+
+    raw_headroom = (
+        pool_headroom_raw.strip()
+        or os.environ.get("TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD", "").strip()
+    )
+    pool_headroom: Decimal | None = None
+    if raw_headroom:
+        try:
+            pool_headroom = Decimal(raw_headroom)
+        except Exception as exc:
+            raise DailyBudgetExceededError(
+                f"Invalid TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD={raw_headroom!r}"
+            ) from exc
+        if not pool_headroom.is_finite() or pool_headroom <= Decimal("0"):
+            raise DailyBudgetExceededError(
+                "Banked-API pool headroom above USD 25.00 floor must be > 0 "
+                f"(got {raw_headroom!r}; USD 0.00 card liability policy)"
+            )
+    return resolved_budget, pool_headroom
+
+
+def _load_prewall_edgar_digest(manifests_dir: Path, explicit_path: str = "") -> Any:
+    """Load pre-wall SEC filing digest from JSON or deterministic FIT <= 2026-10-01 reference."""
+    from evals.prompt_cache_bank import SecFilingDigest
+
+    candidate_str = (
+        explicit_path.strip() or os.environ.get("TIER0_EDGAR_CATALYST_DIGEST_JSON", "").strip()
+    )
+    digest_path = (
+        Path(candidate_str) if candidate_str else manifests_dir / "edgar_catalyst_input_digest.json"
+    )
+    if candidate_str and not digest_path.is_file():
+        raise FileNotFoundError(f"Configured SEC catalyst digest JSON not found: {digest_path}")
+    if digest_path.is_file():
+        raw = json.loads(digest_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"SEC catalyst digest JSON must be an object: {digest_path}")
+        raw_items = raw.get("items") or ("Item 2.02",)
+        return SecFilingDigest(
+            filing_id=str(raw["filing_id"]),
+            ticker=str(raw["ticker"]),
+            form_type=str(raw["form_type"]),
+            filing_date=str(raw["filing_date"]),
+            excerpt_text=str(raw["excerpt_text"]),
+            company_name=str(raw.get("company_name") or raw["ticker"]),
+            cik=str(raw["cik"]),
+            items=tuple(str(item) for item in raw_items),
+        )
+    return SecFilingDigest(
+        filing_id="acc-20260924-scheduled-ref-001",
+        ticker="NVDA",
+        form_type="8-K",
+        filing_date="2026-09-24",
+        excerpt_text=(
+            "Pre-wall FIT reference 8-K filed 2026-09-24 reporting quarterly operational "
+            "results with no equity dilution, no ATM shelf expansion, and no going-concern notice."
+        ),
+        company_name="NVIDIA Corp",
+        cik="0001045810",
+        items=("Item 2.02",),
+    )
+
+
+class EdgarCatalystScheduleConfig(Config):
+    """Config for weekday off-hot-path Pydantic AI + DBOS SEC catalyst triage schedule."""
+
+    provider: Literal["anthropic", "openai"] = "anthropic"
+    model: str = "claude-opus-5-5"
+    daily_budget_usd: str = ""
+    pool_remaining_above_floor_usd: str = ""
+    max_output_tokens: int = 1024
+    mlflow_tracking_uri: str = ""
+    otel_otlp_endpoint: str = ""
+    digest_json_path: str = ""
+
+
+@op(name="pydantic_dbos_edgar_catalyst_op")
+def pydantic_dbos_edgar_catalyst_op(
+    config: EdgarCatalystScheduleConfig,
+) -> dict[str, object]:
+    """Run off-hot-path Pydantic AI + DBOS SEC catalyst triage with atomic receipt & OTel export."""
+    from evals.edgar_catalyst_workflow import WorkflowRunConfig, run_edgar_catalyst_workflow
+    from evals.pit_seal import FIT_END_DATE
+
+    daily_budget, pool_headroom = _assert_off_hot_path_banked_api_guards(
+        provider=config.provider,
+        budget_raw=config.daily_budget_usd,
+        budget_env_var="TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD",
+        pool_headroom_raw=config.pool_remaining_above_floor_usd,
+    )
+    mlflow_uri = _resolve_off_hot_path_mlflow_uri(config.mlflow_tracking_uri)
+    otel_base, otel_traces_url, otel_metrics_url = _resolve_off_hot_path_otel_endpoints(
+        config.otel_otlp_endpoint
+    )
+
+    manifests_dir = _resolve_data_root() / "manifests"
+    state_dir = manifests_dir / "edgar_catalyst_state"
+    brief_receipt_path = manifests_dir / "edgar_catalyst_workflow_latest_brief.json"
+    schedule_receipt_path = manifests_dir / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+
+    digest = _load_prewall_edgar_digest(manifests_dir, config.digest_json_path)
+    wf_cfg = WorkflowRunConfig(
+        daily_budget_usd=daily_budget,
+        provider=config.provider,
+        model=config.model,
+        pool_remaining_above_floor_usd=pool_headroom,
+        max_output_tokens=config.max_output_tokens,
+        allow_postwall_live=False,
+        state_dir=state_dir,
+        mlflow_tracking_uri=mlflow_uri,
+        otel_traces_url=otel_traces_url,
+        otel_metrics_url=otel_metrics_url,
+        emit_live_telemetry=True,
+        out_receipt_path=brief_receipt_path,
+    )
+    wf_receipt = run_edgar_catalyst_workflow(digest, wf_cfg, use_dbos=True)
+    if (
+        wf_receipt.get("status") != "OK"
+        or wf_receipt.get("advisory_only") is not True
+        or wf_receipt.get("order_eligible") is not False
+    ):
+        raise RuntimeError(
+            "Off-hot-path Pydantic AI + DBOS workflow failed fail-closed contract checks: "
+            f"status={wf_receipt.get('status')!r}, "
+            f"order_eligible={wf_receipt.get('order_eligible')!r}"
+        )
+
+    schedule_receipt = cast(
+        dict[str, Any],
+        _sanitize_no_home_leaks(
+            {
+                "schema_version": "tier0.weekday-pydantic-dbos-edgar-catalyst-receipt.v1",
+                "schedule_name": "weekday_pydantic_dbos_edgar_catalyst_schedule",
+                "generated_at_utc": datetime.now(UTC).isoformat(),
+                "status": "OK",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "advisory_only": True,
+                "order_eligible": False,
+                "fit_cutoff_iso": FIT_END_DATE.isoformat(),
+                "daily_budget_usd": str(daily_budget),
+                "pool_floor_usd": str(_BANKED_API_POOL_FLOOR_USD),
+                "card_liability_usd": str(_BANKED_API_CARD_LIABILITY_USD),
+                "mlflow_tracking_uri": mlflow_uri,
+                "otel_otlp_endpoint": otel_base,
+                "brief_receipt_path": str(brief_receipt_path),
+                "workflow_receipt": wf_receipt,
+            }
+        ),
+    )
+    _write_json_atomic(schedule_receipt_path, schedule_receipt)
+    return cast(dict[str, object], schedule_receipt)
+
+
+@job(
+    name="pydantic_dbos_edgar_catalyst_job",
+    description=(
+        "Off-hot-path weekday Pydantic AI 2.79.0 + DBOS 3.7.0 SEC catalyst triage job "
+        "(FIT <= 2026-10-01, explicit daily USD budget cap, $25 pool floor, $0 card liability, "
+        "MLflow :15000 + OTel :4318 gen_ai.* telemetry, atomic receipt)."
+    ),
+)
+def pydantic_dbos_edgar_catalyst_job() -> None:
+    pydantic_dbos_edgar_catalyst_op()
+
+
+weekday_pydantic_dbos_edgar_catalyst_schedule = ScheduleDefinition(
+    name="weekday_pydantic_dbos_edgar_catalyst_schedule",
+    job=pydantic_dbos_edgar_catalyst_job,
+    cron_schedule="15 17 * * 1-5",
+    execution_timezone="America/New_York",
+    default_status=DefaultScheduleStatus.STOPPED,
+    description=(
+        "Weekday 17:15 ET (post-RTH close, outside 18:00-20:30 ET live exclusion window) "
+        "off-hot-path Pydantic AI + DBOS SEC catalyst triage schedule (FIT <= 2026-10-01, "
+        "fail-closed budget & banked-API credential guard, LIVE_EXECUTION_ENABLED=false)."
+    ),
+)
+
+
+class PromptfooRegressionScheduleConfig(Config):
+    """Config for weekday off-hot-path Promptfoo regression suite schedule."""
+
+    provider: Literal["anthropic", "openai"] = "anthropic"
+    model: str = "claude-opus-5-5"
+    daily_budget_usd: str = ""
+    pool_remaining_above_floor_usd: str = ""
+    mlflow_tracking_uri: str = ""
+    otel_otlp_endpoint: str = ""
+    max_concurrency: int = 1
+
+
+@op(name="promptfoo_regression_op")
+def promptfoo_regression_op(
+    config: PromptfooRegressionScheduleConfig,
+) -> dict[str, object]:
+    """Run off-hot-path Promptfoo regression suite with OTel gen_ai.* export & atomic receipt."""
+    from evals.decimal_meter import DailyBudgetExceededError
+    from evals.pit_seal import FIT_END_DATE
+    from scripts.run_promptfoo_live import run_promptfoo_suite
+
+    daily_budget, pool_headroom = _assert_off_hot_path_banked_api_guards(
+        provider=config.provider,
+        budget_raw=config.daily_budget_usd,
+        budget_env_var="TIER0_PROMPTFOO_DAILY_BUDGET_USD",
+        pool_headroom_raw=config.pool_remaining_above_floor_usd,
+    )
+    if pool_headroom is not None and daily_budget > pool_headroom:
+        raise DailyBudgetExceededError(
+            "Promptfoo daily budget cap exceeds remaining banked-API headroom above "
+            f"USD 25.00 pool floor ({daily_budget} > {pool_headroom})"
+        )
+
+    mlflow_uri = _resolve_off_hot_path_mlflow_uri(config.mlflow_tracking_uri)
+    otel_base, otel_traces_url, otel_metrics_url = _resolve_off_hot_path_otel_endpoints(
+        config.otel_otlp_endpoint
+    )
+    os.environ["PROMPTFOO_DISABLE_TELEMETRY"] = "1"
+    os.environ["PROMPTFOO_DISABLE_UPDATE"] = "1"
+
+    manifests_dir = _resolve_data_root() / "manifests"
+    eval_output_path = manifests_dir / "promptfoo_live_eval_output.json"
+    schedule_receipt_path = manifests_dir / "weekday_promptfoo_regression_receipt.json"
+
+    suite_result = run_promptfoo_suite(
+        daily_budget_usd=daily_budget,
+        offline=False,
+        dry_run=False,
+        output_json_path=eval_output_path,
+        provider=config.provider,
+        model=config.model,
+        mlflow_uri=mlflow_uri,
+        otel_traces_url=otel_traces_url,
+        otel_metrics_url=otel_metrics_url,
+        emit_live_telemetry=True,
+        max_concurrency=config.max_concurrency,
+    )
+    schedule_receipt = cast(
+        dict[str, Any],
+        _sanitize_no_home_leaks(
+            {
+                "schema_version": "tier0.weekday-promptfoo-regression-receipt.v1",
+                "schedule_name": "weekday_promptfoo_regression_schedule",
+                "generated_at_utc": datetime.now(UTC).isoformat(),
+                "status": suite_result.get("status"),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "advisory_only": True,
+                "order_eligible": False,
+                "fit_cutoff_iso": FIT_END_DATE.isoformat(),
+                "daily_budget_usd": str(daily_budget),
+                "pool_floor_usd": str(_BANKED_API_POOL_FLOOR_USD),
+                "card_liability_usd": str(_BANKED_API_CARD_LIABILITY_USD),
+                "promptfoo_disable_telemetry": "1",
+                "promptfoo_disable_update": "1",
+                "mlflow_tracking_uri": mlflow_uri,
+                "otel_otlp_endpoint": otel_base,
+                "eval_output_path": str(eval_output_path),
+                "suite_result": suite_result,
+            }
+        ),
+    )
+    _write_json_atomic(schedule_receipt_path, schedule_receipt)
+    if suite_result.get("status") != "OK":
+        raise RuntimeError(
+            "Off-hot-path Promptfoo regression suite failed fail-closed status gate: "
+            f"status={suite_result.get('status')!r}"
+        )
+    return cast(dict[str, object], schedule_receipt)
+
+
+@job(
+    name="promptfoo_regression_job",
+    description=(
+        "Off-hot-path weekday Promptfoo 0.126.0 regression suite job "
+        "(PROMPTFOO_DISABLE_TELEMETRY=1, PROMPTFOO_DISABLE_UPDATE=1, FIT <= 2026-10-01, "
+        "explicit daily USD budget cap, $25 pool floor, $0 card liability, "
+        "MLflow :15000 + OTel :4318 gen_ai.* telemetry, atomic receipt)."
+    ),
+)
+def promptfoo_regression_job() -> None:
+    promptfoo_regression_op()
+
+
+weekday_promptfoo_regression_schedule = ScheduleDefinition(
+    name="weekday_promptfoo_regression_schedule",
+    job=promptfoo_regression_job,
+    cron_schedule="30 17 * * 1-5",
+    execution_timezone="America/New_York",
+    default_status=DefaultScheduleStatus.STOPPED,
+    description=(
+        "Weekday 17:30 ET (post-RTH close, outside 18:00-20:30 ET live exclusion window) "
+        "off-hot-path Promptfoo regression schedule (FIT <= 2026-10-01, "
+        "fail-closed budget & banked-API credential guard, LIVE_EXECUTION_ENABLED=false)."
+    ),
+)
+
 
 def _summarize_adr0040_real_order_e2e(manifests_dir: Path) -> dict[str, Any]:
     """Return read-only sanitized summary of ADR-0040 real-order E2E receipt."""
@@ -2205,6 +2581,13 @@ defs = Definitions(
         nonstop_compounding_loop_job,
         frontier_and_parity_job,
         prewall_backtest_launchpad_job,
+        pydantic_dbos_edgar_catalyst_job,
+        promptfoo_regression_job,
     ],
-    schedules=[daily_compounding_reflection_schedule, daily_frontier_and_parity_schedule],
+    schedules=[
+        daily_compounding_reflection_schedule,
+        daily_frontier_and_parity_schedule,
+        weekday_pydantic_dbos_edgar_catalyst_schedule,
+        weekday_promptfoo_regression_schedule,
+    ],
 )
