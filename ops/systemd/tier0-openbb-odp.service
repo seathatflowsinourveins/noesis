@@ -4,7 +4,6 @@ After=network.target
 
 [Service]
 Type=simple
-User=sota
 NoNewPrivileges=yes
 WorkingDirectory=%h/noesis/ops/openbb-odp
 Environment=PYTHONDONTWRITEBYTECODE=1
@@ -18,4 +17,4 @@ MemoryMax=1G
 Nice=5
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

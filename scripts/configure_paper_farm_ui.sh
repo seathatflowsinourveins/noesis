@@ -115,7 +115,15 @@ if [[ -n "$sql_ps" ]]; then
     mv -f "$tmp_ps" "$ui_dir/persymbol_manifest.duckdb"
 fi
 
-sudo install -Dm644 "$repo_root/docker/duckdb-ui/paper-farm.conf" \
+if [[ "$real_probe" == *"|"* || "$real_probe" == *"&"* ]]; then
+    echo "FAIL-CLOSED: unsupported delimiter character in data root ($real_probe)" >&2
+    exit 1
+fi
+rendered_dropin="$(mktemp)"
+trap 'rm -f "$rendered_dropin"' EXIT
+sed "s|@TIER0_DATA_ROOT@|${real_probe}|g" \
+    "$repo_root/docker/duckdb-ui/paper-farm.conf" > "$rendered_dropin"
+sudo install -Dm644 "$rendered_dropin" \
     /etc/systemd/system/tier0-duckdb-ui.service.d/paper-farm.conf
 sudo systemctl daemon-reload
 sudo systemctl restart tier0-duckdb-ui.service

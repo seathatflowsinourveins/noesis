@@ -2366,8 +2366,10 @@ def test_duckdb_ui_dropin_binds_ledgers_read_only() -> None:
     """The DuckDB UI unit sees the paper ledgers only as read-only view catalogs."""
     from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES, _duckdb_filename
 
-    manifests = "%h/sota-data/manifests"
+    manifests = "@TIER0_DATA_ROOT@/manifests"
     dropin = (REPO_ROOT / "docker" / "duckdb-ui" / "paper-farm.conf").read_text(encoding="utf-8")
+    assert "%h" not in dropin
+    assert "/mnt/z" not in dropin
     lines = [
         line.strip()
         for line in dropin.splitlines()
@@ -3691,7 +3693,7 @@ def test_live_supervisor_starts_only_the_verified_frozen_release() -> None:
         "fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY",
         "LIVE_EXECUTION_ENABLED=false",
         "TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000",
-        'TIER0_DATA_ROOT="$HOME/sota-data"',
+        "TIER0_DATA_ROOT=/mnt/z/sota-data",
         '"$HOME/noesis/.venv/bin/python" -P -B -m tier0_sota.live.runner --supervise-live',
     )
     for part in required_in_order:
@@ -3780,9 +3782,9 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
     assert 'config get "$k"' in guard_text
     assert '[ "$val" = "false" ] || "$cbm" config set "$k" false' in guard_text
     duckdb_unit = (systemd_dir / "tier0-duckdb-ui.service").read_text(encoding="utf-8")
-    assert "BindReadOnlyPaths=-%h/sota-data/manifests/paper_farm_ui/tv_audit.duckdb:" in (
-        duckdb_unit
-    )
+    assert "%h" not in duckdb_unit
+    assert "scripts/configure_paper_farm_ui.sh" in duckdb_unit
+    assert "docker/duckdb-ui/paper-farm.conf" in duckdb_unit
 
     sa_exe = shutil.which("systemd-analyze")
     if os.name != "nt" and sa_exe is not None:

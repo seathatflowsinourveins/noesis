@@ -8,4 +8,4 @@ default_skills_dir = ""
 
 [mcp.spec]
 path = "./openbb-readonly.spec"
-content_sha256 = "4080e5fc2c07eb8b1cd349a2b6e7b5264efc589751e928a92adb772ccb395844"
+content_sha256 = "967f3891fed8b8977b7f0c0b5f3adfd990141c07993dc3b2f5377b507610b8c7"

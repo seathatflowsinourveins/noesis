@@ -38,7 +38,7 @@ function Resolve-Tier0PythonMode {
     throw (
         "Windows .venv at '$script:Tier0Py' is missing 'nautilus_trader' and 'uv run --no-sync python' is unavailable. " +
         "Repair Windows env with 'uv sync --frozen' in '$script:Tier0RepoRoot', or run WSL2 console: " +
-        "wsl.exe -d Noesis-SOTA -- bash -lc '$HOME/noesis/scripts/tv_console.sh <land|tickets|watchlist|ingest-clip|stage|confirm-paper>'"
+        "wsl.exe -d Noesis-SOTA -- bash -lc '`$HOME/noesis/scripts/tv_console.sh <land|tickets|watchlist|ingest-clip|stage|confirm-paper>'"
     )
 }
 

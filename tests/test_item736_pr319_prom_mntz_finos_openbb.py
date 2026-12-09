@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import re
@@ -191,10 +192,11 @@ def test_sweep_17_peer_worktrees_and_runtime_units_scrub_mnt_z(
     stats = perf.collect_workstation_resource_telemetry(probe_gpu=False)
     assert stats["peer_worktrees_count"] == 2.0
 
+    # Note: docker/systemd/tier0-live-supervisor.service is intentionally excluded because
+    # policy/live_surface.rego enforces byte-for-byte base parity outside governed live flags.
     for rel_path in (
         "docker/duckdb-ui/paper-farm.conf",
         "docker/systemd/tier0-duckdb-ui.service",
-        "docker/systemd/tier0-live-supervisor.service",
         "docker/systemd/tier0-workstation-sota-guard.service",
         "src/tier0_sota/live/protection_gap_sampler.py",
         "src/tier0_sota/tv/bridge.py",
@@ -205,6 +207,16 @@ def test_sweep_17_peer_worktrees_and_runtime_units_scrub_mnt_z(
     ):
         text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
         assert "/mnt/z" not in text, f"Stale /mnt/z path remained in {rel_path}"
+
+    # System units/drop-ins must never use %h (expands to /root under systemd PID 1).
+    for sys_unit_rel in (
+        "docker/duckdb-ui/paper-farm.conf",
+        "docker/systemd/tier0-duckdb-ui.service",
+    ):
+        assert "%h" not in (REPO_ROOT / sys_unit_rel).read_text(encoding="utf-8"), sys_unit_rel
+
+    tv_ps1 = (REPO_ROOT / "scripts/tv_console.ps1").read_text(encoding="utf-8")
+    assert "'`$HOME/noesis/scripts/tv_console.sh" in tv_ps1
 
 
 def test_sweep_16_and_19_security_md_and_locked_openbb_uv_projects() -> None:
@@ -223,6 +235,18 @@ def test_sweep_16_and_19_security_md_and_locked_openbb_uv_projects() -> None:
 
     mcp_toml = tomllib.loads((REPO_ROOT / "ops/openbb-mcp/openbb.toml").read_text(encoding="utf-8"))
     assert mcp_toml["mcp"]["spec"]["path"] == "./openbb-readonly.spec"
+    spec_doc = json.loads(
+        (REPO_ROOT / "ops/openbb-mcp/openbb-readonly.spec").read_text(encoding="utf-8")
+    )
+    assert spec_doc["base_url"] == "http://127.0.0.1:16900"
+    assert spec_doc["source_url"] == "http://127.0.0.1:16900/openapi.json"
+    spec_body = {k: v for k, v in spec_doc.items() if k != "content_sha256"}
+    expected_spec_sha = hashlib.sha256(
+        json.dumps(spec_body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    assert spec_doc["content_sha256"] == expected_spec_sha
+    assert mcp_toml["mcp"]["spec"]["content_sha256"] == expected_spec_sha
+
     mcp_json = json.loads(
         (REPO_ROOT / "ops/openbb-mcp/openbb-mcp.json").read_text(encoding="utf-8")
     )
@@ -239,6 +263,9 @@ def test_sweep_16_and_19_security_md_and_locked_openbb_uv_projects() -> None:
         assert "orca-wsl-gui" not in text
         assert "127.0.0.1" in text
         assert "NoNewPrivileges=yes" in text
+        assert "WantedBy=default.target" in text
+        assert "User=" not in text
+        assert "Group=" not in text
 
 
 def test_sweep_20_finos_digest_pins_and_mysql_84_migration_plan() -> None:
