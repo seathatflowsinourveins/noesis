@@ -553,3 +553,173 @@ def test_preflight_restic_gate_and_cache_reclaim_retirement_contract() -> None:
     ps1_required = ps1.split("$SystemdTimers = @(", 1)[1].split(")", 1)[0]
     assert "tier0-wsl-cache-reclaim.timer" not in ps1_required
     assert os.stat(PREFLIGHT_SH).st_mode & 0o111
+
+
+# --- PR #317 R1 P1-2: dual-drive receipt + preflight_resume.ps1 fail-closed parity ----------
+
+PREFLIGHT_PS1 = REPO_ROOT / "scripts" / "preflight_resume.ps1"
+_RESTIC_ENV = (
+    "TIER0_RESTIC_BACKUP_GATE",
+    "TIER0_RESTIC_BACKUP_MAX_AGE_SECS",
+    "TIER0_RESTIC_BACKUP_RECEIPT",
+)
+_PS1_MARK = "@@PS1_JSON@@"
+
+
+def _run_pwsh(body: str, **env: str) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
+    """Dot-source preflight_resume.ps1 (helpers only, no probes) and run `body` under pwsh."""
+    pwsh = shutil.which("pwsh")
+    assert pwsh is not None, "installed pwsh is required for the preflight_resume.ps1 parity gate"
+    run_env = {k: v for k, v in os.environ.items() if k not in _RESTIC_ENV}
+    run_env.update(env, TIER0_TEST_PS1=str(PREFLIGHT_PS1))
+    script = (
+        "$ErrorActionPreference='Stop'; . $env:TIER0_TEST_PS1; $Json = $true; "
+        f"$out = & {{ {body} }}; '{_PS1_MARK}' + ($out | ConvertTo-Json -Depth 6 -Compress)"
+    )
+    proc = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    line = next(ln for ln in proc.stdout.splitlines() if ln.startswith(_PS1_MARK))
+    return proc, json.loads(line.removeprefix(_PS1_MARK))
+
+
+def _ps1_restic_gate(receipt: Path, **env: str) -> tuple[str, dict[str, Any] | None]:
+    proc, out = _run_pwsh(
+        "Invoke-ResticBackupGate; "
+        "@{ gate = $Gates['restic_backup_fresh']; failures = @($Failures) }",
+        TIER0_RESTIC_BACKUP_RECEIPT=str(receipt),
+        **env,
+    )
+    return proc.stdout + proc.stderr, out["gate"]
+
+
+def _fresh(hours: float = 2.0) -> str:
+    return _iso_z(datetime.now(tz=UTC) - timedelta(hours=hours))
+
+
+def _repo(**fields: Any) -> dict[str, Any]:
+    return {"status": "OK", "restic_check_ok": True, "finished_at_utc": _fresh(), **fields}
+
+
+_DUAL_OK: dict[str, Any] = {
+    "primary_z": _repo(verified_restore_ok=True),
+    "secondary_c": _repo(restic_copy_ok=True),
+}
+
+_RECEIPT_REJECTS: list[tuple[dict[str, Any], str]] = [
+    ({"finished_at_utc": _fresh(37)}, "outside"),
+    ({"exit_code": 1}, "exit_code"),
+    ({"exit_code": "0"}, "exit_code"),
+    ({"exit_code": 0.0}, "exit_code"),
+    ({"verified_restore_ok": False}, "verified_restore_ok"),
+    ({"verified_restore_ok": "true"}, "verified_restore_ok"),
+    ({"finished_at_utc": "2026-12-08T10:00:00"}, "UTC"),
+    ({"finished_at_utc": "2026-12-08T10:00:00+05:00"}, "UTC"),
+    ({"finished_at_utc": "yesterday"}, "ISO-8601"),
+    ({"finished_at_utc": _fresh(-1)}, "outside"),
+    ({**_DUAL_OK, "secondary_c": _repo(restic_copy_ok=False)}, "secondary_c.restic_copy_ok"),
+    ({**_DUAL_OK, "secondary_c": _repo()}, "secondary_c.restic_copy_ok"),
+    (
+        {**_DUAL_OK, "secondary_c": _repo(restic_copy_ok=True, finished_at_utc=_fresh(37))},
+        "secondary_c.receipt age",
+    ),
+    ({**_DUAL_OK, "primary_z": _repo(status="FAILED")}, "primary_z.status must be OK"),
+    ({**_DUAL_OK, "primary_z": _repo(verified_restore_ok=False)}, "primary_z.verified_restore_ok"),
+    ({**_DUAL_OK, "secondary_repo": None}, "secondary_repo must be a JSON object"),
+    ({"repos": []}, "repos must be a non-empty JSON array"),
+    ({"repos": [_repo(restic_check_ok=False)]}, "repos[0].restic_check_ok"),
+]
+
+
+def _ids(cases: list[tuple[dict[str, Any], str]]) -> list[str]:
+    return [reason.replace(" ", "_") + f"-{i}" for i, (_, reason) in enumerate(cases)]
+
+
+def test_restic_dual_drive_receipt_passes_both_preflights(tmp_path: Path) -> None:
+    receipt = _write_receipt(tmp_path / "r.json", **_DUAL_OK)
+    proc = _check_receipt(receipt)
+    assert proc.returncode == 0, proc.stderr
+    assert "dual_drive=primary_z,secondary_c" in proc.stdout
+    _, gate = _ps1_restic_gate(receipt)
+    assert gate is not None and gate["ok"] is True, gate
+    assert "dual_drive=primary_z,secondary_c" in gate["detail"]
+    assert "verified_restore_ok=true" in gate["detail"]
+
+
+@pytest.mark.parametrize(("fields", "reason"), _RECEIPT_REJECTS, ids=_ids(_RECEIPT_REJECTS))
+def test_restic_receipt_rejects_fail_closed_in_sh_and_ps1(
+    tmp_path: Path, fields: dict[str, Any], reason: str
+) -> None:
+    receipt = _write_receipt(tmp_path / "r.json", **fields)
+    proc = _check_receipt(receipt)
+    assert proc.returncode != 0
+    assert "invalid or stale restic backup receipt" in proc.stderr and reason in proc.stderr
+    _, gate = _ps1_restic_gate(receipt)
+    assert gate is not None and gate["ok"] is False, gate
+    assert "invalid or stale restic backup receipt" in gate["detail"] and reason in gate["detail"]
+
+
+def test_ps1_restic_gate_env_contract_matches_sh(tmp_path: Path) -> None:
+    ok = _write_receipt(tmp_path / "r.json")
+    _, gate = _ps1_restic_gate(tmp_path / "absent.json")
+    assert gate is not None and gate["ok"] is False and "invalid or stale" in gate["detail"]
+    _, gate = _ps1_restic_gate(ok, TIER0_RESTIC_BACKUP_MAX_AGE_SECS="-5")
+    assert gate is not None and gate["ok"] is False and "positive integer" in gate["detail"]
+    _, gate = _ps1_restic_gate(ok, TIER0_RESTIC_BACKUP_MAX_AGE_SECS="3600")
+    assert gate is not None and gate["ok"] is False and "outside [-60, 3600]" in gate["detail"]
+    _, gate = _ps1_restic_gate(ok, TIER0_RESTIC_BACKUP_GATE="enforced")
+    assert gate is not None and gate["ok"] is True
+    for bogus in ("Disabled", "off", "skip"):
+        _, gate = _ps1_restic_gate(ok, TIER0_RESTIC_BACKUP_GATE=bogus)
+        assert gate is not None and gate["ok"] is False, bogus
+        assert f"unsupported TIER0_RESTIC_BACKUP_GATE={bogus}" in gate["detail"]
+    # Only the exact explicit offline-fixture opt-out skips the gate, and it does so loudly.
+    output, gate = _ps1_restic_gate(tmp_path / "absent.json", TIER0_RESTIC_BACKUP_GATE="disabled")
+    assert gate is None
+    assert "restic_backup_fresh gate disabled by TIER0_RESTIC_BACKUP_GATE=disabled" in output
+
+
+@pytest.mark.parametrize(
+    ("failures", "gates_total", "lanes", "verdict", "ready"),
+    [
+        (1, 12, ["sim-backtest", "paper", "half-auto-tv", "live"], "FAIL", []),
+        (0, 0, ["sim-backtest", "paper", "half-auto-tv", "live"], "FAIL", []),
+        (0, 12, [], "FAIL", []),
+        (0, 12, ["sim-backtest", "paper", "half-auto-tv", "live"], "PASS", None),
+    ],
+)
+def test_ps1_ready_lanes_fail_closed_parity(
+    failures: int, gates_total: int, lanes: list[str], verdict: str, ready: list[str] | None
+) -> None:
+    lanes_ps = "@(" + ",".join(f"'{lane}'" for lane in lanes) + ")"
+    _, out = _run_pwsh(
+        f"$v = Resolve-PreflightVerdict -FailureCount {failures} -GatesTotal {gates_total} "
+        f"-CandidateLanes {lanes_ps}; "
+        "[ordered]@{ verdict = $v.Verdict; passed = $v.Passed; ready_lanes = $v.ReadyLanes; "
+        "csv = $v.ReadyLanesCsv; count = $v.ReadyLanes.Count }"
+    )
+    expected = lanes if ready is None else ready
+    assert out["verdict"] == verdict
+    assert out["passed"] is (verdict == "PASS")
+    # Empty lanes must serialize as a JSON array `[]` (never null) and print `lanes=none`.
+    assert out["ready_lanes"] == expected and out["count"] == len(expected)
+    assert out["csv"] == (",".join(expected) if expected else "none")
+
+
+def test_ps1_manifest_wires_verdict_and_restic_gate_source_contract() -> None:
+    text = PREFLIGHT_PS1.read_text(encoding="utf-8")
+    assert '$ReadyLanes = @("sim-backtest"' not in text
+    assert "$ReadyLanes = $VerdictInfo.ReadyLanes" in text
+    assert "ready_lanes                   = $ReadyLanes" in text
+    tail = text.split("# Build & atomically write workstation_preflight_resume_manifest.json", 1)
+    assert "Invoke-ResticBackupGate" in tail[0].rsplit("function Invoke-ResticBackupGate", 1)[1]
+    receipt_fn = text.split("function Test-ResticBackupReceipt", 1)[1].split("\nfunction ", 1)[0]
+    assert "[System.Text.Json.JsonDocument]::Parse(" in receipt_fn
+    assert "ConvertFrom-Json" not in receipt_fn
+    assert "switch -CaseSensitive ($mode)" in text

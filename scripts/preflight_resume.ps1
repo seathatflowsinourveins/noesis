@@ -58,7 +58,7 @@ $SystemdTimers = @(
 )
 # Item 736 Finding #13: tier0-wsl-cache-reclaim.timer is retired from the required timer set
 # (never counted or enable --now'd here); scripts/preflight_resume.sh reports it as optional.
-$ReadyLanes = @("sim-backtest", "paper", "half-auto-tv", "live")
+$CandidateLanes = @("sim-backtest", "paper", "half-auto-tv", "live")
 $CleanupScriptPath = "Z:\workspaces\finish_post_restart_cleanup.ps1"
 
 function Get-PersistedEnvValue {
@@ -253,6 +253,213 @@ function Invoke-ExtendedPortalProbes {
         })
     }
     return @($results)
+}
+
+# Item 736 / PR #317 R1 P1-2 (fail-closed parity with scripts/preflight_resume.sh): lanes are
+# ready only on PASS (zero failures AND at least one gate), and zero ready lanes can never
+# publish PASS.
+function Resolve-PreflightVerdict {
+    param(
+        [int]$FailureCount,
+        [int]$GatesTotal,
+        [string[]]$CandidateLanes = @()
+    )
+    $passed = ($FailureCount -eq 0 -and $GatesTotal -gt 0)
+    $lanes = [string[]]@()
+    if ($passed) {
+        $lanes = [string[]]@($CandidateLanes)
+    }
+    if ($lanes.Count -eq 0) {
+        $passed = $false
+    }
+    return [pscustomobject]@{
+        Passed        = $passed
+        Verdict       = $(if ($passed) { "PASS" } else { "FAIL" })
+        ReadyLanes    = $lanes
+        ReadyLanesCsv = $(if ($lanes.Count -eq 0) { "none" } else { $lanes -join "," })
+    }
+}
+
+# Owner backup gate (Item 736 Finding #4, PR #317 R1 P1-2): same receipt contract as
+# check_restic_backup_receipt in scripts/preflight_resume.sh. Parsed with System.Text.Json so
+# finished_at_utc stays a raw string (ConvertFrom-Json would coerce it into a local DateTime).
+function Test-ResticBackupReceipt {
+    param(
+        [string]$Path,
+        [string]$MaxAgeSecs = "129600",
+        [string]$WslDistro = ""
+    )
+    function Stop-Unsafe([string]$Reason) {
+        throw "invalid or stale restic backup receipt: $Reason"
+    }
+    [long]$maxAge = 0
+    if ($MaxAgeSecs -cnotmatch '^[0-9]+$' -or -not [long]::TryParse($MaxAgeSecs, [ref]$maxAge) -or $maxAge -le 0) {
+        Stop-Unsafe "TIER0_RESTIC_BACKUP_MAX_AGE_SECS must be a positive integer"
+    }
+    $raw = $null
+    if (-not [string]::IsNullOrEmpty($WslDistro)) {
+        if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+            Stop-Unsafe "${Path}: wsl.exe not available to read the ext4 receipt"
+        }
+        $catLines = @(& wsl.exe -d $WslDistro --exec sh -c 'cat -- "$HOME/.local/state/noesis/restic-backup-latest.json"' 2>$null)
+        if ($LASTEXITCODE -ne 0) {
+            Stop-Unsafe "${Path}: unreadable inside $WslDistro (exit $LASTEXITCODE)"
+        }
+        $raw = $catLines -join "`n"
+    } else {
+        try {
+            $raw = [System.IO.File]::ReadAllText($Path, [System.Text.UTF8Encoding]::new($false, $true))
+        } catch {
+            Stop-Unsafe "${Path}: $($_.Exception.Message)"
+        }
+    }
+    $doc = $null
+    try {
+        $doc = [System.Text.Json.JsonDocument]::Parse($raw)
+    } catch {
+        Stop-Unsafe "${Path}: $($_.Exception.Message)"
+    }
+    try {
+        $root = $doc.RootElement
+        if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+            Stop-Unsafe "receipt root must be a JSON object"
+        }
+        $getProp = {
+            param($Element, [string]$Name)
+            $value = [System.Text.Json.JsonElement]::new()
+            if ($Element.TryGetProperty($Name, [ref]$value)) { return , $value }
+            return $null
+        }
+        $isTrue = {
+            param($Element, [string]$Name)
+            $value = & $getProp $Element $Name
+            return ($null -ne $value -and $value.ValueKind -eq [System.Text.Json.JsonValueKind]::True)
+        }
+        $freshAge = {
+            param([string]$Label, $Element)
+            if ($null -eq $Element -or $Element.ValueKind -ne [System.Text.Json.JsonValueKind]::String) {
+                Stop-Unsafe "missing or invalid ${Label}finished_at_utc"
+            }
+            $stamp = $Element.GetString()
+            if ([string]::IsNullOrEmpty($stamp) -or $stamp -cne $stamp.Trim()) {
+                Stop-Unsafe "missing or invalid ${Label}finished_at_utc"
+            }
+            $iso = '^(?<dt>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?)(?<tz>[Zz]|[+-]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?)?$'
+            $m = [regex]::Match($stamp, $iso)
+            if (-not $m.Success) {
+                Stop-Unsafe "${Label}finished_at_utc must be an ISO-8601 timestamp"
+            }
+            $formats = [string[]]@("yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss.FFFFFF")
+            $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+            $finished = [datetime]::MinValue
+            if (-not [datetime]::TryParseExact(($m.Groups["dt"].Value -replace ' ', 'T'), $formats,
+                    [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$finished)) {
+                Stop-Unsafe "${Label}finished_at_utc must be an ISO-8601 timestamp"
+            }
+            $tz = $m.Groups["tz"].Value
+            if ($tz -notin @("Z", "z") -and $tz -notmatch '^[+-]00:00(?::00(?:\.0{1,6})?)?$') {
+                Stop-Unsafe "${Label}finished_at_utc must be a UTC ISO-8601 timestamp"
+            }
+            $age = ([datetime]::UtcNow - $finished).TotalSeconds
+            if ($age -lt -60 -or $age -gt $maxAge) {
+                Stop-Unsafe ("{0}receipt age {1:F0}s outside [-60, {2}] seconds" -f $Label, $age, $maxAge)
+            }
+            return $age
+        }
+
+        $code = & $getProp $root "exit_code"
+        if ($null -eq $code -or $code.ValueKind -ne [System.Text.Json.JsonValueKind]::Number -or
+                $code.GetRawText() -cnotmatch '^-?[0-9]+$' -or $code.GetRawText() -notmatch '^-?0+$') {
+            $shown = if ($null -eq $code) { "None" } else { $code.GetRawText() }
+            Stop-Unsafe "exit_code must be integer 0, got $shown"
+        }
+        if (-not (& $isTrue $root "verified_restore_ok")) {
+            Stop-Unsafe "verified_restore_ok must be true"
+        }
+        $stampElement = & $getProp $root "finished_at_utc"
+        $age = & $freshAge "" $stampElement
+        $stamp = $stampElement.GetString()
+
+        $entries = [System.Collections.Generic.List[object]]::new()
+        foreach ($key in @("primary_z", "secondary_c", "secondary_repo")) {
+            $entry = & $getProp $root $key
+            if ($null -ne $entry) {
+                $entries.Add([pscustomobject]@{ Label = $key; Entry = $entry; IsCopy = ($key -ne "primary_z") })
+            }
+        }
+        $repos = & $getProp $root "repos"
+        if ($null -ne $repos) {
+            if ($repos.ValueKind -ne [System.Text.Json.JsonValueKind]::Array -or $repos.GetArrayLength() -eq 0) {
+                Stop-Unsafe "repos must be a non-empty JSON array when present"
+            }
+            $i = 0
+            foreach ($repoEntry in $repos.EnumerateArray()) {
+                $entries.Add([pscustomobject]@{ Label = "repos[$i]"; Entry = $repoEntry; IsCopy = $false })
+                $i++
+            }
+        }
+        foreach ($item in $entries) {
+            $label = $item.Label
+            $entry = $item.Entry
+            if ($entry.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) {
+                Stop-Unsafe "$label must be a JSON object"
+            }
+            $status = & $getProp $entry "status"
+            if ($null -eq $status -or $status.ValueKind -ne [System.Text.Json.JsonValueKind]::String -or $status.GetString() -cne "OK") {
+                $shown = if ($null -eq $status) { "None" } else { $status.GetRawText() }
+                Stop-Unsafe "$label.status must be OK, got $shown"
+            }
+            if (-not (& $isTrue $entry "restic_check_ok")) {
+                Stop-Unsafe "$label.restic_check_ok must be true"
+            }
+            foreach ($flag in @("restic_copy_ok", "verified_restore_ok")) {
+                $required = ($item.IsCopy -and $flag -eq "restic_copy_ok")
+                if (($required -or $null -ne (& $getProp $entry $flag)) -and -not (& $isTrue $entry $flag)) {
+                    Stop-Unsafe "$label.$flag must be true"
+                }
+            }
+            [void](& $freshAge "$label." (& $getProp $entry "finished_at_utc"))
+        }
+        $dual = if ($entries.Count -eq 0) { "absent" } else { (@($entries | ForEach-Object { $_.Label }) -join ",") }
+        return ("exit_code=0 verified_restore_ok=true finished_at_utc={0} age_s={1:F0} dual_drive={2}" -f $stamp, $age, $dual)
+    } finally {
+        $doc.Dispose()
+    }
+}
+
+# Only an explicit TIER0_RESTIC_BACKUP_GATE=disabled (offline fixtures) skips the gate, loudly;
+# any other non-default value fails closed. TIER0_RESTIC_BACKUP_RECEIPT overrides the receipt
+# path with a local file; otherwise the ext4 receipt is read inside $ExpectedWslDistro.
+function Invoke-ResticBackupGate {
+    $mode = if ([string]::IsNullOrEmpty($env:TIER0_RESTIC_BACKUP_GATE)) { "enforced" } else { $env:TIER0_RESTIC_BACKUP_GATE }
+    $maxAgeSecs = if ([string]::IsNullOrEmpty($env:TIER0_RESTIC_BACKUP_MAX_AGE_SECS)) { "129600" } else { $env:TIER0_RESTIC_BACKUP_MAX_AGE_SECS }
+    $receipt = $env:TIER0_RESTIC_BACKUP_RECEIPT
+    $wslDistro = ""
+    if ([string]::IsNullOrEmpty($receipt)) {
+        $wslDistro = $ExpectedWslDistro
+        $receipt = "wsl://$ExpectedWslDistro/`$HOME/.local/state/noesis/restic-backup-latest.json"
+    }
+    switch -CaseSensitive ($mode) {
+        "enforced" {
+            try {
+                $detail = Test-ResticBackupReceipt -Path $receipt -MaxAgeSecs $maxAgeSecs -WslDistro $wslDistro
+                Record-Gate -Name "restic_backup_fresh" -Passed $true -Detail "receipt=$receipt $detail"
+            } catch {
+                Record-Gate -Name "restic_backup_fresh" -Passed $false -Detail "receipt=$receipt $($_.Exception.Message)"
+            }
+        }
+        "disabled" {
+            Write-Warning "restic_backup_fresh gate disabled by TIER0_RESTIC_BACKUP_GATE=disabled (receipt=$receipt)"
+        }
+        default {
+            Record-Gate -Name "restic_backup_fresh" -Passed $false -Detail "unsupported TIER0_RESTIC_BACKUP_GATE=$mode (expected enforced|disabled)"
+        }
+    }
+}
+
+# Dot-sourced (offline regression tests): expose the helpers above without running any probe.
+if ($MyInvocation.InvocationName -eq '.') {
+    return
 }
 
 # 1. Fail-closed zero live broker ports (4001/7496/8798/8796)
@@ -894,11 +1101,16 @@ Record-Gate -Name "orca_multi_account_readiness" `
         leaked_global_auth_vars   = @($LeakedGlobalAuthVars)
     }
 
+# Owner backup gate: fail closed on a missing, stale or unverified ext4 restic receipt.
+Invoke-ResticBackupGate
+
 # Build & atomically write workstation_preflight_resume_manifest.json
 $GatesPassed = @($Gates.Values | Where-Object { $_.ok }).Count
 $GatesTotal = $Gates.Count
-$AllPassed = ($Failures.Count -eq 0)
-$Verdict = if ($AllPassed) { "PASS" } else { "FAIL" }
+$VerdictInfo = Resolve-PreflightVerdict -FailureCount $Failures.Count -GatesTotal $GatesTotal -CandidateLanes $CandidateLanes
+$AllPassed = $VerdictInfo.Passed
+$Verdict = $VerdictInfo.Verdict
+$ReadyLanes = $VerdictInfo.ReadyLanes
 
 $ManifestObj = [ordered]@{
     schema_version                = "tier0.workstation-preflight-resume.v1"
@@ -948,7 +1160,7 @@ if ($Json) {
 } else {
     $vColor = if ($AllPassed) { "Green" } else { "Red" }
     Write-Host ("[VERDICT: {0}] Workstation Preflight & Resume ({1}/{2} gates, {3}/15 portals, lanes={4}) -> {5}" -f `
-        $Verdict, $GatesPassed, $GatesTotal, $HealthyPortals, ($ReadyLanes -join ","), $ManifestPath) -ForegroundColor $vColor
+        $Verdict, $GatesPassed, $GatesTotal, $HealthyPortals, $VerdictInfo.ReadyLanesCsv, $ManifestPath) -ForegroundColor $vColor
 }
 
 if (-not $AllPassed) {
