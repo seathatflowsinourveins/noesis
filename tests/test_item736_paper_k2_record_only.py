@@ -35,7 +35,7 @@ from uuid import uuid4
 
 import duckdb
 import pytest
-from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.alpaca_sim import DEFAULT_START_UTC, FaultInjectingAlpacaSim
 
 from tier0_sota import conviction as conv
 from tier0_sota import risk
@@ -141,7 +141,7 @@ def _trip_k2(lane: pf.AlpacaPaperLane) -> None:
 
 
 def test_paper_k2_breach_latches_fuse_admits_entry_and_tags_override(tmp_path: Path) -> None:
-    now = datetime(2026, 12, 9, 16, 0, tzinfo=UTC)  # 11:00 ET (Wednesday RTH)
+    now = DEFAULT_START_UTC  # Wednesday 10:00 ET RTH (future of DuckDB current_timestamp)
     clients = {
         acct: FaultInjectingAlpacaSim(start=now, equity="100000")
         for acct in pf.ALPACA_LANE_PROFILES
@@ -171,7 +171,7 @@ def test_paper_k2_breach_latches_fuse_admits_entry_and_tags_override(tmp_path: P
             "SELECT day, tripped FROM paper_daily_fuse ORDER BY day"
         ).fetchall()
     assert len(fuse_rows) == 1
-    assert fuse_rows[0][0] == date(2026, 12, 9)
+    assert fuse_rows[0][0] == now.astimezone(runner.NY).date()
     assert fuse_rows[0][1] is True
 
     # Entry admission proceeds under record-only mode and records override=True.
@@ -400,7 +400,7 @@ def test_live_rapid_reentry_and_extreme_volume_reverse_hard_blocked_under_k2(
 
 
 def test_paper_clean_session_persists_override_false(tmp_path: Path) -> None:
-    now = datetime(2026, 12, 9, 16, 0, tzinfo=UTC)
+    now = DEFAULT_START_UTC
     clients = {
         acct: FaultInjectingAlpacaSim(start=now, equity="100000")
         for acct in pf.ALPACA_LANE_PROFILES
@@ -563,7 +563,7 @@ def test_idempotent_duckdb_migration_upgrades_legacy_tables(tmp_path: Path) -> N
 
 
 def test_performance_exports_honest_breaker_and_record_only_metrics(tmp_path: Path) -> None:
-    now_et = datetime(2026, 12, 9, 11, 0, tzinfo=runner.NY)
+    now_et = DEFAULT_START_UTC.astimezone(runner.NY)
     now_utc = now_et.astimezone(UTC)
     clients = {
         acct: FaultInjectingAlpacaSim(start=now_utc, equity="100000")
