@@ -593,7 +593,12 @@ def test_prometheus_premarket_session_gate_and_alertmanager_momentum_grouping() 
     rules_doc = yaml.safe_load(
         (REPO_ROOT / "docker" / "prometheus_rules.yml").read_text(encoding="utf-8")
     )
-    rules = {r["alert"]: r for grp in rules_doc.get("groups", []) for r in grp.get("rules", [])}
+    rules = {
+        r["alert"]: r
+        for grp in rules_doc.get("groups", [])
+        for r in grp.get("rules", [])
+        if "alert" in r
+    }
     assert len(rules) >= 15
 
     pm_rule = rules["Tier0PremarketMomentumIgnition"]

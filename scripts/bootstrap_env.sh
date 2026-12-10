@@ -68,18 +68,12 @@ elif [[ "$IS_WIN_BASH" -eq 0 && -f ".venv/Scripts/python.exe" && ! -x ".venv/bin
   export UV_PROJECT_ENVIRONMENT
   mkdir -p "$(dirname "$UV_PROJECT_ENVIRONMENT")" 2>/dev/null || true
 elif [[ "$IS_WIN_BASH" -eq 1 || "$PWD" == /mnt/* ]]; then
-  for uv_cache in "/mnt/z/sota-cache/uv" "/z/sota-cache/uv"; do
-    if [[ -d "$uv_cache" ]]; then
-      export UV_CACHE_DIR="${UV_CACHE_DIR:-$uv_cache}"
-      break
-    fi
-  done
-  for uv_py in "/mnt/z/sota-cache/uv-python" "/z/sota-cache/uv-python"; do
-    if [[ -d "$uv_py" ]]; then
-      export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$uv_py}"
-      break
-    fi
-  done
+  if [[ -d "/z/sota-cache/uv" ]]; then
+    export UV_CACHE_DIR="${UV_CACHE_DIR:-/z/sota-cache/uv}"
+  fi
+  if [[ -d "/z/sota-cache/uv-python" ]]; then
+    export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-/z/sota-cache/uv-python}"
+  fi
   export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
 fi
 

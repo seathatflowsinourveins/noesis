@@ -1959,7 +1959,7 @@
         "ruff",
         "ty",
         "deptry",
-        "ast-grep (24 rules)",
+        "ast-grep (29 rules in rules/zero_self_invention.yml: 28 error plus 1 warning)",
         "prek (10/10)",
         "gitleaks",
         "zizmor",

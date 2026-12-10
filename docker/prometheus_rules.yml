@@ -300,3 +300,13 @@ groups:
         annotations:
           summary: "Tier-0 catalyst pre-binary de-levering active on {{ $labels.symbol }} ({{ $value }}x)"
           description: "PrePlannedCatalystFactorV1 lowered auto-leverage cap below 1.00x on {{ $labels.symbol }} ahead of a binary catalyst window."
+
+  - name: tier0_sota_genai_eval_recording_rules
+    interval: 1m
+    rules:
+      - record: tier0:gen_ai_client_cost_usd_last_24h
+        expr: max by (exported_job, gen_ai_system, gen_ai_request_model) (last_over_time(gen_ai_client_cost_usd_total{gen_ai_token_type="total"}[24h]))
+      - record: tier0:gen_ai_client_token_usage_last_24h
+        expr: max by (exported_job, gen_ai_system, gen_ai_request_model, gen_ai_token_type) (last_over_time(gen_ai_client_token_usage_total[24h]))
+      - record: tier0:gen_ai_eval_series_present_24h
+        expr: count(last_over_time(gen_ai_client_token_usage_total[24h])) or vector(0)

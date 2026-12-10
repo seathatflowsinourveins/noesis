@@ -385,3 +385,107 @@ def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_p
     assert receipt["output_mtime_utc"].endswith("+00:00")
     assert res["summary"]["telemetry"]["usage_measured"] is True
     assert res["summary"]["telemetry"]["usage_status"] == "MEASURED"
+
+
+def test_promptfoo_live_config_ephemeral_cache_and_completion_details_parsing() -> None:
+    """Gap 1A: static >=1,050-token system block + completionDetails without double-counting."""
+    import yaml
+    from evals.decimal_meter import count_tokens_o200k
+
+    cfg_doc = yaml.safe_load(DEFAULT_LIVE_CONFIG.read_text(encoding="utf-8"))
+    provider_cfg = cfg_doc["providers"][0]["config"]
+    assert "temperature" not in provider_cfg
+    assert provider_cfg["cache_control"] == {"type": "ephemeral"}
+
+    messages = json.loads(cfg_doc["prompts"][0])
+    assert len(messages) == 2
+    sys_msg, user_msg = messages
+    assert sys_msg["role"] == "system"
+    assert sys_msg["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert count_tokens_o200k(sys_msg["content"][0]["text"]) >= 1050
+    assert user_msg == {"role": "user", "content": "Packet: {{packet_json}}"}
+
+    # Promptfoo 0.126.0 format: usage.prompt == uncached + cache_read + cache_create.
+    raw_pf = {
+        "results": {
+            "results": [
+                {
+                    "success": True,
+                    "response": {
+                        "tokenUsage": {
+                            "prompt": 1300,
+                            "completion": 45,
+                            "cached": 0,
+                            "completionDetails": {
+                                "cacheCreationInputTokens": 1200,
+                                "cacheReadInputTokens": 0,
+                            },
+                        }
+                    },
+                },
+                *[
+                    {
+                        "success": True,
+                        "response": {
+                            "tokenUsage": {
+                                "prompt": 1300,
+                                "completion": 45,
+                                "cached": 0,
+                                "completionDetails": {
+                                    "cacheCreationInputTokens": 0,
+                                    "cacheReadInputTokens": 1200,
+                                },
+                            }
+                        },
+                    }
+                    for _ in range(9)
+                ],
+            ]
+        }
+    }
+    summary = parse_promptfoo_output(
+        raw_pf,
+        provider="anthropic",
+        model="claude-opus-5-5",
+        daily_budget_usd=Decimal("1.00"),
+        expected_cases=10,
+    )
+    tel = summary["telemetry"]
+    assert tel["cache_ttl"] == "5m"
+    assert tel["total_input_tokens"] == 13_000
+    assert tel["uncached_input_tokens"] == 1_000
+    assert tel["cache_creation_input_tokens"] == 1_200
+    assert tel["cache_read_input_tokens"] == 10_800
+    assert Decimal(str(tel["cache_read_ratio"])) >= Decimal("0.80")
+    assert tel["prefix_drift_alert"] is False
+
+    # Raw Anthropic usage (input_tokens without Promptfoo's allInputTokens prompt) is preserved.
+    raw_anth = {
+        "results": {
+            "results": [
+                {
+                    "success": True,
+                    "response": {
+                        "tokenUsage": {
+                            "input_tokens": 100,
+                            "output_tokens": 40,
+                            "cache_read_input_tokens": 1100,
+                            "cache_creation_input_tokens": 0,
+                        }
+                    },
+                }
+            ]
+        }
+    }
+    anth_summary = parse_promptfoo_output(
+        raw_anth,
+        provider="anthropic",
+        model="claude-opus-5-5",
+        daily_budget_usd=Decimal("1.00"),
+        expected_cases=1,
+    )
+    anth_tel = anth_summary["telemetry"]
+    assert anth_tel["uncached_input_tokens"] == 100
+    assert anth_tel["cache_read_input_tokens"] == 1100
+    assert anth_tel["total_input_tokens"] == 1200
+    assert anth_tel["prefix_drift_alert"] is False

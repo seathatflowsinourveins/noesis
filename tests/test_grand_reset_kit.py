@@ -459,7 +459,23 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
 
     rules_raw = (REPO_ROOT / "docker" / "prometheus_rules.yml").read_text("utf-8")
     rules_doc = yaml.safe_load(rules_raw)
-    rule_names = {r["alert"] for grp in rules_doc.get("groups", []) for r in grp.get("rules", [])}
+    rule_names = {
+        r["alert"]
+        for grp in rules_doc.get("groups", [])
+        for r in grp.get("rules", [])
+        if "alert" in r
+    }
+    record_names = {
+        r["record"]
+        for grp in rules_doc.get("groups", [])
+        for r in grp.get("rules", [])
+        if "record" in r
+    }
+    assert {
+        "tier0:gen_ai_client_cost_usd_last_24h",
+        "tier0:gen_ai_client_token_usage_last_24h",
+        "tier0:gen_ai_eval_series_present_24h",
+    }.issubset(record_names)
     assert {
         "Tier0DailyDrawdownBreakerTripped",
         "Tier0PaperTelemetryOrExecutionDown",

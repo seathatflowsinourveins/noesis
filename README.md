@@ -1,6 +1,6 @@
 # `noesis` — Clean-Room Tier-0 SOTA Quantitative Stack (`seathatflowsinourveins/noesis`)
 
-Clean-room Python 3.13 (`uv`) repository operating strictly under **SOTA Upstream Convergence directed by Core Trading Philosophy** and the **5 consolidated foundation pillars** ([`AGENTS.md`](AGENTS.md), [`docs/adr/ADR-0041.md`](docs/adr/ADR-0041.md), [`PHILOSOPHY_COMPOUNDING_MANIFEST.json`](PHILOSOPHY_COMPOUNDING_MANIFEST.json), [`upstream-map.toml`](upstream-map.toml)). Zero Self-Invention is enforced mechanically via upstream gates (`ast-grep` `27` structural rules, single-winner OSI `uv.lock`, `deptry`, `ruff`, `ty`, `prek`, `gitleaks`, `trivy`, `zizmor`, `Z3` SMT proofs, immutable `risk.py` SHA-256, and `live_execution_enabled = False`) with zero arbitrary LOC caps.
+Clean-room Python 3.13 (`uv`) repository operating strictly under **SOTA Upstream Convergence directed by Core Trading Philosophy** and the **5 consolidated foundation pillars** ([`AGENTS.md`](AGENTS.md), [`docs/adr/ADR-0041.md`](docs/adr/ADR-0041.md), [`PHILOSOPHY_COMPOUNDING_MANIFEST.json`](PHILOSOPHY_COMPOUNDING_MANIFEST.json), [`upstream-map.toml`](upstream-map.toml)). Zero Self-Invention is enforced mechanically via upstream gates (`ast-grep` `29` structural rules in `rules/zero_self_invention.yml`: `28` `severity: error` plus `1` `severity: warning`, single-winner OSI `uv.lock`, `deptry`, `ruff`, `ty`, `prek`, `gitleaks`, `trivy`, `zizmor`, `Z3` SMT proofs, immutable `risk.py` SHA-256, and `live_execution_enabled = False`) with zero arbitrary LOC caps.
 
 ## Architecture & Upstream Modules
 
