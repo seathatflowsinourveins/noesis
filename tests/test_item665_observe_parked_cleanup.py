@@ -408,6 +408,53 @@ def test_stop_replaced_without_a_cid_while_an_adopted_lifecycle_overlaps_is_the_
     assert _tca_exec_ids(lane.duckdb_path) == []
 
 
+@pytest.mark.parametrize("mark", ["test_named_root", "test_group", "no_test_mark"])
+@pytest.mark.parametrize("clock", ["decided_1s_after_the_fill", "closed_1s_before_the_root"])
+def test_a_host_clock_a_second_off_keeps_an_unnamed_replacement_the_engines(
+    tmp_path: Path, mark: str, clock: str
+) -> None:
+    # Decision times are written from the host clock, order and fill times come from the broker.
+    # S0 is a test stop (by name or by a test-registered group) or carries no test mark; an
+    # adopted guard ratchets it and the replacement S1 gets a broker id. With the decision a
+    # second outside the chain by the host clock, the allowance the candidate walk uses (60 s)
+    # keeps S1 the engine's: never closed as a test row or as not ours, on either path.
+    s0_cid = TEST_CID if mark == "test_named_root" else "7e57ab1e-0000-4000-8000-0000000000b6"
+    s0 = _stop("ord-s0", s0_cid)
+    s0.replaced_by = "ord-s1"
+    s1 = _stop("ord-s1", "3fa3ae17-0000-4000-8000-0000000000b7", replaces="ord-s0")
+    if mark == "test_group":
+        for node in (s0, s1):
+            node.group_id, node.group_role = TEST_GROUP, OrderGroupRole.STOP_LOSS
+    broker = _OwnedExitBroker(
+        {"ord-s0": s0, "ord-s1": s1}, [_fill("ex-s1", "ord-s1", side="sell")], by_cid={}
+    )
+    lane = _lane(tmp_path, broker)
+    _seed_decision_rows(lane.duckdb_path, [(ADOPTED_CID, "NVDA", "LONG", "ADOPTED")])
+    if mark == "test_group":
+        _seed_test_group_row(lane.duckdb_path, TEST_GROUP)
+    if clock == "decided_1s_after_the_fill":  # the fill is at NOW
+        _set_decision(lane.duckdb_path, ADOPTED_CID, decided_at=NOW + timedelta(seconds=1))
+    else:
+        _set_decision(
+            lane.duckdb_path,
+            ADOPTED_CID,
+            decided_at=NOW - timedelta(hours=1),
+            closed_at=s0.submitted_at - timedelta(seconds=1),
+        )
+
+    assert runner.reconcile_fills(lane, _QuoteData()) == 0
+    row = _parked_rows(lane.duckdb_path)["ex-s1"]
+    assert (row["reason"], row["resolved_at_utc"], row["resolution_reason"]) == (
+        "replaced_chain_unproven",
+        None,
+        None,
+    )
+    out = _adjudicate(lane, tmp_path)
+    assert _outcomes(out) == [("left_parked_engine_order", f"root_cid={s0_cid}")]
+    assert _parked(lane.duckdb_path)["ex-s1"] == (None, None, None)
+    assert _tca_exec_ids(lane.duckdb_path) == []
+
+
 # ---------------------------------------------------------------------------
 # Adjudicator: a chain read to its root and head
 # ---------------------------------------------------------------------------
@@ -830,11 +877,18 @@ def _farm(
     return farm, brokers, leg
 
 
+# The behaviour tests' account_refresh stage (production: 12 s). With the lanes' own reconcile
+# deadline off (the step does not use it), a loaded host cannot turn a behaviour test into a
+# timing one; the step stays bounded by ``io_deadline - R`` and its own clock, and the tests of
+# the bounds keep the production values.
+_STAGE_SECS = 30.0
+
+
 def _refresh(
     farm: paper_farm.PaperFarmCoordinator,
     *,
     use_exec_manifest: bool = True,
-    reconcile_timeout_secs: float | None = runner._ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS,
+    reconcile_timeout_secs: float | None = None,
     now: datetime = NOW,
 ) -> dict[str, Any]:
     return runner.refresh_accounts(
@@ -864,7 +918,7 @@ class _StepSpy:
         real_step = runner._observe_adjudicate_parked_fills
 
         def _open(path: Any, **kw: Any) -> Any:
-            record = {"path": str(path), **kw}
+            record = {"path": str(path), "at": time.monotonic(), **kw}
             self.opens.append(record)
             if self._active:
                 self.in_step.append(record)
@@ -919,25 +973,49 @@ def _add_owned_synthetic_exit(
         con.close()
 
 
+def _add_engine_add_row(
+    farm: paper_farm.PaperFarmCoordinator, brokers: dict[str, _StepBroker]
+) -> None:
+    """A parked pyramid add on the last lane, oldest of its rows: the engine's, cannot resolve."""
+    brokers[LAST_LANE].orders["ord-pyr"] = _order("ord-pyr", "noesis-pyr-2a200407-1")
+    brokers[LAST_LANE].fills.append(_fill("ex-pyr", "ord-pyr", tx=NOW - timedelta(minutes=1)))
+    con = duckdb.connect(str(farm.lanes[LAST_LANE].duckdb_path))
+    try:
+        con.execute(
+            "INSERT INTO paper_parked_fills (lane, execution_id, order_id, symbol, side, qty, "
+            "price, tx_time, reason, parked_at_utc) VALUES (?, 'ex-pyr', 'ord-pyr', 'NVDA', "
+            "'buy', 1, 120, ?, 'unattributed', ?)",
+            [LAST_LANE, (NOW - timedelta(minutes=1)).isoformat(), NOW.isoformat()],
+        )
+    finally:
+        con.close()
+
+
 @pytest.mark.parametrize("use_exec_manifest", [True, False], ids=["exec_manifest", "broker"])
-def test_step_records_owned_rows_on_the_last_lane_and_the_lane_reads_ok(
+def test_step_records_owned_rows_and_stamps_the_one_it_cannot_resolve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_exec_manifest: bool
 ) -> None:
     # Production runs the execution-manifest variant; the broker variant is the fallback. One
-    # owned capped stop leg and one owned synthetic exit (its benchmark is a ledger read).
+    # owned capped stop leg, one owned synthetic exit (its benchmark is a ledger read) and one
+    # engine pyramid add that stays parked, so the attempt stamp's open is on the path too. Four
+    # decisions keep the three rows inside the step's 16 lookups.
     now = datetime.now(UTC)  # the execution manifest's freshness is checked against now
-    farm, brokers, leg = _farm(tmp_path, monkeypatch, use_exec_manifest=use_exec_manifest, now=now)
+    farm, brokers, leg = _farm(
+        tmp_path, monkeypatch, n_decisions=4, use_exec_manifest=use_exec_manifest, now=now
+    )
     _add_owned_synthetic_exit(farm, brokers)
+    _add_engine_add_row(farm, brokers)
+    db = farm.lanes[LAST_LANE].duckdb_path
+    assert _attempts(db)["ex-pyr"] == (None, 0)
     cycle = _fresh_cycle(now, *brokers.values())
     spy = _StepSpy(monkeypatch)
 
     cycle.call(
         "account_refresh",
-        runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+        _STAGE_SECS,
         lambda: _refresh(farm, use_exec_manifest=use_exec_manifest, now=now),
     )
     assert cycle.status["account_refresh"] == "ok" and len(spy.calls) == 1
-    db = farm.lanes[LAST_LANE].duckdb_path
     assert _tca_rows(db)["ex-cap"] == {"broker_order_id": leg.id, **_GROUP_LEG_ROW}
     assert set(_tca_exec_ids(db)) == {"ex-cap", "ex-exit"}
     con = duckdb.connect(str(db))
@@ -953,14 +1031,19 @@ def test_step_records_owned_rows_on_the_last_lane_and_the_lane_reads_ok(
         ("ex-exit", "owned_recorded"),
     ]
     assert all(str(ref).startswith("observe-auto:") for _eid, _reason, ref in stamped)
+    assert _parked(db)["ex-pyr"] == (None, None, None)
+    stamped_at, attempts = _attempts(db)["ex-pyr"]
+    assert stamped_at is not None and attempts == 1
     status = _status(farm, LAST_LANE)
-    assert status["reconcile_status"] == "OK" and status["reconcile_faults"] == 0
-    assert status["unresolved_parked_fills_count"] == 0
-    assert status["reconcile_parked_fills_count"] == 0
-    assert "last_reconcile_error" not in status
+    assert status["reconcile_status"] == "FAILING"
+    assert status["last_reconcile_error"] == "unresolved_parked_fills=1"
+    assert status["unresolved_parked_fills_count"] == 1
+    assert status["reconcile_parked_fills_count"] == 1
     # Every ledger open on the step's path: the row pick, the identity check, the adjudicator's
-    # own opens, the synthetic exit's benchmark read and both TCA writes. Each tries twice at most.
-    assert len(spy.in_step) >= 9, spy.in_step
+    # own opens, the synthetic exit's benchmark read, both TCA writes and the attempt stamp of
+    # the add (a writable open). Each tries twice at most.
+    assert len(spy.in_step) >= 10, spy.in_step
+    assert sum(1 for o in spy.in_step if not o.get("read_only")) >= 5, spy.in_step
     assert all(o.get("lock_attempts") == 2 for o in spy.in_step), spy.in_step
     assert {o["path"] for o in spy.in_step} == {str(db)}
     assert any(o.get("read_only") is True for o in spy.in_step)
@@ -1019,7 +1102,7 @@ def test_step_runs_after_the_lanes_reconcile_deadline_when_the_cycle_has_time(
 
     cycle.call(
         "account_refresh",
-        runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+        _STAGE_SECS,
         lambda: _refresh(
             farm, now=now, reconcile_timeout_secs=0.2 if lane_deadline == "passed" else None
         ),
@@ -1073,7 +1156,7 @@ def test_step_does_nothing_where_it_must_not_run(
 
     cycle.call(
         "account_refresh",
-        runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+        _STAGE_SECS,
         lambda: _refresh(farm, now=now),
     )
     assert spy.calls == [] and spy.in_step == []
@@ -1098,7 +1181,8 @@ class _IoCycle:
         self.request_timeout_cap: float | None = None
 
 
-R = runner._OBSERVE_STEP_SCAN_RESERVE_SECS
+R = runner._OBSERVE_STEP_SCAN_RESERVE_SECS  # 10 s
+H = runner._OBSERVER_RECONCILE_HEADROOM_SECS  # 2 s before the account_refresh stage ends
 
 
 @pytest.mark.parametrize(
@@ -1106,8 +1190,8 @@ R = runner._OBSERVE_STEP_SCAN_RESERVE_SECS
     [
         (R + 0.70, 10.0, False),  # io_deadline - now < R + 0.75
         (R + 0.80, 10.0, True),
-        (30.0, 0.5 + 0.70, False),  # the account_refresh stage ends too soon
-        (30.0, 0.5 + 0.80, True),
+        (30.0, H + 0.70, False),  # the account_refresh stage ends too soon
+        (30.0, H + 0.80, True),
     ],
 )
 def test_step_starts_nothing_with_less_than_the_minimum_left(
@@ -1121,8 +1205,9 @@ def test_step_starts_nothing_with_less_than_the_minimum_left(
 
     result = runner._observe_adjudicate_parked_fills(lane, _QuoteData(), now=now)
     if runs:
-        # It started (row pick, identity check); a loaded host may not finish the row in 0.8 s.
-        assert result[1] is None and result[0] in {0, 1}
+        # It started (row pick, identity check); a loaded host may not finish the row in 0.8 s,
+        # or may end the identity check at D (then no writable open starts: ``(None, None)``).
+        assert result[1] is None and result[0] in {None, 0, 1}
         assert spy.opens and ("get_account", "") in brokers[LAST_LANE].calls
         return
     assert result == (None, None)
@@ -1131,7 +1216,7 @@ def test_step_starts_nothing_with_less_than_the_minimum_left(
 
 @pytest.mark.parametrize(
     ("io_in", "stage_in"),
-    [(None, None), (R + 2.0, 2.2), (R + 1.2, 9.0), (30.0, 9.0)],
+    [(None, None), (R + 3.0, H + 1.6), (R + 1.6, 9.0), (30.0, 9.0)],
     ids=["no_cycle", "stage_bound", "io_bound", "three_seconds"],
 )
 def test_step_deadline_is_never_later_than_any_bound(
@@ -1155,12 +1240,89 @@ def test_step_deadline_is_never_later_than_any_bound(
     (kw,) = seen
     bounds = [now + 3.0]
     if io_in is not None and stage_in is not None:
-        bounds += [now + io_in - R, now + stage_in - 0.5]
+        bounds += [now + io_in - R, now + stage_in - H]
     assert kw["deadline_mono"] == pytest.approx(min(bounds))
     assert all(kw["deadline_mono"] <= bound for bound in bounds)
     assert (kw["max_rows"], kw["max_lookups"], kw["duckdb_lock_attempts"]) == (3, 16, 2)
     assert kw["execution_ids"] == ["ex-cap"] and kw["dry_run"] is False
+    assert kw["writes_end_at_deadline"] is True
     assert kw["audit_ref"].startswith("observe-auto:")
+
+
+def test_step_whose_identity_check_reaches_its_deadline_opens_nothing_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The broker answers the identity check after D: the step stops before the adjudicator's
+    # writable open, so the row keeps its place and the lane keeps the reconcile's count.
+    farm, brokers, _leg = _farm(tmp_path, monkeypatch, step_secs=3.0)
+    lane, broker = farm.lanes[LAST_LANE], brokers[LAST_LANE]
+    now = time.monotonic()
+    io_deadline = now + R + 0.9
+    deadline = io_deadline - R
+    _mount(broker, _IoCycle(io_deadline, now + 30.0))
+    real_account = broker.get_account
+
+    def _late_account() -> Any:
+        while time.monotonic() < deadline + 0.05:
+            time.sleep(0.02)
+        return real_account()
+
+    monkeypatch.setattr(broker, "get_account", _late_account)
+    spy = _StepSpy(monkeypatch)
+    before = _attempts(lane.duckdb_path)
+
+    assert runner._observe_adjudicate_parked_fills(lane, _QuoteData(), now=now) == (None, None)
+    assert spy.in_step and all(o.get("read_only") is True for o in spy.in_step), spy.in_step
+    assert _attempts(lane.duckdb_path) == before
+    assert not [c for c in broker.calls if c[0].startswith("get_order")]
+
+
+def test_step_that_reaches_its_deadline_holds_every_get_and_write_to_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # D is the I/O cutoff less R, one second away; each order read takes 0.4 s, so the row in
+    # flight runs into D. Every GET sees the cycle's deadline and request cap held to D; after D
+    # only that row's attempt stamp and the read-only closing count open the ledger.
+    farm, brokers, _leg = _farm(tmp_path, monkeypatch, step_secs=3.0)
+    lane, broker = farm.lanes[LAST_LANE], brokers[LAST_LANE]
+    db = lane.duckdb_path
+    now = time.monotonic()
+    io_deadline = now + R + 1.0
+    deadline = io_deadline - R  # as the step computes D
+    cycle = _IoCycle(io_deadline, now + 30.0)
+    _mount(broker, cycle)
+    gets: list[tuple[str, float, float, float | None]] = []
+
+    def _slow(name: str, real: Any) -> Any:
+        def _get(*args: Any, **kw: Any) -> Any:
+            gets.append((name, time.monotonic(), cycle.deadline, cycle.request_timeout_cap))
+            time.sleep(0.4)
+            return real(*args, **kw)
+
+        return _get
+
+    for name in ("get_order_by_id", "get_order_by_client_id"):
+        monkeypatch.setattr(broker, name, _slow(name, getattr(broker, name)))
+    spy = _StepSpy(monkeypatch)
+
+    remaining, fault = runner._observe_adjudicate_parked_fills(lane, _QuoteData(), now=now)
+    assert fault is None and remaining == 1
+    assert time.monotonic() > deadline and gets, gets
+    for _name, at, cycle_deadline, cap in gets:
+        assert at < deadline  # no read starts after D
+        assert cycle_deadline <= deadline
+        # The cap is a per-request duration: never longer than the step's slice, and a read
+        # started under it ends at or before D (the adapter takes the smaller of the two).
+        assert cap is not None and 0 < cap <= deadline - now
+        assert at + min(cycle_deadline - at, cap) <= deadline
+    late = [
+        (bool(o.get("read_only")), o["lock_attempts"]) for o in spy.opens if o["at"] >= deadline
+    ]
+    assert late == [(False, 2), (True, 2)], spy.opens  # the attempt stamp, the closing count
+    assert _parked(db)["ex-cap"] == (None, None, None)
+    assert _attempts(db)["ex-cap"][1] == 1
+    assert _tca_exec_ids(db) == []
+    assert cycle.deadline == now + 30.0 and cycle.request_timeout_cap is None  # restored
 
 
 def test_step_leaves_a_row_needing_more_than_sixteen_lookups_parked(
@@ -1240,7 +1402,7 @@ def test_step_fault_is_a_lane_fault_and_account_refresh_stays_ok(
 
     cycle.call(
         "account_refresh",
-        runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+        _STAGE_SECS,
         lambda: _refresh(farm, now=now),
     )
     assert cycle.status["account_refresh"] == "ok" and cycle.failure is None
@@ -1257,7 +1419,7 @@ def test_step_fault_is_a_lane_fault_and_account_refresh_stays_ok(
 
 
 # ---------------------------------------------------------------------------
-# The six real rows of 2026-12-09: test brackets in replacement chains
+# The six real test rows of 2026-12-09 (1 + 3 + 2 fills): test brackets in replacement chains
 # ---------------------------------------------------------------------------
 
 GROUP_A = uuid.UUID("6f0e1d2c-0000-4000-8000-0000000000a9")  # a test entry's group on AMD
@@ -1286,8 +1448,8 @@ def _link(
 
 def _real_rows() -> tuple[dict[str, SimpleNamespace], list[dict[str, Any]]]:
     """(a) a take-profit leg re-priced into a test name, (b) a test entry re-priced into another
-    test name (three fills), (c) as (a) on (b)'s symbol, and the opposite of (c): its last link
-    has a broker id (``ex-d``)."""
+    test name (three fills), (c) as (a) on (b)'s symbol (two fills), and the opposite of (c): its
+    last link has a broker id (``ex-d1``)."""
     tp = OrderGroupRole.TAKE_PROFIT
     entry = OrderGroupRole.ENTRY
     a_root = "1b2c3d4e-0000-4000-8000-0000000000a0"  # broker-assigned: no prefix at all
@@ -1380,12 +1542,16 @@ def _real_rows() -> tuple[dict[str, SimpleNamespace], list[dict[str, Any]]]:
         _fill("ex-b1a", "ord-b1", tx=S + timedelta(seconds=4)),
         _fill("ex-b1b", "ord-b1", tx=S + timedelta(seconds=5)),
         _fill("ex-c1", "ord-c1", side="sell", tx=S + timedelta(seconds=6)),
+        _fill("ex-c1b", "ord-c1", side="sell", tx=S + timedelta(seconds=6, milliseconds=800)),
         _fill("ex-d1", "ord-d1", side="sell", tx=S + timedelta(seconds=6, milliseconds=500)),
     ]
     return {o.id: o for o in links}, fills
 
 
-def _real_rows_lane(tmp_path: Path) -> tuple[_OwnedExitBroker, paper_farm.AlpacaPaperLane]:
+def _real_rows_lane(
+    tmp_path: Path, *, parked: bool = True
+) -> tuple[_OwnedExitBroker, paper_farm.AlpacaPaperLane]:
+    """The real rows on a lane; ``parked``: as open parked rows, else only at the broker."""
     orders, fills = _real_rows()
     broker = _OwnedExitBroker(orders, fills, by_cid={})
     lane = _lane(tmp_path, broker)
@@ -1412,6 +1578,8 @@ def _real_rows_lane(tmp_path: Path) -> tuple[_OwnedExitBroker, paper_farm.Alpaca
         closed_at=S + timedelta(seconds=7),
         close_cause="NATIVE_STOP_OR_EXTERNAL_CLOSE",
     )
+    if not parked:
+        return broker, lane
     con = duckdb.connect(str(lane.duckdb_path))
     try:
         paper_farm.ensure_parked_fills_table(con)
@@ -1441,6 +1609,7 @@ _REAL_ROW_TEST_ROOTS = {
     "ex-b1a": "noesis-e2e-w2-b0b0b0b0",
     "ex-b1b": "noesis-e2e-w2-b0b0b0b0",
     "ex-c1": "1b2c3d4e-0000-4000-8000-0000000000c0",
+    "ex-c1b": "1b2c3d4e-0000-4000-8000-0000000000c0",
 }
 
 
@@ -1456,7 +1625,7 @@ def test_the_real_test_bracket_rows_end_as_test_order_fills(
     else:
         monkeypatch.setattr(runner, "_OBSERVE_STEP_MAX_SECS", 10.0)  # see ``_farm``
         by_eid = {}
-        for _cycle in range(2):  # three rows per observe cycle
+        for _cycle in range(3):  # seven rows, three per observe cycle
             seen: list[dict[str, Any]] = []
             real_locked = runner._adjudicate_parked_fills_locked
             monkeypatch.setattr(
@@ -1465,6 +1634,9 @@ def test_the_real_test_bracket_rows_end_as_test_order_fills(
                 lambda *a, _s=seen, _r=real_locked, **k: _s.append(_r(*a, **k)) or _s[-1],
             )
             runner._observe_adjudicate_parked_fills(lane, _QuoteData(), now=time.monotonic())
+            (summary,) = seen
+            # (c)'s opposite stays parked and is picked again by the third run (no back-off yet).
+            assert summary["rows_loaded"] == (3, 3, 2)[_cycle]
             for summary in seen:
                 by_eid |= {
                     o["execution_id"]: (o["outcome"], o["detail"]) for o in summary["outcomes"]
@@ -1485,11 +1657,50 @@ def test_the_real_test_bracket_rows_end_as_test_order_fills(
     assert _tca_exec_ids(lane.duckdb_path) == []
     assert _row_groups(lane.duckdb_path) == {
         "ex-a1": str(GROUP_A),
-        **{eid: str(GROUP_B) for eid in ("ex-b0", "ex-b1a", "ex-b1b", "ex-c1")},
+        **{eid: str(GROUP_B) for eid in ("ex-b0", "ex-b1a", "ex-b1b", "ex-c1", "ex-c1b")},
         "ex-d1": None,
     }
     assert _candidate_lookups(broker) == []
     status = lane.write_status(
         equity=100000.0, observation=True, reconcile_clean=True, reconcile_parked_fills_count=1
     )
-    assert status["test_order_fills_count"] == 5 and status["reconcile_status"] == "FAILING"
+    assert status["test_order_fills_count"] == 6 and status["reconcile_status"] == "FAILING"
+
+
+def test_one_observe_pass_over_the_real_rows_then_the_step_closes_the_parked_test_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The same fills as they first arrive, through one capped reconcile pass. A fill on a link
+    # whose successor the pass does not read ((b)'s root) parks open: with the adopted NVDA
+    # lifecycle overlapping, an unread link may be the engine's. The uncapped step that follows
+    # reads that successor (a test name) and closes the row as a test row; (c)'s opposite stays.
+    broker, lane = _real_rows_lane(tmp_path, parked=False)
+    db = lane.duckdb_path
+
+    assert runner.reconcile_fills(lane, _QuoteData()) == 0
+    rows = _parked_rows(db)
+    terminal = {
+        eid
+        for eid, row in rows.items()
+        if row["resolved_at_utc"] is not None and row["resolution_reason"] == "test_order_fill"
+    }
+    open_rows = {eid: row["reason"] for eid, row in rows.items() if row["resolved_at_utc"] is None}
+    assert terminal == {"ex-a1", "ex-b1a", "ex-b1b", "ex-c1", "ex-c1b"}
+    assert open_rows == {"ex-b0": "replaced_chain_unproven", "ex-d1": "replaced_chain_unproven"}
+    assert set(rows) == terminal | set(open_rows)
+    assert _candidate_lookups(broker) == []
+
+    monkeypatch.setattr(runner, "_OBSERVE_STEP_MAX_SECS", 10.0)  # see ``_farm``
+    remaining, fault = runner._observe_adjudicate_parked_fills(
+        lane, _QuoteData(), now=time.monotonic()
+    )
+    assert (remaining, fault) == (1, None)
+    parked = _parked(db)
+    assert parked["ex-b0"][1] == "test_order_fill"
+    assert str(parked["ex-b0"][2]).startswith("observe-auto:")
+    assert parked["ex-d1"] == (None, None, None)
+    assert _tca_exec_ids(db) == []
+    status = lane.write_status(
+        equity=100000.0, observation=True, reconcile_clean=True, reconcile_parked_fills_count=1
+    )
+    assert status["test_order_fills_count"] == 6

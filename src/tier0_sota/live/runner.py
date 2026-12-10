@@ -955,7 +955,9 @@ def _unowned_verdict(
     The engine's when a chain cid is a decision (any status) or engine-named, the group is a
     decision's ``oto_group_id``, or a link after the root is unnamed or unread while a decision
     on the symbol (any status, ``adopted-`` too) overlapped the chain: decided no later than the
-    fill, not closed before the root was submitted (an unknown time overlaps). An adopted or
+    fill, not closed before the root was submitted (an unknown time overlaps), each within
+    ``_EXIT_CONTEXT_CAUSAL_SKEW_SECS``: decision times come from the host clock, order and fill
+    times from the broker's, as in the candidate walk. An adopted or
     pooled guard ratchets any resting exit-side stop, and the replacement gets a broker id, so
     such a link may be the engine's own. Else a test when a chain cid is test-named or the group
     was registered by a ``test_order_fill`` row (``''`` matches nothing). Else foreign.
@@ -970,13 +972,14 @@ def _unowned_verdict(
     )
     group_key = _order_group_key(order)
     named = [cid for cid in chain_cids if cid]
+    skew = timedelta(seconds=_EXIT_CONTEXT_CAUSAL_SKEW_SECS)
     if any(cid in identity.cids or _is_engine_named_cid(cid) for cid in named) or (
         group_key and group_key in identity.groups
     ):
         return "engine"
     if any(not _is_test_order_cid(cid) for cid in chain_cids[1:]) and any(
-        (decided is None or fill_time is None or decided <= fill_time)
-        and (closed is None or root_submitted_at is None or closed >= root_submitted_at)
+        (decided is None or fill_time is None or decided <= fill_time + skew)
+        and (closed is None or root_submitted_at is None or closed >= root_submitted_at - skew)
         for decided, closed in identity.spans.get(str(getattr(order, "symbol", "") or ""), ())
     ):
         return "engine"
@@ -2803,11 +2806,14 @@ def _adjudicate_parked_fills_locked(
     pending_rows: Sequence[tuple[str, str, Any]] | None = None,
     offset: int = 0,
     duckdb_lock_attempts: int | None = None,
+    writes_end_at_deadline: bool = False,
 ) -> dict[str, Any]:
     """Body of ``adjudicate_parked_fills``; the caller holds the observe-cycle lock.
 
     ``duckdb_lock_attempts`` bounds every ledger open of the run. A resolved row keeps the order's
-    group id (``order_group_id``).
+    group id (``order_group_id``). With ``writes_end_at_deadline`` (the observe step) no ledger
+    work starts after ``deadline_mono`` but finishing the row in flight: a row already in
+    ``paper_tca_fills`` waits for the next run, and the closing count opens read-only.
 
     ``pending_rows`` (dry-run backfill only) adjudicates fills that were never parked, minus any
     execution id already resolved in ``paper_parked_fills``. With ``dry_run`` every DuckDB
@@ -2874,7 +2880,10 @@ def _adjudicate_parked_fills_locked(
         outcome: str
         detail: str | None
         attempted = False
-        if eid in recorded_exec:
+        if writes_end_at_deadline and time.monotonic() >= deadline_mono:
+            outcome = "left_parked_budget_or_deadline"
+            detail = "adjudicator max_lookups or deadline reached before this row"
+        elif eid in recorded_exec:
             outcome, detail = "owned_already_recorded", "execution_id already in paper_tca_fills"
         elif oid and oid in legacy_orders:
             outcome = "owned_already_recorded"
@@ -2981,7 +2990,9 @@ def _adjudicate_parked_fills_locked(
     remaining = 0
     if Path(lane.duckdb_path).exists():
         with open_bounded_duckdb(
-            lane.duckdb_path, read_only=dry_run, lock_attempts=duckdb_lock_attempts
+            lane.duckdb_path,
+            read_only=dry_run or writes_end_at_deadline,
+            lock_attempts=duckdb_lock_attempts,
         ) as conn:
             remaining = _count_unresolved_parked_fills(conn, lane.account)
     summary.update(
@@ -3010,15 +3021,22 @@ def _adjudicate_parked_fills_locked(
 
 
 # The observe cycle's parked-fill step: rows and lookups per cycle, the deadline bounds, the least
-# time it starts with, and the attempts of every ledger open. The scanner stages after
-# account_refresh took 10.1 s at p50, 15.0 s at p95 (1,812 cycles of 2026-12-08/09): the step ends
-# that reserve before the cycle's fixed I/O cutoff, and half a second before the stage's own.
+# time it starts with, and the attempts of every ledger open. Measured from each cycle's observer
+# block in the observe job's journal (1,145 cycles, 2026-12-09 04:00 to 19:16 EST):
+# previous_source_age_s p05 41.1, p50 45.5, p95 48.9, so io_budget (ObserverCycle) is 15.0 s at
+# p50, 16.9 s at p95, 20.2 s at most; account_refresh p50 2.50, p95 3.67, max 3.87 s (regular
+# hours p50 3.54); the I/O stages after it (discover, sweep, sip, vix, borrow, opra,
+# news_and_corporate_actions, sec) summed p50 7.04, p95 8.41, p99 9.52, max 11.76 s (regular
+# hours p95 9.13, p99 10.47); I/O budget left after all of them min 2.17, p05 3.54, p50 6.14 s.
+# With a 10 s reserve the step can start on every one of those cycles (with 16 s, on 1); ranking
+# and writes run after the I/O cutoff and are not part of it. The step also ends the observer
+# reconcile headroom (2 s) before the account_refresh stage's deadline, for the last lane's
+# status write and UI export that follow it inside the stage.
 _OBSERVE_STEP_MAX_ROWS = 3
 _OBSERVE_STEP_MAX_LOOKUPS = 16
 _OBSERVE_STEP_MAX_SECS = 3.0
-_OBSERVE_STEP_STAGE_HEADROOM_SECS = 0.5
 _OBSERVE_STEP_MIN_SECS = 0.75
-_OBSERVE_STEP_SCAN_RESERVE_SECS = 16.0
+_OBSERVE_STEP_SCAN_RESERVE_SECS = 10.0
 _OBSERVE_STEP_DUCKDB_LOCK_ATTEMPTS = 2
 
 
@@ -3027,9 +3045,10 @@ def _observe_adjudicate_parked_fills(
 ) -> tuple[int | None, str | None]:
     """Try up to three open parked fills of a PAPER lane under the observe cycle's own lock.
 
-    ``D = min(now + 3.0, io_deadline - R, stage deadline - 0.5)`` over the mounted observer cycles
+    ``D = min(now + 3.0, io_deadline - R, stage deadline - 2.0)`` over the mounted observer cycles
     (``deadline``: the account_refresh stage's own); under 0.75 s nothing is read.
     Rows are picked read-only in the adjudicator's rotating order; none means no broker call.
+    No ledger work starts after D but finishing the row in flight and a read-only closing count.
     ``adjudicate_parked_fills`` would wait on the lock the cycle holds, so the locked body runs
     directly. Any exception but 401/403 is a counted fault, returned as text. Returns
     ``(unresolved parked fills remaining, fault)``; ``(None, None)`` when nothing was tried.
@@ -3038,14 +3057,14 @@ def _observe_adjudicate_parked_fills(
     for cycle in _mounted_observer_cycles(lane.trading_client, data):
         for attr, margin in (
             ("io_deadline", _OBSERVE_STEP_SCAN_RESERVE_SECS),
-            ("deadline", _OBSERVE_STEP_STAGE_HEADROOM_SECS),
+            ("deadline", _OBSERVER_RECONCILE_HEADROOM_SECS),
         ):
             bound = getattr(cycle, attr, None)
             if isinstance(bound, (int, float)) and not isinstance(bound, bool):
                 deadline = min(deadline, float(bound) - margin)
     available = deadline - now
     if available < _OBSERVE_STEP_MIN_SECS:
-        LOG.info("Lane %s parked-fill step skipped: available_s=%.3f", lane.account, available)
+        LOG.warning("Lane %s parked-fill step skipped: available_s=%.3f", lane.account, available)
         return None, None
     attempts = _OBSERVE_STEP_DUCKDB_LOCK_ATTEMPTS
     prior_failures = _snapshot_observer_failures(lane.trading_client, data)
@@ -3071,19 +3090,21 @@ def _observe_adjudicate_parked_fills(
                     lane, f"observe-auto:{datetime.now(UTC).isoformat()}"
                 )
                 _verify_paper_lane_broker_identity(lane, lock_attempts=attempts)
-                summary = _adjudicate_parked_fills_locked(
-                    lane,
-                    data,
-                    audit_ref=audit_ref,
-                    max_rows=_OBSERVE_STEP_MAX_ROWS,
-                    max_lookups=_OBSERVE_STEP_MAX_LOOKUPS,
-                    deadline_mono=deadline,
-                    execution_ids=ids,
-                    now_utc=None,
-                    dry_run=False,
-                    duckdb_lock_attempts=attempts,
-                )
-            remaining = int(summary["unresolved_parked_fills_remaining"])
+                if time.monotonic() < deadline:  # the identity check may have reached D
+                    summary = _adjudicate_parked_fills_locked(
+                        lane,
+                        data,
+                        audit_ref=audit_ref,
+                        max_rows=_OBSERVE_STEP_MAX_ROWS,
+                        max_lookups=_OBSERVE_STEP_MAX_LOOKUPS,
+                        deadline_mono=deadline,
+                        execution_ids=ids,
+                        now_utc=None,
+                        dry_run=False,
+                        duckdb_lock_attempts=attempts,
+                        writes_end_at_deadline=True,
+                    )
+                    remaining = int(summary["unresolved_parked_fills_remaining"])
     except Exception as exc:
         if _is_fail_closed_auth_error(exc):
             raise
@@ -3094,7 +3115,7 @@ def _observe_adjudicate_parked_fills(
         LOG.warning("Lane %s parked-fill step fault: %s", lane.account, fault, exc_info=True)
     finally:
         _clear_handled_observer_failure(lane.trading_client, data, prior_failures=prior_failures)
-        LOG.info(
+        LOG.warning(
             "Lane %s parked-fill step: available_s=%.3f elapsed_s=%.3f remaining=%s",
             lane.account,
             available,
