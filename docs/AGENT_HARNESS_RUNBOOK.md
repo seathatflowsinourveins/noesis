@@ -1,6 +1,6 @@
 # Tier-0 SOTA Agent Harness & Compounding Lanes Runbook (`noesis`)
 
-Canonical detailed operational reference relocated from root `AGENTS.md` for `Z:\noesis` across all **8 supported runtimes** (`Antigravity`, `Codex`, `Claude Code` via `CLAUDE.md` -> `@AGENTS.md`, `Gemini CLI`, `OpenCode`, `Orca`, `oh-my-pi` [`omp`], `pi`). Authoritative inventories: `upstream-map.toml`, `ARCHITECTURE_MANIFEST.json`, `LLM_HARNESS_MANIFEST.json` (`scripts/sync_manifest.py`), `PHILOSOPHY_COMPOUNDING_MANIFEST.json`, `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `mise.toml`, `justfile`.
+Canonical detailed operational reference relocated from root `AGENTS.md` for this repository across all **8 supported runtimes** (`Antigravity`, `Codex`, `Claude Code` via `CLAUDE.md` -> `@AGENTS.md`, `Gemini CLI`, `OpenCode`, `Orca`, `oh-my-pi` [`omp`], `pi`). Authoritative inventories: `upstream-map.toml`, `ARCHITECTURE_MANIFEST.json`, `LLM_HARNESS_MANIFEST.json` (`scripts/sync_manifest.py`), `PHILOSOPHY_COMPOUNDING_MANIFEST.json`, `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `mise.toml`, `justfile`.
 
 ---
 
