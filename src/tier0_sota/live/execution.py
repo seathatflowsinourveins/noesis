@@ -779,6 +779,14 @@ PAPER_WS_BAR_FRESHNESS_SECS = 15.0
 PAPER_SCANNER_BAR_FRESHNESS_SECS = 90.0
 LIVE_BAR_FRESHNESS_SECS = 60.0
 PAPER_WS_ENTRY_PRINT_MAX_AGE_SECS = 15.0
+# Feed liveness (Item 736), LIVE and PAPER alike. The status says SUPERVISING only while the
+# newest print on the active feed is younger than FEED_LIVENESS_MAX_AGE_SECS in event time
+# (exchange timestamp against the supervisor's clock). Every valid print stamps that clock,
+# whether or not it passes entry admission. A print stamped further ahead of the clock than
+# FEED_PRINT_FUTURE_TOLERANCE_SECS is not evidence of a live feed and does not stamp it.
+FEED_LIVENESS_MAX_AGE_SECS = 60.0
+FEED_PRINT_FUTURE_TOLERANCE_SECS = 1.0
+FEED_STATUSES = frozenset({"AWAITING_MARKET_DATA", "SUPERVISING"})
 TERMINAL_FEED_EMIT_MIN_INTERVAL_SECS = 1.0
 TRADING_STATUS_RESUME_COOLDOWN_SECS = 60.0
 WS_BOUNDED_CHANNEL_MAX_SYMBOLS = 120
@@ -1237,6 +1245,30 @@ def is_entry_print_fresh(
         ):
             return True
     return False
+
+
+def classify_feed_status(
+    session: str,
+    last_print_utc: datetime | None,
+    now_utc: datetime,
+) -> str:
+    """Feed liveness in event time: ``CLOSED``, ``SUPERVISING`` or ``AWAITING_MARKET_DATA``.
+
+    ``last_print_utc`` is the exchange timestamp of the newest print on the active feed and
+    ``now_utc`` the supervisor's clock. The feed counts as live only while that print is
+    younger than ``FEED_LIVENESS_MAX_AGE_SECS`` and not stamped further ahead of the clock than
+    ``FEED_PRINT_FUTURE_TOLERANCE_SECS``. Receive time plays no part: prints that arrive now
+    but were made minutes ago are a consumer backlog, and that is not a live feed.
+    """
+    if session == "CLOSED":
+        return "CLOSED"
+    stamp = _as_utc(last_print_utc)
+    if stamp is None:
+        return "AWAITING_MARKET_DATA"
+    age = (now_utc - stamp).total_seconds()
+    if -FEED_PRINT_FUTURE_TOLERANCE_SECS <= age < FEED_LIVENESS_MAX_AGE_SECS:
+        return "SUPERVISING"
+    return "AWAITING_MARKET_DATA"
 
 
 def evaluate_paper_rpm_admission(
@@ -2545,9 +2577,18 @@ class Guard:
     lifecycle_closed: bool = False
     # Data plane (R2): the newest exchange timestamp this guard acted on, and when (monotonic)
     # its price was last confirmed by a stream print or a REST latest-trade poll.
+    # last_price_lag_secs is how old that price already was when it was confirmed: the supervisor
+    # clock minus the exchange timestamp for a stream print, zero for a REST answer (the latest
+    # print or quote is current as of the request) and for a broker mark. Item 736.
+    # stream_lag_secs is the same measure for the newest stream print seen for this symbol,
+    # taken or not, and stream_lag_mono when it was seen: while the stream runs late the REST
+    # poll drives the guard on every tick.
     last_trade_ts: datetime | None = None
     last_price_mono: float = 0.0
+    last_price_lag_secs: float = 0.0
     last_price_source: str = ""
+    stream_lag_secs: float = 0.0
+    stream_lag_mono: float = 0.0
     supervised_since_mono: float = 0.0
     last_heartbeat_mono: float = 0.0
     # Regime flip (R7): consecutive scan generations in which the regime stood against this
@@ -2791,10 +2832,35 @@ class Guard:
         self.exit_refusal_count = 0
         self.next_exit_attempt_mono = 0.0
 
-    def price_age_secs(self, now_mono: float | None = None) -> float:
-        """Seconds since this guard's price was last confirmed (since it began, if never)."""
+    def price_silence_secs(self, now_mono: float | None = None) -> float:
+        """Seconds since this guard last took a price, by receipt (since it began, if never)."""
         now = time.monotonic() if now_mono is None else now_mono
         return max(0.0, now - (self.last_price_mono or self.supervised_since_mono))
+
+    def price_age_secs(self, now_mono: float | None = None) -> float:
+        """Age of this guard's confirmed price in event time (since it began, if never).
+
+        The time since the price was taken plus how old it already was then
+        (``last_price_lag_secs``). A stream that delivers prints minutes late therefore ages the
+        price by those minutes, so the REST fallback and ``DATA_STALE`` fire during a consumer
+        backlog instead of the guard looking fresh on old prints (Item 736). It is never less
+        than ``price_silence_secs``: every threshold read against it is at least as strict.
+        """
+        return self.price_silence_secs(now_mono) + max(0.0, self.last_price_lag_secs)
+
+    def stream_is_lagging(self, now_mono: float | None = None) -> bool:
+        """True while this symbol's stream prints arrive late (Item 736).
+
+        The newest stream print seen, taken or not, was more than
+        ``GUARD_PRICE_REST_FALLBACK_SECS`` old on arrival, and it was seen within
+        ``GUARD_DATA_STALE_SECS``. The REST poll then confirms the price on every tick, so the
+        guard follows current prices and never goes long enough without one to take a late
+        print out of order.
+        """
+        if self.stream_lag_mono <= 0.0 or self.stream_lag_secs <= GUARD_PRICE_REST_FALLBACK_SECS:
+            return False
+        now = time.monotonic() if now_mono is None else now_mono
+        return now - self.stream_lag_mono <= GUARD_DATA_STALE_SECS
 
     def heartbeat_age_secs(self, now_mono: float | None = None) -> float:
         """Seconds since the supervisor last looked at this guard (a print or a reconcile)."""
@@ -6325,6 +6391,9 @@ class Guard:
         prev_price = self.last_price
         self.last_price = price
         self.last_price_mono = time.monotonic()
+        # A price handed straight to the guard is current; drive_guard_price sets the lag of a
+        # late stream print once this call has returned.
+        self.last_price_lag_secs = 0.0
         self._note_partial_first_fill()
         if session == "RTH" and self.child is not None:
             self._note_observed_stop_elections((self.child,), price, session)
@@ -8185,11 +8254,21 @@ def drive_guard_price(
     The print is taken when its exchange timestamp is not older than the last one the guard
     acted on. No wall clock is involved, so a host clock that runs behind or ahead cannot
     blind a guard. A guard that has had no price for ``GUARD_PRICE_REST_FALLBACK_SECS`` takes
-    the next print whatever its timestamp, so one bad timestamp cannot starve it either.
+    the next print whatever its timestamp, so one bad timestamp cannot starve it either. That
+    starvation window is measured by receipt (``Guard.price_silence_secs``), never by event
+    time, so a late stream cannot widen what the guard accepts.
 
     A REST latest-trade poll that returns the print the guard already has confirms that
     nothing newer traded: the price age restarts, and the guard is driven again only when it
     has an exit in progress (the exit ladder advances on every tick).
+
+    The price a guard holds ages in event time (Item 736). A stream print that arrives late
+    still drives the guard, as above, but it is recorded as already that old
+    (``Guard.last_price_lag_secs``), so ``Guard.price_age_secs`` passes
+    ``GUARD_PRICE_REST_FALLBACK_SECS`` and ``GUARD_DATA_STALE_SECS`` during a consumer backlog
+    and the REST poll takes over. The lag is read against ``now_utc``, the supervisor's clock,
+    which every supervisor call passes. A REST answer is current as of the request and carries
+    no lag. The lag only ever adds age: it decides nothing about which print is taken.
 
     An error while supervising this position is this guard's protection fault (R13) with a
     consecutive count; it is never raised, so other symbols and entries carry on.
@@ -8200,12 +8279,22 @@ def drive_guard_price(
     guard.last_heartbeat_mono = now_mono
     stamp = _as_utc(trade_ts)
     last = guard.last_trade_ts
+    # How old a stream print already is on arrival, against the supervisor's clock, which the
+    # supervisor passes as ``now_utc`` on every call. A print stamped ahead of that clock is not
+    # late, and without a clock to read it against no lag is recorded.
+    clock = _as_utc(now_utc)
+    lag_secs = 0.0
+    if source == "STREAM" and stamp is not None and clock is not None:
+        lag_secs = max(0.0, (clock - stamp).total_seconds())
+        guard.stream_lag_secs = lag_secs
+        guard.stream_lag_mono = now_mono
     if stamp is not None and last is not None:
-        starving = guard.price_age_secs(now_mono) > GUARD_PRICE_REST_FALLBACK_SECS
+        starving = guard.price_silence_secs(now_mono) > GUARD_PRICE_REST_FALLBACK_SECS
         if stamp < last and not starving:
             return False  # An out-of-order print: the guard already acted on a newer one.
         if stamp == last and source == "REST" and not (guard.triggered or guard.reverse_flatten):
             guard.last_price_mono = now_mono
+            guard.last_price_lag_secs = 0.0
             guard.last_price_source = source
             return False
     if stamp is not None and (source == "STREAM" or last is None or stamp >= last):
@@ -8215,10 +8304,12 @@ def drive_guard_price(
         guard.on_price(price, session, unprotected_shares_count=unprotected_shares_count)
     except Exception as exc:  # noqa: BLE001
         guard.last_price_mono = now_mono
+        guard.last_price_lag_secs = lag_secs
         guard._note_protection_fault(
             f"{_SUPERVISION_FAULT_PREFIX}{type(exc).__name__.upper()}", exc
         )
         return False
+    guard.last_price_lag_secs = lag_secs
     if (guard.protection_fault_code or "").startswith(_SUPERVISION_FAULT_PREFIX):
         guard.protection_fault_code = None
         guard.protection_fault_count = 0
@@ -11717,6 +11808,7 @@ def reconcile_eod_regt_trims(
             if guard.triggered or guard.reverse_flatten:
                 if guard.regt_trim_target_qty == 0:
                     guard.last_price_mono = time.monotonic()
+                    guard.last_price_lag_secs = 0.0
                     try:
                         guard.on_price(curr_px, session)
                     except Exception as exc:  # noqa: BLE001
@@ -11861,6 +11953,7 @@ def reconcile_eod_regt_trims(
                 guard.triggered = True
                 guard.trigger_cause = "REVERSE_FLATTEN"
                 guard.last_price_mono = time.monotonic()
+                guard.last_price_lag_secs = 0.0
                 guard.save()
                 if stops_to_cancel:
                     cancel_failed = False
@@ -13691,7 +13784,10 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.last_trade_ts = prev.last_trade_ts
     guard.last_price = prev.last_price
     guard.last_price_mono = prev.last_price_mono
+    guard.last_price_lag_secs = prev.last_price_lag_secs
     guard.last_price_source = prev.last_price_source
+    guard.stream_lag_secs = prev.stream_lag_secs
+    guard.stream_lag_mono = prev.stream_lag_mono
     guard.elected_stop_order_ids = set(prev.elected_stop_order_ids)
     guard.last_stop_classifications = list(prev.last_stop_classifications)
     merged_corroborated = dict(prev.corroborated_working_stops)
@@ -15626,6 +15722,13 @@ class LiveMTFSyncBuffer:
         self._last_trade_px: dict[str, float] = {}
         self._last_trade_side: dict[str, int] = {}
         self._halted_symbols: dict[str, dict[str, Any]] = {}
+        # Counts every change to the buffer; the supervisor loop publishes the terminal feed
+        # snapshot only when it has moved (Item 736).
+        self._mutation_seq = 0
+
+    def mutation_seq(self) -> int:
+        """A counter that moves on every trade, bar, quote, status and eviction taken."""
+        return self._mutation_seq
 
     def _trim_buckets(self, buckets: dict[int, dict[str, Any]]) -> None:
         while len(buckets) > self._max_bars:
@@ -15670,6 +15773,8 @@ class LiveMTFSyncBuffer:
                     cd_until = st.get("cooldown_until_ns")
                     if cd_until is None or now_ns >= int(cd_until):
                         self._halted_symbols.pop(s, None)
+            if evicted:
+                self._mutation_seq += 1
         return len(evicted)
 
     def on_trading_status(self, status: Any, *, feed: DataFeed | None = None) -> None:
@@ -15723,6 +15828,7 @@ class LiveMTFSyncBuffer:
                 ev_dt = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC)
                 prev_dt = self._last_feed_event.get(feed)
                 self._last_feed_event[feed] = ev_dt if prev_dt is None else max(prev_dt, ev_dt)
+            self._mutation_seq += 1
 
     def is_symbol_halted_or_cooling(
         self, symbol: str, *, now_ns: int | None = None
@@ -15952,6 +16058,7 @@ class LiveMTFSyncBuffer:
                 self._symbol_feed[sym] = feed.value
                 prev = self._last_feed_event.get(feed)
                 self._last_feed_event[feed] = ev_dt if prev is None else max(prev, ev_dt)
+            self._mutation_seq += 1
 
     def on_bar(
         self,
@@ -16094,6 +16201,7 @@ class LiveMTFSyncBuffer:
                 self._symbol_feed[sym] = feed.value
                 prev = self._last_feed_event.get(feed)
                 self._last_feed_event[feed] = ev_dt if prev is None else max(prev, ev_dt)
+            self._mutation_seq += 1
 
     def on_quote(self, quote: Any, *, feed: DataFeed | None = None) -> None:
         raw_sym = (
@@ -16150,6 +16258,7 @@ class LiveMTFSyncBuffer:
                 self._symbol_feed[sym] = feed.value
                 prev = self._last_feed_event.get(feed)
                 self._last_feed_event[feed] = ev_dt if prev is None else max(prev, ev_dt)
+            self._mutation_seq += 1
 
     def latest_quote(self, symbol: str) -> dict[str, Any] | None:
         sym = symbol.strip().upper()
@@ -16184,63 +16293,76 @@ class LiveMTFSyncBuffer:
         if not iv_filter:
             return pl.DataFrame(schema=schema)
         rows: list[dict[str, Any]] = []
+        # Item 736: the lock is held only to copy what was asked for; the rows are built outside
+        # it, so a stream handler that runs on its event loop is not kept waiting for the build.
+        # A trade bucket is updated in place, so each is copied here and no row can mix two
+        # states of one bucket. A provider bar is replaced whole and never changed, so its
+        # record is shared.
+        copied: list[tuple[str, str, dict[int, dict[str, Any]], dict[int, dict[str, Any]]]] = []
         with self._lock:
-            all_keys = set(self._bars) | set(self._provider_bars)
-            for sym, iv in all_keys:
+            for sym, iv in set(self._bars) | set(self._provider_bars):
                 if sym_filter is not None and sym not in sym_filter:
                     continue
                 if iv not in iv_filter:
                     continue
-                iv_ns = MTF_SYNC_INTERVAL_NS[iv]
-                trade_buckets = self._bars.get((sym, iv), {})
-                merged_buckets: dict[int, dict[str, Any]] = dict(trade_buckets)
-                merged_buckets.update(self._provider_bars.get((sym, iv), {}))
-                for bucket_ns in sorted(merged_buckets):
-                    rec = merged_buckets[bucket_ns]
-                    vol_f = float(rec["volume"])
-                    vwap = float(rec["_pv"] / vol_f) if vol_f > 0.0 else float(rec["close"])
-                    raw_close_ns = int(bucket_ns) + iv_ns
-                    if enforce_prewall:
-                        discovery.assert_pre_wall_ns(int(rec.get("max_ts_ns", bucket_ns)))
-                        discovery.assert_pre_wall_ns(int(bucket_ns))
-                        t_close_ns = min(raw_close_ns, discovery.DISCOVERY_WALL_UTC_NS)
+                copied.append(
+                    (
+                        sym,
+                        iv,
+                        {b: dict(r) for b, r in self._bars.get((sym, iv), {}).items()},
+                        dict(self._provider_bars.get((sym, iv), {})),
+                    )
+                )
+        for sym, iv, trade_buckets, provider_buckets in copied:
+            iv_ns = MTF_SYNC_INTERVAL_NS[iv]
+            merged_buckets: dict[int, dict[str, Any]] = dict(trade_buckets)
+            merged_buckets.update(provider_buckets)
+            for bucket_ns in sorted(merged_buckets):
+                rec = merged_buckets[bucket_ns]
+                vol_f = float(rec["volume"])
+                vwap = float(rec["_pv"] / vol_f) if vol_f > 0.0 else float(rec["close"])
+                raw_close_ns = int(bucket_ns) + iv_ns
+                if enforce_prewall:
+                    discovery.assert_pre_wall_ns(int(rec.get("max_ts_ns", bucket_ns)))
+                    discovery.assert_pre_wall_ns(int(bucket_ns))
+                    t_close_ns = min(raw_close_ns, discovery.DISCOVERY_WALL_UTC_NS)
+                else:
+                    t_close_ns = raw_close_ns
+                row_out: dict[str, Any] = {
+                    "symbol": sym,
+                    "timestamp_ns": int(bucket_ns),
+                    "t_close_ns": t_close_ns,
+                    "interval": iv,
+                    "open": float(rec["open"]),
+                    "high": float(rec["high"]),
+                    "low": float(rec["low"]),
+                    "close": float(rec["close"]),
+                    "volume": int(round(vol_f)),
+                    "vwap": vwap,
+                    "trade_count": int(rec["trade_count"]),
+                    "session": str(rec["session"]),
+                    "pit_split_adjusted": bool(pit_split_adjusted),
+                }
+                if include_orderflow:
+                    tb = trade_buckets.get(bucket_ns, rec)
+                    bv = float(tb.get("buy_volume", 0.0))
+                    sv = float(tb.get("sell_volume", 0.0))
+                    lr_n = int(tb.get("lee_ready_quote_trades", 0))
+                    tr_n = int(tb.get("tick_rule_trades", 0))
+                    if lr_n > 0:
+                        b_src = "LEE_READY_QUOTE"
+                    elif tr_n > 0:
+                        b_src = "TICK_RULE"
                     else:
-                        t_close_ns = raw_close_ns
-                    row_out: dict[str, Any] = {
-                        "symbol": sym,
-                        "timestamp_ns": int(bucket_ns),
-                        "t_close_ns": t_close_ns,
-                        "interval": iv,
-                        "open": float(rec["open"]),
-                        "high": float(rec["high"]),
-                        "low": float(rec["low"]),
-                        "close": float(rec["close"]),
-                        "volume": int(round(vol_f)),
-                        "vwap": vwap,
-                        "trade_count": int(rec["trade_count"]),
-                        "session": str(rec["session"]),
-                        "pit_split_adjusted": bool(pit_split_adjusted),
+                        b_src = "BAR_PROXY"
+                    row_out |= {
+                        "buy_volume": bv,
+                        "sell_volume": sv,
+                        "trf_volume": float(tb.get("trf_volume", 0.0)),
+                        "iso_volume": float(tb.get("iso_volume", 0.0)),
+                        "buy_vol_source": b_src,
                     }
-                    if include_orderflow:
-                        tb = trade_buckets.get(bucket_ns, rec)
-                        bv = float(tb.get("buy_volume", 0.0))
-                        sv = float(tb.get("sell_volume", 0.0))
-                        lr_n = int(tb.get("lee_ready_quote_trades", 0))
-                        tr_n = int(tb.get("tick_rule_trades", 0))
-                        if lr_n > 0:
-                            b_src = "LEE_READY_QUOTE"
-                        elif tr_n > 0:
-                            b_src = "TICK_RULE"
-                        else:
-                            b_src = "BAR_PROXY"
-                        row_out |= {
-                            "buy_volume": bv,
-                            "sell_volume": sv,
-                            "trf_volume": float(tb.get("trf_volume", 0.0)),
-                            "iso_volume": float(tb.get("iso_volume", 0.0)),
-                            "buy_vol_source": b_src,
-                        }
-                    rows.append(row_out)
+                rows.append(row_out)
         if not rows:
             return pl.DataFrame(schema=schema)
         return pl.DataFrame(rows, schema=schema).sort(["symbol", "interval", "timestamp_ns"])
@@ -16271,23 +16393,44 @@ class LiveMTFSyncBuffer:
         as_of_utc: str | None = None,
         subscribed_symbols: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """Return per-symbol clocks, closed grid-aligned bars, and revision state."""
+        """Return per-symbol clocks, closed grid-aligned bars, and revision state.
+
+        The lock is held only to copy the buffer (Item 736); the snapshot is built outside it.
+        A trade bucket is updated in place, so the buckets of the intervals the builder reads
+        are copied record by record; the other intervals keep their key (the builder lists
+        symbols from it) and no records. Every other record is replaced whole and never
+        changed, so those are shared.
+        """
+        slots = terminal_feed_store.INTRADAY_TIMEFRAME_SLOTS
         with self._lock:
-            return terminal_feed_store.build_symbol_clocks_and_closed_bars_snapshot(
-                bars=self._bars,
-                provider_bars=self._provider_bars,
-                quotes=self._quotes,
-                last_feed_event=self._last_feed_event,
-                last_trade_utc=self._last_trade_utc,
-                last_quote_utc=self._last_quote_utc,
-                last_bar_utc=self._last_bar_utc,
-                symbol_feed=self._symbol_feed,
-                revising_slots=self._revising_slots,
-                revising_buckets=self._revising_buckets,
-                interval_ns_map=MTF_SYNC_INTERVAL_NS,
-                as_of_utc=as_of_utc,
-                subscribed_symbols=subscribed_symbols,
-            )
+            bars = {
+                key: ({b: dict(r) for b, r in buckets.items()} if key[1] in slots else {})
+                for key, buckets in self._bars.items()
+            }
+            provider_bars = {key: dict(buckets) for key, buckets in self._provider_bars.items()}
+            quotes = dict(self._quotes)
+            last_feed_event = dict(self._last_feed_event)
+            last_trade_utc = dict(self._last_trade_utc)
+            last_quote_utc = dict(self._last_quote_utc)
+            last_bar_utc = dict(self._last_bar_utc)
+            symbol_feed = dict(self._symbol_feed)
+            revising_slots = dict(self._revising_slots)
+            revising_buckets = dict(self._revising_buckets)
+        return terminal_feed_store.build_symbol_clocks_and_closed_bars_snapshot(
+            bars=bars,
+            provider_bars=provider_bars,
+            quotes=quotes,
+            last_feed_event=last_feed_event,
+            last_trade_utc=last_trade_utc,
+            last_quote_utc=last_quote_utc,
+            last_bar_utc=last_bar_utc,
+            symbol_feed=symbol_feed,
+            revising_slots=revising_slots,
+            revising_buckets=revising_buckets,
+            interval_ns_map=MTF_SYNC_INTERVAL_NS,
+            as_of_utc=as_of_utc,
+            subscribed_symbols=subscribed_symbols,
+        )
 
 
 _UNSUBSCRIBE_STREAM_CHANNELS: tuple[tuple[str, str], ...] = (
@@ -17098,6 +17241,18 @@ def run_execution(
         """The session at the supervisor's clock: host time, or broker time when skewed."""
         return engine.classify_us_equity_session_et(time.time_ns() + clock_offset_ns)
 
+    def supervisor_now() -> datetime:
+        """The supervisor's clock as a datetime: host time, or broker time when skewed."""
+        return datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
+
+    def feed_status(session: str | None = None) -> str:
+        """The one feed-liveness answer (Item 736), from the active feed's newest print."""
+        sess = current_session() if session is None else session
+        if sess == "CLOSED":
+            return "CLOSED"
+        active_feed = resolve_session_market_feed(sess, time.time_ns() + clock_offset_ns)
+        return classify_feed_status(sess, last_feed_trade.get(active_feed), supervisor_now())
+
     def check_clock() -> None:
         """Compare the host clock with the broker clock (R2): at start and every 30 s."""
         nonlocal clock_offset_ns, last_clock_check
@@ -17598,6 +17753,12 @@ def run_execution(
     def report(status: str, *, force: bool = False) -> None:
         nonlocal base_status, previous_status, previous_transition_sig, last_report
         nonlocal reported_reconcile_status, reported_stream_sync_status
+        if status in FEED_STATUSES:
+            # Whoever asks for a feed state, a full pass, a replay of base_status or a guard
+            # print, gets the one predicate's answer (Item 736): no caller can say SUPERVISING
+            # over a feed whose newest print is old, and a feed that came back shows on the next
+            # heartbeat. CLOSED is the full pass's to report; a replay stays a feed state.
+            status = "SUPERVISING" if feed_status() == "SUPERVISING" else "AWAITING_MARKET_DATA"
         if status != "STOPPED":
             if status not in {"ENTRY_HELD", "DATA_STALE", "STREAM_SYNC_DEGRADED"}:
                 base_status = status
@@ -17635,6 +17796,12 @@ def run_execution(
             return
         now_report = datetime.now(UTC)
         curr_sess = current_session()
+        now_supervisor = supervisor_now()
+        active_market_feed = (
+            None
+            if curr_sess == "CLOSED"
+            else resolve_session_market_feed(curr_sess, time.time_ns() + clock_offset_ns)
+        )
         active_positions = [guards[s].to_position_snapshot(curr_sess) for s in sorted(guards)]
         adopted_external_n = sum(1 for p in active_positions if p.get("adopted_external") is True)
         synthetic_offhours_n = sum(
@@ -17875,6 +18042,14 @@ def run_execution(
             "venue_order_handles": farm.venue_order_handles(session=curr_sess),
             "streams": ["sip", "boats"],
             "last_trade_utc": {feed.value: ts.isoformat() for feed, ts in last_feed_trade.items()},
+            # Item 736: the feed this session reads, and how far the newest print on each feed
+            # is behind the supervisor's clock in event time. On the active feed that is the
+            # consumer's lag (late prints, as against no prints); the other feed is just idle.
+            "active_feed": active_market_feed.value if active_market_feed is not None else None,
+            "feed_lag_secs": {
+                feed.value: round((now_supervisor - ts).total_seconds(), 3)
+                for feed, ts in last_feed_trade.items()
+            },
             # True only while the protection check holds entries; it clears itself (R13).
             "entry_fault": entry_hold["held"] is True,
             "entry_hold": dict(entry_hold),
@@ -18032,7 +18207,8 @@ def run_execution(
                 cur_sess = current_session()
                 rows_cached = _merge_scanner_candidate_rows(doc, default_session=cur_sess)
                 _reconcile_live_guards(now, cur_sess, rows_cached)
-                report("SUPERVISING")
+                # A ledger change says nothing about the feed: the predicate decides.
+                report(feed_status(cur_sess))
             if not calibration_ok:
                 candidates.clear()
                 paper_candidates.clear()
@@ -18673,16 +18849,8 @@ def run_execution(
                         session=session,
                         now_utc=now,
                     )
-        active_feed = resolve_session_market_feed(session, time.time_ns() + clock_offset_ns)
-        last = last_feed_trade.get(active_feed)
         note_reconcile_pass_completed()
-        report(
-            "CLOSED"
-            if session == "CLOSED"
-            else "SUPERVISING"
-            if last and (now - last).total_seconds() < 60
-            else "AWAITING_MARKET_DATA"
-        )
+        report(feed_status(session))
 
     def handle(trade: Any, feed: DataFeed) -> None:
         nonlocal disarmed_false_alarms_total
@@ -18693,6 +18861,17 @@ def run_execution(
         sym = trade.symbol
         if trade.price <= 0:
             return
+        # Feed liveness (Item 736): every valid print on the active feed stamps the clock with
+        # its exchange timestamp, before the guard branch and before entry admission. Whether
+        # the print is fresh enough to enter on is a separate question, asked further down. A
+        # print stamped ahead of the supervisor's clock does not count, so one bad timestamp
+        # cannot hold the clock in the future.
+        print_stamp = _as_utc(trade.timestamp)
+        if (
+            print_stamp is not None
+            and (print_stamp - supervisor_now()).total_seconds() <= FEED_PRINT_FUTURE_TOLERANCE_SECS
+        ):
+            last_feed_trade[feed] = max(print_stamp, last_feed_trade.get(feed, print_stamp))
         if sym in guards:
             # R2: a guard acts on any print that is not older than the last one it saw. No
             # wall clock decides here, so a skewed host clock cannot stop a protective exit.
@@ -18707,10 +18886,6 @@ def run_execution(
                 now_utc=now_et_dt,
                 unprotected_shares_count=unprot_cnt,
             )
-            if tick_accepted:
-                stamp = _as_utc(trade.timestamp)
-                if stamp is not None:
-                    last_feed_trade[feed] = max(stamp, last_feed_trade.get(feed, stamp))
             if (
                 tick_accepted
                 and Decimal(str(getattr(guard.parent, "filled_qty", None) or "0")) > Decimal("0")
@@ -18806,6 +18981,11 @@ def run_execution(
                         conviction_score=guard.conviction_score,
                         realized_vol_annual=guard.realized_vol_annual,
                     )
+            # Item 736: a print that arrived more than GUARD_DATA_STALE_SECS late leaves this
+            # guard's price stale in event time, and the status says so at once (the tick's own
+            # check runs after the REST poll and would not see it). Whether the feed itself is
+            # live is the predicate's answer inside report(), not this branch's.
+            refresh_data_stale(session)
             report("SUPERVISING")
             return
         # Entries only: LIVE keeps strict 0..5s wall-clock freshness; PAPER accepts fresh WS ticks.
@@ -18820,7 +19000,6 @@ def run_execution(
             if sym in candidates or sym in ibkr_candidates:
                 _record_tick_skip("STALE_ENTRY_PRINT")
             return
-        last_feed_trade[feed] = max(trade.timestamp, last_feed_trade.get(feed, trade.timestamp))
         if entry_hold["held"] or clock_state["entries_blocked"]:
             if sym in candidates or sym in ibkr_candidates:
                 _record_tick_skip("ENTRY_HOLD_OR_CLOCK_BLOCKED")
@@ -20088,9 +20267,20 @@ def run_execution(
                         acct_pending.pop(key, None)
 
     last_terminal_feed_emit_mono = 0.0
+    last_terminal_feed_seq = mtf_sync_buffer.mutation_seq()
     terminal_feed_emit_lock = threading.Lock()
+    # Symbols whose bars are kept while the PAPER split wildcard is on. An immutable snapshot,
+    # replaced under ``lock`` and read without it by the bar handler on the stream's event loop.
+    bar_keep: dict[str, frozenset[str]] = {"symbols": frozenset(base_watch)}
 
-    def _emit_terminal_feed_update(sess_now: str, *, immediate: bool = False) -> None:
+    def refresh_bar_keep() -> None:
+        """Publish the bar keep set; the caller holds ``lock``."""
+        bar_keep["symbols"] = (
+            frozenset(watching) | frozenset(guards) | frozenset(pending_reverses) | base_watch
+        )
+
+    def _emit_terminal_feed_update(sess_now: str, *, immediate: bool = False) -> bool:
+        """Publish the terminal feed snapshot; False when the 1 s throttle held it back."""
         nonlocal last_terminal_feed_emit_mono
         now_m = time.monotonic()
         with terminal_feed_emit_lock:
@@ -20100,7 +20290,7 @@ def run_execution(
                 min_interval_secs=TERMINAL_FEED_EMIT_MIN_INTERVAL_SECS,
                 force=immediate,
             ):
-                return
+                return False
             last_terminal_feed_emit_mono = now_m
         try:
             pub_iso = datetime.now(UTC).isoformat()
@@ -20117,6 +20307,23 @@ def run_execution(
             )
         except Exception:
             LOG.debug("Best-effort terminal feed snapshot emit skipped", exc_info=True)
+        return True
+
+    def publish_terminal_feed_if_changed() -> None:
+        """Publish the terminal feed snapshot from the supervisor loop's tick (Item 736).
+
+        No stream handler publishes it: building, serialising and fsyncing the whole snapshot on
+        the path that reads the socket is what let the consumer fall minutes behind the feed.
+        The loop calls this once per tick, outside ``lock``, and it writes only while the
+        session is open and the buffer has changed since the last snapshot.
+        """
+        nonlocal last_terminal_feed_seq
+        sess_now = current_session()
+        if sess_now == "CLOSED":
+            return
+        seq = mtf_sync_buffer.mutation_seq()
+        if seq != last_terminal_feed_seq and _emit_terminal_feed_update(sess_now):
+            last_terminal_feed_seq = seq
 
     def process(trade: Any, feed: DataFeed) -> None:
         nonlocal last_fault_log
@@ -20131,7 +20338,6 @@ def run_execution(
                     and getattr(trade, "price", 0) > 0
                 ):
                     mtf_sync_buffer.on_trade(trade, feed=feed)
-                    _emit_terminal_feed_update(sess_now, immediate=False)
                 handle(trade, feed)
             except Exception:
                 # R13: one failed entry attempt or print is that attempt's outcome. It is
@@ -20141,22 +20347,21 @@ def run_execution(
                     last_fault_log = time.monotonic()
                     LOG.exception("Paper broker or protection error")
 
+    # Item 736: the three handlers below and the trading-status one run on the stream's own
+    # event loop, one message at a time, so they must not block: no supervisor ``lock``, no
+    # file or network I/O. They only update the in-memory buffer.
     def process_bar(bar: Any, feed: DataFeed) -> None:
         sess_now = current_session()
         if sess_now != "CLOSED" and feed == resolve_session_market_feed(
             sess_now, time.time_ns() + clock_offset_ns
         ):
-            with lock:
-                keep_syms = set(watching) | set(guards) | set(pending_reverses) | base_watch
-                split_wc = bool(not is_live and mtf_watch_wildcard["enabled"])
             if not should_buffer_stream_bar(
                 bar,
-                active_symbols=keep_syms,
-                split_wildcard_active=split_wc,
+                active_symbols=bar_keep["symbols"],
+                split_wildcard_active=bool(not is_live and mtf_watch_wildcard["enabled"]),
             ):
                 return
             mtf_sync_buffer.on_bar(bar, interval="1m", feed=feed, is_updated=False)
-            _emit_terminal_feed_update(sess_now, immediate=False)
 
     def process_updated_bar(bar: Any, feed: DataFeed) -> None:
         sess_now = current_session()
@@ -20164,7 +20369,6 @@ def run_execution(
             sess_now, time.time_ns() + clock_offset_ns
         ):
             mtf_sync_buffer.on_bar(bar, interval="1m", feed=feed, is_updated=True)
-            _emit_terminal_feed_update(sess_now, immediate=False)
 
     def process_quote(quote: Any, feed: DataFeed) -> None:
         sess_now = current_session()
@@ -20173,7 +20377,6 @@ def run_execution(
         ):
             mtf_sync_buffer.on_quote(quote, feed=feed)
             note_guard_nbbo(quote)
-            _emit_terminal_feed_update(sess_now, immediate=False)
 
     def process_trading_status(status_ev: Any, feed: DataFeed) -> None:
         mtf_sync_buffer.on_trading_status(status_ev, feed=feed)
@@ -20203,31 +20406,36 @@ def run_execution(
 
     def callback(feed: DataFeed):
         async def on_trade(trade):
+            # A trade takes the supervisor ``lock`` and can submit orders: off the event loop.
             await asyncio.to_thread(process, trade, feed)
 
         return on_trade
 
+    # Item 736: quotes, bars and trading statuses are handled on the stream's event loop
+    # itself. The stream awaits each handler before it reads the next message, and a thread hop
+    # per message cost many times the buffer update it wrapped, so on a busy tape the consumer
+    # fell minutes behind the feed.
     def bar_callback(feed: DataFeed):
         async def on_bar(bar):
-            await asyncio.to_thread(process_bar, bar, feed)
+            process_bar(bar, feed)
 
         return on_bar
 
     def updated_bar_callback(feed: DataFeed):
         async def on_updated_bar(bar):
-            await asyncio.to_thread(process_updated_bar, bar, feed)
+            process_updated_bar(bar, feed)
 
         return on_updated_bar
 
     def quote_callback(feed: DataFeed):
         async def on_quote(quote):
-            await asyncio.to_thread(process_quote, quote, feed)
+            process_quote(quote, feed)
 
         return on_quote
 
     def status_callback(feed: DataFeed):
         async def on_status(status_ev):
-            await asyncio.to_thread(process_trading_status, status_ev, feed)
+            process_trading_status(status_ev, feed)
 
         return on_status
 
@@ -20278,6 +20486,7 @@ def run_execution(
             with lock:
                 watching.update(applied_added)
                 watching.difference_update(applied_removed)
+                refresh_bar_keep()
         if not is_live or applied_removed:
             with lock:
                 keep_now = set(watching) | set(guards) | set(pending_reverses) | base_watch
@@ -20485,8 +20694,9 @@ def run_execution(
 
         Polls ``get_stock_latest_quote`` (causal protective mark: bid for LONG, ask for SHORT,
         midpoint fallback) with fallback to ``get_stock_latest_trade`` for guards whose price is
-        older than ``GUARD_PRICE_REST_FALLBACK_SECS``. Market-data requests take nothing from the
-        trading rate budget.
+        older than ``GUARD_PRICE_REST_FALLBACK_SECS`` in event time, or whose stream prints are
+        arriving that late (Item 736: a consumer backlog). Market-data requests take nothing
+        from the trading rate budget.
         """
         nonlocal rest_polls
         hand_out_fill_events()  # the guards this poll drives see no stream print
@@ -20499,7 +20709,10 @@ def run_execution(
             sym
             for sym, guard in guards.items()
             if not guard.lifecycle_closed
-            and guard.price_age_secs(now_mono) > GUARD_PRICE_REST_FALLBACK_SECS
+            and (
+                guard.price_age_secs(now_mono) > GUARD_PRICE_REST_FALLBACK_SECS
+                or guard.stream_is_lagging(now_mono)
+            )
         )
         if not stale:
             return
@@ -20568,7 +20781,11 @@ def run_execution(
             )
 
     def refresh_data_stale(sess: str) -> None:
-        """Flag guards without a confirmed price for ``GUARD_DATA_STALE_SECS`` in the status."""
+        """Flag guards without a confirmed price for ``GUARD_DATA_STALE_SECS`` in the status.
+
+        The age is in event time (``Guard.price_age_secs``): a price taken from a stream print
+        that arrived minutes late is stale from the moment it is taken.
+        """
         now_mono = time.monotonic()
         stale = (
             []
@@ -20834,6 +21051,7 @@ def run_execution(
                                         )
                                         guard_obj.fetch()
                         refresh_data_stale(tick_sess)
+                        refresh_bar_keep()
                         if not is_live:
                             desired = select_bounded_ws_symbols(
                                 pinned_symbols=base_watch | set(guards) | set(pending_reverses),
@@ -20854,6 +21072,7 @@ def run_execution(
                             )
                         use_wildcard = mtf_watch_wildcard["enabled"]
                     sync_streams(desired, use_wildcard=use_wildcard)
+                    publish_terminal_feed_if_changed()
                 if not pending:
                     for future in market_futures:
                         future.result()
