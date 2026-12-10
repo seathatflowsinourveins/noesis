@@ -3,7 +3,7 @@
 .SYNOPSIS
     Idempotent Tier-0 SOTA Ecosystem Preflight & Post-Restart Seamless Resume Kit (Windows).
 .DESCRIPTION
-    Verifies and optionally reconciles the standalone Z:\noesis workstation after any
+    Verifies and optionally reconciles the standalone noesis workstation (canonical repo: native WSL2 ext4 ~/noesis) after any
     Windows, WSL2, or Antigravity (AGY) restart:
       - Fail-closed zero live broker ports (:4001/:7496/:8798/:8796)
       - Default WSL2 distribution == Noesis-SOTA
@@ -742,6 +742,8 @@ foreach ($ep in $ExtendedPortalResults) {
 }
 
 # 7. Disk Z environment variables (persisted User/Machine env + directories on disk; Orca worktree base path is configured via `orca project setup-update --worktree-base-path`)
+#    These are the legacy Windows-side values: Z:\noesis is the Disk-Z cold archive, never the production tree
+#    (canonical repo: native WSL2 ext4 ~/noesis). The expectation below is unchanged.
 $ExpectedEnv = [ordered]@{
     TIER0_REPO_ROOT = "Z:\noesis"
     TIER0_DATA_ROOT = "Z:\sota-data"

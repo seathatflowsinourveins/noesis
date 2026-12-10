@@ -92,7 +92,7 @@ Full trigger matrix in `SOTA_STARRED_AND_BEYOND_MANIFEST.json`:
 
 | Root Path (`ENV` Override) | Role | Mutability & Data Policy |
 |---|---|---|
-| `Z:\noesis` (`TIER0_REPO_ROOT`) | Standalone active SOTA repository (`main`, Python 3.13 `uv`, `46` local skills, Docker stack) | Self-contained codebase, zero external repo coupling |
+| `~/noesis` (`TIER0_REPO_ROOT`, canonical native WSL2 `ext4`) | Standalone active SOTA repository (`main`, Python 3.13 `uv`, `46` local skills, Docker stack) | Self-contained codebase, zero external repo coupling; `Z:\noesis` is kept only as a Disk-Z cold archive |
 | `Z:\sota-data\manifests` (`TIER0_DATA_ROOT\manifests`) | Active Paper Farm & TV status/manifest/DuckDB state plane | Shared operational state plane (never delete) |
 | `Z:\sota-data\prewall-lake` (`TIER0_DATA_ROOT\prewall-lake`) | Immutable pre-wall (`<= 2026-10-15`) market data lake | Read-only PIT dataset (never delete) |
 | `Z:\workspaces` (`orca project setup-update --worktree-base-path /mnt/z/workspaces`) | Active clean Orca worktree workspace root | Clean active workspace root |

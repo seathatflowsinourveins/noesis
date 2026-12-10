@@ -1,6 +1,6 @@
 # `noesis` — Tier-0 SOTA Ecosystem
 
-100% standalone, clean-room Python 3.13 (`uv` + `mise` + `just`) quantitative trading, formal SMT verification, statistical falsification, and 4-lane compounding engineering workspace (`$TIER0_REPO_ROOT`, default `Z:\noesis`).
+100% standalone, clean-room Python 3.13 (`uv` + `mise` + `just`) quantitative trading, formal SMT verification, statistical falsification, and 4-lane compounding engineering workspace (`$TIER0_REPO_ROOT`, default `~/noesis` on native WSL2 `ext4`).
 
 ## Core Charter Pillars (5 Consolidated Foundation Pillars, [ADR-0041](adr/ADR-0041.md))
 

@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Idempotent clean ecosystem setup & health check for Z:\noesis.
+    Idempotent clean ecosystem setup & health check for this checkout ($RepoRoot; canonical repo: native WSL2 ext4 ~/noesis).
 .DESCRIPTION
     Verifies:
       1. Clean .venv (Python 3.13 + pinned upstream imports) and immutable risk.py SHA-256

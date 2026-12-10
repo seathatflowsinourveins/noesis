@@ -3,7 +3,7 @@
 .SYNOPSIS
     Idempotent standalone zero-hook setup & sync for Antigravity (AGY), Claude Code, Codex, OpenCode, and Orca.
 .DESCRIPTION
-    Syncs strictly from standalone Z:\noesis ($RepoRoot):
+    Syncs strictly from the standalone checkout $RepoRoot (historically the Disk-Z checkout Z:\noesis, now a cold archive):
       - Preserve official upstream Orca status hooks (~/.orca/agent-hooks/*.cmd) in ~/.gemini/settings.json
       - 6/6 stdio MCP parity (codebase-memory, xerj direct binaries; nautilus-engine, edgartools via uv run --no-sync; incl. .pi/mcp.json)
       - Fresh AGY (~/.gemini/settings.json, ~/.gemini/config/mcp_config.json, zero-copy ~/.gemini/config/skills.json)

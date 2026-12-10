@@ -1684,7 +1684,7 @@ def build_manifest(
         "entrypoints": entrypoints,
         "repository_files": repo_files,
         "workstation_topology": {
-            "active_repo": "Z:\\noesis",
+            "active_repo": "~/noesis",
             "shared_manifests_root": "Z:\\sota-data\\manifests",
             "prewall_lake_root": "Z:\\sota-data\\prewall-lake",
             "workspaces_root": "Z:\\workspaces",
