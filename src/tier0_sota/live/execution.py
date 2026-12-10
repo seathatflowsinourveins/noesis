@@ -741,13 +741,19 @@ CLOSE_RUNG_MAX_ATTEMPTS = 3
 EXIT_REFUSAL_BACKOFF_MAX_SECS = 60.0
 PROTECTION_FAULT_ALERT_COUNT = 3
 # Data plane (R2). A guard acts on any print that is not older than the last exchange timestamp
-# it saw; only entries keep the wall-clock freshness gate. A guard without a confirmed price for
+# it saw; entries keep the wall-clock freshness gate. A guard without a confirmed price for
 # GUARD_PRICE_REST_FALLBACK_SECS is driven from a REST latest-trade poll (every
 # GUARD_REST_POLL_SECS); above GUARD_DATA_STALE_SECS the status says DATA_STALE.
+# The clock keeps a print from a guard in one case (Item 736): a guard that has no exchange
+# timestamp yet does not take a stream print older than GUARD_DATA_STALE_SECS as its first
+# price. It reads DATA_STALE and the REST poll supplies that price.
 ENTRY_PRINT_MAX_AGE_SECS = 5.0
 GUARD_PRICE_REST_FALLBACK_SECS = 2.0
 GUARD_REST_POLL_SECS = 1.0
 GUARD_DATA_STALE_SECS = 30.0
+# An exit in progress that no price has driven for this long is driven by the supervisor's tick
+# (Item 736). It equals the pause Guard.on_price keeps between two runs of the exit ladder.
+GUARD_EXIT_ADVANCE_SECS = 1.0
 # Host clock against the broker clock: read at start and on this cadence. Above the limit
 # entries are blocked and sessions are classified from broker time.
 CLOCK_SKEW_CHECK_SECS = 30.0
@@ -1266,9 +1272,10 @@ def entry_print_max_age_secs(*, is_live: bool) -> float:
 class FeedPrintMark:
     """The newest print seen on one feed (Item 736).
 
-    ``stamp`` is its exchange timestamp, ``lag_secs`` how late it was when the supervisor
-    handled it (the supervisor's clock minus ``stamp``, never negative) and ``seen_mono`` the
-    monotonic time it was handled.
+    ``stamp`` is its exchange timestamp, ``lag_secs`` how late it was when it reached the
+    supervisor (the supervisor's clock at arrival minus ``stamp``, never negative) and
+    ``seen_mono`` the monotonic time it arrived. Arrival is when the stream callback was
+    called, before the print waited for a worker thread or the supervisor lock.
     """
 
     stamp: datetime
@@ -1318,14 +1325,23 @@ def classify_feed_status(
     - Silence (``AWAITING_MARKET_DATA``): there is no print, or none has advanced the feed for
       ``FEED_SILENCE_MAX_SECS``.
     - Lag (``FEED_LAGGING``): prints are arriving, but the newest was already older than
-      ``max_lag_secs`` when the supervisor handled it. ``max_lag_secs`` is the supervisor's
-      entry print window (``entry_print_max_age_secs``), so no entry can be admitted on a feed
-      this late. A lag that is not a number counts as late.
+      ``max_lag_secs`` when it arrived. ``max_lag_secs`` is the supervisor's entry print window
+      (``entry_print_max_age_secs``), so no entry can be admitted on a feed this late. A lag
+      that is not a number counts as late.
 
-    A quiet tape is not a late one. The lag is taken once, when the print is handled, and does
-    not grow while nothing prints, so prints that come seldom but on time keep the feed
+    A quiet tape is not a late one. The lag is taken once, when the print arrives, and does not
+    grow while nothing prints, so prints that come seldom but on time keep the feed
     ``SUPERVISING``. Arriving is not enough on its own either: prints that arrive now but were
     made minutes ago are a consumer backlog, and that reads ``FEED_LAGGING``.
+
+    The lag does not include the time a print then waits for the supervisor lock. The entry
+    gate does: it reads the print's age when the entry is decided. So one print can be on time
+    for the feed and too old to enter on. A consumer that stays behind shows in the lag of the
+    prints that follow, which wait in the socket before they arrive.
+
+    On a thin tape one late print stands until the next print: the feed reads ``FEED_LAGGING``
+    until a print arrives on time, or until ``FEED_SILENCE_MAX_SECS`` without any print turns
+    it into ``AWAITING_MARKET_DATA``. Neither is ``SUPERVISING``.
     """
     if session == "CLOSED":
         return "CLOSED"
@@ -1334,6 +1350,20 @@ def classify_feed_status(
     if not mark.lag_secs <= max_lag_secs:
         return "FEED_LAGGING"
     return "SUPERVISING"
+
+
+def guard_print_flush_status(base_status: str) -> str:
+    """The status the supervisor's tick asks ``report`` for after guard prints (Item 736).
+
+    The base status is replayed, so a guard print cannot overwrite one that the feed does not
+    decide: ``STALE_SCAN`` and ``TCA_RECALIBRATION_REQUIRED`` stand until the pass that set
+    them says otherwise. A base status that is a feed state is evaluated again by ``report``.
+    Two base statuses give way to the feed's state, as they did when the print itself reported:
+    ``ORDER_ACKNOWLEDGED``, which the gate reads as supervising and which is not checked
+    against the feed, and ``CLOSED``, once prints arrive in an open session (a replayed
+    ``CLOSED`` would also keep ``DATA_STALE`` from showing).
+    """
+    return "SUPERVISING" if base_status in {"ORDER_ACKNOWLEDGED", "CLOSED"} else base_status
 
 
 def evaluate_paper_rpm_admission(
@@ -2645,7 +2675,8 @@ class Guard:
     # last_price_lag_secs is how old that price already was when it was confirmed: the supervisor
     # clock minus the exchange timestamp for a stream print, the time since it was received for
     # a REST answer (the latest print or quote is current as of the request) and zero for a
-    # broker mark. Item 736.
+    # broker mark. On a guard that holds no price it is the age of the newest stream print
+    # refused as its first price. Item 736.
     # stream_lag_secs is the same measure for the newest stream print seen for this symbol,
     # taken or not, and stream_lag_mono when it was seen: while the stream runs late the REST
     # poll asks for this guard's price on every poll.
@@ -2911,6 +2942,9 @@ class Guard:
         price by those minutes, so the REST fallback and ``DATA_STALE`` fire during a consumer
         backlog instead of the guard looking fresh on old prints (Item 736). It is never less
         than ``price_silence_secs``: every threshold read against it is at least as strict.
+
+        A guard that has never had a price and was offered a stream print too old to be its
+        first one (``drive_guard_price``) carries that print's age, so it is stale at once.
         """
         return self.price_silence_secs(now_mono) + max(0.0, self.last_price_lag_secs)
 
@@ -8321,8 +8355,20 @@ def drive_guard_price(
     """Feed one print to a guard (R2); True when the guard acted on it.
 
     The print is taken when its exchange timestamp is not older than the last one the guard
-    acted on. A host clock that runs behind or ahead cannot blind a guard: prints that come in
-    order are taken whatever the clock says.
+    acted on. A host clock that runs behind or ahead cannot blind a guard that has acted on a
+    timestamp: prints that come in order are taken whatever the clock says.
+
+    A guard that has no timestamp to order a print against does not take a late stream print
+    as its first price (Item 736). Nothing else keeps such a print out, so a stream that runs
+    minutes behind would hand a new position a price from before it was opened and could fire
+    its exit. A stream print older than ``GUARD_DATA_STALE_SECS`` on the supervisor's clock is
+    therefore not evaluated by such a guard and sets no timestamp. A guard that holds no price
+    at all records the age of that print, so it reads ``DATA_STALE`` and the REST poll, which
+    asks on every poll while the stream runs late, supplies its first price. This is the one
+    place the clock can keep a print from a guard: with a supervisor clock more than
+    ``GUARD_DATA_STALE_SECS`` ahead of the exchange, a new guard takes nothing from the stream
+    until a REST answer has given it a timestamp. A call that passes no clock is not held to
+    this.
 
     A stream print older than the last one acted on is never evaluated and never moves that
     timestamp back (Item 736). With REST answers in the mix, a stream that runs late delivers
@@ -8330,16 +8376,23 @@ def drive_guard_price(
     let one of them fire an exit. The one exception is a bad timestamp on the guard itself: when
     the last timestamp acted on is further ahead of the supervisor's clock than
     ``FEED_PRINT_FUTURE_TOLERANCE_SECS`` and the guard has had no price for
-    ``GUARD_PRICE_REST_FALLBACK_SECS``, the next stream print is taken and replaces it, so one
+    ``GUARD_PRICE_REST_FALLBACK_SECS``, the next stream print that is itself on time (no older
+    than ``GUARD_PRICE_REST_FALLBACK_SECS`` on that clock) is taken and replaces it, so one
     wrong timestamp cannot starve the guard of every later print. That window is measured by
     receipt (``Guard.price_silence_secs``).
 
-    A REST answer is current as of the request, whatever timestamp the quote or print in it
-    carries. One older than the last timestamp acted on is taken once the guard has had no
-    price for ``GUARD_PRICE_REST_FALLBACK_SECS``, and does not move that timestamp back. A REST
-    latest-trade poll that returns the print the guard already has confirms that nothing newer
-    traded: the price age restarts, and the guard is driven again only when it has an exit in
-    progress (the exit ladder advances on every tick).
+    A REST quote is the NBBO as of the request, whatever timestamp it carries (the time that
+    NBBO last changed). One stamped older than the last timestamp acted on is taken once the
+    guard has had no price for ``GUARD_PRICE_REST_FALLBACK_SECS``, and does not move that
+    timestamp back. That window ends when the answer was received (``answered_mono``), not when
+    it is applied: REST is asked with the supervisor lock released, and a guard that took a
+    newer print while the answer waited has a price that the answer may not replace.
+
+    A REST latest trade older than the last timestamp acted on is never evaluated: it is an
+    older price than the one the guard holds. One that is the print the guard already has
+    confirms that nothing newer traded: the price age restarts, and the guard is driven again
+    only when it has an exit in progress. An exit in progress does not depend on that: the
+    supervisor's tick drives it when no price does (``advance_guard_exit``).
 
     The price a guard holds ages in event time (Item 736). A stream print that arrives late and
     is taken is recorded as already that old (``Guard.last_price_lag_secs``), so
@@ -8371,17 +8424,36 @@ def drive_guard_price(
             guard.stream_lag_mono = now_mono
     elif answered_mono is not None:
         lag_secs = max(0.0, now_mono - answered_mono)
+    if source == "STREAM" and last is None and lag_secs > GUARD_DATA_STALE_SECS:
+        # No timestamp to order this print against, and it is too old to be a first price. It
+        # is not evaluated; a guard with no price is stale by this print's age until the REST
+        # poll, which the stream lag recorded above has already called for, supplies one.
+        if not guard.last_price_mono:
+            guard.last_price_lag_secs = lag_secs
+        return False
     if stamp is not None and last is not None:
-        starving = guard.price_silence_secs(now_mono) > GUARD_PRICE_REST_FALLBACK_SECS
+        # Whether the guard has been without a price for the fallback window. A REST answer is
+        # judged at the moment it was received: ``lock`` was released while REST was asked, and
+        # a guard that took a newer print while the answer waited is not without a price.
+        silence_at = now_mono if source == "STREAM" or answered_mono is None else answered_mono
+        starving = guard.price_silence_secs(silence_at) > GUARD_PRICE_REST_FALLBACK_SECS
         if stamp < last:
             if source == "STREAM":
                 # Out of order. Only a bad timestamp on the guard itself, one stamped ahead of
-                # the clock, lifts the ordering, and only for a guard with no price.
+                # the clock, lifts the ordering: for a guard with no price, and for a print
+                # that is on time itself.
                 ahead_secs = (last - (clock or datetime.now(UTC))).total_seconds()
-                if not (starving and ahead_secs > FEED_PRINT_FUTURE_TOLERANCE_SECS):
+                if not (
+                    starving
+                    and ahead_secs > FEED_PRINT_FUTURE_TOLERANCE_SECS
+                    and lag_secs <= GUARD_PRICE_REST_FALLBACK_SECS
+                ):
                     return False
-            elif not starving:
-                return False  # The guard already acted on something newer than this answer.
+            elif source == "REST" or not starving:
+                # An older latest trade is an older price than the one the guard holds, so it is
+                # never evaluated. An older-stamped quote is still the NBBO as of the request:
+                # it waits only until the guard has had no price for the fallback window.
+                return False
         if stamp == last and source == "REST" and not (guard.triggered or guard.reverse_flatten):
             guard.last_price_mono = now_mono
             guard.last_price_lag_secs = lag_secs
@@ -8420,6 +8492,56 @@ def drive_guard_price(
             # The first eligible print makes the retry due immediately. Anchor the coverage
             # grace here so later prints cannot extend it if the reconcile misses the retry.
             guard.next_stop_attach_mono = now_mono
+    return True
+
+
+def advance_guard_exit(
+    guard: Guard,
+    session: str,
+    *,
+    price: Decimal | None = None,
+    unprotected_shares_count: int = 0,
+) -> bool:
+    """Drive a guard's exit in progress when no price is driving it (Item 736); True if driven.
+
+    The exit state machine runs inside ``Guard.on_price``, so it moves only when the guard takes
+    a price. Its first step cancels the working stop and returns, and the exit order follows on
+    a later call. A guard that takes no price in between (stream prints refused as out of order
+    or too old to be a first price, REST not answering) would stay there, with no stop and no
+    exit order. The supervisor therefore drives such a guard itself.
+
+    A guard that holds a price is driven at that price, which this does not confirm: the age of
+    the price keeps running, so the REST poll and ``DATA_STALE`` behave as if the call had not
+    been made. ``price`` is the broker's mark of the position, for a guard that holds no price
+    at all (restored in the middle of an exit, or asked to flatten before its first print). It
+    is a new observation and is recorded as one, with the source ``BROKER_MARK``.
+
+    Nothing is done for a guard with no exit in progress. An error is this guard's protection
+    fault (R13), as in ``drive_guard_price``.
+    """
+    if guard.lifecycle_closed or not (guard.triggered or guard.reverse_flatten):
+        return False
+    held = guard.last_price
+    drive_px = held if held is not None else price
+    if drive_px is None or not drive_px.is_finite() or drive_px <= 0:
+        return False
+    held_clock = (guard.last_price_mono, guard.last_price_lag_secs)
+    guard.last_heartbeat_mono = time.monotonic()
+    try:
+        guard.on_price(drive_px, session, unprotected_shares_count=unprotected_shares_count)
+    except Exception as exc:  # noqa: BLE001
+        guard._note_protection_fault(
+            f"{_SUPERVISION_FAULT_PREFIX}{type(exc).__name__.upper()}", exc
+        )
+        return False
+    finally:
+        if held is not None:
+            guard.last_price_mono, guard.last_price_lag_secs = held_clock
+    if held is None:
+        guard.last_price_source = "BROKER_MARK"
+    if (guard.protection_fault_code or "").startswith(_SUPERVISION_FAULT_PREFIX):
+        guard.protection_fault_code = None
+        guard.protection_fault_count = 0
     return True
 
 
@@ -17803,6 +17925,34 @@ def run_execution(
                 refreshed_snaps, _ = _read_broker_snapshots(farm, now_dt.timestamp())
                 if refreshed_snaps:
                     audit_coverage(refreshed_snaps, now_dt, sess)
+        if sess != "CLOSED":
+            # Item 736: an exit in progress on a guard that holds no price cannot be driven at
+            # a held price. The broker's mark of the position, read for this pass, starts it.
+            unprot_cnt = int(coverage_summary.get("unprotected_shares_count", 0))
+            for acct, (snap_positions, _snap_orders) in snapshots.items():
+                lane = farm.lanes.get(acct)
+                if lane is None:
+                    continue
+                for pos in snap_positions:
+                    parsed = _parse_position_for_adoption(pos)
+                    if parsed is None:
+                        continue
+                    sym, pos_side, _abs_qty, _entry_px, _curr_px = parsed
+                    guard = guards.get(sym)
+                    if (
+                        guard is None
+                        or guard.lane is not lane
+                        or guard.side != pos_side
+                        or guard.last_price is not None
+                    ):
+                        continue
+                    advance_guard_exit(
+                        guard,
+                        sess,
+                        # The mark the broker states, never the entry price in its place.
+                        price=runner._positive_decimal(getattr(pos, "current_price", None)),
+                        unprotected_shares_count=unprot_cnt,
+                    )
 
         def rebuild_keys(tags: list[str]) -> set[str]:
             return {
@@ -18199,17 +18349,10 @@ def run_execution(
             },
         } | ({"entry_holds": dict(sorted(entry_holds.items()))} if is_live else {})
         _atomic_write_json(state_path, payload)
-        terminal_feed_store.publish_terminal_feed_snapshot(
-            mtf_sync_buffer.snapshot_symbol_clocks_and_closed_bars(
-                as_of_utc=str(payload["generated_at_utc"]),
-                subscribed_symbols=sorted(watching),
-            ),
-            manifest_dir=state_path.parent,
-            as_of_utc=str(payload["generated_at_utc"]),
-            session=curr_sess,
-            status=status,
-            subscribed_symbols=sorted(watching),
-        )
+        # Item 736: no terminal feed snapshot is built or published here. ``report`` runs with
+        # ``lock`` held, on the tick and on the trade path, and that snapshot is the whole
+        # buffer. The tick publishes it outside ``lock`` (``publish_terminal_feed_if_changed``),
+        # which sees the status flushed here through ``previous_status``.
         previous_status = status
         reported_reconcile_status = reconcile_health["status"]
         reported_stream_sync_status = stream_sync_health["status"]
@@ -18963,7 +19106,7 @@ def run_execution(
         note_reconcile_pass_completed()
         report(feed_status(session))
 
-    def handle(trade: Any, feed: DataFeed) -> None:
+    def handle(trade: Any, feed: DataFeed, arrival: tuple[datetime, float] | None = None) -> None:
         nonlocal disarmed_false_alarms_total
         session = current_session()
         expected_feed = resolve_session_market_feed(session, time.time_ns() + clock_offset_ns)
@@ -18974,20 +19117,26 @@ def run_execution(
             return
         # Feed state (Item 736): every valid print on the active feed counts, before the guard
         # branch and before entry admission. Whether the print is fresh enough to enter on is
-        # a separate question, asked further down. A print that advances the feed's newest
-        # exchange timestamp records how late it was on arrival, here, where an entry on it
-        # would be decided, and when it arrived. One that is out of sequence or stamped ahead
-        # of the supervisor's clock changes nothing.
+        # a separate question, asked further down and against the clock as it is then. A print
+        # that advances the feed's newest exchange timestamp records how late it was when it
+        # arrived, and when that was. ``arrival`` is read by the stream callback before the
+        # thread hop and the wait for ``lock``, so a print that arrived on time and then waited
+        # for the supervisor does not make the feed look late. One that is out of sequence or
+        # stamped ahead of the supervisor's clock changes nothing.
+        arrived_utc, arrived_mono = arrival or (supervisor_now(), time.monotonic())
         feed_mark = feed_marks.get(feed)
         advanced_mark = advance_feed_print(
-            feed_mark, trade.timestamp, now_utc=supervisor_now(), now_mono=time.monotonic()
+            feed_mark, trade.timestamp, now_utc=arrived_utc, now_mono=arrived_mono
         )
         if advanced_mark is not None and advanced_mark is not feed_mark:
             feed_marks[feed] = advanced_mark
             last_feed_trade[feed] = advanced_mark.stamp
         if sym in guards:
-            # R2: a guard acts on any print that is not older than the last one it saw. No
-            # wall clock decides here, so a skewed host clock cannot stop a protective exit.
+            # R2: a guard acts on any print that is not older than the last one it saw. Once
+            # it has seen one, no clock can refuse a print that is in order, so a skewed host
+            # clock cannot stop a protective exit. Only its first print is read against the
+            # clock (Item 736): one older than GUARD_DATA_STALE_SECS is refused and the REST
+            # poll supplies the first price.
             guard = guards[sym]
             now_et_dt = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
             unprot_cnt = int(coverage_summary.get("unprotected_shares_count", 0))
@@ -20381,6 +20530,9 @@ def run_execution(
 
     last_terminal_feed_emit_mono = 0.0
     last_terminal_feed_seq = mtf_sync_buffer.mutation_seq()
+    # The (status, session) pair the terminal feed last carried: a change in either is
+    # published by the tick, like a change of the buffer (Item 736).
+    last_terminal_feed_state: tuple[str, str] | None = None
     terminal_feed_emit_lock = threading.Lock()
     # Symbols whose bars are kept while the PAPER split wildcard is on. An immutable snapshot,
     # replaced under ``lock`` and read without it by the bar handler on the stream's event loop.
@@ -20392,8 +20544,12 @@ def run_execution(
             frozenset(watching) | frozenset(guards) | frozenset(pending_reverses) | base_watch
         )
 
-    def _emit_terminal_feed_update(sess_now: str, *, immediate: bool = False) -> bool:
-        """Publish the terminal feed snapshot; False when the 1 s throttle held it back."""
+    def _emit_terminal_feed_update(sess_now: str, status: str, *, immediate: bool = False) -> bool:
+        """Publish the terminal feed snapshot; False when it was not published.
+
+        Not published: the 1 s throttle held it back, or the write failed. Either way the
+        caller keeps what it had to publish and tries again on its next tick.
+        """
         nonlocal last_terminal_feed_emit_mono
         now_m = time.monotonic()
         with terminal_feed_emit_lock:
@@ -20415,30 +20571,47 @@ def run_execution(
                 manifest_dir=state_path.parent,
                 as_of_utc=pub_iso,
                 session=sess_now,
-                status=previous_status or "SUPERVISING",
+                status=status,
                 subscribed_symbols=sorted(watching),
             )
         except Exception:
             LOG.debug("Best-effort terminal feed snapshot emit skipped", exc_info=True)
+            return False
         return True
 
-    def publish_terminal_feed_if_changed() -> None:
+    def publish_terminal_feed_if_changed(*, final: bool = False) -> None:
         """Publish the terminal feed snapshot from the supervisor loop's tick (Item 736).
 
-        No stream handler publishes it: building, serialising and fsyncing the whole snapshot on
-        the path that reads the socket is what let the consumer fall minutes behind the feed.
-        The loop calls this once per tick, outside ``lock``, and it writes only while the
-        session is open and the buffer has changed since the last snapshot.
-        """
-        nonlocal last_terminal_feed_seq
-        sess_now = current_session()
-        if sess_now == "CLOSED":
-            return
-        seq = mtf_sync_buffer.mutation_seq()
-        if seq != last_terminal_feed_seq and _emit_terminal_feed_update(sess_now):
-            last_terminal_feed_seq = seq
+        This is the only publisher of the terminal feed. No stream handler publishes it, and
+        neither does ``report``: building, serialising and fsyncing the whole snapshot on the
+        path that reads the socket, or with ``lock`` held, is what let the consumer fall
+        minutes behind the feed. The loop calls this once per tick, outside ``lock``, and it
+        writes at most once a second, when either of these has changed since the last
+        snapshot:
 
-    def process(trade: Any, feed: DataFeed) -> None:
+        - the buffer, while the session is open;
+        - the status last flushed by ``report``, or the session. A status change therefore
+          reaches the terminal feed at the end of the tick that flushed it, or of the next
+          tick when it was flushed on the trade path, and in a closed session too. A heartbeat
+          that repeats the status publishes nothing.
+
+        ``final`` publishes the last status at shutdown without waiting for the throttle.
+        """
+        nonlocal last_terminal_feed_seq, last_terminal_feed_state
+        sess_now = current_session()
+        status = previous_status
+        if not status:
+            return  # Nothing has been reported yet.
+        seq = mtf_sync_buffer.mutation_seq()
+        state = (status, sess_now)
+        buffer_changed = sess_now != "CLOSED" and seq != last_terminal_feed_seq
+        if not buffer_changed and state == last_terminal_feed_state:
+            return
+        if _emit_terminal_feed_update(sess_now, status, immediate=final):
+            last_terminal_feed_seq = seq
+            last_terminal_feed_state = state
+
+    def process(trade: Any, feed: DataFeed, arrival: tuple[datetime, float] | None = None) -> None:
         nonlocal last_fault_log
         with lock:
             try:
@@ -20451,7 +20624,7 @@ def run_execution(
                     and getattr(trade, "price", 0) > 0
                 ):
                     mtf_sync_buffer.on_trade(trade, feed=feed)
-                handle(trade, feed)
+                handle(trade, feed, arrival)
             except Exception:
                 # R13: one failed entry attempt or print is that attempt's outcome. It is
                 # counted and logged (at most once a second) and holds nothing farm-wide.
@@ -20519,8 +20692,12 @@ def run_execution(
 
     def callback(feed: DataFeed):
         async def on_trade(trade):
+            # When the print arrived is read here (Item 736), on the stream's event loop: the
+            # feed's lag is how late the print reached the supervisor, not how long it then
+            # waited for a worker thread and ``lock``.
+            arrival = (supervisor_now(), time.monotonic())
             # A trade takes the supervisor ``lock`` and can submit orders: off the event loop.
-            await asyncio.to_thread(process, trade, feed)
+            await asyncio.to_thread(process, trade, feed, arrival)
 
         return on_trade
 
@@ -20904,8 +21081,9 @@ def run_execution(
         ``lock`` was released while REST was asked, so nothing collected then is taken on
         trust. A session that has changed drops the answer. Each guard is looked up again: one
         that is gone or closed is skipped, the mark is chosen for the side it has now, and a
-        guard that took a newer print meanwhile refuses the older answer by its timestamp. The
-        price is aged by the time since the answer was received.
+        guard that took a newer print meanwhile refuses the older answer by its timestamp,
+        however long it has been quiet since: whether it was without a price is judged at the
+        moment the answer was received. The price is aged by the time since then.
         """
         hand_out_fill_events()
         sess = poll["session"]
@@ -20948,6 +21126,26 @@ def run_execution(
                 now_utc=now_adj,
                 answered_mono=answer["trades_mono"],
             )
+
+    def advance_stalled_exits(sess: str) -> None:
+        """Drive each exit in progress that no price has driven for a second (Item 736).
+
+        Called on every tick with ``lock`` held, after the REST answer has been applied. A
+        guard whose exit ladder ran within ``GUARD_EXIT_ADVANCE_SECS`` is left alone, so a
+        guard that is taking prices or REST answers is not driven twice. One with no price at
+        all is started from the broker's mark by the stop-coverage pass.
+        """
+        if sess == "CLOSED":
+            return
+        now_mono = time.monotonic()
+        unprot_cnt = int(coverage_summary.get("unprotected_shares_count", 0))
+        for _sym, guard in sorted(guards.items()):
+            if (
+                guard.last_price is None
+                or now_mono - guard.last_exit_check < GUARD_EXIT_ADVANCE_SECS
+            ):
+                continue
+            advance_guard_exit(guard, sess, unprotected_shares_count=unprot_cnt)
 
     def refresh_data_stale(sess: str) -> None:
         """Flag guards without a confirmed price for ``GUARD_DATA_STALE_SECS`` in the status.
@@ -21070,7 +21268,7 @@ def run_execution(
                             trade_path["status_dirty"] = False
                             try:
                                 refresh_data_stale(current_session())
-                                report("SUPERVISING")
+                                report(guard_print_flush_status(base_status))
                             except Exception:
                                 supervision_faults["report"] += 1
                                 LOG.exception("Guard-print execution status flush failed")
@@ -21173,6 +21371,14 @@ def run_execution(
                             if poll_error is not None:
                                 supervision_faults["rest_poll"] += 1
                                 LOG.error("REST latest-trade fallback failed", exc_info=poll_error)
+                        try:
+                            # Item 736: an exit in progress moves on even when no price came.
+                            # The session is read now: ``lock`` was released for the REST
+                            # requests, and the exit's order type follows the session.
+                            advance_stalled_exits(current_session())
+                        except Exception:
+                            supervision_faults["process"] += 1
+                            LOG.exception("Exit advance without a price failed")
                         if time.monotonic() - last_report >= STATUS_HEARTBEAT_SECS:
                             try:
                                 report(base_status)
@@ -21280,6 +21486,8 @@ def run_execution(
                     except Exception:
                         LOG.exception("Stream stop failed")
                 report("STOPPED", force=True)
+                # The terminal feed carries the last status too; nothing holds ``lock`` here.
+                publish_terminal_feed_if_changed(final=True)
                 if not is_live:
                     farm.ibkr.close()
                     farm._writer_lock = None
