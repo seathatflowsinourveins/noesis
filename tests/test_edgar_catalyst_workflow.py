@@ -433,3 +433,130 @@ def test_edgar_catalyst_workflow_rejects_embedded_holdout_date_in_excerpt(tmp_pa
                 WorkflowRunConfig(daily_budget_usd=Decimal("1.00"), state_dir=tmp_path),
                 use_dbos=False,
             )
+
+
+def test_edgar_catalyst_workflow_single_shot_vs_batch_cache_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gap 1B: single-shot defaults avoid 1h write penalty and false prefix_drift_alert;
+    multi-filing batch caching supports 5m/1h with fail-closed drift alerts."""
+    pydantic_ai_mod = pytest.importorskip("pydantic_ai")
+    pytest.importorskip("pydantic_ai.models.anthropic")
+    prompted_output_cls = pydantic_ai_mod.PromptedOutput
+
+    # Default single-shot config omits anthropic_cache_instructions (1.00x input cost).
+    single_cfg = WorkflowRunConfig(
+        daily_budget_usd=Decimal("1.00"),
+        provider="anthropic",
+        model="claude-opus-5-5",
+        state_dir=tmp_path / "single",
+    )
+    assert single_cfg.cache_instructions_ttl == "none"
+    assert single_cfg.is_single_shot_cold_cache is True
+    single_settings = wf_mod.build_submit_model_settings(single_cfg)
+    assert "anthropic_cache_instructions" not in single_settings
+    assert "temperature" not in single_settings
+
+    # Batch config with 5m TTL sets anthropic_cache_instructions="5m".
+    batch_cfg = WorkflowRunConfig(
+        daily_budget_usd=Decimal("1.00"),
+        provider="anthropic",
+        model="claude-opus-5-5",
+        state_dir=tmp_path / "batch",
+        cache_instructions_ttl="5m",
+        is_single_shot_cold_cache=False,
+    )
+    batch_settings = wf_mod.build_submit_model_settings(batch_cfg)
+    assert batch_settings["anthropic_cache_instructions"] == "5m"
+    assert "temperature" not in batch_settings
+
+    captured_settings: list[Any] = []
+    usage_queue: list[Any] = [
+        # Single-shot cold run: 0 cache reads, 0 cache writes -> 1.00x multiplier, no drift alert.
+        SimpleNamespace(
+            input_tokens=900,
+            output_tokens=100,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            unmeasured_requests=0,
+        ),
+        # Multi-filing batch hit: 85% cache read ratio -> no drift alert.
+        SimpleNamespace(
+            input_tokens=1000,
+            output_tokens=100,
+            cache_read_tokens=850,
+            cache_write_tokens=0,
+            unmeasured_requests=0,
+        ),
+        # Multi-filing batch miss: 0% cache read ratio -> fail-closed prefix_drift_alert=True.
+        SimpleNamespace(
+            input_tokens=1000,
+            output_tokens=100,
+            cache_read_tokens=0,
+            cache_write_tokens=850,
+            unmeasured_requests=0,
+        ),
+    ]
+
+    class _SpyAgent:
+        def __init__(self, *, model: Any, output_type: Any, retries: int, system_prompt: str):
+            del model, output_type, retries, system_prompt
+
+        def run_sync(self, prompt: str, *, model_settings: Any = None) -> Any:
+            del prompt
+            captured_settings.append(model_settings)
+            return SimpleNamespace(
+                output=CatalystTriageBrief.model_validate(_mock_brief_args()),
+                usage=usage_queue.pop(0),
+            )
+
+    orig_import = wf_mod.importlib.import_module
+
+    def _patched_import(name: str, package: str | None = None) -> Any:
+        mod = orig_import(name, package)
+        if name == "pydantic_ai":
+            return SimpleNamespace(Agent=_SpyAgent, PromptedOutput=prompted_output_cls)
+        return mod
+
+    monkeypatch.setattr(wf_mod.importlib, "import_module", _patched_import)
+
+    single_res = run_edgar_catalyst_workflow(
+        _sample_digest(),
+        single_cfg,
+        model_override="spy-model",
+        mlflow_logger=lambda _p: ("1", "run-single"),
+        use_dbos=False,
+    )
+    assert "anthropic_cache_instructions" not in captured_settings[-1]
+    assert Decimal(str(single_res["telemetry"]["effective_input_cost_multiplier"])) == Decimal("1")
+    assert single_res["telemetry"]["prefix_drift_alert"] is False
+    assert single_res["telemetry"]["is_warmup"] is True
+
+    batch_hit_res = run_edgar_catalyst_workflow(
+        _sample_digest(),
+        batch_cfg,
+        model_override="spy-model",
+        mlflow_logger=lambda _p: ("1", "run-batch-hit"),
+        use_dbos=False,
+    )
+    assert captured_settings[-1]["anthropic_cache_instructions"] == "5m"
+    assert batch_hit_res["telemetry"]["cache_ttl"] == "5m"
+    assert batch_hit_res["telemetry"]["prefix_drift_alert"] is False
+
+    batch_miss_cfg = WorkflowRunConfig(
+        daily_budget_usd=Decimal("1.00"),
+        provider="anthropic",
+        model="claude-opus-5-5",
+        state_dir=tmp_path / "batch_miss",
+        cache_instructions_ttl="5m",
+        is_single_shot_cold_cache=False,
+    )
+    batch_miss_res = run_edgar_catalyst_workflow(
+        _sample_digest(),
+        batch_miss_cfg,
+        model_override="spy-model",
+        mlflow_logger=lambda _p: ("1", "run-batch-miss"),
+        use_dbos=False,
+    )
+    assert batch_miss_res["telemetry"]["cache_ttl"] == "5m"
+    assert batch_miss_res["telemetry"]["prefix_drift_alert"] is True

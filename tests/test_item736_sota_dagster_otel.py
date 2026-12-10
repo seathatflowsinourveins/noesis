@@ -110,15 +110,30 @@ def test_edgar_workflow_three_live_wiring_fixes(
     assert resolve_live_mlflow_tracking_uri() == "http://mlflow:5000"
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
 
-    # Fix 3: AnthropicModelSettings sets max_tokens + 1h instruction cache, no temperature.
+    # Fix 3: AnthropicModelSettings sets max_tokens, no temperature; default single-shot omits
+    # instruction cache while explicit cache_instructions_ttl="1h" preserves 1h batch caching.
+    default_cfg = WorkflowRunConfig(
+        daily_budget_usd=Decimal("0.50"),
+        provider="anthropic",
+        model="claude-opus-5-5",
+        max_output_tokens=768,
+        state_dir=tmp_path / "state-default",
+    )
+    pytest.importorskip("pydantic_ai.models.anthropic")
+    default_settings = build_submit_model_settings(default_cfg)
+    assert default_settings["max_tokens"] == 768
+    assert "anthropic_cache_instructions" not in default_settings
+    assert "temperature" not in default_settings
+
     cfg = WorkflowRunConfig(
         daily_budget_usd=Decimal("0.50"),
         provider="anthropic",
         model="claude-opus-5-5",
         max_output_tokens=768,
         state_dir=tmp_path / "state",
+        cache_instructions_ttl="1h",
+        is_single_shot_cold_cache=False,
     )
-    pytest.importorskip("pydantic_ai.models.anthropic")
     settings = build_submit_model_settings(cfg)
     assert settings["max_tokens"] == 768
     assert settings["anthropic_cache_instructions"] == "1h"

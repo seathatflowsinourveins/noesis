@@ -189,15 +189,35 @@ def parse_promptfoo_output(
             and not isinstance(raw_in, bool)
             and not isinstance(raw_out, bool)
         ):
-            input_tokens += int(raw_in)
-            output_tokens += int(raw_out)
-            raw_cached = (
-                usage.get("cached")
-                if usage.get("cached") is not None
-                else usage.get("cache_read_input_tokens")
+            details = (
+                usage.get("completionDetails")
+                if isinstance(usage.get("completionDetails"), Mapping)
+                else {}
             )
-            cache_read_tokens += int(raw_cached or 0)
-            cache_creation_tokens += int(usage.get("cache_creation_input_tokens") or 0)
+            raw_cache_read = (
+                details.get("cacheReadInputTokens")
+                if details.get("cacheReadInputTokens") is not None
+                else (
+                    usage.get("cache_read_input_tokens")
+                    if usage.get("cache_read_input_tokens") is not None
+                    else usage.get("cached")
+                )
+            )
+            raw_cache_create = (
+                details.get("cacheCreationInputTokens")
+                if details.get("cacheCreationInputTokens") is not None
+                else usage.get("cache_creation_input_tokens")
+            )
+            row_cache_read = int(raw_cache_read or 0)
+            row_cache_create = int(raw_cache_create or 0)
+            if usage.get("prompt") is not None:
+                row_uncached = max(0, int(raw_in) - row_cache_read - row_cache_create)
+            else:
+                row_uncached = int(raw_in)
+            input_tokens += row_uncached
+            output_tokens += int(raw_out)
+            cache_read_tokens += row_cache_read
+            cache_creation_tokens += row_cache_create
             measured_usage_rows += 1
         else:
             missing_usage_rows += 1
@@ -227,7 +247,7 @@ def parse_promptfoo_output(
         provider=provider,
         model=model,
         is_batch=False,
-        cache_ttl="1h" if provider == "anthropic" else "24h",
+        cache_ttl="5m" if provider == "anthropic" else "24h",
         daily_budget_usd=daily_budget_usd,
         prior_daily_spend_usd=prior_daily_spend_usd,
     )

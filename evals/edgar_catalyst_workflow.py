@@ -197,6 +197,8 @@ class WorkflowRunConfig:
     otel_metrics_url: str = DEFAULT_OTEL_METRICS_URL
     emit_live_telemetry: bool = False
     out_receipt_path: Path | None = None
+    cache_instructions_ttl: Literal["none", "5m", "1h"] = "none"
+    is_single_shot_cold_cache: bool = True
 
 
 def _preflight_validate(
@@ -271,13 +273,10 @@ def build_submit_model_settings(config: WorkflowRunConfig) -> Mapping[str, Any]:
         anthropic_settings_cls = importlib.import_module(
             "pydantic_ai.models.anthropic"
         ).AnthropicModelSettings
-        return cast(
-            Mapping[str, Any],
-            anthropic_settings_cls(
-                max_tokens=config.max_output_tokens,
-                anthropic_cache_instructions="1h",
-            ),
-        )
+        settings_kwargs: dict[str, Any] = {"max_tokens": config.max_output_tokens}
+        if config.cache_instructions_ttl in ("5m", "1h"):
+            settings_kwargs["anthropic_cache_instructions"] = config.cache_instructions_ttl
+        return cast(Mapping[str, Any], anthropic_settings_cls(**settings_kwargs))
     return {"max_tokens": config.max_output_tokens}
 
 
@@ -669,12 +668,18 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
 def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
     ctx = _ACTIVE_WORKFLOW_CONTEXTS[run_token]
     brief = CatalystTriageBrief.model_validate(sub["brief"])
+    resolved_cache_ttl: Literal["5m", "1h", "24h"] = (
+        ("5m" if ctx.config.cache_instructions_ttl == "none" else ctx.config.cache_instructions_ttl)
+        if ctx.config.provider == "anthropic"
+        else "24h"
+    )
     telemetry = compute_prompt_cache_telemetry(
         sub["usage"],
         provider=ctx.config.provider,
         model=ctx.config.model,
         is_batch=False,
-        cache_ttl="1h" if ctx.config.provider == "anthropic" else "24h",
+        cache_ttl=resolved_cache_ttl,
+        is_warmup=ctx.config.is_single_shot_cold_cache,
         daily_budget_usd=ctx.config.daily_budget_usd,
         prior_daily_spend_usd=ctx.config.prior_daily_spend_usd,
     )

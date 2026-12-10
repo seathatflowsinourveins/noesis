@@ -359,7 +359,7 @@
       "governance_spine_role": "tier0-grand-central",
       "agy_swarm_coordinator": "Antigravity /swarm",
       "orca_orchestration": "127.0.0.1:16768",
-      "claude_main_lead": "/mnt/z/noesis (main)"
+      "claude_main_lead": "~/noesis (main)"
     },
     "worktree_base_path": "~/workspaces",
     "lanes": {
