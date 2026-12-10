@@ -650,6 +650,35 @@ def test_ibkr_ready_headroom_rpm_admission_and_h130_fire_cap(tmp_path: Path) -> 
         "RPM_RATCHET_BUFFER_PRESERVED",
     )
 
+    # PAPER_NEVER_GATED: abundant headroom (>= 50% of max_rpm unused) never sheds a
+    # sub-50 potential_priority_score; the score only orders the queue there.
+    assert execution.evaluate_paper_rpm_admission(
+        995, max_rpm=1000, potential_priority_score=10.0
+    ) == (True, True, None)
+    assert execution.evaluate_paper_rpm_admission(
+        500, max_rpm=1000, potential_priority_score=49.9
+    ) == (True, True, None)
+    assert execution.evaluate_paper_rpm_admission(
+        100, max_rpm=200, potential_priority_score=0.0
+    ) == (True, True, None)
+    # Constrained RPM-pressure band (< 50% unused) still sheds sub-50 entries.
+    assert execution.evaluate_paper_rpm_admission(
+        499, max_rpm=1000, potential_priority_score=49.9
+    ) == (False, True, "RPM_PRIORITY_SCORE_BELOW_50")
+    assert execution.evaluate_paper_rpm_admission(
+        80, max_rpm=200, potential_priority_score=10.0
+    ) == (False, True, "RPM_PRIORITY_SCORE_BELOW_50")
+    assert execution.evaluate_paper_rpm_admission(
+        300, max_rpm=1000, potential_priority_score=50.0
+    ) == (True, True, None)
+    # The 25 RPM ratchet buffer and the < 60 RPM >= 75 band stay sacred at any max_rpm.
+    assert execution.evaluate_paper_rpm_admission(
+        24, max_rpm=1000, potential_priority_score=99.0
+    ) == (False, False, "RPM_RATCHET_BUFFER_PRESERVED")
+    assert execution.evaluate_paper_rpm_admission(
+        40, max_rpm=1000, potential_priority_score=60.0
+    ) == (False, False, "RPM_PRIORITY_SCORE_BELOW_75")
+
     # Canonical H130 <= 2 same-session fire cap (0-based prior fires), exempting AUTO_REVERSE.
     assert execution.should_veto_h130_same_session_fire(0, origin="EARLY_MOMENTUM") is False
     assert execution.should_veto_h130_same_session_fire(1, origin="EARLY_MOMENTUM") is False
@@ -687,6 +716,170 @@ def test_ibkr_ready_headroom_rpm_admission_and_h130_fire_cap(tmp_path: Path) -> 
     assert resolve(armed, is_live=True, session="EARLY", now_utc=now) is False
     src = inspect.getsource(execution.run_execution)
     assert src.count("_resolve_ibkr_routing_ready(") == 2
+
+
+def test_resolve_ibkr_routing_ready_fails_closed_without_ibkr() -> None:
+    """R3 Bucket 1: LIVE coordinators without ``.ibkr`` never crash IBKR routing readiness."""
+    now = datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+    resolve = execution._resolve_ibkr_routing_ready
+    live_coord = SimpleNamespace(lanes={})  # e.g. AlpacaLiveVenueCoordinator: no ``.ibkr``
+    no_probe_ibkr = SimpleNamespace()  # an IBKR handle exposing no readiness probes
+    for is_live in (True, False):
+        for sess in ("EARLY", "OVERNIGHT", "RTH"):
+            assert resolve(None, is_live=is_live, session=sess, now_utc=now) is False
+            assert (
+                resolve(
+                    getattr(live_coord, "ibkr", None), is_live=is_live, session=sess, now_utc=now
+                )
+                is False
+            )
+            assert resolve(no_probe_ibkr, is_live=is_live, session=sess, now_utc=now) is False
+
+    # LIVE never touches the IBKR handle at all (probes would raise if called).
+    def _boom(*, now_utc: datetime) -> bool:
+        raise AssertionError("LIVE must never probe IBKR readiness")
+
+    exploding = SimpleNamespace(is_gateway_ready=_boom, is_submitter_ready=_boom)
+    for sess in ("EARLY", "OVERNIGHT"):
+        assert resolve(exploding, is_live=True, session=sess, now_utc=now) is False
+
+    # Both run_execution call sites read ``farm.ibkr`` lazily and LIVE passes ``None``.
+    src = inspect.getsource(execution.run_execution)
+    assert src.count('getattr(farm, "ibkr", None)') == 2
+    assert 'None if is_live else getattr(farm, "ibkr", None)' in src
+    assert "_resolve_ibkr_routing_ready(\n            farm.ibkr" not in src
+    assert "_resolve_ibkr_routing_ready(\n                farm.ibkr" not in src
+
+
+def test_session_fee_buffer_memoized_on_manifest_stat_keys_and_paper_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 Shard-3 timeout: per-print fee buffer no longer re-reads/retry-sleeps manifests."""
+    calls: list[tuple[Any, ...]] = []
+    real_resolve = execution.resolve_session_be_plus_fee_bps
+
+    def _counting(*args: Any, **kwargs: Any) -> Decimal:
+        calls.append(args)
+        return real_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "resolve_session_be_plus_fee_bps", _counting)
+    execution._SESSION_FEE_BUFFER_CACHE.clear()
+    for _ in range(50):
+        assert execution._session_fee_buffer_pct(tmp_path, "RTH") == Decimal("0.0010")
+    assert len(calls) == 1
+    # Rewriting a source manifest changes its stat key and re-resolves immediately.
+    (tmp_path / cf.TCA_PARITY_MANIFEST_FILENAME).write_text(
+        '{"recommendations":{"recommended_be_plus_fee_bps_by_session":{"RTH":25}}}',
+        encoding="utf-8",
+    )
+    assert execution._session_fee_buffer_pct(tmp_path, "RTH") == Decimal("0.0025")
+    assert execution._session_fee_buffer_pct(tmp_path, "RTH") == Decimal("0.0025")
+    assert len(calls) == 2
+    assert execution._session_fee_buffer_pct(None, "OVERNIGHT") == Decimal("0.0020")
+    assert len(calls) == 2
+    # LIVE Guard.on_price never resolves the PAPER fee buffer (no per-print manifest I/O).
+    src = inspect.getsource(execution.Guard.on_price)
+    assert (
+        "_session_fee_buffer_pct(guard_manifest_dir, session)\n            if is_paper_lane" in src
+    )
+
+
+def test_paper_fast_sell_cap_applies_only_without_explicit_policy(tmp_path: Path) -> None:
+    """R3 Bucket 2: no feedback policy keeps the PAPER 0.40% fast-sell default."""
+    lane = _fake_paper_lane(tmp_path)
+    assert not (tmp_path / "compounding_feedback_policy.json").exists()
+    parent = SimpleNamespace(
+        id="p-nofb",
+        status=OrderStatus.FILLED,
+        filled_qty="10",
+        qty="10",
+        filled_avg_price="100.00",
+        filled_at=datetime.now(UTC) - timedelta(seconds=30),
+        legs=[],
+    )
+    guard = execution.Guard(
+        lane=lane,
+        client_id="noesis-nofb-1",
+        symbol="NVDA",
+        side="LONG",
+        initial=Decimal("98.00"),
+        stop=Decimal("98.00"),
+        natr=Decimal("0.015"),
+        entered_session="RTH",
+        triggered=False,
+        parent=parent,
+    )
+    guard.save = lambda *, reverse_intent=None: None  # type: ignore[method-assign]
+    guard.fetch = lambda: None  # type: ignore[method-assign]
+    lane.broker_replace = lambda _oid, req: SimpleNamespace(
+        id="child-nofb",
+        status=OrderStatus.NEW,
+        stop_price=str(getattr(req, "stop_price", "98.00")),
+        client_order_id="stop-nofb",
+        qty="10",
+        filled_qty="0",
+    )
+    # +0.50% clears the 0.40% PAPER default (no explicit policy -> PAPER clamp applies).
+    guard.on_price(Decimal("100.50"), "RTH")
+    assert guard.fast_sell_armed is True
+    assert Decimal("0.0040") == execution.PAPER_FAST_SELL_GAIN_PROTECT_MAX_PCT
+
+
+def test_quality_confidence_auto_leverage_sub35_fundamental_guard_sec_advisory() -> None:
+    """R2 [P2]: sub-35 fundamental derate is lifted by the arg OR the opportunity flag."""
+    fq = conviction.compute_fundamental_quality_profile(
+        filer_category="Non-accelerated Filer",
+        public_float_usd=400_000_000,
+        shares_outstanding=50_000_000,
+        market_cap_usd=900_000_000,
+        ref_price=18,
+        sec_pit_filings_count=4,
+        recent_filing_forms=["10-Q"],
+        dilution_risk_flag=False,
+        as_of_ns=int(datetime(2026, 9, 15, 15, 0, tzinfo=UTC).timestamp() * 1e9),
+    ).model_copy(update={"fundamental_quality_score": Decimal("20")})
+    pb = conviction.SymbolPlaybackQualityInput(
+        symbol="SMID",
+        side="LONG",
+        session="RTH",
+        n_ignition_events=12,
+        n_reconcile_events=12,
+        ignition_1r_hit_rate=Decimal("0.65"),
+        ignition_stop_survival_rate=Decimal("0.70"),
+        research_conviction_score=Decimal("80"),
+        fundamental_quality=fq,
+    )
+    opp = conviction.evaluate_symbol_opportunity_confidence(pb, sec_advisory_only=False)
+    assert opp.fundamental_score < Decimal("35")
+    assert opp.dilution_risk_flag is False
+    assert opp.sec_advisory_only is False
+    assert opp.leverage_tier == "SCARCE_OR_LOW_CONFIDENCE"
+    signal = conviction.ConvictionSignalInput(
+        symbol="SMID",
+        as_of_ns=int(datetime(2026, 9, 15, 15, 0, tzinfo=UTC).timestamp() * 1e9),
+        entry_price=Decimal("18.00"),
+        research_conviction_score=Decimal("80"),
+        realized_vol_annual=Decimal("0.25"),
+        target_vol_annual=Decimal("0.30"),
+        session="RTH",
+        natr_pct=Decimal("0.015"),
+    )
+    live_dec = conviction.resolve_quality_confidence_auto_leverage(
+        signal, opp, prefer_etf_proxy=False
+    )
+    arg_dec = conviction.resolve_quality_confidence_auto_leverage(
+        signal, opp, prefer_etf_proxy=False, sec_advisory_only=True
+    )
+    flag_dec = conviction.resolve_quality_confidence_auto_leverage(
+        signal,
+        opp.model_copy(update={"sec_advisory_only": True}),
+        prefer_etf_proxy=False,
+    )
+    # LIVE default keeps the sub-35 fundamental derate (scarce_cap x 0.35).
+    assert live_dec.single_tranche_notional_pct < arg_dec.single_tranche_notional_pct
+    # PAPER advisory-only lifts it identically via the arg or the opportunity flag.
+    assert arg_dec.single_tranche_notional_pct == flag_dec.single_tranche_notional_pct
+    assert arg_dec.single_tranche_notional_pct == Decimal("0.1000")
 
 
 # ---------------------------------------------------------------------------
@@ -898,7 +1091,7 @@ def test_sec_advisory_only_paper_vs_live_and_mode4_priority_score() -> None:
 def test_paper_fb_policy_does_not_skip_lossless_stop_and_qty_resize_not_throttled(
     tmp_path: Path,
 ) -> None:
-    # Write a compounding feedback policy so fb_policy_active=True.
+    # Write a compounding feedback policy file (legacy keys: inert, see below).
     policy_path = tmp_path / "compounding_feedback_policy.json"
     policy_path.write_text(
         '{"schema_version":"tier0.compounding-feedback-policy.v1",'
@@ -952,7 +1145,10 @@ def test_paper_fb_policy_does_not_skip_lossless_stop_and_qty_resize_not_throttle
     )
     guard.save = lambda *, reverse_intent=None: None  # type: ignore[method-assign]
     guard.fetch = lambda: None  # type: ignore[method-assign]
-    # Gain +50 bps (> 45 bps PAPER cap, < 1.2R = 180 bps feedback policy): must still tighten!
+    # This legacy-keyed payload never validates, so fb_policy_active stays False and the
+    # PAPER 45/40 bps default applies (an explicit valid policy is honored verbatim; see
+    # test_execution_closed_loop_gates). Gain +50 bps (> 45 bps PAPER cap) must tighten.
+    assert cf.load_compounding_feedback_policy(tmp_path) is None
     guard.on_price(Decimal("100.50"), "RTH")
     assert guard.stop > Decimal("98.50")
     assert len(replaces) == 1

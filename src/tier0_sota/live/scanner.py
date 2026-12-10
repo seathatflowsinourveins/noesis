@@ -4121,7 +4121,7 @@ def _apply_closed_bar_true_avwap_upgrades(
             prior_close=_safe_finite(av_meta.get("prev_close")),
             move_pct=_safe_finite(av_meta.get("daily_change_pct")),
         )
-        if av_px is None:
+        if av_px is None or av_px <= 0.0:
             continue
         last_px = _safe_finite(av_meta.get("last_price"))
         dist = (

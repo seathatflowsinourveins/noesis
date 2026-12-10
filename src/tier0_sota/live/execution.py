@@ -58,6 +58,8 @@ from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit
 from tier0_sota.live import merit as live_merit
 from tier0_sota.live import runner, terminal_feed_store
 from tier0_sota.live.compounding_feedback import (
+    COMPOUNDING_FEEDBACK_MANIFEST_FILENAME,
+    TCA_PARITY_MANIFEST_FILENAME,
     evaluate_symbol_feedback_gate,
     load_compounding_feedback_policy,
     read_json_retry,
@@ -1246,7 +1248,9 @@ def evaluate_paper_rpm_admission(
 ) -> tuple[bool, bool, str | None]:
     """RPM-tiered PAPER admission preserving 25 RPM ratchet buffer + 20 RPM exit reserve.
 
-    Returns ``(admit_entry, allow_passive_repeg, hold_reason)``.
+    PAPER_NEVER_GATED: under abundant headroom (``>= 50%`` of ``max_rpm`` unused) the
+    ``potential_priority_score`` only orders the queue; the ``< 50.0`` shed applies strictly
+    inside the constrained RPM-pressure band. Returns ``(admit, allow_passive_repeg, hold)``.
     """
     if int(max_rpm) < 100:
         return True, headroom_rpm > 0, None
@@ -1258,6 +1262,8 @@ def evaluate_paper_rpm_admission(
         ):
             return True, False, None
         return False, False, "RPM_PRIORITY_SCORE_BELOW_75"
+    if headroom_rpm * 2 >= int(max_rpm):
+        return True, True, None
     if potential_priority_score is not None and float(potential_priority_score) < 50.0:
         return False, True, "RPM_PRIORITY_SCORE_BELOW_50"
     return True, True, None
@@ -1372,11 +1378,10 @@ def _resolve_ibkr_routing_ready(
     EARLY requires an armed native submitter (no gateway-only plan_only trap); OVERNIGHT
     keeps the gateway-ready contract its submitter auto-attach and plan path rely on.
     """
-    if is_live or session not in ("OVERNIGHT", "EARLY"):
+    if is_live or ibkr is None or session not in ("OVERNIGHT", "EARLY"):
         return False
-    if session == "EARLY":
-        return bool(ibkr.is_submitter_ready(now_utc=now_utc))
-    return bool(ibkr.is_gateway_ready(now_utc=now_utc))
+    probe = getattr(ibkr, "is_submitter_ready" if session == "EARLY" else "is_gateway_ready", None)
+    return bool(probe(now_utc=now_utc)) if callable(probe) else False
 
 
 def resolve_cached_asset_entry_eligibility(
@@ -1420,18 +1425,50 @@ def resolve_cached_asset_entry_eligibility(
     return True, asset, overnight, None
 
 
+def _fee_source_stat_key(path: Path) -> tuple[int, int, int] | None:
+    """Cheap single-``stat`` change key for a fee-buffer source manifest (``None``: absent)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+_SESSION_FEE_BUFFER_CACHE: dict[tuple[Any, ...], Decimal] = {}
+_SESSION_FEE_BUFFER_CACHE_MAX = 512
+
+
 def _session_fee_buffer_pct(manifest_dir: Path | None, session: str) -> Decimal:
-    """Session-aware round-trip fee buffer in Decimal fraction (10/15/20 bps defaults)."""
+    """Session-aware round-trip fee buffer in Decimal fraction (10/15/20 bps defaults).
+
+    PAPER ``Guard.on_price`` calls this every print, so the resolved value is memoized on the
+    policy + TCA manifests' stat keys: a print costs two ``stat`` calls instead of re-reading
+    (and retry-sleeping on) a missing manifest, and any rewrite of either file re-resolves.
+    """
     sess_u = str(session or "RTH").strip().upper()
     default_bps = (
         Decimal("10")
         if sess_u == "RTH"
         else (Decimal("20") if sess_u == "OVERNIGHT" else Decimal("15"))
     )
-    if manifest_dir is not None:
-        bps = resolve_session_be_plus_fee_bps(manifest_dir, sess_u, default_bps=default_bps)
-        return max(default_bps, bps) / Decimal("10000")
-    return default_bps / Decimal("10000")
+    if manifest_dir is None:
+        return default_bps / Decimal("10000")
+    root = Path(manifest_dir)
+    cache_key = (
+        str(root),
+        sess_u,
+        _fee_source_stat_key(root / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME),
+        _fee_source_stat_key(root / TCA_PARITY_MANIFEST_FILENAME),
+    )
+    cached = _SESSION_FEE_BUFFER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    bps = resolve_session_be_plus_fee_bps(root, sess_u, default_bps=default_bps)
+    resolved = max(default_bps, bps) / Decimal("10000")
+    if len(_SESSION_FEE_BUFFER_CACHE) >= _SESSION_FEE_BUFFER_CACHE_MAX:
+        _SESSION_FEE_BUFFER_CACHE.clear()
+    _SESSION_FEE_BUFFER_CACHE[cache_key] = resolved
+    return resolved
 
 
 # Coverage auditor (R12).
@@ -6619,7 +6656,11 @@ class Guard:
             getattr(self.lane, "duckdb_path", None), "parent", None
         )
         is_paper_lane = getattr(self.lane, "environment", "") == "PAPER"
-        fee_buffer_pct = _session_fee_buffer_pct(guard_manifest_dir, session)
+        fee_buffer_pct = (
+            _session_fee_buffer_pct(guard_manifest_dir, session)
+            if is_paper_lane
+            else Decimal("0.0010")
+        )
         eff_be_trigger, session_be_floor, fb_policy_active = (
             _resolve_be_activation_excursion_and_floor(
                 guard_manifest_dir,
@@ -6633,15 +6674,20 @@ class Guard:
         fast_sell_gain_protect_pct = eff_be_trigger
         if is_paper_lane:
             # PAPER-only (PROSPECTIVE_PAPER_UNFITTED_PRIOR): cap BE/fast-sell activation
-            # while strictly enforcing > session round-trip fee_buffer_pct.
+            # while strictly enforcing > session round-trip fee_buffer_pct. An explicit
+            # feedback-policy BE/fast-sell threshold is honored verbatim (no PAPER clamp).
             min_lossless_trigger = fee_buffer_pct + Decimal("0.0005")
-            eff_be_trigger = max(
-                min_lossless_trigger, min(eff_be_trigger, PAPER_BE_TRIGGER_MAX_PCT)
-            )
-            fast_sell_gain_protect_pct = max(
-                min_lossless_trigger,
-                min(eff_be_trigger, PAPER_FAST_SELL_GAIN_PROTECT_MAX_PCT),
-            )
+            if fb_policy_active:
+                eff_be_trigger = max(min_lossless_trigger, eff_be_trigger)
+                fast_sell_gain_protect_pct = eff_be_trigger
+            else:
+                eff_be_trigger = max(
+                    min_lossless_trigger, min(eff_be_trigger, PAPER_BE_TRIGGER_MAX_PCT)
+                )
+                fast_sell_gain_protect_pct = max(
+                    min_lossless_trigger,
+                    min(eff_be_trigger, PAPER_FAST_SELL_GAIN_PROTECT_MAX_PCT),
+                )
         fav_gain_pct = Decimal("0")
         if entry_px is not None:
             base_peak = (
@@ -6851,12 +6897,9 @@ class Guard:
             if not rebound_triggered:
                 if entry_px is None:
                     return
-                if (
-                    not is_paper_lane
-                    and fb_policy_active
-                    and eff_lock_tier == 0
-                    and fav_gain_pct < eff_be_trigger
-                ):
+                # LIVE always holds below an active policy BE trigger; PAPER holds only
+                # because the explicit policy threshold is honored above (no PAPER clamp).
+                if fb_policy_active and eff_lock_tier == 0 and fav_gain_pct < eff_be_trigger:
                     return
                 prev_lock_tier = int(self.lock_tier)
                 prog_stop, tier, _ = engine.compute_progressive_trailing_stop(
@@ -18072,7 +18115,10 @@ def run_execution(
         if not is_live and farm.ibkr.submitter is None and farm.ibkr.is_gateway_ready(now_utc=now):
             farm.ibkr.auto_attach_native_submitter()
         ibkr_ready = _resolve_ibkr_routing_ready(
-            farm.ibkr, is_live=is_live, session=session, now_utc=now
+            None if is_live else getattr(farm, "ibkr", None),
+            is_live=is_live,
+            session=session,
+            now_utc=now,
         )
         if not is_live:
             rows = _paper_scanner_rows(
@@ -19403,7 +19449,7 @@ def run_execution(
         if not is_live:
             src_bar_ok, _ = resolve_entry_bar_freshness(
                 row["_source_row"],
-                now_utc=datetime.now(UTC),
+                now_utc=now,
                 is_live=False,
                 mtf_sync_buffer=mtf_sync_buffer,
                 symbol=sym,
@@ -19412,7 +19458,7 @@ def run_execution(
                 _record_tick_skip("SOURCE_BAR_STALE_OR_MISSING")
                 return
             ibkr_ready = _resolve_ibkr_routing_ready(
-                farm.ibkr, is_live=False, session=session, now_utc=now
+                getattr(farm, "ibkr", None), is_live=False, session=session, now_utc=now
             )
             entry_plan = farm.route_situations(
                 row["_source_row"],
