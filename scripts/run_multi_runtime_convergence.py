@@ -367,6 +367,7 @@ def probe_pi_project_trust(
                     continue
                 cwd_val = str(spec.get("cwd") or "")
                 env_map = spec.get("env") if isinstance(spec.get("env"), Mapping) else {}
+                # Legacy Disk-Z spellings of the repository (now a cold archive) pinned as cwd.
                 if "/mnt/z/noesis" in cwd_val or "Z:\\noesis" in cwd_val:
                     has_prod_cwd = True
                 if (
@@ -403,6 +404,7 @@ def probe_pi_project_trust(
 
 def _contains_hardcoded_prod_path(raw: str) -> bool:
     norm = raw.replace("\\", "/")
+    # The first two are the legacy Disk-Z spellings of the repository (now a cold archive).
     return (
         "/mnt/z/noesis" in norm
         or "Z:/noesis" in norm

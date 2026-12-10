@@ -144,7 +144,7 @@ tv-portals                                     # Open FINOS :1420, OpenBB :6900,
 tv-e2e                                         # Run ruff, ty, and pytest tests/test_tv_automation.py
 ```
 
-> **Note:** On Windows, if `Z:\noesis\.venv\Scripts\python.exe` is out of sync, `scripts/tv_console.ps1` automatically falls back to `uv run --no-sync python` or prints actionable repair/WSL2 instructions.
+> **Note:** On Windows, if the checkout's `.venv\Scripts\python.exe` is out of sync, `scripts/tv_console.ps1` automatically falls back to `uv run --no-sync python` or prints actionable repair/WSL2 instructions.
 
 ---
 

@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Master 12-gate end-to-end verifier for the standalone Z:\noesis Zero-Hook Grand-Reset blueprint.
+    Master 12-gate end-to-end verifier for the standalone noesis Zero-Hook Grand-Reset blueprint ($RepoRoot).
 .DESCRIPTION
     Checks all 12 master gates:
       1. Zero live broker ports (:4001/:7496/:8798/:8796)
