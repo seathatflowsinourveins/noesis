@@ -779,14 +779,20 @@ PAPER_WS_BAR_FRESHNESS_SECS = 15.0
 PAPER_SCANNER_BAR_FRESHNESS_SECS = 90.0
 LIVE_BAR_FRESHNESS_SECS = 60.0
 PAPER_WS_ENTRY_PRINT_MAX_AGE_SECS = 15.0
-# Feed liveness (Item 736), LIVE and PAPER alike. The status says SUPERVISING only while the
-# newest print on the active feed is younger than FEED_LIVENESS_MAX_AGE_SECS in event time
-# (exchange timestamp against the supervisor's clock). Every valid print stamps that clock,
-# whether or not it passes entry admission. A print stamped further ahead of the clock than
-# FEED_PRINT_FUTURE_TOLERANCE_SECS is not evidence of a live feed and does not stamp it.
-FEED_LIVENESS_MAX_AGE_SECS = 60.0
+# Feed state (Item 736), LIVE and PAPER alike. Every valid print on the active feed counts,
+# whether or not it passes entry admission, and a print that advances the feed's newest
+# exchange timestamp records two things: how late it was when it was handled (the supervisor's
+# clock minus its exchange timestamp) and when it was handled. Two separate tests then decide
+# the status:
+# - Silence: no print has advanced the feed for FEED_SILENCE_MAX_SECS (AWAITING_MARKET_DATA).
+# - Lag: the newest print was already older than the supervisor's entry print window when it
+#   was handled (FEED_LAGGING). No entry can be admitted on a feed that late.
+# The status says SUPERVISING only when both pass. A quiet tape is not a late one: prints that
+# come seldom but on time keep the feed live. A print stamped further ahead of the clock than
+# FEED_PRINT_FUTURE_TOLERANCE_SECS is not evidence of either and is not counted.
+FEED_SILENCE_MAX_SECS = 60.0
 FEED_PRINT_FUTURE_TOLERANCE_SECS = 1.0
-FEED_STATUSES = frozenset({"AWAITING_MARKET_DATA", "SUPERVISING"})
+FEED_STATUSES = frozenset({"AWAITING_MARKET_DATA", "FEED_LAGGING", "SUPERVISING"})
 TERMINAL_FEED_EMIT_MIN_INTERVAL_SECS = 1.0
 TRADING_STATUS_RESUME_COOLDOWN_SECS = 60.0
 WS_BOUNDED_CHANNEL_MAX_SYMBOLS = 120
@@ -1247,28 +1253,87 @@ def is_entry_print_fresh(
     return False
 
 
+def entry_print_max_age_secs(*, is_live: bool) -> float:
+    """The oldest print a supervisor can enter on: the outer bound of ``is_entry_print_fresh``.
+
+    ``ENTRY_PRINT_MAX_AGE_SECS`` for LIVE and ``PAPER_WS_ENTRY_PRINT_MAX_AGE_SECS`` for PAPER.
+    A feed whose prints arrive later than this cannot admit an entry (Item 736).
+    """
+    return ENTRY_PRINT_MAX_AGE_SECS if is_live else PAPER_WS_ENTRY_PRINT_MAX_AGE_SECS
+
+
+@dataclass(frozen=True, slots=True)
+class FeedPrintMark:
+    """The newest print seen on one feed (Item 736).
+
+    ``stamp`` is its exchange timestamp, ``lag_secs`` how late it was when the supervisor
+    handled it (the supervisor's clock minus ``stamp``, never negative) and ``seen_mono`` the
+    monotonic time it was handled.
+    """
+
+    stamp: datetime
+    lag_secs: float
+    seen_mono: float
+
+
+def advance_feed_print(
+    mark: FeedPrintMark | None,
+    print_stamp: datetime | None,
+    *,
+    now_utc: datetime,
+    now_mono: float,
+) -> FeedPrintMark | None:
+    """The feed's mark after one print: a new mark when the print advances it, else ``mark``.
+
+    A print advances the feed when its exchange timestamp is not older than the newest one
+    seen and not further ahead of ``now_utc``, the supervisor's clock, than
+    ``FEED_PRINT_FUTURE_TOLERANCE_SECS``. Only such a print says anything about the feed. One
+    that turns up out of sequence is neither evidence that the feed is on time nor that it is
+    late, and it does not end a silence; one stamped in the future would hold the newest
+    timestamp ahead of every real print.
+    """
+    stamp = _as_utc(print_stamp)
+    if stamp is None:
+        return mark
+    lag_secs = (now_utc - stamp).total_seconds()
+    if lag_secs < -FEED_PRINT_FUTURE_TOLERANCE_SECS:
+        return mark
+    if mark is not None and stamp < mark.stamp:
+        return mark
+    return FeedPrintMark(stamp=stamp, lag_secs=max(0.0, lag_secs), seen_mono=now_mono)
+
+
 def classify_feed_status(
     session: str,
-    last_print_utc: datetime | None,
-    now_utc: datetime,
+    mark: FeedPrintMark | None,
+    *,
+    now_mono: float,
+    max_lag_secs: float,
 ) -> str:
-    """Feed liveness in event time: ``CLOSED``, ``SUPERVISING`` or ``AWAITING_MARKET_DATA``.
+    """The feed's state: ``CLOSED``, ``AWAITING_MARKET_DATA``, ``FEED_LAGGING`` or ``SUPERVISING``.
 
-    ``last_print_utc`` is the exchange timestamp of the newest print on the active feed and
-    ``now_utc`` the supervisor's clock. The feed counts as live only while that print is
-    younger than ``FEED_LIVENESS_MAX_AGE_SECS`` and not stamped further ahead of the clock than
-    ``FEED_PRINT_FUTURE_TOLERANCE_SECS``. Receive time plays no part: prints that arrive now
-    but were made minutes ago are a consumer backlog, and that is not a live feed.
+    ``mark`` is the newest print on the active feed (``advance_feed_print``). Two separate
+    tests, in this order:
+
+    - Silence (``AWAITING_MARKET_DATA``): there is no print, or none has advanced the feed for
+      ``FEED_SILENCE_MAX_SECS``.
+    - Lag (``FEED_LAGGING``): prints are arriving, but the newest was already older than
+      ``max_lag_secs`` when the supervisor handled it. ``max_lag_secs`` is the supervisor's
+      entry print window (``entry_print_max_age_secs``), so no entry can be admitted on a feed
+      this late. A lag that is not a number counts as late.
+
+    A quiet tape is not a late one. The lag is taken once, when the print is handled, and does
+    not grow while nothing prints, so prints that come seldom but on time keep the feed
+    ``SUPERVISING``. Arriving is not enough on its own either: prints that arrive now but were
+    made minutes ago are a consumer backlog, and that reads ``FEED_LAGGING``.
     """
     if session == "CLOSED":
         return "CLOSED"
-    stamp = _as_utc(last_print_utc)
-    if stamp is None:
+    if mark is None or not now_mono - mark.seen_mono < FEED_SILENCE_MAX_SECS:
         return "AWAITING_MARKET_DATA"
-    age = (now_utc - stamp).total_seconds()
-    if -FEED_PRINT_FUTURE_TOLERANCE_SECS <= age < FEED_LIVENESS_MAX_AGE_SECS:
-        return "SUPERVISING"
-    return "AWAITING_MARKET_DATA"
+    if not mark.lag_secs <= max_lag_secs:
+        return "FEED_LAGGING"
+    return "SUPERVISING"
 
 
 def evaluate_paper_rpm_admission(
@@ -2578,11 +2643,12 @@ class Guard:
     # Data plane (R2): the newest exchange timestamp this guard acted on, and when (monotonic)
     # its price was last confirmed by a stream print or a REST latest-trade poll.
     # last_price_lag_secs is how old that price already was when it was confirmed: the supervisor
-    # clock minus the exchange timestamp for a stream print, zero for a REST answer (the latest
-    # print or quote is current as of the request) and for a broker mark. Item 736.
+    # clock minus the exchange timestamp for a stream print, the time since it was received for
+    # a REST answer (the latest print or quote is current as of the request) and zero for a
+    # broker mark. Item 736.
     # stream_lag_secs is the same measure for the newest stream print seen for this symbol,
     # taken or not, and stream_lag_mono when it was seen: while the stream runs late the REST
-    # poll drives the guard on every tick.
+    # poll asks for this guard's price on every poll.
     last_trade_ts: datetime | None = None
     last_price_mono: float = 0.0
     last_price_lag_secs: float = 0.0
@@ -2853,9 +2919,11 @@ class Guard:
 
         The newest stream print seen, taken or not, was more than
         ``GUARD_PRICE_REST_FALLBACK_SECS`` old on arrival, and it was seen within
-        ``GUARD_DATA_STALE_SECS``. The REST poll then confirms the price on every tick, so the
-        guard follows current prices and never goes long enough without one to take a late
-        print out of order.
+        ``GUARD_DATA_STALE_SECS``. The REST poll then asks for this guard's price on every poll
+        instead of waiting for the one it holds to age, so the guard follows current prices
+        while the stream is behind. It decides nothing about which print is taken: a stream
+        print older than the last one acted on is refused by ``drive_guard_price`` whether or
+        not REST is answering.
         """
         if self.stream_lag_mono <= 0.0 or self.stream_lag_secs <= GUARD_PRICE_REST_FALLBACK_SECS:
             return False
@@ -8248,27 +8316,38 @@ def drive_guard_price(
     source: Literal["STREAM", "REST", "REST_QUOTE"] = "STREAM",
     now_utc: datetime | None = None,
     unprotected_shares_count: int = 0,
+    answered_mono: float | None = None,
 ) -> bool:
     """Feed one print to a guard (R2); True when the guard acted on it.
 
     The print is taken when its exchange timestamp is not older than the last one the guard
-    acted on. No wall clock is involved, so a host clock that runs behind or ahead cannot
-    blind a guard. A guard that has had no price for ``GUARD_PRICE_REST_FALLBACK_SECS`` takes
-    the next print whatever its timestamp, so one bad timestamp cannot starve it either. That
-    starvation window is measured by receipt (``Guard.price_silence_secs``), never by event
-    time, so a late stream cannot widen what the guard accepts.
+    acted on. A host clock that runs behind or ahead cannot blind a guard: prints that come in
+    order are taken whatever the clock says.
 
-    A REST latest-trade poll that returns the print the guard already has confirms that
-    nothing newer traded: the price age restarts, and the guard is driven again only when it
-    has an exit in progress (the exit ladder advances on every tick).
+    A stream print older than the last one acted on is never evaluated and never moves that
+    timestamp back (Item 736). With REST answers in the mix, a stream that runs late delivers
+    prints minutes behind the price the guard already holds, and no gap in the REST answers may
+    let one of them fire an exit. The one exception is a bad timestamp on the guard itself: when
+    the last timestamp acted on is further ahead of the supervisor's clock than
+    ``FEED_PRINT_FUTURE_TOLERANCE_SECS`` and the guard has had no price for
+    ``GUARD_PRICE_REST_FALLBACK_SECS``, the next stream print is taken and replaces it, so one
+    wrong timestamp cannot starve the guard of every later print. That window is measured by
+    receipt (``Guard.price_silence_secs``).
 
-    The price a guard holds ages in event time (Item 736). A stream print that arrives late
-    still drives the guard, as above, but it is recorded as already that old
-    (``Guard.last_price_lag_secs``), so ``Guard.price_age_secs`` passes
-    ``GUARD_PRICE_REST_FALLBACK_SECS`` and ``GUARD_DATA_STALE_SECS`` during a consumer backlog
-    and the REST poll takes over. The lag is read against ``now_utc``, the supervisor's clock,
-    which every supervisor call passes. A REST answer is current as of the request and carries
-    no lag. The lag only ever adds age: it decides nothing about which print is taken.
+    A REST answer is current as of the request, whatever timestamp the quote or print in it
+    carries. One older than the last timestamp acted on is taken once the guard has had no
+    price for ``GUARD_PRICE_REST_FALLBACK_SECS``, and does not move that timestamp back. A REST
+    latest-trade poll that returns the print the guard already has confirms that nothing newer
+    traded: the price age restarts, and the guard is driven again only when it has an exit in
+    progress (the exit ladder advances on every tick).
+
+    The price a guard holds ages in event time (Item 736). A stream print that arrives late and
+    is taken is recorded as already that old (``Guard.last_price_lag_secs``), so
+    ``Guard.price_age_secs`` passes ``GUARD_PRICE_REST_FALLBACK_SECS`` and
+    ``GUARD_DATA_STALE_SECS`` during a consumer backlog and the REST poll takes over. The lag is
+    read against ``now_utc``, the supervisor's clock, which every supervisor call passes. A
+    REST answer carries the time since it was received (``answered_mono``), which is nothing
+    when it is applied at once. The lag only ever adds age.
 
     An error while supervising this position is this guard's protection fault (R13) with a
     consecutive count; it is never raised, so other symbols and entries carry on.
@@ -8279,25 +8358,37 @@ def drive_guard_price(
     guard.last_heartbeat_mono = now_mono
     stamp = _as_utc(trade_ts)
     last = guard.last_trade_ts
-    # How old a stream print already is on arrival, against the supervisor's clock, which the
-    # supervisor passes as ``now_utc`` on every call. A print stamped ahead of that clock is not
-    # late, and without a clock to read it against no lag is recorded.
+    # How old the price already is when the guard gets it. A stream print: the supervisor's
+    # clock, which the supervisor passes as ``now_utc`` on every call, minus its exchange
+    # timestamp; a print stamped ahead of that clock is not late, and without a clock to read it
+    # against no lag is recorded. A REST answer: the time since it was received.
     clock = _as_utc(now_utc)
     lag_secs = 0.0
-    if source == "STREAM" and stamp is not None and clock is not None:
-        lag_secs = max(0.0, (clock - stamp).total_seconds())
-        guard.stream_lag_secs = lag_secs
-        guard.stream_lag_mono = now_mono
+    if source == "STREAM":
+        if stamp is not None and clock is not None:
+            lag_secs = max(0.0, (clock - stamp).total_seconds())
+            guard.stream_lag_secs = lag_secs
+            guard.stream_lag_mono = now_mono
+    elif answered_mono is not None:
+        lag_secs = max(0.0, now_mono - answered_mono)
     if stamp is not None and last is not None:
         starving = guard.price_silence_secs(now_mono) > GUARD_PRICE_REST_FALLBACK_SECS
-        if stamp < last and not starving:
-            return False  # An out-of-order print: the guard already acted on a newer one.
+        if stamp < last:
+            if source == "STREAM":
+                # Out of order. Only a bad timestamp on the guard itself, one stamped ahead of
+                # the clock, lifts the ordering, and only for a guard with no price.
+                ahead_secs = (last - (clock or datetime.now(UTC))).total_seconds()
+                if not (starving and ahead_secs > FEED_PRINT_FUTURE_TOLERANCE_SECS):
+                    return False
+            elif not starving:
+                return False  # The guard already acted on something newer than this answer.
         if stamp == last and source == "REST" and not (guard.triggered or guard.reverse_flatten):
             guard.last_price_mono = now_mono
-            guard.last_price_lag_secs = 0.0
+            guard.last_price_lag_secs = lag_secs
             guard.last_price_source = source
             return False
     if stamp is not None and (source == "STREAM" or last is None or stamp >= last):
+        # A stream print older than ``last`` gets here only to replace a bad timestamp.
         guard.last_trade_ts = stamp
     guard.last_price_source = source
     try:
@@ -17105,6 +17196,13 @@ def run_execution(
     reentry_cooldowns: dict[str, RapidReentryCooldown] = {}
     attempts: set[str] = set()
     last_feed_trade: dict[DataFeed, datetime] = {}
+    # The newest print on each feed, with how late it was and when it was handled, and the lag
+    # past which a feed counts as late: this supervisor's entry print window (Item 736).
+    feed_marks: dict[DataFeed, FeedPrintMark] = {}
+    feed_lag_limit_secs = entry_print_max_age_secs(is_live=is_live)
+    # Set by a guard print on the trade path, cleared by the loop's tick when it flushes the
+    # status (Item 736). Both hold ``lock``.
+    trade_path = {"status_dirty": False}
     previous_transition_sig: tuple[Any, ...] | None = None
     last_report = 0.0
     scan_generation = ""
@@ -17246,12 +17344,17 @@ def run_execution(
         return datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
 
     def feed_status(session: str | None = None) -> str:
-        """The one feed-liveness answer (Item 736), from the active feed's newest print."""
+        """The one feed-state answer (Item 736), from the active feed's newest print."""
         sess = current_session() if session is None else session
         if sess == "CLOSED":
             return "CLOSED"
         active_feed = resolve_session_market_feed(sess, time.time_ns() + clock_offset_ns)
-        return classify_feed_status(sess, last_feed_trade.get(active_feed), supervisor_now())
+        return classify_feed_status(
+            sess,
+            feed_marks.get(active_feed),
+            now_mono=time.monotonic(),
+            max_lag_secs=feed_lag_limit_secs,
+        )
 
     def check_clock() -> None:
         """Compare the host clock with the broker clock (R2): at start and every 30 s."""
@@ -17754,16 +17857,18 @@ def run_execution(
         nonlocal base_status, previous_status, previous_transition_sig, last_report
         nonlocal reported_reconcile_status, reported_stream_sync_status
         if status in FEED_STATUSES:
-            # Whoever asks for a feed state, a full pass, a replay of base_status or a guard
-            # print, gets the one predicate's answer (Item 736): no caller can say SUPERVISING
-            # over a feed whose newest print is old, and a feed that came back shows on the next
-            # heartbeat. CLOSED is the full pass's to report; a replay stays a feed state.
-            status = "SUPERVISING" if feed_status() == "SUPERVISING" else "AWAITING_MARKET_DATA"
+            # Whoever asks for a feed state, a full pass, a replay of base_status or the flush
+            # after a guard print, gets the one predicate's answer (Item 736): no caller can say
+            # SUPERVISING over a feed that has gone silent or whose prints arrive late, and a
+            # feed that came back shows on the next heartbeat. CLOSED is the full pass's to
+            # report; a replay stays a feed state.
+            feed_state = feed_status()
+            status = feed_state if feed_state in FEED_STATUSES else "AWAITING_MARKET_DATA"
         if status != "STOPPED":
             if status not in {"ENTRY_HELD", "DATA_STALE", "STREAM_SYNC_DEGRADED"}:
                 base_status = status
             # Keep the underlying feed state current while a protection gap holds entries.
-            if entry_hold["held"] and status in {"AWAITING_MARKET_DATA", "SUPERVISING"}:
+            if entry_hold["held"] and status in FEED_STATUSES:
                 status = "ENTRY_HELD"
             if data_stale_symbols and status != "CLOSED":
                 # A guard has had no confirmed price for GUARD_DATA_STALE_SECS (R2).
@@ -17796,7 +17901,6 @@ def run_execution(
             return
         now_report = datetime.now(UTC)
         curr_sess = current_session()
-        now_supervisor = supervisor_now()
         active_market_feed = (
             None
             if curr_sess == "CLOSED"
@@ -18042,13 +18146,20 @@ def run_execution(
             "venue_order_handles": farm.venue_order_handles(session=curr_sess),
             "streams": ["sip", "boats"],
             "last_trade_utc": {feed.value: ts.isoformat() for feed, ts in last_feed_trade.items()},
-            # Item 736: the feed this session reads, and how far the newest print on each feed
-            # is behind the supervisor's clock in event time. On the active feed that is the
-            # consumer's lag (late prints, as against no prints); the other feed is just idle.
+            # Item 736: the feed this session reads and, per feed, the two measures its state
+            # is decided on. feed_lag_secs is how late the newest print was when it was handled:
+            # the consumer's lag, which does not grow while nothing prints. Over
+            # feed_lag_limit_secs (this supervisor's entry print window) on the active feed the
+            # status is FEED_LAGGING. feed_silence_secs is how long it is since a print last
+            # advanced the feed; a feed this session does not read is just idle.
             "active_feed": active_market_feed.value if active_market_feed is not None else None,
             "feed_lag_secs": {
-                feed.value: round((now_supervisor - ts).total_seconds(), 3)
-                for feed, ts in last_feed_trade.items()
+                feed.value: round(mark.lag_secs, 3) for feed, mark in feed_marks.items()
+            },
+            "feed_lag_limit_secs": feed_lag_limit_secs,
+            "feed_silence_secs": {
+                feed.value: round(max(0.0, now_mono - mark.seen_mono), 3)
+                for feed, mark in feed_marks.items()
             },
             # True only while the protection check holds entries; it clears itself (R13).
             "entry_fault": entry_hold["held"] is True,
@@ -18861,17 +18972,19 @@ def run_execution(
         sym = trade.symbol
         if trade.price <= 0:
             return
-        # Feed liveness (Item 736): every valid print on the active feed stamps the clock with
-        # its exchange timestamp, before the guard branch and before entry admission. Whether
-        # the print is fresh enough to enter on is a separate question, asked further down. A
-        # print stamped ahead of the supervisor's clock does not count, so one bad timestamp
-        # cannot hold the clock in the future.
-        print_stamp = _as_utc(trade.timestamp)
-        if (
-            print_stamp is not None
-            and (print_stamp - supervisor_now()).total_seconds() <= FEED_PRINT_FUTURE_TOLERANCE_SECS
-        ):
-            last_feed_trade[feed] = max(print_stamp, last_feed_trade.get(feed, print_stamp))
+        # Feed state (Item 736): every valid print on the active feed counts, before the guard
+        # branch and before entry admission. Whether the print is fresh enough to enter on is
+        # a separate question, asked further down. A print that advances the feed's newest
+        # exchange timestamp records how late it was on arrival, here, where an entry on it
+        # would be decided, and when it arrived. One that is out of sequence or stamped ahead
+        # of the supervisor's clock changes nothing.
+        feed_mark = feed_marks.get(feed)
+        advanced_mark = advance_feed_print(
+            feed_mark, trade.timestamp, now_utc=supervisor_now(), now_mono=time.monotonic()
+        )
+        if advanced_mark is not None and advanced_mark is not feed_mark:
+            feed_marks[feed] = advanced_mark
+            last_feed_trade[feed] = advanced_mark.stamp
         if sym in guards:
             # R2: a guard acts on any print that is not older than the last one it saw. No
             # wall clock decides here, so a skewed host clock cannot stop a protective exit.
@@ -18981,12 +19094,12 @@ def run_execution(
                         conviction_score=guard.conviction_score,
                         realized_vol_annual=guard.realized_vol_annual,
                     )
-            # Item 736: a print that arrived more than GUARD_DATA_STALE_SECS late leaves this
-            # guard's price stale in event time, and the status says so at once (the tick's own
-            # check runs after the REST poll and would not see it). Whether the feed itself is
-            # live is the predicate's answer inside report(), not this branch's.
-            refresh_data_stale(session)
-            report("SUPERVISING")
+            # Item 736: the trade path publishes nothing. A status flush writes the whole state
+            # file, the terminal feed snapshot and the Valkey message, and a ratcheting stop
+            # changes the state on nearly every print, so doing it here held ``lock`` for a
+            # full publish per message. The print only marks the status dirty; the supervisor
+            # loop flushes it at the start of its next tick, at most once a tick.
+            trade_path["status_dirty"] = True
             return
         # Entries only: LIVE keeps strict 0..5s wall-clock freshness; PAPER accepts fresh WS ticks.
         now_entry_check = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
@@ -20689,87 +20802,142 @@ def run_execution(
                     )
                 )
 
-    def poll_stale_guards(sess: str) -> None:
-        """REST keepalive of the data plane (R2): NBBO quote + latest-trade fallback.
+    def collect_guard_price_poll(sess: str) -> dict[str, Any] | None:
+        """Pick the guards that are due a REST price; the caller holds ``lock``.
 
-        Polls ``get_stock_latest_quote`` (causal protective mark: bid for LONG, ask for SHORT,
-        midpoint fallback) with fallback to ``get_stock_latest_trade`` for guards whose price is
-        older than ``GUARD_PRICE_REST_FALLBACK_SECS`` in event time, or whose stream prints are
-        arriving that late (Item 736: a consumer backlog). Market-data requests take nothing
-        from the trading rate budget.
+        REST keepalive of the data plane (R2): guards whose price is older than
+        ``GUARD_PRICE_REST_FALLBACK_SECS`` in event time, or whose stream prints are arriving
+        that late (Item 736: a consumer backlog). Returns what to ask for, or None when no
+        guard is due. ``fetch_guard_prices`` then makes the requests with ``lock`` released,
+        and ``apply_guard_prices`` drives the guards once it is held again.
         """
         nonlocal rest_polls
         hand_out_fill_events()  # the guards this poll drives see no stream print
-        get_latest_quote = getattr(data, "get_stock_latest_quote", None)
-        get_latest_trade = getattr(data, "get_stock_latest_trade", None)
-        if sess == "CLOSED" or (not callable(get_latest_quote) and not callable(get_latest_trade)):
-            return
+        if sess == "CLOSED" or not (
+            callable(getattr(data, "get_stock_latest_quote", None))
+            or callable(getattr(data, "get_stock_latest_trade", None))
+        ):
+            return None
         now_mono = time.monotonic()
-        stale = sorted(
-            sym
-            for sym, guard in guards.items()
+        sides = {
+            sym: guard.side
+            for sym, guard in sorted(guards.items())
             if not guard.lifecycle_closed
             and (
                 guard.price_age_secs(now_mono) > GUARD_PRICE_REST_FALLBACK_SECS
                 or guard.stream_is_lagging(now_mono)
             )
-        )
-        if not stale:
-            return
-        feed = resolve_session_market_feed(sess, time.time_ns() + clock_offset_ns)
+        }
+        if not sides:
+            return None
         rest_polls += 1
         first_lane = next(iter(farm.lanes.values()), None)
         if first_lane is not None:
             first_lane.record_rpm_activity("nbbo_keepalive_polls")
-        now_adj = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
-        fed_by_quote: set[str] = set()
-        if callable(get_latest_quote):
-            try:
-                quotes = get_latest_quote(
-                    StockLatestQuoteRequest(symbol_or_symbols=stale, feed=feed)
+        return {
+            "session": sess,
+            "feed": resolve_session_market_feed(sess, time.time_ns() + clock_offset_ns),
+            "sides": sides,
+        }
+
+    def fetch_guard_prices(poll: dict[str, Any]) -> dict[str, Any]:
+        """Ask REST for the polled guards' prices; called with ``lock`` released (Item 736).
+
+        ``get_stock_latest_quote`` (causal protective mark: bid for LONG, ask for SHORT, midpoint
+        fallback) with fallback to ``get_stock_latest_trade`` for the symbols no quote serves.
+        A slow answer or a rate-limit retry here keeps no trade print waiting for ``lock``.
+        Market-data requests take nothing from the trading rate budget. An error is returned
+        with whatever was answered before it, never raised.
+        """
+        symbols = list(poll["sides"])
+        feed = poll["feed"]
+        answer: dict[str, Any] = {
+            "quotes": {},
+            "quotes_mono": None,
+            "trades": {},
+            "trades_mono": None,
+            "error": None,
+        }
+        get_latest_quote = getattr(data, "get_stock_latest_quote", None)
+        get_latest_trade = getattr(data, "get_stock_latest_trade", None)
+        try:
+            if callable(get_latest_quote):
+                try:
+                    quotes = get_latest_quote(
+                        StockLatestQuoteRequest(symbol_or_symbols=symbols, feed=feed)
+                    )
+                except Exception:
+                    if not callable(get_latest_trade):
+                        raise
+                    LOG.warning(
+                        "REST latest-quote keepalive failed; falling back to latest-trade",
+                        exc_info=True,
+                    )
+                else:
+                    if isinstance(quotes, Mapping):
+                        answer["quotes"] = {
+                            sym: quotes[sym] for sym in symbols if quotes.get(sym) is not None
+                        }
+                        answer["quotes_mono"] = time.monotonic()
+            remaining = [
+                sym
+                for sym in symbols
+                if sym not in answer["quotes"]
+                or _select_causal_nbbo_mark(answer["quotes"][sym], poll["sides"][sym]) is None
+            ]
+            if remaining and callable(get_latest_trade):
+                latest = get_latest_trade(
+                    StockLatestTradeRequest(symbol_or_symbols=remaining, feed=feed)
                 )
-            except Exception:
-                if not callable(get_latest_trade):
-                    raise
-                LOG.warning(
-                    "REST latest-quote keepalive failed; falling back to latest-trade",
-                    exc_info=True,
-                )
-            else:
-                if isinstance(quotes, Mapping):
-                    for sym in stale:
-                        quote = quotes.get(sym)
-                        guard = guards.get(sym)
-                        if quote is None or guard is None:
-                            continue
-                        guard.note_nbbo_quote(
-                            getattr(quote, "bid_price", None),
-                            getattr(quote, "ask_price", None),
-                            quote_ts=getattr(quote, "timestamp", None),
-                        )
-                        mark = _select_causal_nbbo_mark(quote, guard.side)
-                        if mark is None:
-                            continue
-                        fed_by_quote.add(sym)
-                        drive_guard_price(
-                            guard,
-                            mark,
-                            sess,
-                            trade_ts=getattr(quote, "timestamp", None),
-                            source="REST_QUOTE",
-                            now_utc=now_adj,
-                        )
-        remaining = [sym for sym in stale if sym not in fed_by_quote]
-        if not remaining or not callable(get_latest_trade):
+                if isinstance(latest, Mapping):
+                    answer["trades"] = {
+                        sym: latest[sym] for sym in remaining if latest.get(sym) is not None
+                    }
+                    answer["trades_mono"] = time.monotonic()
+        except Exception as exc:  # noqa: BLE001
+            answer["error"] = exc
+        return answer
+
+    def apply_guard_prices(poll: dict[str, Any], answer: dict[str, Any]) -> None:
+        """Drive the polled guards from the REST answer; the caller holds ``lock`` again.
+
+        ``lock`` was released while REST was asked, so nothing collected then is taken on
+        trust. A session that has changed drops the answer. Each guard is looked up again: one
+        that is gone or closed is skipped, the mark is chosen for the side it has now, and a
+        guard that took a newer print meanwhile refuses the older answer by its timestamp. The
+        price is aged by the time since the answer was received.
+        """
+        hand_out_fill_events()
+        sess = poll["session"]
+        if current_session() != sess:
             return
-        latest = get_latest_trade(StockLatestTradeRequest(symbol_or_symbols=remaining, feed=feed))
-        for sym in remaining:
-            trade = latest.get(sym) if isinstance(latest, Mapping) else None
+        now_adj = supervisor_now()
+        for sym in poll["sides"]:
             guard = guards.get(sym)
-            if trade is None or guard is None:
+            if guard is None or guard.lifecycle_closed:
                 continue
+            quote = answer["quotes"].get(sym)
+            if quote is not None:
+                guard.note_nbbo_quote(
+                    getattr(quote, "bid_price", None),
+                    getattr(quote, "ask_price", None),
+                    quote_ts=getattr(quote, "timestamp", None),
+                )
+                mark = _select_causal_nbbo_mark(quote, guard.side)
+                if mark is not None:
+                    drive_guard_price(
+                        guard,
+                        mark,
+                        sess,
+                        trade_ts=getattr(quote, "timestamp", None),
+                        source="REST_QUOTE",
+                        now_utc=now_adj,
+                        answered_mono=answer["quotes_mono"],
+                    )
+                    continue
+            trade = answer["trades"].get(sym)
             raw_price = getattr(trade, "price", None)
-            if raw_price in (None, ""):
+            if trade is None or raw_price in (None, ""):
                 continue
             drive_guard_price(
                 guard,
@@ -20778,6 +20946,7 @@ def run_execution(
                 trade_ts=getattr(trade, "timestamp", None),
                 source="REST",
                 now_utc=now_adj,
+                answered_mono=answer["trades_mono"],
             )
 
     def refresh_data_stale(sess: str) -> None:
@@ -20893,6 +21062,18 @@ def run_execution(
                     if stop is not None and stop.is_set():
                         break
                     with lock:
+                        if trade_path["status_dirty"]:
+                            # Item 736: a guard took prints since the last tick. What a print
+                            # used to publish on the trade path is published here, once, before
+                            # the tick does its own work: whether its price is stale, and the
+                            # feed's state.
+                            trade_path["status_dirty"] = False
+                            try:
+                                refresh_data_stale(current_session())
+                                report("SUPERVISING")
+                            except Exception:
+                                supervision_faults["report"] += 1
+                                LOG.exception("Guard-print execution status flush failed")
                         try:
                             refresh()
                         except (FileNotFoundError, duckdb.IOException) as exc:
@@ -20970,13 +21151,28 @@ def run_execution(
                                 stop_coverage_faults += 1
                                 LOG.exception("Stop-coverage reconcile failed")
                         tick_sess = current_session()
+                        price_poll: dict[str, Any] | None = None
                         if time.monotonic() - last_rest_poll >= GUARD_REST_POLL_SECS:
                             last_rest_poll = time.monotonic()
                             try:
-                                poll_stale_guards(tick_sess)
+                                price_poll = collect_guard_price_poll(tick_sess)
                             except Exception:
                                 supervision_faults["rest_poll"] += 1
                                 LOG.exception("REST latest-trade fallback failed")
+                    # Item 736: REST is asked with ``lock`` released, so that a slow answer or a
+                    # rate-limit retry cannot keep the trade handler waiting. The guards are
+                    # driven from the answer once ``lock`` is held again.
+                    price_answer = fetch_guard_prices(price_poll) if price_poll else None
+                    with lock:
+                        if price_poll is not None and price_answer is not None:
+                            poll_error: BaseException | None = price_answer["error"]
+                            try:
+                                apply_guard_prices(price_poll, price_answer)
+                            except Exception as exc:
+                                poll_error = poll_error or exc
+                            if poll_error is not None:
+                                supervision_faults["rest_poll"] += 1
+                                LOG.error("REST latest-trade fallback failed", exc_info=poll_error)
                         if time.monotonic() - last_report >= STATUS_HEARTBEAT_SECS:
                             try:
                                 report(base_status)

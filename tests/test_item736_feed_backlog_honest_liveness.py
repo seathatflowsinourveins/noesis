@@ -7,8 +7,10 @@ behaviour lives inside ``run_execution``:
   handled on the stream's event loop without a thread hop, and the buffer readers build outside
   the buffer lock from a copy taken under it.
 * B (honest liveness): every valid print stamps feed liveness in event time before the entry
-  gate, one predicate decides SUPERVISING vs AWAITING_MARKET_DATA on every path, and the lag is
-  published. Liveness is never stamped with receive time.
+  gate, one predicate decides the feed state on every path, and the lag is published. Liveness
+  is never stamped with receive time. A feed whose prints arrive later than the supervisor's
+  entry print window reads FEED_LAGGING, never SUPERVISING, and every status other than
+  SUPERVISING keeps the paper gate's blockers.
 * C (guard staleness): a guard's price ages in event time, so a stream that runs late triggers
   the REST fallback and DATA_STALE instead of looking fresh.
 """
@@ -19,6 +21,7 @@ import ast
 import asyncio
 import hashlib
 import inspect
+import json
 import os
 import sys
 import threading
@@ -33,9 +36,10 @@ from unittest import mock
 import polars as pl
 import pytest
 from alpaca.data.enums import DataFeed
+from tests import test_item665_pr4_live_paper_telemetry_audit_pr6 as farm_fixture
 from tests import test_live_tiers as tiers
 
-from tier0_sota.live import execution, terminal_feed_store
+from tier0_sota.live import execution, paper_farm, performance, terminal_feed_store
 
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 _STATUS = "paper_farm_execution_status.json"
@@ -59,36 +63,235 @@ def _statuses(run: SimpleNamespace) -> list[str]:
 # ---------------------------------------------------------------------------------------------
 
 
+_MONO = 5_000.0  # an arbitrary origin for the monotonic clock in the virtual-time cases
+
+
+def _mark(lag_secs: float = 0.0, *, handled_ago: float = 0.0) -> execution.FeedPrintMark:
+    """A newest print that was ``lag_secs`` late when it was handled, ``handled_ago`` s ago."""
+    return execution.FeedPrintMark(
+        stamp=_NOW - timedelta(seconds=lag_secs + handled_ago),
+        lag_secs=lag_secs,
+        seen_mono=_MONO - handled_ago,
+    )
+
+
+def _feed_state(
+    silence_secs: float = 0.0,
+    *,
+    lag_secs: float = 0.0,
+    is_live: bool = False,
+    session: str = "RTH",
+) -> str:
+    """The predicate ``silence_secs`` after a newest print that was ``lag_secs`` late."""
+    return execution.classify_feed_status(
+        session,
+        _mark(lag_secs, handled_ago=silence_secs),
+        now_mono=_MONO,
+        max_lag_secs=execution.entry_print_max_age_secs(is_live=is_live),
+    )
+
+
+def _virtual_print(
+    mark: execution.FeedPrintMark | None, *, at_secs: float, lag_secs: float
+) -> execution.FeedPrintMark | None:
+    """Hand the feed a print ``at_secs`` into a virtual run, stamped ``lag_secs`` before that."""
+    arrival = _NOW + timedelta(seconds=at_secs)
+    return execution.advance_feed_print(
+        mark,
+        arrival - timedelta(seconds=lag_secs),
+        now_utc=arrival,
+        now_mono=_MONO + at_secs,
+    )
+
+
+def _virtual_state(mark: execution.FeedPrintMark | None, *, at_secs: float, is_live: bool) -> str:
+    return execution.classify_feed_status(
+        "RTH",
+        mark,
+        now_mono=_MONO + at_secs,
+        max_lag_secs=execution.entry_print_max_age_secs(is_live=is_live),
+    )
+
+
 @pytest.mark.parametrize(
-    ("age_secs", "expected"),
+    ("silence_secs", "expected"),
     [
         (0.0, "SUPERVISING"),
         (30.0, "SUPERVISING"),
         (59.999, "SUPERVISING"),
         (60.0, "AWAITING_MARKET_DATA"),
         (120.0, "AWAITING_MARKET_DATA"),
-        (-1.0, "SUPERVISING"),
-        (-1.001, "AWAITING_MARKET_DATA"),
-        (-600.0, "AWAITING_MARKET_DATA"),
     ],
 )
-def test_classify_feed_status_is_bounded_on_both_sides_in_event_time(
-    age_secs: float, expected: str
+def test_feed_silence_test_is_sixty_seconds_since_a_print_last_advanced_it(
+    silence_secs: float, expected: str
 ) -> None:
-    assert execution.FEED_LIVENESS_MAX_AGE_SECS == 60.0
+    """The silence test, for a newest print that arrived on time."""
+    assert execution.FEED_SILENCE_MAX_SECS == 60.0
     assert execution.FEED_PRINT_FUTURE_TOLERANCE_SECS == 1.0
-    stamp = _NOW - timedelta(seconds=age_secs)
-    assert execution.classify_feed_status("RTH", stamp, _NOW) == expected
-    # A naive stamp is read as UTC, the same way the guard reads exchange timestamps.
-    assert execution.classify_feed_status("RTH", stamp.replace(tzinfo=None), _NOW) == expected
+    for is_live in (True, False):
+        assert _feed_state(silence_secs, is_live=is_live) == expected
 
 
 def test_classify_feed_status_without_a_print_or_with_a_closed_session() -> None:
-    assert execution.classify_feed_status("RTH", None, _NOW) == "AWAITING_MARKET_DATA"
-    assert execution.classify_feed_status("OVERNIGHT", None, _NOW) == "AWAITING_MARKET_DATA"
-    assert execution.classify_feed_status("CLOSED", _NOW, _NOW) == "CLOSED"
-    assert execution.classify_feed_status("CLOSED", None, _NOW) == "CLOSED"
-    assert frozenset({"AWAITING_MARKET_DATA", "SUPERVISING"}) == execution.FEED_STATUSES
+    for session in ("RTH", "OVERNIGHT"):
+        state = execution.classify_feed_status(session, None, now_mono=_MONO, max_lag_secs=15.0)
+        assert state == "AWAITING_MARKET_DATA"
+    for mark in (_mark(), _mark(120.0), None):
+        state = execution.classify_feed_status("CLOSED", mark, now_mono=_MONO, max_lag_secs=15.0)
+        assert state == "CLOSED"
+    assert (
+        frozenset({"AWAITING_MARKET_DATA", "FEED_LAGGING", "SUPERVISING"})
+        == execution.FEED_STATUSES
+    )
+
+
+@pytest.mark.parametrize(
+    ("is_live", "lag_secs", "expected"),
+    [
+        (True, 0.0, "SUPERVISING"),
+        (True, 4.9, "SUPERVISING"),
+        (True, 5.0, "SUPERVISING"),
+        (True, 5.1, "FEED_LAGGING"),
+        (True, 14.9, "FEED_LAGGING"),
+        (True, 147.0, "FEED_LAGGING"),
+        (False, 5.1, "SUPERVISING"),
+        (False, 14.9, "SUPERVISING"),
+        (False, 15.0, "SUPERVISING"),
+        (False, 15.1, "FEED_LAGGING"),
+        (False, 59.9, "FEED_LAGGING"),
+        (False, 147.0, "FEED_LAGGING"),
+    ],
+)
+def test_feed_later_than_the_entry_window_is_not_supervising(
+    is_live: bool, lag_secs: float, expected: str
+) -> None:
+    """LIVE reads late past 5.0 s and PAPER past 15.0 s: the entry print windows."""
+    assert _feed_state(lag_secs=lag_secs, is_live=is_live) == expected
+    # The lag is the print's, taken once. If nothing prints after it the answer stays the same
+    # until the silence test takes over at 60 s.
+    assert _feed_state(59.999, lag_secs=lag_secs, is_live=is_live) == expected
+    assert _feed_state(60.0, lag_secs=lag_secs, is_live=is_live) == "AWAITING_MARKET_DATA"
+
+
+def test_a_lag_that_is_not_a_number_counts_as_late() -> None:
+    for is_live in (True, False):
+        limit = execution.entry_print_max_age_secs(is_live=is_live)
+        for lag_secs in (float("nan"), float("inf")):
+            mark = execution.FeedPrintMark(stamp=_NOW, lag_secs=lag_secs, seen_mono=_MONO)
+            state = execution.classify_feed_status("RTH", mark, now_mono=_MONO, max_lag_secs=limit)
+            assert state == "FEED_LAGGING"
+
+
+def test_feed_lag_limit_is_the_entry_print_window() -> None:
+    """The lag limit and the entry gate read the same constants and agree at the edges."""
+    assert execution.entry_print_max_age_secs(is_live=True) == 5.0
+    assert execution.entry_print_max_age_secs(is_live=True) == execution.ENTRY_PRINT_MAX_AGE_SECS
+    assert execution.entry_print_max_age_secs(is_live=False) == 15.0
+    assert (
+        execution.entry_print_max_age_secs(is_live=False)
+        == execution.PAPER_WS_ENTRY_PRINT_MAX_AGE_SECS
+    )
+    for is_live, ages in ((True, (0.0, 4.9, 5.0, 5.1)), (False, (0.0, 14.9, 15.0, 15.1))):
+        for age_secs in ages:
+            stamp = _NOW - timedelta(seconds=age_secs)
+            buffer = execution.LiveMTFSyncBuffer()
+            buffer.on_trade(SimpleNamespace(symbol="NVDA", price=100.0, size=1, timestamp=stamp))
+            admissible = execution.is_entry_print_fresh(
+                stamp, now_utc=_NOW, is_live=is_live, mtf_sync_buffer=buffer, symbol="NVDA"
+            )
+            # A feed reads SUPERVISING exactly when its newest print was young enough to enter on.
+            supervising = _feed_state(lag_secs=age_secs, is_live=is_live) == "SUPERVISING"
+            assert supervising is admissible, (is_live, age_secs)
+
+
+def test_only_a_print_that_advances_the_feed_records_its_lag_and_arrival() -> None:
+    def advance(
+        mark: execution.FeedPrintMark | None, stamp: datetime | None, *, at_secs: float
+    ) -> execution.FeedPrintMark | None:
+        return execution.advance_feed_print(
+            mark,
+            stamp,
+            now_utc=_NOW + timedelta(seconds=at_secs),
+            now_mono=_MONO + at_secs,
+        )
+
+    first = advance(None, _NOW - timedelta(seconds=0.2), at_secs=0.0)
+    assert first == execution.FeedPrintMark(
+        stamp=_NOW - timedelta(seconds=0.2), lag_secs=0.2, seen_mono=_MONO
+    )
+    # An older print that turns up out of sequence changes nothing: not the newest stamp, not
+    # the lag (it would read 31.2 s late) and not the time the feed last advanced.
+    assert advance(first, _NOW - timedelta(seconds=30), at_secs=1.0) is first
+    # Nor does a print without a timestamp, or one stamped further ahead than the tolerance.
+    assert advance(first, None, at_secs=1.0) is first
+    assert advance(first, _NOW + timedelta(minutes=10), at_secs=1.0) is first
+    assert advance(first, _NOW + timedelta(seconds=2.001), at_secs=1.0) is first
+    # Inside the tolerance it counts, and a print stamped ahead of the clock is not late.
+    ahead = advance(first, _NOW + timedelta(seconds=2.0), at_secs=1.0)
+    assert ahead is not None and ahead.lag_secs == 0.0 and ahead.seen_mono == _MONO + 1.0
+    # A newer print that arrives late records how late, and when it arrived.
+    late = advance(first, _NOW + timedelta(seconds=1), at_secs=21.0)
+    assert late == execution.FeedPrintMark(
+        stamp=_NOW + timedelta(seconds=1), lag_secs=20.0, seen_mono=_MONO + 21.0
+    )
+    # A print of the same instant as the newest counts as well.
+    again = advance(first, first.stamp, at_secs=3.0)
+    assert again is not None and again is not first
+    assert again.lag_secs == pytest.approx(3.2) and again.seen_mono == _MONO + 3.0
+    # A naive timestamp is read as UTC, the same way the guard reads exchange timestamps.
+    naive = advance(None, _NOW.replace(tzinfo=None), at_secs=0.0)
+    assert naive is not None and naive.stamp == _NOW and naive.lag_secs == 0.0
+
+
+@pytest.mark.parametrize("is_live", [True, False])
+def test_quiet_tape_with_prompt_prints_ten_to_thirty_seconds_apart_stays_supervising(
+    is_live: bool,
+) -> None:
+    """A quiet tape is not a late one: prints that come seldom but on time keep the feed live."""
+    mark: execution.FeedPrintMark | None = None
+    assert _virtual_state(mark, at_secs=0.0, is_live=is_live) == "AWAITING_MARKET_DATA"
+    at_secs = 0.0
+    for gap_secs, lag_secs in (
+        (10.0, 0.05),
+        (30.0, 0.3),
+        (12.5, 0.02),
+        (29.9, 0.9),
+        (20.0, 0.1),
+        (10.1, 0.4),
+    ):
+        mark = _virtual_print(mark, at_secs=at_secs, lag_secs=lag_secs)
+        assert mark is not None and mark.lag_secs == pytest.approx(lag_secs)
+        # Every second of the gap before the next print, well past either entry window.
+        for second in range(int(gap_secs) + 1):
+            state = _virtual_state(mark, at_secs=at_secs + second, is_live=is_live)
+            assert state == "SUPERVISING", (gap_secs, second)
+        at_secs += gap_secs
+    # Only a full minute without a print is silence.
+    assert _virtual_state(mark, at_secs=at_secs + 39.9, is_live=is_live) == "SUPERVISING"
+    assert _virtual_state(mark, at_secs=at_secs + 50.0, is_live=is_live) == "AWAITING_MARKET_DATA"
+
+
+@pytest.mark.parametrize(
+    ("is_live", "late_secs", "on_time_secs"), [(True, 8.0, 4.0), (False, 20.0, 14.0)]
+)
+def test_late_prints_read_feed_lagging_until_one_arrives_on_time(
+    is_live: bool, late_secs: float, on_time_secs: float
+) -> None:
+    mark: execution.FeedPrintMark | None = None
+    # Prints keep coming, twice a second, each made ``late_secs`` before it arrives.
+    for step in range(6):
+        at_secs = 151.0 + step * 0.5
+        mark = _virtual_print(mark, at_secs=at_secs, lag_secs=late_secs)
+        assert mark is not None and mark.lag_secs == pytest.approx(late_secs)
+        # Arriving is not being live: the feed is not silent, it is late.
+        assert _virtual_state(mark, at_secs=at_secs, is_live=is_live) == "FEED_LAGGING"
+    # The consumer catches up: one print inside the entry window and the feed is live again.
+    mark = _virtual_print(mark, at_secs=154.0, lag_secs=on_time_secs)
+    assert _virtual_state(mark, at_secs=154.0, is_live=is_live) == "SUPERVISING"
+    # A stale print out of sequence after that does not make it late again.
+    assert _virtual_print(mark, at_secs=154.5, lag_secs=147.0) is mark
+    assert _virtual_state(mark, at_secs=154.5, is_live=is_live) == "SUPERVISING"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -232,17 +435,23 @@ def test_feed_liveness_is_stamped_before_the_entry_freshness_gate(tmp_path: Path
     # A 30 s-old print is no entry print (PAPER takes at most 15 s): counted, nothing sent.
     assert tiers._entry_submits(sims, symbol) == []
     assert run.status["tick_admission_skips"] == {"STALE_ENTRY_PRINT": 1}
-    # It is a print on the active feed all the same, 30 s old in event time: the feed is alive.
+    # It is a print on the active feed all the same, and it stamps the feed in event time.
     assert run.status["last_trade_utc"] == {"sip": seen["stamp"].isoformat()}
     assert run.status["active_feed"] == "sip"
     assert 29.0 < run.status["feed_lag_secs"]["sip"] < 45.0
     statuses = _statuses(run)
     assert statuses[0] == "AWAITING_MARKET_DATA" and statuses[-1] == "STOPPED"
-    assert "SUPERVISING" in statuses
+    # The feed is not silent, so it stops saying AWAITING_MARKET_DATA. It is late, by more than
+    # an entry can be taken on, so it says FEED_LAGGING and never SUPERVISING.
+    lagging = statuses.index("FEED_LAGGING")
+    assert set(statuses[:lagging]) == {"AWAITING_MARKET_DATA"}
+    assert set(statuses[lagging:-1]) == {"FEED_LAGGING"}
     assert run.status["entry_fault"] is False and run.status["supervision_faults"]["process"] == 0
 
 
-def test_stream_lagged_two_minutes_reports_awaiting_market_data(tmp_path: Path) -> None:
+def test_stream_lagged_two_minutes_reports_feed_lagging_never_supervising(
+    tmp_path: Path,
+) -> None:
     """Prints received now but made 120 s ago are a backlog, never a live feed."""
 
     def lagged_prints(ctx: SimpleNamespace) -> None:
@@ -257,13 +466,17 @@ def test_stream_lagged_two_minutes_reports_awaiting_market_data(tmp_path: Path) 
     )
     statuses = _statuses(run)
     assert "SUPERVISING" not in statuses and "ORDER_ACKNOWLEDGED" not in statuses
-    assert set(statuses) == {"AWAITING_MARKET_DATA", "STOPPED"}
+    # The feed is not silent, so it is not AWAITING_MARKET_DATA once the prints come: it is late.
+    lagging = statuses.index("FEED_LAGGING")
+    assert set(statuses[:lagging]) == {"AWAITING_MARKET_DATA"}
+    assert set(statuses[lagging:-1]) == {"FEED_LAGGING"} and statuses[-1] == "STOPPED"
     # The prints were taken and stamped in event time; the lag says how far behind they run.
     assert list(run.status["last_trade_utc"]) == ["sip"]
     assert run.status["active_feed"] == "sip"
     assert 119.0 < run.status["feed_lag_secs"]["sip"] < 135.0
-    lags = [doc["feed_lag_secs"].get("sip") for doc in _status_docs(run)]
-    assert all(lag is None or lag > 119.0 for lag in lags) and any(lags)
+    for doc in _status_docs(run)[lagging:-1]:
+        assert doc["feed_lag_secs"]["sip"] > 119.0
+        assert doc["feed_silence_secs"]["sip"] < 5.0  # they are arriving
 
 
 def test_future_stamped_print_does_not_stamp_or_pin_liveness(tmp_path: Path) -> None:
@@ -353,16 +566,112 @@ def test_heartbeat_follows_the_feed_without_a_new_scan_generation(tmp_path: Path
             tmp_path,
             ticks=7,
             script={3: fresh_print, 5: let_the_print_age},
-            constants={"STATUS_HEARTBEAT_SECS": 0.0, "FEED_LIVENESS_MAX_AGE_SECS": 0.5},
+            constants={"STATUS_HEARTBEAT_SECS": 0.0, "FEED_SILENCE_MAX_SECS": 0.5},
         )
     assert len(merges) == 1  # one scan generation, one full pass: the rest are heartbeats
     statuses = _statuses(run)
     live = statuses.index("SUPERVISING")
     # Recovery: AWAITING until the print, SUPERVISING on the heartbeat after it.
     assert live >= 1 and set(statuses[:live]) == {"AWAITING_MARKET_DATA"}
-    # And honesty the other way: once the newest print is too old, the heartbeat says so.
+    # And honesty the other way: once nothing has printed for too long, the heartbeat says so.
     assert "AWAITING_MARKET_DATA" in statuses[live:]
     assert statuses[-2] == "AWAITING_MARKET_DATA" and statuses[-1] == "STOPPED"
+
+
+# ---------------------------------------------------------------------------------------------
+# Part B: a feed later than the entry window is not SUPERVISING
+# ---------------------------------------------------------------------------------------------
+
+
+def _spy_prints(lag_secs: float, count: int = 3) -> Any:
+    def deliver(ctx: SimpleNamespace) -> None:
+        for _ in range(count):
+            ctx.sip.deliver("SPY", "500.00", _ago(lag_secs))
+
+    return deliver
+
+
+@pytest.mark.parametrize(
+    ("lag_secs", "expected", "never"),
+    [(10.0, "SUPERVISING", "FEED_LAGGING"), (20.0, "FEED_LAGGING", "SUPERVISING")],
+)
+def test_paper_feed_state_follows_the_fifteen_second_entry_window(
+    tmp_path: Path, lag_secs: float, expected: str, never: str
+) -> None:
+    run, _sims, _symbol = _paper_run(
+        tmp_path,
+        ticks=6,
+        script=dict.fromkeys((2, 3, 4, 5), _spy_prints(lag_secs)),
+        constants={"STATUS_HEARTBEAT_SECS": 0.0},
+    )
+    statuses = _statuses(run)
+    assert run.status["paper_only"] is True and run.status["feed_lag_limit_secs"] == 15.0
+    assert statuses[0] == "AWAITING_MARKET_DATA" and statuses[-1] == "STOPPED"
+    first = statuses.index(expected)
+    assert set(statuses[:first]) == {"AWAITING_MARKET_DATA"}
+    assert set(statuses[first:-1]) == {expected} and never not in statuses
+    assert "ORDER_ACKNOWLEDGED" not in statuses
+    for doc in _status_docs(run)[first:-1]:
+        # The lag is the newest print's lateness; the time since it came is a separate figure.
+        assert lag_secs <= doc["feed_lag_secs"]["sip"] < lag_secs + 4.0
+        assert 0.0 <= doc["feed_silence_secs"]["sip"] < 5.0
+        assert doc["active_feed"] == "sip"
+
+
+def test_recovered_lag_goes_back_to_supervising_at_the_next_heartbeat(tmp_path: Path) -> None:
+    real_merge = execution._merge_scanner_candidate_rows
+    merges: list[str] = []
+
+    def counting_merge(*args: Any, **kwargs: Any) -> Any:
+        merges.append("merge")
+        return real_merge(*args, **kwargs)
+
+    def on_time_print(ctx: SimpleNamespace) -> None:
+        ctx.sip.deliver("SPY", "500.00", datetime.now(UTC))
+
+    with mock.patch.object(execution, "_merge_scanner_candidate_rows", counting_merge):
+        run, _sims, _symbol = _paper_run(
+            tmp_path,
+            ticks=8,
+            script={3: _spy_prints(20.0), 4: _spy_prints(20.0), 5: on_time_print},
+            constants={"STATUS_HEARTBEAT_SECS": 0.0},
+        )
+    assert len(merges) == 1  # one scan generation, one full pass: the rest are heartbeats
+    statuses = _statuses(run)
+    lagging, live = statuses.index("FEED_LAGGING"), statuses.index("SUPERVISING")
+    assert set(statuses[:lagging]) == {"AWAITING_MARKET_DATA"}
+    assert set(statuses[lagging:live]) == {"FEED_LAGGING"}
+    # One on-time print and the next heartbeat says SUPERVISING, and it stays there.
+    assert set(statuses[live:-1]) == {"SUPERVISING"} and statuses[-1] == "STOPPED"
+    docs = _status_docs(run)
+    assert all(doc["feed_lag_secs"]["sip"] > 15.0 for doc in docs[lagging:live])
+    assert all(doc["feed_lag_secs"]["sip"] <= 15.0 for doc in docs[live:-1])
+
+
+def test_quiet_tape_after_an_on_time_print_stays_supervising(tmp_path: Path) -> None:
+    """Silence longer than the entry window is not lag: only late prints are."""
+
+    def on_time_print(ctx: SimpleNamespace) -> None:
+        ctx.sip.deliver("SPY", "500.00", datetime.now(UTC))
+
+    def go_quiet(_ctx: SimpleNamespace) -> None:
+        time.sleep(1.3)
+
+    run, _sims, _symbol = _paper_run(
+        tmp_path,
+        ticks=7,
+        script={3: on_time_print, 5: go_quiet},
+        # The window is shortened to a second so that the run can outlast it.
+        constants={"STATUS_HEARTBEAT_SECS": 0.0, "PAPER_WS_ENTRY_PRINT_MAX_AGE_SECS": 1.0},
+    )
+    statuses = _statuses(run)
+    assert run.status["feed_lag_limit_secs"] == 1.0
+    live = statuses.index("SUPERVISING")
+    assert set(statuses[live:-1]) == {"SUPERVISING"} and "FEED_LAGGING" not in statuses
+    last = _status_docs(run)[-2]
+    # It is by now longer since the newest print than the window, and that print was not late.
+    assert last["status"] == "SUPERVISING"
+    assert last["feed_silence_secs"]["sip"] > 1.0 >= last["feed_lag_secs"]["sip"]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -907,9 +1216,10 @@ def test_buffer_mutation_counter_moves_on_every_kind_of_change() -> None:
 # ---------------------------------------------------------------------------------------------
 
 
-def _adopted_guard(root: Path) -> tuple[execution.Guard, Any]:
+def _adopted_guard(root: Path, qty: int = 10) -> tuple[execution.Guard, Any]:
+    """A LIVE guard adopted for ``qty`` NVDA at 100 (a negative ``qty`` is a short)."""
     sim = tiers._live_sim(session="PRE_MARKET")
-    sim.open_position("NVDA", 10, "100.00")
+    sim.open_position("NVDA", qty, "100.00")
     farm, _lane = tiers._live_farm(root, sim)
     guards: dict[str, execution.Guard] = {}
     (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="PRE_MARKET")
@@ -941,7 +1251,7 @@ def test_late_stream_print_ages_the_guard_price_in_event_time(tmp_path: Path) ->
     snapshot = guard.to_position_snapshot("PRE_MARKET")
     assert snapshot["data_stale"] is True and snapshot["price_age_secs"] > 119.0
 
-    # A REST answer is current as of the request: it carries no lag and restarts the age.
+    # A REST answer is current as of the request: applied at once it carries no age.
     rest_stamp = now - timedelta(seconds=1)
     assert feed("100.30", rest_stamp, "REST") is True
     assert guard.last_price_lag_secs == 0.0 and guard.price_age_secs() < 1.0
@@ -970,9 +1280,100 @@ def test_late_stream_print_ages_the_guard_price_in_event_time(tmp_path: Path) ->
     assert sim.mutating_call_count == 0 and guard.protection_fault_code is None
 
 
-def test_starvation_window_stays_on_receipt_not_event_time(tmp_path: Path) -> None:
-    """Event-time age must never widen which prints a guard takes (R2 is not loosened)."""
+def test_rest_answer_is_aged_by_the_time_since_it_was_received(tmp_path: Path) -> None:
+    """REST is asked with the supervisor lock released, so an answer can wait to be applied."""
     guard, _sim = _adopted_guard(tmp_path)
+    now = datetime.now(UTC)
+
+    def apply(price: str, stamp: datetime, source: Any, waited_secs: float) -> bool:
+        return execution.drive_guard_price(
+            guard,
+            Decimal(price),
+            "PRE_MARKET",
+            trade_ts=stamp,
+            source=source,
+            now_utc=now,
+            answered_mono=time.monotonic() - waited_secs,
+        )
+
+    assert apply("100.10", now - timedelta(seconds=2), "REST_QUOTE", 3.0) is True
+    assert 3.0 <= guard.last_price_lag_secs < 4.0
+    assert guard.price_age_secs() > execution.GUARD_PRICE_REST_FALLBACK_SECS  # due a poll again
+    assert apply("100.20", now - timedelta(seconds=1), "REST", 0.0) is True
+    assert guard.last_price_lag_secs < 0.5 and guard.price_age_secs() < 1.0
+    # The same latest trade again only confirms the price, and that too is aged.
+    assert apply("100.20", now - timedelta(seconds=1), "REST", 3.0) is False
+    assert 3.0 <= guard.last_price_lag_secs < 4.0
+
+
+@pytest.mark.parametrize(
+    ("qty", "rest_price", "late_price", "source"),
+    [
+        (10, "110.00", "100.60", "REST_QUOTE"),
+        (10, "110.00", "100.60", "REST"),
+        (-10, "90.00", "99.40", "REST_QUOTE"),
+        (-10, "90.00", "99.40", "REST"),
+    ],
+)
+def test_late_stream_print_after_a_rest_price_cannot_trigger_the_guard(
+    tmp_path: Path, qty: int, rest_price: str, late_price: str, source: Any
+) -> None:
+    """A protective exit must never fire on a stream print older than the price already held.
+
+    REST moves the price the position's way and the stop with it. The next REST poll fails and
+    more than the fallback window passes. Then a stream print made 147 s ago arrives, on the
+    exit side of the new stop. The guard does not take it, does not trigger, and the newest
+    timestamp it acted on does not move back.
+    """
+    guard, sim = _adopted_guard(tmp_path, qty)
+    long = qty > 0
+    assert guard.side == ("LONG" if long else "SHORT")
+    now = datetime.now(UTC)
+    first_stop = guard.stop
+
+    def feed(price: str, stamp: datetime, origin: Any = "STREAM") -> bool:
+        return execution.drive_guard_price(
+            guard, Decimal(price), "PRE_MARKET", trade_ts=stamp, source=origin, now_utc=now
+        )
+
+    rest_stamp = now - timedelta(milliseconds=200)
+    assert feed(rest_price, rest_stamp, source) is True
+    moved_stop = guard.stop
+    assert (moved_stop > first_stop) if long else (moved_stop < first_stop)
+    assert guard.last_trade_ts == rest_stamp and guard.triggered is False
+    late = Decimal(late_price)
+    # Taken, the late print would be through the stop REST has just moved.
+    assert (late < moved_stop) if long else (late > moved_stop)
+
+    # The next REST poll fails: more than the fallback window with no price at all.
+    guard.last_price_mono -= execution.GUARD_PRICE_REST_FALLBACK_SECS + 1
+    assert guard.price_silence_secs() > execution.GUARD_PRICE_REST_FALLBACK_SECS
+    guard.last_exit_check = 0.0  # no exit throttle stands in the way of a trigger
+    assert feed(late_price, now - timedelta(seconds=147)) is False
+    assert guard.triggered is False and guard.reverse_flatten is False
+    assert guard.last_trade_ts == rest_stamp
+    assert guard.stop == moved_stop and guard.last_price == Decimal(rest_price)
+    assert guard.last_price_source == source
+    assert sim.mutating_call_count == 0 and guard.protection_fault_code is None
+    # The guard knows the stream runs late and is due a REST price on the next poll.
+    assert guard.stream_is_lagging() is True
+    assert guard.price_age_secs() > execution.GUARD_PRICE_REST_FALLBACK_SECS
+
+    # However long REST stays down, the late stream stays out: a minute, ten minutes.
+    for more_silence in (60.0, 600.0):
+        guard.last_price_mono -= more_silence
+        assert feed(late_price, now - timedelta(seconds=146)) is False
+        assert guard.triggered is False and guard.last_trade_ts == rest_stamp
+        assert guard.stop == moved_stop
+    assert sim.mutating_call_count == 0
+    # A print newer than the REST answer is taken as always.
+    assert feed(rest_price, now) is True
+    assert guard.last_trade_ts == now and guard.triggered is False
+
+
+def test_one_bad_timestamp_cannot_starve_the_guard(tmp_path: Path) -> None:
+    """The one case where an older stream print is taken: the guard's own stamp is in the future."""
+    guard, sim = _adopted_guard(tmp_path)
     now = datetime.now(UTC)
 
     def feed(price: str, stamp: datetime) -> bool:
@@ -980,27 +1381,39 @@ def test_starvation_window_stays_on_receipt_not_event_time(tmp_path: Path) -> No
             guard, Decimal(price), "PRE_MARKET", trade_ts=stamp, now_utc=now
         )
 
-    newest = now - timedelta(seconds=120)
-    assert feed("100.10", newest) is True
-    # In event time the price is far past the 2 s window, yet the guard heard a print just now:
-    # it is not starving, and an older print stays out of order.
-    assert guard.price_age_secs() > execution.GUARD_PRICE_REST_FALLBACK_SECS
-    assert guard.price_silence_secs() < execution.GUARD_PRICE_REST_FALLBACK_SECS
-    assert feed("90.00", newest - timedelta(seconds=1)) is False
-    assert guard.triggered is False and guard.last_trade_ts == newest
-    # Only real silence opens the window, exactly as before.
+    bad = now + timedelta(minutes=10)
+    assert feed("100.10", bad) is True and guard.last_trade_ts == bad
+    # Every real print is now older than the guard's stamp. While the guard has a recent price
+    # they stay out of order.
+    assert feed("100.20", now) is False and guard.last_trade_ts == bad
+    # Once it has had no price for the fallback window, the next print is taken and replaces
+    # the bad stamp.
     guard.last_price_mono -= execution.GUARD_PRICE_REST_FALLBACK_SECS + 1
-    assert feed("100.05", newest - timedelta(seconds=1)) is True
-    assert guard.last_trade_ts == newest - timedelta(seconds=1)
+    assert feed("100.20", now) is True
+    assert guard.last_trade_ts == now and guard.last_price == Decimal("100.20")
+    # Ordering is back in force: with a sound stamp no silence lets an older print in.
+    guard.last_price_mono -= execution.GUARD_PRICE_REST_FALLBACK_SECS + 1
+    assert feed("90.00", now - timedelta(seconds=147)) is False
+    assert guard.triggered is False and guard.last_trade_ts == now
+
+    # A stamp inside the tolerance is not a bad one: nothing older gets past it.
+    near = now + timedelta(seconds=execution.FEED_PRINT_FUTURE_TOLERANCE_SECS)
+    assert feed("100.30", near) is True and guard.last_trade_ts == near
+    guard.last_price_mono -= execution.GUARD_PRICE_REST_FALLBACK_SECS + 1
+    assert feed("90.00", now) is False
+    assert guard.triggered is False and guard.last_trade_ts == near
+    assert sim.mutating_call_count == 0 and guard.protection_fault_code is None
 
 
 def test_late_print_newer_than_an_old_rest_quote_is_still_taken(tmp_path: Path) -> None:
-    """Pinned limit of Part C: ordering is by exchange timestamp only, with no wall clock.
+    """Pinned limit: ordering is by exchange timestamp, and a REST quote carries its own.
 
     When the REST quote's own timestamp is older than the late stream prints (an NBBO that has
-    not moved for minutes), the late print is still the newest by exchange time and the guard
-    takes it. What changes is that its price reads stale at once, so the status says DATA_STALE
-    and the REST poll keeps running, instead of the guard looking fresh.
+    not moved for minutes), a late print is still the newest by exchange time and the guard
+    takes it. Its price reads stale at once, so the status says DATA_STALE and the REST poll
+    keeps running, instead of the guard looking fresh. The protective mark of such a quote is
+    the bid for a long and the ask for a short, standing unchanged since before the print was
+    made, so a regular print of that time could not have traded through it.
     """
     guard, _sim = _adopted_guard(tmp_path)
     now = datetime.now(UTC)
@@ -1091,32 +1504,55 @@ def test_lagged_guard_prints_with_rest_down_report_data_stale(tmp_path: Path) ->
     assert run.status["supervision_faults"]["process"] == 0
 
 
-def test_guard_print_late_inside_the_feed_window_reports_data_stale(tmp_path: Path) -> None:
-    """45 s late: the feed predicate still says live, so only the guard's own age decides.
+def test_guard_print_late_inside_the_silence_window_reports_data_stale(tmp_path: Path) -> None:
+    """45 s late with REST down: the guard's own event-time age raises DATA_STALE.
 
-    Past ``GUARD_DATA_STALE_SECS`` and inside ``FEED_LIVENESS_MAX_AGE_SECS`` the feed counts as
-    live. With REST down nothing but the guard's event-time price age stands between a stale
-    guard and SUPERVISING.
+    The prints are arriving, so the feed is not silent: it reads FEED_LAGGING, and over that
+    the status names the stale guard. Neither layer lets the status say SUPERVISING.
     """
     lag_secs = 45.0
-    assert execution.GUARD_DATA_STALE_SECS < lag_secs < execution.FEED_LIVENESS_MAX_AGE_SECS
-    feed_says = execution.classify_feed_status("PRE_MARKET", _ago(lag_secs), datetime.now(UTC))
-    assert feed_says == "SUPERVISING"
+    assert execution.GUARD_DATA_STALE_SECS < lag_secs < execution.FEED_SILENCE_MAX_SECS
+    assert _feed_state(lag_secs=lag_secs, is_live=True) == "FEED_LAGGING"
     down = tiers._LatestTrades()
     down.broken = True
     run, sim = _lagged_guard_run(tmp_path, down, lag_secs=lag_secs)
     statuses = _statuses(run)
-    assert "SUPERVISING" not in statuses and "DATA_STALE" in statuses
+    # DATA_STALE is published over the feed state, so a guard price aged by receipt (which
+    # would leave FEED_LAGGING showing) fails here as well as one that reads SUPERVISING.
+    assert set(statuses) == {"AWAITING_MARKET_DATA", "DATA_STALE", "STOPPED"}
     assert statuses[0] == "AWAITING_MARKET_DATA" and statuses[-2:] == ["DATA_STALE", "STOPPED"]
     stale_docs = [doc for doc in _status_docs(run) if doc["status"] == "DATA_STALE"]
     for doc in stale_docs:
-        # The feed is inside its own window in every one of them: the guard's age decided.
-        assert lag_secs - 1.0 < doc["feed_lag_secs"]["sip"] < execution.FEED_LIVENESS_MAX_AGE_SECS
+        assert lag_secs - 1.0 < doc["feed_lag_secs"]["sip"] < lag_secs + 15.0
         assert doc["data_plane"]["data_stale_symbols"] == ["NVDA"]
     position = stale_docs[0]["active_positions"][0]
     assert position["data_stale"] is True and position["last_price_source"] == "STREAM"
-    assert lag_secs - 1.0 < position["price_age_secs"] < execution.FEED_LIVENESS_MAX_AGE_SECS
+    assert lag_secs - 1.0 < position["price_age_secs"] < lag_secs + 15.0
     assert run.status["data_plane"]["rest_polls"] >= 3
+    assert tiers._position_qty(sim, "NVDA") == 10 and tiers._stop_cover_qty(sim, "NVDA") == 10
+    assert run.status["supervision_faults"]["process"] == 0
+
+
+@pytest.mark.parametrize(
+    ("lag_secs", "expected", "never"),
+    [(3.0, "SUPERVISING", "FEED_LAGGING"), (8.0, "FEED_LAGGING", "SUPERVISING")],
+)
+def test_live_feed_state_follows_the_five_second_entry_window(
+    tmp_path: Path, lag_secs: float, expected: str, never: str
+) -> None:
+    """LIVE, through guard prints: 8 s late is FEED_LAGGING where PAPER still supervises."""
+    rest = tiers._LatestTrades()
+    rest.latest["NVDA"] = SimpleNamespace(price=100.0, timestamp=datetime.now(UTC))
+    run, sim = _lagged_guard_run(tmp_path, rest, lag_secs=lag_secs)
+    statuses = _statuses(run)
+    assert run.status["paper_only"] is False and run.status["feed_lag_limit_secs"] == 5.0
+    assert statuses[0] == "AWAITING_MARKET_DATA" and statuses[-1] == "STOPPED"
+    first = statuses.index(expected)
+    assert set(statuses[:first]) == {"AWAITING_MARKET_DATA"}
+    assert set(statuses[first:-1]) == {expected} and never not in statuses
+    # The guard is not stale: REST confirms its price while the stream runs late.
+    assert "DATA_STALE" not in statuses and run.status["data_plane"]["data_stale_symbols"] == []
+    assert lag_secs <= run.status["feed_lag_secs"]["sip"] < lag_secs + 4.0
     assert tiers._position_qty(sim, "NVDA") == 10 and tiers._stop_cover_qty(sim, "NVDA") == 10
     assert run.status["supervision_faults"]["process"] == 0
 
@@ -1130,21 +1566,24 @@ def test_lagged_guard_prints_with_rest_up_follow_rest_and_never_supervising(
     run, sim = _lagged_guard_run(tmp_path, rest)
     statuses = _statuses(run)
     guard = run.ctx.guards["NVDA"]
-    # The first late print flags the guard at once; the tick's REST poll then confirms a current
-    # price and the flag clears. After that the late prints are older than what REST gave, so
-    # they are out of order and the guard follows REST, polled on every tick.
+    # The first late prints leave the guard on a two-minute-old price, and the next tick says
+    # so before it does anything else. Its REST poll then confirms a current price and the flag
+    # clears. After that the late prints are older than what REST gave, so they are out of
+    # order and the guard follows REST, asked on every poll.
     assert guard.last_price_source == "REST" and guard.last_trade_ts == rest_stamp
     assert guard.stream_is_lagging() is True and guard.price_age_secs() < 5.0
     assert run.status["data_plane"]["rest_polls"] >= 4
     assert run.status["data_plane"]["data_stale_symbols"] == []
     # The feed is two minutes behind: whatever the guard does, the status is never SUPERVISING.
-    assert "SUPERVISING" not in statuses
+    assert set(statuses) == {"AWAITING_MARKET_DATA", "DATA_STALE", "FEED_LAGGING", "STOPPED"}
     assert statuses[0] == "AWAITING_MARKET_DATA" and statuses[-1] == "STOPPED"
     assert 119.0 < run.status["feed_lag_secs"]["sip"] < 135.0
-    # Bounded reporting: fifty late prints raise the flag once and clear it once.
+    # Bounded reporting: fifty late prints raise the flag once and clear it once, to the
+    # feed's own state, which is late.
     entered = [i for i, s in enumerate(statuses) if s == "DATA_STALE" and statuses[i - 1] != s]
     assert len(entered) == 1
-    assert statuses[entered[0] + 1] == "AWAITING_MARKET_DATA"
+    assert set(statuses[: entered[0]]) == {"AWAITING_MARKET_DATA"}
+    assert set(statuses[entered[0] + 1 : -1]) == {"FEED_LAGGING"}
     assert len(statuses) <= 8, statuses
     assert tiers._position_qty(sim, "NVDA") == 10 and tiers._stop_cover_qty(sim, "NVDA") == 10
     assert run.status["supervision_faults"]["process"] == 0
@@ -1152,7 +1591,7 @@ def test_lagged_guard_prints_with_rest_up_follow_rest_and_never_supervising(
 
 
 def test_on_time_guard_prints_still_report_supervising(tmp_path: Path) -> None:
-    """Control for the two runs above: the same loop with prints that are not late."""
+    """Control for the runs above: the same loop with prints that are not late."""
     sim = tiers._live_sim(session="PRE_MARKET")
     sim.open_position("NVDA", 10, "100.00")
     rest = tiers._LatestTrades()
@@ -1172,8 +1611,316 @@ def test_on_time_guard_prints_still_report_supervising(tmp_path: Path) -> None:
     )
     statuses = _statuses(run)
     assert "SUPERVISING" in statuses and "DATA_STALE" not in statuses
+    assert "FEED_LAGGING" not in statuses
     assert rest.requests == [] and run.status["data_plane"]["rest_polls"] == 0
     assert run.ctx.guards["NVDA"].last_price_source == "STREAM"
+
+
+# ---------------------------------------------------------------------------------------------
+# Part C through the loop: REST prices, then a late stream print
+# ---------------------------------------------------------------------------------------------
+
+
+class _ScriptedQuotes:
+    """Market-data client stand-in with a scriptable NBBO per symbol and no latest trade.
+
+    ``symbol_or_symbols`` is one symbol or a list of them, as on the real client.
+    """
+
+    def __init__(self) -> None:
+        self.nbbo: dict[str, tuple[str, str]] = {}
+        self.requests: list[Any] = []
+        self.served: list[datetime] = []
+        self.broken = False
+
+    def get_stock_latest_quote(self, request: Any) -> dict[str, Any]:
+        self.requests.append(request)
+        if self.broken:
+            raise RuntimeError("market data REST is down")
+        symbols = request.symbol_or_symbols
+        wanted = [symbols] if isinstance(symbols, str) else list(symbols)
+        stamp = datetime.now(UTC)
+        self.served.append(stamp)
+        return {
+            symbol: SimpleNamespace(
+                bid_price=float(self.nbbo[symbol][0]),
+                ask_price=float(self.nbbo[symbol][1]),
+                timestamp=stamp,
+            )
+            for symbol in wanted
+            if symbol in self.nbbo
+        }
+
+
+def test_guard_keepalive_poll_is_answered_by_the_rest_quote(tmp_path: Path) -> None:
+    """The poll asks for a list of symbols, and the quote answer drives the guard."""
+    # The default market-data stand-in of the harness, which has quotes and no latest trade.
+    run, sim = _lagged_guard_run(tmp_path, None)
+    guard = run.ctx.guards["NVDA"]
+    assert guard.last_price_source == "REST_QUOTE" and guard.last_price == Decimal("100.0")
+    assert run.status["data_plane"]["rest_polls"] >= 4
+    assert run.status["supervision_faults"]["rest_poll"] == 0
+    assert run.status["data_plane"]["data_stale_symbols"] == []
+    assert _statuses(run)[-2] == "FEED_LAGGING"  # the stream is late; the guard is not stale
+    assert tiers._position_qty(sim, "NVDA") == 10
+
+    # A scripted NBBO: the long guard is marked at the bid, and every request was a list.
+    quotes = _ScriptedQuotes()
+    quotes.nbbo["NVDA"] = ("103.00", "103.02")
+    scripted, _sim = _lagged_guard_run(tmp_path / "scripted", quotes)
+    marked = scripted.ctx.guards["NVDA"]
+    assert marked.last_price_source == "REST_QUOTE" and marked.last_price == Decimal("103.0")
+    assert marked.last_trade_ts == quotes.served[-1]
+    assert quotes.requests and all(
+        list(request.symbol_or_symbols) == ["NVDA"] for request in quotes.requests
+    )
+    assert all(not isinstance(request.symbol_or_symbols, str) for request in quotes.requests)
+    assert scripted.status["supervision_faults"]["rest_poll"] == 0
+
+
+@pytest.mark.parametrize("answered_by", ["quote", "trade"])
+def test_late_stream_print_cannot_exit_a_guard_that_rest_has_moved(
+    tmp_path: Path, answered_by: str
+) -> None:
+    """Through the supervisor loop: REST raises the price, REST fails, a 147 s-old print comes."""
+    sim = tiers._live_sim(session="PRE_MARKET")
+    sim.open_position("NVDA", 10, "100.00")
+    rest: Any
+    if answered_by == "quote":
+        rest = _ScriptedQuotes()
+        rest.nbbo["NVDA"] = ("110.00", "110.02")
+    else:
+        rest = tiers._LatestTrades()
+        rest.latest["NVDA"] = SimpleNamespace(price=110.0, timestamp=datetime.now(UTC))
+    seen: dict[str, Any] = {}
+
+    def rest_goes_down(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        seen["stop"], seen["stamp"] = guard.stop, guard.last_trade_ts
+        seen["price"], seen["source"] = guard.last_price, guard.last_price_source
+        seen["broker_calls"] = sim.mutating_call_count
+        rest.broken = True
+
+    def late_lower_print(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        guard.last_exit_check = 0.0  # no exit throttle stands in the way of a trigger
+        seen.setdefault("silence", []).append(guard.price_silence_secs())
+        ctx.sip.deliver("NVDA", "100.60", _ago(147))
+
+    run = tiers._run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="PRE_MARKET",
+        data_client=rest,
+        cadence=3600.0,
+        ticks=8,
+        # With the fallback window at zero any time without a price counts as "no price for
+        # the fallback window": the gap a failed REST poll leaves.
+        constants={"GUARD_PRICE_REST_FALLBACK_SECS": 0.0, "GUARD_REST_POLL_SECS": 0.0},
+        script={3: rest_goes_down, 4: late_lower_print, 5: late_lower_print, 6: late_lower_print},
+    )
+    guard = run.ctx.guards["NVDA"]
+    # REST had moved the price to 110 and the stop with it, above the late print's 100.60.
+    assert seen["price"] == Decimal("110.0") and seen["stop"] > Decimal("100.60")
+    assert seen["source"] == ("REST_QUOTE" if answered_by == "quote" else "REST")
+    assert all(silence > 0.0 for silence in seen["silence"])
+    # Three late prints later nothing has moved: no trigger, no exit order, no step back.
+    assert guard.triggered is False and guard.lifecycle_closed is False
+    assert guard.last_trade_ts == seen["stamp"] and guard.stop == seen["stop"]
+    assert guard.last_price == seen["price"] and guard.last_price_source == seen["source"]
+    assert sim.mutating_call_count == seen["broker_calls"]
+    assert tiers._position_qty(sim, "NVDA") == 10
+    assert run.status["supervision_faults"]["process"] == 0
+    # REST stayed down and was asked on every tick; the feed itself reads late.
+    assert run.status["supervision_faults"]["rest_poll"] >= 3
+    assert "SUPERVISING" not in _statuses(run)[_statuses(run).index("FEED_LAGGING") :]
+
+
+def test_ratcheting_guard_prints_publish_nothing_on_the_trade_path(tmp_path: Path) -> None:
+    """N prints that each move the stop: no state file, snapshot or Valkey message per print."""
+    records: list[dict[str, Any]] = []
+    seen: dict[str, Any] = {"stops": []}
+    real_write = tiers._P3Drive.write_json
+    real_snapshot = terminal_feed_store.publish_terminal_feed_snapshot
+    real_valkey = execution.build_valkey_execution_payload
+
+    def spying_write(self: Any, path: Path, payload: dict[str, Any]) -> None:
+        if path.name == _STATUS:
+            records.append({"kind": "status", "callers": _caller_names()})
+        real_write(self, path, payload)
+
+    def spying_snapshot(*args: Any, **kwargs: Any) -> Any:
+        records.append({"kind": "snapshot", "callers": _caller_names()})
+        return real_snapshot(*args, **kwargs)
+
+    def spying_valkey(*args: Any, **kwargs: Any) -> Any:
+        records.append({"kind": "valkey", "callers": _caller_names()})
+        return real_valkey(*args, **kwargs)
+
+    def ratcheting_prints(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        before = len(records)
+        seen["stops"].append(guard.stop)
+        for step in range(1, 13):
+            guard.last_stop_replace_mono = 0.0  # lift the stop-replace cadence for this print
+            ctx.sip.deliver("NVDA", str(Decimal("102") + step), datetime.now(UTC))
+            seen["stops"].append(guard.stop)
+        seen["published_during_burst"] = len(records) - before
+
+    sim = tiers._live_sim(session="PRE_MARKET")
+    sim.open_position("NVDA", 10, "100.00")
+    with (
+        mock.patch.object(tiers._P3Drive, "write_json", spying_write),
+        mock.patch.object(terminal_feed_store, "publish_terminal_feed_snapshot", spying_snapshot),
+        mock.patch.object(execution, "build_valkey_execution_payload", spying_valkey),
+    ):
+        run = tiers._run_p3_supervisor(
+            tmp_path,
+            sim,
+            session="PRE_MARKET",
+            data_client=tiers._LatestTrades(),
+            cadence=3600.0,
+            ticks=6,
+            script={3: ratcheting_prints},
+        )
+    stops = seen["stops"]
+    # Twelve prints, twelve different stops: every message changed the published state.
+    assert len(stops) == 13 and stops == sorted(set(stops))
+    # Nothing was published while they were handled, and nothing ever from the trade path.
+    assert seen["published_during_burst"] == 0
+    trade_path = {"handle", "process"}
+    assert [r["kind"] for r in records if r["callers"] & trade_path] == []
+    assert {r["kind"] for r in records} == {"status", "snapshot", "valkey"}
+    # The loop's next tick published the result: the last stop, the feed's state.
+    docs = _status_docs(run)
+    assert docs[-2]["status"] == "SUPERVISING"
+    assert Decimal(str(docs[-2]["active_positions"][0]["active_stop"])) == stops[-1]
+    assert run.ctx.guards["NVDA"].stop == stops[-1]
+    assert run.status["supervision_faults"]["process"] == 0
+    assert run.status["supervision_faults"]["report"] == 0
+
+
+def test_guard_price_poll_asks_rest_without_the_supervisor_lock(tmp_path: Path) -> None:
+    """A slow REST answer keeps no trade print waiting: the handler runs while REST is asked."""
+    box: dict[str, Any] = {"handled_during_rest": []}
+
+    class _SlowTrades(tiers._LatestTrades):
+        def get_stock_latest_trade(self, request: Any) -> dict[str, Any]:
+            ctx = box.get("ctx")
+            if ctx is not None and not box["handled_during_rest"]:
+                handled = threading.Event()
+
+                def on_time_print() -> None:
+                    box["stamp"] = datetime.now(UTC)
+                    ctx.sip.deliver("NVDA", "100.20", box["stamp"])
+                    handled.set()
+
+                worker = threading.Thread(target=on_time_print)
+                worker.start()
+                # The trade handler needs the supervisor lock. If this request were made
+                # under it, the print could not be handled until the request returned.
+                box["handled_during_rest"].append(handled.wait(3.0))
+                worker.join(10.0)
+            return super().get_stock_latest_trade(request)
+
+    rest = _SlowTrades()
+    rest_stamp = datetime.now(UTC)
+    rest.latest["NVDA"] = SimpleNamespace(price=100.0, timestamp=rest_stamp)
+    sim = tiers._live_sim(session="PRE_MARKET")
+    sim.open_position("NVDA", 10, "100.00")
+
+    def late_print(ctx: SimpleNamespace) -> None:
+        box["ctx"] = ctx
+        ctx.sip.deliver("NVDA", "100.00", _ago(10))  # the stream runs late: REST is asked
+
+    run = tiers._run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="PRE_MARKET",
+        data_client=rest,
+        cadence=3600.0,
+        ticks=6,
+        constants={"GUARD_REST_POLL_SECS": 0.0},
+        script={3: late_print},
+    )
+    assert box["handled_during_rest"] == [True]
+    guard = run.ctx.guards["NVDA"]
+    # The print handled while REST was in flight is newer than the answer that came back, so
+    # the guard, looked up again under the lock, keeps it and refuses the older answer.
+    assert rest_stamp < box["stamp"]
+    assert guard.last_trade_ts == box["stamp"] and guard.last_price_source == "STREAM"
+    assert guard.last_price == Decimal("100.2")
+    assert run.status["supervision_faults"]["rest_poll"] == 0
+    assert run.status["supervision_faults"]["process"] == 0
+
+
+# ---------------------------------------------------------------------------------------------
+# The paper gate fails closed on every status that is not SUPERVISING
+# ---------------------------------------------------------------------------------------------
+
+_NOT_SUPERVISING = (
+    "FEED_LAGGING",
+    "AWAITING_MARKET_DATA",
+    "DATA_STALE",
+    "ENTRY_HELD",
+    "STREAM_SYNC_DEGRADED",
+    "STALE_SCAN",
+    "TCA_RECALIBRATION_REQUIRED",
+    "CLOSED",
+    "STOPPED",
+)
+
+
+def _paper_gate(root: Path, status_doc: dict[str, Any]) -> dict[str, Any]:
+    """The performance manifest the paper gate reads, built over ``status_doc``."""
+    (root / _STATUS).write_text(json.dumps(status_doc), encoding="utf-8")
+    aggregator = performance.PaperPerformanceAggregator(root)
+    return aggregator.aggregate(accounts=tuple(paper_farm.ALPACA_LANE_PROFILES))
+
+
+def test_every_status_but_supervising_keeps_the_paper_gate_blockers(tmp_path: Path) -> None:
+    farm_fixture._seed_healthy_paper_farm(tmp_path)
+    seeded = json.loads((tmp_path / _STATUS).read_text("utf-8"))
+    assert seeded["status"] == "SUPERVISING"
+    healthy = _paper_gate(tmp_path, seeded)
+    assert healthy["paper_live_deployed"] is True
+    assert healthy["paper_live_deployed_blockers"] == []
+    # Every feed state the supervisor can publish, other than SUPERVISING, is in the list.
+    assert execution.FEED_STATUSES - {"SUPERVISING"} <= set(_NOT_SUPERVISING)
+    for status in _NOT_SUPERVISING:
+        manifest = _paper_gate(tmp_path, seeded | {"status": status})
+        blockers = manifest["paper_live_deployed_blockers"]
+        assert manifest["paper_live_deployed"] is False, status
+        assert f"SUPERVISOR:{status}" in blockers, (status, blockers)
+        # No lane counts as verified under a supervisor that is not supervising.
+        for account in paper_farm.ALPACA_LANE_PROFILES:
+            assert any(b.startswith(f"{account}:worker_fills=") for b in blockers), status
+    # And the gate clears again on SUPERVISING: the status alone held it.
+    assert _paper_gate(tmp_path, seeded)["paper_live_deployed"] is True
+
+
+def test_lagging_supervisor_status_document_blocks_the_paper_gate(tmp_path: Path) -> None:
+    """The document a lagging supervisor really writes, read by the gate."""
+    run, _sims, _symbol = _paper_run(
+        tmp_path / "run",
+        ticks=6,
+        script=dict.fromkeys((2, 3, 4, 5), _spy_prints(20.0)),
+        constants={"STATUS_HEARTBEAT_SECS": 0.0},
+    )
+    lagging = [doc for doc in _status_docs(run) if doc["status"] == "FEED_LAGGING"]
+    assert lagging and lagging[-1]["entry_fault"] is False
+    gate_dir = tmp_path / "gate"
+    gate_dir.mkdir()
+    farm_fixture._seed_healthy_paper_farm(gate_dir)
+    manifest = _paper_gate(gate_dir, lagging[-1])
+    blockers = manifest["paper_live_deployed_blockers"]
+    assert manifest["paper_live_deployed"] is False
+    assert "SUPERVISOR:FEED_LAGGING" in blockers
+    for account in paper_farm.ALPACA_LANE_PROFILES:
+        assert any(b.startswith(f"{account}:worker_fills=") for b in blockers), blockers
+    # The same document saying SUPERVISING raises no supervisor blocker: the status decided.
+    control = _paper_gate(gate_dir, lagging[-1] | {"status": "SUPERVISING"})
+    assert not [b for b in control["paper_live_deployed_blockers"] if b.startswith("SUPERVISOR:")]
 
 
 # ---------------------------------------------------------------------------------------------
