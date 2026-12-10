@@ -2680,7 +2680,13 @@ class Guard:
     # stream_lag_secs is the same measure for the newest stream print seen for this symbol,
     # taken or not, and stream_lag_mono when it was seen: while the stream runs late the REST
     # poll asks for this guard's price on every poll.
+    # first_print_floor_ts is the oldest exchange timestamp a stream print may carry to be the
+    # first one this guard orders by: GUARD_DATA_STALE_SECS before the guard began, on the
+    # supervisor's clock. It is set the first time the first-print rule of drive_guard_price
+    # asks for it (first_print_floor, which also never lets it lie before the entry fill).
+    # Only that rule reads it, and it is never the timestamp a REST answer is compared with.
     last_trade_ts: datetime | None = None
+    first_print_floor_ts: datetime | None = None
     last_price_mono: float = 0.0
     last_price_lag_secs: float = 0.0
     last_price_source: str = ""
@@ -2929,6 +2935,43 @@ class Guard:
         self.exit_refusal_count = 0
         self.next_exit_attempt_mono = 0.0
 
+    def first_print_floor(self, now_utc: datetime | None = None) -> datetime:
+        """The oldest exchange timestamp a first stream print may carry (Item 736).
+
+        A guard that has acted on no timestamp has nothing to order a stream print against,
+        so its first one is ordered against this. For a position the supervisor adopted or
+        restored it is ``GUARD_DATA_STALE_SECS`` before the guard began
+        (``first_print_floor_ts``). For an entry it is the fill: a print made before the
+        position existed is not a price for it. The broker's ``filled_at`` is used once it is
+        known (``first_fill_utc`` on a partial fill), and only when it is later than the
+        first value, so an old fill on a restored guard changes nothing. A fill time that is
+        naive, or ahead of the clock by more than ``FEED_PRINT_FUTURE_TOLERANCE_SECS``, is
+        not used: it would keep every stream print out.
+
+        ``now_utc`` is the supervisor's clock, the one a print's lag is read against. When the
+        guard began is worked out on that clock (the clock now, less the time the guard has
+        been supervised) the first time this is asked with one, and kept. A host clock that
+        runs behind the exchange therefore does not put the floor too early when the
+        supervisor's clock is corrected for it. Asked without a clock, the host clock is read
+        and nothing is kept.
+        """
+        clock = now_utc or datetime.now(UTC)
+        floor = self.first_print_floor_ts
+        if floor is None:
+            supervised_secs = max(0.0, time.monotonic() - self.supervised_since_mono)
+            floor = clock - timedelta(seconds=supervised_secs + GUARD_DATA_STALE_SECS)
+            if now_utc is not None:
+                self.first_print_floor_ts = floor
+        filled_at = getattr(self.parent, "filled_at", None)
+        if filled_at is None:
+            filled_at = self.first_fill_utc
+        if not isinstance(filled_at, datetime) or filled_at.tzinfo is None:
+            return floor
+        filled_at = filled_at.astimezone(UTC)
+        if (filled_at - clock).total_seconds() > FEED_PRINT_FUTURE_TOLERANCE_SECS:
+            return floor
+        return max(filled_at, floor)
+
     def price_silence_secs(self, now_mono: float | None = None) -> float:
         """Seconds since this guard last took a price, by receipt (since it began, if never)."""
         now = time.monotonic() if now_mono is None else now_mono
@@ -2943,8 +2986,8 @@ class Guard:
         backlog instead of the guard looking fresh on old prints (Item 736). It is never less
         than ``price_silence_secs``: every threshold read against it is at least as strict.
 
-        A guard that has never had a price and was offered a stream print too old to be its
-        first one (``drive_guard_price``) carries that print's age, so it is stale at once.
+        A guard that has never had a price and was offered a stream print from before its
+        first-print floor (``drive_guard_price``) carries that print's age.
         """
         return self.price_silence_secs(now_mono) + max(0.0, self.last_price_lag_secs)
 
@@ -8351,6 +8394,7 @@ def drive_guard_price(
     now_utc: datetime | None = None,
     unprotected_shares_count: int = 0,
     answered_mono: float | None = None,
+    sent_mono: float | None = None,
 ) -> bool:
     """Feed one print to a guard (R2); True when the guard acted on it.
 
@@ -8358,17 +8402,22 @@ def drive_guard_price(
     acted on. A host clock that runs behind or ahead cannot blind a guard that has acted on a
     timestamp: prints that come in order are taken whatever the clock says.
 
-    A guard that has no timestamp to order a print against does not take a late stream print
-    as its first price (Item 736). Nothing else keeps such a print out, so a stream that runs
-    minutes behind would hand a new position a price from before it was opened and could fire
-    its exit. A stream print older than ``GUARD_DATA_STALE_SECS`` on the supervisor's clock is
-    therefore not evaluated by such a guard and sets no timestamp. A guard that holds no price
-    at all records the age of that print, so it reads ``DATA_STALE`` and the REST poll, which
-    asks on every poll while the stream runs late, supplies its first price. This is the one
-    place the clock can keep a print from a guard: with a supervisor clock more than
+    A guard that has acted on no timestamp has nothing to order a stream print against, so
+    its first one is ordered against a floor of its own (Item 736). Nothing else keeps an old
+    print out, and a stream that runs behind would hand a new position a price from before it
+    was opened and could fire its exit. The floor is ``Guard.first_print_floor``: the entry
+    fill once the broker has stated it, and otherwise ``GUARD_DATA_STALE_SECS`` before the
+    guard began (a position that was adopted or restored). A stream print stamped before the
+    floor is not evaluated and sets no timestamp. A guard that holds no price at all records
+    the age of that print, and the REST poll, which asks on every poll while the stream runs
+    late, supplies its first price. The floor is only an ordering: a print stamped at or after
+    it is taken however late it arrives, and is aged like any other late print. It is not the
+    timestamp the guard acted on, so a REST answer is never compared with it. When an adopted
+    or restored guard began is read on the supervisor's clock, as a print's lag is. This is
+    the one place that clock can keep a print from a guard: while it runs more than
     ``GUARD_DATA_STALE_SECS`` ahead of the exchange, a new guard takes nothing from the stream
-    until a REST answer has given it a timestamp. A call that passes no clock is not held to
-    this.
+    until a REST answer has given it a timestamp or the prints have passed the floor. A call
+    that passes no clock is not held to the floor.
 
     A stream print older than the last one acted on is never evaluated and never moves that
     timestamp back (Item 736). With REST answers in the mix, a stream that runs late delivers
@@ -8386,7 +8435,10 @@ def drive_guard_price(
     guard has had no price for ``GUARD_PRICE_REST_FALLBACK_SECS``, and does not move that
     timestamp back. That window ends when the answer was received (``answered_mono``), not when
     it is applied: REST is asked with the supervisor lock released, and a guard that took a
-    newer print while the answer waited has a price that the answer may not replace.
+    newer print while the answer waited has a price that the answer may not replace. The same
+    holds while the request itself is out: an answer can be held for longer than the window,
+    so an older-stamped quote is refused whenever the guard took a price after the request
+    was sent (``sent_mono``).
 
     A REST latest trade older than the last timestamp acted on is never evaluated: it is an
     older price than the one the guard holds. One that is the print the guard already has
@@ -8424,10 +8476,17 @@ def drive_guard_price(
             guard.stream_lag_mono = now_mono
     elif answered_mono is not None:
         lag_secs = max(0.0, now_mono - answered_mono)
-    if source == "STREAM" and last is None and lag_secs > GUARD_DATA_STALE_SECS:
-        # No timestamp to order this print against, and it is too old to be a first price. It
-        # is not evaluated; a guard with no price is stale by this print's age until the REST
-        # poll, which the stream lag recorded above has already called for, supplies one.
+    if (
+        source == "STREAM"
+        and last is None
+        and stamp is not None
+        and clock is not None
+        and stamp < guard.first_print_floor(clock)
+    ):
+        # No timestamp to order this print against, so it is ordered against the guard's
+        # first-print floor, and it is from before the floor. It is not evaluated; a guard with
+        # no price is as old as this print until the REST poll, which the stream lag recorded
+        # above calls for when the print is late, supplies one.
         if not guard.last_price_mono:
             guard.last_price_lag_secs = lag_secs
         return False
@@ -8449,10 +8508,15 @@ def drive_guard_price(
                     and lag_secs <= GUARD_PRICE_REST_FALLBACK_SECS
                 ):
                     return False
-            elif source == "REST" or not starving:
+            elif (
+                source == "REST"
+                or not starving
+                or (sent_mono is not None and guard.last_price_mono > sent_mono)
+            ):
                 # An older latest trade is an older price than the one the guard holds, so it is
                 # never evaluated. An older-stamped quote is still the NBBO as of the request:
-                # it waits only until the guard has had no price for the fallback window.
+                # it waits only until the guard has had no price for the fallback window, and
+                # it is never taken by a guard that took a price after the request was sent.
                 return False
         if stamp == last and source == "REST" and not (guard.triggered or guard.reverse_flatten):
             guard.last_price_mono = now_mono
@@ -13995,6 +14059,7 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard._promote_breach_candidate_if_matched(cur_child_id)
     # Data-plane and regime-flip state belongs to the lifecycle, not to one guard object.
     guard.last_trade_ts = prev.last_trade_ts
+    guard.first_print_floor_ts = prev.first_print_floor_ts
     guard.last_price = prev.last_price
     guard.last_price_mono = prev.last_price_mono
     guard.last_price_lag_secs = prev.last_price_lag_secs
@@ -19134,9 +19199,10 @@ def run_execution(
         if sym in guards:
             # R2: a guard acts on any print that is not older than the last one it saw. Once
             # it has seen one, no clock can refuse a print that is in order, so a skewed host
-            # clock cannot stop a protective exit. Only its first print is read against the
-            # clock (Item 736): one older than GUARD_DATA_STALE_SECS is refused and the REST
-            # poll supplies the first price.
+            # clock cannot stop a protective exit. Its first print is ordered against the
+            # guard's first-print floor instead (Item 736): one from before the entry fill, or
+            # from more than GUARD_DATA_STALE_SECS before an adopted or restored guard began,
+            # is refused and the REST poll supplies the first price.
             guard = guards[sym]
             now_et_dt = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
             unprot_cnt = int(coverage_summary.get("unprotected_shares_count", 0))
@@ -19171,8 +19237,13 @@ def run_execution(
                         rate_budget=guard.lane.rate_budget,
                         now_s=now_et_dt.timestamp(),
                     )
+            # A house-money add is an entry, so it is held to what an entry is held to
+            # (Item 736): only a print the guard took can drive it, and only while that print
+            # is inside the entry window on the clock as it is now.
+            print_ts = _as_utc(trade.timestamp)
             if (
-                session == "RTH"
+                tick_accepted
+                and session == "RTH"
                 and not entry_hold["held"]
                 and not clock_state["entries_blocked"]
                 and not guard.triggered
@@ -19187,6 +19258,14 @@ def run_execution(
                 and time.monotonic() - guard.last_pyramid_mono >= STOP_REPLACE_MIN_INTERVAL_SECS
                 and time.monotonic() - guard.last_stop_replace_mono
                 >= STOP_REPLACE_MIN_INTERVAL_SECS
+                and print_ts is not None
+                and is_entry_print_fresh(
+                    print_ts,
+                    now_utc=datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000),
+                    is_live=is_live,
+                    mtf_sync_buffer=mtf_sync_buffer,
+                    symbol=sym,
+                )
             ):
                 minute_et = _minute_of_day_et(now_et_dt)
                 pre_reason, _ = _pyramid_in_memory_preflight_reason(
@@ -19205,8 +19284,10 @@ def run_execution(
                     if pre_reason != "PYRAMID_COOLDOWN_ACTIVE":
                         guard.last_pyramid_mono = time.monotonic()
                 else:
-                    pyr_price = Decimal(str(trade.price))
-                    pyr_spread = guard.spread_bps
+                    # The add is priced and its spread judged from the NBBO alone. Without a
+                    # usable quote there is no add: the trade price is not a stand-in for it.
+                    pyr_price: Decimal | None = None
+                    pyr_spread: Decimal | None = None
                     get_quote = getattr(data, "get_stock_latest_quote", None)
                     if callable(get_quote):
                         try:
@@ -19217,32 +19298,37 @@ def run_execution(
                             if q_obj is not None:
                                 q_bid = Decimal(str(q_obj.bid_price))
                                 q_ask = Decimal(str(q_obj.ask_price))
-                                if Decimal("0") < q_bid <= q_ask:
+                                if Decimal("0") < q_bid <= q_ask and q_ask.is_finite():
                                     pyr_price = q_ask if guard.side == "LONG" else q_bid
                                     pyr_spread = (
                                         (q_ask - q_bid) * Decimal("20000") / (q_bid + q_ask)
                                     )
                         except Exception:  # noqa: BLE001
-                            LOG.debug("Pyramid quote lookup fallback for %s", sym)
-                    execute_house_money_pyramid_tranche(
-                        guard.lane,
-                        guard,
-                        session=session,
-                        now_utc=now_et_dt,
-                        quote_price=pyr_price,
-                        spread_bps=pyr_spread,
-                        asset_cache=asset_policy_cache,
-                        evidence_dir=evidence_dir,
-                        manifest_dir=manifest_dir,
-                        unprotected_shares_count=int(
-                            coverage_summary.get("unprotected_shares_count", 0)
-                        ),
-                        entry_hold_held=bool(entry_hold["held"]),
-                        entry_authority=guard.entry_authority,
-                        macro_regime=guard.macro_regime,
-                        conviction_score=guard.conviction_score,
-                        realized_vol_annual=guard.realized_vol_annual,
-                    )
+                            LOG.debug("Pyramid quote lookup failed for %s", sym)
+                    if pyr_price is None or pyr_spread is None:
+                        # Asked again no sooner than a blocked add is: the lookup runs under
+                        # ``lock`` on the trade path.
+                        guard.last_pyramid_mono = time.monotonic()
+                    else:
+                        execute_house_money_pyramid_tranche(
+                            guard.lane,
+                            guard,
+                            session=session,
+                            now_utc=now_et_dt,
+                            quote_price=pyr_price,
+                            spread_bps=pyr_spread,
+                            asset_cache=asset_policy_cache,
+                            evidence_dir=evidence_dir,
+                            manifest_dir=manifest_dir,
+                            unprotected_shares_count=int(
+                                coverage_summary.get("unprotected_shares_count", 0)
+                            ),
+                            entry_hold_held=bool(entry_hold["held"]),
+                            entry_authority=guard.entry_authority,
+                            macro_regime=guard.macro_regime,
+                            conviction_score=guard.conviction_score,
+                            realized_vol_annual=guard.realized_vol_annual,
+                        )
             # Item 736: the trade path publishes nothing. A status flush writes the whole state
             # file, the terminal feed snapshot and the Valkey message, and a ratcheting stop
             # changes the state on nearly every print, so doing it here held ``lock`` for a
@@ -21030,6 +21116,7 @@ def run_execution(
         feed = poll["feed"]
         answer: dict[str, Any] = {
             "quotes": {},
+            "quotes_sent_mono": None,
             "quotes_mono": None,
             "trades": {},
             "trades_mono": None,
@@ -21039,6 +21126,9 @@ def run_execution(
         get_latest_trade = getattr(data, "get_stock_latest_trade", None)
         try:
             if callable(get_latest_quote):
+                # When the request left: an answer held for longer than the fallback window
+                # must not look like the newest price to a guard that took one meanwhile.
+                answer["quotes_sent_mono"] = time.monotonic()
                 try:
                     quotes = get_latest_quote(
                         StockLatestQuoteRequest(symbol_or_symbols=symbols, feed=feed)
@@ -21083,7 +21173,9 @@ def run_execution(
         that is gone or closed is skipped, the mark is chosen for the side it has now, and a
         guard that took a newer print meanwhile refuses the older answer by its timestamp,
         however long it has been quiet since: whether it was without a price is judged at the
-        moment the answer was received. The price is aged by the time since then.
+        moment the answer was received, and an older-stamped quote is refused outright when
+        the guard took a price after the request was sent. The price is aged by the time
+        since the answer was received.
         """
         hand_out_fill_events()
         sess = poll["session"]
@@ -21111,6 +21203,7 @@ def run_execution(
                         source="REST_QUOTE",
                         now_utc=now_adj,
                         answered_mono=answer["quotes_mono"],
+                        sent_mono=answer["quotes_sent_mono"],
                     )
                     continue
             trade = answer["trades"].get(sym)
