@@ -58,6 +58,8 @@ from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit
 from tier0_sota.live import merit as live_merit
 from tier0_sota.live import runner, terminal_feed_store
 from tier0_sota.live.compounding_feedback import (
+    COMPOUNDING_FEEDBACK_MANIFEST_FILENAME,
+    TCA_PARITY_MANIFEST_FILENAME,
     evaluate_symbol_feedback_gate,
     load_compounding_feedback_policy,
     read_json_retry,
@@ -772,6 +774,31 @@ STREAM_SYNC_RETRYABLE_EXCEPTIONS: tuple[type[Exception], ...] = (
 )
 # Rate (R14): at most one stop replace per guard in this many seconds (LIVE and fallback).
 STOP_REPLACE_MIN_INTERVAL_SECS = 1.0
+# Item 785 Wave 2A (PAPER-only PROSPECTIVE_PAPER_UNFITTED_PRIOR bounds; LIVE stays unchanged).
+PAPER_WS_BAR_FRESHNESS_SECS = 15.0
+PAPER_SCANNER_BAR_FRESHNESS_SECS = 90.0
+LIVE_BAR_FRESHNESS_SECS = 60.0
+PAPER_WS_ENTRY_PRINT_MAX_AGE_SECS = 15.0
+TERMINAL_FEED_EMIT_MIN_INTERVAL_SECS = 1.0
+TRADING_STATUS_RESUME_COOLDOWN_SECS = 60.0
+WS_BOUNDED_CHANNEL_MAX_SYMBOLS = 120
+ASSET_CACHE_TTL_SECS = 900.0
+ALLOWED_SHORT_BORROW_STATUSES: frozenset[str] = frozenset({"ETB", "EASY_TO_BORROW"})
+PAPER_STOP_RATCHET_MIN_STEP_BPS = Decimal("15")
+PAPER_BE_TRIGGER_MAX_PCT = Decimal("0.0045")
+PAPER_FAST_SELL_GAIN_PROTECT_MAX_PCT = Decimal("0.0040")
+PAPER_PRIORITY_FAST_FILL_COLLAR_PCT = Decimal("0.0010")
+PAPER_PRIORITY_FAST_FILL_TTL_SECS = 4.0
+PAPER_PRIORITY_FAST_FILL_REPEG_SECS = 1.5
+PAPER_H130_MAX_SAME_SESSION_FIRES = 2
+_QUALITY_TIER_SORT_RANK: dict[str, int] = {
+    "TIER_1": 0,
+    "TIER_1_MEGA_FLAGSHIP_LIQUID": 0,
+    "TIER_2": 1,
+    "TIER_2_MID_INSTITUTIONAL_LIQUID": 1,
+    "TIER_3": 2,
+    "TIER_3_SMALL_CAP_OR_WIDE_SPREAD": 2,
+}
 
 
 def _is_single_share_qty(qty: int | Decimal | None) -> bool:
@@ -861,26 +888,31 @@ def _lane_trailing_modify_cadence_secs(
     qty: int | Decimal | None = None,
     fast_sell_armed: bool = False,
     remaining_rpm: int | None = None,
+    active_guards_count: int = 1,
 ) -> float:
     """LIVE order modifications use only the 200-regime floor and order-family slowdown."""
     if lane is None:
         return STOP_REPLACE_MIN_INTERVAL_SECS
     if lane.environment == "LIVE":
         return 2.0 if lane.order_remaining_low else 1.5
+    n_guards = max(1, int(active_guards_count))
     obs_lim, obs_rem = lane._paper_pacing_headers
     if (obs_lim is not None and obs_lim <= 250) or (obs_rem is not None and obs_rem < 40):
-        return 2.0 if obs_rem is not None and obs_rem < 40 else 1.5
+        base_200 = 2.0 if obs_rem is not None and obs_rem < 40 else 1.5
+        return max(base_200, 0.40 * n_guards)
     if remaining_rpm is not None and remaining_rpm < DYNAMIC_RATCHET_MIN_REMAINING_RPM:
-        return STOP_REPLACE_MIN_INTERVAL_SECS
+        return max(STOP_REPLACE_MIN_INTERVAL_SECS, 0.40 * n_guards)
     base_cadence = _parse_bounded_secs(
         lane.profile.get("trailing_modify_cadence_secs", STOP_REPLACE_MIN_INTERVAL_SECS),
         STOP_REPLACE_MIN_INTERVAL_SECS,
     )
     if fast_sell_armed:
-        return _parse_bounded_secs(
+        base_cadence = _parse_bounded_secs(
             lane.profile.get("fast_gain_protect_cadence_secs", 0.35),
             base_cadence,
         )
+    if n_guards > 1:
+        return max(base_cadence, 0.40 * n_guards)
     return base_cadence
 
 
@@ -959,10 +991,15 @@ class PendingEntryRepeg:
     passive_filled: bool = False
     entry_origin: str = ""
     symbol_quality_tier: str | None = None
+    submitted_mono: float = 0.0
+    ttl_secs: float | None = None
+    is_priority_fast_fill: bool = False
 
     def __post_init__(self) -> None:
         if self.lane.environment == "LIVE":
             self.cadence_secs = LIVE_ENTRY_REPEG_SECS
+        if self.submitted_mono <= 0.0 and self.ttl_secs is not None:
+            self.submitted_mono = self.last_repeg_mono or time.monotonic()
 
 
 def reconcile_pending_entry_repeg(
@@ -1031,10 +1068,24 @@ def reconcile_pending_entry_repeg(
         return "TERMINAL"
     if status in {"pending_new", "pending_replace", "pending_cancel"}:
         return "PENDING_REPLACE"
+    now_m = time.monotonic() if now_mono is None else now_mono
+    if (
+        repeg.lane.environment != "LIVE"
+        and repeg.ttl_secs is not None
+        and repeg.submitted_mono > 0.0
+        and (now_m - repeg.submitted_mono) >= repeg.ttl_secs
+    ):
+        filled_qty = runner._finite_decimal(getattr(order, "filled_qty", None)) or Decimal("0")
+        try:
+            repeg.lane.broker_cancel(repeg.broker_order_id)
+        except APIError as exc:
+            if exc.status_code not in (404, 422):
+                raise
+        repeg.completed = True
+        return "TTL_CANCELED_PARTIAL" if filled_qty > Decimal("0") else "TTL_CANCELED_UNFILLED"
     if repeg.repeg_count >= repeg.max_repegs:
         repeg.completed = True
         return "MAX_REPEGS_REACHED"
-    now_m = time.monotonic() if now_mono is None else now_mono
     if now_m - repeg.last_repeg_mono < repeg.cadence_secs:
         return "CADENCE_WAIT"
     now_epoch = time.time() if now_s is None else now_s
@@ -1099,6 +1150,325 @@ def reconcile_pending_entry_repeg(
     if repeg.repeg_count >= repeg.max_repegs:
         repeg.completed = True
     return "REPEGGED"
+
+
+def should_emit_terminal_feed(
+    now_mono: float,
+    last_emit_mono: float,
+    *,
+    min_interval_secs: float = TERMINAL_FEED_EMIT_MIN_INTERVAL_SECS,
+    force: bool = False,
+) -> bool:
+    """Throttle terminal feed manifest writes to ``>= 1.0s`` to avoid fsync storms."""
+    if force:
+        return True
+    if last_emit_mono <= 0.0:
+        return True
+    return (now_mono - last_emit_mono) >= max(0.0, float(min_interval_secs))
+
+
+def _parse_iso_utc_safe(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def resolve_entry_bar_freshness(
+    row: Mapping[str, Any],
+    *,
+    now_utc: datetime,
+    is_live: bool,
+    mtf_sync_buffer: Any | None = None,
+    symbol: str | None = None,
+) -> tuple[bool, str | None]:
+    """Check bar freshness fail-closed: LIVE `< 60s` REST; PAPER WS `< 15s` or scanner `< 90s`."""
+    if is_live:
+        raw_bar = row.get("bar_close_utc")
+        bar_dt = _parse_iso_utc_safe(raw_bar)
+        if bar_dt is None:
+            return False, None
+        age = (now_utc - bar_dt).total_seconds()
+        return (0.0 <= age < LIVE_BAR_FRESHNESS_SECS), str(raw_bar)
+    # PAPER: prefer fresh live WS closed bar (< 15s), then scanner bar (< 90s).
+    ws_raw = row.get("mtf_bar_close_utc")
+    if ws_raw is None and mtf_sync_buffer is not None:
+        eff_sym = str(symbol or row.get("symbol") or "").strip().upper()
+        latest_fn = getattr(mtf_sync_buffer, "latest_closed_bar_close_utc", None)
+        if eff_sym and callable(latest_fn):
+            ws_raw = latest_fn(eff_sym, as_of_utc=now_utc)
+    ws_dt = _parse_iso_utc_safe(ws_raw)
+    if ws_dt is not None:
+        ws_age = (now_utc - ws_dt).total_seconds()
+        if -1.0 <= ws_age < PAPER_WS_BAR_FRESHNESS_SECS:
+            return True, str(ws_raw)
+    raw_bar = row.get("bar_close_utc")
+    bar_dt = _parse_iso_utc_safe(raw_bar)
+    if bar_dt is not None:
+        bar_age = (now_utc - bar_dt).total_seconds()
+        if 0.0 <= bar_age < PAPER_SCANNER_BAR_FRESHNESS_SECS:
+            return True, str(raw_bar)
+    return False, None
+
+
+def is_entry_print_fresh(
+    trade_ts: datetime,
+    *,
+    now_utc: datetime,
+    is_live: bool,
+    mtf_sync_buffer: Any | None = None,
+    symbol: str | None = None,
+) -> bool:
+    """LIVE keeps strict 0..5s print freshness; PAPER tolerates WS-backed ticks <= 15s."""
+    age = (now_utc - trade_ts).total_seconds()
+    if is_live:
+        return 0.0 <= age <= ENTRY_PRINT_MAX_AGE_SECS
+    if -1.0 <= age <= ENTRY_PRINT_MAX_AGE_SECS:
+        return True
+    if ENTRY_PRINT_MAX_AGE_SECS < age <= PAPER_WS_ENTRY_PRINT_MAX_AGE_SECS and (
+        mtf_sync_buffer is not None and symbol
+    ):
+        has_fresh_ws = getattr(mtf_sync_buffer, "has_fresh_ws_activity", None)
+        if callable(has_fresh_ws) and has_fresh_ws(
+            symbol, now_utc=now_utc, max_age_secs=PAPER_WS_ENTRY_PRINT_MAX_AGE_SECS
+        ):
+            return True
+    return False
+
+
+def evaluate_paper_rpm_admission(
+    headroom_rpm: int,
+    *,
+    max_rpm: int = 200,
+    potential_priority_score: float | None = None,
+    is_climax_reverse: bool = False,
+) -> tuple[bool, bool, str | None]:
+    """RPM-tiered PAPER admission preserving 25 RPM ratchet buffer + 20 RPM exit reserve.
+
+    PAPER_NEVER_GATED: under abundant headroom (``>= 50%`` of ``max_rpm`` unused) the
+    ``potential_priority_score`` only orders the queue; the ``< 50.0`` shed applies strictly
+    inside the constrained RPM-pressure band. Returns ``(admit, allow_passive_repeg, hold)``.
+    """
+    if int(max_rpm) < 100:
+        return True, headroom_rpm > 0, None
+    if headroom_rpm < 25:
+        return False, False, "RPM_RATCHET_BUFFER_PRESERVED"
+    if headroom_rpm < 60:
+        if is_climax_reverse or (
+            potential_priority_score is not None and float(potential_priority_score) >= 75.0
+        ):
+            return True, False, None
+        return False, False, "RPM_PRIORITY_SCORE_BELOW_75"
+    if headroom_rpm * 2 >= int(max_rpm):
+        return True, True, None
+    if potential_priority_score is not None and float(potential_priority_score) < 50.0:
+        return False, True, "RPM_PRIORITY_SCORE_BELOW_50"
+    return True, True, None
+
+
+def _row_potential_priority_score(row: Mapping[str, Any]) -> float | None:
+    raw = row.get("potential_priority_score")
+    if raw is None or isinstance(raw, bool):
+        sig = row.get("early_second_signal")
+        raw = getattr(sig, "potential_priority_score", None) if sig is not None else None
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _paper_priority_sort_key(
+    row: Mapping[str, Any], mtf_priority_rank: int
+) -> tuple[int, float, int, float, float, str]:
+    """Blueprint §5.2 deterministic PAPER priority queue tie-break ascending."""
+    pps = _row_potential_priority_score(row)
+    pps_val = round(pps, 4) if pps is not None else -1.0
+    qt = str(row.get("symbol_quality_tier") or "").strip().upper()
+    qt_rank = _QUALITY_TIER_SORT_RANK.get(qt, 3)
+    raw_sp = row.get("spread_bps")
+    try:
+        sp_val = (
+            float(raw_sp)
+            if raw_sp is not None and not isinstance(raw_sp, bool) and math.isfinite(float(raw_sp))
+            else 9999.0
+        )
+    except (TypeError, ValueError):
+        sp_val = 9999.0
+    rvol = float(_row_rvol(row) or 0.0)
+    sym = str(row.get("symbol") or "").strip().upper()
+    return (mtf_priority_rank, -pps_val, qt_rank, sp_val, -rvol, sym)
+
+
+def select_bounded_ws_symbols(
+    pinned_symbols: Iterable[str],
+    candidate_rows: Mapping[str, Mapping[str, Any]] | None = None,
+    extra_symbols: Iterable[str] = (),
+    *,
+    max_symbols: int = WS_BOUNDED_CHANNEL_MAX_SYMBOLS,
+) -> set[str]:
+    """Bound per-channel WS subscriptions to ``<= max_symbols``; pinned guards never evicted."""
+    pinned = {
+        str(s).strip().upper()
+        for s in pinned_symbols
+        if str(s or "").strip() and str(s).strip() != "*"
+    }
+    cap = max(1, int(max_symbols))
+    if len(pinned) >= cap:
+        return pinned
+    rows_map = candidate_rows or {}
+    pool: set[str] = set()
+    for s in rows_map:
+        su = str(s or "").strip().upper()
+        if su and su != "*" and su not in pinned:
+            pool.add(su)
+    for s in extra_symbols:
+        su = str(s or "").strip().upper()
+        if su and su != "*" and su not in pinned:
+            pool.add(su)
+    ranked = sorted(
+        pool,
+        key=lambda s: _paper_priority_sort_key(rows_map.get(s, {"symbol": s}), 0),
+    )
+    remaining = cap - len(pinned)
+    return pinned | set(ranked[:remaining])
+
+
+def should_buffer_stream_bar(
+    bar: Any,
+    *,
+    active_symbols: AbstractSet[str],
+    split_wildcard_active: bool,
+) -> bool:
+    """Gate wildcard ``bars('*')`` buffering on PAPER to the bounded active keep set."""
+    if not split_wildcard_active:
+        return True
+    raw_sym = (
+        bar.get("symbol") or bar.get("S")
+        if isinstance(bar, Mapping)
+        else getattr(bar, "symbol", None)
+    )
+    sym = str(raw_sym or "").strip().upper()
+    return bool(sym and sym in active_symbols)
+
+
+def should_veto_h130_same_session_fire(
+    same_session_fire_number: int,
+    *,
+    origin: str = "",
+    is_climax_reverse: bool = False,
+) -> bool:
+    """Canonical H130 per-symbol same-session <= 2 entry cap (0-based prior fires)."""
+    origin_u = str(origin or "").strip().upper()
+    if is_climax_reverse or "AUTO_REVERSE" in origin_u or "CLIMAX_REVERSE" in origin_u:
+        return False
+    return int(same_session_fire_number) >= PAPER_H130_MAX_SAME_SESSION_FIRES
+
+
+def _resolve_ibkr_routing_ready(
+    ibkr: Any, *, is_live: bool, session: str, now_utc: datetime
+) -> bool:
+    """PAPER-only IBKR routing readiness for a session (LIVE and Alpaca sessions: ``False``).
+
+    EARLY requires an armed native submitter (no gateway-only plan_only trap); OVERNIGHT
+    keeps the gateway-ready contract its submitter auto-attach and plan path rely on.
+    """
+    if is_live or ibkr is None or session not in ("OVERNIGHT", "EARLY"):
+        return False
+    probe = getattr(ibkr, "is_submitter_ready" if session == "EARLY" else "is_gateway_ready", None)
+    return bool(probe(now_utc=now_utc)) if callable(probe) else False
+
+
+def resolve_cached_asset_entry_eligibility(
+    broker: Any,
+    symbol: str,
+    *,
+    side: risk.Side,
+    session: str,
+    cache: MutableMapping[tuple[str, str], tuple[float, Any]],
+    account: str = "",
+    now_mono: float | None = None,
+    ttl_secs: float = ASSET_CACHE_TTL_SECS,
+) -> tuple[bool, Any, bool, str | None]:
+    """15m TTL asset eligibility check with fail-closed tradable/shortable/ETB allowlist."""
+    sym = str(symbol or "").strip().upper()
+    now_m = time.monotonic() if now_mono is None else now_mono
+    cache_key = (str(account or ""), sym)
+    cached = cache.get(cache_key)
+    if cached is not None and (now_m - cached[0]) < max(0.0, float(ttl_secs)):
+        asset = cached[1]
+    else:
+        asset = broker.get_asset(sym)
+        cache[cache_key] = (now_m, asset)
+    attrs = getattr(asset, "attributes", None) or []
+    overnight = "overnight_tradable" in attrs and "overnight_halted" not in attrs
+    if not bool(getattr(asset, "tradable", False)) or (session == "OVERNIGHT" and not overnight):
+        return False, asset, overnight, "ASSET_UNTRADABLE_OR_NOT_OVERNIGHT"
+    if side == "SHORT":
+        if session == "OVERNIGHT":
+            return False, asset, overnight, "SHORT_OVERNIGHT_OR_NOT_ETB"
+        shortable = bool(getattr(asset, "shortable", False))
+        raw_bs = getattr(asset, "borrow_status", None)
+        raw_etb = getattr(asset, "easy_to_borrow", None)
+        if raw_bs is not None:
+            bs_norm = str(getattr(raw_bs, "value", raw_bs) or "").strip().upper()
+            etb_ok = bs_norm in ALLOWED_SHORT_BORROW_STATUSES and (raw_etb is not False)
+        else:
+            etb_ok = bool(raw_etb)
+        if not (shortable and etb_ok):
+            return False, asset, overnight, "SHORT_OVERNIGHT_OR_NOT_ETB"
+    return True, asset, overnight, None
+
+
+def _fee_source_stat_key(path: Path) -> tuple[int, int, int] | None:
+    """Cheap single-``stat`` change key for a fee-buffer source manifest (``None``: absent)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+_SESSION_FEE_BUFFER_CACHE: dict[tuple[Any, ...], Decimal] = {}
+_SESSION_FEE_BUFFER_CACHE_MAX = 512
+
+
+def _session_fee_buffer_pct(manifest_dir: Path | None, session: str) -> Decimal:
+    """Session-aware round-trip fee buffer in Decimal fraction (10/15/20 bps defaults).
+
+    PAPER ``Guard.on_price`` calls this every print, so the resolved value is memoized on the
+    policy + TCA manifests' stat keys: a print costs two ``stat`` calls instead of re-reading
+    (and retry-sleeping on) a missing manifest, and any rewrite of either file re-resolves.
+    """
+    sess_u = str(session or "RTH").strip().upper()
+    default_bps = (
+        Decimal("10")
+        if sess_u == "RTH"
+        else (Decimal("20") if sess_u == "OVERNIGHT" else Decimal("15"))
+    )
+    if manifest_dir is None:
+        return default_bps / Decimal("10000")
+    root = Path(manifest_dir)
+    cache_key = (
+        str(root),
+        sess_u,
+        _fee_source_stat_key(root / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME),
+        _fee_source_stat_key(root / TCA_PARITY_MANIFEST_FILENAME),
+    )
+    cached = _SESSION_FEE_BUFFER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    bps = resolve_session_be_plus_fee_bps(root, sess_u, default_bps=default_bps)
+    resolved = max(default_bps, bps) / Decimal("10000")
+    if len(_SESSION_FEE_BUFFER_CACHE) >= _SESSION_FEE_BUFFER_CACHE_MAX:
+        _SESSION_FEE_BUFFER_CACHE.clear()
+    _SESSION_FEE_BUFFER_CACHE[cache_key] = resolved
+    return resolved
 
 
 # Coverage auditor (R12).
@@ -1854,7 +2224,7 @@ def _configure_execution_file_logging(log_path: Path) -> RotatingFileHandler:
     return handler
 
 
-def _row_rvol(row: dict[str, Any]) -> Any:
+def _row_rvol(row: Mapping[str, Any]) -> Any:
     return row.get("rvol_normalized") if row.get("rvol_normalized") is not None else row.get("rvol")
 
 
@@ -2230,6 +2600,10 @@ class Guard:
     early_second_stage: str | None = None
     mtf_sync_score: Decimal | None = None
     auto_leverage_decision: conviction.MaxAutoLeverageDecision | None = None
+    # Partial-fill timestamp fallback (Alpaca leaves parent.filled_at None until terminal fill).
+    first_fill_utc: datetime | None = None
+    # Active guard count hint for N_g-scaled PAPER stop-ratchet cadence.
+    active_guards_hint: int = 1
 
     def __post_init__(self) -> None:
         if self.strategy_assignment is not None:
@@ -2300,6 +2674,27 @@ class Guard:
                 self.execution_mechanism = str(spec["execution_mechanism"])
             if not self.trailing_schedule:
                 self.trailing_schedule = str(spec["trailing_schedule"])
+        self._note_partial_first_fill()
+
+    def _note_partial_first_fill(self) -> None:
+        """Record first_fill_utc when partially_filled has filled_qty > 0 and no filled_at."""
+        if self.first_fill_utc is not None:
+            return
+        status_txt = _enum_text(getattr(self.parent, "status", ""))
+        if status_txt != "partially_filled":
+            return
+        if getattr(self.parent, "filled_at", None) is not None:
+            return
+        filled_d = _parse_finite_decimal(getattr(self.parent, "filled_qty", None))
+        if filled_d is None or filled_d <= Decimal("0"):
+            return
+        raw_upd = getattr(self.parent, "updated_at", None)
+        if isinstance(raw_upd, datetime) and raw_upd.tzinfo is not None:
+            self.first_fill_utc = raw_upd.astimezone(UTC)
+        elif isinstance(self.last_trade_ts, datetime) and self.last_trade_ts.tzinfo is not None:
+            self.first_fill_utc = self.last_trade_ts.astimezone(UTC)
+        else:
+            self.first_fill_utc = datetime.now(UTC)
 
     def _filled_entry_price(self) -> Decimal | None:
         raw = getattr(self.parent, "filled_avg_price", None)
@@ -5688,6 +6083,7 @@ class Guard:
                     better = max if self.side == "LONG" else min
                     self.stop = better(self.stop, child_px)
         entry_px = self._reference_entry_price()
+        self._note_partial_first_fill()
         if entry_px is not None:
             self.lock_tier = max(
                 int(self.lock_tier),
@@ -5748,11 +6144,19 @@ class Guard:
         """Seconds from the broker fill to the print being judged; None when unknowable.
 
         The print's exchange time is the clock when the guard has one, so a skewed host clock
-        cannot shorten the grace. A missing, naive or future ``filled_at`` gives None.
+        cannot shorten the grace. A missing, naive or future ``filled_at`` gives None, except
+        when ``filled_at`` is None on a partial fill with a valid tz-aware ``first_fill_utc``.
         """
         filled_at = getattr(self.parent, "filled_at", None)
         if not isinstance(filled_at, datetime) or filled_at.tzinfo is None:
-            return None
+            if (
+                filled_at is None
+                and isinstance(self.first_fill_utc, datetime)
+                and self.first_fill_utc.tzinfo is not None
+            ):
+                filled_at = self.first_fill_utc
+            else:
+                return None
         now_ref = self.last_trade_ts or datetime.now(UTC)
         elapsed = Decimal(str((now_ref - filled_at).total_seconds()))
         return elapsed if elapsed >= Decimal("0") else None
@@ -5918,8 +6322,10 @@ class Guard:
         """Tighten a native stop or supervise a collared extended-session exit."""
         if self.lifecycle_closed:
             return  # Broker truth said flat: this lifecycle must not act on a later position.
+        prev_price = self.last_price
         self.last_price = price
         self.last_price_mono = time.monotonic()
+        self._note_partial_first_fill()
         if session == "RTH" and self.child is not None:
             self._note_observed_stop_elections((self.child,), price, session)
         # R17 P1-1: a deferred stop that went missing with fewer shares held is settled by its
@@ -6249,6 +6655,12 @@ class Guard:
         guard_manifest_dir = getattr(self.lane, "manifest_dir", None) or getattr(
             getattr(self.lane, "duckdb_path", None), "parent", None
         )
+        is_paper_lane = getattr(self.lane, "environment", "") == "PAPER"
+        fee_buffer_pct = (
+            _session_fee_buffer_pct(guard_manifest_dir, session)
+            if is_paper_lane
+            else Decimal("0.0010")
+        )
         eff_be_trigger, session_be_floor, fb_policy_active = (
             _resolve_be_activation_excursion_and_floor(
                 guard_manifest_dir,
@@ -6259,6 +6671,23 @@ class Guard:
                 default_be_trigger_pct=trail_spec["adaptive_breakeven_trigger_pct"],
             )
         )
+        fast_sell_gain_protect_pct = eff_be_trigger
+        if is_paper_lane:
+            # PAPER-only (PROSPECTIVE_PAPER_UNFITTED_PRIOR): cap BE/fast-sell activation
+            # while strictly enforcing > session round-trip fee_buffer_pct. An explicit
+            # feedback-policy BE/fast-sell threshold is honored verbatim (no PAPER clamp).
+            min_lossless_trigger = fee_buffer_pct + Decimal("0.0005")
+            if fb_policy_active:
+                eff_be_trigger = max(min_lossless_trigger, eff_be_trigger)
+                fast_sell_gain_protect_pct = eff_be_trigger
+            else:
+                eff_be_trigger = max(
+                    min_lossless_trigger, min(eff_be_trigger, PAPER_BE_TRIGGER_MAX_PCT)
+                )
+                fast_sell_gain_protect_pct = max(
+                    min_lossless_trigger,
+                    min(eff_be_trigger, PAPER_FAST_SELL_GAIN_PROTECT_MAX_PCT),
+                )
         fav_gain_pct = Decimal("0")
         if entry_px is not None:
             base_peak = (
@@ -6269,7 +6698,7 @@ class Guard:
                 (self.peak_favorable_px - entry_px) if long else (entry_px - self.peak_favorable_px)
             )
             fav_gain_pct = fav_gain / entry_px
-            if fav_gain_pct >= eff_be_trigger:
+            if fav_gain_pct >= (fast_sell_gain_protect_pct if is_paper_lane else eff_be_trigger):
                 self.fast_sell_armed = True
             if fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]:
                 self.peak_reverse_armed = True
@@ -6293,7 +6722,25 @@ class Guard:
                 elif fav_gain_pct_now >= Decimal("0.0150"):
                     eff_giveback = min(eff_giveback, Decimal("0.0035"))
             if pullback_pct >= eff_giveback:
-                breached = True
+                if is_paper_lane:
+                    nbbo = self._fresh_nbbo()
+                    nbbo_confirms = nbbo is None or (
+                        nbbo[0] < self.peak_favorable_px
+                        if long
+                        else nbbo[1] > self.peak_favorable_px
+                    )
+                    momentum_turn = prev_price is None or (
+                        price < prev_price if long else price > prev_price
+                    )
+                    net_gain_pct = (
+                        ((price - entry_px) / entry_px if long else (entry_px - price) / entry_px)
+                        if entry_px is not None and entry_px > Decimal("0")
+                        else Decimal("0")
+                    )
+                    if nbbo_confirms and momentum_turn and net_gain_pct > fee_buffer_pct:
+                        breached = True
+                else:
+                    breached = True
         filled = Decimal(self.parent.filled_qty or "0")
         if (
             filled > Decimal("0")
@@ -6450,8 +6897,11 @@ class Guard:
             if not rebound_triggered:
                 if entry_px is None:
                     return
+                # LIVE always holds below an active policy BE trigger; PAPER holds only
+                # because the explicit policy threshold is honored above (no PAPER clamp).
                 if fb_policy_active and eff_lock_tier == 0 and fav_gain_pct < eff_be_trigger:
                     return
+                prev_lock_tier = int(self.lock_tier)
                 prog_stop, tier, _ = engine.compute_progressive_trailing_stop(
                     entry_price=entry_px,
                     side=self.side,
@@ -6483,10 +6933,12 @@ class Guard:
                     profit_lock_high=Decimal(str(lane_prof.get("profit_lock_high", "0.70"))),
                     profit_lock_climax=Decimal(str(lane_prof.get("profit_lock_climax", "0.82"))),
                     be_trigger_pct=eff_be_trigger,
+                    fee_buffer_pct=fee_buffer_pct if is_paper_lane else Decimal("0.0010"),
                 )
                 if behind(dyn_profit_stop, price):
                     desired = better(desired, dyn_profit_stop)
                 self.lock_tier = max(self.lock_tier, int(tier))
+                tier_jumped = self.lock_tier > prev_lock_tier
                 if tier >= 1 or self.fast_sell_armed:
                     self.fast_sell_armed = True
                     nn_mult = (
@@ -6525,16 +6977,33 @@ class Guard:
                 if desired == self.stop and (not native or child_stop_px == desired):
                     return
                 if native:
+                    if (
+                        is_paper_lane
+                        and child_stop_px is not None
+                        and not tier_jumped
+                        and child_stop_px > Decimal("0")
+                    ):
+                        step_bps = (abs(desired - child_stop_px) / child_stop_px) * Decimal("10000")
+                        if step_bps < PAPER_STOP_RATCHET_MIN_STEP_BPS:
+                            # Keep in-memory protection tight while sparing broker modify RPM.
+                            if desired != self.stop:
+                                self.stop = desired
+                            return
                     if time.monotonic() - self.last_stop_replace_mono < (
                         _lane_trailing_modify_cadence_secs(
                             self.lane,
                             qty=self._closed_qty(),
                             fast_sell_armed=self.fast_sell_armed,
                             remaining_rpm=_lane_remaining_total_rpm(self.lane),
+                            active_guards_count=self.active_guards_hint,
                         )
                     ):
                         return  # Per-lane stop-replace cadence; the next print retries.
-                    if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
+                    # PAPER stop ratchets consume from the entry/modify pool (is_exit=False),
+                    # preserving the 20 RPM exit reserve strictly for real protective exits.
+                    if not self.lane.rate_budget.try_consume(
+                        time.time(), is_exit=not is_paper_lane
+                    ):
                         return
                     self.last_stop_replace_mono = time.monotonic()
                     replacement = ReplaceOrderRequest(stop_price=float(desired))
@@ -7772,6 +8241,27 @@ def drive_guard_price(
     return True
 
 
+def _measure_broker_clock_skew_and_open(broker: Any) -> tuple[Decimal | None, bool | None]:
+    """Read broker clock once, returning ``(skew_secs_or_None, is_open_or_None)``."""
+    get_clock = getattr(broker, "get_clock", None)
+    if not callable(get_clock):
+        return None, None
+    sent = time.time()
+    try:
+        clock = get_clock()
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("Broker clock unreadable: %s", exc)
+        return None, None
+    received = time.time()
+    raw_open = getattr(clock, "is_open", None)
+    is_open = bool(raw_open) if isinstance(raw_open, bool) else None
+    stamp = _as_utc(getattr(clock, "timestamp", None))
+    if stamp is None or received - sent > 2 * float(CLOCK_SKEW_MAX_SECS):
+        return None, is_open
+    host_mid = (Decimal(str(sent)) + Decimal(str(received))) / 2
+    return (Decimal(str(stamp.timestamp())) - host_mid).quantize(Decimal("0.001")), is_open
+
+
 def _measure_broker_clock_skew(broker: Any) -> Decimal | None:
     """Broker clock minus host clock, in seconds; ``None`` when it cannot be measured.
 
@@ -7779,21 +8269,11 @@ def _measure_broker_clock_skew(broker: Any) -> Decimal | None:
     skew limit cannot decide a one-second question and is discarded, as is a clock that
     states no timestamp.
     """
-    get_clock = getattr(broker, "get_clock", None)
-    if not callable(get_clock):
-        return None
-    sent = time.time()
-    try:
-        clock = get_clock()
-    except Exception as exc:  # noqa: BLE001
-        LOG.warning("Broker clock unreadable: %s", exc)
-        return None
-    received = time.time()
-    stamp = _as_utc(getattr(clock, "timestamp", None))
-    if stamp is None or received - sent > 2 * float(CLOCK_SKEW_MAX_SECS):
-        return None
-    host_mid = (Decimal(str(sent)) + Decimal(str(received))) / 2
-    return (Decimal(str(stamp.timestamp())) - host_mid).quantize(Decimal("0.001"))
+    skew, _ = _measure_broker_clock_skew_and_open(broker)
+    return skew
+
+
+_DEFAULT_MEASURE_BROKER_CLOCK_SKEW = _measure_broker_clock_skew
 
 
 def _exit_collar_mult(attempt: int, refusals: int) -> int:
@@ -9282,12 +9762,16 @@ def _ensure_guard_stop_coverage(
             return []
         return [tag + "UNCOVERED_NO_QTY_AVAILABLE"]
     if not replace_due:
-        # R14: one stop replace per guard and second, a resize included. The next reconcile
-        # sends it; until then the coverage audit shows what this stop does not cover.
-        lane.counters["stop_replace_deferred_total"] = (
-            lane.counters.get("stop_replace_deferred_total", 0) + 1
-        )
-        return [tag + "REPLACE_THROTTLED"]
+        # On PAPER, exempt partial-fill quantity growth resizes from price-ratchet throttle so
+        # newly filled shares receive immediate protective stop cover via the exit reserve.
+        qty_growth_resize = lane.environment == "PAPER" and new_qty > current_qty
+        if not qty_growth_resize:
+            # R14: one stop replace per guard and second, a resize included. The next reconcile
+            # sends it; until then the coverage audit shows what this stop does not cover.
+            lane.counters["stop_replace_deferred_total"] = (
+                lane.counters.get("stop_replace_deferred_total", 0) + 1
+            )
+            return [tag + "REPLACE_THROTTLED"]
     replace_price = guard.stop if behind else stop_px
     if guard.native_stop_waiting_for_price or (
         current_price is not None
@@ -14788,11 +15272,19 @@ def admit_pending_reverse_on_tick(
     rev_conf_notional_pct: Decimal | None = None
     rev_quality_tier: str | None = None
     rev_max_qty: int | None = MICRO_LIVE_MAX_QTY if is_micro_live_rev else None
-    rev_fb_gate = evaluate_symbol_feedback_gate(manifest_dir, eff_sym, lane_account=lane.account)
+    rev_fb_env: Literal["PAPER", "LIVE"] = "LIVE" if is_live_farm else "PAPER"
+    rev_fb_gate = evaluate_symbol_feedback_gate(
+        manifest_dir, eff_sym, lane_account=lane.account, environment=rev_fb_env
+    )
     if rev_fb_gate.get("allowed") is not True:
         lane.counters["disarmed_false_alarms"] = lane.counters.get("disarmed_false_alarms", 0) + 1
         return False, "COMPOUNDING_BLEED_QUARANTINE"
-    if not is_live_farm and plan is not None and rev_fb_gate.get("policy_present"):
+    if (
+        not is_live_farm
+        and plan is not None
+        and rev_fb_gate.get("policy_present")
+        and rev_fb_gate.get("observational_only") is not True
+    ):
         rev_fb_mult = Decimal(str(rev_fb_gate.get("notional_multiplier", "1")))
         if not rev_fb_gate.get("auto_leverage_allowed", True):
             plan = plan.model_copy(update={"auto_leverage": None, "opportunity_leverage": None})
@@ -15131,11 +15623,179 @@ class LiveMTFSyncBuffer:
         self._symbol_feed: dict[str, str] = {}
         self._revising_slots: dict[tuple[str, str], dict[str, Any]] = {}
         self._revising_buckets: dict[tuple[str, str, int], dict[str, Any]] = {}
+        self._last_trade_px: dict[str, float] = {}
+        self._last_trade_side: dict[str, int] = {}
+        self._halted_symbols: dict[str, dict[str, Any]] = {}
 
     def _trim_buckets(self, buckets: dict[int, dict[str, Any]]) -> None:
         while len(buckets) > self._max_bars:
             oldest = min(buckets)
             buckets.pop(oldest, None)
+
+    def evict_unsubscribed(self, active_symbols: Iterable[str]) -> int:
+        """Evict unsubscribed symbols from all buffer maps to bound manifest & heap RAM."""
+        raw_keep = {str(s).strip().upper() for s in active_symbols if str(s or "").strip()}
+        if raw_keep == {"*"}:
+            return 0
+        keep = {s for s in raw_keep if s != "*"}
+        now_ns = time.time_ns()
+        evicted: set[str] = set()
+        with self._lock:
+            for k in [k for k in self._bars if k[0] not in keep]:
+                self._bars.pop(k, None)
+                evicted.add(k[0])
+            for k in [k for k in self._provider_bars if k[0] not in keep]:
+                self._provider_bars.pop(k, None)
+                evicted.add(k[0])
+            for map_ref in (
+                self._quotes,
+                self._last_trade_utc,
+                self._last_quote_utc,
+                self._last_bar_utc,
+                self._symbol_feed,
+                self._last_trade_px,
+                self._last_trade_side,
+            ):
+                for s in [s for s in map_ref if s not in keep]:
+                    map_ref.pop(s, None)
+                    evicted.add(s)
+            for k in [k for k in self._revising_slots if k[0] not in keep]:
+                self._revising_slots.pop(k, None)
+                evicted.add(k[0])
+            for bk in [bk for bk in self._revising_buckets if bk[0] not in keep]:
+                self._revising_buckets.pop(bk, None)
+                evicted.add(bk[0])
+            for s, st in list(self._halted_symbols.items()):
+                if s not in keep and not st.get("halted"):
+                    cd_until = st.get("cooldown_until_ns")
+                    if cd_until is None or now_ns >= int(cd_until):
+                        self._halted_symbols.pop(s, None)
+        return len(evicted)
+
+    def on_trading_status(self, status: Any, *, feed: DataFeed | None = None) -> None:
+        """Track SIP/CTA/UTP TradingStatus halts and 60s post-resume cooldowns."""
+        raw_sym = (
+            status.get("symbol") or status.get("S")
+            if isinstance(status, Mapping)
+            else getattr(status, "symbol", None)
+        )
+        sym = str(raw_sym or "").strip().upper()
+        if not sym:
+            return
+        raw_code = (
+            status.get("status_code") or status.get("sc")
+            if isinstance(status, Mapping)
+            else (getattr(status, "status_code", None) or getattr(status, "sc", None))
+        )
+        code = str(getattr(raw_code, "value", raw_code) or "").strip().upper()
+        if not code:
+            return
+        raw_ts = (
+            status.get("timestamp") or status.get("t")
+            if isinstance(status, Mapping)
+            else (getattr(status, "timestamp", None) or getattr(status, "t", None))
+        )
+        ts_ns = _coerce_ws_ts_ns(raw_ts) or time.time_ns()
+        ev_iso = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC).isoformat()
+        with self._lock:
+            if code in {"H", "P", "Q", "M", "D"}:
+                self._halted_symbols[sym] = {
+                    "symbol": sym,
+                    "halted": True,
+                    "status_code": code,
+                    "updated_at_utc": ev_iso,
+                    "resumed_at_ns": None,
+                    "cooldown_until_ns": None,
+                }
+            elif code == "T":
+                prev = self._halted_symbols.get(sym)
+                if prev is not None and prev.get("halted"):
+                    cd_ns = ts_ns + int(TRADING_STATUS_RESUME_COOLDOWN_SECS * 1_000_000_000)
+                    self._halted_symbols[sym] = {
+                        "symbol": sym,
+                        "halted": False,
+                        "status_code": code,
+                        "updated_at_utc": ev_iso,
+                        "resumed_at_ns": ts_ns,
+                        "cooldown_until_ns": cd_ns,
+                    }
+            if feed is not None:
+                ev_dt = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC)
+                prev_dt = self._last_feed_event.get(feed)
+                self._last_feed_event[feed] = ev_dt if prev_dt is None else max(prev_dt, ev_dt)
+
+    def is_symbol_halted_or_cooling(
+        self, symbol: str, *, now_ns: int | None = None
+    ) -> tuple[bool, str | None]:
+        """Return ``(blocked, reason)`` when symbol is halted or inside 60s resume cooldown."""
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return False, None
+        eff_now = time.time_ns() if now_ns is None else int(now_ns)
+        with self._lock:
+            st = self._halted_symbols.get(sym)
+            if st is None:
+                return False, None
+            if st.get("halted"):
+                return True, "TRADING_STATUS_HALTED"
+            cd_until = st.get("cooldown_until_ns")
+            if cd_until is not None and eff_now < int(cd_until):
+                return True, "TRADING_STATUS_RESUME_COOLDOWN"
+            self._halted_symbols.pop(sym, None)
+            return False, None
+
+    def latest_closed_bar_close_utc(
+        self, symbol: str, *, as_of_utc: datetime | None = None
+    ) -> str | None:
+        """Newest closed WS bar close UTC ISO string for ``symbol`` (strictly ``<= as_of_utc``)."""
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return None
+        cutoff_ns = (
+            int(as_of_utc.astimezone(UTC).timestamp() * 1_000_000_000)
+            if as_of_utc is not None
+            else time.time_ns()
+        )
+        best_close_ns: int | None = None
+        with self._lock:
+            for iv in ("1s", "5s", "15s", "30s", "1m"):
+                iv_ns = MTF_SYNC_INTERVAL_NS[iv]
+                for store in (self._provider_bars, self._bars):
+                    buckets = store.get((sym, iv))
+                    if not buckets:
+                        continue
+                    for b_ns in buckets:
+                        close_ns = int(b_ns) + iv_ns
+                        if close_ns <= cutoff_ns and (
+                            best_close_ns is None or close_ns > best_close_ns
+                        ):
+                            best_close_ns = close_ns
+        if best_close_ns is None:
+            return None
+        return datetime.fromtimestamp(best_close_ns / 1_000_000_000, tz=UTC).isoformat()
+
+    def has_fresh_ws_activity(
+        self,
+        symbol: str,
+        *,
+        now_utc: datetime,
+        max_age_secs: float = PAPER_WS_ENTRY_PRINT_MAX_AGE_SECS,
+    ) -> bool:
+        """True when ``symbol`` has a live WS quote, bar, or trade within ``max_age_secs``."""
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return False
+        with self._lock:
+            stamps = (
+                self._last_quote_utc.get(sym),
+                self._last_bar_utc.get(sym),
+                self._last_trade_utc.get(sym),
+            )
+        for raw in stamps:
+            dt = _parse_iso_utc_safe(raw)
+            if dt is not None and -1.0 <= (now_utc - dt).total_seconds() <= max_age_secs:
+                return True
+        return False
 
     def on_trade(self, trade: Any, *, feed: DataFeed | None = None) -> None:
         raw_sym = (
@@ -15180,9 +15840,64 @@ class LiveMTFSyncBuffer:
             return
         sess = engine.classify_us_equity_session_et(ts_ns)
         ev_dt = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC)
+        raw_exch = (
+            trade.get("exchange") or trade.get("x")
+            if isinstance(trade, Mapping)
+            else (getattr(trade, "exchange", None) or getattr(trade, "x", None))
+        )
+        exch_u = str(getattr(raw_exch, "value", raw_exch) or "").strip().upper()
+        raw_conds = (
+            trade.get("conditions") or trade.get("c")
+            if isinstance(trade, Mapping)
+            else (getattr(trade, "conditions", None) or getattr(trade, "c", None))
+        )
+        conds_set: set[str] = set()
+        if isinstance(raw_conds, str):
+            conds_set = {c.strip().upper() for c in raw_conds.split(",") if c.strip()}
+        elif isinstance(raw_conds, Iterable):
+            conds_set = {str(c).strip().upper() for c in raw_conds if str(c or "").strip()}
+        is_trf = exch_u == "D"
+        is_iso = "F" in conds_set
 
         feed_val = feed.value.lower() if feed is not None else None
         with self._lock:
+            # Causal Lee-Ready midpoint + tick-rule buy/sell classification (no future NBBO).
+            q_rec = self._quotes.get(sym)
+            side_sign = 0
+            vol_source = "TICK_RULE"
+            if q_rec is not None:
+                q_ts_ns = int(q_rec.get("timestamp_ns", 0))
+                q_age_ns = ts_ns - q_ts_ns
+                q_bid = float(q_rec.get("bid_price", 0.0))
+                q_ask = float(q_rec.get("ask_price", 0.0))
+                if 0 <= q_age_ns <= 5_000_000_000 and q_bid > 0.0 and q_ask >= q_bid:
+                    q_mid = 0.5 * (q_bid + q_ask)
+                    if px >= q_ask or px > q_mid:
+                        side_sign = 1
+                        vol_source = "LEE_READY_QUOTE"
+                    elif px <= q_bid or px < q_mid:
+                        side_sign = -1
+                        vol_source = "LEE_READY_QUOTE"
+            if side_sign == 0:
+                prev_px = self._last_trade_px.get(sym)
+                if prev_px is not None:
+                    if px > prev_px:
+                        side_sign = 1
+                    elif px < prev_px:
+                        side_sign = -1
+                    else:
+                        side_sign = self._last_trade_side.get(sym, 1)
+                else:
+                    side_sign = 1
+                vol_source = "TICK_RULE"
+            self._last_trade_px[sym] = px
+            self._last_trade_side[sym] = side_sign
+            buy_sz = sz if side_sign > 0 else 0.0
+            sell_sz = sz if side_sign < 0 else 0.0
+            trf_sz = sz if is_trf else 0.0
+            iso_sz = sz if is_iso else 0.0
+            lr_inc = 1 if vol_source == "LEE_READY_QUOTE" else 0
+            tr_inc = 1 if vol_source == "TICK_RULE" else 0
             for iv in MTF_SYNC_INTERVALS:
                 iv_ns = MTF_SYNC_INTERVAL_NS[iv]
                 bucket_ns = (ts_ns // iv_ns) * iv_ns
@@ -15198,6 +15913,12 @@ class LiveMTFSyncBuffer:
                         "low": px,
                         "close": px,
                         "volume": sz,
+                        "buy_volume": buy_sz,
+                        "sell_volume": sell_sz,
+                        "trf_volume": trf_sz,
+                        "iso_volume": iso_sz,
+                        "lee_ready_quote_trades": lr_inc,
+                        "tick_rule_trades": tr_inc,
                         "_pv": px * sz,
                         "trade_count": 1,
                         "session": sess,
@@ -15212,6 +15933,14 @@ class LiveMTFSyncBuffer:
                     rec["low"] = min(rec["low"], px)
                     rec["close"] = px
                     rec["volume"] += sz
+                    rec["buy_volume"] = float(rec.get("buy_volume", 0.0)) + buy_sz
+                    rec["sell_volume"] = float(rec.get("sell_volume", 0.0)) + sell_sz
+                    rec["trf_volume"] = float(rec.get("trf_volume", 0.0)) + trf_sz
+                    rec["iso_volume"] = float(rec.get("iso_volume", 0.0)) + iso_sz
+                    rec["lee_ready_quote_trades"] = (
+                        int(rec.get("lee_ready_quote_trades", 0)) + lr_inc
+                    )
+                    rec["tick_rule_trades"] = int(rec.get("tick_rule_trades", 0)) + tr_inc
                     rec["_pv"] += px * sz
                     rec["trade_count"] += 1
                     rec["finality_source"] = "trade_synthesized_unattested"
@@ -15336,6 +16065,16 @@ class LiveMTFSyncBuffer:
                 self._revising_buckets[bkey] = rev_entry
             else:
                 self._revising_buckets.pop(bkey, None)
+            # Evict stale or trimmed revising buckets so Mode 2/3 bars never stall indefinitely.
+            max_rev_age_ns = max(3 * iv_ns, 180_000_000_000)
+            for rk in [
+                rk
+                for rk in self._revising_buckets
+                if rk[0] == sym
+                and rk[1] == interval
+                and (rk[2] not in buckets or (bucket_ns - rk[2]) > max_rev_age_ns)
+            ]:
+                self._revising_buckets.pop(rk, None)
             active_for_slot = [
                 v
                 for (s, iv_k, _), v in self._revising_buckets.items()
@@ -15425,6 +16164,7 @@ class LiveMTFSyncBuffer:
         intervals: Sequence[str] = MTF_SYNC_INTERVALS,
         enforce_prewall: bool = False,
         pit_split_adjusted: bool = False,
+        include_orderflow: bool = False,
     ) -> pl.DataFrame:
         sym_filter = (
             {str(s).strip().upper() for s in symbols if str(s or "").strip()}
@@ -15432,8 +16172,17 @@ class LiveMTFSyncBuffer:
             else None
         )
         iv_filter = [str(iv) for iv in intervals if str(iv) in MTF_SYNC_INTERVAL_NS]
+        schema: dict[str, pl.DataType] = dict(MTF_SYNC_SCHEMA)
+        if include_orderflow:
+            schema |= {
+                "buy_volume": pl.Float64(),
+                "sell_volume": pl.Float64(),
+                "trf_volume": pl.Float64(),
+                "iso_volume": pl.Float64(),
+                "buy_vol_source": pl.Utf8(),
+            }
         if not iv_filter:
-            return pl.DataFrame(schema=MTF_SYNC_SCHEMA)
+            return pl.DataFrame(schema=schema)
         rows: list[dict[str, Any]] = []
         with self._lock:
             all_keys = set(self._bars) | set(self._provider_bars)
@@ -15443,7 +16192,8 @@ class LiveMTFSyncBuffer:
                 if iv not in iv_filter:
                     continue
                 iv_ns = MTF_SYNC_INTERVAL_NS[iv]
-                merged_buckets: dict[int, dict[str, Any]] = dict(self._bars.get((sym, iv), {}))
+                trade_buckets = self._bars.get((sym, iv), {})
+                merged_buckets: dict[int, dict[str, Any]] = dict(trade_buckets)
                 merged_buckets.update(self._provider_bars.get((sym, iv), {}))
                 for bucket_ns in sorted(merged_buckets):
                     rec = merged_buckets[bucket_ns]
@@ -15456,28 +16206,44 @@ class LiveMTFSyncBuffer:
                         t_close_ns = min(raw_close_ns, discovery.DISCOVERY_WALL_UTC_NS)
                     else:
                         t_close_ns = raw_close_ns
-                    rows.append(
-                        {
-                            "symbol": sym,
-                            "timestamp_ns": int(bucket_ns),
-                            "t_close_ns": t_close_ns,
-                            "interval": iv,
-                            "open": float(rec["open"]),
-                            "high": float(rec["high"]),
-                            "low": float(rec["low"]),
-                            "close": float(rec["close"]),
-                            "volume": int(round(vol_f)),
-                            "vwap": vwap,
-                            "trade_count": int(rec["trade_count"]),
-                            "session": str(rec["session"]),
-                            "pit_split_adjusted": bool(pit_split_adjusted),
+                    row_out: dict[str, Any] = {
+                        "symbol": sym,
+                        "timestamp_ns": int(bucket_ns),
+                        "t_close_ns": t_close_ns,
+                        "interval": iv,
+                        "open": float(rec["open"]),
+                        "high": float(rec["high"]),
+                        "low": float(rec["low"]),
+                        "close": float(rec["close"]),
+                        "volume": int(round(vol_f)),
+                        "vwap": vwap,
+                        "trade_count": int(rec["trade_count"]),
+                        "session": str(rec["session"]),
+                        "pit_split_adjusted": bool(pit_split_adjusted),
+                    }
+                    if include_orderflow:
+                        tb = trade_buckets.get(bucket_ns, rec)
+                        bv = float(tb.get("buy_volume", 0.0))
+                        sv = float(tb.get("sell_volume", 0.0))
+                        lr_n = int(tb.get("lee_ready_quote_trades", 0))
+                        tr_n = int(tb.get("tick_rule_trades", 0))
+                        if lr_n > 0:
+                            b_src = "LEE_READY_QUOTE"
+                        elif tr_n > 0:
+                            b_src = "TICK_RULE"
+                        else:
+                            b_src = "BAR_PROXY"
+                        row_out |= {
+                            "buy_volume": bv,
+                            "sell_volume": sv,
+                            "trf_volume": float(tb.get("trf_volume", 0.0)),
+                            "iso_volume": float(tb.get("iso_volume", 0.0)),
+                            "buy_vol_source": b_src,
                         }
-                    )
+                    rows.append(row_out)
         if not rows:
-            return pl.DataFrame(schema=MTF_SYNC_SCHEMA)
-        return pl.DataFrame(rows, schema=MTF_SYNC_SCHEMA).sort(
-            ["symbol", "interval", "timestamp_ns"]
-        )
+            return pl.DataFrame(schema=schema)
+        return pl.DataFrame(rows, schema=schema).sort(["symbol", "interval", "timestamp_ns"])
 
     def snapshot_summary(self) -> dict[str, Any]:
         with self._lock:
@@ -15529,6 +16295,7 @@ _UNSUBSCRIBE_STREAM_CHANNELS: tuple[tuple[str, str], ...] = (
     ("unsubscribe_bars", "bars"),
     ("unsubscribe_updated_bars", "updatedBars"),
     ("unsubscribe_quotes", "quotes"),
+    ("unsubscribe_trading_statuses", "statuses"),
 )
 
 
@@ -15540,6 +16307,7 @@ def _enabled_subscribe_channels(
     bar_callbacks: Mapping[DataFeed, Any] | None,
     updated_bar_callbacks: Mapping[DataFeed, Any] | None,
     quote_callbacks: Mapping[DataFeed, Any] | None,
+    status_callbacks: Mapping[DataFeed, Any] | None = None,
 ) -> list[tuple[str, str, Any, Any]]:
     calls: list[tuple[str, str, Any, Any]] = [
         ("subscribe_trades", "trades", stream.subscribe_trades, trade_callbacks[feed])
@@ -15548,6 +16316,7 @@ def _enabled_subscribe_channels(
         ("subscribe_bars", "bars", bar_callbacks),
         ("subscribe_updated_bars", "updatedBars", updated_bar_callbacks),
         ("subscribe_quotes", "quotes", quote_callbacks),
+        ("subscribe_trading_statuses", "statuses", status_callbacks),
     ):
         if cb_map:
             method = getattr(stream, method_name, None)
@@ -15591,6 +16360,7 @@ def _stream_feed_sync_deltas(
     bar_callbacks: Mapping[DataFeed, Any] | None = None,
     updated_bar_callbacks: Mapping[DataFeed, Any] | None = None,
     quote_callbacks: Mapping[DataFeed, Any] | None = None,
+    status_callbacks: Mapping[DataFeed, Any] | None = None,
     wildcard: bool = False,
 ) -> dict[DataFeed, tuple[set[str], set[str]]]:
     """Compute per-feed ``(to_add, to_remove)`` symbol deltas against confirmed stream state."""
@@ -15604,6 +16374,7 @@ def _stream_feed_sync_deltas(
             bar_callbacks=bar_callbacks,
             updated_bar_callbacks=updated_bar_callbacks,
             quote_callbacks=quote_callbacks,
+            status_callbacks=status_callbacks,
         )
         sub_handlers = _stream_channel_handlers(stream, (ch for _, ch, _, _ in enabled_sub))
         avail_unsub = _available_unsubscribe_channels(stream)
@@ -15685,6 +16456,7 @@ def _subscribe_stream_batch(
     bar_callbacks: Mapping[DataFeed, Any] | None,
     updated_bar_callbacks: Mapping[DataFeed, Any] | None,
     quote_callbacks: Mapping[DataFeed, Any] | None,
+    status_callbacks: Mapping[DataFeed, Any] | None = None,
     sync_errors: list[dict[str, Any]] | None,
 ) -> bool:
     """Subscribe one feed to ``batch`` across enabled channels; return False on WS failure."""
@@ -15695,6 +16467,7 @@ def _subscribe_stream_batch(
         bar_callbacks=bar_callbacks,
         updated_bar_callbacks=updated_bar_callbacks,
         quote_callbacks=quote_callbacks,
+        status_callbacks=status_callbacks,
     )
     raw_handlers = getattr(stream, "_handlers", None)
     handlers_map = raw_handlers if isinstance(raw_handlers, Mapping) else None
@@ -15768,12 +16541,18 @@ def sync_market_data_streams(
     bar_callbacks: Mapping[DataFeed, Any] | None = None,
     updated_bar_callbacks: Mapping[DataFeed, Any] | None = None,
     quote_callbacks: Mapping[DataFeed, Any] | None = None,
+    status_callbacks: Mapping[DataFeed, Any] | None = None,
     wildcard: bool = False,
+    per_channel_split: bool = False,
     chunk_size: int = 1000,
     sync_errors: list[dict[str, Any]] | None = None,
     feed_watching: MutableMapping[DataFeed, set[str]] | None = None,
 ) -> tuple[set[str], set[str]]:
     """Synchronize off-loop batched/wildcard `StockDataStream` subscriptions safely.
+
+    When ``per_channel_split=True`` and ``wildcard=True`` (PAPER Mode 3 split), ``bars`` and
+    ``trading_statuses`` subscribe to ``"*"`` (never LULDs) while ``trades``, ``quotes``, and
+    ``updated_bars`` stay strictly bounded to ``desired`` (``<= 120``).
 
     Failed stream-sync websocket sends roll back unconfirmed ``_handlers`` writes and leave
     per-feed/per-channel deltas pending so the caller's next tick retries them; when
@@ -15781,18 +16560,60 @@ def sync_market_data_streams(
     ``_handlers`` locally and ``_drive_run`` replays them on reconnect.
     """
     watching_before = set(watching)
-    wildcard_mode = wildcard or "*" in desired
+    split_wildcard = bool(per_channel_split and (wildcard or "*" in desired))
+    if split_wildcard:
+        for feed, stream in streams.items():
+            for method_name, channel, cb_map in (
+                ("subscribe_bars", "bars", bar_callbacks),
+                ("subscribe_trading_statuses", "statuses", status_callbacks),
+            ):
+                if not cb_map:
+                    continue
+                method = getattr(stream, method_name, None)
+                if not callable(method):
+                    continue
+                raw_handlers = getattr(stream, "_handlers", None)
+                ch_map = (
+                    raw_handlers.get(channel)
+                    if isinstance(raw_handlers, Mapping)
+                    and isinstance(raw_handlers.get(channel), MutableMapping)
+                    else None
+                )
+                if ch_map is not None and "*" in ch_map:
+                    continue
+                try:
+                    method(cb_map[feed], "*")
+                except STREAM_SYNC_RETRYABLE_EXCEPTIONS as exc:
+                    if ch_map is not None:
+                        ch_map.pop("*", None)
+                    _record_stream_sync_error(
+                        sync_errors,
+                        feed=feed,
+                        operation=method_name,
+                        symbol_count=1,
+                        exc=exc,
+                    )
+        eff_desired = {s for s in desired if s != "*"}
+        eff_bar_cbs = None
+        eff_status_cbs = None
+        wildcard_mode = False
+    else:
+        eff_desired = desired
+        eff_bar_cbs = bar_callbacks
+        eff_status_cbs = status_callbacks
+        wildcard_mode = wildcard or "*" in desired
     step = max(1, int(chunk_size))
     deltas = _stream_feed_sync_deltas(
         streams,
-        desired=desired,
+        desired=eff_desired,
         watching=watching_before,
         feed_watching=feed_watching,
         trade_callbacks=trade_callbacks,
-        bar_callbacks=bar_callbacks,
+        bar_callbacks=eff_bar_cbs,
         updated_bar_callbacks=updated_bar_callbacks,
         quote_callbacks=quote_callbacks,
-        wildcard=wildcard,
+        status_callbacks=eff_status_cbs,
+        wildcard=wildcard_mode,
     )
     local_feed_state: dict[DataFeed, set[str]] = {
         feed: (
@@ -15816,9 +16637,10 @@ def sync_market_data_streams(
                     stream,
                     batch,
                     trade_callbacks=trade_callbacks,
-                    bar_callbacks=bar_callbacks,
+                    bar_callbacks=eff_bar_cbs,
                     updated_bar_callbacks=updated_bar_callbacks,
                     quote_callbacks=quote_callbacks,
+                    status_callbacks=eff_status_cbs,
                     sync_errors=sync_errors,
                 ):
                     feed_state.update(batch)
@@ -15841,14 +16663,15 @@ def sync_market_data_streams(
 
     post_deltas = _stream_feed_sync_deltas(
         streams,
-        desired=desired,
+        desired=eff_desired,
         watching=watching_before,
         feed_watching=local_feed_state,
         trade_callbacks=trade_callbacks,
-        bar_callbacks=bar_callbacks,
+        bar_callbacks=eff_bar_cbs,
         updated_bar_callbacks=updated_bar_callbacks,
         quote_callbacks=quote_callbacks,
-        wildcard=wildcard,
+        status_callbacks=eff_status_cbs,
+        wildcard=wildcard_mode,
     )
     if wildcard_mode:
         if "*" not in watching_before and all("*" not in add for add, _ in post_deltas.values()):
@@ -15862,8 +16685,8 @@ def sync_market_data_streams(
         pending_add_any.update(add_set)
         pending_remove_any.update(rem_set)
 
-    applied_added = (desired - watching_before) - pending_add_any
-    applied_removed = (watching_before - desired) - pending_remove_any
+    applied_added = (eff_desired - watching_before) - pending_add_any
+    applied_removed = (watching_before - eff_desired) - pending_remove_any
     watching.update(applied_added)
     watching.difference_update(applied_removed)
     return applied_added, applied_removed
@@ -15891,6 +16714,7 @@ def evaluate_live_mtf_early_second_signals(
     archetype_by_symbol: Mapping[str, str] | None = None,
     prefer_etf_proxy: bool = True,
     now_s: float = 0.0,
+    sec_advisory_only: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Bridge M1 LiveMTFSyncBuffer -> M2 early-second breaking points -> M3 AutoLeverageDecision."""
     mtf_df = mtf_sync_buffer.get_mtf_frame(symbols=symbols, enforce_prewall=enforce_prewall)
@@ -15933,7 +16757,9 @@ def evaluate_live_mtf_early_second_signals(
     out: dict[str, dict[str, Any]] = {}
     for sym, sig in sorted(latest_by_sym.items()):
         pb_input = conviction.early_second_signal_to_playback_input(sig)
-        opp = conviction.evaluate_symbol_opportunity_confidence(pb_input)
+        opp = conviction.evaluate_symbol_opportunity_confidence(
+            pb_input, sec_advisory_only=sec_advisory_only
+        )
         ref_raw = ref_price_by_symbol.get(sym) if ref_price_by_symbol else None
         if ref_raw is None:
             q_rec = mtf_sync_buffer.latest_quote(sym)
@@ -15988,6 +16814,7 @@ def evaluate_live_mtf_early_second_signals(
             rate_budget=rate_budget,
             now_s=now_s,
             prefer_etf_proxy=prefer_etf_proxy,
+            sec_advisory_only=sec_advisory_only,
         )
         mtf_sync_score = (
             (Decimal(sig.mtf_alignment_count) / Decimal("5")) * Decimal("100")
@@ -16154,6 +16981,8 @@ def run_execution(
     entry_holds: dict[str, str] = {}
     entry_capital_steps: dict[str, dict[str, Any]] = {}
     asset_policy_cache: dict[Any, conviction.AssetMarginPolicy] = {}
+    asset_meta_cache: dict[tuple[str, str], tuple[float, Any]] = {}
+    latest_ws_rows: dict[str, dict[str, Any]] = {}
     hold_reason_detail: dict[str, dict[str, Any]] = {}
     next_mover_rotation_queue: list[dict[str, Any]] = []
     disarmed_false_alarms_total = 0
@@ -16233,6 +17062,8 @@ def run_execution(
         "checked_at_utc": None,
         "entries_blocked": False,
         "unreadable_checks": 0,
+        "is_open": None,
+        "checked_mono": 0.0,
     }
     clock_offset_ns = 0
     last_clock_check = 0.0
@@ -16274,7 +17105,16 @@ def run_execution(
         lane = next(iter(farm.lanes.values()), None)
         if lane is None or not _consume_read_slot(lane, time.time()):
             return
-        skew = _measure_broker_clock_skew(lane.trading_client)
+        if _measure_broker_clock_skew is _DEFAULT_MEASURE_BROKER_CLOCK_SKEW:
+            skew, is_open = _measure_broker_clock_skew_and_open(lane.trading_client)
+        else:
+            # A substituted skew probe (tests, alternate brokers) is honoured verbatim; it
+            # states no market-open flag, so the cached open state is left untouched.
+            skew = _measure_broker_clock_skew(lane.trading_client)
+            is_open = None
+        if is_open is not None:
+            clock_state["is_open"] = is_open
+            clock_state["checked_mono"] = time.monotonic()
         if skew is None:
             # Unreadable: the last measurement stands. With none at all the entry path keeps
             # its own wall-clock gates on the print, the bar and the quote.
@@ -17274,11 +18114,11 @@ def run_execution(
         open_sides_refresh = _collect_open_symbol_sides(farm, guards=guards)
         if not is_live and farm.ibkr.submitter is None and farm.ibkr.is_gateway_ready(now_utc=now):
             farm.ibkr.auto_attach_native_submitter()
-        ibkr_ready = (
-            not is_live
-            and session in ("OVERNIGHT", "EARLY")
-            and farm.ibkr.is_gateway_ready(now_utc=now)
-            and (session != "EARLY" or farm.ibkr.submitter is not None)
+        ibkr_ready = _resolve_ibkr_routing_ready(
+            None if is_live else getattr(farm, "ibkr", None),
+            is_live=is_live,
+            session=session,
+            now_utc=now,
         )
         if not is_live:
             rows = _paper_scanner_rows(
@@ -17286,6 +18126,8 @@ def run_execution(
                 _get_calibration_trails(),
                 rank_path=evidence_dir / "conviction_potential_universe.json",
             )
+        latest_ws_rows.clear()
+        latest_ws_rows.update(rows)
         raw_macro_refresh = doc.get("macro_regime")
         macro_doc_refresh: Mapping[str, Any] = (
             raw_macro_refresh if isinstance(raw_macro_refresh, Mapping) else {}
@@ -17306,6 +18148,7 @@ def run_execution(
                         else Decimal("100000")
                     ),
                     now_s=now.timestamp(),
+                    sec_advisory_only=not is_live,
                 )
             except Exception:  # noqa: BLE001
                 LOG.debug("MTF live early-second evaluation skipped in refresh", exc_info=True)
@@ -17396,12 +18239,7 @@ def run_execution(
             if is_live
             else sorted(
                 rows.values(),
-                key=lambda r: (
-                    _mtf_priority_rank(r),
-                    r.get("conviction_signal") is None,
-                    r.get("extreme_mover_eligible") is not True,
-                    -float(_row_rvol(r) or 0.0),
-                ),
+                key=lambda r: _paper_priority_sort_key(r, _mtf_priority_rank(r)),
             )
         )
 
@@ -17507,7 +18345,7 @@ def run_execution(
                 )
                 continue
             decisive_row = evaluate_mtf_decisive_entry(
-                row,
+                dict(row, environment="LIVE" if is_live else "PAPER"),
                 mtf_sync=mtf_sync_doc,
                 market_rows=rows,
                 manifest_dir=evidence_dir,
@@ -17690,8 +18528,9 @@ def run_execution(
                         )
                     continue
                 lane = farm.lanes[plan.account]
+                rot_fb_env: Literal["PAPER", "LIVE"] = "LIVE" if is_live else "PAPER"
                 rot_fb_gate = evaluate_symbol_feedback_gate(
-                    evidence_dir, sym, lane_account=lane.account
+                    evidence_dir, sym, lane_account=lane.account, environment=rot_fb_env
                 )
                 if rot_fb_gate.get("allowed") is not True:
                     disarmed_false_alarms_total += 1
@@ -17711,6 +18550,10 @@ def run_execution(
                     "_macro_regime": macro_regime,
                     "_adverse_selection_watch": (row_adverse_watch or sym in adverse_watch_symbols),
                     "_mtf_sync_doc": mtf_sync_doc,
+                    "compounding_feedback_status": str(rot_fb_gate.get("status") or "NEUTRAL"),
+                    "compounding_feedback_observational_would_block": bool(
+                        rot_fb_gate.get("would_block", False)
+                    ),
                 }
                 _append_rotation(
                     row,
@@ -17740,7 +18583,10 @@ def run_execution(
                     )
                     continue
                 rot_live_gate = evaluate_symbol_feedback_gate(
-                    evidence_dir, sym, lane_account=lane.account
+                    evidence_dir,
+                    sym,
+                    lane_account=lane.account,
+                    environment="LIVE" if is_live else "PAPER",
                 )
                 if rot_live_gate.get("allowed") is not True:
                     disarmed_false_alarms_total += 1
@@ -17802,6 +18648,7 @@ def run_execution(
         macro_doc: Mapping[str, Any] = raw_macro_doc if isinstance(raw_macro_doc, Mapping) else {}
         macro_vix = _macro_stress_vix(macro_doc)
         for g_sym, guard in guards.items():
+            guard.active_guards_hint = max(1, len(guards))
             row_meta = rows.get(g_sym)
             _sync_guard_pyramid_metadata(
                 guard,
@@ -17961,11 +18808,14 @@ def run_execution(
                     )
             report("SUPERVISING")
             return
-        # Entries only: the wall-clock freshness gate stays.
-        if (
-            not 0
-            <= (datetime.now(UTC) - trade.timestamp).total_seconds()
-            <= ENTRY_PRINT_MAX_AGE_SECS
+        # Entries only: LIVE keeps strict 0..5s wall-clock freshness; PAPER accepts fresh WS ticks.
+        now_entry_check = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
+        if not is_entry_print_fresh(
+            trade.timestamp,
+            now_utc=now_entry_check,
+            is_live=is_live,
+            mtf_sync_buffer=mtf_sync_buffer,
+            symbol=sym,
         ):
             if sym in candidates or sym in ibkr_candidates:
                 _record_tick_skip("STALE_ENTRY_PRINT")
@@ -17974,6 +18824,11 @@ def run_execution(
         if entry_hold["held"] or clock_state["entries_blocked"]:
             if sym in candidates or sym in ibkr_candidates:
                 _record_tick_skip("ENTRY_HOLD_OR_CLOCK_BLOCKED")
+            return
+        halted_sym, halt_reason = mtf_sync_buffer.is_symbol_halted_or_cooling(sym)
+        if halted_sym:
+            if sym in candidates or sym in ibkr_candidates:
+                _record_tick_skip(halt_reason or "TRADING_STATUS_HALTED")
             return
         if sym in pending_reverses:
             dispatched, _rev_reason = admit_pending_reverse_on_tick(
@@ -17997,17 +18852,22 @@ def run_execution(
                 return
             ibkr_plan, ibkr_row, ibkr_side, ibkr_origin = ibkr_candidates[sym]
             now = datetime.now(UTC)
-            if (
-                not ibkr_row.get("bar_close_utc")
-                or not 0
-                <= (now - datetime.fromisoformat(ibkr_row["bar_close_utc"])).total_seconds()
-                < 60
-            ):
+            ibkr_bar_ok, ibkr_bar_close = resolve_entry_bar_freshness(
+                ibkr_row,
+                now_utc=now,
+                is_live=False,
+                mtf_sync_buffer=mtf_sync_buffer,
+                symbol=sym,
+            )
+            if not ibkr_bar_ok or not ibkr_bar_close:
                 _record_tick_skip("BAR_CLOSE_STALE_OR_MISSING")
                 return
-            if (
-                session != ibkr_row["session"]
-                or not 0 <= (now - trade.timestamp).total_seconds() <= 5
+            if session != ibkr_row["session"] or not is_entry_print_fresh(
+                trade.timestamp,
+                now_utc=now,
+                is_live=False,
+                mtf_sync_buffer=mtf_sync_buffer,
+                symbol=sym,
             ):
                 _record_tick_skip("SESSION_MISMATCH_OR_TRADE_STALE")
                 return
@@ -18049,9 +18909,7 @@ def run_execution(
             attempts.add(sym)
             ibkr_cid = (
                 "noesis-ibkr-"
-                + hashlib.sha256(
-                    f"{sym}:{ibkr_row['bar_close_utc']}:{ibkr_side}".encode()
-                ).hexdigest()[:24]
+                + hashlib.sha256(f"{sym}:{ibkr_bar_close}:{ibkr_side}".encode()).hexdigest()[:24]
             )
             ibkr_res = farm.ibkr.submit_guarded_entry(
                 symbol=sym,
@@ -18076,13 +18934,23 @@ def run_execution(
             return
         lane, row, side, origin = candidates[sym]
         now = datetime.now(UTC)
-        if (
-            not row.get("bar_close_utc")
-            or not 0 <= (now - datetime.fromisoformat(row["bar_close_utc"])).total_seconds() < 60
-        ):
+        row_bar_ok, effective_bar_close = resolve_entry_bar_freshness(
+            row,
+            now_utc=now,
+            is_live=is_live,
+            mtf_sync_buffer=mtf_sync_buffer,
+            symbol=sym,
+        )
+        if not row_bar_ok or not effective_bar_close:
             _record_tick_skip("BAR_CLOSE_STALE_OR_MISSING")
             return
-        if session != row["session"] or not 0 <= (now - trade.timestamp).total_seconds() <= 5:
+        if session != row["session"] or not is_entry_print_fresh(
+            trade.timestamp,
+            now_utc=now,
+            is_live=is_live,
+            mtf_sync_buffer=mtf_sync_buffer,
+            symbol=sym,
+        ):
             _record_tick_skip("SESSION_MISMATCH_OR_TRADE_STALE")
             return
         if sym in farm.symbol_lock.snapshot():
@@ -18133,7 +19001,6 @@ def run_execution(
                 return
             lane = fallback
         is_rapid_reentry = reentry_reason == "RAPID_REENTRY_READY"
-        attempts.add(sym)
         ext_active, ext_owner = _has_live_external_farm_owner(farm, now)
         if ext_active:
             owner_acct = str((ext_owner or {}).get("account") or "")
@@ -18146,7 +19013,7 @@ def run_execution(
                 if (ext_owner or {}).get("reason") == EXTERNAL_FARM_WRITER_LOCK_HELD
                 else "EXTERNAL_FARM_ACTIVE"
             )
-            return  # A distinct live external farm owns execution.
+            return  # A distinct live external farm owns execution; do not poison attempts.
         # Recheck all three account inventories immediately before admission.
         positions = refresh_accounts(farm, now, session, publish=False) or {}
         if (
@@ -18186,20 +19053,30 @@ def run_execution(
                 return
             lane = fallback
         broker = lane.trading_client
-        if session == "RTH" and not broker.get_clock().is_open:
-            _record_tick_skip("RTH_CLOCK_CLOSED")
-            return
-        asset = broker.get_asset(sym)
-        attrs = asset.attributes or []
-        overnight = "overnight_tradable" in attrs and "overnight_halted" not in attrs
-        if not asset.tradable or (session == "OVERNIGHT" and not overnight):
-            _record_tick_skip("ASSET_UNTRADABLE_OR_NOT_OVERNIGHT")
-            return
-        if side == "SHORT" and (
-            session == "OVERNIGHT"
-            or not lookup_alpaca_paper_borrow([sym], broker)[sym]["easy_to_borrow"]
-        ):
-            _record_tick_skip("SHORT_OVERNIGHT_OR_NOT_ETB")
+        if session == "RTH":
+            cached_open = clock_state.get("is_open")
+            cached_mono = float(clock_state.get("checked_mono") or 0.0)
+            clock_cache_fresh = (
+                not is_live
+                and isinstance(cached_open, bool)
+                and cached_mono > 0.0
+                and (time.monotonic() - cached_mono) < CLOCK_SKEW_CHECK_SECS
+            )
+            rth_open = cached_open if clock_cache_fresh else bool(broker.get_clock().is_open)
+            if not rth_open:
+                _record_tick_skip("RTH_CLOCK_CLOSED")
+                return
+        asset_ok, asset, overnight, asset_skip_reason = resolve_cached_asset_entry_eligibility(
+            broker,
+            sym,
+            side=side,
+            session=session,
+            cache=asset_meta_cache,
+            account=lane.account,
+            ttl_secs=0.0 if is_live else ASSET_CACHE_TTL_SECS,
+        )
+        if not asset_ok:
+            _record_tick_skip(asset_skip_reason or "ASSET_UNTRADABLE_OR_NOT_OVERNIGHT")
             return
         quote = data.get_stock_latest_quote(
             StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
@@ -18214,13 +19091,19 @@ def run_execution(
             return
         cid = (
             "noesis-"
-            + hashlib.sha256(f"{sym}:{row['bar_close_utc']}:{side}".encode()).hexdigest()[:32]
+            + hashlib.sha256(f"{sym}:{effective_bar_close}:{side}".encode()).hexdigest()[:32]
         )
         effective_origin = origin
         prior_same_closed = False
         latest_closed_dt: datetime | None = None
         latest_closed_cause: str | None = None
         prior_opp_closed = False
+        same_session_prior_fires = 0
+        et_day_start_utc = (
+            datetime.now(ZoneInfo("America/New_York"))
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            .astimezone(UTC)
+        )
         for other in farm.lanes.values():
             with open_bounded_duckdb(other.duckdb_path) as db:
                 if ("paper_entry_decisions",) not in db.execute("SHOW TABLES").fetchall():
@@ -18232,6 +19115,14 @@ def run_execution(
                     [cid, sym],
                 ).fetchone():
                     return
+                fire_row = db.execute(
+                    "SELECT COUNT(*) FROM paper_entry_decisions "
+                    "WHERE symbol=? AND decided_at>=? "
+                    "AND (close_cause IS NULL OR NOT starts_with(close_cause, ?))",
+                    [sym, et_day_start_utc, _ENTRY_REJECT_CAUSE_PREFIX],
+                ).fetchone()
+                if fire_row is not None:
+                    same_session_prior_fires += int(fire_row[0] or 0)
                 # An entry the broker refused never was a position: it makes the next
                 # candidate neither a re-entry nor a reverse.
                 now_cd = datetime.now(UTC)
@@ -18311,19 +19202,35 @@ def run_execution(
             effective_origin = f"{effective_origin}_AUTO_REVERSE"
         elif (is_rapid_reentry or prior_same_closed) and "REENTRY" not in effective_origin:
             effective_origin = f"{effective_origin}_REENTRY"
+        if not is_live and should_veto_h130_same_session_fire(
+            same_session_prior_fires,
+            origin=effective_origin,
+            is_climax_reverse=prior_opp_closed,
+        ):
+            _record_tick_skip("H130_SAME_SESSION_FIRE_CAP")
+            return
+        now_pre = datetime.now(UTC)
+        pre_bar_ok, _ = resolve_entry_bar_freshness(
+            row,
+            now_utc=now_pre,
+            is_live=is_live,
+            mtf_sync_buffer=mtf_sync_buffer,
+            symbol=sym,
+        )
         if (
             current_session() != session
             or not _calibration_allows_entry()
-            or (datetime.now(UTC) - datetime.fromisoformat(row["bar_close_utc"])).total_seconds()
-            >= 60
-            or (datetime.now(UTC) - quote.timestamp).total_seconds() > 5
+            or not pre_bar_ok
+            or (now_pre - quote.timestamp).total_seconds() > 5
         ):
             return
         # Live: a first-time scanner candidate is an autonomous (tier-3) entry gated by Key A
         # merit + Key B opt-in. When TIER0_LIVE_MICRO_1SHARE_ENABLED=true, scanner entries,
         # reverses, and 60s re-entries route via Tier-2 OPERATOR_CONFIRMED_ENTRY capped at qty=1.
         decisive = row.get("_decisive_decision") or evaluate_mtf_decisive_entry(
-            dict(row.get("_source_row") or row) | dict(row),
+            dict(row.get("_source_row") or row)
+            | dict(row)
+            | {"environment": "LIVE" if is_live else "PAPER"},
             mtf_sync=row.get("_mtf_sync_doc"),
             side=side,
             manifest_dir=evidence_dir,
@@ -18332,7 +19239,10 @@ def run_execution(
         if not decisive["admitted"]:
             disarmed_false_alarms_total += 1
             return
-        fb_gate = evaluate_symbol_feedback_gate(evidence_dir, sym, lane_account=lane.account)
+        fb_env: Literal["PAPER", "LIVE"] = "LIVE" if is_live else "PAPER"
+        fb_gate = evaluate_symbol_feedback_gate(
+            evidence_dir, sym, lane_account=lane.account, environment=fb_env
+        )
         if fb_gate.get("allowed") is not True:
             disarmed_false_alarms_total += 1
             entry_holds[sym] = "COMPOUNDING_BLEED_QUARANTINE"
@@ -18397,10 +19307,48 @@ def run_execution(
         if adv_watch_entry and not has_causal_structural_trigger(row.get("_source_row") or row):
             return
         headroom_rpm = unused_entry_modify_rpm_headroom(lane)
-        use_passive_first = adv_watch_entry or headroom_rpm >= PASSIVE_ENTRY_REPEG_MIN_HEADROOM_RPM
+        row_pps = _row_potential_priority_score(row)
+        allow_repeg = True
+        if not is_live:
+            rpm_admit, allow_repeg, rpm_hold = evaluate_paper_rpm_admission(
+                headroom_rpm,
+                max_rpm=int(lane.rate_budget.max_rpm),
+                potential_priority_score=row_pps,
+                is_climax_reverse=prior_opp_closed,
+            )
+            if not rpm_admit:
+                _record_tick_skip(rpm_hold or "RPM_RATCHET_BUFFER_PRESERVED")
+                return
+        quote_spread_bps = (ask - bid) * Decimal("20000") / (bid + ask)
+        row_auto_buy_mode = str(row.get("auto_buy_mode") or "").strip().upper()
+        is_priority_fast_fill = (
+            not is_live
+            and not adv_watch_entry
+            and quote_spread_bps <= Decimal("18")
+            and (
+                (row_pps is not None and row_pps >= 75.0)
+                or row_auto_buy_mode
+                in {
+                    "PAPER_MODE3_MTF_EXTREME_EARLY",
+                    "PAPER_MODE4_CONSEC_CONCESSION_VOL_BUYIN",
+                }
+            )
+        )
+        use_passive_first = adv_watch_entry or (
+            allow_repeg and headroom_rpm >= effective_passive_entry_repeg_min_headroom_rpm(lane)
+        )
         passive_limit_d: Decimal | None = None
         hard_limit_d: Decimal | None = None
-        if use_passive_first:
+        if is_priority_fast_fill:
+            ref_fast = ask if side == "LONG" else bid
+            fast_collar = (
+                PAPER_PRIORITY_FAST_FILL_COLLAR_PCT
+                if session == "RTH"
+                else engine.get_session_protection_profile(session).limit_collar_pct
+            )
+            passive_limit_d = engine.compute_collared_entry_limit_price(ref_fast, side, fast_collar)
+            hard_limit_d = passive_limit_d
+        elif use_passive_first:
             max_collar = (
                 ADVERSE_WATCH_ENTRY_COLLAR_MAX_PCT
                 if adv_watch_entry
@@ -18432,6 +19380,7 @@ def run_execution(
                     equity_usd=lane.start_equity,
                     ref_price_by_symbol={sym: ask if side == "LONG" else bid},
                     now_s=now.timestamp(),
+                    sec_advisory_only=not is_live,
                 )
             except Exception:  # noqa: BLE001
                 LOG.debug("MTF live early-second evaluation skipped in handle for %s", sym)
@@ -18498,19 +19447,18 @@ def run_execution(
                         row_upd["_source_row"] = src_upd
                     row = row_upd
         if not is_live:
-            source_bar = row["_source_row"].get("bar_close_utc")
-            if (
-                not source_bar
-                or not 0
-                <= (datetime.now(UTC) - datetime.fromisoformat(source_bar)).total_seconds()
-                < 60
-            ):
+            src_bar_ok, _ = resolve_entry_bar_freshness(
+                row["_source_row"],
+                now_utc=now,
+                is_live=False,
+                mtf_sync_buffer=mtf_sync_buffer,
+                symbol=sym,
+            )
+            if not src_bar_ok:
                 _record_tick_skip("SOURCE_BAR_STALE_OR_MISSING")
                 return
-            ibkr_ready = (
-                session in ("OVERNIGHT", "EARLY")
-                and farm.ibkr.is_gateway_ready(now_utc=now)
-                and (session != "EARLY" or farm.ibkr.submitter is not None)
+            ibkr_ready = _resolve_ibkr_routing_ready(
+                getattr(farm, "ibkr", None), is_live=False, session=session, now_utc=now
             )
             entry_plan = farm.route_situations(
                 row["_source_row"],
@@ -18518,12 +19466,13 @@ def run_execution(
                     sym: row
                     | {
                         "last_price": ask if side == "LONG" else bid,
-                        "spread_bps": (ask - bid) * Decimal("20000") / (bid + ask),
+                        "spread_bps": quote_spread_bps,
                     }
                 },
                 macro_regime=row["_macro_regime"],
                 session=session,
                 ibkr_ready=ibkr_ready,
+                now_s=now.timestamp(),
                 adverse_watch_symbols=adverse_watch_symbols,
                 market_indicator_mtf_sync=row.get("_mtf_sync_doc"),
                 entry_collar_override=(
@@ -18539,7 +19488,7 @@ def run_execution(
                 side,
             ):
                 return
-            if fb_gate.get("policy_present"):
+            if fb_gate.get("policy_present") and fb_gate.get("observational_only") is not True:
                 if not fb_gate.get("auto_leverage_allowed", True) and (
                     entry_plan.auto_leverage is not None
                     or entry_plan.opportunity_leverage is not None
@@ -18559,6 +19508,8 @@ def run_execution(
                     if submit_conf_notional_pct <= 0:
                         entry_holds[sym] = "FEEDBACK_NOTIONAL_ZERO"
                         return
+        # Mark symbol attempted strictly after all pre-submit gates and immediately before submit.
+        attempts.add(sym)
         try:
             res = lane.submit_guarded_entry(
                 symbol=sym,
@@ -18597,6 +19548,7 @@ def run_execution(
                 confidence_risk_pct=submit_conf_risk_pct,
                 confidence_notional_pct=submit_conf_notional_pct,
                 symbol_quality_tier=submit_quality_tier,
+                now_s=now.timestamp(),
             )
         except APIError as exc:
             reject_code = _entry_refusal_http(exc)
@@ -18638,8 +19590,14 @@ def run_execution(
                             lane.counters.get("passive_entry_fills", 0) + 1
                         )
                 elif p_status not in TERMINAL and (
-                    submitted_lim < hard_limit_d if side == "LONG" else submitted_lim > hard_limit_d
+                    is_priority_fast_fill
+                    or (
+                        submitted_lim < hard_limit_d
+                        if side == "LONG"
+                        else submitted_lim > hard_limit_d
+                    )
                 ):
+                    now_submit_mono = time.monotonic()
                     pending_entry_repegs[sym] = PendingEntryRepeg(
                         lane=lane,
                         symbol=sym,
@@ -18651,12 +19609,22 @@ def run_execution(
                         current_limit_price=submitted_lim,
                         hard_limit_price=hard_limit_d,
                         qty=int(res["qty"]),
-                        cadence_secs=float(
-                            resolve_effective_rpm_governor(lane)["entry_repeg_interval_secs"]
+                        max_repegs=1 if is_priority_fast_fill else PASSIVE_ENTRY_REPEG_MAX_ATTEMPTS,
+                        cadence_secs=(
+                            PAPER_PRIORITY_FAST_FILL_REPEG_SECS
+                            if is_priority_fast_fill
+                            else float(
+                                resolve_effective_rpm_governor(lane)["entry_repeg_interval_secs"]
+                            )
                         ),
-                        last_repeg_mono=time.monotonic(),
+                        last_repeg_mono=now_submit_mono,
                         entry_origin=submit_origin,
                         symbol_quality_tier=submit_quality_tier,
+                        submitted_mono=now_submit_mono,
+                        ttl_secs=PAPER_PRIORITY_FAST_FILL_TTL_SECS
+                        if is_priority_fast_fill
+                        else None,
+                        is_priority_fast_fill=is_priority_fast_fill,
                     )
             stop = Decimal(str(res["stop_price"]))
             cal_trails = _get_calibration_trails()
@@ -19126,7 +20094,12 @@ def run_execution(
         nonlocal last_terminal_feed_emit_mono
         now_m = time.monotonic()
         with terminal_feed_emit_lock:
-            if not immediate and (now_m - last_terminal_feed_emit_mono) < 0.1:
+            if not should_emit_terminal_feed(
+                now_m,
+                last_terminal_feed_emit_mono,
+                min_interval_secs=TERMINAL_FEED_EMIT_MIN_INTERVAL_SECS,
+                force=immediate,
+            ):
                 return
             last_terminal_feed_emit_mono = now_m
         try:
@@ -19173,8 +20146,17 @@ def run_execution(
         if sess_now != "CLOSED" and feed == resolve_session_market_feed(
             sess_now, time.time_ns() + clock_offset_ns
         ):
+            with lock:
+                keep_syms = set(watching) | set(guards) | set(pending_reverses) | base_watch
+                split_wc = bool(not is_live and mtf_watch_wildcard["enabled"])
+            if not should_buffer_stream_bar(
+                bar,
+                active_symbols=keep_syms,
+                split_wildcard_active=split_wc,
+            ):
+                return
             mtf_sync_buffer.on_bar(bar, interval="1m", feed=feed, is_updated=False)
-            _emit_terminal_feed_update(sess_now, immediate=True)
+            _emit_terminal_feed_update(sess_now, immediate=False)
 
     def process_updated_bar(bar: Any, feed: DataFeed) -> None:
         sess_now = current_session()
@@ -19182,7 +20164,7 @@ def run_execution(
             sess_now, time.time_ns() + clock_offset_ns
         ):
             mtf_sync_buffer.on_bar(bar, interval="1m", feed=feed, is_updated=True)
-            _emit_terminal_feed_update(sess_now, immediate=True)
+            _emit_terminal_feed_update(sess_now, immediate=False)
 
     def process_quote(quote: Any, feed: DataFeed) -> None:
         sess_now = current_session()
@@ -19192,6 +20174,9 @@ def run_execution(
             mtf_sync_buffer.on_quote(quote, feed=feed)
             note_guard_nbbo(quote)
             _emit_terminal_feed_update(sess_now, immediate=False)
+
+    def process_trading_status(status_ev: Any, feed: DataFeed) -> None:
+        mtf_sync_buffer.on_trading_status(status_ev, feed=feed)
 
     def note_guard_nbbo(quote: Any) -> None:
         """Cache the stream NBBO on the symbol's guard for the early below-entry corroboration.
@@ -19240,10 +20225,17 @@ def run_execution(
 
         return on_quote
 
+    def status_callback(feed: DataFeed):
+        async def on_status(status_ev):
+            await asyncio.to_thread(process_trading_status, status_ev, feed)
+
+        return on_status
+
     callbacks = {feed: callback(feed) for feed in streams}
     bar_callbacks = {feed: bar_callback(feed) for feed in streams}
     updated_bar_callbacks = {feed: updated_bar_callback(feed) for feed in streams}
     quote_callbacks = {feed: quote_callback(feed) for feed in streams}
+    status_callbacks = {feed: status_callback(feed) for feed in streams}
     feed_watching: dict[DataFeed, set[str]] = {feed: set() for feed in streams}
 
     def sync_streams(
@@ -19253,16 +20245,18 @@ def run_execution(
         publish_on_change: bool = True,
     ) -> None:
         next_watching = set(watching)
+        split_channels = bool(not is_live and use_wildcard)
         pre_deltas = _stream_feed_sync_deltas(
             streams,
             desired=target_desired,
             watching=next_watching,
             feed_watching=feed_watching,
             trade_callbacks=callbacks,
-            bar_callbacks=bar_callbacks,
+            bar_callbacks=None if split_channels else bar_callbacks,
             updated_bar_callbacks=updated_bar_callbacks,
             quote_callbacks=quote_callbacks,
-            wildcard=use_wildcard,
+            status_callbacks=None if split_channels else status_callbacks,
+            wildcard=False if split_channels else use_wildcard,
         )
         needs_sync = any(add_set or rem_set for add_set, rem_set in pre_deltas.values())
         sync_errors: list[dict[str, Any]] = []
@@ -19274,7 +20268,9 @@ def run_execution(
             bar_callbacks=bar_callbacks,
             updated_bar_callbacks=updated_bar_callbacks,
             quote_callbacks=quote_callbacks,
+            status_callbacks=status_callbacks,
             wildcard=use_wildcard,
+            per_channel_split=split_channels,
             sync_errors=sync_errors,
             feed_watching=feed_watching,
         )
@@ -19282,6 +20278,10 @@ def run_execution(
             with lock:
                 watching.update(applied_added)
                 watching.difference_update(applied_removed)
+        if not is_live or applied_removed:
+            with lock:
+                keep_now = set(watching) | set(guards) | set(pending_reverses) | base_watch
+            mtf_sync_buffer.evict_unsubscribed(keep_now)
         if sync_errors:
             first_err = sync_errors[0]
             now_iso = datetime.now(UTC).isoformat()
@@ -19291,10 +20291,11 @@ def run_execution(
                 watching=next_watching,
                 feed_watching=feed_watching,
                 trade_callbacks=callbacks,
-                bar_callbacks=bar_callbacks,
+                bar_callbacks=None if split_channels else bar_callbacks,
                 updated_bar_callbacks=updated_bar_callbacks,
                 quote_callbacks=quote_callbacks,
-                wildcard=use_wildcard,
+                status_callbacks=None if split_channels else status_callbacks,
+                wildcard=False if split_channels else use_wildcard,
             )
             pending_add_syms: set[str] = set()
             pending_remove_syms: set[str] = set()
@@ -19810,7 +20811,15 @@ def run_execution(
                                     rp_outcome = "ERROR"
                                 if repeg_item.completed:
                                     pending_entry_repegs.pop(rp_sym, None)
-                                if rp_outcome in ("REPEGGED", "FILLED") and rp_sym in guards:
+                                if rp_outcome == "TTL_CANCELED_UNFILLED":
+                                    farm.symbol_lock.release(rp_sym, repeg_item.lane.account)
+                                elif rp_outcome == "TTL_CANCELED_PARTIAL":
+                                    # Retain CrossLaneSymbolLock; resize protective stop now.
+                                    reconcile_requested.set()
+                                if (
+                                    rp_outcome in ("REPEGGED", "FILLED", "TTL_CANCELED_PARTIAL")
+                                    and rp_sym in guards
+                                ):
                                     guard_obj = guards[rp_sym]
                                     guard_obj.fetch()
                                     if (
@@ -19825,14 +20834,24 @@ def run_execution(
                                         )
                                         guard_obj.fetch()
                         refresh_data_stale(tick_sess)
-                        desired = (
-                            base_watch
-                            | set(guards)
-                            | set(candidates)
-                            | set(ibkr_candidates)
-                            | set(pending_reverses)
-                            | mtf_watch_symbols
-                        )
+                        if not is_live:
+                            desired = select_bounded_ws_symbols(
+                                pinned_symbols=base_watch | set(guards) | set(pending_reverses),
+                                candidate_rows=latest_ws_rows,
+                                extra_symbols=(
+                                    set(candidates) | set(ibkr_candidates) | mtf_watch_symbols
+                                ),
+                                max_symbols=WS_BOUNDED_CHANNEL_MAX_SYMBOLS,
+                            )
+                        else:
+                            desired = (
+                                base_watch
+                                | set(guards)
+                                | set(candidates)
+                                | set(ibkr_candidates)
+                                | set(pending_reverses)
+                                | mtf_watch_symbols
+                            )
                         use_wildcard = mtf_watch_wildcard["enabled"]
                     sync_streams(desired, use_wildcard=use_wildcard)
                 if not pending:

@@ -352,7 +352,14 @@ def test_scanner_live_scoring_reports_truthful_applied_weight_count_and_vwap_lab
             minute_bar=bars_nvda[-1],
             daily_bar=SimpleNamespace(open=120.0, close=125.0, volume=18_000_000, vwap=122.75),
             previous_daily_bar=SimpleNamespace(close=118.0, volume=8_000_000),
-        )
+        ),
+        "AMD": SimpleNamespace(
+            latest_trade=SimpleNamespace(price=152.0, size=200, timestamp=now_utc),
+            latest_quote=SimpleNamespace(bid_price=151.95, ask_price=152.05),
+            minute_bar=None,
+            daily_bar=SimpleNamespace(open=148.0, close=152.0, volume=12_000_000, vwap=150.25),
+            previous_daily_bar=SimpleNamespace(close=146.0, volume=7_000_000),
+        ),
     }
 
     class _Screener:
@@ -361,7 +368,10 @@ def test_scanner_live_scoring_reports_truthful_applied_weight_count_and_vwap_lab
                 most_actives=[
                     SimpleNamespace(
                         symbol="NVDA", price=125.0, volume=18_000_000, percent_change=5.93
-                    )
+                    ),
+                    SimpleNamespace(
+                        symbol="AMD", price=152.0, volume=12_000_000, percent_change=4.10
+                    ),
                 ]
             )
 
@@ -391,7 +401,7 @@ def test_scanner_live_scoring_reports_truthful_applied_weight_count_and_vwap_lab
             )
 
         def get_all_assets(self, _req: Any) -> list[SimpleNamespace]:
-            return [self.get_asset("NVDA")]
+            return [self.get_asset("NVDA"), self.get_asset("AMD")]
 
     # Case A: tuning_ok loaded (4 weights) -> calibration only applies 2 add-on weights.
     doc_tuned = scanner.ExtremeMoverScanner(
@@ -412,12 +422,24 @@ def test_scanner_live_scoring_reports_truthful_applied_weight_count_and_vwap_lab
         "lit_iso_weight",
     ]
 
-    # Truthful VWAP provenance: sweep is SESSION_VWAP_DAILY_BAR; entry is ANCHORED_VWAP_1M_BARS.
+    # Truthful VWAP provenance: a sweep row with 20 attested closed 1m bars upgrades to a
+    # swing-extreme AVWAP while keeping the daily-bar session VWAP as its own field.
     sweep_nvda = next(r for r in doc_tuned["full_market_top_movers"] if r["symbol"] == "NVDA")
     assert sweep_nvda["session_vwap"] == pytest.approx(122.75)
     assert sweep_nvda["session_vwap_trigger_price"] == pytest.approx(122.75)
-    assert sweep_nvda["vwap_anchor_kind"] == "SESSION_VWAP_DAILY_BAR"
-    assert sweep_nvda["is_true_anchored_vwap"] is False
+    assert sweep_nvda["vwap_anchor_kind"] == "SWING_EXTREME_AVWAP_CLOSED_1M"
+    assert sweep_nvda["is_true_anchored_vwap"] is True
+    assert sweep_nvda["avwap_price"] is not None
+    assert sweep_nvda["avwap_trigger_price"] == pytest.approx(sweep_nvda["avwap_price"])
+    assert sweep_nvda["avwap_price"] != pytest.approx(122.75)
+
+    # Negative control: a barless sweep row (zero 1m bars) stays SESSION_VWAP_DAILY_BAR.
+    sweep_amd = next(r for r in doc_tuned["full_market_top_movers"] if r["symbol"] == "AMD")
+    assert sweep_amd["session_vwap"] == pytest.approx(150.25)
+    assert sweep_amd["session_vwap_trigger_price"] == pytest.approx(150.25)
+    assert sweep_amd["avwap_trigger_price"] == pytest.approx(150.25)
+    assert sweep_amd["vwap_anchor_kind"] == "SESSION_VWAP_DAILY_BAR"
+    assert sweep_amd["is_true_anchored_vwap"] is False
 
     entry_nvda = next(r for r in doc_tuned["entries"] if r["symbol"] == "NVDA")
     assert entry_nvda["vwap_anchor_kind"] == "ANCHORED_VWAP_1M_BARS"

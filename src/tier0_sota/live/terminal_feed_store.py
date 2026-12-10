@@ -243,6 +243,15 @@ ALLOWED_DAILY_FINALITY_SOURCES: Final[frozenset[str]] = frozenset(
 TRADE_SYNTHESIZED_FINALITY_SOURCE: Final[str] = "trade_synthesized_unattested"
 _NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _MAX_SOURCE_REF_CHARS: Final[int] = 128
+# Closed-bar emission caps per interval: 1m keeps 120 bars (two full hours) so a consumer can
+# always roll up a CLOSED 1h from 1m; coarser intervals stay bounded.
+DEFAULT_MAX_EMITTED_BARS_BY_INTERVAL: Final[dict[str, int]] = {
+    "1m": 120,
+    "5m": 48,
+    "15m": 32,
+    "1h": 30,
+}
+DEFAULT_MAX_EMITTED_BARS_FALLBACK: Final[int] = 30
 
 
 @lru_cache(maxsize=1)
@@ -385,7 +394,7 @@ def _atomic_write_json_ordered(
     resolved.parent.mkdir(parents=True, exist_ok=True)
 
     # Serialize and stage into a unique isolated temporary file BEFORE acquiring the commit lock.
-    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    serialized = json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n"
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -519,6 +528,24 @@ def _normalize_feed_name(raw: Any) -> str | None:
     return text or None
 
 
+def _resolve_max_emitted_bars(max_emitted_bars: int | Mapping[str, int] | None) -> dict[str, int]:
+    """Resolve the per-interval closed-bar emission caps; reject non-positive caps."""
+    caps = dict(DEFAULT_MAX_EMITTED_BARS_BY_INTERVAL)
+    if max_emitted_bars is None:
+        overrides: Mapping[str, int] = {}
+    elif isinstance(max_emitted_bars, Mapping):
+        overrides = max_emitted_bars
+    else:
+        overrides = dict.fromkeys(INTRADAY_TIMEFRAME_SLOTS, max_emitted_bars)
+    for iv, cap in overrides.items():
+        if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+            raise ValueError(f"max_emitted_bars must be >= 1, got {cap!r} for {iv!r}")
+        caps[str(iv)] = cap
+    for iv in INTRADAY_TIMEFRAME_SLOTS:
+        caps.setdefault(iv, DEFAULT_MAX_EMITTED_BARS_FALLBACK)
+    return caps
+
+
 def build_symbol_clocks_and_closed_bars_snapshot(
     *,
     bars: Mapping[tuple[str, str], Mapping[int, Mapping[str, Any]]],
@@ -534,8 +561,16 @@ def build_symbol_clocks_and_closed_bars_snapshot(
     subscribed_symbols: Sequence[str] | None = None,
     revising_buckets: Mapping[tuple[str, str, int], Mapping[str, Any]] | None = None,
     provider_bars: Mapping[tuple[str, str], Mapping[int, Mapping[str, Any]]] | None = None,
+    max_emitted_bars: int | Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Assemble per-symbol clocks, closed grid-aligned bars, and revision state from a buffer."""
+    """Assemble per-symbol clocks, closed grid-aligned bars, and revision state from a buffer.
+
+    ``max_emitted_bars`` caps the most recent closed bars emitted per ``(symbol, interval)``:
+    ``None`` uses :data:`DEFAULT_MAX_EMITTED_BARS_BY_INTERVAL` (``1m`` keeps >= 120 bars so
+    consumers can roll up a full closed ``1h``), an ``int`` applies one cap to every interval,
+    and a mapping overrides per interval (unlisted intervals fall back to the default).
+    """
+    caps_by_iv = _resolve_max_emitted_bars(max_emitted_bars)
     cutoff_dt = _parse_utc_instant(as_of_utc) if as_of_utc is not None else None
     cutoff_ns = int(cutoff_dt.timestamp() * 1_000_000_000) if cutoff_dt is not None else None
     sub_set = {str(s).strip().upper() for s in (subscribed_symbols or ()) if str(s or "").strip()}
@@ -628,7 +663,8 @@ def build_symbol_clocks_and_closed_bars_snapshot(
                     }
                 )
             if iv_list:
-                closed_bars[iv] = iv_list
+                iv_list.sort(key=lambda item: int(item["bucket_start_ns"]))
+                closed_bars[iv] = iv_list[-caps_by_iv[iv] :]
             if iv_rev_list:
                 revising_buckets_out[iv] = iv_rev_list
                 latest_rev = iv_rev_list[-1]

@@ -4661,6 +4661,7 @@ _INTERVAL_BAR_SPEC_NS: dict[str, tuple[int, str]] = {
     "1s": (1_000_000_000, "1-SECOND-LAST-EXTERNAL"),
     "5s": (5_000_000_000, "5-SECOND-LAST-EXTERNAL"),
     "15s": (15_000_000_000, "15-SECOND-LAST-EXTERNAL"),
+    "30s": (30_000_000_000, "30-SECOND-LAST-EXTERNAL"),
     "1m": (60_000_000_000, "1-MINUTE-LAST-EXTERNAL"),
     "5m": (300_000_000_000, "5-MINUTE-LAST-EXTERNAL"),
     "15m": (900_000_000_000, "15-MINUTE-LAST-EXTERNAL"),
@@ -4692,6 +4693,519 @@ def _classify_session_from_ns(ts_ns: int) -> str:
     return "CLOSED"
 
 
+MODE4_AUTO_BUY_MODE = "PAPER_MODE4_CONSEC_CONCESSION_VOL_BUYIN"
+MODE4_PARAMETER_PROVENANCE = "PROSPECTIVE_PAPER_UNFITTED_PRIOR"
+_MODE4_INTERVALS: dict[str, tuple[int, int]] = {
+    # interval -> (min consecutive 4A bars, min trade_count per bar)
+    "15s": (3, 4),
+    "30s": (3, 6),
+    "1m": (2, 10),
+}
+_QUALITY_TIER_POINTS: dict[str, float] = {"TIER_1": 15.0, "TIER_2": 10.0, "TIER_3": 4.0}
+
+
+def _finite_or_none(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def compute_high_technical_leader_indicators(
+    df: pl.DataFrame,
+    *,
+    side: Literal["LONG", "SHORT"] = "LONG",
+    tsmom_lookback: int = 20,
+) -> dict[str, Any]:
+    """Return last-closed-bar high-technical-leader indicators from pinned upstream ml4t-engineer.
+
+    Pure delegation to `ml4t.engineer==0.2.2` (`obv`, `ad`, `adosc`, `mfi`, `adx`, `plus_di`,
+    `minus_di`, `donchian_channels`, `fractal_efficiency`, `choppiness_index`; none of these
+    accept a `calendar` argument in 0.2.2) plus native Polars `CMF(20)`, opening ranges
+    `OR5`/`OR15` (first 5/15 minutes of the last ET session when `timestamp_ns` is present,
+    else the first 5/15 rows) and `tsmom_20d_aligned` (sign of `close[-1] / close[-1-lookback]`
+    vs `side`; pass daily bars for the canonical 20-day definition). Strictly causal: every value
+    is read from rows already present in `df` (closed bars only). Fewer than 2 rows -> {}.
+    """
+    from ml4t.engineer.features.momentum import adx, mfi, minus_di, plus_di
+    from ml4t.engineer.features.regime import choppiness_index, fractal_efficiency
+    from ml4t.engineer.features.trend import donchian_channels
+    from ml4t.engineer.features.volume import ad, adosc, obv
+
+    required = {"open", "high", "low", "close", "volume"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"df missing required columns: {sorted(missing)}")
+    work = df
+    if "timestamp_ns" in work.columns:
+        work = work.sort("timestamp_ns")
+    work = work.with_columns(
+        pl.col(k).cast(pl.Float64) for k in ("open", "high", "low", "close", "volume")
+    )
+    n = work.height
+    if n < 2:
+        return {}
+
+    h = work["high"].to_numpy()
+    lo = work["low"].to_numpy()
+    c = work["close"].to_numpy()
+    v = work["volume"].to_numpy()
+
+    def _last(arr: Any) -> float | None:
+        vals = np.asarray(arr, dtype=float)
+        return _finite_or_none(vals[-1]) if vals.size else None
+
+    obv_arr = np.asarray(obv(c, v), dtype=float)
+    obv_slope_3 = _finite_or_none(obv_arr[-1] - obv_arr[-4]) if obv_arr.size >= 4 else None
+    dc_upper, dc_lower, dc_mid = donchian_channels("high", "low", 20)
+    rng = (pl.col("high") - pl.col("low")).clip(lower_bound=1e-9)
+    mfv = (
+        ((pl.col("close") - pl.col("low")) - (pl.col("high") - pl.col("close")))
+        / rng
+        * pl.col("volume")
+    )
+    expr_row = work.select(
+        dc_upper.alias("donchian_upper_20"),
+        dc_lower.alias("donchian_lower_20"),
+        dc_mid.alias("donchian_mid_20"),
+        fractal_efficiency("close", 10).alias("fractal_efficiency"),
+        choppiness_index("high", "low", "close", 14).alias("choppiness_index"),
+        (
+            mfv.rolling_sum(window_size=20, min_samples=20)
+            / pl.col("volume").rolling_sum(window_size=20, min_samples=20).clip(lower_bound=1e-9)
+        ).alias("cmf_20"),
+    ).tail(1)
+    out: dict[str, Any] = {
+        "obv": _last(obv_arr),
+        "obv_slope_3": obv_slope_3,
+        "ad": _last(ad(h, lo, c, v)),
+        "adosc": _last(adosc(h, lo, c, v)),
+        "mfi": _last(mfi(h, lo, c, v)),
+        "adx": _last(adx(h, lo, c)),
+        "plus_di": _last(plus_di(h, lo, c)),
+        "minus_di": _last(minus_di(h, lo, c)),
+    }
+    for col_name in expr_row.columns:
+        out[col_name] = _finite_or_none(expr_row[col_name][0])
+
+    sess = work
+    if "timestamp_ns" in work.columns:
+        sess_day = work.with_columns(
+            pl.from_epoch(pl.col("timestamp_ns").cast(pl.Int64), time_unit="ns")
+            .dt.replace_time_zone("UTC")
+            .dt.convert_time_zone(str(_NY_TZ))
+            .alias("_et")
+        )
+        last_day = sess_day["_et"][-1].date()
+        sess = sess_day.filter(pl.col("_et").dt.date() == last_day)
+        t0 = sess["_et"][0]
+        for mins in (5, 15):
+            win = sess.filter(pl.col("_et") < t0 + timedelta(minutes=mins))
+            out[f"or{mins}_high"] = _finite_or_none(win["high"].max())
+            out[f"or{mins}_low"] = _finite_or_none(win["low"].min())
+    else:
+        for mins in (5, 15):
+            win = sess.head(mins)
+            out[f"or{mins}_high"] = _finite_or_none(win["high"].max())
+            out[f"or{mins}_low"] = _finite_or_none(win["low"].min())
+    last_close = float(c[-1])
+    for mins in (5, 15):
+        or_hi = out[f"or{mins}_high"]
+        out[f"above_or{mins}"] = bool(or_hi is not None and last_close > or_hi)
+
+    lb = max(1, int(tsmom_lookback))
+    if n > lb and float(c[-1 - lb]) > 0.0:
+        tsmom_ret = last_close / float(c[-1 - lb]) - 1.0
+        out["tsmom_20d_ret"] = _finite_or_none(tsmom_ret)
+        out["tsmom_20d_aligned"] = bool(tsmom_ret > 0.0 if side == "LONG" else tsmom_ret < 0.0)
+    else:
+        out["tsmom_20d_ret"] = None
+        out["tsmom_20d_aligned"] = None
+    return out
+
+
+def _bar_upper_wick_frac(o: float, h: float, lo: float, c: float) -> float:
+    return max(0.0, (h - max(o, c)) / max(h - lo, 1e-9))
+
+
+def detect_consec_concession_volume_buyin(
+    bars: pl.DataFrame,
+    *,
+    interval: str,
+    symbol: str | None = None,
+    as_of_ns: int | None = None,
+    buy_vol_source: Literal["LEE_READY_QUOTE", "TICK_RULE"] = "LEE_READY_QUOTE",
+    tod_rvol: float | None = None,
+    require_trade_count: bool = True,
+) -> dict[str, Any]:
+    """Causal LONG-only Mode 4 consecutive / concession-absorption volume buy-in detector.
+
+    PAPER-only, `PROSPECTIVE_PAPER_UNFITTED_PRIOR` thresholds, observational post-wall and
+    excluded from any fit. Evaluates the last CLOSED bar (`t_close_ns <= as_of_ns` when both are
+    given) of `15s`/`30s`/`1m` Polars bars with `open/high/low/close/volume` and optional
+    `timestamp_ns`, `t_close_ns`, `trade_count`, `buy_volume`/`sell_volume` (Lee-Ready quote or
+    tick-rule classified; `buy_vol_source` names which) plus optional `vwap`/`avwap` columns.
+    Without classified volume the buy share falls back to the bar proxy
+    `(close - low) / max(high - low, 1e-9)` (`buy_vol_source="BAR_PROXY"`).
+
+    4A `CONSEC_BUYIN_WAVE`: >=3 closed 15s/30s or >=2 closed 1m green buy-dominant bars.
+    4B `CONCESSION_ABSORPTION_BUYIN`: same-session impulse -> 1..4 bar controlled pullback
+    toward VWAP/AVWAP/EMA(5..13) on contracting volume -> >=2 buy-dominant reclaim bars.
+    Missing `trade_count` with `require_trade_count=True` fails closed (not triggered).
+    """
+    iv = str(interval).strip()
+    if iv not in _MODE4_INTERVALS:
+        raise ValueError(f"Unsupported Mode 4 interval {interval!r}; expected 15s/30s/1m")
+    min_bars_4a, min_tc = _MODE4_INTERVALS[iv]
+    if buy_vol_source not in ("LEE_READY_QUOTE", "TICK_RULE"):
+        raise ValueError("buy_vol_source must be LEE_READY_QUOTE or TICK_RULE")
+    required = {"open", "high", "low", "close", "volume"}
+    missing = required - set(bars.columns)
+    if missing:
+        raise ValueError(f"bars missing required columns: {sorted(missing)}")
+
+    work = bars
+    if symbol is not None and "symbol" in work.columns:
+        sym_req = str(symbol).strip().upper()
+        work = work.filter(
+            pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase() == sym_req
+        )
+    if as_of_ns is not None:
+        if "t_close_ns" not in work.columns:
+            raise ValueError("as_of_ns requires a t_close_ns column for closed-bar causality")
+        work = work.filter(pl.col("t_close_ns").cast(pl.Int64) <= int(as_of_ns))
+    if "timestamp_ns" in work.columns:
+        work = work.sort("timestamp_ns")
+        et = (
+            pl.from_epoch(pl.col("timestamp_ns").cast(pl.Int64), time_unit="ns")
+            .dt.replace_time_zone("UTC")
+            .dt.convert_time_zone(str(_NY_TZ))
+            .dt.date()
+        )
+        if work.height > 0:
+            last_day = work.select(et.last()).item()
+            work = work.filter(et == last_day)
+
+    has_classified = {"buy_volume", "sell_volume"} <= set(work.columns)
+    src: Literal["LEE_READY_QUOTE", "TICK_RULE", "BAR_PROXY"] = (
+        buy_vol_source if has_classified else "BAR_PROXY"
+    )
+    share_thr_4a = 0.58 if has_classified else 0.60
+    result: dict[str, Any] = {
+        "triggered": False,
+        "auto_buy_mode": MODE4_AUTO_BUY_MODE,
+        "side": "LONG",
+        "mode4_subpattern": None,
+        "buy_vol_source": src,
+        "consec_buyin_bars": 0,
+        "parameter_provenance": MODE4_PARAMETER_PROVENANCE,
+        "observational_postwall_paper": True,
+        "excluded_from_fit": True,
+        "interval": iv,
+        "reasons": [],
+    }
+    reasons: list[str] = result["reasons"]
+    n = work.height
+    if n < 6:
+        reasons.append("INSUFFICIENT_CLOSED_BARS")
+        return result
+    has_tc = "trade_count" in work.columns
+    if require_trade_count and not has_tc:
+        reasons.append("TRADE_COUNT_UNAVAILABLE")
+        return result
+
+    work = work.with_columns(
+        pl.col(k).cast(pl.Float64) for k in ("open", "high", "low", "close", "volume")
+    ).with_columns(
+        pl.col("close").ewm_mean(span=5, adjust=False).alias("_ema5"),
+        pl.col("close").ewm_mean(span=13, adjust=False).alias("_ema13"),
+    )
+    o = work["open"].to_numpy()
+    h = work["high"].to_numpy()
+    lo = work["low"].to_numpy()
+    c = work["close"].to_numpy()
+    v = work["volume"].to_numpy()
+    ema5 = work["_ema5"].to_numpy()
+    ema13 = work["_ema13"].to_numpy()
+    tc = (
+        work["trade_count"].cast(pl.Float64).fill_null(0.0).to_numpy()
+        if has_tc
+        else np.full(n, float("inf"))
+    )
+    if has_classified:
+        bv = work["buy_volume"].cast(pl.Float64).fill_null(0.0).to_numpy()
+        sv = work["sell_volume"].cast(pl.Float64).fill_null(0.0).to_numpy()
+        share = np.where((bv + sv) > 0.0, bv / np.maximum(bv + sv, 1e-9), 0.0)
+        sell_v = sv
+    else:
+        share = (c - lo) / np.maximum(h - lo, 1e-9)
+        sell_v = v * (1.0 - share)
+    if "vwap" in work.columns:
+        vwap = work["vwap"].cast(pl.Float64).to_numpy()
+    else:
+        tp = (h + lo + c) / 3.0
+        vwap = np.cumsum(tp * v) / np.maximum(np.cumsum(v), 1e-9)
+    if "avwap" in work.columns:
+        avwap = work["avwap"].cast(pl.Float64).to_numpy()
+    else:
+        # Causal AVWAP anchored at the running session low (only bars <= t).
+        avwap = np.empty(n)
+        tp = (h + lo + c) / 3.0
+        anchor = 0
+        for t in range(n):
+            if lo[t] <= lo[anchor]:
+                anchor = t
+            w = v[anchor : t + 1]
+            avwap[t] = float(np.sum(tp[anchor : t + 1] * w) / max(float(np.sum(w)), 1e-9))
+    tr = np.maximum(
+        h - lo, np.maximum(np.abs(h - np.r_[o[0], c[:-1]]), np.abs(lo - np.r_[o[0], c[:-1]]))
+    )
+    atr = np.array([float(np.mean(tr[max(0, t - 13) : t + 1])) for t in range(n)])
+    natr = np.maximum(atr / np.maximum(c, 1e-9), 1e-6)
+    wick = np.array([_bar_upper_wick_frac(o[t], h[t], lo[t], c[t]) for t in range(n)])
+    last = n - 1
+    vwap_dist_natr = (c[last] - vwap[last]) / max(natr[last] * c[last], 1e-9)
+    result.update(
+        {
+            "close": float(c[last]),
+            "vwap": float(vwap[last]),
+            "avwap": float(avwap[last]),
+            "vwap_dist_natr": float(vwap_dist_natr),
+            "upper_wick_frac": float(wick[last]),
+            "buy_vol_share": float(share[last]),
+        }
+    )
+
+    # --- 4A CONSEC_BUYIN_WAVE -------------------------------------------------------------
+    def _wave_bar(t: int) -> bool:
+        return bool(
+            t >= 1
+            and c[t] > o[t]
+            and c[t] >= c[t - 1]
+            and share[t] >= share_thr_4a
+            and tc[t] >= min_tc
+            and wick[t] <= 0.35
+        )
+
+    k = last
+    while k >= 1 and _wave_bar(k):
+        k -= 1
+    streak_start = k + 1
+    quiet_win = v[max(0, streak_start - 20) : streak_start]
+    quiet_pos = quiet_win[quiet_win > 0.0]
+    eff_quiet = float(np.median(quiet_pos)) if quiet_pos.size >= 3 else 0.0
+    if eff_quiet > 0.0:
+        j = last
+        while j >= streak_start and v[j] >= 1.35 * eff_quiet:
+            j -= 1
+        streak_start = j + 1
+    streak_len = last - streak_start + 1 if eff_quiet > 0.0 else 0
+    result["eff_quiet"] = eff_quiet
+    if streak_len >= 1:
+        sl = slice(streak_start, last + 1)
+        streak_vol_ratio = float(np.mean(v[sl])) / eff_quiet
+        streak_dollar_vol = float(np.sum(v[sl] * c[sl]))
+    else:
+        streak_vol_ratio = 0.0
+        streak_dollar_vol = 0.0
+    result["streak_vol_ratio"] = streak_vol_ratio
+    result["streak_dollar_vol"] = streak_dollar_vol
+    wave_ok = bool(
+        streak_len >= min_bars_4a
+        and streak_vol_ratio >= 1.8
+        and streak_dollar_vol >= 250_000.0
+        and -0.3 <= vwap_dist_natr <= 2.0
+        and c[last] >= vwap[last]
+        and c[last] >= avwap[last]
+    )
+    if wave_ok:
+        result.update(
+            triggered=True, mode4_subpattern="CONSEC_BUYIN_WAVE", consec_buyin_bars=streak_len
+        )
+        reasons.append("MODE4A_CONSEC_BUYIN_WAVE")
+        return result
+    reasons.append("MODE4A_NOT_MET")
+
+    # --- 4B CONCESSION_ABSORPTION_BUYIN ---------------------------------------------------
+    r = last
+    while r >= 1 and share[r] >= 0.60 and c[r] > o[r] and wick[r] <= 0.35 and tc[r] >= min_tc:
+        r -= 1
+    reclaim_start = r + 1
+    reclaim_len = last - reclaim_start + 1
+    conc_end = reclaim_start - 1
+    q = conc_end
+    while q >= 1 and (conc_end - q) < 4 and (c[q] < o[q] or c[q] < c[q - 1]):
+        q -= 1
+    conc_start = q + 1
+    conc_len = conc_end - conc_start + 1
+    if reclaim_len < 2 or conc_len < 1 or conc_start < 2:
+        reasons.append("MODE4B_NOT_MET")
+        return result
+    session_open = float(o[0])
+    impulse_high = float(np.max(h[:conc_start]))
+    ret_from_open_pct = (impulse_high / max(session_open, 1e-9) - 1.0) * 100.0
+    impulse_ok = ret_from_open_pct >= 1.0 or (tod_rvol is not None and float(tod_rvol) >= 1.5)
+    conc_low = float(np.min(lo[conc_start : conc_end + 1]))
+    leg = max(impulse_high - session_open, 1e-9)
+    retrace_frac = (impulse_high - conc_low) / leg
+    depth_natr = (impulse_high - conc_low) / max(natr[conc_end] * impulse_high, 1e-9)
+    controlled = retrace_frac <= 0.382 or depth_natr <= 1.25
+    support = max(vwap[conc_end], avwap[conc_end], ema5[conc_end], ema13[conc_end])
+    toward_support = conc_low <= support * (1.0 + natr[conc_end])
+    impulse_vol = float(np.mean(v[max(0, conc_start - 5) : conc_start]))
+    conc_sell_vol = float(np.mean(sell_v[conc_start : conc_end + 1]))
+    contracting = conc_sell_vol <= 0.75 * impulse_vol
+    conc_red = [t for t in range(conc_start, conc_end + 1) if c[t] < o[t]]
+    conc_red_vol = (
+        float(np.mean(v[conc_red])) if conc_red else float(np.mean(v[conc_start : conc_end + 1]))
+    )
+    reclaim_vol = float(np.mean(v[reclaim_start : last + 1]))
+    reclaim_dollar_vol = float(np.sum(v[reclaim_start : last + 1] * c[reclaim_start : last + 1]))
+    ind = compute_high_technical_leader_indicators(
+        work.select("open", "high", "low", "close", "volume")
+    )
+    obv_s = ind.get("obv_slope_3")
+    adosc_v = ind.get("adosc")
+    cmf_v = ind.get("cmf_20")
+    mfi_v = ind.get("mfi")
+    reclaim_ok = bool(
+        c[last] >= max(vwap[last], avwap[last])
+        and c[last] >= ema5[last]
+        and reclaim_vol >= 1.5 * conc_red_vol
+        and reclaim_dollar_vol >= 250_000.0
+        and obv_s is not None
+        and obv_s > 0.0
+        and adosc_v is not None
+        and adosc_v > 0.0
+        and cmf_v is not None
+        and cmf_v > 0.05
+        and mfi_v is not None
+        and 45.0 <= mfi_v <= 82.0
+    )
+    result.update(
+        {
+            "ret_from_open_pct": ret_from_open_pct,
+            "retrace_frac": retrace_frac,
+            "concession_bars": conc_len,
+            "reclaim_bars": reclaim_len,
+            "reclaim_dollar_vol": reclaim_dollar_vol,
+            "obv_slope_3": obv_s,
+            "adosc": adosc_v,
+            "cmf_20": cmf_v,
+            "mfi": mfi_v,
+        }
+    )
+    if impulse_ok and controlled and toward_support and contracting and reclaim_ok:
+        result.update(
+            triggered=True,
+            mode4_subpattern="CONCESSION_ABSORPTION_BUYIN",
+            consec_buyin_bars=reclaim_len,
+        )
+        reasons.append("MODE4B_CONCESSION_ABSORPTION_BUYIN")
+    else:
+        reasons.append("MODE4B_NOT_MET")
+    return result
+
+
+def compute_potential_priority_score(
+    *,
+    vel_15s_per_min: float | None = None,
+    vel_5m_per_min: float | None = None,
+    consec_buyin_bars: int = 0,
+    buyin_vol_ratio: float | None = None,
+    mode4_triggered: bool = False,
+    mtf_alignment_count: int = 0,
+    intervals_available_count: int = 5,
+    choppiness_index: float | None = None,
+    coiled_breakout: bool = False,
+    tsmom_20d_aligned: bool | None = None,
+    macro_aligned: bool = False,
+    quality_tier: str | None = None,
+    spread_bps: float | None = None,
+    nbbo_age_s: float | None = None,
+    anti_climax_state: str | None = None,
+    upper_wick_frac: float | None = None,
+    fire_num: int = 0,
+) -> float:
+    """Deterministic, strictly causal 0..100 potential-priority composite (no ranks, no TV).
+
+    P1 early-ignition velocity (0..25) + P2 consecutive/concession buy-in volume (0..25) + P3
+    MTF alignment & regime quality (0..20) + P4 quality tier (0..15) + P5 microstructure
+    (0..10) + P6 anti-climax / fresh-fire hygiene (0..5), clamped to [0, 100].
+    """
+    v15 = _finite_or_none(vel_15s_per_min)
+    v5 = _finite_or_none(vel_5m_per_min)
+    p1 = 0.0
+    if v15 is not None and v15 > 0.0:
+        p1 += 15.0 * min(1.0, v15 / 1.0)
+        if v5 is not None and v15 >= v5:
+            p1 += 10.0
+
+    vr = _finite_or_none(buyin_vol_ratio)
+    p2 = 10.0 * min(1.0, max(0, int(consec_buyin_bars)) / 4.0)
+    if vr is not None:
+        p2 += 10.0 * min(1.0, max(0.0, (vr - 1.0) / 2.0))
+    if mode4_triggered:
+        p2 += 5.0
+
+    denom = max(1, min(5, int(intervals_available_count)))
+    mtf = max(0, min(int(mtf_alignment_count), denom))
+    if mtf >= 5 or (mtf == denom and denom >= 4):
+        p3 = 10.0
+    elif mtf >= 4:
+        p3 = 6.0
+    elif mtf >= 3:
+        p3 = 2.0
+    else:
+        p3 = 0.0
+    chop = _finite_or_none(choppiness_index)
+    if coiled_breakout or (chop is not None and chop <= 50.0):
+        p3 += 5.0
+    if tsmom_20d_aligned:
+        p3 += 2.5
+    if macro_aligned:
+        p3 += 2.5
+
+    p4 = _QUALITY_TIER_POINTS.get(str(quality_tier).strip().upper(), 0.0) if quality_tier else 0.0
+
+    p5 = 0.0
+    spr = _finite_or_none(spread_bps)
+    if spr is not None and spr >= 0.0:
+        if spr <= 5.0:
+            p5 += 7.0
+        elif spr < 35.0:
+            p5 += 7.0 * (35.0 - spr) / 30.0
+    age = _finite_or_none(nbbo_age_s)
+    if age is not None and age >= 0.0:
+        if age <= 2.0:
+            p5 += 3.0
+        elif age <= 5.0:
+            p5 += 1.5
+
+    wk = _finite_or_none(upper_wick_frac)
+    p6 = 0.0
+    if wk is not None:
+        if anti_climax_state == "CALM_NON_CHASED_ADMIT" and wk <= 0.25 and int(fire_num) == 0:
+            p6 = 5.0
+        elif wk <= 0.35 and int(fire_num) == 1:
+            p6 = 2.5
+
+    total = p1 + p2 + p3 + p4 + p5 + p6
+    return float(max(0.0, min(100.0, total)))
+
+
+def _velocity_accelerating(vel_15s: float, vel_5m: float, *, is_long: bool) -> bool:
+    """Side-aware acceleration: the 15s velocity leads the 5m velocity in the trade direction.
+
+    Velocities are signed (negative while falling), so a SHORT accelerates when the 15s
+    velocity is at least as negative as the 5m velocity.
+    """
+    return bool((vel_15s >= vel_5m) if is_long else (-vel_15s >= -vel_5m))
+
+
 def detect_early_second_breaking_points(
     mtf_df: pl.DataFrame,
     *,
@@ -4701,7 +5215,7 @@ def detect_early_second_breaking_points(
     enforce_prewall: bool = True,
     min_impulse_ratio: float = 3.0,
     min_move_pct: float = 0.5,
-    trigger_intervals: Sequence[str] = ("1s", "5s", "15s", "1m"),
+    trigger_intervals: Sequence[str] = ("1s", "5s", "15s", "30s", "1m"),
     fundamental_quality_by_symbol: Mapping[str, Any] | None = None,
     liquidity_quality_by_symbol: Mapping[str, Any] | None = None,
     macro_regime: int = 1,
@@ -4709,6 +5223,7 @@ def detect_early_second_breaking_points(
     stress_vix_level: float | None = None,
     session_count_by_symbol: Mapping[str, int] | None = None,
     prewall_cutoff_date: str = DISCOVERY_WALL_ISO,
+    enforce_early_ignition_hygiene: bool | None = None,
 ) -> list[EarlySecondBreakingPointSignal]:
     """Detect causal multi-timeframe early-second breaking points without future leakage.
 
@@ -4717,8 +5232,19 @@ def detect_early_second_breaking_points(
     as_of_ns` BEFORE any rolling baseline computations, and emits validated
     `EarlySecondBreakingPointSignal` contracts for `EARLY_IGNITION`, `CRITICAL_BREAKOUT`, and
     `POST_CRITICAL_CONTINUATION`.
+
+    Each signal also carries causal `vel_15s_per_min` / `vel_5m_per_min` (% per minute over
+    the trailing 15s / 5m of closed trigger bars, elapsed-time normalised), their
+    `velocity_accelerating` comparison, signed `vwap_dist_natr` and `upper_wick_frac`. With
+    early-ignition hygiene enforced (`enforce_early_ignition_hygiene=None` resolves to
+    `not enforce_prewall`: ON for the post-wall PAPER lane, OFF for pre-wall research replays so
+    fitted pre-wall behaviour is unchanged) a LONG `EARLY_IGNITION` additionally requires
+    `vwap_dist_natr <= 2.0` and `upper_wick_frac <= 0.35` (anti-chase; the bar is skipped and
+    ignition may still fire on a later qualifying bar).
     """
     from decimal import ROUND_HALF_UP, Decimal
+
+    from ml4t.engineer.features.regime import choppiness_index, fractal_efficiency
 
     from tier0_sota.conviction import EarlySecondBreakingPointSignal
 
@@ -4814,7 +5340,12 @@ def detect_early_second_breaking_points(
     if work.height == 0:
         return []
 
-    valid_trig = tuple(iv for iv in trigger_intervals if iv in ("1s", "5s", "15s", "1m"))
+    eff_early_hygiene = (
+        (not enforce_prewall)
+        if enforce_early_ignition_hygiene is None
+        else bool(enforce_early_ignition_hygiene)
+    )
+    valid_trig = tuple(iv for iv in trigger_intervals if iv in ("1s", "5s", "15s", "30s", "1m"))
     prior_20d_f = (
         float(prior_20d_high)
         if prior_20d_high is not None
@@ -4839,7 +5370,7 @@ def detect_early_second_breaking_points(
         ctx_close_ts: dict[str, np.ndarray] = {}
         ctx_open: dict[str, np.ndarray] = {}
         ctx_close: dict[str, np.ndarray] = {}
-        for iv_name in ("1s", "5s", "15s", "1m", "5m", "15m", "1h", "1D"):
+        for iv_name in ("1s", "5s", "15s", "30s", "1m", "5m", "15m", "1h", "1D"):
             iv_sub = (
                 sym_df.filter(pl.col("_iv") == iv_name)
                 .sort(["_ts_ns", "_tc_ns"])
@@ -4887,6 +5418,13 @@ def detect_early_second_breaking_points(
             vols = trig_df["_v"].to_numpy().astype(float)
             has_sess = "session" in trig_df.columns
             raw_sess = trig_df["session"].to_list() if has_sess else []
+            regime_df = trig_df.select(
+                fractal_efficiency("_c", 10).alias("fe"),
+                choppiness_index("_h", "_l", "_c", 14).alias("chop"),
+            )
+            fe_arr = regime_df["fe"].cast(pl.Float64).to_numpy()
+            chop_arr = regime_df["chop"].cast(pl.Float64).to_numpy()
+            day_start_idx = 0
 
             # Causal per-day state.
             cur_day: date | None = None
@@ -4934,6 +5472,7 @@ def detect_early_second_breaking_points(
 
                 if cur_day != day_i:
                     cur_day = day_i
+                    day_start_idx = i
                     session_open = oi
                     cum_pv = 0.0
                     cum_v = 0.0
@@ -5129,11 +5668,19 @@ def detect_early_second_breaking_points(
                     Literal["EARLY_IGNITION", "CRITICAL_BREAKOUT", "POST_CRITICAL_CONTINUATION"]
                     | None
                 ) = None
+                upper_wick_i = _bar_upper_wick_frac(oi, hi, li, ci)
+                vwap_dist_natr_i = (ci - vwap_i) / max(natr_i * ci, 1e-9)
+                early_hygiene_ok = (
+                    (not eff_early_hygiene)
+                    or (not is_long)
+                    or (vwap_dist_natr_i <= 2.0 and upper_wick_i <= 0.35)
+                )
                 if not early_fired and not at_or_above_critical:
-                    stage = "EARLY_IGNITION"
-                    early_fired = True
-                    pre_critical_high = max(pre_critical_high, hi)
-                    pre_critical_low = min(pre_critical_low, li)
+                    if early_hygiene_ok:
+                        stage = "EARLY_IGNITION"
+                        early_fired = True
+                        pre_critical_high = max(pre_critical_high, hi)
+                        pre_critical_low = min(pre_critical_low, li)
                 elif not critical_fired and at_or_above_critical:
                     stage = "CRITICAL_BREAKOUT"
                     critical_fired = True
@@ -5183,7 +5730,39 @@ def detect_early_second_breaking_points(
                 n_ign_now = len(sym_signals) + 1
                 sess_rvol_i = cum_v / max(1e-9, eff_quiet * max(1, session_bars))
                 tod_rvol_i = min(100.0, max(sess_rvol_i, vol_impulse * 0.5))
-                trig_lit: Literal["1s", "5s", "15s", "1m"] = trig_iv  # type: ignore[assignment]
+                trig_lit: Literal["1s", "5s", "15s", "30s", "1m"] = trig_iv  # type: ignore[assignment]
+
+                vel_pair: list[float] = []
+                for window_ns in (15_000_000_000, 300_000_000_000):
+                    j_w = int(np.searchsorted(tc_arr, tci - window_ns, side="right")) - 1
+                    if day_start_idx <= j_w < i:
+                        base_px = float(closes[j_w])
+                        elapsed_ns = tci - int(tc_arr[j_w])
+                    else:
+                        base_px = session_open
+                        elapsed_ns = tci - int(ts_arr[day_start_idx])
+                    elapsed_min = max(elapsed_ns, 1) / 60_000_000_000
+                    vel_pair.append(((ci / max(1e-9, base_px)) - 1.0) * 100.0 / elapsed_min)
+                vel_15s, vel_5m = vel_pair
+                fe_i = _finite_or_none(fe_arr[i])
+                chop_i = _finite_or_none(chop_arr[i])
+                tsmom_aligned_i: bool | None = None
+                if "1D" in ctx_close_ts:
+                    pos_d = int(np.searchsorted(ctx_close_ts["1D"], tci, side="right")) - 1
+                    if pos_d >= 20 and float(ctx_close["1D"][pos_d - 20]) > 0.0:
+                        d_ret = float(ctx_close["1D"][pos_d]) / float(ctx_close["1D"][pos_d - 20])
+                        tsmom_aligned_i = (d_ret > 1.0) if is_long else (d_ret < 1.0)
+                pps_i = compute_potential_priority_score(
+                    vel_15s_per_min=vel_15s if is_long else -vel_15s,
+                    vel_5m_per_min=vel_5m if is_long else -vel_5m,
+                    mtf_alignment_count=mtf_align_cnt,
+                    intervals_available_count=intervals_avail_i,
+                    choppiness_index=chop_i,
+                    tsmom_20d_aligned=tsmom_aligned_i,
+                    macro_aligned=(eff_macro == 1) if is_long else (eff_macro == -1),
+                    upper_wick_frac=upper_wick_i,
+                    fire_num=n_ign_now - 1,
+                )
                 side_lit: Literal["LONG", "SHORT"] = "LONG" if is_long else "SHORT"
                 as_of_d_str = (
                     datetime.fromtimestamp(tci / 1_000_000_000, tz=UTC)
@@ -5232,6 +5811,15 @@ def detect_early_second_breaking_points(
                     as_of_ns=tci,
                     as_of_date=as_of_d_str,
                     enforce_prewall=bool(enforce_prewall),
+                    potential_priority_score=round(pps_i, 4),
+                    choppiness_index=chop_i,
+                    fractal_efficiency=fe_i,
+                    tsmom_20d_aligned=tsmom_aligned_i,
+                    vel_15s_per_min=round(vel_15s, 6),
+                    vel_5m_per_min=round(vel_5m, 6),
+                    velocity_accelerating=_velocity_accelerating(vel_15s, vel_5m, is_long=is_long),
+                    vwap_dist_natr=round(vwap_dist_natr_i, 6),
+                    upper_wick_frac=round(min(1.0, upper_wick_i), 6),
                 )
                 sym_signals.append(sig)
                 active_probes.append(

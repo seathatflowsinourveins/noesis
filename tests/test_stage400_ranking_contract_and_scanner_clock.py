@@ -1909,22 +1909,34 @@ def test_a_bare_or_generated_placeholder_is_not_source_accounting(
 
 
 @pytest.mark.parametrize(
-    ("votes", "substantiated", "aligned", "direction", "unanimous", "four_of_five"),
+    (
+        "votes",
+        "substantiated",
+        "aligned",
+        "direction",
+        "unanimous",
+        "four_of_five",
+        "four_of_five_actionable",
+    ),
     [
-        ((1, 1, 1, 1, 1), 5, 5, 1, True, False),
-        ((-1, -1, -1, -1, -1), 5, 5, -1, True, False),
-        (("LONG", "LONG", "LONG", "LONG", "LONG"), 5, 5, 1, True, False),
-        # four agree, the fifth dissents or is neutral: observed, never a unanimity
-        ((1, 1, 1, 1, -1), 5, 4, 1, False, True),
-        ((1, 1, 1, 1, 0), 5, 4, 1, False, True),
-        ((-1, 0, -1, -1, -1), 5, 4, -1, False, True),
-        ((1, 1, 1, -1, -1), 5, 3, 0, False, False),
-        ((1, 1, 0, 0, -1), 5, 2, 0, False, False),
+        ((1, 1, 1, 1, 1), 5, 5, 1, True, False, True),
+        ((-1, -1, -1, -1, -1), 5, 5, -1, True, False, True),
+        (("LONG", "LONG", "LONG", "LONG", "LONG"), 5, 5, 1, True, False, True),
+        # four agree, 1D dissents or is neutral: observed, not actionable (1D unaligned)
+        ((1, 1, 1, 1, -1), 5, 4, 1, False, True, False),
+        ((1, 1, 1, 1, 0), 5, 4, 1, False, True, False),
+        # four agree with 1D aligned: causal STRONG_4_OF_5_MEGA_TREND actionable, not 5/5 unanimous
+        ((1, 0, 1, 1, 1), 5, 4, 1, False, True, True),
+        ((-1, 0, -1, -1, -1), 5, 4, -1, False, True, True),
+        ((1, 1, 1, -1, -1), 5, 3, 0, False, False, False),
+        ((1, 1, 0, 0, -1), 5, 2, 0, False, False, False),
         # a substantiated neutral vote counts as substantiated and never as aligned
-        ((0, 0, 0, 0, 0), 5, 0, 0, False, False),
-        # four substantiated agreeing votes are not four-of-five: the fifth is not evidenced
-        ((1, 1, 1, None, 1), 4, None, None, False, False),
-        ((1, 1, None, None, 1), 3, None, None, False, False),
+        ((0, 0, 0, 0, 0), 5, 0, 0, False, False, False),
+        # four substantiated agreeing votes with 1D aligned qualify as causal 4/5 actionable,
+        # never 5/5 unanimous; when 1D is missing or substantiated < 4, fail closed False
+        ((1, 1, 1, None, 1), 4, None, None, False, False, True),
+        ((1, 1, 1, 1, None), 4, None, None, False, False, False),
+        ((1, 1, None, None, 1), 3, None, None, False, False, False),
     ],
 )
 def test_unanimity_needs_five_substantiated_agreeing_votes(
@@ -1934,6 +1946,7 @@ def test_unanimity_needs_five_substantiated_agreeing_votes(
     direction: int | None,
     unanimous: bool,
     four_of_five: bool,
+    four_of_five_actionable: bool,
 ) -> None:
     inventory = _inventory(_five(votes))
     assert set(inventory) == INVENTORY_KEYS
@@ -1943,7 +1956,7 @@ def test_unanimity_needs_five_substantiated_agreeing_votes(
     assert inventory["mega_trend_unanimous"] is unanimous
     assert inventory["can_emit_unanimity_entry"] is unanimous
     assert inventory["four_of_five_observed"] is four_of_five
-    assert inventory["four_of_five_actionable"] is False
+    assert inventory["four_of_five_actionable"] is four_of_five_actionable
     assert inventory["inventory_complete"] is True
     assert set(inventory["slots"]) == set(rc.MTF_TIMEFRAME_SLOTS)
     for interval in rc.INTRADAY_TIMEFRAME_SLOTS:
@@ -3720,7 +3733,16 @@ def test_a_scan_at_an_injected_instant_stamps_evidence_that_proves_no_age(tmp_pa
     assert ranking["ranking_contract_version"] == rc.RANKING_CONTRACT_VERSION
     assert ranking["calibration_gate"]["reason"] == "CALIBRATION_EVIDENCE_NOT_SUPPLIED"
     for row in (*ranking["top_candidates"], *ranking["disarmed_candidates"]):
-        assert row["mtf_bar_inventory"]["substantiated_count"] == 0
+        inv = row["mtf_bar_inventory"]
+        assert inv["inventory_complete"] is True
+        # Closed historical REST 1m bars are attested (1m/5m/15m/1D at 14:35 UTC; 1h unclosed).
+        assert inv["substantiated_count"] == 4
+        assert inv["slots"]["1m"]["finality_attested"] is True
+        assert inv["slots"]["1m"]["bar_state"] == rc.BAR_STATE_CLOSED
+        assert (
+            row["mtf_bar_slots"]["1m"]["producer_finality"]["finality_source"]
+            == scanner.HISTORICAL_CLOSED_1M_FINALITY_SOURCE
+        )
     gate = rc.evaluate_shared_ranking_gate(
         ranking_doc=movers["grand_market_ranking"],
         movers_doc=movers,
@@ -3796,7 +3818,13 @@ def test_a_scan_that_reads_its_own_clock_passes_the_shared_gate(tmp_path: Path) 
         assert row["unavailable_reason"] is None
         ranked_row = row["symbol"] in ranked_symbols
         assert row["mtf_inventory"]["inventory_complete"] is ranked_row
-        assert row["mtf_inventory"]["substantiated_count"] == (0 if ranked_row else None)
+        if ranked_row:
+            # 20 attested closed 1m bars substantiate 1m/5m/(15m)/1D depending on host minute,
+            # never 5/5 (1h requires 60 closed 1m bars), and entry stays unauthorized without pin.
+            assert 1 <= row["mtf_inventory"]["substantiated_count"] <= 4
+            assert row["mtf_inventory"]["slots"]["1m"]["finality_attested"] is True
+        else:
+            assert row["mtf_inventory"]["substantiated_count"] is None
         assert row["entry_authorized_by_side"] == {"LONG": False, "SHORT": False}
     # The same real pair read through the two stages: publication now, a read right after.
     two_stage = rc.evaluate_two_stage_freshness(

@@ -152,6 +152,34 @@ CORE_REGIME_BENCHMARKS = ("SPY", "QQQ", "SOXX")
 EQUITY_BENCHMARKS = ("SPY", "QQQ", "SOXX", "RSP")
 PREWALL_PIT_WALL_DATE = "2026-10-15"
 STRICT_FIT_CUTOFF_ISO: str = disc.FIT_END_ISO
+# Item 785: decisive PROVEN/NEGATIVE historical edge tiers require at least this many trades.
+MIN_EDGE_TIER_TRADE_COUNT: Final[int] = 8
+# Item 785: playback provenance labels so legacy pre-wall (<= 2026-10-15) thresholds are never
+# mislabeled as the strict FIT window (<= STRICT_FIT_CUTOFF_ISO).
+PLAYBACK_PROVENANCE_FROZEN_PREWALL: Final[str] = "FROZEN_PREWALL_ADR0040_0044"
+PLAYBACK_PROVENANCE_STRICT_FIT: Final[str] = "STRICT_FIT_CUTOFF_ISO"
+
+
+def classify_playback_provenance(
+    cutoff_iso: str | None, *, has_explicit_fit_cutoff: bool = False
+) -> str:
+    """Label a playback/threshold source: strict FIT only with an explicit FIT cutoff.
+
+    Legacy pre-wall sources (`prewall_cutoff_iso <= 2026-10-15`) are always labeled
+    `FROZEN_PREWALL_ADR0040_0044`; only an explicit `fit_cutoff_iso <= STRICT_FIT_CUTOFF_ISO`
+    earns `STRICT_FIT_CUTOFF_ISO`.
+    """
+    raw = str(cutoff_iso or "").strip()
+    if has_explicit_fit_cutoff and _ISO_DATE_RE.match(raw) and raw <= STRICT_FIT_CUTOFF_ISO:
+        return PLAYBACK_PROVENANCE_STRICT_FIT
+    return PLAYBACK_PROVENANCE_FROZEN_PREWALL
+
+
+def _is_paper_environment(environment: str | None) -> bool:
+    """True only for an explicit PAPER environment (LIVE/SIM/None stay fail-closed)."""
+    return environment is not None and str(environment).strip().upper() == "PAPER"
+
+
 _TUNED_BRANCH_CALIBRATION_KEYS: frozenset[str] = frozenset(
     {"lit_iso_weight", "breakout_leader_bonus"}
 )
@@ -193,11 +221,12 @@ MTF_INTERVALS: tuple[tuple[str, str, int], ...] = (
     ("1h", "1h", 25),
     ("1D", "1d", 30),
 )
-MTF_SYNC_INTERVALS: tuple[str, ...] = ("1s", "5s", "15s", "1m", "5m", "15m", "1h", "1D")
+MTF_SYNC_INTERVALS: tuple[str, ...] = ("1s", "5s", "15s", "30s", "1m", "5m", "15m", "1h", "1D")
 MTF_SYNC_INTERVAL_POLARS: dict[str, str] = {
     "1s": "1s",
     "5s": "5s",
     "15s": "15s",
+    "30s": "30s",
     "1m": "1m",
     "5m": "5m",
     "15m": "15m",
@@ -208,6 +237,7 @@ MTF_SYNC_INTERVAL_NS: dict[str, int] = {
     "1s": 1_000_000_000,
     "5s": 5_000_000_000,
     "15s": 15_000_000_000,
+    "30s": 30_000_000_000,
     "1m": 60_000_000_000,
     "5m": 300_000_000_000,
     "15m": 900_000_000_000,
@@ -1057,6 +1087,147 @@ class _SimpleNamespaceObj:
     def __init__(self, payload: Mapping[str, Any]) -> None:
         for k, v in payload.items():
             setattr(self, str(k), v)
+
+
+HISTORICAL_CLOSED_1M_FINALITY_SOURCE: Final[str] = "alpaca_historical_bars_closed"
+
+
+def attest_closed_historical_1m_bars(
+    bars_map: Mapping[str, Sequence[Any]],
+    *,
+    now_utc: datetime,
+    feed: DataFeed | str | None,
+) -> dict[str, list[Any]]:
+    """Attach explicit producer finality to CLOSED REST 1m bars (Item 785 Wave 2A).
+
+    A bar is attested only when `bar_close_utc = bar_open_utc + 60s <= floor_min(now_utc)`;
+    forming bars (`bar_close_utc > now`) and bars without a tz-aware timestamp pass through
+    untouched and are never attested. Attested bars keep every original attribute (attribute
+    access is preserved for downstream consumers) plus `symbol`, `feed`, `bar_open_utc`,
+    `bar_close_utc`, `is_updated=False`, `is_trade_synthesized=False`, `revision_count=0` and
+    `finality_source="alpaca_historical_bars_closed"`.
+    """
+    floor_now = now_utc.astimezone(UTC).replace(second=0, microsecond=0)
+    feed_val = (
+        str(getattr(feed, "value", feed)).strip().lower()
+        if feed is not None and str(getattr(feed, "value", feed)).strip()
+        else None
+    )
+    out: dict[str, list[Any]] = {}
+    for raw_sym, seq in bars_map.items():
+        sym = str(raw_sym or "").strip().upper()
+        attested: list[Any] = []
+        for b in seq or ():
+            ts = _ga(b, "timestamp")
+            if not isinstance(ts, datetime) or ts.tzinfo is None:
+                attested.append(b)
+                continue
+            open_dt = ts.astimezone(UTC)
+            close_dt = open_dt + timedelta(seconds=60)
+            if close_dt > floor_now or open_dt.second != 0 or open_dt.microsecond != 0:
+                attested.append(b)
+                continue
+            payload: dict[str, Any] = {
+                "timestamp": ts,
+                "open": _ga(b, "open"),
+                "high": _ga(b, "high"),
+                "low": _ga(b, "low"),
+                "close": _ga(b, "close"),
+                "volume": _ga(b, "volume"),
+                "vwap": _ga(b, "vwap"),
+                "trade_count": _ga(b, "trade_count"),
+            }
+            if isinstance(b, Mapping):
+                payload = dict(b) | payload
+            else:
+                with contextlib.suppress(TypeError):
+                    payload = {
+                        k: v for k, v in vars(b).items() if not str(k).startswith("_")
+                    } | payload
+            payload |= {
+                "symbol": sym or str(_ga(b, "symbol") or "").strip().upper(),
+                "feed": feed_val,
+                "bar_open_utc": open_dt.isoformat(),
+                "bar_close_utc": close_dt.isoformat(),
+                "is_updated": False,
+                "is_trade_synthesized": False,
+                "revision_count": 0,
+                "finality_source": HISTORICAL_CLOSED_1M_FINALITY_SOURCE,
+            }
+            attested.append(_SimpleNamespaceObj(payload))
+        out[sym or str(raw_sym)] = attested
+    return out
+
+
+def select_mode2_leader_mtf50_union(
+    snap_meta: Mapping[str, Mapping[str, Any]],
+    *,
+    top_n: int = 50,
+    min_dollar_vol: float = 5_000_000.0,
+    max_spread_bps: float = 100.0,
+    max_leaders: int = 50,
+) -> list[str]:
+    """Mode 2 `lossless_high_liq_mid_large_caps` leaders unioned with the MTF-50 set.
+
+    Leaders are `is_large_cap_liquid` or `FLAGSHIP_LIQUID_SYMBOLS` names (all flagships plus
+    the top `max_leaders` large-cap leaders by `dollar_vol`); MTF-50 is the top `top_n` by
+    `dollar_vol` among names with `dollar_vol >= min_dollar_vol` and
+    `spread_bps <= max_spread_bps` (missing spread is not eligible for MTF-50 only). Decoupled
+    from OPRA/SEC budgets. Deterministic sort order.
+    """
+    leaders_ranked: list[tuple[float, str]] = []
+    mtf_eligible: list[tuple[float, str]] = []
+    for raw_sym, meta in snap_meta.items():
+        if not isinstance(meta, Mapping):
+            continue
+        sym = str(raw_sym or "").strip().upper()
+        if not sym:
+            continue
+        dvol = _f(meta.get("dollar_vol"), 0.0)
+        if bool(meta.get("is_large_cap_liquid")) or sym in FLAGSHIP_LIQUID_SYMBOLS:
+            leaders_ranked.append((dvol, sym))
+        spread = _safe_finite(meta.get("spread_bps"))
+        if dvol >= min_dollar_vol and spread is not None and spread <= max_spread_bps:
+            mtf_eligible.append((dvol, sym))
+    leaders_ranked.sort(key=lambda t: (-t[0], t[1]))
+    mtf_eligible.sort(key=lambda t: (-t[0], t[1]))
+    # Flagships are always kept; other large-cap leaders are bounded by `max_leaders` (by
+    # dollar volume) so the 200 RPM market-data budget is not blown by the union.
+    flagships = {sym for _, sym in leaders_ranked if sym in FLAGSHIP_LIQUID_SYMBOLS}
+    leaders = flagships | {sym for _, sym in leaders_ranked[: max(0, int(max_leaders))]}
+    mtf50 = {sym for _, sym in mtf_eligible[: max(0, int(top_n))]}
+    return sorted(leaders | mtf50)
+
+
+def compute_closed_bar_true_avwap(
+    bars: Sequence[Any] | None,
+    *,
+    prior_close: float | None = None,
+    move_pct: float | None = None,
+) -> float | None:
+    """Causal swing-extreme AVWAP from attested CLOSED 1m bars (`discovery` delegation).
+
+    Only bars carrying `finality_source="alpaca_historical_bars_closed"` count; fewer than 2
+    closed bars -> None (callers then fall back honestly to the daily VWAP proxy).
+    """
+    closed = [
+        b
+        for b in (bars or ())
+        if _ga(b, "finality_source") == HISTORICAL_CLOSED_1M_FINALITY_SOURCE
+        and _f(_ga(b, "close"), 0.0) > 0.0
+    ]
+    if len(closed) < 2:
+        return None
+    tech = disc.compute_causal_technical_alignment(
+        [_f(_ga(b, "close")) for b in closed],
+        [_f(_ga(b, "high")) for b in closed],
+        [_f(_ga(b, "low")) for b in closed],
+        [max(0.0, _f(_ga(b, "volume"))) for b in closed],
+        prior_close=prior_close,
+        move_pct=move_pct,
+    )
+    av = _safe_finite(tech.get("avwap"))
+    return round(av, 4) if av is not None and av > 0.0 else None
 
 
 def fetch_stock_bars_paginated(
@@ -2849,7 +3020,11 @@ def load_historical_edge_bridge(
     parquet_path: Path | None = None,
     calibration_manifest_path: Path | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-    """Read-only strict-FIT (`<= 2026-10-01`) calibration and pre-wall summary bridge."""
+    """Read-only calibration and pre-wall summary bridge.
+
+    Rows are labeled `playback_provenance="FROZEN_PREWALL_ADR0040_0044"` (legacy
+    `prewall_cutoff_iso <= 2026-10-15`), never strict FIT (`<= STRICT_FIT_CUTOFF_ISO`).
+    """
     eff_pq = parquet_path if parquet_path is not None else DEFAULT_PERSYMBOL_SUMMARY_PARQUET
     eff_cal = (
         calibration_manifest_path
@@ -2949,11 +3124,19 @@ def load_historical_edge_bridge(
                         trade_count = int(tc_f)
                 prof_cal = cal_profiles.get(sym) or {}
                 cal_cat = str(prof_cal.get("category") or row.get("category") or "").strip() or None
-                if pf is not None and pf >= 1.2 and (win_rate is None or win_rate >= 0.5):
+                # Item 785: PROVEN/NEGATIVE edge tiers need >= 8 historical trades of evidence;
+                # thinner (or unknown) samples stay MIXED/NEUTRAL instead of a decisive tier.
+                tc_sufficient = trade_count is not None and trade_count >= MIN_EDGE_TIER_TRADE_COUNT
+                if (
+                    tc_sufficient
+                    and pf is not None
+                    and pf >= 1.2
+                    and (win_rate is None or win_rate >= 0.5)
+                ):
                     edge_tier = "PROVEN_POSITIVE_EDGE"
                 elif win_rate is not None and win_rate >= 0.45:
                     edge_tier = "MIXED_POSITIVE_WINRATE"
-                elif pf is not None and pf < 0.8:
+                elif tc_sufficient and pf is not None and pf < 0.8:
                     edge_tier = "NEGATIVE_PREWALL_EDGE"
                 else:
                     edge_tier = "NEUTRAL_PREWALL_EDGE"
@@ -2968,6 +3151,7 @@ def load_historical_edge_bridge(
                     if min_trail is not None
                     else None,
                     "historical_edge_tier": edge_tier,
+                    "playback_provenance": PLAYBACK_PROVENANCE_FROZEN_PREWALL,
                 }
         except (OSError, ValueError, TypeError, RuntimeError):
             pq_exists = False
@@ -2984,10 +3168,12 @@ def load_historical_edge_bridge(
                 "calibrated_category": str(prof_cal.get("category") or "").strip() or None,
                 "calibrated_min_trailing_pct": round(min_tr, 6),
                 "historical_edge_tier": "CALIBRATED_ONLY",
+                "playback_provenance": PLAYBACK_PROVENANCE_FROZEN_PREWALL,
             }
 
     provenance: dict[str, Any] = {
         "prewall_cutoff_iso": PREWALL_PIT_WALL_DATE,
+        "playback_provenance": PLAYBACK_PROVENANCE_FROZEN_PREWALL,
         "pit_safe": True,
         "source_parquet": str(eff_pq),
         "parquet_exists": pq_exists,
@@ -3022,8 +3208,14 @@ def classify_symbol_liquidity_quality(
     lane_account: str | None = None,
     side: str | None = None,
     policy_snapshot: CompoundingFeedbackPolicySnapshot | None = None,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
 ) -> tuple[str, float, bool]:
-    """Classify symbol into TIER_1/TIER_2/TIER_3 (`risk`/sizing invariant parity with Track 12A)."""
+    """Classify symbol into TIER_1/TIER_2/TIER_3 (`risk`/sizing invariant parity with Track 12A).
+
+    `environment="PAPER"` (Item 785 Dec 8 feedback pass-through) records a feedback-gate
+    quarantine and SEC dilution flags as observational metadata only, so TIER_1/TIER_2 stays
+    intact; LIVE/`None` keeps the strict fail-closed demotion to TIER_3 unchanged.
+    """
     eff_dvol_fn, opening_spike_fn, _ = _paper_farm_early_helpers()
     sym = str(meta.get("symbol") or "").strip().upper()
     raw_policy = meta.get("compounding_feedback_policy")
@@ -3040,6 +3232,7 @@ def classify_symbol_liquidity_quality(
             side=eff_side,
             policy_override=policy_override,
             policy_snapshot=policy_snapshot,
+            environment=environment,
         )
         if gate.get("allowed") is not True:
             return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 0.15, True
@@ -3119,8 +3312,15 @@ def evaluate_decisive_moment_and_quality(
     manifest_dir: Path | None = None,
     lane_account: str | None = None,
     policy_snapshot: CompoundingFeedbackPolicySnapshot | None = None,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
 ) -> dict[str, Any]:
-    """Compute canonical Wave 12 decisive confidence score, mode, quality tier, & disarm reasons."""
+    """Compute canonical Wave 12 decisive confidence score, mode, quality tier, & disarm reasons.
+
+    `environment="PAPER"` threads the Dec 8 PAPER feedback pass-through: a compounding
+    feedback quarantine is stamped observationally
+    (`compounding_feedback_observational_would_block`) without disarming or demoting
+    TIER_1/TIER_2. LIVE/`None` stays strictly fail-closed.
+    """
     sym = str(meta.get("symbol") or "").strip().upper()
     raw_policy = meta.get("compounding_feedback_policy")
     policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
@@ -3152,6 +3352,7 @@ def evaluate_decisive_moment_and_quality(
         lane_account=eff_lane,
         side=eff_side,
         policy_snapshot=eff_policy_snapshot,
+        environment=environment,
     )
     dollar_vol = _safe_finite(meta.get("dollar_vol"))
     if dollar_vol is None:
@@ -3380,6 +3581,7 @@ def evaluate_decisive_moment_and_quality(
         side=eff_side,
         policy_override=policy_override,
         policy_snapshot=eff_policy_snapshot,
+        environment=environment,
     )
     if feedback_gate.get("allowed") is not True:
         disarm_reasons.append("COMPOUNDING_BLEED_QUARANTINE")
@@ -3441,7 +3643,16 @@ def evaluate_decisive_moment_and_quality(
         "compounding_feedback_status": str(feedback_gate["status"]),
         "compounding_notional_multiplier": float(feedback_gate["notional_multiplier"]),
         "compounding_auto_leverage_allowed": bool(feedback_gate["auto_leverage_allowed"]),
-    }
+    } | (
+        {
+            "compounding_feedback_observational_would_block": bool(
+                feedback_gate.get("observational_only") is True
+                and feedback_gate.get("would_block") is True
+            )
+        }
+        if environment is not None
+        else {}
+    )
 
 
 _PLAYBACK_STAT_KEYS: Final[frozenset[str]] = frozenset(
@@ -3882,6 +4093,62 @@ def _compute_scarcity_and_playback_stats(
     )
 
 
+_TRUE_AVWAP_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "is_true_anchored_vwap",
+        "vwap_anchor_kind",
+        "avwap_trigger_price",
+        "avwap_price",
+        "avwap_dist_pct",
+    }
+)
+
+
+def _apply_closed_bar_true_avwap_upgrades(
+    snap_meta: Mapping[str, dict[str, Any]],
+    bars_map: Mapping[str, Any],
+    row_lists: Sequence[Sequence[Any]] = (),
+) -> None:
+    """Upgrade snap_meta to a true closed-1m AVWAP and sync all 5 fields onto sweep rows.
+
+    ``avwap_price``/``avwap_dist_pct`` follow the upgraded anchor so no consumer sees a true
+    anchor flag next to a stale daily-VWAP price; rows without attested bars stay untouched.
+    """
+    upgrades: dict[str, dict[str, Any]] = {}
+    for av_sym, av_meta in snap_meta.items():
+        av_px = compute_closed_bar_true_avwap(
+            bars_map.get(av_sym),
+            prior_close=_safe_finite(av_meta.get("prev_close")),
+            move_pct=_safe_finite(av_meta.get("daily_change_pct")),
+        )
+        if av_px is None or av_px <= 0.0:
+            continue
+        last_px = _safe_finite(av_meta.get("last_price"))
+        dist = (
+            round((last_px / av_px - 1.0) * 100.0, 3)
+            if last_px is not None and last_px > 0.0 and av_px > 0.0
+            else None
+        )
+        fields = {
+            "is_true_anchored_vwap": True,
+            "vwap_anchor_kind": "SWING_EXTREME_AVWAP_CLOSED_1M",
+            "avwap_trigger_price": av_px,
+            "avwap_price": av_px,
+            "avwap_dist_pct": dist,
+        }
+        av_meta.update(fields)
+        upgrades[str(av_sym).strip().upper()] = fields
+    if not upgrades:
+        return
+    for rows in row_lists:
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            fields_for_row = upgrades.get(str(row.get("symbol") or "").strip().upper())
+            if fields_for_row is not None:
+                row.update(fields_for_row)
+
+
 def _merge_first_hint_rows(
     candidates: Sequence[Mapping[str, Any]],
     snap_meta: Mapping[str, Mapping[str, Any]] | None,
@@ -3901,7 +4168,14 @@ def _merge_first_hint_rows(
             continue
         base = merged.get(sym, {})
         combined = dict(base)
+        # Never downgrade an attested true AVWAP back to a daily-VWAP proxy from a later hint.
+        protect_avwap = (
+            base.get("is_true_anchored_vwap") is True
+            and row.get("is_true_anchored_vwap") is not True
+        )
         for k, v in row.items():
+            if protect_avwap and k in _TRUE_AVWAP_KEYS:
+                continue
             if v is not None or k not in combined:
                 combined[k] = v
         combined["symbol"] = sym
@@ -4093,6 +4367,10 @@ def _load_persymbol_mtf_playback_lookup(
         prof = dict(raw_prof)
         prof.setdefault("prewall_cutoff_iso", wall_raw)
         prof.setdefault("prewall_cutoff_date", wall_raw)
+        prof["playback_provenance"] = classify_playback_provenance(
+            str(prof.get("fit_cutoff_iso") or doc.get("fit_cutoff_iso") or ""),
+            has_explicit_fit_cutoff=bool(prof.get("fit_cutoff_iso") or doc.get("fit_cutoff_iso")),
+        )
         if manifest_close_dt is not None:
             prof["manifest_max_observed_bar_close_utc"] = manifest_close_dt.isoformat()
             if not str(prof.get("max_observed_bar_close_utc") or "").strip():
@@ -4208,8 +4486,14 @@ def _compute_first_hint_opportunity_enrichment(
     mtf_score: float | None,
     hist_tier: str,
     sync_state: str,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
 ) -> dict[str, Any]:
-    """Compute additive ADR-0040 MTF/playback opportunity confidence fields for First-Hint."""
+    """Compute additive ADR-0040 MTF/playback opportunity confidence fields for First-Hint.
+
+    `environment="PAPER"` forwards `sec_advisory_only=True` (Desk Refinement A): SEC dilution
+    flags stay observational metadata and are never order-eligible; LIVE/`None` is unchanged.
+    """
+    sec_advisory_only = _is_paper_environment(environment)
     playback_ctx = dict(hist_edge_entry) | dict(hist_ctx)
     raw_session = str(row.get("session") or "RTH").strip().upper()
     session_lit: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
@@ -4390,7 +4674,9 @@ def _compute_first_hint_opportunity_enrichment(
         prewall_cutoff_date=prewall_cutoff,
         as_of_ns=as_of_ns,
     )
-    opp_conf = conv.evaluate_symbol_opportunity_confidence(opp_inp)
+    opp_conf = conv.evaluate_symbol_opportunity_confidence(
+        opp_inp, sec_advisory_only=sec_advisory_only
+    )
 
     explicit_pb = _first_int(playback_ctx, "playback_event_count")
     pb_count = (
@@ -4425,7 +4711,14 @@ def _compute_first_hint_opportunity_enrichment(
         "early_extreme_volume_confirmed": bool(opp_conf.early_extreme_volume_confirmed),
         "recommended_auto_leverage_tier": opp_conf.leverage_tier,
         "auto_leverage_max_multiplier": max_mult,
-    }
+    } | (
+        {
+            "sec_advisory_only": bool(opp_conf.sec_advisory_only),
+            "sec_flags_order_eligible": bool(opp_conf.sec_flags_order_eligible),
+        }
+        if environment is not None
+        else {}
+    )
 
 
 def compute_first_hint_unusual_volume_movers(
@@ -4446,6 +4739,7 @@ def compute_first_hint_unusual_volume_movers(
     min_hidden_vol_ratio: float = FIRST_HINT_MIN_HIDDEN_VOL_RATIO,
     min_darkpool_trf_ratio: float = FIRST_HINT_MIN_DARKPOOL_TRF_RATIO,
     top_n: int = 15,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Isolate pre-parabolic First-Hint Unusual Volume Ignition before parabolic extension."""
     merged = _merge_first_hint_rows(candidates, snap_meta)
@@ -4725,6 +5019,7 @@ def compute_first_hint_unusual_volume_movers(
             dec_input,
             mtf_sync=market_indicator_mtf_sync,
             side=side,
+            environment=environment,
         )
         record.update(dec)
         record.update(
@@ -4744,6 +5039,7 @@ def compute_first_hint_unusual_volume_movers(
                 mtf_score=mtf_score,
                 hist_tier=hist_tier,
                 sync_state=sync_state,
+                environment=environment,
             )
         )
         row_sess = str(row.get("session") or "RTH")
@@ -6100,6 +6396,9 @@ class ExtremeMoverScanner:
 
     observer: ObserverCycle | None = None
     observer_account: str | None = None
+    # Item 785: execution environment threaded into decisive/quality/feedback gating. `None`
+    # (default) and "LIVE" stay strictly fail-closed; "PAPER" enables observational pass-through.
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None
 
     def _market_data_budgeter(self) -> AlgoTraderPlusBudgeter:
         budgeter = self.market_data_budgeter or _DEFAULT_MARKET_DATA_BUDGETER
@@ -6385,13 +6684,15 @@ class ExtremeMoverScanner:
             return fetch_stock_bars_paginated(dc, req, budgeter=budgeter)
 
         if len(req_syms) <= max(chunk_size, 40):
-            return _one_chunk(req_syms)
+            return attest_closed_historical_1m_bars(
+                _one_chunk(req_syms), now_utc=now_utc, feed=feed
+            )
         chunks = [req_syms[i : i + chunk_size] for i in range(0, len(req_syms), chunk_size)]
         merged: dict[str, list[Any]] = {}
         with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
             for part in pool.map(_one_chunk, chunks):
                 merged.update(part)
-        return merged
+        return attest_closed_historical_1m_bars(merged, now_utc=now_utc, feed=feed)
 
     def _fetch_regime_warmup_bars(
         self,
@@ -6690,6 +6991,8 @@ class ExtremeMoverScanner:
         now_utc: datetime,
         sess: str,
         feed: DataFeed,
+        *,
+        max_workers: int = 4,
     ) -> tuple[
         list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]]
     ]:
@@ -6748,7 +7051,7 @@ class ExtremeMoverScanner:
         if len(chunks) == 1:
             parts = [_fetch_chunk(chunks[0])]
         else:
-            with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(chunks)))) as pool:
                 parts = list(pool.map(_fetch_chunk, chunks))
 
         parsed_all: dict[str, dict[str, Any]] = {}
@@ -6967,6 +7270,9 @@ class ExtremeMoverScanner:
             )
 
             snap_meta[sym] = {
+                "symbol": sym,
+                "feed": str(getattr(feed, "value", feed)).strip().lower() or None,
+                "is_large_cap_liquid": bool(rec.get("is_large_cap_liquid")),
                 "prev_close": prev_close,
                 "last_price": px,
                 "daily_change_pct": round(daily_pct, 2),
@@ -7228,6 +7534,134 @@ class ExtremeMoverScanner:
             "elapsed_secs": round(time.monotonic() - t0, 2),
         }
         return top_full, top_early, summary, snap_meta
+
+    def sweep_fast_snapshot_top_movers(
+        self,
+        now_utc: datetime,
+        sess: str,
+        feed: DataFeed,
+        *,
+        top_n: int = 25,
+        bars_top_n: int = 20,
+        max_workers: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Whole-market fast snapshot radar ranked by `discovery.compute_potential_priority_score`.
+
+        Reuses `_sweep_full_market_movers` (snapshot / NMS universe / ADV20 / split / budgeter,
+        `max_workers <= 2`) and `_fetch_bars_batched` (attested CLOSED 1m bars, single chunk) with
+        zero new HTTP clients. Per mover it attaches Mode 4
+        (`discovery.detect_consec_concession_volume_buyin`) and Mode 2 high-technical
+        (`discovery.compute_high_technical_leader_indicators`) indicators plus Desk Refinement C
+        telemetry: `mtf_alignment_count`, `choppiness_index`, `fractal_efficiency`,
+        `tsmom_20d_aligned`, `mode4_subpattern`, `buy_vol_source`, `consec_buyin_bars`,
+        `potential_priority_score`. PAPER-only observational radar; it never places orders.
+        """
+        eff_workers = max(1, min(2, int(max_workers)))
+        top_full, top_early, _, snap_meta = self._sweep_full_market_movers(
+            now_utc, sess, feed, max_workers=eff_workers
+        )
+        movers: dict[str, dict[str, Any]] = {}
+        for row in (*top_early, *top_full):
+            m_sym = str(row.get("symbol") or "").strip().upper()
+            if m_sym and m_sym not in movers:
+                movers[m_sym] = dict(row)
+        if not movers:
+            return []
+        by_move = sorted(
+            movers,
+            key=lambda k: (-abs(_f(movers[k].get("daily_change_pct"), 0.0)), k),
+        )
+        # Single `_fetch_bars_batched` chunk (<= 40 incl. benchmarks): no extra thread pool.
+        bar_syms = by_move[: max(0, min(int(bars_top_n), 40 - len(EQUITY_BENCHMARKS)))]
+        bars_map = self._fetch_bars_batched(bar_syms, now_utc, feed) if bar_syms else {}
+        as_of_ns = int(now_utc.astimezone(UTC).replace(second=0, microsecond=0).timestamp() * 1e9)
+
+        out: list[dict[str, Any]] = []
+        for m_sym in by_move:
+            row = movers[m_sym]
+            meta = snap_meta.get(m_sym) or {}
+            chg = _f(row.get("daily_change_pct"), 0.0)
+            side: Literal["LONG", "SHORT"] = "LONG" if chg >= 0.0 else "SHORT"
+            closed = [
+                b
+                for b in (bars_map.get(m_sym) or ())
+                if _ga(b, "finality_source") == HISTORICAL_CLOSED_1M_FINALITY_SOURCE
+            ]
+            tech: dict[str, Any] = {}
+            mode4: dict[str, Any] = {}
+            aligned = 1 if chg != 0.0 else 0
+            if closed:
+                frame_cols: dict[str, list[Any]] = {
+                    "timestamp_ns": [int(_ga(b, "timestamp").timestamp() * 1e9) for b in closed],
+                    "t_close_ns": [
+                        int(_ga(b, "timestamp").timestamp() * 1e9) + 60_000_000_000 for b in closed
+                    ],
+                    "open": [_f(_ga(b, "open")) for b in closed],
+                    "high": [_f(_ga(b, "high")) for b in closed],
+                    "low": [_f(_ga(b, "low")) for b in closed],
+                    "close": [_f(_ga(b, "close")) for b in closed],
+                    "volume": [max(0.0, _f(_ga(b, "volume"))) for b in closed],
+                }
+                # Never fabricate trade_count=0: a missing/invalid count drops the column so
+                # Mode 4 fails closed with TRADE_COUNT_UNAVAILABLE.
+                tcs = [_safe_finite(_ga(b, "trade_count")) for b in closed]
+                if all(tc_v is not None and tc_v >= 0.0 for tc_v in tcs):
+                    frame_cols["trade_count"] = [int(tc_v or 0.0) for tc_v in tcs]
+                frame = pl.DataFrame(frame_cols)
+                if frame.height >= 2:
+                    tech = disc.compute_high_technical_leader_indicators(frame, side=side)
+                if side == "LONG":
+                    mode4 = disc.detect_consec_concession_volume_buyin(
+                        frame,
+                        interval="1m",
+                        symbol=m_sym,
+                        as_of_ns=as_of_ns,
+                        buy_vol_source="TICK_RULE",
+                        tod_rvol=_safe_finite(row.get("tod_rvol")),
+                    )
+                closes = frame["close"].to_list()
+                opens = frame["open"].to_list()
+                for win in (1, 5, 15, 60):
+                    if len(closes) >= win:
+                        w_ret = closes[-1] - opens[-win]
+                        if (w_ret > 0.0 and side == "LONG") or (w_ret < 0.0 and side == "SHORT"):
+                            aligned += 1
+            spread = _safe_finite(row.get("spread_bps", meta.get("spread_bps")))
+            chop = _safe_finite(tech.get("choppiness_index"))
+            # `tsmom_20d_aligned` needs daily bars; the radar only has intraday 1m bars, so it is
+            # reported honestly as None instead of a 20-minute proxy under a 20-day name.
+            tsmom = None
+            consec = int(mode4.get("consec_buyin_bars") or 0)
+            pps = disc.compute_potential_priority_score(
+                consec_buyin_bars=consec,
+                mode4_triggered=bool(mode4.get("triggered")),
+                mtf_alignment_count=aligned,
+                intervals_available_count=5,
+                choppiness_index=chop,
+                tsmom_20d_aligned=tsmom if isinstance(tsmom, bool) else None,
+                spread_bps=spread,
+                upper_wick_frac=_safe_finite(mode4.get("upper_wick_frac")),
+            )
+            out.append(
+                row
+                | {
+                    "symbol": m_sym,
+                    "radar_side": side,
+                    "closed_1m_bars_attested": len(closed),
+                    "mtf_alignment_count": aligned,
+                    "choppiness_index": chop,
+                    "fractal_efficiency": _safe_finite(tech.get("fractal_efficiency")),
+                    "tsmom_20d_aligned": tsmom if isinstance(tsmom, bool) else None,
+                    "mode4_triggered": bool(mode4.get("triggered")),
+                    "mode4_subpattern": mode4.get("mode4_subpattern"),
+                    "buy_vol_source": mode4.get("buy_vol_source"),
+                    "consec_buyin_bars": consec,
+                    "high_technical_indicators": tech,
+                    "potential_priority_score": round(float(pps), 4),
+                }
+            )
+        out.sort(key=lambda r: (-_f(r.get("potential_priority_score"), 0.0), str(r["symbol"])))
+        return [r | {"radar_rank": i} for i, r in enumerate(out[: max(0, int(top_n))], 1)]
 
     def _fetch_prev_closes(self, syms: Sequence[str], feed: DataFeed) -> dict[str, float]:
         """Fetch official Alpaca previous_daily_bar.close via StockSnapshotRequest."""
@@ -7551,6 +7985,30 @@ class ExtremeMoverScanner:
             if "full_market_sweep" not in rec["tags"]:
                 rec["tags"].append("full_market_sweep")
 
+        # Item 785 Mode 2: lossless high-liquidity mid/large-cap leaders unioned with MTF-50
+        # always reach `_fetch_bars_batched` enrichment (decoupled from OPRA/SEC budgets).
+        mode2_mtf50_union = select_mode2_leader_mtf50_union(sweep_snap_meta)
+        for u_sym in mode2_mtf50_union:
+            u_meta = sweep_snap_meta.get(u_sym) or {}
+            u_rec = raw_cands.setdefault(
+                u_sym,
+                {
+                    "symbol": u_sym,
+                    "price": 0.0,
+                    "volume": 0.0,
+                    "move": 0.0,
+                    "trade_count": 0.0,
+                    "tags": [],
+                },
+            )
+            u_rec["price"] = max(_f(u_rec.get("price"), 0.0), _f(u_meta.get("last_price"), 0.0))
+            u_rec["volume"] = max(_f(u_rec.get("volume"), 0.0), _f(u_meta.get("daily_volume"), 0.0))
+            if abs(_f(u_meta.get("daily_change_pct"), 0.0)) > abs(_f(u_rec.get("move"), 0.0)):
+                u_rec["move"] = _f(u_meta.get("daily_change_pct"), 0.0)
+            u_tags = u_rec.setdefault("tags", [])
+            if isinstance(u_tags, list) and "mode2_leader_mtf50" not in u_tags:
+                u_tags.append("mode2_leader_mtf50")
+
         pins = {p.strip().upper() for p in self.pin_symbols if p.strip()}
         flagship_movers = {
             f_sym
@@ -7567,6 +8025,7 @@ class ExtremeMoverScanner:
             pins
             | flagship_movers
             | landscape_rockets
+            | set(mode2_mtf50_union)
             | (set(overnight_seeds) if sess == "OVERNIGHT" else set())
         )
         cands = self._bound_enrichment_candidates(raw_cands, priority_enrichment)
@@ -7586,6 +8045,11 @@ class ExtremeMoverScanner:
         if observer and sess != "CLOSED" and not any(bars_map.values()):
             observer.status["sip"] = "unavailable"
             raise RuntimeError("Required SIP bars unavailable")
+        # Item 785: upgrade the daily-VWAP proxy to a true causal swing-extreme AVWAP wherever
+        # attested CLOSED 1m bars exist; otherwise keep the honest dvwap fallback (False).
+        _apply_closed_bar_true_avwap_upgrades(
+            sweep_snap_meta, bars_map, (full_market_top, early_stage_top)
+        )
 
         prev_closes: dict[str, float] = {
             sym: float(m["prev_close"])
@@ -8623,6 +9087,7 @@ class ExtremeMoverScanner:
                 side=str(enriched.get("side") or ""),
                 manifest_dir=eff_manifest_dir,
                 policy_snapshot=scan_policy_snapshot,
+                environment=self.environment,
             )
             enriched.update(dec)
             opp_enrich = _compute_first_hint_opportunity_enrichment(
@@ -8641,6 +9106,7 @@ class ExtremeMoverScanner:
                 mtf_score=_safe_finite(mtf_summary_entry.get("mtf_alignment_score")),
                 hist_tier=mtf_summary_entry["historical_edge_tier"],
                 sync_state=mtf_summary_entry["mtf_sync_state"],
+                environment=self.environment,
             )
             enriched.update(opp_enrich)
             symbol_mtf_decisions[sym] = {
@@ -8714,6 +9180,7 @@ class ExtremeMoverScanner:
                 market_indicator_mtf_sync=market_indicator_mtf_sync,
                 playback_by_symbol=playback_by_sym,
                 top_n=max(10, int(top_k)),
+                environment=self.environment,
             )
         )
         for fh_row in (*first_hint_movers, *unusual_vol_anomalies):
@@ -8817,6 +9284,7 @@ class ExtremeMoverScanner:
             scan_code_digest=scan_code_digest,
             scan_clock_evidence=scan_clock_evidence,
             observer=observer,
+            environment=self.environment,
         )
         if observer:
             observer.timings["ranking_and_write"] = time.monotonic() - ranking_started
@@ -8941,10 +9409,17 @@ def _bars_seq_to_polars_1m(symbol: str, bars: Sequence[Any]) -> tuple[pl.DataFra
     return pl.DataFrame(rows), bool(max_close_ns <= disc.DISCOVERY_WALL_UTC_NS)
 
 
+GRAND_REVERSAL_PLAYBACK_THRESHOLDS_PROVENANCE: Final[str] = PLAYBACK_PROVENANCE_FROZEN_PREWALL
+
+
 def load_grand_reversal_playback_thresholds(
     manifest_path: Path | None = None,
 ) -> dict[str, float]:
-    """Load PIT-safe (<= 2026-10-15) calibrated thresholds with frozen pre-wall defaults."""
+    """Load PIT-safe (<= 2026-10-15) calibrated thresholds with frozen pre-wall defaults.
+
+    Provenance is `GRAND_REVERSAL_PLAYBACK_THRESHOLDS_PROVENANCE`
+    (`FROZEN_PREWALL_ADR0040_0044`): these legacy <= 2026-10-15 thresholds are never strict FIT.
+    """
     defaults: dict[str, float] = {
         "pm_bar_vol_ratio_min": 3.0,
         "pm_tod_rvol_min": 2.0,
@@ -9792,8 +10267,12 @@ def build_grand_market_ranking(
     scan_clock_evidence: Mapping[str, Any] | None = None,
     calibration_pin: Mapping[str, Any] | None = None,
     observer: ObserverCycle | None = None,
+    environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
 ) -> dict[str, Any]:
-    """Build `tier0.grand-market-ranking.v1` across momentum ignition & decisive reversals."""
+    """Build `tier0.grand-market-ranking.v1` across momentum ignition & decisive reversals.
+
+    `environment` threads to `evaluate_decisive_moment_and_quality` (PAPER pass-through).
+    """
     eff_scan_code_digest = (
         scan_code_digest if scan_code_digest is not None else resolve_running_code_digest()
     )
@@ -9979,6 +10458,7 @@ def build_grand_market_ranking(
             side=eff_side,
             manifest_dir=manifest_dir,
             policy_snapshot=eff_policy_snapshot,
+            environment=environment,
         )
         pb_stats, credibility, scarcity_penalized = _compute_scarcity_and_playback_stats(
             row_for_playback,

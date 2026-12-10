@@ -446,6 +446,7 @@ def test_historical_edge_bridge_pit_and_decision_manifest_e2e(tmp_path: Path) ->
             "sim_prewall_only": [True, True, False],
             "sim_nautilus_60d_win_rate": [0.64, 0.58, 0.99],
             "sim_nautilus_60d_profit_factor": [2.15, 1.65, 9.9],
+            "sim_trades_count": [24, 12, 40],  # Item 785: >= 8 trades for PROVEN tier
             "rth_min_trailing_pct": [0.05, 0.0075, 0.015],  # NVDA 0.05 -> clamped to 0.02
         }
     ).write_parquet(pq_path)
