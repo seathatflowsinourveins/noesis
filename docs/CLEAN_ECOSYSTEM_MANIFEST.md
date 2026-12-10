@@ -1,4 +1,4 @@
-# Tier-0 Clean Ecosystem Manifest (`Z:\noesis`)
+# Tier-0 Clean Ecosystem Manifest (`noesis`)
 
 - **Last Verified:** 2026-11-30 (programmatic SSOT: `ARCHITECTURE_MANIFEST.json` & `LLM_HARNESS_MANIFEST.json`)
 - **Target Standalone Repository:** `Z:\noesis` (`$env:TIER0_REPO_ROOT`, branch `main`, Python 3.13 via `uv` + `mise` + `just`)
