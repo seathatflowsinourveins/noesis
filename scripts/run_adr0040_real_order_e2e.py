@@ -3547,6 +3547,10 @@ def _run_paper_live_session_execution(
             natr_pct=natr_d,
             session=eff_session,
             origin="FIRST_HINT",
+            # A test order, named as one: without it the lane would give it an engine-shaped
+            # ``noesis-<hex>`` id, and its fills on the shared paper account would read as the
+            # engine's own unattributed order instead of a counted test-order fill.
+            client_order_id=f"adr0040-entry-{uuid4().hex[:12]}",
             entry_plan=entry_plan,
             asset_margin_policy=asset_policy,
             max_qty=max_qty,

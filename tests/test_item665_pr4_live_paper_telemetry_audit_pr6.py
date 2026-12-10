@@ -635,7 +635,8 @@ def test_addendum_4a_clean_observer_clears_reconcile_faults_and_retains_cumulati
     assert payload["reconcile_faults"] == 0
     assert payload["reconcile_status"] == "OK"
     assert payload["reconcile_faults_cumulative"] == 3
-    assert payload["last_reconcile_error"] == "APIError 504 timeout"
+    # An OK lane states no error: the cleared fault's text is not carried over (F5).
+    assert "last_reconcile_error" not in payload
 
     manifest = agg.aggregate(accounts=tuple(paper_farm.ALPACA_LANE_PROFILES))
     assert manifest["per_lane"]["ALPACA_PA1"]["reconcile_faults"] == 0

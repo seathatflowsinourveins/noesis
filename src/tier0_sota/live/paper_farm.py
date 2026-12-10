@@ -1351,6 +1351,9 @@ def ensure_parked_fills_table(conn: duckdb.DuckDBPyConnection) -> None:
         "resolution_audit_ref VARCHAR",
         "last_adjudication_attempt_utc TIMESTAMP",
         "adjudication_attempts INTEGER DEFAULT 0",
+        # The fill order's broker order group id (``_order_group_key``), NULL when it has none
+        # (never ``''``): a ``test_order_fill`` row's group marks the legs of that test bracket.
+        "order_group_id VARCHAR",
     ):
         conn.execute(f"ALTER TABLE paper_parked_fills ADD COLUMN IF NOT EXISTS {col_ddl}")
 
@@ -1373,6 +1376,12 @@ UNATTRIBUTABLE_FILL_RESOLUTION_REASONS: tuple[str, ...] = (
     "unattributable_ancestor_404",
     "unattributable_order_404",
 )
+
+
+# Fills of orders a test script placed on a paper account outside the engine's ledger (client order
+# id ``noesis-e2e-...`` / ``adr0040-...``, or a leg of such a bracket): a terminal row from birth,
+# counted on its own, never a reconcile fault and never a TCA row.
+TEST_ORDER_FILL_RESOLUTION_REASONS: tuple[str, ...] = ("test_order_fill",)
 
 
 def _count_resolved_parked_fills_by_reason(
@@ -1414,10 +1423,19 @@ def count_unattributable_fills(
     )
 
 
-def persist_tca_record_duckdb(duckdb_path: Path, record: TcaFillRecord) -> bool:
+def count_test_order_fills(conn: duckdb.DuckDBPyConnection, lane_account: str) -> dict[str, int]:
+    """Per-reason counts of one lane's terminal test-order fill rows."""
+    return _count_resolved_parked_fills_by_reason(
+        conn, lane_account, TEST_ORDER_FILL_RESOLUTION_REASONS
+    )
+
+
+def persist_tca_record_duckdb(
+    duckdb_path: Path, record: TcaFillRecord, *, lock_attempts: int | None = None
+) -> bool:
     """Persist a validated TcaFillRecord into isolated lane DuckDB `paper_tca_fills`."""
     duckdb_path.parent.mkdir(parents=True, exist_ok=True)
-    with open_bounded_duckdb(duckdb_path) as conn:
+    with open_bounded_duckdb(duckdb_path, lock_attempts=lock_attempts) as conn:
         conn.begin()
         ensure_tca_table(conn)
         conn.execute(
@@ -7648,6 +7666,7 @@ class AlpacaPaperLane:
         markout_60s_bps: Decimal | None = None,
         ts_utc: str | None = None,
         taken_under_paper_breaker_override: bool | None = None,
+        lock_attempts: int | None = None,
     ) -> TcaFillRecord:
         """Confirm a broker fill, increment confirmed fill counter, and persist TCA to DuckDB."""
         eff_override = (
@@ -7694,7 +7713,7 @@ class AlpacaPaperLane:
         )
         if execution_id:
             record = record.model_copy(update={"execution_id": execution_id})
-        if persist_tca_record_duckdb(self.duckdb_path, record):
+        if persist_tca_record_duckdb(self.duckdb_path, record, lock_attempts=lock_attempts):
             self.counters["fills"] += 1
         return record
 
@@ -8269,6 +8288,7 @@ class AlpacaPaperLane:
             with open_bounded_duckdb(self.duckdb_path) as conn:
                 non_tca = count_non_tca_resolved_parked_fills(conn, self.account)
                 unattributable = count_unattributable_fills(conn, self.account)
+                test_orders = count_test_order_fills(conn, self.account) if is_paper else {}
             payload["adjudicated_unowned_fills_count"] = non_tca["adjudicated_unowned"]
             payload["non_tca_resolved_parked_fills_count"] = sum(non_tca.values())
             payload["non_tca_resolved_parked_fills_by_reason"] = non_tca
@@ -8276,6 +8296,8 @@ class AlpacaPaperLane:
             # a reconcile fault, but never invisible either.
             payload["unattributable_fills_count"] = sum(unattributable.values())
             payload["unattributable_fills_by_reason"] = unattributable
+            if is_paper:
+                payload["test_order_fills_count"] = sum(test_orders.values())
         effective_clean = False if eff_parked_count > 0 else reconcile_clean
         if effective_clean is True:
             payload["reconcile_faults"] = 0
@@ -8285,6 +8307,10 @@ class AlpacaPaperLane:
             payload["reconcile_status"] = "FAILING"
             if eff_parked_count > 0 and not payload.get("last_reconcile_error"):
                 payload["last_reconcile_error"] = f"unresolved_parked_fills={eff_parked_count}"
+        if is_paper and payload.get("reconcile_status") == "OK":
+            # An OK paper lane states no error: the text of a fault that has cleared (also one the
+            # observe cycle's parked-fill step cleared) stays in the log only.
+            payload.pop("last_reconcile_error", None)
         _atomic_write_json(self.status_path, payload)
         return payload
 

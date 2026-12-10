@@ -1907,7 +1907,7 @@ def test_multi_hop_replaced_entry_repeg_is_owned_recorded(
 @pytest.mark.parametrize(
     ("chain_side", "fill_side", "expected"),
     [
-        ("sell", "sell", "left_parked_replaced_unproven"),
+        ("sell", "sell", "left_parked_engine_order"),
         ("buy", "buy", "owned_recorded"),
     ],
     ids=["sell_chain_vs_long_decision", "control_buy_chain_owned"],
@@ -1916,7 +1916,8 @@ def test_multi_hop_repeg_with_mismatched_side_is_not_owned(
     tmp_path: Path, chain_side: str, fill_side: str, expected: str
 ) -> None:
     # A SELL chain whose root carries a LONG (buy) decision's cid is not that entry's repeg;
-    # the BUY control proves the side check (not anything else) is what refuses it.
+    # the BUY control proves the side check (not anything else) is what refuses it. A chain cid
+    # that is a decision makes the unowned chain the engine's: it stays parked under that label.
     chain = {
         ROOT_UUID: _order(ROOT_UUID, ROOT_CID, side=chain_side),
         HOP1_UUID: _order(HOP1_UUID, REPEG_CID_1, side=chain_side, replaces=ROOT_UUID),
@@ -2254,8 +2255,9 @@ def test_exit_parent_side_disagreeing_with_decision_is_not_owned(
     assert ("get_order_by_id", ROOT_UUID) in broker.calls
     by_cid_lookups = [c for c in broker.calls if c[0] == "get_order_by_client_id"]
     assert by_cid_lookups == ([] if exit_side == "buy" else [("get_order_by_client_id", ROOT_CID)])
-    assert [o["outcome"] for o in out["outcomes"]] == ["adjudicated_unowned"]
-    assert _parked(lane.duckdb_path)["ex-fast"][1:] == ("adjudicated_unowned", AUDIT)
+    # Not that decision's exit, yet an engine-named order (``exit-<id>``): never written off.
+    assert [o["outcome"] for o in out["outcomes"]] == ["left_parked_engine_order"]
+    assert _parked(lane.duckdb_path)["ex-fast"] == (None, None, None)
     assert _tca_exec_ids(lane.duckdb_path) == []
 
 
@@ -2582,7 +2584,7 @@ def test_replaced_candidate_parent_successor_404_stays_parked(tmp_path: Path) ->
 @pytest.mark.parametrize(
     ("case", "expected"),
     [
-        ("order_replaces", "left_parked_replaced_unproven"),
+        ("order_replaces", "left_parked_engine_order"),
         ("candidate_replaced", "adjudicated_unowned"),
         ("control_unreplaced", "adjudicated_unowned"),
     ],
@@ -2591,8 +2593,9 @@ def test_replaced_chain_unproven_fill_stays_parked_never_unowned(
     tmp_path: Path, case: str, expected: str
 ) -> None:
     # A manual SELL on a symbol with a LONG decision. A fill whose OWN order was re-priced stays
-    # parked. A re-priced candidate parent whose chain was read to the end and does not own the
-    # fill is a finished "no", exactly like the control with no replacement anywhere.
+    # parked: its unnamed re-price overlaps the open decision on the symbol, so it may be the
+    # engine's own replacement. A re-priced candidate parent whose chain was read to the end and
+    # does not own the fill is a finished "no", exactly like the control with no replacement.
     root = _order(ROOT_UUID, ROOT_CID, side="buy")
     root.legs = []
     orders: dict[str, SimpleNamespace] = {ROOT_UUID: root}
@@ -2694,7 +2697,8 @@ def test_replaced_exit_is_not_mistaken_for_an_entry_repeg(tmp_path: Path) -> Non
     _seed_parked(lane.duckdb_path, [("ex-ne", EXIT2_UUID, NOW)])
 
     out = _adjudicate(lane, tmp_path)
-    assert [o["outcome"] for o in out["outcomes"]] == ["left_parked_replaced_unproven"]
+    # The chain was read to its root and head; its root cid is a decision's: the engine's order.
+    assert [o["outcome"] for o in out["outcomes"]] == ["left_parked_engine_order"]
     assert out["owned_recorded"] == 0 and out["adjudicated_unowned"] == 0
     assert out["left_parked_value_error"] == 0  # refused by the matcher, not by a later check
     assert out["outcomes"][0]["owner_cid"] is None
@@ -3048,7 +3052,13 @@ def _replaced_by_case(
     if case != "control_not_replaced":
         order.replaced_by = REPLACER_UUID
     fill = _fill("ex-pf", "ord-pf", symbol=order.symbol, side=order.side.value, price="117.25")
-    return {ROOT_UUID: root, "ord-pf": order}, fill, {ROOT_CID: root}
+    orders = {ROOT_UUID: root, "ord-pf": order}
+    if case == "successor_listed_as_leg":
+        # The re-price itself, read by the uncapped adjudicator (a member of the stop's chain).
+        orders[REPLACER_UUID] = _order(
+            REPLACER_UUID, "9c0ffee0-0000-4000-8000-0000000000d1", side="sell", replaces="ord-pf"
+        )
+    return orders, fill, {ROOT_CID: root}
 
 
 _REPLACED_BY_CASES = [
@@ -3098,7 +3108,8 @@ def test_adjudicator_routes_a_partly_filled_then_replaced_order(
         # Provably owned, so it must not end parked: recorded once, as the protective exit.
         assert _tca_rows(lane.duckdb_path) == _REPLACED_LEG_ROW
         assert _parked(lane.duckdb_path)["ex-pf"][1:] == ("owned_recorded", AUDIT)
-        assert ("get_order_by_id", REPLACER_UUID) not in broker.calls  # no lookup spent on it
+        # Uncapped, the re-price is read (once per run) and proven a member of the stop's chain.
+        assert broker.calls.count(("get_order_by_id", REPLACER_UUID)) == 2  # dry run, real run
         return
     assert _tca_exec_ids(lane.duckdb_path) == []
     if verdict == "unproven":
@@ -3469,12 +3480,15 @@ def test_replaced_by_successor_must_be_a_member_of_the_candidate_parents_chain(
         }
         assert _parked(lane.duckdb_path)["ex-leg"][1:] == ("owned_recorded", AUDIT)
     else:
-        # Not this parent's re-price, so it proves nothing: the candidate's check is finished
-        # and the fill is not attributed to its decision.
-        assert [o["outcome"] for o in out["outcomes"]] == ["adjudicated_unowned"], out["outcomes"]
-        assert out["owned_recorded"] == 0
+        # Not this parent's re-price, so it proves nothing, yet it lists the fill: the broker
+        # data is inconsistent, the candidate's check is inconclusive (P2-11) and the fill is
+        # neither attributed to its decision nor written off.
+        assert [o["outcome"] for o in out["outcomes"]] == ["left_parked_replaced_unproven"], out[
+            "outcomes"
+        ]
+        assert out["owned_recorded"] == 0 and out["adjudicated_unowned"] == 0
         assert _tca_exec_ids(lane.duckdb_path) == []
-        assert _parked(lane.duckdb_path)["ex-leg"][1:] == ("adjudicated_unowned", AUDIT)
+        assert _parked(lane.duckdb_path)["ex-leg"] == (None, None, None)
 
 
 def test_successor_named_market_exit_is_recorded_on_the_active_stop(tmp_path: Path) -> None:
