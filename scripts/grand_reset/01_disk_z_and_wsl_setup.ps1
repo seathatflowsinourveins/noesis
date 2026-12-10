@@ -3,7 +3,7 @@
 .SYNOPSIS
     Idempotent Disk-Z folder tree & WSL2 Noesis-SOTA bootstrap for noesis — Tier-0 SOTA.
 .DESCRIPTION
-    Initializes Z:\noesis, Z:\sota-data\{prewall-lake,manifests,mlflow,duckdb,logs},
+    Initializes $RepoRoot (historically the Disk-Z checkout Z:\noesis, now a cold archive), Z:\sota-data\{prewall-lake,manifests,mlflow,duckdb,logs},
     Z:\sota-cache, and Z:\archive without formatting/wiping disks or shutting down WSL.
     Bootstraps WSL2 distro via scripts/grand_reset/01_wsl_bootstrap.sh.
     Both tiers are physically on Disk Z. Keep Orca worktrees and Linux caches on the distro's

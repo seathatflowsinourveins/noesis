@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -3662,6 +3663,7 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
 
     pr_ship = _extract_just_os_recipe(just, "pr-ship", "unix")
     for token in (
+        '"$top" == "${HOME:-}/noesis"',
         '"$top" == "/mnt/z/noesis"',
         "git status --porcelain",
         "scripts/sync_manifest.py --check",
@@ -3679,6 +3681,7 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
         ("stack-submit", "git-spice stack submit --fill"),
     ):
         body = _extract_just_os_recipe(just, stack_recipe, "unix")
+        assert '"$top" == "${HOME:-}/noesis"' in body
         assert '"$top" == "/mnt/z/noesis"' in body
         assert subcmd in body
 
@@ -3777,7 +3780,57 @@ def test_framework_audit_runs_without_omc_or_omx(tmp_path: Path) -> None:
 
 
 def test_pr_ship_refuses_production_checkout(tmp_path: Path) -> None:
-    """A PR cannot ship from the production checkout."""
+    """A PR cannot ship from the production checkout or from its Disk-Z cold archive."""
+    just_bin = shutil.which("just")
+    if just_bin is None or os.name == "nt":
+        return
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"ORCA_TERMINAL_HANDLE", "ORCA_CLI_COMMAND", "BASH_ENV"}
+    }
+    home = clean_env.get("HOME", "")
+    base_path = clean_env.get("PATH", "")
+
+    # The production tree first, then both spellings of its Disk-Z cold archive.
+    for index, toplevel in enumerate((f"{home}/noesis", "/mnt/z/noesis", "Z:/noesis")):
+        stub_dir = tmp_path / f"stubs-{index}"
+        stub_dir.mkdir()
+        git_stub = stub_dir / "git"
+        # The stub answers the guard's one question and fails every other git call, so a guard
+        # that stopped refusing ends here instead of reaching the recipe's push and merge steps.
+        git_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "${1:-}" == "rev-parse" && "${2:-}" == "--show-toplevel" ]]; then\n'
+            f"  echo {shlex.quote(toplevel)}\n"
+            "  exit 0\n"
+            "fi\n"
+            'echo "unexpected git call past the production guard: $*" >&2\n'
+            "exit 97\n",
+            encoding="utf-8",
+        )
+        git_stub.chmod(0o755)
+        clean_env["PATH"] = f"{stub_dir.as_posix()}:{base_path}"
+
+        ship_blocked = subprocess.run(  # noqa: S603
+            [just_bin, "pr-ship", "blocked title"],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert ship_blocked.returncode == 1, (toplevel, ship_blocked.stderr)
+        assert (
+            f"refusing to run inside production or cold-archive tree {toplevel}"
+            in ship_blocked.stderr
+        ), (toplevel, ship_blocked.stderr)
+        assert "unexpected git call" not in ship_blocked.stderr
+
+
+def test_pr_ship_guard_lets_an_isolated_worktree_past(tmp_path: Path) -> None:
+    """The guard refuses only the named trees: any other toplevel reaches the next git call."""
     just_bin = shutil.which("just")
     if just_bin is None or os.name == "nt":
         return
@@ -3788,10 +3841,11 @@ def test_pr_ship_refuses_production_checkout(tmp_path: Path) -> None:
     git_stub.write_text(
         "#!/usr/bin/env bash\n"
         'if [[ "${1:-}" == "rev-parse" && "${2:-}" == "--show-toplevel" ]]; then\n'
-        '  echo "/mnt/z/noesis"\n'
+        f"  echo {shlex.quote((tmp_path / 'workspaces' / 'noesis').as_posix())}\n"
         "  exit 0\n"
         "fi\n"
-        'exec /usr/bin/git "$@"\n',
+        'echo "stub stops after the guard: $*" >&2\n'
+        "exit 97\n",
         encoding="utf-8",
     )
     git_stub.chmod(0o755)
@@ -3803,17 +3857,17 @@ def test_pr_ship_refuses_production_checkout(tmp_path: Path) -> None:
     }
     clean_env["PATH"] = f"{stub_dir.as_posix()}:{clean_env.get('PATH', '')}"
 
-    # 1. pr-ship refuses execution inside /mnt/z/noesis.
-    ship_blocked = subprocess.run(  # noqa: S603
-        [just_bin, "pr-ship", "blocked title"],
+    passed_guard = subprocess.run(  # noqa: S603
+        [just_bin, "pr-ship", "isolated title"],
         cwd=REPO_ROOT,
         env=clean_env,
         check=False,
         capture_output=True,
         text=True,
     )
-    assert ship_blocked.returncode == 1
-    assert "refusing to run inside production /mnt/z/noesis" in ship_blocked.stderr
+    assert passed_guard.returncode != 0
+    assert "refusing to run inside" not in passed_guard.stderr
+    assert "stub stops after the guard: rev-parse --abbrev-ref HEAD" in passed_guard.stderr
 
 
 def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path: Path) -> None:

@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "65b45cebd299436d2a350cd5a74ba2596cdcfa60d47a86339514490a39ff6bc6"
+    "corpus_sha256": "17fa2b62f95c0011974a94737952826ce351c1f1f2b5f38122687975c20391ea"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1577,6 +1577,7 @@
     "tests/test_ibkr_paper_native_submitter.py",
     "tests/test_item501_observer_bounded_timeout.py",
     "tests/test_item665_bug9_reconcile_resolver.py",
+    "tests/test_item665_observe_parked_cleanup.py",
     "tests/test_item665_pr4_live_paper_telemetry_audit_pr6.py",
     "tests/test_item667_fit_boundary_and_scanner_truth.py",
     "tests/test_item717_wsl_24x5_daemon_ranker_grader.py",
@@ -1668,7 +1669,7 @@
     "zensical.toml"
   ],
   "workstation_topology": {
-    "active_repo": "Z:\\noesis",
+    "active_repo": "~/noesis",
     "shared_manifests_root": "Z:\\sota-data\\manifests",
     "prewall_lake_root": "Z:\\sota-data\\prewall-lake",
     "workspaces_root": "Z:\\workspaces"

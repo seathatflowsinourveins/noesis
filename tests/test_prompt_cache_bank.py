@@ -390,3 +390,181 @@ def test_build_direct_dspy_lm_omits_temperature_for_claude_5_models(
 
     build_direct_dspy_lm(model="anthropic/claude-sonnet-4-6")
     assert captured[-1]["temperature"] == 0.1
+    assert captured[-1]["api_base"] == "https://api.anthropic.com/v1"
+
+
+def test_dspy_gepa_gap3_v1_base_operational_timestamps_port_and_spend_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gap 3: Anthropic v1 api_base, :15000 MLflow default, operational metadata timestamp
+    filtering (strictly preserving Oct 2-15 sealed holdout), and runtime BaseCallback spend cap."""
+    import inspect
+
+    import dspy
+    import evals.dspy_self_reflect as refl
+    from dspy.utils.callback import BaseCallback
+    from evals.pit_seal import SealedHoldoutViolationError
+
+    # (b) Anthropic build_direct_dspy_lm passes endpoint.v1_base_url for dspy 3.5.0 lm15.
+    captured_lm_kwargs: list[dict[str, Any]] = []
+    real_lm = dspy.LM
+
+    def _spy_lm(**kwargs: Any) -> dspy.LM:
+        captured_lm_kwargs.append(dict(kwargs))
+        return real_lm(**kwargs)
+
+    monkeypatch.setattr(dspy, "LM", _spy_lm)
+    build_direct_dspy_lm(model="anthropic/claude-opus-5-5")
+    assert captured_lm_kwargs[-1]["api_base"] == "https://api.anthropic.com/v1"
+
+    # (c) compile_gepa_reflection_program defaults mlflow_url to :15000.
+    sig = inspect.signature(refl.compile_gepa_reflection_program)
+    assert sig.parameters["mlflow_url"].default == "http://127.0.0.1:15000"
+
+    # (a) Post-wall operational metadata timestamps (created_at_utc) do NOT trip holdout guard.
+    def _mock_http_ok(
+        method: str, url: str, *, payload: dict[str, Any] | None = None, timeout: float = 4.0
+    ) -> dict[str, Any] | None:
+        del method, payload, timeout
+        if "experiments/search" in url:
+            return {"experiments": [{"experiment_id": "1"}]}
+        if "runs/search" in url:
+            return {
+                "runs": [
+                    {
+                        "data": {
+                            "metrics": [{"key": "mean_bps", "value": 14.2}],
+                            "params": [
+                                {"key": "created_at_utc", "value": "2026-11-26T15:50:51-05:00"},
+                                {"key": "profile", "value": "core_24x5"},
+                            ],
+                        }
+                    }
+                ]
+            }
+        if "tier0-compounding-lessons" in url:
+            return {
+                "hits": {
+                    "hits": [
+                        {
+                            "_id": "lesson-2026-11-27T10:00:00Z",
+                            "_source": {
+                                "created_at_utc": "2026-11-26T15:50:51-05:00",
+                                "updated_at_utc": "2026-11-27T09:15:00-05:00",
+                                "lesson": "Pre-wall 2026-09-25 mean_bps=12.5 dsr=0.97",
+                                "risk_sha256_match": True,
+                            },
+                        }
+                    ]
+                }
+            }
+        return None
+
+    monkeypatch.setattr(refl, "_http_json_request", _mock_http_ok)
+    monkeypatch.setattr(refl, "_endpoint_reachable", lambda _url: False)
+    receipt = refl.compile_gepa_reflection_program(offline=False)
+    assert receipt["status"] == "endpoint_unreachable"
+    assert receipt["source_counts"]["xerj_docs"] == 1
+    assert receipt["source_counts"]["mlflow_runs"] == 1
+
+    # (a) Sealed Oct 2-15 holdout evidence MUST still fail closed (in body OR created_at_utc).
+    for bad_source in (
+        {
+            "_id": "lesson-holdout-1",
+            "_source": {
+                "created_at_utc": "2026-10-08T14:00:00Z",
+                "lesson": "Sealed holdout timestamp must fail.",
+            },
+        },
+        {
+            "_id": "lesson-holdout-2",
+            "_source": {
+                "created_at_utc": "2026-11-26T15:50:51-05:00",
+                "lesson": "Backtest window touched 2026-10-12 holdout data.",
+            },
+        },
+    ):
+
+        def _mock_http_bad(
+            method: str,
+            url: str,
+            *,
+            payload: dict[str, Any] | None = None,
+            timeout: float = 4.0,
+            _hit: dict[str, Any] = bad_source,
+        ) -> dict[str, Any] | None:
+            del method, payload, timeout
+            if "tier0-compounding-lessons" in url:
+                return {"hits": {"hits": [_hit]}}
+            return None
+
+        monkeypatch.setattr(refl, "_http_json_request", _mock_http_bad)
+        with pytest.raises(SealedHoldoutViolationError):
+            refl.compile_gepa_reflection_program(offline=False)
+
+    # (c) DailyBudgetSpendCapCallback is a BaseCallback that aborts mid-compile on spend cap breach.
+    cb = refl.DailyBudgetSpendCapCallback(
+        provider="anthropic",
+        model="anthropic/claude-opus-5-5",
+        daily_budget_usd=Decimal("0.01"),
+    )
+    assert isinstance(cb, BaseCallback)
+    # 1,000 input ($0.005) + 100 output ($0.0025) = $0.0075 <= $0.01 -> allowed.
+    cb.meter_entry(
+        {"uuid": "call-1", "usage": {"input_tokens": 1000, "output_tokens": 100}},
+    )
+    assert cb.lm_calls == 1
+    assert cb.cumulative_spend_usd == Decimal("0.0075")
+    # Duplicate metering of same uuid must not double-count.
+    cb.meter_entry(
+        {"uuid": "call-1", "usage": {"input_tokens": 1000, "output_tokens": 100}},
+    )
+    assert cb.lm_calls == 1
+    # Second call pushes total to $0.015 > $0.01 -> DailyBudgetExceededError.
+    with pytest.raises(DailyBudgetExceededError):
+        cb.meter_entry(
+            {"uuid": "call-2", "usage": {"input_tokens": 1000, "output_tokens": 100}},
+        )
+
+    # End-to-end compile_gepa_reflection_program runtime abort via installed LM spend cap.
+    monkeypatch.setattr(refl, "_http_json_request", _mock_http_ok)
+    monkeypatch.setattr(refl, "_endpoint_reachable", lambda _url: True)
+
+    class _FakeExpensiveLM:
+        model = "anthropic/claude-opus-5-5"
+
+        def __init__(self) -> None:
+            self.history: list[dict[str, Any]] = []
+
+        def update_history(self, entry: dict[str, Any]) -> None:
+            self.history.append(entry)
+
+    fake_lm = _FakeExpensiveLM()
+    monkeypatch.setattr(refl, "build_direct_dspy_lm", lambda **_kw: fake_lm)
+
+    def _expensive_forward(
+        _self: Any,
+        *,
+        philosophy_charter: str,
+        optuna_trial_summary: str,
+        paper_farm_snapshot: str,
+    ) -> dspy.Prediction:
+        del philosophy_charter, optuna_trial_summary, paper_farm_snapshot
+        fake_lm.update_history(
+            {
+                "uuid": f"run-{len(fake_lm.history)}",
+                "usage": {"input_tokens": 10_000, "output_tokens": 5_000},
+            }
+        )
+        return dspy.Prediction(
+            lesson_summary="mean_bps=12.4 dsr=0.96 under 1000 rpm scarcity.",
+            recommended_action="Keep Nautilus v2 trailing and capital utilization.",
+            philosophy_aligned=True,
+        )
+
+    monkeypatch.setattr(refl.Tier0SelfReflectionProgram, "forward", _expensive_forward)
+    with pytest.raises(DailyBudgetExceededError):
+        refl.compile_gepa_reflection_program(
+            daily_budget_usd=Decimal("0.05"),
+            offline=False,
+        )

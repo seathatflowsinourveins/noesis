@@ -4,9 +4,9 @@ severity: error
 message: Banned/self-built or crypto-only library import prohibited under Tier-0 Upstream-Only US Equities Charter.
 rule:
   any:
-    - { kind: import_statement, regex: '\b(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker)\b' }
-    - { kind: import_from_statement, regex: '^from\s+(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker)\b' }
-    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|fastapi|starlette|httpx|httpx2|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh|uvicorn|quart|sanic|tornado|http\.server)(?:\..*)?$', stopBy: end } }]
+    - { kind: import_statement, regex: '\b(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta)\b' }
+    - { kind: import_from_statement, regex: '^from\s+(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta)\b' }
+    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta|fastapi|starlette|httpx|httpx2|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh|uvicorn|quart|sanic|tornado|http\.server)(?:\..*)?$', stopBy: end } }]
 files: [src/**/*.py, scripts/**/*.py]
 ---
 id: no-live-broker-endpoint
@@ -147,7 +147,7 @@ id: no-banned-exec-eval-literal
 language: python
 severity: error
 message: Dynamic exec()/eval() containing banned library, dynamic import, or live broker endpoint prohibited.
-rule: { all: [{ kind: call, regex: '(?:^|\.|["''])(?:exec|eval)(?:["'']\s*\]|["'']\s*\))?\s*\(' }, { has: { kind: string_content, regex: '(?i)(?:\b(?:import|from)\s+(?:[^\n;]*?\b)?(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|pybroker|fastapi|starlette|httpx|httpx2|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh)\b|__import__\s*\(|import_module\s*\(|api\.alpaca\.markets|(?:PORT\s*=\s*|:\s*)(?:4001|7496|8798|8796)\b|\bpaper(?:_trading|_mode)?\s*=\s*(?:False|0)\b)', stopBy: end } }] }
+rule: { all: [{ kind: call, regex: '(?:^|\.|["''])(?:exec|eval)(?:["'']\s*\]|["'']\s*\))?\s*\(' }, { has: { kind: string_content, regex: '(?i)(?:\b(?:import|from)\s+(?:[^\n;]*?\b)?(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|pybroker|pynecore|pandas_ta|fastapi|starlette|httpx|httpx2|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh)\b|__import__\s*\(|import_module\s*\(|api\.alpaca\.markets|(?:PORT\s*=\s*|:\s*)(?:4001|7496|8798|8796)\b|\bpaper(?:_trading|_mode)?\s*=\s*(?:False|0)\b)', stopBy: end } }] }
 files: [src/**/*.py, scripts/**/*.py]
 ---
 id: no-aliased-exec-eval
@@ -335,3 +335,29 @@ message: build_alpaca_live_clients (the one non-paper Alpaca client construction
 rule: { kind: identifier, regex: '^build_alpaca_live_clients$' }
 files: [src/**/*.py, scripts/**/*.py]
 ignores: [src/tier0_sota/live/paper_farm.py]
+---
+# G-R2 (Wave 3 D2A-1..8 migration tracker): flag hand-rolled Python VWAP and True Range loops
+# under src/tier0_sota/live/** in favor of NautilusTrader v2 / ml4t-engineer indicators.
+# Kept at severity: warning until Wave 3 D2A-1..8 migrates existing legacy loops in
+# src/tier0_sota/live/scanner.py so CI stays green while regressions are surfaced.
+id: no-handrolled-vwap-or-true-range-loop
+language: python
+severity: warning
+message: Hand-rolled VWAP or True Range loop in src/tier0_sota/live/ (Wave 3 D2A-1..8); prefer upstream NautilusTrader v2 or ml4t-engineer indicators.
+files: [src/tier0_sota/live/**/*.py]
+rule:
+  kind: for_statement
+  any:
+    - all:
+        - has:
+            kind: augmented_assignment
+            regex: '^(?:pv|pv_sum|cum_pv|vwap_num|price_vol)\s*\+=\s*.*\*'
+            stopBy: { kind: for_statement }
+        - has:
+            kind: augmented_assignment
+            regex: '^(?:v_sum|vol_sum|cum_vol|volume_sum|vwap_den)\s*\+='
+            stopBy: { kind: for_statement }
+    - has:
+        kind: call
+        regex: '^max\s*\([^)]*-\s*[^,]+,\s*abs\s*\([^)]*-\s*[^)]+\)\s*,\s*abs\s*\([^)]*-\s*[^)]+\)\s*\)'
+        stopBy: { kind: for_statement }

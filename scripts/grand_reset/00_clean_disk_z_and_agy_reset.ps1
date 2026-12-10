@@ -6,10 +6,10 @@
     Defaults to -DryRun unless -Execute is explicitly passed.
     - Optionally archives operator-specified superseded Disk-Z directories via -ArchiveLegacyDirs <string[]>
       and stray Z:\tmp_*.diff files into Z:\archive\pre_grand_reset_2026-11-25\
-    - Strictly protects Z:\noesis ($TIER0_REPO_ROOT), Z:\sota-data\prewall-lake,
+    - Strictly protects $RepoRoot (historically the Disk-Z checkout Z:\noesis, now a cold archive), Z:\sota-data\prewall-lake,
       Z:\sota-data\manifests, Z:\sota-cache, Z:\WSL, and Z:\archive
     - Supports -CleanAgyReinstall: backs up ~/.gemini to Z:\archive\pre_grand_reset_2026-11-25\gemini_backup\,
-      writes ~/.gemini/settings.json from Z:\noesis\.gemini\settings.json while preserving official
+      writes ~/.gemini/settings.json from $RepoRoot\.gemini\settings.json while preserving official
       upstream Orca status hooks (~/.orca/agent-hooks/*.cmd) and stripping any custom hooks,
       writes zero-copy ~/.gemini/config/skills.json pointing to $RepoRoot\.claude\skills,
       and prints fresh Antigravity (AGY) reinstall & clean workspace open steps.

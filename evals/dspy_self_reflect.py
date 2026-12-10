@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
 import re
 import urllib.parse
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
@@ -16,8 +18,13 @@ from typing import Any, Literal
 
 import dspy
 from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
+from dspy.utils.callback import BaseCallback
 
-from evals.decimal_meter import _validate_required_daily_budget_usd
+from evals.decimal_meter import (
+    DailyBudgetExceededError,
+    _validate_required_daily_budget_usd,
+    compute_prompt_cache_telemetry,
+)
 from evals.pit_seal import assert_no_sealed_holdout_evidence
 from evals.prompt_cache_bank import (
     DEFAULT_ANTHROPIC_API_BASE,
@@ -28,6 +35,28 @@ from evals.prompt_cache_bank import (
 DEFAULT_DIRECT_MODEL = "anthropic/claude-opus-5-5"
 DEFAULT_DIRECT_API_BASE = DEFAULT_ANTHROPIC_API_BASE
 DEFAULT_DAILY_BUDGET_USD = Decimal("2.50")
+DEFAULT_MLFLOW_URL = "http://127.0.0.1:15000"
+
+_OPERATIONAL_METADATA_TIMESTAMP_KEYS: frozenset[str] = frozenset(
+    {
+        "created_at",
+        "created_at_utc",
+        "updated_at",
+        "updated_at_utc",
+        "generated_at",
+        "generated_at_utc",
+        "indexed_at",
+        "indexed_at_utc",
+        "ingested_at",
+        "ingested_at_utc",
+        "recorded_at",
+        "recorded_at_utc",
+        "saved_at",
+        "saved_at_utc",
+        "timestamp",
+        "timestamp_utc",
+    }
+)
 
 
 def configure_safe_dspy_cache() -> dict[str, bool]:
@@ -206,7 +235,7 @@ def build_direct_dspy_lm(
     )
     kwargs: dict[str, Any] = {
         "model": model,
-        "api_base": endpoint.v1_base_url if provider == "openai" else endpoint.base_url,
+        "api_base": endpoint.v1_base_url,
         "num_retries": 0,
     }
     if not omit_temperature:
@@ -214,6 +243,253 @@ def build_direct_dspy_lm(
     if api_key is not None:
         kwargs["api_key"] = api_key
     return dspy.LM(**kwargs)
+
+
+def _strip_operational_metadata_timestamps(value: Any) -> Any:
+    """Recursively strip operational doc metadata timestamp keys after holdout validation."""
+    if isinstance(value, Mapping):
+        return {
+            k: _strip_operational_metadata_timestamps(v)
+            for k, v in value.items()
+            if not (
+                isinstance(k, str) and k.strip().lower() in _OPERATIONAL_METADATA_TIMESTAMP_KEYS
+            )
+        }
+    if isinstance(value, list):
+        return [_strip_operational_metadata_timestamps(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_strip_operational_metadata_timestamps(v) for v in value)
+    return value
+
+
+def _sanitize_operational_doc_for_reflection(
+    value: Mapping[str, Any],
+    *,
+    context: str,
+) -> dict[str, Any]:
+    """Strip operational metadata timestamps while blocking 2026-10-02..2026-10-15 holdout."""
+    assert_no_sealed_holdout_evidence(
+        value,
+        allow_postwall_live=True,
+        allow_policy_cutoff_mentions=True,
+        context=context,
+    )
+    sanitized = _strip_operational_metadata_timestamps(value)
+    return dict(sanitized) if isinstance(sanitized, Mapping) else {}
+
+
+def _sanitize_operational_doc_id(doc_id: Any) -> str | None:
+    """Validate doc_id against sealed holdout and anonymize post-wall operational IDs."""
+    if doc_id is None:
+        return None
+    raw = str(doc_id)
+    assert_no_sealed_holdout_evidence(
+        raw,
+        allow_postwall_live=True,
+        allow_policy_cutoff_mentions=True,
+        context="xerj_doc.doc_id",
+    )
+    try:
+        assert_no_sealed_holdout_evidence(
+            raw,
+            allow_postwall_live=False,
+            allow_policy_cutoff_mentions=True,
+            context="xerj_doc.doc_id",
+        )
+    except ValueError:
+        return f"xerj_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:12]}"
+    return raw
+
+
+class DailyBudgetSpendCapCallback(BaseCallback):
+    """Hard runtime USD spend cap callback for DSPy LM calls (exact Decimal metering)."""
+
+    def __init__(
+        self,
+        *,
+        provider: Literal["anthropic", "openai"],
+        model: str,
+        daily_budget_usd: Decimal,
+        prior_daily_spend_usd: Decimal = Decimal("0"),
+    ) -> None:
+        super().__init__()
+        self.provider: Literal["anthropic", "openai"] = provider
+        self.model: str = model.split("/")[-1].strip() or model
+        self.daily_budget_usd: Decimal = _validate_required_daily_budget_usd(daily_budget_usd)
+        self.cumulative_spend_usd: Decimal = Decimal(str(prior_daily_spend_usd))
+        self.lm_calls: int = 0
+        self.exceeded_error: DailyBudgetExceededError | None = None
+        self._active_instances: dict[str, tuple[Any, int]] = {}
+        self._metered_keys: set[str] = set()
+
+    def assert_within_budget(self, *, before_call: bool = False) -> None:
+        if self.exceeded_error is not None:
+            raise self.exceeded_error
+        breached = (
+            self.cumulative_spend_usd >= self.daily_budget_usd
+            if before_call
+            else self.cumulative_spend_usd > self.daily_budget_usd
+        )
+        if breached:
+            err = DailyBudgetExceededError(
+                f"DSPy runtime spend cap reached: cumulative_spend_usd={self.cumulative_spend_usd} "
+                f"vs daily_budget_usd={self.daily_budget_usd}"
+            )
+            self.exceeded_error = err
+            raise err
+
+    def _extract_usage_mapping(self, raw_usage: Any) -> dict[str, Any] | None:
+        if raw_usage is None:
+            return None
+        if isinstance(raw_usage, Mapping):
+            usage_dict = dict(raw_usage)
+        elif hasattr(raw_usage, "model_dump"):
+            usage_dict = dict(raw_usage.model_dump())
+        else:
+            usage_dict = {
+                key: getattr(raw_usage, key)
+                for key in (
+                    "input_tokens",
+                    "output_tokens",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                    "cache_creation",
+                    "prompt_tokens_details",
+                    "input_tokens_details",
+                )
+                if getattr(raw_usage, key, None) is not None
+            }
+        if not usage_dict:
+            return None
+        if self.provider == "anthropic":
+            raw_in = (
+                usage_dict["input_tokens"]
+                if usage_dict.get("input_tokens") is not None
+                else usage_dict.get("prompt_tokens")
+            )
+            raw_out = (
+                usage_dict["output_tokens"]
+                if usage_dict.get("output_tokens") is not None
+                else usage_dict.get("completion_tokens")
+            )
+            if raw_in is None or raw_out is None:
+                return None
+            out: dict[str, Any] = {
+                "input_tokens": int(raw_in),
+                "output_tokens": int(raw_out),
+            }
+            if usage_dict.get("cache_read_input_tokens") is not None:
+                out["cache_read_input_tokens"] = int(usage_dict["cache_read_input_tokens"])
+            if usage_dict.get("cache_creation_input_tokens") is not None:
+                out["cache_creation_input_tokens"] = int(usage_dict["cache_creation_input_tokens"])
+            if isinstance(usage_dict.get("cache_creation"), Mapping):
+                out["cache_creation"] = dict(usage_dict["cache_creation"])
+            return out
+        return usage_dict
+
+    def _compute_call_cost_usd(
+        self,
+        *,
+        entry: Mapping[str, Any] | None = None,
+        outputs: Any = None,
+    ) -> Decimal:
+        raw_usage = entry.get("usage") if isinstance(entry, Mapping) else None
+        if raw_usage is None and outputs is not None:
+            raw_usage = (
+                outputs.get("usage")
+                if isinstance(outputs, Mapping)
+                else getattr(outputs, "usage", None)
+            )
+        usage_map = self._extract_usage_mapping(raw_usage)
+        if usage_map is not None:
+            try:
+                tel = compute_prompt_cache_telemetry(
+                    usage_map,
+                    provider=self.provider,
+                    model=self.model,
+                    is_batch=False,
+                    cache_ttl="5m" if self.provider == "anthropic" else "24h",
+                    is_warmup=True,
+                    daily_budget_usd=None,
+                )
+                if tel.estimated_total_cost_usd is not None:
+                    return tel.estimated_total_cost_usd
+            except ValueError:
+                pass
+        raw_cost = entry.get("cost") if isinstance(entry, Mapping) else None
+        if raw_cost is not None and not isinstance(raw_cost, bool):
+            try:
+                cost_val = Decimal(str(raw_cost))
+                if cost_val.is_finite() and cost_val >= Decimal("0"):
+                    return cost_val
+            except InvalidOperation:
+                pass
+        return Decimal("0")
+
+    def meter_entry(
+        self,
+        entry: Mapping[str, Any] | None,
+        *,
+        outputs: Any = None,
+        call_key: str | None = None,
+    ) -> Decimal:
+        key = call_key
+        if key is None and isinstance(entry, Mapping):
+            entry_uuid = entry.get("uuid")
+            key = f"uuid:{entry_uuid}" if entry_uuid else f"id:{id(entry)}"
+        if key is not None:
+            if key in self._metered_keys:
+                self.assert_within_budget(before_call=False)
+                return Decimal("0")
+            self._metered_keys.add(key)
+
+        call_cost = self._compute_call_cost_usd(entry=entry, outputs=outputs)
+        self.lm_calls += 1
+        self.cumulative_spend_usd += call_cost
+        self.assert_within_budget(before_call=False)
+        return call_cost
+
+    def on_lm_start(self, call_id: str, instance: Any, inputs: dict[str, Any]) -> None:
+        del inputs
+        hist = getattr(instance, "history", None)
+        prev_len = len(hist) if isinstance(hist, list) else 0
+        self._active_instances[call_id] = (instance, prev_len)
+        self.assert_within_budget(before_call=True)
+
+    def on_lm_end(
+        self,
+        call_id: str,
+        outputs: Any | None,
+        exception: BaseException | None = None,
+    ) -> None:
+        instance, prev_len = self._active_instances.pop(call_id, (None, 0))
+        if exception is not None:
+            return
+        entry: Mapping[str, Any] | None = None
+        hist = getattr(instance, "history", None) if instance is not None else None
+        if isinstance(hist, list) and len(hist) > prev_len and isinstance(hist[-1], Mapping):
+            entry = hist[-1]
+        self.meter_entry(
+            entry,
+            outputs=outputs,
+            call_key=None if entry is not None else f"call:{call_id}",
+        )
+
+    def install_on_lm(self, lm: Any) -> None:
+        """Hook lm.update_history so runtime cap aborts without callback swallowing."""
+        orig_update = getattr(lm, "update_history", None)
+        if not callable(orig_update):
+            return
+
+        def _guarded_update_history(entry: Any) -> Any:
+            res = orig_update(entry)
+            if isinstance(entry, Mapping):
+                self.meter_entry(entry)
+            return res
+
+        lm.update_history = _guarded_update_history
 
 
 def philosophy_convergence_metric(
@@ -509,12 +785,15 @@ def collect_mlflow_xerj_reflection_examples(
                 }
                 if not metrics:
                     continue
+                sanitized_params = _sanitize_operational_doc_for_reflection(
+                    params, context="mlflow_run.params"
+                )
                 counts["mlflow_runs"] += 1
                 examples.append(
                     dspy.Example(
                         philosophy_charter=charter,
                         optuna_trial_summary=json.dumps(
-                            {"source": "mlflow", "params": params, "metrics": metrics},
+                            {"source": "mlflow", "params": sanitized_params, "metrics": metrics},
                             sort_keys=True,
                         )[:1800],
                         paper_farm_snapshot=(
@@ -535,16 +814,20 @@ def collect_mlflow_xerj_reflection_examples(
             src = hit.get("_source") if isinstance(hit, dict) else None
             if not isinstance(src, dict):
                 continue
+            safe_doc_id = _sanitize_operational_doc_id(hit.get("_id"))
+            safe_src = _sanitize_operational_doc_for_reflection(
+                src, context=f"xerj_doc[{safe_doc_id}]"
+            )
             counts["xerj_docs"] += 1
             examples.append(
                 dspy.Example(
                     philosophy_charter=charter,
                     optuna_trial_summary=json.dumps(
-                        {"source": "xerj", "doc_id": hit.get("_id"), **src}, sort_keys=True
+                        {"source": "xerj", "doc_id": safe_doc_id, **safe_src}, sort_keys=True
                     )[:1800],
                     paper_farm_snapshot=(
                         "paper_only=True live_execution_enabled=False "
-                        f"risk_sha256_match={src.get('risk_sha256_match', True)}"
+                        f"risk_sha256_match={safe_src.get('risk_sha256_match', True)}"
                     ),
                     philosophy_aligned=True,
                 ).with_inputs("philosophy_charter", "optuna_trial_summary", "paper_farm_snapshot")
@@ -588,7 +871,7 @@ def collect_mlflow_xerj_reflection_examples(
 
 def compile_gepa_reflection_program(
     *,
-    mlflow_url: str = "http://127.0.0.1:5000",
+    mlflow_url: str = DEFAULT_MLFLOW_URL,
     xerj_url: str = "http://127.0.0.1:19200",
     api_base: str = DEFAULT_DIRECT_API_BASE,
     model: str = DEFAULT_DIRECT_MODEL,
@@ -613,6 +896,7 @@ def compile_gepa_reflection_program(
                 "paper_farm_snapshot": ex.paper_farm_snapshot,
             },
             allow_postwall_live=False,
+            allow_policy_cutoff_mentions=True,
             context=f"gepa_reflection_example[{idx}]",
         )
     split = max(2, min(len(examples) - 2, int(len(examples) * 0.65)))
@@ -654,17 +938,25 @@ def compile_gepa_reflection_program(
             "optimized_instructions": {},
         }
 
+    spend_cap_cb = DailyBudgetSpendCapCallback(
+        provider=_resolve_direct_provider(model),
+        model=model,
+        daily_budget_usd=daily_budget_usd,
+    )
+
     def _eval_program(
         prog: dspy.Module, ds: list[dspy.Example]
     ) -> tuple[float, list[dict[str, Any]]]:
         scores: list[float] = []
         details: list[dict[str, Any]] = []
         for ex in ds:
+            spend_cap_cb.assert_within_budget(before_call=True)
             pred = prog(
                 philosophy_charter=ex.philosophy_charter,
                 optuna_trial_summary=ex.optuna_trial_summary,
                 paper_farm_snapshot=ex.paper_farm_snapshot,
             )
+            spend_cap_cb.assert_within_budget(before_call=False)
             sc, fb = philosophy_convergence_metric(ex, pred)
             scores.append(sc)
             details.append({"score": sc, "feedback": fb})
@@ -672,8 +964,9 @@ def compile_gepa_reflection_program(
 
     try:
         lm = build_direct_dspy_lm(model=model, api_base=api_base, daily_budget_usd=daily_budget_usd)
+        spend_cap_cb.install_on_lm(lm)
         student = Tier0SelfReflectionProgram()
-        with dspy.context(lm=lm):
+        with dspy.context(lm=lm, callbacks=[spend_cap_cb]):
             base_score, base_details = _eval_program(student, valset)
             gepa = build_gepa_reflection_optimizer(
                 reflection_lm=lm,
@@ -700,7 +993,11 @@ def compile_gepa_reflection_program(
             "baseline_val_details": base_details,
             "compiled_val_details": comp_details,
             "optimized_instructions": opt_instructions,
+            "cumulative_spend_usd": str(spend_cap_cb.cumulative_spend_usd),
+            "lm_calls": spend_cap_cb.lm_calls,
         }
+    except DailyBudgetExceededError:
+        raise
     except Exception as exc:  # noqa: BLE001
         receipt = base_receipt | {
             "compiled": False,
@@ -709,6 +1006,8 @@ def compile_gepa_reflection_program(
             "baseline_val_score": None,
             "compiled_val_score": None,
             "optimized_instructions": {},
+            "cumulative_spend_usd": str(spend_cap_cb.cumulative_spend_usd),
+            "lm_calls": spend_cap_cb.lm_calls,
         }
 
     if manifest_path is not None:

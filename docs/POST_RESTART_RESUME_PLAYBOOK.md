@@ -1,8 +1,8 @@
 # Post-Restart Seamless Resume Playbook
 
-Single-command recovery and fresh-session grounding guide for the standalone `Z:\noesis` workstation after **any Windows, WSL2, or Antigravity (AGY) restart**.
+Single-command recovery and fresh-session grounding guide for the standalone `noesis` workstation (canonical native WSL2 `ext4` checkout `~/noesis`) after **any Windows, WSL2, or Antigravity (AGY) restart**.
 
-- **Canonical Repository:** `Z:\noesis` (`$env:TIER0_REPO_ROOT`, origin `seathatflowsinourveins/noesis`, branch `main`)
+- **Canonical Repository:** native WSL2 `ext4` `~/noesis` (`$TIER0_REPO_ROOT`, origin `seathatflowsinourveins/noesis`, branch `main`; the Disk-Z `Z:\noesis` checkout is a cold archive)
 - **Shared Data & Manifests:** `Z:\sota-data\manifests` (`$env:TIER0_DATA_ROOT`)
 - **Orca Disk-Z Split:** Runtime, SQLite profile DBs & Unix sockets stay on WSL2 `ext4` (`Z:\WSL\Noesis-SOTA\ext4.vhdx` -> `~/.config/orca`, `~/.orca`); shared repos & worktrees live on `Z:\workspaces` (`/mnt/z/workspaces`, configured via `orca project setup-update --setup <setup-id> --worktree-base-path /mnt/z/workspaces`)
 - **Orca Endpoints (WSL2 `:16768` vs Tailscale TCP `:6768` vs Windows `:6770`):** WSL2 user-systemd `orca-serve.service` binds headless `127.0.0.1:16768` (`+10000` isolated from Windows Tailscale Serve TCP `:6768 -> 127.0.0.1:16768`; `browser.headless.v1` via `/opt/Orca/orca-ide` + `xvfb` + `DISPLAY=:0`; never launch WSLg Orca Desktop GUI concurrently against `~/.config/orca`); Windows Orca Desktop uses `:6770` (`ensure-noesis-orca-6770.pyw`) and pairs with WSL2 `127.0.0.1:16768` per [ADR-0034](adr/ADR-0034.md) (Item 701)
@@ -17,10 +17,10 @@ On Windows startup / logon:
 - **OmniRoute native autostart** (`OmniRoute.vbs` in Startup, registered via `omniroute autostart enable --no-tray`) launches the local `:20128` router silently (`--no-open --no-tray`) backed by your connected OAuth accounts.
 - **Scheduled Task `\Noesis Orca Mesh Keep-Up`** (logon & every 5m, zero-window `pythonw.exe` running `ensure-noesis-orca-6770.pyw`) warms `Noesis-SOTA`, brings up all 7 preflight WSL2 systemd units + 7 timers + Docker Compose (`11/11` + FINOS `5/5`, plus optional `--profile alerting` `Alertmanager :9093`), ensures OmniRoute (`:20128`), Orca Desktop, `:6770`, and `:8792`, refreshes `Z:\sota-data\manifests\workstation_preflight_resume_manifest.json` on fresh boot via `preflight_resume.ps1 -Reconcile`, and runs rate-limit-only WSL2-safe Orca account failover (`scripts/orca_account_failover.py --apply`, resolving `ORCA_CLI_COMMAND` / `orca-ide` on POSIX / `orca` on Windows and refusing GNOME `/usr/bin/orca`).
 
-### Step 1: Open `Z:\noesis` in Antigravity (AGY) or Orca
+### Step 1: Open `~/noesis` in Antigravity (AGY) or Orca
 
-1. Launch **Antigravity (AGY)** or **Orca** and open `Z:\noesis` as the active workspace (never open superseded paths).
-2. Confirm a fresh terminal inherits the persisted Disk-Z environment (`TIER0_REPO_ROOT=Z:\noesis`, `TIER0_DATA_ROOT=Z:\sota-data`, with `Z:\workspaces` present and Orca `worktreeBasePath` configured via `orca project setup-update --worktree-base-path`) and AGY loads native stdio MCPs from `~/.gemini/config/mcp_config.json` (`$env:USERPROFILE\.gemini\config\mcp_config.json`: `codebase-memory`, `xerj`, `nautilus-engine`, `edgartools`), zero-copy skills from `.agents/skills.json` + `~/.gemini/config/skills.json` (`Z:/noesis/.claude/skills`), and preserved official Orca hooks in `~/.gemini/settings.json` (`ADR-0022`).
+1. Launch **Antigravity (AGY)** or **Orca** and open the canonical native WSL2 `ext4` checkout `~/noesis` as the active workspace (never open superseded paths or the Disk-Z `Z:\noesis` cold archive).
+2. Confirm a fresh terminal inherits the layout-matched environment (native `ext4`: `TIER0_REPO_ROOT=$HOME/noesis` with sibling `TIER0_DATA_ROOT=$HOME/sota-data`; on Windows the `scripts/preflight_resume.ps1` `disk_z_env` gate still reads the persisted Disk-Z values, `TIER0_REPO_ROOT` on the `Z:\noesis` cold archive and `TIER0_DATA_ROOT=Z:\sota-data`, with `Z:\workspaces` present; Orca `worktreeBasePath` is configured via `orca project setup-update --worktree-base-path`) and AGY loads native stdio MCPs from `~/.gemini/config/mcp_config.json` (`$env:USERPROFILE\.gemini\config\mcp_config.json`: `codebase-memory`, `xerj`, `nautilus-engine`, `edgartools`), zero-copy skills from `.agents/skills.json` + `~/.gemini/config/skills.json` (pointing at the active checkout's `.claude/skills`), and preserved official Orca hooks in `~/.gemini/settings.json` (`ADR-0022`).
 
 ### Step 2: Run `just resume` (Reconcile & Full 15/15 Portal + OmniRoute + Orca Preflight)
 

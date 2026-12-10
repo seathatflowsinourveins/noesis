@@ -3,14 +3,14 @@
 .SYNOPSIS
     Idempotent Tier-0 SOTA Ecosystem Preflight & Post-Restart Seamless Resume Kit (Windows).
 .DESCRIPTION
-    Verifies and optionally reconciles the standalone Z:\noesis workstation after any
+    Verifies and optionally reconciles the standalone noesis workstation (canonical repo: native WSL2 ext4 ~/noesis) after any
     Windows, WSL2, or Antigravity (AGY) restart:
       - Fail-closed zero live broker ports (:4001/:7496/:8798/:8796)
       - Default WSL2 distribution == Noesis-SOTA
       - Optional -Reconcile: starts inactive WSL2 systemd services (tier0-duckdb-ui,
         tier0-openbb-backend, tier0-ollama-docker-bridge, tier0-openbb-docker-bridge,
         tier0-paper-farm-execution) & automation timers and runs
-        docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d
+        docker compose -p docker -f "$HOME/noesis/docker/compose.sota.yml" --profile alerting up -d
       - Optional -CleanLegacyLocked: invokes Z:\workspaces\finish_post_restart_cleanup.ps1 cleanly
       - Probes all 15/15 local portals (including real otelcol_* lines on :9464/metrics and
         Server: Caddy header on :8793)
@@ -565,14 +565,18 @@ TS_IP="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
 TS_HOST="${TS_HOST:-localhost}"
 if [ -z "$TS_SHORT" ]; then TS_SHORT="${TS_HOST%%.*}"; fi
 TS_IP="${TS_IP:-127.0.0.1}"
+REPO_ROOT="${TIER0_REPO_ROOT:-$(read_profile_var TIER0_REPO_ROOT)}"
+DATA_ROOT="${TIER0_DATA_ROOT:-$(read_profile_var TIER0_DATA_ROOT)}"
+REPO_ROOT="${REPO_ROOT:-$HOME/noesis}"
+DATA_ROOT="${DATA_ROOT:-$HOME/sota-data}"
 for _attempt in 1 2 3; do
-  if TIER0_REPO_ROOT=/mnt/z/noesis \
-     TIER0_DATA_ROOT=/mnt/z/sota-data \
+  if TIER0_REPO_ROOT="$REPO_ROOT" \
+     TIER0_DATA_ROOT="$DATA_ROOT" \
      TIER0_STATE_ROOT="$HOME/tier0-sota-state" \
      TIER0_TAILSCALE_HOST="$TS_HOST" \
      TIER0_TAILSCALE_SHORT="$TS_SHORT" \
      TIER0_TAILSCALE_IP="$TS_IP" \
-     docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d --wait --wait-timeout 45; then
+     docker compose -p docker -f "$REPO_ROOT/docker/compose.sota.yml" --profile alerting up -d --wait --wait-timeout 45; then
     exit 0
   fi
   [ "$_attempt" -lt 3 ] && sleep 5
@@ -675,7 +679,7 @@ $DockerTotal = 0
 $DockerUnhealthy = [System.Collections.Generic.List[string]]::new()
 $DockerDetail = "wsl_unavailable"
 if ($WslCheckOk) {
-    $dockerPsCmd = 'docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml ps --format "{{.Name}}|{{.State}}|{{.Health}}"'
+    $dockerPsCmd = 'docker compose -p docker -f "${TIER0_REPO_ROOT:-$HOME/noesis}/docker/compose.sota.yml" ps --format "{{.Name}}|{{.State}}|{{.Health}}"'
     $dockerLines = @(& wsl.exe -d $ExpectedWslDistro -- bash -lc $dockerPsCmd 2>&1)
     if ($LASTEXITCODE -eq 0) {
         foreach ($dl in $dockerLines) {
@@ -738,6 +742,8 @@ foreach ($ep in $ExtendedPortalResults) {
 }
 
 # 7. Disk Z environment variables (persisted User/Machine env + directories on disk; Orca worktree base path is configured via `orca project setup-update --worktree-base-path`)
+#    These are the legacy Windows-side values: Z:\noesis is the Disk-Z cold archive, never the production tree
+#    (canonical repo: native WSL2 ext4 ~/noesis). The expectation below is unchanged.
 $ExpectedEnv = [ordered]@{
     TIER0_REPO_ROOT = "Z:\noesis"
     TIER0_DATA_ROOT = "Z:\sota-data"

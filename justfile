@@ -2966,8 +2966,8 @@ pr-ship title body="":
     title="$1"
     body="${2:-}"
     top="$(git rev-parse --show-toplevel)"
-    if [[ "$top" == "/mnt/z/noesis" || "$top" == "Z:/noesis" ]]; then
-      echo "pr-ship FAIL: refusing to run inside production ${top}; use an isolated worktree" >&2
+    if [[ "$top" == "${HOME:-}/noesis" || "$top" == "/mnt/z/noesis" || "$top" == "Z:/noesis" ]]; then  # production ~/noesis, or its Disk-Z cold archive
+      echo "pr-ship FAIL: refusing to run inside production or cold-archive tree ${top}; use an isolated worktree" >&2
       exit 1
     fi
     branch="$(git rev-parse --abbrev-ref HEAD)"
@@ -3009,35 +3009,35 @@ pr-ship title body="":
     fi
     gh pr checks "$pr_url" --watch
 
-# Sync stacked-PR repo state via pinned git-spice 0.33.0 (refuses production Z:\noesis)
+# Sync stacked-PR repo state via pinned git-spice 0.33.0 (refuses production ~/noesis and its Disk-Z cold archive)
 [script("bash", "-euo", "pipefail")]
 [unix]
 stack-sync:
     top="$(git rev-parse --show-toplevel)"
-    if [[ "$top" == "/mnt/z/noesis" || "$top" == "Z:/noesis" ]]; then
-      echo "stack-sync FAIL: refusing to run inside production ${top}" >&2
+    if [[ "$top" == "${HOME:-}/noesis" || "$top" == "/mnt/z/noesis" || "$top" == "Z:/noesis" ]]; then  # production ~/noesis, or its Disk-Z cold archive
+      echo "stack-sync FAIL: refusing to run inside production or cold-archive tree ${top}" >&2
       exit 1
     fi
     exec git-spice repo sync
 
-# Restack dependent PR branches cleanly via pinned git-spice 0.33.0 (refuses production Z:\noesis)
+# Restack dependent PR branches cleanly via pinned git-spice 0.33.0 (refuses production ~/noesis and its Disk-Z cold archive)
 [script("bash", "-euo", "pipefail")]
 [unix]
 stack-restack:
     top="$(git rev-parse --show-toplevel)"
-    if [[ "$top" == "/mnt/z/noesis" || "$top" == "Z:/noesis" ]]; then
-      echo "stack-restack FAIL: refusing to run inside production ${top}" >&2
+    if [[ "$top" == "${HOME:-}/noesis" || "$top" == "/mnt/z/noesis" || "$top" == "Z:/noesis" ]]; then  # production ~/noesis, or its Disk-Z cold archive
+      echo "stack-restack FAIL: refusing to run inside production or cold-archive tree ${top}" >&2
       exit 1
     fi
     exec git-spice stack restack
 
-# Submit or update stacked PRs cleanly via pinned git-spice 0.33.0 (refuses production Z:\noesis)
+# Submit or update stacked PRs cleanly via pinned git-spice 0.33.0 (refuses production ~/noesis and its Disk-Z cold archive)
 [script("bash", "-euo", "pipefail")]
 [unix]
 stack-submit:
     top="$(git rev-parse --show-toplevel)"
-    if [[ "$top" == "/mnt/z/noesis" || "$top" == "Z:/noesis" ]]; then
-      echo "stack-submit FAIL: refusing to run inside production ${top}" >&2
+    if [[ "$top" == "${HOME:-}/noesis" || "$top" == "/mnt/z/noesis" || "$top" == "Z:/noesis" ]]; then  # production ~/noesis, or its Disk-Z cold archive
+      echo "stack-submit FAIL: refusing to run inside production or cold-archive tree ${top}" >&2
       exit 1
     fi
     exec git-spice stack submit --fill

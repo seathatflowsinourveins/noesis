@@ -1,7 +1,7 @@
-# Tier-0 Clean Ecosystem Manifest (`Z:\noesis`)
+# Tier-0 Clean Ecosystem Manifest (`noesis`)
 
 - **Last Verified:** 2026-11-30 (programmatic SSOT: `ARCHITECTURE_MANIFEST.json` & `LLM_HARNESS_MANIFEST.json`)
-- **Target Standalone Repository:** `Z:\noesis` (`$env:TIER0_REPO_ROOT`, branch `main`, Python 3.13 via `uv` + `mise` + `just`)
+- **Target Standalone Repository:** canonical native WSL2 `ext4` `~/noesis` (`$TIER0_REPO_ROOT`, branch `main`, Python 3.13 via `uv` + `mise` + `just`; `Z:\noesis` is kept only as a Disk-Z cold archive)
 - **Immutable Risk Kernel SHA-256 (`src/tier0_sota/risk.py`):** `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`
 - **Live Execution Guard:** `live_execution_enabled = False`, `paper_only = True`, zero live broker ports (`:4001`, `:7496`, `:8798`, `:8796`)
 - **Zero Self-Invention Policy:** Enforced strictly through official upstream gates (`ast-grep`, `uv.lock`, `deptry`, `ruff`, `ty`, `prek`, `gitleaks`, `zizmor`, `trivy`, `syft`, GitHub `CodeQL`/`Dependabot`, `z3-solver`, `just adr-check`, `zero_paper_winners_audit`, immutable `risk.py` SHA-256, and `live_execution_enabled = False`) with zero arbitrary LOC caps.
@@ -53,7 +53,8 @@
 
 | Directory | Role | Handling |
 |---|---|---|
-| `Z:\noesis` (`$env:TIER0_REPO_ROOT`) | Standalone Tier-0 SOTA clean repository (`L0..L10`, `46/46` skills, living MADR 4.0 ADRs in [`CATALOG.md`](adr/CATALOG.md), `0` legacy refs, `0` `yfinance`) | **ACTIVE CANONICAL REPO** |
+| `~/noesis` (`$TIER0_REPO_ROOT`, native WSL2 `ext4`) | Standalone Tier-0 SOTA clean repository (`L0..L10`, `46/46` skills, living MADR 4.0 ADRs in [`CATALOG.md`](adr/CATALOG.md), `0` legacy refs, `0` `yfinance`) | **ACTIVE CANONICAL REPO** |
+| `Z:\noesis` | Legacy Disk-Z checkout of the repository | **COLD ARCHIVE** (never the active or production tree) |
 | WSL2 `Noesis-SOTA` (`~/noesis/.venv`) | Isolated Linux `.venv` synced via `UV_PROJECT_ENVIRONMENT=~/noesis/.venv uv sync --frozen` | **ACTIVE WSL2 PARITY VENV** (`fnox` + `age` key at `~/.config/fnox/age.txt` with `chmod 600`; zero-copy `~/.gemini/config/skills.json`) |
 | `Z:\workspaces` (`orca project setup-update --worktree-base-path /mnt/z/workspaces`) | Clean Orca worktree root | **ACTIVE WORKSPACE ROOT** |
 | `Z:\sota-data\manifests` (`$env:TIER0_DATA_ROOT\manifests`) | Active Paper Farm & TV manifests/DuckDB ledgers | **PRESERVED SHARED DATA ROOT** (never delete) |

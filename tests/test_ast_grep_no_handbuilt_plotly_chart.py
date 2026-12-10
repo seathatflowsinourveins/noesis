@@ -194,6 +194,14 @@ def test_no_banned_library_import_blocks_crypto_frameworks(tmp_path: Path) -> No
         "import_jesse.py": "import jesse\n",
         "from_jesse.py": "from jesse.strategies import Strategy\n",
         "dynamic_jesse.py": 'import importlib\n\nmod = importlib.import_module("jesse.research")\n',
+        "import_pynecore.py": "import pynecore\n",
+        "from_pynecore.py": "from pynecore.lib import ta\n",
+        "dynamic_pynecore.py": (
+            'import importlib\n\nmod = importlib.import_module("pynecore.core")\n'
+        ),
+        "import_pandas_ta.py": "import pandas_ta as ta\n",
+        "from_pandas_ta.py": "from pandas_ta.overlap import vwap\n",
+        "dynamic_pandas_ta.py": 'import importlib\n\nmod = importlib.import_module("pandas_ta")\n',
     }
     for name, source in crypto_fixtures.items():
         (src_dir / name).write_text(source, encoding="utf-8")
@@ -222,3 +230,73 @@ def test_no_banned_library_import_blocks_crypto_frameworks(tmp_path: Path) -> No
     flagged = {Path(m["file"]).name for m in matches if m.get("ruleId") == banned_rule_id}
     assert flagged == set(crypto_fixtures)
     assert all(m.get("severity") == "error" for m in matches)
+
+
+def test_no_handrolled_vwap_or_true_range_loop_rule(tmp_path: Path) -> None:
+    """G-R2: flags hand-rolled VWAP and True Range loops under src/tier0_sota/live/**."""
+    rule_id = "no-handrolled-vwap-or-true-range-loop"
+    documents = RULES_PATH.read_text(encoding="utf-8").split("\n---\n")
+    matching = [doc for doc in documents if re.search(rf"(?m)^id:\s*{rule_id}\s*$", doc)]
+    assert len(matching) == 1
+
+    (tmp_path / "sgconfig.yml").write_text("ruleDirs:\n  - rules\n", encoding="utf-8")
+    (tmp_path / "rules").mkdir()
+    (tmp_path / "rules" / f"{rule_id}.yml").write_text(matching[0], encoding="utf-8")
+    live_dir = tmp_path / "src" / "tier0_sota" / "live"
+    live_dir.mkdir(parents=True)
+
+    (live_dir / "bad_vwap.py").write_text(
+        "def calc(bars):\n"
+        "    pv = 0.0\n"
+        "    v_sum = 0.0\n"
+        "    for bar in bars:\n"
+        "        tp = (bar.high + bar.low + bar.close) / 3.0\n"
+        "        pv += tp * bar.volume\n"
+        "        v_sum += bar.volume\n"
+        "    return pv / v_sum\n",
+        encoding="utf-8",
+    )
+    (live_dir / "bad_tr.py").write_text(
+        "def calc_tr(bars):\n"
+        "    prev_c = None\n"
+        "    trs = []\n"
+        "    for bar in bars:\n"
+        "        tr = (\n"
+        "            bar.high - bar.low\n"
+        "            if prev_c is None\n"
+        "            else max(bar.high - bar.low, abs(bar.high - prev_c), abs(bar.low - prev_c))\n"
+        "        )\n"
+        "        trs.append(tr)\n"
+        "        prev_c = bar.close\n"
+        "    return trs\n",
+        encoding="utf-8",
+    )
+    (live_dir / "clean_nautilus.py").write_text(
+        "def calc_upstream(bars, atr):\n"
+        "    for bar in bars:\n"
+        "        atr.update_raw(float(bar.high), float(bar.low), float(bar.close))\n"
+        "    return atr.value\n",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [
+            _ast_grep(),
+            "scan",
+            "--config",
+            str(tmp_path / "sgconfig.yml"),
+            "--filter",
+            f"^{rule_id}$",
+            "--json=compact",
+            "src",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    matches = list(json.loads(proc.stdout or "[]"))
+    flagged = {Path(m["file"]).name for m in matches if m.get("ruleId") == rule_id}
+    assert flagged == {"bad_vwap.py", "bad_tr.py"}
+    assert all(m.get("severity") == "warning" for m in matches)

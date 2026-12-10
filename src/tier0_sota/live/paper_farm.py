@@ -1351,6 +1351,9 @@ def ensure_parked_fills_table(conn: duckdb.DuckDBPyConnection) -> None:
         "resolution_audit_ref VARCHAR",
         "last_adjudication_attempt_utc TIMESTAMP",
         "adjudication_attempts INTEGER DEFAULT 0",
+        # The fill order's broker order group id (``_order_group_key``), NULL when it has none
+        # (never ``''``): a ``test_order_fill`` row's group marks the legs of that test bracket.
+        "order_group_id VARCHAR",
     ):
         conn.execute(f"ALTER TABLE paper_parked_fills ADD COLUMN IF NOT EXISTS {col_ddl}")
 
@@ -1373,6 +1376,12 @@ UNATTRIBUTABLE_FILL_RESOLUTION_REASONS: tuple[str, ...] = (
     "unattributable_ancestor_404",
     "unattributable_order_404",
 )
+
+
+# Fills of orders a test script placed on a paper account outside the engine's ledger (client order
+# id ``noesis-e2e-...`` / ``adr0040-...``, or a leg of such a bracket): a terminal row from birth,
+# counted on its own, never a reconcile fault and never a TCA row.
+TEST_ORDER_FILL_RESOLUTION_REASONS: tuple[str, ...] = ("test_order_fill",)
 
 
 def _count_resolved_parked_fills_by_reason(
@@ -1414,10 +1423,19 @@ def count_unattributable_fills(
     )
 
 
-def persist_tca_record_duckdb(duckdb_path: Path, record: TcaFillRecord) -> bool:
+def count_test_order_fills(conn: duckdb.DuckDBPyConnection, lane_account: str) -> dict[str, int]:
+    """Per-reason counts of one lane's terminal test-order fill rows."""
+    return _count_resolved_parked_fills_by_reason(
+        conn, lane_account, TEST_ORDER_FILL_RESOLUTION_REASONS
+    )
+
+
+def persist_tca_record_duckdb(
+    duckdb_path: Path, record: TcaFillRecord, *, lock_attempts: int | None = None
+) -> bool:
     """Persist a validated TcaFillRecord into isolated lane DuckDB `paper_tca_fills`."""
     duckdb_path.parent.mkdir(parents=True, exist_ok=True)
-    with open_bounded_duckdb(duckdb_path) as conn:
+    with open_bounded_duckdb(duckdb_path, lock_attempts=lock_attempts) as conn:
         conn.begin()
         ensure_tca_table(conn)
         conn.execute(
@@ -1515,7 +1533,20 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ADD COLUMN IF NOT EXISTS compounding_feedback_status VARCHAR",
     "ALTER TABLE paper_entry_decisions "
     "ADD COLUMN IF NOT EXISTS compounding_feedback_observational_would_block BOOLEAN DEFAULT false",
+    # The broker's order group id of an OTO entry (``_order_group_key``): the entry, each of its
+    # replacements and every stop leg carry the same id, so a stop-leg fill finds its decision
+    # without a broker lookup. NULL when the submit response did not state one.
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS oto_group_id VARCHAR",
 )
+
+
+def _order_group_key(obj: Any) -> str:
+    """The broker's order group id of ``obj`` as a comparable key (``""`` when it has none).
+
+    ``Order.group_id`` is a ``UUID`` in alpaca-py and a string in some fakes; the write
+    (``broker_submit``) and the read (``runner``) both go through this one normal form.
+    """
+    return str(getattr(obj, "group_id", None) or "").strip().lower()
 
 
 def _ensure_entry_decisions_table(conn: duckdb.DuckDBPyConnection) -> None:
@@ -6596,7 +6627,7 @@ class AlpacaPaperLane:
         )
         try:
             self.broker_mutation_attempts += 1
-            return self.trading_client.submit_order(request)
+            order = self.trading_client.submit_order(request)
         except APIError as exc:
             if journaled_entry and intent in _ENTRY_INTENTS and (code := _entry_refusal_http(exc)):
                 # All entry paths (scanner, reverse, TV and batch) journal before sending.
@@ -6627,6 +6658,63 @@ class AlpacaPaperLane:
                         code,
                     )
             raise
+        self._remember_entry_group_id(
+            request, order, intent=intent, journaled_entry=journaled_entry
+        )
+        return order
+
+    def _remember_entry_group_id(
+        self, request: Any, order: Any, *, intent: Any, journaled_entry: bool
+    ) -> None:
+        """Store the broker's order group id of a journaled PAPER entry on its decision row.
+
+        Bookkeeping after the order is at the broker, so it never raises and never retries: any
+        failure is logged and counted (``oto_group_id_write_failures``) and the caller still gets
+        its order. ``oto_group_id_missing_on_submit`` means one thing: an id that would have been
+        stored was missing, that is, a journaled OTO entry on a PAPER lane whose submit response
+        states no group id. Its decision keeps a NULL and its stop-leg fills are attributed by
+        the candidate walk, as before. Any other submit, and a LIVE lane, counts and writes
+        nothing here.
+        """
+        try:
+            if (
+                self.environment != "PAPER"
+                or not journaled_entry
+                or not (isinstance(intent, str) and intent in _ENTRY_INTENTS)
+            ):
+                return
+            key = _order_group_key(order)
+            if not key:
+                order_class = getattr(request, "order_class", None)
+                if str(getattr(order_class, "value", order_class) or "").lower() == "oto":
+                    self.counters["oto_group_id_missing_on_submit"] = (
+                        self.counters.get("oto_group_id_missing_on_submit", 0) + 1
+                    )
+                return
+            sql = (
+                "UPDATE paper_entry_decisions SET oto_group_id=? "
+                "WHERE client_order_id=? AND symbol=? AND oto_group_id IS NULL"
+            )
+            params = [key, request.client_order_id, request.symbol]
+            if self._batch_conn is not None:
+                # The burst's own connection: use it, never close it.
+                self._batch_conn.execute(sql, params)
+            else:
+                # One attempt: the order is already sent, so this must not wait on a lock.
+                with open_bounded_duckdb(self.duckdb_path, lock_attempts=1) as db:
+                    db.execute(sql, params)
+        except Exception:
+            self.counters["oto_group_id_write_failures"] = (
+                self.counters.get("oto_group_id_write_failures", 0) + 1
+            )
+            logging.getLogger(__name__).warning(
+                "Lane %s could not store the order group id of entry %s (%s); its stop-leg "
+                "fills fall back to the candidate walk",
+                self.account,
+                getattr(request, "client_order_id", None),
+                getattr(request, "symbol", None),
+                exc_info=True,
+            )
 
     def broker_replace(
         self, order_id: Any, request: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE"
@@ -7578,6 +7666,7 @@ class AlpacaPaperLane:
         markout_60s_bps: Decimal | None = None,
         ts_utc: str | None = None,
         taken_under_paper_breaker_override: bool | None = None,
+        lock_attempts: int | None = None,
     ) -> TcaFillRecord:
         """Confirm a broker fill, increment confirmed fill counter, and persist TCA to DuckDB."""
         eff_override = (
@@ -7624,7 +7713,7 @@ class AlpacaPaperLane:
         )
         if execution_id:
             record = record.model_copy(update={"execution_id": execution_id})
-        if persist_tca_record_duckdb(self.duckdb_path, record):
+        if persist_tca_record_duckdb(self.duckdb_path, record, lock_attempts=lock_attempts):
             self.counters["fills"] += 1
         return record
 
@@ -8184,6 +8273,14 @@ class AlpacaPaperLane:
             int(self.counters.get("markout_refresh_deferrals", 0)),
             int(prior.get("markout_refresh_deferrals") or 0),
         )
+        if is_paper:
+            # Always stated on a paper lane, also at zero: after the first OTO entries they tell
+            # whether the broker's submit response carries the order group id and whether it
+            # reached the ledger.
+            for group_counter in ("oto_group_id_missing_on_submit", "oto_group_id_write_failures"):
+                payload[group_counter] = max(
+                    int(self.counters.get(group_counter, 0)), int(prior.get(group_counter) or 0)
+                )
         # Item 665 Bug 9 P1-3: parked fills adjudicated without a TCA row stay visible. Read on
         # the observer path only, which owns no long-lived lane connection; the performance
         # aggregator reads the same counts straight from DuckDB for Prometheus/OTel.
@@ -8191,6 +8288,7 @@ class AlpacaPaperLane:
             with open_bounded_duckdb(self.duckdb_path) as conn:
                 non_tca = count_non_tca_resolved_parked_fills(conn, self.account)
                 unattributable = count_unattributable_fills(conn, self.account)
+                test_orders = count_test_order_fills(conn, self.account) if is_paper else {}
             payload["adjudicated_unowned_fills_count"] = non_tca["adjudicated_unowned"]
             payload["non_tca_resolved_parked_fills_count"] = sum(non_tca.values())
             payload["non_tca_resolved_parked_fills_by_reason"] = non_tca
@@ -8198,6 +8296,8 @@ class AlpacaPaperLane:
             # a reconcile fault, but never invisible either.
             payload["unattributable_fills_count"] = sum(unattributable.values())
             payload["unattributable_fills_by_reason"] = unattributable
+            if is_paper:
+                payload["test_order_fills_count"] = sum(test_orders.values())
         effective_clean = False if eff_parked_count > 0 else reconcile_clean
         if effective_clean is True:
             payload["reconcile_faults"] = 0
@@ -8207,6 +8307,10 @@ class AlpacaPaperLane:
             payload["reconcile_status"] = "FAILING"
             if eff_parked_count > 0 and not payload.get("last_reconcile_error"):
                 payload["last_reconcile_error"] = f"unresolved_parked_fills={eff_parked_count}"
+        if is_paper and payload.get("reconcile_status") == "OK":
+            # An OK paper lane states no error: the text of a fault that has cleared (also one the
+            # observe cycle's parked-fill step cleared) stays in the log only.
+            payload.pop("last_reconcile_error", None)
         _atomic_write_json(self.status_path, payload)
         return payload
 

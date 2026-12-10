@@ -1684,7 +1684,7 @@ def build_manifest(
         "entrypoints": entrypoints,
         "repository_files": repo_files,
         "workstation_topology": {
-            "active_repo": "Z:\\noesis",
+            "active_repo": "~/noesis",
             "shared_manifests_root": "Z:\\sota-data\\manifests",
             "prewall_lake_root": "Z:\\sota-data\\prewall-lake",
             "workspaces_root": "Z:\\workspaces",
@@ -3045,7 +3045,7 @@ def build_llm_harness_manifest(
                 "governance_spine_role": "tier0-grand-central",
                 "agy_swarm_coordinator": "Antigravity /swarm",
                 "orca_orchestration": "127.0.0.1:16768",
-                "claude_main_lead": "/mnt/z/noesis (main)",
+                "claude_main_lead": "~/noesis (main)",
             },
             "worktree_base_path": "~/workspaces",
             "lanes": {

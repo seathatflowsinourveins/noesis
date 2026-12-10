@@ -682,11 +682,10 @@
         "ty",
         "gitleaks",
         "inspect",
-        "harbor",
         "code-intel"
       ],
-      "skill_sha256": "d6c5fdfa0d6c2fa732f2c9160b3df72d59b693bfbb074281b6eb607d1aca0645",
-      "dir_sha256": "216075e054829fabe8224b752f01fbec17ca6ae8ca1d4ee6f95f899dcf5f470a"
+      "skill_sha256": "a473f3800f0b4eeb56ab54a757279cfa081b0f349e11c7cf214d6a1a2886576d",
+      "dir_sha256": "de87a20caa3634366561f66e19827cd29627729af1f466bc24ee3e42dbd7bb70"
     },
     {
       "skill": "tier0-quant-falsification",
@@ -836,5 +835,5 @@
       "dir_sha256": "29d4bd654fdc57679501bf73b2821abf4ce035c536054a3e8e90ed7ed38644c7"
     }
   ],
-  "lock_sha256": "bcf777c06b2e833ed5ce8ba9b4c05563d250ef188b3b4cddb616052dd46f2161"
+  "lock_sha256": "c925cb6c76cd5de49e08ad4501bcf73742bf7cf785213a99ed049a3ce625ca57"
 }
