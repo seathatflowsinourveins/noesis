@@ -684,8 +684,8 @@
         "inspect",
         "code-intel"
       ],
-      "skill_sha256": "df77b7abfc518cdddeee32e79afbccceeceed94d6194f3fb88880e8354651446",
-      "dir_sha256": "e7855c8adc323106007c2fdf5d2375960a76427ea043de7af3750c59db8f712b"
+      "skill_sha256": "e1ce8c5a6801a5d9e313b4358a8356607c9c983c1ab05c4e6fabae7225385c16",
+      "dir_sha256": "a7a557688a0a44103fb0a51a37fd488c735148f6b5276cf3a8b8716728136bcc"
     },
     {
       "skill": "tier0-quant-falsification",
@@ -835,5 +835,5 @@
       "dir_sha256": "29d4bd654fdc57679501bf73b2821abf4ce035c536054a3e8e90ed7ed38644c7"
     }
   ],
-  "lock_sha256": "5a48e16db0f6007c87ee020cc94a2519b8449a4316c9d0debf2dd7fec5fbd393"
+  "lock_sha256": "f84613a9c23c7f198ff4e48c1d3aa44a5764237d060e0443dba70b54235a20d4"
 }
