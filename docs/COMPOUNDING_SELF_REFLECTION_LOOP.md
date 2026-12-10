@@ -122,7 +122,7 @@ Orca automation `noesis-weekly-compounding-self-reflection`, branch `reflect/wee
      - The tier-3 row of `ADR-0029` has no back-reference to the 1-share scanner entries authorized by `ADR-0037` and `ADR-0045`.
      - `ADR-0045:86-87` says micro is on. The installed supervisor drop-in `90-entry-hold-micro-off.conf` turns it off on the host; the repo is unchanged.
      - `ADR-0002` and `ADR-0027` describe always-on schedules, but the research freeze and the `STOPPED` schedules are recorded in no ADR.
-     - OPA is still a watch candidate in `ADR-0001:100` and `ADR-0018:180`, and DoubleML in `ADR-0015:131`.
+     - On this record's date, `ADR-0001:100` and `ADR-0018:180` still listed OPA as a watch candidate (both since corrected; OPA is an admitted `L7` CLI), and `ADR-0015:131` listed DoubleML as one.
      - The 21:00 ET SIP handoff (`ADR-0013:99`), the FRED-vintage callers (`ADR-0014:72`) and the `settlement` read (`ADR-0013:92`) are implemented but described as missing.
      - OMC/OMX are "permanently purged" in `ADR-0018:145`.
      - The `$HOME/workspaces` worktree location in `ADR-0033:181` is not where worktrees are created.
