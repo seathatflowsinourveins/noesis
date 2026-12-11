@@ -6269,8 +6269,12 @@ def test_measured_the_limit_of_the_cap_with_more_guards_and_with_calls_ageing_ou
     never refuses for rate): every exit order in second 1, except that at the four kept slots
     with nothing ageing out main has 1, 59, 59 as the build does, and that with five guards
     and ageing main's fifth guard cancels its stop and sends no exit order within the minute.
-    Main's ladder reads take no slot and are not counted: it reaches those seconds with 226
-    calls and more on an account allowed 200, where a broker that counts would have refused.
+    Main's ladder reads take no slot and are not counted. With four and five guards it
+    reaches those seconds with 226 calls and more on an account allowed 200, where a broker
+    that counts would have refused. With three guards on the ageing lane it does not: its
+    three exit orders are out with the account at 198, and it passes 200 only afterwards, by
+    reading back (375 by the end of the minute). There the build is later for its own cap:
+    it stops at 194 in second 1.
     """
     with monkeypatch.context() as scoped:
         run = _breached_in_one_second(

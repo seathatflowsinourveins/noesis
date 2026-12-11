@@ -11453,8 +11453,10 @@ def _take_rebuild_reads(
     (``rebuild_reserve_reads_total``). Only when a lane's reserve is down to the slots kept
     for order calls as well is the rebuild deferred, whole, on every lane: nothing is read
     and nothing applied. That is counted (``rebuild_deferred_total``) on the lane short of
-    room and on every lane in ``holders``, and the line says what waits. No read of a rebuild
-    goes out without a slot.
+    room and on every lane in ``holders``, and the line says what waits. None of these
+    reads, the lists a rebuild starts from, goes out without a slot. (What the restore and
+    the adoption read for single orders and assets inside a rebuild is not counted, as
+    before this change.)
     """
     now_s = time.time()
     plan: list[tuple[AlpacaPaperLane, int, int]] = []
@@ -20229,8 +20231,8 @@ def run_execution(
         # or a new scanner generation, with its reads counted. Both are of the last class: one
         # that gets no slots above the floor on every lane applies nothing and is tried again
         # on the next tick, and neither reads on the exit reserve. The one after a ledger
-        # change runs no more often than LEDGER_REBUILD_MIN_INTERVAL_SECS. No read of a
-        # rebuild goes out without a slot.
+        # change runs no more often than LEDGER_REBUILD_MIN_INTERVAL_SECS. None of the lists
+        # a rebuild starts from is read without a slot.
         if not 0 <= (now - scan_ts).total_seconds() < 90:
             if ledger_changed and ledger_rebuild_has_room():
                 cur_sess = current_session()
