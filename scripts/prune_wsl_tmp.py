@@ -11,21 +11,33 @@ An entry is removed only when all of these hold:
   so agent, daemon and lock directories are never candidates;
 - it is owned by the calling user, is not a symlink, and holds no mount point;
 - its pytest `.lock` is absent, or names a process that no longer exists;
-- nothing inside it changed within `--min-age-minutes`;
+- every directory inside it can be read, and nothing inside it changed within
+  `--min-age-minutes`. An unreadable directory may hold a file written a second ago, so such an
+  entry is kept and counted as `unreadable`;
 - no process has its working directory, root, an open file or a memory mapping inside it.
 
 The last check reads `/proc`. If a process of the calling user cannot be inspected, and it is not
 one of the known session helpers (`--ignore-uninspectable-comm`), nothing is pruned and the exit
-status is 3: an unknown reader is treated as a reader.
+status is 3: an unknown reader is treated as a reader. Only a descriptor or process that has gone
+away between listing and reading is skipped.
 
-Without `--apply` the run only reports. The report is one JSON line.
+Removal never acts through a symlink. A read-only directory is made writable through a descriptor
+opened without following links, so nothing outside the entry has its mode or contents changed.
+
+`--root` must be an absolute path: an empty or relative one would resolve against the working
+directory. `--min-age-minutes` and `--target-bytes` must be positive and finite. Invalid input
+exits with status 2 before anything is read or removed.
+
+Without `--apply` the run only reports. The report is one line of strict JSON.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import json
+import math
 import os
 import re
 import shutil
@@ -128,8 +140,10 @@ def scan_proc_references(
         for fd_name in fd_names:
             try:
                 _note(os.readlink(pid_dir / "fd" / fd_name))
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # the descriptor closed, or the process exited, after the listing
             except OSError:
-                continue  # the descriptor closed between listing and reading
+                blocked = True  # an open file that cannot be named may be inside the root
         try:
             with open(pid_dir / "maps", encoding="utf-8", errors="replace") as handle:
                 for line in handle:
@@ -185,26 +199,25 @@ def collect_candidates(
     return found
 
 
-def newest_change(path: Path) -> float:
-    """Latest mtime of the entry or anything inside it (symlinks are not followed)."""
-    newest = os.lstat(path).st_mtime
-    if not stat.S_ISDIR(os.lstat(path).st_mode):
-        return newest
-    stack = [path]
-    while stack:
-        current = stack.pop()
-        try:
-            children = list(os.scandir(current))
-        except OSError:
-            continue
-        for child in children:
-            try:
-                info = child.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            newest = max(newest, info.st_mtime)
-            if stat.S_ISDIR(info.st_mode):
-                stack.append(Path(child.path))
+def newest_change(path: Path) -> float | None:
+    """Latest mtime of the entry or anything inside it, or None when part of it cannot be read.
+
+    Symlinks are not followed. A directory that cannot be listed, or a child that cannot be
+    inspected, may be newer than everything that was seen, so the caller must keep the entry.
+    """
+    try:
+        info = os.lstat(path)
+        newest = info.st_mtime
+        stack = [path] if stat.S_ISDIR(info.st_mode) else []
+        while stack:
+            with os.scandir(stack.pop()) as children:
+                for child in children:
+                    child_info = child.stat(follow_symlinks=False)
+                    newest = max(newest, child_info.st_mtime)
+                    if stat.S_ISDIR(child_info.st_mode):
+                        stack.append(Path(child.path))
+    except OSError:
+        return None
     return newest
 
 
@@ -227,19 +240,46 @@ def lock_is_held(candidate: Path, *, proc_root: Path, now: float) -> bool:
     return False
 
 
+def _grant_owner_access(name: str, *, dir_fd: int | None = None) -> None:
+    """Add owner read, write and search to one real directory, never to what a symlink names.
+
+    The directory is opened without following a symlink and changed through that descriptor, so
+    the mode that is read and the directory that is changed are always the same object.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except OSError:
+        return  # a symlink, not a directory, or not openable: left exactly as it is
+    try:
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) | stat.S_IRWXU)
+    finally:
+        os.close(fd)
+
+
 def _remove(path: Path) -> None:
     if path.is_dir() and not path.is_symlink():
         # pytest leaves some directories read-only; make each one writable before removal.
-        for current, dirs, _files in os.walk(path):
-            for name in [*dirs, "."]:
-                target = os.path.join(current, name)
-                try:
-                    os.chmod(target, stat.S_IMODE(os.lstat(target).st_mode) | stat.S_IRWXU)
-                except OSError:
-                    continue
+        _grant_owner_access(str(path))
+        # Top-down, and never into a symlink: each directory is changed before the walk opens it.
+        for _current, dirs, _files, dir_fd in os.fwalk(path):
+            for name in dirs:
+                _grant_owner_access(name, dir_fd=dir_fd)
         shutil.rmtree(path)
     else:
         path.unlink()
+
+
+def _finite(value: object) -> float | None:
+    """Return the value as a float when it is a real, finite number, otherwise None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # an integer too large to be a float
+        return None
+    return number if math.isfinite(number) else None
 
 
 def prune(
@@ -255,7 +295,24 @@ def prune(
     apply: bool = False,
     now: float | None = None,
 ) -> dict[str, object]:
-    """Evaluate every candidate under `root` and, with `apply`, remove the stale unused ones."""
+    """Evaluate every candidate under `root` and, with `apply`, remove the stale unused ones.
+
+    Raises ValueError, before anything is read or removed, for a root that is not absolute or is
+    too broad, and for an age, size target or clock that is not a finite number in range: a NaN
+    age or clock would otherwise make every entry look stale.
+    """
+    if not os.path.isabs(root):
+        # An empty or relative path would resolve against the caller's working directory.
+        raise ValueError(f"refusing to prune root {os.fspath(root)!r}: not an absolute path")
+    age = _finite(min_age_seconds)
+    if age is None or age <= 0:
+        raise ValueError(
+            f"min_age_seconds must be a positive finite number, got {min_age_seconds!r:.80}"
+        )
+    if isinstance(target_bytes, bool) or not isinstance(target_bytes, int) or target_bytes <= 0:
+        raise ValueError(f"target_bytes must be a positive integer, got {target_bytes!r:.80}")
+    if now is not None and _finite(now) is None:
+        raise ValueError(f"now must be a finite number, got {now!r:.80}")
     root = Path(os.path.realpath(root))
     home = Path(os.path.realpath(Path.home()))
     if not root.is_dir() or root == Path(root.anchor) or root == home or root in home.parents:
@@ -295,7 +352,9 @@ def prune(
             _skip("contains_mount")
         elif cand.kind == "pytest" and lock_is_held(cand.path, proc_root=proc_root, now=clock):
             _skip("lock_held")
-        elif clock - newest_change(cand.path) < min_age_seconds:
+        elif (newest := newest_change(cand.path)) is None:
+            _skip("unreadable")
+        elif clock - newest < min_age_seconds:
             _skip("too_recent")
         elif any(_is_within(ref, path_str) for ref in scan.references):
             _skip("open_reference")
@@ -340,7 +399,7 @@ def prune(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
-    parser.add_argument("--root", type=Path, default=Path("/tmp"))  # noqa: S108
+    parser.add_argument("--root", default="/tmp", help="Absolute path of the tmpfs root.")  # noqa: S108
     parser.add_argument("--proc-root", type=Path, default=Path("/proc"))
     parser.add_argument("--min-age-minutes", type=float, default=DEFAULT_MIN_AGE_MINUTES)
     parser.add_argument("--target-bytes", type=int, default=DEFAULT_TARGET_BYTES)
@@ -358,12 +417,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--apply", action="store_true", help="Remove; the default only reports.")
     args = parser.parse_args(argv)
-    if args.min_age_minutes <= 0 or args.target_bytes <= 0:
-        print("ERROR: --min-age-minutes and --target-bytes must be positive", file=sys.stderr)
+    if not args.root.strip():
+        # Path("") is the working directory; an empty root is never what the caller meant.
+        print("ERROR: --root must not be empty", file=sys.stderr)
+        return EXIT_USAGE
+    if not math.isfinite(args.min_age_minutes) or args.min_age_minutes <= 0:
+        print("ERROR: --min-age-minutes must be a positive finite number", file=sys.stderr)
+        return EXIT_USAGE
+    if args.target_bytes <= 0:
+        print("ERROR: --target-bytes must be positive", file=sys.stderr)
         return EXIT_USAGE
     try:
         report = prune(
-            args.root,
+            Path(args.root),
             proc_root=args.proc_root,
             min_age_seconds=args.min_age_minutes * 60.0,
             target_bytes=args.target_bytes,
@@ -374,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, re.error) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    print(json.dumps(report, sort_keys=True))
+    print(json.dumps(report, sort_keys=True, allow_nan=False))
     return EXIT_UNINSPECTABLE if str(report["status"]).startswith("blocked_") else EXIT_OK
 
 

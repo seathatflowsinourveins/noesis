@@ -8,12 +8,14 @@ logrotate and tmp-prune units, the tmpfs guard status and the TradingView sync r
 from __future__ import annotations
 
 import contextlib
+import errno
 import getpass
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -1751,6 +1753,232 @@ def test_tmp_prune_fails_closed_on_what_it_cannot_inspect(
             prune_mod.prune(refused, proc_root=tree.proc, apply=False)
     assert prune_mod.main(["--root", str(Path.home()), "--proc-root", str(tree.proc)]) == 2
     assert prune_mod.main(["--root", str(tree.root), "--min-age-minutes", "0"]) == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads a /proc-shaped tree")
+def test_tmp_prune_never_changes_permissions_through_a_symlink(tmp_path: Path) -> None:
+    """Review round 1, P1-1: removing an entry must not touch what its symlinks point to."""
+    now = time.time()
+    tree = _TmpTree(tmp_path, now=now)
+    # Two directories outside the pruned root. Their modes and contents must not change.
+    outside_private = tmp_path / "outside-private"
+    outside_readonly = tmp_path / "outside-readonly"
+    for outside, mode in ((outside_private, 0o700), (outside_readonly, 0o500)):
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep", encoding="utf-8")
+        outside.chmod(mode)
+
+    entry = tree.pytest_base / "pytest-1"
+    (entry / "sub" / "deeper").mkdir(parents=True)
+    (entry / "sub" / "artifact.txt").write_text("payload", encoding="utf-8")
+    (entry / "link-at-top").symlink_to(outside_private)
+    (entry / "sub" / "deeper" / "link-two-levels-down").symlink_to(outside_readonly)
+    (entry / "sub" / "link-to-file").symlink_to(outside_private / "keep.txt")
+    # What the permission change is for: read-only directories that still have to be emptied.
+    readonly = entry / "readonly"
+    (readonly / "inner").mkdir(parents=True)
+    (readonly / "inner" / "data.txt").write_text("x", encoding="utf-8")
+    (readonly / "inner").chmod(0o555)
+    readonly.chmod(0o555)
+    # Ages the symlinks themselves too (their own mtime counts), so the entry is stale.
+    _age_tree(entry, now=now)
+
+    try:
+        report = tree.prune(apply=True)
+        assert report["skipped"] == {} and report["errors"] == []
+        assert report["pruned"] == [f"pytest-of-{tree.user}/pytest-1"]
+        assert not entry.exists()
+        assert stat.S_IMODE(outside_private.stat().st_mode) == 0o700
+        assert stat.S_IMODE(outside_readonly.stat().st_mode) == 0o500
+        for outside in (outside_private, outside_readonly):
+            assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+            assert [child.name for child in outside.iterdir()] == ["keep.txt"]
+    finally:
+        outside_readonly.chmod(0o700)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads a /proc-shaped tree")
+def test_tmp_prune_rejects_non_finite_and_empty_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1, P2-1: NaN, infinity and an empty root never reach the prune."""
+    now = time.time()
+    tree = _TmpTree(tmp_path, now=now)
+    fresh = tree.pytest_base / "pytest-1"  # zero seconds old
+    (fresh / "sub").mkdir(parents=True)
+    (fresh / "sub" / "artifact.txt").write_text("payload", encoding="utf-8")
+    stale = tree.entry("pytest-2")
+    base_args = ["--root", str(tree.root), "--proc-root", str(tree.proc), "--apply"]
+
+    def _nothing_removed() -> bool:
+        return (fresh / "sub" / "artifact.txt").is_file() and (stale / "sub").is_dir()
+
+    # 1e308 minutes is finite, but infinite once converted to seconds. The `=` form is what lets
+    # a value with a leading minus sign reach the check at all.
+    for bad_minutes in ("nan", "inf", "-inf", "1e308", "1e400", "0", "-5"):
+        capsys.readouterr()
+        code = prune_mod.main([*base_args, f"--min-age-minutes={bad_minutes}"])
+        out, err = capsys.readouterr()
+        assert code == prune_mod.EXIT_USAGE, bad_minutes
+        assert out == "" and err.startswith("ERROR:"), bad_minutes
+        assert _nothing_removed(), bad_minutes
+    for bad_target in ("0", "-1"):
+        assert prune_mod.main([*base_args, f"--target-bytes={bad_target}"]) == prune_mod.EXIT_USAGE
+        assert capsys.readouterr().out == "" and _nothing_removed()
+
+    # The same rules hold for a direct caller of prune(), including the injected clock.
+    not_a_duration = (float("nan"), float("inf"), float("-inf"), 0, -1.0, True, "120", None)
+    for bad_age in (*not_a_duration, 10**400):
+        with pytest.raises(ValueError, match="min_age_seconds"):
+            tree.prune(apply=True, min_age_seconds=bad_age)
+    for bad_bytes in (0, -1, True, 1.5, float("nan"), "1", None):
+        with pytest.raises(ValueError, match="target_bytes"):
+            tree.prune(apply=True, target_bytes=bad_bytes)
+    for bad_now in (float("nan"), float("inf"), True, "now"):
+        with pytest.raises(ValueError, match="now"):
+            tree.prune(apply=True, now=bad_now)
+    assert _nothing_removed()
+
+    # An empty root is refused. From inside the scratch root it would otherwise resolve to it.
+    monkeypatch.chdir(tree.root)
+    for empty_root in ("", "   "):
+        capsys.readouterr()
+        code = prune_mod.main(["--root", empty_root, "--proc-root", str(tree.proc), "--apply"])
+        out, err = capsys.readouterr()
+        assert code == prune_mod.EXIT_USAGE and out == "" and err.startswith("ERROR:")
+        assert _nothing_removed()
+    for relative_root in ("", ".", Path(""), Path("."), Path(f"pytest-of-{tree.user}")):
+        with pytest.raises(ValueError, match="refusing to prune root"):
+            prune_mod.prune(cast(Any, relative_root), proc_root=tree.proc, apply=True)
+    assert _nothing_removed()
+
+    # Valid input still prunes, and the report is strict JSON.
+    capsys.readouterr()
+    assert prune_mod.main([*base_args, "--min-age-minutes", "120"]) == prune_mod.EXIT_OK
+    report = json.loads(capsys.readouterr().out, parse_constant=_reject_non_finite)
+    assert report["pruned"] == [f"pytest-of-{tree.user}/pytest-2"]
+    assert report["min_age_minutes"] == 120.0
+    assert (fresh / "sub" / "artifact.txt").is_file() and not stale.exists()
+
+    # A report that is not finite is never written as invalid JSON.
+    monkeypatch.setattr(
+        prune_mod, "prune", lambda *_a, **_k: {"status": "ok", "min_age_minutes": float("nan")}
+    )
+    with pytest.raises(ValueError, match="JSON compliant"):
+        prune_mod.main(base_args)
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.geteuid() == 0,
+    reason="needs POSIX permission checks as a non-root user",
+)
+def test_tmp_prune_keeps_an_entry_it_cannot_read_all_of(tmp_path: Path) -> None:
+    """Review round 1, P2-2: an unreadable subdirectory may hold new files, so the entry stays."""
+    now = time.time()
+    tree = _TmpTree(tmp_path, now=now)
+    readable = tree.entry("pytest-1")
+    cannot_list = tree.entry("pytest-2")
+    cannot_stat = tree.entry("pytest-3")
+    old = now - _OLD_SECONDS
+    secrets: list[Path] = []
+    # 0o000: the subdirectory cannot be listed. 0o600: it lists, but its children cannot be
+    # inspected. Either way a file written just now is hidden behind a stale-looking directory.
+    for entry, mode in ((cannot_list, 0o000), (cannot_stat, 0o600)):
+        secret = entry / "secret"
+        secret.mkdir()
+        (secret / "new.txt").write_text("written just now", encoding="utf-8")
+        os.utime(secret, (old, old))
+        os.utime(entry, (old, old))
+        secret.chmod(mode)
+        secrets.append(secret)
+
+    try:
+        # The two modes really exercise the two different error branches.
+        with pytest.raises(PermissionError):
+            os.scandir(cannot_list / "secret")
+        (listed,) = list(os.scandir(cannot_stat / "secret"))
+        with pytest.raises(PermissionError):
+            listed.stat(follow_symlinks=False)
+        assert prune_mod.newest_change(readable) == pytest.approx(old)
+        assert prune_mod.newest_change(cannot_list) is None
+        assert prune_mod.newest_change(cannot_stat) is None
+
+        for apply in (False, True):
+            report = tree.prune(apply=apply)
+            assert report["status"] == "ok"
+            assert report["skipped"] == {"unreadable": 2}
+            assert report["eligible"] == [f"pytest-of-{tree.user}/pytest-1"]
+            assert report["errors"] == []
+        assert not readable.exists()
+        # Untouched: same modes, and the hidden files are still there.
+        assert stat.S_IMODE(os.lstat(cannot_list / "secret").st_mode) == 0o000
+        assert stat.S_IMODE(os.lstat(cannot_stat / "secret").st_mode) == 0o600
+    finally:
+        for secret in secrets:
+            secret.chmod(0o700)
+    for secret in secrets:
+        assert (secret / "new.txt").read_text(encoding="utf-8") == "written just now"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads a /proc-shaped tree")
+def test_tmp_prune_blocks_on_a_descriptor_link_it_cannot_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round 1, P2-3: only a descriptor that has gone away is safe to skip."""
+    now = time.time()
+    tree = _TmpTree(tmp_path, now=now)
+    stale = tree.entry("pytest-1")
+    rel = f"pytest-of-{tree.user}/pytest-1"
+    holder = tree.process(404, comm="holder", fds=["/dev/null", "/dev/null"])
+    odd_fd = holder / "fd" / "9"
+
+    # A descriptor entry that exists but is not a readable link: the process may hold anything.
+    odd_fd.write_text("not a link", encoding="utf-8")
+    blocked = tree.prune(apply=True)
+    assert blocked["status"] == "blocked_uninspectable_process"
+    assert blocked["uninspectable_processes"] == [{"pid": 404, "comm": "holder"}]
+    assert blocked["pruned"] == [] and blocked["eligible"] == []
+    assert blocked["skipped"] == {"unsafe_to_evaluate": 1}
+    assert stale.is_dir()
+    odd_fd.unlink()
+    odd_fd.symlink_to("/dev/null")
+
+    real_readlink = os.readlink
+
+    def _readlink_failing_with(error: OSError) -> Any:
+        def _readlink(path: Any, *args: Any, **kwargs: Any) -> str:
+            if Path(path) == odd_fd:
+                raise error
+            return real_readlink(path, *args, **kwargs)
+
+        return _readlink
+
+    # The descriptor closed, or the process exited, between listing and reading: skip it.
+    for gone in (
+        FileNotFoundError(errno.ENOENT, "No such file or directory"),
+        ProcessLookupError(errno.ESRCH, "No such process"),
+    ):
+        monkeypatch.setattr(prune_mod.os, "readlink", _readlink_failing_with(gone))
+        report = tree.prune(apply=False)
+        assert report["status"] == "ok" and report["uninspectable_processes"] == []
+        assert report["eligible"] == [rel]
+    # Any other failure on the same entry blocks the whole run.
+    for code in (errno.EACCES, errno.EIO, errno.EINVAL):
+        monkeypatch.setattr(
+            prune_mod.os, "readlink", _readlink_failing_with(OSError(code, os.strerror(code)))
+        )
+        report = tree.prune(apply=True)
+        assert report["status"] == "blocked_uninspectable_process", errno.errorcode[code]
+        assert report["pruned"] == [] and stale.is_dir()
+    # A session helper that hides itself stays exempt, as for its other links.
+    (holder / "comm").write_text("systemd\n", encoding="utf-8")
+    assert tree.prune(apply=False)["status"] == "ok"
+    (holder / "comm").write_text("holder\n", encoding="utf-8")
+
+    monkeypatch.setattr(prune_mod.os, "readlink", real_readlink)
+    assert tree.prune(apply=True)["pruned"] == [rel]
+    assert not stale.exists()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL2/Linux filesystem contract")
