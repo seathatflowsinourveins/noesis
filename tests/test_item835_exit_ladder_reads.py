@@ -5337,3 +5337,72 @@ def test_a_change_of_what_the_ladder_is_asked_to_do_makes_its_next_run_an_acting
     guard.exit_act_due = False
     getattr(guard, setter)()
     assert guard.exit_act_owed(_SESSION) is False
+
+
+# ============================================================================================
+# Part 10: the regime flip of a scan whose rebuild is deferred
+# ============================================================================================
+
+
+@pytest.mark.parametrize("goes_stale", [False, True], ids=["rebuilt later", "stale first"])
+def test_the_regime_flip_of_a_new_scan_is_applied_on_its_first_tick_though_its_rebuild_waits(
+    tmp_path: Path, goes_stale: bool
+) -> None:
+    """A new scan flips the regime while a lane has no room for the scan's account refresh.
+
+    The rebuild is deferred, and the flip is applied all the same on the scan's first tick,
+    to the guards as they stand: the long guard is asked to flatten. When the rebuild runs
+    later the same generation is not counted a second time for that guard. And if the scan
+    goes stale before its rebuild ever runs, the flatten was still asked for.
+    """
+    sims = _resting_sims()
+    sims[_ACCOUNT].open_position("AMD", 10, "50.00")
+    short = _LANES[2]
+    seen: dict[str, Any] = {}
+    scan_path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+    age = timedelta(seconds=88.5 if goes_stale else 0.0)
+
+    def flipping_scan(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["AMD"]
+        assert guard.side == "LONG" and guard.reverse_flatten is False
+        seen["generations_before"] = guard.regime_flip_generations
+        _starve_to(ctx.farm.lanes[short], execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
+        doc = tiers._scan_with_one_mover("PRE_MARKET", "SHORT", now_utc=datetime.now(UTC) - age)[0]
+        assert doc["macro_regime"]["regime"] == -1
+        scan_path.write_text(json.dumps(doc), encoding="utf-8")
+        seen["account_reads"] = len(sims[_ACCOUNT].calls("get_account"))
+
+    def first_tick_done(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["AMD"]
+        seen["deferred"] = ctx.farm.lanes[short].counters.get("rebuild_deferred_total", 0)
+        seen["flatten_while_deferred"] = guard.reverse_flatten
+        seen["flip_flatten"] = guard.regime_flip_flatten
+        seen["generations_first_tick"] = guard.regime_flip_generations
+        seen["not_rebuilt_yet"] = len(sims[_ACCOUNT].calls("get_account")) == seen["account_reads"]
+
+    def still_deferred(ctx: SimpleNamespace) -> None:
+        seen["generations_later"] = ctx.guards["AMD"].regime_flip_generations
+        if goes_stale:
+            time.sleep(1.6)  # the scan passes ninety seconds with its rebuild still waiting
+        else:
+            ctx.farm.lanes[short].rate_budget._timestamps.clear()
+
+    def at_the_end(ctx: SimpleNamespace) -> None:
+        seen["generations_end"] = ctx.guards["AMD"].regime_flip_generations
+        seen["rebuilt"] = len(sims[_ACCOUNT].calls("get_account")) > seen["account_reads"]
+
+    run = _supervise(
+        tmp_path,
+        sims,
+        {3: flipping_scan, 4: first_tick_done, 6: still_deferred, 8: at_the_end},
+        ticks=9,
+        cadence=3600.0,
+    )
+    assert seen["deferred"] >= 1 and seen["not_rebuilt_yet"] is True
+    assert seen["flatten_while_deferred"] is True and seen["flip_flatten"] is True
+    first = seen["generations_before"] + 1
+    assert seen["generations_first_tick"] == seen["generations_later"] == first
+    assert seen["rebuilt"] is not goes_stale
+    # After the rebuild of the same generation the guard was not counted again.
+    assert seen["generations_end"] == first
+    assert run.ctx.guards["AMD"].reverse_flatten is True

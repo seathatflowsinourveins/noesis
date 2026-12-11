@@ -9115,6 +9115,7 @@ def apply_regime_flip_policy(
     rows: dict[str, dict[str, Any]],
     session: str,
     generation_utc: datetime,
+    already_applied: set[str] | None = None,
 ) -> list[str]:
     """Regime-flip flatten for one scan generation (R7); returns ``"<symbol>:<ACTION>"`` tags.
 
@@ -9128,11 +9129,20 @@ def apply_regime_flip_policy(
     set is withdrawn, provided no exit order has been sent. A trigger that came from the
     flatten request alone is withdrawn with it, so the stop-coverage reconciler puts the
     resting stop back. A flatten set by the peak-climax reverse is never touched here.
+
+    ``already_applied`` holds the client ids of the guards this generation was applied to
+    (Item 835). The policy counts generations, so a generation that is applied on its first
+    tick and again after its deferred rebuild must reach each guard once: a guard in the set
+    is skipped, every other guard is added.
     """
     actions: list[str] = []
     for sym, guard in guards.items():
         if guard.lifecycle_closed:
             continue
+        if already_applied is not None:
+            if guard.client_id in already_applied:
+                continue
+            already_applied.add(guard.client_id)
         guard.adverse_macro_regime = int(market_regime)
         if not guard_should_flatten_for_flip(
             guard, market_regime=market_regime, rows=rows, session=session
@@ -18676,6 +18686,9 @@ def run_execution(
     entry_rest_hold_until: dict[str, float] = {}
     entry_rest_refused: dict[str, int] = {}
     scan_deferred_since: float | None = None
+    # Item 835: the scan generation whose regime flip was applied, and the client ids of the
+    # guards it was applied to (``apply_generation_flip``).
+    flip_applied: dict[str, Any] = {"generation": None, "guards": set()}
     ledger_rebuild_hold_until = 0.0
     ledger_rebuild_last_mono = float("-inf")
     # Item 835: what the account refresh of this tick read, for the coverage pass of the same
@@ -19127,6 +19140,52 @@ def run_execution(
     def take_pass_rebuild_slots(waiting: set[str], *, on_reserve: bool = True) -> bool:
         """One read a lane for the rebuild the coverage pass asks for: every lane or none."""
         return _take_pass_rebuild_slots(farm, waiting, note_read_deferral, on_reserve)
+
+    def apply_generation_flip(
+        doc: Mapping[str, Any],
+        rows: dict[str, dict[str, Any]],
+        sess: str,
+        generation_utc: datetime,
+        now_dt: datetime,
+    ) -> None:
+        """Apply the regime flip of a scan generation, once to each guard (R7, Item 835).
+
+        Called on the generation's first tick when its rebuild is deferred, and again after
+        the rebuild, where it reaches only the guards the rebuild added. A guard asked to
+        flatten gets its reverse candidate recorded here.
+        """
+        if flip_applied["generation"] != doc["generated_at_utc"]:
+            flip_applied["generation"] = doc["generated_at_utc"]
+            flip_applied["guards"] = set()
+        apply_regime_flip_policy(
+            guards,
+            market_regime=doc["macro_regime"]["regime"],
+            rows=rows,
+            session=sess,
+            generation_utc=generation_utc,
+            already_applied=flip_applied["guards"],
+        )
+        for guard in guards.values():
+            if (
+                guard.reverse_flatten
+                and guard.reverse_candidate is None
+                and guard.regt_trim_target_qty != 0
+            ):
+                entry_ref = guard._reference_entry_price() or guard.initial
+                row_px = rows.get(guard.symbol, {}).get("last_price")
+                trig_px = (
+                    Decimal(str(row_px))
+                    if row_px not in (None, "", 0) and not isinstance(row_px, bool)
+                    else entry_ref
+                )
+                if not trig_px.is_finite() or trig_px <= Decimal("0"):
+                    trig_px = entry_ref
+                guard._record_reverse_candidate(
+                    trig_px,
+                    sess,
+                    guard._trail_spec(sess, entry_ref),
+                    now_utc=now_dt,
+                )
 
     def take_rebuild_read_slots(per_lane: int, what: str) -> bool:
         """Take the read slots of a rebuild for a new scan generation: every lane or none."""
@@ -20071,6 +20130,19 @@ def run_execution(
             paper_candidates.clear()
             if scan_deferred_since is None:
                 scan_deferred_since = time.monotonic()
+            # The regime flip of this generation is applied on its first tick all the same,
+            # as it was before the rebuild could be deferred: to the guards as they stand. A
+            # flatten does not wait for read room, and it is not lost if the scan goes stale
+            # before its rebuild runs.
+            if flip_applied["generation"] != doc["generated_at_utc"]:
+                deferred_sess = current_session()
+                apply_generation_flip(
+                    doc,
+                    _merge_scanner_candidate_rows(doc, default_session=deferred_sess),
+                    deferred_sess,
+                    scan_ts,
+                    now,
+                )
             return
         if ledger_pending:
             # This rebuild reads the ledgers too: the interval of the other one starts here.
@@ -20116,35 +20188,10 @@ def run_execution(
         scan_generation = doc["generated_at_utc"]
         attempts.clear()
         macro_regime = doc["macro_regime"]["regime"]
-        # R7: a flip is reversible until the exit is sent, and on live it must persist.
-        apply_regime_flip_policy(
-            guards,
-            market_regime=macro_regime,
-            rows=rows,
-            session=session,
-            generation_utc=scan_ts,
-        )
-        for guard in guards.values():
-            if (
-                guard.reverse_flatten
-                and guard.reverse_candidate is None
-                and guard.regt_trim_target_qty != 0
-            ):
-                entry_ref = guard._reference_entry_price() or guard.initial
-                row_px = rows.get(guard.symbol, {}).get("last_price")
-                trig_px = (
-                    Decimal(str(row_px))
-                    if row_px not in (None, "", 0) and not isinstance(row_px, bool)
-                    else entry_ref
-                )
-                if not trig_px.is_finite() or trig_px <= Decimal("0"):
-                    trig_px = entry_ref
-                guard._record_reverse_candidate(
-                    trig_px,
-                    session,
-                    guard._trail_spec(session, entry_ref),
-                    now_utc=now,
-                )
+        # R7: a flip is reversible until the exit is sent, and on live it must persist. Item
+        # 835: a guard that had this generation applied on its first tick, before a deferred
+        # rebuild, is not counted a second time.
+        apply_generation_flip(doc, rows, session, scan_ts, now)
         if not calibration_ok:
             note_reconcile_pass_completed()
             report("TCA_RECALIBRATION_REQUIRED")
