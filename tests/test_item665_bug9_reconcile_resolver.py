@@ -33,6 +33,7 @@ from tests.test_quality_confidence_auto_leverage import (
 )
 
 from tier0_sota import conviction as conv
+from tier0_sota import discovery
 from tier0_sota.live import paper_farm, performance, runner
 
 LANE = "ALPACA_PA1"
@@ -924,11 +925,20 @@ def _quality_farm(tmp_path: Path) -> paper_farm.PaperFarmCoordinator:
     return farm
 
 
+# Item 834: a signal synthesized for an opportunity admits no filing accepted after the close
+# of the last fit session, so the two shared profiles are filed inside the fit window here.
+_FIT_WINDOW_FILING = {
+    "sec_accepted_ns": discovery.FIT_END_CLOSE_UTC_NS - 86_400_000_000_000,
+    "known_from_date": "2026-09-28",
+}
+
+
 def _plan(
     farm: paper_farm.PaperFarmCoordinator, symbol: str, *, session: str = "RTH"
 ) -> paper_farm.PaperLaneEntryPlan | None:
     if symbol == "MRNA":
         fund, liq = _mrna_profiles()
+        fund = fund.model_copy(update=_FIT_WINDOW_FILING)
         price, spread, extra = Decimal("236.50"), Decimal("5.0"), {}
         es = conv.EarlySecondBreakingPointSignal(
             symbol="MRNA",
@@ -957,6 +967,7 @@ def _plan(
         )
     else:
         fund, liq = _slgl_profiles()
+        fund = fund.model_copy(update=_FIT_WINDOW_FILING)
         price, spread, extra = Decimal("68.70"), Decimal("25.0"), {"rule612_boundary_crossed": True}
         es = conv.EarlySecondBreakingPointSignal(
             symbol="SLGL",
