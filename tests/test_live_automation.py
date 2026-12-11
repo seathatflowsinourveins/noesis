@@ -1679,7 +1679,9 @@ def test_cost_calibration_allows_liquid_ge10_and_fails_closed_on_adverse(tmp_pat
         assert execution.cost_calibration_allows_entry(tmp_path) is False
 
 
-def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monkeypatch) -> None:
+def test_situation_aware_lane_routing_and_no_admission_while_a_lane_has_no_read_room(
+    tmp_path: Path, monkeypatch
+) -> None:
     clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
     coord = PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
 
@@ -1886,27 +1888,32 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
         def get_stock_latest_quote(self, request):
             return {"SMCI": SimpleNamespace(bid_price=50.00, ask_price=50.02, timestamp=rth_now)}
 
+    smci_subscribed = threading.Event()
+
     class _Stream:
         def __init__(self, *args, feed) -> None:
             self.feed = feed
-            self.subscribed = threading.Event()
 
         def subscribe_trades(self, callback, *symbols) -> None:
             self.callback = callback
             if "SMCI" in symbols:
-                self.subscribed.set()
+                smci_subscribed.set()
 
         def run(self) -> None:
             try:
-                assert self.subscribed.wait(15)
-                if self.feed.value == "sip":
+                # Item 835: with PA1 short of read room the scan's rebuild is deferred and no
+                # candidate is armed, so SMCI is never subscribed. Wait for the deferral to be
+                # counted, then send the print all the same: it must reach no admission.
+                deadline = time.monotonic() + 15
+                pa1 = farm.lanes["ALPACA_PA1"]
+                while not pa1.counters.get("rebuild_deferred_total"):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                callback = getattr(self, "callback", None)
+                if self.feed.value == "sip" and callback is not None:
                     asyncio.run(
-                        self.callback(
-                            SimpleNamespace(symbol="SMCI", price=50.01, timestamp=rth_now)
-                        )
+                        callback(SimpleNamespace(symbol="SMCI", price=50.01, timestamp=rth_now))
                     )
-                    stop.set()
-                assert stop.wait(15)
             finally:
                 stop.set()
 
@@ -1961,10 +1968,14 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
     monkeypatch.setattr(execution, "datetime", _RthClock)
     monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _: "RTH")
     execution.run_execution(exec_dir, stop=stop)
+    assert farm.lanes["ALPACA_PA1"].breaker.tripped is True
+    assert farm.lanes["ALPACA_PA1"].is_under_paper_breaker_override is True
     assert farm.lanes["ALPACA_PA2"]._account_entries_gated is False
     assert farm.lanes["ALPACA_PA3"]._account_entries_gated is False
     assert [len(brokers[acct].orders) for acct in sorted(brokers)] == [0, 0, 0]
     assert farm.lanes["ALPACA_PA1"].counters["rebuild_deferred_total"] >= 1
+    # The candidate of the deferred scan was never armed, so its symbol was never subscribed.
+    assert not smci_subscribed.is_set()
     for acct in ("ALPACA_PA2", "ALPACA_PA3"):
         assert "rebuild_deferred_total" not in farm.lanes[acct].counters
         assert "admission_refresh_deferred_total" not in farm.lanes[acct].counters

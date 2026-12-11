@@ -1840,27 +1840,72 @@ def test_every_call_of_the_ladder_takes_one_slot(tmp_path: Path) -> None:
     assert "exit_read_unslotted_total" not in lane.counters
 
 
+def _replaced_rung(
+    root: Path,
+) -> tuple[FaultInjectingAlpacaSim, execution.Guard, Any, Any]:
+    """A guard whose resting exit rung was replaced from outside, and the replacement applied.
+
+    Reading the rung by its client order id now returns the replaced order, so the ladder has
+    to walk one hop along the chain to reach the order that works.
+    """
+    sim, guard, rung = _working(root)
+    _run(guard)
+    assert guard._ladder_read_class(_SESSION) == (3, False)
+    lower = float(Decimal(str(rung.limit_price)) - Decimal("0.05"))
+    successor = sim.replace_order_by_id(rung.id, execution.ReplaceOrderRequest(limit_price=lower))
+    sim.complete_replace(rung.id)
+    assert str(sim.inspect_order(rung.id).replaced_by) == str(successor.id)
+    return sim, guard, rung, successor
+
+
 def test_a_hop_along_a_replacement_chain_is_sent_without_a_slot_and_counted(
     tmp_path: Path,
 ) -> None:
-    sim, guard, rung = _working(tmp_path)
+    """A run of the last class has slots for its two reads and none for the hop it then finds.
+
+    The rung it reads by its client id was replaced. The hop to the successor is not cut
+    short for want of a slot: it goes out without one, counted, the successor is read as
+    working, and the run completes.
+    """
+    sim, guard, _rung, successor = _replaced_rung(tmp_path)
     lane = guard.lane
-    _spend_to(lane, 0)
-    guard._ladder_reads = execution._LadderReads(guard)
-    guard._ladder_session = _SESSION
-    reads = guard._ladder_reads
-    # A read that starts something is refused with the budget used up.
-    with pytest.raises(execution._ExitLadderDeferred):
-        reads.get_order_by_id(rung.id)
-    # A hop in the middle of a chain is not: the chain is followed to its end, and the read
-    # that went out without a slot is counted.
-    before = len(sim.call_log)
-    hopped = guard._read_chain_hop(lambda: reads.get_order_by_id(rung.id))
-    assert str(hopped.id) == str(rung.id) and len(sim.call_log) == before + 1
+    # Room for the two reads a run of the last class starts with (the position, and the rung
+    # by its client id), down to the line it stops at; none for a third.
+    _starve_above_share(lane, 1)
+    before, skips, used = len(sim.call_log), guard.exit_skips, _used(lane)
+    _run(guard)
+    calls = sim.call_log[before:]
+    assert [call.name for call in calls] == [
+        "get_open_position",
+        "get_order_by_client_id",
+        "get_order_by_id",
+    ]
+    assert str(successor.id) in calls[-1].path
+    assert guard.exit_skips == skips and _used(lane) == used + 2
     assert lane.counters["exit_read_unslotted_total"] == 1
     assert guard._ladder_chain_hop is False
-    # What is not a read is the client's own and takes no slot here.
-    assert reads.inspect_order(rung.id).id == rung.id
+    # The successor was read as working: the guard's reads are of the last class again.
+    assert guard.exit_reads_rank(_SESSION) == 3
+
+
+def test_a_hop_along_a_replacement_chain_is_under_the_cap_of_reads_without_a_slot(
+    tmp_path: Path,
+) -> None:
+    sim, guard, _rung, _successor = _replaced_rung(tmp_path)
+    lane = guard.lane
+    _starve_above_share(lane, 1)
+    for _ in range(execution.EXIT_UNSLOTTED_READS_MAX_PER_MINUTE):
+        assert execution._unslotted_exit_read_allowed(lane, time.time()) is True
+    before, skips = len(sim.call_log), guard.exit_skips
+    _run(guard)
+    # The hop is not sent: the run ends there as a skip, counted under the cap's own reason.
+    assert [call.name for call in sim.call_log[before:]] == [
+        "get_open_position",
+        "get_order_by_client_id",
+    ]
+    assert guard.exit_skips == skips + 1
+    assert lane.counters["exit_read_unslotted_cap_refused_total"] == 1
+    assert "exit_read_unslotted_total" not in lane.counters
 
 
 def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
@@ -1873,7 +1918,8 @@ def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
     any read slot; none of them touches the exit reserve. The coverage pass reads its pair on
     every pass, from the cold start on. Every guard is served in turn, and at the end, with the
     read room used up altogether, an exit submit, a stop cancel, a re-peg cancel and a stop
-    replace still go out.
+    replace still go out, each decided by its own caller (the stop replace by the coverage
+    pass, on the pair it read while it still had a read slot).
     """
     symbols = ("AAA", "BBB", "CCC", "DDD", "EEE")
     farm, sim, guards = _adopted(tmp_path, symbols)
@@ -1931,6 +1977,12 @@ def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
     assert min(completed.values()) >= 7 and max(completed.values()) - min(completed.values()) <= 2
     assert all(guard.exit_skips > 0 for guard in in_exit)
 
+    # The owner buys five more of the fifth symbol, and the coverage pass reads its pair while
+    # there is still a read slot for it.
+    fifth_price = str(sim.price("EEE"))
+    sim.open_position("EEE", 5, fifth_price)
+    pairs, unread = execution._read_broker_snapshots(farm, clock.time())
+    assert unread == [] and set(pairs) == set(farm.lanes)
     # Now the read room is used up altogether, and order calls still go out.
     while budget.try_consume(clock.time(), is_exit=False):
         pass
@@ -1952,18 +2004,21 @@ def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
     clock.offset += 1.0
     assert execution.advance_guard_exit(first, "AFTER_HOURS") is True
     assert len(sim.calls("cancel_order_by_id")) == cancels + 1 and first.exit_repeg_count == 1
-    # A stop replace, behind the gate every stop order of the coverage pass takes. The request
-    # goes out; before the open the broker holds the stop as accepted and answers 422, which
-    # is its own rule and not ours.
-    fifth = guards["EEE"]
-    (stop,) = tiers._resting_stops(sim, "EEE")
-    assert execution._stop_mutation_gate(lane, fifth, datetime.now(UTC)) is None
-    with pytest.raises(APIError, match="unable to replace order"):
-        lane.broker_replace(
-            stop.id,
-            execution.ReplaceOrderRequest(stop_price=float(Decimal(str(stop.stop_price)) + 1)),
-        )
-    assert len(sim.calls("replace_order_by_id")) == 1
+    # A stop replace of the coverage pass: the pass decides, on the pair it read, that the
+    # fifth guard's stop has to grow with the position, and its replace goes out on the
+    # reserve. (Before the open the broker holds the stop as accepted and answers the replace
+    # with 422, which is its own rule and not ours: the request was sent.)
+    replaces, used_before = len(sim.calls("replace_order_by_id")), used_now()
+    actions = execution.ensure_native_protective_stops(
+        farm,
+        guards,
+        session=_SESSION,
+        now_utc=datetime.fromtimestamp(clock.time(), UTC),
+        snapshots=pairs,
+    )
+    assert actions == [f"{_ACCOUNT}:EEE:FAULT_HTTP_422"]
+    assert len(sim.calls("replace_order_by_id")) == replaces + 1
+    assert used_now() == used_before + 1
     # All of it came out of the reserve.
     assert room < used_now() <= budget.max_rpm
 
@@ -3055,16 +3110,7 @@ def test_reads_without_a_slot_are_capped_for_a_lane_and_a_minute(tmp_path: Path)
     # The skip counts like any other skip, and the guard's next run is an acting run still.
     assert lane.counters["exit_ladder_skips_total"] == 1
     assert guard._ladder_read_class(_SESSION) == (1, True)
-    # A hop along a replacement chain is under the same cap and the same count.
-    stop = sim.inspect_orders("all", "NVDA")[0]
-    guard._ladder_reads = execution._LadderReads(guard)
-    guard._ladder_session = _SESSION
-    reads = guard._ladder_reads
-    with pytest.raises(execution._ExitLadderDeferred, match="UNSLOTTED_READ_CAP_REACHED"):
-        guard._read_chain_hop(lambda: reads.get_order_by_id(stop.id))
-    assert len(sim.call_log) == before
-    assert lane.counters["exit_read_unslotted_cap_refused_total"] == 2
-    guard._ladder_reads = None
+    # (A hop along a replacement chain is under the same cap: the test of the chain above.)
     # A minute later the cap has room again and the run acts, the submit on a kept slot.
     lane.__dict__["_exit_unslotted_stamps"].clear()
     _run(guard)
@@ -3113,23 +3159,26 @@ def test_a_read_without_a_slot_that_fails_is_followed_by_no_order_call(
 def test_a_read_inside_a_replacement_chain_that_fails_is_followed_by_no_order_call(
     tmp_path: Path,
 ) -> None:
-    """Term b for the walk along a chain, whether the hop had a slot or not."""
-    sim, guard, rung = _working(tmp_path)
-    guard._ladder_reads = execution._LadderReads(guard)
-    guard._ladder_session = _SESSION
-    reads = guard._ladder_reads
+    """Term b for the walk along a chain: the hop to the successor fails.
+
+    The run ends with the error and makes no order call on a chain it did not read to its
+    end. The next run starts the walk again and completes.
+    """
+    sim, guard, _rung, successor = _replaced_rung(tmp_path)
     sim.fail_next("get_order_by_id", 500)
-    with pytest.raises(APIError):
-        guard._read_chain_hop(lambda: reads.get_order_by_id(rung.id))  # this hop had a slot
-    mutating = sim.mutating_call_count
-    with pytest.raises(execution._ExitLadderDeferred, match="READ_FAILED"):
-        guard._take_exit_order_slot("an order call")
+    before, mutating = len(sim.call_log), sim.mutating_call_count
+    guard.last_exit_check = 0.0
+    execution.advance_guard_exit(guard, _SESSION)
+    calls = sim.call_log[before:]
+    assert [call.name for call in calls][-1] == "get_order_by_id"
+    assert calls[-1].outcome == "fault:500" and str(successor.id) in calls[-1].path
     assert sim.mutating_call_count == mutating
-    guard._ladder_reads = None
+    assert guard.protection_fault_code == "EXIT_BROKER_ERROR_500"
     # The next run starts the walk again and is free to act.
+    skips = guard.exit_skips
     _run(guard)
-    assert guard._ladder_read_failed is False
-    guard._take_exit_order_slot("an order call")
+    assert guard.exit_skips == skips and guard.exit_reads_rank(_SESSION) == 3
+    assert sim.mutating_call_count == mutating  # the successor works: nothing to send
 
 
 def _age_by_the_patched_clock(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3465,6 +3514,21 @@ def test_a_last_class_rebuild_needs_room_above_the_floor_for_its_stop_check_too(
     assert (counters.get("rebuild_deferred_total", 0) >= 1) is not rebuilt
     assert "rebuild_reserve_reads_total" not in counters
     assert "coverage_pass_unread_total" not in counters
+
+
+def test_a_deferred_scan_clears_the_candidates_of_every_venue() -> None:
+    """The scan before a deferred one is a replaced plan on every venue, IBKR included.
+
+    The loop test above shows it for an Alpaca candidate, whose print then reaches no
+    admission. No loop test here arms an IBKR candidate, so this pins the code itself: the
+    branch that defers a new scan clears the Alpaca, the IBKR and the paper candidates before
+    it returns.
+    """
+    source = Path(execution.__file__).read_text(encoding="utf-8")
+    start = source.index('if not rebuild_read_room("new scanner generation"):')
+    branch = source[start : source.index("            return\n", start)]
+    for cleared in ("candidates.clear()", "ibkr_candidates.clear()", "paper_candidates.clear()"):
+        assert f"            {cleared}\n" in branch, cleared
 
 
 def test_a_ledger_change_does_not_lift_a_new_scan_over_the_floor(
