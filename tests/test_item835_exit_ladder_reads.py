@@ -3648,12 +3648,22 @@ def _session_open(
     ledger_changes_a_minute: int = 0,
     ledger_form: Literal["every change", "last class"] = "last class",
     ledger_interval: int = 0,
+    widened: bool = False,
 ) -> SimpleNamespace:
     """Call it inside ``monkeypatch.context()``: each run sets its own clock.
 
     The account's calls are counted at the fake broker, reads and order calls alike, so a read
     sent without a slot is in the count; the reads of a rebuild that got its slots, which
-    this harness does not send, are added to it.
+    this harness does not send, are added to it. The pair of lists a rebuild's stop check
+    reads after the adoption is read for real, on every lane: with the rule of its rebuild
+    (the last class for the rebuild after a ledger change, where the coverage pass of the
+    same second then reads no lane again; read slots and then the reserve for the coverage
+    pass's own rebuild).
+
+    ``widened`` adds the acting runs of the second read to the events: the price falls
+    through the limit of the exit order of the guard breached in the middle (second 240), so
+    that its re-peg falls due on what the guard holds, and that guard stands down and is
+    breached again in the same session (second 300).
 
     ``waiting`` guards wait on the broker for the whole run: for the cancel of their stop, or
     (``waiting_on="exit accept"``) for their exit order to be accepted. The fake broker has
@@ -3721,8 +3731,9 @@ def _session_open(
         in_exit.append(closing)
     clock = _Clock()
     monkeypatch.setattr(execution, "time", clock)
-    if waiting_on == "exit accept":
-        # The ladder's own time for an order not accepted runs by the order's age.
+    if waiting_on == "exit accept" or widened:
+        # The ladder's own time for an order not accepted, and the age of an order due for
+        # its re-peg, run by the order's age.
         _age_by_the_patched_clock(monkeypatch)
     lane = farm.lanes[_ACCOUNT]
     for each in farm.lanes.values():
@@ -3749,6 +3760,23 @@ def _session_open(
     ledger_reserve_reads = 0
     ledger_rebuilds = 0
     ledger_deferrals = 0
+    stop_check_pairs = 0
+    stop_check_unread = 0
+    stop_check_reserve_reads = 0
+    repeg_cancels = len(sim.calls("cancel_order_by_id"))
+    retrigger_run: tuple[int, int] | None = None
+
+    def stop_check_pair(*, of_the_pass: bool) -> bool:
+        """Read the pair of a rebuild's stop check on every lane; whether every lane was read."""
+        nonlocal stop_check_pairs, stop_check_unread, stop_check_reserve_reads
+        before = reserve_reads_of_all_lanes()
+        pairs, unread_tags = execution._read_broker_snapshots(
+            farm, clock.time(), reserve_when_short=of_the_pass
+        )
+        stop_check_pairs += 1
+        stop_check_unread += len(unread_tags)
+        stop_check_reserve_reads += reserve_reads_of_all_lanes() - before
+        return len(pairs) == len(farm.lanes)
 
     def reserve_reads_of_all_lanes() -> int:
         return sum(
@@ -3760,6 +3788,7 @@ def _session_open(
         now_s = clock.time()
         calls_at_start = len(sim.call_log)
         rebuild_reads = 0
+        pair_of_this_second = False
         if events and second == 60:
             sim.fill(closing_rung.id)  # the close on this lane
         if events and second == 120:
@@ -3768,6 +3797,18 @@ def _session_open(
         if events and second == 180:
             _trigger(guards["EEE"], sim)  # a breach in the middle of the wait
             in_exit.append(guards["EEE"])
+        if events and widened and second == 240:
+            # The price falls through the limit of the fifth guard's resting exit order.
+            fifth_rung = _exit_orders(sim, "EEE")[-1]
+            fallen = Decimal(str(fifth_rung.limit_price)) - Decimal("1.00")
+            sim.set_price("EEE", str(fallen))
+            guards["EEE"].last_price = fallen
+            repeg_cancels = len(sim.calls("cancel_order_by_id"))
+        if events and widened and second == 300:
+            # The fifth guard stands down and its stop level is crossed again.
+            guards["EEE"].triggered = False
+            guards["EEE"]._set_triggered()
+            retrigger_run = (sim.read_call_count, guards["EEE"].exit_skips)
         if ledger_changes_a_minute and (second + 1) * ledger_changes_a_minute // 60 > (
             second * ledger_changes_a_minute // 60
         ):
@@ -3793,6 +3834,7 @@ def _session_open(
                     execution.REBUILD_READS_ACCOUNT_REFRESH,
                     "ledger change",
                     lambda _lane, _counter, _why: None,
+                    room_for=execution.REBUILD_READS_STOP_CHECK_PAIR,
                 )
             ledger_deferrals += int(asked and not got)
             if got:
@@ -3801,8 +3843,12 @@ def _session_open(
                 ledger_rebuilds += 1
                 ledger_reserve_reads += reserve_reads_of_all_lanes() - taken_before
                 rebuild_reads += execution.REBUILD_READS_ACCOUNT_REFRESH
+                if ledger_form == "last class":
+                    pair_of_this_second = stop_check_pair(of_the_pass=False)
         if second % 2 == 0:
             for acct, each in farm.lanes.items():
+                if pair_of_this_second:
+                    break  # the pass acts on the pair the rebuild read after its adoption
                 pair, _fault = execution._read_lane_broker_snapshot_pair(acct, each, now_s)
                 unread[acct] += int(pair is None)
                 if pair is None and acct == _ACCOUNT:
@@ -3818,6 +3864,7 @@ def _session_open(
                     rebuild_waits[key.partition(":")[2]] = second - since
                 pending.clear()
                 rebuild_reads += execution.REBUILD_READS_SECOND_POSITION_LIST
+                stop_check_pair(of_the_pass=True)
         now_mono = clock.monotonic()
         for guard in sorted(in_exit, key=lambda g: g.exit_reads_order(_SESSION, now_mono)):
             if guard.lifecycle_closed or (
@@ -3841,6 +3888,12 @@ def _session_open(
             assert guard.protection_fault_code is None, (second, guard.symbol)
         if events and second >= 180 and late_submit is None and _exit_orders(sim, "EEE"):
             late_submit = second - 180
+        if retrigger_run is not None and second == 300:
+            # The run of the second in which the guard was breached again: (reads, skips).
+            retrigger_run = (
+                sim.read_call_count - retrigger_run[0],
+                guards["EEE"].exit_skips - retrigger_run[1],
+            )
         left = {
             acct: execution.unused_entry_modify_rpm_headroom(each, now_s)
             for acct, each in farm.lanes.items()
@@ -3854,6 +3907,16 @@ def _session_open(
 
     watched = waiting or resting
     return SimpleNamespace(
+        stop_check=SimpleNamespace(
+            pairs=stop_check_pairs,
+            unread=stop_check_unread,
+            reserve_reads=stop_check_reserve_reads,
+        ),
+        widened=SimpleNamespace(
+            repeg_cancels=len(sim.calls("cancel_order_by_id")) - repeg_cancels,
+            exit_orders=len(_exit_orders(sim, "EEE")),
+            retrigger_run=retrigger_run,
+        ),
         ledger=SimpleNamespace(
             rebuilds=ledger_rebuilds,
             deferrals=ledger_deferrals,
@@ -3903,13 +3966,13 @@ def _session_open(
             1,
             30.0,
             {
-                "pass_unread": 170,
+                "pass_unread": 167,
                 "lowest_free": 4,
-                "runs": 188,
-                "reads": 376,
+                "runs": 187,
+                "reads": 373,
                 "longest_wait": 39,
                 "shares": [77, 88, 95, 97],
-                "reserve_reads": 1,
+                "reserve_reads": 3,
                 "busiest_minute": 176,
             },
         ),
@@ -3921,7 +3984,7 @@ def _session_open(
                 "pass_unread": 108,
                 "lowest_free": 18,
                 "runs": 150,
-                "reads": 300,
+                "reads": 298,
                 "longest_wait": 42,
                 "shares": [77, 88, 95, 97],
                 "reserve_reads": 0,
@@ -3937,7 +4000,7 @@ def _session_open(
                 "pass_unread": 0,
                 "lowest_free": 24,
                 "runs": 46,
-                "reads": 92,
+                "reads": 90,
                 "longest_wait": 30,
                 "shares": [37, 21, 10, 6],
                 "reserve_reads": 0,
@@ -3952,7 +4015,7 @@ def _session_open(
                 "pass_unread": 1,
                 "lowest_free": 18,
                 "runs": 48,
-                "reads": 96,
+                "reads": 94,
                 "longest_wait": 20,
                 "shares": [47, 27, 12, 8],
                 "reserve_reads": 0,
@@ -3965,7 +4028,7 @@ def _session_open(
             {
                 "pass_unread": 3,
                 "lowest_free": 18,
-                "runs": 53,
+                "runs": 52,
                 "reads": 104,
                 "longest_wait": 20,
                 "shares": [50, 29, 13, 9],
@@ -4026,6 +4089,60 @@ def test_measured_a_session_open_with_three_waiting_guards_for_405_seconds(
     # The longest wait is inside the sixty seconds after which a position is classed
     # unprotected, and the busiest minute inside the broker's own allowance, in every variant.
     assert run.longest_wait < 60 and run.busiest_minute <= 180 < 200
+    # The stop check of the pass's two rebuilds (the close, the position without a guard)
+    # reads its pair after the adoption, both times; as built, never on the reserve. (With
+    # the waiting runs in class 1 the read room is gone and both pairs come off the reserve.)
+    assert (run.stop_check.pairs, run.stop_check.unread) == (2, 0)
+    assert run.stop_check.reserve_reads == (2 if waiting_class == 1 else 0)
+
+
+def test_measured_a_session_open_with_a_repeg_and_a_second_trigger_in_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shape as built, with the runs this change made acting runs in it. Test figures.
+
+    The exit order of the guard that breaches in the middle of the wait is left behind by the
+    price at second 240, so its re-peg is due by the ladder's own rule with no read behind it,
+    and the guard is triggered again at second 300. Both runs are served at once as acting
+    runs: one cancel for the re-peg and a second exit order, and the run of the second trigger
+    makes its four reads with no skip. The waiting guards give up two runs each to them
+    (44 runs for 46, 88 reads for 90); the pass still reads on every pass, the lowest free
+    level, the shares of deferred entries and the busiest minute are those of the shape as
+    built, no read goes out without a slot and no acting run is skipped.
+    """
+    with monkeypatch.context() as scoped:
+        run = _session_open(tmp_path, scoped, 3, widened=True)
+    assert (run.widened.repeg_cancels, run.widened.exit_orders) == (1, 2)
+    assert run.widened.retrigger_run == (4, 0)
+    measured = {
+        "pass_unread": run.unread[_ACCOUNT],
+        "lowest_free": run.lowest_free,
+        "runs": max(run.runs.values()),
+        "reads": min(run.reads.values()),
+        "longest_wait": run.longest_wait,
+        "shares": run.shares,
+        "reserve_reads": run.reserve_reads,
+        "busiest_minute": run.busiest_minute,
+    }
+    assert measured == {
+        "pass_unread": 0,
+        "lowest_free": 24,
+        "runs": 44,
+        "reads": 88,
+        "longest_wait": 30,
+        "shares": [37, 21, 10, 6],
+        "reserve_reads": 0,
+        "busiest_minute": 156,
+    }
+    assert run.skips_owed == dict.fromkeys(run.skips_owed, 0)
+    assert run.late_submit == 1 and run.unslotted == 0
+    assert run.unslotted_by_lane == dict.fromkeys(_LANES, 0)
+    assert run.closed is True and run.rebuild_waits == {"DDD": 0, "FFF": 0}
+    assert (run.stop_check.pairs, run.stop_check.unread, run.stop_check.reserve_reads) == (
+        2,
+        0,
+        0,
+    )
 
 
 @pytest.mark.parametrize(
@@ -4038,7 +4155,7 @@ def test_measured_a_session_open_with_three_waiting_guards_for_405_seconds(
             {
                 "pass_unread": 8,
                 "lowest_free": 5,
-                "runs": 48,
+                "runs": 47,
                 "longest_wait": 29,
                 "shares": [73, 41, 19, 12],
                 "busiest_minute": 175,
@@ -4054,7 +4171,7 @@ def test_measured_a_session_open_with_three_waiting_guards_for_405_seconds(
             {
                 "pass_unread": 5,
                 "lowest_free": 19,
-                "runs": 52,
+                "runs": 51,
                 "longest_wait": 30,
                 "shares": [60, 33, 15, 10],
                 "busiest_minute": 161,
@@ -4120,17 +4237,17 @@ _LEDGER_SHAPES: dict[str, dict[str, Any]] = {
         # (pass unread on PA1, lowest free, reserve reads of this rebuild, runs of a guard,
         #  longest stretch of a guard, entries deferred, longest change-to-rebuild, rebuilds)
         ("session open", 26, "every change", 0, (13, 6, 12, 22, 53, [63, 45, 75, 84], 15, 169)),
-        ("session open", 26, "last class", 15, (1, 19, 0, 35, 30, [47, 27, 12, 8], 29, 26)),
-        ("session open", 26, "last class", 30, (0, 20, 0, 40, 30, [43, 25, 12, 7], 29, 14)),
+        ("session open", 26, "last class", 15, (0, 18, 0, 32, 30, [47, 26, 12, 8], 46, 25)),
+        ("session open", 26, "last class", 30, (0, 20, 0, 35, 30, [43, 25, 12, 7], 29, 14)),
         ("session open", 5, "every change", 0, (3, 15, 3, 29, 30, [47, 27, 12, 8], 0, 33)),
-        ("session open", 5, "last class", 15, (0, 18, 0, 35, 30, [47, 27, 12, 8], 29, 25)),
-        ("session open", 5, "last class", 30, (0, 21, 0, 40, 30, [40, 23, 11, 7], 40, 13)),
+        ("session open", 5, "last class", 15, (1, 18, 0, 33, 30, [50, 28, 13, 8], 29, 25)),
+        ("session open", 5, "last class", 30, (0, 19, 0, 39, 30, [43, 25, 12, 7], 41, 13)),
         ("one guard in exit", 26, "every change", 0, (7, 6, 14, 35, 42, [40, 70, 86, 91], 0, 175)),
-        ("one guard in exit", 26, "last class", 15, (0, 46, 0, 115, 30, [13, 10, 5, 3], 14, 27)),
+        ("one guard in exit", 26, "last class", 15, (0, 42, 0, 104, 30, [17, 12, 5, 3], 16, 27)),
         ("one guard in exit", 26, "last class", 30, (0, 50, 0, 134, 30, [7, 5, 2, 1], 28, 14)),
         ("one guard in exit", 5, "every change", 0, (0, 43, 0, 109, 30, [13, 11, 5, 3], 0, 33)),
-        ("one guard in exit", 5, "last class", 15, (0, 46, 0, 115, 30, [7, 7, 3, 2], 12, 27)),
-        ("one guard in exit", 5, "last class", 30, (0, 50, 0, 134, 30, [7, 5, 2, 1], 24, 14)),
+        ("one guard in exit", 5, "last class", 15, (0, 45, 0, 105, 30, [10, 8, 4, 2], 17, 26)),
+        ("one guard in exit", 5, "last class", 30, (0, 46, 0, 122, 30, [13, 10, 5, 3], 24, 14)),
     ],
 )
 def test_measured_the_rebuild_after_a_ledger_change_in_two_forms(
@@ -4181,6 +4298,12 @@ def test_measured_the_rebuild_after_a_ledger_change_in_two_forms(
     if shape == "session open":
         assert run.rebuild_waits == {"DDD": 0, "FFF": 0} and run.late_submit == 1
     assert run.unslotted_by_lane == dict.fromkeys(_LANES, 0)
+    # The stop check's pair of every rebuild that ran was read, and in the last class (which
+    # asks for room for the pair before it starts) never on the reserve.
+    assert run.stop_check.unread == 0
+    if form == "last class":
+        assert run.stop_check.reserve_reads == 0
+        assert run.stop_check.pairs >= run.ledger.rebuilds
 
 
 # --------------------------------------------------------------------------------------------
