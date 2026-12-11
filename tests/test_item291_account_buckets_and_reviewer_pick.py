@@ -77,8 +77,28 @@ def _reading(
     return reading
 
 
-def _payload(rows: dict[str, Any], *, active: str = "agy-a") -> dict[str, Any]:
-    """Orca ``account list --json`` payload; a row is a reading, ``None`` (null) or ``MISSING``."""
+def _payload(
+    rows: dict[str, Any], *, active: str = "agy-a", active_session: Any = 4
+) -> dict[str, Any]:
+    """Orca ``account list --json`` payload; a row is a reading, ``None`` (null) or ``MISSING``.
+
+    As on a live host, the active account carries a ``gemini-5h`` row: one at ``active_session``
+    percent is added to its reading unless the reading already has one. Pass
+    ``active_session=MISSING`` to leave the active account without it.
+    """
+    rate_rows: list[dict[str, Any]] = []
+    for account_id, row in rows.items():
+        if row is MISSING:
+            continue
+        if (
+            account_id == active
+            and active_session is not MISSING
+            and isinstance(row, dict)
+            and isinstance(row.get("buckets"), list)
+            and not any(isinstance(b, dict) and b.get("id") == SESSION for b in row["buckets"])
+        ):
+            row = {**row, "buckets": [*row["buckets"], _bucket(SESSION, active_session)]}
+        rate_rows.append({"accountId": account_id, "rateLimits": row})
     return {
         "ok": True,
         "result": {
@@ -88,19 +108,15 @@ def _payload(rows: dict[str, Any], *, active: str = "agy-a") -> dict[str, Any]:
                     {"id": account_id, "email": f"{account_id}@example.com"} for account_id in rows
                 ],
             },
-            "rateLimits": {
-                "antigravityAccounts": [
-                    {"accountId": account_id, "rateLimits": row}
-                    for account_id, row in rows.items()
-                    if row is not MISSING
-                ]
-            },
+            "rateLimits": {"antigravityAccounts": rate_rows},
         },
     }
 
 
-def _evaluate(rows: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    return failover.evaluate_antigravity_health(_payload(rows), now_ms=NOW_MS, **kwargs)
+def _evaluate(rows: dict[str, Any], *, active_session: Any = 4, **kwargs: Any) -> dict[str, Any]:
+    return failover.evaluate_antigravity_health(
+        _payload(rows, active_session=active_session), now_ms=NOW_MS, **kwargs
+    )
 
 
 def _candidate(decision: dict[str, Any], account_id: str) -> dict[str, Any]:
@@ -118,12 +134,15 @@ def _assert_all_unknown(decision: dict[str, Any], account_id: str, reason: str) 
         THIRD_PARTY: ("unknown", reason),
     }, account_id
     assert _candidate(decision, account_id)["headroom_buckets"] == []
+    # The roll-up names an account by the first eight characters of its id, and nothing else.
+    prefix = account_id[:8]
     for bucket_id in (GEMINI, THIRD_PARTY):
         report = decision["bucket_report"][bucket_id]
-        assert account_id not in report["headroom_account_ids"]
-        assert account_id in report["unknown_account_ids"]
-    unknown = next(u for u in decision["unknown_accounts"] if u["account_id"] == account_id)
+        assert prefix not in report["headroom_account_id_prefixes"]
+        assert prefix in report["unknown_account_id_prefixes"]
+    unknown = next(u for u in decision["unknown_accounts"] if u["account_id_prefix"] == prefix)
     assert unknown["reasons"] == [f"{GEMINI}:{reason}", f"{THIRD_PARTY}:{reason}"]
+    assert set(unknown) == {"account_id_prefix", "is_active", "reading_age_s", "reasons"}
 
 
 # --- Antigravity per-bucket reporting ---------------------------------------------------------
@@ -150,12 +169,12 @@ def test_gemini_exhausted_with_third_party_headroom_and_the_reverse() -> None:
     gemini_report = decision["bucket_report"][GEMINI]
     assert gemini_report["active_state"] == "exhausted"
     assert gemini_report["active_used_pct"] == 95.0
-    assert gemini_report["headroom_account_ids"] == ["agy-b"]
-    assert gemini_report["exhausted_account_ids"] == ["agy-a"]
+    assert gemini_report["headroom_account_id_prefixes"] == ["agy-b"]
+    assert gemini_report["exhausted_account_id_prefixes"] == ["agy-a"]
     third_report = decision["bucket_report"][THIRD_PARTY]
     assert third_report["active_state"] == "headroom"
-    assert third_report["headroom_account_ids"] == ["agy-a"]
-    assert third_report["exhausted_account_ids"] == ["agy-b"]
+    assert third_report["headroom_account_id_prefixes"] == ["agy-a"]
+    assert third_report["exhausted_account_id_prefixes"] == ["agy-b"]
     assert decision["unknown_accounts"] == []
     assert decision["unknown_accounts_count"] == 0
 
@@ -178,7 +197,7 @@ def test_both_buckets_exhausted_and_the_watermark_boundary() -> None:
     }
     assert decision["bucket_report"][GEMINI]["headroom_count"] == 0
     assert decision["bucket_report"][GEMINI]["exhausted_count"] == 2
-    assert decision["bucket_report"][THIRD_PARTY]["headroom_account_ids"] == ["agy-b"]
+    assert decision["bucket_report"][THIRD_PARTY]["headroom_account_id_prefixes"] == ["agy-b"]
 
     raised = _evaluate({"agy-a": _reading(gemini=90, third_party=92)}, threshold_pct=95.0)
     assert _candidate(raised, "agy-a")["headroom_buckets"] == [GEMINI, THIRD_PARTY]
@@ -189,16 +208,16 @@ def test_status_error_account_is_unknown_and_never_headroom() -> None:
         {
             "agy-a": _reading(gemini=95, third_party=95),
             "agy-error": _reading(gemini=1, third_party=1, status="error"),
-            "agy-stale-token": _reading(
+            "agy-stale-login": _reading(
                 gemini=1, third_party=1, usageMetadata={"failureKind": "stale-token"}
             ),
-            "agy-error-text": _reading(gemini=1, third_party=1, error="quota fetch failed"),
+            "agy-text-error": _reading(gemini=1, third_party=1, error="quota fetch failed"),
             "agy-unavailable": _reading(gemini=1, third_party=1, status="unavailable"),
         }
     )
     _assert_all_unknown(decision, "agy-error", "status_error")
-    _assert_all_unknown(decision, "agy-stale-token", "account_unhealthy")
-    _assert_all_unknown(decision, "agy-error-text", "account_unhealthy")
+    _assert_all_unknown(decision, "agy-stale-login", "account_unhealthy")
+    _assert_all_unknown(decision, "agy-text-error", "account_unhealthy")
     _assert_all_unknown(decision, "agy-unavailable", "status_unavailable")
     for bucket_id in (GEMINI, THIRD_PARTY):
         assert decision["bucket_report"][bucket_id]["headroom_count"] == 0
@@ -359,6 +378,162 @@ def test_gemini_session_window_gates_only_the_gemini_bucket() -> None:
     )
 
 
+def test_gemini_5h_row_watermark_boundary() -> None:
+    at_line = _evaluate({"agy-a": _reading(gemini=10, third_party=10, session=82)})
+    assert _states(at_line, "agy-a")[GEMINI] == ("exhausted", "watermark_threshold")
+    assert _candidate(at_line, "agy-a")["quota_buckets"][GEMINI]["limiting_bucket"] == SESSION
+    below = _evaluate({"agy-a": _reading(gemini=10, third_party=10, session=81.99)})
+    assert _states(below, "agy-a")[GEMINI] == ("headroom", None)
+    # The five-hour row never moves the third-party bucket.
+    assert _states(at_line, "agy-a")[THIRD_PARTY] == ("headroom", None)
+
+
+def _headline_session(used: Any) -> dict[str, Any]:
+    return {"usedPercent": used, "windowMinutes": 300, "resetsAt": NOW_MS + 3_600_000}
+
+
+@pytest.mark.parametrize(
+    ("headline_used", "expected"),
+    [
+        (95, ("exhausted", "watermark_threshold")),
+        (82, ("exhausted", "watermark_threshold")),
+        (81.99, ("headroom", None)),
+        (4, ("headroom", None)),
+    ],
+)
+def test_active_account_without_a_5h_row_is_judged_on_the_headline_session(
+    headline_used: float, expected: tuple[str, str | None]
+) -> None:
+    reading = _reading(gemini=10, third_party=10, session=MISSING)
+    reading["session"] = _headline_session(headline_used)
+    decision = _evaluate({"agy-a": reading}, active_session=MISSING)
+    assert _states(decision, "agy-a") == {GEMINI: expected, THIRD_PARTY: ("headroom", None)}
+    gemini_doc = _candidate(decision, "agy-a")["quota_buckets"][GEMINI]
+    assert gemini_doc["session_used_pct"] == float(headline_used)
+    assert gemini_doc["limiting_bucket"] == ("session" if expected[0] == "exhausted" else None)
+
+
+@pytest.mark.parametrize(
+    ("row_used", "headline_used", "expected_state", "limiting"),
+    [
+        (95, 4, "exhausted", "gemini-5h"),
+        (4, 95, "exhausted", "session"),
+        (82, 82, "exhausted", "gemini-5h"),
+        (4, 82, "exhausted", "session"),
+        (40, 81.99, "headroom", None),
+        (81.99, 40, "headroom", None),
+    ],
+)
+def test_the_5h_row_and_the_headline_session_are_both_judged(
+    row_used: float, headline_used: float, expected_state: str, limiting: str | None
+) -> None:
+    # When both are reported and disagree, the higher one decides: neither hides the other.
+    for is_active in (True, False):
+        reading = _reading(gemini=10, third_party=10, session=row_used)
+        reading["session"] = _headline_session(headline_used)
+        rows = {"agy-a": reading} if is_active else {"agy-x": _reading(), "agy-a": reading}
+        decision = failover.evaluate_antigravity_health(
+            _payload(rows, active="agy-a" if is_active else "agy-x"), now_ms=NOW_MS
+        )
+        gemini_doc = _candidate(decision, "agy-a")["quota_buckets"][GEMINI]
+        assert gemini_doc["state"] == expected_state, is_active
+        assert gemini_doc["limiting_bucket"] == limiting, is_active
+        assert gemini_doc["session_used_pct"] == float(max(row_used, headline_used)), is_active
+        assert _states(decision, "agy-a")[THIRD_PARTY] == ("headroom", None), is_active
+
+
+def test_inactive_account_with_a_headline_session_is_judged_on_it_too() -> None:
+    reading = _reading(gemini=10, third_party=10, session=MISSING)
+    reading["session"] = _headline_session(95)
+    decision = _evaluate({"agy-a": _reading(gemini=10, third_party=10), "agy-b": reading})
+    gemini_doc = _candidate(decision, "agy-b")["quota_buckets"][GEMINI]
+    assert (gemini_doc["state"], gemini_doc["limiting_bucket"]) == ("exhausted", "session")
+    # A malformed headline session is a malformed reading: nothing is guessed from the rest.
+    reading["session"] = {"usedPercent": "95"}
+    malformed = _evaluate({"agy-a": _reading(gemini=10, third_party=10), "agy-b": reading})
+    _assert_all_unknown(malformed, "agy-b", "invalid_usage_percent")
+
+
+def test_active_account_with_no_session_figure_at_all_is_unknown_for_gemini() -> None:
+    for gemini_used in (10, 95):
+        decision = _evaluate(
+            {
+                "agy-a": _reading(gemini=gemini_used, third_party=10),
+                "agy-b": _reading(gemini=10, third_party=10),
+            },
+            active_session=MISSING,
+        )
+        # No five-hour row and a null headline session: the account in use cannot be given room.
+        assert _states(decision, "agy-a") == {
+            GEMINI: ("unknown", "session_window_not_reported"),
+            THIRD_PARTY: ("headroom", None),
+        }
+        assert decision["bucket_report"][GEMINI]["active_state"] == "unknown"
+        # An inactive account is not in use and is reported without a session window, as before.
+        assert _states(decision, "agy-b")[GEMINI] == ("headroom", None)
+    # An empty headline session object is "not reported" too.
+    empty = _reading(gemini=10, third_party=10)
+    empty["session"] = {}
+    assert _states(_evaluate({"agy-a": empty}, active_session=MISSING), "agy-a")[GEMINI] == (
+        "unknown",
+        "session_window_not_reported",
+    )
+
+
+@pytest.mark.parametrize(
+    "new_id",
+    [
+        "gemini-daily",
+        "3p-5h",
+        "Gemini-Monthly",
+        " 3p-weekly-v2",
+        # The group name with another separator, or none, is the same group.
+        "gemini_5h",
+        "geminiWeekly",
+        "gemini",
+        "3p_weekly",
+        "3P",
+    ],
+)
+def test_unrecognized_bucket_in_a_known_group_makes_the_account_unknown(new_id: str) -> None:
+    reading = _reading(gemini=5, third_party=5)
+    reading["buckets"].append(_bucket(new_id, 100))
+    decision = _evaluate({"agy-a": _reading(gemini=95, third_party=95), "agy-b": reading})
+    _assert_all_unknown(decision, "agy-b", "unrecognized_bucket")
+    assert _candidate(decision, "agy-b")["unrecognized_bucket_count"] == 1
+    assert json.dumps(new_id) not in json.dumps(decision)  # never a key and never a value
+    # A malformed list is still reported as malformed when both problems are present.
+    reading["buckets"].append("row")
+    both = _evaluate({"agy-a": _reading(gemini=95, third_party=95), "agy-b": reading})
+    _assert_all_unknown(both, "agy-b", "invalid_buckets")
+
+
+@pytest.mark.parametrize("other_id", ["claude-weekly", "weekly", "FutureBucketId", ""])
+def test_bucket_id_in_no_known_group_is_only_counted(other_id: str) -> None:
+    reading = _reading(gemini=5, third_party=5)
+    reading["buckets"].append(_bucket(other_id, 100))
+    decision = _evaluate({"agy-a": _reading(gemini=95, third_party=95), "agy-b": reading})
+    assert _candidate(decision, "agy-b")["headroom_buckets"] == [GEMINI, THIRD_PARTY]
+    assert _candidate(decision, "agy-b")["unrecognized_bucket_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [MISSING, None, 7, True, ["gemini-5h"], {"id": "gemini-5h"}],
+    ids=["absent", "null", "number", "bool", "list", "object"],
+)
+def test_bucket_row_without_a_string_id_makes_the_account_unknown(bad_id: Any) -> None:
+    # A row at 100% that names no bucket could be the Gemini five-hour window: it is not skipped.
+    row: dict[str, Any] = {"usedPercent": 100, "resetsAt": RESET_AHEAD_MS}
+    if bad_id is not MISSING:
+        row["id"] = bad_id
+    reading = _reading(gemini=5, third_party=5)
+    reading["buckets"].append(row)
+    decision = _evaluate({"agy-a": _reading(gemini=95, third_party=95), "agy-b": reading})
+    _assert_all_unknown(decision, "agy-b", "invalid_buckets")
+    assert _candidate(decision, "agy-b")["unrecognized_bucket_count"] == 1
+
+
 def test_reading_age_is_reported_for_every_bucket() -> None:
     old_ms = NOW_MS - 6_872_000
     reading = _reading(third_party=10, updated_at=old_ms)
@@ -384,10 +559,9 @@ def test_upstream_bucket_text_and_emails_are_never_echoed() -> None:
     unknown_id_canary = "FutureBucketIdCanary2204"
     reading = _reading(gemini=10, third_party=10)
     reading["buckets"].append(_bucket(unknown_id_canary, 100))
-    reading["buckets"].append({"usedPercent": 100})
     decision = _evaluate({"agy-a": reading, "agy-b": None})
-    assert _candidate(decision, "agy-a")["unrecognized_bucket_count"] == 2
-    # Rows with an id outside the allowlist are counted, never used and never named.
+    assert _candidate(decision, "agy-a")["unrecognized_bucket_count"] == 1
+    # A row whose id is in no known model group is counted, never used and never named.
     assert _candidate(decision, "agy-a")["headroom_buckets"] == [GEMINI, THIRD_PARTY]
     rendered = json.dumps(decision)
     for canary in (NAME_CANARY, GROUP_CANARY, WINDOW_CANARY, unknown_id_canary):
@@ -445,18 +619,41 @@ _BUCKET_CANDIDATE_KEYS = frozenset(
 _BUCKET_DECISION_KEYS = frozenset({"bucket_report", "unknown_accounts", "unknown_accounts_count"})
 
 
+def _native_rl(
+    weekly: Any = 20, *, session: Any = MISSING, updated_at: Any = FRESH_MS, **extra: Any
+) -> dict[str, Any]:
+    """A Claude or Codex ``rateLimits`` reading; a ``None`` figure is a null bucket."""
+    reading: dict[str, Any] = {
+        "status": "ok",
+        "error": None,
+        "weekly": None if weekly is None else {"usedPercent": weekly, "resetsAt": RESET_AHEAD_MS},
+        **extra,
+    }
+    if session is not MISSING:
+        reading["session"] = (
+            None if session is None else {"usedPercent": session, "resetsAt": NOW_MS + 3_600_000}
+        )
+    if updated_at is not MISSING:
+        reading["updatedAt"] = updated_at
+    return reading
+
+
 def _three_agent_payload(
     *,
     claude_weekly: float = 20,
     codex_weekly: float = 20,
     codex_alt_weekly: float = 10,
     agy_rows: dict[str, Any] | None = None,
+    agy_active: str = "agy-a",
+    claude_rl: dict[str, Any] | None = None,
+    codex_rl: dict[str, Any] | None = None,
+    codex_alt_rl: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    usage_meta = {"updatedAt": FRESH_MS}
     payload = _payload(
         agy_rows
         if agy_rows is not None
-        else {"agy-a": _reading(gemini=95, third_party=95), "agy-b": _reading(gemini=5)}
+        else {"agy-a": _reading(gemini=95, third_party=95), "agy-b": _reading(gemini=5)},
+        active=agy_active,
     )
     result = payload["result"]
     result["claude"] = {
@@ -470,25 +667,10 @@ def _three_agent_payload(
             {"id": "cx-2", "email": "cx-2@example.com"},
         ],
     }
-    result["rateLimits"]["claude"] = {
-        "status": "ok",
-        "weekly": {"usedPercent": claude_weekly, "resetsAt": RESET_AHEAD_MS},
-        **usage_meta,
-    }
-    result["rateLimits"]["codex"] = {
-        "status": "ok",
-        "weekly": {"usedPercent": codex_weekly, "resetsAt": RESET_AHEAD_MS},
-        **usage_meta,
-    }
+    result["rateLimits"]["claude"] = claude_rl or _native_rl(claude_weekly)
+    result["rateLimits"]["codex"] = codex_rl or _native_rl(codex_weekly)
     result["rateLimits"]["inactiveCodexAccounts"] = [
-        {
-            "accountId": "cx-2",
-            "rateLimits": {
-                "status": "ok",
-                "weekly": {"usedPercent": codex_alt_weekly, "resetsAt": RESET_AHEAD_MS},
-                **usage_meta,
-            },
-        }
+        {"accountId": "cx-2", "rateLimits": codex_alt_rl or _native_rl(codex_alt_weekly)}
     ]
     return payload
 
@@ -569,7 +751,20 @@ def test_signals_out_does_not_change_the_candidate_document() -> None:
         "account_ok": True,
         "has_invalid_usage": False,
         "snapshot_staleness_reason": None,
+        "usage_reading_ts_ms": FRESH_MS,
     }
+
+
+def test_signals_collector_does_not_change_the_claude_and_codex_decisions() -> None:
+    payload = _three_agent_payload(codex_weekly=95)
+    for agent, account_ids in (("claude", {"cl-1"}), ("codex", {"cx-1", "cx-2"})):
+        collected: dict[str, dict[str, Any]] = {}
+        with_collector = failover.evaluate_agent_failover(
+            payload, agent, now_ms=NOW_MS, signals_by_account_out=collected
+        )
+        assert with_collector == failover.evaluate_agent_failover(payload, agent, now_ms=NOW_MS)
+        assert set(collected) == account_ids
+        assert all(sig["usage_reading_ts_ms"] == FRESH_MS for sig in collected.values())
 
 
 def test_antigravity_headline_fields_still_follow_the_headline_weekly() -> None:
@@ -587,7 +782,30 @@ def test_antigravity_headline_fields_still_follow_the_headline_weekly() -> None:
     assert cand["headroom_buckets"] == [THIRD_PARTY]
 
 
-# --- Reviewer picker: family headroom projection ----------------------------------------------
+# --- Reviewer picker: rows built from the account list -----------------------------------------
+
+_ROW_KEYS = {
+    "agent",
+    "account_id",
+    "is_active",
+    "bucket",
+    "used_pct",
+    "state",
+    "reason",
+    "reading_age_s",
+}
+
+
+def _family_rows(payload: dict[str, Any], **kwargs: Any) -> dict[str, list[dict[str, Any]]]:
+    return failover.build_reviewer_family_headroom(payload, now_ms=NOW_MS, **kwargs)
+
+
+def _by_id(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {row["account_id"]: row for row in rows}
+
+
+def _verdict(row: dict[str, Any]) -> tuple[str, str | None]:
+    return (row["state"], row["reason"])
 
 
 def _row(
@@ -601,11 +819,11 @@ def _row(
     return {
         "agent": "synthetic",
         "account_id": account_id,
-        "label": "",
         "is_active": is_active,
         "bucket": None,
         "used_pct": used_pct,
         "state": state,
+        "reason": None,
         "reading_age_s": 12.0,
         **extra,
     }
@@ -620,27 +838,24 @@ def test_family_headroom_counts_only_the_gemini_bucket_for_gemini() -> None:
             "agy-c": None,
         }
     )
-    decisions = {
-        agent: failover.evaluate_agent_failover(payload, agent, now_ms=NOW_MS)
-        for agent in failover.SUPPORTED_AGENTS
-    }
-    headroom = failover.build_reviewer_family_headroom(decisions)
+    headroom = _family_rows(payload)
     assert set(headroom) == {"claude", "openai", "gemini"}
-    gemini_rows = {row["account_id"]: row for row in headroom["gemini"]}
-    assert gemini_rows["agy-a"]["state"] == "exhausted"
+    assert all(set(row) == _ROW_KEYS for rows in headroom.values() for row in rows)
+    gemini_rows = _by_id(headroom["gemini"])
+    assert _verdict(gemini_rows["agy-a"]) == ("exhausted", "watermark_threshold")
     assert gemini_rows["agy-a"]["used_pct"] == 95.0
-    assert gemini_rows["agy-b"]["state"] == "headroom"
+    assert _verdict(gemini_rows["agy-b"]) == ("headroom", None)
     assert gemini_rows["agy-b"]["used_pct"] == 40.0  # the higher of weekly and five-hour
     assert gemini_rows["agy-b"]["bucket"] == GEMINI
     assert gemini_rows["agy-b"]["reading_age_s"] == 60.0
-    assert gemini_rows["agy-c"]["state"] == "unknown"
+    assert _verdict(gemini_rows["agy-c"]) == ("unknown", "rate_limits_null")
     assert gemini_rows["agy-c"]["used_pct"] is None
     assert {row["agent"] for row in headroom["gemini"]} == {"antigravity"}
 
-    openai_rows = {row["account_id"]: row for row in headroom["openai"]}
+    openai_rows = _by_id(headroom["openai"])
     assert {row["agent"] for row in headroom["openai"]} == {"codex"}
     assert openai_rows["cx-1"]["is_active"] is True
-    assert openai_rows["cx-1"]["state"] == "headroom"
+    assert _verdict(openai_rows["cx-1"]) == ("headroom", None)
     assert openai_rows["cx-1"]["used_pct"] == 20.0
     assert openai_rows["cx-1"]["reading_age_s"] == 60.0
     assert headroom["claude"][0]["agent"] == "claude"
@@ -648,68 +863,61 @@ def test_family_headroom_counts_only_the_gemini_bucket_for_gemini() -> None:
     pick = failover.pick_opposite_family_reviewer("claude", headroom)
     assert pick["decision"] == "selected"
     assert (pick["reviewer_family"], pick["account_id"]) == ("openai", "cx-1")
-    gemini_pick = failover.pick_opposite_family_reviewer(
-        "claude", {"gemini": headroom["gemini"], "openai": []}
-    )
+    assert pick["required_model_family"] == "openai"
+    gemini_pick = failover.pick_opposite_family_reviewer("claude", {"gemini": headroom["gemini"]})
     assert (gemini_pick["reviewer_family"], gemini_pick["agent"]) == ("gemini", "antigravity")
     assert gemini_pick["account_id"] == "agy-b"
     assert gemini_pick["bucket"] == GEMINI
     assert gemini_pick["requires_account_select"] is True
+    # The Antigravity agent also runs Claude and GPT models: the pick says which family to start.
+    assert gemini_pick["required_model_family"] == "gemini"
 
 
 def test_family_headroom_separates_exhausted_from_unknown_for_claude_and_codex() -> None:
-    payload = _three_agent_payload(claude_weekly=95, codex_weekly=95, codex_alt_weekly=10)
-    inactive_codex = payload["result"]["rateLimits"]["inactiveCodexAccounts"][0]["rateLimits"]
-    inactive_codex["status"] = "error"
-    inactive_codex["usageMetadata"] = {"failureKind": "stale-token"}
-    decisions = {
-        agent: failover.evaluate_agent_failover(payload, agent, now_ms=NOW_MS)
-        for agent in failover.SUPPORTED_AGENTS
-    }
-    headroom = failover.build_reviewer_family_headroom(decisions)
+    stale_token = _native_rl(10, status="error", usageMetadata={"failureKind": "stale-token"})
+    payload = _three_agent_payload(claude_weekly=95, codex_weekly=95, codex_alt_rl=stale_token)
+    headroom = _family_rows(payload)
     # Over the watermark on a current reading is "exhausted"; a stale-token row is "unknown".
-    assert [row["state"] for row in headroom["claude"]] == ["exhausted"]
-    assert {row["account_id"]: row["state"] for row in headroom["openai"]} == {
-        "cx-1": "exhausted",
-        "cx-2": "unknown",
-    }
+    assert [_verdict(row) for row in headroom["claude"]] == [("exhausted", "watermark_threshold")]
+    openai_rows = _by_id(headroom["openai"])
+    assert _verdict(openai_rows["cx-1"]) == ("exhausted", "watermark_threshold")
+    assert _verdict(openai_rows["cx-2"]) == ("unknown", "auth_failure")
     pick = failover.pick_opposite_family_reviewer("gemini", headroom)
     assert pick["decision"] == "none_available"
+    assert pick["reason"] == "no_other_family_under_watermark"
     assert pick["families"]["claude"]["state"] == "exhausted"
     assert pick["families"]["openai"] == {
         "agent": "codex",
         "is_author_family": False,
         "state": "exhausted",
+        "account_count": 2,
         "eligible_count": 0,
         "over_watermark_count": 1,
         "unknown_count": 1,
+        "unknown_reasons": {"auth_failure": 1},
     }
     # A rate-limited account is out of quota now: it counts as exhausted, not unknown.
-    payload["result"]["rateLimits"]["codex"]["usageMetadata"] = {"failureKind": "rate-limited"}
-    payload["result"]["rateLimits"]["codex"]["weekly"]["usedPercent"] = 10
-    limited = failover.evaluate_agent_failover(payload, "codex", now_ms=NOW_MS)
-    limited_rows = failover.build_reviewer_family_headroom({"codex": limited})["openai"]
-    assert {row["account_id"]: row["state"] for row in limited_rows} == {
-        "cx-1": "exhausted",
-        "cx-2": "unknown",
-    }
-    # Malformed input is treated as "no accounts", never as headroom.
-    malformed = failover.build_reviewer_family_headroom(
-        {"claude": "oops", "codex": {"candidates": 7}}
+    limited = _three_agent_payload(
+        codex_rl=_native_rl(10, usageMetadata={"failureKind": "rate-limited"}),
+        codex_alt_rl=stale_token,
     )
-    assert malformed == {"claude": [], "openai": [], "gemini": []}
+    limited_rows = _by_id(_family_rows(limited)["openai"])
+    assert _verdict(limited_rows["cx-1"]) == ("exhausted", "rate_limited")
+    assert _verdict(limited_rows["cx-2"]) == ("unknown", "auth_failure")
+    # Any other error status is unknown, with the status named.
+    errored = _three_agent_payload(codex_rl=_native_rl(10, status="error"))
+    assert _verdict(_by_id(_family_rows(errored)["openai"])["cx-1"]) == ("unknown", "status_error")
 
 
 def test_family_headroom_always_counts_the_claude_fable_weekly_bucket() -> None:
-    payload = _three_agent_payload(claude_weekly=20)
-    payload["result"]["rateLimits"]["claude"]["fableWeekly"] = {
-        "usedPercent": 97,
-        "resetsAt": RESET_AHEAD_MS,
-    }
+    payload = _three_agent_payload(
+        claude_rl=_native_rl(20, fableWeekly={"usedPercent": 97, "resetsAt": RESET_AHEAD_MS})
+    )
     # Evaluated without --include-fable, the failover decision still calls the account healthy.
     without_fable = failover.evaluate_agent_failover(payload, "claude", now_ms=NOW_MS)
     assert without_fable["candidates"][0]["healthy"] is True
-    rows = failover.build_reviewer_family_headroom({"claude": without_fable})["claude"]
+    rows = _family_rows(payload)["claude"]
+    assert _verdict(rows[0]) == ("exhausted", "watermark_threshold")
     assert rows[0]["used_pct"] == 97.0
     # The picker counts the Fable bucket regardless, so it does not offer that account.
     pick = failover.pick_opposite_family_reviewer("gemini", {"claude": rows})
@@ -717,13 +925,420 @@ def test_family_headroom_always_counts_the_claude_fable_weekly_bucket() -> None:
     assert pick["families"]["claude"]["over_watermark_count"] == 1
 
 
+def test_native_row_without_a_valid_weekly_figure_is_never_room() -> None:
+    # Session at 5% and a null weekly bucket: the failover flag calls it healthy, the picker
+    # does not, because a session figure says nothing about the weekly quota.
+    payload = _three_agent_payload(codex_rl=_native_rl(None, session=5))
+    codex = failover.evaluate_agent_failover(payload, "codex", now_ms=NOW_MS)
+    assert _candidate(codex, "cx-1")["healthy"] is True
+    row = _by_id(_family_rows(payload)["openai"])["cx-1"]
+    assert _verdict(row) == ("unknown", "weekly_not_reported")
+    assert row["used_pct"] == 5.0
+    pick = failover.pick_opposite_family_reviewer("claude", {"openai": [row]})
+    assert pick["decision"] == "none_available"
+    assert pick["reason"] == "other_family_readings_unknown"
+    assert pick["families"]["openai"]["unknown_reasons"] == {"weekly_not_reported": 1}
+
+    # No usage figure at all is the same: unknown, not room.
+    empty = _three_agent_payload(codex_rl=_native_rl(None))
+    assert _verdict(_by_id(_family_rows(empty)["openai"])["cx-1"]) == (
+        "unknown",
+        "weekly_not_reported",
+    )
+    # A session figure at the watermark is still conclusive: that account is out for now.
+    over = _three_agent_payload(codex_rl=_native_rl(None, session=95))
+    assert _verdict(_by_id(_family_rows(over)["openai"])["cx-1"]) == (
+        "exhausted",
+        "watermark_threshold",
+    )
+
+
+@pytest.mark.parametrize(
+    ("figures", "expected"),
+    [
+        ({"weekly": 82}, ("exhausted", "watermark_threshold")),
+        ({"weekly": 81.99}, ("headroom", None)),
+        ({"weekly": 20, "session": 82}, ("exhausted", "watermark_threshold")),
+        ({"weekly": 20, "session": 81.99}, ("headroom", None)),
+    ],
+    ids=["weekly-at-82", "weekly-just-under", "session-at-82", "session-just-under"],
+)
+def test_native_row_watermark_boundary(
+    figures: dict[str, float], expected: tuple[str, str | None]
+) -> None:
+    reading = _native_rl(figures["weekly"], session=figures.get("session", MISSING))
+    payload = _three_agent_payload(claude_rl=reading, codex_rl=reading, codex_alt_rl=reading)
+    rows = _family_rows(payload)
+    # The row itself says so, before the picker applies the watermark a second time.
+    assert [_verdict(row) for row in rows["claude"]] == [expected]
+    assert [_verdict(row) for row in rows["openai"]] == [expected, expected]
+    assert {row["used_pct"] for row in rows["claude"] + rows["openai"]} == {max(figures.values())}
+
+
+@pytest.mark.parametrize(
+    ("fable_weekly", "expected"),
+    [
+        (MISSING, ("headroom", None)),
+        (None, ("headroom", None)),
+        ({"usedPercent": 10, "resetsAt": RESET_AHEAD_MS}, ("headroom", None)),
+        ({"resetsAt": RESET_AHEAD_MS}, ("unknown", "invalid_usage_percent")),
+        ({"usedPercent": "10"}, ("unknown", "invalid_usage_percent")),
+        ("not-a-bucket", ("unknown", "invalid_usage_percent")),
+    ],
+    ids=["absent", "null", "valid", "no-percentage", "string-percentage", "not-an-object"],
+)
+def test_claude_fable_weekly_must_be_valid_where_it_is_reported(
+    fable_weekly: Any, expected: tuple[str, str | None]
+) -> None:
+    extra = {} if fable_weekly is MISSING else {"fableWeekly": fable_weekly}
+    payload = _three_agent_payload(claude_rl=_native_rl(20, **extra))
+    assert _verdict(_family_rows(payload)["claude"][0]) == expected
+
+
+def test_native_reading_must_be_dated_by_usage_telemetry_and_fresh() -> None:
+    # No usage timestamp on the reading: only the account record and the payload root are dated.
+    payload = _three_agent_payload(codex_rl=_native_rl(20, updated_at=MISSING))
+    payload["result"]["codex"]["accounts"][0]["updatedAt"] = FRESH_MS
+    payload["result"]["updatedAt"] = FRESH_MS
+    codex = failover.evaluate_agent_failover(payload, "codex", now_ms=NOW_MS)
+    undated = _candidate(codex, "cx-1")
+    assert undated["healthy"] is True
+    assert undated["updated_at_ms"] == FRESH_MS  # dated by metadata, which is not a usage reading
+    row = _by_id(_family_rows(payload)["openai"])["cx-1"]
+    assert _verdict(row) == ("unknown", "reading_age_unknown")
+    assert row["reading_age_s"] is None
+
+    # With no timestamp anywhere it is just as unknown.
+    bare = _three_agent_payload(codex_rl=_native_rl(20, updated_at=MISSING))
+    assert _verdict(_by_id(_family_rows(bare)["openai"])["cx-1"]) == (
+        "unknown",
+        "reading_age_unknown",
+    )
+
+    for updated_at, expected, age in (
+        (NOW_MS - DAY_MS, ("headroom", None), 86_400.0),
+        (NOW_MS - DAY_MS - 1_000, ("unknown", "snapshot_expired"), 86_401.0),
+        ("not-a-timestamp", ("unknown", "invalid_updated_at"), None),
+    ):
+        dated = _three_agent_payload(codex_rl=_native_rl(20, updated_at=updated_at))
+        dated_row = _by_id(_family_rows(dated)["openai"])["cx-1"]
+        assert _verdict(dated_row) == expected, updated_at
+        assert dated_row["reading_age_s"] == age, updated_at
+
+    # A stale reading cannot say "exhausted" either: old news is unknown.
+    stale_limited = _three_agent_payload(
+        codex_rl=_native_rl(
+            10, updated_at=NOW_MS - 2 * DAY_MS, usageMetadata={"failureKind": "rate-limited"}
+        )
+    )
+    assert _verdict(_by_id(_family_rows(stale_limited)["openai"])["cx-1"]) == (
+        "unknown",
+        "snapshot_expired",
+    )
+
+    # An inactive row is dated by the timestamp of its own row in the account list.
+    wrapped = _three_agent_payload(codex_alt_rl=_native_rl(10, updated_at=MISSING))
+    assert _verdict(_by_id(_family_rows(wrapped)["openai"])["cx-2"]) == (
+        "unknown",
+        "reading_age_unknown",
+    )
+    wrapped["result"]["rateLimits"]["inactiveCodexAccounts"][0]["updatedAt"] = NOW_MS - 30_000
+    wrapped_row = _by_id(_family_rows(wrapped)["openai"])["cx-2"]
+    assert _verdict(wrapped_row) == ("headroom", None)
+    assert wrapped_row["reading_age_s"] == 30.0
+
+
+def test_one_bucket_timestamp_never_dates_another_bucket() -> None:
+    def openai_row(reading: dict[str, Any]) -> dict[str, Any]:
+        return _by_id(_family_rows(_three_agent_payload(codex_rl=reading))["openai"])["cx-1"]
+
+    # Only the session bucket is dated: that says nothing about when the weekly figure was read.
+    session_dated = _native_rl(20, session=5, updated_at=MISSING)
+    session_dated["session"]["updatedAt"] = FRESH_MS
+    assert _verdict(openai_row(session_dated)) == ("unknown", "reading_age_unknown")
+    session_dated["weekly"]["updatedAt"] = NOW_MS - 90_000
+    both_dated = openai_row(session_dated)
+    assert _verdict(both_dated) == ("headroom", None)
+    assert both_dated["reading_age_s"] == 90.0  # the older of the two bucket readings
+
+    # A weekly bucket that carries its own timestamp is dated by it.
+    weekly_dated = _native_rl(20, updated_at=MISSING)
+    weekly_dated["weekly"]["updatedAt"] = NOW_MS - 30_000
+    assert _verdict(openai_row(weekly_dated)) == ("headroom", None)
+    assert openai_row(weekly_dated)["reading_age_s"] == 30.0
+
+    # With a dated reading, an older bucket timestamp still wins: the oldest figure sets the age.
+    older_bucket = _native_rl(20)
+    older_bucket["weekly"]["updatedAt"] = NOW_MS - 7_200_000
+    assert openai_row(older_bucket)["reading_age_s"] == 7200.0
+    older_bucket["weekly"]["updatedAt"] = NOW_MS - DAY_MS - 1_000
+    assert _verdict(openai_row(older_bucket)) == ("unknown", "snapshot_expired")
+
+    # The Fable bucket is one of Claude's reported buckets, so it needs a date too.
+    fable = _native_rl(
+        20, updated_at=MISSING, fableWeekly={"usedPercent": 5, "resetsAt": RESET_AHEAD_MS}
+    )
+    fable["weekly"]["updatedAt"] = FRESH_MS
+    claude_row = _family_rows(_three_agent_payload(claude_rl=fable))["claude"][0]
+    assert _verdict(claude_row) == ("unknown", "reading_age_unknown")
+    fable["fableWeekly"]["updatedAt"] = FRESH_MS
+    assert _verdict(_family_rows(_three_agent_payload(claude_rl=fable))["claude"][0]) == (
+        "headroom",
+        None,
+    )
+
+
+def test_system_default_accounts_reach_the_picker_with_their_own_reading() -> None:
+    # Claude: no managed account is active, so the system default login is the active one.
+    payload = _three_agent_payload()
+    payload["result"]["claude"] = {
+        "activeAccountId": None,
+        "accounts": [],
+        "systemDefaultEmail": "system-default@example.com",
+    }
+    claude_rows = _family_rows(payload)["claude"]
+    assert [(row["account_id"], row["is_active"]) for row in claude_rows] == [("system", True)]
+    assert _verdict(claude_rows[0]) == ("headroom", None)
+    assert claude_rows[0]["reading_age_s"] == 60.0
+
+    # Codex: the system default login is an inactive alternate with a row of its own.
+    payload["result"]["codex"]["systemDefault"] = {
+        "hasAuth": True,
+        "email": "system-default@example.com",
+    }
+    payload["result"]["rateLimits"]["inactiveCodexAccounts"].append(
+        {"accountId": "codex-system-default", "rateLimits": _native_rl(10, updated_at=MISSING)}
+    )
+    system_row = _by_id(_family_rows(payload)["openai"])["system"]
+    assert _verdict(system_row) == ("unknown", "reading_age_unknown")
+    payload["result"]["rateLimits"]["inactiveCodexAccounts"][-1]["rateLimits"]["updatedAt"] = (
+        NOW_MS - 45_000
+    )
+    system_row = _by_id(_family_rows(payload)["openai"])["system"]
+    assert _verdict(system_row) == ("headroom", None)
+    assert system_row["reading_age_s"] == 45.0
+
+
+def test_two_candidates_with_one_account_id_never_share_a_reading() -> None:
+    # A managed account whose id is literally "system" beside the system default login: the
+    # facts of one must not be read as the other's, so neither can be given room.
+    payload = _three_agent_payload(codex_alt_rl=_native_rl(10))
+    codex = payload["result"]["codex"]
+    codex["accounts"].append({"id": "system", "email": "managed-system@example.com"})
+    codex["systemDefault"] = {"hasAuth": True, "email": "system-default@example.com"}
+    payload["result"]["rateLimits"]["inactiveCodexAccounts"] += [
+        {"accountId": "system", "rateLimits": _native_rl(10, updated_at=MISSING)},
+        {"accountId": "codex-system-default", "rateLimits": _native_rl(10)},
+    ]
+    collected: dict[str, dict[str, Any]] = {}
+    decision = failover.evaluate_agent_failover(
+        payload, "codex", now_ms=NOW_MS, signals_by_account_out=collected
+    )
+    assert [cand["account_id"] for cand in decision["candidates"]].count("system") == 2
+    assert set(collected) == {"cx-1", "cx-2"}
+    shared = [row for row in _family_rows(payload)["openai"] if row["account_id"] == "system"]
+    assert [_verdict(row) for row in shared] == [("unknown", "reading_age_unknown")] * 2
+    assert [row["reading_age_s"] for row in shared] == [None, None]
+
+
+@pytest.mark.parametrize(
+    ("reading", "expected"),
+    [
+        (_native_rl(95, status="error"), ("unknown", "status_error")),
+        (_native_rl(95, error="quota fetch failed"), ("unknown", "account_unhealthy")),
+        (_native_rl(95, session="95"), ("unknown", "invalid_usage_percent")),
+        (_native_rl(95, updated_at=NOW_MS - 2 * DAY_MS), ("unknown", "snapshot_expired")),
+        (
+            _native_rl(10, status="error", usageMetadata={"failureKind": "stale-token"}),
+            ("unknown", "auth_failure"),
+        ),
+    ],
+    ids=["error-status", "error-text", "malformed-session", "stale", "stale-token"],
+)
+def test_native_row_over_the_watermark_is_still_unknown_when_the_reading_is_not_trusted(
+    reading: dict[str, Any], expected: tuple[str, str | None]
+) -> None:
+    # "Exhausted" is a conclusion too: it needs the same trusted reading that "headroom" does.
+    row = _by_id(_family_rows(_three_agent_payload(codex_rl=reading))["openai"])["cx-1"]
+    assert _verdict(row) == expected
+
+
+def test_native_row_over_the_watermark_in_an_ended_window_is_unknown() -> None:
+    ended = _native_rl(95)
+    ended["weekly"]["resetsAt"] = NOW_MS - 1_000
+    row = _by_id(_family_rows(_three_agent_payload(codex_rl=ended))["openai"])["cx-1"]
+    assert _verdict(row) == ("unknown", "expired_reset_window")
+
+
+def test_signed_out_antigravity_chat_makes_every_gemini_row_unknown_for_the_picker() -> None:
+    payload = _three_agent_payload(
+        codex_weekly=95,
+        codex_alt_weekly=95,
+        agy_rows={"agy-a": _reading(gemini=5, third_party=5), "agy-b": _reading(gemini=5)},
+    )
+    signed_in = _family_rows(payload)
+    assert [_verdict(row) for row in signed_in["gemini"]] == [("headroom", None)] * 2
+    assert failover.pick_opposite_family_reviewer("claude", signed_in)["agent"] == "antigravity"
+
+    payload["result"]["antigravity"]["chatAgySignedOut"] = True
+    signed_out = _family_rows(payload)
+    assert [_verdict(row) for row in signed_out["gemini"]] == [
+        ("unknown", "chat_agy_signed_out")
+    ] * 2
+    pick = failover.pick_opposite_family_reviewer("claude", signed_out)
+    assert pick["decision"] == "none_available"
+    assert pick["families"]["gemini"]["unknown_reasons"] == {"chat_agy_signed_out": 2}
+    # Only the picker reads the flag: the bucket report still shows what the readings say.
+    report = failover.evaluate_antigravity_health(payload, now_ms=NOW_MS)
+    assert report["chat_agy_signed_out"] is True
+    assert report["bucket_report"][GEMINI]["headroom_count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("flag", "expected"),
+    [
+        (MISSING, ("headroom", None)),
+        (None, ("headroom", None)),
+        (False, ("headroom", None)),
+        (True, ("unknown", "chat_agy_signed_out")),
+        ("", ("unknown", "chat_agy_sign_in_state_invalid")),
+        (0, ("unknown", "chat_agy_sign_in_state_invalid")),
+        (1, ("unknown", "chat_agy_sign_in_state_invalid")),
+        ("false", ("unknown", "chat_agy_sign_in_state_invalid")),
+        ([], ("unknown", "chat_agy_sign_in_state_invalid")),
+        ({}, ("unknown", "chat_agy_sign_in_state_invalid")),
+    ],
+    ids=["absent", "null", "false", "true", "empty", "zero", "one", "text", "list", "object"],
+)
+def test_antigravity_sign_in_flag_must_be_a_boolean_to_read_as_signed_in(
+    flag: Any, expected: tuple[str, str | None]
+) -> None:
+    payload = _three_agent_payload(agy_rows={"agy-a": _reading(gemini=5, third_party=5)})
+    if flag is not MISSING:
+        payload["result"]["antigravity"]["chatAgySignedOut"] = flag
+    assert [_verdict(row) for row in _family_rows(payload)["gemini"]] == [expected]
+
+
+_INCOMPLETE_ACCOUNT_LISTS: list[tuple[str, Any, str]] = [
+    ("empty-result", {"ok": True, "result": {}}, "reviewer_pick_payload_missing_sections"),
+    ("no-result", {"ok": True}, "reviewer_pick_payload_missing_result"),
+    ("null-result", {"ok": True, "result": None}, "reviewer_pick_payload_missing_result"),
+    ("list-result", {"ok": True, "result": []}, "reviewer_pick_payload_missing_result"),
+    ("not-an-object", ["ok"], "reviewer_pick_payload_missing_result"),
+]
+
+
+def _incomplete_account_lists() -> list[tuple[str, Any, str]]:
+    cases = list(_INCOMPLETE_ACCOUNT_LISTS)
+    for agent in ("claude", "codex", "antigravity"):
+        missing = _three_agent_payload()
+        del missing["result"][agent]
+        cases.append((f"no-{agent}-section", missing, "reviewer_pick_payload_missing_sections"))
+        reshaped = _three_agent_payload()
+        reshaped["result"][agent]["accounts"] = {"renamed": True}
+        cases.append(
+            (f"{agent}-accounts-reshaped", reshaped, "reviewer_pick_payload_missing_sections")
+        )
+        no_active_key = _three_agent_payload()
+        del no_active_key["result"][agent]["activeAccountId"]
+        cases.append(
+            (f"{agent}-no-active-key", no_active_key, "reviewer_pick_payload_missing_sections")
+        )
+        # A non-empty list the evaluators would read as zero accounts, or as nobody's reading.
+        bad_entries: list[tuple[str, Any]] = [
+            ("string-entry", "an-account-id"),
+            ("null-entry", None),
+            ("renamed-id-key", {"uuid": "an-account-id", "email": "renamed@example.com"}),
+            ("number-id", {"id": 7}),
+            ("blank-id", {"id": "   "}),
+            ("padded-id", {"id": " an-account-id "}),
+        ]
+        for name, entry in bad_entries:
+            invalid = _three_agent_payload()
+            invalid["result"][agent]["accounts"].append(entry)
+            cases.append((f"{agent}-{name}", invalid, "reviewer_pick_payload_invalid_accounts"))
+        dangling: list[tuple[str, Any]] = [("unlisted-active-id", "not-a-listed-id"), ("number", 7)]
+        for name, active_id in dangling:
+            unlisted = _three_agent_payload()
+            unlisted["result"][agent]["activeAccountId"] = active_id
+            cases.append(
+                (f"{agent}-active-{name}", unlisted, "reviewer_pick_payload_invalid_accounts")
+            )
+    no_limits = _three_agent_payload()
+    del no_limits["result"]["rateLimits"]
+    cases.append(("no-rate-limits", no_limits, "reviewer_pick_payload_missing_sections"))
+    return cases
+
+
+def test_account_list_shapes_orca_really_emits_are_accepted() -> None:
+    # No active account (a null id), Antigravity's two spellings of the id keys, and an empty
+    # account list are all ordinary: none of them is a reshaped payload.
+    payload = _three_agent_payload()
+    agy = payload["result"]["antigravity"]
+    agy["accounts"] = [{"accountId": acc["id"], "email": acc["email"]} for acc in agy["accounts"]]
+    agy["selectedAccountId"] = agy.pop("activeAccountId")
+    payload["result"]["claude"]["activeAccountId"] = None
+    payload["result"]["codex"]["activeAccountId"] = ""
+    rows = _family_rows(payload)
+    assert [row["account_id"] for row in rows["gemini"]] == ["agy-a", "agy-b"]
+    assert [row["is_active"] for row in rows["gemini"]] == [True, False]
+    # With no managed account active, the system default login is the active one.
+    assert {row["account_id"]: row["is_active"] for row in rows["openai"]} == {
+        "system": True,
+        "cx-1": False,
+        "cx-2": False,
+    }
+    assert {row["account_id"]: row["is_active"] for row in rows["claude"]} == {
+        "system": True,
+        "cl-1": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("payload", "code"),
+    [case[1:] for case in _incomplete_account_lists()],
+    ids=[case[0] for case in _incomplete_account_lists()],
+)
+def test_incomplete_account_list_is_an_error_not_an_empty_pool(payload: Any, code: str) -> None:
+    with pytest.raises(failover.ReviewerPickInputError) as excinfo:
+        failover.build_reviewer_family_headroom(payload, now_ms=NOW_MS)
+    assert excinfo.value.code == code
+    assert str(excinfo.value) == code
+
+
+def test_reviewer_pick_error_codes_are_a_fixed_set() -> None:
+    assert failover._format_cli_error_code(
+        failover.ReviewerPickInputError("reviewer_pick_no_other_family_accounts")
+    ) == ("reviewer_pick_no_other_family_accounts")
+    with pytest.raises(ValueError, match="Unknown reviewer pick error code"):
+        failover.ReviewerPickInputError("something else")
+
+
 # --- Reviewer picker: pure selection ----------------------------------------------------------
 
+# Written out here on purpose: the tests must not take their expectation from the table they test.
+EXPECTED_AUTHOR_ALIASES = {
+    "claude": "claude",
+    "anthropic": "claude",
+    "openai": "openai",
+    "codex": "openai",
+    "gpt": "openai",
+    "gemini": "gemini",
+    "google": "gemini",
+}
+EXPECTED_FAMILY_AGENTS = {"claude": "claude", "openai": "codex", "gemini": "antigravity"}
 
-@pytest.mark.parametrize("author", sorted(failover._REVIEWER_FAMILY_ALIASES))
-def test_picker_never_returns_the_author_family(author: str) -> None:
-    author_family = failover._REVIEWER_FAMILY_ALIASES[author]
-    families = failover.REVIEWER_FAMILIES
+
+def test_author_alias_and_agent_tables_are_exactly_the_expected_mapping() -> None:
+    assert failover._REVIEWER_FAMILY_ALIASES == EXPECTED_AUTHOR_ALIASES
+    assert failover._REVIEWER_FAMILY_AGENTS == EXPECTED_FAMILY_AGENTS
+    assert failover.REVIEWER_FAMILIES == ("claude", "openai", "gemini")
+    assert failover._normalize_reviewer_family("  Anthropic ") == "claude"
+
+
+@pytest.mark.parametrize(("author", "author_family"), sorted(EXPECTED_AUTHOR_ALIASES.items()))
+def test_picker_never_returns_the_author_family(author: str, author_family: str) -> None:
+    families = ("claude", "openai", "gemini")
     for available_flags in itertools.product((False, True), repeat=len(families)):
         available = {family for family, flag in zip(families, available_flags, strict=True) if flag}
         headroom = {
@@ -738,11 +1353,24 @@ def test_picker_never_returns_the_author_family(author: str) -> None:
             assert pick["decision"] == "selected"
             assert pick["reviewer_family"] in others
             assert pick["account_id"] == f"{pick['reviewer_family']}-acct"
-            assert pick["agent"] == failover._REVIEWER_FAMILY_AGENTS[pick["reviewer_family"]]
+            assert pick["agent"] == EXPECTED_FAMILY_AGENTS[pick["reviewer_family"]]
+            assert pick["required_model_family"] == pick["reviewer_family"]
         else:
             assert pick["decision"] == "none_available"
             assert pick["reviewer_family"] is None
+            assert pick["required_model_family"] is None
         assert pick["families"][author_family]["is_author_family"] is True
+
+
+@pytest.mark.parametrize("agent_name", ["antigravity", "Antigravity", " agy "])
+def test_an_agent_that_runs_several_families_is_refused_as_the_author(agent_name: str) -> None:
+    # Antigravity also runs Claude and GPT models: mapping it to Gemini could hand a pull request
+    # written by Claude inside Antigravity to a Claude reviewer.
+    headroom = {"claude": [_row("cl-1", 10.0)], "openai": [_row("cx-1", 10.0)]}
+    with pytest.raises(ValueError, match="not a model family") as excinfo:
+        failover.pick_opposite_family_reviewer(agent_name, headroom)
+    assert "claude, openai or gemini" in str(excinfo.value)
+    assert "antigravity" not in EXPECTED_AUTHOR_ALIASES
 
 
 def test_picker_none_available_is_explicit() -> None:
@@ -760,8 +1388,8 @@ def test_picker_none_available_is_explicit() -> None:
         "reason": "no_other_family_under_watermark",
         "reviewer_family": None,
         "agent": None,
+        "required_model_family": None,
         "account_id": None,
-        "label": None,
         "bucket": None,
         "used_pct": None,
         "reading_age_s": None,
@@ -772,32 +1400,78 @@ def test_picker_none_available_is_explicit() -> None:
                 "agent": "claude",
                 "is_author_family": True,
                 "state": "headroom",
+                "account_count": 1,
                 "eligible_count": 1,
                 "over_watermark_count": 0,
                 "unknown_count": 0,
+                "unknown_reasons": {},
             },
             "openai": {
                 "agent": "codex",
                 "is_author_family": False,
                 "state": "exhausted",
+                "account_count": 2,
                 "eligible_count": 0,
                 "over_watermark_count": 2,
                 "unknown_count": 0,
+                "unknown_reasons": {},
             },
             "gemini": {
                 "agent": "antigravity",
                 "is_author_family": False,
                 "state": "unknown",
+                "account_count": 1,
                 "eligible_count": 0,
                 "over_watermark_count": 0,
                 "unknown_count": 1,
+                "unknown_reasons": {"state_unknown": 1},
             },
         },
     }
-    # No rows at all, or families missing from the input, is also "none available".
-    empty = failover.pick_opposite_family_reviewer("gemini", {})
-    assert empty["decision"] == "none_available"
-    assert all(doc["state"] == "unknown" for doc in empty["families"].values())
+
+
+def test_picker_separates_unknown_readings_from_accounts_over_the_watermark() -> None:
+    unknown_rows = {
+        "openai": [_row("cx-1", 10.0, state="unknown", reason="reading_age_unknown")],
+        "gemini": [
+            _row("agy-1", None, state="unknown", reason="chat_agy_signed_out"),
+            _row("agy-2", 5.0, state="unknown", reason="chat_agy_signed_out"),
+        ],
+    }
+    # Other families have accounts, but no reading can be trusted: that is not "over the line".
+    all_unknown = failover.pick_opposite_family_reviewer("claude", unknown_rows)
+    assert all_unknown["decision"] == "none_available"
+    assert all_unknown["reason"] == "other_family_readings_unknown"
+    assert all_unknown["families"]["openai"]["unknown_reasons"] == {"reading_age_unknown": 1}
+    assert all_unknown["families"]["gemini"]["unknown_reasons"] == {"chat_agy_signed_out": 2}
+
+    # One other-family account with a current reading over the watermark keeps the old reason.
+    mixed = {**unknown_rows, "openai": [_row("cx-1", 90.0), *unknown_rows["openai"]]}
+    over = failover.pick_opposite_family_reviewer("claude", mixed)
+    assert over["decision"] == "none_available"
+    assert over["reason"] == "no_other_family_under_watermark"
+    # An over-the-line account in the author's own family does not count towards that reason.
+    own = {**unknown_rows, "claude": [_row("cl-1", 99.0)]}
+    assert failover.pick_opposite_family_reviewer("claude", own)["reason"] == (
+        "other_family_readings_unknown"
+    )
+
+
+@pytest.mark.parametrize(
+    ("author", "headroom"),
+    [
+        ("gemini", {}),
+        ("claude", {"claude": [_row("cl-1", 5.0, is_active=True)]}),
+        ("openai", {"openai": [_row("cx-1", 5.0)], "claude": [], "gemini": None}),
+    ],
+    ids=["no-rows", "author-family-only", "others-empty"],
+)
+def test_no_account_in_any_other_family_is_an_error_not_a_decision(
+    author: str, headroom: Any
+) -> None:
+    with pytest.raises(failover.ReviewerPickInputError) as excinfo:
+        failover.pick_opposite_family_reviewer(author, headroom)
+    assert excinfo.value.code == "reviewer_pick_no_other_family_accounts"
 
 
 @pytest.mark.parametrize(
@@ -809,7 +1483,8 @@ def test_picker_rejects_non_finite_or_missing_percentages(bad_pct: Any) -> None:
     headroom = {"openai": [_row("cx-1", bad_pct, is_active=True)]}
     pick = failover.pick_opposite_family_reviewer("claude", headroom)
     assert pick["decision"] == "none_available"
-    assert pick["families"]["openai"]["unknown_count"] == 1
+    assert pick["reason"] == "other_family_readings_unknown"
+    assert pick["families"]["openai"]["unknown_reasons"] == {"invalid_usage_percent": 1}
     assert pick["families"]["openai"]["eligible_count"] == 0
 
     mixed = {"openai": [_row("cx-1", bad_pct, is_active=True), _row("cx-2", 30.0)]}
@@ -821,7 +1496,58 @@ def test_picker_rejects_non_finite_or_missing_percentages(bad_pct: Any) -> None:
     assert without_key["decision"] == "none_available"
 
 
-@pytest.mark.parametrize("state", ["unknown", None, "HEADROOM", True, "available", MISSING])
+@pytest.mark.parametrize(
+    "bad_age",
+    [None, MISSING, "12", True, float("nan"), float("inf"), -1.0],
+    ids=["null", "absent", "string", "bool", "nan", "inf", "negative"],
+)
+def test_picker_rejects_rows_without_a_dated_reading(bad_age: Any) -> None:
+    for state, used in (("headroom", 10.0), ("exhausted", 100.0)):
+        row = _row("cx-1", used, state=state, is_active=True, reading_age_s=bad_age)
+        if bad_age is MISSING:
+            del row["reading_age_s"]
+        pick = failover.pick_opposite_family_reviewer("claude", {"openai": [row]})
+        assert pick["decision"] == "none_available", state
+        assert pick["reason"] == "other_family_readings_unknown", state
+        assert pick["families"]["openai"]["unknown_reasons"] == {"reading_age_unknown": 1}, state
+
+
+def test_picker_rejects_readings_older_than_the_age_limit() -> None:
+    def pick(age: float, **kwargs: Any) -> dict[str, Any]:
+        return failover.pick_opposite_family_reviewer(
+            "claude", {"openai": [_row("cx-1", 10.0, reading_age_s=age)]}, **kwargs
+        )
+
+    assert pick(86_400.0)["decision"] == "selected"
+    stale = pick(86_400.5)
+    assert stale["decision"] == "none_available"
+    assert stale["families"]["openai"]["unknown_reasons"] == {"snapshot_expired": 1}
+    assert pick(60.0, max_reading_age_s=60.0)["decision"] == "selected"
+    assert pick(61.0, max_reading_age_s=60.0)["decision"] == "none_available"
+    for bad_limit in (0, -1, float("nan"), True, "86400"):
+        with pytest.raises(ValueError, match="max_snapshot_age_s"):
+            pick(1.0, max_reading_age_s=bad_limit)
+
+
+def test_picker_dates_an_exhausted_row_and_never_echoes_a_free_text_reason() -> None:
+    # An "exhausted" row with an old reading is not known to be over the line.
+    stale = _row("cx-1", 100.0, state="exhausted", reading_age_s=86_400.5)
+    pick = failover.pick_opposite_family_reviewer("claude", {"openai": [stale]})
+    assert pick["reason"] == "other_family_readings_unknown"
+    assert pick["families"]["openai"]["unknown_reasons"] == {"snapshot_expired": 1}
+    assert pick["families"]["openai"]["over_watermark_count"] == 0
+
+    bad_reasons: list[Any] = ["person@mail-domain.example", "two words", ["headroom"], 7, ""]
+    for bad_reason in bad_reasons:
+        row = _row("cx-1", 10.0, state="unknown", reason=bad_reason)
+        pick = failover.pick_opposite_family_reviewer("claude", {"openai": [row]})
+        assert pick["families"]["openai"]["unknown_reasons"] == {"state_unknown": 1}
+        assert "mail-domain.example" not in json.dumps(pick)
+
+
+@pytest.mark.parametrize(
+    "state", ["unknown", None, "HEADROOM", True, "available", ["headroom"], MISSING]
+)
 def test_picker_treats_unknown_as_not_available(state: Any) -> None:
     row = _row("agy-1", 10.0, state=state)
     if state is MISSING:
@@ -832,9 +1558,11 @@ def test_picker_treats_unknown_as_not_available(state: Any) -> None:
         "agent": "antigravity",
         "is_author_family": False,
         "state": "unknown",
+        "account_count": 1,
         "eligible_count": 0,
         "over_watermark_count": 0,
         "unknown_count": 1,
+        "unknown_reasons": {"state_unknown": 1},
     }
 
 
@@ -843,7 +1571,10 @@ def test_picker_rejects_rows_without_a_usable_account_id(bad_account_id: Any) ->
     rows: list[Any] = [_row(bad_account_id, 10.0), "not-a-row"]
     pick = failover.pick_opposite_family_reviewer("claude", {"openai": rows})
     assert pick["decision"] == "none_available"
-    assert pick["families"]["openai"]["unknown_count"] == 2
+    assert pick["families"]["openai"]["unknown_reasons"] == {
+        "invalid_account_id": 1,
+        "invalid_row": 1,
+    }
     assert "someone@example.com" not in json.dumps(pick)
 
 
@@ -904,24 +1635,44 @@ def test_picker_honours_the_threshold_and_validates_its_arguments() -> None:
         failover.pick_opposite_family_reviewer("claude", not_a_mapping)
 
 
-def test_picker_output_masks_labels_and_keeps_only_known_buckets() -> None:
+def test_picker_output_has_no_label_and_keeps_only_known_buckets() -> None:
     row = _row("agy-1", 10.0, label="reviewer.person@example.com", bucket="SomethingElse")
     pick = failover.pick_opposite_family_reviewer("claude", {"gemini": [row]})
     assert pick["decision"] == "selected"
-    assert pick["label"] == "re***@example.com"
+    assert pick["account_id"] == "agy-1"
+    assert "label" not in pick
     assert pick["bucket"] is None
-    assert "reviewer.person@example.com" not in json.dumps(pick)
+    assert "example.com" not in json.dumps(pick)
+    unhashable = _row("agy-2", 10.0, bucket=["gemini-weekly"])
+    assert failover.pick_opposite_family_reviewer("claude", {"gemini": [unhashable]})["bucket"] is (
+        None
+    )
 
 
 # --- Reviewer picker: command line ------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _default_manifest_is_never_the_host_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """No test in this file may touch the host: not its manifest, not its orca command."""
+    default_path = tmp_path / "default-manifest-must-stay-absent.json"
+    monkeypatch.setattr(failover, "DEFAULT_MANIFEST_PATH", default_path)
+
+    def _no_real_orca(args: list[str]) -> Any:
+        raise AssertionError(f"a test reached the real orca command: {args!r}")
+
+    monkeypatch.setattr(failover, "_run_orca_json", _no_real_orca)
+    return default_path
+
+
 def _install_fake_orca(
-    monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any] | Exception
+    monkeypatch: pytest.MonkeyPatch, payload: Any | Exception
 ) -> list[list[str]]:
     orca_calls: list[list[str]] = []
 
-    def _fake_orca(args: list[str]) -> dict[str, Any]:
+    def _fake_orca(args: list[str]) -> Any:
         orca_calls.append(list(args))
         if isinstance(payload, Exception):
             raise payload
@@ -932,8 +1683,19 @@ def _install_fake_orca(
     return orca_calls
 
 
+def _pick_cli(tmp_path: Path, author: str, *extra: str) -> int:
+    """Run the picker from the command line with a manifest path under ``tmp_path``."""
+    manifest_path = tmp_path / "picker-must-not-write-this.json"
+    rc = failover.main(["--pick-reviewer-for", author, "--manifest", str(manifest_path), *extra])
+    assert not manifest_path.exists()
+    return rc
+
+
 def test_cli_pick_reviewer_prints_one_json_decision_and_changes_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    _default_manifest_is_never_the_host_path: Path,
 ) -> None:
     orca_calls = _install_fake_orca(monkeypatch, _three_agent_payload())
 
@@ -942,77 +1704,248 @@ def test_cli_pick_reviewer_prints_one_json_decision_and_changes_nothing(
 
     monkeypatch.setattr(failover, "_atomic_write_json", _forbid)
     monkeypatch.setattr(failover, "probe_bifrost_health", _forbid)
-    manifest_path = tmp_path / "status.json"
 
-    rc = failover.main(["--pick-reviewer-for", "claude", "--manifest", str(manifest_path)])
+    rc = _pick_cli(tmp_path, "claude")
     captured = capsys.readouterr()
     assert rc == 0
     assert captured.err == ""
     pick = json.loads(captured.out)
     assert pick["schema_version"] == "tier0.orca-reviewer-pick.v1"
     assert pick["decision"] == "selected"
+    assert pick["reason"] == "opposite_family_under_watermark"
     assert pick["author_family"] == "claude"
     assert (pick["reviewer_family"], pick["agent"], pick["account_id"]) == (
         "openai",
         "codex",
         "cx-1",
     )
+    assert pick["required_model_family"] == "openai"
     assert pick["requires_account_select"] is False
+    assert pick["reading_age_s"] == 60.0
     assert pick["evaluated_at_ms"] == NOW_MS
     assert orca_calls == [["account", "list"]]
-    assert not manifest_path.exists()
-    assert "@example.com" not in captured.out.replace("***@example.com", "")
+    # The account is named by its id only: no label and nothing derived from an email.
+    assert "label" not in pick
+    assert "@" not in captured.out
+    assert "example.com" not in captured.out
+    assert not _default_manifest_is_never_the_host_path.exists()
 
     # The alias used by the task ("codex") is the OpenAI family: it never reviews itself.
-    assert failover.main(["--pick-reviewer-for", "codex"]) == 0
+    assert _pick_cli(tmp_path, "codex") == 0
     assert json.loads(capsys.readouterr().out)["reviewer_family"] == "claude"
 
 
-def test_cli_pick_reviewer_none_available_exits_three(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_cli_pick_reviewer_none_available_exits_three_with_the_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    payload = _three_agent_payload(
+    over = _three_agent_payload(
         codex_weekly=95,
         codex_alt_weekly=95,
         agy_rows={"agy-a": _reading(gemini=95, third_party=5), "agy-b": None},
     )
-    orca_calls = _install_fake_orca(monkeypatch, payload)
-    rc = failover.main(["--pick-reviewer-for", "claude"])
-    captured = capsys.readouterr()
-    assert rc == failover.REVIEWER_PICK_NONE_AVAILABLE_EXIT_CODE == 3
-    pick = json.loads(captured.out)
+    orca_calls = _install_fake_orca(monkeypatch, over)
+    assert _pick_cli(tmp_path, "claude") == failover.REVIEWER_PICK_NONE_AVAILABLE_EXIT_CODE == 3
+    pick = json.loads(capsys.readouterr().out)
     assert pick["decision"] == "none_available"
+    assert pick["reason"] == "no_other_family_under_watermark"
     assert pick["account_id"] is None
     assert pick["families"]["gemini"]["eligible_count"] == 0
     assert orca_calls == [["account", "list"]]
 
+    # Accounts exist in the other families, but none has a reading that can be trusted.
+    unknown = _three_agent_payload(
+        codex_rl=_native_rl(5, updated_at=MISSING),
+        codex_alt_rl=_native_rl(None, session=5),
+        agy_rows={"agy-a": None, "agy-b": _reading(gemini=5, status="error")},
+    )
+    _install_fake_orca(monkeypatch, unknown)
+    assert _pick_cli(tmp_path, "claude") == 3
+    pick = json.loads(capsys.readouterr().out)
+    assert pick["decision"] == "none_available"
+    assert pick["reason"] == "other_family_readings_unknown"
+    assert pick["families"]["openai"]["unknown_reasons"] == {
+        "reading_age_unknown": 1,
+        "weekly_not_reported": 1,
+    }
+    assert pick["families"]["gemini"]["unknown_reasons"] == {
+        "rate_limits_null": 1,
+        "status_error": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    ("payload", "code"),
+    [case[1:] for case in _incomplete_account_lists()],
+    ids=[case[0] for case in _incomplete_account_lists()],
+)
+def test_cli_pick_reviewer_incomplete_account_list_exits_one(
+    payload: Any,
+    code: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _install_fake_orca(monkeypatch, payload)
+    assert _pick_cli(tmp_path, "claude") == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == f"ORCA_ACCOUNT_FAILOVER_ERR: {code}"
+
+
+def test_cli_pick_reviewer_with_no_account_in_another_family_exits_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    payload = _three_agent_payload(agy_rows={})
+    payload["result"]["antigravity"]["activeAccountId"] = None
+    payload["result"]["codex"] = {"activeAccountId": None, "accounts": []}
+    del payload["result"]["rateLimits"]["codex"]
+    payload["result"]["rateLimits"]["inactiveCodexAccounts"] = []
+    _install_fake_orca(monkeypatch, payload)
+    # Claude wrote it and this host has no Codex and no Antigravity account: nothing to decide.
+    assert _pick_cli(tmp_path, "claude") == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == (
+        "ORCA_ACCOUNT_FAILOVER_ERR: reviewer_pick_no_other_family_accounts"
+    )
+    # The same host can still answer for a pull request Codex wrote.
+    assert _pick_cli(tmp_path, "codex") == 0
+    assert json.loads(capsys.readouterr().out)["reviewer_family"] == "claude"
+
+
+@pytest.mark.parametrize(
+    ("claude_weekly", "codex_weekly", "expected"),
+    [
+        (82, 82, (3, None, "no_other_family_under_watermark")),
+        (81.99, 82, (0, "claude", "opposite_family_under_watermark")),
+        (82, 81.99, (0, "openai", "opposite_family_under_watermark")),
+    ],
+    ids=["both-at-82", "claude-just-under", "codex-just-under"],
+)
+def test_cli_pick_reviewer_watermark_boundary_for_claude_and_codex_rows(
+    claude_weekly: float,
+    codex_weekly: float,
+    expected: tuple[int, str | None, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    payload = _three_agent_payload(
+        claude_weekly=claude_weekly, codex_weekly=codex_weekly, codex_alt_weekly=82
+    )
+    _install_fake_orca(monkeypatch, payload)
+    exit_code, reviewer_family, reason = expected
+    assert _pick_cli(tmp_path, "gemini") == exit_code
+    pick = json.loads(capsys.readouterr().out)
+    assert (pick["reviewer_family"], pick["reason"]) == (reviewer_family, reason)
+    assert pick["threshold_pct"] == 82.0
+
+
+def test_cli_pick_reviewer_honours_the_threshold_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    payload = _three_agent_payload(claude_weekly=85, codex_weekly=95, codex_alt_weekly=95)
+    orca_calls = _install_fake_orca(monkeypatch, payload)
+    assert _pick_cli(tmp_path, "gemini") == 3
+    assert json.loads(capsys.readouterr().out)["threshold_pct"] == 82.0
+    assert _pick_cli(tmp_path, "gemini", "--threshold-pct", "90") == 0
+    raised = json.loads(capsys.readouterr().out)
+    assert (raised["reviewer_family"], raised["threshold_pct"]) == ("claude", 90.0)
+    assert raised["used_pct"] == 85.0
+
+    # An out-of-range threshold is an error (exit 1), not an argparse refusal (exit 2).
+    del orca_calls[:]
+    for bad_threshold in ("0", "200", "nan"):
+        assert _pick_cli(tmp_path, "gemini", "--threshold-pct", bad_threshold) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.strip() == "ORCA_ACCOUNT_FAILOVER_ERR: invalid_arguments"
+    assert orca_calls == []
+
 
 def test_cli_pick_reviewer_evaluates_claude_with_the_fable_bucket(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     payload = _three_agent_payload(codex_weekly=95, codex_alt_weekly=95)
     _install_fake_orca(monkeypatch, payload)
-    assert failover.main(["--pick-reviewer-for", "gemini"]) == 0
+    assert _pick_cli(tmp_path, "gemini") == 0
     assert json.loads(capsys.readouterr().out)["reviewer_family"] == "claude"
 
     # A Fable row with no percentage is malformed usage: the Claude account becomes unknown.
     payload["result"]["rateLimits"]["claude"]["fableWeekly"] = {"resetsAt": RESET_AHEAD_MS}
-    assert failover.main(["--pick-reviewer-for", "gemini"]) == 3
+    assert _pick_cli(tmp_path, "gemini") == 3
     pick = json.loads(capsys.readouterr().out)
     assert pick["decision"] == "none_available"
-    assert pick["families"]["claude"]["unknown_count"] == 1
+    assert pick["families"]["claude"]["unknown_reasons"] == {"invalid_usage_percent": 1}
 
 
-def test_cli_pick_reviewer_refuses_apply_and_unknown_families(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_cli_pick_reviewer_refuses_apply_and_unknown_families_with_exit_two(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     orca_calls = _install_fake_orca(monkeypatch, _three_agent_payload())
-    for argv in (["--pick-reviewer-for", "claude", "--apply"], ["--pick-reviewer-for", "mistral"]):
+    for author, extra, needle in (
+        ("claude", ("--apply",), "selection only"),
+        ("mistral", (), "Unknown model family"),
+        ("antigravity", (), "not a model family"),
+        ("agy", (), "not a model family"),
+    ):
         with pytest.raises(SystemExit) as excinfo:
-            failover.main(argv)
+            _pick_cli(tmp_path, author, *extra)
         assert excinfo.value.code == 2
-        assert capsys.readouterr().out == ""
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert needle in captured.err
+    # The refusal of an agent name asks for the model family that wrote the pull request.
+    with pytest.raises(SystemExit):
+        _pick_cli(tmp_path, "antigravity")
+    assert "claude, openai or gemini" in capsys.readouterr().err
     assert orca_calls == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        (FileNotFoundError("orca-ide unavailable"), "orca_cli_not_found"),
+        (RuntimeError("orca_cli_timeout"), "orca_cli_timeout"),
+        (RuntimeError("orca_cli_failed exit_code=1"), "orca_cli_failed exit_code=1"),
+        (
+            RuntimeError("orca_cli_not_ok exit_code=0 error=unauthorized"),
+            "orca_cli_not_ok exit_code=0 error=unauthorized",
+        ),
+        (RuntimeError("orca_cli_invalid_json exit_code=0"), "orca_cli_invalid_json exit_code=0"),
+        (RuntimeError("orca_cli_failed: person@mail-domain.example"), "runtime_error"),
+        (RuntimeError("anything else"), "runtime_error"),
+        (ValueError("bad value from person@mail-domain.example"), "invalid_arguments"),
+        (KeyError("result"), "internal_error"),
+        (OSError("disk"), "internal_error"),
+    ],
+    ids=[
+        "not-found",
+        "timeout",
+        "failed",
+        "not-ok",
+        "invalid-json",
+        "unsafe-runtime-text",
+        "other-runtime",
+        "value-error",
+        "key-error",
+        "os-error",
+    ],
+)
+def test_cli_pick_reviewer_error_paths_exit_one_with_a_safe_code(
+    failure: Exception,
+    code: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    orca_calls = _install_fake_orca(monkeypatch, failure)
+    assert _pick_cli(tmp_path, "claude") == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == f"ORCA_ACCOUNT_FAILOVER_ERR: {code}"
+    assert "mail-domain.example" not in captured.err
+    assert orca_calls == [["account", "list"]]
 
 
 def test_cli_pick_reviewer_never_falls_back_to_a_cached_manifest(
@@ -1032,46 +1965,463 @@ def test_cli_pick_reviewer_never_falls_back_to_a_cached_manifest(
     assert captured.err.strip() == "ORCA_ACCOUNT_FAILOVER_ERR: orca_cli_not_found"
 
 
-def test_cli_status_output_reports_buckets_and_survives_cached_replay(
+# --- Status report: lines, identity and cached replay -----------------------------------------
+
+
+def _report_lines(human: str) -> list[str]:
+    return [line for line in human.splitlines() if line.startswith(("  [bucket]", "  [reading]"))]
+
+
+def test_cli_status_output_reports_buckets_and_readings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     manifest_path = tmp_path / "status.json"
-    rows = {"agy-a": _reading(gemini=95, third_party=10), "agy-b": None}
+    unrecognized = _reading(gemini=5, third_party=5)
+    unrecognized["buckets"].append(_bucket("gemini-daily", 100))
+    rows = {"agy-a": _reading(gemini=95, third_party=10), "agy-b": None, "agy-c": unrecognized}
     orca_calls = _install_fake_orca(monkeypatch, _three_agent_payload(agy_rows=rows))
     argv = ["--agent", "antigravity", "--no-gateway", "--manifest", str(manifest_path)]
 
     assert failover.main(argv) == 0
-    human = capsys.readouterr().out
-    assert (
+    assert _report_lines(capsys.readouterr().out) == [
         "  [bucket] antigravity gemini-weekly: active=exhausted used=95.0% "
-        "reading_age_s=60.0 headroom=0 exhausted=1 unknown=1"
-    ) in human
-    assert (
+        "reading_age_s=60.0 headroom=0 exhausted=1 unknown=2",
         "  [bucket] antigravity 3p-weekly: active=headroom used=10.0% "
-        "reading_age_s=60.0 headroom=1 exhausted=0 unknown=1"
-    ) in human
-    # Every account gets a line with the age of its reading and why a bucket is unknown.
-    assert (
-        "  [reading] antigravity agy-a(ag***@example.com) active=True reading_age_s=60.0 "
-        "gemini-weekly=exhausted(95.0%) 3p-weekly=headroom(10.0%)"
-    ) in human
-    assert (
-        "  [reading] antigravity agy-b(ag***@example.com) active=False reading_age_s=None "
-        "gemini-weekly=unknown(None% rate_limits_null) "
-        "3p-weekly=unknown(None% rate_limits_null)"
-    ) in human
+        "reading_age_s=60.0 headroom=1 exhausted=0 unknown=2",
+        # Every account gets a line with the age of its reading and why a bucket is unknown.
+        "  [reading] antigravity agy-a active=True reading_age_s=60.0 unrecognized_buckets=0 "
+        "gemini-weekly=exhausted(95.0%) 3p-weekly=headroom(10.0%)",
+        "  [reading] antigravity agy-b active=False reading_age_s=None unrecognized_buckets=0 "
+        "gemini-weekly=unknown(None% rate_limits_null) 3p-weekly=unknown(None% rate_limits_null)",
+        "  [reading] antigravity agy-c active=False reading_age_s=60.0 unrecognized_buckets=1 "
+        "gemini-weekly=unknown(5.0% unrecognized_bucket) "
+        "3p-weekly=unknown(5.0% unrecognized_bucket)",
+    ]
     assert orca_calls == [["account", "list"]]
 
     written = json.loads(manifest_path.read_text(encoding="utf-8"))
     agy = written["agents"]["antigravity"]
-    assert agy["bucket_report"][THIRD_PARTY]["headroom_account_ids"] == ["agy-a"]
-    assert agy["unknown_accounts"][0]["account_id"] == "agy-b"
-    assert "@example.com" not in json.dumps(written).replace("***@example.com", "")
+    assert agy["bucket_report"][THIRD_PARTY]["headroom_account_id_prefixes"] == ["agy-a"]
+    assert [u["account_id_prefix"] for u in agy["unknown_accounts"]] == ["agy-b", "agy-c"]
 
-    # With the CLI gone, the read-only replay of that manifest still shows the bucket report.
+
+def test_new_report_output_names_no_email_domain_and_no_full_account_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full_ids = ["0a1b2c3d-1111-4222-8333-444455556666", "9f8e7d6c-aaaa-4bbb-8ccc-ddddeeeeffff"]
+    domain = "mail-domain.example"
+    payload = _three_agent_payload(
+        agy_rows={full_ids[0]: _reading(gemini=95, third_party=10), full_ids[1]: None},
+        agy_active=full_ids[0],
+    )
+    for index, account in enumerate(payload["result"]["antigravity"]["accounts"]):
+        account["email"] = f"person.number{index}@{domain}"
+    _install_fake_orca(monkeypatch, payload)
+    argv = [
+        "--agent",
+        "antigravity",
+        "--no-gateway",
+        "--manifest",
+        str(tmp_path / "status.json"),
+    ]
+
+    def _assert_anonymous(text: str) -> None:
+        assert domain not in text
+        assert "@" not in text
+        assert "person" not in text
+        for full_id in full_ids:
+            assert full_id not in text
+            assert full_id[:9] not in text
+
+    assert failover.main(argv) == 0
+    lines = _report_lines(capsys.readouterr().out)
+    assert len(lines) == 4
+    for line in lines:
+        _assert_anonymous(line)
+    # A reading line names its account by the first eight characters of the id, and only those.
+    assert lines[2].startswith("  [reading] antigravity 0a1b2c3d active=True ")
+    assert lines[3].startswith("  [reading] antigravity 9f8e7d6c active=False ")
+
+    assert failover.main([*argv, "--json"]) == 0
+    agy = json.loads(capsys.readouterr().out)["agents"]["antigravity"]
+    for new_block in (agy["bucket_report"], agy["unknown_accounts"]):
+        _assert_anonymous(json.dumps(new_block))
+        assert "label" not in json.dumps(new_block)
+    assert agy["bucket_report"][GEMINI]["exhausted_account_id_prefixes"] == ["0a1b2c3d"]
+    assert agy["unknown_accounts"][0]["account_id_prefix"] == "9f8e7d6c"
+    for cand in agy["candidates"]:
+        _assert_anonymous(json.dumps({key: cand[key] for key in _BUCKET_CANDIDATE_KEYS}))
+
+
+def test_picker_json_keeps_the_full_account_id_and_nothing_from_the_email(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The one place a full id belongs: a later `orca account select` needs it.
+    full_ids = ["0a1b2c3d-1111-4222-8333-444455556666", "9f8e7d6c-aaaa-4bbb-8ccc-ddddeeeeffff"]
+    payload = _three_agent_payload(
+        codex_weekly=95,
+        codex_alt_weekly=95,
+        agy_rows={full_ids[0]: _reading(gemini=95, third_party=5), full_ids[1]: _reading(gemini=5)},
+        agy_active=full_ids[0],
+    )
+    for account in payload["result"]["antigravity"]["accounts"]:
+        account["email"] = f"person.{account['id'][:4]}@mail-domain.example"
+    _install_fake_orca(monkeypatch, payload)
+    assert _pick_cli(tmp_path, "claude") == 0
+    out = capsys.readouterr().out
+    pick = json.loads(out)
+    assert (pick["agent"], pick["account_id"]) == ("antigravity", full_ids[1])
+    assert pick["requires_account_select"] is True
+    assert full_ids[0] not in out
+    assert "mail-domain.example" not in out
+    assert "person" not in out
+    assert "@" not in out
+
+
+def test_account_id_prefix_is_blank_for_anything_that_is_not_a_plain_id() -> None:
+    assert failover._account_id_prefix("0a1b2c3d-1111-4222-8333-444455556666") == "0a1b2c3d"
+    assert failover._account_id_prefix("  agy-a ") == "agy-a"
+    not_ids: list[Any] = [
+        "person@mail-domain.example",
+        # The local part alone is eight characters or more: no part of an address is a prefix.
+        "longlocalpart@mail-domain.example",
+        "longlocalpart@host",
+        "a@b",
+        # Shaped like a credential: not even its first characters are printed.
+        "sk-abcdefghijklmnop",
+        "account-token-0001",
+        None,
+        7,
+        ["x"],
+        "",
+        "naïve id",
+        "a b",
+    ]
+    for not_an_id in not_ids:
+        assert failover._account_id_prefix(not_an_id) == ""
+
+
+def test_bounded_pct_is_none_for_anything_but_a_percentage() -> None:
+    assert failover._bounded_pct(0) == 0.0
+    assert failover._bounded_pct(100) == 100.0
+    assert failover._bounded_pct(81.99) == 81.99
+    not_pcts: list[Any] = [
+        -0.01,
+        100.01,
+        101,
+        -1,
+        10**400,  # too large for a float: must not raise
+        -(10**400),
+        float("nan"),
+        float("inf"),
+        True,
+        "50",
+        None,
+        [50],
+    ]
+    for not_a_pct in not_pcts:
+        assert failover._bounded_pct(not_a_pct) is None
+
+
+def test_bucket_roll_up_allowlists_whatever_it_is_given() -> None:
+    full_id = "0a1b2c3d-1111-4222-8333-444455556666"
+    dirty = [
+        {
+            "account_id": full_id,
+            "label": "person@mail-domain.example",
+            "is_active": True,
+            "reading_age_s": "5",
+            "quota_buckets": {
+                GEMINI: {
+                    "state": "HEADROOM",
+                    "reason": "free text reason 9917",
+                    "used_pct": "95",
+                    "reading_age_s": "5",
+                },
+                THIRD_PARTY: {"state": ["headroom"], "reason": None, "used_pct": 10**400},
+            },
+        },
+        {"account_id": "person@mail-domain.example", "is_active": "yes"},
+        {"account_id": 7, "quota_buckets": "not-a-mapping"},
+    ]
+    summary = failover._summarize_antigravity_buckets(dirty)
+    for bucket_id in (GEMINI, THIRD_PARTY):
+        assert summary["bucket_report"][bucket_id] == {
+            "bucket": bucket_id,
+            "active_state": "unknown",
+            "active_reason": None,
+            "active_used_pct": None,
+            "active_reading_age_s": None,
+            "headroom_account_id_prefixes": [],
+            "headroom_count": 0,
+            "exhausted_account_id_prefixes": [],
+            "exhausted_count": 0,
+            "unknown_account_id_prefixes": ["0a1b2c3d", "", ""],
+            "unknown_count": 3,
+        }
+    assert summary["unknown_accounts_count"] == 3
+    assert summary["unknown_accounts"][0] == {
+        "account_id_prefix": "0a1b2c3d",
+        "is_active": True,
+        "reading_age_s": None,
+        "reasons": [f"{GEMINI}:unknown", f"{THIRD_PARTY}:unknown"],
+    }
+    assert [u["account_id_prefix"] for u in summary["unknown_accounts"][1:]] == ["", ""]
+    rendered = json.dumps(summary)
+    for canary in (full_id, "mail-domain.example", "9917", "HEADROOM"):
+        assert canary not in rendered
+
+
+def test_cached_replay_reports_every_bucket_as_unknown_and_marks_it_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest_path = tmp_path / "status.json"
+    rows = {
+        "agy-a": _reading(gemini=95, third_party=10),
+        "agy-b": _reading(gemini=5, third_party=5),
+    }
+    _install_fake_orca(monkeypatch, _three_agent_payload(agy_rows=rows))
+    argv = ["--agent", "antigravity", "--no-gateway", "--manifest", str(manifest_path)]
+
+    assert failover.main([*argv, "--json"]) == 0
+    live = json.loads(capsys.readouterr().out)["agents"]["antigravity"]
+    assert live["bucket_report"][THIRD_PARTY]["headroom_count"] == 2
+    assert _candidate(live, "agy-b")["headroom_buckets"] == [GEMINI, THIRD_PARTY]
+    assert _candidate(live, "agy-b")["reading_age_s"] == 60.0
+    on_disk = manifest_path.read_text(encoding="utf-8")
+
+    # The orca command is gone: the manifest is replayed read-only, whatever its age.
     _install_fake_orca(monkeypatch, FileNotFoundError("orca-ide unavailable"))
     assert failover.main([*argv, "--json"]) == 0
     replayed = json.loads(capsys.readouterr().out)
     assert replayed["source"] == "cached_manifest_readonly"
-    assert replayed["agents"]["antigravity"]["bucket_report"] == agy["bucket_report"]
-    assert replayed["agents"]["antigravity"]["unknown_accounts"] == agy["unknown_accounts"]
+    agy = replayed["agents"]["antigravity"]
+    for cand in agy["candidates"]:
+        assert cand["headroom_buckets"] == []
+        assert (cand["usage_state"], cand["usage_unknown_reason"]) == (
+            "unknown",
+            "cached_manifest_readonly",
+        )
+        assert cand["reading_age_s"] is None
+        for doc in cand["quota_buckets"].values():
+            assert (doc["state"], doc["reason"]) == ("unknown", "cached_manifest_readonly")
+            assert doc["reading_age_s"] is None
+            assert doc["reset_window_expired"] is None
+            assert doc["limiting_bucket"] is None
+            # The reading keeps its absolute timestamp, so its real age can be worked out.
+            assert doc["reading_updated_at_ms"] == FRESH_MS
+    stored = _candidate(agy, "agy-a")["quota_buckets"]
+    assert (stored[GEMINI]["cached_state"], stored[GEMINI]["used_pct"]) == ("exhausted", 95.0)
+    assert (stored[THIRD_PARTY]["cached_state"], stored[THIRD_PARTY]["used_pct"]) == (
+        "headroom",
+        10.0,
+    )
+    for bucket_id in (GEMINI, THIRD_PARTY):
+        report = agy["bucket_report"][bucket_id]
+        assert (report["active_state"], report["active_reason"]) == (
+            "unknown",
+            "cached_manifest_readonly",
+        )
+        assert report["active_reading_age_s"] is None
+        assert (report["headroom_count"], report["exhausted_count"], report["unknown_count"]) == (
+            0,
+            0,
+            2,
+        )
+        assert report["headroom_account_id_prefixes"] == []
+    assert agy["unknown_accounts_count"] == 2
+    for unknown in agy["unknown_accounts"]:
+        assert unknown["reading_age_s"] is None
+        assert unknown["reasons"] == [
+            f"{GEMINI}:cached_manifest_readonly",
+            f"{THIRD_PARTY}:cached_manifest_readonly",
+        ]
+
+    assert failover.main(argv) == 0
+    human = capsys.readouterr().out
+    assert _report_lines(human) == [
+        "  [bucket] antigravity gemini-weekly: active=unknown used=95.0% reading_age_s=None "
+        "headroom=0 exhausted=0 unknown=2 source=cached_manifest_readonly",
+        "  [bucket] antigravity 3p-weekly: active=unknown used=10.0% reading_age_s=None "
+        "headroom=0 exhausted=0 unknown=2 source=cached_manifest_readonly",
+        "  [reading] antigravity agy-a active=True reading_age_s=None unrecognized_buckets=0 "
+        "gemini-weekly=unknown(95.0% cached_manifest_readonly cached_state=exhausted) "
+        "3p-weekly=unknown(10.0% cached_manifest_readonly cached_state=headroom) "
+        "source=cached_manifest_readonly",
+        "  [reading] antigravity agy-b active=False reading_age_s=None unrecognized_buckets=0 "
+        "gemini-weekly=unknown(5.0% cached_manifest_readonly cached_state=headroom) "
+        "3p-weekly=unknown(5.0% cached_manifest_readonly cached_state=headroom) "
+        "source=cached_manifest_readonly",
+    ]
+    assert "reading_age_s=60.0" not in human
+    # Replay is read-only: the manifest on disk is never rewritten.
+    assert manifest_path.read_text(encoding="utf-8") == on_disk
+
+
+def test_cached_replay_allowlists_states_and_guards_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full_id = "0a1b2c3d-1111-4222-8333-444455556666"
+    state_canary = "HEADROOM-STATE-CANARY"
+    reason_canary = "reason canary with spaces 4471"
+    poisoned_bucket = {
+        "state": ["headroom"],
+        "reason": reason_canary,
+        "used_pct": "95",
+        "session_used_pct": 250,
+        "limiting_bucket": reason_canary,
+        "reading_age_s": 1.0,
+        "reading_updated_at_ms": "not-a-timestamp",
+        "resets_at_ms": {"when": "soon"},
+    }
+    manifest = {
+        "schema_version": "tier0.orca-account-failover.v1",
+        "generated_at_utc": "2026-04-01T00:00:00+00:00",
+        "threshold_pct": 82.0,
+        "strategy": "pre-reset-drain",
+        "agents": {
+            "antigravity": {
+                "agent": "antigravity",
+                "active_account_id": full_id,
+                "bucket_report": {
+                    GEMINI: {
+                        "active_state": state_canary,
+                        "active_used_pct": "12",
+                        "active_reading_age_s": 3.0,
+                        "headroom_count": 9,
+                        "headroom_account_ids": [full_id],
+                    },
+                    "injected-bucket": {"active_state": "headroom", "headroom_count": 1},
+                },
+                "unknown_accounts": [{"account_id": full_id, "label": "person@mail.example"}],
+                "candidates": [
+                    {
+                        "account_id": full_id,
+                        "is_active": True,
+                        "reading_age_s": 5.0,
+                        "headroom_buckets": [GEMINI, THIRD_PARTY],
+                        "unrecognized_bucket_count": "7",
+                        "quota_buckets": {
+                            GEMINI: poisoned_bucket,
+                            THIRD_PARTY: {"state": state_canary, "used_pct": 40},
+                            "injected-bucket": {"state": "headroom", "used_pct": 1},
+                        },
+                    },
+                    "not-a-candidate",
+                    {"account_id": "second-account-id-0002", "is_active": "yes"},
+                ],
+            }
+        },
+    }
+    manifest_path = tmp_path / "poisoned.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    _install_fake_orca(monkeypatch, FileNotFoundError("orca-ide unavailable"))
+    argv = ["--agent", "antigravity", "--no-gateway", "--manifest", str(manifest_path)]
+
+    assert failover.main([*argv, "--json"]) == 0
+    agy = json.loads(capsys.readouterr().out)["agents"]["antigravity"]
+    assert len(agy["candidates"]) == 2
+    first = agy["candidates"][0]
+    assert first["headroom_buckets"] == []
+    assert first["unrecognized_bucket_count"] == 0
+    assert set(first["quota_buckets"]) == {GEMINI, THIRD_PARTY}
+    gemini_doc = first["quota_buckets"][GEMINI]
+    assert (gemini_doc["state"], gemini_doc["cached_state"]) == ("unknown", "unknown")
+    assert (gemini_doc["used_pct"], gemini_doc["session_used_pct"]) == (None, None)
+    assert (gemini_doc["reading_updated_at_ms"], gemini_doc["resets_at_ms"]) == (None, None)
+    assert first["quota_buckets"][THIRD_PARTY]["cached_state"] == "unknown"
+    assert first["quota_buckets"][THIRD_PARTY]["used_pct"] == 40.0
+    # A candidate with no bucket keys of its own is rebuilt as unknown too, never left out.
+    assert agy["candidates"][1]["quota_buckets"][GEMINI]["state"] == "unknown"
+    assert set(agy["bucket_report"]) == {GEMINI, THIRD_PARTY}
+    assert agy["bucket_report"][GEMINI]["headroom_count"] == 0
+    assert agy["bucket_report"][GEMINI]["unknown_account_id_prefixes"] == ["0a1b2c3d", "second-a"]
+    assert [u["account_id_prefix"] for u in agy["unknown_accounts"]] == ["0a1b2c3d", "second-a"]
+    new_blocks = json.dumps([agy["bucket_report"], agy["unknown_accounts"]])
+    for canary in (full_id, state_canary, reason_canary, "mail.example", "injected-bucket"):
+        assert canary not in new_blocks
+
+    assert failover.main(argv) == 0
+    lines = _report_lines(capsys.readouterr().out)
+    assert lines == [
+        "  [bucket] antigravity gemini-weekly: active=unknown used=None% reading_age_s=None "
+        "headroom=0 exhausted=0 unknown=2 source=cached_manifest_readonly",
+        "  [bucket] antigravity 3p-weekly: active=unknown used=40.0% reading_age_s=None "
+        "headroom=0 exhausted=0 unknown=2 source=cached_manifest_readonly",
+        "  [reading] antigravity 0a1b2c3d active=True reading_age_s=None unrecognized_buckets=0 "
+        "gemini-weekly=unknown(None% cached_manifest_readonly cached_state=unknown) "
+        "3p-weekly=unknown(40.0% cached_manifest_readonly cached_state=unknown) "
+        "source=cached_manifest_readonly",
+        "  [reading] antigravity second-a active=False reading_age_s=None unrecognized_buckets=0 "
+        "gemini-weekly=unknown(None% cached_manifest_readonly cached_state=unknown) "
+        "3p-weekly=unknown(None% cached_manifest_readonly cached_state=unknown) "
+        "source=cached_manifest_readonly",
+    ]
+
+
+@pytest.mark.parametrize(
+    "bucket_key",
+    ["quota_buckets", "headroom_buckets", "usage_state", "usage_unknown_reason", "reading_age_s"],
+)
+def test_cached_replay_downgrades_a_candidate_that_carries_any_bucket_key(bucket_key: str) -> None:
+    stored: dict[str, Any] = {
+        "quota_buckets": {GEMINI: {"state": "headroom", "used_pct": 5, "reading_age_s": 1.0}},
+        "headroom_buckets": [GEMINI, THIRD_PARTY],
+        "usage_state": "known",
+        "usage_unknown_reason": "see person@mail-domain.example",
+        "reading_age_s": 1.0,
+    }
+    cached = {
+        "agent": "antigravity",
+        "candidates": [{"account_id": "agy-a", "is_active": True, bucket_key: stored[bucket_key]}],
+    }
+    cleaned = failover._sanitize_cached_agent_decision(cached)
+    cand = cleaned["candidates"][0]
+    assert cand["headroom_buckets"] == []
+    assert (cand["usage_state"], cand["usage_unknown_reason"]) == (
+        "unknown",
+        "cached_manifest_readonly",
+    )
+    assert cand["reading_age_s"] is None
+    assert cand["quota_buckets"][GEMINI]["state"] == "unknown"
+    assert cand["quota_buckets"][GEMINI]["cached_state"] == (
+        "headroom" if bucket_key == "quota_buckets" else "unknown"
+    )
+    assert cleaned["bucket_report"][GEMINI]["headroom_count"] == 0
+    assert cleaned["unknown_accounts_count"] == 1
+    assert "mail-domain.example" not in json.dumps(cleaned)
+
+
+@pytest.mark.parametrize(
+    "decision_key", ["bucket_report", "unknown_accounts", "unknown_accounts_count"]
+)
+def test_cached_replay_rebuilds_a_roll_up_stored_without_candidates(decision_key: str) -> None:
+    full_id = "0a1b2c3d-1111-4222-8333-444455556666"
+    stored: dict[str, Any] = {
+        "bucket_report": {
+            GEMINI: {
+                "active_state": "headroom",
+                "headroom_count": 9,
+                "headroom_account_ids": [full_id],
+            }
+        },
+        "unknown_accounts": [{"account_id": full_id, "label": "person@mail-domain.example"}],
+        "unknown_accounts_count": 9,
+    }
+    cleaned = failover._sanitize_cached_agent_decision(
+        {"agent": "antigravity", decision_key: stored[decision_key]}
+    )
+    assert set(cleaned["bucket_report"]) == {GEMINI, THIRD_PARTY}
+    assert cleaned["bucket_report"][GEMINI]["headroom_count"] == 0
+    assert cleaned["bucket_report"][GEMINI]["active_state"] is None
+    assert (cleaned["unknown_accounts"], cleaned["unknown_accounts_count"]) == ([], 0)
+    rendered = json.dumps(cleaned)
+    assert full_id not in rendered
+    assert "mail-domain.example" not in rendered
+
+
+def test_cached_replay_adds_no_bucket_keys_to_a_decision_that_had_none() -> None:
+    legacy = {"agent": "codex", "candidates": [{"account_id": "cx-1", "status": "ok"}]}
+    cleaned = failover._sanitize_cached_agent_decision(legacy)
+    assert not (_BUCKET_DECISION_KEYS & cleaned.keys())
+    assert not (_BUCKET_CANDIDATE_KEYS & cleaned["candidates"][0].keys())
