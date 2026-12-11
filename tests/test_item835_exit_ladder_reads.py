@@ -813,8 +813,9 @@ def test_a_close_is_rebuilt_by_the_coverage_pass_with_counted_reads_or_not_at_al
 
     def exit_fills(ctx: SimpleNamespace) -> None:
         (rung,) = _exit_orders(sim, "AMD")
-        # A flat lane is left with room for the coverage pass's pair and no more.
-        _starve_to(ctx.farm.lanes[flat_lane], 2)
+        # A flat lane is left with two read slots in all: the coverage pass's pair and no more.
+        # (The rebuild the pass asks for has the pass's own rank: any read slot, no floor.)
+        _spend_read_room(ctx.farm.lanes[flat_lane], leave=2)
         sim.fill(rung.id)
         assert tiers._position_qty(sim, "AMD") == 0
         _marker(sims, marks, "flat")(ctx)
@@ -1031,6 +1032,42 @@ def test_a_position_without_a_guard_is_adopted_within_one_pass_while_another_is_
     # in exit is still in exit.
     assert seen == {"adopted": True, "stop": 5}
     assert run.ctx.guards["AMD"].triggered is True and not run.ctx.guards["NVDA"].triggered
+
+
+def test_a_position_without_a_guard_is_adopted_with_its_lane_at_the_floor(tmp_path: Path) -> None:
+    """The rebuild the coverage pass asks for has the pass's rank, not the last one.
+
+    A long exit holds its lane at the floor, where a reader of the last rank finds no room. The
+    position found without a guard is adopted all the same, on a read slot below the floor, and
+    gets its stop.
+    """
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    sim.open_position("AMD", 10, "50.00")
+    seen: dict[str, Any] = {}
+
+    def breach(ctx: SimpleNamespace) -> None:
+        (resting,) = tiers._resting_stops(sim, "AMD")
+        price = Decimal(str(resting.stop_price)) - Decimal("0.50")
+        sim.set_price("AMD", str(price))
+        ctx.sip.deliver("AMD", str(price), datetime.now(UTC))
+
+    def appears(ctx: SimpleNamespace) -> None:
+        assert ctx.guards["AMD"].triggered is True and "NVDA" not in ctx.guards
+        lane = ctx.farm.lanes[_ACCOUNT]
+        _starve_to(lane, 0)
+        seen["left"] = execution.unused_entry_modify_rpm_headroom(lane)
+        sim.open_position("NVDA", 5, "100.00")
+
+    def next_tick(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[_ACCOUNT]
+        seen["adopted"] = "NVDA" in ctx.guards
+        seen["stop"] = tiers._stop_cover_qty(sim, "NVDA")
+        seen["deferred"] = lane.counters.get("rebuild_deferred_total", 0)
+        seen["below_floor"] = execution.unused_entry_modify_rpm_headroom(lane) < seen.pop("left")
+
+    _supervise(tmp_path, sims, {3: breach, 5: appears, 6: next_tick}, ticks=7, scan=False)
+    assert seen == {"adopted": True, "stop": 5, "deferred": 0, "below_floor": True}
 
 
 def test_the_accounts_are_refreshed_no_less_often_during_an_exit_than_outside_one(

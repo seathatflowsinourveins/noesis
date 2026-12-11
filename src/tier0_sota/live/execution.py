@@ -18226,12 +18226,19 @@ def run_execution(
             read_deferral_logged[key] = now_mono
             LOG.warning("%s on %s: %s (%s=%d)", counter, lane.account, why, counter, total)
 
-    def take_rebuild_read_slots(per_lane: int, what: str, *, may_defer: bool = True) -> bool:
+    def take_rebuild_read_slots(
+        per_lane: int, what: str, *, may_defer: bool = True, floored: bool = True
+    ) -> bool:
         """Take a rebuild's read slots on every lane, or none of them (Item 835).
 
         A rebuild ranks below the coverage pass and the exit ladder: it runs only while every
         lane keeps the re-peg's headroom floor after its reads. One lane short defers the whole
         rebuild, which then reads nothing and applies nothing; the caller tries again later.
+
+        The rebuild the coverage pass asks for is the coverage check acting on what it has just
+        read (a guard flat, a lifecycle ended, a position without a guard, a side flipped), so
+        it has the coverage check's rank (``floored=False``): like the pass's own pair it takes
+        any read slot that is left, with no floor, and never one of the exit reserve.
 
         A rebuild after a ledger change is never held back (``may_defer=False``): a fill was
         recorded and the guards must follow it. Short of room it runs all the same, takes the
@@ -18242,7 +18249,7 @@ def run_execution(
         short = False
         for lane in lanes:
             left = unused_entry_modify_rpm_headroom(lane, now_s=now_s)
-            floor = effective_passive_entry_repeg_min_headroom_rpm(lane)
+            floor = effective_passive_entry_repeg_min_headroom_rpm(lane) if floored else 0
             if left - per_lane >= floor:
                 continue
             short = True
@@ -18598,7 +18605,9 @@ def run_execution(
             for key in rebuild_keys(actions)
             if forced or key in closing_keys or now_mono >= rebuild_hold_until.get(key, 0.0)
         }
-        if due and take_rebuild_read_slots(REBUILD_READS_SECOND_POSITION_LIST, "coverage pass"):
+        if due and take_rebuild_read_slots(
+            REBUILD_READS_SECOND_POSITION_LIST, "coverage pass", floored=False
+        ):
             with open_bounded_duckdb(
                 manifest_dir / "paper_farm_runner.duckdb",
                 lock_attempts=30,
