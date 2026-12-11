@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "6d8eb2a3102d7decdafc7e127891d7ded2947f746e88e168fbd0acc6b52525db"
+    "corpus_sha256": "1b3e8b87b686914f80371b70c9e231690f16f8b1089fc4f2a3da37df0e4a14d9"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1591,6 +1591,7 @@
     "tests/test_item785_paper_early_entry_modes.py",
     "tests/test_item785_paper_farm_routing.py",
     "tests/test_item799_flat_anchor_and_integrity_park.py",
+    "tests/test_item831_quiet_book_relaxation.py",
     "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_alpaca_ws_resilience.py",
     "tests/test_live_automation.py",
