@@ -3094,7 +3094,7 @@ def _summary_file_fit_receipt_refusal(
         return "missing_fit_receipt"
     try:
         receipt = json.loads(raw_receipt)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return "unparseable_fit_receipt"
     if not isinstance(receipt, Mapping):
         return "non_object_fit_receipt"
@@ -3118,10 +3118,13 @@ def _summary_file_fit_receipt_refusal(
             return f"fit_receipt_input_duplicate:{name}"
         raw_cutoff = item.get("cutoff_iso")
         close_label = f"{name}:max_observed_close_utc"
+        # The cutoff is named as the receipt names it, so a refusal points at the receipt's
+        # own key. It is required and bounded like any cutoff; it needs no second field.
         ok_input, _, input_reason = _validate_strict_fit_manifest(
-            {"fit_cutoff_iso": raw_cutoff},
-            cutoff_fields=(("fit_cutoff_iso", raw_cutoff),),
+            {"cutoff_iso": raw_cutoff},
+            cutoff_fields=(("cutoff_iso", raw_cutoff),),
             require_split_bounds=False,
+            require_fit_cutoff_or_floor_provenance=False,
             observed_close_fields=((close_label, item.get("max_observed_close_utc")),),
             observed_close_own_cutoffs={close_label: raw_cutoff},
         )
@@ -3221,6 +3224,9 @@ def load_historical_edge_bridge(
         summary_status = PLAYBACK_GATE_REFUSED
         summary_reason = f"unreadable_summary_file:{type(exc).__name__}"
     if pq_exists:
+        # Which step failed is part of the reason: the file itself, or a row of an accepted
+        # file. The reason carries the error's type and never its text, which may quote a value.
+        summary_step = "file"
         try:
             # One read of the bytes: the receipt and the rows it admits are the same file.
             raw_pq = eff_pq.read_bytes()
@@ -3232,6 +3238,7 @@ def load_historical_edge_bridge(
                 summary_reason = f"missing_column:{SUMMARY_SIMULATION_ROWS_COLUMN}"
             # A refused file is not decoded: the loop below runs over no row.
             df = pl.read_parquet(raw_pq) if summary_reason is None else pl.DataFrame()
+            summary_step = "rows"
             if "sim_prewall_only" in df.columns:
                 df = df.filter(pl.col("sim_prewall_only").fill_null(False))
             for row in df.to_dicts():
@@ -3310,7 +3317,7 @@ def load_historical_edge_bridge(
                     "playback_provenance": PLAYBACK_PROVENANCE_FROZEN_PREWALL,
                 }
         except (OSError, ValueError, TypeError, RuntimeError, pl.exceptions.PolarsError) as exc:
-            summary_reason = f"unreadable_summary_file:{type(exc).__name__}"
+            summary_reason = f"unreadable_summary_{summary_step}:{type(exc).__name__}"
             # Rows read before the failure are not kept beside a file reported as refused.
             summary_rows.clear()
             summary_rows_without_simulation = 0

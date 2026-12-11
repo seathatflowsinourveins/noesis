@@ -642,6 +642,13 @@ def test_a_rank_built_at_the_wall_is_dropped_and_the_supervisor_goes_on_without_
                 for _ in range(300):
                     if pass_completed() or stop.wait(0.05):
                         break
+                # The print that opens the proxy's position in the test above, where the rank
+                # is taken. Here the proxy is no candidate, so the print opens nothing.
+                asyncio.run(
+                    self.callback(
+                        SimpleNamespace(symbol="NVDL", price=25, timestamp=datetime.now(UTC))
+                    )
+                )
                 stop.set()
             assert stop.wait(15)
 
@@ -675,6 +682,9 @@ def test_a_rank_built_at_the_wall_is_dropped_and_the_supervisor_goes_on_without_
     health = status["reconcile_health"]
     assert (health["status"], health["failures_total"]) == ("OK", 0)
     assert health["last_completed_pass_utc"] is not None
+    # No order is sent and no position is opened on the print of the rank's proxy.
+    assert farm.lanes["ALPACA_PA1"].trading_client.submitted_requests == []
+    assert not status["active_positions"]
     # The drop is named, with what the entry would have authorised.
     drops = [r.getMessage() for r in caplog.records if "not taken" in r.getMessage()]
     assert drops and all(
@@ -683,12 +693,9 @@ def test_a_rank_built_at_the_wall_is_dropped_and_the_supervisor_goes_on_without_
         and "entry_allowed=True" in msg
         for msg in drops
     )
-    # Nothing is built from the rank: its proxy is never a candidate and never subscribed for
-    # an entry of its own, and no order is sent.
+    # Nothing is built from the rank: its proxy is never a candidate.
     offered = [set(st["paper_lane_assignments"]["candidates"]) for st in statuses]
     assert all("NVDL" not in names for names in offered)
-    assert not status["active_positions"]
-    assert farm.lanes["ALPACA_PA1"].trading_client.submitted_requests == []
     # Paper goes on: the source symbol is planned from its own row, with no stage, no
     # leverage and no proxy from the rank.
     assert offered[-1] == {"NVDA"}

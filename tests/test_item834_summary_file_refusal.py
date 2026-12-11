@@ -118,7 +118,7 @@ def test_a_summary_file_without_a_receipt_gives_the_bridge_nothing(
     assert prov["summary_rows_taken"] == 0
     assert prov["parquet_exists"] is True
     assert prov["source_parquet"] == str(summary)
-    assert prov["symbols_enriched_count"] == len(by_sym)
+    assert prov["symbols_enriched_count"] == (1 if calibration_accepted else 0)
     assert prov["calibration_loaded"] is calibration_accepted
     # A refused file is told apart from an absent one.
     assert absent_prov[scanner.SUMMARY_GATE_STATUS_FIELD] == scanner.PLAYBACK_GATE_ABSENT
@@ -203,15 +203,16 @@ _REFUSED_RECEIPTS: dict[str, tuple[Any, str]] = {
     ),
     "a cutoff that is not a day": (
         _receipt_with(inputs=[fit_input(cutoff_iso="20261001")]),
-        f"fit_receipt_input:{SIM_INPUT}:invalid_or_missing_cutoff:",
+        # The reason names the key as the receipt carries it.
+        f"fit_receipt_input:{SIM_INPUT}:invalid_or_missing_cutoff:cutoff_iso='20261001'",
     ),
     "a cutoff one day after the fit end": (
         _receipt_with(inputs=[fit_input(cutoff_iso=_LATE_DAY)]),
-        f"fit_receipt_input:{SIM_INPUT}:post_fit_cutoff_or_postwall_date:",
+        f"fit_receipt_input:{SIM_INPUT}:post_fit_cutoff_or_postwall_date:cutoff_iso={_LATE_DAY}",
     ),
     "a cutoff at the wall": (
         _receipt_with(inputs=[fit_input(cutoff_iso="2026-10-15")]),
-        f"fit_receipt_input:{SIM_INPUT}:post_fit_cutoff_or_postwall_date:",
+        f"fit_receipt_input:{SIM_INPUT}:post_fit_cutoff_or_postwall_date:cutoff_iso=2026-10-15",
     ),
     "no observed maximum": (
         _receipt_with(inputs=[fit_input(max_observed_close_utc=None)]),
@@ -297,6 +298,15 @@ def test_a_receipt_that_does_not_bound_every_input_refuses_the_file(
 
 def test_a_receipt_that_is_not_json_refuses_the_file(tmp_path: Path) -> None:
     summary = write_summary(_summary_path(tmp_path), _ROWS, raw_receipt="{not json")
+    by_sym, prov = _load(summary, _calibration(tmp_path))
+    assert prov[scanner.SUMMARY_GATE_STATUS_FIELD] == scanner.PLAYBACK_GATE_REFUSED
+    assert prov[scanner.SUMMARY_GATE_REASON_FIELD] == "unparseable_fit_receipt"
+    assert by_sym == {"CALI": _calibration_only_row()}
+
+
+def test_a_receipt_nested_too_deep_to_parse_refuses_the_file_as_a_receipt(tmp_path: Path) -> None:
+    """The parser gives up on such a text with its own error; the reason still names the receipt."""
+    summary = write_summary(_summary_path(tmp_path), _ROWS, raw_receipt="[" * 200_000)
     by_sym, prov = _load(summary, _calibration(tmp_path))
     assert prov[scanner.SUMMARY_GATE_STATUS_FIELD] == scanner.PLAYBACK_GATE_REFUSED
     assert prov[scanner.SUMMARY_GATE_REASON_FIELD] == "unparseable_fit_receipt"
@@ -409,8 +419,13 @@ def test_a_folder_that_cannot_be_looked_into_is_a_refusal_not_an_absent_file(
 def test_a_failure_while_the_rows_are_read_leaves_none_of_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Rows read before a failure are not kept beside a file reported as refused."""
-    summary = write_summary(_summary_path(tmp_path), _ROWS)
+    """Rows read before a failure are not kept beside a file reported as refused.
+
+    Neither are the rows counted before it: a row with no simulation row comes first here and
+    is counted, and the count is back at zero when the file is reported as refused.
+    """
+    no_simulation_row = {**_ROWS[0], "symbol": "AAAA", "sim_rows_count": 0}
+    summary = write_summary(_summary_path(tmp_path), [no_simulation_row, *_ROWS])
     real = scanner._safe_finite
 
     def _fails_on_the_second_row(val: Any) -> float | None:
@@ -421,9 +436,11 @@ def test_a_failure_while_the_rows_are_read_leaves_none_of_them(
     monkeypatch.setattr(scanner, "_safe_finite", _fails_on_the_second_row)
     by_sym, prov = _load(summary, _calibration(tmp_path))
     assert prov[scanner.SUMMARY_GATE_STATUS_FIELD] == scanner.PLAYBACK_GATE_REFUSED
-    assert prov[scanner.SUMMARY_GATE_REASON_FIELD] == "unreadable_summary_file:ValueError"
+    # The file was read and accepted; a row of it failed. The reason says which step.
+    assert prov[scanner.SUMMARY_GATE_REASON_FIELD] == "unreadable_summary_rows:ValueError"
     assert by_sym == {"CALI": _calibration_only_row()}, "WINR was read before the failure"
     assert prov["summary_rows_taken"] == 0
+    assert prov["summary_rows_without_simulation"] == 0, "AAAA was counted before the failure"
 
 
 # --------------------------------------------------------------------------------------

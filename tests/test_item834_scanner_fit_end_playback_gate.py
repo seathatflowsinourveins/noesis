@@ -920,11 +920,15 @@ def test_a_profiles_one_stamp_later_than_the_files_holds_its_closes_to_that_stam
     assert lookup == {}
 
 
-def _two_stamp_doc(profile_close: str) -> dict[str, Any]:
-    """A file with two stamps: 2026-10-01 under one key, 2026-09-20 under the other."""
+_STAMP_KEYS = ("prewall_cutoff_iso", "prewall_cutoff_date")
+
+
+def _two_stamp_doc(profile_close: str, *, earlier_key: str) -> dict[str, Any]:
+    """A file with two stamps: 2026-09-20 under ``earlier_key``, 2026-10-01 under the other."""
     file_close = "2026-09-20T19:59:00Z"
+    (later_key,) = (key for key in _STAMP_KEYS if key != earlier_key)
     return _fit_end_doc(
-        prewall_cutoff_date="2026-09-20",
+        **{earlier_key: "2026-09-20", later_key: FIT_END_ISO},
         max_observed_bar_close_utc=file_close,
         per_symbol_profiles={
             SYM: _profile(SYM, max_bar_close_utc=profile_close)
@@ -934,14 +938,17 @@ def _two_stamp_doc(profile_close: str) -> dict[str, Any]:
     )
 
 
+@pytest.mark.parametrize("earlier_key", _STAMP_KEYS)
 def test_an_unstamped_profile_takes_the_files_own_cutoff_not_the_later_of_its_two_stamps(
-    tmp_path: Path,
+    tmp_path: Path, earlier_key: str
 ) -> None:
-    """The file's own cutoff is the earlier of its two stamps; its closes are held to it."""
-    for sym_profile in _two_stamp_doc("2026-09-20T19:59:00Z")["per_symbol_profiles"].values():
+    """The file's own cutoff is the earlier of its two stamps, whichever key states it."""
+    inside = _two_stamp_doc("2026-09-20T19:59:00Z", earlier_key=earlier_key)
+    assert sorted(inside[key] for key in _STAMP_KEYS) == ["2026-09-20", FIT_END_ISO]
+    for sym_profile in inside["per_symbol_profiles"].values():
         assert "prewall_cutoff_iso" not in sym_profile
         assert "prewall_cutoff_date" not in sym_profile
-    lookup, gate = _load(tmp_path / "inside", _two_stamp_doc("2026-09-20T19:59:00Z"))
+    lookup, gate = _load(tmp_path / "inside", inside)
     assert gate["status"] == scanner.PLAYBACK_GATE_ACCEPTED, gate["reason"]
     for sym in (SYM, "THIN"):
         assert (
@@ -950,7 +957,8 @@ def test_an_unstamped_profile_takes_the_files_own_cutoff_not_the_later_of_its_tw
             == ("2026-09-20")
         )
     # A close after the file's own cutoff day, under the file's later stamp, refuses the file.
-    lookup, gate = _load(tmp_path / "past", _two_stamp_doc("2026-09-25T19:59:00Z"))
+    past = _two_stamp_doc("2026-09-25T19:59:00Z", earlier_key=earlier_key)
+    lookup, gate = _load(tmp_path / "past", past)
     assert gate["status"] == scanner.PLAYBACK_GATE_REFUSED
     assert gate["reason"] == (
         f"{_OWN_LATE}profile:CBRS:max_observed_bar_close_utc="
@@ -4290,10 +4298,10 @@ def test_a_summary_file_without_a_receipt_is_refused_and_the_scan_goes_on_withou
         assert refused["bundle"][sym] == without["bundle"][sym], sym
         assert refused["paper_rows"][sym] == without["paper_rows"][sym], sym
         assert hit["mtf_summary"]["historical_edge_tier"] == "UNMAPPED"
-        for stat in ("historical_win_rate", "historical_profit_factor", "historical_edge_tier"):
-            assert stat not in hit["historical_context"] or (
-                hit["historical_context"][stat] == plain["historical_context"].get(stat)
-            )
+        # No statistic of the refused file is on the entry, under any key of its context.
+        for stat in ("historical_win_rate", "historical_profit_factor", "historical_trade_count"):
+            assert hit["historical_context"].get(stat) is None, (sym, stat)
+            assert taken["entries"][sym]["historical_context"].get(stat) is not None, (sym, stat)
         # Paper keeps scanning and entering.
         assert refused["paper_rows"][sym]["extreme_mover_eligible"] is True
         plan_plain = _paper_plan(tmp_path / f"p0-{sym}", without, sym)
@@ -4302,6 +4310,62 @@ def test_a_summary_file_without_a_receipt_is_refused_and_the_scan_goes_on_withou
         assert _bridge_plan_figures(plan_hit) == _bridge_plan_figures(plan_plain)
     assert refused["disarmed"] == without["disarmed"]
     assert sorted(refused["entries"]) == sorted(without["entries"]) == sorted(_BRIDGE_SYMBOLS)
+
+
+# The three lists of the movers file that the funded supervisor merges into its candidates
+# (``execution._merge_scanner_candidate_rows``), and the two tier keys its add reads.
+_FUNDED_MERGED_LISTS = (
+    "entries",
+    "first_hint_unusual_volume_movers",
+    "early_stage_ignition_movers",
+)
+_TIER_KEYS = ("confidence_tier", "symbol_quality_tier")
+
+
+@pytest.mark.parametrize("bridge", ["losing", "winning"])
+@pytest.mark.parametrize("state", _BRIDGE_FILE_STATES)
+def test_a_refused_summary_file_takes_no_tier_key_from_a_row_the_funded_side_merges(
+    tmp_path: Path, state: str, bridge: str
+) -> None:
+    """A tier key that is missing passes the add's tier checks, so the refusal removes none.
+
+    Read from the movers file as written. Every row of the entries and of the first hints
+    carries both tier keys as a tier name, with the file refused as with it taken or absent.
+    A row of the early-stage list carries what it carries with the file taken: the sweep
+    writes those rows before the bridge is read, and the refusal takes no key from them.
+    """
+    refused = _bridge_scan(tmp_path, state, bridge, summary_receipt=False)["movers_file"]
+    taken = _bridge_scan(tmp_path, state, bridge)["movers_file"]
+    without = _bridge_scan(tmp_path, state, "none")["movers_file"]
+    provenance = refused["historical_manifest_provenance"]
+    assert provenance[scanner.SUMMARY_GATE_STATUS_FIELD] == scanner.PLAYBACK_GATE_REFUSED
+
+    def _tier_keys_by_symbol(doc: dict[str, Any], name: str) -> dict[str, tuple[str, ...]]:
+        return {
+            row["symbol"]: tuple(key for key in _TIER_KEYS if row.get(key) is not None)
+            for row in doc[name]
+        }
+
+    for name in _FUNDED_MERGED_LISTS:
+        assert refused[name], f"{name} is empty: the checks below would run over no row"
+        # The same symbols, each with the same tier keys set, as with the file taken or absent.
+        assert _tier_keys_by_symbol(refused, name) == _tier_keys_by_symbol(taken, name), name
+        assert _tier_keys_by_symbol(refused, name) == _tier_keys_by_symbol(without, name), name
+    for name in ("entries", "first_hint_unusual_volume_movers"):
+        for row in refused[name]:
+            for key in _TIER_KEYS:
+                assert isinstance(row.get(key), str) and row[key].strip(), (
+                    name,
+                    row["symbol"],
+                    key,
+                )
+    # What the funded supervisor merges from the three lists carries both keys for every symbol
+    # that is in the entries or in the first hints, which the merge reads first.
+    merged = execution._merge_scanner_candidate_rows(refused)
+    assert set(merged) == {row["symbol"] for name in _FUNDED_MERGED_LISTS for row in refused[name]}
+    for sym, row in merged.items():
+        for key in _TIER_KEYS:
+            assert isinstance(row.get(key), str) and row[key].strip(), (sym, key)
 
 
 def test_without_a_bridge_row_the_gate_alone_decides_the_plan_on_the_paper_path(
