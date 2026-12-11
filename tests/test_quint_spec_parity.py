@@ -49,8 +49,71 @@ def test_entry_hold_seconds_match_execution() -> None:
         "REST_STALE": execution.GUARD_DATA_STALE_SECS,
         "MIN_GAP": execution.STOP_COVERAGE_RECONCILE_SECS,
         "REST_FALLBACK": execution.GUARD_PRICE_REST_FALLBACK_SECS,
+        # The quiet book (Item 831): both ceilings, the confirmation, the supervisor
+        # heartbeat bound and the length of the feed-switch window.
+        "QUIET_CEIL_EXT": execution.QUIET_BOOK_MAX_AGE_EXT_SECS,
+        "QUIET_CEIL_ON": execution.QUIET_BOOK_MAX_AGE_OVERNIGHT_SECS,
+        "QUIET_CONFIRM": execution.QUIET_BOOK_PRICE_AGE_MAX_SECS,
+        "HEARTBEAT_MAX": execution.QUIET_BOOK_HEARTBEAT_MAX_SECS,
+        "SWITCH_GRACE": execution.OVERNIGHT_FEED_SWITCH_GRACE_SECS,
     }.items():
         assert int(seconds[name]) == live, name
+    # The model can reach the longer ceiling: sampling cannot, the scripted runs do.
+    assert int(seconds["HORIZON"]) > execution.QUIET_BOOK_MAX_AGE_OVERNIGHT_SECS
+
+
+def test_entry_hold_spec_copy_restates_the_quiet_book_with_the_same_seconds() -> None:
+    """The spec side of the model writes its seconds as literals; they are the code's too."""
+    model = (EVALS / "entry_hold.qnt").read_text(encoding="utf-8")
+    start = model.index("  val quietWithheld = or {")
+    spec_copy = model[start : model.index("  val staleByCode =", start)]
+    literals = sorted(int(n) for n in re.findall(r"\b(\d+) \* U\b", spec_copy))
+    assert literals == sorted(
+        int(value)
+        for value in (
+            execution.QUIET_BOOK_PRICE_AGE_MAX_SECS,
+            execution.QUIET_BOOK_HEARTBEAT_MAX_SECS,
+            execution.GUARD_DATA_STALE_SECS,  # the guard's late mark clears after this long
+            execution.OVERNIGHT_FEED_SWITCH_GRACE_SECS,
+            execution.QUIET_BOOK_MAX_AGE_EXT_SECS,
+            execution.QUIET_BOOK_MAX_AGE_OVERNIGHT_SECS,
+        )
+    )
+    # Every state the Python rule names for the feed is a value of the model's input.
+    for state in (*sorted(execution.FEED_STATUSES), "CLOSED"):
+        assert f'"{state}"' in model
+
+
+def test_every_quiet_book_mutant_names_a_test_of_the_ci_module() -> None:
+    """A mutant is only as good as the test it names: each one exists in entry_hold_pr200."""
+    model = (EVALS / "entry_hold.qnt").read_text(encoding="utf-8")
+    start = model.index("module entry_hold_pr200 {")
+    ci_module = model[start : model.index("\n}\n", start)]
+    tests = set(re.findall(r"^  run (\w+Test) =", ci_module, re.MULTILINE))
+    generator = ast.parse((EVALS / "mutants" / "gen_entry_hold.py").read_text(encoding="utf-8"))
+    (quiet,) = [
+        ast.literal_eval(node.value)
+        for node in generator.body
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "_QUIET"
+    ]
+    assert len(quiet) >= 12 and {test for _change, test in quiet} <= tests
+    changes = {change for change, _test in quiet}
+    # The mutants the rulings name, and the guard's own late mark.
+    assert {
+        "quiet_under_lagging",
+        "quiet_under_awaiting",
+        "quiet_deny_list",
+        "quiet_earlier_status",
+        "quiet_live_lane",
+        "quiet_in_rth",
+        "quiet_across_switch",
+        "quiet_stream_newer",
+        "quiet_no_confirm",
+        "quiet_no_ceiling",
+        "quiet_overnight_ceiling_everywhere",
+        "quiet_withheld",
+        "quiet_late_mark",
+    } <= changes
 
 
 def test_eligible_call_from_paper_leaves_state_file_unchanged(tmp_path: Path) -> None:

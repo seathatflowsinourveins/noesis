@@ -1605,6 +1605,29 @@ LOSSLESS_COVERAGE_GENERATOR = "tier0_sota.live.execution.build_lossless_coverage
 LOSSLESS_COVERAGE_REPORT_SECS = 5.0
 SYNTHETIC_PRICE_AGE_MAX_SECS = 5.0
 SYNTHETIC_HEARTBEAT_MAX_SECS = 10.0
+# Quiet book (Item 831), PAPER lanes only, outside regular hours. The exchange timestamp of a
+# REST quote is the time the NBBO last changed, so on a quiet book it passes
+# GUARD_DATA_STALE_SECS while REST confirms the same NBBO every second or two. Such a quote
+# counts as a confirmed price up to these ceilings on its exchange timestamp, and only while
+# every condition of ``quiet_book_verdict`` holds. Otherwise GUARD_DATA_STALE_SECS stands.
+QUIET_BOOK_MAX_AGE_EXT_SECS = 180.0  # PRE_MARKET and AFTER_HOURS
+QUIET_BOOK_MAX_AGE_OVERNIGHT_SECS = 300.0
+_QUIET_BOOK_CEILING_SECS: Mapping[str, float] = {
+    "PRE_MARKET": QUIET_BOOK_MAX_AGE_EXT_SECS,
+    "AFTER_HOURS": QUIET_BOOK_MAX_AGE_EXT_SECS,
+    "OVERNIGHT": QUIET_BOOK_MAX_AGE_OVERNIGHT_SECS,
+}
+# The REST confirmation the relaxation rests on: the guard's price age, in event time.
+QUIET_BOOK_PRICE_AGE_MAX_SECS = 5.0
+# The supervisor's status heartbeat is fresh while no more than one beat has been missed.
+QUIET_BOOK_HEARTBEAT_MAX_SECS = 2.0 * STATUS_HEARTBEAT_SECS
+# The active feed switches at the overnight open. The relaxation never applies across this
+# window: from 20:00:00 ET (minute of the day) for this many seconds.
+OVERNIGHT_FEED_SWITCH_ET_HM = 20 * 60
+OVERNIGHT_FEED_SWITCH_GRACE_SECS = 90.0
+QUIET_BOOK_RELAXED = "RELAXED"
+# Verdicts that say the rule does not concern this position at all; they are not counted.
+_QUIET_BOOK_OUT_OF_SCOPE = frozenset({"WITHHELD:LANE_NOT_PAPER", "WITHHELD:SESSION_NOT_EXTENDED"})
 _SUPERVISION_FAULT_PREFIX = "SUPERVISION_ERROR_"
 # Fault codes that alert on their first occurrence: the guard has nothing left to try.
 _IMMEDIATE_ALERT_FAULT_CODES = frozenset({"EXIT_LADDER_EXHAUSTED"})
@@ -2697,6 +2720,16 @@ class Guard:
     last_price_source: str = ""
     stream_lag_secs: float = 0.0
     stream_lag_mono: float = 0.0
+    # Quiet book (Item 831). Only ``quiet_book_verdict`` reads these three, and only on a PAPER
+    # lane; writing them changes no decision.
+    # rest_quote_ts is the exchange timestamp of the REST quote that last priced this guard
+    # (None when it carried none) and rest_quote_two_sided whether that quote was a valid NBBO:
+    # a positive bid and ask, not crossed. A guard can be priced from one side alone.
+    # stream_quote_ts is the newest exchange timestamp of a stream NBBO quote seen for this
+    # symbol, whatever its sides. The quote stream writes it outside the supervisor lock.
+    rest_quote_ts: datetime | None = None
+    rest_quote_two_sided: bool = False
+    stream_quote_ts: datetime | None = None
     supervised_since_mono: float = 0.0
     last_heartbeat_mono: float = 0.0
     # Regime flip (R7): consecutive scan generations in which the regime stood against this
@@ -6329,6 +6362,16 @@ class Guard:
         )
         return True
 
+    def note_stream_quote_stamp(self, quote_ts: Any) -> None:
+        """Keep the newest exchange timestamp of a stream NBBO quote for this symbol (Item 831).
+
+        Every stream quote counts, valid or not: a crossed or one-sided quote is still newer
+        than the REST quote the guard holds. Record-only; see ``quiet_book_verdict``.
+        """
+        stamp = _as_utc(quote_ts)
+        if stamp is not None and (self.stream_quote_ts is None or stamp > self.stream_quote_ts):
+            self.stream_quote_ts = stamp
+
     def _fresh_nbbo(self, now_mono: float | None = None) -> tuple[Decimal, Decimal] | None:
         """The cached NBBO when at most 5 s old by receipt and by exchange time vs the print."""
         quote = self.nbbo_quote
@@ -8400,6 +8443,7 @@ def drive_guard_price(
     unprotected_shares_count: int = 0,
     answered_mono: float | None = None,
     sent_mono: float | None = None,
+    quote_two_sided: bool = False,
 ) -> bool:
     """Feed one print to a guard (R2); True when the guard acted on it.
 
@@ -8450,6 +8494,10 @@ def drive_guard_price(
     confirms that nothing newer traded: the price age restarts, and the guard is driven again
     only when it has an exit in progress. An exit in progress does not depend on that: the
     supervisor's tick drives it when no price does (``advance_guard_exit``).
+
+    A REST quote that is taken is also recorded as the quote that prices the guard (Item 831):
+    its exchange timestamp and ``quote_two_sided``, whether it was a valid NBBO with both
+    sides. Nothing here reads that record; ``quiet_book_verdict`` does.
 
     The price a guard holds ages in event time (Item 736). A stream print that arrives late and
     is taken is recorded as already that old (``Guard.last_price_lag_secs``), so
@@ -8532,6 +8580,9 @@ def drive_guard_price(
         # A stream print older than ``last`` gets here only to replace a bad timestamp.
         guard.last_trade_ts = stamp
     guard.last_price_source = source
+    if source == "REST_QUOTE":
+        guard.rest_quote_ts = stamp
+        guard.rest_quote_two_sided = quote_two_sided is True
     try:
         guard.on_price(price, session, unprotected_shares_count=unprotected_shares_count)
     except Exception as exc:  # noqa: BLE001
@@ -10436,10 +10487,168 @@ def _position_identity(pos: Any) -> tuple[str, risk.Side, Decimal] | None:
     return sym, side, abs(raw_qty)
 
 
-def _synthetic_coverage_gap(
-    guard: Guard | None, session: str, now_utc: datetime, now_mono: float
+def _is_paper_only_lane(lane: Any) -> bool:
+    """True only for a PAPER, paper-only lane without live execution; anything missing is not."""
+    return (
+        lane is not None
+        and getattr(lane, "environment", None) == "PAPER"
+        and getattr(lane, "paper_only", False) is True
+        and getattr(lane, "live_execution_enabled", True) is False
+    )
+
+
+@dataclass(slots=True)
+class QuietBookPass:
+    """What one coverage audit hands the quiet-book rule, and what the rule answered (Item 831).
+
+    ``feed_state`` is the state of the active feed as ``classify_feed_status`` returned it at
+    this audit, on the audit's own clock, from the feed's newest print. It is never a status
+    that was published, flushed or replayed earlier. ``supervisor_heartbeat_age_secs`` is the
+    time since the supervisor last wrote its status document; the status in it is not read.
+
+    ``verdicts`` is record-only: one verdict for each guarded position that the exchange-age
+    cap alone would have read ``DATA_STALE`` at this audit (``tally_quiet_book_pass``).
+    """
+
+    feed_state: str
+    supervisor_heartbeat_age_secs: float
+    verdicts: list[str] = field(default_factory=list)
+
+
+def _touches_overnight_feed_switch(stamp: datetime, now_utc: datetime) -> bool:
+    """True when the time from ``stamp`` to ``now_utc`` touches a feed-switch window.
+
+    The window runs from 20:00:00 ET for ``OVERNIGHT_FEED_SWITCH_GRACE_SECS``, on every day
+    the span reaches. Both ends count: a quote stamped inside the window is as little use as
+    one read inside it.
+    """
+    start, end = sorted((stamp, _as_utc(now_utc) or stamp))
+    if end - start >= timedelta(days=1):
+        return True
+    day = start.astimezone(_NY_TZ).date()
+    last_day = end.astimezone(_NY_TZ).date()
+    while day <= last_day:
+        opens = datetime(
+            day.year,
+            day.month,
+            day.day,
+            OVERNIGHT_FEED_SWITCH_ET_HM // 60,
+            OVERNIGHT_FEED_SWITCH_ET_HM % 60,
+            tzinfo=_NY_TZ,
+        )
+        if start <= opens + timedelta(seconds=OVERNIGHT_FEED_SWITCH_GRACE_SECS) and end >= opens:
+            return True
+        day += timedelta(days=1)
+    return False
+
+
+def quiet_book_verdict(
+    guard: Guard,
+    session: str,
+    now_utc: datetime,
+    now_mono: float,
+    quiet_book: QuietBookPass | None,
 ) -> str:
-    """Explain which current-session evidence is missing for a supervised whole-share exit."""
+    """Whether a quiet REST quote still prices this guard (Item 831).
+
+    Returns ``QUIET_BOOK_RELAXED`` or ``WITHHELD:<the first condition that does not hold>``.
+    ``_synthetic_coverage_gap`` asks only when its own test has read the price as stale, and a
+    relaxed verdict replaces that test and nothing after it. Every condition below is needed on
+    its own: the answer is relaxed only when all of them hold, in this order.
+
+    - The lane is PAPER (``_is_paper_only_lane``). A live lane is never relaxed.
+    - The session is PRE_MARKET, AFTER_HOURS or OVERNIGHT. Regular hours are never relaxed.
+    - The audit passed its feed state in. A caller that does not gets the cap as it was.
+    - The guard was last priced by a REST quote, stamped in this session.
+    - REST confirmed that price within ``QUIET_BOOK_PRICE_AGE_MAX_SECS`` in event time.
+    - That quote was a valid NBBO: both sides, not crossed.
+    - Nothing newer than that quote is known for the symbol. Its exchange timestamp is the
+      newest one the guard has acted on, so no print stamped after it was taken, and no stream
+      quote stamped after it has been seen (``Guard.stream_quote_ts``).
+    - The active feed reads ``SUPERVISING`` at this audit. It is an allow-list: lagging,
+      awaiting market data, closed and any value not named here withhold.
+    - The guard's own stream is not marked as running late (``Guard.stream_is_lagging``,
+      which clears by age, without a print).
+    - The supervisor wrote its status within ``QUIET_BOOK_HEARTBEAT_MAX_SECS``.
+    - The time from the quote's exchange timestamp to now does not touch the feed-switch
+      window at the overnight open (``_touches_overnight_feed_switch``).
+    - The quote's exchange timestamp is no older than the ceiling of the session:
+      ``QUIET_BOOK_MAX_AGE_EXT_SECS`` or ``QUIET_BOOK_MAX_AGE_OVERNIGHT_SECS``.
+    """
+    if not _is_paper_only_lane(guard.lane):
+        return "WITHHELD:LANE_NOT_PAPER"
+    ceiling = _QUIET_BOOK_CEILING_SECS.get(session)
+    if ceiling is None:
+        return "WITHHELD:SESSION_NOT_EXTENDED"
+    if quiet_book is None:
+        return "WITHHELD:NO_FEED_STATE"
+    stamp = guard.last_trade_ts
+    if stamp is None or guard.last_price_source != "REST_QUOTE":
+        return "WITHHELD:SOURCE_NOT_REST_QUOTE"
+    if engine.classify_us_equity_session_et(int(stamp.timestamp() * 1_000_000_000)) != session:
+        return "WITHHELD:QUOTE_OUTSIDE_SESSION"
+    if not guard.price_age_secs(now_mono) <= QUIET_BOOK_PRICE_AGE_MAX_SECS:
+        return "WITHHELD:PRICE_NOT_CONFIRMED"
+    if guard.rest_quote_ts is None or guard.rest_quote_two_sided is not True:
+        return "WITHHELD:NBBO_NOT_TWO_SIDED"
+    if guard.rest_quote_ts != stamp:
+        return "WITHHELD:NEWER_PRINT_THAN_QUOTE"
+    stream_quote_ts = guard.stream_quote_ts
+    if stream_quote_ts is not None and stream_quote_ts > stamp:
+        return "WITHHELD:STREAM_QUOTE_NEWER"
+    feed_state = quiet_book.feed_state
+    if feed_state != "SUPERVISING":
+        named = feed_state if feed_state in FEED_STATUSES or feed_state == "CLOSED" else "UNLISTED"
+        return f"WITHHELD:FEED_STATE:{named}"
+    if guard.stream_is_lagging(now_mono):
+        return "WITHHELD:GUARD_STREAM_LATE"
+    if not 0.0 <= quiet_book.supervisor_heartbeat_age_secs <= QUIET_BOOK_HEARTBEAT_MAX_SECS:
+        return "WITHHELD:SUPERVISOR_HEARTBEAT_STALE"
+    if _touches_overnight_feed_switch(stamp, now_utc):
+        return "WITHHELD:FEED_SWITCH_WINDOW"
+    if not 0 <= (now_utc - stamp).total_seconds() <= ceiling:
+        return "WITHHELD:PAST_CEILING"
+    return QUIET_BOOK_RELAXED
+
+
+def tally_quiet_book_pass(
+    counts: dict[str, dict[str, Any]], session: str, verdicts: Sequence[str]
+) -> None:
+    """Add one coverage audit to the quiet-book counts of ``session`` (Item 831). Record-only.
+
+    A pass counts once under ``stale_cap`` when at least one guarded position would have been
+    read ``DATA_STALE`` by the exchange-age cap alone, once under ``relaxed`` when the
+    relaxation applied to at least one of them, and once under each ``withheld`` reason (the
+    first condition that did not hold) that at least one of them met. With more than one such
+    position a pass can count under ``relaxed`` and under a reason at the same audit.
+    """
+    seen = set(verdicts)
+    if not seen:
+        return
+    tally = counts.setdefault(session, {"stale_cap": 0, "relaxed": 0, "withheld": {}})
+    tally["stale_cap"] += 1
+    if QUIET_BOOK_RELAXED in seen:
+        tally["relaxed"] += 1
+    for verdict in sorted(seen - {QUIET_BOOK_RELAXED}):
+        reason = verdict.removeprefix("WITHHELD:")
+        tally["withheld"][reason] = tally["withheld"].get(reason, 0) + 1
+
+
+def _synthetic_coverage_gap(
+    guard: Guard | None,
+    session: str,
+    now_utc: datetime,
+    now_mono: float,
+    quiet_book: QuietBookPass | None = None,
+) -> str:
+    """Explain which current-session evidence is missing for a supervised whole-share exit.
+
+    A price past the exchange-age cap, or not confirmed within
+    ``SYNTHETIC_PRICE_AGE_MAX_SECS``, is ``DATA_STALE``. On a PAPER lane outside regular hours
+    one case is taken out of that (Item 831): a REST quote on a quiet book, while
+    ``quiet_book_verdict`` says so. ``quiet_book`` carries what that rule needs from the audit;
+    without it the cap stands. The checks after ``DATA_STALE`` are the same either way.
+    """
     if session == "CLOSED":
         return "MARKET_CLOSED"
     if guard is None:
@@ -10458,10 +10667,19 @@ def _synthetic_coverage_gap(
         else SYNTHETIC_PRICE_AGE_MAX_SECS
     )
     age = (now_utc - stamp).total_seconds()
-    if not 0 <= age <= max_exchange_age or (
-        guard.price_age_secs(now_mono) > SYNTHETIC_PRICE_AGE_MAX_SECS
-    ):
-        return "DATA_STALE"
+    price_age = guard.price_age_secs(now_mono)
+    if not 0 <= age <= max_exchange_age or (price_age > SYNTHETIC_PRICE_AGE_MAX_SECS):
+        verdict = quiet_book_verdict(guard, session, now_utc, now_mono, quiet_book)
+        if (
+            quiet_book is not None
+            and age > max_exchange_age
+            and price_age <= SYNTHETIC_PRICE_AGE_MAX_SECS
+            and verdict not in _QUIET_BOOK_OUT_OF_SCOPE
+        ):
+            # Record-only: the exchange-age cap alone read this price as stale.
+            quiet_book.verdicts.append(verdict)
+        if verdict != QUIET_BOOK_RELAXED:
+            return "DATA_STALE"
     if not same_session:
         return "PRICE_OUTSIDE_SESSION"
     if guard.heartbeat_age_secs(now_mono) > SYNTHETIC_HEARTBEAT_MAX_SECS:
@@ -10492,6 +10710,7 @@ def _coverage_rows(
     session: str,
     now_utc: datetime,
     ineligible: Mapping[str, Any] | None = None,
+    quiet_book: QuietBookPass | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Per-position share protection from broker truth, and the positions that hold entries.
 
@@ -10505,6 +10724,9 @@ def _coverage_rows(
     The second value lists ``"<account>:<symbol>"`` of every position that fails the entry
     protection check (R13): no guard, or neither full native cover nor an exit in flight.
     Positions adoption found ineligible (``ineligible``) are reported but hold no entries.
+
+    ``quiet_book`` is what the coverage audit passes to the quiet-book rule of
+    ``_synthetic_coverage_gap`` (Item 831). Without it no price is relaxed.
     """
     now_mono = time.monotonic()
     rows: list[dict[str, Any]] = []
@@ -10644,7 +10866,7 @@ def _coverage_rows(
             unbacked_remainder = remainder - market_covered
             if unbacked_remainder:
                 reason = (
-                    _synthetic_coverage_gap(guard, session, now_utc, now_mono)
+                    _synthetic_coverage_gap(guard, session, now_utc, now_mono, quiet_book)
                     if lane_orders is not None
                     else "ORDERS_UNREADABLE"
                 )
@@ -14071,6 +14293,9 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.last_price_source = prev.last_price_source
     guard.stream_lag_secs = prev.stream_lag_secs
     guard.stream_lag_mono = prev.stream_lag_mono
+    guard.rest_quote_ts = prev.rest_quote_ts
+    guard.rest_quote_two_sided = prev.rest_quote_two_sided
+    guard.stream_quote_ts = prev.stream_quote_ts
     guard.elected_stop_order_ids = set(prev.elected_stop_order_ids)
     guard.last_stop_classifications = list(prev.last_stop_classifications)
     merged_corroborated = dict(prev.corroborated_working_stops)
@@ -17526,6 +17751,11 @@ def run_execution(
     coverage_summary: dict[str, Any] = {}
     last_coverage_write = 0.0
     last_coverage_hash = ""
+    # Quiet book (Item 831), PAPER only and record-only: per session, the complete coverage
+    # audits at which the exchange-age cap alone read a guarded position as stale, those at
+    # which the relaxation applied, and those at which it was withheld, by the first condition
+    # that did not hold (``tally_quiet_book_pass``).
+    quiet_book_counts: dict[str, dict[str, Any]] = {}
 
     def current_session() -> str:
         """The session at the supervisor's clock: host time, or broker time when skewed."""
@@ -17535,12 +17765,21 @@ def run_execution(
         """The supervisor's clock as a datetime: host time, or broker time when skewed."""
         return datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
 
-    def feed_status(session: str | None = None) -> str:
-        """The one feed-state answer (Item 736), from the active feed's newest print."""
+    def feed_status(session: str | None = None, *, at_utc: datetime | None = None) -> str:
+        """The one feed-state answer (Item 736), from the active feed's newest print.
+
+        ``at_utc`` is the supervisor's clock of the pass that asks (Item 831: the coverage
+        audit); the active feed is the one of that moment. Without it the clock is read now.
+        """
         sess = current_session() if session is None else session
         if sess == "CLOSED":
             return "CLOSED"
-        active_feed = resolve_session_market_feed(sess, time.time_ns() + clock_offset_ns)
+        at_ns = (
+            time.time_ns() + clock_offset_ns
+            if at_utc is None
+            else int(at_utc.timestamp() * 1_000_000_000)
+        )
+        active_feed = resolve_session_market_feed(sess, at_ns)
         return classify_feed_status(
             sess,
             feed_marks.get(active_feed),
@@ -17845,14 +18084,28 @@ def run_execution(
                 acct: lane_orders for acct, (_positions, lane_orders) in snapshots.items()
             }
             complete = set(snapshots) >= set(farm.required_accounts)
+            audit_utc = now_dt + timedelta(microseconds=clock_offset_ns // 1000)
+            # Quiet book (Item 831), PAPER only: the feed's state is classified here, at this
+            # audit and on its clock, from the active feed's newest print. It is not
+            # ``base_status`` or ``previous_status``, which were written earlier and which
+            # ENTRY_HELD and DATA_STALE overlay. A live supervisor passes nothing.
+            quiet_book = (
+                None
+                if is_live
+                else QuietBookPass(
+                    feed_state=feed_status(sess, at_utc=audit_utc),
+                    supervisor_heartbeat_age_secs=time.monotonic() - last_report,
+                )
+            )
             rows, gaps = _coverage_rows(
                 farm,
                 guards,
                 positions,
                 orders,
                 session=sess,
-                now_utc=now_dt + timedelta(microseconds=clock_offset_ns // 1000),
+                now_utc=audit_utc,
                 ineligible=adoption_skips,
+                quiet_book=quiet_book,
             )
             hold_report_status: str | None = None
             if complete:
@@ -17877,6 +18130,9 @@ def run_execution(
                     )
                     entry_hold.pop("status_before", None)
                     hold_report_status = base_status
+                if quiet_book is not None:
+                    # After the hold is decided, and never read by it.
+                    tally_quiet_book_pass(quiet_book_counts, sess, quiet_book.verdicts)
             unprotected = sum(row["unprotected_shares_count"] for row in rows)
             # What the record states, without the ages that move on every cycle.
             stated = [
@@ -18288,7 +18544,16 @@ def run_execution(
                         "positions": {
                             p["symbol"]: p["strategy_assignment"] for p in active_positions
                         },
-                    }
+                    },
+                    # Item 831, record-only: see ``tally_quiet_book_pass``.
+                    "quiet_book_passes": {
+                        sess_name: {
+                            "stale_cap": int(tally["stale_cap"]),
+                            "relaxed": int(tally["relaxed"]),
+                            "withheld": dict(sorted(tally["withheld"].items())),
+                        }
+                        for sess_name, tally in sorted(quiet_book_counts.items())
+                    },
                 }
                 if not is_live
                 else {}
@@ -20779,6 +21044,9 @@ def run_execution(
             bid = getattr(quote, "bid_price", None)
             ask = getattr(quote, "ask_price", None)
             q_ts = getattr(quote, "timestamp", None)
+        # Item 831: a stream quote without a readable timestamp counts as stamped now, so it
+        # can never pass for "nothing newer".
+        guard.note_stream_quote_stamp(q_ts if isinstance(q_ts, datetime) else supervisor_now())
         guard.note_nbbo_quote(bid, ask, quote_ts=q_ts)
 
     def callback(feed: DataFeed):
@@ -21193,7 +21461,7 @@ def run_execution(
                 continue
             quote = answer["quotes"].get(sym)
             if quote is not None:
-                guard.note_nbbo_quote(
+                two_sided = guard.note_nbbo_quote(
                     getattr(quote, "bid_price", None),
                     getattr(quote, "ask_price", None),
                     quote_ts=getattr(quote, "timestamp", None),
@@ -21209,6 +21477,7 @@ def run_execution(
                         now_utc=now_adj,
                         answered_mono=answer["quotes_mono"],
                         sent_mono=answer["quotes_sent_mono"],
+                        quote_two_sided=two_sided,
                     )
                     continue
             trade = answer["trades"].get(sym)
