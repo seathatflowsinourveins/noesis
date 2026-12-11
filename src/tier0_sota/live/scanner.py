@@ -206,12 +206,18 @@ def _bridge_over_playback_context(
     ``FROZEN_PREWALL_ADR0040_0044``. Beside history from a playback file that passed the fit
     gate its fields are merged in as before, but the cutoff stamp a reader takes as its as-of,
     and the provenance label, stay the playback file's.
+
+    History from an accepted file is known by its own cutoff, at or before the fit end, and
+    not by its label: a file accepted on a floor-provenance span with no fit-cutoff field
+    carries the same label as the bridge row.
     """
     merged = dict(playback_ctx) | dict(over_ctx)
-    if (
-        playback_ctx.get("playback_provenance") == PLAYBACK_PROVENANCE_STRICT_FIT
-        and over_ctx.get("playback_provenance") == PLAYBACK_PROVENANCE_FROZEN_PREWALL
-    ):
+    if over_ctx.get("playback_provenance") != PLAYBACK_PROVENANCE_FROZEN_PREWALL:
+        return merged
+    own_cutoff = _parse_strict_iso_date(
+        playback_ctx.get("prewall_cutoff_iso") or playback_ctx.get("prewall_cutoff_date")
+    )
+    if own_cutoff is not None and own_cutoff <= STRICT_FIT_CUTOFF_ISO:
         for key in _PLAYBACK_STAMP_KEYS:
             if key in playback_ctx:
                 merged[key] = playback_ctx[key]
@@ -4534,15 +4540,18 @@ def _load_persymbol_mtf_playback_gated(
                 close_label = f"profile:{raw_sym}:{key}"
                 observed_close_fields.append((close_label, raw_prof.get(key)))
                 observed_close_own_cutoffs[close_label] = prof_own_cutoff
-        if prof_own_cutoff != doc_own_cutoff and not any(
-            _present(raw_prof.get(key)) for key in _PLAYBACK_PROFILE_CLOSE_KEYS
+        if prof_own_cutoff != doc_own_cutoff and not _present(
+            raw_prof.get("max_observed_bar_close_utc")
         ):
-            # A profile that states no close of its own has only the file's observed maximum,
-            # which it is handed below. Under a stamp that is not the file's, that close is
-            # held to the profile's cutoff day too.
-            close_label = f"profile:{raw_sym}:max_observed_bar_close_utc:from_file"
-            observed_close_fields.append((close_label, doc.get("max_observed_bar_close_utc")))
-            observed_close_own_cutoffs[close_label] = prof_own_cutoff
+            # A profile that states no observed maximum of its own is handed the file's below:
+            # the later of the file's two closes, whatever other close the profile states.
+            # Under a stamp that is not the file's, each of them is held to the profile's
+            # cutoff day too.
+            for key in ("max_observed_bar_close_utc", "last_included_close_utc"):
+                if key == "max_observed_bar_close_utc" or _present(doc.get(key)):
+                    close_label = f"profile:{raw_sym}:{key}:from_file"
+                    observed_close_fields.append((close_label, doc.get(key)))
+                    observed_close_own_cutoffs[close_label] = prof_own_cutoff
     ok_fit, _fit_cutoff, fit_reason = _validate_strict_fit_manifest(
         doc,
         cutoff_fields=cutoff_fields,

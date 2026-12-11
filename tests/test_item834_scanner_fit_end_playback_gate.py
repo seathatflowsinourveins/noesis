@@ -794,24 +794,68 @@ def test_a_close_later_than_the_close_of_the_files_own_cutoff_day_refuses_the_fi
     assert gate["history_symbols_count"] == gate["negative_disarms_kept_count"] == 0
 
 
-def test_a_profile_under_an_earlier_stamp_is_judged_on_the_close_it_states(
+def test_a_profile_under_an_earlier_stamp_is_held_to_the_close_it_leaves_the_loader_with(
     tmp_path: Path,
 ) -> None:
-    # Pinned as it is: a profile that states a close inside its own earlier cutoff day is
-    # accepted on that close. The loader still hands it the file's observed maximum under
-    # the name it left empty; that label is what the availability check reads, not a claim
-    # about the profile's own bars.
-    doc = _with_profile(
+    # A profile that states a close inside its own earlier cutoff day under another name
+    # still has no observed maximum of its own, and the loader hands it the file's. That one
+    # is later than the close of the profile's cutoff day, so the file is refused.
+    stated_elsewhere = _with_profile(
         _early_doc(),
         prewall_cutoff_iso="2026-09-25",
         prewall_cutoff_date="2026-09-25",
         max_bar_close_utc="2026-09-25T19:59:00Z",
     )
-    lookup, gate = _load(tmp_path, doc)
+    lookup, gate = _load(tmp_path / "elsewhere", stated_elsewhere)
+    assert gate["status"] == scanner.PLAYBACK_GATE_REFUSED
+    assert gate["reason"] == (
+        f"{_OWN_LATE}profile:CBRS:max_observed_bar_close_utc:from_file="
+        "2026-09-28T23:59:00+00:00:cutoff=2026-09-25"
+    )
+    assert lookup == {}
+    # Stating its own observed maximum inside its day, it is accepted and keeps that close.
+    own = _with_profile(stated_elsewhere, max_observed_bar_close_utc="2026-09-25T19:59:00Z")
+    lookup, gate = _load(tmp_path / "own", own)
     assert gate["status"] == scanner.PLAYBACK_GATE_ACCEPTED, gate["reason"]
     assert lookup[SYM]["prewall_cutoff_iso"] == lookup[SYM]["prewall_cutoff_date"] == "2026-09-25"
-    assert lookup[SYM]["max_bar_close_utc"] == "2026-09-25T19:59:00Z"
-    assert lookup[SYM]["max_observed_bar_close_utc"] == "2026-09-28T23:59:00+00:00"
+    assert lookup[SYM]["max_observed_bar_close_utc"] == "2026-09-25T19:59:00Z"
+
+
+@pytest.mark.parametrize(
+    ("file_close", "accepted"),
+    [("2026-09-26T00:00:00Z", True), ("2026-09-26T00:00:01Z", False)],
+    ids=["file_close_at_the_end_of_the_profiles_day", "file_close_one_second_later"],
+)
+@pytest.mark.parametrize("close_name", ["max_observed_bar_close_utc", "last_included_close_utc"])
+def test_a_profile_with_no_observed_maximum_is_held_to_its_day_on_the_files_closes(
+    tmp_path: Path, close_name: str, file_close: str, accepted: bool
+) -> None:
+    """The loader hands such a profile the later of the file's two closes.
+
+    Each of them is held to the close of the profile's own cutoff day, at the day's last
+    instant and one second past it.
+    """
+    earlier = "2026-09-24T19:59:00Z"
+    doc = _early_doc(
+        max_observed_bar_close_utc=earlier,
+        per_symbol_profiles={
+            SYM: _profile(SYM, prewall_cutoff_iso="2026-09-25", prewall_cutoff_date="2026-09-25")
+            | {"max_bar_close_utc": earlier},
+            "THIN": _profile("THIN", n_ignition_events=2, max_bar_close_utc=earlier),
+        },
+    ) | {close_name: file_close}
+    lookup, gate = _load(tmp_path, doc)
+    if accepted:
+        assert gate["status"] == scanner.PLAYBACK_GATE_ACCEPTED, gate["reason"]
+        assert lookup[SYM]["prewall_cutoff_iso"] == "2026-09-25"
+        assert lookup[SYM]["max_observed_bar_close_utc"] == "2026-09-26T00:00:00+00:00"
+    else:
+        assert gate["status"] == scanner.PLAYBACK_GATE_REFUSED
+        assert gate["reason"] == (
+            f"{_OWN_LATE}profile:CBRS:{close_name}:from_file="
+            "2026-09-26T00:00:01+00:00:cutoff=2026-09-25"
+        )
+        assert lookup == {}
 
 
 def test_the_own_cutoff_bound_follows_the_pre_wall_stamp_not_the_fit_cutoff(
@@ -1896,6 +1940,20 @@ def test_two_catalysts_at_once_are_paired_as_if_the_late_one_had_not_been_offere
         same_late = _plan(tmp_path / "d", late, late)
         assert same_late.catalyst_factor is None
         assert len(_warned()) == 1
+        # The early one is paired with the signal once the late one is out of it, and that
+        # pairing is what sizes the entry: with a restricting early catalyst the figures
+        # are those of the early one alone, and not those of a plan with none.
+        early_restricting = _restricting(
+            disc.FIT_END_CLOSE_UTC_NS, active_event_ids=["evt-early-restricting"]
+        )
+        repaired = _plan_figures(_plan(tmp_path / "e", late, early_restricting))
+        alone = _plan_figures(_plan(tmp_path / "e0", None, early_restricting))
+        bare = _plan_figures(_plan(tmp_path / "e1", None, None))
+        assert repaired == alone
+        assert {key for key in alone if alone[key] != bare[key]} - {
+            "catalyst_leverage_cap",
+            "catalyst_trailing_mult",
+        }
 
 
 @pytest.mark.parametrize("the_signal_has_one_of_its_own", [False, True])
@@ -1957,6 +2015,68 @@ def test_a_row_that_brings_its_own_signal_selects_no_catalyst_known_after_the_fi
     assert isinstance(plan, pf.PaperLaneEntryPlan)
     assert plan.catalyst_factor_applied is taken
     assert (plan.catalyst_factor == factor) is taken
+
+
+def _route_at(root: Path, item: dict[str, Any]) -> Any:
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    farm, _sims = _paper_farm(root, now_utc, "117.00")
+    return farm.route_situations(
+        item,
+        {SYM: item},
+        macro_regime=1,
+        session="RTH",
+        market_indicator_mtf_sync={"mtf_sync_state": "SYNCHRONIZED_BULL", "macro_regime": 1},
+        now_s=now_utc.timestamp(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("known_at_ns", "taken"),
+    [(disc.FIT_END_CLOSE_UTC_NS, True), (disc.FIT_END_CLOSE_UTC_NS + 1, False)],
+    ids=["known_at_the_fit_close", "known_one_nanosecond_later"],
+)
+def test_a_late_row_catalyst_beside_a_signal_judged_inside_the_fit_is_named_by_the_route(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, known_at_ns: int, taken: bool
+) -> None:
+    """A signal judged inside the fit never pairs with a row catalyst known after it.
+
+    The route does not offer such a catalyst to the entry plan at all, so the plan cannot
+    say that it went untaken. The route says it, with what the entry goes without.
+    """
+    signal = _wall_signal(as_of_ns=disc.FIT_END_CLOSE_UTC_NS)
+    item = _mover_row({}, conviction_signal=signal, catalyst_factor=_catalyst(known_at_ns))
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.paper_farm"):
+        plan = _route_at(tmp_path, item)
+
+    assert isinstance(plan, pf.PaperLaneEntryPlan)
+    assert plan.catalyst_factor_applied is taken
+    warned = [r.getMessage() for r in caplog.records if "not taken" in r.getMessage()]
+    if taken:
+        assert warned == []
+    else:
+        assert len(warned) == 1
+        assert f"catalyst factor on the row for {SYM} not taken" in warned[0]
+        assert f"known_at_ns={known_at_ns}" in warned[0]
+        assert "event_blackout_active=False" in warned[0]
+        assert "trailing_tightness_mult=1.00" in warned[0]
+
+
+def test_a_late_row_catalyst_does_not_hide_the_hint_of_the_signals_own(tmp_path: Path) -> None:
+    own = PrePlannedCatalystFactorV1.model_validate(
+        _catalyst(disc.FIT_END_CLOSE_UTC_NS) | {"archetype_hint": "POST_EARNINGS_DRIFT"}
+    )
+    late = _catalyst(disc.FIT_END_CLOSE_UTC_NS + 1) | {"archetype_hint": "PARABOLIC_PEAK_REVERSAL"}
+    signal = _wall_signal(as_of_ns=disc.FIT_END_CLOSE_UTC_NS, catalyst_factor=own)
+
+    alone = _route_at(tmp_path / "alone", _mover_row({}, conviction_signal=signal))
+    both = _route_at(
+        tmp_path / "both", _mover_row({}, conviction_signal=signal, catalyst_factor=late)
+    )
+
+    assert isinstance(alone, pf.PaperLaneEntryPlan) and isinstance(both, pf.PaperLaneEntryPlan)
+    assert alone.archetype == both.archetype == "POST_EARNINGS_DRIFT"
+    assert both.catalyst_factor == own
 
 
 _RANK_ACCEPTED_BEFORE_NS = 600_000_000_000
@@ -2091,6 +2211,53 @@ def test_a_rank_entry_judged_after_the_fit_close_no_longer_restricts(
         assert isinstance(plan, pf.PaperLaneEntryPlan)
         assert _RANK_NOT_TAKEN in caplog.text
         assert "entry_allowed=False" in caplog.text
+
+
+@pytest.mark.parametrize("late_ranks_first", [True, False])
+def test_a_rank_entry_not_taken_leaves_the_entries_after_it_as_they_are(
+    caplog: pytest.LogCaptureFixture, late_ranks_first: bool
+) -> None:
+    """One entry judged after the fit close is passed over; the rank is read on.
+
+    The other entry is judged inside the fit and does not allow an entry, so its row is not
+    planned, wherever in the rank the late one stands.
+    """
+    late_ns = disc.FIT_END_CLOSE_UTC_NS + 1
+    high, low = Decimal("95.0"), Decimal("72.0")
+    signals = [
+        _wall_signal(as_of_ns=late_ns, research_conviction_score=high if late_ranks_first else low),
+        _wall_signal(
+            symbol="THIN",
+            as_of_ns=disc.FIT_END_CLOSE_UTC_NS,
+            research_conviction_score=low if late_ranks_first else high,
+        ),
+    ]
+    rank = conv.rank_conviction_universe(
+        signals,
+        scanner_entries=[{"symbol": SYM, "score": 80.0}, {"symbol": "THIN", "score": 80.0}],
+        generated_at_ns=late_ns,
+    ).model_dump(mode="json")
+    assert [e["symbol"] for e in rank["entries"]] == (
+        [SYM, "THIN"] if late_ranks_first else ["THIN", SYM]
+    )
+    next(e for e in rank["entries"] if e["symbol"] == "THIN")["leverage_resolution"][
+        "entry_allowed"
+    ] = False
+    scan_doc = {
+        "generated_at_utc": SCAN_NOW.isoformat(),
+        "macro_regime": {"regime": 1, "vix_available": True, "stress_vix_level": "16.0"},
+        "entries": [_mover_row({}), _mover_row({}, symbol="THIN")],
+        "conviction_universe_rank": rank,
+    }
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.paper_farm"):
+        rows = pf._paper_scanner_rows(scan_doc, {})
+
+    assert _RANK_NOT_TAKEN in caplog.text
+    assert rows[SYM]["extreme_mover_eligible"] is True
+    assert "conviction_signal" not in rows[SYM]
+    assert rows["THIN"]["extreme_mover_eligible"] is False
+    assert "conviction_signal" not in rows["THIN"]
 
 
 @pytest.mark.parametrize("allowed", [True, False], ids=["authorising", "restricting"])
@@ -2533,6 +2700,39 @@ def test_a_filing_the_early_second_signal_brings_is_held_to_the_fit_end_too(
             market_rows={SYM: row},
             early_second_signal=_early_second(fund),
             now_s=now_utc.timestamp(),
+        )
+
+    if refusal is None:
+        assert _plan() is not None
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            _plan()
+
+
+@pytest.mark.parametrize(
+    ("fund", "refusal"),
+    [
+        (_FUND_AT_THE_FIT_CLOSE, None),
+        (_FUND_ACCEPTED_LATE, "Post-fit sec_accepted_ns refused"),
+        (_FUND_KNOWN_FROM_LATE, "Post-fit known_from_date refused"),
+    ],
+    ids=["filed_at_the_fit_close", "accepted_one_nanosecond_later", "known_from_the_day_after"],
+)
+def test_a_late_filing_on_the_early_second_signal_is_refused_beside_a_conviction_signal_too(
+    tmp_path: Path, fund: conv.FundamentalQualityProfile, refusal: str | None
+) -> None:
+    """With a signal supplied nothing is synthesized, but the early-second signal still
+    shapes the opportunity and the quality row, so its filing is held to the fit end first."""
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
+
+    def _plan() -> Any:
+        return _door_plan(
+            farm,
+            now_utc,
+            origin="FIRST_HINT",
+            signal=_wall_signal(),
+            early_second_signal=_early_second(fund),
         )
 
     if refusal is None:
@@ -3137,7 +3337,10 @@ def test_rows_the_scan_emits_are_routed_and_reconciled_without_raising(
     sc, manifest_dir = _scan_setup(tmp_path, monkeypatch, state)
     row = sc.scan(top_k=10, output_path=manifest_dir / "movers.json")["entries"][0]
     assert row[scanner.PLAYBACK_GATE_STATUS_FIELD] == status
-    assert row["historical_context"]["prewall_cutoff_iso"] == scanner.PREWALL_PIT_WALL_DATE
+    # Beside an accepted file the context keeps the file's stamp; otherwise it is the bridge's.
+    assert row["historical_context"]["prewall_cutoff_iso"] == (
+        FIT_END_ISO if status == scanner.PLAYBACK_GATE_ACCEPTED else scanner.PREWALL_PIT_WALL_DATE
+    )
 
     now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
     farm, _sims = _paper_farm(tmp_path / "route", now_utc, "117.00")
@@ -3687,15 +3890,24 @@ _BRIDGE_FILE_STATES = ("accepted", "refused", "absent")
 def _bridge_scan(tmp_path: Path, state: str, bridge: str) -> dict[str, Any]:
     """The real scan with the real bridge loader over a synthetic summary file.
 
-    Nothing is patched: the summary file is a parquet written here, the loader derives the
-    edge tier from the row's own statistics, and the movers file the scan writes is read
-    back as the paper lane reads it.
+    The loader is not replaced: the summary file is a parquet written here, the loader derives
+    the edge tier from the row's own statistics, and the movers file the scan writes is read
+    back as the paper lane reads it. The calibration manifests the loader also looks for are
+    absent, because this module's shared fixture points every scanner default path at an
+    empty folder.
     """
     base = tmp_path / f"{state}-{bridge}"
     manifest_dir = base / "manifests"
     manifest_dir.mkdir(parents=True)
     if state == "accepted":
         _write(manifest_dir, _fit_end_doc(per_symbol_profiles={"RICH": _profile("RICH")}))
+    elif state == "accepted_on_a_floor_span":
+        # No fit-cutoff field: accepted on a dated floor-provenance span instead.
+        _write(
+            manifest_dir,
+            _without(_fit_end_doc(per_symbol_profiles={"RICH": _profile("RICH")}), "fit_cutoff_iso")
+            | {"floor_date_span": "2026-07-01..2026-10-01"},
+        )
     elif state == "refused":
         late = "2026-10-15T23:59:00Z"
         _write(
@@ -3917,6 +4129,92 @@ def test_beside_a_refused_or_absent_playback_file_a_bridge_row_keeps_its_wall_st
     assert "n_ignition_events" not in history
 
 
+@pytest.mark.parametrize("row_context", ["none_of_its_own", "the_bridge_row"])
+def test_first_hint_built_alone_keeps_the_playback_stamp_against_a_bridge_row(
+    tmp_path: Path, row_context: str
+) -> None:
+    accepted_dir = _write(tmp_path / "fit", _fit_end_doc()).parent
+    bridge_rows, _provenance = _wall_bridge_rows()
+    candidate = _mover_row(bridge_rows[SYM], price=117.0)
+    if row_context == "none_of_its_own":
+        del candidate["historical_context"]
+
+    first_hint, anomalies, _summary = scanner.compute_first_hint_unusual_volume_movers(
+        [candidate],
+        playback_manifest_dir=accepted_dir,
+        historical_edge_by_symbol=bridge_rows,
+        top_n=5,
+    )
+
+    rows = [*first_hint, *anomalies]
+    assert rows
+    for row in rows:
+        assert row[scanner.PLAYBACK_GATE_STATUS_FIELD] == scanner.PLAYBACK_GATE_ACCEPTED
+        history = row["historical_context"]
+        assert history["prewall_cutoff_iso"] == history["prewall_cutoff_date"] == FIT_END_ISO
+        assert history["playback_provenance"] == scanner.PLAYBACK_PROVENANCE_STRICT_FIT
+        # The bridge row's own fields are still there.
+        assert history["historical_edge_tier"] == "PROVEN_POSITIVE_EDGE"
+        assert history["historical_win_rate"] == 0.52
+        assert history["n_ignition_events"] == 145
+
+
+@pytest.mark.parametrize("row_context_rejected", [False, True])
+def test_the_bundle_keeps_the_playback_stamp_against_a_row_context_that_is_the_bridges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row_context_rejected: bool
+) -> None:
+    """The bundle reads the playback file itself, possibly from another folder than the scan.
+
+    Here the scan found no playback file, so the row's context is the bridge row alone, and
+    the bundle is built beside an accepted file. With the row's context rejected at the
+    bundle's as-of (published later), its stamp and label are still the bridge's.
+    """
+    sc, manifest_dir = _scan_setup(tmp_path, monkeypatch, "absent")
+    scan = sc.scan(top_k=10, output_path=manifest_dir / "movers.json")
+    entry = next(e for e in scan["entries"] if e["symbol"] == SYM)
+    assert entry["historical_context"]["prewall_cutoff_iso"] == WALL_ISO
+    if row_context_rejected:
+        entry["historical_context"] = entry["historical_context"] | {
+            "generated_at_utc": (SCAN_NOW + timedelta(days=30)).isoformat()
+        }
+    accepted_dir = _write(tmp_path / "fit", _fit_end_doc()).parent
+
+    bundle = scanner.build_live_lane_preset_bundle(
+        scan, output_path=tmp_path / "bundle.json", playback_manifest_dir=accepted_dir
+    )
+
+    assert bundle[scanner.PLAYBACK_GATE_DOC_FIELD]["status"] == scanner.PLAYBACK_GATE_ACCEPTED
+    item = next(i for i in bundle["top_potential_symbols"] if i["symbol"] == SYM)
+    history = item["historical_context"]
+    assert history["prewall_cutoff_iso"] == history["prewall_cutoff_date"] == FIT_END_ISO
+    assert history["playback_provenance"] == scanner.PLAYBACK_PROVENANCE_STRICT_FIT
+    assert history["n_ignition_events"] == 145
+
+
+@pytest.mark.parametrize("bridge", ["losing", "winning"])
+def test_a_bridge_row_does_not_restamp_a_file_accepted_on_a_floor_provenance_span(
+    tmp_path: Path, bridge: str
+) -> None:
+    """A file with no fit-cutoff field can be accepted on a dated floor-provenance span.
+
+    Its profiles then carry the same label as a bridge row, so the label cannot tell the two
+    apart. The file's stamp is kept all the same, and the bridge row's fields are merged in.
+    """
+    result = _bridge_scan(tmp_path, "accepted_on_a_floor_span", bridge)
+    assert result["scan"][scanner.PLAYBACK_GATE_DOC_FIELD]["status"] == (
+        scanner.PLAYBACK_GATE_ACCEPTED
+    )
+    history = result["entries"]["RICH"]["historical_context"]
+    assert history["prewall_cutoff_iso"] == history["prewall_cutoff_date"] == FIT_END_ISO
+    assert history["playback_provenance"] == scanner.PLAYBACK_PROVENANCE_FROZEN_PREWALL
+    assert history["n_ignition_events"] == 145
+    assert history["historical_edge_tier"] == _BRIDGE_TIER[bridge]
+    # NOPB is not in the file: its context is the bridge row alone, stamped at the wall.
+    alone = result["entries"]["NOPB"]["historical_context"]
+    assert alone["prewall_cutoff_iso"] == WALL_ISO
+    assert alone["playback_provenance"] == scanner.PLAYBACK_PROVENANCE_FROZEN_PREWALL
+
+
 def test_the_merge_keeps_a_playback_stamp_only_against_a_bridge_row() -> None:
     strict = scanner.PLAYBACK_PROVENANCE_STRICT_FIT
     frozen = scanner.PLAYBACK_PROVENANCE_FROZEN_PREWALL
@@ -3945,8 +4243,38 @@ def test_the_merge_keeps_a_playback_stamp_only_against_a_bridge_row() -> None:
         {"prewall_cutoff_iso": "2026-09-28", "playback_provenance": strict},
     ):
         assert scanner._bridge_over_playback_context(playback, over) == playback | over
-    for under in ({}, {"prewall_cutoff_iso": WALL_ISO, "playback_provenance": frozen}):
+    # History from an accepted file is known by its own cutoff, not by its label: a file
+    # accepted on a floor-provenance span carries the bridge's label, and a context a reader
+    # takes by its date alone keeps what it has.
+    for under in (
+        playback | {"playback_provenance": frozen},
+        {"prewall_cutoff_iso": None, "prewall_cutoff_date": FIT_END_ISO},
+        {"prewall_cutoff_iso": "2026-09-28"},
+    ):
+        merged = scanner._bridge_over_playback_context(under, bridge_row)
+        for key in ("prewall_cutoff_iso", "prewall_cutoff_date", "playback_provenance"):
+            assert merged.get(key) == (under[key] if key in under else bridge_row.get(key))
+        assert merged["historical_edge_tier"] == "NEGATIVE_PREWALL_EDGE"
+    # A context cut later than the fit end, or with no cutoff a reader could take, is not
+    # such history: the bridge row's stamp wins, as in the plain merge.
+    for under in (
+        {},
+        {"prewall_cutoff_iso": "2026-10-02", "playback_provenance": strict},
+        {"prewall_cutoff_iso": "2026-10-10", "playback_provenance": frozen},
+        {"prewall_cutoff_iso": WALL_ISO, "prewall_cutoff_date": WALL_ISO},
+        {"prewall_cutoff_iso": "not-a-date"},
+    ):
         assert scanner._bridge_over_playback_context(under, bridge_row) == under | bridge_row
+        assert (
+            scanner._bridge_over_playback_context(under, bridge_row)["prewall_cutoff_iso"]
+            == WALL_ISO
+        )
+    # A bridge row that states the second cutoff key does not restamp through that one either.
+    twice_stamped = bridge_row | {"prewall_cutoff_date": WALL_ISO}
+    assert (
+        scanner._bridge_over_playback_context(playback, twice_stamped)["prewall_cutoff_date"]
+        == FIT_END_ISO
+    )
     # Neither argument is changed.
     assert playback["prewall_cutoff_iso"] == FIT_END_ISO
     assert bridge_row["prewall_cutoff_iso"] == WALL_ISO
@@ -4008,3 +4336,58 @@ def test_a_bridge_row_changes_nothing_in_a_paper_reverse_without_playback(
     assert stored["winning"] == stored["none"]
     assert stored["none"]["n_reconcile_events"] in (None, 0)
     assert stored["losing"]["n_reconcile_events"] == 0
+
+
+@pytest.mark.parametrize("state", ["refused", "absent"])
+def test_a_bridge_rows_win_rate_is_not_read_as_a_reversal_hit_rate(
+    tmp_path: Path, state: str
+) -> None:
+    """The control for the test above, where no event gives a rate any weight.
+
+    Here the row states thirty-two reconcile events and no reversal hit rate. A losing and a
+    winning bridge row still give the same shrunk rate on both paths, and a stated rate moves
+    it: a bridge win rate read in its place would have shown.
+    """
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+
+    def _shrunk(root: Path, bridge: str, **stated: Any) -> tuple[Any, Any]:
+        row = _bridge_scan(root / "scan", state, bridge)["paper_rows"]["NOPB"]
+        # The row states the events itself. The scan's statistics block would outrank that
+        # with its own count of none, so its two reconcile figures are left out of it.
+        statistics = {
+            key: value
+            for key, value in (row.get("playback_scarcity") or {}).items()
+            if key not in ("reconcile_events_n", "shrunk_reconcile_hit_rate")
+        }
+        climax = (
+            _climax_row(row["historical_context"])
+            | {"n_reconcile_events": 32, "playback_scarcity": statistics}
+            | stated
+        )
+        _farm, _lane, guard = _open_guard(root / "row", now_utc)
+        assert (
+            guard.evaluate_live_climax_reconcile_from_row(
+                climax, current_price=Decimal("123.00"), session="RTH", now_utc=now_utc
+            )
+            is not None
+        )
+        from_the_row = dict(guard.reconcile_reverse_decision)
+        _farm2, lane2, stored_guard = _open_guard(root / "print", now_utc)
+        execution._sync_guard_pyramid_metadata(stored_guard, macro_regime=1, row_meta=climax)
+        request = stored_guard._build_extreme_volume_reconcile_input(Decimal("123.00"), "RTH")
+        assert request is not None
+        stored_guard.maybe_trigger_extreme_volume_reconcile_reverse(
+            request, now_utc=now_utc, drawdown_breaker=lane2.breaker, now_s=now_utc.timestamp()
+        )
+        from_a_print = dict(stored_guard.reconcile_reverse_decision)
+        assert from_the_row["n_reconcile_events"] == from_a_print["n_reconcile_events"] == 32
+        return (
+            from_the_row["shrunk_reconcile_hit_rate"],
+            from_a_print["shrunk_reconcile_hit_rate"],
+        )
+
+    winning = _shrunk(tmp_path / "w", "winning")
+    assert _shrunk(tmp_path / "l", "losing") == winning == _shrunk(tmp_path / "n", "none")
+    # With events on the record a rate has weight: a stated one moves both figures.
+    stated = _shrunk(tmp_path / "s", "winning", reconcile_reversal_hit_rate=0.95)
+    assert stated[0] != winning[0] and stated[1] != winning[1]

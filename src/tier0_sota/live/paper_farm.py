@@ -4474,13 +4474,13 @@ def _paper_scanner_rows(
                 # integer refuses the whole rank where it is validated, as before.
                 if entry.as_of_ns > discovery.FIT_END_CLOSE_UTC_NS:
                     logging.getLogger(__name__).warning(
-                        "conviction rank entry for %s not taken: as_of_ns=%d sec_accepted_ns=%s "
-                        "is after the fit end %d (entry_allowed=%s, sized_shares=%s, "
+                        "conviction rank entry for %s not taken: its as_of_ns=%d is after the "
+                        "fit end %d (sec_accepted_ns=%s; entry_allowed=%s, sized_shares=%s, "
                         "leverage_stage=%s, leverage_factor=%s go unapplied)",
                         entry.symbol,
                         entry.as_of_ns,
-                        entry.sec_accepted_ns,
                         discovery.FIT_END_CLOSE_UTC_NS,
+                        entry.sec_accepted_ns,
                         prior.entry_allowed,
                         prior.sized_shares,
                         prior.leverage_stage,
@@ -5625,6 +5625,15 @@ def resolve_lane_entry_plan(
             raise ValueError(
                 "Early-second breaking-point signal does not match symbol, side and session"
             )
+        if early_second_signal.fundamental_quality is not None:
+            # Item 834: its filing is held to the fit end before the signal shapes anything:
+            # the opportunity built from it, the synthesized signal and the quality row,
+            # with or without a conviction signal beside it.
+            _refuse_filing_after_fit_end(
+                source,
+                early_second_signal.fundamental_quality.sec_accepted_ns,
+                early_second_signal.fundamental_quality.known_from_date,
+            )
         if opportunity is None:
             opportunity = conviction.evaluate_symbol_opportunity_confidence(
                 conviction.early_second_signal_to_playback_input(early_second_signal)
@@ -5650,13 +5659,6 @@ def resolve_lane_entry_plan(
                 synth_row["as_of_date"] = early_second_signal.as_of_date
             if "natr_pct" not in synth_row:
                 synth_row["natr_pct"] = early_second_signal.natr_pct
-            if early_second_signal.fundamental_quality is not None:
-                # Item 834: held to the fit end even when the row's own key keeps it off the row.
-                _refuse_filing_after_fit_end(
-                    source,
-                    early_second_signal.fundamental_quality.sec_accepted_ns,
-                    early_second_signal.fundamental_quality.known_from_date,
-                )
         eff_signal = _synthesize_opportunity_signal(
             source=source,
             side=side,
@@ -10055,11 +10057,16 @@ class PaperFarmCoordinator:
         elif setup_arch and setup_arch.upper() not in generic_tags:
             resolved_archetype = setup_arch
         else:
-            # Item 834: a catalyst known after the fit end gives no hint here. The entry plan
-            # below does not take it either, after it has been checked as any other.
-            cf_hint = (
-                item_cf.archetype_hint
+            # Item 834: a catalyst known after the fit end gives no hint here, and does not
+            # hide the hint of the signal's own earlier one.
+            hint_cf = (
+                item_cf
                 if item_cf is not None and _catalyst_known_by_fit_end(item_cf)
+                else (signal.catalyst_factor if signal is not None else None)
+            )
+            cf_hint = (
+                hint_cf.archetype_hint
+                if hint_cf is not None and _catalyst_known_by_fit_end(hint_cf)
                 else ""
             )
             resolved_archetype = potential_cat or setup_arch or cf_hint or ""
@@ -10094,6 +10101,14 @@ class PaperFarmCoordinator:
             if (item_cf is not None and (signal is None or item_cf.known_at_ns <= signal.as_of_ns))
             else (signal.catalyst_factor if signal is not None else None)
         )
+        if (
+            item_cf is not None
+            and plan_cf is not item_cf
+            and not _catalyst_known_by_fit_end(item_cf)
+        ):
+            # Item 834: a signal judged inside the fit never pairs with a row catalyst known
+            # after it, so the entry plan is not offered this one and cannot say so itself.
+            _warn_catalyst_not_taken(source, item_cf, "on the row")
         grand_opportunity = _extract_opportunity_confidence_from_row(
             merged_row,
             source=target,
