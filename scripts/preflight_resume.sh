@@ -101,10 +101,13 @@ report_tmpfs_usage() {
   TMP_BYTES=${BASH_REMATCH[1]}
   TMP_BYTES_STATUS=ok
   if (( TMP_BYTES > 2 * 1024 ** 3 )); then
-    # Embedded pytest sessions may have neither a .lock nor pytest in argv.
-    # Never prune their directories, even during reconcile: pytest owns retention.
+    # The probe worked, but usage is over the 2 GiB budget: the manifest says "warn", not "ok".
+    TMP_BYTES_STATUS=warn
+    # Embedded pytest sessions may have neither a .lock nor pytest in argv, so this guard never
+    # prunes their directories, even during reconcile. tier0-wsl-tmp-prune.timer removes stale
+    # ones after checking /proc for open references; pytest's own retention covers the rest.
     user=$(id -un) || user=unknown
-    log_line WARN "$path tmpfs exceeds 2 GiB ($TMP_BYTES bytes); leaving $path/pytest-of-$user to pytest retention"
+    log_line WARN "$path tmpfs exceeds 2 GiB ($TMP_BYTES bytes); leaving $path/pytest-of-$user to tier0-wsl-tmp-prune.timer and pytest retention"
   fi
 }
 

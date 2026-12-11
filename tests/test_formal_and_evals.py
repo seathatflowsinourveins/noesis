@@ -1286,7 +1286,7 @@ def test_item678_inspect_eval_live_api_solver_and_mlflow_uri_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Item 678: tier0_inspect_eval defaults to deterministic offline solver and live HTTP
-    MLflow :5000 (rejecting split-brain sqlite/file URIs fail-closed)."""
+    MLflow :15000 (rejecting split-brain sqlite/file URIs fail-closed)."""
     from evals.tier0_inspect_eval import (
         DEFAULT_LIVE_MLFLOW_TRACKING_URI,
         build_optional_live_api_solver,
@@ -1295,7 +1295,7 @@ def test_item678_inspect_eval_live_api_solver_and_mlflow_uri_contract(
 
     monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
     assert resolve_live_mlflow_tracking_uri() == DEFAULT_LIVE_MLFLOW_TRACKING_URI
-    assert DEFAULT_LIVE_MLFLOW_TRACKING_URI == "http://127.0.0.1:5000"
+    assert DEFAULT_LIVE_MLFLOW_TRACKING_URI == "http://127.0.0.1:15000"
 
     for bad_uri in ("sqlite:///mlflow.db", "file:///tmp/mlruns", "ftp://127.0.0.1:5000"):
         with pytest.raises(ValueError, match="split-brain"):
@@ -1315,7 +1315,7 @@ def test_item678_inspect_eval_live_api_solver_and_mlflow_uri_contract(
     )
     assert anth_cfg["mode"] == "live_banked_api"
     assert anth_cfg["model"] == "anthropic/claude-sonnet-4-6"
-    assert anth_cfg["mlflow_tracking_uri"] == "http://127.0.0.1:5000"
+    assert anth_cfg["mlflow_tracking_uri"] == "http://127.0.0.1:15000"
     assert isinstance(anth_cfg["solver"], list) and len(anth_cfg["solver"]) == 2
 
     oai_cfg = build_optional_live_api_solver(

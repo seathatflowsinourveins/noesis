@@ -13,7 +13,7 @@ from decimal import Decimal
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from dagster import (
     Config,
@@ -25,6 +25,9 @@ from dagster import (
     job,
     op,
 )
+
+if TYPE_CHECKING:
+    from evals.decimal_meter import BankedPoolBalance
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -2088,24 +2091,22 @@ def _assert_off_hot_path_banked_api_guards(
             "(fail-closed; zero paid-card fallback and zero silent fake-green)"
         )
 
-    raw_headroom = (
-        pool_headroom_raw.strip()
-        or os.environ.get("TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD", "").strip()
-    )
-    pool_headroom: Decimal | None = None
-    if raw_headroom:
-        try:
-            pool_headroom = Decimal(raw_headroom)
-        except Exception as exc:
-            raise DailyBudgetExceededError(
-                f"Invalid TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD={raw_headroom!r}"
-            ) from exc
-        if not pool_headroom.is_finite() or pool_headroom <= Decimal("0"):
-            raise DailyBudgetExceededError(
-                "Banked-API pool headroom above USD 25.00 floor must be > 0 "
-                f"(got {raw_headroom!r}; USD 0.00 card liability policy)"
-            )
-    return resolved_budget, pool_headroom
+    pool_balance = _resolve_off_hot_path_pool_balance(pool_headroom_raw)
+    return resolved_budget, pool_balance.remaining_above_floor_usd
+
+
+def _resolve_off_hot_path_pool_balance(pool_headroom_raw: str = "") -> "BankedPoolBalance":
+    """Resolve headroom above the USD 25.00 floor and the source that number came from.
+
+    A metered balance in `TIER0_BANKED_API_POOL_METERED_BALANCE_USD` needs a recent as-of time.
+    The op config or `TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD` is a static allowance.
+    When both are set the smaller headroom is enforced, so a metered reading never loosens an
+    explicit cap, and the receipt names the source of the enforced number. Neither is a provider
+    balance readback.
+    """
+    from evals.decimal_meter import resolve_banked_api_pool_balance
+
+    return resolve_banked_api_pool_balance(static_headroom_raw=pool_headroom_raw)
 
 
 def _load_prewall_edgar_digest(manifests_dir: Path, explicit_path: str = "") -> Any:
@@ -2177,6 +2178,7 @@ def pydantic_dbos_edgar_catalyst_op(
         budget_env_var="TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD",
         pool_headroom_raw=config.pool_remaining_above_floor_usd,
     )
+    pool_balance = _resolve_off_hot_path_pool_balance(config.pool_remaining_above_floor_usd)
     mlflow_uri = _resolve_off_hot_path_mlflow_uri(config.mlflow_tracking_uri)
     otel_base, otel_traces_url, otel_metrics_url = _resolve_off_hot_path_otel_endpoints(
         config.otel_otlp_endpoint
@@ -2201,6 +2203,7 @@ def pydantic_dbos_edgar_catalyst_op(
         otel_metrics_url=otel_metrics_url,
         emit_live_telemetry=True,
         out_receipt_path=brief_receipt_path,
+        genai_meter_receipt_dir=manifests_dir,
     )
     wf_receipt = run_edgar_catalyst_workflow(digest, wf_cfg, use_dbos=True)
     if (
@@ -2229,6 +2232,7 @@ def pydantic_dbos_edgar_catalyst_op(
                 "fit_cutoff_iso": FIT_END_DATE.isoformat(),
                 "daily_budget_usd": str(daily_budget),
                 "pool_floor_usd": str(_BANKED_API_POOL_FLOOR_USD),
+                "pool_balance": pool_balance.to_dict(),
                 "card_liability_usd": str(_BANKED_API_CARD_LIABILITY_USD),
                 "mlflow_tracking_uri": mlflow_uri,
                 "otel_otlp_endpoint": otel_base,
@@ -2294,7 +2298,18 @@ def promptfoo_regression_op(
         budget_env_var="TIER0_PROMPTFOO_DAILY_BUDGET_USD",
         pool_headroom_raw=config.pool_remaining_above_floor_usd,
     )
-    if pool_headroom is not None and daily_budget > pool_headroom:
+    pool_balance = _resolve_off_hot_path_pool_balance(config.pool_remaining_above_floor_usd)
+    if pool_headroom is None:
+        # This op always makes funded calls. With no headroom configured there is nothing to
+        # hold the spend above the pool floor, so the run is refused, not waved through.
+        raise DailyBudgetExceededError(
+            "Promptfoo regression is a funded run and no banked-API pool headroom is configured "
+            "(USD 25.00 pool floor; fail-closed): set TIER0_BANKED_API_POOL_METERED_BALANCE_USD "
+            "with TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC, or "
+            "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD, or op config "
+            "pool_remaining_above_floor_usd"
+        )
+    if daily_budget > pool_headroom:
         raise DailyBudgetExceededError(
             "Promptfoo daily budget cap exceeds remaining banked-API headroom above "
             f"USD 25.00 pool floor ({daily_budget} > {pool_headroom})"
@@ -2323,6 +2338,8 @@ def promptfoo_regression_op(
         otel_metrics_url=otel_metrics_url,
         emit_live_telemetry=True,
         max_concurrency=config.max_concurrency,
+        genai_meter_receipt_dir=manifests_dir,
+        pool_balance=pool_balance,
     )
     schedule_receipt = cast(
         dict[str, Any],
@@ -2339,6 +2356,7 @@ def promptfoo_regression_op(
                 "fit_cutoff_iso": FIT_END_DATE.isoformat(),
                 "daily_budget_usd": str(daily_budget),
                 "pool_floor_usd": str(_BANKED_API_POOL_FLOOR_USD),
+                "pool_balance": pool_balance.to_dict(),
                 "card_liability_usd": str(_BANKED_API_CARD_LIABILITY_USD),
                 "promptfoo_disable_telemetry": "1",
                 "promptfoo_disable_update": "1",
@@ -2356,6 +2374,33 @@ def promptfoo_regression_op(
             f"status={suite_result.get('status')!r}"
         )
     return cast(dict[str, object], schedule_receipt)
+
+
+def summarize_promptfoo_regression_for_journal(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Build the one-line journal status the Promptfoo regression timer prints.
+
+    `run_promptfoo_suite` returns the case counts and telemetry under
+    `suite_result["summary"]`. A key missing there is read from the top level of
+    `suite_result`, so an older result shape still reports its counts.
+    """
+    raw_suite = receipt.get("suite_result")
+    suite: Mapping[str, Any] = raw_suite if isinstance(raw_suite, Mapping) else {}
+    raw_summary = suite.get("summary")
+    summary: Mapping[str, Any] = raw_summary if isinstance(raw_summary, Mapping) else {}
+
+    def _pick(key: str) -> Any:
+        return summary[key] if key in summary else suite.get(key)
+
+    return {
+        "status": receipt.get("status"),
+        "passed_cases": _pick("passed_cases"),
+        "total_cases": _pick("total_cases"),
+        "failed_cases": _pick("failed_cases"),
+        "telemetry": _pick("telemetry"),
+        "observability": suite.get("observability"),
+        "pool_balance": receipt.get("pool_balance"),
+        "genai_meter_receipt": suite.get("genai_meter_receipt"),
+    }
 
 
 @job(

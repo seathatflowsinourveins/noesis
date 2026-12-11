@@ -720,6 +720,8 @@ def test_tca_implementation_shortfall_decimal_and_borrow_accrual() -> None:
             + s * (horizon_px - decision_px) * Decimal(unfilled_qty)
         ).quantize(Decimal("0.000001"))
         assert rec.total_is_usd == expected_usd
+        # A fill with its arrival quote always has both (None only without one, Audit 799).
+        assert rec.delay_bps is not None and rec.execution_bps is not None
         assert rec.total_net_cost_bps == (
             rec.delay_bps
             + rec.execution_bps

@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekday 17:30 ET Off-Hot-Path Promptfoo Live Regression Suite Timer
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 17:30:00 America/New_York
+Persistent=false
+AccuracySec=30s
+Unit=tier0-sota-promptfoo-regression.service
+
+[Install]
+WantedBy=timers.target

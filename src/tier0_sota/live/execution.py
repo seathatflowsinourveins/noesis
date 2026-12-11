@@ -2188,7 +2188,11 @@ def refresh_paper_tca_calibration_manifest(manifest_dir: Path) -> dict[str, Any]
     """
     from tier0_sota.live import tca_parity
 
-    raw_fills, lanes_queried, duckdb_errors = tca_parity._load_paper_fills_from_duckdb(manifest_dir)
+    # Measured fills only: a fill without a causal arrival quote is counted on its own, never
+    # read as a zero-cost sample (Audit 799).
+    raw_fills, lanes_queried, duckdb_errors, unmeasured_fills = (
+        tca_parity._load_measured_paper_fills_from_duckdb(manifest_dir)
+    )
     if not raw_fills or duckdb_errors:
         return None
     sim_base_1x = float(tca_parity.TCA_CALIBRATED_COST_BPS_1X)
@@ -2256,6 +2260,7 @@ def refresh_paper_tca_calibration_manifest(manifest_dir: Path) -> dict[str, Any]
         rec_2x=rec_2x,
         overall_within_2x=overall_within_2x,
         be_fee_by_session={},
+        unmeasured_fills_count=unmeasured_fills,
     )
     cal_payload["calibration_scope"] = "local_paper_tca_fills_only"
     cal_payload["broker_history_completeness_asserted"] = False

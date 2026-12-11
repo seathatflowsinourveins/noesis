@@ -36,7 +36,9 @@ def _ensure_repo_root_on_sys_path() -> None:
 
 _ensure_repo_root_on_sys_path()
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
-DEFAULT_LIVE_MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
+# Host loopback publish port of the MLflow tracking server (container port 5000 + 10000),
+# the same default every other off-hot-path emitter resolves. MLFLOW_TRACKING_URI overrides it.
+DEFAULT_LIVE_MLFLOW_TRACKING_URI = "http://127.0.0.1:15000"
 ALLOWED_LIVE_API_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
 BANNED_LIBS = ("yfinance", "backtrader", "vectorbt", "quantstats", "talib", "mlfinlab")
 FORBIDDEN_PORTS = (4001, 7496, 8798, 8796)
@@ -323,7 +325,7 @@ def tier0_invariant_solver() -> Any:
 
 
 def resolve_live_mlflow_tracking_uri(tracking_uri: str | None = None) -> str:
-    """Resolve live MLflow 3.18.0 HTTP tracking URI (default `http://127.0.0.1:5000`),
+    """Resolve live MLflow 3.18.0 HTTP tracking URI (default `http://127.0.0.1:15000`),
     failing closed on split-brain local SQLite or file-store URIs."""
     raw = (
         tracking_uri
