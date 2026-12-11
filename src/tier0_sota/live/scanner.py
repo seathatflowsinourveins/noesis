@@ -4637,6 +4637,20 @@ def _load_persymbol_mtf_playback_gated(
     # no as-of of its own. A profile with no stamp of its own is handed the file's below.
     doc_stamps = [doc.get("prewall_cutoff_iso"), doc.get("prewall_cutoff_date")]
     doc_own_cutoff = _earliest_stamp(doc_stamps)
+
+    def _profile_stamp_fill(raw_prof: Mapping[str, Any]) -> Any:
+        """What a pre-wall stamp key the profile lacks is filled with.
+
+        The profile's own stamp when it states one under the other key, so that a reader of
+        either key takes the day the profile's closes were held to. A profile with no stamp
+        of its own takes the file's own cutoff, the earlier of the file's two stamps, which
+        is the day the file's closes were held to.
+        """
+        own = _earliest_stamp(
+            [raw_prof.get(key) for key in ("prewall_cutoff_iso", "prewall_cutoff_date")]
+        )
+        return own if _present(own) else doc_own_cutoff
+
     observed_close_own_cutoffs: dict[str, Any] = {"max_observed_bar_close_utc": doc_own_cutoff}
     if _present(doc.get("last_included_close_utc")):
         observed_close_fields.append(
@@ -4647,13 +4661,21 @@ def _load_persymbol_mtf_playback_gated(
         if not isinstance(raw_prof, Mapping):
             continue
         for key in _PLAYBACK_PROFILE_CUTOFF_KEYS:
-            if _present(raw_prof.get(key)):
-                cutoff_fields.append((f"profile:{raw_sym}:{key}", raw_prof.get(key)))
-        # What the profile will carry once the file's stamp has filled a key it lacks. A key
-        # it has, even empty, is not filled; with neither stamp it would be read at the wall,
+            raw_stamp = raw_prof.get(key)
+            if isinstance(raw_stamp, str) and raw_stamp and not raw_stamp.strip():
+                # Not empty and not a date: a reader that takes the first stamp that is set
+                # would take this one and fail on it. Refused here, by name.
+                return _refuse(
+                    f"fit_gate:invalid_or_missing_cutoff:profile:{raw_sym}:{key}={raw_stamp!r}"
+                )
+            if _present(raw_stamp):
+                cutoff_fields.append((f"profile:{raw_sym}:{key}", raw_stamp))
+        # What the profile will carry once a stamp key it lacks has been filled. A key it
+        # has, even empty, is not filled; with neither stamp it would be read at the wall,
         # and the validator refuses a close that has no cutoff of its own.
+        stamp_fill = _profile_stamp_fill(raw_prof)
         prof_own_cutoff = _earliest_stamp(
-            [raw_prof.get(key, wall_raw) for key in ("prewall_cutoff_iso", "prewall_cutoff_date")]
+            [raw_prof.get(key, stamp_fill) for key in ("prewall_cutoff_iso", "prewall_cutoff_date")]
         )
         for key in _PLAYBACK_PROFILE_CLOSE_KEYS:
             if _present(raw_prof.get(key)):
@@ -4750,8 +4772,9 @@ def _load_persymbol_mtf_playback_gated(
             continue
         is_neg_disarm = _is_negative_prewall_edge_profile(raw_prof)
         prof = dict(raw_prof)
-        prof.setdefault("prewall_cutoff_iso", wall_raw)
-        prof.setdefault("prewall_cutoff_date", wall_raw)
+        stamp_fill = _profile_stamp_fill(raw_prof)
+        prof.setdefault("prewall_cutoff_iso", stamp_fill)
+        prof.setdefault("prewall_cutoff_date", stamp_fill)
         prof_fit_cutoff = str(prof.get("fit_cutoff_iso") or file_fit_cutoff or "")
         prof["playback_provenance"] = classify_playback_provenance(
             prof_fit_cutoff, has_explicit_fit_cutoff=bool(prof_fit_cutoff)
@@ -11459,20 +11482,15 @@ def build_live_lane_preset_bundle(
         playback_lookup, playback_gate = _load_persymbol_mtf_playback_gated(
             playback_manifest_dir, as_of_utc=bundle_as_of
         )
-    elif (
-        output_path is not None
-        and (output_path.parent / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).is_file()
-    ):
+    elif output_path is not None:
+        # The loader looks at the path itself: a file that is there is judged, one that is
+        # not is reported absent, and a folder that cannot be looked into is a refusal with
+        # its reason instead of an error out of the bundle.
         playback_lookup, playback_gate = _load_persymbol_mtf_playback_gated(
             output_path.parent, as_of_utc=bundle_as_of
         )
-    elif output_path is None:
-        playback_lookup, playback_gate = _load_persymbol_mtf_playback_gated(as_of_utc=bundle_as_of)
     else:
-        playback_lookup = {}
-        playback_gate = _playback_gate_absent(
-            output_path.parent / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
-        )
+        playback_lookup, playback_gate = _load_persymbol_mtf_playback_gated(as_of_utc=bundle_as_of)
     playback_gate_fields = _playback_gate_entry_fields(playback_gate)
     entries = [e for e in (scan_doc.get("entries") or ()) if isinstance(e, Mapping)]
     active_session = str(entries[0].get("session") if entries else "CLOSED").strip().upper()

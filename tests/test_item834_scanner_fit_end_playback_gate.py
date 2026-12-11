@@ -858,6 +858,154 @@ def test_a_profile_with_no_observed_maximum_is_held_to_its_day_on_the_files_clos
         assert lookup == {}
 
 
+# --- the four smaller findings of the review of pull request 344 ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("stated", "lacking"),
+    [("prewall_cutoff_iso", "prewall_cutoff_date"), ("prewall_cutoff_date", "prewall_cutoff_iso")],
+)
+def test_a_profile_that_states_one_earlier_stamp_is_read_at_that_stamp_under_both_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stated: str, lacking: str
+) -> None:
+    """The key the profile lacks is filled from the profile's own stamp, not the file's later one.
+
+    The four as-of sites read ``prewall_cutoff_date`` before ``prewall_cutoff_iso``: a profile
+    that states 2026-09-15 under one key alone was read at the file's 2026-10-01 under the
+    other. Its closes are held to its own day, so that is the day a reader takes.
+    """
+    own_day, own_close = "2026-09-15", "2026-09-15T19:59:00Z"
+    doc = _with_profile(
+        _fit_end_doc(),
+        **{
+            stated: own_day,
+            "max_bar_close_utc": own_close,
+            "max_observed_bar_close_utc": own_close,
+        },
+    )
+    assert lacking not in doc["per_symbol_profiles"][SYM]
+    lookup, gate = _load(tmp_path, doc)
+    assert gate["status"] == scanner.PLAYBACK_GATE_ACCEPTED, gate["reason"]
+    assert lookup[SYM]["prewall_cutoff_iso"] == lookup[SYM]["prewall_cutoff_date"] == own_day
+    # A profile with no stamp of its own still takes the file's.
+    assert (
+        lookup["THIN"]["prewall_cutoff_iso"]
+        == lookup["THIN"]["prewall_cutoff_date"]
+        == (FIT_END_ISO)
+    )
+    # The scan's own as-of site then judges the profile at its own day, not at the file's.
+    seen = _spy_inputs(monkeypatch, "SymbolPlaybackQualityInput")
+    _enrich(lookup[SYM])
+    own_as_of_ns = conv.resolve_pit_as_of_ns(None, own_day)
+    assert [kw["as_of_ns"] for kw in seen] == [own_as_of_ns]
+    assert own_as_of_ns < conv.resolve_pit_as_of_ns(None, FIT_END_ISO) == FIT_END_DAY_END_NS
+
+
+def test_a_profiles_one_stamp_later_than_the_files_holds_its_closes_to_that_stamp(
+    tmp_path: Path,
+) -> None:
+    # The file is cut on 2026-09-28. A profile that states 2026-09-30 under one key is read
+    # at 2026-09-30 under both, and its own close is held to that day and no later.
+    own = {"prewall_cutoff_iso": "2026-09-30", "max_observed_bar_close_utc": "2026-10-01T00:00:00Z"}
+    lookup, gate = _load(tmp_path / "at", _with_profile(_early_doc(), **own))
+    assert gate["status"] == scanner.PLAYBACK_GATE_ACCEPTED, gate["reason"]
+    assert lookup[SYM]["prewall_cutoff_iso"] == lookup[SYM]["prewall_cutoff_date"] == "2026-09-30"
+    late = own | {"max_observed_bar_close_utc": "2026-10-01T00:00:01Z"}
+    lookup, gate = _load(tmp_path / "past", _with_profile(_early_doc(), **late))
+    assert gate["status"] == scanner.PLAYBACK_GATE_REFUSED
+    assert gate["reason"] == (
+        f"{_OWN_LATE}profile:CBRS:max_observed_bar_close_utc="
+        "2026-10-01T00:00:01+00:00:cutoff=2026-09-30"
+    )
+    assert lookup == {}
+
+
+def _two_stamp_doc(profile_close: str) -> dict[str, Any]:
+    """A file with two stamps: 2026-10-01 under one key, 2026-09-20 under the other."""
+    file_close = "2026-09-20T19:59:00Z"
+    return _fit_end_doc(
+        prewall_cutoff_date="2026-09-20",
+        max_observed_bar_close_utc=file_close,
+        per_symbol_profiles={
+            SYM: _profile(SYM, max_bar_close_utc=profile_close)
+            | {"max_observed_bar_close_utc": profile_close},
+            "THIN": _profile("THIN", n_ignition_events=2, max_bar_close_utc=file_close),
+        },
+    )
+
+
+def test_an_unstamped_profile_takes_the_files_own_cutoff_not_the_later_of_its_two_stamps(
+    tmp_path: Path,
+) -> None:
+    """The file's own cutoff is the earlier of its two stamps; its closes are held to it."""
+    for sym_profile in _two_stamp_doc("2026-09-20T19:59:00Z")["per_symbol_profiles"].values():
+        assert "prewall_cutoff_iso" not in sym_profile
+        assert "prewall_cutoff_date" not in sym_profile
+    lookup, gate = _load(tmp_path / "inside", _two_stamp_doc("2026-09-20T19:59:00Z"))
+    assert gate["status"] == scanner.PLAYBACK_GATE_ACCEPTED, gate["reason"]
+    for sym in (SYM, "THIN"):
+        assert (
+            lookup[sym]["prewall_cutoff_iso"]
+            == lookup[sym]["prewall_cutoff_date"]
+            == ("2026-09-20")
+        )
+    # A close after the file's own cutoff day, under the file's later stamp, refuses the file.
+    lookup, gate = _load(tmp_path / "past", _two_stamp_doc("2026-09-25T19:59:00Z"))
+    assert gate["status"] == scanner.PLAYBACK_GATE_REFUSED
+    assert gate["reason"] == (
+        f"{_OWN_LATE}profile:CBRS:max_observed_bar_close_utc="
+        "2026-09-25T19:59:00+00:00:cutoff=2026-09-20"
+    )
+    assert lookup == {}
+
+
+@pytest.mark.parametrize("key", ["prewall_cutoff_iso", "prewall_cutoff_date", "fit_cutoff_iso"])
+@pytest.mark.parametrize("blank", [" ", "   ", "\t", "\n"])
+def test_a_profile_stamp_that_is_only_whitespace_refuses_the_file_at_the_gate(
+    tmp_path: Path, key: str, blank: str
+) -> None:
+    """Set, and not a date: a reader that takes the first stamp that is set would fail on it."""
+    other = {"prewall_cutoff_iso": FIT_END_ISO, "prewall_cutoff_date": FIT_END_ISO}
+    lookup, gate = _load(tmp_path, _with_profile(_fit_end_doc(), **(other | {key: blank})))
+    assert gate["status"] == scanner.PLAYBACK_GATE_REFUSED
+    assert gate["reason"] == f"fit_gate:invalid_or_missing_cutoff:profile:CBRS:{key}={blank!r}"
+    assert lookup == {}
+
+
+def test_the_bundle_reports_a_playback_folder_it_cannot_look_into_as_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bundle builder's own look at the playback path goes through the loader's guard."""
+    manifest_dir = tmp_path / "manifests"
+    _write(manifest_dir, _fit_end_doc())
+    monkeypatch.setattr(scanner, "load_historical_edge_bridge", lambda **_kw: ({}, {}))
+    scan = _offline_scanner(manifest_dir, (SYM,)).scan(
+        top_k=10, output_path=manifest_dir / "live_whole_market_movers_manifest.json"
+    )
+    playback_path = manifest_dir / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
+    real_is_file = Path.is_file
+
+    def _denied(self: Path) -> bool:
+        if self == playback_path:
+            raise PermissionError("denied")
+        return real_is_file(self)
+
+    out = manifest_dir / "live_lane_order_preset_bundle.json"
+    seen = scanner.build_live_lane_preset_bundle(scan, output_path=out)
+    assert seen[scanner.PLAYBACK_GATE_DOC_FIELD]["status"] == scanner.PLAYBACK_GATE_ACCEPTED
+    monkeypatch.setattr(Path, "is_file", _denied)
+    bundle = scanner.build_live_lane_preset_bundle(scan, output_path=out)
+    gate = bundle[scanner.PLAYBACK_GATE_DOC_FIELD]
+    assert gate["status"] == scanner.PLAYBACK_GATE_REFUSED
+    assert gate["reason"] == "unreadable_manifest_path:PermissionError"
+    assert [item["symbol"] for item in bundle["top_potential_symbols"]] == [SYM]
+    # A playback file that is simply not there is still reported absent.
+    monkeypatch.setattr(Path, "is_file", real_is_file)
+    playback_path.unlink()
+    absent = scanner.build_live_lane_preset_bundle(scan, output_path=out)
+    assert absent[scanner.PLAYBACK_GATE_DOC_FIELD]["status"] == scanner.PLAYBACK_GATE_ABSENT
+
+
 def test_the_own_cutoff_bound_follows_the_pre_wall_stamp_not_the_fit_cutoff(
     tmp_path: Path,
 ) -> None:
