@@ -10,16 +10,27 @@ An entry is removed only when all of these hold:
   this repository's `noesis_promptfoo_*` / `noesis_dbos_*` temp files). Nothing else is listed,
   so agent, daemon and lock directories are never candidates;
 - it is owned by the calling user, is not a symlink, and holds no mount point;
-- its pytest `.lock` is absent, or names a process that no longer exists;
+- its pytest `.lock` is absent, or names a process that no longer exists. A lock that cannot be
+  examined is treated as held;
 - every directory inside it can be read, and nothing inside it changed within
   `--min-age-minutes`. An unreadable directory may hold a file written a second ago, so such an
   entry is kept and counted as `unreadable`;
-- no process has its working directory, root, an open file or a memory mapping inside it.
+- no process that can be inspected has its working directory, root, an open file or a memory
+  mapping inside it.
 
-The last check reads `/proc`. If a process of the calling user cannot be inspected, and it is not
-one of the known session helpers (`--ignore-uninspectable-comm`), nothing is pruned and the exit
-status is 3: an unknown reader is treated as a reader. Only a descriptor or process that has gone
-away between listing and reading is skipped.
+The last check reads `/proc`, once before the entries are judged and once more just before the
+first removal. If a process of the calling user, or one whose owner cannot be read, cannot be
+inspected, and it is not one of the known session helpers (`--ignore-uninspectable-comm`),
+nothing is pruned and the exit status is 3: an unknown reader is treated as a reader. Only a
+descriptor or process that has gone away between listing and reading is skipped.
+
+Limit of that check: an unprivileged run cannot inspect other users' processes (root daemons,
+containers), and refusing to run while any exists would mean never running. Such a process is
+therefore not treated as a reader, and an entry it uses is protected only by the ownership, lock
+and age rules above. The report counts these processes, with their names, under
+`other_user_uninspected`, so a run never presents a complete `/proc` check it did not make.
+
+A removal that fails, in whole or in part, gives status `error_removal_failed` and exit status 4.
 
 Removal never acts through a symlink. A read-only directory is made writable through a descriptor
 opened without following links, so nothing outside the entry has its mode or contents changed.
@@ -67,9 +78,12 @@ DEFAULT_IGNORED_UNINSPECTABLE_COMMS: tuple[str, ...] = (
     "ssh-agent",
     "gpg-agent",
 )
+# How many process names `other_user_uninspected` lists; the rest are counted as `not_listed`.
+OTHER_USER_COMM_REPORT_LIMIT = 20
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_UNINSPECTABLE = 3
+EXIT_REMOVAL_FAILED = 4
 
 
 @dataclass(frozen=True)
@@ -80,10 +94,23 @@ class Candidate:
 
 @dataclass
 class ProcScan:
-    """Paths under the root that some process holds, and same-uid processes we could not read."""
+    """Paths under the root that some process holds, and the processes we could not read.
+
+    `uninspectable` holds this user's processes, and any whose owner is unknown: they block the
+    prune. `other_user_uninspected` counts, by name, other users' processes that could not be
+    read: they do not block, and the report says they were not checked.
+    """
 
     references: set[str] = field(default_factory=set)
     uninspectable: list[dict[str, object]] = field(default_factory=list)
+    other_user_uninspected: dict[str, int] = field(default_factory=dict)
+
+    def other_user_summary(self) -> dict[str, object]:
+        """Total, the most frequent names (bounded), and how many processes that list omits."""
+        ranked = sorted(self.other_user_uninspected.items(), key=lambda item: (-item[1], item[0]))
+        listed = dict(ranked[:OTHER_USER_COMM_REPORT_LIMIT])
+        total = sum(self.other_user_uninspected.values())
+        return {"count": total, "comms": listed, "not_listed": total - sum(listed.values())}
 
 
 def _strip_deleted(path: str) -> str:
@@ -105,18 +132,23 @@ def scan_proc_references(
     scan = ProcScan()
     root_str = str(root)
     try:
-        entries = [e for e in os.scandir(proc_root) if e.name.isdigit()]
+        entries = sorted(
+            (e for e in os.scandir(proc_root) if e.name.isdigit()), key=lambda e: int(e.name)
+        )
     except OSError as exc:
         scan.uninspectable.append({"pid": None, "comm": f"<proc unreadable: {exc.strerror}>"})
         return scan
 
     for entry in entries:
         pid_dir = Path(entry.path)
+        owner: int | None
         try:
             owner = os.stat(pid_dir).st_uid
-        except OSError:
+        except (FileNotFoundError, ProcessLookupError):
             continue  # the process exited while we were listing
-        blocked = False
+        except OSError:
+            owner = None  # whose process this is cannot be read, so it may be this user's
+        blocked = owner is None
 
         def _note(raw: str) -> None:
             target = _strip_deleted(raw)
@@ -155,13 +187,16 @@ def scan_proc_references(
         except OSError:
             blocked = True
 
-        if blocked and owner == uid:
-            try:
-                comm = (pid_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                comm = "<unknown>"
-            if comm not in ignored_comms:
-                scan.uninspectable.append({"pid": int(entry.name), "comm": comm})
+        if not blocked:
+            continue
+        try:
+            comm = (pid_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            comm = "<unknown>"
+        if owner is not None and owner != uid:
+            scan.other_user_uninspected[comm] = scan.other_user_uninspected.get(comm, 0) + 1
+        elif comm not in ignored_comms:
+            scan.uninspectable.append({"pid": int(entry.name), "comm": comm})
     return scan
 
 
@@ -226,8 +261,10 @@ def lock_is_held(candidate: Path, *, proc_root: Path, now: float) -> bool:
     for lock in (candidate / ".lock", candidate.with_name(candidate.name + ".lock")):
         try:
             info = os.lstat(lock)
+        except FileNotFoundError:
+            continue  # no such lock
         except OSError:
-            continue
+            return True  # a lock that cannot be examined is treated as held
         try:
             pid = int(lock.read_text(encoding="utf-8").strip())
         except (OSError, ValueError):
@@ -329,7 +366,7 @@ def prune(
 
     skipped: dict[str, int] = {}
     pruned: list[str] = []
-    eligible: list[str] = []
+    eligible: list[tuple[str, Candidate]] = []
     errors: list[str] = []
 
     def _skip(reason: str) -> None:
@@ -361,20 +398,39 @@ def prune(
         elif not safe_to_prune:
             _skip("unsafe_to_evaluate")
         else:
-            eligible.append(rel)
-            if apply:
-                try:
-                    _remove(cand.path)
-                except OSError as exc:
-                    errors.append(f"{rel}: {exc.strerror or type(exc).__name__}")
-                    continue
-                pruned.append(rel)
+            eligible.append((rel, cand))
+
+    if apply and eligible:
+        # The first scan was taken before every candidate's tree was walked. Look once more
+        # just before removing, and keep whatever a process has picked up in the meantime.
+        scan = scan_proc_references(
+            proc_root, root=root, uid=resolved_uid, ignored_comms=ignored_comms
+        )
+        still_eligible: list[tuple[str, Candidate]] = []
+        for rel, cand in eligible:
+            if scan.uninspectable:
+                _skip("unsafe_to_evaluate")
+            elif any(_is_within(ref, str(cand.path)) for ref in scan.references):
+                _skip("open_reference")
+            else:
+                still_eligible.append((rel, cand))
+        eligible = still_eligible
+        for rel, cand in eligible:
+            try:
+                _remove(cand.path)
+            except OSError as exc:
+                errors.append(f"{rel}: {exc.strerror or type(exc).__name__}")
+                continue
+            pruned.append(rel)
 
     used_after = shutil.disk_usage(root).used
     if scan.uninspectable:
         status = "blocked_uninspectable_process"
     elif mount_points is None:
         status = "blocked_mountinfo_unreadable"
+    elif errors:
+        # Part of an entry may already be gone: the run failed, whatever the space now is.
+        status = "error_removal_failed"
     elif used_after > target_bytes:
         status = "warn_above_target"
     else:
@@ -389,10 +445,11 @@ def prune(
         "used_bytes_after": used_after,
         "status": status,
         "candidates": len(candidates),
-        "eligible": eligible,
+        "eligible": [rel for rel, _cand in eligible],
         "pruned": pruned,
         "skipped": dict(sorted(skipped.items())),
         "uninspectable_processes": scan.uninspectable,
+        "other_user_uninspected": scan.other_user_summary(),
         "errors": errors,
     }
 
@@ -441,7 +498,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_USAGE
     print(json.dumps(report, sort_keys=True, allow_nan=False))
-    return EXIT_UNINSPECTABLE if str(report["status"]).startswith("blocked_") else EXIT_OK
+    status = str(report["status"])
+    if status.startswith("blocked_"):
+        return EXIT_UNINSPECTABLE
+    return EXIT_REMOVAL_FAILED if status.startswith("error_") else EXIT_OK
 
 
 if __name__ == "__main__":

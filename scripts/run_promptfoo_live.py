@@ -46,11 +46,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from evals.decimal_meter import (  # noqa: E402
+    TELEMETRY_FAILED_STATUS,
     BankedPoolBalance,
     DailyBudgetExceededError,
     PromptCacheTelemetry,
     _assert_projected_spend_within_budget,
     _validate_required_daily_budget_usd,
+    build_failed_telemetry_observability,
     canonicalize_genai_model_label,
     compute_prefix_digest_sha256,
     compute_prompt_cache_telemetry,
@@ -618,10 +620,21 @@ def run_promptfoo_suite(
         is_batch=False,
         daily_budget_usd=resolved_budget,
     )
-    # Resolved before any spend. A metered balance from the environment wins over a static
-    # allowance, and the receipt says which one this run used.
+    # Resolved before any spend. When a metered balance and a static allowance are both set the
+    # smaller headroom is enforced, and the receipt names the source of the enforced number.
     pool = pool_balance if pool_balance is not None else resolve_banked_api_pool_balance()
-    if pool.remaining_above_floor_usd is not None and projected > pool.remaining_above_floor_usd:
+    if pool.remaining_above_floor_usd is None:
+        if not offline and not dry_run:
+            # A funded run with nothing to hold its spend above the pool floor is refused.
+            # An offline run or a dry run spends nothing and may stay unconfigured.
+            raise DailyBudgetExceededError(
+                "A funded Promptfoo run needs the banked-API pool headroom configured "
+                "(USD 25.00 pool floor; fail-closed): set "
+                "TIER0_BANKED_API_POOL_METERED_BALANCE_USD with "
+                "TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC, or "
+                "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD"
+            )
+    elif projected > pool.remaining_above_floor_usd:
         raise DailyBudgetExceededError(
             "Projected suite spend breaches remaining headroom above USD 25.00 pool floor"
         )
@@ -703,19 +716,8 @@ def run_promptfoo_suite(
         "provider_request_id": None,
     }
     live_telemetry = emit_live_telemetry and not offline
-    obs = emit_promptfoo_telemetry(
-        summary,
-        provider=provider,
-        model=model,
-        mlflow_uri=resolved_mlflow,
-        experiment_name=experiment_name,
-        otel_traces_url=otel_traces_url,
-        otel_metrics_url=otel_metrics_url,
-        emit_live=live_telemetry,
-        span_exporter=span_exporter,
-        metric_reader=metric_reader,
-        run_context=run_context,
-    )
+    # The suite has run and, when live, been paid for, so nothing after this point may lose it.
+    # The meter receipt goes first: the performance tick reads it.
     # One observation per case: each is one provider chat call. Written for a live run or when
     # a directory is named explicitly, never for an offline run that names none.
     # A case without token usage is published as an unmeasured observation, which the consumer
@@ -748,12 +750,36 @@ def run_promptfoo_suite(
     )
     if meter_build_error is not None:
         meter_receipt["error"] = meter_build_error
+    # MLflow and OTel logging can fail for reasons that have nothing to do with the suite (the
+    # tracking server is down). That is recorded and gives a status that is not OK; it is not
+    # raised, so the caller still gets the case counts and writes its receipt.
+    telemetry_failed = False
+    try:
+        obs = emit_promptfoo_telemetry(
+            summary,
+            provider=provider,
+            model=model,
+            mlflow_uri=resolved_mlflow,
+            experiment_name=experiment_name,
+            otel_traces_url=otel_traces_url,
+            otel_metrics_url=otel_metrics_url,
+            emit_live=live_telemetry,
+            span_exporter=span_exporter,
+            metric_reader=metric_reader,
+            run_context=run_context,
+        )
+    except Exception as exc:
+        obs = build_failed_telemetry_observability(exc, mlflow_tracking_uri=resolved_mlflow)
+        telemetry_failed = True
+    # A wrong suite result outranks a telemetry failure: it is the more important thing to see.
     if summary["malformed_output"] or summary["total_cases"] == 0:
         status = "MALFORMED_OUTPUT"
     elif summary["total_cases"] != num_cases:
         status = "CASE_COUNT_MISMATCH"
     elif summary["failed_cases"] > 0:
         status = "REGRESSION_FAILED"
+    elif telemetry_failed:
+        status = TELEMETRY_FAILED_STATUS
     else:
         status = "OK"
 

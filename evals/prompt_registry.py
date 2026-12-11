@@ -14,6 +14,10 @@ What a caller can rely on:
   different template, registration fails rather than adding a version.
 - Registration goes through an `MlflowClient` built for the given URI. MLflow's process-wide
   tracking and registry URIs, and the `MLFLOW_*_URI` environment variables, are left as they were.
+- Registration re-verifies every prompt it is handed, whoever built it: the template is digested
+  again and must equal `template_sha256`, and the id must be one of the required champions.
+- The champion texts stay on this host. Registration accepts only a loopback `http(s)` server or
+  a local `sqlite:` / `file:` store, and fails for any other URI before MLflow is contacted.
 
 Manifest shape (`tier0.frozen-champion-prompts.v1`):
 
@@ -30,9 +34,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import re
 import sys
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -193,23 +199,91 @@ def load_frozen_champion_prompts(
     return [by_id[cid] for cid in required_ids]
 
 
+def assert_local_registry_uri(uri: str, *, label: str = "registry URI") -> str:
+    """Return `uri` if it names a store on this host; raise `FrozenChampionPromptError` if not.
+
+    The champion texts are kept out of the repository on purpose, so they are not sent to
+    another machine either. Accepted: `http(s)` to a loopback address (`127.0.0.0/8`, `::1`) or
+    `localhost`, and `sqlite:` or `file:` URIs that name no remote host. Everything else,
+    including a bare path, is refused.
+    """
+    if not isinstance(uri, str) or not uri.strip():
+        raise FrozenChampionPromptError(f"{label} must be a non-empty string")
+    candidate = uri.strip()
+    try:
+        parsed = urllib.parse.urlsplit(candidate)
+        host = (parsed.hostname or "").rstrip(".").lower()
+    except ValueError as exc:
+        raise FrozenChampionPromptError(f"{label} is not a valid URI: {exc}") from exc
+    scheme = (parsed.scheme or "").lower()
+    if scheme in {"http", "https"}:
+        try:
+            loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+        except ValueError:  # a host name other than localhost
+            loopback = False
+        if loopback:
+            return candidate
+    elif scheme in {"sqlite", "file"} and host in {"", "localhost"}:
+        return candidate
+    raise FrozenChampionPromptError(
+        f"{label} must be a loopback http(s) server or a local sqlite:/file: store; "
+        f"refusing to send the champion prompts to host {host!r} (scheme {scheme!r})"
+    )
+
+
+def _verify_prompts_for_registration(
+    prompts: Sequence[FrozenChampionPrompt], *, required_ids: Sequence[str]
+) -> None:
+    """Re-verify what `load_frozen_champion_prompts` guarantees, for prompts built elsewhere."""
+    seen: set[str] = set()
+    for prompt in prompts:
+        if not isinstance(prompt, FrozenChampionPrompt):
+            raise FrozenChampionPromptError("each prompt must be a FrozenChampionPrompt")
+        name = prompt.champion_id
+        if not isinstance(name, str) or name not in required_ids:
+            raise FrozenChampionPromptError(
+                f"unexpected champion {name!r}; this registration covers {list(required_ids)}"
+            )
+        if name in seen:
+            raise FrozenChampionPromptError(f"duplicate champion {name!r}")
+        seen.add(name)
+        claimed = prompt.template_sha256
+        if not isinstance(claimed, str) or not _SHA256_RE.fullmatch(claimed):
+            raise FrozenChampionPromptError(
+                f"{name}: template_sha256 must be a 64-character lowercase hex SHA-256"
+            )
+        actual = compute_template_sha256(prompt.template)
+        if actual != claimed:
+            raise FrozenChampionPromptError(
+                f"{name}: template_sha256 {claimed} does not match the template digest {actual}"
+            )
+
+
 def register_frozen_champion_prompts(
     prompts: Sequence[FrozenChampionPrompt],
     *,
     tracking_uri: str,
     registry_uri: str | None = None,
+    required_ids: Sequence[str] = REQUIRED_CHAMPION_IDS,
 ) -> list[dict[str, Any]]:
     """Register each champion once and point the `champion` alias at it.
 
     Returns one row per prompt with `action` `registered` or `unchanged`. A champion whose name
     already exists with a different template raises `FrozenChampionPromptError`.
+
+    Before MLflow is contacted every prompt is verified again (its template must digest to its
+    `template_sha256`, and its id must be in `required_ids`) and both URIs must name a store on
+    this host. Either check failing raises `FrozenChampionPromptError` and registers nothing.
     """
     if not isinstance(tracking_uri, str) or not tracking_uri.strip():
         raise FrozenChampionPromptError("tracking_uri must be a non-empty string")
+    _verify_prompts_for_registration(prompts, required_ids=required_ids)
+    resolved_tracking = assert_local_registry_uri(tracking_uri, label="tracking_uri")
+    if registry_uri is not None:
+        registry_uri = assert_local_registry_uri(registry_uri, label="registry_uri")
     from mlflow import MlflowClient
 
     results: list[dict[str, Any]] = []
-    resolved_tracking = tracking_uri.strip()
     # An explicit client: mlflow.set_tracking_uri / set_registry_uri would change the URIs (and
     # export them to the environment) for everything else in this process.
     client = MlflowClient(
@@ -305,11 +379,15 @@ def main(argv: list[str] | None = None) -> int:
                 for p in prompts
             ]
         else:
-            # Live registration goes to the HTTP tracking server only (default loopback :15000).
+            # Live registration goes to the HTTP tracking server only, and only on this host
+            # (default loopback :15000): a remote MLFLOW_TRACKING_URI or --mlflow-uri is refused.
             from evals.edgar_catalyst_workflow import resolve_live_mlflow_tracking_uri
 
             rows = register_frozen_champion_prompts(
-                prompts, tracking_uri=resolve_live_mlflow_tracking_uri(args.mlflow_uri)
+                prompts,
+                tracking_uri=assert_local_registry_uri(
+                    resolve_live_mlflow_tracking_uri(args.mlflow_uri), label="--mlflow-uri"
+                ),
             )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -328,6 +406,7 @@ __all__ = [
     "TAG_TEMPLATE_SHA256",
     "FrozenChampionPrompt",
     "FrozenChampionPromptError",
+    "assert_local_registry_uri",
     "compute_template_sha256",
     "load_frozen_champion_prompts",
     "register_frozen_champion_prompts",

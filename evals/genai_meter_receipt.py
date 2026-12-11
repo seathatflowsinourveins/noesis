@@ -120,6 +120,8 @@ def compute_genai_receipt_content_sha256(
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
+        # NaN and Infinity are not JSON: refuse them here, before anything is written.
+        allow_nan=False,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -325,10 +327,13 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(dict(payload), indent=2, sort_keys=True) + "\n")
+            # Owner-only: the performance tick that reads this runs as the same user.
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(
+                json.dumps(dict(payload), indent=2, sort_keys=True, allow_nan=False) + "\n"
+            )
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

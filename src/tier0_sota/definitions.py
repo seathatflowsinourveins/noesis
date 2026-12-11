@@ -2098,9 +2098,11 @@ def _assert_off_hot_path_banked_api_guards(
 def _resolve_off_hot_path_pool_balance(pool_headroom_raw: str = "") -> "BankedPoolBalance":
     """Resolve headroom above the USD 25.00 floor and the source that number came from.
 
-    A metered balance in `TIER0_BANKED_API_POOL_METERED_BALANCE_USD` wins. Otherwise the op
-    config or `TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD` is a static allowance and the
-    receipt says `static_fallback`. Neither is a provider balance readback.
+    A metered balance in `TIER0_BANKED_API_POOL_METERED_BALANCE_USD` needs a recent as-of time.
+    The op config or `TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD` is a static allowance.
+    When both are set the smaller headroom is enforced, so a metered reading never loosens an
+    explicit cap, and the receipt names the source of the enforced number. Neither is a provider
+    balance readback.
     """
     from evals.decimal_meter import resolve_banked_api_pool_balance
 
@@ -2297,7 +2299,17 @@ def promptfoo_regression_op(
         pool_headroom_raw=config.pool_remaining_above_floor_usd,
     )
     pool_balance = _resolve_off_hot_path_pool_balance(config.pool_remaining_above_floor_usd)
-    if pool_headroom is not None and daily_budget > pool_headroom:
+    if pool_headroom is None:
+        # This op always makes funded calls. With no headroom configured there is nothing to
+        # hold the spend above the pool floor, so the run is refused, not waved through.
+        raise DailyBudgetExceededError(
+            "Promptfoo regression is a funded run and no banked-API pool headroom is configured "
+            "(USD 25.00 pool floor; fail-closed): set TIER0_BANKED_API_POOL_METERED_BALANCE_USD "
+            "with TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC, or "
+            "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD, or op config "
+            "pool_remaining_above_floor_usd"
+        )
+    if daily_budget > pool_headroom:
         raise DailyBudgetExceededError(
             "Promptfoo daily budget cap exceeds remaining banked-API headroom above "
             f"USD 25.00 pool floor ({daily_budget} > {pool_headroom})"

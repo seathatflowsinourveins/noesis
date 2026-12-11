@@ -15,7 +15,7 @@ import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType, ModuleType
@@ -416,6 +416,12 @@ POOL_METERED_BALANCE_AS_OF_ENV: str = "TIER0_BANKED_API_POOL_METERED_BALANCE_AS_
 POOL_STATIC_HEADROOM_ENV: str = "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD"
 POOL_LABEL_ENV: str = "TIER0_BANKED_API_POOL_LABEL"
 DEFAULT_POOL_LABEL: str = "unlabeled"
+# A metered balance is a reading taken at one moment, so it is only trusted for a while. The
+# funded off-hot-path jobs each run once per weekday under an explicit daily budget, so a reading
+# up to a day old has at most one run of each behind it. An older one spans spend it cannot show.
+POOL_METERED_BALANCE_MAX_AGE_SECONDS: int = 24 * 60 * 60
+# How far the reading's clock may run ahead of this host's. Beyond it the timestamp is wrong.
+POOL_METERED_BALANCE_MAX_FUTURE_SKEW_SECONDS: int = 5 * 60
 PoolBalanceSource = Literal["env_metered_balance", "static_fallback", "unconfigured"]
 _POOL_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
 _SECRET_LIKE_PREFIXES: tuple[str, ...] = ("sk-", "sk_", "pk-", "rk-", "ghp_", "xox", "akia", "eyj")
@@ -428,6 +434,10 @@ class BankedPoolBalance:
     `env_metered_balance` is a balance reading the operator or a metering job supplied through
     the environment. `static_fallback` is a fixed configured allowance. Neither is read from
     the provider by this process, and no field here claims a provider balance readback.
+
+    `balance_source` names where the enforced `remaining_above_floor_usd` came from. When both a
+    metered reading and a static allowance are supplied the smaller one is enforced, and
+    `metered_balance_usd` and `balance_as_of_utc` record the reading either way.
     """
 
     balance_source: PoolBalanceSource
@@ -479,71 +489,102 @@ def _parse_pool_usd(raw: str, *, name: str) -> Decimal:
     return value
 
 
+def _assert_metered_reading_is_current(raw_as_of: str, *, now: datetime) -> None:
+    """Fail closed unless the metered balance's as-of is present, well formed and recent."""
+    if not raw_as_of:
+        raise DailyBudgetExceededError(
+            f"{POOL_METERED_BALANCE_ENV} needs {POOL_METERED_BALANCE_AS_OF_ENV}: a balance reading "
+            "with no time cannot be told from a stale one (fail-closed; USD 25.00 pool floor)"
+        )
+    iso = f"{raw_as_of[:-1]}+00:00" if raw_as_of.endswith(("Z", "z")) else raw_as_of
+    try:
+        parsed = datetime.fromisoformat(iso)
+    except ValueError as exc:
+        raise ValueError(f"{POOL_METERED_BALANCE_AS_OF_ENV} must be an ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{POOL_METERED_BALANCE_AS_OF_ENV} must include a timezone")
+    age_seconds = (now - parsed).total_seconds()
+    if age_seconds > POOL_METERED_BALANCE_MAX_AGE_SECONDS:
+        raise DailyBudgetExceededError(
+            f"{POOL_METERED_BALANCE_AS_OF_ENV}={raw_as_of!r} is stale: older than "
+            f"{POOL_METERED_BALANCE_MAX_AGE_SECONDS} seconds, so spend since that reading is "
+            "unknown (fail-closed; USD 25.00 pool floor)"
+        )
+    if age_seconds < -POOL_METERED_BALANCE_MAX_FUTURE_SKEW_SECONDS:
+        raise DailyBudgetExceededError(
+            f"{POOL_METERED_BALANCE_AS_OF_ENV}={raw_as_of!r} is in the future by more than "
+            f"{POOL_METERED_BALANCE_MAX_FUTURE_SKEW_SECONDS} seconds (fail-closed; USD 25.00 pool "
+            "floor)"
+        )
+
+
 def resolve_banked_api_pool_balance(
     *,
     static_headroom_raw: str = "",
     env: Mapping[str, str] | None = None,
+    now: datetime | None = None,
 ) -> BankedPoolBalance:
     """Resolve pool headroom above the USD 25.00 floor, recording its true source.
 
-    Order: a metered balance from `TIER0_BANKED_API_POOL_METERED_BALANCE_USD` (headroom is the
-    balance minus the floor), then the static allowance from `static_headroom_raw` or
-    `TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD`, then `unconfigured`. A configured
-    headroom that is not above zero fails closed.
+    Two inputs can set it:
+    - a metered balance from `TIER0_BANKED_API_POOL_METERED_BALANCE_USD`, whose headroom is the
+      balance minus the floor. It must come with its time of reading in
+      `TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC`, no older than
+      `POOL_METERED_BALANCE_MAX_AGE_SECONDS` and no further ahead of `now` than
+      `POOL_METERED_BALANCE_MAX_FUTURE_SKEW_SECONDS`;
+    - a static allowance from `static_headroom_raw` (the caller's explicit cap) or, without one,
+      `TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD`.
+
+    When both are present the smaller headroom is enforced, so a metered reading never loosens
+    an explicit cap; on a tie the source is the metered balance. With neither, the source is
+    `unconfigured` and the headroom is None. An input that is set but malformed, stale or not
+    above zero fails closed: it is never passed over in favour of the other one.
     """
     source = os.environ if env is None else env
+    clock = datetime.now(UTC) if now is None else now
+    if clock.tzinfo is None or clock.utcoffset() is None:
+        raise ValueError("now must include a timezone")
     label = resolve_pool_label(env=source)
+
+    metered_balance: Decimal | None = None
+    metered_headroom: Decimal | None = None
+    as_of: str | None = None
     raw_metered = source.get(POOL_METERED_BALANCE_ENV, "").strip()
     if raw_metered:
-        balance = _parse_pool_usd(raw_metered, name=POOL_METERED_BALANCE_ENV)
-        headroom = balance - BANKED_API_POOL_FLOOR_USD
-        if headroom <= Decimal("0"):
+        metered_balance = _parse_pool_usd(raw_metered, name=POOL_METERED_BALANCE_ENV)
+        metered_headroom = metered_balance - BANKED_API_POOL_FLOOR_USD
+        if metered_headroom <= Decimal("0"):
             raise DailyBudgetExceededError(
                 "Banked-API pool headroom above USD 25.00 floor must be > 0 "
                 f"(metered balance {raw_metered!r}; USD 0.00 card liability policy)"
             )
-        raw_as_of = source.get(POOL_METERED_BALANCE_AS_OF_ENV, "").strip()
-        as_of: str | None = None
-        if raw_as_of:
-            iso = f"{raw_as_of[:-1]}+00:00" if raw_as_of.endswith(("Z", "z")) else raw_as_of
-            try:
-                parsed = datetime.fromisoformat(iso)
-            except ValueError as exc:
-                raise ValueError(
-                    f"{POOL_METERED_BALANCE_AS_OF_ENV} must be an ISO-8601 timestamp"
-                ) from exc
-            if parsed.tzinfo is None or parsed.utcoffset() is None:
-                raise ValueError(f"{POOL_METERED_BALANCE_AS_OF_ENV} must include a timezone")
-            as_of = raw_as_of
-        return BankedPoolBalance(
-            balance_source="env_metered_balance",
-            remaining_above_floor_usd=headroom,
-            metered_balance_usd=balance,
-            balance_as_of_utc=as_of,
-            pool_label=label,
-        )
+        as_of = source.get(POOL_METERED_BALANCE_AS_OF_ENV, "").strip()
+        _assert_metered_reading_is_current(as_of, now=clock)
 
+    static_headroom: Decimal | None = None
     raw_static = static_headroom_raw.strip() or source.get(POOL_STATIC_HEADROOM_ENV, "").strip()
     if raw_static:
-        headroom = _parse_pool_usd(raw_static, name=POOL_STATIC_HEADROOM_ENV)
-        if headroom <= Decimal("0"):
+        static_headroom = _parse_pool_usd(raw_static, name=POOL_STATIC_HEADROOM_ENV)
+        if static_headroom <= Decimal("0"):
             raise DailyBudgetExceededError(
                 "Banked-API pool headroom above USD 25.00 floor must be > 0 "
                 f"(got {raw_static!r}; USD 0.00 card liability policy)"
             )
-        return BankedPoolBalance(
-            balance_source="static_fallback",
-            remaining_above_floor_usd=headroom,
-            metered_balance_usd=None,
-            balance_as_of_utc=None,
-            pool_label=label,
-        )
 
+    if metered_headroom is not None and (
+        static_headroom is None or metered_headroom <= static_headroom
+    ):
+        balance_source: PoolBalanceSource = "env_metered_balance"
+        headroom: Decimal | None = metered_headroom
+    elif static_headroom is not None:
+        balance_source, headroom = "static_fallback", static_headroom
+    else:
+        balance_source, headroom = "unconfigured", None
     return BankedPoolBalance(
-        balance_source="unconfigured",
-        remaining_above_floor_usd=None,
-        metered_balance_usd=None,
-        balance_as_of_utc=None,
+        balance_source=balance_source,
+        remaining_above_floor_usd=headroom,
+        metered_balance_usd=metered_balance,
+        balance_as_of_utc=as_of,
         pool_label=label,
     )
 
@@ -983,6 +1024,31 @@ def is_single_shot_cache_exempt(request_count: int | None) -> bool:
     return request_count == 1
 
 
+TELEMETRY_FAILED_STATUS: str = "TELEMETRY_FAILED"
+
+
+def build_failed_telemetry_observability(
+    exc: BaseException, *, mlflow_tracking_uri: str
+) -> dict[str, Any]:
+    """Observability record for a run whose MLflow or OTel logging raised after the paid call.
+
+    It carries the keys a successful emit returns, with nothing claimed as logged or flushed,
+    plus `telemetry_error`. The caller reports `TELEMETRY_FAILED_STATUS`, never `OK`.
+    """
+    return {
+        "mlflow_tracking_uri": mlflow_tracking_uri,
+        "experiment_id": None,
+        "run_id": None,
+        "otel_trace_id_hex": None,
+        "otel_traces_flushed": False,
+        "otel_metrics_flushed": None,
+        "otel_flush_ok": False,
+        "otel_flush_failures": ["telemetry_emit_failed"],
+        "mlflow_trace_flush": "not_attempted",
+        "telemetry_error": f"{type(exc).__name__}: {str(exc)[:300]}",
+    }
+
+
 def flush_mlflow_trace_logging(mlflow_module: Any) -> str:
     """Call `mlflow.flush_trace_async_logging()` when the installed MLflow exposes it.
 
@@ -1016,9 +1082,13 @@ __all__ = [
     "DEFAULT_OPENAI_PRICING_BY_MODEL",
     "DailyBudgetExceededError",
     "ModelPricing",
+    "POOL_METERED_BALANCE_MAX_AGE_SECONDS",
+    "POOL_METERED_BALANCE_MAX_FUTURE_SKEW_SECONDS",
     "PromptCacheTelemetry",
+    "TELEMETRY_FAILED_STATUS",
     "_assert_projected_spend_within_budget",
     "_validate_required_daily_budget_usd",
+    "build_failed_telemetry_observability",
     "canonicalize_genai_model_label",
     "compute_prefix_digest_sha256",
     "compute_prompt_cache_telemetry",

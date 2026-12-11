@@ -49,6 +49,8 @@ DASHBOARD = REPO_ROOT / "docker" / "grafana" / "dashboards" / "tier0-genai-obser
 RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 LOOPBACK_MLFLOW = "http://127.0.0.1:15000"
 T0 = datetime(2026, 12, 9, 21, 30, tzinfo=UTC)
+# The pool resolver takes its clock as an argument, so these tests never depend on today's date.
+POOL_NOW = datetime(2026, 12, 9, 21, 30, tzinfo=UTC)
 ANTHROPIC_USAGE: dict[str, int] = {
     "input_tokens": 120,
     "output_tokens": 40,
@@ -412,6 +414,101 @@ def test_prefix_digest_is_stable_and_single_shot_exemption_is_exact() -> None:
         assert dm.is_single_shot_cache_exempt(cast(Any, not_single)) is False
 
 
+def _metered_env(balance: str, *, age: timedelta = timedelta(minutes=30)) -> dict[str, str]:
+    """A metered balance that was read `age` before POOL_NOW."""
+    return {
+        dm.POOL_METERED_BALANCE_ENV: balance,
+        dm.POOL_METERED_BALANCE_AS_OF_ENV: (POOL_NOW - age).isoformat(),
+    }
+
+
+def test_metered_pool_balance_needs_a_current_reading_and_never_loosens_an_explicit_cap() -> None:
+    """Pre-review B1: a stale or undated reading is refused, and the tighter headroom wins."""
+    resolve = dm.resolve_banked_api_pool_balance
+    max_age = timedelta(seconds=dm.POOL_METERED_BALANCE_MAX_AGE_SECONDS)
+    max_skew = timedelta(seconds=dm.POOL_METERED_BALANCE_MAX_FUTURE_SKEW_SECONDS)
+    assert max_age == timedelta(hours=24) and max_skew == timedelta(minutes=5)
+
+    # The reviewer's case: a large leftover reading against an explicit cap of 1.00.
+    capped = resolve(static_headroom_raw="1.00", env=_metered_env("500.00"), now=POOL_NOW)
+    assert capped.remaining_above_floor_usd == Decimal("1.00")
+    assert capped.balance_source == "static_fallback"
+    # The reading is still recorded, so the receipt shows both numbers.
+    assert capped.metered_balance_usd == Decimal("500.00")
+    assert capped.balance_as_of_utc == (POOL_NOW - timedelta(minutes=30)).isoformat()
+    # The allowance from the environment caps it in the same way.
+    env_capped = resolve(
+        env={**_metered_env("500.00"), dm.POOL_STATIC_HEADROOM_ENV: "2.00"}, now=POOL_NOW
+    )
+    assert env_capped.remaining_above_floor_usd == Decimal("2.00")
+    assert env_capped.balance_source == "static_fallback"
+    # On a tie the metered balance is the source. The EDGAR op relies on this: it resolves the
+    # headroom once and hands the result to the workflow as that run's explicit cap.
+    first = resolve(env=_metered_env("31.50"), now=POOL_NOW)
+    again = resolve(
+        static_headroom_raw=str(first.remaining_above_floor_usd),
+        env=_metered_env("31.50"),
+        now=POOL_NOW,
+    )
+    assert first.balance_source == again.balance_source == "env_metered_balance"
+    assert first.remaining_above_floor_usd == again.remaining_above_floor_usd == Decimal("6.50")
+
+    # A reading with no time is refused: it cannot be told from a stale one.
+    undated = {dm.POOL_METERED_BALANCE_ENV: "500.00"}
+    with pytest.raises(dm.DailyBudgetExceededError, match="needs TIER0_BANKED_API_POOL_METERED"):
+        resolve(env=undated, now=POOL_NOW)
+    with pytest.raises(dm.DailyBudgetExceededError, match="needs TIER0_BANKED_API_POOL_METERED"):
+        resolve(env={**undated, dm.POOL_METERED_BALANCE_AS_OF_ENV: "   "}, now=POOL_NOW)
+
+    # Age: accepted up to the limit, refused one second past it.
+    assert resolve(env=_metered_env("31.50", age=max_age), now=POOL_NOW).balance_source == (
+        "env_metered_balance"
+    )
+    for too_old in (max_age + timedelta(seconds=1), timedelta(days=90)):
+        with pytest.raises(dm.DailyBudgetExceededError, match="is stale"):
+            resolve(env=_metered_env("500.00", age=too_old), now=POOL_NOW)
+    # Future: a small clock lead is tolerated, a future date is not.
+    assert resolve(env=_metered_env("31.50", age=-max_skew), now=POOL_NOW).balance_source == (
+        "env_metered_balance"
+    )
+    for too_new in (-(max_skew + timedelta(seconds=1)), -timedelta(days=365)):
+        with pytest.raises(dm.DailyBudgetExceededError, match="is in the future"):
+            resolve(env=_metered_env("500.00", age=too_new), now=POOL_NOW)
+
+    # A reading that is set but unusable is never passed over in favour of the static allowance.
+    with pytest.raises(dm.DailyBudgetExceededError, match="is stale"):
+        resolve(
+            static_headroom_raw="10.00",
+            env=_metered_env("500.00", age=timedelta(days=2)),
+            now=POOL_NOW,
+        )
+    with pytest.raises(dm.DailyBudgetExceededError, match="needs TIER0_BANKED_API_POOL_METERED"):
+        resolve(static_headroom_raw="10.00", env=undated, now=POOL_NOW)
+
+    # The timestamp itself must be ISO-8601 with a timezone, and so must the injected clock.
+    for malformed, message in (("yesterday", "ISO-8601"), ("2026-12-09T21:00:00", "timezone")):
+        with pytest.raises(ValueError, match=message):
+            resolve(env={**undated, dm.POOL_METERED_BALANCE_AS_OF_ENV: malformed}, now=POOL_NOW)
+    with pytest.raises(ValueError, match="now must include a timezone"):
+        resolve(env=_metered_env("31.50"), now=POOL_NOW.replace(tzinfo=None))
+    zulu = resolve(
+        env={**undated, dm.POOL_METERED_BALANCE_AS_OF_ENV: "2026-12-09T21:00:00Z"}, now=POOL_NOW
+    )
+    assert zulu.balance_as_of_utc == "2026-12-09T21:00:00Z"
+
+    # Without an injected clock the check runs against the real one.
+    real_now = datetime.now(UTC)
+    live = resolve(env={**undated, dm.POOL_METERED_BALANCE_AS_OF_ENV: real_now.isoformat()})
+    assert live.remaining_above_floor_usd == Decimal("475.00")
+    with pytest.raises(dm.DailyBudgetExceededError, match="is stale"):
+        resolve(
+            env={
+                **undated,
+                dm.POOL_METERED_BALANCE_AS_OF_ENV: (real_now - timedelta(days=2)).isoformat(),
+            }
+        )
+
+
 def test_pool_balance_source_is_reported_honestly_and_fails_closed() -> None:
     unconfigured = dm.resolve_banked_api_pool_balance(env={})
     assert unconfigured.balance_source == "unconfigured"
@@ -431,35 +528,25 @@ def test_pool_balance_source_is_reported_honestly_and_fails_closed() -> None:
     # Neither source is a balance read from the provider, and the receipt never says it is.
     assert as_dict["provider_balance_readback"] is False
 
+    # A metered reading tighter than the static allowance is the number enforced.
     metered = dm.resolve_banked_api_pool_balance(
-        static_headroom_raw="10.00",
-        env={
-            dm.POOL_METERED_BALANCE_ENV: "31.50",
-            dm.POOL_METERED_BALANCE_AS_OF_ENV: "2026-12-09T21:00:00Z",
-        },
+        static_headroom_raw="10.00", env=_metered_env("31.50"), now=POOL_NOW
     )
     assert metered.balance_source == "env_metered_balance"
     assert metered.remaining_above_floor_usd == Decimal("6.50")
     assert metered.metered_balance_usd == Decimal("31.50")
-    assert metered.balance_as_of_utc == "2026-12-09T21:00:00Z"
+    assert metered.balance_as_of_utc == "2026-12-09T21:00:00+00:00"
     assert metered.to_dict()["provider_balance_readback"] is False
 
     for at_or_below_floor in ("25.00", "24.99", "0"):
-        with pytest.raises(dm.DailyBudgetExceededError, match=r"USD 25\.00"):
-            dm.resolve_banked_api_pool_balance(env={dm.POOL_METERED_BALANCE_ENV: at_or_below_floor})
-    with pytest.raises(dm.DailyBudgetExceededError, match=r"USD 25\.00"):
+        with pytest.raises(dm.DailyBudgetExceededError, match="metered balance .* card liability"):
+            dm.resolve_banked_api_pool_balance(env=_metered_env(at_or_below_floor), now=POOL_NOW)
+    with pytest.raises(dm.DailyBudgetExceededError, match=r"must be > 0 \(got '0'"):
         dm.resolve_banked_api_pool_balance(static_headroom_raw="0", env={})
     with pytest.raises(dm.DailyBudgetExceededError, match="Invalid"):
-        dm.resolve_banked_api_pool_balance(env={dm.POOL_METERED_BALANCE_ENV: "plenty"})
+        dm.resolve_banked_api_pool_balance(env=_metered_env("plenty"), now=POOL_NOW)
     with pytest.raises(dm.DailyBudgetExceededError, match="Invalid"):
         dm.resolve_banked_api_pool_balance(env={dm.POOL_STATIC_HEADROOM_ENV: "NaN"})
-    with pytest.raises(ValueError, match="timezone"):
-        dm.resolve_banked_api_pool_balance(
-            env={
-                dm.POOL_METERED_BALANCE_ENV: "31.50",
-                dm.POOL_METERED_BALANCE_AS_OF_ENV: "2026-12-09T21:00:00",
-            }
-        )
 
     # A label is a short name, never a credential or a free-form string.
     assert dm.resolve_pool_label(env={}) == "unlabeled"
@@ -635,7 +722,8 @@ def test_meter_receipt_write_is_atomic_and_a_failed_write_is_reported(
     receipt_dir = tmp_path / "manifests"
     target = receipt_dir / gmr.GENAI_METER_RECEIPT_FILENAME
     assert _publish(receipt_dir, "a", now=T0)["written"] is True
-    assert (target.stat().st_mode & 0o777) == 0o644
+    # Owner-only: the performance tick that reads the receipt runs as the same user.
+    assert (target.stat().st_mode & 0o777) == 0o600
     before = target.read_bytes()
     assert sorted(p.name for p in receipt_dir.iterdir()) == [
         ".genai_otel_meter_receipt.v1.json.lock",
@@ -692,6 +780,42 @@ def test_meter_receipt_write_is_atomic_and_a_failed_write_is_reported(
         gmr.build_genai_meter_receipt(
             [], source_generated_at_utc=T0, published_at_utc=T0 - timedelta(seconds=1)
         )
+
+
+def test_meter_receipt_refuses_non_finite_numbers(tmp_path: Path) -> None:
+    """Pre-review S6: NaN and Infinity are never hashed or written as JSON."""
+    receipt_dir = tmp_path / "manifests"
+    target = receipt_dir / gmr.GENAI_METER_RECEIPT_FILENAME
+    good = gmr.build_genai_meter_observation(
+        _telemetry(), workload="sec_catalyst", observation_id="obs-finite", observed_at_utc=T0
+    )
+    for bad_number in (float("nan"), float("inf"), float("-inf")):
+        poisoned = {**good, "token_telemetry": {**good["token_telemetry"], "extra": bad_number}}
+        with pytest.raises(ValueError, match="JSON compliant"):
+            gmr.compute_genai_receipt_content_sha256(
+                [poisoned],
+                source_id=gmr.OFF_HOT_PATH_EVAL_SOURCE_ID,
+                source_kind=gmr.OFF_HOT_PATH_EVAL_SOURCE_KIND,
+                source_generated_at_utc=T0.isoformat(),
+                published_at_utc=T0.isoformat(),
+            )
+        with pytest.raises(ValueError):
+            gmr.write_genai_meter_receipt(
+                receipt_dir, [poisoned], source_generated_at_utc=T0, published_at_utc=T0
+            )
+        assert not target.exists()
+        # The file writer refuses on its own as well, and leaves no temp file behind.
+        receipt_dir.mkdir(exist_ok=True)
+        with pytest.raises(ValueError, match="JSON compliant"):
+            gmr._write_json_atomic(target, {"value": bad_number})
+        assert not target.exists()
+        assert [p.name for p in receipt_dir.iterdir() if p.name.endswith(".tmp")] == []
+
+    # A finite payload still writes, verifies, and is owner-only.
+    assert _publish(receipt_dir, "a", now=T0)["written"] is True
+    assert _validate(receipt_dir, now=T0 + timedelta(seconds=1))["status"] == "valid"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    json.loads(target.read_text(encoding="utf-8"), parse_constant=_reject_non_finite)
 
 
 def test_meter_receipt_directory_is_never_guessed(tmp_path: Path) -> None:
@@ -856,10 +980,148 @@ def test_edgar_emit_step_receipt_carries_run_facts_and_refreshes_the_meter_recei
     # Three requests in one run are not a single shot.
     assert offline["request_count"] == 3 and offline["single_shot_cache_exempt"] is False
 
-    # The pool floor is enforced before any spend, with the metered balance taking precedence.
+    # The pool floor is enforced before any spend. A metered reading tighter than the configured
+    # cap is the one that binds, and it needs the time it was read.
     monkeypatch.setenv(dm.POOL_METERED_BALANCE_ENV, "25.000001")
-    with pytest.raises(dm.DailyBudgetExceededError, match=r"USD 25\.00 pool floor"):
+    with pytest.raises(dm.DailyBudgetExceededError, match="needs TIER0_BANKED_API_POOL_METERED"):
         wf_mod._preflight_validate(digest, cfg)
+    monkeypatch.setenv(dm.POOL_METERED_BALANCE_AS_OF_ENV, datetime.now(UTC).isoformat())
+    with pytest.raises(dm.DailyBudgetExceededError, match="Projected call spend breaches"):
+        wf_mod._preflight_validate(digest, cfg)
+    # A looser reading leaves the configured cap in force.
+    monkeypatch.setenv(dm.POOL_METERED_BALANCE_ENV, "500.00")
+    capped = wf_mod._preflight_validate(digest, cfg)["pool_balance"]
+    assert capped["remaining_above_floor_usd"] == "10.00"
+    assert capped["balance_source"] == "static_fallback"
+    assert capped["metered_balance_usd"] == "500.00"
+
+
+def test_edgar_mlflow_failure_after_the_paid_call_keeps_the_receipts_and_is_not_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-review B3, driven without the model SDK: MLflow going down must not lose a paid call."""
+    from mlflow.exceptions import MlflowException
+
+    import tier0_sota.definitions as defs
+
+    receipt_dir = tmp_path / "manifests"
+    out_receipt = tmp_path / "out" / "edgar_receipt.json"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    digest = _sample_filing()
+    cfg = wf_mod.WorkflowRunConfig(
+        daily_budget_usd=Decimal("0.50"),
+        pool_remaining_above_floor_usd=Decimal("10.00"),
+        state_dir=state_dir,
+        out_receipt_path=out_receipt,
+        genai_meter_receipt_dir=receipt_dir,
+    )
+    preflight = wf_mod._preflight_validate(digest, cfg)
+    idem_digest = str(preflight["idempotency_digest_sha256"])
+    register = wf_mod.IdempotencyRegister(state_dir / "idempotency_register.sqlite")
+    attempts: list[str] = []
+
+    def _mlflow_down(_payload: dict[str, Any]) -> tuple[str, str]:
+        attempts.append("log")
+        raise MlflowException("API request to http://127.0.0.1:15000 failed: connection refused")
+
+    # The failure is neither of the types the callers already handle, which is why it escaped.
+    assert not issubclass(MlflowException, (ValueError, RuntimeError))
+    exporter = InMemorySpanExporter()
+    context_key = "item425-emit-step-mlflow-down"
+    wf_mod._ACTIVE_WORKFLOW_CONTEXTS[context_key] = wf_mod._WorkflowRuntimeContext(
+        digest=digest,
+        config=cfg,
+        preflight=preflight,
+        idem_digest=idem_digest,
+        register=register,
+        model_override=None,
+        api_key=None,
+        span_exporter=exporter,
+        metric_reader=None,
+        mlflow_logger=_mlflow_down,
+        use_dbos=False,
+    )
+    submitted = {
+        "brief": _brief_args(),
+        "usage": dict(ANTHROPIC_USAGE),
+        "request_count": 1,
+        "provider_response_id": "msg_synthetic_fixture_425",
+        "provider_request_id": None,
+        "provider_event_at_utc": (datetime.now(UTC) - timedelta(seconds=2)).isoformat(),
+    }
+    try:
+        # As in a real run: the digest is reserved before the provider is called.
+        wf_mod._run_preflight_step_impl(context_key)
+        reserved = register.get(idem_digest)
+        assert reserved is not None and reserved["status"] == "RESERVED"
+
+        # The order matters on its own: if the run is stopped while MLflow is still retrying,
+        # which nothing catches, the meter receipt for the paid call is already on disk.
+        def _stopped(_payload: dict[str, Any]) -> tuple[str, str]:
+            raise KeyboardInterrupt
+
+        ctx = wf_mod._ACTIVE_WORKFLOW_CONTEXTS[context_key]
+        ctx.mlflow_logger = _stopped
+        with pytest.raises(KeyboardInterrupt):
+            wf_mod._run_emit_step_impl(context_key, submitted)
+        early = json.loads(
+            (receipt_dir / gmr.GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8")
+        )
+        assert [o["observation_id"] for o in early["observations"]] == [
+            f"edgar-catalyst-{idem_digest[:40]}"
+        ]
+        assert not out_receipt.exists()
+
+        ctx.mlflow_logger = _mlflow_down
+        res = wf_mod._run_emit_step_impl(context_key, submitted)
+    finally:
+        wf_mod._ACTIVE_WORKFLOW_CONTEXTS.pop(context_key, None)
+
+    # Not raised and not OK: the result says what failed and claims nothing was logged.
+    assert attempts == ["log"]
+    assert res["status"] == "TELEMETRY_FAILED" == dm.TELEMETRY_FAILED_STATUS
+    obs = res["observability"]
+    assert obs["telemetry_error"].startswith("MlflowException: API request to")
+    assert obs["otel_flush_ok"] is False and obs["otel_flush_failures"] == ["telemetry_emit_failed"]
+    assert obs["run_id"] is None and obs["experiment_id"] is None
+    assert obs["mlflow_tracking_uri"] == LOOPBACK_MLFLOW
+    assert exporter.get_finished_spans() == ()
+    # The paid call's result and usage are all there.
+    assert res["brief"]["advisory"]["order_eligible"] is False
+    assert res["telemetry"]["cache_read_input_tokens"] == 900
+
+    # The meter receipt was written before MLflow was tried, and the consumer accepts it.
+    meter = res["genai_meter_receipt"]
+    assert meter["written"] is True and meter["observation_count"] == 1
+    raw = json.loads((receipt_dir / gmr.GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8"))
+    published = datetime.fromisoformat(raw["published_at_utc"].replace("Z", "+00:00"))
+    validated = _validate(receipt_dir, now=published + timedelta(seconds=5))
+    assert validated["status"] == "valid"
+    assert [o["observation_id"] for o in _records(validated)] == [
+        f"edgar-catalyst-{idem_digest[:40]}"
+    ]
+    # The workflow receipt is on disk, and the digest is completed, not left RESERVED.
+    assert json.loads(out_receipt.read_text(encoding="utf-8"))["status"] == "TELEMETRY_FAILED"
+    stored = register.get(idem_digest)
+    assert stored is not None and stored["status"] == "COMPLETED"
+    assert stored["receipt"]["status"] == "TELEMETRY_FAILED"
+
+    # A later run of the same filing is deduplicated: no second paid call, and still not OK.
+    again = wf_mod.run_edgar_catalyst_workflow(digest, cfg, use_dbos=False)
+    assert again["deduplicated"] is True and again["status"] == "TELEMETRY_FAILED"
+    assert attempts == ["log"]
+
+    # The scheduled op turns the status into a failed run.
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "op-root"))
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.setenv("TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD", "1.00")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-banked-key-not-real")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    monkeypatch.delenv("TIER0_EDGAR_CATALYST_DIGEST_JSON", raising=False)
+    monkeypatch.setattr(wf_mod, "run_edgar_catalyst_workflow", lambda *_a, **_k: dict(res))
+    with pytest.raises(RuntimeError, match="status='TELEMETRY_FAILED'"):
+        defs.pydantic_dbos_edgar_catalyst_job.execute_in_process()
 
 
 def test_provider_run_facts_come_from_the_sdk_result_and_are_never_invented() -> None:
@@ -1040,18 +1302,289 @@ def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_recei
     assert dry["prefix_digest_sha256"] == res["prefix_digest_sha256"]
     assert dry["pool_balance"]["balance_source"] == "static_fallback"
 
-    # A metered balance wins over the static allowance and is enforced before the suite runs.
+    # A metered balance tighter than the static allowance is the one enforced, before the suite
+    # runs. It needs the time it was read.
     monkeypatch.setenv(dm.POOL_METERED_BALANCE_ENV, "26.00")
+    with pytest.raises(dm.DailyBudgetExceededError, match="needs TIER0_BANKED_API_POOL_METERED"):
+        pf_mod.run_promptfoo_suite(
+            daily_budget_usd=Decimal("1.00"), offline=True, dry_run=True, config_path=cfg
+        )
+    monkeypatch.setenv(dm.POOL_METERED_BALANCE_AS_OF_ENV, datetime.now(UTC).isoformat())
     metered = pf_mod.run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"), offline=True, dry_run=True, config_path=cfg
     )
     assert metered["pool_balance"]["balance_source"] == "env_metered_balance"
     assert metered["pool_balance"]["remaining_above_floor_usd"] == "1.00"
     monkeypatch.setenv(dm.POOL_METERED_BALANCE_ENV, "25.01")
-    with pytest.raises(dm.DailyBudgetExceededError, match=r"USD 25\.00 pool floor"):
+    with pytest.raises(dm.DailyBudgetExceededError, match="Projected suite spend breaches"):
         pf_mod.run_promptfoo_suite(
             daily_budget_usd=Decimal("1.00"), offline=True, dry_run=True, config_path=cfg
         )
+    # A looser reading does not lift the static allowance.
+    monkeypatch.setenv(dm.POOL_METERED_BALANCE_ENV, "500.00")
+    loose = pf_mod.run_promptfoo_suite(
+        daily_budget_usd=Decimal("1.00"), offline=True, dry_run=True, config_path=cfg
+    )
+    assert loose["pool_balance"]["remaining_above_floor_usd"] == "10.00"
+    assert loose["pool_balance"]["balance_source"] == "static_fallback"
+
+
+def _passing_rows(count: int) -> dict[str, Any]:
+    row = {
+        "success": True,
+        "response": {"tokenUsage": {"prompt": 200, "completion": 50, "cached": 100}},
+    }
+    return {"results": {"results": [dict(row) for _ in range(count)]}}
+
+
+def _promptfoo_on_path(
+    bin_dir: Path, payload: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Put a stand-in `promptfoo` first on PATH; it records each call and writes `payload`."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    calls_log = bin_dir / "calls.log"
+    script = bin_dir / "promptfoo"
+    script.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env python3",
+                "import sys",
+                "from pathlib import Path",
+                f"open({str(calls_log)!r}, 'a', encoding='utf-8').write('call\\n')",
+                "out_path = Path(sys.argv[sys.argv.index('-o') + 1])",
+                "out_path.parent.mkdir(parents=True, exist_ok=True)",
+                f"out_path.write_text({json.dumps(json.dumps(payload))}, encoding='utf-8')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    assert shutil.which("promptfoo") == str(script)
+    return calls_log
+
+
+def _mlflow_goes_down(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Make MLflow's first server call fail the way an unreachable tracking server does."""
+    import mlflow
+    from mlflow.exceptions import MlflowException
+
+    attempts: list[str] = []
+
+    def _set_experiment(*_args: Any, **_kwargs: Any) -> Any:
+        attempts.append("set_experiment")
+        raise MlflowException("API request to http://127.0.0.1:15000 failed: connection refused")
+
+    # set_tracking_uri only records the URI; stubbed so this test leaves MLflow's globals alone.
+    monkeypatch.setattr(mlflow, "set_tracking_uri", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(mlflow, "set_experiment", _set_experiment)
+    return attempts
+
+
+def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pre-review B2: a funded run with no pool headroom configured stops before any call."""
+    import tier0_sota.definitions as defs
+
+    cfg = _mini_suite(tmp_path / "suite", num_cases=2)
+    calls_log = _promptfoo_on_path(tmp_path / "bin", _passing_rows(2), monkeypatch)
+    out_file = tmp_path / "out.json"
+    unconfigured = dm.resolve_banked_api_pool_balance(env={})
+    assert unconfigured.balance_source == "unconfigured"
+
+    # Neither resolving from the environment nor being handed an unconfigured balance is enough.
+    for pool_balance in (None, unconfigured):
+        with pytest.raises(dm.DailyBudgetExceededError, match="funded Promptfoo run needs"):
+            pf_mod.run_promptfoo_suite(
+                daily_budget_usd=Decimal("1.00"),
+                offline=False,
+                config_path=cfg,
+                output_json_path=out_file,
+                pool_balance=pool_balance,
+            )
+    live_args = ["--daily-budget-usd", "1.00", "--live", "--config", str(cfg)]
+    capsys.readouterr()
+    assert pf_mod.main([*live_args, "--output-json", str(out_file)]) == 2
+    assert "funded Promptfoo run needs" in capsys.readouterr().err
+    # Refused before the provider was touched: the suite binary never ran.
+    assert not calls_log.exists() and not out_file.exists()
+
+    # A dry run and an offline run spend nothing, so they still work unconfigured and say so.
+    dry = pf_mod.run_promptfoo_suite(
+        daily_budget_usd=Decimal("1.00"), offline=False, dry_run=True, config_path=cfg
+    )
+    assert dry["status"] == "DRY_RUN_OK"
+    assert dry["pool_balance"]["balance_source"] == "unconfigured"
+    assert dry["pool_balance"]["remaining_above_floor_usd"] is None
+    assert pf_mod.main([*live_args, "--dry-run"]) == 0
+    assert not calls_log.exists()
+    offline = pf_mod.run_promptfoo_suite(
+        daily_budget_usd=Decimal("1.00"),
+        offline=True,
+        config_path=cfg,
+        output_json_path=tmp_path / "out_offline.json",
+    )
+    assert offline["status"] == "OK" and offline["balance_source"] == "unconfigured"
+    assert calls_log.read_text(encoding="utf-8").count("call") == 1
+
+    # The scheduled op is always a funded run: it refuses too, before the suite is started.
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "op-root"))
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.setenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", "1.00")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-banked-key-not-real")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    started: list[dict[str, Any]] = []
+    real_suite = pf_mod.run_promptfoo_suite
+
+    def _recording_suite(**kwargs: Any) -> dict[str, Any]:
+        started.append(kwargs)
+        return real_suite(**kwargs)
+
+    monkeypatch.setattr(pf_mod, "run_promptfoo_suite", _recording_suite)
+    with pytest.raises(dm.DailyBudgetExceededError, match="no banked-API pool headroom"):
+        defs.promptfoo_regression_job.execute_in_process()
+    assert started == []
+    assert not (tmp_path / "op-root" / "manifests").exists()
+    monkeypatch.setattr(pf_mod, "run_promptfoo_suite", real_suite)
+
+    # With headroom configured the same funded run goes ahead.
+    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
+    funded = pf_mod.run_promptfoo_suite(
+        daily_budget_usd=Decimal("1.00"),
+        offline=False,
+        config_path=cfg,
+        output_json_path=out_file,
+    )
+    assert funded["status"] == "OK" and funded["balance_source"] == "static_fallback"
+    assert calls_log.read_text(encoding="utf-8").count("call") == 2
+
+
+def test_promptfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is_not_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pre-review B3: MLflow going down after the paid suite must not lose it or pass it."""
+    import tier0_sota.definitions as defs
+
+    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
+    cfg = _mini_suite(tmp_path / "suite", num_cases=2)
+    _promptfoo_on_path(tmp_path / "bin", _passing_rows(2), monkeypatch)
+    attempts = _mlflow_goes_down(monkeypatch)
+    receipt_dir = tmp_path / "manifests"
+
+    res = pf_mod.run_promptfoo_suite(
+        daily_budget_usd=Decimal("1.00"),
+        offline=False,
+        config_path=cfg,
+        output_json_path=tmp_path / "out.json",
+        emit_live_telemetry=True,
+        genai_meter_receipt_dir=receipt_dir,
+    )
+    # Not raised and not OK: the result says what failed and claims nothing was logged.
+    assert attempts == ["set_experiment"]
+    assert res["status"] == "TELEMETRY_FAILED" == dm.TELEMETRY_FAILED_STATUS
+    obs = res["observability"]
+    assert obs["telemetry_error"].startswith("MlflowException: API request to")
+    assert obs["otel_flush_ok"] is False and obs["otel_flush_failures"] == ["telemetry_emit_failed"]
+    assert obs["run_id"] is None and obs["experiment_id"] is None
+    # The suite's own result is all there.
+    assert (res["summary"]["passed_cases"], res["summary"]["failed_cases"]) == (2, 0)
+    assert res["output_receipt"]["case_count_matches"] is True
+    # The meter receipt was written before MLflow was tried, and the consumer accepts it.
+    meter = res["genai_meter_receipt"]
+    assert meter["written"] is True and meter["observation_count"] == 2
+    output_time = datetime.fromisoformat(res["output_receipt"]["output_mtime_utc"])
+    validated = _validate(receipt_dir, now=output_time + timedelta(seconds=30))
+    assert validated["status"] == "valid" and len(_records(validated)) == 2
+
+    # The order matters on its own: if the run is stopped while MLflow is still retrying, which
+    # nothing catches, the meter receipt for the paid suite is already on disk.
+    import mlflow
+
+    def _stopped(*_args: Any, **_kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    stopped_dir = tmp_path / "manifests-stopped"
+    with monkeypatch.context() as stop:
+        stop.setattr(mlflow, "set_experiment", _stopped)
+        with pytest.raises(KeyboardInterrupt):
+            pf_mod.run_promptfoo_suite(
+                daily_budget_usd=Decimal("1.00"),
+                offline=False,
+                config_path=cfg,
+                output_json_path=tmp_path / "out_stopped.json",
+                emit_live_telemetry=True,
+                genai_meter_receipt_dir=stopped_dir,
+            )
+    stopped_raw = json.loads(
+        (stopped_dir / gmr.GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8")
+    )
+    assert len(stopped_raw["observations"]) == 2
+
+    # A failed regression is the more important status, and the telemetry failure is still shown.
+    failing = _passing_rows(2)
+    cast(Any, failing)["results"]["results"][1]["success"] = False
+    _promptfoo_on_path(tmp_path / "bin-failing", failing, monkeypatch)
+    regressed = pf_mod.run_promptfoo_suite(
+        daily_budget_usd=Decimal("1.00"),
+        offline=False,
+        config_path=cfg,
+        output_json_path=tmp_path / "out_regressed.json",
+        emit_live_telemetry=True,
+        genai_meter_receipt_dir=tmp_path / "manifests-regressed",
+    )
+    assert regressed["status"] == "REGRESSION_FAILED"
+    assert regressed["observability"]["telemetry_error"].startswith("MlflowException")
+
+    # The CLI exits non-zero. It names no receipt directory, so a live run uses the data root.
+    _promptfoo_on_path(tmp_path / "bin-cli", _passing_rows(2), monkeypatch)
+    capsys.readouterr()
+    code = pf_mod.main(
+        [
+            "--daily-budget-usd",
+            "1.00",
+            "--live",
+            "--emit-live-telemetry",
+            "--config",
+            str(cfg),
+            "--output-json",
+            str(tmp_path / "out_cli.json"),
+        ]
+    )
+    assert code == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "TELEMETRY_FAILED"
+    data_root = Path(os.environ["TIER0_DATA_ROOT"])
+    assert (data_root / "manifests" / gmr.GENAI_METER_RECEIPT_FILENAME).is_file()
+
+    # The scheduled op, end to end on the 40-case live suite: the schedule receipt and the meter
+    # receipt are both written, and the run fails.
+    op_root = tmp_path / "op-root"
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(op_root))
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.setenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", "1.00")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-banked-key-not-real")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    _promptfoo_on_path(tmp_path / "bin-op", _passing_rows(40), monkeypatch)
+    attempts.clear()
+    with pytest.raises(RuntimeError, match="status='TELEMETRY_FAILED'"):
+        defs.promptfoo_regression_job.execute_in_process()
+    assert attempts == ["set_experiment"]
+    schedule = json.loads(
+        (op_root / "manifests" / "weekday_promptfoo_regression_receipt.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert schedule["status"] == "TELEMETRY_FAILED"
+    suite = schedule["suite_result"]
+    assert (suite["summary"]["passed_cases"], suite["summary"]["total_cases"]) == (40, 40)
+    assert suite["observability"]["telemetry_error"].startswith("MlflowException")
+    assert suite["genai_meter_receipt"]["observation_count"] == 40
+    journal = defs.summarize_promptfoo_regression_for_journal(schedule)
+    assert journal["status"] == "TELEMETRY_FAILED" and journal["passed_cases"] == 40
+    op_output_time = datetime.fromisoformat(suite["output_receipt"]["output_mtime_utc"])
+    op_validated = _validate(op_root / "manifests", now=op_output_time + timedelta(seconds=30))
+    assert op_validated["status"] == "valid" and len(_records(op_validated)) == 40
 
 
 def test_promptfoo_case_without_usage_is_published_unmeasured_and_bad_usage_is_reported(
@@ -1266,6 +1799,178 @@ def test_champion_registration_is_idempotent_and_leaves_process_state_alone(
     assert "does not match the template digest" in capsys.readouterr().err
 
 
+def test_champion_registration_reverifies_every_prompt_before_mlflow_is_contacted(
+    tmp_path: Path, mlflow_uri: str
+) -> None:
+    """Pre-review S7: a prompt built by hand is checked exactly like one from the manifest."""
+    from mlflow import MlflowClient
+
+    crossrepo, early_cat = registry.load_frozen_champion_prompts(_champion_manifest())
+    original_sha = crossrepo.template_sha256
+    edited = registry.FrozenChampionPrompt(
+        champion_id="CROSSREPO-R2", template="SYNTHETIC edited text", template_sha256=original_sha
+    )
+    edited_chat = registry.FrozenChampionPrompt(
+        champion_id="CROSSREPO-R2",
+        template=[{"role": "user", "content": "SYNTHETIC edited chat"}],
+        template_sha256=original_sha,
+    )
+    cases: list[tuple[str, list[Any]]] = [
+        ("does not match the template digest", [edited, early_cat]),
+        ("does not match the template digest", [edited_chat, early_cat]),
+        (
+            "unexpected champion",
+            [
+                registry.FrozenChampionPrompt(
+                    champion_id="OTHER-R9",
+                    template=crossrepo.template,
+                    template_sha256=original_sha,
+                )
+            ],
+        ),
+        ("duplicate champion", [crossrepo, crossrepo]),
+        (
+            "64-character lowercase hex",
+            [
+                registry.FrozenChampionPrompt(
+                    champion_id="CROSSREPO-R2",
+                    template=crossrepo.template,
+                    template_sha256=original_sha.upper(),
+                )
+            ],
+        ),
+        (
+            "64-character lowercase hex",
+            [
+                registry.FrozenChampionPrompt(
+                    champion_id="CROSSREPO-R2",
+                    template=crossrepo.template,
+                    template_sha256=cast(Any, None),
+                )
+            ],
+        ),
+        (
+            "template text must be non-empty",
+            [registry.FrozenChampionPrompt("CROSSREPO-R2", "", original_sha)],
+        ),
+        ("must be a FrozenChampionPrompt", [{"champion_id": "CROSSREPO-R2"}]),
+    ]
+    store = tmp_path / "mlflow.db"
+    for message, prompts in cases:
+        with pytest.raises(registry.FrozenChampionPromptError, match=message):
+            registry.register_frozen_champion_prompts(prompts, tracking_uri=mlflow_uri)
+        # Refused before a client was built: the store was never opened, let alone written.
+        assert not store.exists(), message
+
+    # The same prompts, unedited, register; and the edited one is still refused afterwards.
+    rows = registry.register_frozen_champion_prompts(
+        [crossrepo, early_cat], tracking_uri=mlflow_uri
+    )
+    assert [row["action"] for row in rows] == ["registered", "registered"]
+    with pytest.raises(registry.FrozenChampionPromptError, match="does not match the template"):
+        registry.register_frozen_champion_prompts([edited], tracking_uri=mlflow_uri)
+    client = MlflowClient(tracking_uri=mlflow_uri, registry_uri=mlflow_uri)
+    (version,) = list(client.search_prompt_versions("CROSSREPO-R2"))
+    assert version.template == SYNTHETIC_TEMPLATES["CROSSREPO-R2"]
+    assert version.tags[registry.TAG_TEMPLATE_SHA256] == original_sha
+
+    # A caller that registers a different champion set says so, as the loader does.
+    with pytest.raises(registry.FrozenChampionPromptError, match="unexpected champion"):
+        registry.register_frozen_champion_prompts(
+            [crossrepo], tracking_uri=mlflow_uri, required_ids=("EARLY-CAT-R1",)
+        )
+
+
+def test_champion_registration_only_goes_to_a_store_on_this_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pre-review S8: the champion texts are never sent to another machine."""
+    import mlflow
+
+    local = (
+        "http://127.0.0.1:15000",
+        "http://localhost:15000/",
+        "https://127.0.0.9",
+        "http://[::1]:5000",
+        "HTTP://LOCALHOST.:15000",
+        "sqlite:////srv/example/mlflow.db",
+        "sqlite:///relative/mlflow.db",
+        "file:///srv/example/mlruns",
+    )
+    for uri in local:
+        assert registry.assert_local_registry_uri(uri) == uri
+    remote = (
+        "https://mlflow.example.com",
+        "http://10.0.0.5:5000",
+        "http://0.0.0.0:15000",
+        # Look-alikes: the host is what the client would connect to, not what the text contains.
+        "http://127.0.0.1.evil.example:15000",
+        "http://127.0.0.1@evil.example:15000",
+        "http://localhost.evil.example",
+        "http://evil.example#@127.0.0.1",
+        "http://[::ffff:10.0.0.5]:5000",
+        "http://2130706433:15000",
+        "http://127.1:15000",
+        # Other stores that live on another machine, or name none at all.
+        "databricks://profile",
+        "postgresql://db.example/mlflow",
+        "sqlite://remote-host/mlflow.db",
+        "file://remote-host/share/mlruns",
+        "/srv/example/mlruns",
+        "mlruns",
+        "http://",
+        "http://[::1",
+        "",
+    )
+    for uri in remote:
+        with pytest.raises(registry.FrozenChampionPromptError):
+            registry.assert_local_registry_uri(uri)
+
+    # The library refuses before a client exists, for the tracking and the registry URI alike.
+    def _no_client(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("MlflowClient must not be built for a remote URI")
+
+    monkeypatch.setattr(mlflow, "MlflowClient", _no_client)
+    prompts = registry.load_frozen_champion_prompts(_champion_manifest())
+    with pytest.raises(registry.FrozenChampionPromptError, match="refusing to send"):
+        registry.register_frozen_champion_prompts(
+            prompts, tracking_uri="https://mlflow.example.com"
+        )
+    with pytest.raises(registry.FrozenChampionPromptError, match="registry_uri must be"):
+        registry.register_frozen_champion_prompts(
+            prompts, tracking_uri=LOOPBACK_MLFLOW, registry_uri="http://10.0.0.5:5000"
+        )
+
+    # The CLI exits non-zero for a remote flag and for a remote MLFLOW_TRACKING_URI.
+    manifest_path = tmp_path / "champions.json"
+    manifest_path.write_text(json.dumps(_champion_manifest()), encoding="utf-8")
+    capsys.readouterr()
+    remote_flag = ["--prompts-json", str(manifest_path), "--mlflow-uri", "http://10.0.0.5:5000"]
+    assert registry.main(remote_flag) == 2
+    assert "refusing to send the champion prompts to host '10.0.0.5'" in capsys.readouterr().err
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example.com")
+    assert registry.main(["--prompts-json", str(manifest_path)]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and "refusing to send the champion prompts" in err
+    # A dry run contacts nothing, so it is not affected.
+    assert registry.main(["--prompts-json", str(manifest_path), "--dry-run"]) == 0
+
+    # A loopback URI reaches the client.
+    built: list[dict[str, Any]] = []
+
+    class _StopAfterBuild(Exception):
+        pass
+
+    def _recording_client(*_args: Any, **kwargs: Any) -> Any:
+        built.append(kwargs)
+        raise _StopAfterBuild
+
+    monkeypatch.setattr(mlflow, "MlflowClient", _recording_client)
+    with pytest.raises(_StopAfterBuild):
+        registry.register_frozen_champion_prompts(prompts, tracking_uri=LOOPBACK_MLFLOW)
+    assert built == [{"tracking_uri": LOOPBACK_MLFLOW, "registry_uri": LOOPBACK_MLFLOW}]
+
+
 # --- 1.4 Grafana GenAI dashboard -------------------------------------------------------------
 
 
@@ -1464,9 +2169,19 @@ def test_tracked_promptfoo_and_tmp_prune_units_are_wired_and_verify() -> None:
         "Environment=PROMPTFOO_DISABLE_UPDATE=1",
     ):
         assert line in promptfoo_unit.splitlines(), line
-    assert "ExecStart=/usr/bin/env fnox exec -P banked_api -- " in promptfoo_unit
-    # The static pool allowance is a site setting, so the template does not pin a number.
+    # Pre-review S5: only the banked_api profile reaches the eval process. The repository's
+    # top-level secrets are not layered in, and the market-data key pair is removed as well.
+    (promptfoo_exec,) = [ln for ln in promptfoo_unit.splitlines() if ln.startswith("ExecStart=")]
+    assert promptfoo_exec.startswith(
+        "ExecStart=/usr/bin/env fnox exec -P banked_api --no-defaults -- "
+        "/usr/bin/env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "
+        "%h/noesis/.venv/bin/python -B -c "
+    )
+    assert promptfoo_exec.count("fnox exec") == 1
+    # The pool allowance is a site setting, so the template does not pin a number. The header
+    # says the run refuses without one.
     assert not re.search(r"^Environment=TIER0_BANKED_API_POOL", promptfoo_unit, re.MULTILINE)
+    assert "refuses to run without" in promptfoo_unit
     promptfoo_timer = (SYSTEMD_DIR / "tier0-sota-promptfoo-regression.timer").read_text(
         encoding="utf-8"
     )
@@ -1979,6 +2694,214 @@ def test_tmp_prune_blocks_on_a_descriptor_link_it_cannot_read(
     monkeypatch.setattr(prune_mod.os, "readlink", real_readlink)
     assert tree.prune(apply=True)["pruned"] == [rel]
     assert not stale.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads a /proc-shaped tree")
+def test_tmp_prune_reports_a_failed_removal_as_a_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-review S1: a removal that fails is a failed run, not `ok` with a note."""
+    now = time.time()
+    tree = _TmpTree(tmp_path, now=now)
+    removable = tree.entry("pytest-1")
+    stuck = tree.entry("pytest-2")
+    rel = f"pytest-of-{tree.user}"
+    real_rmtree: Any = shutil.rmtree
+
+    def _rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == stuck:
+            # What a root-owned subdirectory does: part of the tree goes, then the call fails.
+            (stuck / "sub" / "artifact.txt").unlink(missing_ok=True)
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(stuck / "sub"))
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(prune_mod.shutil, "rmtree", _rmtree)
+    # target_bytes=1 also puts the run over its size target: the failed removal outranks that
+    # warning, because it is the thing an operator has to act on.
+    report = tree.prune(apply=True, target_bytes=1)
+    assert report["status"] == "error_removal_failed"
+    assert report["errors"] == [f"{rel}/pytest-2: Operation not permitted"]
+    assert report["pruned"] == [f"{rel}/pytest-1"]
+    assert sorted(report["eligible"]) == [f"{rel}/pytest-1", f"{rel}/pytest-2"]
+    assert not removable.exists() and stuck.is_dir()
+
+    # The partial removal touched the entry, so it has to grow old again before the next try.
+    assert tree.prune(apply=True)["skipped"] == {"too_recent": 1}
+    _age_tree(stuck, now=now)
+    capsys.readouterr()
+    code = prune_mod.main(["--root", str(tree.root), "--proc-root", str(tree.proc), "--apply"])
+    printed = json.loads(capsys.readouterr().out)
+    assert code == prune_mod.EXIT_REMOVAL_FAILED
+    assert code not in (prune_mod.EXIT_OK, prune_mod.EXIT_USAGE, prune_mod.EXIT_UNINSPECTABLE)
+    assert printed["status"] == "error_removal_failed" and printed["errors"]
+
+    # Report-only removes nothing, so it has nothing to fail at.
+    _age_tree(stuck, now=now)
+    dry = tree.prune(apply=False)
+    assert dry["status"] == "ok" and dry["eligible"] == [f"{rel}/pytest-2"]
+    monkeypatch.setattr(prune_mod.shutil, "rmtree", real_rmtree)
+    assert tree.prune(apply=True)["status"] == "ok"
+    assert not stuck.exists()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.geteuid() == 0,
+    reason="needs POSIX permission checks as a non-root user",
+)
+def test_tmp_prune_treats_a_lock_it_cannot_examine_as_held(tmp_path: Path) -> None:
+    """Pre-review S2: only a missing lock file means no lock."""
+    now = time.time()
+    tree = _TmpTree(tmp_path, now=now)
+    no_lock = tree.entry("pytest-1")
+    hidden_lock = tree.entry("pytest-2", lock_pid=999_999)
+    _age_tree(hidden_lock, now=now)
+    assert prune_mod.lock_is_held(no_lock, proc_root=tree.proc, now=now) is False
+    assert prune_mod.lock_is_held(hidden_lock, proc_root=tree.proc, now=now) is False
+
+    # Without search permission on the directory the lock can be neither seen nor read.
+    hidden_lock.chmod(0o600)
+    try:
+        with pytest.raises(PermissionError):
+            os.lstat(hidden_lock / ".lock")
+        assert prune_mod.lock_is_held(hidden_lock, proc_root=tree.proc, now=now) is True
+        report = tree.prune(apply=True)
+        # `lock_held`, not the later `unreadable` check: the lock rule itself has to hold.
+        assert report["skipped"] == {"lock_held": 1}
+        assert report["pruned"] == [f"pytest-of-{tree.user}/pytest-1"]
+    finally:
+        hidden_lock.chmod(0o700)
+    assert (hidden_lock / "sub" / "artifact.txt").is_file()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads a /proc-shaped tree")
+def test_tmp_prune_reports_the_processes_it_could_not_inspect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-review S3: other users' unreadable processes are counted, and an unknown owner blocks."""
+    now = time.time()
+    tree = _TmpTree(tmp_path, now=now)
+    stale = tree.entry("pytest-1")
+    tree.process(11, comm="readable")
+    for pid, comm in ((21, "dockerd"), (22, "containerd-shim"), (23, "containerd-shim")):
+        hidden = tree.process(pid, comm=comm, cwd=None)
+        (hidden / "cwd").write_text("not a link", encoding="utf-8")
+
+    # Seen as this user's processes they block the run, as before.
+    own = tree.prune(apply=True)
+    assert own["status"] == "blocked_uninspectable_process"
+    assert [p["pid"] for p in own["uninspectable_processes"]] == [21, 22, 23]
+    assert own["other_user_uninspected"] == {"count": 0, "comms": {}, "not_listed": 0}
+    assert stale.is_dir()
+
+    # Seen as another user's they do not block, and the report says they were not inspected.
+    foreign = tree.prune(apply=False, uid=os.getuid() + 1)
+    assert foreign["status"] == "ok" and foreign["uninspectable_processes"] == []
+    assert foreign["other_user_uninspected"] == {
+        "count": 3,
+        "comms": {"containerd-shim": 2, "dockerd": 1},
+        "not_listed": 0,
+    }
+
+    # The list of names is bounded, and the processes left out of it are counted, not dropped.
+    limit = prune_mod.OTHER_USER_COMM_REPORT_LIMIT
+    for index in range(limit + 4):
+        for pid in (100 + 2 * index, 101 + 2 * index):
+            extra = tree.process(pid, comm=f"daemon-{index:02d}", cwd=None)
+            (extra / "cwd").write_text("not a link", encoding="utf-8")
+    crowded = tree.prune(apply=False, uid=os.getuid() + 1)["other_user_uninspected"]
+    assert crowded["count"] == 3 + 2 * (limit + 4)
+    assert len(crowded["comms"]) == limit
+    # Most frequent first, then by name: the single `dockerd` and five daemon pairs do not fit.
+    assert "dockerd" not in crowded["comms"] and crowded["comms"]["containerd-shim"] == 2
+    assert crowded["not_listed"] == 1 + 2 * 5
+    assert sum(crowded["comms"].values()) + crowded["not_listed"] == crowded["count"]
+
+    # A process whose owner cannot be read is an unknown reader. Only one that has gone is skipped.
+    shutil.rmtree(tree.proc)
+    (tree.proc / "self").mkdir(parents=True)
+    tree.set_mounts(["/"])
+    odd = tree.process(31, comm="odd")
+    real_stat = os.stat
+
+    def _stat_failing_with(error: OSError) -> Any:
+        def _stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if not isinstance(path, int) and Path(os.fsdecode(path)) == odd:
+                raise error
+            return real_stat(path, *args, **kwargs)
+
+        return _stat
+
+    for gone in (
+        FileNotFoundError(errno.ENOENT, "No such file or directory"),
+        ProcessLookupError(errno.ESRCH, "No such process"),
+    ):
+        monkeypatch.setattr(prune_mod.os, "stat", _stat_failing_with(gone))
+        vanished = tree.prune(apply=False)
+        assert vanished["status"] == "ok" and vanished["uninspectable_processes"] == []
+    for code in (errno.EACCES, errno.EIO):
+        monkeypatch.setattr(
+            prune_mod.os, "stat", _stat_failing_with(OSError(code, os.strerror(code)))
+        )
+        unknown = tree.prune(apply=True)
+        assert unknown["status"] == "blocked_uninspectable_process", errno.errorcode[code]
+        assert unknown["uninspectable_processes"] == [{"pid": 31, "comm": "odd"}]
+        assert unknown["pruned"] == [] and stale.is_dir()
+    monkeypatch.setattr(prune_mod.os, "stat", real_stat)
+    assert tree.prune(apply=True)["pruned"] == [f"pytest-of-{tree.user}/pytest-1"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads a /proc-shaped tree")
+def test_tmp_prune_looks_at_proc_again_just_before_removing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-review S4: a process that arrives while entries are being judged still protects one."""
+    now = time.time()
+    tree = _TmpTree(tmp_path, now=now)
+    untouched = tree.entry("pytest-1")
+    picked_up = tree.entry("pytest-2")
+    rel = f"pytest-of-{tree.user}"
+    real_scan = prune_mod.scan_proc_references
+    scans: list[int] = []
+
+    def _scan_with_a_late_arrival(*args: Any, **kwargs: Any) -> Any:
+        scans.append(len(scans) + 1)
+        if len(scans) == 2:
+            # Between the first look and the removal a shell changes into the second entry.
+            tree.process(606, comm="late-shell", cwd=str(picked_up / "sub"))
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(prune_mod, "scan_proc_references", _scan_with_a_late_arrival)
+    dry = tree.prune(apply=False)
+    assert scans == [1], "a report-only run removes nothing and needs no second look"
+    assert sorted(dry["eligible"]) == [f"{rel}/pytest-1", f"{rel}/pytest-2"]
+
+    scans.clear()
+    report = tree.prune(apply=True)
+    assert scans == [1, 2], "one look before judging the entries and one before removing them"
+    assert report["status"] == "ok"
+    assert report["pruned"] == [f"{rel}/pytest-1"] and report["eligible"] == [f"{rel}/pytest-1"]
+    assert report["skipped"] == {"open_reference": 1}
+    assert not untouched.exists()
+    assert (picked_up / "sub" / "artifact.txt").is_file()
+
+    # If the second look finds a process that cannot be read, nothing at all is removed.
+    spare = tree.entry("pytest-3")
+    scans.clear()
+
+    def _scan_with_a_late_mystery(*args: Any, **kwargs: Any) -> Any:
+        scans.append(len(scans) + 1)
+        if len(scans) == 2:
+            mystery = tree.process(707, comm="late-mystery", cwd=None)
+            (mystery / "cwd").write_text("not a link", encoding="utf-8")
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(prune_mod, "scan_proc_references", _scan_with_a_late_mystery)
+    blocked = tree.prune(apply=True)
+    assert blocked["status"] == "blocked_uninspectable_process"
+    assert blocked["uninspectable_processes"] == [{"pid": 707, "comm": "late-mystery"}]
+    assert blocked["pruned"] == [] and blocked["eligible"] == []
+    assert blocked["skipped"] == {"open_reference": 1, "unsafe_to_evaluate": 1}
+    assert spare.is_dir()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL2/Linux filesystem contract")

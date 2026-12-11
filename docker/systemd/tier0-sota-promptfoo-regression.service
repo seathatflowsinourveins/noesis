@@ -2,10 +2,18 @@
 # Install path: ~/.config/systemd/user/tier0-sota-promptfoo-regression.service
 # Enable:       systemctl --user daemon-reload && systemctl --user enable --now tier0-sota-promptfoo-regression.timer
 #
-# Pool headroom is a site setting and is not pinned here. In a drop-in set either
-# TIER0_BANKED_API_POOL_METERED_BALANCE_USD (a metered balance) or
-# TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD (a static allowance). The receipt records which
-# one a run used as pool_balance.balance_source; neither is a provider balance readback.
+# Pool headroom is a site setting and is not pinned here, and this unit refuses to run without
+# it: a funded run with no headroom configured fails closed. Before enabling the timer, set in a
+# drop-in either TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD (a static allowance) or
+# TIER0_BANKED_API_POOL_METERED_BALANCE_USD together with
+# TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC (a metered balance and when it was read; a
+# reading older than 24 hours is refused). With both set the smaller headroom is enforced. The
+# receipt records the source of the enforced number as pool_balance.balance_source; neither is a
+# provider balance readback.
+#
+# Secrets: --no-defaults gives the process only the banked_api profile, so the provider key must
+# be in that profile itself. The repository's top-level secrets (market data, FRED, EDGAR) are
+# not layered in, and the market-data key pair is removed from the environment as well.
 #
 # The journal line comes from summarize_promptfoo_regression_for_journal, which reads the case
 # counts and telemetry from suite_result["summary"].
@@ -32,5 +40,5 @@ Environment=OMP_NUM_THREADS=1
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=MKL_NUM_THREADS=1
 Environment=NUMEXPR_NUM_THREADS=1
-ExecStart=/usr/bin/env fnox exec -P banked_api -- %h/noesis/.venv/bin/python -B -c "import json; from tier0_sota.definitions import PromptfooRegressionScheduleConfig, promptfoo_regression_op, summarize_promptfoo_regression_for_journal; print(json.dumps(summarize_promptfoo_regression_for_journal(promptfoo_regression_op(PromptfooRegressionScheduleConfig(max_concurrency=1)))))"
+ExecStart=/usr/bin/env fnox exec -P banked_api --no-defaults -- /usr/bin/env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY %h/noesis/.venv/bin/python -B -c "import json; from tier0_sota.definitions import PromptfooRegressionScheduleConfig, promptfoo_regression_op, summarize_promptfoo_regression_for_journal; print(json.dumps(summarize_promptfoo_regression_for_journal(promptfoo_regression_op(PromptfooRegressionScheduleConfig(max_concurrency=1)))))"
 TimeoutStartSec=600

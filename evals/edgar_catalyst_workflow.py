@@ -50,10 +50,12 @@ from evals.advisory_contract import (
     canonical_sha256,
 )
 from evals.decimal_meter import (
+    TELEMETRY_FAILED_STATUS,
     DailyBudgetExceededError,
     PromptCacheTelemetry,
     _assert_projected_spend_within_budget,
     _validate_required_daily_budget_usd,
+    build_failed_telemetry_observability,
     canonicalize_genai_model_label,
     compute_prefix_digest_sha256,
     compute_prompt_cache_telemetry,
@@ -274,8 +276,8 @@ def _preflight_validate(
         daily_budget_usd=resolved_budget,
         prior_daily_spend_usd=config.prior_daily_spend_usd,
     )
-    # A metered balance from the environment wins; otherwise the configured number is a
-    # static allowance and is labelled as one. Resolved before any spend.
+    # Resolved before any spend. The configured number is an explicit cap: a metered balance
+    # from the environment can tighten it and never loosens it.
     pool_balance = resolve_banked_api_pool_balance(
         static_headroom_raw=(
             str(config.pool_remaining_above_floor_usd)
@@ -801,18 +803,9 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         "provider_request_id": sub.get("provider_request_id"),
         "provider_response_id": sub.get("provider_response_id"),
     }
-    obs = _emit_otel_and_mlflow(
-        config=ctx.config,
-        telemetry=telemetry,
-        idem_digest=ctx.idem_digest,
-        brief=brief,
-        span_exporter=ctx.span_exporter,
-        metric_reader=ctx.metric_reader,
-        mlflow_logger=ctx.mlflow_logger,
-        run_context=run_context,
-    )
-    # The performance tick reads this receipt. It is written for a live run or when a
-    # directory is named explicitly, never for an offline run that names none.
+    # The provider call is done and paid for, so nothing after this point may lose it. The
+    # meter receipt goes first: the performance tick reads it. It is written for a live run or
+    # when a directory is named explicitly, never for an offline run that names none.
     meter_receipt = publish_genai_meter_observation(
         telemetry,
         workload="sec_catalyst",
@@ -824,9 +817,28 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         ),
         provider_event_at_utc=sub.get("provider_event_at_utc"),
     )
+    # MLflow and OTel logging can fail for reasons that have nothing to do with the call (the
+    # tracking server is down). That is recorded and gives a status that is not OK; it is not
+    # raised, because raising here would leave the paid call RESERVED with no receipt.
+    mlflow_uri = resolve_live_mlflow_tracking_uri(ctx.config.mlflow_tracking_uri)
+    try:
+        obs = _emit_otel_and_mlflow(
+            config=ctx.config,
+            telemetry=telemetry,
+            idem_digest=ctx.idem_digest,
+            brief=brief,
+            span_exporter=ctx.span_exporter,
+            metric_reader=ctx.metric_reader,
+            mlflow_logger=ctx.mlflow_logger,
+            run_context=run_context,
+        )
+        status = "OK"
+    except Exception as exc:
+        obs = build_failed_telemetry_observability(exc, mlflow_tracking_uri=mlflow_uri)
+        status = TELEMETRY_FAILED_STATUS
     receipt = {
         "schema_version": "tier0.edgar-catalyst-workflow.v1",
-        "status": "OK",
+        "status": status,
         "deduplicated": False,
         "idempotency_digest_sha256": ctx.idem_digest,
         "dbos_workflow_id": ctx.idem_digest if ctx.use_dbos else None,
