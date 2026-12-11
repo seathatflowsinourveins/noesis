@@ -3703,7 +3703,11 @@ def _offline_scanner(tmp_path: Path, now_utc: datetime) -> scanner.ExtremeMoverS
 
 @pytest.fixture
 def offline(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(scanner, "_load_persymbol_mtf_playback_lookup", lambda _d=None, **_kw: {})
+    monkeypatch.setattr(
+        scanner,
+        "_load_persymbol_mtf_playback_gated",
+        lambda _d=None, **_kw: ({}, scanner._playback_gate_not_evaluated("test_no_playback")),
+    )
     monkeypatch.setattr(scanner, "load_historical_edge_bridge", lambda **_kw: ({}, {}))
 
 

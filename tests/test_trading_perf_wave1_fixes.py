@@ -586,8 +586,11 @@ def test_cbrs_playback_profile_not_dropped_and_mtf_short_side_not_flipped(
     monkeypatch.setattr(scanner, "build_grand_market_ranking", _spy_build)
     monkeypatch.setattr(
         scanner,
-        "_load_persymbol_mtf_playback_lookup",
-        lambda _mdir=None, **_kw: {"CBRS": {**cbrs_profile, "playback_event_count": 960}},
+        "_load_persymbol_mtf_playback_gated",
+        lambda _mdir=None, **_kw: (
+            {"CBRS": {**cbrs_profile, "playback_event_count": 960}},
+            scanner._playback_gate_not_evaluated("test_supplied_lookup"),
+        ),
     )
     monkeypatch.setattr(scanner, "load_historical_edge_bridge", lambda **_kw: ({}, {}))
 
@@ -1104,14 +1107,15 @@ def test_p1_2_p1_3_p1_4_merit_refresh_cas_freshness_and_latch_preservation(
 def test_p1_5_same_day_intraday_playback_lookahead_rejected_and_live_december_preserved(
     tmp_path: Path,
 ) -> None:
-    """[P1-5] Replay at 10-15T14:35Z rejects 10-15T23:58Z profile; Dec live accepts it."""
+    """[P1-5] Replay at 10-01T14:35Z rejects 10-01T23:58Z profile; Dec live accepts it."""
     pb_manifest = {
         "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
-        "prewall_cutoff_iso": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
         "strict_causal_pit": True,
         "zero_postwall_data": True,
-        "max_observed_bar_close_utc": "2026-10-15T23:58:00Z",
-        "generated_at_utc": "2026-10-16T00:05:00Z",
+        "max_observed_bar_close_utc": "2026-10-01T23:58:00Z",
+        "generated_at_utc": "2026-10-02T00:05:00Z",
         "per_symbol_profiles": {
             "CBRS": {
                 "symbol": "CBRS",
@@ -1120,7 +1124,7 @@ def test_p1_5_same_day_intraday_playback_lookahead_rejected_and_live_december_pr
                 "climax_reverse_events": 365,
                 "early_extreme_volume_win_1r": 0.4924,
                 "climax_reverse_win_1r": 0.3671,
-                "max_bar_close_utc": "2026-10-15T23:58:00Z",
+                "max_bar_close_utc": "2026-10-01T23:58:00Z",
             }
         },
     }
@@ -1129,7 +1133,7 @@ def test_p1_5_same_day_intraday_playback_lookahead_rejected_and_live_december_pr
     )
 
     # 1. Historical same-day replay at 14:35Z MUST reject the 23:58Z profile (zero lookahead!).
-    replay_ts = datetime(2026, 10, 15, 14, 35, tzinfo=UTC)
+    replay_ts = datetime(2026, 10, 1, 14, 35, tzinfo=UTC)
     assert scanner._load_persymbol_mtf_playback_lookup(tmp_path, as_of_utc=replay_ts) == {}
 
     # Also test direct build_grand_market_ranking causal guard even when dict is passed directly.
@@ -1920,28 +1924,33 @@ def test_r3_p1_3_stale_as_of_utc_beats_fresh_generated_at_on_refresh_and_readonl
 def test_r3_p1_5_all_representations_naive_decision_and_timezone_postwall_rejected(
     tmp_path: Path,
 ) -> None:
-    """[P1-5] Block intraday lookahead in hist/flat fields, naive decision ts, & -04:00 postwall."""
-    # 1. Loader rejects 2026-10-15T23:58:00-04:00 (= 2026-10-16T03:58:00Z, post-wall UTC!).
-    postwall_tz_doc = {
+    """[P1-5] Block intraday lookahead in hist/flat fields, naive decision ts, -04:00 post-fit."""
+    # 1. Loader rejects 2026-10-01T23:58:00-04:00 (= 2026-10-02T03:58:00Z, after the last fit
+    #    close as an instant, though its local date reads the fit end).
+    postfit_tz_doc = {
         "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
-        "prewall_cutoff_iso": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
         "strict_causal_pit": True,
         "zero_postwall_data": True,
-        "max_observed_bar_close_utc": "2026-10-15T23:58:00-04:00",
+        "max_observed_bar_close_utc": "2026-10-01T23:58:00-04:00",
         "per_symbol_profiles": {
             "CBRS": {
                 "early_extreme_volume_events": 595,
                 "climax_reverse_events": 365,
-                "max_bar_close_utc": "2026-10-15T23:58:00-04:00",
+                "max_bar_close_utc": "2026-10-01T23:58:00-04:00",
             }
         },
     }
     (tmp_path / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
-        json.dumps(postwall_tz_doc), encoding="utf-8"
+        json.dumps(postfit_tz_doc), encoding="utf-8"
     )
-    assert (
-        scanner._load_persymbol_mtf_playback_lookup(tmp_path, as_of_utc="2026-12-01T15:30:00Z")
-        == {}
+    lookup, gate = scanner._load_persymbol_mtf_playback_gated(
+        tmp_path, as_of_utc="2026-12-01T15:30:00Z"
+    )
+    assert lookup == {}
+    assert gate["reason"] == (
+        "fit_gate:observed_close_after_fit_end:max_observed_bar_close_utc=2026-10-02T03:58:00+00:00"
     )
 
     # 2. Same-day 23:58Z profile embedded in historical_context OR flat candidate fields MUST
@@ -3386,15 +3395,16 @@ def test_r5_p2_2_loader_preserves_manifest_close_provenance_and_rejects_late_sym
     tmp_path: Path,
 ) -> None:
     """[R5 P2-2] Loader->ranker preserves 960 valid events via 14:31 close and rejects late."""
-    replay_ts = "2026-10-15T14:35:00+00:00"
+    replay_ts = "2026-10-01T14:35:00+00:00"
     (tmp_path / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
         json.dumps(
             {
                 "schema_version": "tier0.persymbol-mtf-playback-quality.v1",
-                "prewall_cutoff_iso": "2026-10-15",
+                "prewall_cutoff_iso": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
                 "strict_causal_pit": True,
                 "zero_postwall_data": True,
-                "max_observed_bar_close_utc": "2026-10-15T14:31:00+00:00",
+                "max_observed_bar_close_utc": "2026-10-01T14:31:00+00:00",
                 "per_symbol_profiles": {
                     "CBRS": {
                         "early_extreme_volume_events": 595,
@@ -3409,7 +3419,7 @@ def test_r5_p2_2_loader_preserves_manifest_close_provenance_and_rejects_late_sym
                         "early_extreme_volume_win_1r": 0.90,
                         "climax_reverse_win_1r": 0.90,
                         "mtf_intervals_available": 5,
-                        "max_bar_close_utc": "2026-10-15T15:01:00+00:00",
+                        "max_bar_close_utc": "2026-10-01T15:01:00+00:00",
                     },
                 },
             }
@@ -3420,7 +3430,7 @@ def test_r5_p2_2_loader_preserves_manifest_close_provenance_and_rejects_late_sym
     # 1. Loader called WITH as_of_utc=14:35 preserves CBRS (with manifest close) and drops LATE.
     loaded_with_asof = scanner._load_persymbol_mtf_playback_lookup(tmp_path, as_of_utc=replay_ts)
     assert "CBRS" in loaded_with_asof
-    assert loaded_with_asof["CBRS"]["max_observed_bar_close_utc"] == "2026-10-15T14:31:00+00:00"
+    assert loaded_with_asof["CBRS"]["max_observed_bar_close_utc"] == "2026-10-01T14:31:00+00:00"
     assert "LATE" not in loaded_with_asof
 
     cands = [
@@ -3993,7 +4003,7 @@ def test_r6_p1_1_negative_prewall_edge_disarm_overrides_positive_playback_profil
     tmp_path: Path,
 ) -> None:
     """[R6 P1-1] NEGATIVE_PREWALL_EDGE stays DISARMED_FALSE_ALARM over positive playback."""
-    replay_ts = "2026-10-15T14:35:00+00:00"
+    replay_ts = "2026-10-01T14:35:00+00:00"
     valid_positive_profile = {
         "symbol": "CBRS",
         "intervals_available_count": 5,
@@ -4003,19 +4013,20 @@ def test_r6_p1_1_negative_prewall_edge_disarm_overrides_positive_playback_profil
         "climax_reverse_win_1r": 0.55,
         "ignition_stop_survival_rate": 0.68,
         "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
-        "prewall_cutoff_iso": "2026-10-15",
-        "max_bar_close_utc": "2026-10-15T14:31:00+00:00",
-        "generated_at_utc": "2026-10-15T14:32:00+00:00",
+        "prewall_cutoff_iso": "2026-10-01",
+        "max_bar_close_utc": "2026-10-01T14:31:00+00:00",
+        "generated_at_utc": "2026-10-01T14:32:00+00:00",
     }
     (tmp_path / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
         json.dumps(
             {
                 "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
-                "prewall_cutoff_iso": "2026-10-15",
+                "prewall_cutoff_iso": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
                 "strict_causal_pit": True,
                 "zero_postwall_data": True,
-                "max_observed_bar_close_utc": "2026-10-15T14:31:00+00:00",
-                "generated_at_utc": "2026-10-15T14:32:00+00:00",
+                "max_observed_bar_close_utc": "2026-10-01T14:31:00+00:00",
+                "generated_at_utc": "2026-10-01T14:32:00+00:00",
                 "per_symbol_profiles": {"CBRS": valid_positive_profile},
             }
         ),
@@ -4086,15 +4097,16 @@ def test_r6_p1_2_preset_bundle_discards_copied_playback_enrichment_on_cutoff_rej
     tmp_path: Path,
 ) -> None:
     """[R6 P1-2] Rebuilding preset at 14:35 discards 15:01 copied count/confidence/leverage."""
-    replay_1435 = "2026-10-15T14:35:00+00:00"
-    post_1505 = "2026-10-15T15:05:00+00:00"
+    replay_1435 = "2026-10-01T14:35:00+00:00"
+    post_1505 = "2026-10-01T15:05:00+00:00"
     pb_manifest = {
         "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
-        "prewall_cutoff_iso": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
         "strict_causal_pit": True,
         "zero_postwall_data": True,
-        "max_observed_bar_close_utc": "2026-10-15T15:01:00+00:00",
-        "generated_at_utc": "2026-10-15T15:01:00+00:00",
+        "max_observed_bar_close_utc": "2026-10-01T15:01:00+00:00",
+        "generated_at_utc": "2026-10-01T15:01:00+00:00",
         "per_symbol_profiles": {
             "CBRS": {
                 "symbol": "CBRS",
@@ -4105,7 +4117,7 @@ def test_r6_p1_2_preset_bundle_discards_copied_playback_enrichment_on_cutoff_rej
                 "climax_reverse_win_1r": 0.55,
                 "ignition_stop_survival_rate": 0.70,
                 "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
-                "max_bar_close_utc": "2026-10-15T15:01:00+00:00",
+                "max_bar_close_utc": "2026-10-01T15:01:00+00:00",
             }
         },
     }
@@ -4206,14 +4218,15 @@ def test_r6_p1_3_deferred_playback_loader_preserves_manifest_publication_time(
     tmp_path: Path,
 ) -> None:
     """[R6 P1-3] Manifest closing 14:31 / generated 15:01 is rejected at 14:35 on deferred load."""
-    replay_1435 = "2026-10-15T14:35:00+00:00"
+    replay_1435 = "2026-10-01T14:35:00+00:00"
     pb_manifest = {
         "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
-        "prewall_cutoff_iso": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
         "strict_causal_pit": True,
         "zero_postwall_data": True,
-        "max_observed_bar_close_utc": "2026-10-15T14:31:00+00:00",
-        "generated_at_utc": "2026-10-15T15:01:00+00:00",
+        "max_observed_bar_close_utc": "2026-10-01T14:31:00+00:00",
+        "generated_at_utc": "2026-10-01T15:01:00+00:00",
         "per_symbol_profiles": {
             "CBRS": {
                 "symbol": "CBRS",
@@ -4236,11 +4249,11 @@ def test_r6_p1_3_deferred_playback_loader_preserves_manifest_publication_time(
 
     deferred_lookup = scanner._load_persymbol_mtf_playback_lookup(tmp_path)
     assert "CBRS" in deferred_lookup
-    assert deferred_lookup["CBRS"]["manifest_generated_at_utc"] == "2026-10-15T15:01:00+00:00"
-    assert deferred_lookup["CBRS"]["generated_at_utc"] == "2026-10-15T15:01:00+00:00"
+    assert deferred_lookup["CBRS"]["manifest_generated_at_utc"] == "2026-10-01T15:01:00+00:00"
+    assert deferred_lookup["CBRS"]["generated_at_utc"] == "2026-10-01T15:01:00+00:00"
     assert (
         deferred_lookup["CBRS"]["manifest_max_observed_bar_close_utc"]
-        == "2026-10-15T14:31:00+00:00"
+        == "2026-10-01T14:31:00+00:00"
     )
 
     cand = {
@@ -4279,7 +4292,7 @@ def test_r6_p1_3_deferred_playback_loader_preserves_manifest_publication_time(
         playback_by_symbol=deferred_lookup,
         macro_regime=0,
         active_session="RTH",
-        generated_at_utc="2026-10-15T15:05:00+00:00",
+        generated_at_utc="2026-10-01T15:05:00+00:00",
         top_n=5,
     )
     entry_after = (ranked_after["top_candidates"] + ranked_after["disarmed_candidates"])[0]
@@ -4815,8 +4828,8 @@ def test_r7_p1_2_copied_flat_preset_fields_never_bypass_cutoff_via_candidate_bar
     tmp_path: Path,
 ) -> None:
     """[R7 P1-2] Candidate's own 14:31 bar close never validates 15:01 copied flat preset fields."""
-    replay_1435 = "2026-10-15T14:35:00+00:00"
-    post_1505 = "2026-10-15T15:05:00+00:00"
+    replay_1435 = "2026-10-01T14:35:00+00:00"
+    post_1505 = "2026-10-01T15:05:00+00:00"
     late_1501_profile = {
         "symbol": "CBRS",
         "intervals_available_count": 5,
@@ -4826,15 +4839,16 @@ def test_r7_p1_2_copied_flat_preset_fields_never_bypass_cutoff_via_candidate_bar
         "climax_reverse_win_1r": 0.55,
         "ignition_stop_survival_rate": 0.70,
         "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
-        "max_bar_close_utc": "2026-10-15T15:01:00+00:00",
+        "max_bar_close_utc": "2026-10-01T15:01:00+00:00",
     }
     pb_manifest = {
         "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
-        "prewall_cutoff_iso": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
         "strict_causal_pit": True,
         "zero_postwall_data": True,
-        "max_observed_bar_close_utc": "2026-10-15T15:01:00+00:00",
-        "generated_at_utc": "2026-10-15T15:01:00+00:00",
+        "max_observed_bar_close_utc": "2026-10-01T15:01:00+00:00",
+        "generated_at_utc": "2026-10-01T15:01:00+00:00",
         "per_symbol_profiles": {"CBRS": late_1501_profile},
     }
     (tmp_path / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
@@ -4854,7 +4868,7 @@ def test_r7_p1_2_copied_flat_preset_fields_never_bypass_cutoff_via_candidate_bar
         "side": "SELL",
         "session": "RTH",
         "extreme_mover_eligible": True,
-        "max_bar_close_utc": "2026-10-15T14:31:00+00:00",
+        "max_bar_close_utc": "2026-10-01T14:31:00+00:00",
         "mtf_summary": {
             "mtf_alignment_score": 20.0,
             "mtf_sync_state": "STRONG_SHORT",
@@ -5220,8 +5234,8 @@ def test_r8_p2_1_cutoff_validated_raw_flat_playback_matches_nested_and_keeps_r6_
     tmp_path: Path,
 ) -> None:
     """[R8 P2-1] Genuine 14:31 raw flat playback matches nested; R6 15:01 copied controls stay 0."""
-    replay_1435 = "2026-10-15T14:35:00+00:00"
-    post_1505 = "2026-10-15T15:05:00+00:00"
+    replay_1435 = "2026-10-01T14:35:00+00:00"
+    post_1505 = "2026-10-01T15:05:00+00:00"
 
     dir_1431 = tmp_path / "pb_1431"
     dir_1431.mkdir()
@@ -5233,15 +5247,16 @@ def test_r8_p2_1_cutoff_validated_raw_flat_playback_matches_nested_and_keeps_r6_
         "early_extreme_volume_win_1r": 0.68,
         "climax_reverse_win_1r": 0.55,
         "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
-        "max_bar_close_utc": "2026-10-15T14:31:00+00:00",
+        "max_bar_close_utc": "2026-10-01T14:31:00+00:00",
     }
     manifest_1431 = {
         "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
-        "prewall_cutoff_iso": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
         "strict_causal_pit": True,
         "zero_postwall_data": True,
-        "max_observed_bar_close_utc": "2026-10-15T14:31:00+00:00",
-        "generated_at_utc": "2026-10-15T14:31:00+00:00",
+        "max_observed_bar_close_utc": "2026-10-01T14:31:00+00:00",
+        "generated_at_utc": "2026-10-01T14:31:00+00:00",
         "per_symbol_profiles": {"CBRS": profile_1431},
     }
     (dir_1431 / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
@@ -5260,7 +5275,7 @@ def test_r8_p2_1_cutoff_validated_raw_flat_playback_matches_nested_and_keeps_r6_
         "side": "SELL",
         "session": "RTH",
         "extreme_mover_eligible": True,
-        "max_bar_close_utc": "2026-10-15T14:31:00+00:00",
+        "max_bar_close_utc": "2026-10-01T14:31:00+00:00",
         "mtf_summary": {
             "mtf_alignment_score": 20.0,
             "mtf_sync_state": "STRONG_SHORT",
@@ -5344,7 +5359,7 @@ def test_r8_p2_1_cutoff_validated_raw_flat_playback_matches_nested_and_keeps_r6_
     }
     missing_pub_flat = {
         **unprovenanced_flat,
-        "manifest_max_observed_bar_close_utc": "2026-10-15T14:31:00+00:00",
+        "manifest_max_observed_bar_close_utc": "2026-10-01T14:31:00+00:00",
     }
     for label, bad_flat in (
         ("only_candidate_close", unprovenanced_flat),
@@ -5373,12 +5388,12 @@ def test_r8_p2_1_cutoff_validated_raw_flat_playback_matches_nested_and_keeps_r6_
     dir_1501.mkdir()
     late_1501_profile = {
         **profile_1431,
-        "max_bar_close_utc": "2026-10-15T15:01:00+00:00",
+        "max_bar_close_utc": "2026-10-01T15:01:00+00:00",
     }
     manifest_1501 = {
         **manifest_1431,
-        "max_observed_bar_close_utc": "2026-10-15T15:01:00+00:00",
-        "generated_at_utc": "2026-10-15T15:01:00+00:00",
+        "max_observed_bar_close_utc": "2026-10-01T15:01:00+00:00",
+        "generated_at_utc": "2026-10-01T15:01:00+00:00",
         "per_symbol_profiles": {"CBRS": late_1501_profile},
     }
     (dir_1501 / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
@@ -5714,8 +5729,8 @@ def test_r9_p2_1_candidate_generic_timestamps_never_validate_flat_playback_prove
     tmp_path: Path,
 ) -> None:
     """[R9 P2-1] Candidate generated_at_utc/as_of_utc never stand in for playback publication ts."""
-    replay_1435 = "2026-10-15T14:35:00+00:00"
-    cand_1434 = "2026-10-15T14:34:00+00:00"
+    replay_1435 = "2026-10-01T14:35:00+00:00"
+    cand_1434 = "2026-10-01T14:34:00+00:00"
 
     # Playback manifest with verified 14:31 close and NO playback publication timestamp.
     dir_no_pub = tmp_path / "pb_1431_no_pub"
@@ -5728,14 +5743,15 @@ def test_r9_p2_1_candidate_generic_timestamps_never_validate_flat_playback_prove
         "early_extreme_volume_win_1r": 0.68,
         "climax_reverse_win_1r": 0.55,
         "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
-        "max_bar_close_utc": "2026-10-15T14:31:00+00:00",
+        "max_bar_close_utc": "2026-10-01T14:31:00+00:00",
     }
     manifest_no_pub = {
         "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
-        "prewall_cutoff_iso": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
         "strict_causal_pit": True,
         "zero_postwall_data": True,
-        "max_observed_bar_close_utc": "2026-10-15T14:31:00+00:00",
+        "max_observed_bar_close_utc": "2026-10-01T14:31:00+00:00",
         "per_symbol_profiles": {"CBRS": profile_no_pub},
     }
     (dir_no_pub / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
@@ -5769,7 +5785,7 @@ def test_r9_p2_1_candidate_generic_timestamps_never_validate_flat_playback_prove
         "side": "SELL",
         "session": "RTH",
         "extreme_mover_eligible": True,
-        "max_bar_close_utc": "2026-10-15T14:31:00+00:00",
+        "max_bar_close_utc": "2026-10-01T14:31:00+00:00",
         "mtf_summary": {
             "mtf_alignment_score": 20.0,
             "mtf_sync_state": "STRONG_SHORT",
@@ -5812,7 +5828,7 @@ def test_r9_p2_1_candidate_generic_timestamps_never_validate_flat_playback_prove
     manifest_prof_pub = {
         **manifest_no_pub,
         "per_symbol_profiles": {
-            "CBRS": {**profile_no_pub, "generated_at_utc": "2026-10-15T14:31:00+00:00"}
+            "CBRS": {**profile_no_pub, "generated_at_utc": "2026-10-01T14:31:00+00:00"}
         },
     }
     (dir_with_prof_pub / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
@@ -5821,7 +5837,7 @@ def test_r9_p2_1_candidate_generic_timestamps_never_validate_flat_playback_prove
     loaded_prof_pub = scanner._load_persymbol_mtf_playback_lookup(
         dir_with_prof_pub, as_of_utc=replay_1435
     )["CBRS"]
-    assert loaded_prof_pub["manifest_generated_at_utc"] == "2026-10-15T14:31:00+00:00"
+    assert loaded_prof_pub["manifest_generated_at_utc"] == "2026-10-01T14:31:00+00:00"
     raw_flat_prof_pub = {k: v for k, v in loaded_prof_pub.items() if k not in four_cached_keys}
     valid_flat_row = scanner.build_live_lane_preset_bundle(
         {
@@ -5864,7 +5880,7 @@ def test_r9_p2_1_candidate_generic_timestamps_never_validate_flat_playback_prove
                 {
                     **base_cand,
                     **raw_flat_prof_pub,
-                    "manifest_generated_at_utc": "2026-10-15T15:01:00+00:00",
+                    "manifest_generated_at_utc": "2026-10-01T15:01:00+00:00",
                     "generated_at_utc": cand_1434,
                 }
             ],
@@ -6090,8 +6106,8 @@ def test_r10_p1_malformed_profile_pub_timestamp_preserves_negative_prewall_edge_
     tmp_path: Path,
 ) -> None:
     """[R10 P1] Malformed per-profile pub ts preserves NEGATIVE_PREWALL_EDGE over inline edge."""
-    replay_1435 = "2026-10-15T14:35:00+00:00"
-    valid_1431 = "2026-10-15T14:31:00+00:00"
+    replay_1435 = "2026-10-01T14:35:00+00:00"
+    valid_1431 = "2026-10-01T14:31:00+00:00"
 
     base_neg_profile = {
         "symbol": "CBRS",
@@ -6107,7 +6123,7 @@ def test_r10_p1_malformed_profile_pub_timestamp_preserves_negative_prewall_edge_
     valid_positive_inline_hist = {
         "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
         "historical_win_rate": 0.71,
-        "prewall_cutoff_iso": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-01",
         "max_bar_close_utc": valid_1431,
         "generated_at_utc": valid_1431,
     }
@@ -6139,7 +6155,8 @@ def test_r10_p1_malformed_profile_pub_timestamp_preserves_negative_prewall_edge_
         d.mkdir()
         doc = {
             "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
-            "prewall_cutoff_iso": "2026-10-15",
+            "prewall_cutoff_iso": "2026-10-01",
+            "fit_cutoff_iso": "2026-10-01",
             "strict_causal_pit": True,
             "zero_postwall_data": True,
             "max_observed_bar_close_utc": valid_1431,

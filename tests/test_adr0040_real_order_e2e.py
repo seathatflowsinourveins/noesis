@@ -43,7 +43,7 @@ def _write_playback_manifest(
     manifest_dir: pathlib.Path,
     *,
     strict_causal_pit: bool = True,
-    cutoff: str = "2026-10-15",
+    cutoff: str = "2026-10-01",
 ) -> pathlib.Path:
     manifest_dir.mkdir(parents=True, exist_ok=True)
     path = manifest_dir / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
@@ -51,6 +51,7 @@ def _write_playback_manifest(
         "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
         "generated_at_utc": "2026-11-30T12:00:00Z",
         "prewall_cutoff_iso": cutoff,
+        "fit_cutoff_iso": cutoff,
         "strict_causal_pit": strict_causal_pit,
         "zero_postwall_data": True,
         "max_observed_bar_close_utc": f"{cutoff}T23:59:00Z",
@@ -162,13 +163,20 @@ def test_scanner_playback_lookup_enrichment_and_route_situations_opportunity_lev
     assert lookup["NVDA"]["n_ignition_events"] == 145
     assert lookup["THIN"]["n_ignition_events"] == 2
 
-    # Fail-closed rejection when strict_causal_pit is False or post-wall cutoff is present.
+    # Fail-closed rejection when strict_causal_pit is False or the cutoff is after the fit end:
+    # one day after it, at the wall, or past the wall.
     bad_dir = tmp_path / "bad_manifests"
     _write_playback_manifest(bad_dir, strict_causal_pit=False)
     assert scanner._load_persymbol_mtf_playback_lookup(bad_dir) == {}
-    postwall_dir = tmp_path / "postwall_manifests"
-    _write_playback_manifest(postwall_dir, cutoff="2026-10-16")
-    assert scanner._load_persymbol_mtf_playback_lookup(postwall_dir) == {}
+    for late_cutoff in ("2026-10-02", "2026-10-15", "2026-10-16"):
+        late_dir = tmp_path / f"cut_{late_cutoff}"
+        _write_playback_manifest(late_dir, cutoff=late_cutoff)
+        assert scanner._load_persymbol_mtf_playback_lookup(late_dir) == {}
+        _lookup, late_gate = scanner._load_persymbol_mtf_playback_gated(late_dir)
+        assert late_gate["status"] == scanner.PLAYBACK_GATE_REFUSED
+        assert late_gate["reason"] == (
+            f"fit_gate:post_fit_cutoff_or_postwall_date:prewall_cutoff_iso={late_cutoff}"
+        )
 
     first_hint, _anom, _meta = scanner.compute_first_hint_unusual_volume_movers(
         [

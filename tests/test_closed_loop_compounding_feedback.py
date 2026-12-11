@@ -685,6 +685,14 @@ def test_performance_workflow_and_definitions_telemetry_fixes(
         json.dumps(
             {
                 "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
+                # Item 834: the workflow manifest reads this file through the scanner's fit
+                # gate, so it carries the stamps of a file cut at the fit end.
+                "generated_at_utc": "2026-11-20T01:00:00Z",
+                "prewall_cutoff_iso": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
+                "strict_causal_pit": True,
+                "zero_postwall_data": True,
+                "max_observed_bar_close_utc": "2026-10-01T23:59:00Z",
                 "per_symbol_profiles": {
                     "ACME": {"dollar_vol_20d_usd": 45_000_000.0, "spread_bps_est": 9.0}
                 },

@@ -3607,11 +3607,19 @@ class Guard:
         raw_as_of = (
             row.get("as_of_ns") if row.get("as_of_ns") is not None else hist_ctx.get("as_of_ns")
         )
+        # Item 834: with no as-of of its own the row is judged at the end of its cutoff stamp's
+        # day, not at the wall, which a stamp earlier than the wall would be refused against.
         as_of_ns = (
             int(raw_as_of)
             if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) and raw_as_of > 0
             else None
         )
+        if as_of_ns is None:
+            try:
+                as_of_ns = conviction.resolve_pit_as_of_ns(None, prewall_cutoff)
+            except ValueError:
+                # Not a date. Left unset: the model below refuses the stamp and names the field.
+                as_of_ns = None
 
         req = conviction.ExtremeVolumeReconcileInput(
             symbol=guard_sym,

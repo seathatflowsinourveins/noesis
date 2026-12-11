@@ -5028,11 +5028,19 @@ def build_opportunity_from_mover_row(
         or conviction.PREWALL_CUTOFF_ISO
     ).strip()
     raw_as_of = row.get("as_of_ns") if row.get("as_of_ns") is not None else hist_ctx.get("as_of_ns")
+    # Item 834: with no as-of of its own the row is judged at the end of its cutoff stamp's
+    # day, not at the wall. Nanoseconds, because `as_of_date` switches the scoring mode.
     as_of_ns = (
         int(raw_as_of)
         if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) and raw_as_of > 0
         else None
     )
+    if as_of_ns is None:
+        try:
+            as_of_ns = conviction.resolve_pit_as_of_ns(None, prewall_cutoff)
+        except ValueError:
+            # Not a date. Left unset: the model below refuses the stamp and names the field.
+            as_of_ns = None
 
     inp = conviction.SymbolPlaybackQualityInput(
         symbol=sym,
@@ -5148,11 +5156,17 @@ def build_conviction_signal_from_mover_row(
         or conviction.PREWALL_CUTOFF_ISO
     ).strip()
     raw_as_of = row.get("as_of_ns") if row.get("as_of_ns") is not None else hist_ctx.get("as_of_ns")
-    as_of_ns = (
-        int(raw_as_of)
-        if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) and raw_as_of > 0
-        else conviction.PREWALL_CUTOFF_UTC_NS
-    )
+    # Item 834: the signal's as-of follows the row's cutoff stamp (end of that day) when the
+    # row has none of its own; a wall stamp resolves to the wall instant exactly as before.
+    if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) and raw_as_of > 0:
+        as_of_ns = int(raw_as_of)
+    else:
+        try:
+            as_of_ns = conviction.resolve_pit_as_of_ns(None, prewall_cutoff)
+        except ValueError:
+            # Not a date. The wall instant, as before: the model below refuses the stamp and
+            # names the field.
+            as_of_ns = conviction.PREWALL_CUTOFF_UTC_NS
     return conviction.ConvictionSignalInput(
         symbol=tgt,
         as_of_ns=as_of_ns,
