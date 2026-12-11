@@ -95,7 +95,7 @@ off-hot-path-llm = [
     "dbos>=2.0.0",
     "httpx2>=2.16.0",
     "openai>=2.0.0",
-    "pydantic-ai-slim[anthropic,openai]>=1.0.0",
+    "pydantic-ai-slim[anthropic,google,openai]>=1.0.0",
 ]
 
 [build-system]

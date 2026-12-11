@@ -48,6 +48,20 @@ SYSTEMD_DIR = REPO_ROOT / "docker" / "systemd"
 DASHBOARD = REPO_ROOT / "docker" / "grafana" / "dashboards" / "tier0-genai-observability.json"
 RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 LOOPBACK_MLFLOW = "http://127.0.0.1:15000"
+# Since Item 827 both scheduled jobs and the runner's command line default to Google. The tests
+# below are about the Anthropic path, so they select it where they used to rely on the default.
+ANTHROPIC_EDGAR_JOB_CONFIG = {
+    "ops": {
+        "pydantic_dbos_edgar_catalyst_op": {
+            "config": {"provider": "anthropic", "model": "claude-opus-5-5"}
+        }
+    }
+}
+ANTHROPIC_PROMPTFOO_JOB_CONFIG = {
+    "ops": {
+        "promptfoo_regression_op": {"config": {"provider": "anthropic", "model": "claude-opus-5-5"}}
+    }
+}
 T0 = datetime(2026, 12, 9, 21, 30, tzinfo=UTC)
 # The pool resolver takes its clock as an argument, so these tests never depend on today's date.
 POOL_NOW = datetime(2026, 12, 9, 21, 30, tzinfo=UTC)
@@ -1121,7 +1135,9 @@ def test_edgar_mlflow_failure_after_the_paid_call_keeps_the_receipts_and_is_not_
     monkeypatch.delenv("TIER0_EDGAR_CATALYST_DIGEST_JSON", raising=False)
     monkeypatch.setattr(wf_mod, "run_edgar_catalyst_workflow", lambda *_a, **_k: dict(res))
     with pytest.raises(RuntimeError, match="status='TELEMETRY_FAILED'"):
-        defs.pydantic_dbos_edgar_catalyst_job.execute_in_process()
+        defs.pydantic_dbos_edgar_catalyst_job.execute_in_process(
+            run_config=ANTHROPIC_EDGAR_JOB_CONFIG
+        )
 
 
 def test_provider_run_facts_come_from_the_sdk_result_and_are_never_invented() -> None:
@@ -1404,7 +1420,15 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
                 output_json_path=out_file,
                 pool_balance=pool_balance,
             )
-    live_args = ["--daily-budget-usd", "1.00", "--live", "--config", str(cfg)]
+    live_args = [
+        "--daily-budget-usd",
+        "1.00",
+        "--live",
+        "--provider",
+        "anthropic",
+        "--config",
+        str(cfg),
+    ]
     capsys.readouterr()
     assert pf_mod.main([*live_args, "--output-json", str(out_file)]) == 2
     assert "funded Promptfoo run needs" in capsys.readouterr().err
@@ -1444,7 +1468,7 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
 
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", _recording_suite)
     with pytest.raises(dm.DailyBudgetExceededError, match="no banked-API pool headroom"):
-        defs.promptfoo_regression_job.execute_in_process()
+        defs.promptfoo_regression_job.execute_in_process(run_config=ANTHROPIC_PROMPTFOO_JOB_CONFIG)
     assert started == []
     assert not (tmp_path / "op-root" / "manifests").exists()
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", real_suite)
@@ -1545,6 +1569,8 @@ def test_promptfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is
             "--daily-budget-usd",
             "1.00",
             "--live",
+            "--provider",
+            "anthropic",
             "--emit-live-telemetry",
             "--config",
             str(cfg),
@@ -1568,7 +1594,7 @@ def test_promptfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is
     _promptfoo_on_path(tmp_path / "bin-op", _passing_rows(40), monkeypatch)
     attempts.clear()
     with pytest.raises(RuntimeError, match="status='TELEMETRY_FAILED'"):
-        defs.promptfoo_regression_job.execute_in_process()
+        defs.promptfoo_regression_job.execute_in_process(run_config=ANTHROPIC_PROMPTFOO_JOB_CONFIG)
     assert attempts == ["set_experiment"]
     schedule = json.loads(
         (op_root / "manifests" / "weekday_promptfoo_regression_receipt.json").read_text(
@@ -2179,6 +2205,9 @@ def test_promptfoo_unit_journal_line_reads_counts_from_the_suite_summary(
         "observability": {"otel_flush_ok": True, "mlflow_trace_flush": "flushed"},
         "pool_balance": {"balance_source": "static_fallback", "pool_label": "banked-test-pool"},
         "genai_meter_receipt": {"written": True, "observation_count": 40},
+        # A run that neither stopped early nor went through the pool ledger reports None for both.
+        "stop": None,
+        "pool_ledger": None,
     }
     # An older result shape with top-level counts still reports them; an empty one reports None.
     legacy = defs.summarize_promptfoo_regression_for_journal(
@@ -2235,7 +2264,9 @@ def test_promptfoo_regression_op_names_the_receipt_dir_and_records_the_pool_sour
         }
 
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", _fake_suite)
-    result = defs.promptfoo_regression_job.execute_in_process()
+    result = defs.promptfoo_regression_job.execute_in_process(
+        run_config=ANTHROPIC_PROMPTFOO_JOB_CONFIG
+    )
     assert result.success is True
     assert captured["genai_meter_receipt_dir"] == tmp_path / "manifests"
     assert captured["mlflow_uri"] == LOOPBACK_MLFLOW
@@ -2272,9 +2303,11 @@ def test_tracked_promptfoo_and_tmp_prune_units_are_wired_and_verify() -> None:
         "%h/noesis/.venv/bin/python -B -c "
     )
     assert promptfoo_exec.count("fnox exec") == 1
-    # The pool allowance is a site setting, so the template does not pin a number. The header
-    # says the run refuses without one.
-    assert not re.search(r"^Environment=TIER0_BANKED_API_POOL", promptfoo_unit, re.MULTILINE)
+    # The pool allowance is a site setting, so the template does not pin a number. Since Item 827
+    # it names the pool (a label, not a number) whose ledger the run refuses to start without.
+    assert not re.search(
+        r"^Environment=TIER0_BANKED_API_POOL_(REMAINING|METERED)", promptfoo_unit, re.MULTILINE
+    )
     assert "refuses to run without" in promptfoo_unit
     promptfoo_timer = (SYSTEMD_DIR / "tier0-sota-promptfoo-regression.timer").read_text(
         encoding="utf-8"

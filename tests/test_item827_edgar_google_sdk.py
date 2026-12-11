@@ -1,0 +1,756 @@
+"""Item 827: the funded EDGAR call through the real Pydantic AI and Google SDK code.
+
+These tests need `pydantic_ai`, `google.genai` and `httpx2`, so the module skips where they are
+not installed. Run them where they are, with exactly:
+
+    uv run --frozen --group off-hot-path-llm python -m pytest -p no:xdist \
+        tests/test_item827_edgar_google_sdk.py
+
+Nothing is stubbed between the workflow and the wire: the production builders make the model,
+the provider and the HTTP client, and only the client's transport is replaced, so every request
+the SDK would send is counted and answered here. No test reaches a network.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import warnings
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pydantic_ai = pytest.importorskip("pydantic_ai")
+pytest.importorskip("google.genai")
+httpx2 = pytest.importorskip("httpx2")
+
+import evals.decimal_meter as dm  # noqa: E402
+import evals.edgar_catalyst_workflow as wf  # noqa: E402
+from evals.banked_api_pool_ledger import PoolLedgerCapExceededError  # noqa: E402
+from evals.prompt_cache_bank import SecFilingDigest  # noqa: E402
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E402
+    InMemorySpanExporter,
+)
+from tests.item827_support import POOL_FIXTURE_GEMINI_KEY  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("no_live_broker_access")
+
+MODEL = "gemini-3.5-flash-lite"
+MILLION = Decimal(1_000_000)
+GENERATE_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+
+BRIEF: dict[str, Any] = {
+    "cik": "0001045810",
+    "accession": "acc-20260924-001",
+    "filed_at_utc": "2026-09-24T14:00:00+00:00",
+    "dilution_risk_pct": "0",
+    "going_concern": False,
+    "triage_verdict": "CLEAR_PASS",
+    "advisory": {
+        "advisory_only": True,
+        "action": "none",
+        "size_multiplier": "1",
+        "order_eligible": False,
+        "alert_eligible": False,
+        "broker_eligible": False,
+        "live_risk_mutation_allowed": False,
+        "l8_integration_enabled": False,
+    },
+    "rationale": "Clean pre-wall 8-K with no dilution or going concern.",
+    "allow_postwall_live": False,
+}
+
+
+def _ok_body(**overrides: Any) -> dict[str, Any]:
+    """A `generateContent` answer in the API's own shape: 900 prompt, 120 + 30 thinking out."""
+    body: dict[str, Any] = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": json.dumps(BRIEF)}]},
+                "finishReason": "STOP",
+            }
+        ],
+        "modelVersion": MODEL,
+        "responseId": "resp-1",
+        "usageMetadata": {
+            "promptTokenCount": 900,
+            "cachedContentTokenCount": 0,
+            "candidatesTokenCount": 120,
+            "thoughtsTokenCount": 30,
+            "totalTokenCount": 1050,
+        },
+    }
+    body.update(overrides)
+    return body
+
+
+def _error_body(status: int) -> dict[str, Any]:
+    # Google answers a billing stop and an exhausted quota with the same status string.
+    return {"error": {"code": status, "message": "refused", "status": "RESOURCE_EXHAUSTED"}}
+
+
+OK_COST = (Decimal(900) * Decimal("0.30") + Decimal(150) * Decimal("2.50")) / MILLION
+
+
+def _digest(suffix: str = "001") -> SecFilingDigest:
+    return SecFilingDigest(
+        filing_id=f"acc-20260924-{suffix}",
+        ticker="NVDA",
+        form_type="8-K",
+        filing_date="2026-09-24",
+        excerpt_text=(
+            "Pre-wall FIT reference 8-K filed 2026-09-24 reporting quarterly operational "
+            "results with no equity dilution, no ATM shelf expansion, and no going-concern "
+            "notice."
+        ),
+        company_name="NVIDIA Corp",
+        cik="0001045810",
+        items=("Item 2.02",),
+    )
+
+
+@dataclass
+class Wire:
+    """The mock transport under the production HTTP client: what was sent, what to answer."""
+
+    status: int = 200
+    body: dict[str, Any] = field(default_factory=_ok_body)
+    headers: dict[str, str] = field(default_factory=lambda: {"x-gemini-service-tier": "standard"})
+    requests: list[Any] = field(default_factory=list)
+    client_kwargs: list[dict[str, Any]] = field(default_factory=list)
+
+    def answer(self, request: Any) -> Any:
+        self.requests.append(request)
+        return httpx2.Response(self.status, json=self.body, headers=self.headers)
+
+    def sent_json(self, index: int = 0) -> dict[str, Any]:
+        return json.loads(self.requests[index].content)
+
+
+@pytest.fixture
+def wire(monkeypatch: pytest.MonkeyPatch) -> Wire:
+    """Replace only the transport of the client the production builder makes."""
+    wire = Wire()
+    real_client = httpx2.AsyncClient
+
+    class WiredAsyncClient(real_client):
+        def __init__(self, **kwargs: Any) -> None:
+            wire.client_kwargs.append(dict(kwargs))
+            super().__init__(transport=httpx2.MockTransport(wire.answer), **kwargs)
+
+    monkeypatch.setattr(httpx2, "AsyncClient", WiredAsyncClient)
+    return wire
+
+
+def _config(tmp_path: Path, **overrides: Any) -> wf.WorkflowRunConfig:
+    kwargs: dict[str, Any] = {
+        "daily_budget_usd": Decimal("0.50"),
+        "provider": "google",
+        "model": MODEL,
+        "state_dir": tmp_path / "edgar-state",
+        "mlflow_tracking_uri": "http://127.0.0.1:9",
+        "out_receipt_path": tmp_path / "out" / "brief.json",
+    }
+    kwargs.update(overrides)
+    return wf.WorkflowRunConfig(**kwargs)
+
+
+def _run(
+    pool: Any,
+    tmp_path: Path,
+    *,
+    suffix: str = "001",
+    use_dbos: bool = False,
+    mlflow_logger: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
+    **config_overrides: Any,
+) -> dict[str, Any]:
+    return wf.run_edgar_catalyst_workflow(
+        _digest(suffix),
+        _config(tmp_path, **config_overrides),
+        mlflow_logger=mlflow_logger or (lambda _payload: ("1", "run-1")),
+        use_dbos=use_dbos,
+        clock=lambda: pool.now,
+    )
+
+
+def _worst_case(tmp_path: Path) -> Decimal:
+    preflight = wf._preflight_validate(_digest(), _config(tmp_path))
+    return Decimal(preflight["projected_worst_case_usd"])
+
+
+def _settle(pool: Any) -> dict[str, Any]:
+    (settle,) = [line for line in pool.lines() if line["kind"] == "settle"]
+    return settle
+
+
+def _assert_stopped_at_worst_case(pool: Any, tmp_path: Path) -> None:
+    assert pool.kinds() == ["opening", "reserve", "settle"]
+    settle = _settle(pool)
+    assert settle["usage_source"] == "reserved_worst_case"
+    assert Decimal(settle["amount_usd"]) == _worst_case(tmp_path)
+    assert pool.ledger.read().unsettled_reserves() == ()
+
+
+# --- The fixture run: one request, reserved before and settled after ---------------------------
+
+
+def test_fixture_run_sends_one_request_reserved_before_and_settled_after(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pool = funded_google_pool
+    exporter = InMemorySpanExporter()
+    receipt = wf.run_edgar_catalyst_workflow(
+        _digest(),
+        _config(tmp_path),
+        span_exporter=exporter,
+        mlflow_logger=lambda _payload: ("1", "run-1"),
+        use_dbos=False,
+        clock=lambda: pool.now,
+    )
+    assert receipt["status"] == "OK"
+    assert receipt["stop_flags"] == []
+    assert len(wire.requests) == 1
+    assert pool.kinds() == ["opening", "reserve", "settle"]
+    reserve, settle = pool.lines()[1:]
+    assert (reserve["job"], reserve["provider"], reserve["model"]) == (
+        "edgar_catalyst",
+        "google",
+        MODEL,
+    )
+    assert Decimal(reserve["amount_usd"]) == _worst_case(tmp_path)
+    assert reserve["ts_utc"] == "2026-12-11T20:00:00.000000Z"
+    assert settle["reserve_id"] == reserve["entry_id"]
+    assert settle["usage_source"] == "provider_usage"
+    assert Decimal(settle["amount_usd"]) == OK_COST == Decimal("0.000645")
+    ledger_part = receipt["pool_ledger"]
+    assert ledger_part["reserve_id"] == reserve["entry_id"]
+    assert Decimal(ledger_part["settled_usd"]) == OK_COST
+    assert ledger_part["settle_above_reserve"] is False
+    assert receipt["pool_ledger_preflight"]["month_total_usd"] == "4.84"
+    assert Decimal(receipt["projected_worst_case_usd"]) == _worst_case(tmp_path)
+    assert receipt["google_response"] == {
+        "served_model": MODEL,
+        "service_tier": "standard",
+        "finish_reason": "STOP",
+        "thinking_tokens": 30,
+        "usage_known": True,
+    }
+    assert receipt["request_count"] == 1
+    assert receipt["advisory_only"] is True and receipt["order_eligible"] is False
+    written = tmp_path / "out" / "brief.json"
+    assert stat.S_IMODE(written.stat().st_mode) == 0o444
+    assert POOL_FIXTURE_GEMINI_KEY not in written.read_text()
+    (span,) = exporter.get_finished_spans()
+    # The provider name of the pinned OpenTelemetry GenAI conventions for the Gemini API.
+    assert dict(span.attributes or {})["gen_ai.system"] == "gcp.gemini"
+
+
+def test_the_request_is_the_native_non_streamed_call_with_the_cap_and_lowest_thinking(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Neither a base URL from the environment nor the SDK's own key lookup moves the request.
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "http://127.0.0.1:1")
+    assert _run(funded_google_pool, tmp_path)["status"] == "OK"
+    (request,) = wire.requests
+    assert request.method == "POST"
+    # `:generateContent`, not `:streamGenerateContent`: nothing is streamed.
+    assert str(request.url) == GENERATE_URL
+    assert request.headers["x-goog-api-key"] == POOL_FIXTURE_GEMINI_KEY
+    sent = wire.sent_json()
+    generation = sent["generationConfig"]
+    assert generation["maxOutputTokens"] == 1024
+    # google-genai 2.34.0 writes these two fields under their proto names; the API reads a field
+    # by its proto name or its camelCase name, so either spelling is the lowest level here.
+    thinking = generation["thinkingConfig"]
+    assert thinking.get("thinking_level", thinking.get("thinkingLevel")) == "MINIMAL"
+    assert thinking.get("include_thoughts", thinking.get("includeThoughts")) is False
+    assert set(thinking) <= {
+        "thinking_level",
+        "thinkingLevel",
+        "include_thoughts",
+        "includeThoughts",
+    }
+    assert "systemInstruction" in sent
+    assert len(sent["contents"]) == 1
+    # The production client: no redirects followed and no proxy or netrc taken from the host.
+    assert wire.client_kwargs == [{"follow_redirects": False, "trust_env": False, "timeout": 60.0}]
+
+
+def test_the_priced_bound_covers_the_bytes_actually_sent(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    """The reserve is priced on a byte bound; the request the SDK builds must fit inside it."""
+    assert _run(funded_google_pool, tmp_path)["status"] == "OK"
+    preflight = wf._preflight_validate(_digest(), _config(tmp_path))
+    bound = preflight["google_request_bound_bytes"]
+    body_bytes = len(wire.requests[0].content)
+    assert 0 < body_bytes <= bound
+    # And the reported prompt tokens of a real answer are far below the byte count priced.
+    assert bound >= 900
+    assert (
+        Decimal(preflight["projected_worst_case_usd"])
+        == (Decimal(bound) * Decimal("0.30") + Decimal(1024) * Decimal("2.50")) / MILLION
+    )
+
+
+def test_the_key_is_passed_explicitly_not_taken_from_the_sdk_environment_lookup(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pool = funded_google_pool
+    receipt = wf.run_edgar_catalyst_workflow(
+        _digest(),
+        _config(tmp_path),
+        api_key="explicit-key-not-real",
+        mlflow_logger=lambda _payload: ("1", "run-1"),
+        use_dbos=False,
+        clock=lambda: pool.now,
+    )
+    assert receipt["status"] == "OK"
+    assert wire.requests[0].headers["x-goog-api-key"] == "explicit-key-not-real"
+
+
+# --- No retry at any layer -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        (402, "http_402_payment_required"),
+        (429, "http_429_quota_or_rate_limit"),
+        (408, "http_408"),
+        (500, "http_500"),
+        (502, "http_502"),
+        (503, "http_503"),
+        (504, "http_504"),
+    ],
+)
+def test_an_error_status_is_one_request_settled_at_the_worst_case(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, status: int, reason: str
+) -> None:
+    """A 402 or a 429 (or any status the SDK would retry) stops the job after one request."""
+    pool = funded_google_pool
+    wire.status, wire.body = status, _error_body(status)
+    with pytest.raises(wf.PaidCallStoppedError) as raised:
+        _run(pool, tmp_path)
+    assert len(wire.requests) == 1
+    assert raised.value.http_status == status
+    # Told apart by the HTTP status code: the body's status string is the same for both.
+    assert raised.value.stop_reason == reason
+    _assert_stopped_at_worst_case(pool, tmp_path)
+    assert not (tmp_path / "out" / "brief.json").exists()
+
+
+@pytest.mark.parametrize("status", [402, 429])
+def test_a_stopped_run_is_not_repeated_by_dbos_or_by_a_second_start(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, status: int
+) -> None:
+    pytest.importorskip("dbos")
+    pool = funded_google_pool
+    wire.status, wire.body = status, _error_body(status)
+    with pytest.raises(wf.PaidCallStoppedError):
+        _run(pool, tmp_path, use_dbos=True)
+    assert len(wire.requests) == 1
+    _assert_stopped_at_worst_case(pool, tmp_path)
+    # A second start of the same filing is refused from the register: still one request.
+    with pytest.raises(RuntimeError, match="reservation already active"):
+        _run(pool, tmp_path, use_dbos=True)
+    assert len(wire.requests) == 1
+    assert pool.kinds() == ["opening", "reserve", "settle"]
+
+
+def test_a_continued_response_is_not_followed_by_a_second_billed_request(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    """google-genai would go on requesting while the finish reason is CONTINUATION."""
+    pool = funded_google_pool
+    wire.body = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": "{"}]},
+                "finishReason": "CONTINUATION",
+                "continuationToken": "dG9rZW4=",
+            }
+        ],
+        "modelVersion": MODEL,
+        "usageMetadata": {"promptTokenCount": 900, "candidatesTokenCount": 1},
+    }
+    with pytest.raises(wf.PaidCallStoppedError) as raised:
+        _run(pool, tmp_path)
+    # The second request was asked for and refused before it was sent.
+    assert len(wire.requests) == 1
+    assert raised.value.stop_reason == "second_request_refused"
+    _assert_stopped_at_worst_case(pool, tmp_path)
+
+
+def test_a_request_larger_than_its_priced_bound_is_never_sent(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = funded_google_pool
+    monkeypatch.setattr(wf, "compute_google_request_bound_bytes", lambda **_kwargs: 64)
+    with pytest.raises(wf.PaidCallStoppedError) as raised:
+        _run(pool, tmp_path)
+    assert wire.requests == []
+    assert raised.value.stop_reason == "request_above_priced_bound"
+    assert pool.kinds() == ["opening", "reserve", "settle"]
+    assert _settle(pool)["usage_source"] == "reserved_worst_case"
+
+
+def test_the_sdk_and_the_agent_are_built_for_one_attempt(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every retry setting between the workflow and the wire, read where it is handed over."""
+    import pydantic_ai.providers.google as google_provider_mod
+
+    provider_kwargs: list[dict[str, Any]] = []
+    agent_kwargs: list[dict[str, Any]] = []
+    run_kwargs: list[dict[str, Any]] = []
+    real_provider = google_provider_mod.GoogleProvider
+    real_agent = pydantic_ai.Agent
+
+    class RecordingProvider(real_provider):
+        def __init__(self, **kwargs: Any) -> None:
+            provider_kwargs.append(dict(kwargs))
+            super().__init__(**kwargs)
+
+    class RecordingAgent(real_agent):
+        def __init__(self, **kwargs: Any) -> None:
+            agent_kwargs.append(dict(kwargs))
+            super().__init__(**kwargs)
+
+        def run_sync(self, *args: Any, **kwargs: Any) -> Any:
+            run_kwargs.append(dict(kwargs))
+            return super().run_sync(*args, **kwargs)
+
+    monkeypatch.setattr(google_provider_mod, "GoogleProvider", RecordingProvider)
+    monkeypatch.setattr(pydantic_ai, "Agent", RecordingAgent)
+    assert _run(funded_google_pool, tmp_path)["status"] == "OK"
+
+    (provider,) = provider_kwargs
+    assert provider["retry_options"].attempts == 1
+    assert provider["api_key"] == POOL_FIXTURE_GEMINI_KEY
+    assert provider["base_url"] == "https://generativelanguage.googleapis.com"
+    (guard,) = provider["http_client"].event_hooks["request"]
+    assert isinstance(guard, wf.SingleRequestGuard)
+    assert guard.sent == 1
+    (agent,) = agent_kwargs
+    assert agent["retries"] == 0
+    (run,) = run_kwargs
+    assert run["usage_limits"].request_limit == 1
+    assert run["model_settings"]["max_retries"] == 0
+    assert run["model_settings"]["max_tokens"] == 1024
+    assert len(wire.requests) == 1
+
+
+def test_dbos_steps_and_workflow_are_registered_without_retry_or_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dbos_mod = pytest.importorskip("dbos")
+    step_kwargs: list[dict[str, Any]] = []
+    workflow_kwargs: list[dict[str, Any]] = []
+
+    def recording_step(**kwargs: Any) -> Any:
+        step_kwargs.append(kwargs)
+        return lambda fn: fn
+
+    def recording_workflow(**kwargs: Any) -> Any:
+        workflow_kwargs.append(kwargs)
+        return lambda fn: fn
+
+    monkeypatch.setattr(wf, "_DBOS_REGISTERED_WORKFLOW", None)
+    monkeypatch.setattr(dbos_mod.DBOS, "step", staticmethod(recording_step))
+    monkeypatch.setattr(dbos_mod.DBOS, "workflow", staticmethod(recording_workflow))
+    wf._get_or_register_dbos_workflow()
+    # Three steps, none retried by DBOS.
+    assert step_kwargs == [{"retries_allowed": False}] * 3
+    # The lowest recovery count DBOS takes: an interrupted workflow is never executed again.
+    assert workflow_kwargs == [{"max_recovery_attempts": 0}]
+
+
+def test_a_dbos_run_makes_one_request_and_records_its_workflow_id(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pytest.importorskip("dbos")
+    receipt = _run(funded_google_pool, tmp_path, use_dbos=True)
+    assert receipt["status"] == "OK"
+    assert receipt["dbos_workflow_id"] == receipt["idempotency_digest_sha256"]
+    assert len(wire.requests) == 1
+    assert funded_google_pool.kinds() == ["opening", "reserve", "settle"]
+
+
+# --- What the response says about how it was served --------------------------------------------
+
+
+def test_another_served_model_settles_at_the_worst_case_and_stops_the_job(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pool = funded_google_pool
+    wire.body = _ok_body(modelVersion="gemini-3.8-flash")
+    receipt = _run(pool, tmp_path)
+    assert receipt["status"] == "STOPPED_SERVED_MODEL_MISMATCH"
+    assert receipt["stop_flags"] == ["served_model_mismatch"]
+    assert receipt["google_response"]["served_model"] == "gemini-3.8-flash"
+    assert len(wire.requests) == 1
+    _assert_stopped_at_worst_case(pool, tmp_path)
+
+
+@pytest.mark.parametrize("tier", ["priority", "flex"])
+def test_a_service_tier_other_than_standard_settles_at_the_worst_case_and_stops_the_job(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, tier: str
+) -> None:
+    pool = funded_google_pool
+    wire.headers = {"x-gemini-service-tier": tier}
+    receipt = _run(pool, tmp_path)
+    assert receipt["status"] == "STOPPED_SERVICE_TIER_NOT_STANDARD"
+    assert receipt["google_response"]["service_tier"] == tier
+    _assert_stopped_at_worst_case(pool, tmp_path)
+
+
+def test_a_stopped_receipt_is_kept_and_replayed_not_called_again(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pool = funded_google_pool
+    wire.headers = {"x-gemini-service-tier": "priority"}
+    first = _run(pool, tmp_path)
+    again = _run(pool, tmp_path)
+    assert again["deduplicated"] is True
+    assert again["status"] == first["status"] == "STOPPED_SERVICE_TIER_NOT_STANDARD"
+    assert len(wire.requests) == 1
+    assert pool.kinds() == ["opening", "reserve", "settle"]
+
+
+# --- Usage ----------------------------------------------------------------------------------------
+
+
+def test_thinking_tokens_are_billed_as_output(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    """Pydantic AI adds thinking tokens into `output_tokens`; they are priced once, as output."""
+    pool = funded_google_pool
+    assert _run(pool, tmp_path, suffix="001")["status"] == "OK"
+    usage = dict(_ok_body()["usageMetadata"], thoughtsTokenCount=0, totalTokenCount=1020)
+    wire.body = _ok_body(usageMetadata=usage)
+    assert _run(pool, tmp_path, suffix="002", state_dir=tmp_path / "state-2")["status"] == "OK"
+    with_thinking, without = (
+        Decimal(line["amount_usd"]) for line in pool.lines() if line["kind"] == "settle"
+    )
+    input_cost = Decimal(900) * Decimal("0.30")
+    assert with_thinking == (input_cost + Decimal(150) * Decimal("2.50")) / MILLION
+    assert without == (input_cost + Decimal(120) * Decimal("2.50")) / MILLION
+    assert with_thinking - without == 30 * Decimal("2.50") / MILLION
+
+
+def test_cached_prompt_tokens_are_priced_at_the_cached_rate(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pool = funded_google_pool
+    usage = dict(_ok_body()["usageMetadata"], cachedContentTokenCount=200)
+    wire.body = _ok_body(usageMetadata=usage)
+    assert _run(pool, tmp_path)["status"] == "OK"
+    assert (
+        Decimal(_settle(pool)["amount_usd"])
+        == (
+            Decimal(700) * Decimal("0.30")
+            + Decimal(200) * Decimal("0.03")
+            + Decimal(150) * Decimal("2.50")
+        )
+        / MILLION
+    )
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        None,
+        {},
+        {"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0},
+        {"promptTokenCount": 900, "candidatesTokenCount": 0, "totalTokenCount": 900},
+        {"candidatesTokenCount": 120, "totalTokenCount": 120},
+    ],
+)
+def test_unknown_usage_settles_at_the_worst_case_not_at_zero(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, usage: dict[str, int] | None
+) -> None:
+    pool = funded_google_pool
+    body = _ok_body()
+    if usage is None:
+        body.pop("usageMetadata")
+    else:
+        body["usageMetadata"] = usage
+    wire.body = body
+    receipt = _run(pool, tmp_path)
+    # Unknown usage is recorded and paid for in full; it is not by itself a stop.
+    assert receipt["status"] == "OK"
+    assert receipt["stop_flags"] == []
+    assert receipt["google_response"]["usage_known"] is False
+    assert receipt["telemetry"]["usage_status"] == "UNMEASURED"
+    assert receipt["pool_ledger"]["usage_source"] == "reserved_worst_case"
+    assert len(wire.requests) == 1
+    _assert_stopped_at_worst_case(pool, tmp_path)
+
+
+def test_a_usage_extraction_warning_is_an_error_and_settles_at_the_worst_case(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pydantic AI answers a failed usage extraction with zero tokens and only a warning."""
+    pool = funded_google_pool
+    real_run_sync = pydantic_ai.Agent.run_sync
+
+    def run_sync_then_warn(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = real_run_sync(self, *args, **kwargs)
+        warnings.warn(
+            "usage could not be read", pydantic_ai.UsageExtractionFailedWarning, stacklevel=2
+        )
+        return result
+
+    monkeypatch.setattr(pydantic_ai.Agent, "run_sync", run_sync_then_warn)
+    with pytest.raises(wf.PaidCallStoppedError) as raised:
+        _run(pool, tmp_path)
+    assert raised.value.stop_reason == "call_failed_UsageExtractionFailedWarning"
+    assert len(wire.requests) == 1
+    _assert_stopped_at_worst_case(pool, tmp_path)
+
+
+# --- The settle is written whatever happens after the call ---------------------------------------
+
+
+def test_settle_is_written_when_the_step_after_the_call_raises(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = funded_google_pool
+
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("assessment broke after the provider answered")
+
+    monkeypatch.setattr(wf, "_assess_google_response", boom)
+    with pytest.raises(wf.PaidCallStoppedError, match="assessment broke"):
+        _run(pool, tmp_path)
+    assert len(wire.requests) == 1
+    _assert_stopped_at_worst_case(pool, tmp_path)
+
+
+def test_settle_is_written_before_the_receipt_step_can_fail(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = funded_google_pool
+    kinds_when_receipt_failed: list[list[str]] = []
+
+    def failing_mark_completed(self: Any, *_args: Any, **_kwargs: Any) -> None:
+        kinds_when_receipt_failed.append(pool.kinds())
+        raise OSError("state store is full")
+
+    monkeypatch.setattr(wf.IdempotencyRegister, "mark_completed", failing_mark_completed)
+    with pytest.raises(OSError, match="state store is full"):
+        _run(pool, tmp_path)
+    assert kinds_when_receipt_failed == [["opening", "reserve", "settle"]]
+    settle = _settle(pool)
+    assert settle["usage_source"] == "provider_usage"
+    assert Decimal(settle["amount_usd"]) == OK_COST
+
+
+def test_a_telemetry_failure_after_the_call_keeps_the_settle_and_is_not_ok(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pool = funded_google_pool
+
+    def mlflow_down(_payload: dict[str, Any]) -> tuple[str, str]:
+        raise ConnectionError("tracking server is down")
+
+    receipt = _run(pool, tmp_path, mlflow_logger=mlflow_down)
+    assert receipt["status"] == dm.TELEMETRY_FAILED_STATUS
+    assert Decimal(_settle(pool)["amount_usd"]) == OK_COST
+
+
+# --- The gate, the day total and the replay ------------------------------------------------------
+
+
+def test_no_request_is_sent_when_the_monthly_cap_is_reached(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pool = funded_google_pool
+    target = Decimal("25.00") - _worst_case(tmp_path) + Decimal("0.0000001")
+    pool.ledger.adjust(amount_usd=target - Decimal("4.84"), reason="test: near cap", now=pool.now)
+    before = pool.ledger.path.read_bytes()
+    with pytest.raises(PoolLedgerCapExceededError):
+        _run(pool, tmp_path)
+    assert wire.requests == []
+    assert wire.client_kwargs == []
+    assert pool.ledger.path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "name", ["GOOGLE_API_KEY", "PALM_API_KEY", "VERTEX_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI"]
+)
+def test_no_request_is_sent_with_a_forbidden_key_variable_set(
+    funded_google_pool: Any,
+    wire: Wire,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    monkeypatch.setenv(name, "another-key")
+    with pytest.raises(PermissionError, match=name):
+        _run(funded_google_pool, tmp_path)
+    assert wire.requests == []
+    assert funded_google_pool.kinds() == ["opening"]
+
+
+def test_the_second_run_of_a_day_starts_from_the_ledger_day_total(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pool = funded_google_pool
+    assert _run(pool, tmp_path, suffix="001")["status"] == "OK"
+    second = _run(pool, tmp_path, suffix="002", state_dir=tmp_path / "state-2")
+    assert second["pool_ledger_preflight"]["job_day_total_usd"] == str(OK_COST)
+    assert second["pool_ledger_preflight"]["month_total_usd"] == str(Decimal("4.84") + OK_COST)
+    assert Decimal(second["telemetry"]["cumulative_daily_spend_usd"]) == 2 * OK_COST
+    # A third run under a budget that today's spend has used up is refused before any request.
+    budget = 2 * OK_COST + _worst_case(tmp_path) - Decimal("0.0000001")
+    with pytest.raises(dm.DailyBudgetExceededError):
+        _run(
+            pool,
+            tmp_path,
+            suffix="003",
+            state_dir=tmp_path / "state-3",
+            daily_budget_usd=budget,
+        )
+    assert len(wire.requests) == 2
+
+
+def test_a_completed_filing_is_replayed_without_a_request_a_key_or_a_ledger(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = funded_google_pool
+    first = _run(pool, tmp_path)
+    monkeypatch.delenv("GEMINI_API_KEY")
+    pool.ledger.path.unlink()
+    again = _run(pool, tmp_path)
+    assert again["deduplicated"] is True
+    assert again["pool_ledger"] == first["pool_ledger"]
+    assert len(wire.requests) == 1
+
+
+# --- The meter receipt ---------------------------------------------------------------------------
+
+
+def test_google_observation_is_not_published_to_the_meter_receipt(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pool = funded_google_pool
+    receipt_dir = tmp_path / "meter-receipts"
+    receipt = _run(pool, tmp_path, genai_meter_receipt_dir=receipt_dir)
+    assert receipt["status"] == "OK"
+    assert receipt["genai_meter_receipt"] == {
+        "written": False,
+        "status": "skipped",
+        "skipped_reason": "google_provider_not_accepted_by_live_meter_receipt",
+        "observation_count": 0,
+        "error": None,
+    }
+    assert not receipt_dir.exists()
+    assert list(tmp_path.rglob("genai_otel_meter_receipt*")) == []
+    assert list(Path(os.environ["TIER0_DATA_ROOT"]).rglob("genai_otel_meter_receipt*")) == []

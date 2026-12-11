@@ -156,3 +156,49 @@ def mlflow_uri(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setattr("mlflow.tracking._tracking_service.utils._tracking_uri", None)
     monkeypatch.setattr("mlflow.tracking.fluent._active_experiment_id", None)
     return uri
+
+
+# --- Item 827: shared fixtures for the two funded Google jobs -------------------------------
+#
+# Every refusal test starts from a state in which the job WOULD run: an opened pool ledger, the
+# pool label, a dummy key and none of the variables that would select another key. A test then
+# breaks exactly one thing, so it cannot pass because some earlier refusal fired first. The parts
+# are in tests/item827_support.py.
+
+
+@pytest.fixture
+def funded_google_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A valid opened pool ledger in this test's data root, the label and a dummy Gemini key."""
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from evals.banked_api_pool_ledger import PoolLedger
+    from tests import item827_support as support
+
+    monkeypatch.setenv("TIER0_BANKED_API_POOL_LABEL", support.POOL_FIXTURE_LABEL)
+    monkeypatch.setenv("GEMINI_API_KEY", support.POOL_FIXTURE_GEMINI_KEY)
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    for name in (*support.POOL_FIXTURE_FORBIDDEN_ENV, *support.POOL_FIXTURE_FLOOR_ENV):
+        monkeypatch.delenv(name, raising=False)
+    now = datetime(2026, 12, 11, 20, 0, tzinfo=UTC)
+    ledger = PoolLedger.from_env()
+    ledger.open(
+        month_to_date_spend_usd=Decimal(support.POOL_FIXTURE_OPENING_USD),
+        reason="fixture: spend recorded before the ledger was opened",
+        now=now,
+    )
+    return support.FundedGooglePool(
+        ledger=ledger, data_root=Path(os.environ["TIER0_DATA_ROOT"]), label=ledger.pool, now=now
+    )
+
+
+@pytest.fixture
+def fake_promptfoo(tmp_path: Path) -> Any:
+    """A fake promptfoo binary serving a three-case funded Google suite, all rows passing.
+
+    It answers `--version`, honours `--filter-range`, logs each invocation with its argv,
+    environment and working directory, and writes one result row per selected case.
+    """
+    from tests import item827_support as support
+
+    return support.install_fake_promptfoo(tmp_path)
