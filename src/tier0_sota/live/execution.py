@@ -780,6 +780,15 @@ GUARD_DATA_STALE_SECS = 30.0
 # An exit in progress that no price has driven for this long is driven by the supervisor's tick
 # (Item 736). It equals the pause Guard.on_price keeps between two runs of the exit ladder.
 GUARD_EXIT_ADVANCE_SECS = 1.0
+# Item 835, the exit ladder's reads. A guard reads in the second rank only while a read of this
+# session, no older than this, showed its exit order working and no order call was sent since;
+# every other guard in exit reads in the first rank and may take its reads from the exit
+# reserve. A run that ends before a read is logged with the guard's skip count and the seconds
+# since its last completed run, at once and then at most every EXIT_SKIP_LOG_SECS, so that a
+# bound on those seconds can be watched from outside the process.
+EXIT_WORKING_READ_MAX_AGE_SECS = GUARD_DATA_STALE_SECS
+EXIT_SKIP_LOG_SECS = 10.0
+_EXIT_ORDER_WORKING_STATUSES = frozenset({"new", "accepted", "partially_filled"})
 # Host clock against the broker clock: read at start and on this cadence. Above the limit
 # entries are blocked and sessions are classified from broker time.
 CLOCK_SKEW_CHECK_SECS = 30.0
@@ -2546,6 +2555,50 @@ def _fallback_fill_event_key(ev: _QueuedTradeUpdate) -> tuple[str, ...]:
     )
 
 
+class _ExitLadderDeferred(Exception):
+    """A read or an order call of the exit ladder got no slot: the run ends there (Item 835)."""
+
+
+# The trading-client reads the exit ladder makes, directly or through the helpers it calls.
+_LADDER_READ_METHODS = frozenset(
+    {
+        "get_order_by_id",
+        "get_order_by_client_id",
+        "get_open_position",
+        "get_orders",
+        "get_all_positions",
+    }
+)
+
+
+class _LadderReads:
+    """The lane's trading client as one run of the exit ladder sees it (Item 835).
+
+    Every read takes a slot of the lane's budget before it is sent
+    (``Guard._take_ladder_read_slot``); with no slot it is not sent and the run ends there.
+    Anything that is not a read is the client's own. Order calls do not pass through here: they
+    go through the lane's choke points.
+    """
+
+    __slots__ = ("_client", "_guard")
+
+    def __init__(self, guard: Guard) -> None:
+        self._guard = guard
+        self._client = guard.lane.trading_client
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._client, name)
+        if name not in _LADDER_READ_METHODS:
+            return target
+        guard = self._guard
+
+        def read(*args: Any, **kwargs: Any) -> Any:
+            guard._take_ladder_read_slot(name)
+            return target(*args, **kwargs)
+
+        return read
+
+
 @dataclass
 class Guard:
     lane: AlpacaPaperLane
@@ -2676,6 +2729,21 @@ class Guard:
     # ladder does not read it a second time in that run.
     _ladder_run_position: Any = None
     _in_ladder_fetch: bool = False
+    # Item 835: the ladder's reads and order calls take slots. When and in which session a read
+    # last showed an exit order of this guard working; when the ladder last sent an order call;
+    # when a run last completed (none of its reads or order calls refused by the budget) and
+    # when the first run began; and the runs that ended for want of a slot, in all and in a row.
+    exit_working_read_mono: float = 0.0
+    exit_working_read_session: str = ""
+    exit_last_order_call_mono: float = 0.0
+    exit_last_complete_mono: float = 0.0
+    exit_first_run_mono: float = 0.0
+    exit_skips: int = 0
+    exit_skip_streak: int = 0
+    _ladder_reads: Any = None
+    _ladder_session: str = ""
+    _ladder_chain_hop: bool = False
+    _exit_skip_logged_mono: float = float("-inf")
     reverse_flatten: bool = False
     lock_tier: int = 0
     trailing_schedule: str = ""
@@ -2934,6 +3002,108 @@ class Guard:
             if self.side == "SHORT" and ref < entry_px:
                 return True
         return False
+
+    def exit_reads_rank(self, session: str, now_mono: float | None = None) -> int:
+        """The rank of this guard's ladder reads: 2 with a known working exit order, else 1.
+
+        Second rank needs a read of an exit order as working that is of this session, no older
+        than ``EXIT_WORKING_READ_MAX_AGE_SECS`` and later than the ladder's last order call.
+        Everything else is first rank: no exit order yet, the moment after the stop or a rung
+        was cancelled or a rung was sent, a reading that has aged out, another session.
+        """
+        now = time.monotonic() if now_mono is None else now_mono
+        fresh = (
+            self.exit_working_read_mono > 0.0
+            and self.exit_working_read_mono > self.exit_last_order_call_mono
+            and self.exit_working_read_session == session
+            and now - self.exit_working_read_mono <= EXIT_WORKING_READ_MAX_AGE_SECS
+        )
+        return 2 if fresh else 1
+
+    def _ladder_min_reads(self) -> int:
+        """The reads a run with a working exit order cannot do without."""
+        fetch_reads = 1 if self._synthetic_parent or not self._entry_and_stop_ended_by_read() else 0
+        return fetch_reads + 1  # the position or the entry order, and the current rung
+
+    def _take_ladder_read_slot(self, what: str) -> None:
+        """Take the slot for one read of the exit ladder, or end the run (Item 835).
+
+        Second rank (an exit order of this guard is known to work) takes a read slot, and only
+        above the floor the entry re-peg yields to; without one the run ends. First rank takes
+        any read slot and, failing that, a slot of the exit reserve in the floored form the stop
+        verification uses, which leaves the order calls their slots. A hop along a replacement
+        chain is never refused in the middle of the chain: without a slot it is sent and
+        counted.
+        """
+        lane = self.lane
+        now_s = time.time()
+        first_rank = self.exit_reads_rank(self._ladder_session) == 1
+        if first_rank or unused_entry_modify_rpm_headroom(
+            lane, now_s=now_s
+        ) >= effective_passive_entry_repeg_min_headroom_rpm(lane):
+            granted = _consume_read_slot(lane, now_s)  # counts its own refusal
+        else:
+            granted = False
+            lane.counters["reads_deferred_total"] = lane.counters.get("reads_deferred_total", 0) + 1
+        if not granted and first_rank:
+            granted = _rate_budget_has_capacity(
+                lane.rate_budget,
+                now_s,
+                is_exit=True,
+                slots=_scaled_exit_headroom_slots(
+                    lane.rate_budget, _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=4
+                )
+                + 1,
+            ) and lane.rate_budget.try_consume(now_s, is_exit=True)
+        if granted:
+            return
+        if self._ladder_chain_hop:
+            lane.counters["exit_read_unslotted_total"] = (
+                lane.counters.get("exit_read_unslotted_total", 0) + 1
+            )
+            return
+        raise _ExitLadderDeferred(what)
+
+    def _read_chain_hop(self, read: Callable[[], Any]) -> Any:
+        """Make one read along a replacement chain, which a missing slot must not cut short."""
+        outer = self._ladder_chain_hop
+        self._ladder_chain_hop = True
+        try:
+            return read()
+        finally:
+            self._ladder_chain_hop = outer
+
+    def _take_exit_order_slot(self, what: str) -> None:
+        """Take the exit-class slot of an order call of the ladder, or end the run (Item 835)."""
+        if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
+            raise _ExitLadderDeferred(what)
+        self.exit_last_order_call_mono = time.monotonic()
+
+    def _note_exit_skip(self, what: str) -> None:
+        """Count a ladder run that ended for want of a slot, on guard and lane, and say so."""
+        self.exit_skips += 1
+        self.exit_skip_streak += 1
+        counters = self.lane.counters
+        counters["exit_ladder_skips_total"] = counters.get("exit_ladder_skips_total", 0) + 1
+        now_mono = time.monotonic()
+        if (
+            self.exit_skip_streak == 1
+            or now_mono - self._exit_skip_logged_mono >= EXIT_SKIP_LOG_SECS
+        ):
+            self._exit_skip_logged_mono = now_mono
+            since = now_mono - (self.exit_last_complete_mono or self.exit_first_run_mono)
+            LOG.warning(
+                "exit_ladder_skips on %s %s: run ended before %s for want of a slot; nothing "
+                "was cancelled, replaced or submitted on a state not read (skips in a row=%d, "
+                "total=%d, seconds since the last completed run=%.1f, rank=%d)",
+                self.lane.account,
+                self.symbol,
+                what,
+                self.exit_skip_streak,
+                self.exit_skips,
+                since,
+                self.exit_reads_rank(self._ladder_session, now_mono),
+            )
 
     def note_order_read(self, order: Any, *, key: str | None = None) -> bool:
         """Remember ``order`` as ended if this broker read shows a final status; True if it did.
@@ -6111,7 +6281,12 @@ class Guard:
         )
 
     def fetch(self) -> None:
-        broker = self.lane.trading_client
+        # Item 835: on a run of the exit ladder every read of this fetch takes a slot first.
+        broker = (
+            self._ladder_reads
+            if self._in_ladder_fetch and self._ladder_reads is not None
+            else self.lane.trading_client
+        )
         self.checked = time.monotonic()
         self._last_fetch_book_incomplete = False
         self._last_fetch_child_missing_by_id = False
@@ -6205,7 +6380,8 @@ class Guard:
                     raise RuntimeError("Cyclic broker replacement chain")
                 visited.add(staged_child.id)
                 staged_visited.append(str(staged_child.id))
-                fetched_rep = broker.get_order_by_id(staged_child.replaced_by)
+                hop_to = staged_child.replaced_by
+                fetched_rep = self._read_chain_hop(lambda hop=hop_to: broker.get_order_by_id(hop))
                 self.note_order_read(fetched_rep)
                 staged_child = _normalize_broker_stop_child(
                     fetched_rep,
@@ -6347,8 +6523,9 @@ class Guard:
             if self.parent.id in visited_parent:
                 raise RuntimeError("Cyclic broker replacement chain")
             visited_parent.add(self.parent.id)
-            self.parent = broker.get_order_by_id(
-                self.parent.replaced_by, GetOrderByIdRequest(nested=True)
+            parent_hop = self.parent.replaced_by
+            self.parent = self._read_chain_hop(
+                lambda hop=parent_hop: broker.get_order_by_id(hop, GetOrderByIdRequest(nested=True))
             )
         # Item 835: both come from this read (the stop leg is nested in the entry order's answer).
         self.note_order_read(self.parent)
@@ -6358,7 +6535,8 @@ class Guard:
             if self.child.id in visited:
                 raise RuntimeError("Cyclic broker replacement chain")
             visited.add(self.child.id)
-            self.child = broker.get_order_by_id(self.child.replaced_by)
+            child_hop = self.child.replaced_by
+            self.child = self._read_chain_hop(lambda hop=child_hop: broker.get_order_by_id(hop))
         self.note_order_read(self.child)
         if self.child:
             if self.child.symbol != self.symbol or self.child.side.value != (
@@ -7596,8 +7774,8 @@ class Guard:
             self.save()
         if time.monotonic() - self.last_exit_check < 1:
             return
-        if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
-            return
+        # Item 835: the run no longer takes one exit-class slot at this gate for everything it
+        # sends. Each of its reads takes a slot of its own, and each order call an exit slot.
         self.last_exit_check = time.monotonic()
         try:
             self._run_exit_ladder(
@@ -7745,6 +7923,53 @@ class Guard:
         force_exit: bool,
         now_utc: datetime,
     ) -> None:
+        """One run of the exit ladder, every read and order call behind a slot (Item 835).
+
+        A read that gets no slot is not sent and ends the run there: the working exit order is
+        left alone, and nothing is cancelled, replaced or submitted on a state this run did not
+        read. A run with a working exit order does not start unless the reads it cannot do
+        without fit above the floor, so that no half-run spends a slot. The skip is counted on
+        the guard and the lane and logged; it is not a protection fault. A broker or transport
+        error is raised to the caller as before.
+        """
+        now_mono = time.monotonic()
+        if not self.exit_first_run_mono:
+            self.exit_first_run_mono = now_mono
+        self._ladder_reads = _LadderReads(self)
+        self._ladder_session = session
+        try:
+            if self.exit_reads_rank(session, now_mono) == 2 and unused_entry_modify_rpm_headroom(
+                self.lane
+            ) < (
+                effective_passive_entry_repeg_min_headroom_rpm(self.lane)
+                + self._ladder_min_reads()
+                - 1
+            ):
+                counters = self.lane.counters
+                counters["reads_deferred_total"] = counters.get("reads_deferred_total", 0) + 1
+                raise _ExitLadderDeferred("its first read")
+            self._exit_ladder_run(
+                price, session, profile=profile, force_exit=force_exit, now_utc=now_utc
+            )
+        except _ExitLadderDeferred as deferred:
+            self._note_exit_skip(str(deferred))
+        else:
+            self.exit_skip_streak = 0
+            self.exit_last_complete_mono = time.monotonic()
+        finally:
+            self._ladder_reads = None
+            self._in_ladder_fetch = False
+            self._ladder_chain_hop = False
+
+    def _exit_ladder_run(
+        self,
+        price: Decimal,
+        session: str,
+        *,
+        profile: engine.SessionProtectionProfile,
+        force_exit: bool,
+        now_utc: datetime,
+    ) -> None:
         """Drive the triggered exit to flat from broker truth, up a bounded ladder.
 
         The quantity is what the broker says is held, never ``filled - covered``. A rejected,
@@ -7770,7 +7995,7 @@ class Guard:
                 self.fetch()
             finally:
                 self._in_ladder_fetch = False
-        broker = self.lane.trading_client
+        broker = self._ladder_reads
         # Wait for the broker to release reserved shares and settle late partial fills.
         for order in (self.parent, self.child):
             if order and order.status.value not in TERMINAL:
@@ -7808,6 +8033,7 @@ class Guard:
                 ):
                     return
                 if order.status.value != "pending_cancel":
+                    self._take_exit_order_slot("the cancel of its stop")
                     try:
                         self.lane.broker_cancel(order.id)
                     except APIError as exc:
@@ -7846,6 +8072,7 @@ class Guard:
         attempt = 0
         rejected = 0
         active_exit_qty = Decimal("0")
+        working_rung_read = False
         exit_client_id = base_id
         limit = engine.compute_collared_limit_price(price, self.side, collar_base)
         while attempt < max_orders:
@@ -7867,6 +8094,8 @@ class Guard:
             except APIError as exc:
                 if exc.status_code != 404:
                     raise
+                if not working_rung_read:
+                    self.exit_working_read_mono = 0.0  # this run read no working exit order
                 break
             visited_exit: set[str] = set()
             while getattr(existing, "replaced_by", None):
@@ -7874,12 +8103,22 @@ class Guard:
                 if cur_id in visited_exit:
                     raise RuntimeError("Cyclic broker exit replacement chain")
                 visited_exit.add(cur_id)
-                existing = broker.get_order_by_id(existing.replaced_by)
+                rung_hop = existing.replaced_by
+                existing = self._read_chain_hop(lambda hop=rung_hop: broker.get_order_by_id(hop))
             raw_exit_status = getattr(existing, "status", "")
             exit_status = (
                 str(getattr(raw_exit_status, "value", raw_exit_status) or "").strip().lower()
             )
             self.note_order_read(existing, key=exit_client_id)
+            # Item 835: what this run's reads have shown of the exit orders so far. A rung read
+            # as working puts the guard's later reads in the second rank; once the rung that
+            # worked is read as ended and none works, they are first rank again.
+            if exit_status in _EXIT_ORDER_WORKING_STATUSES:
+                working_rung_read = True
+                self.exit_working_read_mono = time.monotonic()
+                self.exit_working_read_session = session
+            elif not working_rung_read:
+                self.exit_working_read_mono = 0.0
             if exit_status not in TERMINAL:
                 should_cancel, repeg_reason = _should_cancel_stale_exit_for_repeg(
                     existing,
@@ -7896,7 +8135,8 @@ class Guard:
                         f"last exit order {exit_client_id} is stale and no rung is left",
                     )
                     return
-                if should_cancel and self.lane.rate_budget.try_consume(time.time(), is_exit=True):
+                if should_cancel:
+                    self._take_exit_order_slot("the cancel of its stale exit order")
                     try:
                         self.lane.broker_cancel(existing.id)
                     except APIError as exc:
@@ -8062,7 +8302,8 @@ class Guard:
                 if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
                     return
                 try:
-                    position = broker.get_open_position(self.symbol)
+                    # This read keeps the exit-class slot it has always taken, just above.
+                    position = self.lane.trading_client.get_open_position(self.symbol)
                 except APIError as exc:
                     if exc.status_code != 404:
                         raise
@@ -8165,7 +8406,8 @@ class Guard:
                 if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
                     return
                 try:
-                    position = broker.get_open_position(self.symbol)
+                    # This read keeps the exit-class slot it has always taken, just above.
+                    position = self.lane.trading_client.get_open_position(self.symbol)
                 except APIError as exc:
                     if exc.status_code != 404:
                         raise
@@ -8234,6 +8476,7 @@ class Guard:
             exit_order_type = "STOP_LIMIT_SUPERVISED_EXIT"
             exit_record_price = float(limit)
         try:
+            self._take_exit_order_slot("the submit of its exit order")
             submitted_exit = self.lane.broker_submit(exit_req, intent="PROTECTIVE")
         except APIError as exc:
             status_code = exc.status_code
@@ -13902,6 +14145,17 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     # still ended. A guard of another lifecycle returns above and starts with no memory.
     guard.ended_order_reads = {**prev.ended_order_reads, **guard.ended_order_reads}
     guard.ended_reads_session = guard.ended_reads_session or prev.ended_reads_session
+    guard.exit_working_read_mono = max(guard.exit_working_read_mono, prev.exit_working_read_mono)
+    guard.exit_working_read_session = (
+        guard.exit_working_read_session or prev.exit_working_read_session
+    )
+    guard.exit_last_order_call_mono = max(
+        guard.exit_last_order_call_mono, prev.exit_last_order_call_mono
+    )
+    guard.exit_last_complete_mono = max(guard.exit_last_complete_mono, prev.exit_last_complete_mono)
+    guard.exit_first_run_mono = guard.exit_first_run_mono or prev.exit_first_run_mono
+    guard.exit_skips = max(int(guard.exit_skips), int(prev.exit_skips))
+    guard.exit_skip_streak = max(int(guard.exit_skip_streak), int(prev.exit_skip_streak))
     guard.last_exit_submit_mono = max(guard.last_exit_submit_mono, prev.last_exit_submit_mono)
     guard.exit_repeg_count = max(int(guard.exit_repeg_count), int(prev.exit_repeg_count))
     if guard.last_exit_repeg_reason is None and prev.last_exit_repeg_reason is not None:
@@ -18173,8 +18427,6 @@ def run_execution(
                     reconciled_any = True
                     if time.monotonic() - guard.last_exit_check < 1:
                         continue
-                    if not guard.lane.rate_budget.try_consume(time.time(), is_exit=True):
-                        continue
                     guard.last_exit_check = time.monotonic()
                     _, sched = engine.select_pooled_trailing_schedule(guard.natr)
                     prof = engine.get_session_protection_profile(sess, sched)
@@ -21494,7 +21746,17 @@ def run_execution(
             return
         now_mono = time.monotonic()
         unprot_cnt = int(coverage_summary.get("unprotected_shares_count", 0))
-        for _sym, guard in sorted(guards.items()):
+        # Item 835: first the guards whose reads are first rank (no working exit order known),
+        # then the guard whose last completed run is oldest, so that a lane short of read room
+        # serves its exits in turn and none of them waits behind the others.
+        for _sym, guard in sorted(
+            guards.items(),
+            key=lambda item: (
+                item[1].exit_reads_rank(sess, now_mono),
+                item[1].exit_last_complete_mono,
+                item[0],
+            ),
+        ):
             if (
                 guard.last_price is None
                 or now_mono - guard.last_exit_check < GUARD_EXIT_ADVANCE_SECS

@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 import pytest
+from alpaca.common.exceptions import APIError
 from alpaca.trading.enums import OrderStatus
 from alpaca.trading.requests import GetOrderByIdRequest
 from tests import test_live_tiers as tiers
@@ -1083,3 +1084,423 @@ def test_the_accounts_are_refreshed_no_less_often_during_an_exit_than_outside_on
     for verified in (plain_verified, exit_verified):
         assert verified[6] is not None and verified[7] is not None
         assert verified[7] > verified[6]
+
+
+# ============================================================================================
+# Part 3: the ladder's reads and order calls take slots
+#
+# The run no longer takes one exit-class slot at its gate for everything it sends. Every read
+# takes a slot first, and each order call an exit slot of its own. A guard reads in the second
+# rank while a fresh read of this session showed its exit order working: a read slot only, above
+# the floor that keeps the coverage pass its room. Every other guard in exit reads in the first
+# rank: a read slot, else the exit reserve in its floored form. With no slot the run ends before
+# that read, cancels, replaces and submits nothing on a state it did not read, and is counted.
+# ============================================================================================
+
+
+class _Clock:
+    """The ``time`` module as the execution module sees it, with a hand to move both clocks."""
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def time(self) -> float:
+        return time.time() + self.offset
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.offset
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+def _used(lane: pf.AlpacaPaperLane, now_s: float | None = None) -> int:
+    """Slots of the lane's budget in use in the last sixty seconds."""
+    now = time.time() if now_s is None else now_s
+    return sum(1 for stamp in lane.rate_budget._timestamps if stamp > now - 60.0)
+
+
+def _spend_read_room(lane: pf.AlpacaPaperLane, leave: int = 0) -> None:
+    """Use up the lane's read room, down to ``leave`` slots; the exit reserve is not touched."""
+    room = lane.rate_budget.max_rpm - lane.rate_budget.exit_reserve_rpm
+    while _used(lane) < room - leave:
+        assert lane.rate_budget.try_consume(time.time(), is_exit=False)
+
+
+def _spend_to(lane: pf.AlpacaPaperLane, free: int) -> None:
+    """Use the whole budget, reserve included, until ``free`` slots are left."""
+    _spend_read_room(lane)
+    while _used(lane) < lane.rate_budget.max_rpm - free:
+        assert lane.rate_budget.try_consume(time.time(), is_exit=True)
+
+
+def _working(root: Path) -> tuple[FaultInjectingAlpacaSim, execution.Guard, Any]:
+    """An adopted guard in the second rank: its exit rung rests and a run has read it working."""
+    _farm, sim, guard, rung = _in_exit(root)
+    assert guard.exit_reads_rank(_SESSION) == 1  # sent, not yet read back
+    _run(guard)
+    assert guard.exit_reads_rank(_SESSION) == 2
+    return sim, guard, rung
+
+
+def test_the_rank_of_a_guards_reads() -> None:
+    assert execution.EXIT_WORKING_READ_MAX_AGE_SECS == execution.GUARD_DATA_STALE_SECS == 30.0
+    guard = execution.Guard.__new__(execution.Guard)
+    guard.exit_working_read_mono = 0.0
+    guard.exit_working_read_session = ""
+    guard.exit_last_order_call_mono = 0.0
+    now = 1000.0
+    # No exit order was ever read as working: first rank.
+    assert guard.exit_reads_rank("PRE_MARKET", now) == 1
+    guard.exit_working_read_mono = now
+    guard.exit_working_read_session = "PRE_MARKET"
+    assert guard.exit_reads_rank("PRE_MARKET", now) == 2
+    # The reading ages out after thirty seconds, and does not carry into another session.
+    assert guard.exit_reads_rank("PRE_MARKET", now + 30.0) == 2
+    assert guard.exit_reads_rank("PRE_MARKET", now + 30.1) == 1
+    assert guard.exit_reads_rank("AFTER_HOURS", now) == 1
+    # An order call sent since (the stop or a rung cancelled, a rung sent) makes it first rank
+    # until an exit order is read as working again.
+    guard.exit_last_order_call_mono = now + 1.0
+    assert guard.exit_reads_rank("PRE_MARKET", now + 2.0) == 1
+    guard.exit_working_read_mono = now + 3.0
+    assert guard.exit_reads_rank("PRE_MARKET", now + 4.0) == 2
+
+
+def test_a_guard_with_a_working_exit_order_and_no_read_slot_sends_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sim, guard, rung = _working(tmp_path)
+    lane = guard.lane
+    floor = execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
+    # At the floor: one more read slot than the floor would be needed for the two reads of a
+    # run (the position and the rung), so the run does not start and no half-run spends a slot.
+    _starve_to(lane, 0)
+    used = _used(lane)
+    calls = len(sim.call_log)
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        for _ in range(3):
+            _run(guard)
+    assert len(sim.call_log) == calls and _used(lane) == used
+    assert guard.exit_skips == 3 and guard.exit_skip_streak == 3
+    assert lane.counters["exit_ladder_skips_total"] == 3
+    assert lane.counters["reads_deferred_total"] >= 3
+    # Not a fault, and the working exit order is as it was.
+    assert guard.protection_fault_code is None
+    assert sim.inspect_order(rung.id).status in (OrderStatus.NEW, OrderStatus.ACCEPTED)
+    assert len(_exit_orders(sim)) == 1
+    # One line for the run of skips: the count and the seconds since the last completed run.
+    lines = [r.getMessage() for r in caplog.records if "exit_ladder_skips" in r.getMessage()]
+    assert len(lines) == 1
+    assert "skips in a row=1" in lines[0] and "seconds since the last completed run=" in lines[0]
+    assert "NVDA" in lines[0] and "rank=2" in lines[0]
+    assert execution.EXIT_SKIP_LOG_SECS == 10.0
+    # One slot above the floor: both reads fit, the run completes and the run of skips ends.
+    lane.rate_budget._timestamps.clear()
+    _starve_to(lane, 1)
+    before = len(sim.call_log)
+    _run(guard)
+    assert _reads(sim, before) == ["get_open_position", "get_order_by_client_id"]
+    assert guard.exit_skip_streak == 0 and guard.exit_skips == 3
+    assert execution.unused_entry_modify_rpm_headroom(lane) == floor - 1
+
+
+def test_a_guard_with_a_working_exit_order_never_reads_from_the_reserve(tmp_path: Path) -> None:
+    sim, guard, _rung = _working(tmp_path)
+    lane = guard.lane
+    _spend_read_room(lane)
+    calls = len(sim.call_log)
+    _run(guard)
+    # The whole exit reserve is free, and the second rank does not touch it.
+    assert len(sim.call_log) == calls and guard.exit_skips == 1
+    assert _used(lane) == lane.rate_budget.max_rpm - lane.rate_budget.exit_reserve_rpm
+
+
+def test_a_guard_with_no_working_exit_order_reads_from_the_reserve_and_its_orders_go_out(
+    tmp_path: Path,
+) -> None:
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    lane = guard.lane
+    _spend_read_room(lane)  # the read room is used up before the stop is even breached
+    reserve = lane.rate_budget.exit_reserve_rpm
+    start_calls, start_used = len(sim.call_log), _used(lane)
+    _trigger(guard, sim)
+    # First rank (no exit order): the reads come from the reserve and the stop's cancel goes out.
+    assert tiers._stop_cover_qty(sim, "NVDA") == 0
+    assert guard.exit_reads_rank(_SESSION) == 1
+    _run(guard)
+    # Right after the cancel the guard is still first rank: its reads and the submit go out.
+    (rung,) = _exit_orders(sim)
+    assert guard.exit_skips == 0
+    # Every call of the two runs, read or order, took one slot of the reserve.
+    sent = len(sim.call_log) - start_calls
+    assert _used(lane) - start_used == sent and sent < reserve
+    assert len(sim.calls("cancel_order_by_id")) == 1 and rung.client_order_id
+    # The next run reads the rung as working, from the reserve; from then on the guard is
+    # second rank and waits for read room.
+    _run(guard)
+    assert guard.exit_reads_rank(_SESSION) == 2 and guard.exit_skips == 0
+    calls = len(sim.call_log)
+    _run(guard)
+    assert len(sim.call_log) == calls and guard.exit_skips == 1
+
+
+def test_first_rank_reads_stop_where_four_slots_are_left_for_order_calls(tmp_path: Path) -> None:
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    lane = guard.lane
+    _trigger(guard, sim)  # the stop is cancelled; no exit order yet
+    keep = (
+        execution._scaled_exit_headroom_slots(
+            lane.rate_budget, execution._BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=4
+        )
+        + 1
+    )
+    assert keep == 5
+    _spend_to(lane, keep)
+    before = len(sim.call_log)
+    _run(guard)
+    # Five slots free: one read takes one (the position), the next read is refused, and the run
+    # ends there. No exit order is submitted on a state that was not read.
+    assert _reads(sim, before) == ["get_open_position"]
+    assert _exit_orders(sim) == [] and len(sim.call_log) == before + 1
+    assert guard.exit_skips == 1 and guard.protection_fault_code is None
+    # The four slots left are the order calls': an order call still gets its slot.
+    assert _used(lane) == lane.rate_budget.max_rpm - 4
+    for _ in range(4):
+        guard._take_exit_order_slot("an order call")
+    with pytest.raises(execution._ExitLadderDeferred):
+        guard._take_exit_order_slot("an order call")
+
+
+def test_an_order_call_that_gets_no_exit_slot_is_not_sent_and_is_a_counted_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    lane = guard.lane
+    _trigger(guard, sim)
+    # The reads are let through here, to reach the order call with the whole budget in use.
+    # (By themselves first-rank reads stop while four slots are left, so this cannot arise from
+    # the ladder's own reads; it can from other callers of the reserve.)
+    monkeypatch.setattr(guard, "_take_ladder_read_slot", lambda _what: None)
+    _spend_to(lane, 0)
+    stamp = guard.exit_last_order_call_mono
+    mutating = sim.mutating_call_count
+    _run(guard)
+    assert sim.mutating_call_count == mutating and _exit_orders(sim) == []
+    assert guard.exit_skips == 1 and guard.exit_last_order_call_mono == stamp
+    assert lane.counters["exit_ladder_skips_total"] == 1
+    assert guard.protection_fault_code is None
+    # With one slot free the submit goes out, on an exit slot of its own.
+    lane.rate_budget._timestamps.pop()
+    _run(guard)
+    assert len(_exit_orders(sim)) == 1 and _used(lane) == lane.rate_budget.max_rpm
+    assert guard.exit_last_order_call_mono > stamp
+
+
+def test_every_call_of_the_ladder_takes_one_slot(tmp_path: Path) -> None:
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    lane = guard.lane
+    calls, used = len(sim.call_log), _used(lane)
+
+    def spent() -> tuple[int, int]:
+        return len(sim.call_log) - calls, _used(lane) - used
+
+    _trigger(guard, sim)  # reads, then the cancel of the stop
+    _run(guard)  # reads, then the submit of the first rung
+    for _ in range(3):
+        _run(guard)  # the position and the working rung
+    (rung,) = _exit_orders(sim)
+    sim.external_cancel(rung.id)
+    _run(guard)  # the ended rung, the not-found check, the submit of the second rung
+    for _ in range(2):
+        _run(guard)
+    sent, slots = spent()
+    # No run took a slot at its gate, and no call went out without one.
+    assert sent == slots and sent > 15
+    assert len(_exit_orders(sim)) == 2 and guard.exit_skips == 0
+    assert "exit_read_unslotted_total" not in lane.counters
+
+
+def test_a_hop_along_a_replacement_chain_is_sent_without_a_slot_and_counted(
+    tmp_path: Path,
+) -> None:
+    sim, guard, rung = _working(tmp_path)
+    lane = guard.lane
+    _spend_to(lane, 0)
+    guard._ladder_reads = execution._LadderReads(guard)
+    guard._ladder_session = _SESSION
+    reads = guard._ladder_reads
+    # A read that starts something is refused with the budget used up.
+    with pytest.raises(execution._ExitLadderDeferred):
+        reads.get_order_by_id(rung.id)
+    # A hop in the middle of a chain is not: the chain is followed to its end, and the read
+    # that went out without a slot is counted.
+    before = len(sim.call_log)
+    hopped = guard._read_chain_hop(lambda: reads.get_order_by_id(rung.id))
+    assert str(hopped.id) == str(rung.id) and len(sim.call_log) == before + 1
+    assert lane.counters["exit_read_unslotted_total"] == 1
+    assert guard._ladder_chain_hop is False
+    # What is not a read is the client's own and takes no slot here.
+    assert reads.inspect_order(rung.id).id == rung.id
+
+
+def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Term 2 over a full window: three exits rest on one lane and the ladder ticks once a second.
+
+    The lane's read room is used to the floor by the coverage pass and the three ladders. A
+    guard read as working within thirty seconds never touches the exit reserve, every guard is
+    served in turn, and at the end, with the read room used up altogether, an exit submit, a
+    stop cancel, a re-peg cancel and a stop replace still go out. The coverage pass reads its
+    pair on every pass once the window has filled; in the first minute after a cold start,
+    where the three ladders take everything above the floor within twenty seconds, it goes
+    without its pair for a few passes at the end of that minute, and each is counted.
+    """
+    symbols = ("AAA", "BBB", "CCC", "DDD", "EEE")
+    farm, sim, guards = _adopted(tmp_path, symbols)
+    lane = farm.lanes[_ACCOUNT]
+    budget = lane.rate_budget
+    room = budget.max_rpm - budget.exit_reserve_rpm
+    floor = execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
+    in_exit = [guards[symbol] for symbol in symbols[:3]]
+    for guard in in_exit:
+        _trigger(guard, sim)
+        _run(guard)
+        _run(guard)
+        assert guard.exit_reads_rank(_SESSION) == 2
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
+    budget._timestamps.clear()
+
+    def used_now() -> int:
+        return _used(lane, clock.time())
+
+    completed = {guard.symbol: 0 for guard in in_exit}
+    passes_read = 0
+    cold_start_unread: list[int] = []
+    reads_before = sim.read_call_count
+    peak = 0
+    for second in range(180):
+        clock.offset += 1.0
+        if second == 120:
+            # Measure the last minute, once the window has filled.
+            completed = dict.fromkeys(completed, 0)
+            passes_read, reads_before = 0, sim.read_call_count
+            window_start_used = used_now()
+            assert window_start_used >= room - floor - 2
+        if second % 2 == 0:
+            pair, fault = execution._read_lane_broker_snapshot_pair(_ACCOUNT, lane, clock.time())
+            if pair is None:
+                assert fault == f"{_ACCOUNT}:*:READ_DEFERRED" and second < 60, (second, fault)
+                cold_start_unread.append(second)
+            passes_read += int(pair is not None)
+        now_mono = clock.monotonic()
+        for guard in sorted(
+            in_exit,
+            key=lambda g: (g.exit_reads_rank(_SESSION, now_mono), g.exit_last_complete_mono),
+        ):
+            skips = guard.exit_skips
+            assert execution.advance_guard_exit(guard, _SESSION) is True
+            completed[guard.symbol] += int(guard.exit_skips == skips)
+            assert guard.protection_fault_code is None
+        peak = max(peak, used_now())
+        # A guard whose exit order was read as working within the last thirty seconds never
+        # takes from the exit reserve: in the first twenty-five seconds nothing can have aged.
+        if second < 25:
+            assert used_now() <= room, second
+        # Later, a guard left unread for thirty seconds may read from the reserve, which keeps
+        # four slots for order calls whatever happens.
+        assert used_now() <= budget.max_rpm - 4, second
+    # In the measured minute: every coverage pass read its pair, the broker saw no more reads
+    # than the read room, and each of the three guards completed runs in turn.
+    assert passes_read == 30
+    # The cold start: the pair went unread on four passes at most, at the end of the first
+    # minute, and never again.
+    assert 0 < len(cold_start_unread) <= 4 and min(cold_start_unread) >= 50
+    assert lane.counters["reads_deferred_total"] >= len(cold_start_unread)
+    assert sim.read_call_count - reads_before <= budget.max_rpm - 4
+    assert peak <= budget.max_rpm - 4 and used_now() >= room - floor - 2
+    assert min(completed.values()) >= 10 and max(completed.values()) - min(completed.values()) <= 2
+    assert all(guard.exit_skips > 0 for guard in in_exit)
+
+    # Now the read room is used up altogether, and order calls still go out.
+    while budget.try_consume(clock.time(), is_exit=False):
+        pass
+    assert used_now() >= room
+    # A stop cancel and an exit submit: a fourth guard is breached and starts its exit from the
+    # reserve (first rank).
+    fourth = guards["DDD"]
+    cancels = len(sim.calls("cancel_order_by_id"))
+    _trigger(fourth, sim)
+    assert len(sim.calls("cancel_order_by_id")) == cancels + 1
+    clock.offset += 1.0
+    assert execution.advance_guard_exit(fourth, _SESSION) is True
+    assert len(_exit_orders(sim, "DDD")) == 1 and fourth.exit_skips == 0
+    # A re-peg cancel: the session has changed, so the first guard is first rank again, reads
+    # its rung from the reserve and cancels it.
+    first = in_exit[0]
+    cancels = len(sim.calls("cancel_order_by_id"))
+    clock.offset += 1.0
+    assert execution.advance_guard_exit(first, "AFTER_HOURS") is True
+    assert len(sim.calls("cancel_order_by_id")) == cancels + 1 and first.exit_repeg_count == 1
+    # A stop replace, behind the gate every stop order of the coverage pass takes. The request
+    # goes out; before the open the broker holds the stop as accepted and answers 422, which
+    # is its own rule and not ours.
+    fifth = guards["EEE"]
+    (stop,) = tiers._resting_stops(sim, "EEE")
+    assert execution._stop_mutation_gate(lane, fifth, datetime.now(UTC)) is None
+    with pytest.raises(APIError, match="unable to replace order"):
+        lane.broker_replace(
+            stop.id,
+            execution.ReplaceOrderRequest(stop_price=float(Decimal(str(stop.stop_price)) + 1)),
+        )
+    assert len(sim.calls("replace_order_by_id")) == 1
+    # All of it came out of the reserve.
+    assert room < used_now() <= budget.max_rpm
+
+
+def test_guards_short_of_read_room_are_served_in_turn(tmp_path: Path) -> None:
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    for symbol in ("AMD", "NVDA"):
+        sim.open_position(symbol, 10, "50.00")
+    seen: dict[str, Any] = {}
+
+    def breach(ctx: SimpleNamespace) -> None:
+        for symbol in ("AMD", "NVDA"):
+            (resting,) = tiers._resting_stops(sim, symbol)
+            price = Decimal(str(resting.stop_price)) - Decimal("0.50")
+            sim.set_price(symbol, str(price))
+            ctx.sip.deliver(symbol, str(price), datetime.now(UTC))
+
+    def pause_over(ctx: SimpleNamespace) -> None:
+        for guard in ctx.guards.values():
+            guard.last_exit_check = 0.0
+
+    def room_for_one(ctx: SimpleNamespace) -> None:
+        # After the coverage pass's pair, one run of two reads fits above the floor, not two.
+        seen.setdefault("skips_before", {s: g.exit_skips for s, g in ctx.guards.items()})
+        lane = ctx.farm.lanes[_ACCOUNT]
+        lane.rate_budget._timestamps.clear()
+        _starve_to(lane, 2 + 2)
+        pause_over(ctx)
+
+    run = _supervise(
+        tmp_path,
+        sims,
+        {3: breach, 4: pause_over, 5: pause_over, 6: pause_over}
+        | dict.fromkeys(range(7, 13), room_for_one),
+        ticks=13,
+        scan=False,
+    )
+    guards = run.ctx.guards
+    assert all(guard.exit_reads_rank("PRE_MARKET") == 2 for guard in guards.values())
+    skipped = {s: guards[s].exit_skips - seen["skips_before"][s] for s in ("AMD", "NVDA")}
+    # Six ticks with room for one run each: the two guards take turns, three runs and three
+    # skips apiece. In symbol order one of them would never run.
+    assert skipped == {"AMD": 3, "NVDA": 3}, skipped
