@@ -3062,7 +3062,10 @@ def test_tmp_prune_does_not_fail_when_an_entry_is_already_gone(
     gone_before[:] = [lost_dir, lost_file]
     gone_during[:] = [lost_mid_removal]
     capsys.readouterr()
-    code = prune_mod.main(["--root", str(tree.root), "--proc-root", str(tree.proc), "--apply"])
+    # The size target is put out of reach: the status must not depend on how full the disk
+    # under this test's temp directory happens to be.
+    cli = ["--root", str(tree.root), "--proc-root", str(tree.proc), "--target-bytes", str(2**62)]
+    code = prune_mod.main([*cli, "--apply"])
     printed = json.loads(capsys.readouterr().out)
     assert code == prune_mod.EXIT_OK
     assert printed["status"] == "ok" and len(printed["vanished_before_removal"]) == 3
