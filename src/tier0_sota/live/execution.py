@@ -3380,6 +3380,8 @@ class Guard:
             "reconcile_level_px": float(req.reconcile_level_px),
             "reconcile_confidence": float(decision.reconcile_confidence),
             "shrunk_reconcile_hit_rate": float(decision.shrunk_reconcile_hit_rate),
+            # Item 834: the event count the reverse was armed on; 0 is the code's prior alone.
+            "n_reconcile_events": int(req.n_reconcile_events),
             "high_conviction_climax": bool(decision.high_conviction_climax),
             "reverse_route": decision.route_type,
             "reverse_origin": rev_origin,

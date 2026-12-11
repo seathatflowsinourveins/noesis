@@ -11729,9 +11729,15 @@ def blend_scanner_entries_with_conviction(
         if sig.catalyst_factor is None:
             cf_match = cf_by_sym.get(sig.symbol) or cf_by_sym.get("*")
             if cf_match is not None:
-                sig = ConvictionSignalInput.model_validate(
+                # Validated against the signal as before: a look-ahead still raises here.
+                with_catalyst = ConvictionSignalInput.model_validate(
                     sig.model_dump() | {"catalyst_factor": cf_match}
                 )
+                # Item 834: a catalyst that became known after the close of the last fit
+                # session (2026-10-02T00:00:00Z, as an instant) is attached to no signal,
+                # whatever the signal's own as-of is.
+                if cf_match.known_at_ns <= disc.FIT_END_CLOSE_UTC_NS:
+                    sig = with_catalyst
         validated.append(sig)
     ranked = rank_conviction_universe(
         validated,

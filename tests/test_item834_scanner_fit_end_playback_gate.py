@@ -1717,11 +1717,74 @@ def test_nothing_of_a_row_catalyst_known_after_the_fit_end_is_read_when_the_row_
         assert with_catalyst.min_trailing_pct == without.min_trailing_pct
 
 
-def _open_guard(tmp_path: Path, now_utc: datetime) -> tuple[Any, Any, Any]:
-    """One open long position in ``SYM`` on a paper lane, opened on rich playback evidence."""
-    farm, sims = _paper_farm(tmp_path, now_utc, "117.00")
-    lane = farm.lanes["ALPACA_PA1"]
-    opportunity = conv.evaluate_symbol_opportunity_confidence(
+def _live_catalyst(*, prewall_enforced: bool) -> dict[str, Any]:
+    """A catalyst the live session learns: known one minute before the December scan."""
+    known_at_ns = _ns(SCAN_NOW) - 60_000_000_000
+    return _catalyst(known_at_ns) | {
+        "prewall_enforced": prewall_enforced,
+        "event_blackout_active": True,
+        "auto_leverage_multiplier_cap": "0.60",
+        "trailing_tightness_mult": "1.50",
+    }
+
+
+def test_a_pre_wall_enforced_catalyst_cannot_be_known_in_the_live_session() -> None:
+    with pytest.raises(ValueError, match="Post-wall as_of_ns refused"):
+        PrePlannedCatalystFactorV1.model_validate(_live_catalyst(prewall_enforced=True))
+
+
+@pytest.mark.parametrize("state", ["refused_production_case", "absent"])
+def test_a_catalyst_learned_in_the_live_session_is_refused_at_the_ingest_as_on_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """What a catalyst known today does to an entry: nothing, here as on main.
+
+    On the host clock the scan time is after the wall. A restricting catalyst (blackout,
+    leverage cap, tighter trail) the live session learns is refused where the paper lane reads
+    the movers file, before any row is routed: the refusal leaves the whole ingest, which the
+    supervisor counts as a reconcile fault and abandons. The fit-end bound on catalysts is
+    never reached with it, so it takes no restriction away that main applies.
+    """
+    sc, manifest_dir = _scan_setup(tmp_path, monkeypatch, state)
+    movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
+
+    # The scan itself refuses one marked pre-wall-enforced, whichever way it is handed in.
+    with pytest.raises(ValueError, match="Post-wall as_of_ns refused"):
+        sc.scan(
+            top_k=10,
+            output_path=movers_path,
+            catalyst_factors={SYM: _live_catalyst(prewall_enforced=True)},
+        )
+    assert not movers_path.exists()
+
+    # One not marked so is written on the row, with the gate's refusal beside it.
+    live = PrePlannedCatalystFactorV1.model_validate(_live_catalyst(prewall_enforced=False))
+    sc.scan(top_k=10, output_path=movers_path, catalyst_factors={SYM: live})
+    written = json.loads(movers_path.read_text(encoding="utf-8"))
+    row = written["entries"][0]
+    assert row[scanner.PLAYBACK_GATE_STATUS_FIELD] == _FILE_STATES[state][1]
+    assert PrePlannedCatalystFactorV1.model_validate(row["catalyst_factor"]) == live
+    assert live.known_at_ns > conv.PREWALL_CUTOFF_UTC_NS > disc.FIT_END_CLOSE_UTC_NS
+
+    # The paper lane's read of that file refuses it: no rows at all come back.
+    with pytest.raises(ValueError, match="Catalyst factor symbol/prewall mismatch"):
+        pf._paper_scanner_rows(written, {})
+
+    # The same row with the factor marked enforced by hand is refused there as well.
+    forged = json.loads(json.dumps(written))
+    forged["entries"][0]["catalyst_factor"]["prewall_enforced"] = True
+    with pytest.raises(ValueError, match="Post-wall as_of_ns refused"):
+        pf._paper_scanner_rows(forged, {})
+
+    # Without the catalyst the same file is read.
+    plain = json.loads(json.dumps(written))
+    del plain["entries"][0]["catalyst_factor"]
+    assert SYM in pf._paper_scanner_rows(plain, {})
+
+
+def _rich_opportunity() -> conv.SymbolOpportunityConfidence:
+    """The opportunity a symbol with full playback evidence gets."""
+    return conv.evaluate_symbol_opportunity_confidence(
         conv.SymbolPlaybackQualityInput(
             symbol=SYM,
             side="LONG",
@@ -1746,6 +1809,183 @@ def _open_guard(tmp_path: Path, now_utc: datetime) -> tuple[Any, Any, Any]:
             research_conviction_score=Decimal("90.0"),
         )
     )
+
+
+@pytest.mark.parametrize(
+    ("row_over", "refusal"),
+    [
+        ({}, None),
+        ({"sec_accepted_ns": disc.FIT_END_CLOSE_UTC_NS}, None),
+        (
+            {"sec_accepted_ns": disc.FIT_END_CLOSE_UTC_NS + 1},
+            "Post-fit sec_accepted_ns refused",
+        ),
+        (
+            {"sec_accepted_ns": conv.PREWALL_CUTOFF_UTC_NS - 3_600_000_000_000},
+            "Post-fit sec_accepted_ns refused",
+        ),
+        ({"known_from_date": FIT_END_ISO}, None),
+        ({"known_from_date": disc.FIT_END_DATE}, None),
+        # A known-from value is a date: the day after the last fit session is refused whole.
+        ({"known_from_date": "2026-10-02"}, "Post-fit known_from_date refused"),
+        (
+            {"known_from_date": disc.FIT_END_DATE + timedelta(days=1)},
+            "Post-fit known_from_date refused",
+        ),
+        ({"known_from_date": WALL_ISO}, "Post-fit known_from_date refused"),
+    ],
+    ids=[
+        "no_fundamental_dates",
+        "accepted_at_the_fit_close",
+        "accepted_one_nanosecond_later",
+        "accepted_beside_the_wall",
+        "known_from_the_fit_end_day",
+        "known_from_the_fit_end_day_as_a_date",
+        "known_from_the_day_after",
+        "known_from_the_day_after_as_a_date",
+        "known_from_the_wall",
+    ],
+)
+def test_a_signal_synthesized_at_the_wall_admits_no_filing_from_after_the_fit_end(
+    tmp_path: Path, row_over: dict[str, Any], refusal: str | None
+) -> None:
+    """A row with an opportunity and no signal of its own: its signal is judged at the wall."""
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
+
+    def _plan() -> Any:
+        row = {"last_price": Decimal("117.00"), "natr_pct": Decimal("0.015")} | row_over
+        return pf.resolve_lane_entry_plan(
+            farm.lanes,
+            symbol=SYM,
+            side="LONG",
+            session="RTH",
+            origin="FIRST_HINT",
+            market_rows={SYM: row},
+            opportunity=_rich_opportunity(),
+            now_s=now_utc.timestamp(),
+        )
+
+    if refusal is None:
+        plan = _plan()
+        assert plan is not None and plan.opportunity_leverage is not None
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            _plan()
+
+
+@pytest.mark.parametrize(
+    "row_over",
+    [
+        {"sec_accepted_ns": disc.FIT_END_CLOSE_UTC_NS + 1},
+        {"known_from_date": "2026-10-02"},
+    ],
+    ids=["filing_accepted_after_the_fit_close", "known_from_the_day_after"],
+)
+def test_a_row_with_a_filing_from_after_the_fit_end_is_held_not_entered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row_over: dict[str, Any]
+) -> None:
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    # A row no conviction signal is built from: its opportunity's signal is synthesized.
+    monkeypatch.setattr(pf, "build_conviction_signal_from_mover_row", lambda *_a, **_kw: None)
+    synthesized: list[Any] = []
+    real = pf._synthesize_opportunity_signal
+
+    def _spy(**kwargs: Any) -> Any:
+        synthesized.append(kwargs["row_src"])
+        return real(**kwargs)
+
+    monkeypatch.setattr(pf, "_synthesize_opportunity_signal", _spy)
+
+    def _route(root: Path, item: dict[str, Any]) -> Any:
+        farm, _sims = _paper_farm(root, now_utc, "117.00")
+        return farm.route_situations(
+            item,
+            {SYM: item},
+            macro_regime=1,
+            session="RTH",
+            market_indicator_mtf_sync={"mtf_sync_state": "SYNCHRONIZED_BULL", "macro_regime": 1},
+            now_s=now_utc.timestamp(),
+        )
+
+    assert isinstance(_route(tmp_path / "plain", _mover_row({})), pf.PaperLaneEntryPlan)
+    held = _route(tmp_path / "late", _mover_row({}, **row_over))
+
+    assert len(synthesized) == 2
+    assert isinstance(held, pf.RouteHold) and held.reason == "HOLD_INVALID_ROW"
+
+
+def _signals_ranked(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    entry_catalyst: Any = None,
+    passed_catalyst: Any = None,
+) -> list[conv.ConvictionSignalInput]:
+    """The signals the watchlist blend hands to the ranking, catalysts attached or not."""
+    handed: list[conv.ConvictionSignalInput] = []
+    real_rank = conv.rank_conviction_universe
+
+    def _rank(signals: Any, **kwargs: Any) -> Any:
+        handed.extend(signals)
+        return real_rank(signals, **kwargs)
+
+    monkeypatch.setattr(conv, "rank_conviction_universe", _rank)
+    entry: dict[str, Any] = {"symbol": SYM, "score": 80.0}
+    if entry_catalyst is not None:
+        entry["catalyst_factor"] = entry_catalyst
+    scanner.blend_scanner_entries_with_conviction(
+        [entry],
+        [_wall_signal()],
+        catalyst_factors={SYM: passed_catalyst} if passed_catalyst is not None else None,
+    )
+    return handed
+
+
+@pytest.mark.parametrize("offered", ["on_the_scan_entry", "passed_to_the_blend"])
+@pytest.mark.parametrize(
+    ("known_at_ns", "attached"),
+    [(disc.FIT_END_CLOSE_UTC_NS, True), (disc.FIT_END_CLOSE_UTC_NS + 1, False)],
+    ids=["known_at_the_fit_close", "known_one_nanosecond_later"],
+)
+def test_the_watchlist_blend_attaches_no_catalyst_known_after_the_fit_close(
+    monkeypatch: pytest.MonkeyPatch, offered: str, known_at_ns: int, attached: bool
+) -> None:
+    factor = PrePlannedCatalystFactorV1.model_validate(_catalyst(known_at_ns))
+    if offered == "on_the_scan_entry":
+        handed = _signals_ranked(monkeypatch, entry_catalyst=factor.model_dump(mode="json"))
+    else:
+        handed = _signals_ranked(monkeypatch, passed_catalyst=factor)
+    assert len(handed) == 1
+    assert (handed[0].catalyst_factor == factor) is attached
+    assert (handed[0].catalyst_factor is None) is not attached
+
+
+def test_the_blend_does_not_fall_back_from_a_late_catalyst_to_an_earlier_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The catalyst passed in is the one the blend chooses, as before. Known after the fit
+    # close, it is not attached, and the entry's own earlier one does not take its place.
+    early = PrePlannedCatalystFactorV1.model_validate(_catalyst(disc.FIT_END_CLOSE_UTC_NS))
+    late = PrePlannedCatalystFactorV1.model_validate(_catalyst(disc.FIT_END_CLOSE_UTC_NS + 1))
+    handed = _signals_ranked(monkeypatch, entry_catalyst=early, passed_catalyst=late)
+    assert [sig.catalyst_factor for sig in handed] == [None]
+
+
+def test_the_blend_still_refuses_a_catalyst_known_after_the_signals_own_as_of(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The older refusal is kept: the bound does not turn a look-ahead into a silence.
+    after_the_signal = _wall_signal().as_of_ns + 1
+    lookahead = PrePlannedCatalystFactorV1.model_validate(_catalyst(after_the_signal))
+    with pytest.raises(ValueError, match="PIT lookahead violation"):
+        _signals_ranked(monkeypatch, passed_catalyst=lookahead)
+
+
+def _open_guard(tmp_path: Path, now_utc: datetime) -> tuple[Any, Any, Any]:
+    """One open long position in ``SYM`` on a paper lane, opened on rich playback evidence."""
+    farm, sims = _paper_farm(tmp_path, now_utc, "117.00")
+    lane = farm.lanes["ALPACA_PA1"]
+    opportunity = _rich_opportunity()
     signal = conv.ConvictionSignalInput(
         symbol=SYM,
         as_of_ns=conv.PREWALL_CUTOFF_UTC_NS - 60_000_000_000,
@@ -1868,6 +2108,7 @@ def test_on_the_prior_alone_no_reconcile_reverse_is_lost_or_delayed_and_one_is_a
     }
     armed: dict[str, bool] = {}
     confidence: dict[str, Any] = {}
+    events_on_record: dict[str, Any] = {}
     for name, history in histories.items():
         _farm, _lane, guard = _open_guard(tmp_path / name, now_utc)
         stop_before = guard.stop
@@ -1879,11 +2120,59 @@ def test_on_the_prior_alone_no_reconcile_reverse_is_lost_or_delayed_and_one_is_a
         )
         armed[name] = candidate is not None
         confidence[name] = (guard.reconcile_reverse_decision or {}).get("reconcile_confidence")
+        events_on_record[name] = (guard.reconcile_reverse_decision or {}).get("n_reconcile_events")
+        if candidate is not None:
+            # The record that is queued and journaled with the reverse carries the count too.
+            queued = candidate["reconcile_reverse_decision"]
+            assert queued["n_reconcile_events"] == events_on_record[name], name
         assert guard.stop == stop_before, name
 
     assert armed == {"history_arms": True, "history_holds": False, "no_history": True}
+    # A reverse's own record shows the event count it was armed on: 0 is the prior alone.
+    assert events_on_record == {"history_arms": 32, "history_holds": None, "no_history": 0}
     assert Decimal(str(confidence["no_history"])) >= conv.DEFAULT_RECONCILE_CONFIDENCE_MIN
     assert conv.PLAYBACK_PRIOR_RECONCILE + Decimal("0.06") >= conv.DEFAULT_RECONCILE_CONFIDENCE_MIN
+
+
+@pytest.mark.parametrize(("events", "hit_rate"), [(0, "0.45"), (32, "0.68")])
+def test_a_reverse_armed_from_the_guards_own_context_records_its_event_count(
+    tmp_path: Path, events: int, hit_rate: str
+) -> None:
+    """The second way a reverse is armed: from the context a scan row left on the guard."""
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    _farm, lane, guard = _open_guard(tmp_path, now_utc)
+    climax = _climax_row({})
+    guard.reconcile_context = {
+        key: climax[key]
+        for key in (
+            "reconcile_level_px",
+            "vwap_price",
+            "favorable_r_multiple",
+            "vwap_extension_natr",
+            "climax_bar_vol_ratio",
+            "tod_rvol",
+            "climax_vol_zscore",
+            "rejection_wick_ratio",
+            "failed_continuation",
+            "etb_available",
+        )
+    } | {"n_reconcile_events": events, "reconcile_reversal_hit_rate": hit_rate}
+
+    request = guard._build_extreme_volume_reconcile_input(Decimal("123.00"), "RTH")
+    assert request is not None and request.n_reconcile_events == events
+    triggered, _decision, candidate = guard.maybe_trigger_extreme_volume_reconcile_reverse(
+        request, now_utc=now_utc, drawdown_breaker=lane.breaker, now_s=now_utc.timestamp()
+    )
+
+    assert triggered and candidate is not None
+    assert guard.reconcile_reverse_decision["n_reconcile_events"] == events
+    assert candidate["reconcile_reverse_decision"]["n_reconcile_events"] == events
+    assert (
+        json.loads(guard._reconcile_state_payload())["reconcile_reverse_decision"][
+            "n_reconcile_events"
+        ]
+        == events
+    )
 
 
 def test_supervisor_readers_do_not_raise_on_the_no_history_row(

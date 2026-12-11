@@ -5262,6 +5262,24 @@ def _synthesize_opportunity_signal(
         as_of_date=eff_as_of_date,
         known_from_date=known_from_val,
     )
+    # Item 834: the as-of above defaults to the wall for a row that carries none, and the wall
+    # must not admit fundamental evidence from after the fit end. Refused, not dropped: by
+    # here that evidence has already shaped the opportunity this signal is built for.
+    if eff_sec_ns is not None and eff_sec_ns > discovery.FIT_END_CLOSE_UTC_NS:
+        raise ValueError(
+            f"Post-fit sec_accepted_ns refused: {eff_sec_ns} > {discovery.FIT_END_CLOSE_UTC_NS}"
+        )
+    if known_from_val is not None:
+        # A known-from value is a date: the whole day is held to the last fit session's.
+        known_from_day = (
+            known_from_val
+            if isinstance(known_from_val, date)
+            else date.fromisoformat(str(known_from_val).strip())
+        )
+        if known_from_day > discovery.FIT_END_DATE:
+            raise ValueError(
+                f"Post-fit known_from_date refused: {known_from_day} > {discovery.FIT_END_ISO}"
+            )
 
     sess_lit: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
     if session == "PRE_MARKET":

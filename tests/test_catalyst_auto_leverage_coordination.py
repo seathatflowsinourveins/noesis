@@ -523,6 +523,8 @@ def test_scanner_pre_topk_multifeed_fusion_and_conviction_blend(
         catalyst_factors={
             "AAPL": _make_factor(
                 symbol="AAPL",
+                as_of_ns=FIT_NS,
+                known_at_ns=FIT_NS - 60_000_000_000,
                 long_incentive_score=Decimal("85.00"),
                 auto_leverage_multiplier_cap=Decimal("1.45"),
             )
