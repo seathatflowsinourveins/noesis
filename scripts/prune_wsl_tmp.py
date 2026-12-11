@@ -21,8 +21,11 @@ An entry is removed only when all of these hold:
 The last check reads `/proc`, once before the entries are judged and once more just before the
 first removal. If a process of the calling user, or one whose owner cannot be read, cannot be
 inspected, and it is not one of the known session helpers (`--ignore-uninspectable-comm`),
-nothing is pruned and the exit status is 3: an unknown reader is treated as a reader. Only a
-descriptor or process that has gone away between listing and reading is skipped.
+nothing is pruned and the exit status is 3: an unknown reader is treated as a reader. Two kinds
+of process are skipped, because neither can hold anything: one that has gone away between
+listing and reading, and a defunct one (state `Z` with no thread left), which stays listed, with
+its descriptors unreadable, until its parent collects it. A process in state `Z` that still has
+a running thread is not defunct and still blocks: that thread can hold files.
 
 Limit of that check: an unprivileged run cannot inspect other users' processes (root daemons,
 containers), and refusing to run while any exists would mean never running. Such a process is
@@ -31,6 +34,8 @@ and age rules above. The report counts these processes, with their names, under
 `other_user_uninspected`, so a run never presents a complete `/proc` check it did not make.
 
 A removal that fails, in whole or in part, gives status `error_removal_failed` and exit status 4.
+An entry that is already gone when its turn comes is not a failure: pytest removes its own
+directories. It is listed under `vanished_before_removal` and the exit status stays 0.
 
 Removal never acts through a symlink. A read-only directory is made writable through a descriptor
 opened without following links, so nothing outside the entry has its mode or contents changed.
@@ -182,15 +187,17 @@ def scan_proc_references(
                     parts = line.rstrip("\n").split(None, 5)
                     if len(parts) == 6 and parts[5].startswith(os.sep):
                         _note(parts[5])
-        except FileNotFoundError:
-            pass
+        except (FileNotFoundError, ProcessLookupError):
+            pass  # the process exited before or during the read; what was read still counts
         except OSError:
             blocked = True
 
-        if not blocked:
+        if not blocked or _is_defunct(pid_dir):
             continue
         try:
             comm = (pid_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # gone by now, so whatever could not be read about it no longer matters
         except OSError:
             comm = "<unknown>"
         if owner is not None and owner != uid:
@@ -198,6 +205,28 @@ def scan_proc_references(
         elif comm not in ignored_comms:
             scan.uninspectable.append({"pid": int(entry.name), "comm": comm})
     return scan
+
+
+def _is_defunct(pid_dir: Path) -> bool:
+    """True only for a process that has exited and has no thread left.
+
+    Such a process holds no working directory, open file or mapping. The kernel keeps it
+    listed, with its descriptors unreadable even to its owner, until its parent collects it,
+    so without this check it would look like an unknown reader for as long as that takes.
+
+    Read from `stat`: state `Z` in the first field after the last `)`, and a thread count of 1
+    in the 18th. The last `)`, because the command name before it may itself hold spaces and
+    parentheses. The thread count, because a process whose main thread has exited while other
+    threads still run is also in state `Z`, and those threads can hold files. A `stat` that
+    cannot be read or does not have this shape answers False, and the process stays blocked.
+    """
+    try:
+        text = (pid_dir / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    _head, close_paren, tail = text.rpartition(")")
+    fields = tail.split()
+    return bool(close_paren) and len(fields) > 17 and fields[0] == "Z" and fields[17] == "1"
 
 
 def read_mount_points(proc_root: Path) -> list[str] | None:
@@ -366,6 +395,7 @@ def prune(
 
     skipped: dict[str, int] = {}
     pruned: list[str] = []
+    vanished: list[str] = []
     eligible: list[tuple[str, Candidate]] = []
     errors: list[str] = []
 
@@ -419,7 +449,11 @@ def prune(
             try:
                 _remove(cand.path)
             except OSError as exc:
-                errors.append(f"{rel}: {exc.strerror or type(exc).__name__}")
+                if isinstance(exc, FileNotFoundError) and not os.path.lexists(cand.path):
+                    # Something else removed it first, as pytest does with its own directories.
+                    vanished.append(rel)
+                else:
+                    errors.append(f"{rel}: {exc.strerror or type(exc).__name__}")
                 continue
             pruned.append(rel)
 
@@ -447,6 +481,7 @@ def prune(
         "candidates": len(candidates),
         "eligible": [rel for rel, _cand in eligible],
         "pruned": pruned,
+        "vanished_before_removal": vanished,
         "skipped": dict(sorted(skipped.items())),
         "uninspectable_processes": scan.uninspectable,
         "other_user_uninspected": scan.other_user_summary(),

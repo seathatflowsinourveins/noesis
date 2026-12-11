@@ -18,6 +18,8 @@ What a caller can rely on:
   again and must equal `template_sha256`, and the id must be one of the required champions.
 - The champion texts stay on this host. Registration accepts only a loopback `http(s)` server or
   a local `sqlite:` / `file:` store, and fails for any other URI before MLflow is contacted.
+  MLflow is given an `http(s)` URI rebuilt from its parsed parts, never the caller's own text,
+  so the host that was checked is the host that is called.
 
 Manifest shape (`tier0.frozen-champion-prompts.v1`):
 
@@ -55,6 +57,8 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 # MLflow accepts alphanumerics, hyphens, underscores and dots in a prompt name.
 _PROMPT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _SOURCE_RUN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_IPV4_LOOPBACK = ipaddress.ip_network("127.0.0.0/8")
+_IPV6_LOOPBACK = ipaddress.ip_address("::1")
 
 PromptTemplate = str | list[dict[str, Any]]
 
@@ -199,32 +203,66 @@ def load_frozen_champion_prompts(
     return [by_id[cid] for cid in required_ids]
 
 
+def _canonical_loopback_host(host: str) -> str | None:
+    """The host as a rebuilt URI writes it, or None when it is not plainly this machine."""
+    if host == "localhost":
+        return host
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:  # a host name other than localhost
+        return None
+    if isinstance(address, ipaddress.IPv4Address):
+        return str(address) if address in _IPV4_LOOPBACK else None
+    # Exactly ::1. A scoped or IPv4-mapped form is a different address and is refused.
+    return "[::1]" if address == _IPV6_LOOPBACK else None
+
+
 def assert_local_registry_uri(uri: str, *, label: str = "registry URI") -> str:
-    """Return `uri` if it names a store on this host; raise `FrozenChampionPromptError` if not.
+    """Return the URI to give MLflow when `uri` names a store on this host; raise if not.
 
     The champion texts are kept out of the repository on purpose, so they are not sent to
     another machine either. Accepted: `http(s)` to a loopback address (`127.0.0.0/8`, `::1`) or
     `localhost`, and `sqlite:` or `file:` URIs that name no remote host. Everything else,
-    including a bare path, is refused.
+    including a bare path, is refused with `FrozenChampionPromptError`.
+
+    Use the returned text, not `uri`. Python's parser and the HTTP client do not always agree
+    on where a host ends: for `http://other.example\\@127.0.0.1` Python reads `127.0.0.1` and the
+    client calls `other.example`. So an `http(s)` URI is rebuilt from its parsed parts
+    (lower-case scheme, canonical host, port, path), and these are refused in any URI:
+    - a backslash, whitespace, or a control or other non-printing character, anywhere in it.
+      Nothing is trimmed first;
+    - user information before the host.
+    An `http(s)` URI with a query or a fragment is refused as well, because the rebuilt form
+    would drop it without saying so. A `sqlite:` or `file:` URI is returned as it was given.
+    No error quotes the URI, which may hold a password. The last one names the host and the
+    scheme, and it is reached only when the URI carries no user information.
     """
     if not isinstance(uri, str) or not uri.strip():
         raise FrozenChampionPromptError(f"{label} must be a non-empty string")
-    candidate = uri.strip()
+    # Checked on the text as given: urlsplit silently drops tabs and newlines before parsing.
+    if any(ch in "\\ " or not ch.isprintable() for ch in uri):
+        raise FrozenChampionPromptError(
+            f"{label} must not contain a backslash, whitespace or a control character"
+        )
     try:
-        parsed = urllib.parse.urlsplit(candidate)
+        parsed = urllib.parse.urlsplit(uri)
         host = (parsed.hostname or "").rstrip(".").lower()
+        port = parsed.port
     except ValueError as exc:
-        raise FrozenChampionPromptError(f"{label} is not a valid URI: {exc}") from exc
+        # The parser's own message can quote the text, so it is not passed on.
+        raise FrozenChampionPromptError(f"{label} is not a valid URI") from exc
+    if parsed.username is not None or parsed.password is not None:
+        raise FrozenChampionPromptError(f"{label} must not carry user information")
     scheme = (parsed.scheme or "").lower()
     if scheme in {"http", "https"}:
-        try:
-            loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
-        except ValueError:  # a host name other than localhost
-            loopback = False
-        if loopback:
-            return candidate
+        canonical_host = _canonical_loopback_host(host)
+        if canonical_host is not None:
+            if "?" in uri or "#" in uri:
+                raise FrozenChampionPromptError(f"{label} must not have a query or a fragment")
+            netloc = canonical_host if port is None else f"{canonical_host}:{port}"
+            return f"{scheme}://{netloc}{parsed.path}"
     elif scheme in {"sqlite", "file"} and host in {"", "localhost"}:
-        return candidate
+        return uri
     raise FrozenChampionPromptError(
         f"{label} must be a loopback http(s) server or a local sqlite:/file: store; "
         f"refusing to send the champion prompts to host {host!r} (scheme {scheme!r})"
@@ -274,6 +312,8 @@ def register_frozen_champion_prompts(
     Before MLflow is contacted every prompt is verified again (its template must digest to its
     `template_sha256`, and its id must be in `required_ids`) and both URIs must name a store on
     this host. Either check failing raises `FrozenChampionPromptError` and registers nothing.
+    The client is built from the URIs `assert_local_registry_uri` returns, not from the
+    arguments as given.
     """
     if not isinstance(tracking_uri, str) or not tracking_uri.strip():
         raise FrozenChampionPromptError("tracking_uri must be a non-empty string")
@@ -381,6 +421,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             # Live registration goes to the HTTP tracking server only, and only on this host
             # (default loopback :15000): a remote MLFLOW_TRACKING_URI or --mlflow-uri is refused.
+            # What is passed on is the rebuilt URI, which the library checks once more.
             from evals.edgar_catalyst_workflow import resolve_live_mlflow_tracking_uri
 
             rows = register_frozen_champion_prompts(

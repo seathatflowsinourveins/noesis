@@ -1884,21 +1884,26 @@ def test_champion_registration_reverifies_every_prompt_before_mlflow_is_contacte
 def test_champion_registration_only_goes_to_a_store_on_this_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Pre-review S8: the champion texts are never sent to another machine."""
+    """Pre-review S8, and finding A of the second pre-review: the texts stay on this host."""
     import mlflow
 
+    # (what the caller gives, what MLflow is given). An http(s) URI is rebuilt from its parsed
+    # parts, so the text that was checked is the text that is used.
     local = (
-        "http://127.0.0.1:15000",
-        "http://localhost:15000/",
-        "https://127.0.0.9",
-        "http://[::1]:5000",
-        "HTTP://LOCALHOST.:15000",
-        "sqlite:////srv/example/mlflow.db",
-        "sqlite:///relative/mlflow.db",
-        "file:///srv/example/mlruns",
+        ("http://127.0.0.1:15000", "http://127.0.0.1:15000"),
+        ("http://localhost:15000/", "http://localhost:15000/"),
+        ("https://127.0.0.9", "https://127.0.0.9"),
+        ("http://[::1]:5000", "http://[::1]:5000"),
+        ("HTTP://LOCALHOST.:15000", "http://localhost:15000"),
+        ("http://[0:0:0:0:0:0:0:1]:015000/base", "http://[::1]:15000/base"),
+        ("sqlite:////srv/example/mlflow.db", "sqlite:////srv/example/mlflow.db"),
+        ("sqlite:///relative/mlflow.db", "sqlite:///relative/mlflow.db"),
+        ("file:///srv/example/mlruns", "file:///srv/example/mlruns"),
     )
-    for uri in local:
-        assert registry.assert_local_registry_uri(uri) == uri
+    for uri, used in local:
+        assert registry.assert_local_registry_uri(uri) == used, uri
+        # The CLI's result goes through the library's check again: that changes nothing.
+        assert registry.assert_local_registry_uri(used) == used, uri
     remote = (
         "https://mlflow.example.com",
         "http://10.0.0.5:5000",
@@ -1926,12 +1931,76 @@ def test_champion_registration_only_goes_to_a_store_on_this_host(
         with pytest.raises(registry.FrozenChampionPromptError):
             registry.assert_local_registry_uri(uri)
 
+    # Second pre-review, finding A. Python sees a loopback host in every http(s) text below,
+    # but the text is not one both parsers read alike, or it carries more than a place to
+    # connect to.
+    disguised = (
+        # The HTTP client stops reading the host at the backslash: it would call evil.example.
+        "http://evil.example\\@127.0.0.1:15000",
+        "http://127.0.0.1:15000/api\\v1",
+        # User information before the host.
+        "http://user@127.0.0.1:15000",
+        "http://name:word@127.0.0.1:15000",
+        "http://@127.0.0.1:15000",
+        # Whitespace. Python silently drops a tab or a newline before it looks for the host.
+        "http://127.0.0.1\t:15000",
+        "http://127.0.0.1\n:15000",
+        "http://127.0.0.1\r:15000",
+        "http://127.0.0.1 :15000",
+        "http://127.0.0.1:15000/a b",
+        # Control and other non-printing characters.
+        "http://127.0.0.1:15000/a\x00b",
+        "http://127.0.0.1:15000/a\x7fb",
+        "http://127.0.0.1:15000/a\u200bb",
+        # The rebuilt form has no query or fragment, so one is refused, not dropped.
+        "http://127.0.0.1:15000?token=1",
+        "http://127.0.0.1:15000?",
+        "http://localhost:15000/#part",
+        # A port that is not a port, and addresses that are not plainly this machine.
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:port",
+        "http://[::1%25lo]:15000",
+        "http://[::ffff:127.0.0.1]:15000",
+    )
+    # The character and user-information rules hold for a local store as well.
+    disguised_local = (
+        "sqlite:///relative/my file.db",
+        "file:///srv/example\\mlruns",
+        "sqlite://user@localhost/mlflow.db",
+    )
+    # Padding is not trimmed away: the text is refused as it stands.
+    padded = (" http://127.0.0.1:15000", "http://127.0.0.1:15000\n", "\thttp://127.0.0.1:15000")
+    for uri in (*disguised, *disguised_local, *padded):
+        with pytest.raises(registry.FrozenChampionPromptError):
+            registry.assert_local_registry_uri(uri)
+    # A text Python cannot parse is refused without Python's own message, which quotes it.
+    with pytest.raises(registry.FrozenChampionPromptError, match="not a valid URI") as unparsed:
+        registry.assert_local_registry_uri("http://name:word@127.0.0.1\u2100:15000")
+    assert "word" not in str(unparsed.value)
+
     # The library refuses before a client exists, for the tracking and the registry URI alike.
     def _no_client(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("MlflowClient must not be built for a remote URI")
 
     monkeypatch.setattr(mlflow, "MlflowClient", _no_client)
     prompts = registry.load_frozen_champion_prompts(_champion_manifest())
+    manifest_path = tmp_path / "champions.json"
+    manifest_path.write_text(json.dumps(_champion_manifest()), encoding="utf-8")
+    for uri in (*disguised, *disguised_local, *padded):
+        with pytest.raises(registry.FrozenChampionPromptError):
+            registry.register_frozen_champion_prompts(prompts, tracking_uri=uri)
+        with pytest.raises(registry.FrozenChampionPromptError):
+            registry.register_frozen_champion_prompts(
+                prompts, tracking_uri=LOOPBACK_MLFLOW, registry_uri=uri
+            )
+    for uri in disguised:
+        capsys.readouterr()
+        assert registry.main(["--prompts-json", str(manifest_path), "--mlflow-uri", uri]) == 2, uri
+        out, err = capsys.readouterr()
+        # Refused by the CLI's own check, which names the flag, before the library is called.
+        assert out == "" and err.startswith("ERROR: --mlflow-uri "), uri
+        # The refusal never repeats the text, which may hold a password.
+        assert "word" not in err and "evil.example" not in err, uri
     with pytest.raises(registry.FrozenChampionPromptError, match="refusing to send"):
         registry.register_frozen_champion_prompts(
             prompts, tracking_uri="https://mlflow.example.com"
@@ -1942,8 +2011,6 @@ def test_champion_registration_only_goes_to_a_store_on_this_host(
         )
 
     # The CLI exits non-zero for a remote flag and for a remote MLFLOW_TRACKING_URI.
-    manifest_path = tmp_path / "champions.json"
-    manifest_path.write_text(json.dumps(_champion_manifest()), encoding="utf-8")
     capsys.readouterr()
     remote_flag = ["--prompts-json", str(manifest_path), "--mlflow-uri", "http://10.0.0.5:5000"]
     assert registry.main(remote_flag) == 2
@@ -1969,6 +2036,33 @@ def test_champion_registration_only_goes_to_a_store_on_this_host(
     with pytest.raises(_StopAfterBuild):
         registry.register_frozen_champion_prompts(prompts, tracking_uri=LOOPBACK_MLFLOW)
     assert built == [{"tracking_uri": LOOPBACK_MLFLOW, "registry_uri": LOOPBACK_MLFLOW}]
+
+    # What MLflow is given is the rebuilt URI, never the caller's text.
+    for given, used in (
+        ("http://[::1]:15000", "http://[::1]:15000"),
+        ("http://[0:0:0:0:0:0:0:1]:15000", "http://[::1]:15000"),
+        ("HTTP://LOCALHOST.:15000/", "http://localhost:15000/"),
+        ("https://127.0.0.1:015000/base", "https://127.0.0.1:15000/base"),
+    ):
+        built.clear()
+        with pytest.raises(_StopAfterBuild):
+            registry.register_frozen_champion_prompts(prompts, tracking_uri=given)
+        assert built == [{"tracking_uri": used, "registry_uri": used}], given
+    # A separate registry URI is rebuilt in the same way.
+    built.clear()
+    with pytest.raises(_StopAfterBuild):
+        registry.register_frozen_champion_prompts(
+            prompts, tracking_uri=LOOPBACK_MLFLOW, registry_uri="HTTPS://[0:0:0:0:0:0:0:1]:15001"
+        )
+    assert built == [{"tracking_uri": LOOPBACK_MLFLOW, "registry_uri": "https://[::1]:15001"}]
+    # And so is what the CLI passes on, from the flag and from the environment.
+    for cli_args in (["--mlflow-uri", "HTTP://LOCALHOST.:15000/"], []):
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://[0:0:0:0:0:0:0:1]:15000")
+        built.clear()
+        with pytest.raises(_StopAfterBuild):
+            registry.main(["--prompts-json", str(manifest_path), *cli_args])
+        used = "http://localhost:15000" if cli_args else "http://[::1]:15000"
+        assert built == [{"tracking_uri": used, "registry_uri": used}], cli_args
 
 
 # --- 1.4 Grafana GenAI dashboard -------------------------------------------------------------
@@ -2902,6 +2996,305 @@ def test_tmp_prune_looks_at_proc_again_just_before_removing(
     assert blocked["pruned"] == [] and blocked["eligible"] == []
     assert blocked["skipped"] == {"open_reference": 1, "unsafe_to_evaluate": 1}
     assert spare.is_dir()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads a /proc-shaped tree")
+def test_tmp_prune_does_not_fail_when_an_entry_is_already_gone(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Second pre-review, finding B: losing a race with pytest's own cleanup is not a failure."""
+    now = time.time()
+    tree = _TmpTree(tmp_path, now=now)
+    rel = f"pytest-of-{tree.user}"
+    real_scan = prune_mod.scan_proc_references
+    real_rmtree: Any = shutil.rmtree
+    scans: list[int] = []
+    gone_before: list[Path] = []
+    gone_during: list[Path] = []
+
+    def _scan_then_lose_entries(*args: Any, **kwargs: Any) -> Any:
+        scans.append(len(scans) + 1)
+        if len(scans) == 2:
+            # After the entries were judged and before the first removal.
+            for path in gone_before:
+                if path.is_dir():
+                    real_rmtree(path)
+                else:
+                    path.unlink()
+        return real_scan(*args, **kwargs)
+
+    def _rmtree_losing_the_race(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) in gone_during:
+            real_rmtree(path)  # the other remover finishes first
+        real_rmtree(path, *args, **kwargs)
+
+    def _fresh_entries() -> tuple[Path, Path, Path, Path]:
+        scans.clear()
+        temp_file = tree.root / "tmpab12cd_9"
+        temp_file.write_text("x", encoding="utf-8")
+        os.utime(temp_file, (now - _OLD_SECONDS, now - _OLD_SECONDS))
+        return tree.entry("pytest-1"), tree.entry("pytest-2"), tree.entry("pytest-3"), temp_file
+
+    monkeypatch.setattr(prune_mod, "scan_proc_references", _scan_then_lose_entries)
+    monkeypatch.setattr(prune_mod.shutil, "rmtree", _rmtree_losing_the_race)
+    kept, lost_dir, lost_mid_removal, lost_file = _fresh_entries()
+    gone_before[:] = [lost_dir, lost_file]
+    gone_during[:] = [lost_mid_removal]
+
+    report = tree.prune(apply=True)
+    assert scans == [1, 2]
+    assert report["status"] == "ok" and report["errors"] == []
+    assert report["pruned"] == [f"{rel}/pytest-1"]
+    assert report["vanished_before_removal"] == [
+        f"{rel}/pytest-2",
+        f"{rel}/pytest-3",
+        lost_file.name,
+    ]
+    # Every entry that was judged removable is accounted for: removed here, or already gone.
+    assert sorted(report["eligible"]) == sorted(
+        [*report["pruned"], *report["vanished_before_removal"]]
+    )
+    for path in (kept, lost_dir, lost_mid_removal, lost_file):
+        assert not path.exists(), path
+
+    # The unit's exit status is 0 for the same race.
+    kept, lost_dir, lost_mid_removal, lost_file = _fresh_entries()
+    gone_before[:] = [lost_dir, lost_file]
+    gone_during[:] = [lost_mid_removal]
+    capsys.readouterr()
+    code = prune_mod.main(["--root", str(tree.root), "--proc-root", str(tree.proc), "--apply"])
+    printed = json.loads(capsys.readouterr().out)
+    assert code == prune_mod.EXIT_OK
+    assert printed["status"] == "ok" and len(printed["vanished_before_removal"]) == 3
+    # A report-only run removes nothing, so nothing can vanish under it.
+    assert tree.prune(apply=False)["vanished_before_removal"] == []
+
+    # "No such file" while the entry is still there is a different thing: part of it went
+    # missing and the rest was left behind. That is still a failed removal.
+    gone_before.clear()
+    gone_during.clear()
+    half_gone = tree.entry("pytest-4")
+
+    def _rmtree_leaving_the_entry(path: Any, *args: Any, **kwargs: Any) -> None:
+        (Path(path) / "sub" / "artifact.txt").unlink(missing_ok=True)
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+
+    monkeypatch.setattr(prune_mod.shutil, "rmtree", _rmtree_leaving_the_entry)
+    failed = tree.prune(apply=True)
+    assert failed["status"] == "error_removal_failed"
+    assert failed["errors"] == [f"{rel}/pytest-4: No such file or directory"]
+    assert failed["vanished_before_removal"] == [] and failed["pruned"] == []
+    assert half_gone.is_dir()
+
+    # And only "no such file" is a lost race. Any other error is reported, even if nothing of
+    # the entry is left afterwards.
+    def _rmtree_then_another_error(path: Any, *args: Any, **kwargs: Any) -> None:
+        real_rmtree(path)
+        raise OSError(errno.EIO, "Input/output error", str(path))
+
+    other_error = tree.entry("pytest-5")
+    monkeypatch.setattr(prune_mod.shutil, "rmtree", _rmtree_then_another_error)
+    failed = tree.prune(apply=True)
+    assert failed["status"] == "error_removal_failed"
+    assert f"{rel}/pytest-5: Input/output error" in failed["errors"]
+    assert failed["vanished_before_removal"] == [] and not other_error.exists()
+    monkeypatch.setattr(prune_mod.shutil, "rmtree", _rmtree_leaving_the_entry)
+    _age_tree(half_gone, now=now)
+    capsys.readouterr()
+    assert (
+        prune_mod.main(["--root", str(tree.root), "--proc-root", str(tree.proc), "--apply"])
+        == prune_mod.EXIT_REMOVAL_FAILED
+    )
+
+
+def _proc_stat_line(pid: int, comm: str, state: str, *, threads: int) -> str:
+    """One `/proc/<pid>/stat` line: pid, (comm), state, then the numeric fields."""
+    # Fields 4 to 19, then field 20 (the thread count), then the rest.
+    numbers = [*["1"] * 16, str(threads), *["0"] * 32]
+    return f"{pid} ({comm}) {state} {' '.join(numbers)}\n"
+
+
+def _hide_descriptors(pid_dir: Path) -> None:
+    """Make the descriptor list unreadable, as the kernel does once a process has exited."""
+    (pid_dir / "cwd").unlink(missing_ok=True)
+    (pid_dir / "root").unlink()
+    (pid_dir / "fd").rmdir()
+    (pid_dir / "fd").write_text("not a directory", encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads a /proc-shaped tree")
+def test_tmp_prune_is_not_blocked_by_a_defunct_process(tmp_path: Path) -> None:
+    """Second pre-review, finding C: a defunct process holds nothing; a live thread still may."""
+    now = time.time()
+    tree = _TmpTree(tmp_path, now=now)
+    stale = tree.entry("pytest-1")
+    rel = f"pytest-of-{tree.user}/pytest-1"
+
+    def _exited(pid: int, comm: str, stat_text: str | None) -> Path:
+        pid_dir = tree.process(pid, comm=comm, cwd=None)
+        _hide_descriptors(pid_dir)
+        if stat_text is not None:
+            (pid_dir / "stat").write_text(stat_text, encoding="utf-8")
+        return pid_dir
+
+    # Defunct: state Z and no thread left. The name may itself hold spaces and parentheses.
+    _exited(501, "sh", _proc_stat_line(501, "sh", "Z", threads=1))
+    _exited(502, "odd) S 9 (name", _proc_stat_line(502, "odd) S 9 (name", "Z", threads=1))
+    report = tree.prune(apply=False)
+    assert report["status"] == "ok" and report["uninspectable_processes"] == []
+    assert report["eligible"] == [rel]
+    # Another user's defunct process is not counted as uninspected either: nothing was missed.
+    foreign = tree.prune(apply=False, uid=os.getuid() + 1)
+    assert foreign["other_user_uninspected"]["count"] == 0
+
+    # Everything else that cannot be inspected still blocks.
+    still_blocking: tuple[tuple[str, str | None], ...] = (
+        # The main thread has exited, and a second thread is still running: it can hold files.
+        ("main-thread-exited", _proc_stat_line(601, "main-thread-exited", "Z", threads=2)),
+        ("asleep", _proc_stat_line(601, "asleep", "S", threads=1)),
+        # A name that looks like a defunct line does not make the process defunct.
+        ("x) Z 1 1", _proc_stat_line(601, "x) Z 1 1", "R", threads=1)),
+        ("no-stat-file", None),
+        ("empty-stat", ""),
+        ("no-parentheses", "Z " + " ".join(["1"] * 40) + "\n"),
+        ("cut-short", "601 (cut-short) Z 1 1 1\n"),
+        (
+            "thread-count-not-a-number",
+            _proc_stat_line(601, "t", "Z", threads=1).replace(" 1 0", " x 0", 1),
+        ),
+    )
+    for comm, stat_text in still_blocking:
+        pid_dir = _exited(601, comm, stat_text)
+        blocked = tree.prune(apply=True)
+        assert blocked["status"] == "blocked_uninspectable_process", comm
+        assert blocked["uninspectable_processes"] == [{"pid": 601, "comm": comm}], comm
+        assert blocked["pruned"] == [] and stale.is_dir(), comm
+        shutil.rmtree(pid_dir)
+    # A stat file that cannot be read at all blocks as well.
+    unreadable = _exited(601, "stat-unreadable", None)
+    (unreadable / "stat").mkdir()
+    assert tree.prune(apply=True)["status"] == "blocked_uninspectable_process"
+    shutil.rmtree(unreadable)
+
+    # With only the defunct processes left, the entry is pruned.
+    assert tree.prune(apply=True)["pruned"] == [rel]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads the real /proc")
+def test_tmp_prune_scan_is_not_blocked_by_a_real_defunct_child(tmp_path: Path) -> None:
+    """Second pre-review, finding C, on the real kernel: an exited child nobody has waited for."""
+    child = subprocess.Popen([sys.executable, "-I", "-c", "pass"])
+    try:
+        stat_path = Path("/proc") / str(child.pid) / "stat"
+        deadline = time.monotonic() + 60.0
+        while stat_path.read_text(encoding="utf-8").rpartition(")")[2].split()[0] != "Z":
+            assert time.monotonic() < deadline, "the child did not exit in time"
+            time.sleep(0.02)
+        scan = prune_mod.scan_proc_references(Path("/proc"), root=tmp_path, uid=os.getuid())
+        # Other processes on this machine are not this test's business; the child is.
+        assert child.pid not in [entry["pid"] for entry in scan.uninspectable]
+    finally:
+        child.wait()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads a /proc-shaped tree")
+def test_tmp_prune_does_not_count_a_process_reaped_during_the_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Second pre-review, finding D: "no such process" during a read means the process has gone."""
+    now = time.time()
+    tree = _TmpTree(tmp_path, now=now)
+    stale = tree.entry("pytest-1")
+    seen = tree.entry("pytest-2")
+    rel = f"pytest-of-{tree.user}"
+    gone_errors = (
+        ProcessLookupError(errno.ESRCH, "No such process"),
+        FileNotFoundError(errno.ENOENT, "No such file or directory"),
+    )
+    other_errors = tuple(OSError(code, os.strerror(code)) for code in (errno.EACCES, errno.EIO))
+
+    # 1. The memory map. The process is readable in every other way.
+    mapped = tree.process(701, comm="mapped")
+    maps_path = mapped / "maps"
+
+    class _MapsThatFail:
+        def __init__(self, lines: Sequence[str], error: OSError) -> None:
+            self._lines, self._error = list(lines), error
+
+        def __enter__(self) -> _MapsThatFail:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def __iter__(self) -> Generator[str]:
+            yield from self._lines
+            raise self._error
+
+    def _open_failing(error: OSError, *, after: Sequence[str] | None) -> Any:
+        def _open(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if Path(path) == maps_path:
+                if after is None:
+                    raise error  # refused when the file is opened
+                return _MapsThatFail(after, error)  # refused part of the way through
+            return open(path, *args, **kwargs)
+
+        return _open
+
+    line_inside = f"7f0000000000-7f0000001000 r--p 00000000 00:14 99 {seen}/sub/artifact.txt\n"
+    for error in gone_errors:
+        for after in (None, [], [line_inside]):
+            monkeypatch.setattr(prune_mod, "open", _open_failing(error, after=after), raising=False)
+            report = tree.prune(apply=False)
+            assert report["status"] == "ok" and report["uninspectable_processes"] == [], error
+            # What was read before the process went is still honoured.
+            expected = [f"{rel}/pytest-1"] if after else [f"{rel}/pytest-1", f"{rel}/pytest-2"]
+            assert sorted(report["eligible"]) == expected, (error, after)
+    for error in other_errors:
+        for after in (None, []):
+            monkeypatch.setattr(prune_mod, "open", _open_failing(error, after=after), raising=False)
+            blocked = tree.prune(apply=True)
+            assert blocked["status"] == "blocked_uninspectable_process", error
+            assert blocked["uninspectable_processes"] == [{"pid": 701, "comm": "mapped"}]
+            assert blocked["pruned"] == [] and stale.is_dir()
+    monkeypatch.delattr(prune_mod, "open")
+    shutil.rmtree(mapped)
+
+    # 2. The name of a process that could not be inspected, read last. If the process has gone
+    # by then, whatever could not be read about it no longer matters.
+    hidden = tree.process(702, comm="hidden", cwd=None)
+    (hidden / "cwd").write_text("not a link", encoding="utf-8")
+    comm_path = hidden / "comm"
+    assert tree.prune(apply=False)["uninspectable_processes"] == [{"pid": 702, "comm": "hidden"}]
+    real_read_text = Path.read_text
+
+    def _read_text_failing(error: OSError) -> Any:
+        def _read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+            if self == comm_path:
+                raise error
+            return real_read_text(self, *args, **kwargs)
+
+        return _read_text
+
+    for error in gone_errors:
+        monkeypatch.setattr(Path, "read_text", _read_text_failing(error))
+        report = tree.prune(apply=False)
+        assert report["status"] == "ok" and report["uninspectable_processes"] == [], error
+        # As another user's process it is not counted as uninspected either.
+        assert tree.prune(apply=False, uid=os.getuid() + 1)["other_user_uninspected"]["count"] == 0
+    for error in other_errors:
+        monkeypatch.setattr(Path, "read_text", _read_text_failing(error))
+        blocked = tree.prune(apply=True)
+        assert blocked["status"] == "blocked_uninspectable_process", error
+        assert blocked["uninspectable_processes"] == [{"pid": 702, "comm": "<unknown>"}]
+        assert blocked["pruned"] == [] and stale.is_dir()
+    monkeypatch.setattr(Path, "read_text", real_read_text)
+
+    # The same without any patching: the name file is simply no longer there.
+    comm_path.unlink()
+    assert tree.prune(apply=False)["status"] == "ok"
+    shutil.rmtree(hidden)
+    assert sorted(tree.prune(apply=True)["pruned"]) == [f"{rel}/pytest-1", f"{rel}/pytest-2"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL2/Linux filesystem contract")
