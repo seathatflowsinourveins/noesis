@@ -864,6 +864,11 @@ EXIT_WAITING_UNREAD_MAX_SECS = 30.0
 # lane's budget plus those reads stays inside the broker's own limit. The cap assumes the
 # budget is set at least this far under that limit, as the host sets it (180 against 200).
 EXIT_UNSLOTTED_READS_MAX_PER_MINUTE = 16
+# A form measured beside the build and not in force (False is the build as it stands): a read
+# of an acting run that would go out without a slot is sent only while an exit slot is free
+# for the order call that may follow it. With none free the run ends as a counted skip
+# (``exit_read_unslotted_no_order_slot_total``) and spends nothing of the cap above.
+EXIT_UNSLOTTED_READ_NEEDS_ORDER_SLOT = False
 # The time within which a cancel the broker accepted for an order is not sent again for that
 # same order id, when the order still reads as working after it. Before Item 835 the ladder
 # sent it again on every run; with every call counted, three such guards then take a lane's
@@ -3489,6 +3494,17 @@ class Guard:
             return False
         if not (self._ladder_chain_hop or acting):
             raise _ExitLadderDeferred(what)
+        if (
+            EXIT_UNSLOTTED_READ_NEEDS_ORDER_SLOT
+            and acting
+            and not _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=True, slots=1)
+        ):
+            lane.counters["exit_read_unslotted_no_order_slot_total"] = (
+                lane.counters.get("exit_read_unslotted_no_order_slot_total", 0) + 1
+            )
+            raise _ExitLadderDeferred(
+                f"{what} (NO_ORDER_SLOT: no exit slot is free for an order call after it)"
+            )
         if not _unslotted_exit_read_allowed(lane, now_s):
             lane.counters["exit_read_unslotted_cap_refused_total"] = (
                 lane.counters.get("exit_read_unslotted_cap_refused_total", 0) + 1

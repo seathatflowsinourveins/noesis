@@ -5611,3 +5611,169 @@ def test_a_ratchet_replace_that_gets_no_slot_is_counted_and_its_wait_is_logged(
     )
     rebuilt = execution._merge_guard_runtime_state(fresh, guard)
     assert (rebuilt.stop_ratchet_deferred_since_mono, rebuilt.stop_ratchet_deferrals) == (5.0, 3)
+
+
+# ============================================================================================
+# Part 13: the worst minute of reads sent without a slot
+#
+# Three guards on one lane are breached in the same second while the lane has no read slot.
+# The figures are test figures: the fake broker, budgets of 180, the stop cancels applied at
+# once. They are asserted as measured, so that a change of the rules shows here.
+# ============================================================================================
+
+
+def _breached_in_one_second(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    free_at_start: Literal["the reserve", "the order-call slots"],
+    *,
+    adoption_elsewhere: bool,
+    budget: int = 180,
+    cap: int = 16,
+    needs_order_slot: bool = False,
+) -> SimpleNamespace:
+    """Sixty seconds from the second three stops on one lane are breached.
+
+    For the whole minute the lane has only ``free_at_start`` left of its budget: the reserve
+    (the read room is used up: 162 of 180 in use), or the four slots kept for order calls (176
+    of 180). The coverage pass runs every two seconds. With ``adoption_elsewhere`` a position
+    appears without a guard on another lane in the same second, and the pass's rebuild reads
+    this lane's position list and the pair of its stop check on this lane's reserve.
+
+    ``budget``, ``cap`` and ``needs_order_slot`` are for the forms measured beside the build
+    (their defaults are the build): another budget, another cap on the reads without a slot,
+    and the check of an exit slot before a read goes out without one.
+    """
+    symbols = ("AAA", "BBB", "CCC")
+    farm, sim, guards = _adopted(root, symbols)
+    other_lane = _LANES[1]
+    for each in farm.lanes.values():
+        each.rate_budget = risk.ProtectiveExitRateBudget(budget)
+    monkeypatch.setattr(execution, "EXIT_UNSLOTTED_READS_MAX_PER_MINUTE", cap)
+    monkeypatch.setattr(execution, "EXIT_UNSLOTTED_READ_NEEDS_ORDER_SLOT", needs_order_slot)
+    lane = farm.lanes[_ACCOUNT]
+    read_room = lane.rate_budget.max_rpm - lane.rate_budget.exit_reserve_rpm
+    used_at_start = read_room if free_at_start == "the reserve" else lane.rate_budget.max_rpm - 4
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
+    while _used(lane, clock.time()) < used_at_start:
+        on_reserve = _used(lane, clock.time()) >= read_room
+        assert lane.rate_budget.try_consume(clock.time(), is_exit=on_reserve)
+    by_guard = {
+        symbol: {"reads": 0, "without a slot": 0, "order calls": 0, "exit order in second": -1}
+        for symbol in symbols
+    }
+    first_runs: dict[str, tuple[int, int]] = {}
+    pending: set[str] = set()
+    busiest_minute = 0
+    reserve_before = lane.counters.get("rebuild_reserve_reads_total", 0)
+    for second in range(60):
+        clock.offset += 1.0
+        now_s = clock.time()
+        if second == 0 and adoption_elsewhere:
+            farm.lanes[other_lane].trading_client.open_position("FFF", 5, "100.00")
+            pending.add(f"{other_lane}:FFF")
+        if second % 2 == 0:
+            for acct, each in farm.lanes.items():
+                execution._read_lane_broker_snapshot_pair(acct, each, now_s)
+            if pending and execution._take_pass_rebuild_slots(
+                farm, set(pending), lambda _lane, _counter, _why: None
+            ):
+                pending.clear()
+                # The rebuild's position list has its slot; the stop check's pair is read.
+                execution._read_broker_snapshots(farm, now_s, reserve_when_short=True)
+        for symbol in symbols:
+            guard = guards[symbol]
+            reads, order_calls = sim.read_call_count, sim.mutating_call_count
+            without_slot = lane.counters.get("exit_read_unslotted_total", 0)
+            if second == 0:
+                _trigger(guard, sim)
+            else:
+                guard.last_exit_check = 0.0
+                execution.advance_guard_exit(guard, _SESSION)
+            row = by_guard[symbol]
+            row["reads"] += sim.read_call_count - reads
+            row["order calls"] += sim.mutating_call_count - order_calls
+            row["without a slot"] += lane.counters.get("exit_read_unslotted_total", 0) - (
+                without_slot
+            )
+            first_runs.setdefault(
+                symbol, (sim.read_call_count - reads, sim.mutating_call_count - order_calls)
+            )
+            if row["exit order in second"] < 0 and _exit_orders(sim, symbol):
+                row["exit order in second"] = second
+        # The account's calls in the last sixty seconds: every call took a slot of the
+        # budget or is one of the reads sent without one.
+        without_slot_stamps = lane.__dict__.get("_exit_unslotted_stamps", ())
+        busiest_minute = max(
+            busiest_minute,
+            _used(lane, clock.time())
+            + sum(1 for stamp in without_slot_stamps if stamp > clock.time() - 60.0),
+        )
+    return SimpleNamespace(
+        by_guard={symbol: tuple(row.values()) for symbol, row in by_guard.items()},
+        first_runs=first_runs,
+        without_a_slot=lane.counters.get("exit_read_unslotted_total", 0),
+        refused_at_the_cap=lane.counters.get("exit_read_unslotted_cap_refused_total", 0),
+        no_order_slot=lane.counters.get("exit_read_unslotted_no_order_slot_total", 0),
+        used_at_start=used_at_start,
+        account_calls=busiest_minute,
+        reserve_reads_of_the_rebuild=(
+            lane.counters.get("rebuild_reserve_reads_total", 0) - reserve_before
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("free_at_start", "adoption_elsewhere", "by_guard", "refused_at_the_cap"),
+    [
+        # The read room used up and the reserve free: every exit order is out in second 1.
+        # (reads, of them without a slot, order calls, the second of the exit order)
+        (
+            "the reserve",
+            False,
+            {"AAA": (11, 2, 2, 1), "BBB": (11, 7, 2, 1), "CCC": (11, 7, 2, 1)},
+            0,
+        ),
+        # The same with the pass's rebuild taking three reads of this lane's reserve.
+        (
+            "the reserve",
+            True,
+            {"AAA": (11, 5, 2, 1), "BBB": (10, 6, 2, 1), "CCC": (9, 5, 2, 1)},
+            114,
+        ),
+        # At the four slots kept for order calls: three stop cancels and one exit order, as
+        # on main, which took one exit slot a run; the other two exit orders wait for a slot.
+        (
+            "the order-call slots",
+            False,
+            {"AAA": (9, 7, 2, 1), "BBB": (9, 7, 2, 59), "CCC": (7, 2, 2, 59)},
+            172,
+        ),
+    ],
+)
+def test_measured_three_guards_breached_in_one_second_on_a_lane_without_read_slots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    free_at_start: Literal["the reserve", "the order-call slots"],
+    adoption_elsewhere: bool,
+    by_guard: dict[str, tuple[int, int, int, int]],
+    refused_at_the_cap: int,
+) -> None:
+    """The nearest real shape for the worst minute of reads sent without a slot.
+
+    In every variant each guard's first run makes its two reads and sends its stop cancel in
+    the second of the breach; the reads sent without a slot reach the cap of sixteen and stop
+    there; and the account's calls stay inside 196 in the minute (180 slots and the cap).
+    After the cap is reached no run of an owed guard reads for the rest of the minute.
+    """
+    with monkeypatch.context() as scoped:
+        run = _breached_in_one_second(
+            tmp_path, scoped, free_at_start, adoption_elsewhere=adoption_elsewhere
+        )
+    assert run.first_runs == dict.fromkeys(by_guard, (2, 1))
+    assert run.by_guard == by_guard
+    assert run.without_a_slot == execution.EXIT_UNSLOTTED_READS_MAX_PER_MINUTE == 16
+    assert run.refused_at_the_cap == refused_at_the_cap
+    assert run.account_calls <= 180 + 16
+    assert run.reserve_reads_of_the_rebuild == (3 if adoption_elsewhere else 0)
