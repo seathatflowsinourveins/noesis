@@ -8921,9 +8921,10 @@ class Guard:
                 )
             ):
                 # After the release the orders are read again first and the position last,
-                # as above. The position read keeps the exit-class slot it has always taken.
-                # Item 835: without one it is not sent and the run ends there, as a counted
-                # skip.
+                # as above. Both are reads of an acting run of the first class (the release
+                # was an order call of this run): a read slot, else the reserve in its floored
+                # form, else without a slot under the cap. The position read does not take one
+                # of the slots kept for order calls, which the submit below needs.
                 open_orders, book_complete = _read_open_order_book(broker)
                 if open_orders is None or not book_complete:
                     self._note_protection_fault(
@@ -8933,10 +8934,8 @@ class Guard:
                     # (The release above was an order call of this run, so the act is owed
                     # already and the next run is an acting run.)
                     return
-                if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
-                    raise _ExitLadderDeferred("the position read after a release")
                 try:
-                    position = self.lane.trading_client.get_open_position(self.symbol)
+                    position = broker.get_open_position(self.symbol)
                 except APIError as exc:
                     if exc.status_code != 404:
                         raise
@@ -9026,15 +9025,13 @@ class Guard:
             qty = min(uncovered_need, available.to_integral_value(rounding=ROUND_FLOOR))
         else:
             if whole >= 1 and available < whole and self._release_reserved_shares(broker):
-                # R10 P1-1: Re-read position within the reserved exit budget right after releasing
-                # resting same-side orders so a broker that frees shares synchronously submits the
-                # protective exit in this same breach callback instead of deferring to a later tick.
-                # This read keeps the exit-class slot it has always taken. Item 835: without
-                # one it is not sent and the run ends there, as a counted skip.
-                if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
-                    raise _ExitLadderDeferred("the position read after a release")
+                # R10 P1-1: Re-read position right after releasing resting same-side orders so a
+                # broker that frees shares synchronously submits the protective exit in this same
+                # breach callback instead of deferring to a later tick. Item 835: a read of an
+                # acting run of the first class, like the run's other reads, and not on one of
+                # the slots kept for order calls, which the submit below needs.
                 try:
-                    position = self.lane.trading_client.get_open_position(self.symbol)
+                    position = broker.get_open_position(self.symbol)
                 except APIError as exc:
                     if exc.status_code != 404:
                         raise

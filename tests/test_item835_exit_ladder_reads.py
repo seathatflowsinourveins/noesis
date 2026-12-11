@@ -6148,6 +6148,7 @@ def _breached_in_one_second(
     needs_order_slot: bool = False,
     how_many: int = 3,
     ageing: bool = False,
+    releases: int = 0,
 ) -> SimpleNamespace:
     """Sixty seconds from the second three stops on one lane are breached.
 
@@ -6164,9 +6165,33 @@ def _breached_in_one_second(
     ``how_many`` is the number of guards breached in that second. With ``ageing`` the lane's
     earlier calls are spread over the minute before and leave the window one by one, so that
     slots come free before the minute ends; without it they were all made at its start.
+
+    For the last ``releases`` guards a limit sell of the owner's holds two of the ten shares
+    (the stop covers the other eight): the run that sends the exit order first cancels that
+    order and reads the position again.
     """
     symbols = ("AAA", "BBB", "CCC", "DDD", "EEE")[:how_many]
-    farm, sim, guards = _adopted(root, symbols)
+    if releases:
+        farm, sim = _paper_farm(root)
+        for symbol in symbols:
+            sim.open_position(symbol, 10, "100.00")
+        for symbol in symbols[how_many - releases :]:
+            sim.submit_order(
+                LimitOrderRequest(
+                    symbol=symbol,
+                    qty=2,
+                    side=OrderSide.SELL,
+                    limit_price=150.0,
+                    time_in_force=TimeInForce.DAY,
+                    extended_hours=True,
+                )
+            )
+        guards = {}
+        execution.adopt_unmanaged_broker_positions(farm, guards, session=_SESSION)
+        tiers._cover(farm, guards, _SESSION)
+        assert set(guards) == set(symbols)
+    else:
+        farm, sim, guards = _adopted(root, symbols)
     other_lane = _LANES[1]
     for each in farm.lanes.values():
         each.rate_budget = risk.ProtectiveExitRateBudget(budget)
@@ -6251,7 +6276,12 @@ def _breached_in_one_second(
                 refused_with_no_stop_and_no_exit_order[symbol] += 1
             elif bare and ended_for:
                 # Not at the cap: the only other way such a run ends is its order call.
-                assert ended_for == ["the submit of its exit order"], (second, symbol, ended_for)
+                # (With an order that holds its shares the run can end one order call
+                # earlier, at the cancel of that order.)
+                assert ended_for in (
+                    ["the submit of its exit order"],
+                    ["the cancel of an order that holds the shares"] * bool(releases),
+                ), (second, symbol, ended_for)
                 no_order_slot_with_no_stop_and_no_exit_order[symbol] += 1
             if stop_cancelled_in_second[symbol] < 0 and not tiers._resting_stops(sim, symbol):
                 stop_cancelled_in_second[symbol] = second
@@ -7175,3 +7205,58 @@ def test_a_journalled_reverse_is_queued_after_a_restart_between_the_close_and_th
     execution._restore_reverse_queue(farm, restored, now_utc=now + timedelta(seconds=5))
     assert restored["NVDA"].source_client_id == guard.client_id
     assert restored["NVDA"].reverse_side == intent.reverse_side == "SHORT"
+
+
+# ============================================================================================
+# Part 18: the position read after a release takes none of the slots kept for order calls
+# ============================================================================================
+
+
+@pytest.mark.parametrize(
+    ("releases", "ageing", "neither", "without_a_slot"),
+    [
+        (1, False, [1, 1, 1], 18),
+        (2, False, [1, 1, 59], 20),
+        (3, False, [1, 1, 59], 20),
+        (1, True, [1, 1, 1], 16),
+        (2, True, [1, 1, 1], 18),
+        (3, True, [1, 1, 4], 20),
+    ],
+)
+def test_measured_three_guards_breached_in_one_second_with_an_order_that_holds_their_shares(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    releases: int,
+    ageing: bool,
+    neither: list[int],
+    without_a_slot: int,
+) -> None:
+    """Three guards breached in one second with the reserve free; some must release first.
+
+    Test figures. A limit sell of the owner's holds two shares of the last one, two or three
+    guards, so their run cancels it and reads the position again before it sends the exit
+    order. That read is a read of an acting run like the others: a read slot, the reserve in
+    its floored form, or no slot under the cap; never one of the four slots kept for order
+    calls. With one release the three exit orders are out in the second after the breach, as
+    on main. (When that read took an exit slot, the release cancel and the read took the
+    last two kept slots and the third guard's submit found none until the minute was over:
+    1, 1, 59.)
+
+    With two and three releases and nothing ageing out, the last guard still waits (1, 1, 59):
+    the release cancels are order calls and take kept slots. Main, on this fake broker, has
+    1, 1, 1 in every row here, with 210 to 212 calls in its busiest minute where nothing ages
+    out and 370 to 372 at real ages. At real ages the build equals main with one and two
+    releases; with three the last guard waits at the cap for three seconds more (4).
+    """
+    with monkeypatch.context() as scoped:
+        run = _breached_in_one_second(
+            tmp_path,
+            scoped,
+            "the reserve",
+            adoption_elsewhere=False,
+            ageing=ageing,
+            releases=releases,
+        )
+    assert run.with_neither == neither
+    assert run.without_a_slot == without_a_slot
+    assert run.account_calls <= 200 and run.sent_in_the_busiest_minute <= 200
