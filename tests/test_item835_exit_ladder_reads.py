@@ -7604,3 +7604,51 @@ def test_a_lane_still_owed_its_stop_check_is_tried_on_the_ticks_between_two_pass
     # The stop check between passes read no other lane.
     assert seen["other_calls"][0] == seen["other_calls"][3]
     assert _published_counters(run.status, _ACCOUNT)["coverage_pass_unread_total"] == 1
+
+
+def test_the_status_flag_of_a_stop_does_not_decide_which_lane_is_owed_a_stop_check(
+    tmp_path: Path,
+) -> None:
+    """A stop gone at the broker and its replacements refused: what the flag and the lane say.
+
+    The stop of an owned position is cancelled at the broker and the three attaches that
+    follow are refused (403): no stop share rests. The lanes owed a stop check are taken
+    from the status of the guard's copy of its stop, which a stop check reads by its id
+    before it sends another stop: from the first check on the lane is owed. (Before any read
+    the copy still reads as working and the lane is not owed: nothing in the process knows
+    yet.)
+
+    ``broker_stop_resting`` in the guard's status row follows the same copy. Before, it was
+    true for any copy with a broker order id, whatever its status: through all three refused
+    attaches it read resting while the lane was owed its check. It now reads false from the
+    first check on.
+    """
+    farm, sim, guard = _owned_on_a_farm(tmp_path)
+    lane = farm.lanes[_ACCOUNT]
+    guards = {"NVDA": guard}
+
+    def reads() -> tuple[bool, int, list[str], str]:
+        row = guard.to_position_snapshot("RTH")
+        assert row["broker_stop_order_id"] == str(guard.child.id)  # the id is not touched
+        return (
+            row["broker_stop_resting"],
+            int(tiers._stop_cover_qty(sim, "NVDA")),
+            sorted(execution._lanes_owed_a_stop_check(guards)),
+            execution._order_status_text(guard.child),
+        )
+
+    assert reads() == (True, 600, [], "new")
+    sim.external_cancel(guard.child.id)
+    assert reads() == (True, 0, [], "new")  # not read yet
+    sim.fail_next("submit_order", 403, times=3)
+    acts = []
+    for _ in range(3):
+        guard.next_stop_attach_mono = 0.0  # the pause between two attaches is over
+        now = datetime.now(UTC)
+        pair, fault = execution._read_lane_broker_snapshot_pair(_ACCOUNT, lane, now.timestamp())
+        assert fault is None and pair is not None
+        acts += execution.ensure_native_protective_stops(
+            farm, guards, session="RTH", now_utc=now, snapshots={_ACCOUNT: pair}
+        )
+        assert reads() == (False, 0, [_ACCOUNT], "canceled")
+    assert acts == [f"{_ACCOUNT}:NVDA:FAULT_HTTP_403"] * 3

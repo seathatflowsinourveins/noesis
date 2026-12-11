@@ -4452,7 +4452,14 @@ class Guard:
         broker_stop_order_id = (
             raw_child_id if (raw_child_id and not raw_child_id.startswith("adopted-")) else None
         )
-        broker_stop_resting = broker_stop_order_id is not None
+        # Item 835: the flag follows the status of the guard's copy of its stop. It was true
+        # for any copy with a broker order id, so a stop the broker had cancelled, rejected
+        # or let expire read as resting for as long as the guard kept the copy (a short stood
+        # 33 seconds with three attaches refused and the flag at resting). Nothing reads the
+        # flag to decide anything; the order id beside it is unchanged.
+        broker_stop_resting = (
+            broker_stop_order_id is not None and _order_status_text(self.child) not in TERMINAL
+        )
         if session == "CLOSED" and not broker_stop_resting:
             exec_mech = "SESSION_CLOSED_SUPERVISED_PENDING_RTH_STOP"
             broker_exit = "PENDING_NEXT_SESSION_STOP_OR_COLLARED_EXIT"
