@@ -325,8 +325,12 @@ def _run_cdp_telemetry_capture(
             time.sleep(0.05)
 
         ws_url = ""
-        target_deadline = time.monotonic() + 5.0
+        target_timeout = min(15.0, float(timeout_s))
+        target_deadline = time.monotonic() + target_timeout
         while time.monotonic() < target_deadline and not ws_url:
+            # A Chrome that died after publishing its port never exposes a page target.
+            if (returncode := proc.poll()) is not None:
+                return returncode, "", (), (), (), _chrome_stderr_excerpt(stderr_path)
             conn = http.client.HTTPConnection("127.0.0.1", cdp_port, timeout=2.0)
             try:
                 conn.request("GET", "/json/list")
@@ -337,9 +341,13 @@ def _run_cdp_telemetry_capture(
                         ws_url = str(entry["webSocketDebuggerUrl"])
                         break
             except (OSError, http.client.HTTPException, json.JSONDecodeError):
-                time.sleep(0.05)
+                # Not answering yet: fall through to the shared pause below and poll again.
+                pass
             finally:
                 conn.close()
+            # HTTP 200 with no page target yet must pause too, never busy-spin.
+            if not ws_url:
+                time.sleep(0.05)
 
         if not ws_url:
             raise TimeoutError("Chrome CDP /json/list did not expose a page target")

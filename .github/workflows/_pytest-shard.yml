@@ -57,6 +57,41 @@ jobs:
           install_args: --locked just
           cache: false
 
+      - name: Verify Linux pwsh availability
+        shell: bash
+        timeout-minutes: 2
+        env:
+          POWERSHELL_TELEMETRY_OPTOUT: "1"
+          POWERSHELL_UPDATECHECK: "Off"
+        run: |
+          set -euo pipefail
+          # tests/test_e2e_grand_checklist.py runs real PowerShell gate bodies. A runner image
+          # with a missing or broken pwsh must stop here, not surface as scattered test failures.
+          if ! command -v pwsh >/dev/null 2>&1; then
+            echo "::error::pwsh is not on PATH on this runner image"
+            exit 1
+          fi
+          echo "pwsh binary: $(command -v pwsh)"
+          probe_home="$(mktemp -d)"
+          trap 'rm -rf "$probe_home"' EXIT
+          export HOME="$probe_home"
+          export XDG_CONFIG_HOME="$probe_home/xdg_config"
+          export XDG_CACHE_HOME="$probe_home/xdg_cache"
+          export XDG_DATA_HOME="$probe_home/xdg_data"
+          mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
+          # shellcheck disable=SC2016  # $PSVersionTable is PowerShell syntax, not a bash expansion
+          if ! pwsh_version="$(
+            pwsh -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+          )"; then
+            echo "::error::pwsh is installed but failed to run a trivial command"
+            exit 1
+          fi
+          if [ -z "$pwsh_version" ]; then
+            echo "::error::pwsh ran but reported an empty PSVersion"
+            exit 1
+          fi
+          echo "pwsh version: $pwsh_version"
+
       - name: Unit tests (shard ${{ inputs.shard_index }}/${{ inputs.shard_total }})
         shell: bash
         env:
