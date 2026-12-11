@@ -2429,3 +2429,51 @@ def test_a_ledger_created_before_this_change_migrates_and_takes_a_null_arrival_r
     )
     assert paper_farm.persist_tca_record_duckdb(db, record) is False
     assert _tca_ids(db) == ["ex-null-1", "ex-old"]
+
+
+def test_an_order_level_legacy_row_resolves_an_integrity_parked_fill_without_a_second_row(
+    tmp_path: Path,
+) -> None:
+    """The adjudicator's legacy shortcut: the order's fills are already in the ledger as one row."""
+    orders, fills = _three_entry_fills()
+    lane = _lane(tmp_path, _Broker(orders, fills))
+    db = lane.duckdb_path
+    _seed_decisions(db, [("noesis-799-nvda", "NVDA", "LONG"), ("noesis-799-amd", "AMD", "LONG")])
+    _one_row_per_order_constraint(db)
+    assert runner.reconcile_fills(lane, _Quotes()) == 2
+    _sql(db, "DROP INDEX one_row_per_order")
+    _sql(
+        db,
+        "INSERT INTO paper_tca_fills (ts_utc, account, broker_order_id, symbol, side, filled_qty, "
+        "fill_price, execution_id) VALUES (?, ?, 'ord-a', 'NVDA', 'BUY', 2, 100, NULL)",
+        [T0.isoformat(), PA1],
+    )
+    out = runner.adjudicate_parked_fills(
+        lane,
+        _Quotes(),
+        manifest_dir=tmp_path,
+        audit_ref="AUDIT-799",
+        lock_attempts=1,
+        now_utc=T0 + _m(90),
+    )
+    assert out["owned_already_recorded"] == 1 and out["owned_recorded"] == 0
+    assert _parked(db)["ex-2"]["resolution_reason"] == "owned_already_recorded"
+    # No per-execution row was added next to the order-level one.
+    assert _tca_ids(db) == ["ex-1", "ex-3", "None"]  # NULL sorts last
+    assert _sql(
+        db,
+        "SELECT COUNT(*) FROM paper_tca_fills WHERE broker_order_id = 'ord-a' "
+        "AND execution_id IS NULL",
+    ) == [(1,)]
+
+
+def test_the_inventory_hand_off_keeps_every_position_read_and_drops_only_missing_read_times() -> (
+    None
+):
+    checks = {
+        PA1: {"positions": {"NVDA": 1}, "checked_at_utc": "2026-12-09T15:00:00+00:00"},
+        PA2: {"positions": None, "checked_at_utc": None},  # the read failed: no read time
+    }
+    positions, checked_at = runner._aggregator_inventory_inputs(checks)
+    assert positions == {PA1: {"NVDA": 1}, PA2: None}
+    assert checked_at == {PA1: "2026-12-09T15:00:00+00:00"}
