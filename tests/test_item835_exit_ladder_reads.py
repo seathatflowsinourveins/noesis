@@ -3795,3 +3795,266 @@ def test_measured_the_rebuild_after_a_ledger_change_in_two_forms(
     assert measured == figures
     # No acting run is skipped in any of them, and the reserve keeps the order calls' slots.
     assert sum(run.skips_owed.values()) == 0 and run.lowest_free >= 4
+    # The coverage pass's own rebuild is never deferred, and gets its slots on the pass that
+    # asks for them; the breach in the middle has its exit order out after one second.
+    assert run.rebuild_deferrals == [] and set(run.rebuild_waits.values()) <= {0}
+    if shape == "session open":
+        assert run.rebuild_waits == {"DDD": 0, "FFF": 0} and run.late_submit == 1
+    assert run.unslotted_by_lane == dict.fromkeys(_LANES, 0)
+
+
+# --------------------------------------------------------------------------------------------
+# A stop that still reads as working after its cancel
+#
+# The broker accepts the cancel of a triggered guard's stop and the stop goes on reading as
+# working (neither ended nor pending cancel). Before this change the ladder sent the cancel
+# again on every run. With every call counted, three such guards take the lane's exit slots,
+# the four kept for order calls included. EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS is the time
+# within which a cancel the broker accepted is not sent again for the same order; at its end
+# the guard's run is an acting run, once, and sends the cancel again if the stop still reads
+# as working. Ended is never inferred from the cancel: no exit order goes out before a read
+# shows the stop ended.
+# --------------------------------------------------------------------------------------------
+
+
+def _stuck_stops(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hold: float,
+    *,
+    further_at: int = 180,
+    seconds: int = 405,
+) -> SimpleNamespace:
+    """Three guards whose stop reads as working after its cancel, and a further guard.
+
+    Call it inside ``monkeypatch.context()``. Budgets of 180, the ladder driven once a second,
+    the coverage pair read every two seconds on every lane, the calls counted at the fake
+    broker.
+    """
+    stuck = ("AAA", "BBB", "CCC")
+    farm, sim, guards = _adopted(root, (*stuck, "DDD"))
+    lane = farm.lanes[_ACCOUNT]
+    for each in farm.lanes.values():
+        each.rate_budget = risk.ProtectiveExitRateBudget(180)
+    monkeypatch.setattr(execution, "EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS", hold)
+    for symbol in stuck:
+        (stop,) = tiers._resting_stops(sim, symbol)
+        sim.defer_cancels(stop.id, show_pending_cancel=False)
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
+    for each in farm.lanes.values():
+        each.rate_budget._timestamps.clear()
+    floor = execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
+    in_exit: list[execution.Guard] = []
+    calls_by_second: list[int] = []
+    deferred: list[bool] = []
+    lowest_free = lane.rate_budget.max_rpm
+    unread = dict.fromkeys(farm.lanes, 0)
+    served = {"acting": 0, "acting skipped": 0, "waiting": 0, "waiting skipped": 0}
+    further: dict[str, int | None] = {"first read": None, "first order call": None, "exit": None}
+
+    def note_further(made: list[Any], second: int) -> None:
+        if further["first read"] is None and any(call.kind == "read" for call in made):
+            further["first read"] = second - further_at
+        if further["first order call"] is None and any(call.kind == "mutating" for call in made):
+            further["first order call"] = second - further_at
+
+    def free_now() -> int:
+        return lane.rate_budget.max_rpm - _used(lane, clock.time())
+
+    for second in range(seconds):
+        clock.offset += 1.0
+        now_s = clock.time()
+        start = len(sim.call_log)
+        if second == 0:
+            for symbol in stuck:
+                _trigger(guards[symbol], sim)
+                in_exit.append(guards[symbol])
+        if second == further_at:
+            _trigger(guards["DDD"], sim)  # its first run
+            in_exit.append(guards["DDD"])
+            note_further(sim.call_log[start:], second)
+        lowest_free = min(lowest_free, free_now())
+        if second % 2 == 0:
+            for acct, each in farm.lanes.items():
+                pair, _fault = execution._read_lane_broker_snapshot_pair(acct, each, now_s)
+                unread[acct] += int(pair is None)
+        now_mono = clock.monotonic()
+        for guard in sorted(in_exit, key=lambda g: g.exit_reads_order(_SESSION, now_mono)):
+            if guard.lifecycle_closed or (
+                guard.last_exit_check and now_mono - guard.last_exit_check < 1.0
+            ):
+                continue
+            _rank, acting = guard._ladder_read_class(_SESSION, now_mono)
+            skips, before = guard.exit_skips, len(sim.call_log)
+            execution.advance_guard_exit(guard, _SESSION)
+            lowest_free = min(lowest_free, free_now())
+            if guard.symbol in stuck and second > 0:
+                kind = "acting" if acting else "waiting"
+                served[f"{kind} skipped" if guard.exit_skips != skips else kind] += 1
+            if guard.symbol == "DDD":
+                note_further(sim.call_log[before:], second)
+        if further["exit"] is None and second >= further_at and _exit_orders(sim, "DDD"):
+            further["exit"] = second - further_at
+        left = {
+            acct: execution.unused_entry_modify_rpm_headroom(each, clock.time())
+            for acct, each in farm.lanes.items()
+        }
+        deferred.append(any(left[acct] - 3 < floor for acct in farm.lanes))
+        calls_by_second.append(len(sim.call_log) - start)
+    return SimpleNamespace(
+        further=further,
+        lowest_free=lowest_free,
+        unread=unread[_ACCOUNT],
+        unread_elsewhere=sum(unread.values()) - unread[_ACCOUNT],
+        shares=[round(100 * sum(deferred[:end]) / end) for end in (60, 120, 260, seconds)],
+        deferred_after_the_first_two_minutes=sum(deferred[120:]),
+        busiest_minute=max(
+            sum(calls_by_second[max(0, end - 60) : end]) for end in range(1, seconds + 1)
+        ),
+        cancels=len(sim.calls("cancel_order_by_id")),
+        served=served,
+        unslotted=lane.counters.get("exit_read_unslotted_total", 0),
+        cap_refused=lane.counters.get("exit_read_unslotted_cap_refused_total", 0),
+        exits_of_the_stuck=sum(len(_exit_orders(sim, symbol)) for symbol in stuck),
+    )
+
+
+def test_a_cancel_the_broker_accepted_is_not_sent_again_within_the_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hold, second by second, for one guard whose stop reads as working after its cancel.
+
+    The cancel is sent at the trigger and accepted. Within the hold it is not sent again: the
+    run after it is an acting run that finds the hold, and the runs after that are waiting
+    runs. At the end of the hold the run is an acting run and sends the cancel again, since
+    the stop still reads as working. No exit order goes out: the stop was never read as ended.
+    """
+    monkeypatch.setattr(execution, "EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS", 30.0)
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    (stop,) = tiers._resting_stops(sim, "NVDA")
+    sim.defer_cancels(stop.id, show_pending_cancel=False)
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
+    _trigger(guard, sim)
+    sent_at: list[int] = [0]
+    acting_at: list[int] = []
+    for second in range(1, 65):
+        clock.offset += 1.0
+        cancels = len(sim.calls("cancel_order_by_id"))
+        _rank, acting = guard._ladder_read_class(_SESSION)
+        if acting:
+            acting_at.append(second)
+        guard.last_exit_check = 0.0
+        execution.advance_guard_exit(guard, _SESSION)
+        if len(sim.calls("cancel_order_by_id")) > cancels:
+            sent_at.append(second)
+    assert sent_at == [0, 30, 60]
+    # The run after each cancel, and the run at the end of each hold.
+    assert acting_at == [1, 30, 31, 60, 61]
+    assert _exit_orders(sim) == [] and sim.inspect_order(stop.id).status is OrderStatus.ACCEPTED
+    assert guard.protection_fault_code is None
+
+
+@pytest.mark.parametrize("failure", [429, 500, "timeout", "no exit slot"])
+def test_a_cancel_that_was_not_accepted_is_sent_again_on_the_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Any
+) -> None:
+    """A rate refusal, another failure, or no exit slot: the hold does not apply."""
+    monkeypatch.setattr(execution, "EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS", 30.0)
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    lane = guard.lane
+    (stop,) = tiers._resting_stops(sim, "NVDA")
+    if failure == "no exit slot":
+        monkeypatch.setattr(guard, "_take_ladder_read_slot", lambda _what: False)
+        _spend_to(lane, 0)
+    else:
+        sim.fail_next("cancel_order_by_id", failure)
+    _trigger(guard, sim)  # the cancel fails, or finds no slot
+    assert sim.inspect_order(stop.id).status is OrderStatus.ACCEPTED  # resting, not cancelled
+    assert guard.exit_cancel_accepted == {}
+    lane.rate_budget._timestamps.clear()
+    cancels = len(sim.calls("cancel_order_by_id"))
+    _run(guard)  # the next run sends it again, and the broker applies it
+    assert len(sim.calls("cancel_order_by_id")) == cancels + 1
+    assert sim.inspect_order(stop.id).status is OrderStatus.CANCELED
+
+
+@pytest.mark.parametrize(
+    ("hold", "passes", "figures"),
+    [
+        # (first read, first order call and exit order of the further guard in seconds after
+        #  its trigger; lowest free level; coverage pass unread on the lane; entries deferred in
+        #  60, 120, 260, 405 seconds; busiest minute; cancels sent; acting runs skipped)
+        (0.0, False, (1, 1, 2, 0, 187, [80, 90, 95, 97], 196, 424, 792)),
+        (5.0, False, (1, 1, 6, 0, 149, [67, 83, 92, 95], 196, 224, 140)),
+        (15.0, False, (0, 0, 1, 4, 9, [57, 36, 40, 25], 176, 82, 0)),
+        (30.0, True, (0, 0, 1, 20, 0, [48, 30, 14, 9], 160, 43, 0)),
+    ],
+)
+def test_measured_three_stops_that_read_as_working_after_their_cancel_for_405_seconds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hold: float,
+    passes: bool,
+    figures: tuple[Any, ...],
+) -> None:
+    """The rule for the hold on an accepted cancel: the shortest time that passes. Test figures.
+
+    Three guards on one lane (the most the paper record shows in exit at once), their stops
+    reading as working for 405 seconds, and a further guard that triggers at second 180. A
+    time passes when the further guard gets its first read and its first order call in its
+    first run, at least one exit slot stays free at every moment, the coverage pass reads on
+    every pass, entries are not stopped again after the cold start, and the account's calls
+    stay inside the broker's 200 in every minute. With no hold (the behaviour before this
+    change) and at five seconds the re-sent cancels take every exit slot, the four kept ones
+    included; at fifteen the pass loses its pair on nine passes and entries are stopped
+    again; thirty passes, and is the value built.
+    """
+    with monkeypatch.context() as scoped:
+        run = _stuck_stops(tmp_path, scoped, hold)
+    measured = (
+        run.further["first read"],
+        run.further["first order call"],
+        run.further["exit"],
+        run.lowest_free,
+        run.unread,
+        run.shares,
+        run.busiest_minute,
+        run.cancels,
+        run.served["acting skipped"],
+    )
+    assert measured == figures
+    assert passes is (
+        run.further["first read"] == 0
+        and run.further["first order call"] == 0
+        and run.lowest_free >= 1
+        and run.unread == 0
+        and run.deferred_after_the_first_two_minutes == 0
+        and run.busiest_minute <= 200
+    )
+    # In every variant: the account's calls stay inside the broker's allowance, the other
+    # lanes' passes are read, and no exit order goes out for a stop that was never read as
+    # ended. Ended is not inferred from our own cancel.
+    assert run.busiest_minute <= 200 and run.unread_elsewhere == 0
+    assert run.exits_of_the_stuck == 0
+
+
+def test_the_hold_on_an_accepted_cancel_is_the_shortest_that_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At the value built, a further guard is served in its first run whenever it triggers."""
+    assert execution.EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS == 30.0
+    for further_at in (20, 47, 92, 150, 241, 333):
+        with monkeypatch.context() as scoped:
+            run = _stuck_stops(
+                tmp_path / str(further_at),
+                scoped,
+                execution.EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS,
+                further_at=further_at,
+                seconds=further_at + 30,
+            )
+        assert run.further == {"first read": 0, "first order call": 0, "exit": 1}, further_at
+        assert run.lowest_free >= 1 and run.served["acting skipped"] == 0, further_at

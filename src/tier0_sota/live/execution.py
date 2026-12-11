@@ -843,10 +843,15 @@ EXIT_WAITING_UNREAD_MAX_SECS = 30.0
 # budget is set at least this far under that limit, as the host sets it (180 against 200).
 EXIT_UNSLOTTED_READS_MAX_PER_MINUTE = 16
 # The time within which a cancel the broker accepted for an order is not sent again for that
-# same order id, when the order still reads as working after it. Zero sends it again on every
-# run, which is what the ladder did before Item 835. A cancel that the broker refused, that
-# failed, or that found no exit slot was never accepted and is sent again on the next run.
-EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS = 0.0
+# same order id, when the order still reads as working after it. Before Item 835 the ladder
+# sent it again on every run; with every call counted, three such guards then take a lane's
+# exit slots, the four kept for order calls included, and a guard that triggers beside them
+# waits for its first read. The end of the hold is a time at which the ladder is due to act:
+# that run is an acting run and sends the cancel again if the order still reads as working.
+# Ended is never inferred from the cancel. A cancel that the broker refused, that failed, or
+# that found no exit slot was never accepted and is sent again on the next run. The value is
+# the shortest of those measured at which the coverage pass still reads on every pass.
+EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS = 30.0
 EXIT_SKIP_LOG_SECS = 10.0
 _EXIT_ORDER_WORKING_STATUSES = frozenset({"new", "accepted", "partially_filled"})
 # Host clock against the broker clock: read at start and on this cadence. Above the limit
