@@ -15,6 +15,7 @@ cannot enumerate unseen opaque operator strings without an off-repo denylist.
 from __future__ import annotations
 
 import ast
+import base64
 import datetime
 import hashlib
 import json
@@ -25,6 +26,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -48,8 +51,93 @@ def _is_mise_shim_path(path: Path) -> bool:
     return False
 
 
+PWSH_UNAVAILABLE_MARKER = "real Linux pwsh binary not available"
+_PWSH_PROBE_TIMEOUT_S = 30
+_PWSH_PROBE_MAX_ATTEMPTS = 2
+_PWSH_PROBE_BACKOFF_S = 0.5
+_PWSH_PROBE_DIAGNOSTICS_MAX = 32
+_PWSH_PROBE_EXCERPT_CHARS = 240
+# Bounded record of why the most recent resolution pass rejected each pwsh candidate.
+_PWSH_PROBE_DIAGNOSTICS: list[str] = []
+
+
+def _record_pwsh_probe_diagnostic(message: str) -> None:
+    _PWSH_PROBE_DIAGNOSTICS.append(message)
+    del _PWSH_PROBE_DIAGNOSTICS[:-_PWSH_PROBE_DIAGNOSTICS_MAX]
+
+
+def _pwsh_probe_excerpt(raw: str | bytes | None) -> str:
+    if raw is None:
+        return "<none>"
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+    return " ".join(text.split())[-_PWSH_PROBE_EXCERPT_CHARS:] or "<empty>"
+
+
+def _pwsh_probe_diagnostics_summary() -> str:
+    if not _PWSH_PROBE_DIAGNOSTICS:
+        return "pwsh probe diagnostics: <none recorded>"
+    return "pwsh probe diagnostics:\n" + "\n".join(f"  - {d}" for d in _PWSH_PROBE_DIAGNOSTICS)
+
+
+def _pwsh_probe_env(probe_home: Path) -> dict[str, str]:
+    """Private HOME and XDG state for one probe, with telemetry and the update check off."""
+    xdg_dirs = {
+        "XDG_CONFIG_HOME": probe_home / "xdg_config",
+        "XDG_CACHE_HOME": probe_home / "xdg_cache",
+        "XDG_DATA_HOME": probe_home / "xdg_data",
+    }
+    for xdg_dir in xdg_dirs.values():
+        xdg_dir.mkdir(parents=True, exist_ok=True)
+    return {
+        "PATH": SAFE_SYSTEM_PATH,
+        "HOME": str(probe_home),
+        "LANG": "C.UTF-8",
+        **{name: str(xdg_dir) for name, xdg_dir in xdg_dirs.items()},
+        "POWERSHELL_TELEMETRY_OPTOUT": "1",
+        "POWERSHELL_UPDATECHECK": "Off",
+    }
+
+
+def _probe_pwsh_candidate(cand_str: str) -> bool:
+    """Run one candidate in an isolated HOME; only a timeout earns a second attempt."""
+    for attempt in range(1, _PWSH_PROBE_MAX_ATTEMPTS + 1):
+        label = f"{cand_str} attempt {attempt}/{_PWSH_PROBE_MAX_ATTEMPTS}"
+        try:
+            # Workers probing at the same time must never share PowerShell cache state.
+            with tempfile.TemporaryDirectory(
+                prefix="e2e_pwsh_probe_", ignore_cleanup_errors=True
+            ) as probe_home:
+                probe = subprocess.run(
+                    [cand_str, "-NoProfile", "-NonInteractive", "-Command", "exit 0"],
+                    env=_pwsh_probe_env(Path(probe_home)),
+                    capture_output=True,
+                    text=True,
+                    timeout=_PWSH_PROBE_TIMEOUT_S,
+                    check=False,
+                )
+        except subprocess.TimeoutExpired as exc:
+            _record_pwsh_probe_diagnostic(
+                f"{label}: timed out after {_PWSH_PROBE_TIMEOUT_S}s; "
+                f"stderr: {_pwsh_probe_excerpt(exc.stderr)}"
+            )
+            if attempt < _PWSH_PROBE_MAX_ATTEMPTS:
+                time.sleep(_PWSH_PROBE_BACKOFF_S)
+            continue
+        except (OSError, subprocess.SubprocessError) as exc:
+            _record_pwsh_probe_diagnostic(f"{label}: {type(exc).__name__}: {exc}")
+            return False
+        if probe.returncode == 0:
+            return True
+        _record_pwsh_probe_diagnostic(
+            f"{label}: rc={probe.returncode}; stderr: {_pwsh_probe_excerpt(probe.stderr)}"
+        )
+        return False
+    return False
+
+
 def _resolve_pwsh_bin() -> str | None:
     """Locate a runnable non-shim Linux pwsh executable without hardcoding host user paths."""
+    _PWSH_PROBE_DIAGNOSTICS.clear()
     candidates: list[Path] = []
     env_override = os.environ.get("E2E_PWSH_BIN", "").strip()
     if env_override:
@@ -72,8 +160,13 @@ def _resolve_pwsh_bin() -> str | None:
                     resolved_mise = mise_out.stdout.strip()
                     if mise_out.returncode == 0 and resolved_mise:
                         candidates.append(Path(resolved_mise))
-                except (OSError, subprocess.SubprocessError):
-                    pass
+                    else:
+                        _record_pwsh_probe_diagnostic(
+                            f"mise which pwsh: rc={mise_out.returncode}; "
+                            f"stderr: {_pwsh_probe_excerpt(mise_out.stderr)}"
+                        )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    _record_pwsh_probe_diagnostic(f"mise which pwsh: {type(exc).__name__}: {exc}")
         else:
             candidates.append(which_path)
 
@@ -88,11 +181,6 @@ def _resolve_pwsh_bin() -> str | None:
     ):
         candidates.append(std_path)
 
-    probe_env = {
-        "PATH": SAFE_SYSTEM_PATH,
-        "HOME": tempfile.gettempdir(),
-        "LANG": "C.UTF-8",
-    }
     seen: set[str] = set()
     for cand in candidates:
         if _is_mise_shim_path(cand):
@@ -106,23 +194,40 @@ def _resolve_pwsh_bin() -> str | None:
         if cand_str in seen:
             continue
         seen.add(cand_str)
-        try:
-            probe = subprocess.run(
-                [cand_str, "-NoProfile", "-NonInteractive", "-Command", "exit 0"],
-                env=probe_env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if probe.returncode == 0:
-                return cand_str
-        except (OSError, subprocess.SubprocessError):
-            continue
+        if _probe_pwsh_candidate(cand_str):
+            return cand_str
+    if not seen:
+        _record_pwsh_probe_diagnostic(
+            "no executable non-shim pwsh candidate found "
+            "(E2E_PWSH_BIN, PATH, mise installs, standard install paths)"
+        )
     return None
 
 
-PWSH_BIN = _resolve_pwsh_bin()
+PWSH_BIN: str | None = _resolve_pwsh_bin()
+
+
+def _ensure_pwsh_bin() -> str | None:
+    """Return the cached pwsh path, probing again while it is still unresolved.
+
+    Import runs once per xdist worker under full collection load, so a slow first probe
+    must not latch ``None`` for the rest of that worker's session.
+    """
+    global PWSH_BIN
+    if PWSH_BIN is None:
+        PWSH_BIN = _resolve_pwsh_bin()
+    return PWSH_BIN
+
+
+def _assert_no_pwsh_unavailable(proc: subprocess.CompletedProcess[str]) -> None:
+    """Reject a fail-control that only failed because the fixture had no real pwsh."""
+    for stream_name, stream in (("stderr", proc.stderr), ("stdout", proc.stdout)):
+        assert PWSH_UNAVAILABLE_MARKER not in stream, (
+            f"False-green guard: the fixture pwsh.exe reported no real Linux pwsh on "
+            f"{stream_name}, so this run exercised no PowerShell gate logic.\n"
+            f"{_pwsh_probe_diagnostics_summary()}\n{stream_name}:\n{stream}"
+        )
+
 
 EXPECTED_CANONICAL_GATES: tuple[str, ...] = (
     "mac_prerequisites_and_mirror_spec_sha256",
@@ -1726,7 +1831,9 @@ print(json.dumps(s["ts_serve_json"]))
         # Thin pwsh.exe wrapper: decodes UTF-16LE -EncodedCommand and executes the ACTUAL
         # PowerShell script body under real Linux pwsh preceded by a minimal cmdlet-stub
         # prelude backed by state.json (zero mock-verdict logic, zero E2E_GATE reliance).
-        pwsh_bin_resolved = PWSH_BIN or ""
+        # Resolved per fixture build: a slow import-time probe must not latch "no pwsh".
+        pwsh_bin_resolved = _ensure_pwsh_bin() or ""
+        pwsh_probe_summary = "" if pwsh_bin_resolved else _pwsh_probe_diagnostics_summary()
         win_bin_str = str(self.win_bin)
         state_path_ps = st.replace("'", "''")
         self.pwsh_prelude_path = self.root / "pwsh_prelude.ps1"
@@ -1976,6 +2083,7 @@ import base64, os, pathlib, subprocess, sys, tempfile
 pwsh_bin = {pwsh_bin_resolved!r}
 if not pwsh_bin:
     sys.stderr.write("FAIL: real Linux pwsh binary not available for TF-02 PowerShell execution\\n")
+    sys.stderr.write({pwsh_probe_summary!r} + "\\n")
     sys.exit(1)
 
 if "-EncodedCommand" not in sys.argv:
@@ -1988,17 +2096,32 @@ prelude = pathlib.Path({prelude_path_str!r}).read_text(encoding="utf-8")
 
 env = dict(os.environ)
 env["PATH"] = {win_bin_str!r} + ":" + env.get("PATH", "")
+env["POWERSHELL_TELEMETRY_OPTOUT"] = "1"
+env["POWERSHELL_UPDATECHECK"] = "Off"
 
-with tempfile.NamedTemporaryFile(
-    mode="w", suffix=".ps1", encoding="utf-8", delete=True
-) as tmp_ps:
-    tmp_ps.write(prelude + "\\n" + ps_code + "\\n")
-    tmp_ps.flush()
-    proc = subprocess.run(
-        [pwsh_bin, "-NoProfile", "-NonInteractive", "-File", tmp_ps.name],
-        env=env,
-        check=False,
-    )
+# HOME and WIN_USERPROFILE_WSL pass through untouched; only the PowerShell XDG state is
+# private to this invocation, so parallel xdist runs never contend on a shared cache.
+with tempfile.TemporaryDirectory(
+    prefix="e2e_pwsh_xdg_", ignore_cleanup_errors=True
+) as xdg_root:
+    for xdg_name, xdg_sub in (
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_DATA_HOME", "data"),
+    ):
+        xdg_dir = pathlib.Path(xdg_root) / xdg_sub
+        xdg_dir.mkdir()
+        env[xdg_name] = str(xdg_dir)
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".ps1", encoding="utf-8", delete=True
+    ) as tmp_ps:
+        tmp_ps.write(prelude + "\\n" + ps_code + "\\n")
+        tmp_ps.flush()
+        proc = subprocess.run(
+            [pwsh_bin, "-NoProfile", "-NonInteractive", "-File", tmp_ps.name],
+            env=env,
+            check=False,
+        )
 sys.exit(proc.returncode)
 """,
         )
@@ -3396,6 +3519,7 @@ def test_gate20_fail_controls(e2e_env: E2EFixtureEnv, case_name: str, expected_d
         config_overrides=config_overrides,
         use_sysroot=False,
     )
+    _assert_no_pwsh_unavailable(proc)
     assert proc.returncode == 1, f"Gate #20 unexpectedly returned {proc.returncode} for {case_name}"
     assert "[FAIL] #20 mac_direct_sdk_wsl_evidence_and_omniroute_retired" in proc.stdout
     assert expected_detail in (proc.stdout + proc.stderr), (
@@ -3677,6 +3801,7 @@ def test_gate27_fail_controls(e2e_env: E2EFixtureEnv, case_name: str) -> None:
         e2e_env.state["wsl_bifrost_mixed_non_loopback"] = True
 
     proc = e2e_env.run(extra_env=extra_env, config_overrides=config_overrides)
+    _assert_no_pwsh_unavailable(proc)
     assert proc.returncode == 1, f"Gate #27 unexpectedly returned {proc.returncode} for {case_name}"
     assert "[FAIL] #27 wsl_direct_sdk_key_attribution_meter_and_omniroute_retired" in proc.stdout
 
@@ -3801,6 +3926,7 @@ def test_gate24_fail_cold_backup_single_quote_symlink_probe_compat32(
         },
         bash_compat=bash_compat,
     )
+    _assert_no_pwsh_unavailable(proc)
     assert proc.returncode != 0, (
         f"Gate #24 unexpectedly passed under {bash_compat!r} for single-quoted cold-backup symlink"
     )
@@ -4298,6 +4424,7 @@ def test_gate24_fail_controls(e2e_env: E2EFixtureEnv, tmp_path: Path, case_name:
         config_overrides = {"WSL_REMOTE_DOCTOR_RECEIPT_PATH": ""}
 
     proc = e2e_env.run(extra_env=extra_env, config_overrides=config_overrides)
+    _assert_no_pwsh_unavailable(proc)
     assert proc.returncode == 1, f"Gate #24 unexpectedly returned {proc.returncode} for {case_name}"
     assert "[FAIL] #24 wsl_l0_ext4_and_remote_doctor_11_of_11" in proc.stdout
     assert not canary.exists(), f"Forbidden doctor was executed in case {case_name}"
@@ -4393,6 +4520,7 @@ def test_windows_51_receiver_controls_fail_closed(
         extra_env["EXPECTED_TS_SERVE_TCP_COUNT"] = "99"
 
     proc = e2e_env.run(extra_env=extra_env)
+    _assert_no_pwsh_unavailable(proc)
     assert proc.returncode == 1, (
         f"Gate #{gate_num} unexpectedly returned {proc.returncode} for {case_name}"
     )
@@ -4521,9 +4649,340 @@ def test_remaining_35_gates_each_fail_closed(
         pytest.fail(f"Unhandled gate_num={gate_num}")
 
     proc = e2e_env.run(extra_args=extra_args, extra_env=extra_env)
+    _assert_no_pwsh_unavailable(proc)
     assert proc.returncode == 1, (
         f"Gate #{gate_num:02d} ({gate_id}) expected exit 1, got {proc.returncode}"
     )
     assert f"[FAIL] #{gate_num:02d} {gate_id}" in proc.stdout, (
         f"Expected [FAIL] #{gate_num:02d} {gate_id} in stdout:\n{proc.stdout}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 7. pwsh Probe Isolation, Retry, Diagnostics & False-Green Guard (offline unit tests)
+# ---------------------------------------------------------------------------
+_THIS_MODULE = sys.modules[__name__]
+_PWSH_UNAVAILABLE_LINE = "FAIL: real Linux pwsh binary not available for TF-02 PowerShell execution"
+
+
+@pytest.fixture
+def fake_pwsh_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Pin discovery to one fake executable first; no real pwsh, mise or sleep is ever run."""
+    fake = tmp_path / "fake_pwsh_bin" / "pwsh"
+    fake.parent.mkdir()
+    _write_exec(fake, "#!/bin/sh\nexit 97\n")
+    monkeypatch.setenv("E2E_PWSH_BIN", str(fake))
+    monkeypatch.setenv("HOME", str(tmp_path / "home_without_mise"))
+    monkeypatch.setattr(shutil, "which", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(_THIS_MODULE, "_PWSH_PROBE_DIAGNOSTICS", [])
+    return fake.resolve()
+
+
+def test_pwsh_probe_uses_fresh_isolated_home_and_disables_telemetry_and_update_check(
+    fake_pwsh_candidate: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probe_homes: list[Path] = []
+
+    def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        # Asserted in here, while the per-probe TemporaryDirectory still exists.
+        env = kwargs["env"]
+        home = Path(env["HOME"])
+        assert home.is_dir()
+        assert home.name.startswith("e2e_pwsh_probe_")
+        assert home != Path(tempfile.gettempdir())
+        for xdg_name in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"):
+            xdg_dir = Path(env[xdg_name])
+            assert xdg_dir.is_dir()
+            assert xdg_dir.parent == home
+        assert env["POWERSHELL_TELEMETRY_OPTOUT"] == "1"
+        assert env["POWERSHELL_UPDATECHECK"] == "Off"
+        assert env["PATH"] == SAFE_SYSTEM_PATH
+        assert kwargs["timeout"] == 30
+        assert argv == [
+            str(fake_pwsh_candidate),
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "exit 0",
+        ]
+        probe_homes.append(home)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    assert _resolve_pwsh_bin() == str(fake_pwsh_candidate)
+    assert _resolve_pwsh_bin() == str(fake_pwsh_candidate)
+    assert len(probe_homes) == 2
+    assert probe_homes[0] != probe_homes[1]
+    assert not any(home.exists() for home in probe_homes)
+    assert _PWSH_PROBE_DIAGNOSTICS == []
+
+
+def test_pwsh_probe_retries_once_on_timeout_then_succeeds(
+    fake_pwsh_candidate: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probe_homes: list[str] = []
+    sleeps: list[float] = []
+
+    def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        probe_homes.append(kwargs["env"]["HOME"])
+        if len(probe_homes) == 1:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"], stderr=b"cold start stalled")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(_THIS_MODULE, "time", types.SimpleNamespace(sleep=sleeps.append))
+
+    assert _resolve_pwsh_bin() == str(fake_pwsh_candidate)
+    assert len(probe_homes) == 2
+    assert probe_homes[0] != probe_homes[1]
+    assert sleeps == [0.5]
+    assert len(_PWSH_PROBE_DIAGNOSTICS) == 1
+    diagnostic = _PWSH_PROBE_DIAGNOSTICS[0]
+    assert diagnostic.startswith(f"{fake_pwsh_candidate} attempt 1/2: timed out after 30s")
+    assert "cold start stalled" in diagnostic
+
+
+@pytest.mark.parametrize(
+    ("failure_mode", "expected_calls", "expected_sleeps", "expected_fragments"),
+    [
+        (
+            "timeout",
+            2,
+            [0.5],
+            ("attempt 1/2: timed out after 30s", "attempt 2/2: timed out after 30s"),
+        ),
+        ("nonzero_exit", 1, [], ("attempt 1/2: rc=134; stderr:",)),
+        ("os_error", 1, [], ("attempt 1/2: PermissionError:",)),
+    ],
+)
+def test_pwsh_probe_records_bounded_diagnostics_when_every_candidate_fails(
+    fake_pwsh_candidate: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+    expected_calls: int,
+    expected_sleeps: list[float],
+    expected_fragments: tuple[str, ...],
+) -> None:
+    fake_calls = 0
+    sleeps: list[float] = []
+
+    def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal fake_calls
+        if argv[0] != str(fake_pwsh_candidate):
+            # Any real pwsh installed on this host is rejected too, without being executed.
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="host pwsh rejected")
+        fake_calls += 1
+        if failure_mode == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"], stderr=None)
+        if failure_mode == "os_error":
+            raise PermissionError("synthetic exec denial")
+        return subprocess.CompletedProcess(
+            argv, 134, stdout="", stderr="noise " * 2000 + "synthetic runtime abort"
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(_THIS_MODULE, "time", types.SimpleNamespace(sleep=sleeps.append))
+
+    assert _resolve_pwsh_bin() is None
+    assert fake_calls == expected_calls
+    assert sleeps == expected_sleeps
+    fake_diagnostics = [
+        d for d in _PWSH_PROBE_DIAGNOSTICS if d.startswith(str(fake_pwsh_candidate))
+    ]
+    assert len(fake_diagnostics) == expected_calls
+    for fragment, diagnostic in zip(expected_fragments, fake_diagnostics, strict=True):
+        assert fragment in diagnostic
+    if failure_mode == "nonzero_exit":
+        assert fake_diagnostics[0].endswith("synthetic runtime abort")
+    assert len(_PWSH_PROBE_DIAGNOSTICS) <= _PWSH_PROBE_DIAGNOSTICS_MAX
+    assert all(len(d) < 600 for d in _PWSH_PROBE_DIAGNOSTICS)
+    summary = _pwsh_probe_diagnostics_summary()
+    assert summary.startswith("pwsh probe diagnostics:\n  - ")
+    assert expected_fragments[0] in summary
+
+
+def test_pwsh_probe_diagnostics_stay_bounded_and_name_a_host_without_candidates(
+    fake_pwsh_candidate: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del fake_pwsh_candidate
+    for idx in range(_PWSH_PROBE_DIAGNOSTICS_MAX * 3):
+        _record_pwsh_probe_diagnostic(f"synthetic diagnostic {idx}")
+    assert len(_PWSH_PROBE_DIAGNOSTICS) == _PWSH_PROBE_DIAGNOSTICS_MAX
+    assert (
+        _PWSH_PROBE_DIAGNOSTICS[-1] == f"synthetic diagnostic {_PWSH_PROBE_DIAGNOSTICS_MAX * 3 - 1}"
+    )
+
+    def _unexpected_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        raise AssertionError(f"no candidate is executable, yet a probe ran: {argv}")
+
+    monkeypatch.setattr(subprocess, "run", _unexpected_run)
+    monkeypatch.setattr(os, "access", lambda *_args, **_kwargs: False)
+
+    assert _resolve_pwsh_bin() is None
+    assert len(_PWSH_PROBE_DIAGNOSTICS) == 1
+    assert "no executable non-shim pwsh candidate found" in _PWSH_PROBE_DIAGNOSTICS[0]
+
+
+def test_ensure_pwsh_bin_retries_an_import_time_miss_and_caches_the_resolved_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolved_path = str(tmp_path / "resolved_pwsh")
+    outcomes: list[str | None] = [None, resolved_path]
+    resolve_calls = 0
+
+    def _fake_resolve() -> str | None:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return outcomes[resolve_calls - 1]
+
+    monkeypatch.setattr(_THIS_MODULE, "PWSH_BIN", None)
+    monkeypatch.setattr(_THIS_MODULE, "_resolve_pwsh_bin", _fake_resolve)
+
+    assert _ensure_pwsh_bin() is None
+    assert _ensure_pwsh_bin() == resolved_path
+    assert _ensure_pwsh_bin() == resolved_path
+    assert resolve_calls == 2
+    assert resolved_path == PWSH_BIN
+
+
+def test_pwsh_exe_wrapper_reports_probe_diagnostics_when_pwsh_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_THIS_MODULE, "_ensure_pwsh_bin", lambda: None)
+    monkeypatch.setattr(
+        _THIS_MODULE,
+        "_PWSH_PROBE_DIAGNOSTICS",
+        ["synthetic-pwsh attempt 2/2: timed out after 30s; stderr: <none>"],
+    )
+    env = E2EFixtureEnv(tmp_path)
+
+    proc = subprocess.run(
+        [PYTHON_BIN, str(env.wsl_bin / "pwsh.exe"), "-EncodedCommand", "AAAA"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert proc.stderr == (
+        f"{_PWSH_UNAVAILABLE_LINE}\n"
+        "pwsh probe diagnostics:\n"
+        "  - synthetic-pwsh attempt 2/2: timed out after 30s; stderr: <none>\n"
+    )
+    with pytest.raises(AssertionError, match="False-green guard"):
+        _assert_no_pwsh_unavailable(proc)
+
+
+def test_pwsh_exe_wrapper_isolates_xdg_state_per_invocation_and_preserves_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture_root = tmp_path / "fixture"
+    fixture_root.mkdir()
+    env_dump = tmp_path / "pwsh_env_dump.jsonl"
+    fake_pwsh = tmp_path / "fake_pwsh_bin" / "pwsh"
+    fake_pwsh.parent.mkdir()
+    _write_exec(
+        fake_pwsh,
+        f"""#!/usr/bin/env python3
+import json, os, sys
+xdg_names = ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME")
+names = ("HOME", "WIN_USERPROFILE_WSL", "POWERSHELL_TELEMETRY_OPTOUT", "POWERSHELL_UPDATECHECK")
+record = {{name: os.environ.get(name) for name in names + xdg_names}}
+record["xdg_dirs_exist"] = all(os.path.isdir(os.environ.get(name, "")) for name in xdg_names)
+record["argv"] = sys.argv[1:4]
+record["script"] = open(sys.argv[4], encoding="utf-8").read()
+with open({str(env_dump)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\\n")
+sys.exit(7)
+""",
+    )
+    monkeypatch.setattr(_THIS_MODULE, "_ensure_pwsh_bin", lambda: str(fake_pwsh))
+    env = E2EFixtureEnv(fixture_root)
+    caller_home = tmp_path / "caller_home"
+    caller_home.mkdir()
+    caller_profile = str(tmp_path / "caller_win_profile")
+    encoded = base64.b64encode("Write-Output 'synthetic-body'".encode("utf-16le")).decode("ascii")
+
+    for _ in range(2):
+        proc = subprocess.run(
+            [PYTHON_BIN, str(env.wsl_bin / "pwsh.exe"), "-EncodedCommand", encoded],
+            env={
+                "PATH": f"{env.wsl_bin}:{SAFE_SYSTEM_PATH}",
+                "HOME": str(caller_home),
+                "WIN_USERPROFILE_WSL": caller_profile,
+                "LANG": "C.UTF-8",
+            },
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert proc.returncode == 7, proc.stderr
+        _assert_no_pwsh_unavailable(proc)
+    records: list[dict[str, Any]] = [
+        json.loads(line) for line in env_dump.read_text(encoding="utf-8").splitlines()
+    ]
+
+    assert len(records) == 2
+    xdg_names = ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME")
+    for record in records:
+        assert record["HOME"] == str(caller_home)
+        assert record["WIN_USERPROFILE_WSL"] == caller_profile
+        assert record["POWERSHELL_TELEMETRY_OPTOUT"] == "1"
+        assert record["POWERSHELL_UPDATECHECK"] == "Off"
+        assert record["xdg_dirs_exist"] is True
+        assert record["argv"] == ["-NoProfile", "-NonInteractive", "-File"]
+        assert record["script"].endswith("Write-Output 'synthetic-body'\n")
+        xdg_roots = {Path(record[name]).parent for name in xdg_names}
+        assert len(xdg_roots) == 1
+        (xdg_root,) = xdg_roots
+        assert xdg_root.name.startswith("e2e_pwsh_xdg_")
+        assert caller_home not in xdg_root.parents
+        assert not xdg_root.exists()
+    assert records[0]["XDG_CACHE_HOME"] != records[1]["XDG_CACHE_HOME"]
+
+
+def test_pwsh_unavailable_fixture_trips_the_false_green_guard_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A worker without pwsh still gets exit 1 and "[FAIL] #36" from the real runner, which
+    # is all the Gate #36 fail-controls used to assert. Only the guard tells the two apart.
+    monkeypatch.setattr(_THIS_MODULE, "_ensure_pwsh_bin", lambda: None)
+    env = E2EFixtureEnv(tmp_path)
+    env.state["win_paper_farm_state"] = "Disabled"
+    env.state["win_paper_farm_enabled"] = False
+
+    proc = env.run()
+    assert proc.returncode == 1
+    assert "[FAIL] #36 windows_safety_paper_farm_keepup_shares_tailscale" in proc.stdout
+    assert _PWSH_UNAVAILABLE_LINE in proc.stderr
+    with pytest.raises(AssertionError, match="False-green guard"):
+        _assert_no_pwsh_unavailable(proc)
+
+
+@pytest.mark.parametrize("stream_name", ["stderr", "stdout"])
+def test_assert_no_pwsh_unavailable_fails_loudly_on_the_unavailable_marker(
+    stream_name: str,
+) -> None:
+    streams = {"stdout": "[FAIL] #35 windows_phase3b_receipt_display_defender_vhdx\n", "stderr": ""}
+    streams[stream_name] += f"{_PWSH_UNAVAILABLE_LINE}\n"
+    proc = subprocess.CompletedProcess(
+        args=["bash"], returncode=1, stdout=streams["stdout"], stderr=streams["stderr"]
+    )
+    with pytest.raises(AssertionError, match="False-green guard") as exc_info:
+        _assert_no_pwsh_unavailable(proc)
+    assert f"no real Linux pwsh on {stream_name}" in str(exc_info.value)
+    assert _PWSH_UNAVAILABLE_LINE in str(exc_info.value)
+
+
+def test_assert_no_pwsh_unavailable_accepts_a_fail_control_that_ran_real_pwsh() -> None:
+    proc = subprocess.CompletedProcess(
+        args=["bash"],
+        returncode=1,
+        stdout="[FAIL] #35 windows_phase3b_receipt_display_defender_vhdx\n",
+        stderr="FAIL: Phase3b receipt reports ok=false\n",
+    )
+    _assert_no_pwsh_unavailable(proc)

@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
+import http.server
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
@@ -230,3 +236,273 @@ def test_isolated_chrome_env_does_not_mutate_parent_environ(
     assert (attempt_dir / "xdg_cache").is_dir()
     assert os.environ["XDG_CONFIG_HOME"] == "/parent/config"
     assert "XDG_CACHE_HOME" not in os.environ
+
+
+# ---------------------------------------------------------------------------
+# /json/list page-target wait: offline fault injection against a loopback stub
+# ---------------------------------------------------------------------------
+_PAGE_WS_URL = "ws://127.0.0.1:1/devtools/page/SYNTHETIC"
+_NO_PAGE_TARGET_BODIES: dict[str, list[dict[str, str]]] = {
+    "empty_list": [],
+    "non_page_target": [{"type": "service_worker", "webSocketDebuggerUrl": _PAGE_WS_URL}],
+    "page_without_ws_url": [{"type": "page", "webSocketDebuggerUrl": ""}],
+}
+
+
+class _JsonListStub:
+    """Loopback stand-in for Chrome's DevTools HTTP endpoint that counts ``/json/list`` polls."""
+
+    def __init__(self, targets_for_poll: Callable[[int], list[dict[str, str]]]) -> None:
+        self.request_times: list[float] = []
+        self.paths: list[str] = []
+        stub = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                stub.paths.append(self.path)
+                stub.request_times.append(time.monotonic())
+                body = json.dumps(targets_for_poll(len(stub.request_times))).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                del format, args
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = self._server.server_port
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        self._thread.start()
+
+    @property
+    def request_count(self) -> int:
+        return len(self.request_times)
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5.0)
+
+
+@contextlib.contextmanager
+def _json_list_stub(
+    targets_for_poll: Callable[[int], list[dict[str, str]]],
+) -> Generator[_JsonListStub]:
+    stub = _JsonListStub(targets_for_poll)
+    try:
+        yield stub
+    finally:
+        stub.close()
+
+
+class _FakeChromeProcess:
+    """``Popen`` stand-in: no real process, and a pid above any Linux process-group id."""
+
+    pid = 2**22 + 4242
+
+    def __init__(self, exit_code: Callable[[], int | None]) -> None:
+        self._exit_code = exit_code
+        self.terminate_calls = 0
+
+    def poll(self) -> int | None:
+        return self._exit_code()
+
+    def terminate(self) -> None:
+        self.terminate_calls += 1
+
+    def wait(self, timeout: float | None = None) -> int:
+        del timeout
+        return self._exit_code() or 0
+
+    def kill(self) -> None:
+        raise AssertionError("the fake Chrome always exits on terminate()")
+
+
+def _install_fake_chrome(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cdp_dir: Path,
+    cdp_port: int,
+    exit_code: Callable[[], int | None] = lambda: None,
+    stderr_bytes: bytes = b"",
+) -> tuple[_FakeChromeProcess, list[tuple[int, int]]]:
+    """Replace Chrome's ``Popen`` and the process-group kill: nothing real runs or is signalled."""
+    fake_proc = _FakeChromeProcess(exit_code)
+    killed_groups: list[tuple[int, int]] = []
+
+    def _fake_popen(argv: list[str], **kwargs: Any) -> _FakeChromeProcess:
+        assert f"--user-data-dir={cdp_dir}" in argv
+        assert "--remote-debugging-port=0" in argv
+        kwargs["stderr"].write(stderr_bytes)
+        (cdp_dir / "DevToolsActivePort").write_text(
+            f"{cdp_port}\n/devtools/browser/SYNTHETIC\n", encoding="utf-8"
+        )
+        return fake_proc
+
+    def _record_killpg(pgid: int, sig: int) -> None:
+        killed_groups.append((pgid, sig))
+
+    monkeypatch.setattr(catalyst_conftest.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(catalyst_conftest.os, "killpg", _record_killpg, raising=False)
+    return fake_proc, killed_groups
+
+
+def _assert_fake_chrome_reaped(
+    fake_proc: _FakeChromeProcess, killed_groups: list[tuple[int, int]]
+) -> None:
+    assert fake_proc.terminate_calls == 1
+    if os.name == "posix":
+        assert killed_groups == [(_FakeChromeProcess.pid, signal.SIGKILL)]
+
+
+class _PageTargetReached(RuntimeError):
+    """Sentinel: the page-target wait handed a websocket URL to the CDP connect step."""
+
+
+def test_cdp_target_wait_sleeps_between_empty_json_list_polls_until_page_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP 200 ``[]`` answers are paced by a real sleep; the wait ends on the first page target."""
+    empty_polls = 4
+
+    def _targets(poll: int) -> list[dict[str, str]]:
+        if poll <= empty_polls:
+            return []
+        return [{"type": "page", "webSocketDebuggerUrl": _PAGE_WS_URL}]
+
+    def _stop_at_ws_connect(ws_url: str, timeout_s: float) -> Any:
+        del timeout_s
+        raise _PageTargetReached(ws_url)
+
+    monkeypatch.setattr(catalyst_conftest, "_connect_loopback_cdp_ws", _stop_at_ws_connect)
+    with _json_list_stub(_targets) as stub:
+        fake_proc, killed_groups = _install_fake_chrome(
+            monkeypatch, cdp_dir=tmp_path, cdp_port=stub.port
+        )
+        with pytest.raises(_PageTargetReached, match=_PAGE_WS_URL):
+            catalyst_conftest._run_cdp_telemetry_capture(
+                chrome_bin="/fake/chrome",
+                url="http://127.0.0.1:18010/",
+                cdp_dir=tmp_path,
+                timeout_s=30.0,
+            )
+
+    assert stub.paths == ["/json/list"] * (empty_polls + 1)
+    gaps = [b - a for a, b in zip(stub.request_times, stub.request_times[1:], strict=False)]
+    # time.sleep(0.05) never returns early, so a busy-spin shows up as a sub-interval gap.
+    assert min(gaps) >= 0.045, f"busy-spin between /json/list polls: gaps={gaps}"
+    _assert_fake_chrome_reaped(fake_proc, killed_groups)
+
+
+@pytest.mark.parametrize("body_name", sorted(_NO_PAGE_TARGET_BODIES))
+def test_cdp_target_wait_bounds_polls_and_times_out_when_no_page_target_appears(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    body_name: str,
+) -> None:
+    """A 300ms budget of HTTP 200 answers without a usable page target costs a handful of polls."""
+    with _json_list_stub(lambda _poll: _NO_PAGE_TARGET_BODIES[body_name]) as stub:
+        fake_proc, killed_groups = _install_fake_chrome(
+            monkeypatch, cdp_dir=tmp_path, cdp_port=stub.port, stderr_bytes=b"synthetic stderr tail"
+        )
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match="did not expose a page target") as exc_info:
+            catalyst_conftest._run_cdp_telemetry_capture(
+                chrome_bin="/fake/chrome",
+                url="http://127.0.0.1:18010/",
+                cdp_dir=tmp_path,
+                timeout_s=0.3,
+            )
+        elapsed = time.monotonic() - started
+
+    assert type(exc_info.value) is TimeoutError
+    assert "Chrome stderr (tail): synthetic stderr tail" in str(exc_info.value)
+    assert elapsed >= 0.3
+    assert 1 <= stub.request_count <= 15, f"busy-spin: {stub.request_count} polls in 300ms"
+    assert set(stub.paths) == {"/json/list"}
+    _assert_fake_chrome_reaped(fake_proc, killed_groups)
+
+
+class _FakeClock:
+    """Virtual ``time`` for the capture helper: ``sleep`` only advances ``monotonic``."""
+
+    def __init__(self, max_monotonic_calls: int) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+        self._monotonic_calls = 0
+        self._max_monotonic_calls = max_monotonic_calls
+
+    def monotonic(self) -> float:
+        self._monotonic_calls += 1
+        if self._monotonic_calls > self._max_monotonic_calls:
+            raise AssertionError("page-target wait is spinning without advancing its clock")
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.mark.parametrize(
+    ("timeout_s", "expected_budget_s"),
+    [(0.3, 0.3), (2.0, 2.0), (60.0, 15.0)],
+)
+def test_cdp_target_wait_budget_is_min_of_15s_and_timeout_s(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_s: float,
+    expected_budget_s: float,
+) -> None:
+    """On a virtual clock the page-target wait spends exactly ``min(15.0, timeout_s)``."""
+    clock = _FakeClock(max_monotonic_calls=5000)
+    monkeypatch.setattr(catalyst_conftest, "time", clock)
+    with _json_list_stub(lambda _poll: []) as stub:
+        fake_proc, killed_groups = _install_fake_chrome(
+            monkeypatch, cdp_dir=tmp_path, cdp_port=stub.port
+        )
+        with pytest.raises(TimeoutError, match="did not expose a page target") as exc_info:
+            catalyst_conftest._run_cdp_telemetry_capture(
+                chrome_bin="/fake/chrome",
+                url="http://127.0.0.1:18010/",
+                cdp_dir=tmp_path,
+                timeout_s=timeout_s,
+            )
+
+    assert type(exc_info.value) is TimeoutError
+    assert clock.sleeps == [0.05] * len(clock.sleeps)
+    # One poll then one 50ms pause per iteration, until the budget is spent.
+    assert stub.request_count == len(clock.sleeps)
+    assert expected_budget_s <= clock.now < expected_budget_s + 0.05 + 1e-6
+    _assert_fake_chrome_reaped(fake_proc, killed_groups)
+
+
+def test_cdp_target_wait_returns_exit_code_when_chrome_dies_during_json_list_polling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chrome exiting mid-wait returns its exit code at once: no deadline wait, no TimeoutError."""
+    polls_before_exit = 2
+    with _json_list_stub(lambda _poll: []) as stub:
+        fake_proc, killed_groups = _install_fake_chrome(
+            monkeypatch,
+            cdp_dir=tmp_path,
+            cdp_port=stub.port,
+            # Alive through startup and the first polls, then dead: keyed on served requests.
+            exit_code=lambda: 21 if stub.request_count >= polls_before_exit else None,
+            stderr_bytes=b"synthetic fatal: renderer crashed",
+        )
+        result = catalyst_conftest._run_cdp_telemetry_capture(
+            chrome_bin="/fake/chrome",
+            url="http://127.0.0.1:18010/",
+            cdp_dir=tmp_path,
+            timeout_s=30.0,
+        )
+
+    assert result == (21, "", (), (), (), "synthetic fatal: renderer crashed")
+    assert stub.request_count == polls_before_exit
+    _assert_fake_chrome_reaped(fake_proc, killed_groups)
