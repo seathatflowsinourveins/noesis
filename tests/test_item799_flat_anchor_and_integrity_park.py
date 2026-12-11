@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -313,34 +313,6 @@ def test_an_exclusion_entry_matches_only_its_own_fill(tmp_path: Path) -> None:
     assert block["anchored_unusable_fills_by_reason"] == {"exclusion_identity_mismatch": 1}
 
 
-def test_a_test_named_client_order_id_classifies_a_fill_without_a_parked_row() -> None:
-    rows = [
-        {
-            "ts_utc": (T0 + _m(i)).isoformat(),
-            "account": PA1,
-            "broker_order_id": f"o-{i}",
-            "execution_id": f"e-{i}",
-            "symbol": "SPY",
-            "side": side,
-            "filled_qty": Decimal("2"),
-            "fill_price": Decimal("600"),
-            "client_order_id": cid,
-        }
-        for i, (side, cid) in enumerate(
-            [
-                ("BUY", "noesis-e2e-w2-5f1c0ffee0a1"),
-                ("SELL", "adr0040-flat-0a1b2c3d4e5f"),
-                ("BUY", "noesis-7b310998-spy"),  # an engine name: a strategy fill
-            ]
-        )
-    ]
-    block = performance.compute_anchored_lane_accounting(rows, account=PA1, flat_anchor_utc=ANCHOR)
-    assert block["anchored_excluded_fills_by_classification"] == {"classified_test_fill": 2}
-    assert block["anchored_fills_count"] == 1
-    assert block["anchored_ledger_net_qty_by_symbol"] == {"SPY": 2.0}
-    assert block["anchored_open_lots_count"] == 1
-
-
 # ---------------------------------------------------------------------------
 # 3. Nothing is dropped silently
 # ---------------------------------------------------------------------------
@@ -443,7 +415,12 @@ def test_exact_inventory_match_verifies_and_a_one_share_mismatch_does_not(tmp_pa
     assert lane["inventory_parity_reason"] == "ok"
     assert lane["realized_pnl_completeness_verified"] is True
     assert manifest["summary"]["inventory_parity_ok"] is True
-    assert manifest["summary"]["realized_pnl_completeness_verified"] is True
+    # One lane aggregated is not the farm: the lanes left out are named, never assumed verified.
+    assert manifest["summary"]["realized_pnl_completeness_verified"] is False
+    assert manifest["summary"]["realized_pnl_completeness_blockers"] == [
+        f"{PA2}:lane_not_aggregated",
+        f"{PA3}:lane_not_aggregated",
+    ]
 
     # One share more at the broker than the ledger knows of.
     manifest = _aggregate(tmp_path, (PA1,), live_positions={PA1: {"NVDA": 7, "AMD": -2}})
@@ -463,7 +440,9 @@ def test_exact_inventory_match_verifies_and_a_one_share_mismatch_does_not(tmp_pa
     ]
     assert summary["realized_pnl_completeness_verified"] is False
     assert summary["realized_pnl_completeness_blockers"] == [
-        f"{PA1}:inventory_parity:share_mismatch"
+        f"{PA1}:inventory_parity:share_mismatch",
+        f"{PA2}:lane_not_aggregated",
+        f"{PA3}:lane_not_aggregated",
     ]
 
     # A position the ledger does not know at all, and one it knows that the broker lacks.
@@ -493,6 +472,14 @@ def test_unreadable_broker_positions_fail_closed(tmp_path: Path, live_positions:
     assert lane["inventory_parity_reason"] == "live_positions_unreadable"
     assert lane["inventory_mismatch_symbols"] == []
     assert lane["inventory_abs_share_delta"] is None  # unknown, never 0.0
+    # As published: JSON null in both manifests, per lane and combined, never 0.
+    for name in ("perf.json", "finos.json"):
+        text = (tmp_path / name).read_text("utf-8")
+        doc = json.loads(text)
+        lane_rows = list(doc["per_lane"].values()) if "per_lane" in doc else doc["openbb_rows"]
+        assert [row["inventory_abs_share_delta"] for row in lane_rows] == [None], name
+        assert doc["summary"]["inventory_abs_share_delta"] is None, name
+        assert '"inventory_abs_share_delta": 0' not in text, name
     assert lane["realized_pnl_completeness_verified"] is False
     assert lane["realized_pnl_completeness_blockers"] == [
         "inventory_parity:live_positions_unreadable"
@@ -828,6 +815,14 @@ def _tca(db: Path) -> dict[str, dict[str, Any]]:
     return {str(row[0]): dict(zip(columns, row[1:], strict=True)) for row in rows}
 
 
+def _tca_ids(db: Path) -> list[str]:
+    """Every ``paper_tca_fills`` execution id, one entry per row: a duplicate row shows twice."""
+    return [
+        str(row[0])
+        for row in _sql(db, "SELECT execution_id FROM paper_tca_fills ORDER BY execution_id")
+    ]
+
+
 def _parked(db: Path) -> dict[str, dict[str, Any]]:
     rows = _sql(
         db,
@@ -899,7 +894,7 @@ def test_constraint_violating_fill_mid_batch_is_parked_alone_and_the_cursor_adva
 
     assert runner.reconcile_fills(lane, _Quotes()) == 2  # the two healthy fills
 
-    assert set(_tca(db)) == {"ex-1", "ex-3"}
+    assert _tca_ids(db) == ["ex-1", "ex-3"]
     parked = _parked(db)
     assert set(parked) == {"ex-2"}
     row = parked["ex-2"]
@@ -931,7 +926,7 @@ def test_constraint_violating_fill_mid_batch_is_parked_alone_and_the_cursor_adva
     # not faults; the parked one is neither parked nor counted a second time.
     _sql(db, "DELETE FROM paper_activity_cursor")
     assert runner.reconcile_fills(lane, _Quotes()) == 0
-    assert set(_tca(db)) == {"ex-1", "ex-3"}
+    assert _tca_ids(db) == ["ex-1", "ex-3"]
     assert _parked(db) == parked
     assert lane.counters["reconcile_integrity_error_parked"] == 1
     replay_cursor = _cursor(db)
@@ -949,7 +944,7 @@ def test_a_value_the_ledger_cannot_hold_is_parked_as_a_data_error(tmp_path: Path
     _seed_decisions(db, [("noesis-799-nvda", "NVDA", "LONG"), ("noesis-799-amd", "AMD", "LONG")])
 
     assert runner.reconcile_fills(lane, _Quotes()) == 2
-    assert set(_tca(db)) == {"ex-1", "ex-3"}
+    assert _tca_ids(db) == ["ex-1", "ex-3"]
     row = _parked(db)["ex-2"]
     assert row["reason"] == "integrity_error_parked"
     assert row["details"]["error_type"] in {"ConversionException", "OutOfRangeException"}
@@ -965,7 +960,7 @@ def test_an_integrity_error_on_an_already_recorded_execution_is_a_duplicate_not_
     db = lane.duckdb_path
     _seed_decisions(db, [("noesis-799-nvda", "NVDA", "LONG"), ("noesis-799-amd", "AMD", "LONG")])
     assert runner.reconcile_fills(lane, _Quotes()) == 3
-    assert set(_tca(db)) == {"ex-1", "ex-2", "ex-3"}
+    assert _tca_ids(db) == ["ex-1", "ex-2", "ex-3"]
 
     # A replay on which the ledger raises for every insert (as a stricter engine or an index
     # that fires before the conflict clause would): each execution is there, so none is parked.
@@ -1015,7 +1010,7 @@ def test_lock_transaction_and_sanity_errors_are_not_parked_and_still_raise(
     # Not a fault of the fill: nothing is parked, and the cursor waits right before it, so the
     # next pass tries it again.
     assert _parked(db) == {}
-    assert set(_tca(db)) == {"ex-1"}
+    assert _tca_ids(db) == ["ex-1"]
     cursor = _cursor(db)
     assert cursor is not None and cursor[0] == "ex-1"
 
@@ -1045,13 +1040,13 @@ def test_adjudicator_leaves_an_integrity_parked_fill_parked_then_records_it_once
     assert out["left_parked_integrity_error"] == 1 and out["owned_recorded"] == 0
     assert out["outcomes"][0]["detail"].startswith("ConstraintException: ")
     assert _parked(db)["ex-2"]["resolved_at_utc"] is None
-    assert set(_tca(db)) == {"ex-1", "ex-3"}
+    assert _tca_ids(db) == ["ex-1", "ex-3"]
 
     # Once the cause is gone, the same run records the fill and resolves the row.
     _sql(db, "DROP INDEX one_row_per_order")
     out = _adjudicate()
     assert out["owned_recorded"] == 1 and out["left_parked_integrity_error"] == 0
-    assert set(_tca(db)) == {"ex-1", "ex-2", "ex-3"}
+    assert _tca_ids(db) == ["ex-1", "ex-2", "ex-3"]
     row = _parked(db)["ex-2"]
     assert row["resolved_at_utc"] is not None and row["resolution_reason"] == "owned_recorded"
     assert row["reason"] == "integrity_error_parked"  # what it was parked for stays on record
@@ -1119,7 +1114,7 @@ def test_inside_the_grace_window_a_missing_causal_quote_waits_and_fabricates_not
         assert "synthetic=True" in str(excinfo.value)
         # The entry before it is recorded and the cursor holds right behind it; the exit is
         # neither recorded with some other quote nor parked nor skipped.
-        assert set(_tca(db)) == {"ex-birk-in"}
+        assert _tca_ids(db) == ["ex-birk-in"]
         assert _parked(db) == {}
         cursor = _cursor(db)
         assert cursor is not None and cursor[0] == "ex-birk-in"
@@ -1200,7 +1195,7 @@ def test_past_the_grace_window_the_exit_is_recorded_with_a_null_arrival_and_noth
 
     # A second pass has nothing left to do and stays clean.
     assert runner.reconcile_fills(lane, quotes, now_utc=BIRK_REF_TS + _m(37)) == 0
-    assert set(_tca(db)) == set(rows)
+    assert _tca_ids(db) == sorted(rows)
 
 
 _QUOTE_DEPENDENT_COLUMNS = frozenset(
@@ -1334,7 +1329,7 @@ def test_adjudicator_waits_inside_the_grace_window_and_records_a_null_arrival_pa
     # Recorded once: a second run has nothing left to adjudicate.
     out = _adjudicate(BIRK_REF_TS + _m(37))
     assert out["owned_recorded"] == 0
-    assert list(_tca(db)).count("ex-birk-out") == 1
+    assert _tca_ids(db).count("ex-birk-out") == 1  # a SQL row count: a duplicate would show
 
 
 def test_a_fill_without_an_arrival_quote_needs_explicit_provenance() -> None:
@@ -1438,14 +1433,16 @@ def test_refresh_accounts_checks_each_lane_and_hands_the_positions_to_the_aggreg
         {"symbol": "AMD", "ledger_qty": 1.0, "broker_qty": 0.0, "delta_qty": 1.0}
     ]
 
-    # The aggregator repeats the comparison against the very positions the cycle read.
+    # The aggregator repeats the comparison against the very positions the cycle read, handed
+    # over by the same helper ``run_cycle`` uses.
+    live_positions, checked_at = runner._aggregator_inventory_inputs(checks)
+    assert live_positions == {acct: check["positions"] for acct, check in checks.items()}
+    assert set(checked_at) == {PA1, PA2, PA3}
     manifest = _aggregate(
         tmp_path,
         (PA1, PA2, PA3),
-        live_positions={account: check["positions"] for account, check in checks.items()},
-        live_positions_checked_at_utc={
-            account: check["checked_at_utc"] for account, check in checks.items()
-        },
+        live_positions=live_positions,
+        live_positions_checked_at_utc=checked_at,
     )
     assert manifest["per_lane"][PA2]["inventory_parity_ok"] is True
     assert manifest["per_lane"][PA3]["inventory_parity_ok"] is False
@@ -1709,3 +1706,726 @@ def test_risk_module_is_byte_identical_and_live_execution_stays_disabled(tmp_pat
             paper_only=True,
             live_execution_enabled=True,
         )
+
+
+# ---------------------------------------------------------------------------
+# 9. TCA calibration never reads a fill without an arrival quote as a zero cost
+# ---------------------------------------------------------------------------
+
+
+def _record_quoted(
+    db: Path, execution_id: str, symbol: str, side: str, arrival: str, fill: str, ts: datetime
+) -> None:
+    """One measured fill through the production writers (arrival quote known)."""
+    record = paper_farm.compute_tca_record(
+        account=PA1,
+        lane_id=paper_farm.ALPACA_LANE_PROFILES[PA1]["lane_id"],
+        broker_order_id=f"o-{execution_id}",
+        symbol=symbol,
+        side=side,
+        order_qty=Decimal("10"),
+        arrival_price=Decimal(arrival),
+        fill_price=Decimal(fill),
+        ts_utc=ts.isoformat(),
+        execution_id=execution_id,
+    )
+    assert paper_farm.persist_tca_record_duckdb(db, record) is True
+
+
+def _record_past_grace_exit(db: Path, execution_id: str, ts: datetime) -> None:
+    """An owned exit recorded past the grace window: NULL arrival and IS, status set."""
+    record = paper_farm.compute_tca_record(
+        account=PA1,
+        lane_id=paper_farm.ALPACA_LANE_PROFILES[PA1]["lane_id"],
+        broker_order_id=f"o-{execution_id}",
+        symbol="BIRK",
+        side="SELL",
+        order_qty=Decimal("10"),
+        arrival_price=None,
+        decision_price=Decimal("50.00"),
+        fill_price=Decimal("50.00"),
+        ts_utc=ts.isoformat(),
+        execution_id=execution_id,
+        causal_quote_status=paper_farm.MISSING_CAUSAL_QUOTE_AFTER_GRACE,
+    )
+    assert paper_farm.persist_tca_record_duckdb(db, record) is True
+
+
+def _null_is_rows(db: Path) -> int:
+    rows = _sql(
+        db, "SELECT COUNT(*) FROM paper_tca_fills WHERE implementation_shortfall_bps IS NULL"
+    )
+    return int(rows[0][0])
+
+
+def _calibration(tmp_path: Path) -> dict[str, Any]:
+    return json.loads((tmp_path / "tca_calibration_manifest.json").read_text("utf-8"))
+
+
+def _run_parity(tmp_path: Path, **kw: Any) -> dict[str, Any]:
+    from tier0_sota.live import tca_parity
+
+    return tca_parity.run_tca_parity_reconciliation(
+        tmp_path, enable_default_sim_modules=False, compounding_run_id="audit-799-null-is", **kw
+    )
+
+
+def _ledger_rows(db: Path) -> list[dict[str, Any]]:
+    con = duckdb.connect(str(db), read_only=True)
+    try:
+        cursor = con.execute("SELECT * FROM paper_tca_fills ORDER BY execution_id")
+        cols = [str(d[0]) for d in cursor.description or ()]
+        return [{**dict(zip(cols, row, strict=True)), "account": PA1} for row in cursor.fetchall()]
+    finally:
+        con.close()
+
+
+def test_a_ledger_of_only_past_grace_exits_has_no_measured_fill_on_any_calibration_path(
+    tmp_path: Path,
+) -> None:
+    """Round-1 reproduction (a): one NULL-IS exit alone never reads as within parity."""
+    from tier0_sota.live import execution
+
+    db = _db(tmp_path, PA1)
+    _record_past_grace_exit(db, "ex-null-1", T0)
+    assert _null_is_rows(db) == 1
+
+    # The path the runner calls after new PAPER fills: nothing measured, nothing published.
+    assert execution.refresh_paper_tca_calibration_manifest(tmp_path) is None
+    assert not (tmp_path / "tca_calibration_manifest.json").exists()
+    assert execution.evaluate_cost_calibration_detail(tmp_path, environment="LIVE") == (
+        False,
+        "TCA_MANIFEST_MISSING_LIVE_HOLD",
+    )
+    assert execution.evaluate_cost_calibration_detail(tmp_path, environment="PAPER")[0] is False
+
+    # The full reconciliation, from the ledger and from an override of the same rows.
+    for kw in ({}, {"fills_override": _ledger_rows(db)}):
+        report = _run_parity(tmp_path, **kw)
+        assert report["total_paper_fills"] == 0
+        assert report["unmeasured_paper_fills_excluded"] == 1
+        assert report["parity_within_2x_envelope"] is False
+        cal = _calibration(tmp_path)
+        assert cal["duckdb_tca_rows"] == 0
+        assert cal["unmeasured_tca_rows_excluded"] == 1
+        assert cal["realized_mean_is_bps"] is None
+        assert cal["parity_within_2x_envelope"] is False
+        live = execution.evaluate_cost_calibration_detail(tmp_path, environment="LIVE")
+        assert live == (False, "TCA_LIVE_NO_MEASURED_FILLS")
+        paper = execution.evaluate_cost_calibration_detail(tmp_path, environment="PAPER")
+        assert paper[0] is False
+
+
+def test_a_past_grace_exit_neither_dilutes_the_mean_nor_flips_the_live_verdict(
+    tmp_path: Path,
+) -> None:
+    """Round-1 reproduction (b): one 20 bps adverse fill plus one NULL-IS exit stays adverse."""
+    from tier0_sota.live import execution
+
+    db = _db(tmp_path, PA1)
+    _record_quoted(db, "ex-adverse", "NVDA", "BUY", "100.00", "100.20", T0)
+    _record_past_grace_exit(db, "ex-null-1", T0 + _m(5))
+    assert _null_is_rows(db) == 1
+
+    refreshed = execution.refresh_paper_tca_calibration_manifest(tmp_path)
+    assert refreshed is not None
+    cal = _calibration(tmp_path)
+    assert cal["duckdb_tca_rows"] == 1
+    assert cal["unmeasured_tca_rows_excluded"] == 1
+    assert cal["realized_mean_is_bps"] == pytest.approx(20.0)
+    assert cal["liquid_ge10_tca_rows"] == 1
+    assert cal["liquid_ge10_within_2x_envelope"] is False
+    assert cal["parity_within_2x_envelope"] is False
+    assert execution.evaluate_cost_calibration_detail(tmp_path, environment="LIVE") == (
+        False,
+        "TCA_LIQUID_GE10_ADVERSE",
+    )
+
+    for kw in ({}, {"fills_override": _ledger_rows(db)}):
+        report = _run_parity(tmp_path, **kw)
+        assert report["total_paper_fills"] == 1
+        assert report["unmeasured_paper_fills_excluded"] == 1
+        assert report["realized_mean_execution_bps"] == pytest.approx(20.0)
+        assert report["realized_mean_delay_bps"] == pytest.approx(0.0)
+        assert report["parity_within_2x_envelope"] is False
+        cal = _calibration(tmp_path)
+        assert cal["duckdb_tca_rows"] == 1
+        assert cal["unmeasured_tca_rows_excluded"] == 1
+        assert cal["realized_mean_is_bps"] == pytest.approx(20.0)
+        assert execution.evaluate_cost_calibration_detail(tmp_path, environment="LIVE") == (
+            False,
+            "TCA_LIQUID_GE10_ADVERSE",
+        )
+
+
+def test_an_unmeasured_override_row_is_recognised_by_any_of_its_three_marks() -> None:
+    """NULL or non-finite shortfall, a NULL arrival, or a quote status: each excludes the row."""
+    from tier0_sota.live import tca_parity
+
+    base = {"implementation_shortfall_bps": 4.0, "arrival_price": 100.0, "fill_price": 100.04}
+    assert tca_parity._is_unmeasured_tca_row(base) is False
+    # Legacy rows without the newer cost columns keep their existing fallbacks.
+    assert tca_parity._is_unmeasured_tca_row({"implementation_shortfall_bps": 4.0}) is False
+    for marks in (
+        {"implementation_shortfall_bps": None},
+        {"implementation_shortfall_bps": float("nan")},
+        {"implementation_shortfall_bps": "not-a-number"},
+        {"arrival_price": None},
+        {"causal_quote_status": paper_farm.MISSING_CAUSAL_QUOTE_AFTER_GRACE},
+    ):
+        assert tca_parity._is_unmeasured_tca_row({**base, **marks}) is True, marks
+    no_is = dict(base)
+    del no_is["implementation_shortfall_bps"]
+    assert tca_parity._is_unmeasured_tca_row(no_is) is True
+    assert tca_parity._is_unmeasured_tca_row({**base, "causal_quote_status": "  "}) is False
+
+
+# ---------------------------------------------------------------------------
+# 10. Round-1 review: time zones, ids, LIVE lanes, re-opened faults, written-off fills
+# ---------------------------------------------------------------------------
+
+
+class _NoOffset(tzinfo):
+    """A ``tzinfo`` that states no offset: such a datetime is naive in all but name."""
+
+    def utcoffset(self, _dt: datetime | None) -> timedelta | None:
+        return None
+
+    def dst(self, _dt: datetime | None) -> timedelta | None:
+        return None
+
+    def tzname(self, _dt: datetime | None) -> str | None:
+        return None
+
+
+def _awaits(ref_ts: Any) -> runner._OwnedExitAwaitsCausalQuote:
+    return runner._OwnedExitAwaitsCausalQuote(
+        "awaits", ref_ts=ref_ts, context_without_arrival=("BIRK", "LONG")
+    )
+
+
+def test_the_grace_window_never_reads_a_naive_time_on_the_host_clock() -> None:
+    grace = runner._OWNED_EXIT_CAUSAL_QUOTE_GRACE_SECS
+    now = BIRK_REF_TS + timedelta(seconds=60)
+    # Aware times: 60 s elapsed is inside the window, 300.001 s is past it.
+    assert (
+        runner._missing_causal_quote_context(_awaits(BIRK_REF_TS), now_utc=now, grace_secs=grace)
+        is None
+    )
+    past = runner._missing_causal_quote_context(
+        _awaits(BIRK_REF_TS), now_utc=BIRK_REF_TS + timedelta(seconds=300.001), grace_secs=grace
+    )
+    assert past is not None and past.causal_quote_status == "MISSING_CAUSAL_QUOTE_AFTER_GRACE"
+    # A reference time with no offset never ends the wait, however long ago it reads.
+    naive_ref = BIRK_REF_TS.replace(tzinfo=None)
+    no_offset_ref = BIRK_REF_TS.replace(tzinfo=_NoOffset())
+    for ref in (naive_ref, no_offset_ref, naive_ref.isoformat(), "not-a-time", None):
+        assert (
+            runner._missing_causal_quote_context(
+                _awaits(ref), now_utc=BIRK_REF_TS + timedelta(days=3), grace_secs=grace
+            )
+            is None
+        ), ref
+    # An aware text reference is read as the instant it states.
+    assert (
+        runner._missing_causal_quote_context(
+            _awaits(BIRK_REF_TS.isoformat()), now_utc=now, grace_secs=grace
+        )
+        is None
+    )
+    # A naive clock is a caller error, never a silent shift by the host's UTC offset.
+    for bad_now in (now.replace(tzinfo=None), now.replace(tzinfo=_NoOffset())):
+        with pytest.raises(ValueError, match="timezone-aware"):
+            runner._missing_causal_quote_context(
+                _awaits(BIRK_REF_TS), now_utc=bad_now, grace_secs=grace
+            )
+    # A reference time later than now (a broker clock ahead) keeps waiting.
+    assert (
+        runner._missing_causal_quote_context(
+            _awaits(BIRK_REF_TS + timedelta(seconds=30)), now_utc=BIRK_REF_TS, grace_secs=grace
+        )
+        is None
+    )
+
+
+def _birk_lane_filled_late(tmp_path: Path) -> tuple[paper_farm.AlpacaPaperLane, _Broker]:
+    """The BIRK exit filled 5 s after its submission: the window runs from the submission."""
+    lane, broker = _birk_lane(tmp_path)
+    exit_order = broker.orders["ord-birk-exit"]
+    exit_order.filled_at = BIRK_REF_TS + timedelta(seconds=5)
+    for fill in broker.fills:
+        if fill["id"] == "ex-birk-out":
+            fill["transaction_time"] = exit_order.filled_at.isoformat()
+    return lane, broker
+
+
+def test_reconcile_waits_at_300_s_and_records_at_300_001_s_from_the_submission(
+    tmp_path: Path,
+) -> None:
+    lane, _broker = _birk_lane_filled_late(tmp_path)
+    db = lane.duckdb_path
+    quotes = _Quotes(empty=True)
+    # A reference time ahead of the clock, then the window's closed far end: both wait.
+    for at in (BIRK_REF_TS - timedelta(seconds=10), BIRK_REF_TS + timedelta(seconds=300)):
+        with pytest.raises(ValueError, match="Owned exit awaits a causal quote"):
+            runner.reconcile_fills(lane, quotes, now_utc=at)
+        assert _tca_ids(db) == ["ex-birk-in"]
+    # 300.001 s after the submission (295.001 s after the fill): recorded without an arrival.
+    assert (
+        runner.reconcile_fills(lane, quotes, now_utc=BIRK_REF_TS + timedelta(seconds=300.001)) == 2
+    )
+    assert _tca_ids(db) == ["ex-birk-in", "ex-birk-out", "ex-later"]
+    assert _tca(db)["ex-birk-out"]["causal_quote_status"] == "MISSING_CAUSAL_QUOTE_AFTER_GRACE"
+
+
+def test_the_adjudicator_waits_at_300_s_and_records_at_300_001_s_from_the_submission(
+    tmp_path: Path,
+) -> None:
+    lane, broker = _birk_lane_filled_late(tmp_path)
+    db = lane.duckdb_path
+    quotes = _Quotes(empty=True)
+    with pytest.raises(ValueError, match="Owned exit awaits a causal quote"):
+        runner.reconcile_fills(lane, quotes, now_utc=BIRK_REF_TS + timedelta(seconds=2))
+    exit_fill = next(fill for fill in broker.fills if fill["id"] == "ex-birk-out")
+    con = duckdb.connect(str(db))
+    try:
+        assert runner._park_reconcile_fill(
+            con,
+            lane_account=PA1,
+            fill=exit_fill,
+            order=broker.orders["ord-birk-exit"],
+            reason=paper_farm.INTEGRITY_ERROR_PARK_REASON,
+        )
+    finally:
+        con.close()
+
+    def _adjudicate(now: datetime) -> dict[str, Any]:
+        return runner.adjudicate_parked_fills(
+            lane, quotes, manifest_dir=tmp_path, audit_ref="AUDIT-799", lock_attempts=1, now_utc=now
+        )
+
+    for at in (BIRK_REF_TS - timedelta(seconds=10), BIRK_REF_TS + timedelta(seconds=300)):
+        out = _adjudicate(at)
+        assert out["left_parked_value_error"] == 1 and out["owned_recorded"] == 0, at
+        assert _parked(db)["ex-birk-out"]["resolved_at_utc"] is None
+    out = _adjudicate(BIRK_REF_TS + timedelta(seconds=300.001))
+    assert out["owned_recorded"] == 1
+    assert _tca_ids(db) == ["ex-birk-in", "ex-birk-out"]
+    assert _tca(db)["ex-birk-out"]["arrival_price"] is None
+
+
+def _as_live_lane(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(paper_farm.AlpacaPaperLane, "environment", property(lambda _self: "LIVE"))
+
+
+def test_a_live_lane_never_records_a_null_arrival_and_keeps_its_fail_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane, _broker = _birk_lane(tmp_path)
+    _as_live_lane(monkeypatch)
+    assert lane.environment == "LIVE"
+    with pytest.raises(ValueError, match="Owned exit awaits a causal quote"):
+        runner.reconcile_fills(lane, _Quotes(empty=True), now_utc=BIRK_REF_TS + _m(36))
+    assert "ex-birk-out" not in _tca_ids(lane.duckdb_path)
+    assert lane.counters.get("reconcile_missing_causal_quote_fills", 0) == 0
+
+
+def test_a_live_lane_never_parks_a_refused_fill_and_keeps_its_fail_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orders, fills = _three_entry_fills()
+    lane = _lane(tmp_path, _Broker(orders, fills))
+    db = lane.duckdb_path
+    _seed_decisions(db, [("noesis-799-nvda", "NVDA", "LONG"), ("noesis-799-amd", "AMD", "LONG")])
+    _one_row_per_order_constraint(db)
+    _as_live_lane(monkeypatch)
+    with pytest.raises(duckdb.IntegrityError):
+        runner.reconcile_fills(lane, _Quotes())
+    assert _tca_ids(db) == ["ex-1"]
+    assert "paper_parked_fills" not in {r[0] for r in _sql(db, "SHOW TABLES")} or not _parked(db)
+    assert lane.counters.get("reconcile_integrity_error_parked", 0) == 0
+    cursor = _cursor(db)
+    assert cursor is not None and cursor[0] == "ex-1"  # the refused fill was not skipped
+
+
+def test_a_refused_fill_reopens_an_earlier_terminal_row_as_an_open_fault(tmp_path: Path) -> None:
+    orders, fills = _three_entry_fills()
+    lane = _lane(tmp_path, _Broker(orders, fills))
+    db = lane.duckdb_path
+    _seed_decisions(db, [("noesis-799-nvda", "NVDA", "LONG"), ("noesis-799-amd", "AMD", "LONG")])
+    _one_row_per_order_constraint(db)
+    # An earlier run had written the middle execution off as a terminal row.
+    con = duckdb.connect(str(db))
+    try:
+        assert runner._park_reconcile_fill(
+            con,
+            lane_account=PA1,
+            fill=fills[1],
+            order=orders["ord-a"],
+            reason="unattributable_order_404",
+            details={"missing_order_id": "ord-a"},
+            resolution_reason="unattributable_order_404",
+        )
+    finally:
+        con.close()
+    assert _parked(db)["ex-2"]["resolved_at_utc"] is not None
+
+    assert runner.reconcile_fills(lane, _Quotes()) == 2
+    row = _parked(db)["ex-2"]
+    assert row["reason"] == paper_farm.INTEGRITY_ERROR_PARK_REASON
+    assert (row["resolved_at_utc"], row["resolution_reason"]) == (None, None)  # open again
+    assert row["details"]["error_type"] == "ConstraintException"
+    assert row["details"]["reopened_from"]["resolution_reason"] == "unattributable_order_404"
+    assert row["details"]["reopened_from"]["reason"] == "unattributable_order_404"
+    assert lane.counters["reconcile_integrity_error_parked"] == 1
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome is not None and outcome["reconcile_clean"] is False
+    assert outcome["reconcile_parked_fills_count"] == 1
+    assert "integrity_error_parked=1" in outcome["error"]
+    assert _sql(db, "SELECT COUNT(*) FROM paper_parked_fills WHERE execution_id = 'ex-2'") == [(1,)]
+    # An open fault is never re-opened or counted twice on a replay.
+    _sql(db, "DELETE FROM paper_activity_cursor")
+    assert runner.reconcile_fills(lane, _Quotes()) == 0
+    assert lane.counters["reconcile_integrity_error_parked"] == 1
+    assert _parked(db)["ex-2"]["details"]["reopened_from"]["reason"] == "unattributable_order_404"
+
+
+def test_no_adjudicator_branch_resolves_an_integrity_parked_fill_without_its_ledger_row(
+    tmp_path: Path,
+) -> None:
+    orders, fills = _three_entry_fills()
+    lane = _lane(tmp_path, _Broker(orders, fills))
+    db = lane.duckdb_path
+    _seed_decisions(db, [("noesis-799-nvda", "NVDA", "LONG"), ("noesis-799-amd", "AMD", "LONG")])
+    _one_row_per_order_constraint(db)
+    assert runner.reconcile_fills(lane, _Quotes()) == 2
+
+    def _adjudicate(*, dry_run: bool = False) -> dict[str, Any]:
+        return runner.adjudicate_parked_fills(
+            lane,
+            _Quotes(),
+            manifest_dir=tmp_path,
+            audit_ref="AUDIT-799",
+            lock_attempts=1,
+            now_utc=T0 + _m(90),
+            dry_run=dry_run,
+        )
+
+    def _resolved_without_a_ledger_row() -> list[tuple[Any, ...]]:
+        return _sql(
+            db,
+            "SELECT p.execution_id, p.resolution_reason FROM paper_parked_fills p "
+            "WHERE p.reason = ? AND p.resolved_at_utc IS NOT NULL AND NOT EXISTS ("
+            "SELECT 1 FROM paper_tca_fills t WHERE t.account = p.lane AND ("
+            "t.execution_id = p.execution_id OR "
+            "(t.execution_id IS NULL AND t.broker_order_id = p.order_id)))",
+            [paper_farm.INTEGRITY_ERROR_PARK_REASON],
+        )
+
+    # The ledger still refuses it: the row stays an open fault.
+    out = _adjudicate()
+    assert out["left_parked_integrity_error"] == 1 and out["rows_would_resolve"] == 0
+    assert _parked(db)["ex-2"]["resolved_at_utc"] is None
+    assert _resolved_without_a_ledger_row() == []
+    # A dry run never writes the fill, so it never resolves the row either.
+    _adjudicate(dry_run=True)
+    assert _parked(db)["ex-2"]["resolved_at_utc"] is None
+    assert _tca_ids(db) == ["ex-1", "ex-3"]
+    assert _resolved_without_a_ledger_row() == []
+    # Once it fits it is recorded, and only then resolved: the ledger row exists.
+    _sql(db, "DROP INDEX one_row_per_order")
+    assert _adjudicate(dry_run=True)["rows_would_resolve"] == 1
+    assert _parked(db)["ex-2"]["resolved_at_utc"] is None and _tca_ids(db) == ["ex-1", "ex-3"]
+    out = _adjudicate()
+    assert out["owned_recorded"] == 1
+    assert _tca_ids(db) == ["ex-1", "ex-2", "ex-3"]
+    assert _resolved_without_a_ledger_row() == []
+
+
+def test_an_offsetless_anchor_or_ledger_time_is_naive(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        performance._parse_flat_anchor(ANCHOR.replace(tzinfo=_NoOffset()), account=PA1)
+    instant, is_naive = performance._ledger_fill_instant(T0.replace(tzinfo=_NoOffset()))
+    assert is_naive is True and instant is not None and instant.tzinfo is None
+    rows = [
+        {
+            "ts_utc": (T0 + _m(1)).replace(tzinfo=_NoOffset()),
+            "account": PA1,
+            "broker_order_id": "o-1",
+            "execution_id": "e-1",
+            "symbol": "SPY",
+            "side": "BUY",
+            "filled_qty": Decimal("1"),
+            "fill_price": Decimal("600"),
+        }
+    ]
+    block = performance.compute_anchored_lane_accounting(rows, account=PA1, flat_anchor_utc=ANCHOR)
+    assert block["anchored_unusable_fills_by_reason"] == {"naive_ts_not_provably_pre_anchor": 1}
+
+
+def _spy_row(i: int, **overrides: Any) -> dict[str, Any]:
+    return {
+        "ts_utc": (T0 + _m(i)).isoformat(),
+        "account": PA1,
+        "broker_order_id": f"o-{i}",
+        "execution_id": f"e-{i}",
+        "symbol": "SPY",
+        "side": "BUY",
+        "filled_qty": Decimal("2"),
+        "fill_price": Decimal("600"),
+        **overrides,
+    }
+
+
+def test_blank_ids_never_match_and_ids_are_compared_stripped() -> None:
+    blank_entry = performance.AnchoredFillExclusion(
+        account=PA1,
+        order_id="  ",
+        execution_id="",
+        symbol="SPY",
+        signed_qty=Decimal("2"),
+        classification="adopted_test_exit_residual",
+        reason="a malformed entry",
+        audit_ref="AUDIT-799",
+    )
+    # A row without ids is never excluded by an entry without ids: it is counted as a fill.
+    row = _spy_row(1, broker_order_id=" ", execution_id=None)
+    block = performance.compute_anchored_lane_accounting(
+        [row], account=PA1, flat_anchor_utc=ANCHOR, exclusions=(blank_entry,)
+    )
+    assert block["anchored_excluded_fills_count"] == 0 and block["anchored_fills_count"] == 1
+    # Padded ids of the row and of the registry match their stripped values.
+    padded_entry = blank_entry._replace(order_id=" o-2 ", execution_id=" e-2\t")
+    block = performance.compute_anchored_lane_accounting(
+        [_spy_row(2, broker_order_id="o-2 ", execution_id=" e-2")],
+        account=PA1,
+        flat_anchor_utc=ANCHOR,
+        exclusions=(padded_entry,),
+    )
+    assert block["anchored_excluded_fills_count"] == 1 and block["anchored_fills_count"] == 0
+    # A zero quantity never forms a signed quantity, so it can never equal an entry's shares.
+    zero_entry = blank_entry._replace(order_id="o-3", execution_id="e-3", signed_qty=Decimal("0"))
+    block = performance.compute_anchored_lane_accounting(
+        [_spy_row(3, filled_qty=Decimal("0"))],
+        account=PA1,
+        flat_anchor_utc=ANCHOR,
+        exclusions=(zero_entry,),
+    )
+    assert block["anchored_excluded_fills_count"] == 0
+    assert block["anchored_unusable_fills_by_reason"] == {"exclusion_identity_mismatch": 1}
+    # Blank test-fill keys never classify a row that has no id either.
+    block = performance.compute_anchored_lane_accounting(
+        [_spy_row(4, broker_order_id="", execution_id="")],
+        account=PA1,
+        flat_anchor_utc=ANCHOR,
+        test_execution_ids={"", "  "},
+        test_order_ids={" "},
+    )
+    assert block["anchored_excluded_fills_count"] == 0 and block["anchored_fills_count"] == 1
+
+
+def test_test_fill_keys_are_read_stripped_and_blank_keys_are_dropped(tmp_path: Path) -> None:
+    db = _db(tmp_path, PA1)
+    _park_test_fill(db, PA1, " ex-t1 ", "ord-t1\t", "noesis-e2e-w2-5f1c0ffee0a1")
+    _park_test_fill(db, PA1, "ex-t2", "  ", "noesis-e2e-w2-5f1c0ffee0a2")
+    con = duckdb.connect(str(db), read_only=True)
+    try:
+        keys = performance._read_test_fill_keys(con, {"paper_parked_fills"})
+    finally:
+        con.close()
+    assert keys == {PA1: ({"ex-t1", "ex-t2"}, {"ord-t1"})}
+
+
+def _write_off(db: Path, execution_id: str, order_id: str, side: str, at: Any, reason: str) -> None:
+    con = duckdb.connect(str(db))
+    try:
+        assert runner._park_reconcile_fill(
+            con,
+            lane_account=PA1,
+            fill={
+                "id": execution_id,
+                "order_id": order_id,
+                "symbol": "TSLA",
+                "side": side,
+                "qty": "3",
+                "price": "250.00",
+                "transaction_time": at,
+            },
+            order=None,
+            reason=reason,
+            details={"missing_order_id": order_id},
+            resolution_reason=reason,
+        )
+    finally:
+        con.close()
+
+
+def test_a_round_trip_written_off_on_broker_404s_after_the_anchor_blocks_the_verdict(
+    tmp_path: Path,
+) -> None:
+    db = _db(tmp_path, PA1)
+    _seed_roundtrips(db, PA1)
+    _write_status(tmp_path, PA1)
+    # A clean, flat lane verifies.
+    lane = _aggregate(tmp_path, (PA1,), live_positions={PA1: {}})["per_lane"][PA1]
+    assert lane["realized_pnl_completeness_verified"] is True
+    assert lane["anchored_written_off_404_fills_count"] == 0
+    # Both legs of a TSLA round trip written off on 404s: the broker is flat, the ledger has
+    # neither leg, and nothing else would notice.
+    _write_off(db, "w-in", "w-o1", "buy", (T0 + _m(20)).isoformat(), "unattributable_order_404")
+    _write_off(db, "w-out", "w-o2", "sell", (T0 + _m(25)).isoformat(), "unattributable_parent_404")
+    # A pre-anchor write-off and a deliberate "not ours" decision are not counted.
+    _write_off(db, "w-old", "w-o3", "buy", (ANCHOR - _m(5)).isoformat(), "unattributable_order_404")
+    _write_off(db, "w-unowned", "w-o4", "buy", (T0 + _m(30)).isoformat(), "adjudicated_unowned")
+    _park_test_fill(db, PA1, "w-test", "w-o5", "noesis-e2e-w2-5f1c0ffee0a1")
+    manifest = _aggregate(tmp_path, (PA1,), live_positions={PA1: {}})
+    lane = manifest["per_lane"][PA1]
+    assert lane["inventory_parity_ok"] is True
+    assert lane["reconcile_faults"] == 0
+    assert lane["realized_pnl_completeness_verified"] is False
+    assert lane["realized_pnl_completeness_blockers"] == ["written_off_404_fills_after_anchor=2"]
+    assert lane["anchored_written_off_404_fills_count"] == 2
+    assert [r["execution_id"] for r in lane["anchored_written_off_404_fills"]] == ["w-in", "w-out"]
+    assert [r["signed_qty"] for r in lane["anchored_written_off_404_fills"]] == [3.0, -3.0]
+    assert (
+        f"{PA1}:written_off_404_fills_after_anchor=2"
+        in (manifest["summary"]["realized_pnl_completeness_blockers"])
+    )
+    # A row whose time cannot be placed counts (fail closed), and so does a legacy 404 write-off.
+    _write_off(db, "w-notime", "w-o6", "buy", None, "unattributable_ancestor_404")
+    _write_off(db, "w-legacy", "w-o7", "buy", (T0 + _m(40)).isoformat(), "order_not_found_404")
+    lane = _aggregate(tmp_path, (PA1,), live_positions={PA1: {}})["per_lane"][PA1]
+    assert lane["realized_pnl_completeness_blockers"] == ["written_off_404_fills_after_anchor=4"]
+    # The explicit registry is the only release: entries equal to every row in full.
+    registry = tuple(
+        performance.AnchoredFillExclusion(
+            account=PA1,
+            order_id=order_id,
+            execution_id=execution_id,
+            symbol="TSLA",
+            signed_qty=Decimal(qty),
+            classification="adopted_test_exit_residual",
+            reason="reviewed write-off",
+            audit_ref="AUDIT-799",
+        )
+        for execution_id, order_id, qty in (
+            ("w-in", "w-o1", "3"),
+            ("w-out", "w-o2", "-3"),
+            ("w-notime", "w-o6", "3"),
+            ("w-legacy", "w-o7", "3"),
+        )
+    )
+    lane = _aggregate(tmp_path, (PA1,), live_positions={PA1: {}}, anchored_exclusions=registry)[
+        "per_lane"
+    ][PA1]
+    assert lane["realized_pnl_completeness_verified"] is True
+    # A registry entry that differs in its shares releases nothing.
+    wrong = (registry[0]._replace(signed_qty=Decimal("-3")), *registry[1:])
+    lane = _aggregate(tmp_path, (PA1,), live_positions={PA1: {}}, anchored_exclusions=wrong)[
+        "per_lane"
+    ][PA1]
+    assert lane["realized_pnl_completeness_blockers"] == ["written_off_404_fills_after_anchor=1"]
+
+
+def test_a_snapshot_read_without_the_wal_is_never_a_complete_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = _db(tmp_path, PA1)
+    _seed_roundtrips(db, PA1)
+    _write_status(tmp_path, PA1)
+    real_open = performance.open_bounded_duckdb
+
+    def _locked_main_file(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if Path(path) == db:
+            raise duckdb.IOException("Could not set lock on file: held by another process")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(performance, "open_bounded_duckdb", _locked_main_file)
+    duck = performance._read_duckdb_counts(db)
+    assert duck["tca_fills_count"] == 4  # the copy still feeds the display counters
+    assert duck["ledger_read_ok"] is False
+    assert duck["ledger_read_snapshot_without_wal"] is True
+    lane = _aggregate(tmp_path, (PA1,), live_positions={PA1: {}})["per_lane"][PA1]
+    assert lane["ledger_read_snapshot_without_wal"] is True
+    assert lane["inventory_parity_ok"] is False
+    assert lane["inventory_parity_reason"] == "ledger_snapshot_without_wal"
+    assert lane["realized_pnl_completeness_verified"] is False
+    assert lane["realized_pnl_completeness_blockers"] == [
+        "ledger_snapshot_without_wal",
+        "inventory_parity:ledger_snapshot_without_wal",
+    ]
+
+
+# A ``paper_tca_fills`` table as the base version (before this PR) created it: no
+# ``causal_quote_status`` column, the unique execution index already built, a row present.
+_PRE_PR_TCA_DDL = (
+    "CREATE TABLE paper_tca_fills ("
+    "ts_utc VARCHAR, account VARCHAR, lane_id VARCHAR, broker_order_id VARCHAR, "
+    "symbol VARCHAR, side VARCHAR, session VARCHAR, route VARCHAR, "
+    "protective_stop_mode VARCHAR, order_qty DECIMAL(18, 6), filled_qty DECIMAL(18, 6), "
+    "decision_price DECIMAL(18, 6), arrival_price DECIMAL(18, 6), "
+    "fill_price DECIMAL(18, 6), horizon_price DECIMAL(18, 6), "
+    "delay_bps DECIMAL(18, 6), execution_bps DECIMAL(18, 6), "
+    "implementation_shortfall_bps DECIMAL(18, 6), commission_usd DECIMAL(18, 6), "
+    "commission_bps DECIMAL(18, 6), borrow_fee_usd DECIMAL(18, 6), "
+    "borrow_bps DECIMAL(18, 6), opportunity_bps DECIMAL(18, 6), "
+    "total_net_cost_bps DECIMAL(18, 6), total_is_usd DECIMAL(18, 6), "
+    "borrow_tier VARCHAR, borrow_days INTEGER, markout_60s_bps DECIMAL(18, 6))"
+)
+
+
+def test_a_ledger_created_before_this_change_migrates_and_takes_a_null_arrival_row(
+    tmp_path: Path,
+) -> None:
+    db = _db(tmp_path, PA1)
+    con = duckdb.connect(str(db))
+    try:
+        con.execute(_PRE_PR_TCA_DDL)
+        con.execute("ALTER TABLE paper_tca_fills ADD COLUMN execution_id VARCHAR")
+        con.execute(
+            "ALTER TABLE paper_tca_fills "
+            "ADD COLUMN taken_under_paper_breaker_override BOOLEAN DEFAULT false"
+        )
+        con.execute(
+            "CREATE UNIQUE INDEX paper_fill_execution ON paper_tca_fills(account, execution_id)"
+        )
+        con.execute(
+            "INSERT INTO paper_tca_fills (ts_utc, account, broker_order_id, symbol, side, "
+            "filled_qty, arrival_price, fill_price, implementation_shortfall_bps, execution_id) "
+            "VALUES (?, ?, 'o-old', 'NVDA', 'BUY', 1, 100, 100.1, 10, 'ex-old')",
+            [T0.isoformat(), PA1],
+        )
+    finally:
+        con.close()
+    assert "causal_quote_status" not in {r[0] for r in _sql(db, "DESCRIBE paper_tca_fills")}
+
+    _record_past_grace_exit(db, "ex-null-1", T0 + _m(5))
+
+    columns = {r[0]: r[1] for r in _sql(db, "DESCRIBE paper_tca_fills")}
+    assert columns["causal_quote_status"] == "VARCHAR"
+    rows = _sql(
+        db,
+        "SELECT execution_id, arrival_price, implementation_shortfall_bps, causal_quote_status "
+        "FROM paper_tca_fills ORDER BY execution_id",
+    )
+    assert rows == [
+        ("ex-null-1", None, None, paper_farm.MISSING_CAUSAL_QUOTE_AFTER_GRACE),
+        ("ex-old", Decimal("100.000000"), Decimal("10.000000"), None),
+    ]
+    # A replay of the same execution is deduplicated by the pre-existing unique index.
+    record = paper_farm.compute_tca_record(
+        account=PA1,
+        lane_id=paper_farm.ALPACA_LANE_PROFILES[PA1]["lane_id"],
+        broker_order_id="o-ex-null-1",
+        symbol="BIRK",
+        side="SELL",
+        order_qty=Decimal("10"),
+        arrival_price=None,
+        decision_price=Decimal("50.00"),
+        fill_price=Decimal("50.00"),
+        ts_utc=(T0 + _m(5)).isoformat(),
+        execution_id="ex-null-1",
+        causal_quote_status=paper_farm.MISSING_CAUSAL_QUOTE_AFTER_GRACE,
+    )
+    assert paper_farm.persist_tca_record_duckdb(db, record) is False
+    assert _tca_ids(db) == ["ex-null-1", "ex-old"]

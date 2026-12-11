@@ -116,6 +116,9 @@ class TcaParityReconciliationManifestV1(BaseModel):
     lanes_queried: list[str] = Field(default_factory=list)
     duckdb_errors: list[str] = Field(default_factory=list)
     total_paper_fills: int = Field(ge=0)
+    # Fills recorded without a causal arrival quote (NULL shortfall or arrival, or a
+    # ``causal_quote_status``): no sample of any cost statistic here, counted on their own.
+    unmeasured_paper_fills_excluded: int = Field(default=0, ge=0)
     total_sim_fills: int = Field(ge=0)
     symbols_replayed: list[str] = Field(default_factory=list)
     fill_rate_drift: float
@@ -204,10 +207,60 @@ def _parse_ts_ns(raw_ts: Any, fallback_idx: int) -> int:
     return base_ns + fallback_idx * BAR_DURATION_NS
 
 
+def _is_unmeasured_tca_row(row: Mapping[str, Any]) -> bool:
+    """True for a fill recorded without a causal arrival quote: it measured no cost.
+
+    Such a row has a NULL (absent or non-finite) implementation shortfall, a NULL arrival price,
+    or a ``causal_quote_status`` (``MISSING_CAUSAL_QUOTE_AFTER_GRACE``). It is a real fill, but
+    no sample of any shortfall, execution or delay statistic: read as ``0.0`` it would pull every
+    mean toward zero cost and count as a measured fill.
+    """
+    raw_is = row.get("implementation_shortfall_bps")
+    if raw_is is None or isinstance(raw_is, bool):
+        return True
+    try:
+        if not math.isfinite(float(raw_is)):
+            return True
+    except (TypeError, ValueError):
+        return True
+    if "arrival_price" in row and row.get("arrival_price") is None:
+        return True
+    return bool(str(row.get("causal_quote_status") or "").strip())
+
+
+def _split_measured_tca_rows(
+    rows: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """``(measured rows, count of unmeasured rows)``; see ``_is_unmeasured_tca_row``."""
+    measured = [dict(r) for r in rows if not _is_unmeasured_tca_row(r)]
+    return measured, len(rows) - len(measured)
+
+
+def _load_measured_paper_fills_from_duckdb(
+    manifests_dir: Path,
+) -> tuple[list[dict[str, Any]], list[str], list[str], int]:
+    """``_load_paper_fills_from_duckdb`` plus the count of unmeasured rows it left out."""
+    fills, lanes_queried, errors = _read_paper_tca_rows_from_duckdb(manifests_dir)
+    measured, unmeasured = _split_measured_tca_rows(fills)
+    return measured, lanes_queried, errors, unmeasured
+
+
 def _load_paper_fills_from_duckdb(
     manifests_dir: Path,
 ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
-    """Read `paper_tca_fills` safely from isolated `paper_lane_*.duckdb` files (read-only)."""
+    """The measured `paper_tca_fills` rows of every `paper_lane_*.duckdb` file (read-only).
+
+    A fill recorded without a causal arrival quote is left out (``_is_unmeasured_tca_row``), so
+    no calibration reader ever turns its NULL cost figures into a zero-cost sample.
+    """
+    measured, lanes_queried, errors, _ = _load_measured_paper_fills_from_duckdb(manifests_dir)
+    return measured, lanes_queried, errors
+
+
+def _read_paper_tca_rows_from_duckdb(
+    manifests_dir: Path,
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Read every `paper_tca_fills` row from isolated `paper_lane_*.duckdb` files (read-only)."""
     duckdb_files = (
         sorted(manifests_dir.glob("paper_lane_*.duckdb")) if manifests_dir.is_dir() else []
     )
@@ -405,8 +458,14 @@ def _build_calibration_manifest_payload(
     rec_2x: float,
     overall_within_2x: bool,
     be_fee_by_session: Mapping[SessionBucket, float],
+    unmeasured_fills_count: int = 0,
 ) -> dict[str, Any]:
-    """Build ``tier0.tca-calibration-manifest.v1`` payload from observed fills."""
+    """Build ``tier0.tca-calibration-manifest.v1`` payload from observed fills.
+
+    ``raw_fills`` must hold measured fills only; ``unmeasured_fills_count`` reports the fills
+    left out for want of a causal arrival quote. With none measured but some left out the
+    parity flag is never True: nothing was measured that could be inside the envelope.
+    """
     from tier0_sota.live.performance import _DEC_ZERO, _summarize_tca_fill_details, _to_dec
 
     has_order_or_qty_cols = any("broker_order_id" in r or "filled_qty" in r for r in raw_fills)
@@ -494,6 +553,7 @@ def _build_calibration_manifest_payload(
         "live_execution_enabled": False,
         "lanes_queried": list(lanes_queried),
         "duckdb_tca_rows": len(normalized_fills),
+        "unmeasured_tca_rows_excluded": int(unmeasured_fills_count),
         "duckdb_errors": list(duckdb_errors),
         "tca_aggregation_method": (
             "perold_order_and_notional_weighted"
@@ -522,7 +582,9 @@ def _build_calibration_manifest_payload(
         "sim_default_cost_bps_2x": sim_base_2x,
         "recommended_sim_cost_bps_1x": rec_1x,
         "recommended_sim_cost_bps_2x": rec_2x,
-        "parity_within_2x_envelope": overall_within_2x,
+        "parity_within_2x_envelope": bool(
+            overall_within_2x and (normalized_fills or not unmeasured_fills_count)
+        ),
         "be_plus_fee_bps_by_session": dict(be_fee_by_session),
     }
 
@@ -544,11 +606,14 @@ def run_tca_parity_reconciliation(
     """Execute shadow-replay live/paper-vs-backtest TCA parity reconciliation."""
     run_id = compounding_run_id or str(uuid.uuid4())
     if fills_override is not None:
-        raw_fills = [dict(r) for r in fills_override]
-        lanes_queried = sorted({str(r.get("account") or "override") for r in raw_fills})
+        override_rows = [dict(r) for r in fills_override]
+        lanes_queried = sorted({str(r.get("account") or "override") for r in override_rows})
+        raw_fills, unmeasured_fills = _split_measured_tca_rows(override_rows)
         duckdb_errors: list[str] = []
     else:
-        raw_fills, lanes_queried, duckdb_errors = _load_paper_fills_from_duckdb(manifests_dir)
+        raw_fills, lanes_queried, duckdb_errors, unmeasured_fills = (
+            _load_measured_paper_fills_from_duckdb(manifests_dir)
+        )
 
     resolved_catalog = catalog_dir
     if resolved_catalog is None and data_root is not None:
@@ -779,7 +844,9 @@ def run_tca_parity_reconciliation(
         agg_slip_drift = 0.0
         agg_stop_drift = 0.0
         agg_pnl_drift = 0.0
-        overall_within_2x = True
+        # No measured fill: an empty ledger has nothing to calibrate against, but fills that
+        # measured nothing are never "within the envelope".
+        overall_within_2x = unmeasured_fills == 0
 
     by_session: dict[str, dict[str, Any]] = {}
     be_fee_by_session: dict[SessionBucket, float] = {}
@@ -889,6 +956,7 @@ def run_tca_parity_reconciliation(
             rec_2x=rec_2x,
             overall_within_2x=overall_within_2x,
             be_fee_by_session=be_fee_by_session,
+            unmeasured_fills_count=unmeasured_fills,
         )
         _write_json_atomic(manifests_dir / "tca_calibration_manifest.json", cal_payload)
         calibration_synced = True
@@ -904,6 +972,7 @@ def run_tca_parity_reconciliation(
         lanes_queried=lanes_queried,
         duckdb_errors=duckdb_errors,
         total_paper_fills=len(normalized_fills),
+        unmeasured_paper_fills_excluded=unmeasured_fills,
         total_sim_fills=sum(int(v.get("sim_fills_total", 0)) for v in sim_by_symbol.values()),
         symbols_replayed=sorted(sim_by_symbol),
         fill_rate_drift=agg_fill_drift,
