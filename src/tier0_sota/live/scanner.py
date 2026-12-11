@@ -190,6 +190,34 @@ def classify_playback_provenance(
     return PLAYBACK_PROVENANCE_FROZEN_PREWALL
 
 
+_PLAYBACK_STAMP_KEYS: Final[tuple[str, ...]] = (
+    "prewall_cutoff_iso",
+    "prewall_cutoff_date",
+    "playback_provenance",
+)
+
+
+def _bridge_over_playback_context(
+    playback_ctx: Mapping[str, Any], over_ctx: Mapping[str, Any]
+) -> dict[str, Any]:
+    """``playback_ctx | over_ctx``, except that a bridge row does not restamp playback history.
+
+    Item 834. An edge-bridge row is stamped at the wall as a constant and labelled
+    ``FROZEN_PREWALL_ADR0040_0044``. Beside history from a playback file that passed the fit
+    gate its fields are merged in as before, but the cutoff stamp a reader takes as its as-of,
+    and the provenance label, stay the playback file's.
+    """
+    merged = dict(playback_ctx) | dict(over_ctx)
+    if (
+        playback_ctx.get("playback_provenance") == PLAYBACK_PROVENANCE_STRICT_FIT
+        and over_ctx.get("playback_provenance") == PLAYBACK_PROVENANCE_FROZEN_PREWALL
+    ):
+        for key in _PLAYBACK_STAMP_KEYS:
+            if key in playback_ctx:
+                merged[key] = playback_ctx[key]
+    return merged
+
+
 def _is_paper_environment(environment: str | None) -> bool:
     """True only for an explicit PAPER environment (LIVE/SIM/None stay fail-closed)."""
     return environment is not None and str(environment).strip().upper() == "PAPER"
@@ -5120,11 +5148,11 @@ def compute_first_hint_unusual_volume_movers(
             else ("EARLY_RUNNER_SCOUT" if scout_admitted else "EXTENDED_UNUSUAL_VOLUME")
         )
 
-        hist_edge_entry = dict(pb_lookup.get(sym) or {}) | dict(
-            (historical_edge_by_symbol or {}).get(sym) or {}
+        hist_edge_entry = _bridge_over_playback_context(
+            pb_lookup.get(sym) or {}, (historical_edge_by_symbol or {}).get(sym) or {}
         )
         hist_ctx = (
-            dict(pb_lookup.get(sym) or {}) | dict(raw_hc)
+            _bridge_over_playback_context(pb_lookup.get(sym) or {}, raw_hc)
             if isinstance((raw_hc := row.get("historical_context")), Mapping)
             else dict(hist_edge_entry)
         )
@@ -9414,7 +9442,7 @@ class ExtremeMoverScanner:
                 now,
                 keep_non_playback=True,
             )
-            hist_ctx = pb_ctx | hist_edge_ctx
+            hist_ctx = _bridge_over_playback_context(pb_ctx, hist_edge_ctx)
             mtf_summary_entry = dict(mtf_sum)
             mtf_summary_entry["mtf_sync_state"] = str(market_indicator_mtf_sync["mtf_sync_state"])
             raw_inline_scan_hist: Mapping[str, Any] | None = (
@@ -11466,7 +11494,7 @@ def build_live_lane_preset_bundle(
             decision_ts_invalid=bundle_ts_invalid,
             keep_non_playback=True,
         )
-        merged_hist_ctx = pb_row_ctx | filtered_hist_ctx
+        merged_hist_ctx = _bridge_over_playback_context(pb_row_ctx, filtered_hist_ctx)
         raw_mtf_sum = (
             dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
         )
@@ -11507,7 +11535,7 @@ def build_live_lane_preset_bundle(
             row_pb_filtered = _strip_rejected_playback_fields(row_pb_filtered)
         if bundle_ts_invalid or hist_rejected:
             filtered_hist_ctx = _strip_rejected_playback_fields(filtered_hist_ctx)
-            merged_hist_ctx = pb_row_ctx | filtered_hist_ctx
+            merged_hist_ctx = _bridge_over_playback_context(pb_row_ctx, filtered_hist_ctx)
         validated_bundle_tier = _resolve_cutoff_validated_historical_tier(
             row=row,
             row_for_playback=row_pb_filtered,

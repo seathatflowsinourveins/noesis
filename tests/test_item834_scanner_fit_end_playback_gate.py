@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import polars as pl
 import pytest
 from scripts import build_persymbol_mtf_playback_manifest as pb_builder
 from tests.alpaca_sim import FaultInjectingAlpacaSim
@@ -371,7 +372,9 @@ def test_open_condition_a_profile_with_events_and_no_hit_rate_weighs_the_bridge_
     assert high[1] != low[1]
 
 
-def _paper_farm(tmp_path: Path, now_utc: datetime, price: str) -> tuple[Any, dict[str, Any]]:
+def _paper_farm(
+    tmp_path: Path, now_utc: datetime, price: str, *, symbol: str = SYM
+) -> tuple[Any, dict[str, Any]]:
     sims = {
         acct: FaultInjectingAlpacaSim(start=now_utc, session="RTH")
         for acct in ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3")
@@ -379,13 +382,13 @@ def _paper_farm(tmp_path: Path, now_utc: datetime, price: str) -> tuple[Any, dic
     for sim in sims.values():
         sim.set_account(equity="100000", last_equity="100000", multiplier="4")
         sim.set_asset(
-            SYM,
+            symbol,
             marginable=True,
             shortable=True,
             margin_requirement_long="25",
             margin_requirement_short="30",
         )
-        sim.set_price(SYM, price)
+        sim.set_price(symbol, price)
     paper_dir = tmp_path / "paper"
     paper_dir.mkdir(parents=True, exist_ok=True)
     return pf.PaperFarmCoordinator(paper_dir, alpaca_clients=sims), sims
@@ -1229,12 +1232,18 @@ class _FixedClockScanner(scanner.ExtremeMoverScanner):
 
 
 def _offline_scanner(
-    manifest_dir: Path, symbols: tuple[str, ...] = (SYM,)
+    manifest_dir: Path,
+    symbols: tuple[str, ...] = (SYM,),
+    *,
+    summary_parquet: Path | None = None,
+    calm_vix: bool = False,
 ) -> scanner.ExtremeMoverScanner:
     """``ExtremeMoverScanner`` over generated bars and snapshots: no broker, no network.
 
     Every symbol gets the same bars and snapshot, so two symbols differ only in what the
-    playback file says of them.
+    playback file, and the edge bridge's summary file if one is given, say of them. With
+    ``calm_vix`` the scan also finds a quiet volatility-proxy reading; without one the paper
+    read of the movers file assumes stress and caps every plan, which hides other effects.
     """
     bars_start = SCAN_NOW.replace(second=0, microsecond=0) - timedelta(minutes=_SCAN_BARS)
     bars = [
@@ -1267,6 +1276,8 @@ def _offline_scanner(
         "SOXX": _snap(230.0, 229.0, 2_000_000.0),
         "RSP": _snap(175.0, 174.8, 1_500_000.0),
     } | {sym: _snap(117.0, 112.0, 4_000_000.0) for sym in symbols}
+    if calm_vix:
+        snaps[scanner.VIX_PROXY_SYMBOL] = _snap(30.0, 30.2, 3_000_000.0)
 
     class _Screener:
         def get_market_movers(self, _req: Any) -> SimpleNamespace:
@@ -1326,6 +1337,7 @@ def _offline_scanner(
         adv20_cache_path=cache_dir / "a.json",
         # The scan reads the playback file from this file's directory.
         multi_interval_manifest_path=manifest_dir / "multi_interval_sota_decision_manifest.json",
+        persymbol_summary_parquet_path=summary_parquet,
     )
 
 
@@ -1429,9 +1441,11 @@ def test_scan_with_wall_stamped_bridge_rows_and_fit_end_playback_completes(
     sc, manifest_dir = _scan_setup(tmp_path, monkeypatch, "fit_end", symbols=(SYM, "NOPB"))
     doc = sc.scan(top_k=10, output_path=manifest_dir / "movers.json")
     history = next(e for e in doc["entries"] if e["symbol"] == SYM)["historical_context"]
-    # The bridge row's wall stamp and the playback's fit-end stamp travel together.
-    assert history["prewall_cutoff_iso"] == scanner.PREWALL_PIT_WALL_DATE
-    assert history["prewall_cutoff_date"] == FIT_END_ISO
+    # The bridge row's statistics are merged in; the stamp and the label stay the file's.
+    assert history["prewall_cutoff_iso"] == history["prewall_cutoff_date"] == FIT_END_ISO
+    assert history["playback_provenance"] == scanner.PLAYBACK_PROVENANCE_STRICT_FIT
+    assert history["historical_edge_tier"] == "PROVEN_POSITIVE_EDGE"
+    assert history["historical_win_rate"] == 0.52
     with_history = [kw for kw in seen if kw["symbol"] == SYM]
     assert with_history and {kw["prewall_cutoff_date"] for kw in with_history} == {FIT_END_ISO}
     assert {kw["as_of_ns"] for kw in with_history} == {FIT_END_DAY_END_NS}
@@ -3649,3 +3663,348 @@ def test_a_disarm_the_refused_file_carried_no_longer_forbids_an_open_positions_a
         "DECISIVE_TIER_S",
         "TIER_1_MEGA_FLAGSHIP_LIQUID",
     )
+
+
+# --------------------------------------------------------------------------------------
+# The edge bridge: a second stored file, which the gate does not judge
+# --------------------------------------------------------------------------------------
+
+# Statistics only: the loader derives the tier from them (40 trades are enough for one).
+_BRIDGE_STATISTICS: dict[str, dict[str, Any]] = {
+    "losing": {"sim_win_rate": 0.35, "sim_profit_factor": 0.60, "sim_trades_count": 40},
+    "winning": {"sim_win_rate": 0.58, "sim_profit_factor": 1.60, "sim_trades_count": 40},
+}
+_BRIDGE_TIER = {
+    "none": "UNMAPPED",
+    "losing": "NEGATIVE_PREWALL_EDGE",
+    "winning": "PROVEN_POSITIVE_EDGE",
+}
+# RICH has full history in the playback file, NOPB is not in it.
+_BRIDGE_SYMBOLS = ("RICH", "NOPB")
+_BRIDGE_FILE_STATES = ("accepted", "refused", "absent")
+
+
+def _bridge_scan(tmp_path: Path, state: str, bridge: str) -> dict[str, Any]:
+    """The real scan with the real bridge loader over a synthetic summary file.
+
+    Nothing is patched: the summary file is a parquet written here, the loader derives the
+    edge tier from the row's own statistics, and the movers file the scan writes is read
+    back as the paper lane reads it.
+    """
+    base = tmp_path / f"{state}-{bridge}"
+    manifest_dir = base / "manifests"
+    manifest_dir.mkdir(parents=True)
+    if state == "accepted":
+        _write(manifest_dir, _fit_end_doc(per_symbol_profiles={"RICH": _profile("RICH")}))
+    elif state == "refused":
+        late = "2026-10-15T23:59:00Z"
+        _write(
+            manifest_dir,
+            _production_case_doc()
+            | {"per_symbol_profiles": {"RICH": _profile("RICH", max_bar_close_utc=late)}},
+        )
+    summary = base / "bridge" / "persymbol_unified_summary.parquet"
+    summary.parent.mkdir()
+    if bridge != "none":
+        pl.DataFrame(
+            [
+                {"symbol": sym, "sim_prewall_only": True, **_BRIDGE_STATISTICS[bridge]}
+                for sym in _BRIDGE_SYMBOLS
+            ]
+        ).write_parquet(summary)
+    movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
+    scan = _offline_scanner(
+        manifest_dir, _BRIDGE_SYMBOLS, summary_parquet=summary, calm_vix=True
+    ).scan(top_k=10, output_path=movers_path)
+    bundle = scanner.build_live_lane_preset_bundle(
+        scan, output_path=manifest_dir / "live_lane_order_preset_bundle.json"
+    )
+    ranking = scan["grand_market_ranking"]
+    return {
+        "scan": scan,
+        "entries": {e["symbol"]: e for e in scan["entries"]},
+        "bundle": {i["symbol"]: i for i in bundle["top_potential_symbols"]},
+        "disarmed": {r["symbol"]: r["disarm_reasons"] for r in ranking["disarmed_candidates"]},
+        "paper_rows": pf._paper_scanner_rows(
+            json.loads(movers_path.read_text(encoding="utf-8")), {}
+        ),
+    }
+
+
+def _paper_plan(root: Path, result: dict[str, Any], sym: str) -> Any:
+    """What the paper lane plans for the row it read from the movers file."""
+    farm, _sims = _paper_farm(root, SCAN_NOW, "117.00", symbol=sym)
+    return farm.route_situations(
+        result["paper_rows"][sym],
+        result["paper_rows"],
+        macro_regime=int(result["scan"]["macro_regime"]["regime"]),
+        session="RTH",
+        market_indicator_mtf_sync=result["scan"]["market_indicator_mtf_sync"],
+        now_s=SCAN_NOW.timestamp(),
+    )
+
+
+# What the bridge does not touch on the scan entry and the bundle item.
+_BRIDGE_UNTOUCHED_ENTRY = (
+    "extreme_mover_eligible",
+    "side",
+    "session",
+    "score",
+    "initial_stop_px",
+    "trailing_schedule",
+    "min_trailing_pct",
+    "disarm_reasons",
+    scanner.PLAYBACK_GATE_STATUS_FIELD,
+    scanner.PLAYBACK_GATE_REASON_FIELD,
+)
+_BRIDGE_UNTOUCHED_ITEM = ("order_mode", "collar_bps", "stop_price", "min_trailing_pct", "side")
+
+
+@pytest.mark.parametrize("state", _BRIDGE_FILE_STATES)
+def test_a_losing_bridge_row_blocks_the_symbol_whatever_the_playback_gate_says(
+    tmp_path: Path, state: str
+) -> None:
+    """Disclosed, not bounded here: the gate judges the playback file only.
+
+    A losing row in the bridge's summary file lowers the symbol's tiers and allocation, puts
+    it on the ranking's disarmed list, makes its paper-farm row ineligible (so there is no
+    plan) and forbids an add to an open position. It does so with the playback file accepted,
+    refused or absent, and for a symbol with playback history as for one without. Stops, the
+    minimum trail, the scan's own eligibility flag and the order mode do not change.
+    """
+    without = _bridge_scan(tmp_path, state, "none")
+    losing = _bridge_scan(tmp_path, state, "losing")
+
+    for sym in _BRIDGE_SYMBOLS:
+        plain, hit = without["entries"][sym], losing["entries"][sym]
+        assert plain["mtf_summary"]["historical_edge_tier"] == "UNMAPPED"
+        assert hit["mtf_summary"]["historical_edge_tier"] == "NEGATIVE_PREWALL_EDGE"
+        # The tier and the allocation go down.
+        assert (plain["confidence_tier"], hit["confidence_tier"]) == (
+            "DECISIVE_TIER_S",
+            "CONFIDENT_TIER_A",
+        )
+        assert (plain["symbol_quality_tier"], hit["symbol_quality_tier"]) == (
+            "TIER_1_MEGA_FLAGSHIP_LIQUID",
+            "TIER_2_MID_INSTITUTIONAL_LIQUID",
+        )
+        assert hit["decisive_confidence_score"] < plain["decisive_confidence_score"]
+        assert hit["recommended_cash_alloc_pct"] < plain["recommended_cash_alloc_pct"]
+        # The ranking disarms it, and the paper lane's read of the file makes it ineligible.
+        assert sym not in without["disarmed"]
+        assert losing["disarmed"][sym] == ["NEGATIVE_PREWALL_EDGE"]
+        assert without["paper_rows"][sym]["extreme_mover_eligible"] is True
+        assert losing["paper_rows"][sym]["extreme_mover_eligible"] is False
+        assert isinstance(_paper_plan(tmp_path / f"p0-{sym}", without, sym), pf.PaperLaneEntryPlan)
+        assert _paper_plan(tmp_path / f"p1-{sym}", losing, sym) is None
+        # The add to an open position, from the row the paper supervisor reads.
+        assert _add_preflight(
+            tmp_path / f"a0-{sym}", without["paper_rows"][sym] | {"symbol": SYM}
+        ) == (None, "DECISIVE_TIER_S", "TIER_1_MEGA_FLAGSHIP_LIQUID")
+        assert _add_preflight(
+            tmp_path / f"a1-{sym}", losing["paper_rows"][sym] | {"symbol": SYM}
+        ) == (
+            "LOW_CONFIDENCE_PYRAMID_FORBIDDEN",
+            "CONFIDENT_TIER_A",
+            "TIER_2_MID_INSTITUTIONAL_LIQUID",
+        )
+        # What does not change.
+        for key in _BRIDGE_UNTOUCHED_ENTRY:
+            assert hit[key] == plain[key], (sym, key)
+        for key in _BRIDGE_UNTOUCHED_ITEM:
+            assert losing["bundle"][sym][key] == without["bundle"][sym][key], (sym, key)
+        # The gate's own effect is the same with or without the row.
+        assert hit["recommended_auto_leverage_tier"] == plain["recommended_auto_leverage_tier"]
+        assert hit["playback_event_count"] == plain["playback_event_count"]
+
+
+@pytest.mark.parametrize("state", _BRIDGE_FILE_STATES)
+def test_a_winning_bridge_row_raises_the_score_and_the_plans_leverage_target(
+    tmp_path: Path, state: str
+) -> None:
+    """The other direction, disclosed as well: the gate does not judge this file."""
+    without = _bridge_scan(tmp_path, state, "none")
+    winning = _bridge_scan(tmp_path, state, "winning")
+
+    for sym in _BRIDGE_SYMBOLS:
+        plain, hit = without["entries"][sym], winning["entries"][sym]
+        assert hit["mtf_summary"]["historical_edge_tier"] == "PROVEN_POSITIVE_EDGE"
+        assert hit["decisive_confidence_score"] > plain["decisive_confidence_score"]
+        assert hit["confidence_tier"] == plain["confidence_tier"] == "DECISIVE_TIER_S"
+        assert sym not in winning["disarmed"]
+        assert winning["paper_rows"][sym]["extreme_mover_eligible"] is True
+        plan_plain = _paper_plan(tmp_path / f"p0-{sym}", without, sym)
+        plan_hit = _paper_plan(tmp_path / f"p1-{sym}", winning, sym)
+        assert isinstance(plan_plain, pf.PaperLaneEntryPlan)
+        assert isinstance(plan_hit, pf.PaperLaneEntryPlan)
+        assert plan_plain.opportunity_leverage is not None
+        assert plan_hit.opportunity_leverage is not None
+        target_plain = plan_plain.opportunity_leverage.target_cumulative_notional_mult
+        target_hit = plan_hit.opportunity_leverage.target_cumulative_notional_mult
+        has_history = state == "accepted" and sym == "RICH"
+        if has_history:
+            # With accepted playback history the target is at the tier's ceiling already.
+            assert target_hit == target_plain
+        else:
+            assert target_hit > target_plain
+        # The quantity, the stop and the trail of the plan are the same in this fixture.
+        assert (plan_hit.qty, plan_hit.stop_price, plan_hit.min_trailing_pct) == (
+            plan_plain.qty,
+            plan_plain.stop_price,
+            plan_plain.min_trailing_pct,
+        )
+        assert _add_preflight(
+            tmp_path / f"a1-{sym}", winning["paper_rows"][sym] | {"symbol": SYM}
+        ) == _add_preflight(tmp_path / f"a0-{sym}", without["paper_rows"][sym] | {"symbol": SYM})
+        for key in _BRIDGE_UNTOUCHED_ENTRY:
+            assert hit[key] == plain[key], (sym, key)
+        for key in _BRIDGE_UNTOUCHED_ITEM:
+            assert winning["bundle"][sym][key] == without["bundle"][sym][key], (sym, key)
+
+
+def test_without_a_bridge_row_the_gate_alone_decides_the_plan_on_the_paper_path(
+    tmp_path: Path,
+) -> None:
+    # The first-day figures, on the row the paper lane reads from the movers file.
+    plans = {
+        state: _paper_plan(tmp_path / f"p-{state}", _bridge_scan(tmp_path, state, "none"), "RICH")
+        for state in _BRIDGE_FILE_STATES
+    }
+    assert all(isinstance(plan, pf.PaperLaneEntryPlan) for plan in plans.values())
+    assert {state: plan.qty for state, plan in plans.items()} == {
+        "accepted": 561,
+        "refused": 247,
+        "absent": 247,
+    }
+    assert len({(plan.stop_price, plan.min_trailing_pct) for plan in plans.values()}) == 1
+
+
+@pytest.mark.parametrize("bridge", ["losing", "winning"])
+def test_a_bridge_row_does_not_restamp_history_from_an_accepted_playback_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bridge: str
+) -> None:
+    seen = _spy_inputs(monkeypatch, "SymbolPlaybackQualityInput")
+    accepted = _bridge_scan(tmp_path, "accepted", bridge)
+
+    history = accepted["entries"]["RICH"]["historical_context"]
+    # The stamp a reader takes as its as-of, and the label, are the playback file's.
+    assert history["prewall_cutoff_iso"] == history["prewall_cutoff_date"] == FIT_END_ISO
+    assert history["playback_provenance"] == scanner.PLAYBACK_PROVENANCE_STRICT_FIT
+    # The bridge's statistics and its tier are still in the context beside them.
+    assert history["historical_edge_tier"] == _BRIDGE_TIER[bridge]
+    assert history["historical_win_rate"] == _BRIDGE_STATISTICS[bridge]["sim_win_rate"]
+    assert history["n_ignition_events"] == 145
+    with_history = [kw for kw in seen if kw["symbol"] == "RICH"]
+    assert with_history and {kw["as_of_ns"] for kw in with_history} == {FIT_END_DAY_END_NS}
+    # The paper lane reads the same context from the movers file, and so does the bundle.
+    paper_history = accepted["paper_rows"]["RICH"]["historical_context"]
+    assert paper_history["prewall_cutoff_iso"] == FIT_END_ISO
+    assert paper_history["playback_provenance"] == scanner.PLAYBACK_PROVENANCE_STRICT_FIT
+    # A symbol the playback file does not hold has only the bridge row: stamped at the wall.
+    alone = accepted["entries"]["NOPB"]["historical_context"]
+    assert alone["prewall_cutoff_iso"] == WALL_ISO
+    assert alone["playback_provenance"] == scanner.PLAYBACK_PROVENANCE_FROZEN_PREWALL
+    assert "prewall_cutoff_date" not in alone
+
+
+@pytest.mark.parametrize("state", ["refused", "absent"])
+def test_beside_a_refused_or_absent_playback_file_a_bridge_row_keeps_its_wall_stamp(
+    tmp_path: Path, state: str
+) -> None:
+    history = _bridge_scan(tmp_path, state, "winning")["entries"]["RICH"]["historical_context"]
+    assert history["prewall_cutoff_iso"] == WALL_ISO
+    assert history["playback_provenance"] == scanner.PLAYBACK_PROVENANCE_FROZEN_PREWALL
+    assert "n_ignition_events" not in history
+
+
+def test_the_merge_keeps_a_playback_stamp_only_against_a_bridge_row() -> None:
+    strict = scanner.PLAYBACK_PROVENANCE_STRICT_FIT
+    frozen = scanner.PLAYBACK_PROVENANCE_FROZEN_PREWALL
+    playback = {
+        "prewall_cutoff_iso": FIT_END_ISO,
+        "prewall_cutoff_date": FIT_END_ISO,
+        "playback_provenance": strict,
+        "n_ignition_events": 145,
+        "historical_edge_tier": "MIXED_POSITIVE_WINRATE",
+    }
+    bridge_row = {
+        "prewall_cutoff_iso": WALL_ISO,
+        "playback_provenance": frozen,
+        "historical_edge_tier": "NEGATIVE_PREWALL_EDGE",
+        "historical_win_rate": 0.35,
+    }
+    merged = scanner._bridge_over_playback_context(playback, bridge_row)
+    assert merged == playback | {
+        "historical_edge_tier": "NEGATIVE_PREWALL_EDGE",
+        "historical_win_rate": 0.35,
+    }
+    # Everything else is the plain merge it was: the later mapping wins.
+    for over in (
+        {},
+        {"prewall_cutoff_iso": WALL_ISO},
+        {"prewall_cutoff_iso": "2026-09-28", "playback_provenance": strict},
+    ):
+        assert scanner._bridge_over_playback_context(playback, over) == playback | over
+    for under in ({}, {"prewall_cutoff_iso": WALL_ISO, "playback_provenance": frozen}):
+        assert scanner._bridge_over_playback_context(under, bridge_row) == under | bridge_row
+    # Neither argument is changed.
+    assert playback["prewall_cutoff_iso"] == FIT_END_ISO
+    assert bridge_row["prewall_cutoff_iso"] == WALL_ISO
+
+
+@pytest.mark.parametrize("state", ["refused", "absent"])
+def test_a_bridge_row_changes_nothing_in_a_paper_reverse_without_playback(
+    tmp_path: Path, state: str
+) -> None:
+    """Both ways a paper reverse is armed read the playback history only.
+
+    The reconcile pass judges the row's event count and reversal hit rate, and the print path
+    judges the context the supervisor stored from the row's playback statistics. A bridge row
+    carries neither, losing or winning, so with the playback file refused or absent the
+    reverse is the one armed on the code's prior alone.
+    """
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    judged = ("n_reconcile_events", "shrunk_reconcile_hit_rate", "reconcile_confidence")
+    from_the_row: dict[str, Any] = {}
+    from_a_print: dict[str, Any] = {}
+    stored: dict[str, Any] = {}
+    for bridge in ("none", "losing", "winning"):
+        row = _bridge_scan(tmp_path, state, bridge)["paper_rows"]["RICH"]
+        climax = _climax_row(row["historical_context"]) | {
+            "playback_scarcity": row.get("playback_scarcity"),
+        }
+        # The reconcile pass: judged from the row.
+        _farm, _lane, guard = _open_guard(tmp_path / f"g-{bridge}", now_utc)
+        candidate = guard.evaluate_live_climax_reconcile_from_row(
+            climax, current_price=Decimal("123.00"), session="RTH", now_utc=now_utc
+        )
+        assert candidate is not None
+        from_the_row[bridge] = {key: guard.reconcile_reverse_decision[key] for key in judged}
+        # A print: judged from the context the supervisor stored from the same row.
+        _farm2, lane2, stored_guard = _open_guard(tmp_path / f"s-{bridge}", now_utc)
+        execution._sync_guard_pyramid_metadata(stored_guard, macro_regime=1, row_meta=climax)
+        stored[bridge] = {
+            key: stored_guard.reconcile_context[key]
+            for key in ("n_reconcile_events", "reconcile_reversal_hit_rate")
+        }
+        request = stored_guard._build_extreme_volume_reconcile_input(Decimal("123.00"), "RTH")
+        assert request is not None
+        triggered, _decision, _candidate = (
+            stored_guard.maybe_trigger_extreme_volume_reconcile_reverse(
+                request, now_utc=now_utc, drawdown_breaker=lane2.breaker, now_s=now_utc.timestamp()
+            )
+        )
+        assert triggered
+        from_a_print[bridge] = {key: stored_guard.reconcile_reverse_decision[key] for key in judged}
+
+    assert from_the_row["losing"] == from_the_row["winning"] == from_the_row["none"]
+    assert from_the_row["none"]["n_reconcile_events"] == 0
+    assert from_a_print["losing"] == from_a_print["winning"] == from_a_print["none"]
+    assert from_a_print["none"]["n_reconcile_events"] == 0
+    # Pinned as it is: the stored context is not the same in form. A symbol with a losing
+    # row is on the ranking's disarmed list, so its paper-farm row carries no playback
+    # statistics block and the context falls to its defaults; with no event the rate has no
+    # weight either way, which is why the decisions above are equal.
+    assert stored["winning"] == stored["none"]
+    assert stored["none"]["n_reconcile_events"] in (None, 0)
+    assert stored["losing"]["n_reconcile_events"] == 0
