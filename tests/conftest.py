@@ -108,10 +108,32 @@ def no_live_broker_access(monkeypatch: pytest.MonkeyPatch) -> Iterator[LiveBroke
         )
 
 
+# The tracking address every test starts with: this machine's discard port, where no MLflow
+# server listens. The code's default when the name is unset is the workstation's own server.
+NO_MLFLOW_SERVER_URI = "http://127.0.0.1:9"
+
+
 @pytest.fixture(autouse=True)
 def _isolate_workstation_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Never share the workstation's runtime data root, Optuna DB or DuckDB spill directory."""
+    """Never share the workstation's data root, state root, Optuna DB or DuckDB spill directory.
+
+    A session on the workstation inherits ``TIER0_DATA_ROOT``, ``SOTA_DATA_ROOT``,
+    ``TIER0_MARKET_DATA_ROOT``, ``TIER0_STATE_ROOT``, ``INSPECT_LOG_DIR`` and
+    ``MLFLOW_TRACKING_URI`` with the workstation's values. Every test gets its own data root,
+    state root and Inspect log folder, so a path resolved during a test (the default Optuna
+    store under the state root, for one) stays inside the test's temporary folder, and a
+    tracking address at which no server listens. A path a module works out when it is
+    imported is not covered by this.
+    """
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "data-root"))
+    # ``SOTA_DATA_ROOT`` is a second name the workstation session exports for its data root;
+    # no Python here reads it today. The state root holds the Optuna store and the logs.
+    monkeypatch.setenv("SOTA_DATA_ROOT", str(tmp_path / "data-root"))
+    monkeypatch.setenv("TIER0_STATE_ROOT", str(tmp_path / "state-root"))
+    # Inspect writes its logs here when a caller names no folder of its own.
+    monkeypatch.setenv("INSPECT_LOG_DIR", str(tmp_path / "inspect-logs"))
+    # Unset, the code falls back to the workstation's own tracking server, so the name is set.
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", NO_MLFLOW_SERVER_URI)
     # A workstation market-root override would otherwise outrank this test's data root.
     monkeypatch.delenv("TIER0_MARKET_DATA_ROOT", raising=False)
     monkeypatch.delenv("TIER0_OPTUNA_STORAGE", raising=False)
