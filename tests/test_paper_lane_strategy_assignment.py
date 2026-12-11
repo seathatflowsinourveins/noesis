@@ -575,6 +575,131 @@ def test_scanner_proxy_submission_and_execution_report(farm, tmp_path, monkeypat
     )
 
 
+def test_a_rank_built_at_the_wall_is_dropped_and_the_supervisor_goes_on_without_it(
+    farm, tmp_path, monkeypatch, caplog
+):
+    """Item 834, end to end: the same supervisor run as above, with the rank judged at the wall.
+
+    The entry's as-of is after the close of the last fit session, so the paper ingest does not
+    take it. The supervisor's pass still completes, names the entry it dropped, and builds no
+    candidate from the rank: the leveraged proxy the rank would have routed to is not offered.
+    """
+    now = datetime.now(UTC).isoformat()
+    source = {
+        **MOVER_ADMISSION_EVIDENCE,
+        "symbol": "NVDA",
+        "side": "BUY",
+        "session": "RTH",
+        "bar_close_utc": now,
+        "extreme_mover_eligible": True,
+        "last_price": 500,
+        "natr_pct": 0.022,
+    }
+    proxy = {
+        "symbol": "NVDL",
+        "session": "RTH",
+        "bar_close_utc": now,
+        "natr_pct": 0.024,
+        "min_trailing_pct": 0.003,
+        "last_price": 25,
+        "extreme_mover_eligible": False,
+    }
+    (tmp_path / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now,
+                "macro_regime": {
+                    "regime": 1,
+                    "vix_available": True,
+                    "vix_proxy_daily_pct": 0.5,
+                    "stress_vix_level": 18,
+                },
+                "entries": [source, proxy],
+            }
+        )
+    )
+    wall_signal = signal("NVDA")
+    assert wall_signal.as_of_ns == conviction.PREWALL_CUTOFF_UTC_NS > discovery.FIT_END_CLOSE_UTC_NS
+    (tmp_path / "conviction_potential_universe.json").write_text(
+        conviction.rank_conviction_universe(
+            [wall_signal], scanner_entries=[source, proxy]
+        ).model_dump_json()
+    )
+    stop, subscribed = threading.Event(), threading.Event()
+
+    class Stream:
+        def __init__(self, *_args, feed):
+            self.feed = feed
+
+        def subscribe_trades(self, callback, *symbols):
+            self.callback = callback
+            if self.feed == DataFeed.SIP:
+                subscribed.set()
+
+        def run(self):
+            if self.feed == DataFeed.SIP:
+                assert subscribed.wait(15)
+                for _ in range(300):
+                    if pass_completed() or stop.wait(0.05):
+                        break
+                stop.set()
+            assert stop.wait(15)
+
+        def stop(self):
+            stop.set()
+
+    def pass_completed() -> bool:
+        return any(
+            (call.args[0].get("reconcile_health") or {}).get("last_completed_pass_utc")
+            for call in publisher.publish.call_args_list
+        )
+
+    monkeypatch.setattr(execution, "STEADY_STATE_REPORT_INTERVAL_SECS", 0.0)
+    monkeypatch.setattr(execution, "StockDataStream", Stream)
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _: farm)
+    monkeypatch.setattr(farm, "trade_update_streams", lambda: {})
+    monkeypatch.setattr(engine, "classify_us_equity_session_et", lambda _: "RTH")
+    quotes = _FakeDataClient({"NVDL": (24.99, 25.01), "NVDA": (499.99, 500.01)})
+    monkeypatch.setattr(
+        execution.ExtremeMoverScanner, "from_env", lambda: SimpleNamespace(data_client=quotes)
+    )
+    publisher = Mock(spec=execution.ValkeyExecutionPublisher)
+    with caplog.at_level("WARNING"):
+        execution.run_execution(tmp_path, stop=stop, valkey_publisher=publisher)
+    statuses = [call.args[0] for call in publisher.publish.call_args_list]
+    status = json.loads((tmp_path / "paper_farm_execution_status.json").read_text())
+
+    # The pass completed: a dropped entry is not a refused rank.
+    health = status["reconcile_health"]
+    assert (health["status"], health["failures_total"]) == ("OK", 0)
+    assert health["last_completed_pass_utc"] is not None
+    # The drop is named, with what the entry would have authorised.
+    drops = [r.getMessage() for r in caplog.records if "not taken" in r.getMessage()]
+    assert drops and all(
+        msg.startswith("conviction rank entry for NVDA not taken")
+        and f"as_of_ns={conviction.PREWALL_CUTOFF_UTC_NS}" in msg
+        and "entry_allowed=True" in msg
+        for msg in drops
+    )
+    # Nothing is built from the rank: its proxy is never a candidate and never subscribed for
+    # an entry of its own, and no order is sent.
+    offered = [set(st["paper_lane_assignments"]["candidates"]) for st in statuses]
+    assert all("NVDL" not in names for names in offered)
+    assert not status["active_positions"]
+    assert farm.lanes["ALPACA_PA1"].trading_client.submitted_requests == []
+    # Paper goes on: the source symbol is planned from its own row, with no stage, no
+    # leverage and no proxy from the rank.
+    assert offered[-1] == {"NVDA"}
+    plan = statuses[-1]["paper_lane_assignments"]["candidates"]["NVDA"]
+    assert (plan["source_symbol"], plan["symbol"]) == ("NVDA", "NVDA")
+    assert plan["conviction_stage"] is None
+    assert plan["auto_leverage"] is None
+    assert plan["auto_leverage_plan"]["resolved_symbol"] == "NVDA"
+    assert plan["auto_leverage_plan"]["leverage_stage"] == "UNLEVERED_DELEVERED"
+
+
 def test_scanner_proxy_submission_survives_forced_stop_coverage_reconcile(
     tmp_path, farm, monkeypatch, caplog
 ):
