@@ -4715,6 +4715,11 @@ def test_both_files_refused_for_their_bounds_leave_every_cell_as_with_neither_fi
     target and the trail of an open position on the reconcile path and on a print are then
     what they are with neither file. The same two files cut at the fit end are the control:
     taken, they move cells of every symbol, so the equality is not one of empty states.
+
+    Of the two open positions, the adopted one is the reader of the row: its trail comes from
+    the scan row. The position the supervisor opened takes its trail from its plan and reads
+    the row for its tiers and its add only, so its stop, trail and orders are equal in every
+    state by the code's design and not by anything the files could show here.
     """
     neither = _both_scan(tmp_path / "s", "neither", calibration=calibration)
     accepted = _both_scan(tmp_path / "s", "accepted", calibration=calibration)
@@ -4741,7 +4746,7 @@ def test_both_files_refused_for_their_bounds_leave_every_cell_as_with_neither_fi
         assert provenance[scanner.SUMMARY_GATE_REASON_FIELD] == summary_reason
         for sym in _BOTH_SYMBOLS:
             # The rows as wholes: nothing but the gate's own report differs.
-            for rows in ("entries", "paper_rows", "merged_rows", "bundle"):
+            for rows in ("entries", "paper_rows", "merged_rows", "bundle", "ranking"):
                 differing = _both_differing_paths(refused[rows][sym], neither[rows][sym])
                 assert differing <= _BOTH_REPORT_PATHS, (state, sym, rows, sorted(differing))
                 if _BOTH_CALIBRATION_SOURCE in differing:
@@ -4769,6 +4774,9 @@ def test_both_files_refused_for_their_bounds_leave_every_cell_as_with_neither_fi
         "LOSR": _BOTH_MOVED_BY_A_LOSING_LABEL,
         "NEGP": _BOTH_MOVED_BY_A_LOSING_LABEL,
     }, json.dumps(moved)
+    for sym in _BOTH_SYMBOLS:
+        # The ranking row read here carries a trail floor: the cell is not empty on both sides.
+        assert neither_cells[sym]["ranking_trail_floor"] is not None, sym
     every_moved_cell = {cell for cells in moved.values() for cell in cells}
     assert set(neither_cells["WINR"]) - every_moved_cell - set(_BOTH_MOVED_BY_A_SUMMARY_TRAIL) == (
         _BOTH_MOVED_BY_NO_FILE

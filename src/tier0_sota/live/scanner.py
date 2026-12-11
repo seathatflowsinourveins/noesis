@@ -3238,9 +3238,11 @@ def load_historical_edge_bridge(
                 summary_reason = f"missing_column:{SUMMARY_SIMULATION_ROWS_COLUMN}"
             # A refused file is not decoded: the loop below runs over no row.
             df = pl.read_parquet(raw_pq) if summary_reason is None else pl.DataFrame()
-            summary_step = "rows"
             if "sim_prewall_only" in df.columns:
                 df = df.filter(pl.col("sim_prewall_only").fill_null(False))
+            # From here on the file is read and its columns have their types: what fails
+            # now is a row.
+            summary_step = "rows"
             for row in df.to_dicts():
                 sym = str(row.get("symbol") or "").strip().upper()
                 if not sym:

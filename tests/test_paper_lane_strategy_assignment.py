@@ -626,6 +626,7 @@ def test_a_rank_built_at_the_wall_is_dropped_and_the_supervisor_goes_on_without_
         ).model_dump_json()
     )
     stop, subscribed = threading.Event(), threading.Event()
+    printed_after_a_pass: list[bool] = []
 
     class Stream:
         def __init__(self, *_args, feed):
@@ -642,6 +643,8 @@ def test_a_rank_built_at_the_wall_is_dropped_and_the_supervisor_goes_on_without_
                 for _ in range(300):
                     if pass_completed() or stop.wait(0.05):
                         break
+                # The print counts only after a pass: before one, no symbol is a candidate.
+                printed_after_a_pass.append(pass_completed())
                 # The print that opens the proxy's position in the test above, where the rank
                 # is taken. Here the proxy is no candidate, so the print opens nothing.
                 asyncio.run(
@@ -682,7 +685,9 @@ def test_a_rank_built_at_the_wall_is_dropped_and_the_supervisor_goes_on_without_
     health = status["reconcile_health"]
     assert (health["status"], health["failures_total"]) == ("OK", 0)
     assert health["last_completed_pass_utc"] is not None
-    # No order is sent and no position is opened on the print of the rank's proxy.
+    # No order is sent and no position is opened on the print of the rank's proxy, which
+    # was delivered once, after a completed pass.
+    assert printed_after_a_pass == [True]
     assert farm.lanes["ALPACA_PA1"].trading_client.submitted_requests == []
     assert not status["active_positions"]
     # The drop is named, with what the entry would have authorised.
