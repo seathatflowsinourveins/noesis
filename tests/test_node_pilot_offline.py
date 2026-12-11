@@ -534,11 +534,12 @@ def test_r5_f4_and_f8_scanner_pit_checks_and_native_per_symbol_profiles_manifest
     native_manifest.write_text(
         json.dumps(
             {
-                "prewall_cutoff_iso": "2026-10-15",
+                "prewall_cutoff_iso": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
                 "strict_causal_pit": True,
                 "zero_postwall_data": True,
                 "generated_at_utc": "2026-10-15T14:56:00Z",
-                "max_observed_bar_close_utc": "2026-10-15T14:55:00Z",
+                "max_observed_bar_close_utc": "2026-10-01T14:55:00Z",
                 "per_symbol_profiles": {
                     "AMD": {
                         "symbol": "AMD",
@@ -548,7 +549,7 @@ def test_r5_f4_and_f8_scanner_pit_checks_and_native_per_symbol_profiles_manifest
                         "reconcile_reversal_hit_rate": 0.80,
                         "n_ignition_events": 25,
                         "n_reconcile_events": 15,
-                        "max_observed_bar_close_utc": "2026-10-15T14:55:00Z",
+                        "max_observed_bar_close_utc": "2026-10-01T14:55:00Z",
                     }
                 },
             }
@@ -574,11 +575,12 @@ def test_r6_codex_r3_finding_5_native_playback_rejects_future_header_and_row_tim
     base_score = baseline["sized_candidates"][0]["scanner_score"]
 
     base_manifest: dict[str, Any] = {
-        "prewall_cutoff_iso": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
         "strict_causal_pit": True,
         "zero_postwall_data": True,
         "generated_at_utc": "2026-10-15T14:52:00Z",
-        "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+        "max_observed_bar_close_utc": "2026-10-01T14:52:00Z",
         "per_symbol_profiles": {
             "AMD": {
                 "symbol": "AMD",
@@ -588,7 +590,7 @@ def test_r6_codex_r3_finding_5_native_playback_rejects_future_header_and_row_tim
                 "reconcile_reversal_hit_rate": 0.80,
                 "n_ignition_events": 25,
                 "n_reconcile_events": 15,
-                "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+                "max_observed_bar_close_utc": "2026-10-01T14:52:00Z",
             }
         },
     }
@@ -641,11 +643,12 @@ def test_r7_codex_r4_f2_nanosecond_future_timestamp_rejected_at_decision_boundar
 
     def _manifest_doc(pub_ts: str) -> dict[str, Any]:
         return {
-            "prewall_cutoff_iso": "2026-10-15",
+            "prewall_cutoff_iso": "2026-10-01",
+            "fit_cutoff_iso": "2026-10-01",
             "strict_causal_pit": True,
             "zero_postwall_data": True,
             "generated_at_utc": "2026-10-15T14:52:00Z",
-            "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+            "max_observed_bar_close_utc": "2026-10-01T14:52:00Z",
             "per_symbol_profiles": {
                 "AMD": {
                     "symbol": "AMD",
@@ -655,7 +658,7 @@ def test_r7_codex_r4_f2_nanosecond_future_timestamp_rejected_at_decision_boundar
                     "reconcile_reversal_hit_rate": 0.80,
                     "n_ignition_events": 25,
                     "n_reconcile_events": 15,
-                    "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+                    "max_observed_bar_close_utc": "2026-10-01T14:52:00Z",
                     "published_at_utc": pub_ts,
                 }
             },
@@ -694,11 +697,12 @@ def test_r7_codex_r4_f3_manifest_toctou_swap_cannot_bypass_validated_bytes(
     base_score = baseline["sized_candidates"][0]["scanner_score"]
 
     causal_zero_bonus = {
-        "prewall_cutoff_iso": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
         "strict_causal_pit": True,
         "zero_postwall_data": True,
         "generated_at_utc": "2026-10-15T14:52:00Z",
-        "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+        "max_observed_bar_close_utc": "2026-10-01T14:52:00Z",
         "per_symbol_profiles": {
             "AMD": {
                 "symbol": "AMD",
@@ -708,17 +712,18 @@ def test_r7_codex_r4_f3_manifest_toctou_swap_cannot_bypass_validated_bytes(
                 "reconcile_reversal_hit_rate": 0.50,
                 "n_ignition_events": 10,
                 "n_reconcile_events": 10,
-                "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+                "max_observed_bar_close_utc": "2026-10-01T14:52:00Z",
             }
         },
     }
     future_positive = {
-        "prewall_cutoff_iso": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
         "strict_causal_pit": True,
         "zero_postwall_data": True,
         "generated_at_utc": "2026-10-15T14:52:00Z",
         "manifest_generated_at_utc": "2026-10-15T23:50:00Z",
-        "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+        "max_observed_bar_close_utc": "2026-10-01T14:52:00Z",
         "per_symbol_profiles": {
             "AMD": {
                 "symbol": "AMD",
@@ -728,7 +733,7 @@ def test_r7_codex_r4_f3_manifest_toctou_swap_cannot_bypass_validated_bytes(
                 "reconcile_reversal_hit_rate": 0.80,
                 "n_ignition_events": 25,
                 "n_reconcile_events": 15,
-                "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+                "max_observed_bar_close_utc": "2026-10-01T14:52:00Z",
             }
         },
     }
@@ -760,11 +765,12 @@ _R8_BOUNDARY = "2026-10-15T15:00:00"  # decision ceiling of the deterministic AM
 
 def _r8_native_manifest_doc(pub_ts: Any, *, key: str = "published_at_utc") -> dict[str, Any]:
     return {
-        "prewall_cutoff_iso": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
         "strict_causal_pit": True,
         "zero_postwall_data": True,
         "generated_at_utc": "2026-10-15T14:52:00Z",
-        "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+        "max_observed_bar_close_utc": "2026-10-01T14:52:00Z",
         "per_symbol_profiles": {
             "AMD": {
                 "symbol": "AMD",
@@ -774,7 +780,7 @@ def _r8_native_manifest_doc(pub_ts: Any, *, key: str = "published_at_utc") -> di
                 "reconcile_reversal_hit_rate": 0.80,
                 "n_ignition_events": 25,
                 "n_reconcile_events": 15,
-                "max_observed_bar_close_utc": "2026-10-15T14:52:00Z",
+                "max_observed_bar_close_utc": "2026-10-01T14:52:00Z",
                 key: pub_ts,
             }
         },

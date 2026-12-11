@@ -1242,6 +1242,7 @@ def _resolve_point_in_time_playback_lookup(
     as_of_dt = _utc_dt_floor_us(ceiling_ns)
     filtered: dict[str, dict[str, Any]] = {}
     excluded_future = 0
+    playback_gate: dict[str, Any] | None = None
     mode = "POINT_IN_TIME_EMPTY"
     # Diagnostic for fail-closed rejections: ``<scope>.<field>`` of every present timestamp the
     # exact parser refused (unsupported form or sub-nanosecond precision). Values are not echoed.
@@ -1347,9 +1348,11 @@ def _resolve_point_in_time_playback_lookup(
                     with tempfile.TemporaryDirectory(prefix="tier0_pb_manifest_") as tmp_dir:
                         snap_path = Path(tmp_dir) / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
                         snap_path.write_bytes(raw_bytes)
-                        loaded = scanner._load_persymbol_mtf_playback_lookup(
+                        loaded, native_gate = scanner._load_persymbol_mtf_playback_gated(
                             Path(tmp_dir), as_of_utc=as_of_dt
                         )
+                    # The record names the manifest that was asked for, not the snapshot copy.
+                    playback_gate = native_gate | {"manifest_path": str(p)}
                     for sym_k, prof_v in loaded.items():
                         sym = str(sym_k).strip().upper()
                         if (
@@ -1360,7 +1363,13 @@ def _resolve_point_in_time_playback_lookup(
                             )
                         ):
                             filtered[sym] = dict(prof_v)
-                excluded_future += max(0, len(raw_native) - len(filtered))
+                # A file the scanner's fit gate refused is not a future profile: the gate
+                # record below carries its reason instead.
+                if (
+                    playback_gate is None
+                    or playback_gate["status"] != scanner.PLAYBACK_GATE_REFUSED
+                ):
+                    excluded_future += max(0, len(raw_native) - len(filtered))
         else:
             raw_map = doc.get("symbols") or doc.get("per_symbol") or doc.get("profiles") or {}
             if isinstance(raw_map, Mapping):
@@ -1418,6 +1427,8 @@ def _resolve_point_in_time_playback_lookup(
         "future_profiles_excluded_count": excluded_future,
         "unparseable_timestamp_fields": sorted(unparseable_fields),
         "lookup_sha256": compute_canonical_sha256(filtered),
+        # Item 834: the scanner's fit gate on a native manifest; None when no file was loaded.
+        "playback_gate": playback_gate,
     }
     return filtered, prov
 
@@ -1447,6 +1458,7 @@ def replay_production_scan_and_sizer(
     first_hint, anomalies, scan_meta = scanner.compute_first_hint_unusual_volume_movers(
         scanner_rows,
         playback_by_symbol=pb_lookup,
+        playback_gate=pb_prov.get("playback_gate"),
         top_n=max(1, len(scanner_rows)),
     )
     if not first_hint:

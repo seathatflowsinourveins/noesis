@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 
 from tier0_sota import conviction as conv
+from tier0_sota import discovery as disc
 from tier0_sota import risk as rk
 from tier0_sota.live import paper_farm as pf
 from tier0_sota.live import runner
@@ -950,6 +951,14 @@ def test_paper_farm_quality_classification_and_lane_entry_plan(tmp_path: pathlib
     """paper_farm classifies MRNA Tier-1 vs SLGL Tier-3 (qty=1) and propagates PIT checks."""
     mrna_fund, mrna_liq = _mrna_profiles()
     slgl_fund, slgl_liq = _slgl_profiles()
+    # Item 834: a signal synthesized for an opportunity admits no filing accepted after the
+    # close of the last fit session, so these two are filed inside the fit window.
+    fit_window_filing = {
+        "sec_accepted_ns": disc.FIT_END_CLOSE_UTC_NS - 86_400_000_000_000,
+        "known_from_date": "2026-09-28",
+    }
+    mrna_fund = mrna_fund.model_copy(update=fit_window_filing)
+    slgl_fund = slgl_fund.model_copy(update=fit_window_filing)
 
     q_mrna = pf.classify_symbol_liquidity_quality(
         {

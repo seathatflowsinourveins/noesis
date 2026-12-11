@@ -71,6 +71,7 @@ from tier0_sota.live import terminal_feed_store
 from tier0_sota.live.compounding_feedback import (
     CompoundingFeedbackPolicySnapshot,
     evaluate_symbol_feedback_gate,
+    read_json_retry,
     resolve_session_be_plus_fee_bps,
     snapshot_compounding_feedback_policy,
 )
@@ -158,6 +159,20 @@ MIN_EDGE_TIER_TRADE_COUNT: Final[int] = 8
 # mislabeled as the strict FIT window (<= STRICT_FIT_CUTOFF_ISO).
 PLAYBACK_PROVENANCE_FROZEN_PREWALL: Final[str] = "FROZEN_PREWALL_ADR0040_0044"
 PLAYBACK_PROVENANCE_STRICT_FIT: Final[str] = "STRICT_FIT_CUTOFF_ISO"
+# Item 834: the close of the last fit session (2026-10-02T00:00:00Z) as an instant. An observed
+# bar close is compared with it as an instant; its date prefix says nothing about either side.
+STRICT_FIT_END_CLOSE_UTC: Final[datetime] = datetime.fromtimestamp(
+    disc.FIT_END_CLOSE_UTC_NS // 1_000_000_000, tz=UTC
+)
+PLAYBACK_GATE_SCHEMA_VERSION: Final[str] = "tier0.persymbol-playback-fit-gate.v1"
+PLAYBACK_GATE_DOC_FIELD: Final[str] = "playback_quality_gate"
+PLAYBACK_GATE_STATUS_FIELD: Final[str] = "playback_gate_status"
+PLAYBACK_GATE_REASON_FIELD: Final[str] = "playback_gate_reason"
+PLAYBACK_GATE_ACCEPTED: Final[str] = "ACCEPTED"
+PLAYBACK_GATE_REFUSED: Final[str] = "REFUSED"
+PLAYBACK_GATE_TIMING_REFUSED: Final[str] = "TIMING_REFUSED"
+PLAYBACK_GATE_ABSENT: Final[str] = "ABSENT"
+PLAYBACK_GATE_NOT_EVALUATED: Final[str] = "NOT_EVALUATED"
 
 
 def classify_playback_provenance(
@@ -173,6 +188,40 @@ def classify_playback_provenance(
     if has_explicit_fit_cutoff and _ISO_DATE_RE.match(raw) and raw <= STRICT_FIT_CUTOFF_ISO:
         return PLAYBACK_PROVENANCE_STRICT_FIT
     return PLAYBACK_PROVENANCE_FROZEN_PREWALL
+
+
+_PLAYBACK_STAMP_KEYS: Final[tuple[str, ...]] = (
+    "prewall_cutoff_iso",
+    "prewall_cutoff_date",
+    "playback_provenance",
+)
+
+
+def _bridge_over_playback_context(
+    playback_ctx: Mapping[str, Any], over_ctx: Mapping[str, Any]
+) -> dict[str, Any]:
+    """``playback_ctx | over_ctx``, except that a bridge row does not restamp playback history.
+
+    Item 834. An edge-bridge row is stamped at the wall as a constant and labelled
+    ``FROZEN_PREWALL_ADR0040_0044``. Beside history from a playback file that passed the fit
+    gate its fields are merged in as before, but the cutoff stamp a reader takes as its as-of,
+    and the provenance label, stay the playback file's.
+
+    History from an accepted file is known by its own cutoff, at or before the fit end, and
+    not by its label: a file accepted on a floor-provenance span with no fit-cutoff field
+    carries the same label as the bridge row.
+    """
+    merged = dict(playback_ctx) | dict(over_ctx)
+    if over_ctx.get("playback_provenance") != PLAYBACK_PROVENANCE_FROZEN_PREWALL:
+        return merged
+    own_cutoff = _parse_strict_iso_date(
+        playback_ctx.get("prewall_cutoff_iso") or playback_ctx.get("prewall_cutoff_date")
+    )
+    if own_cutoff is not None and own_cutoff <= STRICT_FIT_CUTOFF_ISO:
+        for key in _PLAYBACK_STAMP_KEYS:
+            if key in playback_ctx:
+                merged[key] = playback_ctx[key]
+    return merged
 
 
 def _is_paper_environment(environment: str | None) -> bool:
@@ -270,6 +319,8 @@ DEFAULT_EARLY_MOVER_WEIGHTS: dict[str, float] = {
     "breakout_leader_bonus": 8.0,
 }
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# Fractional seconds finer than a microsecond with a non-zero digit past the sixth.
+_SUB_MICROSECOND_REMAINDER_RE = re.compile(r"[.,]\d{6}\d*[1-9]")
 _OCC_SYM_RE = re.compile(r"^[A-Z0-9.-]{1,6}\d{6}([CP])\d{8}$")
 _CORP_ACTION_PRIORITY: tuple[str, ...] = (
     "REVERSE_SPLIT",
@@ -4193,22 +4244,23 @@ def _first_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
 
 def _parse_utc_iso_opt(raw: Any) -> datetime | None:
     """Parse an ISO-8601 timestamp or datetime strictly into a timezone-aware UTC datetime."""
-    if isinstance(raw, datetime):
-        if raw.tzinfo is None or raw.utcoffset() is None:
-            return None
-        return raw.astimezone(UTC)
-    if not isinstance(raw, str):
-        return None
-    tok = raw.strip()
-    if not tok:
-        return None
+    # A year at either end of the calendar overflows on conversion to UTC: not an instant.
     try:
+        if isinstance(raw, datetime):
+            if raw.tzinfo is None or raw.utcoffset() is None:
+                return None
+            return raw.astimezone(UTC)
+        if not isinstance(raw, str):
+            return None
+        tok = raw.strip()
+        if not tok:
+            return None
         dt = datetime.fromisoformat(tok.replace("Z", "+00:00"))
-    except ValueError:
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
+        return dt.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None or dt.utcoffset() is None:
-        return None
-    return dt.astimezone(UTC)
 
 
 def _is_within_prewall_utc_cutoff(raw_ts: Any) -> bool:
@@ -4273,16 +4325,111 @@ def _is_playback_profile_available_as_of(
     return not (require_provenance and not has_explicit_close and not wall_raw)
 
 
-def _load_persymbol_mtf_playback_lookup(
+_PLAYBACK_PROFILE_CLOSE_KEYS: Final[tuple[str, ...]] = (
+    "max_observed_bar_close_utc",
+    "max_bar_close_utc",
+    "last_included_close_utc",
+)
+_PLAYBACK_PROFILE_CUTOFF_KEYS: Final[tuple[str, ...]] = (
+    "prewall_cutoff_iso",
+    "prewall_cutoff_date",
+    "fit_cutoff_iso",
+)
+
+
+def _playback_gate_stamp(doc: Mapping[str, Any] | None, *keys: str) -> str | None:
+    """A provenance stamp of the playback file as written, for display; never a profile value."""
+    if not isinstance(doc, Mapping):
+        return None
+    for key in keys:
+        raw = doc.get(key)
+        if raw is not None:
+            return raw[:64] if isinstance(raw, str) else type(raw).__name__
+    return None
+
+
+def _playback_gate_result(
+    status: str,
+    reason: str | None,
+    *,
+    path: Path | None,
+    doc: Mapping[str, Any] | None = None,
+    as_of_utc: datetime | str | None = None,
+    history_symbols_count: int = 0,
+    negative_disarms_kept_count: int = 0,
+) -> dict[str, Any]:
+    """The outcome of the playback fit gate as it is shown in every document that used it.
+
+    Stamps and counts only. ``negative_disarms_in_file_count`` against
+    ``negative_disarms_kept_count`` says how many disarms a refusal cleared.
+    """
+    raw_profiles = doc.get("per_symbol_profiles") if isinstance(doc, Mapping) else None
+    has_profiles = isinstance(doc, Mapping) and isinstance(raw_profiles, Mapping)
+    return {
+        "schema_version": PLAYBACK_GATE_SCHEMA_VERSION,
+        "status": status,
+        "reason": reason,
+        "manifest_path": str(path) if path is not None else None,
+        "as_of_utc": (
+            as_of_utc.isoformat()
+            if isinstance(as_of_utc, datetime)
+            else (str(as_of_utc)[:64] if as_of_utc is not None else None)
+        ),
+        "fit_end_iso": STRICT_FIT_CUTOFF_ISO,
+        "fit_end_close_utc": STRICT_FIT_END_CLOSE_UTC.isoformat(),
+        "prewall_cutoff_iso": _playback_gate_stamp(
+            doc, "prewall_cutoff_iso", "prewall_cutoff_date"
+        ),
+        "fit_cutoff_iso": _playback_gate_stamp(doc, "fit_cutoff_iso"),
+        "max_observed_bar_close_utc": _playback_gate_stamp(doc, "max_observed_bar_close_utc"),
+        "generated_at_utc": _playback_gate_stamp(doc, "generated_at_utc"),
+        "profiles_in_file_count": len(raw_profiles) if has_profiles else None,
+        "history_symbols_count": int(history_symbols_count),
+        "negative_disarms_in_file_count": (
+            len(_extract_negative_disarm_lookup(doc)) if has_profiles else None
+        ),
+        "negative_disarms_kept_count": int(negative_disarms_kept_count),
+    }
+
+
+def _playback_gate_absent(path: Path) -> dict[str, Any]:
+    """Gate record for a playback file that is not there; said in the log as well."""
+    logging.getLogger(__name__).info(
+        "persymbol_mtf_playback absent: path=%s; no playback history", path
+    )
+    return _playback_gate_result(PLAYBACK_GATE_ABSENT, "playback_manifest_absent", path=path)
+
+
+def _playback_gate_not_evaluated(reason: str) -> dict[str, Any]:
+    """Gate record for a lookup the caller supplied: this code did not read or judge a file."""
+    return _playback_gate_result(PLAYBACK_GATE_NOT_EVALUATED, reason, path=None)
+
+
+def _playback_gate_entry_fields(gate: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The two fields every entry carries so the gate's outcome travels with the row."""
+    eff = gate if isinstance(gate, Mapping) else _playback_gate_not_evaluated("no_gate_record")
+    return {
+        PLAYBACK_GATE_STATUS_FIELD: eff.get("status"),
+        PLAYBACK_GATE_REASON_FIELD: eff.get("reason"),
+    }
+
+
+def _load_persymbol_mtf_playback_gated(
     manifest_dir: Path | None = None,
     *,
     as_of_utc: datetime | str | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Load PIT-safe (<= 2026-10-15) per-symbol MTF playback quality profiles fail-closed.
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Load per-symbol MTF playback profiles through the strict-fit gate, with the reason.
 
-    When ``as_of_utc`` is provided, binds both snapshot-level and per-profile timestamps strictly
-    to ``as_of_utc`` so historical intraday replay never leaks future same-day bars while valid
-    post-wall live sessions still consume the frozen October pre-wall profile.
+    The file is used only if its cutoff is at or before the fit end (`STRICT_FIT_CUTOFF_ISO`)
+    and every observed bar close in it, as an instant, is no later than the close of the last
+    fit session (`STRICT_FIT_END_CLOSE_UTC`). A file that fails returns no history for any
+    symbol, a disarm included, and never raises: the caller goes on without this one input.
+
+    A file that passes is then bound to ``as_of_utc`` as before: a file published or observed
+    after that instant gives no history, and only its explicit negative-edge disarms are kept.
+    The second value says which of these happened and why; it is written into every document
+    built from the lookup.
     """
     if manifest_dir is not None:
         path = Path(manifest_dir) / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
@@ -4293,30 +4440,154 @@ def _load_persymbol_mtf_playback_lookup(
             if env_root
             else DEFAULT_PERSYMBOL_MTF_PLAYBACK_MANIFEST
         )
-    if not path.is_file():
-        return {}
+    log = logging.getLogger(__name__)
+    doc: Any = None
+
+    def _refuse(reason: str) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        log.warning(
+            "persymbol_mtf_playback refused (%s): path=%s; no playback history for any symbol",
+            reason,
+            path,
+        )
+        return {}, _playback_gate_result(
+            PLAYBACK_GATE_REFUSED, reason, path=path, doc=doc, as_of_utc=as_of_utc
+        )
+
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return {}
+        present = path.is_file()
+    except OSError as exc:
+        return _refuse(f"unreadable_manifest_path:{type(exc).__name__}")
+    if not present:
+        return {}, _playback_gate_absent(path)
+    try:
+        # Rides out the moment a writer is replacing the file, as the workflow manifest's
+        # own read of it did.
+        doc = read_json_retry(path)
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
+        doc = None
+        return _refuse(f"unreadable_or_invalid_json:{type(exc).__name__}")
     if not isinstance(doc, Mapping):
-        return {}
-    wall_raw = str(doc.get("prewall_cutoff_iso") or doc.get("prewall_cutoff_date") or "").strip()
-    if not (_ISO_DATE_RE.match(wall_raw) and wall_raw <= PREWALL_PIT_WALL_DATE):
-        return {}
+        return _refuse("non_object_manifest")
     if doc.get("strict_causal_pit") is not True:
-        return {}
+        return _refuse("strict_causal_pit_not_true")
     if doc.get("zero_postwall_data") is False:
-        return {}
+        return _refuse("zero_postwall_data_false")
+    raw_profiles = doc.get("per_symbol_profiles")
+    if not isinstance(raw_profiles, Mapping):
+        return _refuse("missing_per_symbol_profiles")
+
+    # The fit gate. The validator accepts a file whose only cutoff is `fit_cutoff_iso`, so the
+    # pre-wall stamp this loader hands on to every profile is required here in its own right.
+    wall_raw = str(doc.get("prewall_cutoff_iso") or doc.get("prewall_cutoff_date") or "").strip()
+    if not wall_raw:
+        return _refuse("fit_gate:invalid_or_missing_cutoff:prewall_cutoff_iso=missing")
+    # The observed maximum itself is required. Any other observed close or cutoff stamp the
+    # file carries, at the top or in a profile, is held to the same two bounds (not to the
+    # maximum the file states): one profile past them refuses the whole file. A profile's
+    # label never ends in `.fit_cutoff_iso`: only the file's own fit cutoff answers the
+    # validator's requirement of one.
+    cutoff_fields: list[tuple[str, Any]] = [
+        *_calibration_cutoff_fields(doc),
+        ("prewall_cutoff_date", doc.get("prewall_cutoff_date")),
+    ]
+    observed_close_fields: list[tuple[str, Any]] = [
+        ("max_observed_bar_close_utc", doc.get("max_observed_bar_close_utc"))
+    ]
+
+    def _present(raw: Any) -> bool:
+        return raw is not None and not (isinstance(raw, str) and not raw.strip())
+
+    def _earliest_stamp(stamps: Sequence[Any]) -> Any:
+        """The earliest of the pre-wall stamps given, as a date.
+
+        A stamp that is not a date is handed on as it is: the validator refuses it by name.
+        """
+        days: list[str] = []
+        for raw in stamps:
+            if not _present(raw):
+                continue
+            day = _parse_strict_iso_date(raw)
+            if day is None:
+                return raw
+            days.append(day)
+        return min(days) if days else None
+
+    # A close is also held to the close of the day of the pre-wall stamp it is published
+    # under: the stamp every reader of a profile takes as its as-of when the profile carries
+    # no as-of of its own. A profile with no stamp of its own is handed the file's below.
+    doc_stamps = [doc.get("prewall_cutoff_iso"), doc.get("prewall_cutoff_date")]
+    doc_own_cutoff = _earliest_stamp(doc_stamps)
+    observed_close_own_cutoffs: dict[str, Any] = {"max_observed_bar_close_utc": doc_own_cutoff}
+    if _present(doc.get("last_included_close_utc")):
+        observed_close_fields.append(
+            ("last_included_close_utc", doc.get("last_included_close_utc"))
+        )
+        observed_close_own_cutoffs["last_included_close_utc"] = doc_own_cutoff
+    for raw_sym, raw_prof in raw_profiles.items():
+        if not isinstance(raw_prof, Mapping):
+            continue
+        for key in _PLAYBACK_PROFILE_CUTOFF_KEYS:
+            if _present(raw_prof.get(key)):
+                cutoff_fields.append((f"profile:{raw_sym}:{key}", raw_prof.get(key)))
+        # What the profile will carry once the file's stamp has filled a key it lacks. A key
+        # it has, even empty, is not filled; with neither stamp it would be read at the wall,
+        # and the validator refuses a close that has no cutoff of its own.
+        prof_own_cutoff = _earliest_stamp(
+            [raw_prof.get(key, wall_raw) for key in ("prewall_cutoff_iso", "prewall_cutoff_date")]
+        )
+        for key in _PLAYBACK_PROFILE_CLOSE_KEYS:
+            if _present(raw_prof.get(key)):
+                close_label = f"profile:{raw_sym}:{key}"
+                observed_close_fields.append((close_label, raw_prof.get(key)))
+                observed_close_own_cutoffs[close_label] = prof_own_cutoff
+        if prof_own_cutoff != doc_own_cutoff and not _present(
+            raw_prof.get("max_observed_bar_close_utc")
+        ):
+            # A profile that states no observed maximum of its own is handed the file's below:
+            # the later of the file's two closes, whatever other close the profile states.
+            # Under a stamp that is not the file's, each of them is held to the profile's
+            # cutoff day too.
+            for key in ("max_observed_bar_close_utc", "last_included_close_utc"):
+                if key == "max_observed_bar_close_utc" or _present(doc.get(key)):
+                    close_label = f"profile:{raw_sym}:{key}:from_file"
+                    observed_close_fields.append((close_label, doc.get(key)))
+                    observed_close_own_cutoffs[close_label] = prof_own_cutoff
+    ok_fit, _fit_cutoff, fit_reason = _validate_strict_fit_manifest(
+        doc,
+        cutoff_fields=cutoff_fields,
+        require_split_bounds=False,
+        observed_close_fields=observed_close_fields,
+        observed_close_own_cutoffs=observed_close_own_cutoffs,
+    )
+    if not ok_fit:
+        return _refuse(f"fit_gate:{fit_reason or 'invalid_or_missing_cutoff:missing'}")
+
+    # From here the file is inside the gate. What is left is whether it was available at the
+    # as-of; a file that was not gives no history but keeps its explicit negative-edge disarms.
+    gated_doc: Mapping[str, Any] = doc
+
+    def _refuse_timing(reason: str) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        disarms = _extract_negative_disarm_lookup(gated_doc)
+        log.warning(
+            "persymbol_mtf_playback not available at as-of (%s): path=%s; "
+            "no playback history, %d negative-edge disarms kept",
+            reason,
+            path,
+            len(disarms),
+        )
+        return disarms, _playback_gate_result(
+            PLAYBACK_GATE_TIMING_REFUSED,
+            reason,
+            path=path,
+            doc=gated_doc,
+            as_of_utc=as_of_utc,
+            negative_disarms_kept_count=len(disarms),
+        )
+
     manifest_close_dt: datetime | None = None
     for key in ("max_observed_bar_close_utc", "last_included_close_utc"):
-        raw_obs = doc.get(key)
-        if raw_obs is None or (isinstance(raw_obs, str) and not raw_obs.strip()):
-            continue
-        parsed_obs = _parse_utc_iso_opt(raw_obs)
-        if parsed_obs is None or parsed_obs.date().isoformat() > PREWALL_PIT_WALL_DATE:
-            return {}
-        if manifest_close_dt is None or parsed_obs > manifest_close_dt:
+        parsed_obs = _parse_utc_iso_opt(doc.get(key))
+        if parsed_obs is not None and (manifest_close_dt is None or parsed_obs > manifest_close_dt):
             manifest_close_dt = parsed_obs
 
     manifest_pub_dt: datetime | None = None
@@ -4326,7 +4597,7 @@ def _load_persymbol_mtf_playback_lookup(
             continue
         parsed_pub = _parse_utc_iso_opt(raw_pub)
         if parsed_pub is None:
-            return _extract_negative_disarm_lookup(doc)
+            return _refuse_timing(f"timing:unparseable_publication:{key}")
         if manifest_pub_dt is None or parsed_pub > manifest_pub_dt:
             manifest_pub_dt = parsed_pub
 
@@ -4334,16 +4605,22 @@ def _load_persymbol_mtf_playback_lookup(
     if as_of_utc is not None:
         as_of_dt = _parse_utc_iso_opt(as_of_utc)
         if as_of_dt is None:
-            return _extract_negative_disarm_lookup(doc)
+            return _refuse_timing("timing:invalid_as_of")
         if manifest_close_dt is not None and manifest_close_dt > as_of_dt:
-            return _extract_negative_disarm_lookup(doc)
+            return _refuse_timing("timing:observed_close_after_as_of")
         if manifest_pub_dt is not None and manifest_pub_dt > as_of_dt:
-            return _extract_negative_disarm_lookup(doc)
+            return _refuse_timing("timing:published_after_as_of")
 
-    raw_profiles = doc.get("per_symbol_profiles")
-    if not isinstance(raw_profiles, Mapping):
-        return {}
-
+    # The file's own fit cutoff, wherever the validator found it (top level or nested).
+    file_fit_cutoff = next(
+        (
+            str(raw_cut)
+            for label, raw_cut in cutoff_fields
+            if (label == "fit_cutoff_iso" or label.endswith(".fit_cutoff_iso"))
+            and _present(raw_cut)
+        ),
+        "",
+    )
     lookup: dict[str, dict[str, Any]] = {}
     for raw_sym, raw_prof in raw_profiles.items():
         if not isinstance(raw_prof, Mapping):
@@ -4352,24 +4629,12 @@ def _load_persymbol_mtf_playback_lookup(
         if not sym:
             continue
         is_neg_disarm = _is_negative_prewall_edge_profile(raw_prof)
-        bad_bar_ts = False
-        for key in ("max_observed_bar_close_utc", "max_bar_close_utc", "last_included_close_utc"):
-            raw_bar = raw_prof.get(key)
-            if raw_bar is None or (isinstance(raw_bar, str) and not raw_bar.strip()):
-                continue
-            if not _is_within_prewall_utc_cutoff(raw_bar):
-                bad_bar_ts = True
-                break
-        if bad_bar_ts:
-            if is_neg_disarm:
-                lookup[sym] = _build_fail_closed_negative_disarm_entry(sym, raw_prof)
-            continue
         prof = dict(raw_prof)
         prof.setdefault("prewall_cutoff_iso", wall_raw)
         prof.setdefault("prewall_cutoff_date", wall_raw)
+        prof_fit_cutoff = str(prof.get("fit_cutoff_iso") or file_fit_cutoff or "")
         prof["playback_provenance"] = classify_playback_provenance(
-            str(prof.get("fit_cutoff_iso") or doc.get("fit_cutoff_iso") or ""),
-            has_explicit_fit_cutoff=bool(prof.get("fit_cutoff_iso") or doc.get("fit_cutoff_iso")),
+            prof_fit_cutoff, has_explicit_fit_cutoff=bool(prof_fit_cutoff)
         )
         if manifest_close_dt is not None:
             prof["manifest_max_observed_bar_close_utc"] = manifest_close_dt.isoformat()
@@ -4432,7 +4697,37 @@ def _load_persymbol_mtf_playback_lookup(
         ):
             prof["reconcile_reversal_hit_rate"] = prof["climax_reverse_win_1r"]
         lookup[sym] = prof
-    return lookup
+    # A profile not available at the as-of, or with a malformed publication stamp, gave no
+    # history above; at most its negative-edge disarm was kept, as an entry with no provenance.
+    history_count = sum(1 for prof in lookup.values() if "playback_provenance" in prof)
+    if history_count < len(raw_profiles):
+        log.warning(
+            "persymbol_mtf_playback accepted, but %d of %d profiles gave no history "
+            "(not available at the as-of, or a malformed stamp): path=%s",
+            len(raw_profiles) - history_count,
+            len(raw_profiles),
+            path,
+        )
+    return lookup, _playback_gate_result(
+        PLAYBACK_GATE_ACCEPTED,
+        None,
+        path=path,
+        doc=doc,
+        as_of_utc=as_of_utc,
+        history_symbols_count=history_count,
+        negative_disarms_kept_count=sum(
+            1 for prof in lookup.values() if _is_negative_prewall_edge_profile(prof)
+        ),
+    )
+
+
+def _load_persymbol_mtf_playback_lookup(
+    manifest_dir: Path | None = None,
+    *,
+    as_of_utc: datetime | str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """The lookup of `_load_persymbol_mtf_playback_gated`, for callers that keep no reason."""
+    return _load_persymbol_mtf_playback_gated(manifest_dir, as_of_utc=as_of_utc)[0]
 
 
 def _compute_auto_leverage_max_multiplier(
@@ -4638,11 +4933,20 @@ def _compute_first_hint_opportunity_enrichment(
         or conv.PREWALL_CUTOFF_ISO
     ).strip()
     as_of_ns_raw = playback_ctx.get("as_of_ns")
+    # Item 834: a context with no as-of of its own is judged at the end of its own cutoff
+    # stamp's day, not at the wall, which a stamp earlier than the wall would be refused
+    # against. Passed as nanoseconds: `as_of_date` would switch the evaluator's scoring mode.
     as_of_ns = (
         int(as_of_ns_raw)
         if isinstance(as_of_ns_raw, int) and not isinstance(as_of_ns_raw, bool) and as_of_ns_raw > 0
         else None
     )
+    if as_of_ns is None:
+        try:
+            as_of_ns = conv.resolve_pit_as_of_ns(None, prewall_cutoff)
+        except ValueError:
+            # Not a date. Left unset: the model below refuses the stamp and names the field.
+            as_of_ns = None
 
     opp_inp = conv.SymbolPlaybackQualityInput(
         symbol=sym,
@@ -4729,6 +5033,7 @@ def compute_first_hint_unusual_volume_movers(
     market_indicator_mtf_sync: Mapping[str, Any] | None = None,
     playback_manifest_dir: Path | None = None,
     playback_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+    playback_gate: Mapping[str, Any] | None = None,
     min_abs_move_pct: float = FIRST_HINT_MIN_ABS_MOVE_PCT,
     max_abs_move_pct: float = FIRST_HINT_MAX_ABS_MOVE_PCT,
     min_price: float = FIRST_HINT_MIN_PRICE,
@@ -4741,13 +5046,24 @@ def compute_first_hint_unusual_volume_movers(
     top_n: int = 15,
     environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Isolate pre-parabolic First-Hint Unusual Volume Ignition before parabolic extension."""
+    """Isolate pre-parabolic First-Hint Unusual Volume Ignition before parabolic extension.
+
+    Every row carries the playback gate's status and reason (Item 834): the caller's
+    ``playback_gate`` when it passes its own lookup, else the gate of the file loaded here.
+    """
     merged = _merge_first_hint_rows(candidates, snap_meta)
-    pb_lookup: Mapping[str, Mapping[str, Any]] = (
-        playback_by_symbol
-        if playback_by_symbol is not None
-        else _load_persymbol_mtf_playback_lookup(playback_manifest_dir)
-    )
+    pb_lookup: Mapping[str, Mapping[str, Any]]
+    eff_playback_gate: Mapping[str, Any]
+    if playback_by_symbol is not None:
+        pb_lookup = playback_by_symbol
+        eff_playback_gate = (
+            playback_gate
+            if playback_gate is not None
+            else _playback_gate_not_evaluated("caller_supplied_lookup")
+        )
+    else:
+        pb_lookup, eff_playback_gate = _load_persymbol_mtf_playback_gated(playback_manifest_dir)
+    gate_entry_fields = _playback_gate_entry_fields(eff_playback_gate)
     first_hint: list[dict[str, Any]] = []
     anomalies: list[dict[str, Any]] = []
     trigger_counts: dict[str, int] = {
@@ -4841,11 +5157,11 @@ def compute_first_hint_unusual_volume_movers(
             else ("EARLY_RUNNER_SCOUT" if scout_admitted else "EXTENDED_UNUSUAL_VOLUME")
         )
 
-        hist_edge_entry = dict(pb_lookup.get(sym) or {}) | dict(
-            (historical_edge_by_symbol or {}).get(sym) or {}
+        hist_edge_entry = _bridge_over_playback_context(
+            pb_lookup.get(sym) or {}, (historical_edge_by_symbol or {}).get(sym) or {}
         )
         hist_ctx = (
-            dict(pb_lookup.get(sym) or {}) | dict(raw_hc)
+            _bridge_over_playback_context(pb_lookup.get(sym) or {}, raw_hc)
             if isinstance((raw_hc := row.get("historical_context")), Mapping)
             else dict(hist_edge_entry)
         )
@@ -4995,6 +5311,7 @@ def compute_first_hint_unusual_volume_movers(
             "score": hint_score,
             "ranking_reason": row.get("ranking_reason"),
             "market_feed_reason": row.get("market_feed_reason"),
+            **gate_entry_fields,
         }
         dec_input = dict(record)
         for fwd_key in (
@@ -5262,14 +5579,41 @@ def _calibration_cutoff_fields(doc: Mapping[str, Any]) -> tuple[tuple[str, Any],
     )
 
 
+def _observed_close_is_after(parsed_close: datetime, raw_close: Any, bound: datetime) -> bool:
+    """Whether an observed close is later than ``bound``, both as instants.
+
+    ``datetime`` keeps microseconds: a close written with finer digits that parses to the
+    bound itself is later than the bound.
+    """
+    return parsed_close > bound or (
+        parsed_close == bound
+        and isinstance(raw_close, str)
+        and _SUB_MICROSECOND_REMAINDER_RE.search(raw_close) is not None
+    )
+
+
 def _validate_strict_fit_manifest(
     doc: Mapping[str, Any],
     *,
     cutoff_fields: Sequence[tuple[str, Any]],
     require_split_bounds: bool,
     require_fit_cutoff_or_floor_provenance: bool = True,
+    observed_close_fields: Sequence[tuple[str, Any]] | None = None,
+    observed_close_own_cutoffs: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str | None, str | None]:
-    """Fail-closed validator for strict FIT <= 2026-10-01 manifests (tuning & calibration)."""
+    """Fail-closed validator for strict FIT <= 2026-10-01 manifests (tuning & calibration).
+
+    ``observed_close_fields`` (Item 834) names the manifest's observed bar closes. Every one
+    listed must be present, parse as a timezone-aware instant, and be no later than the close
+    of the last fit session, ``STRICT_FIT_END_CLOSE_UTC``. A caller that omits it is unchanged.
+
+    ``observed_close_own_cutoffs`` maps the label of every observed close listed to the cutoff
+    stamp that close is published under. A close later than the close of that stamp's own day
+    (00:00:00Z of the day after it) refuses the manifest: the cutoff it states was not applied
+    to its data, and a reader that takes the stamp as its as-of would read data from after it.
+    A close with no stamp named for it, or with one that is not a date at or before the fit
+    end, refuses the manifest as well.
+    """
     q_marker = _detect_quarantine_marker(doc)
     if q_marker is not None:
         return False, None, f"quarantined_manifest:{q_marker}"
@@ -5517,6 +5861,51 @@ def _validate_strict_fit_manifest(
         has_explicit_fit_cutoff or has_floor_provenance_span
     ):
         return False, resolved_cutoff, "missing_fit_cutoff_or_floor_provenance"
+
+    if observed_close_fields is not None:
+        if not observed_close_fields:
+            return False, resolved_cutoff, "missing_observed_close:no_fields"
+        for close_label, raw_close in observed_close_fields:
+            if raw_close is None or (isinstance(raw_close, str) and not raw_close.strip()):
+                return False, resolved_cutoff, f"missing_observed_close:{close_label}"
+            parsed_close = _parse_utc_iso_opt(raw_close)
+            if parsed_close is None:
+                return False, resolved_cutoff, f"unparseable_observed_close:{close_label}"
+            if _observed_close_is_after(parsed_close, raw_close, STRICT_FIT_END_CLOSE_UTC):
+                return (
+                    False,
+                    resolved_cutoff,
+                    f"observed_close_after_fit_end:{close_label}={parsed_close.isoformat()}",
+                )
+            if observed_close_own_cutoffs is None:
+                continue
+            if close_label not in observed_close_own_cutoffs:
+                # A caller that names own cutoffs names one for every close it lists.
+                return False, resolved_cutoff, f"missing_own_cutoff:{close_label}"
+            raw_own_cutoff = observed_close_own_cutoffs[close_label]
+            own_cutoff = _parse_strict_iso_date(raw_own_cutoff)
+            if own_cutoff is None:
+                return (
+                    False,
+                    resolved_cutoff,
+                    f"invalid_or_missing_cutoff:{close_label}:own_cutoff={raw_own_cutoff!r}",
+                )
+            if own_cutoff > STRICT_FIT_CUTOFF_ISO:
+                return (
+                    False,
+                    resolved_cutoff,
+                    f"post_fit_cutoff_or_postwall_date:{close_label}:own_cutoff={own_cutoff}",
+                )
+            own_cutoff_close = datetime.fromisoformat(own_cutoff).replace(tzinfo=UTC) + timedelta(
+                days=1
+            )
+            if _observed_close_is_after(parsed_close, raw_close, own_cutoff_close):
+                return (
+                    False,
+                    resolved_cutoff,
+                    f"observed_close_after_own_cutoff:{close_label}={parsed_close.isoformat()}"
+                    f":cutoff={own_cutoff}",
+                )
 
     return True, resolved_cutoff, None
 
@@ -8242,7 +8631,12 @@ class ExtremeMoverScanner:
                 else None
             )
         )
-        playback_by_sym = _load_persymbol_mtf_playback_lookup(playback_dir, as_of_utc=now)
+        # Item 834: a file cut after the fit end gives no history and never stops the scan;
+        # the gate's outcome is written at document level and with every entry below.
+        playback_by_sym, playback_gate = _load_persymbol_mtf_playback_gated(
+            playback_dir, as_of_utc=now
+        )
+        playback_gate_fields = _playback_gate_entry_fields(playback_gate)
 
         now_ny = now.astimezone(_NY_TZ)
         elapsed_rth_mins = (now_ny.hour * 60 + now_ny.minute + now_ny.second / 60.0) - 570.0
@@ -9057,7 +9451,7 @@ class ExtremeMoverScanner:
                 now,
                 keep_non_playback=True,
             )
-            hist_ctx = pb_ctx | hist_edge_ctx
+            hist_ctx = _bridge_over_playback_context(pb_ctx, hist_edge_ctx)
             mtf_summary_entry = dict(mtf_sum)
             mtf_summary_entry["mtf_sync_state"] = str(market_indicator_mtf_sync["mtf_sync_state"])
             raw_inline_scan_hist: Mapping[str, Any] | None = (
@@ -9109,6 +9503,7 @@ class ExtremeMoverScanner:
                 environment=self.environment,
             )
             enriched.update(opp_enrich)
+            enriched.update(playback_gate_fields)
             symbol_mtf_decisions[sym] = {
                 "symbol": sym,
                 SCAN_CODE_DIGEST_FIELD: scan_code_digest,
@@ -9131,6 +9526,7 @@ class ExtremeMoverScanner:
                 "intervals": sym_per_iv,
                 "historical_context": hist_ctx or None,
                 **opp_enrich,
+                **playback_gate_fields,
             }
             entries.append(enriched)
 
@@ -9179,6 +9575,7 @@ class ExtremeMoverScanner:
                 historical_edge_by_symbol=hist_edge_by_sym,
                 market_indicator_mtf_sync=market_indicator_mtf_sync,
                 playback_by_symbol=playback_by_sym,
+                playback_gate=playback_gate,
                 top_n=max(10, int(top_k)),
                 environment=self.environment,
             )
@@ -9227,6 +9624,7 @@ class ExtremeMoverScanner:
             "intervals": [lbl for lbl, _, _ in MTF_INTERVALS],
             "market_indicator_mtf_sync": market_indicator_mtf_sync,
             "historical_manifest_provenance": hist_provenance,
+            PLAYBACK_GATE_DOC_FIELD: playback_gate,
             "first_hint_summary": first_hint_summary,
             "decisive_candidates_count": len(symbol_mtf_decisions) - mtf_disarmed_n,
             "disarmed_false_alarms_count": mtf_disarmed_n,
@@ -9273,6 +9671,7 @@ class ExtremeMoverScanner:
             bars_map=bars_map,
             historical_edge_by_symbol=hist_edge_by_sym,
             playback_by_symbol=playback_by_sym,
+            playback_gate=playback_gate,
             market_indicator_mtf_sync=market_indicator_mtf_sync,
             macro_regime=macro_regime,
             active_session=sess,
@@ -9339,6 +9738,7 @@ class ExtremeMoverScanner:
             },
             "market_indicator_mtf_sync": market_indicator_mtf_sync,
             "historical_manifest_provenance": hist_provenance,
+            PLAYBACK_GATE_DOC_FIELD: playback_gate,
             "multi_interval_sota_decision": {
                 "schema_version": "tier0.multi-interval-sota-decision.v1",
                 "manifest_path": (
@@ -10251,6 +10651,7 @@ def build_grand_market_ranking(
     bars_map: Mapping[str, Sequence[Any]] | None = None,
     historical_edge_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
     playback_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+    playback_gate: Mapping[str, Any] | None = None,
     reversal_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
     market_indicator_mtf_sync: Mapping[str, Any] | None = None,
     macro_regime: int = 0,
@@ -10272,7 +10673,17 @@ def build_grand_market_ranking(
     """Build `tier0.grand-market-ranking.v1` across momentum ignition & decisive reversals.
 
     `environment` threads to `evaluate_decisive_moment_and_quality` (PAPER pass-through).
+    `playback_gate` is the fit gate's outcome for `playback_by_symbol` (Item 834); it is
+    written on the document and on every entry, as not evaluated when the caller gives none.
     """
+    eff_playback_gate: Mapping[str, Any] = (
+        playback_gate
+        if playback_gate is not None
+        else _playback_gate_not_evaluated(
+            "caller_supplied_lookup" if playback_by_symbol is not None else "no_playback_lookup"
+        )
+    )
+    gate_entry_fields = _playback_gate_entry_fields(eff_playback_gate)
     eff_scan_code_digest = (
         scan_code_digest if scan_code_digest is not None else resolve_running_code_digest()
     )
@@ -10740,6 +11151,7 @@ def build_grand_market_ranking(
             "auto_leverage_plan": auto_lev,
             "lossless_protection": lossless_prot,
             "disarm_reasons": disarm_reasons,
+            **gate_entry_fields,
             "_sort_spread": spread_bps if spread_bps is not None else 999.0,
             "_sort_dvol": dollar_vol or 0.0,
             "_in_landscape": in_landscape,
@@ -10846,6 +11258,7 @@ def build_grand_market_ranking(
         "paper_only": True,
         "live_execution_enabled": False,
         "risk_kernel_sha256": RISK_KERNEL_SHA256,
+        PLAYBACK_GATE_DOC_FIELD: dict(eff_playback_gate),
         "summary": {
             "total_candidates": len(merged),
             "top_ranked_count": len(top_candidates),
@@ -10920,21 +11333,27 @@ def build_live_lane_preset_bundle(
         else None
     )
     bundle_as_of = scan_doc.get("generated_at_utc")
+    playback_lookup: dict[str, dict[str, Any]]
+    playback_gate: dict[str, Any]
     if playback_manifest_dir is not None:
-        playback_lookup = _load_persymbol_mtf_playback_lookup(
+        playback_lookup, playback_gate = _load_persymbol_mtf_playback_gated(
             playback_manifest_dir, as_of_utc=bundle_as_of
         )
     elif (
         output_path is not None
         and (output_path.parent / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).is_file()
     ):
-        playback_lookup = _load_persymbol_mtf_playback_lookup(
+        playback_lookup, playback_gate = _load_persymbol_mtf_playback_gated(
             output_path.parent, as_of_utc=bundle_as_of
         )
     elif output_path is None:
-        playback_lookup = _load_persymbol_mtf_playback_lookup(as_of_utc=bundle_as_of)
+        playback_lookup, playback_gate = _load_persymbol_mtf_playback_gated(as_of_utc=bundle_as_of)
     else:
         playback_lookup = {}
+        playback_gate = _playback_gate_absent(
+            output_path.parent / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
+        )
+    playback_gate_fields = _playback_gate_entry_fields(playback_gate)
     entries = [e for e in (scan_doc.get("entries") or ()) if isinstance(e, Mapping)]
     active_session = str(entries[0].get("session") if entries else "CLOSED").strip().upper()
     top_symbols: list[dict[str, Any]] = []
@@ -11084,7 +11503,7 @@ def build_live_lane_preset_bundle(
             decision_ts_invalid=bundle_ts_invalid,
             keep_non_playback=True,
         )
-        merged_hist_ctx = pb_row_ctx | filtered_hist_ctx
+        merged_hist_ctx = _bridge_over_playback_context(pb_row_ctx, filtered_hist_ctx)
         raw_mtf_sum = (
             dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
         )
@@ -11125,7 +11544,7 @@ def build_live_lane_preset_bundle(
             row_pb_filtered = _strip_rejected_playback_fields(row_pb_filtered)
         if bundle_ts_invalid or hist_rejected:
             filtered_hist_ctx = _strip_rejected_playback_fields(filtered_hist_ctx)
-            merged_hist_ctx = pb_row_ctx | filtered_hist_ctx
+            merged_hist_ctx = _bridge_over_playback_context(pb_row_ctx, filtered_hist_ctx)
         validated_bundle_tier = _resolve_cutoff_validated_historical_tier(
             row=row,
             row_for_playback=row_pb_filtered,
@@ -11247,6 +11666,7 @@ def build_live_lane_preset_bundle(
                 "mtf_summary": raw_mtf_sum,
                 "historical_context": merged_hist_ctx,
                 **opp_fields,
+                **playback_gate_fields,
                 "shortable": bool(row.get("shortable")),
                 "easy_to_borrow": bool(row.get("easy_to_borrow")),
                 "lossless_trailing": {
@@ -11286,6 +11706,14 @@ def build_live_lane_preset_bundle(
             else {}
         ),
         "tca_calibration_ok": bool(tca_allows_entry),
+        # This bundle's own read of the playback file, and the read of the scan whose rows it
+        # was built from: the two can be of different directories.
+        PLAYBACK_GATE_DOC_FIELD: playback_gate,
+        f"scan_{PLAYBACK_GATE_DOC_FIELD}": (
+            dict(scan_doc[PLAYBACK_GATE_DOC_FIELD])
+            if isinstance(scan_doc.get(PLAYBACK_GATE_DOC_FIELD), Mapping)
+            else None
+        ),
         "top_potential_symbols": top_symbols,
     }
     if output_path is not None:
@@ -11354,12 +11782,38 @@ def blend_scanner_entries_with_conviction(
             if isinstance(raw_sig, ConvictionSignalInput)
             else ConvictionSignalInput.model_validate(raw_sig)
         )
-        if sig.catalyst_factor is None:
+        # Item 834: a catalyst that became known after the close of the last fit session
+        # (2026-10-02T00:00:00Z, as an instant) reaches the ranking in no signal, whatever the
+        # signal's own as-of is: neither one the signal brings nor one this blend would attach.
+        if (
+            sig.catalyst_factor is not None
+            and sig.catalyst_factor.known_at_ns > disc.FIT_END_CLOSE_UTC_NS
+        ):
+            logging.getLogger(__name__).warning(
+                "catalyst factor inside the signal for %s not ranked: known_at_ns=%d is after "
+                "the fit end %d",
+                sig.symbol,
+                sig.catalyst_factor.known_at_ns,
+                disc.FIT_END_CLOSE_UTC_NS,
+            )
+            sig = sig.model_copy(update={"catalyst_factor": None})
+        elif sig.catalyst_factor is None:
             cf_match = cf_by_sym.get(sig.symbol) or cf_by_sym.get("*")
             if cf_match is not None:
-                sig = ConvictionSignalInput.model_validate(
+                # Validated against the signal as before: a look-ahead still raises here.
+                with_catalyst = ConvictionSignalInput.model_validate(
                     sig.model_dump() | {"catalyst_factor": cf_match}
                 )
+                if cf_match.known_at_ns <= disc.FIT_END_CLOSE_UTC_NS:
+                    sig = with_catalyst
+                else:
+                    logging.getLogger(__name__).warning(
+                        "catalyst factor for %s not attached: known_at_ns=%d is after the fit "
+                        "end %d",
+                        sig.symbol,
+                        cf_match.known_at_ns,
+                        disc.FIT_END_CLOSE_UTC_NS,
+                    )
         validated.append(sig)
     ranked = rank_conviction_universe(
         validated,

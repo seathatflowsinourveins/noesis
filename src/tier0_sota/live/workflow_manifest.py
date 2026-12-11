@@ -386,6 +386,9 @@ class DecisionQualityScarcitySummaryV1(BaseModel):
     )
     scarcity_penalized_candidates_count: int = Field(default=0, ge=0)
     active_lane_posture: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # Item 834: the scanner's fit gate on the per-symbol playback file this block's liquidity
+    # foundation tiers fall back on. Anything but ACCEPTED means the file contributed nothing.
+    persymbol_playback_gate: dict[str, Any] = Field(default_factory=dict)
 
 
 class WorkflowManifestV1(BaseModel):
@@ -2506,6 +2509,7 @@ def _build_decision_quality_scarcity_summary(
     live_perf_summary_out: Mapping[str, Any],
     unified_scoreboard_out: Mapping[str, Any],
     persymbol_profiles: Mapping[str, Any] | None = None,
+    persymbol_playback_gate: Mapping[str, Any] | None = None,
 ) -> DecisionQualityScarcitySummaryV1:
     """Synthesize fail-closed Decision-Making Quality Under Scarcity telemetry (ADR-0041)."""
     live_slots = sum(1 for p in lossless_trailing.protected_positions if p.environment == "LIVE")
@@ -2851,6 +2855,7 @@ def _build_decision_quality_scarcity_summary(
         recommended_auto_leverage_tiers=lev_dist,
         scarcity_penalized_candidates_count=scarcity_penalized_n,
         active_lane_posture=active_lane_posture,
+        persymbol_playback_gate=dict(persymbol_playback_gate or {}),
     )
 
 
@@ -3389,17 +3394,16 @@ def build_1000rpm_lossless_workflow_manifest(
                 live_lane_perf_doc["unified_performance_scoreboard"]
             )
 
-    persymbol_profiles: Mapping[str, Any] | None = None
-    ps_path = m_dir / "persymbol_mtf_volume_playback_quality_manifest.json"
-    if ps_path.is_file():
-        try:
-            ps_raw = read_json_retry(ps_path)
-            if isinstance(ps_raw, Mapping) and isinstance(
-                ps_raw.get("per_symbol_profiles"), Mapping
-            ):
-                persymbol_profiles = ps_raw["per_symbol_profiles"]
-        except (OSError, ValueError):
-            persymbol_profiles = None
+    # Item 834: the playback file is read through the scanner's fit gate, not directly. Only an
+    # accepted file contributes profiles here: one cut after the fit end, absent, or not yet
+    # available (whose lookup holds disarm entries, not liquidity profiles) contributes none.
+    # The gate's outcome is shown on the block the profiles feed.
+    from tier0_sota.live.scanner import PLAYBACK_GATE_ACCEPTED, _load_persymbol_mtf_playback_gated
+
+    loaded_profiles, persymbol_playback_gate = _load_persymbol_mtf_playback_gated(m_dir)
+    persymbol_profiles: Mapping[str, Any] = (
+        loaded_profiles if persymbol_playback_gate["status"] == PLAYBACK_GATE_ACCEPTED else {}
+    )
 
     decision_quality_scarcity = _build_decision_quality_scarcity_summary(
         venues_summary=venues_summary,
@@ -3416,6 +3420,7 @@ def build_1000rpm_lossless_workflow_manifest(
         live_perf_summary_out=live_perf_summary_out,
         unified_scoreboard_out=unified_scoreboard_out,
         persymbol_profiles=persymbol_profiles,
+        persymbol_playback_gate=persymbol_playback_gate,
     )
 
     model = WorkflowManifestV1(

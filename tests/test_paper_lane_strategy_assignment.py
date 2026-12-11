@@ -23,7 +23,7 @@ from tests.test_execution_auto_reverse_reentry import (
 )
 from tests.test_live_tiers import _live_lane
 
-from tier0_sota import conviction, engine, risk
+from tier0_sota import conviction, discovery, engine, risk
 from tier0_sota.live import execution, paper_farm
 from tier0_sota.live.paper_farm import (
     IBKR_PAPER_ACCOUNT,
@@ -35,6 +35,8 @@ from tier0_sota.live.paper_farm import (
 )
 
 D = Decimal
+# Item 834: one hour before the close of the last fit session.
+_RANK_FIT_AS_OF_NS = discovery.FIT_END_CLOSE_UTC_NS - 3_600_000_000_000
 # Legitimate pre-cutover OVERNIGHT BOATS instant: Thu 2026-12-03 22:00 ET.
 _PRE_CUTOVER_OVERNIGHT_BOATS_UTC = datetime(2026, 12, 4, 3, 0, 0, tzinfo=UTC)
 
@@ -504,10 +506,9 @@ def test_scanner_proxy_submission_and_execution_report(farm, tmp_path, monkeypat
             [
                 signal(
                     "NVDA",
-                    as_of_ns=min(
-                        conviction.PREWALL_CUTOFF_UTC_NS,
-                        int(datetime.fromisoformat(now).timestamp()) * 1_000_000_000,
-                    ),
+                    # Item 834: a rank entry authorises only when it was judged by the close of
+                    # the last fit session. It has no filing, as before.
+                    as_of_ns=_RANK_FIT_AS_OF_NS,
                 )
             ],
             scanner_entries=[source, proxy],
@@ -616,10 +617,9 @@ def test_scanner_proxy_submission_survives_forced_stop_coverage_reconcile(
             [
                 signal(
                     "NVDA",
-                    as_of_ns=min(
-                        conviction.PREWALL_CUTOFF_UTC_NS,
-                        int(datetime.fromisoformat(now).timestamp()) * 1_000_000_000,
-                    ),
+                    # Item 834: a rank entry authorises only when it was judged by the close of
+                    # the last fit session. It has no filing, as before.
+                    as_of_ns=_RANK_FIT_AS_OF_NS,
                 )
             ],
             scanner_entries=[source, proxy],
