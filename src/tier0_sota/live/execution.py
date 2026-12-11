@@ -15,6 +15,7 @@ import os
 import queue
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent import futures as concurrent_futures
@@ -762,6 +763,10 @@ REBUILD_RETRY_HOLD_SECS = 60.0
 # exit ladder leave.
 REBUILD_READS_ACCOUNT_REFRESH = 3
 REBUILD_READS_SECOND_POSITION_LIST = 1
+# A rebuild after a ledger change is never held back for read room. If it fails, the next try
+# waits this long, so that a rebuild that keeps failing does not take its read slots on every
+# tick ahead of the coverage pass.
+LEDGER_REBUILD_FAILURE_HOLD_SECS = 5.0
 # A deferred rebuild or an unread coverage pass is logged at once and then at most this often.
 READ_DEFERRAL_LOG_SECS = 30.0
 # Exit ladder (R4): the collar widens one rung per EXIT_LADDER_ATTEMPTS_PER_RUNG spent exit
@@ -820,6 +825,10 @@ GUARD_EXIT_ADVANCE_SECS = 1.0
 EXIT_WORKING_READ_MAX_AGE_SECS = GUARD_DATA_STALE_SECS
 EXIT_LADDER_LAST_RANK_SHARE_SLOTS = 30
 EXIT_WAITING_RUN_CLASS = 1
+# Reads of acting runs that go out without a slot are capped per lane and minute, so that the
+# lane's budget plus those reads stays inside the broker's own limit. The cap assumes the
+# budget is set at least this far under that limit, as the host sets it (180 against 200).
+EXIT_UNSLOTTED_READS_MAX_PER_MINUTE = 16
 EXIT_SKIP_LOG_SECS = 10.0
 _EXIT_ORDER_WORKING_STATUSES = frozenset({"new", "accepted", "partially_filled"})
 # Host clock against the broker clock: read at start and on this cadence. Above the limit
@@ -3089,6 +3098,13 @@ class Guard:
         acting = rank == 1 and self.exit_act_due
         if rank == 1 and not acting:
             rank = EXIT_WAITING_RUN_CLASS
+            if rank == 3:
+                # A waiting run served with the repeat reads joins the second class like them,
+                # once the guard has gone unread for EXIT_WORKING_READ_MAX_AGE_SECS.
+                now = time.monotonic() if now_mono is None else now_mono
+                last = max(self.exit_last_complete_mono, self.exit_first_run_mono)
+                if now - last > EXIT_WORKING_READ_MAX_AGE_SECS:
+                    rank = 2
         return rank, acting
 
     def _ladder_min_reads(self) -> int:
@@ -3141,7 +3157,7 @@ class Guard:
             ) and lane.rate_budget.try_consume(now_s, is_exit=True)
         if granted:
             return
-        if self._ladder_chain_hop or acting:
+        if self._ladder_chain_hop or (acting and _unslotted_exit_read_allowed(lane, now_s)):
             lane.counters["exit_read_unslotted_total"] = (
                 lane.counters.get("exit_read_unslotted_total", 0) + 1
             )
@@ -10854,11 +10870,112 @@ def _broker_mutation_attempts(farm: PaperFarmCoordinator) -> int:
     return sum(lane.broker_mutation_attempts for lane in farm.lanes.values())
 
 
+def _unslotted_exit_read_allowed(lane: AlpacaPaperLane, now_s: float) -> bool:
+    """Whether one more read of an acting run may go out without a slot on this lane.
+
+    At most ``EXIT_UNSLOTTED_READS_MAX_PER_MINUTE`` in any sixty seconds a lane; the stamps are
+    kept on the lane.
+    """
+    stamps: deque[float] = lane.__dict__.setdefault("_exit_unslotted_stamps", deque())
+    while stamps and stamps[0] <= now_s - 60.0:
+        stamps.popleft()
+    if len(stamps) >= EXIT_UNSLOTTED_READS_MAX_PER_MINUTE:
+        return False
+    stamps.append(now_s)
+    return True
+
+
+def _floored_reserve_has_room(lane: AlpacaPaperLane, now_s: float, reads: int) -> bool:
+    """Whether ``reads`` reads fit in the exit reserve and leave the order calls their slots.
+
+    The floored form the stop verification and the first class of ladder reads use: the slots
+    of ``_scaled_exit_headroom_slots`` stay free for order calls.
+    """
+    return _rate_budget_has_capacity(
+        lane.rate_budget,
+        now_s,
+        is_exit=True,
+        slots=_scaled_exit_headroom_slots(
+            lane.rate_budget, _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=4
+        )
+        + reads,
+    )
+
+
+def _take_floored_reserve_reads(lane: AlpacaPaperLane, now_s: float, reads: int) -> bool:
+    """Take ``reads`` slots of the exit reserve in its floored form, counted; all or none."""
+    if not _floored_reserve_has_room(lane, now_s, reads):
+        return False
+    for _ in range(reads):
+        if not lane.rate_budget.try_consume(now_s, is_exit=True):
+            raise RuntimeError("Reserve read slot refused after its capacity check")
+    lane.counters["rebuild_reserve_reads_total"] = (
+        lane.counters.get("rebuild_reserve_reads_total", 0) + reads
+    )
+    return True
+
+
+def _take_pass_rebuild_slots(
+    farm: PaperFarmCoordinator,
+    waiting: set[str],
+    note_deferral: Callable[[AlpacaPaperLane, str, str], None],
+) -> bool:
+    """One read a lane for the rebuild the coverage pass asks for: every lane or none.
+
+    That rebuild is the coverage check acting on what it has just read: a guard flat, a
+    lifecycle ended, a position without a guard, a side flipped (``waiting``, as
+    ``ACCOUNT:SYMBOL``). It adopts the position and gives it its stop, or hands off the
+    close, so it does not wait on any lane's read room: a lane takes any read slot that is
+    left, with no floor, and a lane with none reads on the exit reserve in its floored
+    form, counted (``rebuild_reserve_reads_total``). Only when a lane's reserve is down to
+    the slots kept for order calls as well is the rebuild deferred, whole, on every lane.
+    That is counted on the lane short of room and on every lane that holds a waiting
+    position, and the line says which positions wait.
+    """
+    now_s = time.time()
+    plan: list[tuple[AlpacaPaperLane, bool]] = []
+    for lane in farm.lanes.values():
+        if unused_entry_modify_rpm_headroom(lane, now_s=now_s) >= 1:
+            plan.append((lane, False))
+        elif _floored_reserve_has_room(lane, now_s, REBUILD_READS_SECOND_POSITION_LIST):
+            plan.append((lane, True))
+        else:
+            holders = {key.partition(":")[0] for key in waiting}
+            for acct in sorted(holders | {lane.account}):
+                counted_on = farm.lanes.get(acct)
+                if counted_on is not None:
+                    note_deferral(
+                        counted_on,
+                        "rebuild_deferred_total",
+                        "guard rebuild (coverage pass) deferred, nothing applied: "
+                        f"{lane.account} has no read slot and its exit reserve is down to "
+                        f"the slots kept for order calls; waiting: {sorted(waiting)}",
+                    )
+            return False
+    for lane, on_reserve in plan:
+        if on_reserve:
+            if not _take_floored_reserve_reads(lane, now_s, REBUILD_READS_SECOND_POSITION_LIST):
+                raise RuntimeError("Rebuild reserve slot refused after its capacity check")
+        elif not lane.rate_budget.try_consume(now_s, is_exit=False):
+            raise RuntimeError("Rebuild read slot refused after its headroom check")
+    return True
+
+
 def _read_lane_broker_snapshot_pair(
-    acct: str, lane: AlpacaPaperLane, now_s: float
+    acct: str, lane: AlpacaPaperLane, now_s: float, *, reserve_when_short: bool = False
 ) -> tuple[tuple[list[Any], list[Any]] | None, str | None]:
-    """Read one lane's ``(positions, open_orders)`` using two budgeted read slots (R14)."""
-    if not (_consume_read_slot(lane, now_s) and _consume_read_slot(lane, now_s)):
+    """Read one lane's ``(positions, open_orders)`` using two budgeted read slots (R14).
+
+    ``reserve_when_short`` is for the stop check that ends a rebuild which sent something
+    (Item 835): a position that rebuild adopted must not wait for read room to get its stop,
+    so a lane with no two read slots reads its pair on the exit reserve in its floored form.
+    """
+    read_room = unused_entry_modify_rpm_headroom(lane, now_s=now_s) >= 2
+    if read_room:
+        if not (_consume_read_slot(lane, now_s) and _consume_read_slot(lane, now_s)):
+            return None, f"{acct}:*:READ_DEFERRED"
+    elif not (reserve_when_short and _take_floored_reserve_reads(lane, now_s, 2)):
+        lane.counters["reads_deferred_total"] = lane.counters.get("reads_deferred_total", 0) + 1
         return None, f"{acct}:*:READ_DEFERRED"
     try:
         positions = list(lane.trading_client.get_all_positions() or ())
@@ -10873,7 +10990,11 @@ def _read_lane_broker_snapshot_pair(
 
 
 def _read_broker_snapshots(
-    farm: PaperFarmCoordinator, now_s: float, same_tick: _BrokerPairs | None = None
+    farm: PaperFarmCoordinator,
+    now_s: float,
+    same_tick: _BrokerPairs | None = None,
+    *,
+    reserve_when_short: bool = False,
 ) -> tuple[dict[str, tuple[list[Any], list[Any]]], list[str]]:
     """Use the Reg-T pair where available, otherwise take two budgeted reads per lane (R14).
 
@@ -10888,7 +11009,9 @@ def _read_broker_snapshots(
         if same_tick is not None and acct in same_tick:
             snapshots[acct] = same_tick[acct]
             continue
-        pair, fault = _read_lane_broker_snapshot_pair(acct, lane, now_s)
+        pair, fault = _read_lane_broker_snapshot_pair(
+            acct, lane, now_s, reserve_when_short=reserve_when_short
+        )
         if fault is not None or pair is None:
             if fault is not None:
                 faults.append(fault)
@@ -17986,6 +18109,8 @@ def run_execution(
     # Stop coverage and adoption run from broker truth on their own timer (R1, R5).
     adoption_skips: dict[str, dict[str, Any]] = {}
     rebuild_hold_until: dict[str, float] = {}
+    scan_deferred_since: float | None = None
+    ledger_rebuild_hold_until = 0.0
     # Item 835: what the account refresh of this tick read, for the coverage pass of the same
     # tick (no second reader), and when a deferred read was last logged.
     rebuild_share: dict[str, Any] = {"pairs": {}, "attempts": -1}
@@ -18352,19 +18477,27 @@ def run_execution(
                     f"{what} did not read this lane ({unread_why}) and decided nothing",
                 )
 
-    def take_rebuild_read_slots(
-        per_lane: int, what: str, *, may_defer: bool = True, floored: bool = True
-    ) -> bool:
+    def note_ledger_rebuild_failed() -> None:
+        """Hold the next rebuild after a ledger change for a few seconds, and say so."""
+        nonlocal ledger_rebuild_hold_until
+        ledger_rebuild_hold_until = time.monotonic() + LEDGER_REBUILD_FAILURE_HOLD_SECS
+        LOG.warning(
+            "guard rebuild (ledger change) failed; held for %.0f s before the next try",
+            LEDGER_REBUILD_FAILURE_HOLD_SECS,
+        )
+
+    def take_pass_rebuild_slots(waiting: set[str]) -> bool:
+        """One read a lane for the rebuild the coverage pass asks for: every lane or none."""
+        return _take_pass_rebuild_slots(farm, waiting, note_read_deferral)
+
+    def take_rebuild_read_slots(per_lane: int, what: str, *, may_defer: bool = True) -> bool:
         """Take a rebuild's read slots on every lane, or none of them (Item 835).
 
-        A rebuild ranks below the coverage pass and the exit ladder: it runs only while every
-        lane keeps the re-peg's headroom floor after its reads. One lane short defers the whole
-        rebuild, which then reads nothing and applies nothing; the caller tries again later.
-
-        The rebuild the coverage pass asks for is the coverage check acting on what it has just
-        read (a guard flat, a lifecycle ended, a position without a guard, a side flipped), so
-        it has the coverage check's rank (``floored=False``): like the pass's own pair it takes
-        any read slot that is left, with no floor, and never one of the exit reserve.
+        A rebuild for a new scan generation ranks below the coverage pass and the exit ladder:
+        it runs only while every lane keeps the re-peg's headroom floor after its reads. One
+        lane short defers the whole rebuild, which then reads nothing and applies nothing; the
+        caller tries again later. (The rebuild the coverage pass asks for has its own rule:
+        ``take_pass_rebuild_slots``.)
 
         A rebuild after a ledger change is never held back (``may_defer=False``): a fill was
         recorded and the guards must follow it. Short of room it runs all the same, takes the
@@ -18375,7 +18508,7 @@ def run_execution(
         short = False
         for lane in lanes:
             left = unused_entry_modify_rpm_headroom(lane, now_s=now_s)
-            floor = effective_passive_entry_repeg_min_headroom_rpm(lane) if floored else 0
+            floor = effective_passive_entry_repeg_min_headroom_rpm(lane)
             if left - per_lane >= floor:
                 continue
             short = True
@@ -18455,7 +18588,9 @@ def run_execution(
                 if mutation_attempts == _broker_mutation_attempts(farm):
                     rebuild_share.update(pairs=snapshots, attempts=mutation_attempts)
             else:
-                fresh_pairs, fresh_tags = _read_broker_snapshots(farm, now_dt.timestamp())
+                fresh_pairs, fresh_tags = _read_broker_snapshots(
+                    farm, now_dt.timestamp(), reserve_when_short=True
+                )
                 note_unread_lanes(fresh_tags, "stop check after a rebuild")
                 stop_coverage_actions = fresh_tags + ensure_native_protective_stops(
                     farm, guards, session=sess, now_utc=now_dt, snapshots=fresh_pairs
@@ -18722,9 +18857,7 @@ def run_execution(
             for key in rebuild_keys(actions)
             if forced or key in closing_keys or now_mono >= rebuild_hold_until.get(key, 0.0)
         }
-        if due and take_rebuild_read_slots(
-            REBUILD_READS_SECOND_POSITION_LIST, "coverage pass", floored=False
-        ):
+        if due and take_pass_rebuild_slots(due):
             with open_bounded_duckdb(
                 manifest_dir / "paper_farm_runner.duckdb",
                 lock_attempts=30,
@@ -18777,7 +18910,9 @@ def run_execution(
                     # Something was sent, or a lane was not read: the check runs on a counted
                     # pair of reads per lane, and a lane with no read slot waits for the next
                     # pass.
-                    fresh_pairs, fresh_tags = _read_broker_snapshots(farm, now_dt.timestamp())
+                    fresh_pairs, fresh_tags = _read_broker_snapshots(
+                        farm, now_dt.timestamp(), reserve_when_short=True
+                    )
                     note_unread_lanes(fresh_tags, "stop check after a rebuild")
                     actions = fresh_tags + ensure_native_protective_stops(
                         farm, guards, session=sess, now_utc=now_dt, snapshots=fresh_pairs
@@ -18800,8 +18935,18 @@ def run_execution(
             cached_ledger_sig = _ledger_sig()
             # What a rebuild could not resolve (an ineligible position, a fill still settling)
             # is looked at again after a pause, not on every tick.
-            for key in rebuild_keys(actions) & due:
+            unresolved = rebuild_keys(actions) & due
+            for key in unresolved:
                 rebuild_hold_until[key] = time.monotonic() + REBUILD_RETRY_HOLD_SECS
+            if unresolved:
+                # Seen outside the process: what a rebuild left waiting, and for how long it
+                # is held (a guard in exit is not held; it is tried again on every pass).
+                LOG.warning(
+                    "guard rebuild (coverage pass) left %s unresolved; held for %.0f s before "
+                    "the next try",
+                    sorted(unresolved),
+                    REBUILD_RETRY_HOLD_SECS,
+                )
         stop_coverage_actions = actions
 
     def report(status: str, *, force: bool = False) -> None:
@@ -19232,7 +19377,11 @@ def run_execution(
             scan_ts = cached_scan_ts
         now = datetime.now(UTC)
         cur_ledger_sig = _ledger_sig()
-        ledger_changed = cached_ledger_sig is not None and cur_ledger_sig != cached_ledger_sig
+        ledger_changed = (
+            cached_ledger_sig is not None
+            and cur_ledger_sig != cached_ledger_sig
+            and time.monotonic() >= ledger_rebuild_hold_until
+        )
         # Item 835: an exit in progress no longer rebuilds the guards on every tick. Its close
         # is seen by the coverage pass, whose own rebuild records the re-entry cooldown and the
         # queued reverse (``_reconcile_stop_coverage``). A rebuild here follows a ledger change
@@ -19244,7 +19393,11 @@ def run_execution(
                 REBUILD_READS_ACCOUNT_REFRESH, "ledger change", may_defer=False
             ):
                 cur_sess = current_session()
-                _reconcile_live_guards(now, cur_sess)
+                try:
+                    _reconcile_live_guards(now, cur_sess)
+                except Exception:
+                    note_ledger_rebuild_failed()
+                    raise
             candidates.clear()
             ibkr_candidates.clear()
             paper_candidates.clear()
@@ -19270,7 +19423,11 @@ def run_execution(
             ):
                 cur_sess = current_session()
                 rows_cached = _merge_scanner_candidate_rows(doc, default_session=cur_sess)
-                _reconcile_live_guards(now, cur_sess, rows_cached)
+                try:
+                    _reconcile_live_guards(now, cur_sess, rows_cached)
+                except Exception:
+                    note_ledger_rebuild_failed()
+                    raise
                 # A ledger change says nothing about the feed: the predicate decides.
                 report(feed_status(cur_sess))
             if not calibration_ok:
@@ -19283,7 +19440,7 @@ def run_execution(
                 # raised stays failed until a later pass completes.
                 note_reconcile_recovered()
             return
-        nonlocal disarmed_false_alarms_total
+        nonlocal disarmed_false_alarms_total, scan_deferred_since
         if not take_rebuild_read_slots(
             REBUILD_READS_ACCOUNT_REFRESH,
             "ledger change with a new scanner generation"
@@ -19291,10 +19448,23 @@ def run_execution(
             else ("new scanner generation"),
             may_defer=not ledger_changed,
         ):
-            # Item 835: no room for this generation's account refresh. Nothing is rebuilt and
-            # the candidates of the generation before it stand; the next tick tries again. (A
-            # ledger change is never held back, with a new generation or without one.)
+            # Item 835: no room for this generation's account refresh. Nothing is rebuilt, and
+            # the candidates of the generation before it are cleared, as for a stale scan: the
+            # scanner has replaced that plan, and no entry goes out on it. The next tick tries
+            # again. (A ledger change is never held back, with a new generation or without.)
+            candidates.clear()
+            ibkr_candidates.clear()
+            paper_candidates.clear()
+            if scan_deferred_since is None:
+                scan_deferred_since = time.monotonic()
             return
+        if scan_deferred_since is not None:
+            LOG.warning(
+                "scan_generation_deferred: the rebuild for a new scanner generation waited "
+                "%.1f s for read room; no candidate was armed in that time",
+                time.monotonic() - scan_deferred_since,
+            )
+            scan_deferred_since = None
         session = current_session()
         candidates.clear()
         ibkr_candidates.clear()
@@ -20297,12 +20467,15 @@ def run_execution(
                 else "EXTERNAL_FARM_ACTIVE"
             )
             return  # A distinct live external farm owns execution; do not poison attempts.
-        # Item 835: the quote is tested before the account refresh. It is a request to the
-        # data service and needs no account read, so a candidate refused on its quote print
-        # after print costs no read slot on any lane. The entry is not priced on this quote:
+        # Item 835, paper farm only: the quote is tested before the account refresh. It is a
+        # request to the data service and needs no account read, so a candidate refused on its
+        # quote print after print costs no read slot on any lane. On the funded path the print
+        # makes no early quote request and the admission is as before: there the account read
+        # also refreshes risk state that this change does not thin out. The entry is not priced
+        # on this quote:
         # the admit path takes it again below, after the refresh. A refusal here has a reason
         # of its own, so that the count of the test after the refresh stays what it was.
-        if admissible_entry_quote(sym, feed, session) is None:
+        if not is_live and admissible_entry_quote(sym, feed, session) is None:
             _record_tick_skip("QUOTE_MICROSTRUCTURE_OR_STALE_BEFORE_READ")
             return
         # Recheck all three account inventories immediately before admission. The refresh

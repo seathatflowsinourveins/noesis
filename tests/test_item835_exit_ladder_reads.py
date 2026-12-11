@@ -25,8 +25,8 @@ from typing import Any, Literal
 import pytest
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
-from alpaca.trading.enums import OrderStatus
-from alpaca.trading.requests import GetOrderByIdRequest
+from alpaca.trading.enums import OrderSide, OrderStatus, TimeInForce
+from alpaca.trading.requests import GetOrderByIdRequest, LimitOrderRequest
 from tests import test_execution_auto_reverse_reentry as rev
 from tests import test_live_tiers as tiers
 from tests.alpaca_sim import FaultInjectingAlpacaSim
@@ -827,9 +827,11 @@ def test_a_close_is_rebuilt_by_the_coverage_pass_with_counted_reads_or_not_at_al
 
     def exit_fills(ctx: SimpleNamespace) -> None:
         (rung,) = _exit_orders(sim, "AMD")
-        # A flat lane is left with two read slots in all: the coverage pass's pair and no more.
-        # (The rebuild the pass asks for has the pass's own rank: any read slot, no floor.)
-        _spend_read_room(ctx.farm.lanes[flat_lane], leave=2)
+        # Another lane has nothing left at all: no read slot, and its exit reserve is down to
+        # the four slots kept for order calls. That is the one case in which the rebuild the
+        # pass asks for is deferred: with a read slot it reads on that, and with none it reads
+        # on the reserve in its floored form.
+        _spend_to(ctx.farm.lanes[flat_lane], 4)
         sim.fill(rung.id)
         assert tiers._position_qty(sim, "AMD") == 0
         _marker(sims, marks, "flat")(ctx)
@@ -837,7 +839,10 @@ def test_a_close_is_rebuilt_by_the_coverage_pass_with_counted_reads_or_not_at_al
     def deferred(ctx: SimpleNamespace) -> None:
         _marker(sims, marks, "deferred")(ctx)
         seen["guard_stands"] = "AMD" in ctx.guards
-        seen["deferred"] = ctx.farm.lanes[flat_lane].counters.get("rebuild_deferred_total", 0)
+        seen["deferred"] = {
+            acct: lane.counters.get("rebuild_deferred_total", 0)
+            for acct, lane in ctx.farm.lanes.items()
+        }
         seen["cooldowns"] = dict(ctx.drive.docs[tiers._EXECUTION_STATUS][-1]["reentry_cooldowns"])
         for lane in ctx.farm.lanes.values():
             lane.rate_budget._timestamps.clear()
@@ -859,12 +864,15 @@ def test_a_close_is_rebuilt_by_the_coverage_pass_with_counted_reads_or_not_at_al
             ticks=8,
             scan=False,
         )
-    # The pass saw the close and asked for a rebuild, but one lane had no room above the floor:
-    # nothing was read a second time on any lane and the guard stood.
+    # The pass saw the close and asked for a rebuild, but one lane had no slot of any kind
+    # for its read: nothing was read a second time on any lane and the guard stood. (The lane
+    # without a slot was not read by the pass either.)
     for acct in _LANES:
         names = _read_names(sims[acct], marks["flat"][acct], marks["deferred"][acct])
-        assert names.count("get_all_positions") == 1, (acct, names)
-    assert seen["guard_stands"] is True and seen["deferred"] == 1
+        assert names.count("get_all_positions") == int(acct != flat_lane), (acct, names)
+    assert seen["guard_stands"] is True
+    # Counted on the lane short of room and on the lane that holds the waiting position.
+    assert seen["deferred"] == {_LANES[0]: 1, flat_lane: 1, _LANES[2]: 0}
     assert "AMD" not in seen["cooldowns"]
     # Room is back: the next pass rebuilds on a second, counted position list of every lane,
     # removes the guard and records the close.
@@ -877,7 +885,9 @@ def test_a_close_is_rebuilt_by_the_coverage_pass_with_counted_reads_or_not_at_al
     assert "AMD" not in run.ctx.guards
     assert run.status["reentry_cooldowns"]["AMD"]["closed_side"] == "LONG"
     lines = [r.getMessage() for r in caplog.records if "rebuild_deferred_total" in r.getMessage()]
-    assert len(lines) == 1 and flat_lane in lines[0]
+    # One line a lane, and each names the lane short of room and the position that waits.
+    assert len(lines) == 2
+    assert all(flat_lane in line and f"{_LANES[0]}:AMD" in line for line in lines)
 
 
 def test_a_coverage_pass_that_cannot_read_a_lane_is_counted_and_logged(
@@ -2105,36 +2115,27 @@ def test_an_entry_without_read_room_on_one_lane_is_deferred_on_every_lane_and_co
     assert [symbol for symbol, _ in quotes.requests] == ["NVDA"] * 4
 
 
-def test_under_the_live_flag_the_entry_is_decided_on_the_quote_taken_after_the_read(
+def test_under_the_live_flag_a_print_makes_no_early_quote_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The funded path shares the admission code. LIVE stays disabled: nothing is sent here.
+    """The early quote gate is the paper farm's. LIVE stays disabled: nothing is sent here.
 
-    The live supervisor of the harness holds every entry before it is priced, so what is shown
-    under the live flag is what the admission decides on: the quote is asked for before the
-    account refresh and again after it, and the second one is the one that is tested there and
-    that refuses the entry. (That the order is priced on the second quote is shown on the paper
-    farm above; it is the same line of the same function.)
+    On the funded path the admission is as before this change: the account is refreshed first
+    (there that read also refreshes risk state), then the quote is asked for, once, and a bad
+    quote refuses the entry under the reason it always had. The refresh itself takes its read
+    slots, as on the paper farm.
     """
     events: list[str] = []
-    tested: list[tuple[Decimal, Decimal]] = []
     real_slots = execution.take_admission_refresh_slots
-    real_test = execution.quote_microstructure_allows_entry
 
     def slots(*args: Any, **kwargs: Any) -> bool:
         events.append("account refresh")
         return real_slots(*args, **kwargs)
 
-    def microstructure(bid: Decimal, ask: Decimal, *args: Any, **kwargs: Any) -> Any:
-        tested.append((bid, ask))
-        return real_test(bid, ask, *args, **kwargs)
-
     monkeypatch.setattr(execution, "take_admission_refresh_slots", slots)
-    monkeypatch.setattr(execution, "quote_microstructure_allows_entry", microstructure)
 
     def drive(case: str, script: list[tuple[float, float]]) -> SimpleNamespace:
         events.clear()
-        tested.clear()
         quotes = _ScriptedQuotes(lambda: events.append("quote"))
         quotes.script["NVDA"] = list(script)
         run = tiers._drive_live_supervisor(
@@ -2144,23 +2145,15 @@ def test_under_the_live_flag_the_entry_is_decided_on_the_quote_taken_after_the_r
         assert run.lane.counters["orders_submitted"] == 0
         return run
 
-    early, late = (Decimal("100.0"), Decimal("100.01")), (Decimal("100.1"), Decimal("100.11"))
-    # Good before the read, good after it: both are asked for with the refresh in between, and
-    # the entry goes on, to the tier's hold before the submit, on the second.
-    run = drive("good", [(100.00, 100.01), (100.10, 100.11)])
-    assert events == ["quote", "account refresh", "quote"] and tested == [early, late]
+    # A good quote: the account refresh, then the one quote request, then the tier's hold.
+    run = drive("good", [(100.10, 100.11)])
+    assert events == ["account refresh", "quote"]
     assert run.hold_site == "before submit" and run.status["tick_admission_skips"] == {}
     tiers._assert_live_supervisor_held_quietly(run)
-    # Good before the read, crossed after it: refused on the second quote, under the reason
-    # the test after the read has always had.
-    run = drive("turned-bad", [(100.00, 100.01), _CROSSED])
-    assert events == ["quote", "account refresh", "quote"] and tested == [early]
+    # A crossed quote: the account is read all the same, and the refusal has the old reason.
+    run = drive("crossed", [_CROSSED])
+    assert events == ["account refresh", "quote"]
     assert run.status["tick_admission_skips"] == {"QUOTE_MICROSTRUCTURE_OR_STALE": 1}
-    # Crossed before the read: refused there, under the early gate's reason, and the account
-    # is not read for it.
-    run = drive("bad-early", [_CROSSED, (100.10, 100.11)])
-    assert events == ["quote"] and tested == []
-    assert run.status["tick_admission_skips"] == {"QUOTE_MICROSTRUCTURE_OR_STALE_BEFORE_READ": 1}
 
 
 # --------------------------------------------------------------------------------------------
@@ -2474,3 +2467,563 @@ def test_an_account_refresh_with_nothing_new_leaves_the_ledger_signature_as_it_w
         time.sleep(0.02)
         execution.refresh_accounts(farm, datetime.now(UTC), _SESSION, publish=False)
         assert signature() == first, price
+
+
+# --------------------------------------------------------------------------------------------
+# No order for shares the broker no longer shows
+#
+# Three outcomes hold whatever lands between two reads of one run: no order is sent for a
+# position the broker no longer shows, no exit order is sent for more shares than it shows, and
+# the working exit orders together never exceed that. The four cases below run with the
+# broker's free-quantity field taken off the position, so that the field does not do the work.
+# --------------------------------------------------------------------------------------------
+
+
+def _land_between_the_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    sim: FaultInjectingAlpacaSim,
+    guard: execution.Guard,
+    event: Any,
+) -> dict[str, int]:
+    """Run ``event`` right after a ladder run's first position read; show no free quantity."""
+    real = sim.get_open_position
+    state = {"landed": 0, "position_reads": 0}
+
+    def read(symbol: Any) -> Any:
+        state["position_reads"] += 1  # also one the broker answers with "no position"
+        position = real(symbol)
+        shown = SimpleNamespace(
+            symbol=position.symbol,
+            qty=position.qty,
+            side=position.side,
+            avg_entry_price=position.avg_entry_price,
+            current_price=position.current_price,
+        )
+        if guard._in_ladder_fetch and not state["landed"]:
+            state["landed"] = 1
+            event()
+        return shown
+
+    monkeypatch.setattr(sim, "get_open_position", read)
+    return state
+
+
+def _working_exit_qty(sim: FaultInjectingAlpacaSim, symbol: str = "NVDA") -> Decimal:
+    """Shares the exit orders still working at the broker ask to sell, together."""
+    return sum(
+        (
+            Decimal(str(order.qty)) - Decimal(str(order.filled_qty or "0"))
+            for order in _exit_orders(sim, symbol)
+            if str(order.status.value) in execution._EXIT_ORDER_WORKING_STATUSES
+        ),
+        Decimal("0"),
+    )
+
+
+def test_a_stop_that_fills_between_the_two_reads_of_a_run_sends_no_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    (stop,) = tiers._resting_stops(sim, "NVDA")
+    # The breach: the run reads ten shares, and before it reads its stop the stop has filled.
+    state = _land_between_the_reads(monkeypatch, sim, guard, lambda: sim.fill(stop.id))
+    _trigger(guard, sim)
+    assert state["landed"] == 1 and tiers._position_qty(sim, "NVDA") == 0
+    # The stop was read as filled, so the position was read again and showed nothing held.
+    assert state["position_reads"] >= 2
+    assert _exit_orders(sim) == [] and guard.lifecycle_closed is True
+    # The lifecycle is closed: nothing drives this guard any more.
+    assert execution.advance_guard_exit(guard, _SESSION) is False and _exit_orders(sim) == []
+    assert guard.protection_fault_code is None
+
+
+def test_an_exit_that_fills_between_the_two_reads_of_a_run_sends_no_second_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _farm, sim, guard, rung = _in_exit(tmp_path)
+    state = _land_between_the_reads(monkeypatch, sim, guard, lambda: sim.fill(rung.id))
+    _run(guard)
+    assert state["landed"] == 1 and tiers._position_qty(sim, "NVDA") == 0
+    # The rung was read as filled; the position read before it showed ten shares and is not
+    # used: it is read again, shows nothing, and no order goes out for shares no longer held.
+    assert state["position_reads"] == 2
+    assert len(_exit_orders(sim)) == 1 and _working_exit_qty(sim) == 0
+    assert guard.lifecycle_closed is True
+    assert execution.advance_guard_exit(guard, _SESSION) is False and len(_exit_orders(sim)) == 1
+
+
+def test_an_exit_filled_in_part_between_the_two_reads_keeps_the_exits_within_the_position(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _farm, sim, guard, rung = _in_exit(tmp_path)
+    _land_between_the_reads(monkeypatch, sim, guard, lambda: sim.fill_partial(rung.id, 4))
+    _run(guard)
+    # Six shares are left and the one rung still asks for six: nothing more is sent.
+    assert tiers._position_qty(sim, "NVDA") == 6
+    assert len(_exit_orders(sim)) == 1 and _working_exit_qty(sim) == 6
+    for _ in range(3):
+        _run(guard)
+        assert _working_exit_qty(sim) <= tiers._position_qty(sim, "NVDA")
+    assert len(_exit_orders(sim)) == 1 and guard.protection_fault_code is None
+
+
+def test_an_exit_cancelled_between_the_two_reads_is_replaced_for_what_is_held_and_no_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _farm, sim, guard, rung = _in_exit(tmp_path)
+    state = _land_between_the_reads(monkeypatch, sim, guard, lambda: sim.external_cancel(rung.id))
+    _run(guard)
+    # The rung was read as cancelled, the position was read again, and the next rung asks for
+    # the ten shares the broker shows: in this run, and for no more than that.
+    assert state["position_reads"] == 2
+    assert len(_exit_orders(sim)) == 2 and _working_exit_qty(sim) == 10
+    assert tiers._position_qty(sim, "NVDA") == 10
+    for _ in range(3):
+        _run(guard)
+        assert _working_exit_qty(sim) <= tiers._position_qty(sim, "NVDA")
+    assert len(_exit_orders(sim)) == 2
+
+
+def test_a_run_refused_a_slot_for_the_order_list_sends_no_order_and_is_a_counted_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    lane = guard.lane
+    _trigger(guard, sim)  # the stop is cancelled; no exit order yet
+    # Another resting sell order holds the shares, so the run has to list the open orders
+    # before it can free them: the read this test refuses.
+    holder = sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=10,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.DAY,
+            limit_price=150,
+            extended_hours=True,
+        )
+    )
+    refused: list[str] = []
+
+    def slots(what: str) -> None:
+        if what == "get_orders":
+            refused.append(what)
+            raise execution._ExitLadderDeferred(what)
+
+    monkeypatch.setattr(guard, "_take_ladder_read_slot", slots)
+    mutating = sim.mutating_call_count
+    _run(guard)
+    # The run ended at that read: nothing was cancelled or submitted, it is a skip and not a
+    # fault, and the ladder did not take it for a refusal by the broker.
+    assert refused == ["get_orders"] and sim.mutating_call_count == mutating
+    assert _exit_orders(sim) == [] and sim.inspect_order(holder.id).status is OrderStatus.NEW
+    assert guard.exit_skips == 1 and lane.counters["exit_ladder_skips_total"] == 1
+    assert guard.protection_fault_code is None and guard.exit_refusal_count == 0
+    assert guard.exit_last_complete_mono == 0.0 or guard.exit_skip_streak == 1
+
+
+def test_reads_without_a_slot_are_capped_for_a_lane_and_a_minute(tmp_path: Path) -> None:
+    assert execution.EXIT_UNSLOTTED_READS_MAX_PER_MINUTE == 16
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    lane = guard.lane
+    _trigger(guard, sim)
+    assert guard.exit_act_due is True
+    _spend_to(lane, 4)
+    # Sixteen reads of acting runs have gone out without a slot in the last minute.
+    for _ in range(16):
+        assert execution._unslotted_exit_read_allowed(lane, time.time()) is True
+    assert execution._unslotted_exit_read_allowed(lane, time.time()) is False
+    before = len(sim.call_log)
+    _run(guard)
+    # The seventeenth is not sent: the acting run ends as a counted skip and stays owed.
+    assert len(sim.call_log) == before and guard.exit_skips == 1 and guard.exit_act_due is True
+    assert "exit_read_unslotted_total" not in lane.counters
+    # A minute later the cap has room again and the run acts, the submit on a kept slot.
+    lane.__dict__["_exit_unslotted_stamps"].clear()
+    _run(guard)
+    assert len(_exit_orders(sim)) == 1 and lane.counters["exit_read_unslotted_total"] >= 1
+
+
+# --------------------------------------------------------------------------------------------
+# The rebuild the coverage pass asks for does not wait on another lane's room
+# --------------------------------------------------------------------------------------------
+
+
+def test_a_position_without_a_guard_is_adopted_while_another_lane_has_no_read_slot(
+    tmp_path: Path,
+) -> None:
+    """One lane has used up its read room; a position appears without a guard on another.
+
+    The pass cannot read the busy lane, but it reads the lane with the new position and asks
+    for the rebuild. The rebuild's one read on the busy lane is taken from that lane's exit
+    reserve in its floored form, and so is the pair of the stop check that ends the rebuild:
+    the position is adopted and has its stop within the pass.
+    """
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    busy = _LANES[2]
+    seen: dict[str, Any] = {}
+
+    def appears(ctx: SimpleNamespace) -> None:
+        _spend_read_room(ctx.farm.lanes[busy])
+        sim.open_position("NVDA", 5, "100.00")
+
+    def next_tick(ctx: SimpleNamespace) -> None:
+        counters = ctx.farm.lanes[busy].counters
+        seen["adopted"] = "NVDA" in ctx.guards
+        seen["stop"] = tiers._stop_cover_qty(sim, "NVDA")
+        seen["deferred"] = counters.get("rebuild_deferred_total", 0)
+        # One read for the rebuild and two for the stop check after it, on the reserve.
+        seen["reserve_reads"] = counters.get("rebuild_reserve_reads_total", 0)
+        seen["reserve_kept"] = (
+            _used(ctx.farm.lanes[busy]) <= ctx.farm.lanes[busy].rate_budget.max_rpm - 4
+        )
+
+    _supervise(tmp_path, sims, {3: appears, 4: next_tick}, ticks=5, scan=False)
+    assert seen == {
+        "adopted": True,
+        "stop": 5,
+        "deferred": 0,
+        "reserve_reads": 3,
+        "reserve_kept": True,
+    }
+
+
+def test_a_deferred_scan_arms_nothing_and_its_length_is_recorded(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A new scan arrives while a lane has no room for its account refresh.
+
+    The candidates of the scan before it are cleared, as for a stale scan: the scanner has
+    replaced that plan. A print of the old candidate sends nothing. When the room is back the
+    new scan is applied, a line says how long it waited, and the candidate is entered.
+    """
+    sims = tiers._paper_sims()
+    quotes = _ScriptedQuotes()
+    short = _LANES[2]
+    seen: dict[str, Any] = {}
+    scan_path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+
+    def new_scan(ctx: SimpleNamespace) -> None:
+        _starve_to(ctx.farm.lanes[short], execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
+        scan_path.write_text(json.dumps(tiers._scan_with_movers("NVDA")), encoding="utf-8")
+
+    def old_candidate_prints(ctx: SimpleNamespace) -> None:
+        seen["deferred"] = ctx.farm.lanes[short].counters.get("rebuild_deferred_total", 0)
+        ctx.sip.deliver("NVDA", "100.00")
+        seen["entries_while_deferred"] = tiers._entry_submits(sims, "NVDA")
+        seen["quotes_while_deferred"] = len(quotes.requests)
+
+    def room_again(ctx: SimpleNamespace) -> None:
+        ctx.farm.lanes[short].rate_budget._timestamps.clear()
+
+    def new_candidate_prints(ctx: SimpleNamespace) -> None:
+        ctx.sip.deliver("NVDA", "100.00")
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        _admit(
+            tmp_path,
+            sims,
+            quotes,
+            {2: new_scan, 4: old_candidate_prints, 5: room_again, 7: new_candidate_prints},
+            ticks=9,
+        )
+    assert seen["deferred"] >= 1
+    # Nothing armed: the print reached no admission, so not even its quote was asked for.
+    assert seen["entries_while_deferred"] == [] and seen["quotes_while_deferred"] == 0
+    assert tiers._entry_submits(sims, "NVDA") == ["ok"]
+    lines = [r.getMessage() for r in caplog.records if "scan_generation_deferred" in r.getMessage()]
+    assert len(lines) == 1 and "waited" in lines[0] and "no candidate was armed" in lines[0]
+
+
+def test_a_ledger_change_with_a_new_scan_in_the_same_tick_is_not_held_back(
+    tmp_path: Path,
+) -> None:
+    sims = _resting_sims()
+    marks: dict[str, dict[str, int]] = {}
+    short = _LANES[2]
+    scan_path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+
+    def fill_recorded_and_new_scan(ctx: SimpleNamespace) -> None:
+        _starve_to(ctx.farm.lanes[short], execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
+        ledger = ctx.farm.lanes[_ACCOUNT].duckdb_path
+        stat = ledger.stat()
+        os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+        doc = tiers._scan_with_one_mover("PRE_MARKET", "LONG")[0]
+        scan_path.write_text(json.dumps(doc), encoding="utf-8")
+        _marker(sims, marks, "changed")(ctx)
+
+    run = _supervise(
+        tmp_path,
+        sims,
+        {3: fill_recorded_and_new_scan, 4: _marker(sims, marks, "after")},
+        ticks=5,
+        cadence=3600.0,
+    )
+    # One lane has no room above the floor. Without the ledger change the new scan would wait;
+    # with it the rebuild runs on every lane at once, counted as over budget on the short lane.
+    for acct, sim in sims.items():
+        names = _read_names(sim, marks["changed"][acct], marks["after"][acct])
+        assert names[:3] == ["get_account", "get_all_positions", "get_orders"], (acct, names)
+    counters = run.farm.lanes[short].counters
+    assert counters["rebuild_over_budget_total"] == 1 and "rebuild_deferred_total" not in counters
+
+
+def test_a_failed_rebuild_after_a_ledger_change_is_held_before_the_next_try(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    assert execution.LEDGER_REBUILD_FAILURE_HOLD_SECS == 5.0
+
+    def account_reads_after_a_failure(root: Path, hold: float) -> int:
+        sims = _resting_sims()
+        marks: dict[str, dict[str, int]] = {}
+        failing = {"on": False}
+        real_adopt = execution.adopt_unmanaged_broker_positions
+
+        def adopt(*args: Any, **kwargs: Any) -> Any:
+            if failing["on"]:
+                raise RuntimeError("scripted rebuild failure")
+            return real_adopt(*args, **kwargs)
+
+        def fill_recorded(ctx: SimpleNamespace) -> None:
+            failing["on"] = True
+            ledger = ctx.farm.lanes[_ACCOUNT].duckdb_path
+            stat = ledger.stat()
+            os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+            _marker(sims, marks, "changed")(ctx)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(execution, "adopt_unmanaged_broker_positions", adopt)
+            patched.setattr(execution, "LEDGER_REBUILD_FAILURE_HOLD_SECS", hold)
+            _supervise(root, sims, {3: fill_recorded}, ticks=9, cadence=3600.0)
+        return len(sims[_ACCOUNT].calls("get_account")) - sum(
+            1
+            for call in sims[_ACCOUNT].call_log[: marks["changed"][_ACCOUNT]]
+            if call.name == "get_account"
+        )
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        held = account_reads_after_a_failure(tmp_path / "held", 3600.0)
+    # The rebuild failed once and is held: the ledger still differs, and no later tick takes
+    # the read slots of another try.
+    assert held == 1
+    assert any(
+        "held for" in r.getMessage() and "ledger change" in r.getMessage() for r in caplog.records
+    )
+    # Without a hold it is tried again on every tick, each try with its account refresh.
+    assert account_reads_after_a_failure(tmp_path / "unheld", 0.0) >= 4
+
+
+# --------------------------------------------------------------------------------------------
+# The shape of a session open: 405 seconds of waiting guards
+#
+# Three guards on one lane (the most the paper record shows on one lane), each breached and
+# waiting on the cancel of its stop, which the broker has accepted and not yet applied, for 405
+# seconds (the longest time a guard stayed in exit in the record). During the wait a fourth
+# guard on the lane closes, a fifth is breached, and a position appears without a guard on
+# another lane. The run is second by second on budgets of 180 with the real ladder, the real
+# coverage read and the real slot rule of the rebuild; what it cannot run is the adoption
+# itself, which lives in the supervisor's loop, so for the rebuild the figure is the time until
+# it gets its slots (the adoption in the loop is shown by the loop tests above).
+# --------------------------------------------------------------------------------------------
+
+
+def _session_open(
+    root: Path, monkeypatch: pytest.MonkeyPatch, waiting_class: int, seconds: int = 405
+) -> SimpleNamespace:
+    """Call it inside ``monkeypatch.context()``: each run sets its own clock."""
+    waiting = ("AAA", "BBB", "CCC")
+    farm, sim, guards = _adopted(root, (*waiting, "DDD", "EEE"))
+    other_lane = _LANES[1]
+    other_sim = farm.lanes[other_lane].trading_client
+    for lane in farm.lanes.values():
+        lane.rate_budget = risk.ProtectiveExitRateBudget(180)
+    monkeypatch.setattr(execution, "EXIT_WAITING_RUN_CLASS", waiting_class)
+    # The three waiting guards: breached, the cancel of each stop accepted and not applied.
+    for symbol in waiting:
+        (stop,) = tiers._resting_stops(sim, symbol)
+        sim.defer_cancels(stop.id, show_pending_cancel=True)
+        _trigger(guards[symbol], sim)
+    # The guard that will close: breached, its exit order resting.
+    closing = guards["DDD"]
+    _trigger(closing, sim)
+    _run(closing)
+    (closing_rung,) = _exit_orders(sim, "DDD")
+    in_exit = [guards[symbol] for symbol in (*waiting, "DDD")]
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
+    lane = farm.lanes[_ACCOUNT]
+    for each in farm.lanes.values():
+        each.rate_budget._timestamps.clear()
+    floor = execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
+    pending: dict[str, int] = {}
+    rebuild_waits: dict[str, int] = {}
+    rebuild_deferrals: list[tuple[int, str]] = []
+    deferred: list[bool] = []
+    unread = dict.fromkeys(farm.lanes, 0)
+    skips_owed: dict[str, int] = dict.fromkeys(guards, 0)
+    skips_waiting: dict[str, int] = dict.fromkeys(guards, 0)
+    reads: dict[str, int] = dict.fromkeys(guards, 0)
+    completed: dict[str, list[int]] = {symbol: [0] for symbol in guards}
+    lowest_free = lane.rate_budget.max_rpm
+    late_submit: int | None = None
+    for second in range(seconds):
+        clock.offset += 1.0
+        now_s = clock.time()
+        if second == 60:
+            sim.fill(closing_rung.id)  # the close on this lane
+        if second == 120:
+            other_sim.open_position("FFF", 5, "100.00")  # no guard, on another lane
+            pending[f"{other_lane}:FFF"] = second
+        if second == 180:
+            _trigger(guards["EEE"], sim)  # a breach in the middle of the wait
+            in_exit.append(guards["EEE"])
+        if second % 2 == 0:
+            for acct, each in farm.lanes.items():
+                pair, _fault = execution._read_lane_broker_snapshot_pair(acct, each, now_s)
+                unread[acct] += int(pair is None)
+            if closing.lifecycle_closed and "DDD" not in rebuild_waits:
+                pending.setdefault(f"{_ACCOUNT}:DDD", second)
+            if pending and execution._take_pass_rebuild_slots(
+                farm,
+                set(pending),
+                lambda _lane, _counter, why, at=second: rebuild_deferrals.append((at, why)),
+            ):
+                for key, since in pending.items():
+                    rebuild_waits[key.partition(":")[2]] = second - since
+                pending.clear()
+        now_mono = clock.monotonic()
+        for guard in sorted(in_exit, key=lambda g: g.exit_reads_order(_SESSION, now_mono)):
+            if guard.lifecycle_closed or (
+                guard.last_exit_check and now_mono - guard.last_exit_check < 1.0
+            ):
+                continue
+            owed = guard.exit_act_due and guard.exit_reads_rank(_SESSION, now_mono) == 1
+            first_class = guard.exit_reads_rank(_SESSION, now_mono) == 1
+            skips, calls = guard.exit_skips, sim.read_call_count
+            execution.advance_guard_exit(guard, _SESSION)
+            reads[guard.symbol] += sim.read_call_count - calls
+            if guard.exit_skips != skips:
+                skips_owed[guard.symbol] += int(owed)
+                skips_waiting[guard.symbol] += int(first_class and not owed)
+            else:
+                completed[guard.symbol].append(second)
+            assert guard.protection_fault_code is None, (second, guard.symbol)
+        if second >= 180 and late_submit is None and _exit_orders(sim, "EEE"):
+            late_submit = second - 180
+        left = {
+            acct: execution.unused_entry_modify_rpm_headroom(each, now_s)
+            for acct, each in farm.lanes.items()
+        }
+        deferred.append(any(left[acct] - 3 < floor for acct in farm.lanes))
+        lowest_free = min(lowest_free, lane.rate_budget.max_rpm - _used(lane, now_s))
+
+    def share(end: int) -> int:
+        return round(100 * sum(deferred[:end]) / end)
+
+    return SimpleNamespace(
+        unread=unread,
+        skips_owed=skips_owed,
+        skips_waiting=skips_waiting,
+        reads={symbol: reads[symbol] for symbol in waiting},
+        lowest_free=lowest_free,
+        rebuild_waits=rebuild_waits,
+        rebuild_deferrals=rebuild_deferrals,
+        late_submit=late_submit,
+        shares=[share(end) for end in (60, 120, 260, seconds)],
+        unslotted=lane.counters.get("exit_read_unslotted_total", 0),
+        reserve_reads=lane.counters.get("rebuild_reserve_reads_total", 0),
+        closed=closing.lifecycle_closed,
+        longest_wait=max(
+            later - earlier
+            for symbol in waiting
+            for earlier, later in zip(completed[symbol], completed[symbol][1:], strict=False)
+        ),
+        runs={symbol: len(completed[symbol]) - 1 for symbol in waiting},
+    )
+
+
+@pytest.mark.parametrize(
+    ("waiting_class", "figures"),
+    [
+        # As built: a waiting run reads on any read slot and then on the reserve.
+        (
+            1,
+            {
+                "pass_unread": 170,
+                "lowest_free": 4,
+                "runs": 188,
+                "reads": 376,
+                "longest_wait": 39,
+                "shares": [77, 88, 95, 97],
+                "reserve_reads": 1,
+            },
+        ),
+        # A waiting run reads on any read slot and never on the reserve.
+        (
+            2,
+            {
+                "pass_unread": 108,
+                "lowest_free": 18,
+                "runs": 150,
+                "reads": 300,
+                "longest_wait": 42,
+                "shares": [77, 88, 95, 97],
+                "reserve_reads": 0,
+            },
+        ),
+        # A waiting run reads above the floor and the share, and on any read slot once the
+        # guard has gone unread for thirty seconds.
+        (
+            3,
+            {
+                "pass_unread": 0,
+                "lowest_free": 24,
+                "runs": 46,
+                "reads": 92,
+                "longest_wait": 30,
+                "shares": [37, 21, 10, 6],
+                "reserve_reads": 0,
+            },
+        ),
+    ],
+)
+def test_measured_a_session_open_with_three_waiting_guards_for_405_seconds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waiting_class: int, figures: dict[str, Any]
+) -> None:
+    """The test of point 3 of the ruling on the first rank, in its three variants.
+
+    What the figures say. With the waiting runs in class 1 (as built) or in class 2, three
+    guards waiting on the cancel of their stops read twice a second each: the coverage pass of
+    their lane goes without its pair on most passes, and entries are deferred on every lane
+    for nearly all of the wait. With the waiting runs in class 3 the pass reads on every pass,
+    the exit reserve is not touched, and entries are deferred in part of the first minute
+    only; each waiting guard is then read every nine seconds on average and never left
+    unread for more than thirty.
+
+    In all three: no order call and no acting run is refused or made to wait (the breach in
+    the middle of the wait has its exit order out one second after its trigger), and the
+    rebuild for the close and for the position without a guard gets its slots on the pass that
+    asks for them.
+    """
+    with monkeypatch.context() as scoped:
+        run = _session_open(tmp_path, scoped, waiting_class)
+    # The gates that hold in every variant.
+    assert run.skips_owed == dict.fromkeys(run.skips_owed, 0)
+    assert run.late_submit == 1 and run.unslotted == 0
+    assert run.closed is True and run.rebuild_waits == {"DDD": 0, "FFF": 0}
+    assert run.rebuild_deferrals == []
+    assert run.unread[_LANES[1]] == run.unread[_LANES[2]] == 0
+    # The figures of this variant.
+    assert run.unread[_ACCOUNT] == figures["pass_unread"]
+    assert run.lowest_free == figures["lowest_free"]
+    assert max(run.runs.values()) == figures["runs"]
+    assert max(run.reads.values()) in (figures["reads"], figures["reads"] + 2)
+    assert run.longest_wait == figures["longest_wait"]
+    assert run.shares == figures["shares"]
+    assert run.reserve_reads == figures["reserve_reads"]
+    # The longest wait is inside the sixty seconds after which a position is classed
+    # unprotected, in every variant.
+    assert run.longest_wait < 60
