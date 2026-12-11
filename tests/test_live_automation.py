@@ -3572,6 +3572,10 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
 
     # Compounding reflection merges TV compounding + movers manifest cleanly.
     refl = rcr.run_compounding_reflection(offline=True, manifest_dir=manifests_dir)
+    # Its default Optuna store and Inspect logs sit inside this test's own folder.
+    assert Path(refl["optuna"]["storage_path"]).resolve().is_relative_to(tmp_path.resolve())
+    assert Path(refl["optuna"]["storage_path"]).is_file()
+    assert Path(refl["inspect"]["log_dir"]).resolve().is_relative_to(tmp_path.resolve())
     assert refl["tv_half_auto"]["darkpool_hits_count"] == 2
     assert refl["tv_half_auto"]["standby_presets_count"] == 4
     assert refl["tv_half_auto"]["semi_auto_confirmed"] is False
