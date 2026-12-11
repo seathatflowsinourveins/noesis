@@ -57,7 +57,6 @@ from evals.decimal_meter import (  # noqa: E402
     flush_mlflow_trace_logging,
     is_single_shot_cache_exempt,
     resolve_banked_api_pool_balance,
-    resolve_pricing_profile,
 )
 from evals.genai_meter_receipt import (  # noqa: E402
     publish_genai_meter_observations,
@@ -407,7 +406,6 @@ def emit_promptfoo_telemetry(
                             "single_shot_cache_exempt",
                             "pool_label",
                             "balance_source",
-                            "pricing_profile",
                             "provider_request_id",
                         )
                         if ctx_facts.get(key) is not None
@@ -628,7 +626,6 @@ def run_promptfoo_suite(
             "Projected suite spend breaches remaining headroom above USD 25.00 pool floor"
         )
     prefix_digest = compute_promptfoo_prefix_digest(cfg, provider=provider, model=model)
-    pricing_profile = resolve_pricing_profile()
     out_file = (
         output_json_path
         if output_json_path is not None
@@ -658,7 +655,6 @@ def run_promptfoo_suite(
             "mlflow_tracking_uri": resolved_mlflow,
             "command": cmd,
             "prefix_digest_sha256": prefix_digest,
-            "pricing_profile": pricing_profile,
             "pool_balance": pool.to_dict(),
         }
 
@@ -703,7 +699,6 @@ def run_promptfoo_suite(
         "single_shot_cache_exempt": is_single_shot_cache_exempt(request_count),
         "pool_label": pool.pool_label,
         "balance_source": pool.balance_source,
-        "pricing_profile": pricing_profile,
         # Promptfoo's JSON output carries no provider request id, so none is claimed.
         "provider_request_id": None,
     }

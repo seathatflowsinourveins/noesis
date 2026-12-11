@@ -60,7 +60,6 @@ def _hermetic_meter_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """A workstation's pool, pricing or MLflow settings must not decide these tests."""
     for name in (
         "MLFLOW_TRACKING_URI",
-        dm.PRICING_PROFILE_ENV,
         dm.POOL_METERED_BALANCE_ENV,
         dm.POOL_METERED_BALANCE_AS_OF_ENV,
         dm.POOL_STATIC_HEADROOM_ENV,
@@ -211,7 +210,6 @@ RUN_CONTEXT: dict[str, Any] = {
     "single_shot_cache_exempt": True,
     "pool_label": "banked-test-pool",
     "balance_source": "static_fallback",
-    "pricing_profile": dm.PRICING_PROFILE_PINNED,
     "provider_request_id": None,
     "provider_response_id": "msg_synthetic_fixture_425",
 }
@@ -265,7 +263,6 @@ def test_edgar_emitter_sets_experiment_first_sends_mlflow_headers_and_flushes(
     assert params["single_shot_cache_exempt"] == "True"
     assert params["pool_label"] == "banked-test-pool"
     assert params["balance_source"] == "static_fallback"
-    assert params["pricing_profile"] == "pinned"
     assert params["provider_response_id"] == "msg_synthetic_fixture_425"
     # A request id the SDK did not return is not logged as a parameter at all.
     assert "provider_request_id" not in params
@@ -469,44 +466,49 @@ def test_pool_balance_source_is_reported_honestly_and_fails_closed() -> None:
             dm.resolve_pool_label(bad_label)
 
 
-def test_opus_55_pricing_stays_pinned_by_default_and_audited_profile_is_opt_in(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_opus_55_is_priced_at_its_list_price_and_other_rows_are_unchanged() -> None:
+    row = dm.resolve_model_pricing("anthropic", "claude-opus-5-5")
+    assert row.input_usd_per_1m == Decimal("4.00")
+    assert row.output_usd_per_1m == Decimal("20.00")
+    # Cache reads are 0.05x of input, USD 0.20 per 1M tokens.
+    assert row.cache_read_multiplier == Decimal("0.05")
+    assert row.input_usd_per_1m * row.cache_read_multiplier == Decimal("0.20")
+    assert row.batch_cache_read_usd_per_1m == Decimal("0.10")
+    assert row.max_input_tokens == 1_000_000
+    # The cache-write multipliers and the batch discount were not re-verified and did not move.
+    assert row.cache_write_5m_multiplier == Decimal("1.25")
+    assert row.cache_write_1h_multiplier == Decimal("2.00")
+    assert row.batch_discount_multiplier == Decimal("0.50")
+
+    # 100k input at $4 + 100k cache reads at $0.20 + 10k output at $20, per million.
     usage = {
         "input_tokens": 100_000,
         "output_tokens": 10_000,
         "cache_read_input_tokens": 100_000,
         "cache_creation_input_tokens": 0,
     }
-    assert dm.resolve_pricing_profile() == "pinned"
-    pinned_row = dm.resolve_model_pricing("anthropic", "claude-opus-5-5")
-    assert pinned_row.input_usd_per_1m == Decimal("5.00")
-    assert pinned_row.output_usd_per_1m == Decimal("25.00")
-    assert pinned_row.cache_read_multiplier == Decimal("0.10")
-    # 100k input at $5 + 100k cache reads at $0.50 + 10k output at $25, per million.
-    assert _telemetry(usage).estimated_total_cost_usd == Decimal("0.80")
-
-    list_row = dm.resolve_model_pricing(
-        "anthropic", "claude-opus-5-5", pricing_profile=dm.PRICING_PROFILE_ANTHROPIC_LIST
-    )
-    assert list_row.input_usd_per_1m == Decimal("4.00")
-    assert list_row.output_usd_per_1m == Decimal("20.00")
-    assert list_row.cache_read_multiplier == Decimal("0.05")
-    # The audited profile replaces only the audited row.
-    assert dm.resolve_model_pricing(
-        "anthropic", "claude-sonnet-5-5", pricing_profile=dm.PRICING_PROFILE_ANTHROPIC_LIST
-    ) == dm.resolve_model_pricing("anthropic", "claude-sonnet-5-5")
-
-    monkeypatch.setenv(dm.PRICING_PROFILE_ENV, dm.PRICING_PROFILE_ANTHROPIC_LIST)
-    assert dm.resolve_pricing_profile() == "anthropic_list_2026_12"
-    # 100k input at $4 + 100k cache reads at $0.20 + 10k output at $20, per million.
     assert _telemetry(usage).estimated_total_cost_usd == Decimal("0.62")
 
-    monkeypatch.setenv(dm.PRICING_PROFILE_ENV, "cheapest")
-    with pytest.raises(ValueError, match="Unknown pricing profile"):
-        dm.resolve_pricing_profile()
-    with pytest.raises(ValueError, match="Unknown pricing profile"):
-        dm.resolve_model_pricing("anthropic", "claude-opus-5-5")
+    # Only the Opus 5.5 row moved. Earlier Opus models keep USD 5.00 / 25.00, and the Sonnet
+    # and Haiku rows are as they were (they price above the list, the safe side for the caps).
+    for earlier_opus in ("claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8"):
+        earlier = dm.resolve_model_pricing("anthropic", earlier_opus)
+        assert (earlier.input_usd_per_1m, earlier.output_usd_per_1m) == (
+            Decimal("5.00"),
+            Decimal("25.00"),
+        )
+        assert earlier.cache_read_multiplier == Decimal("0.10")
+    sonnet = dm.resolve_model_pricing("anthropic", "claude-sonnet-5-5")
+    assert (sonnet.input_usd_per_1m, sonnet.output_usd_per_1m) == (
+        Decimal("3.00"),
+        Decimal("15.00"),
+    )
+    haiku = dm.resolve_model_pricing("anthropic", "claude-haiku-5-5")
+    assert (haiku.input_usd_per_1m, haiku.output_usd_per_1m) == (Decimal("1.00"), Decimal("5.00"))
+    # No row is a flat price below a model's highest list tier.
+    assert haiku.input_usd_per_1m >= Decimal("0.50") and haiku.output_usd_per_1m >= Decimal("2.50")
+    with pytest.raises(ValueError, match="Unknown model pricing"):
+        dm.resolve_model_pricing("anthropic", "claude-not-a-model")
 
 
 # --- GenAI meter receipt (the file the paper-farm performance tick reads) --------------------
@@ -719,14 +721,8 @@ def test_meter_receipt_directory_is_never_guessed(tmp_path: Path) -> None:
     assert skipped["error"] is None
 
 
-def test_edgar_workflow_receipt_carries_run_facts_and_refreshes_the_meter_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    test_model_cls = pytest.importorskip("pydantic_ai.models.test").TestModel
-    monkeypatch.setenv(dm.POOL_LABEL_ENV, "banked-test-pool")
-    receipt_dir = tmp_path / "manifests"
-    out_receipt = tmp_path / "out" / "edgar_receipt.json"
-    digest = SecFilingDigest(
+def _sample_filing() -> SecFilingDigest:
+    return SecFilingDigest(
         filing_id="acc-20260924-425",
         ticker="NVDA",
         form_type="8-K",
@@ -736,6 +732,17 @@ def test_edgar_workflow_receipt_carries_run_facts_and_refreshes_the_meter_receip
         cik="0001045810",
         items=("Item 2.02",),
     )
+
+
+def test_edgar_emit_step_receipt_carries_run_facts_and_refreshes_the_meter_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The preflight and emit steps, driven without the model SDK so this runs everywhere."""
+    monkeypatch.setenv(dm.POOL_LABEL_ENV, "banked-test-pool")
+    receipt_dir = tmp_path / "manifests"
+    out_receipt = tmp_path / "out" / "edgar_receipt.json"
+    (tmp_path / "state").mkdir()
+    digest = _sample_filing()
     cfg = wf_mod.WorkflowRunConfig(
         daily_budget_usd=Decimal("0.50"),
         pool_remaining_above_floor_usd=Decimal("10.00"),
@@ -743,6 +750,10 @@ def test_edgar_workflow_receipt_carries_run_facts_and_refreshes_the_meter_receip
         out_receipt_path=out_receipt,
         genai_meter_receipt_dir=receipt_dir,
     )
+    preflight = wf_mod._preflight_validate(digest, cfg)
+    assert preflight["prefix_digest_sha256"] == wf_mod.compute_workflow_prefix_digest(cfg)
+    assert preflight["pool_balance"]["balance_source"] == "static_fallback"
+
     logged: list[dict[str, Any]] = []
 
     def _mlflow_logger(payload: dict[str, Any]) -> tuple[str, str]:
@@ -750,26 +761,49 @@ def test_edgar_workflow_receipt_carries_run_facts_and_refreshes_the_meter_receip
         return ("171", "run-edgar-425")
 
     exporter = InMemorySpanExporter()
-    res = wf_mod.run_edgar_catalyst_workflow(
-        digest,
-        cfg,
-        model_override=test_model_cls(custom_output_text=json.dumps(_brief_args())),
+    context_key = "item425-emit-step"
+    idem_digest = str(preflight["idempotency_digest_sha256"])
+    wf_mod._ACTIVE_WORKFLOW_CONTEXTS[context_key] = wf_mod._WorkflowRuntimeContext(
+        digest=digest,
+        config=cfg,
+        preflight=preflight,
+        idem_digest=idem_digest,
+        register=wf_mod.IdempotencyRegister(tmp_path / "state" / "idempotency_register.sqlite"),
+        model_override=None,
+        api_key=None,
         span_exporter=exporter,
+        metric_reader=None,
         mlflow_logger=_mlflow_logger,
         use_dbos=False,
     )
+    provider_event = datetime.now(UTC) - timedelta(seconds=2)
+    try:
+        res = wf_mod._run_emit_step_impl(
+            context_key,
+            {
+                "brief": _brief_args(),
+                "usage": dict(ANTHROPIC_USAGE),
+                "request_count": 1,
+                "provider_response_id": "msg_synthetic_fixture_425",
+                "provider_request_id": None,
+                "provider_event_at_utc": provider_event.isoformat(),
+            },
+        )
+    finally:
+        wf_mod._ACTIVE_WORKFLOW_CONTEXTS.pop(context_key, None)
 
     assert res["status"] == "OK"
-    assert res["prefix_digest_sha256"] == wf_mod.compute_workflow_prefix_digest(cfg)
+    assert res["prefix_digest_sha256"] == preflight["prefix_digest_sha256"]
     assert res["request_count"] == 1
     assert res["single_shot_cache_exempt"] is True
     assert res["pool_label"] == "banked-test-pool"
     assert res["balance_source"] == "static_fallback"
-    assert res["pricing_profile"] == "pinned"
     assert res["provider_request_id"] is None
+    assert res["provider_response_id"] == "msg_synthetic_fixture_425"
     assert res["pool_balance"]["remaining_above_floor_usd"] == "10.00"
     assert res["pool_balance"]["provider_balance_readback"] is False
-    assert {"cache_creation_input_tokens", "cache_read_input_tokens"} <= set(res["telemetry"])
+    assert res["telemetry"]["cache_creation_input_tokens"] == 60
+    assert res["telemetry"]["cache_read_input_tokens"] == 900
     assert logged[0]["run_context"]["prefix_digest_sha256"] == res["prefix_digest_sha256"]
     assert logged[0]["run_context"]["balance_source"] == "static_fallback"
 
@@ -781,30 +815,111 @@ def test_edgar_workflow_receipt_carries_run_facts_and_refreshes_the_meter_receip
 
     meter = res["genai_meter_receipt"]
     assert meter["written"] is True and meter["observation_count"] == 1
-    published = datetime.fromisoformat(
-        json.loads((receipt_dir / gmr.GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8"))[
-            "published_at_utc"
-        ].replace("Z", "+00:00")
-    )
+    raw = json.loads((receipt_dir / gmr.GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8"))
+    # The three receipt clocks are ordered: provider event, then source, then publication.
+    assert raw["provider_event_at_utc"] <= raw["source_generated_at_utc"] <= raw["published_at_utc"]
+    published = datetime.fromisoformat(raw["published_at_utc"].replace("Z", "+00:00"))
     validated = _validate(receipt_dir, now=published + timedelta(seconds=5))
     assert validated["status"] == "valid"
     (observation,) = _records(validated)
-    assert (
-        observation["observation_id"] == f"edgar-catalyst-{res['idempotency_digest_sha256'][:40]}"
-    )
+    assert observation["observation_id"] == f"edgar-catalyst-{idem_digest[:40]}"
     assert observation["workload"] == "sec_catalyst"
     assert _validate(receipt_dir, now=published + timedelta(seconds=3601))["status"] == "stale"
     assert json.loads(out_receipt.read_text(encoding="utf-8"))["genai_meter_receipt"] == meter
 
+    # An offline run that names no directory writes no meter receipt.
+    offline_cfg = wf_mod.WorkflowRunConfig(daily_budget_usd=Decimal("0.50"))
+    wf_mod._ACTIVE_WORKFLOW_CONTEXTS[context_key] = wf_mod._WorkflowRuntimeContext(
+        digest=digest,
+        config=offline_cfg,
+        preflight=wf_mod._preflight_validate(digest, offline_cfg),
+        idem_digest=idem_digest,
+        register=wf_mod.IdempotencyRegister(tmp_path / "state" / "offline_register.sqlite"),
+        model_override=None,
+        api_key=None,
+        span_exporter=None,
+        metric_reader=None,
+        mlflow_logger=None,
+        use_dbos=False,
+    )
+    try:
+        offline = wf_mod._run_emit_step_impl(
+            context_key,
+            {"brief": _brief_args(), "usage": dict(ANTHROPIC_USAGE), "request_count": 3},
+        )
+    finally:
+        wf_mod._ACTIVE_WORKFLOW_CONTEXTS.pop(context_key, None)
+    assert offline["genai_meter_receipt"]["skipped_reason"] == "no_receipt_dir"
+    assert offline["balance_source"] == "unconfigured"
+    # Three requests in one run are not a single shot.
+    assert offline["request_count"] == 3 and offline["single_shot_cache_exempt"] is False
+
     # The pool floor is enforced before any spend, with the metered balance taking precedence.
     monkeypatch.setenv(dm.POOL_METERED_BALANCE_ENV, "25.000001")
     with pytest.raises(dm.DailyBudgetExceededError, match=r"USD 25\.00 pool floor"):
-        wf_mod.run_edgar_catalyst_workflow(
-            digest,
-            wf_mod.WorkflowRunConfig(daily_budget_usd=Decimal("0.50"), state_dir=tmp_path / "s2"),
-            model_override=test_model_cls(custom_output_text=json.dumps(_brief_args())),
-            use_dbos=False,
-        )
+        wf_mod._preflight_validate(digest, cfg)
+
+
+def test_provider_run_facts_come_from_the_sdk_result_and_are_never_invented() -> None:
+    event_at = datetime(2026, 12, 9, 21, 29, 58, tzinfo=UTC)
+    full = SimpleNamespace(
+        usage=SimpleNamespace(requests=3),
+        response=SimpleNamespace(
+            provider_response_id="msg_synthetic_fixture_425",
+            provider_details={"request_id": "req_synthetic_fixture_425"},
+            timestamp=event_at,
+        ),
+    )
+    assert wf_mod.extract_provider_run_facts(full) == {
+        "request_count": 3,
+        "provider_response_id": "msg_synthetic_fixture_425",
+        "provider_request_id": "req_synthetic_fixture_425",
+        "provider_event_at_utc": "2026-12-09T21:29:58+00:00",
+    }
+    # Nothing the SDK did not return is filled in: no ids, no count, no naive timestamp.
+    bare = SimpleNamespace(
+        usage=SimpleNamespace(requests=True),
+        response=SimpleNamespace(
+            provider_response_id="",
+            provider_details=None,
+            timestamp=datetime(2026, 12, 9, 21, 29, 58),
+        ),
+    )
+    assert wf_mod.extract_provider_run_facts(bare) == {
+        "request_count": None,
+        "provider_response_id": None,
+        "provider_request_id": None,
+        "provider_event_at_utc": None,
+    }
+    assert wf_mod.extract_provider_run_facts(object())["request_count"] is None
+
+
+def test_edgar_workflow_with_the_model_sdk_counts_one_request_and_writes_the_receipt(
+    tmp_path: Path,
+) -> None:
+    """End to end through Pydantic AI's TestModel; skipped where the SDK is not installed."""
+    test_model_cls = pytest.importorskip("pydantic_ai.models.test").TestModel
+    receipt_dir = tmp_path / "manifests"
+    res = wf_mod.run_edgar_catalyst_workflow(
+        _sample_filing(),
+        wf_mod.WorkflowRunConfig(
+            daily_budget_usd=Decimal("0.50"),
+            state_dir=tmp_path / "state",
+            genai_meter_receipt_dir=receipt_dir,
+        ),
+        model_override=test_model_cls(custom_output_text=json.dumps(_brief_args())),
+        span_exporter=InMemorySpanExporter(),
+        mlflow_logger=lambda _payload: ("171", "run-edgar-425"),
+        use_dbos=False,
+    )
+    assert res["status"] == "OK"
+    assert res["request_count"] == 1
+    assert res["single_shot_cache_exempt"] is True
+    assert res["provider_request_id"] is None
+    assert res["genai_meter_receipt"]["written"] is True
+    raw = json.loads((receipt_dir / gmr.GENAI_METER_RECEIPT_FILENAME).read_text(encoding="utf-8"))
+    published = datetime.fromisoformat(raw["published_at_utc"].replace("Z", "+00:00"))
+    assert _validate(receipt_dir, now=published + timedelta(seconds=5))["status"] == "valid"
 
 
 def _fake_promptfoo_bin(script_path: Path, payload: Mapping[str, object]) -> Path:

@@ -258,7 +258,7 @@
       "id": 5,
       "type": "stat",
       "title": "Estimated cost (USD)",
-      "description": "Each emitter's own estimate from its meter price table, not a provider invoice. Claude Opus 5.5 is priced at the pinned USD 5.00 / 25.00 row unless TIER0_GENAI_PRICING_PROFILE selects the audited USD 4.00 / 20.00 list price.",
+      "description": "Each emitter's own estimate from its meter price table, not a provider invoice. Claude Opus 5.5 is priced at its list price, USD 4.00 input / 20.00 output per million tokens with cache reads at USD 0.20; runs recorded before that row was aligned used USD 5.00 / 25.00.",
       "gridPos": {
         "h": 4,
         "w": 4,

@@ -207,21 +207,16 @@ _ANTH_OPUS_45 = _anth_pricing("5.00", "25.00", max_input_tokens=200_000, batch_c
 _ANTH_OPUS_1M = _anth_pricing(
     "5.00", "25.00", max_input_tokens=1_000_000, batch_cache_read_1m="0.25"
 )
-# Audited list price of Claude Opus 5.5, kept beside the pinned row rather than replacing it.
-# List: USD 4.00 input / USD 20.00 output per 1M tokens, cache read 0.05x of input (USD 0.20
-# per 1M), cache write 1.25x (5m) and 2.00x (1h), batch 0.50x. Sources checked 2026-12-10:
-# Anthropic's model table and Promptfoo 0.127.0's bundled `claude-opus-5-5` cost row
-# (`cacheReadMultiplier: 0.05`). The batch cache-read rate is derived, not quoted: the batch
-# 0.50x discount applied to the USD 0.20 cache-read rate, the same stacking the pinned rows use
+# Claude Opus 5.5 at its list price: USD 4.00 input / USD 20.00 output per 1M tokens, cache read
+# 0.05x of input (USD 0.20 per 1M). Sources checked 2026-12-10: Anthropic's model table and
+# Promptfoo 0.127.0's bundled `claude-opus-5-5` cost row (`cacheReadMultiplier: 0.05`). Until
+# then this model shared the Opus 4.6-4.8 row (USD 5.00 / 25.00, cache read 0.10x), which
+# overstated its cost by 25% and its cache reads by 2.5x.
+# Not re-verified and left as they were: the cache-write multipliers (1.25x for 5m, 2.00x for
+# 1h) and the 0.50x batch discount. The batch cache-read rate is derived, not quoted: the batch
+# discount applied to the USD 0.20 cache-read rate, the same stacking the other rows use
 # (USD 5.00 x 0.10 x 0.50 = 0.25).
-#
-# The pinned table below still prices `claude-opus-5-5` with the Opus 4.6-4.8 row (USD 5.00 /
-# 25.00, cache read 0.10x). That overstates its cost by 25% and its cache reads by 2x, which is
-# the fail-closed direction for the budget gates, and existing budget-bound tests are calibrated
-# to it. Select the audited row with `pricing_profile="anthropic_list_2026_12"` or
-# `TIER0_GENAI_PRICING_PROFILE=anthropic_list_2026_12`; budget gates and cost telemetry then
-# move together.
-_ANTH_OPUS_55_LIST = _anth_pricing(
+_ANTH_OPUS_55 = _anth_pricing(
     "4.00",
     "20.00",
     max_input_tokens=1_000_000,
@@ -245,7 +240,7 @@ DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyTyp
         "claude-opus-4-7": _ANTH_OPUS_1M,
         "claude-opus-4-7-20260416": _ANTH_OPUS_1M,
         "claude-opus-4-8": _ANTH_OPUS_1M,
-        "claude-opus-5-5": _ANTH_OPUS_1M,
+        "claude-opus-5-5": _ANTH_OPUS_55,
         "claude-sonnet-4-5": _ANTH_SONNET_45,
         "claude-sonnet-4-5-20250929": _ANTH_SONNET_45,
         "claude-sonnet-4-6": _ANTH_SONNET_1M,
@@ -255,32 +250,6 @@ DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyTyp
         "claude-haiku-5-5": _ANTH_HAIKU_45,
     }
 )
-
-PRICING_PROFILE_ENV: str = "TIER0_GENAI_PRICING_PROFILE"
-PRICING_PROFILE_PINNED: str = "pinned"
-PRICING_PROFILE_ANTHROPIC_LIST: str = "anthropic_list_2026_12"
-ALLOWED_PRICING_PROFILES: frozenset[str] = frozenset(
-    {PRICING_PROFILE_PINNED, PRICING_PROFILE_ANTHROPIC_LIST}
-)
-# Rows the audited profile replaces. Every other model keeps its pinned row under both profiles.
-ANTHROPIC_AUDITED_LIST_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
-    {"claude-opus-5-5": _ANTH_OPUS_55_LIST}
-)
-
-
-def resolve_pricing_profile(
-    explicit: str | None = None, *, env: Mapping[str, str] | None = None
-) -> str:
-    """Return the active pricing profile (`pinned` by default); fail closed on an unknown one."""
-    source = os.environ if env is None else env
-    raw = explicit if explicit is not None else source.get(PRICING_PROFILE_ENV, "")
-    profile = raw.strip().lower() or PRICING_PROFILE_PINNED
-    if profile not in ALLOWED_PRICING_PROFILES:
-        raise ValueError(
-            f"Unknown pricing profile {raw!r}; expected one of {sorted(ALLOWED_PRICING_PROFILES)}"
-        )
-    return profile
-
 
 _OAI_GPT5 = _oai_pricing(
     "1.25", "10.00", "0.10", max_input_tokens=272_000, batch_cache_read_1m="0.0625"
@@ -342,13 +311,8 @@ def resolve_model_pricing(
     *,
     pricing_override: ModelPricing | None = None,
     total_input_tokens: int | None = None,
-    pricing_profile: str | None = None,
 ) -> ModelPricing:
-    """Resolve exact pinned Decimal pricing profile; fail closed on unknown models.
-
-    `pricing_profile` (or `TIER0_GENAI_PRICING_PROFILE`) selects the audited list-price rows
-    in `ANTHROPIC_AUDITED_LIST_PRICING_BY_MODEL`; the default is the pinned table.
-    """
+    """Resolve exact pinned Decimal pricing profile; fail closed on unknown models."""
     if pricing_override is not None:
         if not isinstance(pricing_override, ModelPricing):
             raise ValueError(
@@ -371,11 +335,6 @@ def resolve_model_pricing(
     if table is None:
         raise ValueError(f"Unsupported provider for pricing: {provider!r}")
     prof = table.get(_normalize_model_id(model))
-    if (
-        provider == "anthropic"
-        and resolve_pricing_profile(pricing_profile) == PRICING_PROFILE_ANTHROPIC_LIST
-    ):
-        prof = ANTHROPIC_AUDITED_LIST_PRICING_BY_MODEL.get(_normalize_model_id(model), prof)
     if prof is None:
         raise ValueError(
             f"Unknown model pricing for {provider}/{model!r}; "
@@ -1050,8 +1009,6 @@ def count_tokens_o200k(text: str) -> int:
 __all__ = [
     "ALLOWED_ANTHROPIC_TTLS",
     "ALLOWED_OPENAI_RETENTIONS",
-    "ALLOWED_PRICING_PROFILES",
-    "ANTHROPIC_AUDITED_LIST_PRICING_BY_MODEL",
     "BANKED_API_POOL_FLOOR_USD",
     "BankedPoolBalance",
     "DEFAULT_ANTHROPIC_PRICING_BY_MODEL",
@@ -1059,9 +1016,6 @@ __all__ = [
     "DEFAULT_OPENAI_PRICING_BY_MODEL",
     "DailyBudgetExceededError",
     "ModelPricing",
-    "PRICING_PROFILE_ANTHROPIC_LIST",
-    "PRICING_PROFILE_ENV",
-    "PRICING_PROFILE_PINNED",
     "PromptCacheTelemetry",
     "_assert_projected_spend_within_budget",
     "_validate_required_daily_budget_usd",
@@ -1074,6 +1028,5 @@ __all__ = [
     "resolve_banked_api_pool_balance",
     "resolve_model_pricing",
     "resolve_pool_label",
-    "resolve_pricing_profile",
     "validate_genai_low_cardinality_model",
 ]

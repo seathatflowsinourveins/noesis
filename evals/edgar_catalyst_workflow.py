@@ -61,7 +61,6 @@ from evals.decimal_meter import (
     flush_mlflow_trace_logging,
     is_single_shot_cache_exempt,
     resolve_banked_api_pool_balance,
-    resolve_pricing_profile,
 )
 from evals.genai_meter_receipt import (
     publish_genai_meter_observation,
@@ -521,7 +520,6 @@ def _emit_otel_and_mlflow(
                             "single_shot_cache_exempt",
                             "pool_label",
                             "balance_source",
-                            "pricing_profile",
                             "provider_request_id",
                             "provider_response_id",
                         )
@@ -800,7 +798,6 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         "single_shot_cache_exempt": is_single_shot_cache_exempt(request_count),
         "pool_label": pool_balance.get("pool_label"),
         "balance_source": pool_balance.get("balance_source"),
-        "pricing_profile": resolve_pricing_profile(),
         "provider_request_id": sub.get("provider_request_id"),
         "provider_response_id": sub.get("provider_response_id"),
     }
