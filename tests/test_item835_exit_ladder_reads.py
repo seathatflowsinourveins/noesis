@@ -2153,29 +2153,44 @@ def test_the_three_classes_of_ladder_reads_and_the_share(tmp_path: Path) -> None
 
 
 def test_the_order_of_the_tick_drive_within_the_first_class() -> None:
-    def guard(working_read: float, order_call: float, complete: float) -> execution.Guard:
+    def guard(
+        working_read: float,
+        order_call: float,
+        complete: float,
+        *,
+        session: str = "PRE_MARKET",
+        act_due: bool = False,
+    ) -> execution.Guard:
         made = execution.Guard.__new__(execution.Guard)
         made.exit_working_read_mono = working_read
         made.exit_working_read_session = "PRE_MARKET"
         made.exit_last_order_call_mono = order_call
         made.exit_last_complete_mono = complete
         made.exit_rungs_seen = {}
+        # Nothing owed unless said: the session's first run is behind it, no time is armed.
+        made.ended_reads_session = session
+        made.exit_act_due = act_due
+        made.exit_act_at_mono = 0.0
         return made
 
     now = 1000.0
     none_working = guard(0.0, 990.0, 999.0)
-    other_session = guard(995.0, 990.0, 1.0)
+    other_session = guard(995.0, 990.0, 1.0, session="AFTER_HOURS")
     aged = guard(960.0, 950.0, 1.0)
     fresh = guard(995.0, 990.0, 1.0)
+    owes_an_act = guard(996.0, 990.0, 999.5, act_due=True)
     order = sorted(
-        [fresh, aged, other_session, none_working],
+        [fresh, aged, other_session, none_working, owes_an_act],
         key=lambda each: each.exit_reads_order(
             "AFTER_HOURS" if each is other_session else "PRE_MARKET", now
         ),
     )
-    # No exit order known to work at all, then a reading of another session, then a reading
-    # gone old, then a fresh one; the oldest completed run decides only within a class.
-    assert order == [none_working, other_session, aged, fresh]
+    # A guard that owes an act, though its rung reads as working and fresh; then no exit order
+    # known to work at all, then a reading of another session, then a reading gone old, then
+    # a fresh one; the oldest completed run decides only within a class.
+    assert order == [owes_an_act, none_working, other_session, aged, fresh]
+    assert owes_an_act.exit_reads_order("PRE_MARKET", now)[:2] == (1, 0)
+    assert fresh.exit_reads_order("PRE_MARKET", now)[:2] == (3, 1)
 
 
 def test_a_re_peg_cancel_that_gets_no_exit_slot_is_not_sent_and_is_a_counted_skip(
@@ -6599,3 +6614,188 @@ def test_a_sale_between_two_reads_of_a_run_is_in_the_position_the_run_sizes_its_
     # Which is to say: the position is the last read of the run.
     assert reads[-1] == "get_open_position", reads
 
+
+# ============================================================================================
+# Part 15: an act the ladder owes is served as an acting run, a working rung or not
+#
+# A reading of an exit order as working puts the guard's runs in the last class: they wait on
+# the broker. In the mode that keeps working stops a rung can work while shares stand under
+# nothing, because the stop that covered them is gone. A run that learned as much and ended
+# before its order call (the open orders not read, a read refused at the cap, no exit slot at
+# the submit) owes the act: the next run is an acting run of the first class, whatever the
+# same run read of the rung. The same holds once a time the ladder armed has come.
+# ============================================================================================
+
+_ENDS_BEFORE_AN_ORDER_CALL = (
+    "the open orders are not read",
+    "a read is refused at the cap",
+    "no exit slot at the submit",
+)
+
+
+def _free_order_call_slots(lane: pf.AlpacaPaperLane) -> None:
+    """Leave the lane with exactly the four slots kept for order calls free."""
+    stamps = lane.rate_budget._timestamps
+    while _used(lane) > lane.rate_budget.max_rpm - 4:
+        stamps.pop()
+    _at_the_order_call_slots(lane)
+
+
+@pytest.mark.parametrize("rung_works", [True, False], ids=["a rung works", "no rung works"])
+@pytest.mark.parametrize("ends", _ENDS_BEFORE_AN_ORDER_CALL)
+def test_a_run_that_ended_before_its_order_call_is_followed_by_an_acting_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ends: str, rung_works: bool
+) -> None:
+    """The owner's stop is cancelled while the ladder's rung for the other half works.
+
+    Ten shares in the mode that keeps working stops: five under the owner's stop, five under
+    the ladder's first exit order, which a quiet run has read as working. The owner cancels
+    the stop. The next run reads the stop as cancelled and the rung as working, and ends
+    before any order call, in each of the three ways a run can. Five shares now stand under
+    neither a stop nor an exit order. The run after it is an acting run of the first class:
+    with the lane at the four slots kept for order calls it reads without a slot and sends
+    the exit order for those five.
+
+    (Before, the reading of the rung as working, later than the ladder's last order call, put
+    that run in the last class although the act was owed: it needed the read room above the
+    floor and the share, and without it was skipped with no bound.)
+
+    With no rung working (the first exit order was cancelled from outside as well) the same
+    three ends are followed by an acting run on either build.
+    """
+    sim, guard, owner_stop, breach = _residual(tmp_path)
+    lane = guard.lane
+    _residual_run(monkeypatch, sim, guard, breach)  # sends the exit order for the uncovered five
+    (rung,) = _exit_orders(sim)
+    _residual_run(monkeypatch, sim, guard, breach)  # a quiet run: reads it as working
+    assert guard._ladder_read_class("RTH") == (3, False) and guard.exit_act_due is False
+    assert str(guard.child.id) == str(owner_stop.id)
+    sim.external_cancel(owner_stop.id)
+    if not rung_works:
+        sim.external_cancel(rung.id)
+
+    # The run that learns of it. Its reads: the position, the stop (cancelled), the open
+    # orders in search of another stop, the rung, the next rung's not-found, the open orders
+    # and the position again.
+    before = len(sim.call_log)
+    if ends == "the open orders are not read":
+        _residual_run(
+            monkeypatch,
+            sim,
+            guard,
+            breach,
+            after_read=5,
+            event=lambda: sim.fail_next("get_orders", 500),
+        )
+        assert sim.call_log[-1].name == "get_orders" and sim.call_log[-1].outcome == "fault:500"
+    elif ends == "a read is refused at the cap":
+
+        def no_slot_and_the_cap_reached() -> None:
+            _at_the_order_call_slots(lane)
+            monkeypatch.setattr(execution, "EXIT_UNSLOTTED_READS_MAX_PER_MINUTE", 0)
+
+        refused = lane.counters.get("exit_read_unslotted_cap_refused_total", 0)
+        _residual_run(
+            monkeypatch, sim, guard, breach, after_read=4, event=no_slot_and_the_cap_reached
+        )
+        assert lane.counters["exit_read_unslotted_cap_refused_total"] == refused + 1
+        monkeypatch.setattr(execution, "EXIT_UNSLOTTED_READS_MAX_PER_MINUTE", 20)
+    else:
+        skips = guard.exit_skips
+        _residual_run(
+            monkeypatch, sim, guard, breach, after_read=7, event=lambda: _spend_to(lane, 0)
+        )
+        assert guard.exit_skips == skips + 1
+        assert _reads(sim, before)[-2:] == ["get_orders", "get_open_position"]
+    assert not [call for call in sim.call_log[before:] if call.kind != "read"]
+    assert guard.ended_by_read(str(owner_stop.id))  # the run read the stop as cancelled
+    # Five shares (ten with no rung working) are under neither a stop nor an exit order.
+    assert tiers._position_qty(sim, "NVDA") == 10 and tiers._stop_cover_qty(sim, "NVDA") == 0
+    assert _working_exit_qty(sim) == (5 if rung_works else 0)
+    assert guard.exit_act_due is True
+    if rung_works:
+        # The state the finding names: the rung was read as working after the last order call.
+        assert guard.exit_working_read_mono > guard.exit_last_order_call_mono
+
+    assert guard._ladder_read_class("RTH") == (1, True)
+    _free_order_call_slots(lane)
+    skips = guard.exit_skips
+    _residual_run(monkeypatch, sim, guard, breach)
+    assert guard.exit_skips == skips
+    assert _working_exit_qty(sim) == 10 and len(_exit_orders(sim)) == 2
+    assert _reducing_orders_qty(sim) == tiers._position_qty(sim, "NVDA") == 10
+
+
+def test_the_end_of_a_back_off_is_served_as_an_acting_run_while_a_rung_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A time the ladder armed comes while another rung of the guard reads as working.
+
+    As above: five shares under the ladder's first exit order, and the owner's stop for the
+    other five cancelled. The exit order for those five is refused four times (HTTP 422), the
+    fourth as a close-position order, so the ladder backs off. While it does its runs are
+    waiting runs: the first rung works and nothing is owed. When the back-off ends the act is
+    owed, and the run then is an acting run: at the four slots kept for order calls it reads
+    without a slot and sends the exit order.
+    """
+    monkeypatch.setattr(execution, "EXIT_REFUSAL_BACKOFF_MAX_SECS", 0.3)
+    sim, guard, owner_stop, breach = _residual(tmp_path)
+    lane = guard.lane
+    _residual_run(monkeypatch, sim, guard, breach)
+    _residual_run(monkeypatch, sim, guard, breach)
+    sim.external_cancel(owner_stop.id)
+    sim.fail_next("submit_order", 422, times=4)
+    for _ in range(4):
+        _residual_run(monkeypatch, sim, guard, breach)
+    assert guard.exit_refusal_count == 4 and len(_exit_orders(sim)) == 1
+    assert guard.next_exit_attempt_mono > time.monotonic()
+    # In the back-off: a run reads the rung as working, arms the end of the back-off and waits.
+    _residual_run(monkeypatch, sim, guard, breach)
+    assert guard._ladder_read_class("RTH") == (3, False) and guard.exit_act_at_mono > 0.0
+    assert _working_exit_qty(sim) == 5 and tiers._stop_cover_qty(sim, "NVDA") == 0
+    time.sleep(max(0.0, guard.next_exit_attempt_mono - time.monotonic()) + 0.01)
+
+    assert guard.exit_act_owed("RTH") is True
+    assert guard.exit_working_read_mono > guard.exit_last_order_call_mono
+    assert guard._ladder_read_class("RTH") == (1, True)
+    _at_the_order_call_slots(lane)
+    skips = guard.exit_skips
+    _residual_run(monkeypatch, sim, guard, breach)
+    assert guard.exit_skips == skips
+    assert _working_exit_qty(sim) == 10 and len(_exit_orders(sim)) == 2
+
+
+def test_a_run_that_found_no_slot_for_its_order_call_owes_the_act(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A waiting run finds shares to exit and no exit slot at the submit.
+
+    Five shares under the owner's stop, five under the ladder's first exit order, read as
+    working by a quiet run: nothing is owed. The owner buys three more shares. The next run,
+    a waiting run with read room, reads the position and has an exit order for three to
+    send; the lane's last slot goes in the meantime, and the run ends at the submit. No read
+    of that run showed an order as ended, so nothing else notes the act: the refused order
+    call itself does. The run after it is an acting run and sends the order at the four slots
+    kept for order calls.
+    """
+    sim, guard, _owner_stop, breach = _residual(tmp_path)
+    lane = guard.lane
+    _residual_run(monkeypatch, sim, guard, breach)
+    _residual_run(monkeypatch, sim, guard, breach)
+    assert guard._ladder_read_class("RTH") == (3, False) and guard.exit_act_due is False
+    sim.open_position("NVDA", 3, str(breach))
+    ended, skips, before = dict(guard.ended_order_reads), guard.exit_skips, len(sim.call_log)
+    # The run's six reads: the position, the stop, the rung, the next rung's not-found, the
+    # open orders, the position. The lane's last slots go right after the sixth.
+    _residual_run(monkeypatch, sim, guard, breach, after_read=6, event=lambda: _spend_to(lane, 0))
+    assert guard.exit_skips == skips + 1 and len(_reads(sim, before)) == 6
+    assert not [call for call in sim.call_log[before:] if call.kind != "read"]
+    assert guard.ended_order_reads == ended  # no read of the run showed an order as ended
+    # Three shares stand under neither a stop nor an exit order, and the act is owed.
+    assert tiers._position_qty(sim, "NVDA") == 13 and _reducing_orders_qty(sim) == 10
+    assert guard.exit_act_due is True and guard._ladder_read_class("RTH") == (1, True)
+    _free_order_call_slots(lane)
+    skips = guard.exit_skips
+    _residual_run(monkeypatch, sim, guard, breach)
+    assert guard.exit_skips == skips and len(_exit_orders(sim)) == 2
+    assert _reducing_orders_qty(sim) == tiers._position_qty(sim, "NVDA") == 13

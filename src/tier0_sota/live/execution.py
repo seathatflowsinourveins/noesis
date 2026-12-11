@@ -858,9 +858,13 @@ GUARD_EXIT_ADVANCE_SECS = 1.0
 # accepted EXIT_REPEG_MIN_AGE_SECS after its submit, the end of the back-off after a refused
 # close-position order, the end of the hold on a cancel the broker accepted). The first run at
 # or after that time is an acting run, once for each such time; if it finds nothing to do the
-# guard waits again. This is a rule of class 1: a guard whose exit order reads as working is
-# in class 3 or 2 whatever time has come, and what it may be due for, the re-peg of that
-# order, is asked on what the guard holds before every run (``_exit_repeg_due_locally``).
+# guard waits again. An act the ladder owes, by any of these, makes the next run an acting run
+# of class 1 also while an exit order of the guard reads as working: in the mode that keeps
+# working stops one rung can work while other shares stand under neither a stop nor an exit
+# order, and the run that sends their order does not wait for read room. (The re-peg of a
+# working order is asked on what the guard holds before every run,
+# ``_exit_repeg_due_locally``.) A run that had an order call to make and got no slot for it
+# owes that act.
 EXIT_WORKING_READ_MAX_AGE_SECS = GUARD_DATA_STALE_SECS
 EXIT_LADDER_LAST_RANK_SHARE_SLOTS = 30
 EXIT_WAITING_RUN_CLASS = 3
@@ -3170,7 +3174,9 @@ class Guard:
         ladder's last order call and no older than ``EXIT_WORKING_READ_MAX_AGE_SECS``; 2 is the
         same reading once it is older than that. Everything else is 1: no exit order yet, the
         moment after the stop or a rung was cancelled or a rung was sent, a rung read as ended,
-        a reading of another session.
+        a reading of another session. This is the class by the working reading alone: a run
+        for which an act is owed is of the first class whatever this says
+        (``_ladder_read_class``).
         """
         known_working = (
             self.exit_working_read_mono > 0.0
@@ -3193,9 +3199,12 @@ class Guard:
         if self._exit_repeg_due_locally(self.last_price, session, now_mono):
             # A re-peg due on what the guard holds: its run is an acting run of the first class.
             return (1, 0, other_session, self.exit_last_complete_mono)
+        if self.exit_act_owed(session, now_mono):
+            # An act the ladder owes: first class, whatever was read of a rung.
+            return (1, 0, other_session, self.exit_last_complete_mono)
         return (
             self.exit_reads_rank(session, now_mono),
-            int(not self.exit_act_owed(session, now_mono)),
+            1,
             other_session,
             self.exit_last_complete_mono,
         )
@@ -3203,7 +3212,9 @@ class Guard:
     def _note_exit_act(self) -> None:
         """The ladder has acted, or has learned something to act on: its next run is one.
 
-        A run in progress goes on as an acting run of the first class from here.
+        A run in progress goes on as an acting run of the first class from here. The act stays
+        owed until a run completes without sending or learning anything new, whatever a run
+        reads of a rung meanwhile (``_ladder_read_class``).
         """
         self._exit_act_events += 1
         self.exit_act_due = True
@@ -3436,9 +3447,16 @@ class Guard:
         that holds is an acting run of the first class whatever this returns (see
         ``_run_exit_ladder``).
         """
+        if self.exit_act_owed(session, now_mono):
+            # An act the ladder owes is served as an acting run of the first class, also while
+            # a rung reads as working: in the mode that keeps working stops a rung can work
+            # while other shares stand under nothing, and a run that learned as much and ended
+            # before its order call must not wait for read room like a run that waits on the
+            # broker. (Before, a reading of a rung as working later than the last order call
+            # put the run in the last class whatever was owed.)
+            return 1, True
         rank = self.exit_reads_rank(session, now_mono)
-        acting = rank == 1 and self.exit_act_owed(session, now_mono)
-        if rank == 1 and not acting:
+        if rank == 1:
             rank = EXIT_WAITING_RUN_CLASS
             if rank == 3:
                 # A waiting run served with the repeat reads joins the second class like them,
@@ -3447,7 +3465,7 @@ class Guard:
                 last = max(self.exit_last_complete_mono, self.exit_first_run_mono)
                 if now - last > EXIT_WAITING_UNREAD_MAX_SECS:
                     rank = 2
-        return rank, acting
+        return rank, False
 
     def _ladder_min_reads(self) -> int:
         """The reads a run with a working exit order cannot do without.
@@ -3584,8 +3602,12 @@ class Guard:
         that was not read.
         """
         if self._ladder_read_failed:
+            self._note_exit_act()
             raise _ExitLadderDeferred(f"{what} (READ_FAILED: a read of this run failed)")
         if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
+            # The run had an order call to make and no slot for it: the act is owed, and the
+            # next run is an acting run, whatever this one read of a rung.
+            self._note_exit_act()
             raise _ExitLadderDeferred(what)
         self.exit_last_order_call_mono = time.monotonic()
         self._note_exit_act()
@@ -3613,7 +3635,7 @@ class Guard:
                 self.exit_skip_streak,
                 self.exit_skips,
                 since,
-                self.exit_reads_rank(self._ladder_session, now_mono),
+                self._ladder_run_rank or self._ladder_read_class(self._ladder_session, now_mono)[0],
             )
 
     def note_order_read(self, order: Any, *, key: str | None = None) -> bool:
