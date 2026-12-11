@@ -23347,6 +23347,16 @@ def run_execution(
             stop_coverage_actions = ensure_native_protective_stops(
                 farm, guards, session=init_sess, now_utc=init_now
             )
+            # Item 835: the start-up stop check read every lane's own lists. A lane it read is
+            # not owed a stop check again for the state it has just checked (a guard whose
+            # stop the broker refuses, or whose shares an owner's order holds, is not read as
+            # a first-class read on the first tick); a lane it could not read stays owed.
+            unread_at_start = {
+                tag.partition(":*:")[0] for tag in stop_coverage_actions if ":*:" in tag
+            }
+            note_stop_check_pairs(
+                {acct: None for acct in farm.lanes if acct not in unread_at_start}
+            )
             _restore_reverse_queue(farm, pending_reverses, now_utc=init_now)
             for g_sym, guard in guards.items():
                 parsed_cal = _parse_calibrated_min_trailing_pct(init_cal_trails.get(g_sym))
