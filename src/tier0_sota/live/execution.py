@@ -134,6 +134,22 @@ from tier0_sota.live.scanner import (
 
 LOG = logging.getLogger(__name__)
 TERMINAL = {"filled", "expired", "canceled", "rejected"}
+# Item 835: the order statuses the broker documents as final. Alpaca, "Orders at Alpaca", section
+# "Order Lifecycle" (https://docs.alpaca.markets/docs/orders-at-alpaca, read 2026-12-11):
+#   filled    "The order has been filled, and no further updates will occur for the order."
+#   canceled  "The order has been canceled, and no further updates will occur for the order."
+#   expired   "The order has expired, and no further updates will occur for the order."
+#   rejected  "The order has been rejected, and no further updates will occur for the order."
+# No other status carries that sentence. ``replaced`` ("The order was replaced by another order,
+# or was updated due to a market event such as corporate action") is followed to its successor,
+# ``done_for_day`` "will not receive further updates until the next trading day", and a partial
+# fill or a pending status is still moving. An order is *ended* for the exit ladder only when a
+# read of that order showed one of these four (``Guard.note_order_read``), never because a
+# cancel was asked for; an ended order is not read again (``Guard.ended_by_read``).
+BROKER_FINAL_ORDER_STATUSES = frozenset({"filled", "canceled", "expired", "rejected"})
+# The memory of ended orders is per guard and small: the exit rungs of one lifecycle (at most
+# MAX_SUPERVISED_EXIT_ATTEMPTS + CLOSE_RUNG_MAX_ATTEMPTS), the entry order and its stops.
+ENDED_ORDER_MEMORY_MAX = 64
 MIN_LIQUID_ENTRY_PRICE = Decimal("10.00")
 MAX_RTH_QUOTED_SPREAD_BPS = Decimal("12")
 MAX_EXT_QUOTED_SPREAD_BPS = Decimal("35")
@@ -2639,6 +2655,14 @@ class Guard:
     position_grew_since_fetch: bool = False
     checked: float = 0
     last_exit_check: float = 0
+    # Item 835: orders a broker read showed in a final status, by broker order id (entry order,
+    # stops) or by client order id (exit rungs): ``(final status, filled quantity of that read)``.
+    # Runtime only; carried across a rebuild of the same lifecycle, never into another.
+    ended_order_reads: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # The position ``fetch`` read for an adopted guard in the current ladder run, so that the
+    # ladder does not read it a second time in that run.
+    _ladder_run_position: Any = None
+    _in_ladder_fetch: bool = False
     reverse_flatten: bool = False
     lock_tier: int = 0
     trailing_schedule: str = ""
@@ -2897,6 +2921,37 @@ class Guard:
             if self.side == "SHORT" and ref < entry_px:
                 return True
         return False
+
+    def note_order_read(self, order: Any, *, key: str | None = None) -> bool:
+        """Remember ``order`` as ended if this broker read shows a final status; True if it did.
+
+        Called only with an order object a broker read has just returned. ``key`` names an exit
+        rung by its client order id; otherwise the broker's order id is the key.
+        """
+        raw_status = getattr(order, "status", "")
+        status = str(getattr(raw_status, "value", raw_status) or "").strip().lower()
+        memo_key = key if key is not None else str(getattr(order, "id", "") or "")
+        if not memo_key or status not in BROKER_FINAL_ORDER_STATUSES:
+            return False
+        filled = str(getattr(order, "filled_qty", None) or "0")
+        self.ended_order_reads.pop(memo_key, None)
+        self.ended_order_reads[memo_key] = (status, filled)
+        while len(self.ended_order_reads) > ENDED_ORDER_MEMORY_MAX:
+            self.ended_order_reads.pop(next(iter(self.ended_order_reads)))
+        return True
+
+    def _entry_and_stop_ended_by_read(self) -> bool:
+        """Whether reads showed this guard's entry order and stop leg (if any) as ended."""
+        return self.ended_by_read(self.parent) and (
+            self.child is None or self.ended_by_read(self.child)
+        )
+
+    def ended_by_read(self, order: Any) -> bool:
+        """Whether a broker read already showed ``order`` (an order, or an id) as ended."""
+        if order is None:
+            return False
+        memo_key = order if isinstance(order, str) else str(getattr(order, "id", "") or "")
+        return bool(memo_key) and memo_key in self.ended_order_reads
 
     def _order_id_stem(self) -> str:
         """Lifecycle-unique stem of this guard's client order ids.
@@ -6070,6 +6125,8 @@ class Guard:
                 self.position_grew_since_fetch = False
                 self._clear_child_fill_event()
                 return
+            if self._in_ladder_fetch:
+                self._ladder_run_position = pos
             raw_qty = abs(Decimal(str(getattr(pos, "qty", "0") or "0")))
             avg_px = getattr(pos, "avg_entry_price", None)
             exit_side_str = "sell" if self.side == "LONG" else "buy"
@@ -6081,9 +6138,13 @@ class Guard:
             unlisted_child_page: list[Any] | None = None
             unlisted_child_page_complete = False
             listed_only_by_page = False
-            if staged_child and getattr(staged_child, "id", None):
+            # Item 835: on a ladder run a child that a read already showed as ended is not read
+            # again; the snapshot of that read stands.
+            child_read_spared = self._in_ladder_fetch and self.ended_by_read(staged_child)
+            if staged_child and getattr(staged_child, "id", None) and not child_read_spared:
                 try:
                     fetched_child = broker.get_order_by_id(staged_child.id)
+                    self.note_order_read(fetched_child)
                     # R10 P1-9: Never fabricate a missing/blank broker stop_price from self.stop.
                     staged_child = _normalize_broker_stop_child(
                         fetched_child,
@@ -6132,6 +6193,7 @@ class Guard:
                 visited.add(staged_child.id)
                 staged_visited.append(str(staged_child.id))
                 fetched_rep = broker.get_order_by_id(staged_child.replaced_by)
+                self.note_order_read(fetched_rep)
                 staged_child = _normalize_broker_stop_child(
                     fetched_rep,
                     symbol=self.symbol,
@@ -6275,6 +6337,8 @@ class Guard:
             self.parent = broker.get_order_by_id(
                 self.parent.replaced_by, GetOrderByIdRequest(nested=True)
             )
+        # Item 835: both come from this read (the stop leg is nested in the entry order's answer).
+        self.note_order_read(self.parent)
         self.child = next((leg for leg in self.parent.legs or [] if leg.stop_price), None)
         visited = set()
         while self.child and self.child.replaced_by:
@@ -6282,6 +6346,7 @@ class Guard:
                 raise RuntimeError("Cyclic broker replacement chain")
             visited.add(self.child.id)
             self.child = broker.get_order_by_id(self.child.replaced_by)
+        self.note_order_read(self.child)
         if self.child:
             if self.child.symbol != self.symbol or self.child.side.value != (
                 "sell" if self.side == "LONG" else "buy"
@@ -7677,7 +7742,16 @@ class Guard:
         preserve_working_stops = bool(
             self.deferred_residual_exit and not force_exit and not self.adverse_below_entry_cut
         )
-        self.fetch()
+        self._ladder_run_position = None
+        if self._synthetic_parent or not self._entry_and_stop_ended_by_read():
+            # Item 835: an adopted guard has no entry order to read; its position is read here
+            # once and serves the whole run. An entry order and stop that a read showed as ended
+            # are not read again until the guard tracks another order id.
+            self._in_ladder_fetch = True
+            try:
+                self.fetch()
+            finally:
+                self._in_ladder_fetch = False
         broker = self.lane.trading_client
         # Wait for the broker to release reserved shares and settle late partial fills.
         for order in (self.parent, self.child):
@@ -7727,7 +7801,13 @@ class Guard:
                             order.id,
                             exc,
                         )
-                        self.fetch()
+                        # The cancel raced a change at the broker: read again. For an adopted
+                        # guard this replaces the position kept for the run with a newer one.
+                        self._in_ladder_fetch = True
+                        try:
+                            self.fetch()
+                        finally:
+                            self._in_ladder_fetch = False
                         if (self.parent is None or self.parent.status.value in TERMINAL) and (
                             self.child is None or self.child.status.value in TERMINAL
                         ):
@@ -7757,6 +7837,13 @@ class Guard:
                 self.side,
                 collar_base * _exit_collar_mult(attempt, rejected + self.exit_refusal_count),
             )
+            ended_rung = self.ended_order_reads.get(exit_client_id)
+            if ended_rung is not None:
+                # Item 835: a read showed this rung in a final status. It is history, as below,
+                # and is not read again.
+                rejected += int(ended_rung[0] == "rejected")
+                attempt += 1
+                continue
             try:
                 existing = broker.get_order_by_client_id(exit_client_id)
             except APIError as exc:
@@ -7774,6 +7861,7 @@ class Guard:
             exit_status = (
                 str(getattr(raw_exit_status, "value", raw_exit_status) or "").strip().lower()
             )
+            self.note_order_read(existing, key=exit_client_id)
             if exit_status not in TERMINAL:
                 should_cancel, repeg_reason = _should_cancel_stale_exit_for_repeg(
                     existing,
@@ -7840,13 +7928,16 @@ class Guard:
         closing = attempt >= MAX_SUPERVISED_EXIT_ATTEMPTS or refusals >= EXIT_LADDER_MAX_REFUSALS
         if time.monotonic() < self.next_exit_attempt_mono:
             return  # Backing off after a refused close-position order.
-        try:
-            position = broker.get_open_position(self.symbol)
-        except APIError as exc:
-            if exc.status_code != 404:
-                raise
-            self._end_lifecycle_when_flat()
-            return
+        position = self._ladder_run_position
+        self._ladder_run_position = None
+        if position is None:
+            try:
+                position = broker.get_open_position(self.symbol)
+            except APIError as exc:
+                if exc.status_code != 404:
+                    raise
+                self._end_lifecycle_when_flat()
+                return
         exposure = Decimal(str(position.qty))
         if exposure == 0:
             return
@@ -13789,6 +13880,9 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     if guard.reentry_eligible_after_utc is None and prev.reentry_eligible_after_utc is not None:
         guard.reentry_eligible_after_utc = prev.reentry_eligible_after_utc
     guard.last_exit_check = max(guard.last_exit_check, prev.last_exit_check)
+    # Item 835: same lifecycle (same client id, checked above), so what reads showed as ended is
+    # still ended. A guard of another lifecycle returns above and starts with no memory.
+    guard.ended_order_reads = {**prev.ended_order_reads, **guard.ended_order_reads}
     guard.last_exit_submit_mono = max(guard.last_exit_submit_mono, prev.last_exit_submit_mono)
     guard.exit_repeg_count = max(int(guard.exit_repeg_count), int(prev.exit_repeg_count))
     if guard.last_exit_repeg_reason is None and prev.last_exit_repeg_reason is not None:
