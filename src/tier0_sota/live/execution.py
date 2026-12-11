@@ -851,6 +851,11 @@ GUARD_EXIT_ADVANCE_SECS = 1.0
 EXIT_WORKING_READ_MAX_AGE_SECS = GUARD_DATA_STALE_SECS
 EXIT_LADDER_LAST_RANK_SHARE_SLOTS = 30
 EXIT_WAITING_RUN_CLASS = 3
+# Item 835: a guard whose stop is pending replace (or pending new) in the regular session
+# waits for the broker and has no time of its own. Its runs are waiting runs, and every
+# EXIT_PENDING_REPLACE_DUE_SECS one of them is an acting run, so that the end of the pending
+# state is read within that time whatever the read room.
+EXIT_PENDING_REPLACE_DUE_SECS = 15.0
 # A waiting run served as class 3 reads on any read slot, as class 2 does, once its guard has
 # gone this long without a completed run. A value of its own, apart from the age at which a
 # working reading turns old.
@@ -2849,6 +2854,18 @@ class Guard:
     exit_act_at_mono: float = 0.0
     _exit_act_at_rearmed: float = 0.0
     _ladder_timer_run: bool = False
+    # The class and the acting state of the run in progress, set when it starts. Within the
+    # run they only rise (to the first class, acting) when the run sends an order call or
+    # reads an order as newly ended; they never fall.
+    _ladder_run_rank: int = 0
+    _ladder_run_acting: bool = False
+    # The exit rungs a run last read as not ended, by attempt: the order as read and the
+    # rejections counted before it. The re-peg rule is asked on these before a run starts.
+    exit_rungs_seen: dict[int, tuple[Any, int]] = field(default_factory=dict)
+    # When a run that was an acting run only because a re-peg looked due on what is held
+    # completed without an order call; and whether the run in progress is such a run.
+    exit_repeg_grant_spent_mono: float = 0.0
+    _ladder_repeg_granted: bool = False
     exit_cancel_accepted: dict[str, float] = field(default_factory=dict)
     # Cancels the broker answered 422, by order id: how many in a row, and in which status.
     exit_cancel_refused: dict[str, tuple[int, str]] = field(default_factory=dict)
@@ -3146,6 +3163,9 @@ class Guard:
         another session.
         """
         other_session = int(self.exit_working_read_mono > self.exit_last_order_call_mono)
+        if self._exit_repeg_due_locally(self.last_price, session, now_mono):
+            # A re-peg due on what the guard holds: its run is an acting run of the first class.
+            return (1, 0, other_session, self.exit_last_complete_mono)
         return (
             self.exit_reads_rank(session, now_mono),
             int(not self.exit_act_owed(session, now_mono)),
@@ -3154,9 +3174,95 @@ class Guard:
         )
 
     def _note_exit_act(self) -> None:
-        """The ladder has acted, or has learned something to act on: its next run is one."""
+        """The ladder has acted, or has learned something to act on: its next run is one.
+
+        A run in progress goes on as an acting run of the first class from here.
+        """
         self._exit_act_events += 1
         self.exit_act_due = True
+        if self._ladder_reads is not None:
+            self._ladder_run_rank, self._ladder_run_acting = 1, True
+
+    def _note_exit_trigger(self) -> None:
+        """What the ladder is asked to do has changed: its next run is an acting run.
+
+        Called where the guard becomes triggered, is asked to flatten, or starts to keep
+        working stops, and by a rebuild that learned as much. A reading of an exit order as
+        working from before the change does not put that run in the last class.
+        """
+        self.exit_working_read_mono = 0.0
+        self._note_exit_act()
+
+    def _set_triggered(self) -> None:
+        if not self.triggered:
+            self._note_exit_trigger()
+        self.triggered = True
+
+    def _set_reverse_flatten(self) -> None:
+        if not self.reverse_flatten:
+            self._note_exit_trigger()
+        self.reverse_flatten = True
+
+    def _set_deferred_residual_exit(self) -> None:
+        if not self.deferred_residual_exit:
+            self._note_exit_trigger()
+        self.deferred_residual_exit = True
+
+    def _exit_repeg_due_locally(
+        self,
+        price: Decimal | None,
+        session: str,
+        now_mono: float,
+        *,
+        profile: engine.SessionProtectionProfile | None = None,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Whether the re-peg rule can fire on what this guard already holds (Item 835).
+
+        Asked of each rung a run last read as not ended: its age and the price against its
+        limit, with the target the run itself would compute for that rung. A run for which
+        this holds is an acting run and does not wait for read room. Not while a cancel of
+        the rung is held, not when no rung is left after it (the run would send nothing), and
+        not again within ``EXIT_REPEG_MIN_AGE_SECS`` of a run that was granted on this rule
+        and completed without an order call.
+        """
+        if not self.exit_rungs_seen or price is None or not price.is_finite() or price <= 0:
+            return False
+        if self.exit_repeg_grant_spent_mono > 0.0 and (
+            now_mono - self.exit_repeg_grant_spent_mono < EXIT_REPEG_MIN_AGE_SECS
+        ):
+            return False
+        if profile is None:
+            _, sched = engine.select_pooled_trailing_schedule(self.natr)
+            profile = engine.get_session_protection_profile(session, sched)
+        collar_base = profile.limit_collar_pct if session != "RTH" else RTH_ENTRY_COLLAR_PCT
+        max_orders = MAX_SUPERVISED_EXIT_ATTEMPTS + CLOSE_RUNG_MAX_ATTEMPTS
+        when = now_utc or datetime.now(UTC)
+        for attempt, (order, rejected) in self.exit_rungs_seen.items():
+            if attempt + 1 >= max_orders:
+                continue
+            accepted = self.exit_cancel_accepted.get(str(getattr(order, "id", "") or ""))
+            if accepted is not None and (
+                now_mono < accepted + EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS
+            ):
+                continue
+            target = engine.compute_collared_limit_price(
+                price,
+                self.side,
+                collar_base * _exit_collar_mult(attempt, rejected + self.exit_refusal_count),
+            )
+            due, _reason = _should_cancel_stale_exit_for_repeg(
+                order,
+                side=self.side,
+                price=price,
+                target_limit=target,
+                session=session,
+                now_utc=when,
+                last_submit_mono=self.last_exit_submit_mono,
+            )
+            if due:
+                return True
+        return False
 
     def exit_act_owed(self, session: str, now_mono: float | None = None) -> bool:
         """Whether this guard's next ladder run is an acting run.
@@ -3247,7 +3353,12 @@ class Guard:
             self.exit_cancel_accepted.pop(next(iter(self.exit_cancel_accepted)))
 
     def _ladder_read_class(self, session: str, now_mono: float | None = None) -> tuple[int, bool]:
-        """The class this run's reads are served in, and whether it is an acting run."""
+        """The class a run's reads are served in, and whether it is an acting run.
+
+        Without the re-peg rule on what is held locally, which needs a price: a run for which
+        that holds is an acting run of the first class whatever this returns (see
+        ``_run_exit_ladder``).
+        """
         rank = self.exit_reads_rank(session, now_mono)
         acting = rank == 1 and self.exit_act_owed(session, now_mono)
         if rank == 1 and not acting:
@@ -3296,7 +3407,13 @@ class Guard:
         """
         lane = self.lane
         now_s = time.time()
-        rank, acting = self._ladder_read_class(self._ladder_session)
+        # The class and the acting state of the run, set when it started (and raised since if
+        # the run sent an order call or read an order as newly ended): a read of a working
+        # order in the middle of an acting run does not turn its later reads into the last
+        # class.
+        rank, acting = self._ladder_run_rank, self._ladder_run_acting
+        if not rank:  # outside a run: as a run starting now would be classed
+            rank, acting = self._ladder_read_class(self._ladder_session)
         if rank < 3 or unused_entry_modify_rpm_headroom(lane, now_s=now_s) >= (
             effective_passive_entry_repeg_min_headroom_rpm(lane) + EXIT_LADDER_LAST_RANK_SHARE_SLOTS
         ):
@@ -3687,7 +3804,7 @@ class Guard:
         entry_px = self._reference_entry_price() or self.initial
         trail_spec = self._trail_spec(session, entry_px)
         self.peak_reverse_armed = True
-        self.reverse_flatten = True
+        self._set_reverse_flatten()
         self.regime_flip_flatten = False  # the climax owns this flatten: a regime revert keeps it
         cand = self._record_reverse_candidate(price, session, trail_spec, now_utc=now)
         self.reentry_eligible_after_utc = (
@@ -5199,13 +5316,13 @@ class Guard:
         )
         if not crossed_now and not self.native_stop_waiting_for_price:
             return False
-        self.triggered = True
+        self._set_triggered()
         self.trigger_cause = (
             "FAST_SELL_GAIN_PROTECT"
             if self.fast_sell_armed and self.is_exit_in_profit(price)
             else "STOP_BREACH"
         )
-        self.deferred_residual_exit = True
+        self._set_deferred_residual_exit()
         self.deferred_residual_allow_nonstop_release = confirmed_late_fill
         self.deferred_residual_breach_id = (
             self.deferred_late_fill_source_id if confirmed_late_fill else None
@@ -5735,7 +5852,7 @@ class Guard:
         self.deferred_breach_owner_pending = False
         self.deferred_owner_fill_confirmed = False
         self.deferred_breach_stop_gone = True
-        self.deferred_residual_exit = True
+        self._set_deferred_residual_exit()
         self.deferred_residual_allow_nonstop_release = True
         self._note_protection_fault(
             "DEFERRED_STOP_FILLED_UNCOVERED",
@@ -7216,7 +7333,7 @@ class Guard:
                     self.deferred_breach_price if self.deferred_breach_price is not None else price
                 )
             )
-            self.triggered = True
+            self._set_triggered()
             self.trigger_cause = (
                 "FAST_SELL_GAIN_PROTECT"
                 if self.fast_sell_armed and self.is_exit_in_profit(latch_px)
@@ -7370,7 +7487,7 @@ class Guard:
                                     if self.deferred_breach_price is not None
                                     else price
                                 )
-                                self.triggered = True
+                                self._set_triggered()
                                 self.trigger_cause = (
                                     "FAST_SELL_GAIN_PROTECT"
                                     if self.fast_sell_armed and self.is_exit_in_profit(latch_px)
@@ -7670,7 +7787,7 @@ class Guard:
                         )
                     )
                     if not broker_stop_covers_latch:
-                        self.triggered = True
+                        self._set_triggered()
                         self.trigger_cause = (
                             "FAST_SELL_GAIN_PROTECT"
                             if self.fast_sell_armed and self.is_exit_in_profit(latch_px)
@@ -8062,7 +8179,7 @@ class Guard:
                     self.save()
                 return  # The broker owns this trigger.
         if not self.triggered:
-            self.triggered = True
+            self._set_triggered()
             self.deferred_breach_child_id = None
             self.deferred_breach_ts = None
             self.deferred_breach_price = None
@@ -8260,8 +8377,18 @@ class Guard:
         self._ladder_timer_run = 0.0 < self.exit_act_at_mono <= now_mono
         self._exit_act_at_rearmed = 0.0
         act_events = self._exit_act_events
+        order_call_before = self.exit_last_order_call_mono
+        # The class and the acting state are set here, once, for the whole run. A run in which
+        # the re-peg rule can fire on what the guard already holds is an acting run of the
+        # first class: a re-peg that is due is not a wait on the broker.
+        rank, acting = self._ladder_read_class(session, now_mono)
+        self._ladder_repeg_granted = not acting and self._exit_repeg_due_locally(
+            price, session, now_mono, profile=profile, now_utc=now_utc
+        )
+        if self._ladder_repeg_granted:
+            rank, acting = 1, True
+        self._ladder_run_rank, self._ladder_run_acting = rank, acting
         try:
-            rank, _acting = self._ladder_read_class(session, now_mono)
             # A run with a working exit order does not start unless the reads it cannot do
             # without fit: above the floor and the share for class 3, in the read room for
             # class 2. Class 1 is never held here.
@@ -8290,11 +8417,18 @@ class Guard:
                 self.exit_act_due = False
             if self._ladder_timer_run:
                 self.exit_act_at_mono = self._exit_act_at_rearmed
+            if self._ladder_repeg_granted and (self.exit_last_order_call_mono == order_call_before):
+                # Granted for a re-peg that looked due, and it sent nothing: something this
+                # run read stands in the way. Not granted again for a while. (A run that ended
+                # for want of a slot does not come here and keeps its grant.)
+                self.exit_repeg_grant_spent_mono = time.monotonic()
         finally:
             self._ladder_reads = None
             self._in_ladder_fetch = False
             self._ladder_chain_hop = False
             self._ladder_timer_run = False
+            self._ladder_repeg_granted = False
+            self._ladder_run_rank, self._ladder_run_acting = 0, False
 
     def _exit_ladder_run(
         self,
@@ -8367,6 +8501,10 @@ class Guard:
                     and session == "RTH"
                     and order.status.value in {"pending_replace", "pending_new"}
                 ):
+                    # Waiting for the broker to finish with the stop. The wait has no end the
+                    # process knows: every EXIT_PENDING_REPLACE_DUE_SECS one run is an acting
+                    # run, so the end is read within that time.
+                    self._arm_exit_act_at(time.monotonic() + EXIT_PENDING_REPLACE_DUE_SECS)
                     return
                 if order.status.value != "pending_cancel":
                     if self._exit_cancel_is_held(order):
@@ -8429,6 +8567,7 @@ class Guard:
             if ended_rung is not None:
                 # Item 835: a read showed this rung in a final status. It is history, as below,
                 # and is not read again.
+                self.exit_rungs_seen.pop(attempt, None)
                 rejected += int(ended_rung[0] == "rejected")
                 attempt += 1
                 continue
@@ -8460,6 +8599,11 @@ class Guard:
                 self.exit_working_read_session = session
             elif not working_rung_read:
                 self.exit_working_read_mono = 0.0
+            if exit_status in TERMINAL:
+                self.exit_rungs_seen.pop(attempt, None)
+            else:
+                # What the re-peg rule is asked on before the next run starts.
+                self.exit_rungs_seen[attempt] = (existing, rejected)
             if exit_status not in TERMINAL:
                 should_cancel, repeg_reason = _should_cancel_stale_exit_for_repeg(
                     existing,
@@ -9029,7 +9173,7 @@ def apply_regime_flip_policy(
             ):
                 actions.append(f"{sym}:REGIME_FLIP_PENDING")
                 continue
-        guard.reverse_flatten = True
+        guard._set_reverse_flatten()
         guard.regime_flip_flatten = True
         actions.append(f"{sym}:REGIME_FLIP_FLATTEN")
     return actions
@@ -13251,8 +13395,8 @@ def reconcile_eod_regt_trims(
 
                 guard.regt_trim_target_qty = 0
                 guard.regt_trim_reserved_exit_ts = None
-                guard.reverse_flatten = True
-                guard.triggered = True
+                guard._set_reverse_flatten()
+                guard._set_triggered()
                 guard.trigger_cause = "REVERSE_FLATTEN"
                 guard.last_price_mono = time.monotonic()
                 guard.last_price_lag_secs = 0.0
@@ -14819,6 +14963,7 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.last_exit_check = max(guard.last_exit_check, prev.last_exit_check)
     # Item 835: same lifecycle (same client id, checked above), so what reads showed as ended is
     # still ended. A guard of another lifecycle returns above and starts with no memory.
+    rebuilt_ended = tuple(guard.ended_order_reads)  # what the rebuild's own reads showed
     guard.ended_order_reads = {**prev.ended_order_reads, **guard.ended_order_reads}
     guard.ended_reads_session = guard.ended_reads_session or prev.ended_reads_session
     guard.exit_working_read_mono = max(guard.exit_working_read_mono, prev.exit_working_read_mono)
@@ -14836,6 +14981,8 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.exit_act_at_mono = prev.exit_act_at_mono
     guard.exit_cancel_accepted = dict(prev.exit_cancel_accepted)
     guard.exit_cancel_refused = dict(prev.exit_cancel_refused)
+    guard.exit_rungs_seen = dict(prev.exit_rungs_seen)
+    guard.exit_repeg_grant_spent_mono = prev.exit_repeg_grant_spent_mono
     guard.last_exit_submit_mono = max(guard.last_exit_submit_mono, prev.last_exit_submit_mono)
     guard.exit_repeg_count = max(int(guard.exit_repeg_count), int(prev.exit_repeg_count))
     if guard.last_exit_repeg_reason is None and prev.last_exit_repeg_reason is not None:
@@ -15179,6 +15326,19 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.adverse_cut_elapsed_secs = prev.adverse_cut_elapsed_secs
     if guard.nbbo_quote is None:
         guard.nbbo_quote = prev.nbbo_quote
+    # Item 835: the rebuilt guard goes on as ``prev`` did, waiting or acting, unless the
+    # rebuild itself learned something the ladder has to act on: an order its own reads
+    # showed as ended that ``prev`` had not read as ended, or a guard that is triggered, asked
+    # to flatten or keeping working stops where ``prev`` was not. Then its next ladder run is
+    # an acting run. (A rebuild that learned nothing changes nothing here, so a rebuild on
+    # every pass does not turn every run into an acting run.)
+    if (
+        any(key not in prev.ended_order_reads for key in rebuilt_ended)
+        or (guard.triggered and not prev.triggered)
+        or (guard.reverse_flatten and not prev.reverse_flatten)
+        or (guard.deferred_residual_exit and not prev.deferred_residual_exit)
+    ):
+        guard._note_exit_trigger()
     return guard
 
 

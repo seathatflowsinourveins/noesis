@@ -13,8 +13,10 @@ counts every round trip.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -2075,6 +2077,7 @@ def test_the_order_of_the_tick_drive_within_the_first_class() -> None:
         made.exit_working_read_session = "PRE_MARKET"
         made.exit_last_order_call_mono = order_call
         made.exit_last_complete_mono = complete
+        made.exit_rungs_seen = {}
         return made
 
     now = 1000.0
@@ -3159,7 +3162,11 @@ def test_the_run_at_which_an_unaccepted_exit_order_is_due_for_its_cancel_is_an_a
     monkeypatch.setattr(execution, "time", clock)
     _age_by_the_patched_clock(monkeypatch)
     if not own_time_rule:
+        # Neither the time the ladder arms nor the re-peg rule on what the guard holds.
         monkeypatch.setattr(execution.Guard, "_arm_exit_act_at", lambda _self, _at: None)
+        monkeypatch.setattr(
+            execution.Guard, "_exit_repeg_due_locally", lambda *_args, **_kwargs: False
+        )
     _run(guard)  # the submit
     (rung,) = _exit_orders(sim)
     sim._orders[rung.id].status = "pending_new"  # submitted, not accepted
@@ -4916,3 +4923,417 @@ def test_a_fill_between_any_two_reads_never_leaves_more_working_orders_than_shar
         assert refused == [], (after_read, refused)
         # And the cover ends complete: what is short after the run is sent by a later one.
         assert over[-1] == 0, (after_read, over)
+
+
+# ============================================================================================
+# Part 9: runs that are about to act, widened
+#
+# A run is an acting run not only after an order call, a newly ended order, a session change
+# or a time the ladder armed. It is one too when the guard is triggered again, asked to
+# flatten or starts to keep working stops; when the re-peg rule can fire on what the guard
+# already holds; every fifteen seconds while its stop is pending at the broker in the regular
+# session; and after a rebuild that learned something the ladder has to act on. The class and
+# the acting state are set once when a run starts and only rise within it.
+# ============================================================================================
+
+
+def _at_the_order_call_slots(lane: pf.AlpacaPaperLane) -> None:
+    """Use the lane's budget until only the four slots kept for order calls are free."""
+    _spend_to(lane, 4)
+    assert _used(lane) == lane.rate_budget.max_rpm - 4
+
+
+def test_a_guard_triggered_again_in_the_same_session_acts_on_its_first_run(
+    tmp_path: Path,
+) -> None:
+    """The first run after a re-trigger is an acting run, with the lane at its last four slots.
+
+    The guard's exit rung rested and was read as working; its runs were waiting runs. The
+    guard stood down, the rung was cancelled, and the price comes through the stop again in
+    the same session. The run of that print reads without a slot and sends the next rung.
+    """
+    sim, guard, rung = _working(tmp_path)
+    lane = guard.lane
+    _run(guard)
+    # Before the re-trigger: nothing owed, and a fresh reading of the rung as working.
+    assert guard.exit_act_owed(_SESSION) is False and guard.exit_reads_rank(_SESSION) == 3
+    assert guard._ladder_read_class(_SESSION) == (3, False)
+    guard.triggered = False  # stood down, as the ladder does when the shares are covered again
+    sim.external_cancel(rung.id)
+    _at_the_order_call_slots(lane)
+    skips, submits = guard.exit_skips, len(sim.calls("submit_order"))
+    price = Decimal(str(sim.price("NVDA")))
+    now = datetime.now(UTC)
+    guard.last_exit_check = 0.0
+    assert execution.drive_guard_price(
+        guard, price, _SESSION, trade_ts=now, source="REST_QUOTE", now_utc=now
+    )
+    assert guard.triggered is True
+    # The run read (without a slot, counted) and sent the next rung on an exit slot.
+    assert guard.exit_skips == skips
+    assert lane.counters.get("exit_read_unslotted_total", 0) >= 1
+    assert len(sim.calls("submit_order")) == submits + 1
+    assert len(_exit_orders(sim)) == 2
+
+
+def test_a_re_peg_due_on_what_the_guard_holds_is_an_acting_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resting rung, read as working in this session, falls due for its re-peg.
+
+    The read room is used up, so a run of the last class is not served. Fifteen seconds after
+    the submit, with the price below the rung's limit, the re-peg rule can fire on what the
+    guard holds: that run is an acting run, reads on the reserve and cancels the rung. A run
+    granted this way that sends nothing is not granted again for fifteen seconds.
+    """
+    sim, guard, rung = _working(tmp_path)
+    lane = guard.lane
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
+    _age_by_the_patched_clock(monkeypatch)
+    guard.last_exit_submit_mono = clock.monotonic()
+    _run(guard)
+    _spend_read_room(lane)
+    lower = Decimal(str(rung.limit_price)) - Decimal("2.00")
+    sim.set_price("NVDA", str(lower))
+    guard.last_price = lower
+    # Same session, a fresh working reading, nothing owed: class 3, and no read room.
+    assert guard.exit_working_read_session == _SESSION
+    assert guard._ladder_read_class(_SESSION) == (3, False)
+    assert execution.unused_entry_modify_rpm_headroom(lane) == 0
+    cancels = len(sim.calls("cancel_order_by_id"))
+    # Younger than fifteen seconds: not due, and the run is not served.
+    clock.offset += 10.0
+    assert guard._exit_repeg_due_locally(lower, _SESSION, clock.monotonic()) is False
+    skips = guard.exit_skips
+    _run(guard)
+    assert guard.exit_skips == skips + 1 and len(sim.calls("cancel_order_by_id")) == cancels
+    # Due: the guard sorts as an acting guard of the first class and its run cancels the rung.
+    clock.offset += 6.0
+    assert guard._exit_repeg_due_locally(lower, _SESSION, clock.monotonic()) is True
+    assert guard.exit_reads_order(_SESSION, clock.monotonic())[:2] == (1, 0)
+    _run(guard)
+    assert guard.exit_skips == skips + 1
+    assert len(sim.calls("cancel_order_by_id")) == cancels + 1 and guard.exit_repeg_count == 1
+    assert "exit_read_unslotted_total" not in lane.counters  # the reserve had room
+
+    # The cancel was accepted and the rung still reads as working: held, not due again.
+    assert guard._exit_repeg_due_locally(lower, _SESSION, clock.monotonic()) is False
+
+
+def test_a_run_granted_for_a_re_peg_that_sends_nothing_is_not_granted_again_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim, guard, _rung = _working(tmp_path)
+    lane = guard.lane
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
+    _run(guard)
+    _spend_read_room(lane)
+    real = execution._should_cancel_stale_exit_for_repeg
+    asked = {"n": 0}
+
+    def due_on_what_is_held_only(*args: Any, **kwargs: Any) -> tuple[bool, str]:
+        # The rule fires on what the guard holds, and not on what the run then reads.
+        asked["n"] += 1
+        return (True, "HELD") if guard._ladder_run_rank == 0 else real(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "_should_cancel_stale_exit_for_repeg", due_on_what_is_held_only)
+    skips, calls = guard.exit_skips, len(sim.calls(kind="mutating"))
+    _run(guard)  # granted: it reads on the reserve, finds nothing to do and sends nothing
+    assert guard.exit_skips == skips and len(sim.calls(kind="mutating")) == calls
+    assert guard.exit_repeg_grant_spent_mono > 0.0
+    # Not granted again: the next runs are of the last class and are not served.
+    for _ in range(3):
+        clock.offset += 1.0
+        _run(guard)
+    assert guard.exit_skips == skips + 3
+    # After fifteen seconds it may be granted once more.
+    clock.offset += execution.EXIT_REPEG_MIN_AGE_SECS
+    _run(guard)
+    assert guard.exit_skips == skips + 3
+
+
+def test_a_rebuild_keeps_an_act_it_learned_of_and_adds_none_otherwise(tmp_path: Path) -> None:
+    """The merge at a rebuild: the guard goes on as before unless the rebuild learned something.
+
+    A rebuilt guard starts with the acting flag set, so the flag itself says nothing. What
+    counts is what the rebuild's own reads showed that the guard before had not read, and a
+    guard that is triggered, asked to flatten or keeping working stops where it was not.
+    """
+    _sim, guard, _rung = _working(tmp_path)
+    _run(guard)
+    assert guard.exit_act_owed(_SESSION) is False and guard.exit_reads_rank(_SESSION) == 3
+    assert guard.ended_order_reads  # the stop, read as cancelled
+
+    def rebuilt(prev: execution.Guard, ended: dict[str, tuple[str, str]], **changes: Any) -> Any:
+        fresh = dataclasses.replace(prev, ended_order_reads=ended, exit_act_due=True, **changes)
+        return execution._merge_guard_runtime_state(fresh, prev)
+
+    # A rebuild that learned nothing: the guard goes on waiting, in the last class.
+    same = rebuilt(guard, {})
+    assert same.exit_act_owed(_SESSION) is False and same.exit_reads_rank(_SESSION) == 3
+    # An order the guard already knew as ended is nothing new.
+    known = rebuilt(guard, dict(list(guard.ended_order_reads.items())[:1]))
+    assert known.exit_act_owed(_SESSION) is False and known.exit_reads_rank(_SESSION) == 3
+    # The rebuild's own read showed an order as ended that the guard had not read as ended.
+    learned = rebuilt(guard, {"another-order": ("filled", "1")})
+    assert learned._ladder_read_class(_SESSION) == (1, True)
+    # Triggered, asked to flatten or keeping working stops where the guard before was not.
+    for change in ("triggered", "reverse_flatten", "deferred_residual_exit"):
+        before = dataclasses.replace(guard, **{change: False})
+        merged = rebuilt(before, {}, **{change: True})
+        assert merged._ladder_read_class(_SESSION) == (1, True), change
+        unchanged = rebuilt(dataclasses.replace(guard, **{change: True}), {}, **{change: True})
+        assert unchanged.exit_act_owed(_SESSION) is False, change
+
+
+_LADDER_STATE_CARRIED = (
+    "exit_working_read_mono",
+    "exit_working_read_session",
+    "exit_last_order_call_mono",
+    "exit_last_complete_mono",
+    "exit_first_run_mono",
+    "exit_skips",
+    "exit_skip_streak",
+    "exit_act_due",
+    "exit_act_at_mono",
+    "exit_cancel_accepted",
+    "exit_cancel_refused",
+    "exit_rungs_seen",
+    "exit_repeg_grant_spent_mono",
+    "ended_order_reads",
+    "ended_reads_session",
+)
+# State of one run, set when it starts and cleared when it ends: nothing to carry.
+_LADDER_STATE_OF_ONE_RUN = (
+    "_exit_act_at_rearmed",
+    "_exit_act_events",
+    "_exit_skip_logged_mono",
+    "_ladder_chain_hop",
+    "_ladder_read_failed",
+    "_ladder_reads",
+    "_ladder_repeg_granted",
+    "_ladder_run_acting",
+    "_ladder_run_position",
+    "_ladder_run_rank",
+    "_ladder_session",
+    "_ladder_timer_run",
+    "_in_ladder_fetch",
+)
+
+
+def test_every_field_of_the_ladders_state_is_carried_across_a_rebuild(tmp_path: Path) -> None:
+    """Each field the ladder keeps between runs is carried, and no field is left unnamed."""
+    named = set(_LADDER_STATE_CARRIED) | set(_LADDER_STATE_OF_ONE_RUN)
+    ladder_fields = {
+        f.name
+        for f in dataclasses.fields(execution.Guard)
+        if f.name.startswith(("exit_", "_exit_", "_ladder_", "ended_", "_in_ladder"))
+    } - {"exit_repeg_count", "exit_refusal_count"}
+    assert ladder_fields <= named, sorted(ladder_fields - named)
+    _sim, guard, _rung = _working(tmp_path)
+    _run(guard)
+    guard.exit_skips, guard.exit_skip_streak = 7, 3
+    guard.exit_act_at_mono = time.monotonic() + 5.0
+    guard.exit_cancel_accepted["a"] = time.monotonic()
+    guard.exit_cancel_refused["b"] = (2, "pending_new")
+    guard.exit_repeg_grant_spent_mono = time.monotonic()
+    assert guard.exit_rungs_seen and guard.ended_order_reads
+    fresh = dataclasses.replace(
+        guard,
+        ended_order_reads={},
+        ended_reads_session="",
+        exit_working_read_mono=0.0,
+        exit_working_read_session="",
+        exit_last_order_call_mono=0.0,
+        exit_last_complete_mono=0.0,
+        exit_first_run_mono=0.0,
+        exit_skips=0,
+        exit_skip_streak=0,
+        exit_act_due=True,
+        exit_act_at_mono=0.0,
+        exit_cancel_accepted={},
+        exit_cancel_refused={},
+        exit_rungs_seen={},
+        exit_repeg_grant_spent_mono=0.0,
+    )
+    merged = execution._merge_guard_runtime_state(fresh, guard)
+    for name in _LADDER_STATE_CARRIED:
+        assert getattr(merged, name) == getattr(guard, name), name
+
+
+def test_no_site_sets_a_guard_triggered_without_noting_it_for_the_ladder() -> None:
+    """Every place a guard becomes triggered, is asked to flatten or starts to keep working
+    stops goes through the setter that makes the next ladder run an acting run. The only
+    plain assignments left are the setters themselves, the carry of a rebuild and the cold
+    recovery of a guard that has no earlier state."""
+    source = Path(execution.__file__).read_text(encoding="utf-8")
+    plain = {
+        flag: len(re.findall(rf"^\s*(?:self|guard)\.{flag} = True$", source, flags=re.MULTILINE))
+        for flag in ("triggered", "reverse_flatten", "deferred_residual_exit")
+    }
+    # One in each setter; for the working stops also the journal payload of a restored guard,
+    # the carry in the merge and the cold recovery.
+    assert plain == {"triggered": 1, "reverse_flatten": 1, "deferred_residual_exit": 4}
+
+
+def test_an_acting_run_that_reads_a_working_rung_stays_an_acting_run_to_its_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The class of a run is set when it starts and does not fall in the middle of it.
+
+    The mode that keeps working stops, with 120 of the lane's 180 slots in use: read room is
+    left, but not the room the last class needs. The ladder's exit order for five shares is
+    filled in part and still works, and the owner's stop over the other five is cancelled.
+    The run after the ladder's order call is an acting run; it reads its rung as working and
+    goes on to read the orders and the position, and sends the order for the five shares that
+    no order covers any more, in that same run.
+    """
+    sim, guard, owner_stop, breach = _residual(tmp_path)
+    _residual_run(monkeypatch, sim, guard, breach)
+    (rung,) = _exit_orders(sim)
+    assert guard.deferred_residual_exit is True
+    sim.fill_partial(rung.id, 2)
+    sim.external_cancel(owner_stop.id)
+    assert tiers._position_qty(sim, "NVDA") == 8 and _reducing_orders_qty(sim) == 3
+    lane = guard.lane
+    while _used(lane) < 120:
+        assert lane.rate_budget.try_consume(time.time(), is_exit=False)
+    last_class_line = (
+        execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
+        + execution.EXIT_LADDER_LAST_RANK_SHARE_SLOTS
+    )
+    assert 0 < execution.unused_entry_modify_rpm_headroom(lane) < last_class_line
+    # The run after the order call: an acting run of the first class.
+    assert guard._ladder_read_class("RTH") == (1, True)
+    skips = guard.exit_skips
+    _residual_run(monkeypatch, sim, guard, breach)
+    assert guard.exit_skips == skips
+    first, second = _exit_orders(sim)
+    assert first.id == rung.id and int(Decimal(str(second.qty))) == 5
+    assert _reducing_orders_qty(sim) == tiers._position_qty(sim, "NVDA") == 8
+    assert "exit_read_unslotted_total" not in lane.counters
+
+
+def test_two_unaccepted_exit_orders_are_cancelled_when_due_with_the_lane_at_its_last_four_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two guards on one lane each wait on an exit order the broker has not accepted.
+
+    The lane has 176 of its 180 slots in use: no read slot, no reserve read, the four slots
+    kept for order calls. The waiting runs are not served. Fifteen seconds after its submit
+    each guard's run is an acting run: it reads without a slot, counted, and sends the cancel
+    of its stuck order on an exit slot.
+    """
+    _farm, sim, guards = _adopted(tmp_path, ("NVDA", "AMD"))
+    lane = guards["NVDA"].lane
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
+    _age_by_the_patched_clock(monkeypatch)
+    for guard in guards.values():
+        _trigger(guard, sim)
+        _run(guard)  # the submit
+        (rung,) = _exit_orders(sim, guard.symbol)
+        sim._orders[rung.id].status = "pending_new"  # submitted, not accepted
+        clock.offset += 1.0
+        _run(guard)  # reads it as not accepted: the guard waits
+        assert guard._ladder_read_class(_SESSION) == (3, False)
+    _at_the_order_call_slots(lane)
+    cancelled: dict[str, int] = {}
+    reads_before: dict[int, int] = {}
+    for second in range(1, 20):
+        clock.offset += 1.0
+        reads_before[second] = len(sim.calls(kind="read"))
+        for guard in guards.values():
+            before = len(sim.calls("cancel_order_by_id"))
+            guard.last_exit_check = 0.0
+            execution.advance_guard_exit(guard, _SESSION)
+            if len(sim.calls("cancel_order_by_id")) > before:
+                cancelled.setdefault(guard.symbol, second)
+        if len(cancelled) == 2:
+            break
+    # The second guard's order was submitted two seconds after the first one's; the loop
+    # starts two seconds after that.
+    first, second_guard = list(guards)
+    assert cancelled == {first: 13, second_guard: 14}
+    # Nothing was read before the first acting run.
+    assert reads_before[13] == reads_before[1]
+    assert lane.counters["exit_read_unslotted_total"] >= 2
+    assert "exit_read_unslotted_cap_refused_total" not in lane.counters
+
+
+def test_a_stop_pending_at_the_broker_in_the_regular_session_is_read_every_fifteen_seconds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ladder waits while its stop is pending replace in the regular session.
+
+    The wait has no end the process knows, and with no read room for the last class the
+    waiting runs are not served. Every fifteen seconds one run is an acting run and reads on
+    the reserve; the one after the broker has finished with the stop cancels it.
+    """
+    assert execution.EXIT_PENDING_REPLACE_DUE_SECS == 15.0
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    lane = guard.lane
+    (stop,) = tiers._resting_stops(sim, "NVDA")
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
+    sim._orders[stop.id].status = "pending_replace"
+    guard._set_triggered()
+    _, sched = execution.engine.select_pooled_trailing_schedule(guard.natr)
+    profile = execution.engine.get_session_protection_profile("RTH", sched)
+    price = Decimal(str(stop.stop_price)) - Decimal("0.50")
+
+    def run() -> bool:
+        """One run in the regular session; whether it read anything."""
+        before = len(sim.call_log)
+        guard._run_exit_ladder(
+            price, "RTH", profile=profile, force_exit=False, now_utc=datetime.now(UTC)
+        )
+        return len(sim.call_log) > before
+
+    assert run() is True  # the first run of the session: it reads the stop as pending
+    assert run() is True  # and the run after it learns nothing new: the guard waits
+    assert guard._ladder_read_class("RTH") == (3, False)
+    _starve_above_share(lane, 0)
+    cancels = len(sim.calls("cancel_order_by_id"))
+    read_at: list[int] = []
+    for second in range(1, 33):
+        clock.offset += 1.0
+        if second == 20:
+            sim._orders[stop.id].status = "new"  # the broker has finished with the stop
+        if run():
+            read_at.append(second)
+        if len(sim.calls("cancel_order_by_id")) > cancels:
+            break
+    # An acting run at fifteen seconds (still pending), and the next at thirty: it reads the
+    # stop as working again and cancels it.
+    assert read_at == [15, 30]
+    assert len(sim.calls("cancel_order_by_id")) == cancels + 1
+    assert "exit_read_unslotted_total" not in lane.counters
+
+
+@pytest.mark.parametrize(
+    ("setter", "flag"),
+    [
+        ("_set_triggered", "triggered"),
+        ("_set_reverse_flatten", "reverse_flatten"),
+        ("_set_deferred_residual_exit", "deferred_residual_exit"),
+    ],
+)
+def test_a_change_of_what_the_ladder_is_asked_to_do_makes_its_next_run_an_acting_run(
+    tmp_path: Path, setter: str, flag: str
+) -> None:
+    """Triggered, asked to flatten, or starting to keep working stops: once, on the change."""
+    _sim, guard, _rung = _working(tmp_path)
+    _run(guard)
+    setattr(guard, flag, False)
+    assert guard._ladder_read_class(_SESSION) == (3, False)
+    getattr(guard, setter)()
+    assert getattr(guard, flag) is True
+    assert guard._ladder_read_class(_SESSION) == (1, True)
+    # Set again while it is already set: nothing has changed, and nothing is owed for it.
+    guard.exit_act_due = False
+    getattr(guard, setter)()
+    assert guard.exit_act_owed(_SESSION) is False
