@@ -13389,6 +13389,68 @@ def reconcile_eod_regt_trims(
                 continue
             positions, open_orders = snapshots[acct]
         else:
+            # Item 835: this pair is counted. It is the pair the coverage pass of the same
+            # tick then acts on (``coverage_pairs``), so it takes the two read slots that
+            # pass takes in every other minute; before, it took none, and in the last ten
+            # minutes of the regular session a lane with a guard sent sixty reads a minute
+            # that its budget did not see.
+            #
+            # A lane with no two read slots: where a trim is under way (a guard whose stop
+            # this trim has sized down and whose trim order is not yet read as done, or one
+            # with a slot taken ahead for its trim order) the shares to trim stand outside
+            # the stop, and the pair is read as a first-class read is: on the exit reserve in
+            # its floored form, else without a slot under the lane's cap, each counted. With
+            # no trim under way the lane is not read here, as the pass does not read it in
+            # any other minute: nothing is decided for it, no trim starts (counted,
+            # ``regt_eod_trim_unread_total``) and the next pass tries again.
+            trim_now_s = now_utc.timestamp()  # the clock of the trim's other budget calls
+            pair_counted = (
+                unused_entry_modify_rpm_headroom(lane, now_s=trim_now_s) >= 2
+                and _consume_read_slot(lane, trim_now_s)
+                and _consume_read_slot(lane, trim_now_s)
+            )
+            if not pair_counted and any(
+                (g.regt_trim_target_qty is not None and not g.triggered)
+                or _has_active_regt_reserved_exit(g, trim_now_s)
+                for g in lane_guards
+            ):
+                if _take_floored_reserve_reads(
+                    lane, trim_now_s, 2, counter="regt_eod_trim_reserve_reads_total"
+                ):
+                    pair_counted = True
+                elif _take_unslotted_reads(lane, trim_now_s, 2):
+                    lane.counters["regt_eod_trim_unslotted_reads_total"] = (
+                        lane.counters.get("regt_eod_trim_unslotted_reads_total", 0) + 2
+                    )
+                    pair_counted = True
+            if not pair_counted:
+                lane.counters["regt_eod_trim_unread_total"] = (
+                    lane.counters.get("regt_eod_trim_unread_total", 0) + 1
+                )
+                # Every skip is logged with the time of its pass, so that the one standing at
+                # the last pass before the close is on record. No position list was read, so
+                # the trim's own plan is not known; the line carries what the process holds:
+                # the Reg-T buying power of the lane's last margin snapshot, which is negative
+                # when the account stood above its overnight limit at that snapshot.
+                held = lane.margin_snapshot
+                taken = lane.margin_snapshot_at
+                LOG.warning(
+                    "EOD Reg-T trim skips %s on the pass of %s (skip %d): no slot for its pair "
+                    "of lists and no trim under way; the next pass tries again. Margin snapshot "
+                    "held (%s): Reg-T buying power %s USD, %s",
+                    acct,
+                    now_utc.isoformat(timespec="seconds"),
+                    lane.counters["regt_eod_trim_unread_total"],
+                    "of unknown age"
+                    if taken is None
+                    else f"{max(0.0, (now_utc - taken).total_seconds()):.0f} s old",
+                    held.regt_buying_power_usd,
+                    "negative: above its overnight limit at that snapshot"
+                    if held.regt_buying_power_usd < 0
+                    else "not negative",
+                )
+                actions.append(f"{acct}:*:READ_DEFERRED")
+                continue
             try:
                 raw_positions = broker.get_all_positions()
                 positions = list(raw_positions or ())

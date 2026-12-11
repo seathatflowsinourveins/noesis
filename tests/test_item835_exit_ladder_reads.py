@@ -14,6 +14,7 @@ counts every round trip.
 from __future__ import annotations
 
 import asyncio
+import collections
 import dataclasses
 import json
 import os
@@ -41,7 +42,7 @@ from tests import test_live_tiers as tiers
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 
 from tier0_sota import risk
-from tier0_sota.live import execution
+from tier0_sota.live import execution, runner
 from tier0_sota.live import paper_farm as pf
 
 _SESSION = "PRE_MARKET"
@@ -7652,3 +7653,275 @@ def test_the_status_flag_of_a_stop_does_not_decide_which_lane_is_owed_a_stop_che
         )
         assert reads() == (False, 0, [_ACCOUNT], "canceled")
     assert acts == [f"{_ACCOUNT}:NVDA:FAULT_HTTP_403"] * 3
+
+
+# ============================================================================================
+# Part 20: the margin trim's pair of lists is counted.
+#
+# From 15:50 New York time in the regular session the margin trim reads the pair of lists of
+# every lane that holds a guard, on every coverage pass, and hands it to the pass of the same
+# tick. That pair took no slot: sixty reads a minute a lane that the budget did not see. It
+# now takes the two read slots the pass takes in every other minute. A lane with no two read
+# slots is not read by the trim on that pass (counted) as the pass does not read it either,
+# and no trim starts there. Only where a trim is under way (the stop sized down, the trim
+# order not yet done) is the pair read as a first-class read: on the exit reserve in its
+# floored form, else without a slot under the lane's cap.
+# ============================================================================================
+
+
+@pytest.mark.parametrize(
+    ("minute_et", "used", "sent", "counted", "trim_unread", "pass_unread"),
+    [
+        # Mid-session: the pass's own pair, two reads a pass, counted.
+        (11 * 60, 0, 6, 6, 0, 0),
+        # 15:55: the trim's pair in its place, two reads a pass, counted the same.
+        (15 * 60 + 55, 0, 6, 6, 0, 0),
+        # No read slot left (162 used, the reserve free). Mid-session the pass reads nothing.
+        (11 * 60, 162, 0, 0, 0, 3),
+        # 15:55: the trim reads nothing either (no trim is under way), and takes nothing from
+        # the exit reserve.
+        (15 * 60 + 55, 162, 0, 0, 3, 3),
+    ],
+)
+def test_the_margin_trims_pair_takes_the_two_read_slots_of_the_pass(
+    tmp_path: Path,
+    minute_et: int,
+    used: int,
+    sent: int,
+    counted: int,
+    trim_unread: int,
+    pass_unread: int,
+) -> None:
+    """A lane with a guard over three coverage passes: calls sent against calls counted.
+
+    Regular session, 180 a minute, one position with its stop at the broker, a pass on every
+    tick. Every call sent to the lane's broker over the three passes is set against the
+    slots its budget counted for them. (Before, at 15:55: six sent and none counted, with
+    read room or without.)
+    """
+    sims = _resting_sims("RTH")
+    sim = sims[_ACCOUNT]
+    sim.open_position("AMD", 10, "50.00")
+    seen: dict[str, Any] = {}
+
+    def host_budget(ctx: SimpleNamespace) -> None:
+        for each in ctx.farm.lanes.values():
+            each.rate_budget = risk.ProtectiveExitRateBudget(180)
+
+    def start(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[_ACCOUNT]
+        assert lane.margin_snapshot is not None  # the trim does not skip the lane for that
+        _set_used(lane, used)
+        seen["from"] = len(sim.call_log)
+        seen["counters"] = dict(lane.counters)
+
+    def after_three_passes(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[_ACCOUNT]
+        seen["sent"] = collections.Counter(call.name for call in sim.call_log[seen["from"] :])
+        seen["counted"] = _used(lane) - used
+        before = seen.pop("counters")
+        seen["trim_unread"] = lane.counters.get("regt_eod_trim_unread_total", 0) - before.get(
+            "regt_eod_trim_unread_total", 0
+        )
+        seen["pass_unread"] = lane.counters.get("coverage_pass_unread_total", 0) - before.get(
+            "coverage_pass_unread_total", 0
+        )
+        seen["stop"] = int(tiers._stop_cover_qty(sim, "AMD"))
+
+    _supervise(
+        tmp_path,
+        sims,
+        {2: host_budget, 5: start, 8: after_three_passes},
+        ticks=9,
+        scan=False,
+        session="RTH",
+        minute_et=minute_et,
+    )
+    lists = {"get_all_positions": sent // 2, "get_orders": sent // 2} if sent else {}
+    assert seen == {
+        "from": seen["from"],
+        "sent": lists,
+        "counted": counted,
+        "trim_unread": trim_unread,
+        "pass_unread": pass_unread,
+        "stop": 10,
+    }
+
+
+def _a_lane_to_trim(
+    root: Path,
+) -> tuple[pf.PaperFarmCoordinator, FaultInjectingAlpacaSim, execution.Guard]:
+    """15:50 New York time: 3000 shares on four times margin, of which 1500 may stay overnight."""
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)
+    sim = FaultInjectingAlpacaSim(
+        start=trim_utc,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_completed",
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "133.33")
+    sim.open_position("NVDA", 3000, "133.33")
+    others = {acct: FaultInjectingAlpacaSim(start=trim_utc) for acct in _LANES[1:]}
+    farm = pf.PaperFarmCoordinator(root, alpaca_clients={_ACCOUNT: sim, **others})
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, guards, session="RTH", now_utc=sim.now
+    )
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+    guard.last_stop_replace_mono = 0.0
+    farm.lanes[_ACCOUNT].rate_budget = risk.ProtectiveExitRateBudget(180)  # the host's budget
+    return farm, sim, guard
+
+
+def _use_at(lane: pf.AlpacaPaperLane, now_s: float, used: int) -> None:
+    """Put the lane at exactly ``used`` slots in use at ``now_s`` (the simulator's clock)."""
+    budget = lane.rate_budget
+    budget._timestamps.clear()
+    room = budget.max_rpm - budget.exit_reserve_rpm
+    for taken in range(used):
+        assert budget.try_consume(now_s, is_exit=taken >= room)
+
+
+def test_a_trim_does_not_start_on_a_lane_with_no_read_slot(tmp_path: Path) -> None:
+    """15:50, a position over its overnight limit, and its lane has no two read slots.
+
+    The trim's pair is not read: no call goes out, the stop rests at its full size, no trim
+    is under way, and the skip is counted and tagged. (Before, the pair took no slot and the
+    trim started whatever the lane's use.) With two read slots the trim starts and the pair
+    has taken them.
+    """
+    farm, sim, guard = _a_lane_to_trim(tmp_path)
+    lane = farm.lanes[_ACCOUNT]
+    guards = {"NVDA": guard}
+    now_s = sim.now.timestamp()
+    _use_at(lane, now_s, 161)  # one read slot
+    calls = len(sim.call_log)
+    acts = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert acts == [f"{_ACCOUNT}:*:READ_DEFERRED"]
+    assert len(sim.call_log) == calls and _used(lane, now_s) == 161
+    assert guard.regt_trim_target_qty is None and guard.regt_trim_reserved_exit_ts is None
+    assert tiers._stop_cover_qty(sim, "NVDA") == 3000
+    assert lane.counters["regt_eod_trim_unread_total"] == 1
+    _use_at(lane, now_s, 160)  # two read slots
+    acts = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert acts == [f"{_ACCOUNT}:NVDA:REGT_TRIM_STOP_RESIZE_PENDING"]
+    assert guard.regt_trim_target_qty == 1500
+    # The pair on the two read slots, the stop's resize, and the slot taken ahead for the trim.
+    assert _used(lane, now_s) == 164 and lane.counters["regt_eod_trim_unread_total"] == 1
+
+
+def test_a_trim_under_way_reads_its_pair_whatever_the_lanes_read_room(tmp_path: Path) -> None:
+    """The stop is sized down for the trim and the lane then runs out of read slots.
+
+    The shares to trim stand outside the stop until the trim order is sent, so the pair of
+    a lane with a trim under way does not wait for read room: it is read on the exit reserve
+    in its floored form, then without a slot under the lane's cap, each counted. Only with
+    the cap used up is it not read (counted), and the next pass tries again. The trim order
+    then goes out on the slot taken ahead for it. (Before, the pair took no slot at all.)
+    """
+    farm, sim, guard = _a_lane_to_trim(tmp_path)
+    lane = farm.lanes[_ACCOUNT]
+    guards = {"NVDA": guard}
+    now_s = sim.now.timestamp()
+
+    assets: dict[Any, Any] = {}  # the supervisor's cache of asset rows
+
+    def a_pass() -> tuple[list[str], list[str], int]:
+        calls, used = len(sim.call_log), _used(lane, now_s)
+        acts = execution.reconcile_eod_regt_trims(
+            farm, guards, session="RTH", now_utc=sim.now, asset_cache=assets
+        )
+        return acts, [call.name for call in sim.call_log[calls:]], _used(lane, now_s) - used
+
+    lists = ["get_all_positions", "get_orders"]
+    acts, sent, counted = a_pass()
+    assert acts == [f"{_ACCOUNT}:NVDA:REGT_TRIM_STOP_RESIZE_PENDING"]
+    assert guard.regt_trim_target_qty == 1500
+    pending = [f"{_ACCOUNT}:NVDA:REGT_TRIM_PENDING_REPLACE"]  # the resize is not done yet
+    assert guard.regt_trim_reserved_exit_ts is not None  # a slot taken ahead for the trim
+    assert sent[:2] == lists and counted == 4  # the pair, the resize, the slot ahead
+
+    # No read slot, the reserve free: the pair on the reserve in its floored form.
+    _use_at(lane, now_s, 162)
+    acts, sent, counted = a_pass()
+    assert (acts, sent, counted) == (pending, lists, 2)
+    assert lane.counters["regt_eod_trim_reserve_reads_total"] == 2
+    # The reserve at its floor (the four slots kept for order calls): no slot, under the cap.
+    _use_at(lane, now_s, 176)
+    acts, sent, counted = a_pass()
+    assert (acts, sent, counted) == (pending, lists, 0)
+    assert lane.counters["regt_eod_trim_unslotted_reads_total"] == 2
+    assert len(lane.__dict__["_exit_unslotted_stamps"]) == 2
+    # The cap used up: not read, counted, nothing decided on this pass.
+    lane.__dict__["_exit_unslotted_stamps"].extend(
+        [now_s] * (execution.EXIT_UNSLOTTED_READS_MAX_PER_MINUTE - 2)
+    )
+    acts, sent, counted = a_pass()
+    assert (acts, sent, counted) == ([f"{_ACCOUNT}:*:READ_DEFERRED"], [], 0)
+    assert lane.counters["regt_eod_trim_unread_total"] == 1
+    assert guard.regt_trim_target_qty == 1500  # still under way
+
+    # The resize is done at the broker and two reads fit under the cap again: the trim order
+    # goes out on the slot taken ahead, with the lane at its four kept slots.
+    sim.complete_replace()
+    for _ in range(execution.EXIT_UNSLOTTED_READS_MAX_PER_MINUTE - 2):
+        lane.__dict__["_exit_unslotted_stamps"].pop()
+    acts, sent, counted = a_pass()
+    assert acts == [f"{_ACCOUNT}:NVDA:REGT_TRIM_SUBMITTED"] and sent[:2] == lists
+    assert counted == 0 and guard.regt_trim_reserved_exit_ts is None
+    assert lane.counters["regt_eod_trim_unslotted_reads_total"] == 4
+    assert lane.counters["regt_eod_trims"] == 1
+
+
+def test_a_lane_full_through_the_close_has_its_last_skipped_trim_start_on_record(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A position over its overnight limit on a lane with no read slot from 15:58 to the close.
+
+    Every pass skips the trim's start: counted on the lane and logged with the time of the
+    pass, the last one before the close included. No position list was read, so the line
+    carries what the process holds: the Reg-T buying power of the lane's last margin snapshot
+    and its age (here negative: the account stood above its overnight limit). Nothing was
+    sent, the stop rests at its full size, and the position is carried over the close
+    untrimmed; after the close the trim does not run.
+    """
+    farm, sim, guard = _a_lane_to_trim(tmp_path)
+    lane = farm.lanes[_ACCOUNT]
+    guards = {"NVDA": guard}
+    # 3000 shares at 133.33 on 100000 of equity, of which twice the equity may stay
+    # overnight. The simulator's account row does not work out its Reg-T buying power from
+    # its positions, so the snapshot the lane holds is given the broker's figure for it.
+    assert lane.margin_snapshot is not None
+    lane.margin_snapshot = lane.margin_snapshot.model_copy(
+        update={"regt_buying_power_usd": Decimal("-199990.00")}
+    )
+    start = datetime(2026, 11, 30, 20, 58, tzinfo=UTC)  # 15:58 New York time
+    lane.margin_snapshot_at = start - timedelta(seconds=20)
+    calls = len(sim.call_log)
+    passes = [start + timedelta(seconds=2 * n) for n in range(60)]  # to 15:59:58
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        for now in passes:
+            _use_at(lane, now.timestamp(), 176)  # the lane is held full
+            acts = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=now)
+            assert acts == [f"{_ACCOUNT}:*:READ_DEFERRED"]
+    assert len(sim.call_log) == calls  # nothing read, nothing sent
+    assert lane.counters["regt_eod_trim_unread_total"] == 60
+    skips = [r.getMessage() for r in caplog.records if "EOD Reg-T trim skips" in r.getMessage()]
+    assert len(skips) == 60
+    assert skips[-1] == (
+        f"EOD Reg-T trim skips {_ACCOUNT} on the pass of 2026-11-30T20:59:58+00:00 (skip 60): "
+        "no slot for its pair of lists and no trim under way; the next pass tries again. "
+        "Margin snapshot held (138 s old): Reg-T buying power "
+        f"{lane.margin_snapshot.regt_buying_power_usd} USD, negative: above its overnight limit "
+        "at that snapshot"
+    )
+    # Carried over the close: untrimmed, its stop at the full size, no trim under way.
+    assert guard.regt_trim_target_qty is None and tiers._stop_cover_qty(sim, "NVDA") == 3000
+    assert sim.inspect_position("NVDA").qty == "3000"
+    after_close = execution.reconcile_eod_regt_trims(
+        farm, guards, session="AFTER_HOURS", now_utc=passes[-1] + timedelta(seconds=2)
+    )
+    assert after_close == [] and len(sim.call_log) == calls
