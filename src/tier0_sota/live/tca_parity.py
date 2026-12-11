@@ -239,22 +239,15 @@ def _split_measured_tca_rows(
 def _load_measured_paper_fills_from_duckdb(
     manifests_dir: Path,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], int]:
-    """``_load_paper_fills_from_duckdb`` plus the count of unmeasured rows it left out."""
+    """The measured `paper_tca_fills` rows of every `paper_lane_*.duckdb` file (read-only).
+
+    Returns ``(measured rows, lanes queried, errors, count of unmeasured rows)``. A fill recorded
+    without a causal arrival quote is left out (``_is_unmeasured_tca_row``) and only counted, so
+    no calibration reader ever turns its NULL cost figures into a zero-cost sample.
+    """
     fills, lanes_queried, errors = _read_paper_tca_rows_from_duckdb(manifests_dir)
     measured, unmeasured = _split_measured_tca_rows(fills)
     return measured, lanes_queried, errors, unmeasured
-
-
-def _load_paper_fills_from_duckdb(
-    manifests_dir: Path,
-) -> tuple[list[dict[str, Any]], list[str], list[str]]:
-    """The measured `paper_tca_fills` rows of every `paper_lane_*.duckdb` file (read-only).
-
-    A fill recorded without a causal arrival quote is left out (``_is_unmeasured_tca_row``), so
-    no calibration reader ever turns its NULL cost figures into a zero-cost sample.
-    """
-    measured, lanes_queried, errors, _ = _load_measured_paper_fills_from_duckdb(manifests_dir)
-    return measured, lanes_queried, errors
 
 
 def _read_paper_tca_rows_from_duckdb(
