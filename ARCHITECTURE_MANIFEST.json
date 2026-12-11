@@ -1583,6 +1583,7 @@
     "tests/test_h122_study.py",
     "tests/test_h124_h126_study.py",
     "tests/test_ibkr_paper_native_submitter.py",
+    "tests/test_item291_account_buckets_and_reviewer_pick.py",
     "tests/test_item425_option_a_observability_and_clean_install.py",
     "tests/test_item501_observer_bounded_timeout.py",
     "tests/test_item665_bug9_reconcile_resolver.py",
