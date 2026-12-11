@@ -732,6 +732,13 @@ secondary_upstreams = ["prometheus", "otel-collector-contrib"]
 feature = "Declarative 8-panel Grafana control-center dashboard (ids 7, 9-15 with account/symbol template variables covering paper TCA cost envelope, risk guardrails, scrape health, and per-symbol telemetry) provisioned automatically on :3001"
 why = "Shows the harness's own emitted Prometheus metrics through Grafana dashboard JSON (configuration only); panels without an emitted metric were removed 2026-11-27 and live-emitted panels expanded in PR #54 and PR #56"
 
+[files."docker/grafana/dashboards/tier0-genai-observability.json"]
+how = "integrate"
+upstream = "grafana"
+secondary_upstreams = ["prometheus", "otel-collector-contrib"]
+feature = "Declarative Grafana GenAI dashboard (token usage, cache-read ratio, estimated USD cost, operation duration, meter-receipt health) over the gen_ai_client_* and tier0_genai_* Prometheus series; layout adapted from open-telemetry/opentelemetry-demo agent-services.json at commit ac0443b205dc184a08b27eed02c633b209d32c2f (Apache-2.0)"
+why = "Shows the off-hot-path GenAI emitters' own metrics through Grafana core panels (configuration only, no plugin and no hand-written HTML/JS); queries read last_over_time because each run reports once and its series expires from the collector"
+
 [files."src/tier0_sota/live/terminal_feed_store.py"]
 how = "integrate"
 upstream = "alpaca-py"

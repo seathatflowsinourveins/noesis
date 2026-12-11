@@ -330,8 +330,9 @@ def test_promptfoo_missing_cases_json_fails_closed(tmp_path: Path) -> None:
 def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_path: Path) -> None:
     import hashlib
 
-    # Live 40-case suite worst-case cost at max_tokens=512 is ~$0.672 (vs ~$0.416 at 256).
-    # A $0.50 cap MUST fail closed at 512 tokens, proving we budget num_cases * 512 (not * 256).
+    # At the Claude Opus 5.5 list price (USD 4.00 / 20.00 per 1M tokens) the live 40-case suite
+    # projects $0.4736 at max_tokens=512, and would project $0.2688 at 256.
+    # A $0.40 cap MUST fail closed at 512 tokens, proving we budget num_cases * 512 (not * 256).
     dry = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.50"),
         offline=False,
@@ -340,9 +341,10 @@ def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_p
     )
     assert dry["max_tokens_per_case"] == 512
     assert dry["projected_max_output_tokens"] == 40 * 512
+    assert Decimal(dry["projected_worst_case_usd"]) == Decimal("0.4736")
     with pytest.raises(DailyBudgetExceededError):
         run_promptfoo_suite(
-            daily_budget_usd=Decimal("0.50"),
+            daily_budget_usd=Decimal("0.40"),
             offline=False,
             dry_run=True,
             config_path=DEFAULT_LIVE_CONFIG,
