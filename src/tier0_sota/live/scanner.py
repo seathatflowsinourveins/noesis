@@ -4463,24 +4463,56 @@ def _load_persymbol_mtf_playback_gated(
     def _present(raw: Any) -> bool:
         return raw is not None and not (isinstance(raw, str) and not raw.strip())
 
+    def _earliest_stamp(stamps: Sequence[Any]) -> Any:
+        """The earliest of the pre-wall stamps given, as a date.
+
+        A stamp that is not a date is handed on as it is: the validator refuses it by name.
+        """
+        days: list[str] = []
+        for raw in stamps:
+            if not _present(raw):
+                continue
+            day = _parse_strict_iso_date(raw)
+            if day is None:
+                return raw
+            days.append(day)
+        return min(days) if days else None
+
+    # A close is also held to the close of the day of the pre-wall stamp it is published
+    # under: the stamp every reader of a profile takes as its as-of when the profile carries
+    # no as-of of its own. A profile with no stamp of its own is handed the file's below.
+    doc_stamps = [doc.get("prewall_cutoff_iso"), doc.get("prewall_cutoff_date")]
+    doc_own_cutoff = _earliest_stamp(doc_stamps)
+    observed_close_own_cutoffs: dict[str, Any] = {"max_observed_bar_close_utc": doc_own_cutoff}
     if _present(doc.get("last_included_close_utc")):
         observed_close_fields.append(
             ("last_included_close_utc", doc.get("last_included_close_utc"))
         )
+        observed_close_own_cutoffs["last_included_close_utc"] = doc_own_cutoff
     for raw_sym, raw_prof in raw_profiles.items():
         if not isinstance(raw_prof, Mapping):
             continue
         for key in _PLAYBACK_PROFILE_CUTOFF_KEYS:
             if _present(raw_prof.get(key)):
                 cutoff_fields.append((f"profile:{raw_sym}:{key}", raw_prof.get(key)))
+        # What the profile will carry once the file's stamp has filled what it lacks.
+        prof_own_cutoff = _earliest_stamp(
+            [
+                raw_prof.get(key) if _present(raw_prof.get(key)) else wall_raw
+                for key in ("prewall_cutoff_iso", "prewall_cutoff_date")
+            ]
+        )
         for key in _PLAYBACK_PROFILE_CLOSE_KEYS:
             if _present(raw_prof.get(key)):
-                observed_close_fields.append((f"profile:{raw_sym}:{key}", raw_prof.get(key)))
+                close_label = f"profile:{raw_sym}:{key}"
+                observed_close_fields.append((close_label, raw_prof.get(key)))
+                observed_close_own_cutoffs[close_label] = prof_own_cutoff
     ok_fit, _fit_cutoff, fit_reason = _validate_strict_fit_manifest(
         doc,
         cutoff_fields=cutoff_fields,
         require_split_bounds=False,
         observed_close_fields=observed_close_fields,
+        observed_close_own_cutoffs=observed_close_own_cutoffs,
     )
     if not ok_fit:
         return _refuse(f"fit_gate:{fit_reason or 'invalid_or_missing_cutoff:missing'}")
@@ -5502,6 +5534,19 @@ def _calibration_cutoff_fields(doc: Mapping[str, Any]) -> tuple[tuple[str, Any],
     )
 
 
+def _observed_close_is_after(parsed_close: datetime, raw_close: Any, bound: datetime) -> bool:
+    """Whether an observed close is later than ``bound``, both as instants.
+
+    ``datetime`` keeps microseconds: a close written with finer digits that parses to the
+    bound itself is later than the bound.
+    """
+    return parsed_close > bound or (
+        parsed_close == bound
+        and isinstance(raw_close, str)
+        and _SUB_MICROSECOND_REMAINDER_RE.search(raw_close) is not None
+    )
+
+
 def _validate_strict_fit_manifest(
     doc: Mapping[str, Any],
     *,
@@ -5509,12 +5554,18 @@ def _validate_strict_fit_manifest(
     require_split_bounds: bool,
     require_fit_cutoff_or_floor_provenance: bool = True,
     observed_close_fields: Sequence[tuple[str, Any]] | None = None,
+    observed_close_own_cutoffs: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str | None, str | None]:
     """Fail-closed validator for strict FIT <= 2026-10-01 manifests (tuning & calibration).
 
     ``observed_close_fields`` (Item 834) names the manifest's observed bar closes. Every one
     listed must be present, parse as a timezone-aware instant, and be no later than the close
     of the last fit session, ``STRICT_FIT_END_CLOSE_UTC``. A caller that omits it is unchanged.
+
+    ``observed_close_own_cutoffs`` maps the label of an observed close to the cutoff stamp
+    that close is published under. A close later than the close of that stamp's own day
+    (00:00:00Z of the day after it) refuses the manifest: the cutoff it states was not applied
+    to its data, and a reader that takes the stamp as its as-of would read data from after it.
     """
     q_marker = _detect_quarantine_marker(doc)
     if q_marker is not None:
@@ -5773,17 +5824,31 @@ def _validate_strict_fit_manifest(
             parsed_close = _parse_utc_iso_opt(raw_close)
             if parsed_close is None:
                 return False, resolved_cutoff, f"unparseable_observed_close:{close_label}"
-            # `datetime` keeps microseconds: a close written with finer digits that parses to
-            # the bound itself is later than the bound.
-            if parsed_close > STRICT_FIT_END_CLOSE_UTC or (
-                parsed_close == STRICT_FIT_END_CLOSE_UTC
-                and isinstance(raw_close, str)
-                and _SUB_MICROSECOND_REMAINDER_RE.search(raw_close) is not None
-            ):
+            if _observed_close_is_after(parsed_close, raw_close, STRICT_FIT_END_CLOSE_UTC):
                 return (
                     False,
                     resolved_cutoff,
                     f"observed_close_after_fit_end:{close_label}={parsed_close.isoformat()}",
+                )
+            if observed_close_own_cutoffs is None or close_label not in observed_close_own_cutoffs:
+                continue
+            raw_own_cutoff = observed_close_own_cutoffs[close_label]
+            own_cutoff = _parse_strict_iso_date(raw_own_cutoff)
+            if own_cutoff is None:
+                return (
+                    False,
+                    resolved_cutoff,
+                    f"invalid_or_missing_cutoff:{close_label}:own_cutoff={raw_own_cutoff!r}",
+                )
+            own_cutoff_close = datetime.fromisoformat(own_cutoff).replace(tzinfo=UTC) + timedelta(
+                days=1
+            )
+            if _observed_close_is_after(parsed_close, raw_close, own_cutoff_close):
+                return (
+                    False,
+                    resolved_cutoff,
+                    f"observed_close_after_own_cutoff:{close_label}={parsed_close.isoformat()}"
+                    f":cutoff={own_cutoff}",
                 )
 
     return True, resolved_cutoff, None

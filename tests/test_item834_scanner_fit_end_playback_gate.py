@@ -24,6 +24,7 @@ from tests.alpaca_sim import FaultInjectingAlpacaSim
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
+from tier0_sota.catalysts import PrePlannedCatalystFactorV1
 from tier0_sota.live import execution, node_pilot, runner, scanner, workflow_manifest
 from tier0_sota.live import paper_farm as pf
 
@@ -314,6 +315,62 @@ def test_paper_farm_row_with_its_own_as_of_keeps_it(
     assert signal is not None and signal.as_of_ns == own_as_of_ns
 
 
+def _hit_rates_judged(
+    monkeypatch: pytest.MonkeyPatch, history: dict[str, Any]
+) -> tuple[list[Decimal], list[str]]:
+    """The 1R hit rate each site hands to the conviction step, and the tier it then gets."""
+    seen = _spy_inputs(monkeypatch, "SymbolPlaybackQualityInput")
+    scan = _enrich(history)
+    opportunity = pf.build_opportunity_from_mover_row(
+        _mover_row(history), target=SYM, side="LONG", session="RTH", macro_regime=1
+    )
+    assert opportunity is not None and len(seen) == 2
+    tiers = [str(scan["recommended_auto_leverage_tier"]), str(opportunity.leverage_tier)]
+    return [Decimal(str(kw["ignition_1r_hit_rate"])) for kw in seen], tiers
+
+
+def _bridged(history: dict[str, Any], win_rate: float) -> dict[str, Any]:
+    """A playback context with the bridge row's wall-stamped win rate merged in."""
+    return history | {"historical_win_rate": win_rate, "prewall_cutoff_iso": WALL_ISO}
+
+
+def test_a_profile_with_a_hit_rate_of_its_own_never_reads_the_bridge_rows_win_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    own = _profile(SYM, prewall_cutoff_date=FIT_END_ISO)
+    high = _hit_rates_judged(monkeypatch, _bridged(own, 0.95))
+    low = _hit_rates_judged(monkeypatch, _bridged(own, 0.05))
+    assert high == low
+    assert high[0] == [Decimal("0.64"), Decimal("0.64")]
+
+
+def test_the_bridge_rows_win_rate_has_no_weight_without_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The case at this release: the file is refused, so every row has no events.
+    high = _hit_rates_judged(monkeypatch, _bridged({}, 0.95))
+    low = _hit_rates_judged(monkeypatch, _bridged({}, 0.05))
+    assert high[0] == [Decimal("0.95")] * 2 and low[0] == [Decimal("0.05")] * 2
+    assert high[1] == low[1] == ["SCARCE_OR_LOW_CONFIDENCE"] * 2
+
+
+def test_open_condition_a_profile_with_events_and_no_hit_rate_weighs_the_bridge_win_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not fixed here: a condition on the first file built to the fit end (see the description).
+
+    An accepted fit-end profile that has events and no 1R hit rate of its own takes the bridge
+    row's win rate, which is stamped at the wall, and its event count gives that rate weight.
+    This pins the behaviour so the change that closes it has a test to turn over.
+    """
+    no_rate = _profile(SYM, prewall_cutoff_date=FIT_END_ISO)
+    del no_rate["ignition_1r_hit_rate"]
+    high = _hit_rates_judged(monkeypatch, _bridged(no_rate, 0.95))
+    low = _hit_rates_judged(monkeypatch, _bridged(no_rate, 0.05))
+    assert high[0] == [Decimal("0.95")] * 2 and low[0] == [Decimal("0.05")] * 2
+    assert high[1] != low[1]
+
+
 def _paper_farm(tmp_path: Path, now_utc: datetime, price: str) -> tuple[Any, dict[str, Any]]:
     sims = {
         acct: FaultInjectingAlpacaSim(start=now_utc, session="RTH")
@@ -548,14 +605,133 @@ def test_gate_refuses_with_the_reason_and_returns_no_history(tmp_path: Path, cas
     assert lookup == {}
 
 
-def test_a_file_stamped_earlier_than_its_own_data_is_held_only_to_the_two_bounds(
+EARLY_ISO = "2026-09-28"
+EARLY_CLOSE_Z = "2026-09-29T00:00:00Z"
+_OWN_LATE = "fit_gate:observed_close_after_own_cutoff:"
+
+
+def _early_doc(**over: Any) -> dict[str, Any]:
+    """A file cut three days before the fit end, every close inside its own cutoff day."""
+    close = "2026-09-28T19:59:00Z"
+    doc = _fit_end_doc(
+        prewall_cutoff_iso=EARLY_ISO,
+        fit_cutoff_iso=EARLY_ISO,
+        max_observed_bar_close_utc="2026-09-28T23:59:00Z",
+        per_symbol_profiles={
+            SYM: _profile(SYM, max_bar_close_utc=close),
+            "THIN": _profile("THIN", n_ignition_events=2, max_bar_close_utc=close),
+        },
+    )
+    return doc | over
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda d: d,
+        # Exactly the close of the cutoff day: its date prefix reads the day after.
+        lambda d: d | {"max_observed_bar_close_utc": EARLY_CLOSE_Z},
+        lambda d: d | {"max_observed_bar_close_utc": "2026-09-28T20:00:00-04:00"},
+        lambda d: d | {"last_included_close_utc": EARLY_CLOSE_Z},
+        lambda d: _with_profile(d, max_bar_close_utc=EARLY_CLOSE_Z),
+        # A profile's own stamp is later than the file's: its close is held to its own.
+        lambda d: _with_profile(
+            d,
+            prewall_cutoff_iso="2026-09-30",
+            prewall_cutoff_date="2026-09-30",
+            max_bar_close_utc="2026-10-01T00:00:00Z",
+        ),
+    ],
+    ids=[
+        "inside",
+        "max_at_the_close_of_the_cutoff_day",
+        "max_at_that_instant_in_new_york_time",
+        "second_close_at_the_close_of_the_cutoff_day",
+        "profile_close_at_the_close_of_the_cutoff_day",
+        "profile_with_a_later_stamp_of_its_own",
+    ],
+)
+def test_closes_no_later_than_the_close_of_the_files_own_cutoff_day_are_accepted(
+    tmp_path: Path, mutate: Any
+) -> None:
+    lookup, gate = _load(tmp_path, mutate(_early_doc()))
+    assert gate["status"] == scanner.PLAYBACK_GATE_ACCEPTED, gate["reason"]
+    assert lookup[SYM]["n_ignition_events"] == 145
+
+
+# Every case is inside the two fit-end bounds: only the file's own cutoff day refuses it.
+_OWN_CUTOFF_REFUSALS: dict[str, tuple[Any, str]] = {
+    "max_one_second_after_the_cutoff_day": (
+        lambda d: d | {"max_observed_bar_close_utc": "2026-09-29T00:00:01Z"},
+        f"{_OWN_LATE}max_observed_bar_close_utc=2026-09-29T00:00:01+00:00:cutoff={EARLY_ISO}",
+    ),
+    "max_finer_than_a_microsecond_after_the_cutoff_day": (
+        lambda d: d | {"max_observed_bar_close_utc": "2026-09-29T00:00:00.0000001Z"},
+        f"{_OWN_LATE}max_observed_bar_close_utc=2026-09-29T00:00:00+00:00:cutoff={EARLY_ISO}",
+    ),
+    "max_whose_local_date_reads_the_cutoff_day": (
+        lambda d: d | {"max_observed_bar_close_utc": "2026-09-28T21:00:00-04:00"},
+        f"{_OWN_LATE}max_observed_bar_close_utc=2026-09-29T01:00:00+00:00:cutoff={EARLY_ISO}",
+    ),
+    "max_at_the_fit_end": (
+        lambda d: d | {"max_observed_bar_close_utc": "2026-10-01T23:59:00Z"},
+        f"{_OWN_LATE}max_observed_bar_close_utc=2026-10-01T23:59:00+00:00:cutoff={EARLY_ISO}",
+    ),
+    "second_close_after_the_cutoff_day": (
+        lambda d: d | {"last_included_close_utc": "2026-09-29T00:00:01Z"},
+        f"{_OWN_LATE}last_included_close_utc=2026-09-29T00:00:01+00:00:cutoff={EARLY_ISO}",
+    ),
+    "profile_close_one_second_after_the_cutoff_day": (
+        lambda d: _with_profile(d, max_bar_close_utc="2026-09-29T00:00:01Z"),
+        f"{_OWN_LATE}profile:CBRS:max_bar_close_utc=2026-09-29T00:00:01+00:00:cutoff={EARLY_ISO}",
+    ),
+    "profile_close_after_its_own_earlier_stamp": (
+        lambda d: _with_profile(
+            d,
+            prewall_cutoff_iso="2026-09-25",
+            prewall_cutoff_date="2026-09-25",
+            max_bar_close_utc="2026-09-26T00:00:01Z",
+        ),
+        f"{_OWN_LATE}profile:CBRS:max_bar_close_utc=2026-09-26T00:00:01+00:00:cutoff=2026-09-25",
+    ),
+    # One stamp of its own, the other filled from the file: the earlier of the two it carries.
+    "profile_close_after_the_earlier_of_the_two_stamps_it_carries": (
+        lambda d: _with_profile(
+            d, prewall_cutoff_date="2026-09-25", max_bar_close_utc="2026-09-27T12:00:00Z"
+        ),
+        f"{_OWN_LATE}profile:CBRS:max_bar_close_utc=2026-09-27T12:00:00+00:00:cutoff=2026-09-25",
+    ),
+    "max_after_the_earlier_of_the_files_two_stamps": (
+        lambda d: d | {"prewall_cutoff_date": "2026-09-27"},
+        f"{_OWN_LATE}max_observed_bar_close_utc=2026-09-28T23:59:00+00:00:cutoff=2026-09-27",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_OWN_CUTOFF_REFUSALS))
+def test_a_close_later_than_the_close_of_the_files_own_cutoff_day_refuses_the_file(
+    tmp_path: Path, case: str
+) -> None:
+    mutate, expected_reason = _OWN_CUTOFF_REFUSALS[case]
+    doc = mutate(_early_doc())
+    doc["per_symbol_profiles"]["THIN"] |= {"negative_prewall_edge": True}
+    lookup, gate = _load(tmp_path, doc)
+    assert gate["reason"] == expected_reason
+    assert gate["status"] == scanner.PLAYBACK_GATE_REFUSED
+    # Refused like any file outside the gate: nothing of it is kept, a disarm included.
+    assert lookup == {}
+    assert gate["negative_disarms_in_file_count"] == 1
+    assert gate["history_symbols_count"] == gate["negative_disarms_kept_count"] == 0
+
+
+def test_the_own_cutoff_bound_follows_the_pre_wall_stamp_not_the_fit_cutoff(
     tmp_path: Path,
 ) -> None:
-    # Reported with the change: the gate does not compare a file's closes with its own stamp.
-    doc = _fit_end_doc(prewall_cutoff_iso="2026-09-30", fit_cutoff_iso="2026-09-30")
-    lookup, gate = _load(tmp_path, doc)
-    assert gate["status"] == scanner.PLAYBACK_GATE_ACCEPTED
-    assert lookup[SYM]["prewall_cutoff_date"] == "2026-09-30"
+    # The as-of of a reader follows the pre-wall stamp, so that is the day the closes are
+    # held to. A fit cutoff earlier than it does not refuse data up to the pre-wall stamp.
+    lookup, gate = _load(tmp_path, _fit_end_doc(fit_cutoff_iso="2026-09-15"))
+    assert gate["status"] == scanner.PLAYBACK_GATE_ACCEPTED, gate["reason"]
+    assert lookup[SYM]["prewall_cutoff_date"] == FIT_END_ISO
 
 
 @pytest.mark.parametrize(
@@ -860,6 +1036,40 @@ def test_validator_with_the_keyword_requires_every_listed_close_as_an_instant() 
     )
 
 
+def test_validator_holds_a_close_to_its_own_cutoff_only_when_told_which() -> None:
+    doc = _early_doc()
+    late = [("max", "2026-09-29T00:00:01Z")]
+    assert _validate(doc, observed_close_fields=late) == (True, EARLY_ISO, None)
+    assert _validate(doc, observed_close_fields=late, observed_close_own_cutoffs={}) == (
+        True,
+        EARLY_ISO,
+        None,
+    )
+    own = {"max": EARLY_ISO}
+    assert _validate(doc, observed_close_fields=late, observed_close_own_cutoffs=own) == (
+        False,
+        EARLY_ISO,
+        "observed_close_after_own_cutoff:max=2026-09-29T00:00:01+00:00:cutoff=2026-09-28",
+    )
+    at_bound = [("max", EARLY_CLOSE_Z)]
+    assert _validate(doc, observed_close_fields=at_bound, observed_close_own_cutoffs=own) == (
+        True,
+        EARLY_ISO,
+        None,
+    )
+    # A stamp that is not a date is no bound: the close is refused, the stamp named.
+    for not_a_date in ("2026/09/28", None, 20260928):
+        assert _validate(
+            doc, observed_close_fields=at_bound, observed_close_own_cutoffs={"max": not_a_date}
+        ) == (False, EARLY_ISO, f"invalid_or_missing_cutoff:max:own_cutoff={not_a_date!r}")
+    # The fit-end bound is checked first.
+    assert _validate(
+        doc,
+        observed_close_fields=[("max", "2026-10-02T00:00:01Z")],
+        observed_close_own_cutoffs=own,
+    ) == (False, EARLY_ISO, "observed_close_after_fit_end:max=2026-10-02T00:00:01+00:00")
+
+
 def test_observed_close_check_runs_after_the_cutoff_checks() -> None:
     doc = _fit_end_doc(prewall_cutoff_iso=WALL_ISO)
     ok, cutoff, reason = _validate(doc, observed_close_fields=[("max", "2026-10-15T23:59:00Z")])
@@ -878,6 +1088,13 @@ _FILE_STATES: dict[str, tuple[Any, str, str | None]] = {
     "refused_production_case": (_production_case_doc, scanner.PLAYBACK_GATE_REFUSED, _WALL_REASON),
     "refused_with_disarms": (_wall_doc_with_disarms, scanner.PLAYBACK_GATE_REFUSED, _WALL_REASON),
     "absent": (None, scanner.PLAYBACK_GATE_ABSENT, "playback_manifest_absent"),
+    # Inside both fit-end bounds, but its data run past the day it says it was cut at.
+    "refused_data_after_own_cutoff": (
+        lambda: _fit_end_doc(prewall_cutoff_iso=EARLY_ISO, fit_cutoff_iso=EARLY_ISO),
+        scanner.PLAYBACK_GATE_REFUSED,
+        "fit_gate:observed_close_after_own_cutoff:max_observed_bar_close_utc="
+        f"2026-10-01T23:59:00+00:00:cutoff={EARLY_ISO}",
+    ),
 }
 
 
@@ -1260,11 +1477,12 @@ def _ns(moment: datetime) -> int:
     return int(moment.timestamp()) * 1_000_000_000
 
 
-def _catalyst(known_at: datetime) -> dict[str, Any]:
+def _catalyst(known_at: datetime | int) -> dict[str, Any]:
+    known_at_ns = known_at if isinstance(known_at, int) else _ns(known_at)
     return {
         "symbol": SYM,
-        "as_of_ns": _ns(known_at),
-        "known_at_ns": _ns(known_at),
+        "as_of_ns": known_at_ns,
+        "known_at_ns": known_at_ns,
         "prewall_enforced": True,
         "long_incentive_score": "80",
         "short_incentive_score": "5",
@@ -1287,19 +1505,29 @@ def _catalyst(known_at: datetime) -> dict[str, Any]:
         # Known after the end of the fit-end day: not selected, and the row is still planned.
         (FIT_END_ISO, datetime(2026, 10, 2, 0, 0, tzinfo=UTC), False),
         (FIT_END_ISO, datetime(2026, 10, 8, 15, 0, tzinfo=UTC), False),
-        # A wall-stamped row selects it exactly as before.
-        (WALL_ISO, datetime(2026, 10, 8, 15, 0, tzinfo=UTC), True),
+        # A row judged at the wall (wall-stamped, or with no stamp at all, as every row is when
+        # the file is refused or absent) selects nothing known after the close of the last fit
+        # session, to the nanosecond; what was known by that close it selects as before.
+        (WALL_ISO, datetime(2026, 9, 30, 15, 0, tzinfo=UTC), True),
+        (WALL_ISO, disc.FIT_END_CLOSE_UTC_NS, True),
+        (WALL_ISO, disc.FIT_END_CLOSE_UTC_NS + 1, False),
+        (WALL_ISO, datetime(2026, 10, 8, 15, 0, tzinfo=UTC), False),
+        (None, disc.FIT_END_CLOSE_UTC_NS, True),
+        (None, disc.FIT_END_CLOSE_UTC_NS + 1, False),
+        (None, datetime(2026, 10, 8, 15, 0, tzinfo=UTC), False),
     ],
 )
 def test_row_catalyst_is_selected_by_the_instant_of_the_row_as_of(
-    tmp_path: Path, stamp: str, known_at: datetime, attached: bool
+    tmp_path: Path, stamp: str | None, known_at: datetime | int, attached: bool
 ) -> None:
     now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
     farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
-    item = _mover_row(
-        _profile(SYM, prewall_cutoff_date=stamp, prewall_cutoff_iso=stamp),
-        catalyst_factor=_catalyst(known_at),
+    history = (
+        _profile(SYM, prewall_cutoff_date=stamp, prewall_cutoff_iso=stamp)
+        if stamp is not None
+        else {}
     )
+    item = _mover_row(history, catalyst_factor=_catalyst(known_at))
     plan = farm.route_situations(
         item,
         {SYM: item},
@@ -1311,6 +1539,182 @@ def test_row_catalyst_is_selected_by_the_instant_of_the_row_as_of(
     assert isinstance(plan, pf.PaperLaneEntryPlan)
     assert (plan.catalyst_factor is not None) is attached
     assert plan.catalyst_factor_applied is attached
+
+
+def _wall_signal(**over: Any) -> conv.ConvictionSignalInput:
+    """A research signal judged one minute before the wall, as an unstamped row's is."""
+    fields: dict[str, Any] = {
+        "symbol": SYM,
+        "as_of_ns": conv.PREWALL_CUTOFF_UTC_NS - 60_000_000_000,
+        "side": "LONG",
+        "session": "RTH",
+        "entry_price": Decimal("117.00"),
+        "natr_pct": Decimal("0.015"),
+        "macro_regime": 1,
+        "etb_available": True,
+        "research_conviction_score": Decimal("90.0"),
+        "archetype": "EARLY_EP_MOMENTUM_BURST",
+    }
+    return conv.ConvictionSignalInput(**(fields | over))
+
+
+@pytest.mark.parametrize("offered", ["beside_the_signal", "inside_the_signal", "with_no_signal"])
+@pytest.mark.parametrize(
+    ("known_at_ns", "taken"),
+    [(disc.FIT_END_CLOSE_UTC_NS, True), (disc.FIT_END_CLOSE_UTC_NS + 1, False)],
+    ids=["known_at_the_fit_close", "known_one_nanosecond_later"],
+)
+def test_an_entry_plan_takes_no_catalyst_known_after_the_close_of_the_last_fit_session(
+    tmp_path: Path, offered: str, known_at_ns: int, taken: bool
+) -> None:
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
+    factor = PrePlannedCatalystFactorV1.model_validate(_catalyst(known_at_ns))
+    signal: conv.ConvictionSignalInput | None = None
+    beside: PrePlannedCatalystFactorV1 | None = factor
+    if offered == "inside_the_signal":
+        signal, beside = _wall_signal(catalyst_factor=factor), None
+    elif offered == "beside_the_signal":
+        signal = _wall_signal()
+
+    plan = pf.resolve_lane_entry_plan(
+        farm.lanes,
+        symbol=SYM,
+        side="LONG",
+        session="RTH",
+        market_rows={SYM: {"last_price": Decimal("117.00"), "natr_pct": Decimal("0.015")}},
+        signal=signal,
+        catalyst_factor=beside,
+        now_s=now_utc.timestamp(),
+    )
+
+    assert plan is not None
+    assert plan.catalyst_factor_applied is taken
+    assert (plan.catalyst_factor == factor) is taken
+    assert plan.catalyst_event_ids == (("evt-synthetic-1",) if taken else ())
+
+
+def test_a_catalyst_known_after_the_signals_as_of_is_still_refused_outright(
+    tmp_path: Path,
+) -> None:
+    # The older refusal comes first: the new bound does not turn a look-ahead into a silence.
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
+    signal = _wall_signal(as_of_ns=disc.FIT_END_CLOSE_UTC_NS - 60_000_000_000)
+    later = PrePlannedCatalystFactorV1.model_validate(_catalyst(disc.FIT_END_CLOSE_UTC_NS + 1))
+    with pytest.raises(ValueError, match="PIT lookahead violation"):
+        pf.resolve_lane_entry_plan(
+            farm.lanes,
+            symbol=SYM,
+            side="LONG",
+            session="RTH",
+            market_rows={SYM: {"last_price": Decimal("117.00"), "natr_pct": Decimal("0.015")}},
+            signal=signal,
+            catalyst_factor=later,
+            now_s=now_utc.timestamp(),
+        )
+
+
+@pytest.mark.parametrize("carried", ["inside_the_rows_signal", "on_the_row"])
+@pytest.mark.parametrize(
+    ("known_at_ns", "taken"),
+    [(disc.FIT_END_CLOSE_UTC_NS, True), (disc.FIT_END_CLOSE_UTC_NS + 1, False)],
+    ids=["known_at_the_fit_close", "known_one_nanosecond_later"],
+)
+def test_a_row_that_brings_its_own_signal_selects_no_catalyst_known_after_the_fit_end(
+    tmp_path: Path, carried: str, known_at_ns: int, taken: bool
+) -> None:
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
+    factor = PrePlannedCatalystFactorV1.model_validate(_catalyst(known_at_ns))
+    if carried == "inside_the_rows_signal":
+        item = _mover_row({}, conviction_signal=_wall_signal(catalyst_factor=factor))
+    else:
+        item = _mover_row({}, conviction_signal=_wall_signal(), catalyst_factor=factor)
+
+    plan = farm.route_situations(
+        item,
+        {SYM: item},
+        macro_regime=1,
+        session="RTH",
+        market_indicator_mtf_sync={"mtf_sync_state": "SYNCHRONIZED_BULL", "macro_regime": 1},
+        now_s=now_utc.timestamp(),
+    )
+
+    assert isinstance(plan, pf.PaperLaneEntryPlan)
+    assert plan.catalyst_factor_applied is taken
+    assert (plan.catalyst_factor == factor) is taken
+
+
+@pytest.mark.parametrize(
+    ("known_at_ns", "taken"),
+    [(disc.FIT_END_CLOSE_UTC_NS, True), (disc.FIT_END_CLOSE_UTC_NS + 1, False)],
+    ids=["known_at_the_fit_close", "known_one_nanosecond_later"],
+)
+def test_a_ranked_signal_judged_at_the_wall_selects_no_row_catalyst_known_after_the_fit_end(
+    known_at_ns: int, taken: bool
+) -> None:
+    signal = _wall_signal()
+    factor = PrePlannedCatalystFactorV1.model_validate(_catalyst(known_at_ns))
+    scan_doc = {
+        "generated_at_utc": datetime.fromtimestamp(signal.as_of_ns / 1e9, tz=UTC).isoformat(),
+        "macro_regime": {"regime": 1, "vix_available": True, "stress_vix_level": "16.0"},
+        "entries": [_mover_row({}, catalyst_factor=factor.model_dump(mode="json"))],
+        "conviction_universe_rank": conv.rank_conviction_universe(
+            [signal],
+            scanner_entries=[{"symbol": SYM, "score": 80.0}],
+            generated_at_ns=signal.as_of_ns,
+        ).model_dump(mode="json"),
+    }
+
+    rows = pf._paper_scanner_rows(scan_doc, {})
+
+    assert (rows[SYM]["conviction_signal"].catalyst_factor == factor) is taken
+
+
+@pytest.mark.parametrize(
+    ("known_at_ns", "read"),
+    [(disc.FIT_END_CLOSE_UTC_NS, True), (disc.FIT_END_CLOSE_UTC_NS + 1, False)],
+    ids=["known_at_the_fit_close", "known_one_nanosecond_later"],
+)
+@pytest.mark.parametrize("carried", ["on_the_row", "inside_the_rows_signal"])
+def test_nothing_of_a_row_catalyst_known_after_the_fit_end_is_read_when_the_row_is_routed(
+    tmp_path: Path, known_at_ns: int, read: bool, carried: str
+) -> None:
+    """Its archetype hint included, which the routing reads without an as-of comparison."""
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+
+    def _route(root: Path, item: dict[str, Any]) -> Any:
+        farm, _sims = _paper_farm(root, now_utc, "117.00")
+        return farm.route_situations(
+            item,
+            {SYM: item},
+            macro_regime=1,
+            session="RTH",
+            market_indicator_mtf_sync={"mtf_sync_state": "SYNCHRONIZED_BULL", "macro_regime": 1},
+            now_s=now_utc.timestamp(),
+        )
+
+    hinted = _catalyst(known_at_ns) | {"archetype_hint": "POST_EARNINGS_DRIFT"}
+    if carried == "on_the_row":
+        without = _route(tmp_path / "without", _mover_row({}))
+        with_catalyst = _route(tmp_path / "with", _mover_row({}, catalyst_factor=hinted))
+    else:
+        factor = PrePlannedCatalystFactorV1.model_validate(hinted)
+        without = _route(tmp_path / "without", _mover_row({}, conviction_signal=_wall_signal()))
+        with_catalyst = _route(
+            tmp_path / "with",
+            _mover_row({}, conviction_signal=_wall_signal(catalyst_factor=factor)),
+        )
+
+    assert isinstance(without, pf.PaperLaneEntryPlan)
+    assert isinstance(with_catalyst, pf.PaperLaneEntryPlan)
+    assert without.archetype != "POST_EARNINGS_DRIFT"
+    assert (with_catalyst.archetype == "POST_EARNINGS_DRIFT") is read
+    assert with_catalyst.catalyst_factor_applied is read
+    if not read:
+        assert with_catalyst.archetype == without.archetype
+        assert with_catalyst.min_trailing_pct == without.min_trailing_pct
 
 
 def _open_guard(tmp_path: Path, now_utc: datetime) -> tuple[Any, Any, Any]:
@@ -1437,6 +1841,49 @@ def test_open_position_reconcile_reverse_reads_a_fit_end_row_without_raising(
     assert seen[0]["n_reconcile_events"] == expected_events
     assert candidate is not None  # the climax is strong enough on the code prior alone
     assert guard.stop == stop_before
+
+
+@pytest.mark.parametrize(
+    "climax_over",
+    [{}, {"climax_bar_vol_ratio": 4.0}],
+    ids=["high_conviction_climax", "climax_at_the_plain_threshold"],
+)
+def test_on_the_prior_alone_no_reconcile_reverse_is_lost_or_delayed_and_one_is_added(
+    tmp_path: Path, climax_over: dict[str, Any]
+) -> None:
+    """What the open-position reverse does with the file refused, for the lead's record.
+
+    Past the four structural conditions the prior alone gives 0.50 + 0.06, at or above the
+    0.55 threshold. So a reverse the history arms is armed on the prior alone, at the same
+    evaluation. The change is the other way: a position the history would have held, because
+    its reversal hit rate pulls the confidence under the threshold, is reversed without it.
+    """
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    histories = {
+        "history_arms": _profile(SYM, prewall_cutoff_date=FIT_END_ISO),
+        "history_holds": _profile(
+            SYM, prewall_cutoff_date=FIT_END_ISO, reconcile_reversal_hit_rate=0.30
+        ),
+        "no_history": {},
+    }
+    armed: dict[str, bool] = {}
+    confidence: dict[str, Any] = {}
+    for name, history in histories.items():
+        _farm, _lane, guard = _open_guard(tmp_path / name, now_utc)
+        stop_before = guard.stop
+        candidate = guard.evaluate_live_climax_reconcile_from_row(
+            _climax_row(history) | climax_over,
+            current_price=Decimal("123.00"),
+            session="RTH",
+            now_utc=now_utc,
+        )
+        armed[name] = candidate is not None
+        confidence[name] = (guard.reconcile_reverse_decision or {}).get("reconcile_confidence")
+        assert guard.stop == stop_before, name
+
+    assert armed == {"history_arms": True, "history_holds": False, "no_history": True}
+    assert Decimal(str(confidence["no_history"])) >= conv.DEFAULT_RECONCILE_CONFIDENCE_MIN
+    assert conv.PLAYBACK_PRIOR_RECONCILE + Decimal("0.06") >= conv.DEFAULT_RECONCILE_CONFIDENCE_MIN
 
 
 def test_supervisor_readers_do_not_raise_on_the_no_history_row(

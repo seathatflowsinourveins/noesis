@@ -51,7 +51,7 @@ from alpaca.trading.requests import (
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from tier0_sota import conviction
+from tier0_sota import conviction, discovery
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
 from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit_safe
@@ -4490,6 +4490,7 @@ def _paper_scanner_rows(
                                 {"catalyst_factor": row_cf}
                                 if isinstance(row_cf, PrePlannedCatalystFactorV1)
                                 and row_cf.known_at_ns <= entry.as_of_ns
+                                and _catalyst_known_by_fit_end(row_cf)
                                 else {}
                             ),
                             **(
@@ -4665,6 +4666,16 @@ def build_grand_ranking_auto_leverage_fields(
         "unprotected_shares_count": 0,
     }
     return auto_plan, lossless_prot
+
+
+def _catalyst_known_by_fit_end(cf: PrePlannedCatalystFactorV1) -> bool:
+    """Whether a catalyst was known by the close of the last fit session (Item 834).
+
+    2026-10-02T00:00:00Z, compared as an instant. No entry takes a catalyst known later than
+    that, whatever as-of it is judged at: a row that carries no playback stamp is judged at the
+    wall, and the wall must not select what became known after the fit end.
+    """
+    return cf.known_at_ns <= discovery.FIT_END_CLOSE_UTC_NS
 
 
 def _extract_opportunity_confidence_from_row(
@@ -5372,14 +5383,31 @@ def resolve_lane_entry_plan(
             if isinstance(catalyst_factor, PrePlannedCatalystFactorV1)
             else PrePlannedCatalystFactorV1.model_validate(catalyst_factor)
         )
+    if signal is not None and eff_cf is not None:
+        # A catalyst known later than the signal's as-of is refused, as before.
+        assert_catalyst_pit_safe(
+            known_at_ns=eff_cf.known_at_ns,
+            as_of_ns=signal.as_of_ns,
+            prewall_enforced=signal.enforce_prewall,
+            context=f"resolve_lane_entry_plan:{source}",
+        )
+    # Item 834: no entry plan takes a catalyst that became known after the close of the last
+    # fit session, whether it is offered beside the signal or inside it, at any as-of.
+    if eff_cf is not None and not _catalyst_known_by_fit_end(eff_cf):
+        logging.getLogger(__name__).info(
+            "catalyst factor for %s not taken: known after the fit end", source
+        )
+        eff_cf = None
+    if (
+        signal is not None
+        and signal.catalyst_factor is not None
+        and not _catalyst_known_by_fit_end(signal.catalyst_factor)
+    ):
+        logging.getLogger(__name__).info(
+            "catalyst factor inside the signal for %s not taken: known after the fit end", source
+        )
+        signal = signal.model_copy(update={"catalyst_factor": None})
     if signal is not None:
-        if eff_cf is not None:
-            assert_catalyst_pit_safe(
-                known_at_ns=eff_cf.known_at_ns,
-                as_of_ns=signal.as_of_ns,
-                prewall_enforced=signal.enforce_prewall,
-                context=f"resolve_lane_entry_plan:{source}",
-            )
         if signal.catalyst_factor is None and eff_cf is not None:
             signal = conviction.ConvictionSignalInput.model_validate(
                 signal.model_dump() | {"catalyst_factor": eff_cf}
@@ -9812,6 +9840,9 @@ class PaperFarmCoordinator:
                 if isinstance(item_cf_raw, PrePlannedCatalystFactorV1)
                 else PrePlannedCatalystFactorV1.model_validate(item_cf_raw)
             )
+            if not _catalyst_known_by_fit_end(item_cf):
+                # Item 834: known after the fit end, so nothing below reads it.
+                item_cf = None
         signal = None
         raw: conviction.ConvictionSignalInput | None = None
         if item.get("conviction_signal") is not None:
@@ -9832,6 +9863,11 @@ class PaperFarmCoordinator:
                 "stress_vix_level": item.get("stress_vix_level", raw.stress_vix_level),
                 "crash_detected": raw.crash_detected or item.get("crash_detected") is True,
             }
+            if raw.catalyst_factor is not None and not _catalyst_known_by_fit_end(
+                raw.catalyst_factor
+            ):
+                # Item 834: the signal's own catalyst became known after the fit end.
+                sig_payload["catalyst_factor"] = None
             if (
                 sig_payload.get("catalyst_factor") is None
                 and item_cf is not None
