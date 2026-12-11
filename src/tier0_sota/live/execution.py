@@ -776,6 +776,10 @@ REBUILD_SETTLING_RETRY_HOLD_SECS = _FRESH_FILL_SETTLE_SECS + STOP_COVERAGE_RECON
 # exit ladder leave.
 REBUILD_READS_ACCOUNT_REFRESH = 3
 REBUILD_READS_SECOND_POSITION_LIST = 1
+# The stop check that ends a rebuild acts on a pair (positions, open orders) read after the
+# rebuild has adopted, never on a list read before it: a position sold while the rebuild ran
+# gets no stop. Two reads a lane; a rebuild of the last class runs only with room for them too.
+REBUILD_READS_STOP_CHECK_PAIR = 2
 # A rebuild after a ledger change is of the last class, like the rebuild for a new scan: above
 # the floor, every lane or none, never on the exit reserve. It runs no more often than this; a
 # change seen inside the interval is served at its end. (The ledgers change several times a
@@ -11222,6 +11226,8 @@ def _take_last_class_rebuild_slots(
     per_lane: int,
     what: str,
     note_deferral: Callable[[AlpacaPaperLane, str, str], None],
+    *,
+    room_for: int = 0,
 ) -> bool:
     """The read slots of a rebuild of the last class: every lane or none (Item 835).
 
@@ -11229,20 +11235,21 @@ def _take_last_class_rebuild_slots(
     coverage pass and the exit ladder: they run only while every lane keeps the re-peg's
     headroom floor after their reads, and never read on the exit reserve. One lane short
     defers the whole rebuild, which then reads nothing and applies nothing; the caller tries
-    again later. (The rebuild the coverage pass asks for has its own rule:
-    ``_take_rebuild_reads``.)
+    again later. ``room_for`` further reads (the pair of the stop check that ends the rebuild)
+    must fit above the floor as well; they are taken when they are made. (The rebuild the
+    coverage pass asks for has its own rule: ``_take_rebuild_reads``.)
     """
     now_s = time.time()
     lanes = list(farm.lanes.values())
     for lane in lanes:
         left = unused_entry_modify_rpm_headroom(lane, now_s=now_s)
         floor = effective_passive_entry_repeg_min_headroom_rpm(lane)
-        if left - per_lane < floor:
+        if left - per_lane - room_for < floor:
             note_deferral(
                 lane,
                 "rebuild_deferred_total",
                 f"guard rebuild ({what}) deferred, nothing applied: {left} read slots left, "
-                f"needs {per_lane} above a floor of {floor}",
+                f"needs {per_lane + room_for} above a floor of {floor}",
             )
             return False
     for lane in lanes:
@@ -18957,7 +18964,9 @@ def run_execution(
 
     def take_rebuild_read_slots(per_lane: int, what: str) -> bool:
         """Take the read slots of a rebuild for a new scan generation: every lane or none."""
-        return _take_last_class_rebuild_slots(farm, per_lane, what, note_read_deferral)
+        return _take_last_class_rebuild_slots(
+            farm, per_lane, what, note_read_deferral, room_for=REBUILD_READS_STOP_CHECK_PAIR
+        )
 
     def _reconcile_live_guards(
         now_dt: datetime,
@@ -18966,9 +18975,10 @@ def run_execution(
     ) -> None:
         """Rebuild the guards from an account refresh of every lane.
 
-        The caller has taken the refresh's read slots (``take_rebuild_read_slots``). The
-        positions and open orders it reads also serve the stop check that ends it and, when
-        nothing was sent to the broker since, the coverage pass of the same tick (Item 835).
+        The caller has taken the refresh's read slots (``take_rebuild_read_slots``). The stop
+        check that ends it acts on a pair read after the adoption, and that pair also serves
+        the coverage pass of the same tick when nothing was sent to the broker since
+        (Item 835).
         """
         nonlocal cached_ledger_sig, guards, stop_coverage_actions
         prev_guards = dict(guards)
@@ -18981,12 +18991,7 @@ def run_execution(
             lock_attempts=30,
             lock_retry_base_sec=0.1,
         ):
-            raw_snapshots: _BrokerPairs = {}
-            mutation_attempts = _broker_mutation_attempts(farm)
-            positions = (
-                refresh_accounts(farm, now_dt, sess, publish=False, raw_snapshots=raw_snapshots)
-                or {}
-            )
+            positions = refresh_accounts(farm, now_dt, sess, publish=False) or {}
             guards = restore_guards(farm, positions, existing_guards=guards)
             adoption_skips.clear()
             adopt_unmanaged_broker_positions(
@@ -18999,32 +19004,24 @@ def run_execution(
                 now_utc=now_dt,
                 skipped=adoption_skips,
             )
-            # Every reconcile ends with the stop-coverage invariant (R1). Item 835: on the
-            # lists this refresh read, when it read every lane and nothing was sent to the
-            # broker since. Otherwise those lists are stale or missing, and the check runs on a
-            # counted pair of reads per lane; a lane with no read slot is left to the coverage
-            # pass.
-            if (
-                raw_snapshots.keys() == farm.lanes.keys()
-                and mutation_attempts == _broker_mutation_attempts(farm)
+            # Every reconcile ends with the stop-coverage invariant (R1). Item 835: the stop
+            # check acts on a pair read now, after the adoption, and never on the lists the
+            # refresh read before it: a position sold while the guards were rebuilt gets no
+            # stop. The pair takes two counted reads a lane, of the last class like the rebuild
+            # (the caller checked room for them above the floor) and never on the exit
+            # reserve. A lane that cannot be read is not checked on the earlier lists: it is
+            # counted and left to the next coverage pass. Where every lane was read and the
+            # check sent nothing, the coverage pass of this tick acts on the same pair.
+            fresh_pairs, fresh_tags = _read_broker_snapshots(farm, now_dt.timestamp())
+            note_unread_lanes(fresh_tags, "stop check after a rebuild")
+            attempts_at_read = _broker_mutation_attempts(farm)
+            stop_coverage_actions = fresh_tags + ensure_native_protective_stops(
+                farm, guards, session=sess, now_utc=now_dt, snapshots=fresh_pairs
+            )
+            if fresh_pairs.keys() == farm.lanes.keys() and attempts_at_read == (
+                _broker_mutation_attempts(farm)
             ):
-                snapshots = {
-                    acct: (pos, _flatten_open_orders(orders))
-                    for acct, (pos, orders) in raw_snapshots.items()
-                }
-                stop_coverage_actions = ensure_native_protective_stops(
-                    farm, guards, session=sess, now_utc=now_dt, snapshots=snapshots
-                )
-                if mutation_attempts == _broker_mutation_attempts(farm):
-                    rebuild_share.update(pairs=snapshots, attempts=mutation_attempts)
-            else:
-                fresh_pairs, fresh_tags = _read_broker_snapshots(
-                    farm, now_dt.timestamp(), reserve_when_short=True
-                )
-                note_unread_lanes(fresh_tags, "stop check after a rebuild")
-                stop_coverage_actions = fresh_tags + ensure_native_protective_stops(
-                    farm, guards, session=sess, now_utc=now_dt, snapshots=fresh_pairs
-                )
+                rebuild_share.update(pairs=fresh_pairs, attempts=attempts_at_read)
             reconcile_closed_guards_for_reverse_and_reentry(
                 farm,
                 prev_guards=prev_guards,
@@ -19183,7 +19180,6 @@ def run_execution(
         """
         nonlocal cached_ledger_sig, guards, stop_coverage_actions
         snapshots, read_tags = _read_broker_snapshots(farm, now_dt.timestamp(), same_tick)
-        attempts_at_read = _broker_mutation_attempts(farm)
         note_unread_lanes(read_tags, "coverage pass")
         audit_coverage(snapshots, now_dt, sess)
         actions = read_tags + ensure_native_protective_stops(
@@ -19352,33 +19348,19 @@ def run_execution(
                     now_utc=now_dt,
                     skipped=adoption_skips,
                 )
-                if set(snapshots) == set(
-                    farm.lanes
-                ) and attempts_at_read == _broker_mutation_attempts(farm):
-                    # Nothing was sent to the broker since this pass read: the stop check after
-                    # the rebuild runs on the positions just read and this pass's open orders,
-                    # and no third list is read.
-                    actions = ensure_native_protective_stops(
-                        farm,
-                        guards,
-                        session=sess,
-                        now_utc=now_dt,
-                        snapshots={
-                            acct: (list(positions[acct].values()), snapshots[acct][1])
-                            for acct in farm.lanes
-                        },
-                    )
-                else:
-                    # Something was sent, or a lane was not read: the check runs on a counted
-                    # pair of reads per lane, and a lane with no read slot waits for the next
-                    # pass.
-                    fresh_pairs, fresh_tags = _read_broker_snapshots(
-                        farm, now_dt.timestamp(), reserve_when_short=True
-                    )
-                    note_unread_lanes(fresh_tags, "stop check after a rebuild")
-                    actions = fresh_tags + ensure_native_protective_stops(
-                        farm, guards, session=sess, now_utc=now_dt, snapshots=fresh_pairs
-                    )
+                # Item 835: the stop check after the rebuild acts on a pair read now, after
+                # the adoption (the second position list above was read before it, and this
+                # pass's orders before that). A position sold while the guards were rebuilt
+                # gets no stop. Two counted reads a lane, on the exit reserve where a lane has
+                # no read slot: a position this rebuild adopted does not wait for read room to
+                # get its stop. A lane that cannot be read waits for the next pass.
+                fresh_pairs, fresh_tags = _read_broker_snapshots(
+                    farm, now_dt.timestamp(), reserve_when_short=True
+                )
+                note_unread_lanes(fresh_tags, "stop check after a rebuild")
+                actions = fresh_tags + ensure_native_protective_stops(
+                    farm, guards, session=sess, now_utc=now_dt, snapshots=fresh_pairs
+                )
                 # Item 835: a close this pass saw first is handed off here, once, in the order
                 # of the rebuild from an account refresh: after the stop check and before the
                 # reverse queue is restored. It records the re-entry cooldown and the fast-sell
@@ -22850,9 +22832,10 @@ def run_execution(
                                     and rebuild_share["pairs"]
                                     and rebuild_share["attempts"] == _broker_mutation_attempts(farm)
                                 ):
-                                    # Item 835: this tick's account refresh read every lane
-                                    # and nothing was sent since: the pass reads no lane
-                                    # again. A pass a fill event asked for reads for itself.
+                                    # Item 835: this tick's rebuild read every lane after
+                                    # its adoption and nothing was sent since: the pass acts
+                                    # on that pair and reads no lane again. A pass a fill
+                                    # event asked for reads for itself.
                                     tick_pairs.update(rebuild_share["pairs"])
                                 tick_pairs.update(regt_pairs)
                                 _reconcile_stop_coverage(
