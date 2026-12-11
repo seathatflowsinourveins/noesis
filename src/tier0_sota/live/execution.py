@@ -3602,7 +3602,6 @@ class Guard:
         that was not read.
         """
         if self._ladder_read_failed:
-            self._note_exit_act()
             raise _ExitLadderDeferred(f"{what} (READ_FAILED: a read of this run failed)")
         if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
             # The run had an order call to make and no slot for it: the act is owed, and the

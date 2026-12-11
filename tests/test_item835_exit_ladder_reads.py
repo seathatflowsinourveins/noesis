@@ -6799,3 +6799,100 @@ def test_a_run_that_found_no_slot_for_its_order_call_owes_the_act(
     _residual_run(monkeypatch, sim, guard, breach)
     assert guard.exit_skips == skips and len(_exit_orders(sim)) == 2
     assert _reducing_orders_qty(sim) == tiers._position_qty(sim, "NVDA") == 13
+
+
+# ============================================================================================
+# Part 16: after a release the orders are read first and the position last
+# ============================================================================================
+
+
+@pytest.mark.parametrize("sold", [1, 2])
+def test_a_sale_of_free_shares_after_a_release_is_in_the_position_the_run_sends_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sold: int
+) -> None:
+    """The owner sells freed shares at market between the two reads after a release.
+
+    Ten shares in the mode that keeps working stops: five under the owner's stop, three under
+    the ladder's first exit order, two held by a limit sell of the owner's. The next run finds
+    two uncovered and none free, cancels the limit sell, reads the open orders again and the
+    position after them, and sends its exit order. Between those two reads the owner sells
+    ``sold`` of the two freed shares at market. The position, read last, shows the sale: the
+    run sends an order for what is still uncovered and free (one share, or none), no order
+    the broker refuses for quantity, and the working orders that reduce the position total
+    the shares the broker shows.
+
+    (With the position read before the orders after the release, the sale is in neither
+    read: the run sends two against the shares left free, and the broker refuses the order.)
+    """
+    sim, guard, _owner_stop, breach = _residual(tmp_path)
+    limit_sell = sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=2,
+            side=OrderSide.SELL,
+            limit_price=150.0,
+            time_in_force=TimeInForce.DAY,
+        )
+    )
+    _residual_run(monkeypatch, sim, guard, breach)  # the exit order for the three free shares
+    assert _working_exit_qty(sim) == 3 and _reducing_orders_qty(sim) == 10
+    guard.deferred_residual_allow_nonstop_release = True  # the guard's own state; set here
+    since = len(sim.call_log)
+    landed: dict[str, Any] = {}
+
+    def lands() -> None:
+        # Right after the open orders were read again, the limit sell already cancelled.
+        landed["released"] = sim.inspect_order(limit_sell.id).status is OrderStatus.CANCELED
+        landed["last_read"] = sim.call_log[-1].name
+        sim.open_position("NVDA", -sold, str(breach))
+
+    reads = _residual_run(monkeypatch, sim, guard, breach, after_read=7, event=lands)
+    assert _refused_for_quantity(sim, since) == []
+    assert reads == 8 and landed == {"released": True, "last_read": "get_orders"}
+    assert _reads(sim, since)[-2:] == ["get_orders", "get_open_position"]
+    held = tiers._position_qty(sim, "NVDA")
+    assert held == 10 - sold and _reducing_orders_qty(sim) == held
+    assert _working_exit_qty(sim) == 3 + (2 - sold)
+    for _ in range(2):
+        _residual_run(monkeypatch, sim, guard, breach)
+        assert _reducing_orders_qty(sim) == tiers._position_qty(sim, "NVDA") == held
+    assert _refused_for_quantity(sim, since) == []
+
+
+def test_a_run_whose_class_cannot_be_worked_out_leaves_no_run_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The class of a run is worked out inside the run: an error there ends it like any other.
+
+    The re-peg rule asked on what the guard holds raises before the run's first read. The
+    error reaches the tick drive, and the run's own state is cleared as at the end of every run:
+    no reader of the run is left on the guard, so a fetch outside a run is not served by the
+    ladder's slot rules, and the next run is classed afresh and completes.
+    """
+    sim, guard, rung = _working(tmp_path)
+    assert guard._ladder_read_class(_SESSION) == (3, False)
+
+    def fails(*_args: Any, **_kwargs: Any) -> bool:
+        raise RuntimeError("scripted: the re-peg rule fails")
+
+    before = len(sim.call_log)
+    with monkeypatch.context() as patched:
+        patched.setattr(guard, "_exit_repeg_due_locally", fails)
+        guard.last_exit_check = 0.0
+        # The tick drive holds the error on the guard as a supervision fault and goes on.
+        assert execution.advance_guard_exit(guard, _SESSION) is False
+    assert (guard.protection_fault_code or "").startswith(execution._SUPERVISION_FAULT_PREFIX)
+    assert len(sim.call_log) == before  # it failed before any read
+    assert guard._ladder_reads is None and guard._in_ladder_fetch is False
+    assert (guard._ladder_run_rank, guard._ladder_run_acting) == (0, False)
+    assert guard._ladder_timer_run is False and guard._ladder_repeg_granted is False
+    # Outside a run again: a fetch reads without the ladder's slot rules, on a full lane too.
+    _spend_to(guard.lane, 0)
+    skips = guard.exit_skips
+    guard.fetch()
+    assert guard.exit_skips == skips and len(sim.call_log) > before
+    guard.lane.rate_budget._timestamps.clear()
+    before = len(sim.call_log)
+    _run(guard)
+    assert _client_id_reads(sim, before) == [rung.client_order_id]
+    assert guard.protection_fault_code is None
