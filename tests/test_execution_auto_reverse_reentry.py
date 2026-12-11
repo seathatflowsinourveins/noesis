@@ -1053,12 +1053,24 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     soxs_subscribed = threading.Event()
     amd_subscribed = threading.Event()
 
-    def settle_armed_reverse(snapshot: dict[str, Any]) -> None:
-        if any(p["symbol"] == "AMD" and p["reverse_flatten"] for p in snapshot["active_positions"]):
-            pa1.positions.clear()  # Broker settles only after the supervisor actually arms AMD.
+    # Item 835: a reverse is queued only where the regime flip's own flatten order was sent
+    # (a position that closes before that order goes out queues none). The broker therefore
+    # settles AMD when the supervisor's flatten order arrives, not when the guard is armed:
+    # this fake fills every order at once and sets the position to the order's own quantity,
+    # so the flatten's fill is made to leave the lane flat.
+    submit_to_broker = pa1.submit_order
+
+    def submit_and_settle_the_flatten(req: Any) -> SimpleNamespace:
+        order = submit_to_broker(req)
+        if str(getattr(req, "client_order_id", "") or "").startswith(
+            execution._HARNESS_EXIT_PREFIX
+        ):
+            pa1.positions.clear()
+        return order
+
+    pa1.submit_order = submit_and_settle_the_flatten  # type: ignore[method-assign]
 
     publisher = Mock(spec_set=execution.ValkeyExecutionPublisher)
-    publisher.publish.side_effect = settle_armed_reverse
 
     # Bearish macro regime (-1) flips AMD LONG guard into reverse_flatten=True on first refresh.
     fixed_now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
