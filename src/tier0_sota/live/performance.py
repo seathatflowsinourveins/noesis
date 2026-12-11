@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -13,11 +14,12 @@ import subprocess
 import tempfile
 import threading
 from collections import OrderedDict, deque
-from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime
-from decimal import Decimal
+from collections.abc import Collection, Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Any, Literal, NamedTuple
 from weakref import WeakKeyDictionary
 
 import duckdb
@@ -50,6 +52,10 @@ from tier0_sota.live.paper_farm import (
     _NY_TZ,
     ALPACA_LANE_PROFILES,
     IBKR_PAPER_ACCOUNT,
+    INTEGRITY_ERROR_PARK_REASON,
+    NON_TCA_PARKED_RESOLUTION_REASONS,
+    TEST_ORDER_FILL_RESOLUTION_REASONS,
+    UNATTRIBUTABLE_FILL_RESOLUTION_REASONS,
     _duckdb_filename,
     count_non_tca_resolved_parked_fills,
     daily_fuse_tripped,
@@ -57,6 +63,10 @@ from tier0_sota.live.paper_farm import (
     open_bounded_duckdb,
 )
 
+LOG = logging.getLogger(__name__)
+# The real class for ``isinstance``: tests freeze this module's clock by replacing ``datetime``
+# with a wrapping mock, which is no type.
+_DATETIME_TYPE: type[datetime] = datetime
 ALL_FARM_ACCOUNTS: tuple[str, ...] = (*ALPACA_LANE_PROFILES.keys(), IBKR_PAPER_ACCOUNT)
 PAPER_FARM_PERFORMANCE_SCHEMA_VERSION = "tier0.paper-farm-live-performance.v1"
 PAPER_FARM_PERFORMANCE_DIGEST_FIELD = "payload_sha256"
@@ -169,7 +179,12 @@ def _to_dec(val: Any) -> Decimal:
 
 
 def _summarize_tca_fill_details(details: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute Perold order-level, notional-weighted, and liquid >=$10 TCA metrics in Decimal."""
+    """Compute Perold order-level, notional-weighted, and liquid >=$10 TCA metrics in Decimal.
+
+    A fill recorded without an arrival quote has no implementation shortfall (``is_bps`` is
+    ``None``): it is no sample of these statistics and is never read as zero.
+    """
+    details = [row for row in details if row.get("is_bps") is not None]
     if not details:
         return {
             "unique_orders_count": 0,
@@ -379,6 +394,446 @@ def compute_fifo_roundtrip_attribution(
     }
 
 
+# ---------------------------------------------------------------------------
+# Audit 799: per-lane flat accounting anchor and broker-vs-ledger inventory parity
+# ---------------------------------------------------------------------------
+PAPER_FLAT_ANCHOR_AUDIT_REF = "AUDIT-799"
+# Independent Audit 799 proved every Alpaca PAPER lane held 0 broker shares in every symbol at
+# this instant, with 0 missing strategy fills and 0 phantom ledger fills from it forward. Realized
+# P&L and profit factor are provable from the anchor on; rows before it stay in the ledger
+# untouched and are reported as incomplete, never deleted and never backfilled.
+PAPER_LANE_FLAT_ANCHORS_UTC: Mapping[str, str] = MappingProxyType(
+    {
+        "ALPACA_PA1": "2026-12-08T17:38:02+00:00",
+        "ALPACA_PA2": "2026-12-08T17:38:02+00:00",
+        "ALPACA_PA3": "2026-12-08T17:38:02+00:00",
+    }
+)
+PRE_ANCHOR_INCOMPLETE = "INCOMPLETE_PRE_ANCHOR"
+PRE_ANCHOR_NO_FILLS = "NO_PRE_ANCHOR_FILLS"
+PRE_ANCHOR_NO_FLAT_ANCHOR = "NO_FLAT_ANCHOR"
+ANCHORED_CLASSIFIED_TEST_FILL = "classified_test_fill"
+ANCHORED_ADOPTED_TEST_EXIT_RESIDUAL = "adopted_test_exit_residual"
+# Share deltas at or below this are floating-point dust, not a divergence.
+INVENTORY_PARITY_DUST_SHARES = Decimal("0.000001")
+# A naive ledger timestamp carries no offset; it is placed before the anchor only when it is
+# before it in every time zone, and counts as unusable otherwise.
+_NAIVE_TS_ANCHOR_MARGIN = timedelta(days=1)
+
+
+class AnchoredFillExclusion(NamedTuple):
+    """One ledger fill kept out of anchored accounting, by explicit identity and for a reason.
+
+    A row is excluded only when its account, order id, execution id, symbol and signed share
+    quantity (buy ``+``, sell ``-``) all equal the entry. Nothing is matched by pattern.
+    """
+
+    account: str
+    order_id: str
+    execution_id: str
+    symbol: str
+    signed_qty: Decimal
+    classification: str
+    reason: str
+    audit_ref: str
+
+
+# The one documented residual: the daemon adopted a position a ``noesis-e2e-ctick-`` test order
+# had opened on ALPACA_PA2 and closed it with its own exit, so the exit is a ledger fill while the
+# opening test fill is not a strategy fill. Left in, it would read as 18 CSCO shares sold short.
+PAPER_ANCHORED_FILL_EXCLUSIONS: tuple[AnchoredFillExclusion, ...] = (
+    AnchoredFillExclusion(
+        account="ALPACA_PA2",
+        order_id="6255b679-c56c-412b-942c-c234e32b8870",
+        execution_id="20261209120255408::f22eeec5-fc83-4c56-b6e8-c2e546f0b2d9",
+        symbol="CSCO",
+        signed_qty=Decimal("-18"),
+        classification=ANCHORED_ADOPTED_TEST_EXIT_RESIDUAL,
+        reason=(
+            "daemon-adopted exit of a noesis-e2e-ctick- test position; its opening test fill "
+            "is not a strategy fill"
+        ),
+        audit_ref=PAPER_FLAT_ANCHOR_AUDIT_REF,
+    ),
+)
+
+
+def _exclusion_ids(entry: AnchoredFillExclusion) -> tuple[str, str] | None:
+    """An exclusion entry's ``(execution_id, order_id)`` stripped; ``None`` when either is blank.
+
+    An entry without both ids can never match a fill: a blank id would match every row that
+    lacks one.
+    """
+    execution_id = str(entry.execution_id or "").strip()
+    order_id = str(entry.order_id or "").strip()
+    if not execution_id or not order_id:
+        return None
+    return execution_id, order_id
+
+
+def _parse_flat_anchor(raw: datetime | str | None, *, account: str) -> datetime | None:
+    """An anchor as aware UTC; a naive or malformed anchor is a configuration error and raises."""
+    if raw is None:
+        return None
+    if isinstance(raw, _DATETIME_TYPE):
+        parsed = raw
+    else:
+        text = str(raw).strip()
+        if not text:
+            return None
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"Flat anchor of {account} must be timezone-aware")
+    return parsed.astimezone(UTC)
+
+
+def resolve_flat_anchor_utc(
+    account: str,
+    flat_anchors: Mapping[str, datetime | str | None] | None = None,
+) -> datetime | None:
+    """The flat accounting anchor of ``account`` (aware UTC), or ``None`` when it has none.
+
+    ``flat_anchors`` overrides the canonical ``PAPER_LANE_FLAT_ANCHORS_UTC`` per account (tests,
+    a lane that is anchored later); an explicit ``None`` leaves that account without an anchor.
+    """
+    key = str(account or "").strip().upper()
+    if flat_anchors is not None and key in flat_anchors:
+        return _parse_flat_anchor(flat_anchors[key], account=key)
+    return _parse_flat_anchor(PAPER_LANE_FLAT_ANCHORS_UTC.get(key), account=key)
+
+
+def _ledger_fill_instant(raw: Any) -> tuple[datetime | None, bool]:
+    """A ledger ``ts_utc`` as ``(instant, is_naive)``; ``(None, False)`` when it states none."""
+    if isinstance(raw, _DATETIME_TYPE):
+        parsed = raw
+    else:
+        text = str(raw or "").strip()
+        if not text:
+            return None, False
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None, False
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        # A ``tzinfo`` that yields no offset states no instant either: naive.
+        return parsed.replace(tzinfo=None), True
+    return parsed.astimezone(UTC), False
+
+
+def _opt_decimal(raw: Any) -> Decimal | None:
+    """``raw`` as a finite Decimal; ``None`` when it states no number."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        return None
+    return value if value.is_finite() else None
+
+
+def _share_float(value: Decimal) -> float:
+    return float(round(value, 6))
+
+
+def compute_anchored_lane_accounting(
+    ledger_rows: Sequence[Mapping[str, Any]],
+    *,
+    account: str,
+    flat_anchor_utc: datetime | str | None,
+    test_execution_ids: Collection[str] = (),
+    test_order_ids: Collection[str] = (),
+    exclusions: Sequence[AnchoredFillExclusion] = PAPER_ANCHORED_FILL_EXCLUSIONS,
+) -> dict[str, Any]:
+    """FIFO realized P&L, profit factor and net share position of one lane from its anchor on.
+
+    ``ledger_rows`` are the lane's ``paper_tca_fills`` rows as read (``ts_utc``,
+    ``broker_order_id``, ``execution_id``, ``symbol``, ``side``, ``filled_qty``, ``fill_price``,
+    ``commission_usd``, ``borrow_fee_usd``). Nothing is written.
+
+    * A row before the anchor is left out and counted (``pre_anchor_fills_count``).
+    * A row at or after it is left out only by explicit classification, and every such row is
+      listed: a test script's fill (its execution or order id is a ``test_order_fill`` row of
+      the lane) or an ``exclusions`` entry it equals in full. Ids are compared stripped, and a
+      blank id never matches anything.
+    * A row that cannot be placed or matched (no usable timestamp, symbol, side, quantity or
+      price, or an exclusion entry it equals only in part) is never dropped silently: it is
+      counted in ``anchored_unusable_fills_count``, which a caller must treat as "not complete".
+
+    Without an anchor nothing is anchored: every figure is zero and the status says so.
+    """
+    acct = str(account or "").strip().upper()
+    anchor = _parse_flat_anchor(flat_anchor_utc, account=acct)
+    out: dict[str, Any] = {
+        "flat_anchor_utc": anchor.isoformat() if anchor is not None else None,
+        "anchored_realized_pnl_usd": 0.0,
+        "anchored_profit_factor": None,
+        "anchored_roundtrips_count": 0,
+        "anchored_wins_count": 0,
+        "anchored_losses_count": 0,
+        "anchored_open_lots_count": 0,
+        "anchored_fills_count": 0,
+        "pre_anchor_fills_count": 0,
+        "pre_anchor_completeness_status": PRE_ANCHOR_NO_FLAT_ANCHOR,
+        "anchored_excluded_fills_count": 0,
+        "anchored_excluded_fills": [],
+        "anchored_excluded_fills_by_classification": {},
+        "anchored_unusable_fills_count": 0,
+        "anchored_unusable_fills_by_reason": {},
+        "anchored_ledger_net_qty_by_symbol": {},
+        "_anchored_fills": [],
+        "_ledger_net_qty": {},
+    }
+    if anchor is None:
+        return out
+    test_exec = {str(e).strip() for e in test_execution_ids if e and str(e).strip()}
+    test_orders = {str(o).strip() for o in test_order_ids if o and str(o).strip()}
+    lane_exclusions = [ex for ex in exclusions if ex.account.strip().upper() == acct]
+    anchor_naive = anchor.replace(tzinfo=None)
+    included: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    unusable: dict[str, int] = {}
+    net: dict[str, Decimal] = {}
+    pre_anchor = 0
+
+    def _unusable(reason: str) -> None:
+        unusable[reason] = unusable.get(reason, 0) + 1
+
+    for row in ledger_rows:
+        row_account = str(row.get("account") or "").strip().upper()
+        if row_account and row_account != acct:
+            _unusable("other_account")
+            continue
+        instant, is_naive = _ledger_fill_instant(row.get("ts_utc"))
+        if instant is None:
+            _unusable("unparseable_ts")
+            continue
+        if is_naive:
+            if instant + _NAIVE_TS_ANCHOR_MARGIN < anchor_naive:
+                pre_anchor += 1
+            else:
+                _unusable("naive_ts_not_provably_pre_anchor")
+            continue
+        if instant < anchor:
+            pre_anchor += 1
+            continue
+        symbol = str(row.get("symbol") or "").strip().upper()
+        side = str(row.get("side") or "").strip().upper()
+        qty = _opt_decimal(row.get("filled_qty"))
+        price = _opt_decimal(row.get("fill_price"))
+        execution_id = str(row.get("execution_id") or "").strip()
+        order_id = str(row.get("broker_order_id") or "").strip()
+        sign = 1 if side in _FIFO_BUY_SIDES else -1 if side in _FIFO_SELL_SIDES else 0
+        signed_qty = qty * sign if qty is not None and qty > _DEC_ZERO and sign != 0 else None
+        classification: str | None = None
+        audit_ref: str | None = None
+        partial_exclusion_match = False
+        if execution_id and order_id:
+            for ex in lane_exclusions:
+                if (execution_id, order_id) != _exclusion_ids(ex):
+                    continue
+                if symbol == ex.symbol.strip().upper() and signed_qty == ex.signed_qty:
+                    classification, audit_ref = ex.classification, ex.audit_ref
+                else:
+                    partial_exclusion_match = True
+                break
+        if (
+            classification is None
+            and not partial_exclusion_match
+            and (
+                (execution_id and execution_id in test_exec)
+                or (order_id and order_id in test_orders)
+            )
+        ):
+            classification = ANCHORED_CLASSIFIED_TEST_FILL
+        if classification is not None:
+            excluded.append(
+                {
+                    "execution_id": execution_id or None,
+                    "broker_order_id": order_id or None,
+                    "symbol": symbol,
+                    "signed_qty": (_share_float(signed_qty) if signed_qty is not None else None),
+                    "classification": classification,
+                    "audit_ref": audit_ref,
+                }
+            )
+            continue
+        if partial_exclusion_match:
+            _unusable("exclusion_identity_mismatch")
+            continue
+        if not symbol:
+            _unusable("no_symbol")
+            continue
+        if sign == 0:
+            _unusable("unknown_side")
+            continue
+        if qty is None or qty <= _DEC_ZERO or signed_qty is None:
+            _unusable("no_positive_quantity")
+            continue
+        if price is None or price <= _DEC_ZERO:
+            _unusable("no_positive_price")
+            continue
+        net[symbol] = net.get(symbol, _DEC_ZERO) + signed_qty
+        included.append(
+            {
+                # One fixed-width UTC form, so the FIFO's text order is the time order.
+                "ts_utc": instant.isoformat(timespec="microseconds"),
+                "account": acct,
+                "broker_order_id": order_id,
+                "execution_id": execution_id or None,
+                "symbol": symbol,
+                "side": side,
+                "filled_qty": qty,
+                "fill_price": price,
+                "commission_usd": _opt_decimal(row.get("commission_usd")) or _DEC_ZERO,
+                "borrow_fee_usd": _opt_decimal(row.get("borrow_fee_usd")) or _DEC_ZERO,
+            }
+        )
+
+    fifo = compute_fifo_roundtrip_attribution(included)
+    by_class: dict[str, int] = {}
+    for item in excluded:
+        by_class[item["classification"]] = by_class.get(item["classification"], 0) + 1
+    net_nonzero = {sym: qty for sym, qty in net.items() if qty != _DEC_ZERO}
+    out.update(
+        {
+            "anchored_realized_pnl_usd": fifo["realized_pnl_usd"],
+            "anchored_profit_factor": fifo["profit_factor"],
+            "anchored_roundtrips_count": int(fifo["roundtrips"]),
+            "anchored_wins_count": int(fifo["win_count"]),
+            "anchored_losses_count": int(fifo["loss_count"]),
+            "anchored_open_lots_count": int(fifo["open_inventory_lots"]),
+            "anchored_fills_count": len(included),
+            "pre_anchor_fills_count": pre_anchor,
+            "pre_anchor_completeness_status": (
+                PRE_ANCHOR_INCOMPLETE if pre_anchor > 0 else PRE_ANCHOR_NO_FILLS
+            ),
+            "anchored_excluded_fills_count": len(excluded),
+            "anchored_excluded_fills": sorted(
+                excluded,
+                key=lambda item: (str(item["symbol"]), str(item["execution_id"] or "")),
+            ),
+            "anchored_excluded_fills_by_classification": dict(sorted(by_class.items())),
+            "anchored_unusable_fills_count": sum(unusable.values()),
+            "anchored_unusable_fills_by_reason": dict(sorted(unusable.items())),
+            "anchored_ledger_net_qty_by_symbol": {
+                sym: _share_float(net_nonzero[sym]) for sym in sorted(net_nonzero)
+            },
+            "_anchored_fills": included,
+            "_ledger_net_qty": net_nonzero,
+        }
+    )
+    return out
+
+
+def _position_signed_qty(raw: Any) -> Decimal | None:
+    """Signed shares of one broker position (long ``+``, short ``-``); ``None`` when unreadable.
+
+    ``raw`` is a number or a position (object or mapping) with ``qty`` and, optionally, ``side``.
+    The sign follows ``side`` when the broker states one; a quantity whose own sign contradicts
+    a stated ``long`` side is unreadable.
+    """
+    if isinstance(raw, Mapping):
+        qty_raw, side_raw = raw.get("qty"), raw.get("side")
+    elif isinstance(raw, (str, int, float, Decimal)):
+        qty_raw, side_raw = raw, None
+    else:
+        qty_raw, side_raw = getattr(raw, "qty", None), getattr(raw, "side", None)
+    qty = _opt_decimal(qty_raw)
+    if qty is None:
+        return None
+    side = str(getattr(side_raw, "value", side_raw) or "").strip().lower()
+    if side in ("short", "sell"):
+        return -abs(qty)
+    if side in ("long", "buy"):
+        return qty if qty >= _DEC_ZERO else None
+    return qty if not side else None
+
+
+def normalize_live_positions(raw: Any) -> dict[str, Decimal] | None:
+    """Broker positions as ``{symbol: signed shares}``; ``None`` when they cannot be read.
+
+    Accepts ``{symbol: quantity or position}`` or a sequence of positions with a ``symbol``.
+    One entry without a symbol or a readable quantity makes the whole read unreadable: an
+    inventory that is not fully known is never compared as if it were. Flat entries are dropped.
+    """
+    if raw is None or isinstance(raw, (str, bytes)):
+        return None
+    out: dict[str, Decimal] = {}
+    if isinstance(raw, Mapping):
+        entries: list[tuple[Any, Any]] = list(raw.items())
+    elif isinstance(raw, Sequence):
+        entries = [
+            (
+                pos.get("symbol") if isinstance(pos, Mapping) else getattr(pos, "symbol", None),
+                pos,
+            )
+            for pos in raw
+        ]
+    else:
+        return None
+    for sym_raw, pos in entries:
+        symbol = str(sym_raw or "").strip().upper()
+        qty = _position_signed_qty(pos)
+        if not symbol or qty is None:
+            return None
+        out[symbol] = out.get(symbol, _DEC_ZERO) + qty
+    return {sym: qty for sym, qty in out.items() if qty != _DEC_ZERO}
+
+
+def compute_inventory_parity(
+    ledger_net_qty: Mapping[str, Decimal] | None,
+    live_positions: Any,
+    *,
+    checked_at_utc: datetime | str | None = None,
+) -> dict[str, Any]:
+    """Compare a lane's post-anchor ledger share position with its live broker positions.
+
+    Fail-closed: ``inventory_parity_ok`` is True only when the ledger position is known
+    (``ledger_net_qty`` is not ``None``), the broker positions were read
+    (``normalize_live_positions``) and no symbol differs by more than
+    ``INVENTORY_PARITY_DUST_SHARES``. ``inventory_abs_share_delta`` is the sum of the absolute
+    per-symbol deltas, ``None`` when either side is unknown (an unknown delta is not zero).
+    """
+    # One UTC form for every check time; a time that cannot be read as an aware instant is no
+    # check time at all.
+    checked_dt, checked_naive = _ledger_fill_instant(checked_at_utc)
+    checked_iso = checked_dt.isoformat() if checked_dt is not None and not checked_naive else None
+    broker = normalize_live_positions(live_positions)
+    base: dict[str, Any] = {
+        "inventory_parity_ok": False,
+        "inventory_mismatch_symbols": [],
+        "inventory_abs_share_delta": None,
+        "inventory_checked_at_utc": checked_iso,
+    }
+    if ledger_net_qty is None:
+        return {**base, "inventory_parity_reason": "ledger_position_unknown"}
+    if broker is None:
+        return {**base, "inventory_parity_reason": "live_positions_unreadable"}
+    mismatches: list[dict[str, Any]] = []
+    total_delta = _DEC_ZERO
+    for symbol in sorted(set(ledger_net_qty) | set(broker)):
+        ledger_qty = ledger_net_qty.get(symbol, _DEC_ZERO)
+        broker_qty = broker.get(symbol, _DEC_ZERO)
+        delta = ledger_qty - broker_qty
+        total_delta += abs(delta)
+        if abs(delta) > INVENTORY_PARITY_DUST_SHARES:
+            mismatches.append(
+                {
+                    "symbol": symbol,
+                    "ledger_qty": _share_float(ledger_qty),
+                    "broker_qty": _share_float(broker_qty),
+                    "delta_qty": _share_float(delta),
+                }
+            )
+    return {
+        "inventory_parity_ok": not mismatches,
+        "inventory_mismatch_symbols": mismatches,
+        "inventory_abs_share_delta": float(round(total_delta, 6)),
+        "inventory_checked_at_utc": checked_iso,
+        "inventory_parity_reason": "share_mismatch" if mismatches else "ok",
+    }
+
+
 def _resolve_live_lane_duckdb_path(manifest_dir: Path) -> Path:
     """Locate sibling ``live/manifests/paper_lane_live1.duckdb`` safely."""
     local_live = manifest_dir / "live" / "manifests" / "paper_lane_live1.duckdb"
@@ -501,6 +956,186 @@ def summarize_multi_interval_decision_manifest(manifest_dir: Path) -> dict[str, 
         "symbols_count": len(dec_rows),
         "top_decisions": dec_rows[:15],
     }
+
+
+# The ``paper_tca_fills`` columns the anchored accounting reads, exactly as stored: a missing
+# quantity or price stays missing, so it is counted as unusable instead of being guessed.
+_ANCHOR_LEDGER_COLUMNS: tuple[str, ...] = (
+    "ts_utc",
+    "account",
+    "broker_order_id",
+    "execution_id",
+    "symbol",
+    "side",
+    "filled_qty",
+    "fill_price",
+    "commission_usd",
+    "borrow_fee_usd",
+)
+
+
+def _read_test_fill_keys(
+    conn: duckdb.DuckDBPyConnection, tables: Collection[str]
+) -> dict[str, tuple[set[str], set[str]]]:
+    """Per lane: the execution ids and order ids of its classified test-order fills.
+
+    Those are the terminal ``test_order_fill`` rows of ``paper_parked_fills`` (orders named
+    ``noesis-e2e-...`` / ``adr0040-...`` and the legs of their brackets). Read-only, DDL-free.
+    """
+    if "paper_parked_fills" not in tables:
+        return {}
+    columns = {str(c).lower() for c in conn.table("paper_parked_fills").columns}
+    reason = TEST_ORDER_FILL_RESOLUTION_REASONS[0]
+    rows = (
+        conn.execute(
+            "SELECT lane, execution_id, order_id FROM paper_parked_fills "
+            "WHERE reason = ? OR resolution_reason = ?",
+            [reason, reason],
+        ).fetchall()
+        if "resolution_reason" in columns
+        else conn.execute(
+            "SELECT lane, execution_id, order_id FROM paper_parked_fills WHERE reason = ?",
+            [reason],
+        ).fetchall()
+    )
+    keys: dict[str, tuple[set[str], set[str]]] = {}
+    for lane_raw, exec_raw, order_raw in rows:
+        exec_ids, order_ids = keys.setdefault(str(lane_raw or "").strip().upper(), (set(), set()))
+        exec_id = str(exec_raw or "").strip()
+        order_id = str(order_raw or "").strip()
+        if exec_id:
+            exec_ids.add(exec_id)
+        if order_id:
+            order_ids.add(order_id)
+    return keys
+
+
+# Audit 799: dispositions under which a fill was written off as gone at the broker (an HTTP 404 on
+# its order or on an ancestor) without a ``paper_tca_fills`` row, its owner unknown. Two such legs
+# of one round trip leave the broker flat and the ledger without either; ``test_order_fill`` and
+# ``adjudicated_unowned`` are deliberate "not the engine's" decisions and are not listed.
+WRITTEN_OFF_404_FILL_RESOLUTION_REASONS: tuple[str, ...] = (
+    *UNATTRIBUTABLE_FILL_RESOLUTION_REASONS,
+    *(r for r in NON_TCA_PARKED_RESOLUTION_REASONS if r != "adjudicated_unowned"),
+)
+
+
+def _read_written_off_404_fills(
+    conn: duckdb.DuckDBPyConnection, tables: Collection[str]
+) -> dict[str, list[dict[str, Any]]]:
+    """Per lane: its resolved ``paper_parked_fills`` rows written off on a broker 404.
+
+    Read-only, DDL-free. A ledger whose parked table predates ``resolution_reason`` has none.
+    """
+    if "paper_parked_fills" not in tables:
+        return {}
+    columns = {str(c).lower() for c in conn.table("paper_parked_fills").columns}
+    if "resolution_reason" not in columns:
+        return {}
+    rows = conn.execute(
+        "SELECT lane, execution_id, order_id, symbol, side, qty, tx_time, resolution_reason "
+        "FROM paper_parked_fills WHERE resolved_at_utc IS NOT NULL "
+        "AND list_contains(CAST(? AS VARCHAR[]), resolution_reason) "
+        "ORDER BY lane, execution_id",
+        [list(WRITTEN_OFF_404_FILL_RESOLUTION_REASONS)],
+    ).fetchall()
+    out: dict[str, list[dict[str, Any]]] = {}
+    for lane_raw, exec_raw, order_raw, sym_raw, side_raw, qty_raw, tx_raw, reason in rows:
+        out.setdefault(str(lane_raw or "").strip().upper(), []).append(
+            {
+                "execution_id": str(exec_raw or "").strip(),
+                "order_id": str(order_raw or "").strip(),
+                "symbol": str(sym_raw or "").strip().upper(),
+                "side": str(side_raw or "").strip().upper(),
+                "qty": qty_raw,
+                "tx_time": tx_raw,
+                "resolution_reason": str(reason),
+            }
+        )
+    return out
+
+
+def _post_anchor_written_off_fills(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    account: str,
+    flat_anchor_utc: datetime | str | None,
+    exclusions: Sequence[AnchoredFillExclusion],
+) -> list[dict[str, Any]]:
+    """The written-off 404 fills of one lane that may lie at or after its anchor.
+
+    A row whose ``tx_time`` is missing, unparseable or naive (and not provably a day before the
+    anchor) counts: it cannot be shown to be pre-anchor. A row equal in full (account, order and
+    execution id, symbol, signed shares) to an ``exclusions`` entry of the lane does not count.
+    """
+    acct = str(account or "").strip().upper()
+    anchor = _parse_flat_anchor(flat_anchor_utc, account=acct)
+    if anchor is None:
+        return []
+    anchor_naive = anchor.replace(tzinfo=None)
+    lane_exclusions = [ex for ex in exclusions if ex.account.strip().upper() == acct]
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        instant, is_naive = _ledger_fill_instant(row.get("tx_time"))
+        if instant is not None:
+            if is_naive and instant + _NAIVE_TS_ANCHOR_MARGIN < anchor_naive:
+                continue
+            if not is_naive and instant < anchor:
+                continue
+        side = str(row.get("side") or "").strip().upper()
+        sign = 1 if side in _FIFO_BUY_SIDES else -1 if side in _FIFO_SELL_SIDES else 0
+        qty = _opt_decimal(row.get("qty"))
+        signed_qty = qty * sign if qty is not None and qty > _DEC_ZERO and sign != 0 else None
+        ids = (str(row.get("execution_id") or "").strip(), str(row.get("order_id") or "").strip())
+        if all(ids) and any(
+            ids == _exclusion_ids(ex)
+            and str(row.get("symbol") or "").strip().upper() == ex.symbol.strip().upper()
+            and signed_qty is not None
+            and signed_qty == ex.signed_qty
+            for ex in lane_exclusions
+        ):
+            continue
+        out.append(
+            {
+                "execution_id": ids[0] or None,
+                "order_id": ids[1] or None,
+                "symbol": str(row.get("symbol") or "") or None,
+                "signed_qty": _share_float(signed_qty) if signed_qty is not None else None,
+                "tx_time": None if row.get("tx_time") is None else str(row.get("tx_time")),
+                "resolution_reason": row.get("resolution_reason"),
+            }
+        )
+    return out
+
+
+def _read_lane_anchor_ledger(duck_path: Path) -> dict[str, Any]:
+    """The anchored-accounting inputs of one lane ledger, read-only and without a copy.
+
+    ``ledger_read_ok`` is True only after a complete read; a missing or unreadable file gives
+    False and no rows, which every caller treats as "position unknown", never as "flat".
+    """
+    out: dict[str, Any] = {"ledger_read_ok": False, "anchor_ledger_rows": [], "test_fill_keys": {}}
+    if not duck_path.is_file():
+        return out
+    try:
+        with open_bounded_duckdb(duck_path, read_only=True) as conn:
+            tables = {str(row[0]) for row in conn.execute("SHOW TABLES").fetchall()}
+            rows: list[dict[str, Any]] = []
+            if "paper_tca_fills" in tables:
+                cursor = conn.execute("SELECT * FROM paper_tca_fills")
+                idx = {str(desc[0]): i for i, desc in enumerate(cursor.description or ())}
+                present = [name for name in _ANCHOR_LEDGER_COLUMNS if name in idx]
+                rows = [
+                    {
+                        **dict.fromkeys(_ANCHOR_LEDGER_COLUMNS),
+                        **{name: raw[idx[name]] for name in present},
+                    }
+                    for raw in cursor.fetchall()
+                ]
+            test_keys = _read_test_fill_keys(conn, tables)
+    except (OSError, duckdb.Error):
+        return out
+    return {"ledger_read_ok": True, "anchor_ledger_rows": rows, "test_fill_keys": test_keys}
 
 
 def _populate_duckdb_counts(
@@ -647,17 +1282,28 @@ def _populate_duckdb_counts(
         borrow_bps_vals: list[Decimal] = []
         mk60_vals: list[Decimal] = []
         fill_details: list[dict[str, Any]] = []
+        anchor_rows: list[dict[str, Any]] = []
         override_fills_n = 0
+        null_is_n = 0
+        missing_quote_n = 0
 
         def _col(row: tuple[Any, ...], name: str, default: Any = None) -> Any:
             idx = col_idx.get(name)
             return row[idx] if idx is not None else default
 
         for row in tca_rows:
-            is_d = _to_dec(_col(row, "implementation_shortfall_bps"))
-            is_vals.append(is_d)
+            # NULL for a fill recorded without a causal arrival quote: such a fill is a share
+            # and P&L fact (FIFO, inventory) but no sample of the IS and net-cost statistics.
+            is_raw = _col(row, "implementation_shortfall_bps")
+            is_d = _to_dec(is_raw) if is_raw is not None else None
             net_v = _col(row, "total_net_cost_bps")
-            net_vals.append(_to_dec(net_v) if net_v is not None else is_d)
+            if is_d is not None:
+                is_vals.append(is_d)
+                net_vals.append(_to_dec(net_v) if net_v is not None else is_d)
+            else:
+                null_is_n += 1
+            if _col(row, "causal_quote_status") is not None:
+                missing_quote_n += 1
             borrow_v = _col(row, "borrow_fee_usd")
             borrow_sum += _to_dec(borrow_v) if borrow_v is not None else _DEC_ZERO
             borrow_bps_v = _col(row, "borrow_bps")
@@ -690,6 +1336,10 @@ def _populate_duckdb_counts(
                     "taken_under_paper_breaker_override": ovr_flag,
                 }
             )
+            anchor_rows.append({name: _col(row, name) for name in _ANCHOR_LEDGER_COLUMNS})
+        out["anchor_ledger_rows"] = anchor_rows
+        out["tca_null_is_fills_count"] = null_is_n
+        out["tca_missing_causal_quote_fills_count"] = missing_quote_n
         out["tca_is_bps"] = is_vals
         out["tca_total_net_cost_bps"] = net_vals
         out["tca_borrow_fee_usd"] = borrow_sum
@@ -720,6 +1370,20 @@ def _populate_duckdb_counts(
         out["adjudicated_unowned_fills_count"] = non_tca["adjudicated_unowned"]
         out["non_tca_resolved_parked_fills_count"] = sum(non_tca.values())
         out["non_tca_resolved_parked_fills_by_reason"] = non_tca
+        # Audit 799: the lane's classified test-order fills by execution and order id, and its
+        # fills parked on a TCA-insert integrity error.
+        out["test_fill_keys"] = _read_test_fill_keys(conn, tables)
+        out["written_off_404_fills"] = _read_written_off_404_fills(conn, tables)
+        integrity_row = conn.execute(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE resolved_at_utc IS NULL) "
+            "FROM paper_parked_fills WHERE reason = ?",
+            [INTEGRITY_ERROR_PARK_REASON],
+        ).fetchone()
+        if integrity_row is not None:
+            out["integrity_error_parked_fills_count"] = int(integrity_row[0] or 0)
+            out["integrity_error_parked_unresolved_count"] = int(integrity_row[1] or 0)
+    # Last: only a read that got this far has seen the whole ledger.
+    out["ledger_read_ok"] = True
 
 
 def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[str, Any]:
@@ -753,6 +1417,16 @@ def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[s
         "adjudicated_unowned_fills_count": 0,
         "non_tca_resolved_parked_fills_count": 0,
         "non_tca_resolved_parked_fills_by_reason": {},
+        "tca_null_is_fills_count": 0,
+        "tca_missing_causal_quote_fills_count": 0,
+        "anchor_ledger_rows": [],
+        "test_fill_keys": {},
+        "written_off_404_fills": {},
+        "integrity_error_parked_fills_count": 0,
+        "integrity_error_parked_unresolved_count": 0,
+        # True only after a complete read: a missing or unreadable ledger is zeros here, and
+        # zeros must never read as a ledger that was checked and found empty.
+        "ledger_read_ok": False,
     }
     if not duck_path.is_file():
         return out
@@ -761,7 +1435,7 @@ def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[s
             _populate_duckdb_counts(conn, out, today_et)
         return out
     except (OSError, duckdb.Error):
-        pass
+        out["ledger_read_ok"] = False
     # Fall back to a temporary snapshot when an active writer holds a Windows file lock.
     tmp: Path | None = None
     try:
@@ -770,8 +1444,12 @@ def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[s
         shutil.copy2(duck_path, tmp)
         with open_bounded_duckdb(tmp, read_only=True) as conn:
             _populate_duckdb_counts(conn, out, today_et)
+        # The copy holds the main file only, never the writer's WAL: its rows can be older than
+        # the ledger. Good enough for display counters, never a complete read for the verdict.
+        out["ledger_read_ok"] = False
+        out["ledger_read_snapshot_without_wal"] = True
     except (OSError, duckdb.Error):
-        pass
+        out["ledger_read_ok"] = False
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
@@ -1512,6 +2190,264 @@ def _live_coverage_gauges(manifest: dict[str, Any]) -> dict[str, float]:
     return values
 
 
+# Per-lane keys of the Audit 799 completeness block that are published in the manifests (the
+# ``_``-prefixed working values of ``compute_anchored_lane_accounting`` are not).
+def _public_completeness_fields(block: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in block.items() if not key.startswith("_")}
+
+
+_INVENTORY_PARITY_KEYS: tuple[str, ...] = (
+    "inventory_parity_ok",
+    "inventory_mismatch_symbols",
+    "inventory_abs_share_delta",
+    "inventory_checked_at_utc",
+    "inventory_parity_reason",
+)
+
+
+def _lane_anchored_block_with_parity(
+    account: str,
+    duck: Mapping[str, Any],
+    *,
+    live_positions: Any,
+    checked_at_utc: datetime | str | None,
+    flat_anchors: Mapping[str, datetime | str | None] | None,
+    exclusions: Sequence[AnchoredFillExclusion] | None,
+) -> dict[str, Any]:
+    """Anchored accounting of one lane's ledger read (``duck``) plus its inventory check.
+
+    The ledger position is known only with an anchor, a complete ledger read and no unusable
+    post-anchor row; otherwise the check fails closed whatever the broker holds.
+    """
+    acct = str(account or "").strip().upper()
+    anchor = resolve_flat_anchor_utc(acct, flat_anchors)
+    test_exec, test_orders = (duck.get("test_fill_keys") or {}).get(acct, (set(), set()))
+    block = compute_anchored_lane_accounting(
+        duck.get("anchor_ledger_rows") or (),
+        account=acct,
+        flat_anchor_utc=anchor,
+        test_execution_ids=test_exec,
+        test_order_ids=test_orders,
+        exclusions=PAPER_ANCHORED_FILL_EXCLUSIONS if exclusions is None else exclusions,
+    )
+    ledger_read_ok = duck.get("ledger_read_ok") is True
+    ledger_known = (
+        anchor is not None and ledger_read_ok and int(block["anchored_unusable_fills_count"]) == 0
+    )
+    parity = compute_inventory_parity(
+        block["_ledger_net_qty"] if ledger_known else None,
+        live_positions,
+        checked_at_utc=checked_at_utc,
+    )
+    snapshot_read = duck.get("ledger_read_snapshot_without_wal") is True
+    if anchor is None:
+        parity["inventory_parity_reason"] = "no_flat_anchor"
+    elif snapshot_read:
+        parity["inventory_parity_reason"] = "ledger_snapshot_without_wal"
+    elif not ledger_read_ok:
+        parity["inventory_parity_reason"] = "ledger_unreadable"
+    block.update(parity)
+    block["ledger_read_ok"] = ledger_read_ok
+    block["ledger_read_snapshot_without_wal"] = snapshot_read
+    return block
+
+
+def build_lane_realized_pnl_completeness(
+    account: str,
+    duck: Mapping[str, Any],
+    status: Mapping[str, Any],
+    *,
+    reconcile_faults: int,
+    unresolved_parked_fills: int,
+    live_positions: Any,
+    checked_at_utc: datetime | str | None,
+    flat_anchors: Mapping[str, datetime | str | None] | None = None,
+    exclusions: Sequence[AnchoredFillExclusion] | None = None,
+) -> dict[str, Any]:
+    """One lane's anchored accounting, inventory parity and fail-closed completeness verdict.
+
+    ``realized_pnl_completeness_verified`` is True only when every one of these holds; each one
+    that does not is named in ``realized_pnl_completeness_blockers``:
+
+    * the lane has a flat anchor and its ledger was read in full;
+    * no ledger row at or after the anchor had to be set aside as unusable;
+    * the broker positions were read and equal the post-anchor ledger position per symbol;
+    * ``reconcile_faults == 0`` and no parked fill is unresolved;
+    * the lane's last reconcile reached the broker's newest fill (a backlog could hide a whole
+      round trip behind a flat inventory);
+    * no fill at or after the anchor was written off on a broker 404 without a ledger row
+      (``WRITTEN_OFF_404_FILL_RESOLUTION_REASONS``): two such legs of one round trip leave the
+      broker flat and the ledger without either. Such a row is terminal, so this blocker stays
+      until the row is listed in ``exclusions`` (the explicit registry), its only release.
+
+    A ledger read from a snapshot copy (the main file without the writer's WAL) is never a
+    complete read (``ledger_snapshot_without_wal``).
+    """
+    block = _lane_anchored_block_with_parity(
+        account,
+        duck,
+        live_positions=live_positions,
+        checked_at_utc=checked_at_utc,
+        flat_anchors=flat_anchors,
+        exclusions=exclusions,
+    )
+    unusable_n = int(block["anchored_unusable_fills_count"])
+    caught_up = (
+        status.get("reconcile_caught_up") is True
+        and status.get("reconcile_cycle_backlog_remaining") is not True
+    )
+    written_off = _post_anchor_written_off_fills(
+        (duck.get("written_off_404_fills") or {}).get(str(account or "").strip().upper(), ()),
+        account=account,
+        flat_anchor_utc=block["flat_anchor_utc"],
+        exclusions=PAPER_ANCHORED_FILL_EXCLUSIONS if exclusions is None else exclusions,
+    )
+    block["anchored_written_off_404_fills_count"] = len(written_off)
+    block["anchored_written_off_404_fills"] = written_off
+    blockers: list[str] = []
+    if block["flat_anchor_utc"] is None:
+        blockers.append("no_flat_anchor")
+    if block["ledger_read_snapshot_without_wal"] is True:
+        blockers.append("ledger_snapshot_without_wal")
+    elif block["ledger_read_ok"] is not True:
+        blockers.append("ledger_unreadable")
+    if unusable_n > 0:
+        blockers.append(f"anchored_unusable_fills={unusable_n}")
+    if block["inventory_parity_ok"] is not True:
+        blockers.append(f"inventory_parity:{block['inventory_parity_reason']}")
+    if reconcile_faults != 0:
+        blockers.append(f"reconcile_faults={reconcile_faults}")
+    if unresolved_parked_fills != 0:
+        blockers.append(f"unresolved_parked_fills={unresolved_parked_fills}")
+    if not caught_up:
+        blockers.append("reconcile_not_caught_up")
+    if written_off:
+        blockers.append(f"written_off_404_fills_after_anchor={len(written_off)}")
+    block["integrity_error_parked_fills_count"] = int(
+        duck.get("integrity_error_parked_fills_count") or 0
+    )
+    block["integrity_error_parked_unresolved_count"] = int(
+        duck.get("integrity_error_parked_unresolved_count") or 0
+    )
+    block["realized_pnl_completeness_verified"] = not blockers
+    block["realized_pnl_completeness_blockers"] = blockers
+    return block
+
+
+def build_combined_realized_pnl_completeness(
+    blocks: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Combined anchored accounting and verdict over the lanes of ``blocks`` (account -> block).
+
+    Anchored P&L and profit factor are one FIFO over every anchored lane's post-anchor fills
+    (lots never match across accounts). The verdict is the AND over every configured Alpaca
+    PAPER lane, each of which must itself be anchored and verified: a configured lane missing
+    from ``blocks`` is a named blocker (``<lane>:lane_not_aggregated``), so a subset never
+    reads as the farm. A lane outside that set (IBKR) has no anchor, contributes nothing to the
+    anchored figures and is listed in ``unanchored_lanes``.
+    """
+    anchored = [a for a, b in blocks.items() if b.get("flat_anchor_utc") is not None]
+    scope = [a for a in blocks if a in ALPACA_LANE_PROFILES]
+    fifo = compute_fifo_roundtrip_attribution(
+        [fill for a in anchored for fill in blocks[a].get("_anchored_fills") or ()]
+    )
+    anchors = sorted({str(blocks[a]["flat_anchor_utc"]) for a in anchored})
+    deltas = [blocks[a].get("inventory_abs_share_delta") for a in scope]
+    stamps = [blocks[a].get("inventory_checked_at_utc") for a in scope]
+    blockers = [
+        f"{a}:{reason}"
+        for a in scope
+        for reason in blocks[a].get("realized_pnl_completeness_blockers") or ()
+    ]
+    blockers.extend(f"{a}:lane_not_aggregated" for a in ALPACA_LANE_PROFILES if a not in blocks)
+    if not scope:
+        blockers.append("no_alpaca_paper_lane")
+    by_class: dict[str, int] = {}
+    for a in anchored:
+        for name, n in (blocks[a].get("anchored_excluded_fills_by_classification") or {}).items():
+            by_class[name] = by_class.get(name, 0) + int(n)
+    return {
+        # One instant when every anchored lane shares it (the canonical case), else the latest.
+        "flat_anchor_utc": anchors[-1] if anchors else None,
+        "flat_anchor_utc_by_lane": {a: blocks[a].get("flat_anchor_utc") for a in blocks},
+        "anchored_lanes": anchored,
+        "unanchored_lanes": [a for a in blocks if a not in anchored],
+        "anchored_realized_pnl_usd": fifo["realized_pnl_usd"],
+        "anchored_profit_factor": fifo["profit_factor"],
+        "anchored_roundtrips_count": int(fifo["roundtrips"]),
+        "anchored_wins_count": int(fifo["win_count"]),
+        "anchored_losses_count": int(fifo["loss_count"]),
+        "anchored_open_lots_count": int(fifo["open_inventory_lots"]),
+        "anchored_fills_count": sum(int(blocks[a]["anchored_fills_count"]) for a in anchored),
+        "pre_anchor_fills_count": sum(int(blocks[a]["pre_anchor_fills_count"]) for a in anchored),
+        "pre_anchor_completeness_status": (
+            PRE_ANCHOR_INCOMPLETE
+            if any(
+                blocks[a]["pre_anchor_completeness_status"] == PRE_ANCHOR_INCOMPLETE
+                for a in anchored
+            )
+            else PRE_ANCHOR_NO_FILLS
+            if anchored
+            else PRE_ANCHOR_NO_FLAT_ANCHOR
+        ),
+        "anchored_excluded_fills_count": sum(
+            int(blocks[a]["anchored_excluded_fills_count"]) for a in anchored
+        ),
+        "anchored_excluded_fills_by_classification": dict(sorted(by_class.items())),
+        "anchored_unusable_fills_count": sum(
+            int(blocks[a]["anchored_unusable_fills_count"]) for a in anchored
+        ),
+        "integrity_error_parked_fills_total": sum(
+            int(b.get("integrity_error_parked_fills_count") or 0) for b in blocks.values()
+        ),
+        "inventory_parity_ok": bool(scope)
+        and all(blocks[a].get("inventory_parity_ok") is True for a in scope),
+        "inventory_mismatch_symbols": [
+            {"account": a, **row}
+            for a in sorted(scope)
+            for row in blocks[a].get("inventory_mismatch_symbols") or ()
+        ],
+        "inventory_abs_share_delta": (
+            float(round(sum(float(d) for d in deltas if d is not None), 6))
+            if scope and all(d is not None for d in deltas)
+            else None
+        ),
+        # The oldest check of the lanes in scope; None while any of them was not checked.
+        "inventory_checked_at_utc": (
+            min(str(st) for st in stamps) if scope and all(stamps) else None
+        ),
+        "realized_pnl_completeness_verified": not blockers,
+        "realized_pnl_completeness_blockers": blockers,
+    }
+
+
+def verify_lane_inventory_parity(
+    duckdb_path: Path,
+    account: str,
+    live_positions: Any,
+    *,
+    checked_at_utc: datetime | str | None = None,
+    flat_anchors: Mapping[str, datetime | str | None] | None = None,
+    exclusions: Sequence[AnchoredFillExclusion] | None = None,
+) -> dict[str, Any]:
+    """One lane's broker-vs-ledger inventory check, read-only, for the lane status manifest.
+
+    Reads the lane's ledger as the aggregator does and compares its post-anchor share position
+    with ``live_positions``. Returns the ``inventory_*`` keys plus ``flat_anchor_utc``; a ledger
+    that cannot be read, a lane without an anchor, an unusable post-anchor row and unreadable
+    positions each give ``inventory_parity_ok=False`` with the reason stated.
+    """
+    block = _lane_anchored_block_with_parity(
+        account,
+        _read_lane_anchor_ledger(Path(duckdb_path)),
+        live_positions=live_positions,
+        checked_at_utc=checked_at_utc,
+        flat_anchors=flat_anchors,
+        exclusions=exclusions,
+    )
+    return {key: block[key] for key in (*_INVENTORY_PARITY_KEYS, "flat_anchor_utc")}
+
+
 class PaperPerformanceAggregator:
     """Aggregate isolated per-lane status, TCA & DuckDB telemetry into manifest + FINOS JSON."""
 
@@ -1528,7 +2464,14 @@ class PaperPerformanceAggregator:
         return matches[0] if matches else primary
 
     def _collect_lane_with_samples(
-        self, account: str, *, now_utc: datetime | None = None
+        self,
+        account: str,
+        *,
+        now_utc: datetime | None = None,
+        live_positions: Mapping[str, Any] | None = None,
+        live_positions_checked_at_utc: Mapping[str, datetime | str] | None = None,
+        flat_anchors: Mapping[str, datetime | str | None] | None = None,
+        anchored_exclusions: Sequence[AnchoredFillExclusion] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
         slug = account.lower()
@@ -1760,6 +2703,10 @@ class PaperPerformanceAggregator:
             "orders_submitted": orders_submitted,
             "fills": fills,
             "tca_fills_count": duck["tca_fills_count"],
+            "tca_null_is_fills_count": int(duck.get("tca_null_is_fills_count") or 0),
+            "tca_missing_causal_quote_fills_count": int(
+                duck.get("tca_missing_causal_quote_fills_count") or 0
+            ),
             "unique_orders_count": lane_tca_detail["unique_orders_count"],
             "mean_is_bps": round(float(_mean_decimal(is_vals)), 6),
             "median_is_bps": round(float(_percentile_decimal(is_vals, Decimal("0.50"))), 6),
@@ -1847,6 +2794,24 @@ class PaperPerformanceAggregator:
                 else None
             ),
         }
+        # Audit 799. Positions the caller did not hand over for this lane are unreadable, and a
+        # check time is taken from the caller or, for positions handed over without one, from
+        # this aggregation.
+        lane_positions = (live_positions or {}).get(account)
+        checked_at: datetime | str | None = (live_positions_checked_at_utc or {}).get(account)
+        if checked_at is None and lane_positions is not None:
+            checked_at = ref_now
+        completeness = build_lane_realized_pnl_completeness(
+            account,
+            duck,
+            status,
+            reconcile_faults=reconcile_faults_n,
+            unresolved_parked_fills=parked_fills_n,
+            live_positions=lane_positions,
+            checked_at_utc=checked_at,
+            flat_anchors=flat_anchors,
+            exclusions=anchored_exclusions,
+        )
         samples: dict[str, Any] = {
             "is_bps": is_vals,
             "net_bps": net_vals,
@@ -1854,11 +2819,27 @@ class PaperPerformanceAggregator:
             "borrow_bps": borrow_bps_vals,
             "markout_60s_bps": mk60_vals,
             "fill_details": fill_details,
+            "completeness": completeness,
         }
         return metrics, samples
 
-    def collect_lane_metrics(self, account: str) -> dict[str, Any]:
-        metrics, _ = self._collect_lane_with_samples(account)
+    def collect_lane_metrics(
+        self,
+        account: str,
+        *,
+        live_positions: Mapping[str, Any] | None = None,
+        live_positions_checked_at_utc: Mapping[str, datetime | str] | None = None,
+        flat_anchors: Mapping[str, datetime | str | None] | None = None,
+        anchored_exclusions: Sequence[AnchoredFillExclusion] | None = None,
+    ) -> dict[str, Any]:
+        metrics, samples = self._collect_lane_with_samples(
+            account,
+            live_positions=live_positions,
+            live_positions_checked_at_utc=live_positions_checked_at_utc,
+            flat_anchors=flat_anchors,
+            anchored_exclusions=anchored_exclusions,
+        )
+        metrics.update(_public_completeness_fields(samples["completeness"]))
         return metrics
 
     def aggregate(
@@ -1875,9 +2856,22 @@ class PaperPerformanceAggregator:
         genai_expected_source_ids: frozenset[str] | None = None,
         genai_expected_content_sha256: str | None = None,
         genai_dedup_state_path: Path | None = None,
+        live_positions: Mapping[str, Any] | None = None,
+        live_positions_checked_at_utc: Mapping[str, datetime | str] | None = None,
+        flat_anchors: Mapping[str, datetime | str | None] | None = None,
+        anchored_exclusions: Sequence[AnchoredFillExclusion] | None = None,
     ) -> dict[str, Any]:
+        """Aggregate the lanes into the performance manifest and the FINOS export.
+
+        ``live_positions`` (account -> broker positions as ``normalize_live_positions`` reads
+        them) is this cycle's broker inventory for the Audit 799 broker-vs-ledger check. A lane
+        that is not in it was not read: its ``inventory_parity_ok`` and
+        ``realized_pnl_completeness_verified`` are False. ``flat_anchors`` and
+        ``anchored_exclusions`` override the canonical anchors and exclusion registry.
+        """
         ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
         lanes: dict[str, dict[str, Any]] = {}
+        completeness_blocks: dict[str, dict[str, Any]] = {}
         all_is: list[Decimal] = []
         all_net: list[Decimal] = []
         all_borrow_bps: list[Decimal] = []
@@ -1886,8 +2880,16 @@ class PaperPerformanceAggregator:
         total_borrow_usd = _DEC_ZERO
 
         for acct in accounts:
-            metrics, samples = self._collect_lane_with_samples(acct, now_utc=ref_now)
+            metrics, samples = self._collect_lane_with_samples(
+                acct,
+                now_utc=ref_now,
+                live_positions=live_positions,
+                live_positions_checked_at_utc=live_positions_checked_at_utc,
+                flat_anchors=flat_anchors,
+                anchored_exclusions=anchored_exclusions,
+            )
             lanes[acct] = metrics
+            completeness_blocks[acct] = samples["completeness"]
             is_s = samples["is_bps"]
             net_s = samples["net_bps"]
             bb_s = samples["borrow_bps"]
@@ -1926,7 +2928,14 @@ class PaperPerformanceAggregator:
 
         combined_tca_detail = _summarize_tca_fill_details(all_fill_details)
         tca_summary = {
-            "tca_fills_count": len(all_is),
+            # Every recorded fill; the IS statistics below are over the fills that have one.
+            "tca_fills_count": sum(int(m["tca_fills_count"]) for m in lanes.values()),
+            "tca_null_is_fills_count": sum(
+                int(m["tca_null_is_fills_count"]) for m in lanes.values()
+            ),
+            "tca_missing_causal_quote_fills_count": sum(
+                int(m["tca_missing_causal_quote_fills_count"]) for m in lanes.values()
+            ),
             "unique_orders_count": combined_tca_detail["unique_orders_count"],
             "orders_submitted": total_submitted,
             "fills_confirmed": total_fills,
@@ -2217,6 +3226,19 @@ class PaperPerformanceAggregator:
         combined["expectancy_usd"] = combined_fifo["expectancy_usd"]
         combined["rolling_mae_usd"] = abs(float(combined_fifo.get("avg_loss_usd") or 0.0))
         combined["per_symbol_roundtrip_pnl"] = combined_fifo["per_symbol_roundtrip_pnl"]
+
+        # Audit 799: anchored accounting, broker-vs-ledger inventory parity and the fail-closed
+        # completeness verdict, per lane and combined. Additive: every figure above keeps its
+        # meaning (the whole ledger, pre-anchor rows included).
+        for acct, block in completeness_blocks.items():
+            lanes[acct].update(_public_completeness_fields(block))
+        combined_completeness = build_combined_realized_pnl_completeness(completeness_blocks)
+        combined.update(combined_completeness)
+        if combined_completeness["realized_pnl_completeness_verified"] is not True:
+            LOG.warning(
+                "Paper realized P&L completeness is NOT verified: %s",
+                ", ".join(combined_completeness["realized_pnl_completeness_blockers"]),
+            )
 
         live_tier1 = _collect_live_tier1_telemetry(self.manifest_dir)
         live_1share_perf = _collect_live_1share_performance(self.manifest_dir)
@@ -5039,6 +6061,10 @@ def aggregate_paper_farm_performance(
     genai_expected_source_ids: frozenset[str] | None = None,
     genai_expected_content_sha256: str | None = None,
     genai_dedup_state_path: Path | None = None,
+    live_positions: Mapping[str, Any] | None = None,
+    live_positions_checked_at_utc: Mapping[str, datetime | str] | None = None,
+    flat_anchors: Mapping[str, datetime | str | None] | None = None,
+    anchored_exclusions: Sequence[AnchoredFillExclusion] | None = None,
 ) -> dict[str, Any]:
     """Aggregate Paper Farm performance manifest, TCA summary, FINOS/OpenBB & telemetry."""
     return PaperPerformanceAggregator(manifest_dir, duckdb_glob=duckdb_glob).aggregate(
@@ -5052,6 +6078,10 @@ def aggregate_paper_farm_performance(
         genai_expected_source_ids=genai_expected_source_ids,
         genai_expected_content_sha256=genai_expected_content_sha256,
         genai_dedup_state_path=genai_dedup_state_path,
+        live_positions=live_positions,
+        live_positions_checked_at_utc=live_positions_checked_at_utc,
+        flat_anchors=flat_anchors,
+        anchored_exclusions=anchored_exclusions,
     )
 
 
