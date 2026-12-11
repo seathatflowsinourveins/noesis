@@ -416,6 +416,19 @@ def test_a_folder_that_cannot_be_looked_into_is_a_refusal_not_an_absent_file(
     assert by_sym == {"CALI": _calibration_only_row()}
 
 
+def test_a_column_of_the_wrong_type_is_a_failure_of_the_file_not_of_a_row(tmp_path: Path) -> None:
+    """The pre-wall filter fails on the column's type before any row is read."""
+    rows = [{**row, "sim_prewall_only": "yes"} for row in _ROWS]
+    summary = write_summary(_summary_path(tmp_path), rows)
+    by_sym, prov = _load(summary, _calibration(tmp_path))
+    assert prov[scanner.SUMMARY_GATE_STATUS_FIELD] == scanner.PLAYBACK_GATE_REFUSED
+    assert prov[scanner.SUMMARY_GATE_REASON_FIELD] == (
+        "unreadable_summary_file:InvalidOperationError"
+    )
+    assert by_sym == {"CALI": _calibration_only_row()}
+    assert prov["summary_rows_taken"] == 0
+
+
 def test_a_failure_while_the_rows_are_read_leaves_none_of_them(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
