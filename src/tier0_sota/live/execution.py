@@ -874,9 +874,14 @@ EXIT_PENDING_REPLACE_DUE_SECS = 15.0
 # working reading turns old.
 EXIT_WAITING_UNREAD_MAX_SECS = 30.0
 # Reads of acting runs that go out without a slot are capped per lane and minute, so that the
-# lane's budget plus those reads stays inside the broker's own limit. The cap assumes the
-# budget is set at least this far under that limit, as the host sets it (180 against 200).
-EXIT_UNSLOTTED_READS_MAX_PER_MINUTE = 16
+# lane's budget plus those reads does not pass the broker's own limit. The cap assumes the
+# budget is set at least this far under that limit, as the host sets it (180 against 200):
+# with the cap at 20 a lane's budget and these reads together reach that limit, with nothing
+# under it, in a minute in which both are used up. Sixteen left four calls under it and made
+# the third of three guards breached in one second wait at the cap on a lane whose earlier
+# calls age out; the trading lead ruled twenty for this change. The count is over any sixty
+# seconds, like the budget's.
+EXIT_UNSLOTTED_READS_MAX_PER_MINUTE = 20
 # A form measured beside the build and not in force (False is the build as it stands): a read
 # of an acting run that would go out without a slot is sent only while an exit slot is free
 # for the order call that may follow it. With none free the run ends as a counted skip
