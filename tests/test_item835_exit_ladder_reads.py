@@ -1012,114 +1012,155 @@ def _published_counters(status: Any, acct: str) -> dict[str, int]:
     return {}
 
 
-@pytest.mark.parametrize(("read_slots_left", "on_reserve"), [(0, 3), (2, 1), (3, 0)])
-def test_a_rebuild_after_a_ledger_change_reads_on_the_reserve_where_a_lane_is_short(
-    tmp_path: Path, read_slots_left: int, on_reserve: int
-) -> None:
-    """The one slot rule of both rebuilds: read slots, then the reserve in its floored form.
+_ACCOUNT_REFRESH = ["get_account", "get_all_positions", "get_orders"]
 
-    One lane has ``read_slots_left`` read slots when a fill is recorded on another. The rebuild
-    runs on every lane all the same. The short lane takes what read slots it has and reads the
-    rest on its exit reserve, counted; every read has a slot, and none goes out over budget.
+
+def test_a_rebuild_after_a_ledger_change_waits_for_room_above_the_floor_on_every_lane(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The rebuild after a ledger change is of the last class, like the one for a new scan.
+
+    One lane is short of the floor when a fill is recorded on another. No lane is read: the
+    rebuild takes only what the ladder and the coverage pass leave, on every lane or on none,
+    and never reads on the exit reserve. The deferral is counted and logged. The ledger
+    signature stays as it was, so the change is not lost: on the first tick with room the
+    rebuild runs on every lane.
     """
     sims = _resting_sims()
     marks: dict[str, dict[str, int]] = {}
-    used: dict[str, int] = {}
     short = _LANES[2]
 
     def fill_recorded(ctx: SimpleNamespace) -> None:
-        _spend_read_room(ctx.farm.lanes[short], leave=read_slots_left)
-        used["before"] = _used(ctx.farm.lanes[short])
+        _starve_to(ctx.farm.lanes[short], execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
         _record_a_fill(ctx)
         _marker(sims, marks, "changed")(ctx)
 
-    def after(ctx: SimpleNamespace) -> None:
-        used["after"] = _used(ctx.farm.lanes[short])
-        _marker(sims, marks, "after")(ctx)
-
-    run = _supervise(tmp_path, sims, {3: fill_recorded, 4: after}, ticks=5, cadence=3600.0)
-    for acct, sim in sims.items():
-        assert _read_names(sim, marks["changed"][acct], marks["after"][acct]) == [
-            "get_account",
-            "get_all_positions",
-            "get_orders",
-        ], acct
-    counters = run.farm.lanes[short].counters
-    assert counters.get("rebuild_reserve_reads_total", 0) == on_reserve
-    assert "rebuild_deferred_total" not in counters
-    assert used["after"] - used["before"] == execution.REBUILD_READS_ACCOUNT_REFRESH
-    assert used["after"] <= run.farm.lanes[short].rate_budget.max_rpm - 4
-    for lane in run.farm.lanes.values():
-        assert "rebuild_over_budget_total" not in lane.counters  # the counter is gone
-
-
-def test_a_rebuild_after_a_ledger_change_is_deferred_whole_at_the_slots_kept_for_order_calls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """One lane's reserve is down to the four slots kept for order calls when a fill is recorded.
-
-    The rebuild is deferred on every lane: nothing is read. It is counted on the lane short of
-    room and on the lane whose ledger changed, in the status document, and the line names
-    both. The ledger signature stays as it was, so the change is not lost; after the hold the
-    rebuild runs on the first tick that has slots.
-    """
-    assert execution.LEDGER_REBUILD_FAILURE_HOLD_SECS == 5.0
-    short, other = _LANES[2], _LANES[1]
-
-    def supervise(root: Path, hold: float) -> tuple[SimpleNamespace, dict[str, list[str]]]:
-        sims = _resting_sims()
-        marks: dict[str, dict[str, int]] = {}
-
-        def fill_recorded(ctx: SimpleNamespace) -> None:
-            _spend_to(ctx.farm.lanes[short], 4)
-            _record_a_fill(ctx)
-            _marker(sims, marks, "changed")(ctx)
-
-        def room_again(ctx: SimpleNamespace) -> None:
-            _marker(sims, marks, "room")(ctx)
-            ctx.farm.lanes[short].rate_budget._timestamps.clear()
-
-        with monkeypatch.context() as patched:
-            patched.setattr(execution, "LEDGER_REBUILD_FAILURE_HOLD_SECS", hold)
-            run = _supervise(
-                root,
-                sims,
-                {3: fill_recorded, 6: room_again, 7: _marker(sims, marks, "after")},
-                ticks=9,
-                cadence=3600.0,
-            )
-        reads = {
-            "deferred": [
-                name
-                for acct, sim in sims.items()
-                for name in _read_names(sim, marks["changed"][acct], marks["room"][acct])
-            ],
-            "with room": _read_names(
-                sims[_ACCOUNT], marks["room"][_ACCOUNT], marks["after"][_ACCOUNT]
-            ),
-        }
-        return run, reads
+    def room_again(ctx: SimpleNamespace) -> None:
+        _marker(sims, marks, "room")(ctx)
+        ctx.farm.lanes[short].rate_budget._timestamps.clear()
 
     with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
-        run, reads = supervise(tmp_path / "unheld", 0.0)
-    # Ticks 3, 4 and 5: deferred, no lane read. Tick 6 has slots: the rebuild runs.
-    assert reads["deferred"] == []
-    assert reads["with room"] == ["get_account", "get_all_positions", "get_orders"]
+        run = _supervise(
+            tmp_path,
+            sims,
+            {3: fill_recorded, 6: room_again, 7: _marker(sims, marks, "after")},
+            ticks=9,
+            cadence=3600.0,
+        )
+    for acct, sim in sims.items():
+        # Ticks 3, 4 and 5: deferred, nothing read. Tick 6 has room: the rebuild runs.
+        assert _read_names(sim, marks["changed"][acct], marks["room"][acct]) == [], acct
+        assert _read_names(sim, marks["room"][acct], marks["after"][acct]) == _ACCOUNT_REFRESH
     assert _published_counters(run.status, short)["rebuild_deferred_total"] == 3
-    assert _published_counters(run.status, _ACCOUNT)["rebuild_deferred_total"] == 3
-    assert "rebuild_deferred_total" not in _published_counters(run.status, other)
+    for lane in run.farm.lanes.values():
+        assert "rebuild_reserve_reads_total" not in lane.counters  # never on the reserve
+        assert "rebuild_over_budget_total" not in lane.counters  # the counter is gone
     lines = [r.getMessage() for r in caplog.records if "rebuild_deferred_total" in r.getMessage()]
-    assert len(lines) == 2  # once a lane; the repeats are inside the log interval
-    assert all(
-        "ledger change" in line and f"{short} has no read slot" in line and _ACCOUNT in line
-        for line in lines
-    )
-    # With the hold the deferral is counted once and not tried again inside the hold, even
-    # after the room has come back.
-    run, reads = supervise(tmp_path / "held", 3600.0)
-    assert reads["deferred"] == [] and reads["with room"] == []
-    assert _published_counters(run.status, short)["rebuild_deferred_total"] == 1
-    assert _published_counters(run.status, _ACCOUNT)["rebuild_deferred_total"] == 1
+    assert len(lines) == 1 and "ledger change" in lines[0] and short in lines[0]
+
+
+def test_a_rebuild_after_a_ledger_change_runs_no_more_often_than_its_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A change seen inside the interval is served at its end, and not before."""
+    assert execution.LEDGER_REBUILD_MIN_INTERVAL_SECS == 30.0
+
+    def refreshes(root: Path, interval: float, ends: bool = False) -> dict[str, int]:
+        sims = _resting_sims()
+        marks: dict[str, dict[str, int]] = {}
+        sim = sims[_ACCOUNT]
+
+        def second_change(ctx: SimpleNamespace) -> None:
+            _marker(sims, marks, "second")(ctx)
+            _record_a_fill(ctx, _LANES[1])
+
+        with monkeypatch.context() as patched:
+            patched.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", interval)
+
+            def interval_ends(ctx: SimpleNamespace) -> None:
+                _marker(sims, marks, "end")(ctx)
+                if ends:
+                    # As if the interval had run out: the supervisor reads the value on
+                    # every tick, so no test has to wait for the clock.
+                    patched.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", 0.0)
+
+            _supervise(
+                root,
+                sims,
+                {
+                    3: lambda ctx: (_marker(sims, marks, "first")(ctx), _record_a_fill(ctx)),
+                    5: second_change,
+                    8: interval_ends,
+                },
+                ticks=11,
+                cadence=3600.0,
+            )
+
+        def count(since: str, until: str | None = None) -> int:
+            end = marks[until][_ACCOUNT] if until else None
+            return _read_names(sim, marks[since][_ACCOUNT], end).count("get_account")
+
+        return {
+            "first": count("first", "second"),
+            "second, inside": count("second", "end"),
+            "after the end": count("end"),
+        }
+
+    # The first change is served at once. The second lands inside the interval and waits.
+    assert refreshes(tmp_path / "long", 3600.0) == {
+        "first": 1,
+        "second, inside": 0,
+        "after the end": 0,
+    }
+    # At the end of the interval it is served, once.
+    assert refreshes(tmp_path / "ends", 3600.0, ends=True) == {
+        "first": 1,
+        "second, inside": 0,
+        "after the end": 1,
+    }
+    # With no interval every change has its rebuild.
+    assert refreshes(tmp_path / "none", 0.0) == {
+        "first": 1,
+        "second, inside": 1,
+        "after the end": 0,
+    }
+
+
+def test_a_row_that_lands_while_a_rebuild_reads_starts_another_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ledgers' state is noted before the rebuild reads them, not after it.
+
+    A row written by another process while the rebuild reads would otherwise be taken as read
+    without having been read. And a rebuild that finds nothing new does not start another.
+    """
+
+    def refreshes(root: Path, lands_during_the_read: bool) -> int:
+        sims = _resting_sims()
+        marks: dict[str, dict[str, int]] = {}
+        sim = sims[_ACCOUNT]
+        state: dict[str, Any] = {"armed": False, "ctx": None}
+        positions_at_broker = sim.get_all_positions
+
+        def get_all_positions() -> Any:
+            if state["armed"] and lands_during_the_read:
+                state["armed"] = False
+                _record_a_fill(state["ctx"], _LANES[1])  # another process writes a row
+            return positions_at_broker()
+
+        def fill_recorded(ctx: SimpleNamespace) -> None:
+            state.update(armed=True, ctx=ctx)
+            _marker(sims, marks, "changed")(ctx)
+            _record_a_fill(ctx)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(sim, "get_all_positions", get_all_positions)
+            patched.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", 0.0)
+            _supervise(root, sims, {3: fill_recorded}, ticks=8, cadence=3600.0)
+        return _read_names(sim, marks["changed"][_ACCOUNT]).count("get_account")
+
+    assert refreshes(tmp_path / "quiet", lands_during_the_read=False) == 1
+    assert refreshes(tmp_path / "lands", lands_during_the_read=True) == 2
 
 
 def test_a_position_without_a_guard_is_adopted_within_one_pass_while_another_is_in_exit(
@@ -3132,7 +3173,7 @@ def test_a_deferred_scan_arms_nothing_and_its_length_is_recorded(
     assert len(lines) == 1 and "waited" in lines[0] and "no candidate was armed" in lines[0]
 
 
-def test_a_ledger_change_with_a_new_scan_in_the_same_tick_follows_the_rule_of_the_ledger_change(
+def test_a_ledger_change_does_not_lift_a_new_scan_over_the_floor(
     tmp_path: Path,
 ) -> None:
     sims = _resting_sims()
@@ -3154,14 +3195,12 @@ def test_a_ledger_change_with_a_new_scan_in_the_same_tick_follows_the_rule_of_th
         ticks=5,
         cadence=3600.0,
     )
-    # One lane has no room above the floor. Without the ledger change the new scan would wait
-    # for it; with it the rebuild is not held to the floor and runs on every lane at once, on
-    # read slots that are there.
+    # One lane has no room above the floor. Both rebuilds are of the last class, so a ledger
+    # change in the same tick changes nothing: no lane is read, and it is counted.
     for acct, sim in sims.items():
-        names = _read_names(sim, marks["changed"][acct], marks["after"][acct])
-        assert names[:3] == ["get_account", "get_all_positions", "get_orders"], (acct, names)
+        assert _read_names(sim, marks["changed"][acct], marks["after"][acct]) == [], acct
     counters = run.farm.lanes[short].counters
-    assert "rebuild_deferred_total" not in counters
+    assert counters["rebuild_deferred_total"] >= 1
     assert "rebuild_reserve_reads_total" not in counters
 
 
@@ -3191,6 +3230,7 @@ def test_a_failed_rebuild_after_a_ledger_change_is_held_before_the_next_try(
         with monkeypatch.context() as patched:
             patched.setattr(execution, "adopt_unmanaged_broker_positions", adopt)
             patched.setattr(execution, "LEDGER_REBUILD_FAILURE_HOLD_SECS", hold)
+            patched.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", 0.0)
             _supervise(root, sims, {3: fill_recorded}, ticks=9, cadence=3600.0)
         return len(sims[_ACCOUNT].calls("get_account")) - sum(
             1
@@ -3237,7 +3277,7 @@ def _session_open(
     resting: tuple[str, ...] = (),
     events: bool = True,
     ledger_changes_a_minute: int = 0,
-    ledger_form: Literal["built", "last class"] = "built",
+    ledger_form: Literal["every change", "last class"] = "last class",
     ledger_interval: int = 0,
 ) -> SimpleNamespace:
     """Call it inside ``monkeypatch.context()``: each run sets its own clock.
@@ -3256,12 +3296,14 @@ def _session_open(
     without a guard and the breach in the middle.
 
     ``ledger_changes_a_minute`` spreads that many ledger changes evenly over each minute and
-    asks for the rebuild after a ledger change in one of two forms. ``built``: on every
-    change, with the rule of ``_take_ledger_rebuild_slots`` and its hold of five seconds
-    after a deferral. ``last class``: with the rule of the rebuild for a new scan (above the
-    floor, every lane or none, never on the reserve) and no more often than
-    ``ledger_interval`` seconds, a change seen inside the interval being served at its end.
-    In both the three reads a lane are counted on every lane.
+    asks for the rebuild after a ledger change in one of two forms. ``last class`` is the
+    build: the rule of the rebuild for a new scan (above the floor, every lane or none, never
+    on the reserve) and no more often than ``ledger_interval`` seconds, a change seen inside
+    the interval being served at its end. ``every change`` is the form that was withdrawn: on
+    every change, read slots and then the reserve as for the coverage pass's own rebuild, with
+    a hold of five seconds after a deferral. In both the three reads a lane are counted on
+    every lane. (The slot rules are the code's; the interval and the hold are this harness's,
+    since the supervisor's own live in its loop.)
     """
     farm, sim, guards = _adopted(root, (*waiting, *resting, "DDD", "EEE"))
     other_lane = _LANES[1]
@@ -3362,10 +3404,15 @@ def _session_open(
             ledger_since = second if ledger_since is None else ledger_since
         if ledger_since is not None:
             taken_before = reserve_reads_of_all_lanes()
-            if ledger_form == "built":
+            if ledger_form == "every change":
                 asked = second >= ledger_hold_until
-                got = asked and execution._take_ledger_rebuild_slots(
-                    farm, {_ACCOUNT}, lambda _lane, _counter, _why: None
+                got = asked and execution._take_rebuild_reads(
+                    farm,
+                    execution.REBUILD_READS_ACCOUNT_REFRESH,
+                    what="ledger change",
+                    holders={_ACCOUNT},
+                    waiting="the ledger change",
+                    note_deferral=lambda _lane, _counter, _why: None,
                 )
                 if asked and not got:
                     ledger_hold_until = second + int(execution.LEDGER_REBUILD_FAILURE_HOLD_SECS)
@@ -3475,11 +3522,12 @@ def _session_open(
 
 
 @pytest.mark.parametrize(
-    ("waiting_class", "figures"),
+    ("waiting_class", "unread_secs", "figures"),
     [
-        # As built: a waiting run reads on any read slot and then on the reserve.
+        # A waiting run reads on any read slot and then on the reserve (the first build).
         (
             1,
+            30.0,
             {
                 "pass_unread": 170,
                 "lowest_free": 4,
@@ -3488,11 +3536,13 @@ def _session_open(
                 "longest_wait": 39,
                 "shares": [77, 88, 95, 97],
                 "reserve_reads": 1,
+                "busiest_minute": 176,
             },
         ),
         # A waiting run reads on any read slot and never on the reserve.
         (
             2,
+            30.0,
             {
                 "pass_unread": 108,
                 "lowest_free": 18,
@@ -3501,12 +3551,14 @@ def _session_open(
                 "longest_wait": 42,
                 "shares": [77, 88, 95, 97],
                 "reserve_reads": 0,
+                "busiest_minute": 162,
             },
         ),
-        # A waiting run reads above the floor and the share, and on any read slot once the
-        # guard has gone unread for thirty seconds.
+        # As ruled and built: a waiting run reads above the floor and the share, and on any
+        # read slot once the guard has gone unread for thirty seconds.
         (
             3,
+            30.0,
             {
                 "pass_unread": 0,
                 "lowest_free": 24,
@@ -3515,44 +3567,231 @@ def _session_open(
                 "longest_wait": 30,
                 "shares": [37, 21, 10, 6],
                 "reserve_reads": 0,
+                "busiest_minute": 156,
+            },
+        ),
+        # The same with the unread time at fifteen and at ten seconds.
+        (
+            3,
+            15.0,
+            {
+                "pass_unread": 1,
+                "lowest_free": 18,
+                "runs": 48,
+                "reads": 96,
+                "longest_wait": 20,
+                "shares": [47, 27, 12, 8],
+                "reserve_reads": 0,
+                "busiest_minute": 162,
+            },
+        ),
+        (
+            3,
+            10.0,
+            {
+                "pass_unread": 3,
+                "lowest_free": 18,
+                "runs": 53,
+                "reads": 104,
+                "longest_wait": 20,
+                "shares": [50, 29, 13, 9],
+                "reserve_reads": 0,
+                "busiest_minute": 162,
             },
         ),
     ],
 )
 def test_measured_a_session_open_with_three_waiting_guards_for_405_seconds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waiting_class: int, figures: dict[str, Any]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    waiting_class: int,
+    unread_secs: float,
+    figures: dict[str, Any],
 ) -> None:
-    """The test of point 3 of the ruling on the first rank, in its three variants.
+    """The test of point 3 of the ruling on the first rank, in its variants. Test figures.
 
-    What the figures say. With the waiting runs in class 1 (as built) or in class 2, three
-    guards waiting on the cancel of their stops read twice a second each: the coverage pass of
-    their lane goes without its pair on most passes, and entries are deferred on every lane
-    for nearly all of the wait. With the waiting runs in class 3 the pass reads on every pass,
-    the exit reserve is not touched, and entries are deferred in part of the first minute
-    only; each waiting guard is then read every nine seconds on average and never left
-    unread for more than thirty.
+    What the figures say. With the waiting runs in class 1 or in class 2, three guards waiting
+    on the cancel of their stops read twice a second each: the coverage pass of their lane
+    goes without its pair on most passes, and entries are deferred on every lane for nearly
+    all of the wait. With the waiting runs in class 3 and the unread time at thirty seconds
+    (as ruled and built) the pass reads on every pass, the exit reserve is not touched, and
+    entries are deferred in part of the first minute only; each waiting guard is then read
+    every nine seconds on average and never left unread for more than thirty. At fifteen and
+    at ten seconds the guards come due together in the cold start, the read room goes to
+    nothing there, and the pass loses its pair on one and on three passes.
 
-    In all three: no order call and no acting run is refused or made to wait (the breach in
-    the middle of the wait has its exit order out one second after its trigger), and the
-    rebuild for the close and for the position without a guard gets its slots on the pass that
-    asks for them.
+    In all of them: no order call and no acting run is refused or made to wait (the breach in
+    the middle of the wait has its exit order out one second after its trigger), the rebuild
+    for the close and for the position without a guard gets its slots on the pass that asks
+    for them, no read goes out without a slot, by guard and by lane, and the account's calls
+    in the busiest minute, counted at the fake broker, stay inside the budget of 180 and so
+    inside the broker's 200.
     """
     with monkeypatch.context() as scoped:
-        run = _session_open(tmp_path, scoped, waiting_class)
+        run = _session_open(tmp_path, scoped, waiting_class, unread_secs=unread_secs)
     # The gates that hold in every variant.
     assert run.skips_owed == dict.fromkeys(run.skips_owed, 0)
     assert run.late_submit == 1 and run.unslotted == 0
+    assert run.unslotted_by_guard == dict.fromkeys(run.unslotted_by_guard, 0)
+    assert run.unslotted_by_lane == dict.fromkeys(_LANES, 0)
     assert run.closed is True and run.rebuild_waits == {"DDD": 0, "FFF": 0}
     assert run.rebuild_deferrals == []
     assert run.unread[_LANES[1]] == run.unread[_LANES[2]] == 0
     # The figures of this variant.
-    assert run.unread[_ACCOUNT] == figures["pass_unread"]
-    assert run.lowest_free == figures["lowest_free"]
-    assert max(run.runs.values()) == figures["runs"]
-    assert max(run.reads.values()) in (figures["reads"], figures["reads"] + 2)
-    assert run.longest_wait == figures["longest_wait"]
-    assert run.shares == figures["shares"]
-    assert run.reserve_reads == figures["reserve_reads"]
+    measured = {
+        "pass_unread": run.unread[_ACCOUNT],
+        "lowest_free": run.lowest_free,
+        "runs": max(run.runs.values()),
+        "reads": min(run.reads.values()),
+        "longest_wait": run.longest_wait,
+        "shares": run.shares,
+        "reserve_reads": run.reserve_reads,
+        "busiest_minute": run.busiest_minute,
+    }
+    assert measured == figures
     # The longest wait is inside the sixty seconds after which a position is classed
-    # unprotected, in every variant.
-    assert run.longest_wait < 60
+    # unprotected, and the busiest minute inside the broker's own allowance, in every variant.
+    assert run.longest_wait < 60 and run.busiest_minute <= 180 < 200
+
+
+@pytest.mark.parametrize(
+    ("stuck_cancel", "figures"),
+    [
+        # The broker refuses the cancel of an order it has not accepted (the fake broker's
+        # answer): the ladder sends it again on every run, each an acting run.
+        (
+            "refused",
+            {
+                "pass_unread": 193,
+                "lowest_free": 0,
+                "runs": 145,
+                "longest_wait": 39,
+                "shares": [73, 87, 94, 96],
+                "busiest_minute": 196,
+                "unslotted": 112,
+                "acting_runs_skipped": 774,
+                "late_submit": 3,
+                "rebuild_waits": {"FFF": 0},
+            },
+        ),
+        # The broker accepts the cancel and the order reads pending cancel from then on.
+        (
+            "accepted",
+            {
+                "pass_unread": 5,
+                "lowest_free": 19,
+                "runs": 52,
+                "longest_wait": 30,
+                "shares": [60, 33, 15, 10],
+                "busiest_minute": 161,
+                "unslotted": 0,
+                "acting_runs_skipped": 0,
+                "late_submit": 1,
+                "rebuild_waits": {"DDD": 0, "FFF": 0},
+            },
+        ),
+    ],
+)
+def test_measured_a_session_open_with_three_exit_orders_not_accepted_for_405_seconds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stuck_cancel: Any, figures: dict[str, Any]
+) -> None:
+    """The same shape with the other kind of waiting guard: its exit order is not accepted.
+
+    Test figures, and a finding. After fifteen seconds the ladder's own rule cancels such an
+    order. What follows turns on the broker's answer. If it accepts the cancel, the guards
+    wait as the guards of the first shape do (the pass loses its pair on five passes of the
+    first minute, where the three acting runs of second fifteen come on top of the cold
+    start). If it refuses, the ladder sends the cancel again on every run, as it did before
+    this change, and each such run is an acting run: the lane's budget goes to nothing, its
+    four kept slots included, the cap on reads without a slot is reached, the coverage pass
+    of the lane is not read, and the close of the fourth guard is not seen. That is what the
+    build does; the figures are asserted so that a change to it is seen here.
+    """
+    with monkeypatch.context() as scoped:
+        run = _session_open(
+            tmp_path, scoped, 3, waiting_on="exit accept", stuck_cancel=stuck_cancel
+        )
+    measured = {
+        "pass_unread": run.unread[_ACCOUNT],
+        "lowest_free": run.lowest_free,
+        "runs": max(run.runs.values()),
+        "longest_wait": run.longest_wait,
+        "shares": run.shares,
+        "busiest_minute": run.busiest_minute,
+        "unslotted": run.unslotted_by_lane[_ACCOUNT],
+        "acting_runs_skipped": sum(run.skips_owed.values()),
+        "late_submit": run.late_submit,
+        "rebuild_waits": run.rebuild_waits,
+    }
+    assert measured == figures
+    # The cap holds the account's calls inside the broker's allowance in both.
+    assert run.busiest_minute <= 180 + execution.EXIT_UNSLOTTED_READS_MAX_PER_MINUTE < 200
+
+
+_LEDGER_SHAPES: dict[str, dict[str, Any]] = {
+    "session open": {},
+    "one guard in exit": {"waiting": (), "resting": ("AAA",), "events": False},
+}
+
+
+@pytest.mark.parametrize(
+    ("shape", "a_minute", "form", "interval", "figures"),
+    [
+        # (pass unread on PA1, lowest free, reserve reads of this rebuild, runs of a guard,
+        #  longest stretch of a guard, entries deferred, longest change-to-rebuild, rebuilds)
+        ("session open", 26, "every change", 0, (13, 6, 12, 22, 53, [63, 45, 75, 84], 15, 169)),
+        ("session open", 26, "last class", 15, (1, 19, 0, 35, 30, [47, 27, 12, 8], 29, 26)),
+        ("session open", 26, "last class", 30, (0, 20, 0, 40, 30, [43, 25, 12, 7], 29, 14)),
+        ("session open", 5, "every change", 0, (3, 15, 3, 29, 30, [47, 27, 12, 8], 0, 33)),
+        ("session open", 5, "last class", 15, (0, 18, 0, 35, 30, [47, 27, 12, 8], 29, 25)),
+        ("session open", 5, "last class", 30, (0, 21, 0, 40, 30, [40, 23, 11, 7], 40, 13)),
+        ("one guard in exit", 26, "every change", 0, (7, 6, 14, 35, 42, [40, 70, 86, 91], 0, 175)),
+        ("one guard in exit", 26, "last class", 15, (0, 46, 0, 115, 30, [13, 10, 5, 3], 14, 27)),
+        ("one guard in exit", 26, "last class", 30, (0, 50, 0, 134, 30, [7, 5, 2, 1], 28, 14)),
+        ("one guard in exit", 5, "every change", 0, (0, 43, 0, 109, 30, [13, 11, 5, 3], 0, 33)),
+        ("one guard in exit", 5, "last class", 15, (0, 46, 0, 115, 30, [7, 7, 3, 2], 12, 27)),
+        ("one guard in exit", 5, "last class", 30, (0, 50, 0, 134, 30, [7, 5, 2, 1], 24, 14)),
+    ],
+)
+def test_measured_the_rebuild_after_a_ledger_change_in_two_forms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: str,
+    a_minute: int,
+    form: Any,
+    interval: int,
+    figures: tuple[Any, ...],
+) -> None:
+    """The rebuild after a ledger change at the rates of the paper record. Test figures.
+
+    ``last class`` at thirty seconds is the build: above the floor, every lane or none, never
+    on the reserve, no more often than the interval, a change inside the interval served at
+    its end. ``every change`` is the form that was withdrawn: every change, read slots, then
+    the reserve, deferred with a hold. At 26 changes a minute, the busiest minute of the paper
+    record, that form takes the read room of every lane and reads on the reserve down to two
+    slots above the kept ones; the last class keeps the pass reading and costs the time from a
+    change to its rebuild.
+    """
+    with monkeypatch.context() as scoped:
+        run = _session_open(
+            tmp_path,
+            scoped,
+            3,
+            ledger_changes_a_minute=a_minute,
+            ledger_form=form,
+            ledger_interval=interval,
+            **_LEDGER_SHAPES[shape],
+        )
+    measured = (
+        run.unread[_ACCOUNT],
+        run.lowest_free,
+        run.ledger.reserve_reads,
+        min(run.runs.values()),
+        run.longest_wait,
+        run.shares,
+        run.ledger.longest_wait,
+        run.ledger.rebuilds,
+    )
+    assert measured == figures
+    # No acting run is skipped in any of them, and the reserve keeps the order calls' slots.
+    assert sum(run.skips_owed.values()) == 0 and run.lowest_free >= 4

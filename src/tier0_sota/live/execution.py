@@ -763,9 +763,13 @@ REBUILD_RETRY_HOLD_SECS = 60.0
 # exit ladder leave.
 REBUILD_READS_ACCOUNT_REFRESH = 3
 REBUILD_READS_SECOND_POSITION_LIST = 1
-# A rebuild after a ledger change is never held back for read room. If it fails, the next try
-# waits this long, so that a rebuild that keeps failing does not take its read slots on every
-# tick ahead of the coverage pass.
+# A rebuild after a ledger change is of the last class, like the rebuild for a new scan: above
+# the floor, every lane or none, never on the exit reserve. It runs no more often than this; a
+# change seen inside the interval is served at its end. (The ledgers change several times a
+# minute whether or not a lane holds anything: another process stamps its cursor there.)
+LEDGER_REBUILD_MIN_INTERVAL_SECS = 30.0
+# If that rebuild fails, the next try waits this long, so that a rebuild that keeps failing
+# does not take its read slots on every tick.
 LEDGER_REBUILD_FAILURE_HOLD_SECS = 5.0
 # A deferred rebuild or an unread coverage pass is logged at once and then at most this often.
 READ_DEFERRAL_LOG_SECS = 30.0
@@ -11082,8 +11086,10 @@ def _take_rebuild_reads(
 ) -> bool:
     """``reads`` reads a lane for a rebuild that does not wait on read room: every lane or none.
 
-    The one rule of the rebuild the coverage pass asks for and of the rebuild after a ledger
-    change (Item 835). A lane takes the read slots that are left, with no floor. What it
+    The rule of the rebuild the coverage pass asks for (Item 835); the rebuild after a ledger
+    change and the one for a new scan are of the last class
+    (``_take_last_class_rebuild_slots``). A lane takes the read slots that are left, with no
+    floor. What it
     lacks it reads on the exit reserve in its floored form, counted
     (``rebuild_reserve_reads_total``). Only when a lane's reserve is down to the slots kept
     for order calls as well is the rebuild deferred, whole, on every lane: nothing is read
@@ -11128,11 +11134,11 @@ def _take_last_class_rebuild_slots(
 ) -> bool:
     """The read slots of a rebuild of the last class: every lane or none (Item 835).
 
-    The rebuild for a new scan generation ranks below the coverage pass and the exit ladder:
-    it runs only while every lane keeps the re-peg's headroom floor after its reads, and never
-    reads on the exit reserve. One lane short defers the whole rebuild, which then reads
-    nothing and applies nothing; the caller tries again later. (The rebuild the coverage pass
-    asks for and the rebuild after a ledger change have their own rule:
+    The rebuild for a new scan generation and the rebuild after a ledger change rank below the
+    coverage pass and the exit ladder: they run only while every lane keeps the re-peg's
+    headroom floor after their reads, and never read on the exit reserve. One lane short
+    defers the whole rebuild, which then reads nothing and applies nothing; the caller tries
+    again later. (The rebuild the coverage pass asks for has its own rule:
     ``_take_rebuild_reads``.)
     """
     now_s = time.time()
@@ -11174,27 +11180,6 @@ def _take_pass_rebuild_slots(
         what="coverage pass",
         holders={key.partition(":")[0] for key in waiting},
         waiting=str(sorted(waiting)),
-        note_deferral=note_deferral,
-    )
-
-
-def _take_ledger_rebuild_slots(
-    farm: PaperFarmCoordinator,
-    changed: set[str],
-    note_deferral: Callable[[AlpacaPaperLane, str, str], None],
-) -> bool:
-    """The account refresh of a rebuild after a ledger change: every lane or none.
-
-    The same rule as for the rebuild the coverage pass asks for (``_take_rebuild_reads``),
-    with the three reads of an account refresh. ``changed`` names the accounts whose ledger
-    changed; a deferral is counted on those lanes as well as on the lane short of room.
-    """
-    return _take_rebuild_reads(
-        farm,
-        REBUILD_READS_ACCOUNT_REFRESH,
-        what="ledger change",
-        holders=set(changed),
-        waiting=f"the ledger change of {sorted(changed)}",
         note_deferral=note_deferral,
     )
 
@@ -18351,6 +18336,7 @@ def run_execution(
     rebuild_hold_until: dict[str, float] = {}
     scan_deferred_since: float | None = None
     ledger_rebuild_hold_until = 0.0
+    ledger_rebuild_last_mono = float("-inf")
     # Item 835: what the account refresh of this tick read, for the coverage pass of the same
     # tick (no second reader), and when a deferred read was last logged.
     rebuild_share: dict[str, Any] = {"pairs": {}, "attempts": -1}
@@ -18726,26 +18712,18 @@ def run_execution(
             LEDGER_REBUILD_FAILURE_HOLD_SECS,
         )
 
-    def take_ledger_rebuild_slots(cur_sig: tuple[object, ...]) -> bool:
+    def take_ledger_rebuild_slots() -> bool:
         """The read slots of a rebuild after a ledger change: every lane or none (Item 835).
 
-        Read slots, then the exit reserve in its floored form; deferred whole only when a
-        lane's reserve is down to the slots kept for order calls. A deferral is counted on the
-        lane short of room and on the lanes whose ledger changed, and the next try is held
-        like the one after a failed rebuild. The ledger signature stays as it was, so the
-        change is not lost: the rebuild runs on the first tick after the hold that has slots.
+        Last class: above the floor on every lane, never on the reserve. Without them nothing
+        is read; the ledger signature stays as it was, so the change is not lost, and the next
+        tick tries again. With them the interval starts.
         """
-        nonlocal ledger_rebuild_hold_until
-        before = cached_ledger_sig or ()
-        changed = {
-            acct
-            for index, acct in enumerate(farm.required_accounts)
-            if index >= len(before) or index >= len(cur_sig) or before[index] != cur_sig[index]
-        }
-        if _take_ledger_rebuild_slots(farm, changed, note_read_deferral):
-            return True
-        ledger_rebuild_hold_until = time.monotonic() + LEDGER_REBUILD_FAILURE_HOLD_SECS
-        return False
+        nonlocal ledger_rebuild_last_mono
+        if not take_rebuild_read_slots(REBUILD_READS_ACCOUNT_REFRESH, "ledger change"):
+            return False
+        ledger_rebuild_last_mono = time.monotonic()
+        return True
 
     def take_pass_rebuild_slots(waiting: set[str]) -> bool:
         """One read a lane for the rebuild the coverage pass asks for: every lane or none."""
@@ -18769,6 +18747,9 @@ def run_execution(
         nonlocal cached_ledger_sig, guards, stop_coverage_actions
         prev_guards = dict(guards)
         cal_trails = _get_calibration_trails()
+        # The ledgers' state is noted before the rebuild reads them, not after: a row that
+        # lands while it reads then shows as a change and starts another rebuild.
+        ledger_sig_before = _ledger_sig()
         with open_bounded_duckdb(
             manifest_dir / "paper_farm_runner.duckdb",
             lock_attempts=30,
@@ -18860,7 +18841,7 @@ def run_execution(
                         guard.non_noise_min_trail_pct = guard._effective_non_noise_min_trail_pct(
                             sess, ref_px, guard._trail_spec(sess, ref_px)
                         )
-        cached_ledger_sig = _ledger_sig()
+        cached_ledger_sig = ledger_sig_before
 
     def audit_coverage(
         snapshots: Mapping[str, tuple[list[Any], list[Any]]], now_dt: datetime, sess: str
@@ -19081,6 +19062,8 @@ def run_execution(
             if forced or key in closing_keys or now_mono >= rebuild_hold_until.get(key, 0.0)
         }
         if due and take_pass_rebuild_slots(due):
+            # Noted before the rebuild reads the ledgers, as in ``_reconcile_live_guards``.
+            ledger_sig_before = _ledger_sig()
             with open_bounded_duckdb(
                 manifest_dir / "paper_farm_runner.duckdb",
                 lock_attempts=30,
@@ -19155,7 +19138,7 @@ def run_execution(
                     now_utc=now_dt,
                 )
                 _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
-            cached_ledger_sig = _ledger_sig()
+            cached_ledger_sig = ledger_sig_before
             # What a rebuild could not resolve (an ineligible position, a fill still settling)
             # is looked at again after a pause, not on every tick.
             unresolved = rebuild_keys(actions) & due
@@ -19581,6 +19564,7 @@ def run_execution(
     def refresh() -> None:
         nonlocal cached_scan_doc, cached_scan_sig, cached_scan_ts
         nonlocal cached_tca_ok, cached_tca_sig, guards, scan_generation
+        nonlocal ledger_rebuild_last_mono
         try:
             scan_st = scan_path.stat()
         except FileNotFoundError:
@@ -19600,21 +19584,24 @@ def run_execution(
             scan_ts = cached_scan_ts
         now = datetime.now(UTC)
         cur_ledger_sig = _ledger_sig()
+        ledger_pending = cached_ledger_sig is not None and cur_ledger_sig != cached_ledger_sig
+        # A change inside the interval is served at its end: the signature stays as it was
+        # until a rebuild has read the ledgers.
         ledger_changed = (
-            cached_ledger_sig is not None
-            and cur_ledger_sig != cached_ledger_sig
+            ledger_pending
             and time.monotonic() >= ledger_rebuild_hold_until
+            and time.monotonic() - ledger_rebuild_last_mono >= LEDGER_REBUILD_MIN_INTERVAL_SECS
         )
         # Item 835: an exit in progress no longer rebuilds the guards on every tick. Its close
         # is seen by the coverage pass, whose own rebuild records the re-entry cooldown and the
         # queued reverse (``_reconcile_stop_coverage``). A rebuild here follows a ledger change
-        # or a new scanner generation, with its reads counted. One for a new generation that
-        # gets no slots applies nothing and is tried again on the next tick. One after a ledger
-        # change takes read slots and then the exit reserve in its floored form; it is deferred
-        # only when a lane's reserve is down to the slots kept for order calls, and then held
-        # for a few seconds. No read of a rebuild goes out without a slot.
+        # or a new scanner generation, with its reads counted. Both are of the last class: one
+        # that gets no slots above the floor on every lane applies nothing and is tried again
+        # on the next tick, and neither reads on the exit reserve. The one after a ledger
+        # change runs no more often than LEDGER_REBUILD_MIN_INTERVAL_SECS. No read of a
+        # rebuild goes out without a slot.
         if not 0 <= (now - scan_ts).total_seconds() < 90:
-            if ledger_changed and take_ledger_rebuild_slots(cur_ledger_sig):
+            if ledger_changed and take_ledger_rebuild_slots():
                 cur_sess = current_session()
                 try:
                     _reconcile_live_guards(now, cur_sess)
@@ -19641,7 +19628,7 @@ def run_execution(
             cached_tca_sig = tca_sig
         calibration_ok = cached_tca_ok
         if doc["generated_at_utc"] == scan_generation:
-            if ledger_changed and take_ledger_rebuild_slots(cur_ledger_sig):
+            if ledger_changed and take_ledger_rebuild_slots():
                 cur_sess = current_session()
                 rows_cached = _merge_scanner_candidate_rows(doc, default_session=cur_sess)
                 try:
@@ -19662,22 +19649,21 @@ def run_execution(
                 note_reconcile_recovered()
             return
         nonlocal disarmed_false_alarms_total, scan_deferred_since
-        if not (
-            take_ledger_rebuild_slots(cur_ledger_sig)
-            if ledger_changed
-            else take_rebuild_read_slots(REBUILD_READS_ACCOUNT_REFRESH, "new scanner generation")
-        ):
+        if not take_rebuild_read_slots(REBUILD_READS_ACCOUNT_REFRESH, "new scanner generation"):
             # Item 835: no room for this generation's account refresh. Nothing is rebuilt, and
             # the candidates of the generation before it are cleared, as for a stale scan: the
             # scanner has replaced that plan, and no entry goes out on it. The next tick tries
-            # again. (With a ledger change in the same tick the rebuild follows the rule of the
-            # ledger change: it is not held to the floor, and reads on the reserve when short.)
+            # again. (A ledger change in the same tick changes nothing here: its rebuild is of
+            # the same class, and this rebuild serves it.)
             candidates.clear()
             ibkr_candidates.clear()
             paper_candidates.clear()
             if scan_deferred_since is None:
                 scan_deferred_since = time.monotonic()
             return
+        if ledger_pending:
+            # This rebuild reads the ledgers too: the interval of the other one starts here.
+            ledger_rebuild_last_mono = time.monotonic()
         if scan_deferred_since is not None:
             LOG.warning(
                 "scan_generation_deferred: the rebuild for a new scanner generation waited "
