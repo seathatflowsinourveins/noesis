@@ -1762,6 +1762,32 @@ def test_a_waiting_run_reads_like_the_last_class_and_never_on_the_reserve(
     assert len(_exit_orders(sim)) == 1 and guard.exit_act_owed(_SESSION) is True
 
 
+def test_a_run_that_keeps_working_stops_does_not_start_without_room_for_its_four_reads(
+    tmp_path: Path,
+) -> None:
+    """The reads a repeat run cannot do without, in the mode that keeps working stops.
+
+    There the run reads the position, its rung, the open orders and the position after them:
+    four, where the same guard outside that mode reads two. With room for three above the
+    line the repeat reads stop at, the run does not start: nothing is read and no slot is
+    taken, so that it does not spend three reads and end before the one it acts on.
+    """
+    sim, guard, _rung = _working(tmp_path)
+    lane = guard.lane
+    assert guard._ladder_min_reads() == 2
+    guard.deferred_residual_exit = True
+    assert guard._ladder_min_reads() == 4
+    assert guard._ladder_read_class(_SESSION) == (3, False)
+    _starve_above_share(lane, 2)
+    before, used, skips = len(sim.call_log), _used(lane), guard.exit_skips
+    _run(guard)
+    assert guard.exit_skips == skips + 1 and len(sim.call_log) == before and _used(lane) == used
+    # Outside that mode the same room is enough for the run's two reads.
+    guard.deferred_residual_exit = False
+    _run(guard)
+    assert guard.exit_skips == skips + 1 and len(sim.call_log) == before + 2
+
+
 def test_an_acting_run_is_never_refused_a_read_and_leaves_the_order_calls_their_slots(
     tmp_path: Path,
 ) -> None:
