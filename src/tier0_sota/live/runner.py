@@ -41,7 +41,10 @@ from tier0_sota.live.paper_farm import (
     _ENTRY_REJECT_CAUSE_PREFIX,
     ALPACA_LANE_PROFILES,
     IBKR_PAPER_ACCOUNT,
+    INTEGRITY_ERROR_PARK_REASON,
+    MISSING_CAUSAL_QUOTE_AFTER_GRACE,
     PAPER_ALPACA_ENDPOINT,
+    TEST_ORDER_CLIENT_ID_PREFIXES,
     TEST_ORDER_FILL_RESOLUTION_REASONS,
     AlpacaPaperLane,
     IbkrPaperAdapter,
@@ -61,7 +64,12 @@ from tier0_sota.live.paper_farm import (
     round_lot_up,
     select_situation_lane,
 )
-from tier0_sota.live.performance import aggregate_paper_farm_performance
+from tier0_sota.live.performance import (
+    aggregate_paper_farm_performance,
+    normalize_live_positions,
+    resolve_flat_anchor_utc,
+    verify_lane_inventory_parity,
+)
 from tier0_sota.live.scanner import (
     DEFAULT_PIN_SYMBOLS,
     ExtremeMoverScanner,
@@ -883,7 +891,7 @@ def _is_synthetic_exit_cid(order_cid: str | None, base_id: str) -> bool:
 # Client order ids of orders test scripts place on a paper account outside the engine's ledger
 # (``adr0040-flat-``/``adr0040-entry-``: the ADR-0040 E2E; ``noesis-e2e-``: the bracket harness)
 # and of every order the engine sends. A test name is never an engine name.
-_TEST_ORDER_CID_PREFIXES: tuple[str, ...] = ("noesis-e2e-", "adr0040-")
+_TEST_ORDER_CID_PREFIXES: tuple[str, ...] = TEST_ORDER_CLIENT_ID_PREFIXES
 _ENGINE_CID_PREFIXES: tuple[str, ...] = ("noesis-", "exit-", "stop-", "regt-", "adopted-")
 _TEST_ORDER_FILL_REASON = TEST_ORDER_FILL_RESOLUTION_REASONS[0]
 
@@ -1021,6 +1029,7 @@ def _build_exit_context_tuple(
         allow_rth_trade_fallback=True,
         rth_quote_lookback_secs=60,
     )
+    side = "LONG" if order.side.value == "buy" else "SHORT"
     if mid is None:
         oid = str(getattr(order, "id", "") or "")
         ref_iso = ref_ts.isoformat() if isinstance(ref_ts, datetime) else str(ref_ts)
@@ -1033,11 +1042,22 @@ def _build_exit_context_tuple(
             synthetic,
             session,
         )
-        raise ValueError(
+        raise _OwnedExitAwaitsCausalQuote(
             "Owned exit awaits a causal quote at broker submission "
-            f"(order_id={oid}, symbol={order.symbol}, ref_ts={ref_iso}, synthetic={synthetic})"
+            f"(order_id={oid}, symbol={order.symbol}, ref_ts={ref_iso}, synthetic={synthetic})",
+            ref_ts=ref_ts,
+            context_without_arrival=(
+                order.symbol,
+                side,
+                Decimal(str(decision)),
+                None,
+                session,
+                "PROTECTIVE_EXIT",
+                Decimal(0),
+                None,
+                ref_ts,
+            ),
         )
-    side = "LONG" if order.side.value == "buy" else "SHORT"
     return (
         order.symbol,
         side,
@@ -1049,6 +1069,106 @@ def _build_exit_context_tuple(
         None,
         ref_ts,
     )
+
+
+class _OwnedExitAwaitsCausalQuote(ValueError):
+    """An owned exit whose causal arrival quote the broker does not (yet) hold.
+
+    A ``ValueError`` whose text is the one this deferral always had, so every caller that waits
+    on it (``_is_deferrable_reconcile_error``) still does. It also carries the reference time
+    the quote was asked at and the exit's context with the arrival left ``None``, for the one
+    caller that may stop waiting: ``_missing_causal_quote_context``.
+    """
+
+    def __init__(
+        self, message: str, *, ref_ts: Any, context_without_arrival: tuple[Any, ...]
+    ) -> None:
+        super().__init__(message)
+        self.ref_ts = ref_ts
+        self.context_without_arrival = context_without_arrival
+
+
+class _OwnedExitMissingCausalQuoteContext(tuple):
+    """An owned exit's context whose arrival price is ``None``: no causal quote after the grace.
+
+    ``record_broker_fill`` writes such a fill with a NULL arrival price and NULL IS figures and
+    ``causal_quote_status`` as its provenance. Shares, fill price and fees are exact.
+    """
+
+    causal_quote_status: str = MISSING_CAUSAL_QUOTE_AFTER_GRACE
+
+
+# How long an owned exit may wait for its causal arrival quote before it is recorded without
+# one. The causal trade fallback of ``midpoint_asof`` looks back this far, and it stays under the
+# aggregator's 600 s cursor-stall threshold, so a symbol the broker never quoted (a quiet name at
+# a session boundary) cannot stall a lane's cursor into a deployment blocker.
+_OWNED_EXIT_CAUSAL_QUOTE_GRACE_SECS = 300.0
+
+
+def _aggregator_inventory_inputs(
+    inventory_checks: Mapping[str, Mapping[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The aggregator's ``(live_positions, live_positions_checked_at_utc)`` from one cycle.
+
+    ``inventory_checks`` is what ``refresh_accounts`` filled (``{"positions",
+    "checked_at_utc"}`` per checked lane). A lane without a read time is left out of the time map.
+    """
+    positions = {acct: check["positions"] for acct, check in inventory_checks.items()}
+    checked_at = {
+        acct: check["checked_at_utc"]
+        for acct, check in inventory_checks.items()
+        if check["checked_at_utc"] is not None
+    }
+    return positions, checked_at
+
+
+def _aware_utc_or_none(value: Any) -> datetime | None:
+    """``value`` (a datetime or ISO-8601 text) as aware UTC; ``None`` when it states no offset.
+
+    Unlike ``_normalize_utc_dt`` a naive value is never assumed to be UTC (``tzinfo is None``
+    and a ``tzinfo`` whose ``utcoffset`` is ``None`` are both naive).
+    """
+    parsed: datetime | None = None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed is None or parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _missing_causal_quote_context(
+    exc: _OwnedExitAwaitsCausalQuote,
+    *,
+    now_utc: datetime | None,
+    grace_secs: float,
+) -> _OwnedExitMissingCausalQuoteContext | None:
+    """The exit's context without an arrival once ``grace_secs`` have passed; ``None`` before.
+
+    Inside the window the caller keeps waiting (it re-raises): the quote may only be late. Past
+    it the fill is recorded with an honest NULL arrival. A quote from after the reference time
+    is never used in its place, and the fill is never dropped: its shares belong in the ledger.
+    A reference time that cannot be read, or that states no UTC offset, never ends the wait: a
+    naive time read on the host's local clock could shift the window by hours. A naive
+    ``now_utc`` is a caller error and raises.
+    """
+    ref_ts = _aware_utc_or_none(exc.ref_ts)
+    if ref_ts is None:
+        return None
+    if now_utc is None:
+        now = datetime.now(UTC)
+    else:
+        aware_now = _aware_utc_or_none(now_utc) if isinstance(now_utc, datetime) else None
+        if aware_now is None:
+            raise ValueError(f"now_utc must be a timezone-aware datetime, got {now_utc!r}")
+        now = aware_now
+    if (now - ref_ts).total_seconds() <= max(0.0, float(grace_secs)):
+        return None
+    return _OwnedExitMissingCausalQuoteContext(exc.context_without_arrival)
 
 
 _DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS = 16
@@ -2310,6 +2430,7 @@ def _park_reconcile_fill(
     reason: str,
     details: Mapping[str, Any] | None = None,
     resolution_reason: str | None = None,
+    reopen_resolved: bool = False,
 ) -> bool:
     """Persist a reconcile fill durably into ``paper_parked_fills`` (idempotent).
 
@@ -2317,6 +2438,11 @@ def _park_reconcile_fill(
     terminal from birth: ``resolved_at_utc`` is set at insert, for a fill no code can ever
     attribute (a purged broker order). Returns True when a row was inserted, False when
     ``(lane, execution_id)`` already had one (which is left untouched).
+
+    With ``reopen_resolved`` (an open fault only) an existing terminal row of the execution is
+    re-opened under ``reason``, its earlier disposition kept in ``details_json``
+    (``reopened_from``), and True is returned: a fill the ledger refused always leaves an open
+    fault, even when an earlier run had resolved that execution.
     """
     ensure_parked_fills_table(conn)
     execution_id = str(fill.get("id") or "").strip()
@@ -2357,7 +2483,63 @@ def _park_reconcile_fill(
             order_group_id,
         ],
     ).fetchall()
-    return bool(inserted)
+    if inserted or not reopen_resolved or resolution_reason is not None:
+        return bool(inserted)
+    prior = conn.execute(
+        "SELECT reason, resolved_at_utc, resolution_reason, details_json FROM paper_parked_fills "
+        "WHERE lane = ? AND execution_id = ? AND resolved_at_utc IS NOT NULL",
+        [lane_account, execution_id],
+    ).fetchone()
+    if prior is None:
+        return False  # already an open fault: left untouched
+    reopened_details = {
+        **(dict(details) if details is not None else {}),
+        "reopened_from": {
+            "reason": prior[0],
+            "resolved_at_utc": None if prior[1] is None else str(prior[1]),
+            "resolution_reason": prior[2],
+            "details_json": prior[3],
+        },
+    }
+    reopened = conn.execute(
+        "UPDATE paper_parked_fills SET reason = ?, parked_at_utc = ?, resolved_at_utc = NULL, "
+        "resolution_reason = NULL, details_json = ? "
+        "WHERE lane = ? AND execution_id = ? AND resolved_at_utc IS NOT NULL "
+        "RETURNING execution_id",
+        [
+            reason,
+            parked_at_utc,
+            json.dumps(reopened_details, sort_keys=True, default=str),
+            lane_account,
+            execution_id,
+        ],
+    ).fetchall()
+    return bool(reopened)
+
+
+def _integrity_fault_ledger_state(lane: AlpacaPaperLane, execution_id: str) -> tuple[bool, bool]:
+    """``(already in paper_tca_fills, already an open paper_parked_fills fault)`` for one id.
+
+    Read after a TCA insert raised an integrity error: an execution that is already recorded is
+    a duplicate replay (not a fault), and one that is already an open fault is not counted
+    twice. A terminal (resolved) row is no open fault: the park re-opens it and counts it.
+    """
+    with open_bounded_duckdb(lane.duckdb_path, read_only=True) as conn:
+        tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
+        recorded = "paper_tca_fills" in tables and bool(
+            conn.execute(
+                "SELECT 1 FROM paper_tca_fills WHERE account = ? AND execution_id = ? LIMIT 1",
+                [lane.account, execution_id],
+            ).fetchall()
+        )
+        parked = "paper_parked_fills" in tables and bool(
+            conn.execute(
+                "SELECT 1 FROM paper_parked_fills WHERE lane = ? AND execution_id = ? "
+                "AND resolved_at_utc IS NULL LIMIT 1",
+                [lane.account, execution_id],
+            ).fetchall()
+        )
+    return recorded, parked
 
 
 def _count_unresolved_parked_fills(conn: Any, lane_account: str) -> int:
@@ -2384,6 +2566,7 @@ _PARKED_ADJUDICATION_OUTCOMES: tuple[str, ...] = (
     "left_parked_engine_order",
     "left_parked_broker_4xx",
     "left_parked_value_error",
+    "left_parked_integrity_error",
     "left_parked_deferred",
     "left_parked_budget_or_deadline",
     "left_parked_transient",
@@ -2661,6 +2844,7 @@ def _adjudicate_one_parked_fill(
     identity: _DecisionIdentity = _NO_DECISION_IDENTITY,
     test_groups: Collection[str] = (),
     duckdb_lock_attempts: int | None = None,
+    now_utc: datetime | None = None,
 ) -> tuple[str, str | None]:
     """Adjudicate one parked fill against the broker; returns ``(outcome, detail)``.
 
@@ -2674,6 +2858,11 @@ def _adjudicate_one_parked_fill(
     A fill no decision owns goes through ``_unowned_verdict``: ``test_order_fill`` (no lookup for
     an order outside any chain), ``left_parked_engine_order``, or ``adjudicated_unowned`` for a
     foreign order outside any chain or a complete foreign chain (``root_cid=<root cid>``).
+
+    As in ``reconcile_fills``: an owned exit still without a causal quote after
+    ``_OWNED_EXIT_CAUSAL_QUOTE_GRACE_SECS`` (clock: ``now_utc``) is recorded with a NULL arrival,
+    and a TCA insert the ledger refuses (a DuckDB integrity or data error) leaves only this row
+    parked (``left_parked_integrity_error``) instead of ending the run.
     """
     broker = lane.trading_client
     try:
@@ -2715,24 +2904,31 @@ def _adjudicate_one_parked_fill(
             ):
                 # A test script's order outside any chain needs no lookup.
                 return _TEST_ORDER_FILL_REASON, f"root_cid={own_cid}"[:240]
-            ctx = exit_context(
-                lane,
-                order,
-                decisions,
-                data,
-                parent_cache=parent_cache,
-                max_lookups=None,
-                max_candidate_lookups=None,
-                max_replaces_hops=None,
-                order_ref_ts=_normalize_utc_dt(fill.get("transaction_time")),
-                deadline_mono=deadline_mono,
-                lookup_budget=lookup_budget,
-                mutate_counters=not dry_run,
-                group_owners=group_owners,
-                duckdb_lock_attempts=duckdb_lock_attempts,
-                return_deferred_sentinel=True,
-                return_parent_404_sentinel=True,
-            )
+            try:
+                ctx = exit_context(
+                    lane,
+                    order,
+                    decisions,
+                    data,
+                    parent_cache=parent_cache,
+                    max_lookups=None,
+                    max_candidate_lookups=None,
+                    max_replaces_hops=None,
+                    order_ref_ts=_normalize_utc_dt(fill.get("transaction_time")),
+                    deadline_mono=deadline_mono,
+                    lookup_budget=lookup_budget,
+                    mutate_counters=not dry_run,
+                    group_owners=group_owners,
+                    duckdb_lock_attempts=duckdb_lock_attempts,
+                    return_deferred_sentinel=True,
+                    return_parent_404_sentinel=True,
+                )
+            except _OwnedExitAwaitsCausalQuote as quote_exc:
+                ctx = _missing_causal_quote_context(
+                    quote_exc, now_utc=now_utc, grace_secs=_OWNED_EXIT_CAUSAL_QUOTE_GRACE_SECS
+                )
+                if ctx is None:
+                    raise  # inside the grace window: a ``left_parked_value_error`` as before
             if isinstance(ctx, _ExitContextDeferred):
                 return "left_parked_budget_or_deadline", "exit_context lookup budget or deadline"
             if isinstance(ctx, _ExitContextCapped):
@@ -2780,6 +2976,8 @@ def _adjudicate_one_parked_fill(
             return "owned_recorded", f"{_OWNER_CID_DETAIL_PREFIX}{owner_cid}"
     except ValueError as exc:
         return "left_parked_value_error", str(exc)[:240]
+    except (duckdb.IntegrityError, duckdb.DataError) as exc:
+        return "left_parked_integrity_error", f"{type(exc).__name__}: {exc}"[:240]
     except (APIError, ObserverRequestException, TimeoutError, ConnectionError) as exc:
         if _is_transient_broker_error(exc):
             return "left_parked_transient", str(exc)[:240]
@@ -2913,6 +3111,7 @@ def _adjudicate_parked_fills_locked(
                     identity=identity,
                     test_groups=test_groups,
                     duckdb_lock_attempts=duckdb_lock_attempts,
+                    now_utc=now_utc,
                 )
                 if outcome == "owned_recorded":
                     recorded_exec.add(eid)
@@ -3593,6 +3792,8 @@ def _commit_reconcile_checkpoint(
                     order=p_order,
                     reason=p_reason,
                     details=p_details,
+                    # A refused owned fill always leaves an open fault (Audit 799).
+                    reopen_resolved=p_reason == INTEGRITY_ERROR_PARK_REASON,
                 )
             for u_fill, u_order, u_reason, u_details in unattributable_fills:
                 if _park_reconcile_fill(
@@ -3790,7 +3991,10 @@ def _owned_broker_fill_record_kwargs(
     # Use executed shares for each fill slice; each activity has its own price.
     owner_cid = getattr(context, "owner_cid", None) or getattr(order, "client_order_id", "")
     taken_override = override_by_cid.get(str(owner_cid or ""), False)
+    quote_status = getattr(context, "causal_quote_status", None)
     return dict(
+        # Stated only for a fill recorded without an arrival quote (``arrival`` is None then).
+        **({"causal_quote_status": quote_status} if quote_status is not None else {}),
         execution_id=fill["id"],
         broker_order_id=fill["order_id"],
         symbol=sym,
@@ -3870,6 +4074,8 @@ def reconcile_fills(
     max_lookups: int | None = _DEFAULT_RECONCILE_MAX_LOOKUPS_PER_LANE,
     max_exit_context_lookups_per_order: int | None = (_DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS_PER_ORDER),
     max_replaces_hops: int | None = _DEFERRED_OWNER_CHAIN_LIMIT,
+    now_utc: datetime | None = None,
+    causal_quote_grace_secs: float = _OWNED_EXIT_CAUSAL_QUOTE_GRACE_SECS,
 ) -> int:
     """Replay broker executions against recorded entry decisions, including partial fills.
 
@@ -3888,6 +4094,21 @@ def reconcile_fills(
     ``unattributable_ancestor_404`` / ``unattributable_parent_404``) in the checkpoint
     transaction that moves the cursor past it, counted in the lane status
     (``unattributable_fills_count``) and logged, and the pass stays clean.
+
+    One owned fill never holds up the fills behind it (Audit 799):
+
+    * An owned exit whose causal arrival quote the broker does not hold keeps raising the
+      deferral for ``causal_quote_grace_secs`` after its reference time (the quote may be late).
+      After that it is recorded with a NULL arrival price, NULL IS figures and
+      ``causal_quote_status`` as provenance: never with a later quote, and never dropped.
+      ``now_utc`` is the clock of that window (the wall clock when omitted).
+    * An owned fill whose ``paper_tca_fills`` insert raises a DuckDB integrity or data error
+      (``duckdb.IntegrityError`` / ``duckdb.DataError``: a constraint conflict, a value the
+      column cannot hold) is parked as an open ``integrity_error_parked`` fault with its full
+      order and execution identity, in the checkpoint that moves the cursor past it, and
+      counted (``reconcile_integrity_error_parked``). An ``execution_id`` that is already
+      recorded is a duplicate replay, not a fault. Lock, transaction and I/O errors are not
+      integrity errors and still raise.
     """
     with open_bounded_duckdb(lane.duckdb_path) as conn:
         tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
@@ -4068,6 +4289,7 @@ def reconcile_fills(
     deferral_reason: str | None = None
     cycle_capped = 0
     cycle_replaces_limited = 0
+    cycle_integrity_parked = 0
     cycle_causal_dropped = [0]
     unresolved_parked = unresolved_parked_initial
     prior_observer_failures = _snapshot_observer_failures(lane.trading_client, data)
@@ -4229,23 +4451,44 @@ def reconcile_fills(
                         cached_ctx = exit_ctx_cache[oid_cache_key]
                         exit_ctx_cache_hits += 1
                     else:
-                        exit_ctx = exit_context(
-                            lane,
-                            order,
-                            decisions,
-                            data,
-                            parent_cache=parent_cache,
-                            max_lookups=None,
-                            max_candidate_lookups=per_order_candidate_cap,
-                            max_replaces_hops=max_replaces_hops,
-                            order_ref_ts=_normalize_utc_dt(fill.get("transaction_time")),
-                            deadline_mono=deadline_mono,
-                            lookup_budget=lookup_budget,
-                            causal_dropped_out=cycle_causal_dropped,
-                            group_owners=group_owners,
-                            return_deferred_sentinel=True,
-                            return_parent_404_sentinel=True,
-                        )
+                        try:
+                            exit_ctx = exit_context(
+                                lane,
+                                order,
+                                decisions,
+                                data,
+                                parent_cache=parent_cache,
+                                max_lookups=None,
+                                max_candidate_lookups=per_order_candidate_cap,
+                                max_replaces_hops=max_replaces_hops,
+                                order_ref_ts=_normalize_utc_dt(fill.get("transaction_time")),
+                                deadline_mono=deadline_mono,
+                                lookup_budget=lookup_budget,
+                                causal_dropped_out=cycle_causal_dropped,
+                                group_owners=group_owners,
+                                return_deferred_sentinel=True,
+                                return_parent_404_sentinel=True,
+                            )
+                        except _OwnedExitAwaitsCausalQuote as quote_exc:
+                            if not paper_lane:
+                                raise  # a non-PAPER lane keeps its fail-stop: no NULL arrival
+                            exit_ctx = _missing_causal_quote_context(
+                                quote_exc, now_utc=now_utc, grace_secs=causal_quote_grace_secs
+                            )
+                            if exit_ctx is None:
+                                raise  # inside the grace window: keep waiting for the quote
+                            LOG.warning(
+                                "Lane %s owned exit order_id=%s execution_id=%s symbol=%s has no "
+                                "causal quote %.0f s after its reference time %s; recording the "
+                                "fill with a NULL arrival (%s)",
+                                lane.account,
+                                oid,
+                                fill.get("id"),
+                                getattr(order, "symbol", ""),
+                                causal_quote_grace_secs,
+                                quote_exc.ref_ts,
+                                MISSING_CAUSAL_QUOTE_AFTER_GRACE,
+                            )
                         if isinstance(exit_ctx, _ExitContextDeferred):
                             stopped_early = True
                             if deadline_mono is not None and time.monotonic() >= deadline_mono:
@@ -4443,7 +4686,73 @@ def reconcile_fills(
                         last_completed_fill = fill
                         continue
                     context = cached_ctx
-                _record_owned_broker_fill(lane, fill, order, context, override_by_cid)
+                try:
+                    _record_owned_broker_fill(lane, fill, order, context, override_by_cid)
+                except (duckdb.IntegrityError, duckdb.DataError) as integrity_exc:
+                    # One fill the ledger refuses. Park it and go on: the fills behind it are
+                    # recorded and the cursor moves, instead of every cycle failing here.
+                    if not paper_lane:
+                        raise  # a non-PAPER lane keeps its fail-stop: nothing is parked
+                    fill_token = str(fill["id"])
+                    recorded, already_parked = _integrity_fault_ledger_state(lane, fill_token)
+                    if recorded:
+                        # The execution is in the ledger: a replay, deduplicated, not a fault.
+                        lane.counters["reconcile_duplicate_execution_replays"] = (
+                            lane.counters.get("reconcile_duplicate_execution_replays", 0) + 1
+                        )
+                        last_completed_fill = fill
+                        continue
+                    if page_start_token is not None and fill_token == page_start_token:
+                        raise RuntimeError(
+                            "Alpaca returned a repeated activity page"
+                        ) from integrity_exc
+                    unresolved_parked = _checkpoint(
+                        fill,
+                        parked_fills=[
+                            (
+                                fill,
+                                order,
+                                INTEGRITY_ERROR_PARK_REASON,
+                                {
+                                    "error_type": type(integrity_exc).__name__,
+                                    "error": str(integrity_exc)[:480],
+                                    "client_order_id": getattr(order, "client_order_id", None),
+                                    "owner_cid": getattr(context, "owner_cid", None),
+                                    "decision_symbol": context[0],
+                                    "decision_side": context[1],
+                                    "cum_qty": fill.get("cum_qty"),
+                                    **_replacement_ref_details(order),
+                                },
+                            )
+                        ],
+                        mark_clean_ok=False,
+                    )
+                    lane.counters["reconcile_parked_fills_count"] = unresolved_parked
+                    committed_token = fill_token
+                    existing_token = fill_token
+                    page_had_parked = True
+                    if not already_parked:
+                        cycle_integrity_parked += 1
+                        lane.counters["reconcile_integrity_error_parked"] = (
+                            lane.counters.get("reconcile_integrity_error_parked", 0) + 1
+                        )
+                    LOG.warning(
+                        "Lane %s could not record owned fill execution_id=%s order_id=%s "
+                        "symbol=%s (%s: %s); durably parked as %s and advanced cursor",
+                        lane.account,
+                        fill_token,
+                        oid,
+                        fill.get("symbol"),
+                        type(integrity_exc).__name__,
+                        str(integrity_exc)[:240],
+                        INTEGRITY_ERROR_PARK_REASON,
+                    )
+                    last_completed_fill = fill
+                    continue
+                if getattr(context, "causal_quote_status", None) is not None:
+                    lane.counters["reconcile_missing_causal_quote_fills"] = (
+                        lane.counters.get("reconcile_missing_causal_quote_fills", 0) + 1
+                    )
                 fill_owner_cid = getattr(context, "owner_cid", None)
                 if fill_owner_cid is not None and fill_owner_cid != order.client_order_id:
                     LOG.info(
@@ -4576,7 +4885,8 @@ def reconcile_fills(
         lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
         parked_err = (
             f"unresolved_parked_fills={unresolved_parked} "
-            f"(capped={cycle_capped}, replaces_limited={cycle_replaces_limited})"
+            f"(capped={cycle_capped}, replaces_limited={cycle_replaces_limited}, "
+            f"{INTEGRITY_ERROR_PARK_REASON}={cycle_integrity_parked})"
         )
         _set_last_reconcile_outcome(
             lane,
@@ -4691,6 +5001,102 @@ def account_entry_gates(farm: PaperFarmCoordinator) -> dict[str, tuple[str, ...]
     return dict(_ENTRY_GATES.get(farm) or {})
 
 
+# Audit 799 broker-vs-ledger inventory check: one bounded, read-only broker position read per
+# anchored PAPER lane and observe cycle. It never ends the account_refresh stage: it leaves this
+# much of the stage deadline unused, is skipped when less than the minimum is left, and a failed
+# read is a counted "positions unreadable" (parity False), not a cycle failure.
+_INVENTORY_PARITY_READ_MAX_SECS = 1.5
+_INVENTORY_PARITY_READ_MIN_SECS = 0.25
+_INVENTORY_PARITY_READ_HEADROOM_SECS = 0.75
+
+
+def _lane_has_flat_anchor(lane: AlpacaPaperLane) -> bool:
+    """True for a PAPER lane with a flat accounting anchor (the lanes the check covers)."""
+    return (
+        getattr(lane, "environment", None) == "PAPER"
+        and resolve_flat_anchor_utc(lane.account) is not None
+    )
+
+
+def _read_live_positions_for_parity(lane: AlpacaPaperLane, data: Any) -> dict[str, Decimal] | None:
+    """The lane's broker positions as ``{symbol: signed shares}``; ``None`` when not readable.
+
+    Any failure but an authentication one (401/403, which raises as everywhere) is counted in
+    ``inventory_parity_read_faults`` and returned as ``None``; an observer failure latch this
+    read set is cleared, so a verification read can never fail the cycle it runs in.
+    """
+    started = time.monotonic()
+    deadline = started + _INVENTORY_PARITY_READ_MAX_SECS
+    for cycle in _mounted_observer_cycles(lane.trading_client, data):
+        bound = getattr(cycle, "deadline", None)
+        if isinstance(bound, (int, float)) and not isinstance(bound, bool):
+            deadline = min(deadline, float(bound) - _INVENTORY_PARITY_READ_HEADROOM_SECS)
+    positions: dict[str, Decimal] | None = None
+    fault: str | None = None
+    if deadline - started < _INVENTORY_PARITY_READ_MIN_SECS:
+        fault = f"skipped: available_s={deadline - started:.3f}"
+    else:
+        prior_failures = _snapshot_observer_failures(lane.trading_client, data)
+        try:
+            with _clamp_observer_deadlines(deadline, lane.trading_client, data):
+                raw_positions = lane.trading_client.get_all_positions()
+            positions = normalize_live_positions(list(raw_positions or ()))
+            if positions is None:
+                fault = "broker returned a position without a symbol or a readable quantity"
+        except Exception as exc:
+            if _is_fail_closed_auth_error(exc):
+                raise
+            fault = f"{type(exc).__name__}: {exc}"[:240]
+        finally:
+            _clear_handled_observer_failure(
+                lane.trading_client, data, prior_failures=prior_failures
+            )
+    if fault is not None:
+        lane.counters["inventory_parity_read_faults"] = (
+            lane.counters.get("inventory_parity_read_faults", 0) + 1
+        )
+        LOG.warning(
+            "Lane %s broker positions unreadable for the inventory check (%s); parity is False",
+            lane.account,
+            fault,
+        )
+    return positions
+
+
+def _observe_lane_inventory_parity(
+    lane: AlpacaPaperLane,
+    live_positions: Any,
+    *,
+    checked_at: datetime,
+    inventory_checks: dict[str, dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Compare an anchored PAPER lane's ledger with its broker positions for the lane status.
+
+    Returns the parity telemetry (``None`` for a lane the check does not cover) and records the
+    positions and their read time in ``inventory_checks`` for the performance aggregator, which
+    repeats the comparison against the same positions. A divergence is logged, never raised.
+    """
+    if not _lane_has_flat_anchor(lane):
+        return None
+    positions = normalize_live_positions(live_positions)
+    parity = verify_lane_inventory_parity(
+        lane.duckdb_path, lane.account, positions, checked_at_utc=checked_at
+    )
+    if inventory_checks is not None:
+        inventory_checks[lane.account] = {
+            "positions": positions,
+            "checked_at_utc": parity["inventory_checked_at_utc"],
+        }
+    if parity["inventory_parity_ok"] is not True:
+        LOG.warning(
+            "Lane %s broker-vs-ledger inventory parity FAILED (%s): mismatches=%s",
+            lane.account,
+            parity["inventory_parity_reason"],
+            json.dumps(parity["inventory_mismatch_symbols"], sort_keys=True),
+        )
+    return parity
+
+
 def _try_refresh_accounts_from_execution_manifests(
     farm: PaperFarmCoordinator,
     now: datetime,
@@ -4699,6 +5105,7 @@ def _try_refresh_accounts_from_execution_manifests(
     publish: bool,
     data_client: Any,
     reconcile_deadline: float | None,
+    inventory_checks: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]] | None:
     """Hydrate lane observation state from fresh supervisor broker snapshots only.
 
@@ -4866,6 +5273,22 @@ def _try_refresh_accounts_from_execution_manifests(
                 reconcile_cycle=last_reconcile_outcome(lane),
             )
             export_ui_snapshot(lane)
+    if publish:
+        # This path reads no broker positions (it hydrates from the supervisor's snapshot), so
+        # the inventory check reads them itself: in a pass of its own after every lane's fills
+        # were ingested and its status written, so that a slow position read never takes from a
+        # lane's reconcile time. Until a lane is stamped here its status says "not_checked".
+        for _acct, lane in lane_items:
+            if not _lane_has_flat_anchor(lane):
+                continue
+            lane_parity = _observe_lane_inventory_parity(
+                lane,
+                _read_live_positions_for_parity(lane, shared_data),
+                checked_at=datetime.now(UTC),
+                inventory_checks=inventory_checks,
+            )
+            if lane_parity is not None:
+                lane.stamp_inventory_parity(lane_parity)
     farm.symbol_lock.reconcile(owners)
     return active_by_acct
 
@@ -4881,6 +5304,7 @@ def refresh_accounts(
     raw_snapshots: dict[str, tuple[list[Any], list[Any]]] | None = None,
     prefer_execution_status: bool = False,
     reconcile_timeout_secs: float | None = None,
+    inventory_checks: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Read every required account and return its positions (account -> symbol -> position).
 
@@ -4899,7 +5323,14 @@ def refresh_accounts(
 
     When requested, publish the raw positions and open orders of this refresh only after it
     completes. A full page of orders cannot attest a complete book.
+
+    With ``publish`` every anchored PAPER lane's post-anchor ledger share position is compared
+    with its broker positions (Audit 799) and the result is written to the lane status;
+    ``inventory_checks`` (cleared first) receives ``{"positions", "checked_at_utc"}`` per checked
+    lane for the performance aggregator. ``positions`` is ``None`` when they could not be read.
     """
+    if inventory_checks is not None:
+        inventory_checks.clear()
     if raw_snapshots is not None:
         raw_snapshots.clear()
     if set(farm.lanes) != set(farm.required_accounts):
@@ -4922,6 +5353,7 @@ def refresh_accounts(
             publish=publish,
             data_client=data_client,
             reconcile_deadline=reconcile_deadline,
+            inventory_checks=inventory_checks,
         )
         if manifest_inv is not None:
             return manifest_inv
@@ -4932,6 +5364,7 @@ def refresh_accounts(
             snapshots = list(pool.map(_fetch_lane_broker_snapshot, lanes_list))
     else:
         snapshots = [_fetch_lane_broker_snapshot(lane) for lane in lanes_list]
+    snapshots_read_at = datetime.now(UTC)
 
     ids = set()
     inventory = {}
@@ -5066,6 +5499,11 @@ def refresh_accounts(
                 )
             )
             stated_equity = _finite_decimal(account.equity)
+            # The positions of this refresh's own broker snapshot, read before the lane's fills
+            # were ingested: a fill in between reads as a mismatch for this one cycle.
+            lane_parity = _observe_lane_inventory_parity(
+                lane, positions, checked_at=snapshots_read_at, inventory_checks=inventory_checks
+            )
             lane.write_status(
                 # What the broker states, also when it is zero; the lane's last figure otherwise.
                 equity=None if stated_equity is None else float(stated_equity),
@@ -5076,6 +5514,7 @@ def refresh_accounts(
                 last_reconcile_error=lane_reconcile_err,
                 reconcile_parked_fills_count=lane_parked_count,
                 reconcile_cycle=last_reconcile_outcome(lane),
+                inventory_parity=lane_parity,
             )
             export_ui_snapshot(lane)
     farm.symbol_lock.reconcile(owners)
@@ -5552,6 +5991,9 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
         farm = PaperFarmCoordinator(manifest_dir)
         now = datetime.now(UTC)
         session = engine.classify_us_equity_session_et(int(now.timestamp() * 1e9))
+        # Audit 799: the broker positions each anchored PAPER lane was checked against in this
+        # cycle, handed to the aggregator. A lane that is not in it was not read.
+        inventory_checks: dict[str, dict[str, Any]] = {}
         # Decouple synchronous IBKR :4002 probe (up to 5s on balance_timeout) from scanner.scan()
         # and Alpaca account refresh while preserving fail-closed PermissionError propagation.
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ibkr-health") as ibkr_pool:
@@ -5576,6 +6018,7 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
                             data_client=scanner.data_client,
                             prefer_execution_status=True,
                             reconcile_timeout_secs=_ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS,
+                            inventory_checks=inventory_checks,
                         ),
                     )
                 scan = scanner.scan(top_k=top_k, output_path=movers_path)
@@ -5624,11 +6067,14 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             os.environ.get("TIER0_GENAI_EXPECTED_CONTENT_SHA256", "").strip().lower() or None
         )
         prom_path = manifest_dir / "paper_farm_metrics.prom"
+        live_positions, live_positions_checked_at = _aggregator_inventory_inputs(inventory_checks)
         perf = aggregate_paper_farm_performance(
             manifest_dir,
             prom_output_path=prom_path,
             otlp_endpoint=otlp_url,
             genai_expected_content_sha256=expected_genai_sha,
+            live_positions=live_positions,
+            live_positions_checked_at_utc=live_positions_checked_at,
         )
         tv_meta = perf.get("tv_half_auto") or {}
         venue_handles = coord.get("venue_order_handles") or {}

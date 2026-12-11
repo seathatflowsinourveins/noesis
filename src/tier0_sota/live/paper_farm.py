@@ -891,24 +891,27 @@ class TcaFillRecord(BaseModel):
     order_qty: Decimal
     filled_qty: Decimal
     decision_price: Decimal
-    arrival_price: Decimal
+    # ``None`` only together with ``causal_quote_status``: the broker holds no causal quote for
+    # the fill, so the arrival benchmark and every figure derived from it stay NULL (never 0).
+    arrival_price: Decimal | None
     fill_price: Decimal
     horizon_price: Decimal
-    delay_bps: Decimal
-    execution_bps: Decimal
-    implementation_shortfall_bps: Decimal
+    delay_bps: Decimal | None
+    execution_bps: Decimal | None
+    implementation_shortfall_bps: Decimal | None
     commission_usd: Decimal
     commission_bps: Decimal
     borrow_fee_usd: Decimal
     borrow_bps: Decimal
     opportunity_bps: Decimal
-    total_net_cost_bps: Decimal
-    total_is_usd: Decimal
+    total_net_cost_bps: Decimal | None
+    total_is_usd: Decimal | None
     borrow_tier: BorrowTier
     borrow_days: int
     markout_60s_bps: Decimal | None = None
     execution_id: str | None = None
     taken_under_paper_breaker_override: bool = False
+    causal_quote_status: str | None = None
 
 
 def _to_finite_decimal(value: Decimal | float | int | str, name: str) -> Decimal:
@@ -1005,7 +1008,7 @@ def compute_tca_record(
     symbol: str,
     side: str,
     order_qty: Decimal | int,
-    arrival_price: Decimal,
+    arrival_price: Decimal | None,
     fill_price: Decimal,
     filled_qty: Decimal | int | None = None,
     decision_price: Decimal | None = None,
@@ -1026,22 +1029,41 @@ def compute_tca_record(
     ts_utc: str | None = None,
     execution_id: str | None = None,
     taken_under_paper_breaker_override: bool = False,
+    causal_quote_status: str | None = None,
 ) -> TcaFillRecord:
-    """Compute an exact Decimal Perold (1988) TCA record for a confirmed fill."""
+    """Compute an exact Decimal Perold (1988) TCA record for a confirmed fill.
+
+    ``arrival_price=None`` is accepted only with a ``causal_quote_status`` and a decision price:
+    the fill is real, but no causal arrival quote exists for it. Shares, fill price, fees and
+    borrow are recorded exactly; the arrival price and the delay, execution, implementation
+    shortfall, net-cost and total-IS figures are ``None`` and are never read as zero.
+    """
     tca_side, sign = _normalize_tca_side(side)
+    quote_status = (causal_quote_status or "").strip() or None
+    if arrival_price is None and (quote_status is None or decision_price is None):
+        raise ValueError(
+            "A fill without an arrival quote needs a decision price and a causal_quote_status"
+        )
+    if arrival_price is not None and quote_status is not None:
+        raise ValueError("causal_quote_status is stated only for a fill without an arrival quote")
     ord_q = _to_finite_decimal(order_qty, "order_qty")
     fil_q = ord_q if filled_qty is None else _to_finite_decimal(filled_qty, "filled_qty")
     if ord_q <= _DEC_ZERO or fil_q < _DEC_ZERO or fil_q > ord_q:
         raise ValueError(f"Invalid quantities order_qty={ord_q!r}, filled_qty={fil_q!r}")
     unfilled_q = ord_q - fil_q
 
-    arr_d = _to_finite_decimal(arrival_price, "arrival_price")
+    arr_d = None if arrival_price is None else _to_finite_decimal(arrival_price, "arrival_price")
     fil_d = _to_finite_decimal(fill_price, "fill_price")
-    dec_d = (
-        arr_d if decision_price is None else _to_finite_decimal(decision_price, "decision_price")
-    )
+    if decision_price is not None:
+        dec_d = _to_finite_decimal(decision_price, "decision_price")
+    elif arr_d is not None:
+        dec_d = arr_d
+    else:  # refused above; restated for the type checker
+        raise ValueError("A fill without an arrival quote needs a decision price")
     hor_d = fil_d if horizon_price is None else _to_finite_decimal(horizon_price, "horizon_price")
-    if any(p <= _DEC_ZERO for p in (arr_d, fil_d, dec_d, hor_d)):
+    if any(p <= _DEC_ZERO for p in (fil_d, dec_d, hor_d)) or (
+        arr_d is not None and arr_d <= _DEC_ZERO
+    ):
         raise ValueError("TCA prices must all be strictly positive finite Decimals")
 
     decision_notional = dec_d * ord_q
@@ -1067,18 +1089,23 @@ def compute_tca_record(
         decision_notional=decision_notional,
     )
 
-    delay_usd = sign * (arr_d - dec_d) * fil_q
-    execution_usd = sign * (fil_d - arr_d) * fil_q
     opportunity_usd = sign * (hor_d - dec_d) * unfilled_q
-    total_is_usd = _q6(delay_usd + execution_usd + explicit_usd + borrow_usd + opportunity_usd)
-
-    delay_bps = _q6((delay_usd / decision_notional) * _BPS_SCALE)
-    execution_bps = _q6((execution_usd / decision_notional) * _BPS_SCALE)
-    is_bps = delay_bps + execution_bps
     comm_bps_out = _q6((explicit_usd / decision_notional) * _BPS_SCALE)
     borrow_bps_out = _q6((borrow_usd / decision_notional) * _BPS_SCALE)
     opp_bps = _q6((opportunity_usd / decision_notional) * _BPS_SCALE)
-    total_net_bps = delay_bps + execution_bps + comm_bps_out + borrow_bps_out + opp_bps
+    delay_bps: Decimal | None = None
+    execution_bps: Decimal | None = None
+    is_bps: Decimal | None = None
+    total_net_bps: Decimal | None = None
+    total_is_usd: Decimal | None = None
+    if arr_d is not None:
+        delay_usd = sign * (arr_d - dec_d) * fil_q
+        execution_usd = sign * (fil_d - arr_d) * fil_q
+        total_is_usd = _q6(delay_usd + execution_usd + explicit_usd + borrow_usd + opportunity_usd)
+        delay_bps = _q6((delay_usd / decision_notional) * _BPS_SCALE)
+        execution_bps = _q6((execution_usd / decision_notional) * _BPS_SCALE)
+        is_bps = delay_bps + execution_bps
+        total_net_bps = delay_bps + execution_bps + comm_bps_out + borrow_bps_out + opp_bps
 
     mk60 = (
         None if markout_60s_bps is None else _q6(_to_finite_decimal(markout_60s_bps, "markout_60s"))
@@ -1096,7 +1123,7 @@ def compute_tca_record(
         order_qty=_q6(ord_q),
         filled_qty=_q6(fil_q),
         decision_price=_q6(dec_d),
-        arrival_price=_q6(arr_d),
+        arrival_price=None if arr_d is None else _q6(arr_d),
         fill_price=_q6(fil_d),
         horizon_price=_q6(hor_d),
         delay_bps=delay_bps,
@@ -1114,6 +1141,7 @@ def compute_tca_record(
         markout_60s_bps=mk60,
         execution_id=execution_id.strip() if execution_id and execution_id.strip() else None,
         taken_under_paper_breaker_override=bool(taken_under_paper_breaker_override),
+        causal_quote_status=quote_status,
     )
 
 
@@ -1325,6 +1353,9 @@ def ensure_tca_table(conn: duckdb.DuckDBPyConnection) -> None:
         "ALTER TABLE paper_tca_fills "
         "ADD COLUMN IF NOT EXISTS taken_under_paper_breaker_override BOOLEAN DEFAULT false"
     )
+    # NULL for every fill with a causal arrival quote; ``MISSING_CAUSAL_QUOTE_AFTER_GRACE`` for an
+    # owned fill recorded without one (its arrival price and IS figures are NULL, never zero).
+    conn.execute("ALTER TABLE paper_tca_fills ADD COLUMN IF NOT EXISTS causal_quote_status VARCHAR")
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS paper_fill_execution "
         "ON paper_tca_fills(account, execution_id)"
@@ -1382,6 +1413,59 @@ UNATTRIBUTABLE_FILL_RESOLUTION_REASONS: tuple[str, ...] = (
 # id ``noesis-e2e-...`` / ``adr0040-...``, or a leg of such a bracket): a terminal row from birth,
 # counted on its own, never a reconcile fault and never a TCA row.
 TEST_ORDER_FILL_RESOLUTION_REASONS: tuple[str, ...] = ("test_order_fill",)
+# The client order id prefixes of those test scripts' orders (``adr0040-flat-``/``adr0040-entry-``:
+# the ADR-0040 E2E; ``noesis-e2e-``: the bracket harness). A test name is never an engine name.
+TEST_ORDER_CLIENT_ID_PREFIXES: tuple[str, ...] = ("noesis-e2e-", "adr0040-")
+
+
+# Audit 799: an owned fill whose ``paper_tca_fills`` insert raised a DuckDB integrity or data error
+# (a constraint conflict, a value the column cannot hold). It is parked under this reason as an
+# open fault in the transaction that moves the cursor past it, so one bad fill never blocks the
+# fills behind it; a replay of an ``execution_id`` already recorded is a duplicate, not a fault.
+INTEGRITY_ERROR_PARK_REASON = "integrity_error_parked"
+
+# The ``paper_tca_fills.causal_quote_status`` of an owned fill recorded after the bounded wait for
+# a causal arrival quote ran out and the broker still holds none.
+MISSING_CAUSAL_QUOTE_AFTER_GRACE = "MISSING_CAUSAL_QUOTE_AFTER_GRACE"
+
+
+def _apply_inventory_parity_status(
+    payload: dict[str, Any], inventory_parity: Mapping[str, Any] | None
+) -> None:
+    """Set the lane status's broker-vs-ledger inventory keys from one check (Audit 799).
+
+    Every key is overwritten, also without a check (``None``): a cycle that verified nothing
+    states ``inventory_parity_ok=False`` / ``not_checked`` and never shows an earlier result.
+    """
+    parity = dict(inventory_parity) if inventory_parity is not None else {}
+    payload["inventory_parity_ok"] = parity.get("inventory_parity_ok") is True
+    payload["inventory_mismatch_symbols"] = list(parity.get("inventory_mismatch_symbols") or ())
+    payload["inventory_abs_share_delta"] = parity.get("inventory_abs_share_delta")
+    payload["inventory_checked_at_utc"] = parity.get("inventory_checked_at_utc")
+    payload["inventory_parity_reason"] = str(parity.get("inventory_parity_reason") or "not_checked")
+    # The anchor the check used; without a check the key is absent, never stale.
+    if parity.get("flat_anchor_utc") is not None:
+        payload["flat_anchor_utc"] = parity["flat_anchor_utc"]
+    else:
+        payload.pop("flat_anchor_utc", None)
+
+
+def count_integrity_error_parked_fills(
+    conn: duckdb.DuckDBPyConnection, lane_account: str
+) -> dict[str, int]:
+    """One lane's ``integrity_error_parked`` rows: ``{"total": n, "unresolved": m}``."""
+    out = {"total": 0, "unresolved": 0}
+    tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
+    if "paper_parked_fills" not in tables:
+        return out
+    row = conn.execute(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE resolved_at_utc IS NULL) "
+        "FROM paper_parked_fills WHERE lane = ? AND reason = ?",
+        [lane_account, INTEGRITY_ERROR_PARK_REASON],
+    ).fetchone()
+    if row is not None:
+        out["total"], out["unresolved"] = int(row[0] or 0), int(row[1] or 0)
+    return out
 
 
 def _count_resolved_parked_fills_by_reason(
@@ -1445,10 +1529,10 @@ def persist_tca_record_duckdb(
             "fill_price, horizon_price, delay_bps, execution_bps, implementation_shortfall_bps, "
             "commission_usd, commission_bps, borrow_fee_usd, borrow_bps, opportunity_bps, "
             "total_net_cost_bps, total_is_usd, borrow_tier, borrow_days, markout_60s_bps, "
-            "execution_id, taken_under_paper_breaker_override"
+            "execution_id, taken_under_paper_breaker_override, causal_quote_status"
             ") VALUES ("
             "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT (account, execution_id) DO NOTHING RETURNING broker_order_id",
             (
                 record.ts_utc,
@@ -1481,6 +1565,7 @@ def persist_tca_record_duckdb(
                 record.markout_60s_bps,
                 record.execution_id,
                 bool(record.taken_under_paper_breaker_override),
+                record.causal_quote_status,
             ),
         )
         inserted = conn.fetchone() is not None
@@ -7646,7 +7731,7 @@ class AlpacaPaperLane:
         symbol: str,
         side: str,
         order_qty: Decimal | int,
-        arrival_price: Decimal,
+        arrival_price: Decimal | None,
         fill_price: Decimal,
         filled_qty: Decimal | int | None = None,
         decision_price: Decimal | None = None,
@@ -7667,8 +7752,13 @@ class AlpacaPaperLane:
         ts_utc: str | None = None,
         taken_under_paper_breaker_override: bool | None = None,
         lock_attempts: int | None = None,
+        causal_quote_status: str | None = None,
     ) -> TcaFillRecord:
-        """Confirm a broker fill, increment confirmed fill counter, and persist TCA to DuckDB."""
+        """Confirm a broker fill, increment confirmed fill counter, and persist TCA to DuckDB.
+
+        ``arrival_price=None`` with a ``causal_quote_status`` records the fill without an
+        arrival benchmark (see ``compute_tca_record``).
+        """
         eff_override = (
             self.is_under_paper_breaker_override
             if taken_under_paper_breaker_override is None
@@ -7710,6 +7800,7 @@ class AlpacaPaperLane:
             markout_60s_bps=markout_60s_bps,
             ts_utc=ts_utc,
             taken_under_paper_breaker_override=eff_override,
+            causal_quote_status=causal_quote_status,
         )
         if execution_id:
             record = record.model_copy(update={"execution_id": execution_id})
@@ -8128,6 +8219,7 @@ class AlpacaPaperLane:
         last_reconcile_error: str | None = None,
         reconcile_parked_fills_count: int | None = None,
         reconcile_cycle: Mapping[str, Any] | None = None,
+        inventory_parity: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         with _status_file_lock(self.status_path):
             return self._write_status_locked(
@@ -8139,6 +8231,7 @@ class AlpacaPaperLane:
                 last_reconcile_error=last_reconcile_error,
                 reconcile_parked_fills_count=reconcile_parked_fills_count,
                 reconcile_cycle=reconcile_cycle,
+                inventory_parity=inventory_parity,
             )
 
     def _write_status_locked(
@@ -8152,6 +8245,7 @@ class AlpacaPaperLane:
         last_reconcile_error: str | None,
         reconcile_parked_fills_count: int | None,
         reconcile_cycle: Mapping[str, Any] | None,
+        inventory_parity: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         eq_val = float(equity if equity is not None else self.start_equity)
         prior: dict[str, Any] = {}
@@ -8284,11 +8378,14 @@ class AlpacaPaperLane:
         # Item 665 Bug 9 P1-3: parked fills adjudicated without a TCA row stay visible. Read on
         # the observer path only, which owns no long-lived lane connection; the performance
         # aggregator reads the same counts straight from DuckDB for Prometheus/OTel.
+        integrity_parked = {"total": 0, "unresolved": 0}
         if observation and self.duckdb_path.is_file():
             with open_bounded_duckdb(self.duckdb_path) as conn:
                 non_tca = count_non_tca_resolved_parked_fills(conn, self.account)
                 unattributable = count_unattributable_fills(conn, self.account)
                 test_orders = count_test_order_fills(conn, self.account) if is_paper else {}
+                if is_paper:
+                    integrity_parked = count_integrity_error_parked_fills(conn, self.account)
             payload["adjudicated_unowned_fills_count"] = non_tca["adjudicated_unowned"]
             payload["non_tca_resolved_parked_fills_count"] = sum(non_tca.values())
             payload["non_tca_resolved_parked_fills_by_reason"] = non_tca
@@ -8298,6 +8395,14 @@ class AlpacaPaperLane:
             payload["unattributable_fills_by_reason"] = unattributable
             if is_paper:
                 payload["test_order_fills_count"] = sum(test_orders.values())
+        if observation and is_paper:
+            # Audit 799: owned fills parked because their TCA insert raised an integrity error
+            # (durable counts from the ledger), and this cycle's broker-vs-ledger inventory
+            # check. The parity keys are overwritten on every observation write, also when no
+            # check ran: a cycle that verified nothing never shows the last cycle's result.
+            payload["integrity_error_parked_fills_count"] = integrity_parked["total"]
+            payload["integrity_error_parked_unresolved_count"] = integrity_parked["unresolved"]
+            _apply_inventory_parity_status(payload, inventory_parity)
         effective_clean = False if eff_parked_count > 0 else reconcile_clean
         if effective_clean is True:
             payload["reconcile_faults"] = 0
@@ -8313,6 +8418,25 @@ class AlpacaPaperLane:
             payload.pop("last_reconcile_error", None)
         _atomic_write_json(self.status_path, payload)
         return payload
+
+    def stamp_inventory_parity(self, inventory_parity: Mapping[str, Any]) -> dict[str, Any]:
+        """Write a broker-vs-ledger inventory check into the lane status this cycle wrote.
+
+        For the observe path that checks the inventory after every lane's reconcile is done, so
+        a broker position read never takes from a lane's reconcile time. Only the inventory
+        keys change. A status that is missing or unreadable is left as it is (``{}``): the
+        check is never the thing that creates a lane status.
+        """
+        with _status_file_lock(self.status_path):
+            try:
+                doc = json.loads(self.status_path.read_text("utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return {}
+            if not isinstance(doc, dict):
+                return {}
+            _apply_inventory_parity_status(doc, inventory_parity)
+            _atomic_write_json(self.status_path, doc)
+            return doc
 
 
 @dataclass

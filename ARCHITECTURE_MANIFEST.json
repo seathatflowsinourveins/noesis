@@ -1599,6 +1599,7 @@
     "tests/test_item736_urgent6_bug8_justfile.py",
     "tests/test_item785_paper_early_entry_modes.py",
     "tests/test_item785_paper_farm_routing.py",
+    "tests/test_item799_flat_anchor_and_integrity_park.py",
     "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_alpaca_ws_resilience.py",
     "tests/test_live_automation.py",
