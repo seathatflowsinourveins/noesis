@@ -2669,6 +2669,9 @@ class Guard:
     # stops) or by client order id (exit rungs): ``(final status, filled quantity of that read)``.
     # Runtime only; carried across a rebuild of the same lifecycle, never into another.
     ended_order_reads: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # The session of the ladder run the memory belongs to. A run in another session forgets it,
+    # so that every order is read once more after a session change.
+    ended_reads_session: str = ""
     # The position ``fetch`` read for an adopted guard in the current ladder run, so that the
     # ladder does not read it a second time in that run.
     _ladder_run_position: Any = None
@@ -7753,6 +7756,11 @@ class Guard:
             self.deferred_residual_exit and not force_exit and not self.adverse_below_entry_cut
         )
         self._ladder_run_position = None
+        if self.ended_reads_session != session:
+            # Item 835: the session changed since the last run (or this is the first run): what
+            # was read as ended is read once more before it is relied on again.
+            self.ended_order_reads.clear()
+            self.ended_reads_session = session
         if self._synthetic_parent or not self._entry_and_stop_ended_by_read():
             # Item 835: an adopted guard has no entry order to read; its position is read here
             # once and serves the whole run. An entry order and stop that a read showed as ended
@@ -13893,6 +13901,7 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     # Item 835: same lifecycle (same client id, checked above), so what reads showed as ended is
     # still ended. A guard of another lifecycle returns above and starts with no memory.
     guard.ended_order_reads = {**prev.ended_order_reads, **guard.ended_order_reads}
+    guard.ended_reads_session = guard.ended_reads_session or prev.ended_reads_session
     guard.last_exit_submit_mono = max(guard.last_exit_submit_mono, prev.last_exit_submit_mono)
     guard.exit_repeg_count = max(int(guard.exit_repeg_count), int(prev.exit_repeg_count))
     if guard.last_exit_repeg_reason is None and prev.last_exit_repeg_reason is not None:
@@ -17855,19 +17864,27 @@ def run_execution(
             read_deferral_logged[key] = now_mono
             LOG.warning("%s on %s: %s (%s=%d)", counter, lane.account, why, counter, total)
 
-    def take_rebuild_read_slots(per_lane: int, what: str) -> bool:
+    def take_rebuild_read_slots(per_lane: int, what: str, *, may_defer: bool = True) -> bool:
         """Take a rebuild's read slots on every lane, or none of them (Item 835).
 
         A rebuild ranks below the coverage pass and the exit ladder: it runs only while every
         lane keeps the re-peg's headroom floor after its reads. One lane short defers the whole
         rebuild, which then reads nothing and applies nothing; the caller tries again later.
+
+        A rebuild after a ledger change is never held back (``may_defer=False``): a fill was
+        recorded and the guards must follow it. Short of room it runs all the same, takes the
+        read slots that are left, and is counted as over budget on the lane that was short.
         """
         now_s = time.time()
         lanes = list(farm.lanes.values())
+        short = False
         for lane in lanes:
             left = unused_entry_modify_rpm_headroom(lane, now_s=now_s)
             floor = effective_passive_entry_repeg_min_headroom_rpm(lane)
-            if left - per_lane < floor:
+            if left - per_lane >= floor:
+                continue
+            short = True
+            if may_defer:
                 note_read_deferral(
                     lane,
                     "rebuild_deferred_total",
@@ -17875,9 +17892,15 @@ def run_execution(
                     f"needs {per_lane} above a floor of {floor}",
                 )
                 return False
+            note_read_deferral(
+                lane,
+                "rebuild_over_budget_total",
+                f"guard rebuild ({what}) runs short of room: {left} read slots left, "
+                f"needs {per_lane} above a floor of {floor}",
+            )
         for lane in lanes:
             for _ in range(per_lane):
-                if not lane.rate_budget.try_consume(now_s, is_exit=False):
+                if not lane.rate_budget.try_consume(now_s, is_exit=False) and not short:
                     raise RuntimeError("Rebuild read slot refused after its headroom check")
         return True
 
@@ -18248,18 +18271,6 @@ def run_execution(
                     now_utc=now_dt,
                     skipped=adoption_skips,
                 )
-                # Item 835: a close this pass saw first is recorded here, as the rebuild from an
-                # account refresh records it: the re-entry cooldown and the queued reverse.
-                reconcile_closed_guards_for_reverse_and_reentry(
-                    farm,
-                    prev_guards=prev_guards,
-                    active_guards=guards,
-                    positions=positions,
-                    pending_reverses=pending_reverses,
-                    reentry_cooldowns=reentry_cooldowns,
-                    session=sess,
-                    now_utc=now_dt,
-                )
                 if set(snapshots) == set(
                     farm.lanes
                 ) and attempts_at_read == _broker_mutation_attempts(farm):
@@ -18284,6 +18295,20 @@ def run_execution(
                     actions = fresh_tags + ensure_native_protective_stops(
                         farm, guards, session=sess, now_utc=now_dt, snapshots=fresh_pairs
                     )
+                # Item 835: a close this pass saw first is handed off here, once, in the order
+                # of the rebuild from an account refresh: after the stop check and before the
+                # reverse queue is restored. It records the re-entry cooldown and the fast-sell
+                # counters and queues the reverse.
+                reconcile_closed_guards_for_reverse_and_reentry(
+                    farm,
+                    prev_guards=prev_guards,
+                    active_guards=guards,
+                    positions=positions,
+                    pending_reverses=pending_reverses,
+                    reentry_cooldowns=reentry_cooldowns,
+                    session=sess,
+                    now_utc=now_dt,
+                )
                 _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
             cached_ledger_sig = _ledger_sig()
             # What a rebuild could not resolve (an ineligible position, a fill still settling)
@@ -18724,11 +18749,12 @@ def run_execution(
         # Item 835: an exit in progress no longer rebuilds the guards on every tick. Its close
         # is seen by the coverage pass, whose own rebuild records the re-entry cooldown and the
         # queued reverse (``_reconcile_stop_coverage``). A rebuild here follows a ledger change
-        # or a new scanner generation, with its reads counted; one that gets no slots applies
-        # nothing and is tried again on the next tick (the ledger signature stays as it was).
+        # or a new scanner generation, with its reads counted. One for a new generation that
+        # gets no slots applies nothing and is tried again on the next tick; one after a ledger
+        # change is never held back.
         if not 0 <= (now - scan_ts).total_seconds() < 90:
             if ledger_changed and take_rebuild_read_slots(
-                REBUILD_READS_ACCOUNT_REFRESH, "ledger change"
+                REBUILD_READS_ACCOUNT_REFRESH, "ledger change", may_defer=False
             ):
                 cur_sess = current_session()
                 _reconcile_live_guards(now, cur_sess)
@@ -18753,7 +18779,7 @@ def run_execution(
         calibration_ok = cached_tca_ok
         if doc["generated_at_utc"] == scan_generation:
             if ledger_changed and take_rebuild_read_slots(
-                REBUILD_READS_ACCOUNT_REFRESH, "ledger change"
+                REBUILD_READS_ACCOUNT_REFRESH, "ledger change", may_defer=False
             ):
                 cur_sess = current_session()
                 rows_cached = _merge_scanner_candidate_rows(doc, default_session=cur_sess)

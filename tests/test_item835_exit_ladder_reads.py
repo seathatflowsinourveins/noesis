@@ -13,6 +13,8 @@ counts every round trip.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -336,6 +338,106 @@ def test_an_exhausted_ladder_reads_no_rung_again(tmp_path: Path) -> None:
     assert rung.client_order_id in guard.ended_order_reads
 
 
+def _rebuild(
+    farm: pf.PaperFarmCoordinator, guards: dict[str, execution.Guard]
+) -> dict[str, execution.Guard]:
+    """The supervisor's guard rebuild: restore from the ledger, then adopt."""
+    positions = {
+        acct: {str(pos.symbol): pos for pos in lane.trading_client.get_all_positions()}
+        for acct, lane in farm.lanes.items()
+    }
+    rebuilt = execution.restore_guards(farm, positions, existing_guards=guards)
+    execution.adopt_unmanaged_broker_positions(farm, rebuilt, positions=positions, session=_SESSION)
+    return rebuilt
+
+
+def test_three_ended_rungs_are_each_read_once_across_runs_and_rebuilds(tmp_path: Path) -> None:
+    farm, sim, guard, rung = _in_exit(tmp_path)
+    start = len(sim.call_log)
+    guards = {"NVDA": guard}
+    for _ in range(3):
+        for order in sim.inspect_orders("open", "NVDA"):
+            sim.external_cancel(order.id)
+        _run(guards["NVDA"])
+        guards = _rebuild(farm, guards)  # a rebuild between two runs
+    ids = [order.client_order_id for order in _exit_orders(sim)]
+    assert len(ids) == 4  # rungs 0 to 2 ended, rung 3 working
+    for _ in range(3):
+        _run(guards["NVDA"])
+        guards = _rebuild(farm, guards)
+    asked = _client_id_reads(sim, start)
+    # Each ended rung was read once in all: by the run that learned it had ended. (Its
+    # not-found check before the submit is the other read of that id.)
+    for ended_id in ids[:3]:
+        assert asked.count(ended_id) == (1 if ended_id == ids[0] else 2), (ended_id, asked)
+    # The working rung is read on every run.
+    assert asked.count(ids[3]) == 1 + 3
+    assert set(guards["NVDA"].ended_order_reads) >= set(ids[:3])
+
+
+def test_the_memory_is_forgotten_once_when_the_session_changes(tmp_path: Path) -> None:
+    _farm, sim, guard, rung = _in_exit(tmp_path)
+    sim.external_cancel(rung.id)
+    _run(guard)
+    second_id = f"{rung.client_order_id}-1"
+    assert guard.ended_reads_session == _SESSION
+    before = len(sim.call_log)
+    _run(guard)
+    assert _client_id_reads(sim, before) == [second_id]
+    # Another session: every order is read once more before the memory is relied on again.
+    sim.defer_cancels()  # the cross-session re-peg asks for a cancel; the rung keeps working
+    before = len(sim.call_log)
+    _run(guard, "AFTER_HOURS")
+    assert _client_id_reads(sim, before) == [rung.client_order_id, second_id]
+    assert guard.ended_reads_session == "AFTER_HOURS"
+    before = len(sim.call_log)
+    _run(guard, "AFTER_HOURS")
+    assert _client_id_reads(sim, before) == [second_id]
+
+
+def test_a_submit_acknowledgement_never_ends_a_rung(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    _trigger(guard, sim)
+    real_submit = guard.lane.broker_submit
+
+    def acknowledged_as_filled(request: Any, **kwargs: Any) -> Any:
+        order = real_submit(request, **kwargs)
+        # The acknowledgement claims a final status; the order itself still works.
+        return SimpleNamespace(id=order.id, status=OrderStatus.FILLED, filled_qty="10")
+
+    monkeypatch.setattr(guard.lane, "broker_submit", acknowledged_as_filled)
+    _run(guard)
+    (rung,) = _exit_orders(sim)
+    assert guard.ended_order_reads.get(rung.client_order_id) is None
+    before = len(sim.call_log)
+    _run(guard)
+    # Not a read of the order: the rung is read, and found working.
+    assert _client_id_reads(sim, before) == [rung.client_order_id]
+    assert len(_exit_orders(sim)) == 1
+
+
+def test_a_refused_read_of_a_rung_is_a_fault_as_before_and_memorises_nothing(
+    tmp_path: Path,
+) -> None:
+    _farm, sim, guard, rung = _in_exit(tmp_path)
+    sim.external_cancel(rung.id)
+    sim.fail_next("get_order_by_client_id", 429)
+    memory = dict(guard.ended_order_reads)
+    _run(guard)
+    # The broker's own refusal (one that survived the library's retries) is what it was before
+    # this change: a protection fault of this guard, retried on the next run.
+    assert guard.protection_fault_code == "EXIT_BROKER_ERROR_429"
+    assert guard.ended_order_reads == memory and len(_exit_orders(sim)) == 1
+    before = len(sim.call_log)
+    _run(guard)
+    assert _client_id_reads(sim, before)[0] == rung.client_order_id
+    assert guard.ended_order_reads[rung.client_order_id][0] == "canceled"
+    assert len(_exit_orders(sim)) == 2
+
+
 # --------------------------------------------------------------------------------------------
 # The entry order and its stop
 # --------------------------------------------------------------------------------------------
@@ -593,6 +695,8 @@ def test_an_exit_in_progress_does_not_refresh_the_accounts_on_every_tick(tmp_pat
         assert "get_account" not in names, (acct, names)
         if acct != _ACCOUNT:
             assert names == ["get_all_positions", "get_orders"] * 4, (acct, names)
+            # No read of a flat lane was deferred for the other lane's exit.
+            assert "reads_deferred_total" not in run.farm.lanes[acct].counters
 
 
 def test_a_new_scanner_generation_is_rebuilt_on_every_lane_or_on_none(
@@ -856,3 +960,126 @@ def test_a_guard_in_exit_is_not_put_on_hold_when_a_rebuild_leaves_it_standing(
     # recorded the close.
     assert "AMD" not in run.ctx.guards
     assert run.status["reentry_cooldowns"]["AMD"]["closed_side"] == "LONG"
+
+
+def test_a_rebuild_after_a_ledger_change_is_never_held_back(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sims = _resting_sims()
+    marks: dict[str, dict[str, int]] = {}
+    short = _LANES[2]
+
+    def fill_recorded(ctx: SimpleNamespace) -> None:
+        _starve_to(ctx.farm.lanes[short], execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
+        ledger = ctx.farm.lanes[_ACCOUNT].duckdb_path
+        stat = ledger.stat()
+        os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+        _marker(sims, marks, "changed")(ctx)
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        run = _supervise(
+            tmp_path,
+            sims,
+            {3: fill_recorded, 4: _marker(sims, marks, "after")},
+            ticks=5,
+            cadence=3600.0,
+        )
+    for acct, sim in sims.items():
+        # One lane has no room above the floor, and the rebuild runs on every lane all the same.
+        assert _read_names(sim, marks["changed"][acct], marks["after"][acct]) == [
+            "get_account",
+            "get_all_positions",
+            "get_orders",
+        ], acct
+    counters = run.farm.lanes[short].counters
+    assert counters["rebuild_over_budget_total"] == 1 and "rebuild_deferred_total" not in counters
+    assert "rebuild_over_budget_total" not in run.farm.lanes[_ACCOUNT].counters
+    lines = [
+        r.getMessage() for r in caplog.records if "rebuild_over_budget_total" in r.getMessage()
+    ]
+    assert len(lines) == 1 and short in lines[0] and "ledger change" in lines[0]
+
+
+def test_a_position_without_a_guard_is_adopted_within_one_pass_while_another_is_in_exit(
+    tmp_path: Path,
+) -> None:
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    sim.open_position("AMD", 10, "50.00")
+    seen: dict[str, Any] = {}
+
+    def breach(ctx: SimpleNamespace) -> None:
+        (resting,) = tiers._resting_stops(sim, "AMD")
+        price = Decimal(str(resting.stop_price)) - Decimal("0.50")
+        sim.set_price("AMD", str(price))
+        ctx.sip.deliver("AMD", str(price), datetime.now(UTC))
+
+    def appears(ctx: SimpleNamespace) -> None:
+        assert ctx.guards["AMD"].triggered is True and "NVDA" not in ctx.guards
+        sim.open_position("NVDA", 5, "100.00")
+
+    def next_tick(ctx: SimpleNamespace) -> None:
+        seen["adopted"] = "NVDA" in ctx.guards
+        seen["stop"] = tiers._stop_cover_qty(sim, "NVDA")
+
+    run = _supervise(tmp_path, sims, {3: breach, 5: appears, 6: next_tick}, ticks=7, scan=False)
+    # The coverage pass of the tick it appeared in adopted it and attached its stop; the guard
+    # in exit is still in exit.
+    assert seen == {"adopted": True, "stop": 5}
+    assert run.ctx.guards["AMD"].triggered is True and not run.ctx.guards["NVDA"].triggered
+
+
+def test_the_accounts_are_refreshed_no_less_often_during_an_exit_than_outside_one(
+    tmp_path: Path,
+) -> None:
+    """Equity, the daily fuse and the entries gate come from the account refresh.
+
+    It runs once for every scanner generation (and after a ledger change, and before an
+    admission), with or without an exit in progress. An exit adds refreshes (the trigger is
+    written to the ledger) and takes none away.
+    """
+
+    def supervise(root: Path, in_exit: bool) -> tuple[dict[int, int], dict[int, float | None]]:
+        sims = _resting_sims()
+        sim = sims[_ACCOUNT]
+        sim.open_position("AMD", 10, "50.00")
+        account_reads: dict[int, int] = {}
+        verified: dict[int, float | None] = {}
+
+        def breach(ctx: SimpleNamespace) -> None:
+            if in_exit:
+                (resting,) = tiers._resting_stops(sim, "AMD")
+                price = Decimal(str(resting.stop_price)) - Decimal("0.50")
+                sim.set_price("AMD", str(price))
+                ctx.sip.deliver("AMD", str(price), datetime.now(UTC))
+
+        def note(tick: int) -> Any:
+            def step(ctx: SimpleNamespace) -> None:
+                account_reads[tick] = len(sims[_LANES[1]].calls("get_account"))
+                verified[tick] = ctx.farm.lanes[_LANES[1]].equity_verified_at
+                if tick == 6:
+                    doc = tiers._scan_with_one_mover("PRE_MARKET", "LONG")[0]
+                    path = root / "manifests" / tiers._SCAN_MANIFEST
+                    path.write_text(json.dumps(doc), encoding="utf-8")
+
+            return step
+
+        run = _supervise(
+            root, sims, {3: breach} | {tick: note(tick) for tick in (5, 6, 7, 8)}, ticks=9
+        )
+        assert run.ctx.guards["AMD"].triggered is in_exit
+        return account_reads, verified
+
+    plain, plain_verified = supervise(tmp_path / "plain", False)
+    exiting, exit_verified = supervise(tmp_path / "exit", True)
+    # Outside an exit: start-up and the first generation read the account, tick 5 does not,
+    # the generation written at tick 6 does, once.
+    assert plain[5] == plain[6] == 2 and plain[7] == plain[8] == 3
+    for tick in (5, 6, 7, 8):
+        assert exiting[tick] >= plain[tick], tick
+    # The new generation is refreshed during the exit as outside it, and equity is verified
+    # again by it.
+    assert exiting[7] - exiting[6] >= 1
+    for verified in (plain_verified, exit_verified):
+        assert verified[6] is not None and verified[7] is not None
+        assert verified[7] > verified[6]
