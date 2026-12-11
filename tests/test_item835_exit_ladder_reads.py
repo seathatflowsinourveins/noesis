@@ -5484,3 +5484,66 @@ def test_a_rebuild_that_cannot_open_the_runner_database_takes_no_slot(
         if acct != _ACCOUNT:
             assert used["to"][acct] - used["from"][acct] == len(calls) == 8, acct
     assert seen["cover"] == 10  # the pass put the stop back
+
+
+# ============================================================================================
+# Part 12: a ratchet replace of the broker stop that gets no slot
+# ============================================================================================
+
+
+def test_a_ratchet_replace_that_gets_no_slot_is_counted_and_its_wait_is_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The one place this build can be slower than main on a stop, made visible.
+
+    On a paper lane the replace that ratchets the broker stop takes a read-room slot. With
+    none free the stop at the broker stays where it is and the next print tries again. Each
+    refusal is counted on the lane, the longest wait is kept, and the log says when a wait
+    starts and how long it was when the replace goes out.
+    """
+    farm, sim = _paper_farm(tmp_path, "RTH")
+    sim.open_position("NVDA", 10, "100.00")
+    guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    tiers._cover(farm, guards, "RTH")
+    guard = guards["NVDA"]
+    lane = guard.lane
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
+
+    def print_at(price: str) -> None:
+        sim.set_price("NVDA", price)
+        now = datetime.now(UTC)
+        guard.last_stop_replace_mono = 0.0  # the lane's cadence between replaces is not the point
+        execution.drive_guard_price(
+            guard, Decimal(price), "RTH", trade_ts=now, source="REST_QUOTE", now_utc=now
+        )
+
+    _spend_read_room(lane)
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        print_at("101")
+        clock.offset += 4.0
+        print_at("102")
+        clock.offset += 3.0
+        assert len(sim.calls("replace_order_by_id")) == 0
+        assert lane.counters["stop_ratchet_deferred_total"] == 2
+        assert 4000 <= lane.counters["stop_ratchet_deferred_longest_ms"] < 4100
+        assert guard.stop_ratchet_deferrals == 2 and guard.stop_ratchet_deferred_since_mono > 0.0
+        # A slot is free again: the replace goes out, and the wait of seven seconds is kept.
+        lane.rate_budget._timestamps.pop()
+        print_at("103")
+    assert len(sim.calls("replace_order_by_id")) == 1
+    assert lane.counters["stop_ratchet_deferred_total"] == 2
+    assert 7000 <= lane.counters["stop_ratchet_deferred_longest_ms"] < 7100
+    assert guard.stop_ratchet_deferred_since_mono == 0.0 and guard.stop_ratchet_deferrals == 0
+    lines = [r.getMessage() for r in caplog.records if "stop_ratchet_deferred" in r.getMessage()]
+    assert len(lines) == 2  # the start of the wait, and its end
+    assert "got no slot" in lines[0] and "ALPACA_PA1 NVDA" in lines[0]
+    assert "went out after waiting 7.0 s" in lines[1] and "(2 refusals)" in lines[1]
+    # A wait still going on is carried across a rebuild of the same lifecycle.
+    guard.stop_ratchet_deferred_since_mono, guard.stop_ratchet_deferrals = 5.0, 3
+    fresh = dataclasses.replace(
+        guard, stop_ratchet_deferred_since_mono=0.0, stop_ratchet_deferrals=0
+    )
+    rebuilt = execution._merge_guard_runtime_state(fresh, guard)
+    assert (rebuilt.stop_ratchet_deferred_since_mono, rebuilt.stop_ratchet_deferrals) == (5.0, 3)

@@ -2866,6 +2866,11 @@ class Guard:
     # completed without an order call; and whether the run in progress is such a run.
     exit_repeg_grant_spent_mono: float = 0.0
     _ladder_repeg_granted: bool = False
+    # Item 835: a ratchet replace of the broker stop that got no slot waits for the next
+    # print. Since when this guard's replace has waited (0.0: it does not), and how many times
+    # it was refused in that wait.
+    stop_ratchet_deferred_since_mono: float = 0.0
+    stop_ratchet_deferrals: int = 0
     exit_cancel_accepted: dict[str, float] = field(default_factory=dict)
     # Cancels the broker answered 422, by order id: how many in a row, and in which status.
     exit_cancel_refused: dict[str, tuple[int, str]] = field(default_factory=dict)
@@ -3182,6 +3187,55 @@ class Guard:
         self.exit_act_due = True
         if self._ladder_reads is not None:
             self._ladder_run_rank, self._ladder_run_acting = 1, True
+
+    def _note_stop_ratchet_deferred(self) -> None:
+        """The ratchet replace of the broker stop got no slot and waits (Item 835).
+
+        The stop at the broker stays where it is, which is looser than the guard's own; the
+        next print tries again. Each refusal is counted on the lane
+        (``stop_ratchet_deferred_total``), the longest wait of a replace on the lane is kept
+        in milliseconds (``stop_ratchet_deferred_longest_ms``, a wait still going on
+        included), and the start of a wait is logged.
+        """
+        counters = self.lane.counters
+        counters["stop_ratchet_deferred_total"] = counters.get("stop_ratchet_deferred_total", 0) + 1
+        now_mono = time.monotonic()
+        self.stop_ratchet_deferrals += 1
+        if self.stop_ratchet_deferred_since_mono <= 0.0:
+            self.stop_ratchet_deferred_since_mono = now_mono
+            LOG.warning(
+                "stop_ratchet_deferred on %s %s: the replace of its broker stop got no slot; "
+                "the stop stays at %s until a slot is free",
+                self.lane.account,
+                self.symbol,
+                getattr(self.child, "stop_price", None),
+            )
+        waited_ms = int((now_mono - self.stop_ratchet_deferred_since_mono) * 1000)
+        if waited_ms > counters.get("stop_ratchet_deferred_longest_ms", 0):
+            counters["stop_ratchet_deferred_longest_ms"] = waited_ms
+
+    def _note_stop_ratchet_wait_over(self, *, sent: bool) -> None:
+        """A replace that waited for a slot went out, or is no longer wanted; say how long."""
+        since = self.stop_ratchet_deferred_since_mono
+        if since <= 0.0:
+            return
+        counters = self.lane.counters
+        waited = time.monotonic() - since
+        if int(waited * 1000) > counters.get("stop_ratchet_deferred_longest_ms", 0):
+            counters["stop_ratchet_deferred_longest_ms"] = int(waited * 1000)
+        LOG.warning(
+            "stop_ratchet_deferred on %s %s: its stop replace %s after waiting %.1f s for a "
+            "slot (%d refusals); refused %d times on this lane in all, longest wait %.1f s",
+            self.lane.account,
+            self.symbol,
+            "went out" if sent else "is no longer wanted",
+            waited,
+            self.stop_ratchet_deferrals,
+            counters.get("stop_ratchet_deferred_total", 0),
+            counters.get("stop_ratchet_deferred_longest_ms", 0) / 1000.0,
+        )
+        self.stop_ratchet_deferred_since_mono = 0.0
+        self.stop_ratchet_deferrals = 0
 
     def _note_exit_trigger(self) -> None:
         """What the ladder is asked to do has changed: its next run is an acting run.
@@ -7882,6 +7936,7 @@ class Guard:
                             self.save()
                         return
                 if desired == self.stop and (not native or child_stop_px == desired):
+                    self._note_stop_ratchet_wait_over(sent=False)
                     return
                 if native:
                     if (
@@ -7911,6 +7966,9 @@ class Guard:
                     if not self.lane.rate_budget.try_consume(
                         time.time(), is_exit=not is_paper_lane
                     ):
+                        # Item 835: no slot for the replace. The broker stop stays where it is
+                        # and the next print tries again; counted and logged.
+                        self._note_stop_ratchet_deferred()
                         return
                     self.last_stop_replace_mono = time.monotonic()
                     replacement = ReplaceOrderRequest(stop_price=float(desired))
@@ -7940,6 +7998,7 @@ class Guard:
                         self.lane.counters.get("stop_replaces", 0) + 1
                     )
                     self.lane.record_rpm_activity("stop_ratchets")
+                    self._note_stop_ratchet_wait_over(sent=True)
                     if self.child.status.value not in {"new", "accepted"}:
                         return
                     replaced_px = runner._positive_decimal(getattr(self.child, "stop_price", None))
@@ -15000,6 +15059,8 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.exit_cancel_refused = dict(prev.exit_cancel_refused)
     guard.exit_rungs_seen = dict(prev.exit_rungs_seen)
     guard.exit_repeg_grant_spent_mono = prev.exit_repeg_grant_spent_mono
+    guard.stop_ratchet_deferred_since_mono = prev.stop_ratchet_deferred_since_mono
+    guard.stop_ratchet_deferrals = prev.stop_ratchet_deferrals
     guard.last_exit_submit_mono = max(guard.last_exit_submit_mono, prev.last_exit_submit_mono)
     guard.exit_repeg_count = max(int(guard.exit_repeg_count), int(prev.exit_repeg_count))
     if guard.last_exit_repeg_reason is None and prev.last_exit_repeg_reason is not None:
