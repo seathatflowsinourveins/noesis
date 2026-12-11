@@ -8910,7 +8910,8 @@ class Guard:
                         "DEFERRED_STOP_FILLED_COVER_UNKNOWN",
                         "residual exit cannot verify stop cover after releasing non-stop orders",
                     )
-                    self._note_exit_act()  # as above: not read, nothing sent, still owed
+                    # (The release above was an order call of this run, so the act is owed
+                    # already and the next run is an acting run.)
                     return
                 if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
                     raise _ExitLadderDeferred("the position read after a release")

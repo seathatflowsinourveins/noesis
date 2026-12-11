@@ -5175,7 +5175,12 @@ def _refused_for_quantity(sim: FaultInjectingAlpacaSim, since: int) -> list[str]
 @pytest.mark.parametrize("free_quantity_shown", [False, True])
 @pytest.mark.parametrize(
     "case",
-    ["the exit fills in part", "the owner's stop fills in part", "the owner's stop, first exit"],
+    [
+        "the exit fills in part",
+        "the owner's stop fills in part",
+        "the owner's stop, first exit",
+        "the owner's stop, after a release",
+    ],
 )
 def test_a_fill_between_any_two_reads_never_leaves_more_working_orders_than_shares(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, free_quantity_shown: bool
@@ -5188,15 +5193,37 @@ def test_a_fill_between_any_two_reads_never_leaves_more_working_orders_than_shar
     order. After that run and after each later one, all working orders that reduce the
     position, the owner's stop included, total no more than the shares the broker shows; no
     order is sent that the broker has to refuse for quantity; and the cover ends complete.
+
+    In the fourth case a limit sell of the owner's holds two of the uncovered shares. The run
+    releases it, reads the orders again and the position after them, and sends the rest; the
+    fill of the owner's stop lands in that run, in every gap, the two after the release
+    included. (That case runs with the free quantity shown only. With the field absent the
+    run cannot see that the limit sell holds shares, and the broker refuses its order for
+    quantity on every run, as on main; the release is never reached.)
     """
+    if case == "the owner's stop, after a release" and not free_quantity_shown:
+        pytest.skip("the release is reached only when the position shows its free quantity")
 
     def scenario(root: Path, after_read: int) -> tuple[int, list[Decimal], list[str], Decimal]:
         sim, guard, owner_stop, breach = _residual(root)
+        if case == "the owner's stop, after a release":
+            sim.submit_order(
+                LimitOrderRequest(
+                    symbol="NVDA",
+                    qty=2,
+                    side=OrderSide.SELL,
+                    limit_price=150.0,
+                    time_in_force=TimeInForce.DAY,
+                )
+            )
         if case != "the owner's stop, first exit":
             # The run that starts the exit of the uncovered five and sends its order.
             _residual_run(monkeypatch, sim, guard, breach, free_quantity_shown=free_quantity_shown)
             (rung,) = _exit_orders(sim)
             assert _reducing_orders_qty(sim) == tiers._position_qty(sim, "NVDA") == 10
+        if case == "the owner's stop, after a release":
+            # The guard may release orders that are not stops (its own state; set here).
+            guard.deferred_residual_allow_nonstop_release = True
         since = len(sim.call_log)
 
         def lands() -> None:
@@ -5223,6 +5250,8 @@ def test_a_fill_between_any_two_reads_never_leaves_more_working_orders_than_shar
 
     reads, _over, _refused, _held = scenario(tmp_path / "rehearsal", after_read=10_000)
     assert reads >= 4
+    if case == "the owner's stop, after a release":
+        assert reads == 8  # the run's six reads and the two after the release
     for after_read in range(1, reads):
         _reads, over, refused, held = scenario(tmp_path / f"gap{after_read}", after_read)
         assert held == 8, after_read
@@ -5674,11 +5703,12 @@ def test_the_regime_flip_of_a_new_scan_is_applied_on_its_first_tick_though_its_r
     rebuild still waits.
     """
     real_should_flatten = execution.guard_should_flatten_for_flip
-    raised = {"left": int(raises_first)}
+    raised = {"left": 0, "times": 0}
 
     def should_flatten(guard: execution.Guard, **kwargs: Any) -> bool:
         if raised["left"]:
             raised["left"] -= 1
+            raised["times"] += 1
             raise RuntimeError("scripted: the flip policy fails once")
         return real_should_flatten(guard, **kwargs)
 
@@ -5699,6 +5729,7 @@ def test_the_regime_flip_of_a_new_scan_is_applied_on_its_first_tick_though_its_r
         assert doc["macro_regime"]["regime"] == -1
         scan_path.write_text(json.dumps(doc), encoding="utf-8")
         seen["account_reads"] = len(sims[_ACCOUNT].calls("get_account"))
+        raised["left"] = int(raises_first)  # armed here: it is this scan's first tick that fails
 
     def first_tick_done(ctx: SimpleNamespace) -> None:
         guard = ctx.guards["AMD"]
@@ -5746,7 +5777,7 @@ def test_the_regime_flip_of_a_new_scan_is_applied_on_its_first_tick_though_its_r
     assert seen["flatten_while_deferred"] is True and seen["flip_flatten"] is True
     first = seen["generations_before"] + 1
     assert seen["generations_first_tick"] == seen["generations_later"] == first
-    assert seen["rebuilt"] is not goes_stale and raised["left"] == 0
+    assert seen["rebuilt"] is not goes_stale and raised["times"] == int(raises_first)
     # After the rebuild of the same generation the guard was not counted again.
     assert seen["generations_end"] == first
     assert run.ctx.guards["AMD"].reverse_flatten is True
