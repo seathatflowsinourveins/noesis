@@ -821,14 +821,28 @@ GUARD_EXIT_ADVANCE_SECS = 1.0
 # guard still waiting for the cancel of its stop or for its exit order to be accepted). A read
 # of an acting run is never refused: with no read slot and the floored reserve used up it is
 # sent without a slot and counted, so that the order calls can use the slots kept for them. A
-# waiting run reads as the class named here.
+# waiting run reads as the class named here. A third thing makes a run an acting run: the time
+# at which the ladder is next due to act by its own rules has come (an exit order still not
+# accepted EXIT_REPEG_MIN_AGE_SECS after its submit, the end of the back-off after a refused
+# close-position order, the end of the hold on a cancel the broker accepted). The first run at
+# or after that time is an acting run, once for each such time; if it finds nothing to do the
+# guard waits again.
 EXIT_WORKING_READ_MAX_AGE_SECS = GUARD_DATA_STALE_SECS
 EXIT_LADDER_LAST_RANK_SHARE_SLOTS = 30
-EXIT_WAITING_RUN_CLASS = 1
+EXIT_WAITING_RUN_CLASS = 3
+# A waiting run served as class 3 reads on any read slot, as class 2 does, once its guard has
+# gone this long without a completed run. A value of its own, apart from the age at which a
+# working reading turns old.
+EXIT_WAITING_UNREAD_MAX_SECS = 30.0
 # Reads of acting runs that go out without a slot are capped per lane and minute, so that the
 # lane's budget plus those reads stays inside the broker's own limit. The cap assumes the
 # budget is set at least this far under that limit, as the host sets it (180 against 200).
 EXIT_UNSLOTTED_READS_MAX_PER_MINUTE = 16
+# The time within which a cancel the broker accepted for an order is not sent again for that
+# same order id, when the order still reads as working after it. Zero sends it again on every
+# run, which is what the ladder did before Item 835. A cancel that the broker refused, that
+# failed, or that found no exit slot was never accepted and is sent again on the next run.
+EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS = 0.0
 EXIT_SKIP_LOG_SECS = 10.0
 _EXIT_ORDER_WORKING_STATUSES = frozenset({"new", "accepted", "partially_filled"})
 # Host clock against the broker clock: read at start and on this cadence. Above the limit
@@ -2641,8 +2655,19 @@ class _LadderReads:
         guard = self._guard
 
         def read(*args: Any, **kwargs: Any) -> Any:
-            guard._take_ladder_read_slot(name)
-            return target(*args, **kwargs)
+            if not guard._take_ladder_read_slot(name):
+                return target(*args, **kwargs)
+            # Sent without a slot. If it fails, the run makes no order call after it. A 404
+            # is the broker's answer (no such order, no position), not a failed read.
+            try:
+                return target(*args, **kwargs)
+            except APIError as exc:
+                if exc.status_code != 404:
+                    guard._note_unslotted_read_failed(name, exc)
+                raise
+            except Exception as exc:
+                guard._note_unslotted_read_failed(name, exc)
+                raise
 
         return read
 
@@ -2789,10 +2814,20 @@ class Guard:
     exit_skips: int = 0
     exit_skip_streak: int = 0
     exit_act_due: bool = True
+    # The time at which the ladder is next due to act by its own rules (0.0: none): the first
+    # run at or after it is an acting run. What a run that serves such a time arms is kept
+    # apart until it completes. And when the broker accepted a cancel, by order id.
+    exit_act_at_mono: float = 0.0
+    _exit_act_at_rearmed: float = 0.0
+    _ladder_timer_run: bool = False
+    exit_cancel_accepted: dict[str, float] = field(default_factory=dict)
     _exit_act_events: int = 0
     _ladder_reads: Any = None
     _ladder_session: str = ""
     _ladder_chain_hop: bool = False
+    # A read this run sent without a slot, or a read inside a replacement chain, failed: the
+    # run makes no order call after it.
+    _ladder_read_failed: bool = False
     _exit_skip_logged_mono: float = float("-inf")
     reverse_flatten: bool = False
     lock_tier: int = 0
@@ -3082,7 +3117,7 @@ class Guard:
         other_session = int(self.exit_working_read_mono > self.exit_last_order_call_mono)
         return (
             self.exit_reads_rank(session, now_mono),
-            int(not self.exit_act_due),
+            int(not self.exit_act_owed(session, now_mono)),
             other_session,
             self.exit_last_complete_mono,
         )
@@ -3092,18 +3127,63 @@ class Guard:
         self._exit_act_events += 1
         self.exit_act_due = True
 
+    def exit_act_owed(self, session: str, now_mono: float | None = None) -> bool:
+        """Whether this guard's next ladder run is an acting run.
+
+        After an order call of the ladder, after an order was newly read as ended, on the
+        first run of a session (which reads again what was read as ended before it), and once
+        the time has come at which the ladder is due to act by its own rules.
+        """
+        if self.exit_act_due or self.ended_reads_session != session:
+            return True
+        if self.exit_act_at_mono <= 0.0:
+            return False
+        return (time.monotonic() if now_mono is None else now_mono) >= self.exit_act_at_mono
+
+    def _arm_exit_act_at(self, at_mono: float) -> None:
+        """Note a time at which the ladder is due to act by its own rules; the earliest is kept.
+
+        A run that serves such a time notes what it arms apart: it is for the runs after it.
+        """
+        if self._ladder_timer_run:
+            if self._exit_act_at_rearmed <= 0.0 or at_mono < self._exit_act_at_rearmed:
+                self._exit_act_at_rearmed = at_mono
+        elif self.exit_act_at_mono <= 0.0 or at_mono < self.exit_act_at_mono:
+            self.exit_act_at_mono = at_mono
+
+    def _exit_cancel_is_held(self, order_id: Any) -> bool:
+        """Whether a cancel the broker accepted for this order is too recent to send again.
+
+        While it is, the ladder waits; the end of the hold is a time at which it is due to act.
+        """
+        accepted = self.exit_cancel_accepted.get(str(order_id))
+        if accepted is None:
+            return False
+        due = accepted + EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS
+        if time.monotonic() >= due:
+            return False
+        self._arm_exit_act_at(due)
+        return True
+
+    def _note_exit_cancel_accepted(self, order_id: Any) -> None:
+        """The broker accepted a cancel of the ladder for this order."""
+        self.exit_cancel_accepted.pop(str(order_id), None)
+        self.exit_cancel_accepted[str(order_id)] = time.monotonic()
+        while len(self.exit_cancel_accepted) > ENDED_ORDER_MEMORY_MAX:
+            self.exit_cancel_accepted.pop(next(iter(self.exit_cancel_accepted)))
+
     def _ladder_read_class(self, session: str, now_mono: float | None = None) -> tuple[int, bool]:
         """The class this run's reads are served in, and whether it is an acting run."""
         rank = self.exit_reads_rank(session, now_mono)
-        acting = rank == 1 and self.exit_act_due
+        acting = rank == 1 and self.exit_act_owed(session, now_mono)
         if rank == 1 and not acting:
             rank = EXIT_WAITING_RUN_CLASS
             if rank == 3:
                 # A waiting run served with the repeat reads joins the second class like them,
-                # once the guard has gone unread for EXIT_WORKING_READ_MAX_AGE_SECS.
+                # once the guard has gone unread for EXIT_WAITING_UNREAD_MAX_SECS.
                 now = time.monotonic() if now_mono is None else now_mono
                 last = max(self.exit_last_complete_mono, self.exit_first_run_mono)
-                if now - last > EXIT_WORKING_READ_MAX_AGE_SECS:
+                if now - last > EXIT_WAITING_UNREAD_MAX_SECS:
                     rank = 2
         return rank, acting
 
@@ -3123,17 +3203,22 @@ class Guard:
         keeps_working_stops = bool(self.deferred_residual_exit and not self.adverse_below_entry_cut)
         return fetch_reads + 1 + int(keeps_working_stops)
 
-    def _take_ladder_read_slot(self, what: str) -> None:
+    def _take_ladder_read_slot(self, what: str) -> bool:
         """Take the slot for one read of the exit ladder, or end the run (Item 835).
+
+        Returns whether the read goes out without a slot.
 
         Class 3 (a fresh working reading) takes a read slot, and only above the re-peg floor
         plus the share held back for the last rank; without one the run ends. Classes 1 and 2
         take any read slot. Class 1 alone goes on, failing that, to a slot of the exit reserve
         in the floored form the stop verification uses, which leaves the order calls their
-        slots. Two reads are never refused, and go out without a slot, counted
+        slots. Two reads go out without a slot when none is left, counted
         (``exit_read_unslotted_total``): a read of an acting run of class 1, because the order
         calls the last slots are kept for cannot be decided without it, and a hop along a
-        replacement chain, which is not cut short in the middle of the chain.
+        replacement chain, which is not cut short in the middle of the chain. Both together
+        are capped for a lane and a minute (``EXIT_UNSLOTTED_READS_MAX_PER_MINUTE``); at the
+        cap the read is not sent and the run ends, counted under a reason of its own
+        (``exit_read_unslotted_cap_refused_total``).
         """
         lane = self.lane
         now_s = time.time()
@@ -3156,13 +3241,45 @@ class Guard:
                 + 1,
             ) and lane.rate_budget.try_consume(now_s, is_exit=True)
         if granted:
-            return
-        if self._ladder_chain_hop or (acting and _unslotted_exit_read_allowed(lane, now_s)):
-            lane.counters["exit_read_unslotted_total"] = (
-                lane.counters.get("exit_read_unslotted_total", 0) + 1
+            return False
+        if not (self._ladder_chain_hop or acting):
+            raise _ExitLadderDeferred(what)
+        if not _unslotted_exit_read_allowed(lane, now_s):
+            lane.counters["exit_read_unslotted_cap_refused_total"] = (
+                lane.counters.get("exit_read_unslotted_cap_refused_total", 0) + 1
             )
-            return
-        raise _ExitLadderDeferred(what)
+            raise _ExitLadderDeferred(
+                f"{what} (UNSLOTTED_READ_CAP_REACHED: {EXIT_UNSLOTTED_READS_MAX_PER_MINUTE} "
+                "reads without a slot on this lane in the last minute)"
+            )
+        lane.counters["exit_read_unslotted_total"] = (
+            lane.counters.get("exit_read_unslotted_total", 0) + 1
+        )
+        return True
+
+    def _note_unslotted_read_failed(self, what: str, exc: BaseException) -> None:
+        """A read sent without a slot failed: this run makes no order call (Item 835).
+
+        A refusal for rate (HTTP 429) is counted apart from every other refusal
+        (``exit_read_unslotted_rate_refused_total``), so that it can be told from the
+        refusals for want of a slot that this read replaces.
+        """
+        self._ladder_read_failed = True
+        counters = self.lane.counters
+        counters["exit_read_unslotted_failed_total"] = (
+            counters.get("exit_read_unslotted_failed_total", 0) + 1
+        )
+        if isinstance(exc, APIError) and exc.status_code == 429:
+            counters["exit_read_unslotted_rate_refused_total"] = (
+                counters.get("exit_read_unslotted_rate_refused_total", 0) + 1
+            )
+            LOG.warning(
+                "exit_read_unslotted_rate_refused on %s %s: the broker refused %s for rate "
+                "(HTTP 429); the read was sent without a slot; no order call in this run",
+                self.lane.account,
+                self.symbol,
+                what,
+            )
 
     def _read_chain_hop(self, read: Callable[[], Any]) -> Any:
         """Make one read along a replacement chain, which a missing slot must not cut short."""
@@ -3170,11 +3287,25 @@ class Guard:
         self._ladder_chain_hop = True
         try:
             return read()
+        except _ExitLadderDeferred:
+            raise  # refused at the cap: the run ends here
+        except BaseException:
+            # A read inside the walk failed, with a slot or without: this run makes no order
+            # call at all. The next run starts the walk again.
+            self._ladder_read_failed = True
+            raise
         finally:
             self._ladder_chain_hop = outer
 
     def _take_exit_order_slot(self, what: str) -> None:
-        """Take the exit-class slot of an order call of the ladder, or end the run (Item 835)."""
+        """Take the exit-class slot of an order call of the ladder, or end the run (Item 835).
+
+        After a read sent without a slot, or a read inside a replacement chain, has failed in
+        this run, no order call is made: nothing is cancelled, replaced or submitted on a state
+        that was not read.
+        """
+        if self._ladder_read_failed:
+            raise _ExitLadderDeferred(f"{what} (READ_FAILED: a read of this run failed)")
         if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
             raise _ExitLadderDeferred(what)
         self.exit_last_order_call_mono = time.monotonic()
@@ -8048,6 +8179,12 @@ class Guard:
             self.exit_first_run_mono = now_mono
         self._ladder_reads = _LadderReads(self)
         self._ladder_session = session
+        self._ladder_read_failed = False
+        # A run at or after the time at which the ladder is due to act by its own rules
+        # serves that time: when it completes the time is spent, and what the run armed
+        # meanwhile takes its place.
+        self._ladder_timer_run = 0.0 < self.exit_act_at_mono <= now_mono
+        self._exit_act_at_rearmed = 0.0
         act_events = self._exit_act_events
         try:
             rank, _acting = self._ladder_read_class(session, now_mono)
@@ -8077,10 +8214,13 @@ class Guard:
                 # This run completed and neither sent nor learned anything new: until it
                 # does, the guard's runs are waiting runs.
                 self.exit_act_due = False
+            if self._ladder_timer_run:
+                self.exit_act_at_mono = self._exit_act_at_rearmed
         finally:
             self._ladder_reads = None
             self._in_ladder_fetch = False
             self._ladder_chain_hop = False
+            self._ladder_timer_run = False
 
     def _exit_ladder_run(
         self,
@@ -8155,9 +8295,12 @@ class Guard:
                 ):
                     return
                 if order.status.value != "pending_cancel":
+                    if self._exit_cancel_is_held(order.id):
+                        return  # the broker accepted a cancel for this order a moment ago
                     self._take_exit_order_slot("the cancel of its stop")
                     try:
                         self.lane.broker_cancel(order.id)
+                        self._note_exit_cancel_accepted(order.id)
                     except APIError as exc:
                         if exc.status_code not in (404, 422):
                             raise
@@ -8256,9 +8399,12 @@ class Guard:
                     )
                     return
                 if should_cancel:
+                    if self._exit_cancel_is_held(existing.id):
+                        return  # the broker accepted a cancel for this order a moment ago
                     self._take_exit_order_slot("the cancel of its stale exit order")
                     try:
                         self.lane.broker_cancel(existing.id)
+                        self._note_exit_cancel_accepted(existing.id)
                     except APIError as exc:
                         if exc.status_code not in (404, 422):
                             raise
@@ -8284,6 +8430,13 @@ class Guard:
                         session,
                     )
                     return
+                if exit_status == "pending_new":
+                    # Not yet accepted. The ladder's own time for it (STUCK_PENDING_NEW) is a
+                    # time at which it is due to act: the run then is an acting run.
+                    rung_age = _order_age_secs(existing, now_utc, self.last_exit_submit_mono)
+                    self._arm_exit_act_at(
+                        time.monotonic() + max(0.0, EXIT_REPEG_MIN_AGE_SECS - (rung_age or 0.0))
+                    )
                 if preserve_working_stops:
                     rem = _order_remaining_qty(existing)
                     if rem is not None and rem > Decimal("0"):
@@ -8305,7 +8458,10 @@ class Guard:
         refusals = rejected + self.exit_refusal_count
         closing = attempt >= MAX_SUPERVISED_EXIT_ATTEMPTS or refusals >= EXIT_LADDER_MAX_REFUSALS
         if time.monotonic() < self.next_exit_attempt_mono:
-            return  # Backing off after a refused close-position order.
+            # Backing off after a refused close-position order. The end of the back-off is a
+            # time at which the ladder is due to act: the run then is an acting run.
+            self._arm_exit_act_at(self.next_exit_attempt_mono)
+            return
         position = self._ladder_run_position
         self._ladder_run_position = None
         if position is None:
@@ -10915,6 +11071,90 @@ def _take_floored_reserve_reads(lane: AlpacaPaperLane, now_s: float, reads: int)
     return True
 
 
+def _take_rebuild_reads(
+    farm: PaperFarmCoordinator,
+    reads: int,
+    *,
+    what: str,
+    holders: set[str],
+    waiting: str,
+    note_deferral: Callable[[AlpacaPaperLane, str, str], None],
+) -> bool:
+    """``reads`` reads a lane for a rebuild that does not wait on read room: every lane or none.
+
+    The one rule of the rebuild the coverage pass asks for and of the rebuild after a ledger
+    change (Item 835). A lane takes the read slots that are left, with no floor. What it
+    lacks it reads on the exit reserve in its floored form, counted
+    (``rebuild_reserve_reads_total``). Only when a lane's reserve is down to the slots kept
+    for order calls as well is the rebuild deferred, whole, on every lane: nothing is read
+    and nothing applied. That is counted (``rebuild_deferred_total``) on the lane short of
+    room and on every lane in ``holders``, and the line says what waits. No read of a rebuild
+    goes out without a slot.
+    """
+    now_s = time.time()
+    plan: list[tuple[AlpacaPaperLane, int, int]] = []
+    for lane in farm.lanes.values():
+        left = max(0, unused_entry_modify_rpm_headroom(lane, now_s=now_s))
+        if left >= reads:
+            plan.append((lane, reads, 0))
+        elif _floored_reserve_has_room(lane, now_s, reads):
+            plan.append((lane, left, reads - left))
+        else:
+            for acct in sorted(holders | {lane.account}):
+                counted_on = farm.lanes.get(acct)
+                if counted_on is not None:
+                    note_deferral(
+                        counted_on,
+                        "rebuild_deferred_total",
+                        f"guard rebuild ({what}) deferred, nothing applied: "
+                        f"{lane.account} has no read slot and its exit reserve is down to "
+                        f"the slots kept for order calls; waiting: {waiting}",
+                    )
+            return False
+    for lane, from_read_room, from_reserve in plan:
+        for _ in range(from_read_room):
+            if not lane.rate_budget.try_consume(now_s, is_exit=False):
+                raise RuntimeError("Rebuild read slot refused after its headroom check")
+        if from_reserve and not _take_floored_reserve_reads(lane, now_s, from_reserve):
+            raise RuntimeError("Rebuild reserve slot refused after its capacity check")
+    return True
+
+
+def _take_last_class_rebuild_slots(
+    farm: PaperFarmCoordinator,
+    per_lane: int,
+    what: str,
+    note_deferral: Callable[[AlpacaPaperLane, str, str], None],
+) -> bool:
+    """The read slots of a rebuild of the last class: every lane or none (Item 835).
+
+    The rebuild for a new scan generation ranks below the coverage pass and the exit ladder:
+    it runs only while every lane keeps the re-peg's headroom floor after its reads, and never
+    reads on the exit reserve. One lane short defers the whole rebuild, which then reads
+    nothing and applies nothing; the caller tries again later. (The rebuild the coverage pass
+    asks for and the rebuild after a ledger change have their own rule:
+    ``_take_rebuild_reads``.)
+    """
+    now_s = time.time()
+    lanes = list(farm.lanes.values())
+    for lane in lanes:
+        left = unused_entry_modify_rpm_headroom(lane, now_s=now_s)
+        floor = effective_passive_entry_repeg_min_headroom_rpm(lane)
+        if left - per_lane < floor:
+            note_deferral(
+                lane,
+                "rebuild_deferred_total",
+                f"guard rebuild ({what}) deferred, nothing applied: {left} read slots left, "
+                f"needs {per_lane} above a floor of {floor}",
+            )
+            return False
+    for lane in lanes:
+        for _ in range(per_lane):
+            if not lane.rate_budget.try_consume(now_s, is_exit=False):
+                raise RuntimeError("Rebuild read slot refused after its headroom check")
+    return True
+
+
 def _take_pass_rebuild_slots(
     farm: PaperFarmCoordinator,
     waiting: set[str],
@@ -10925,40 +11165,38 @@ def _take_pass_rebuild_slots(
     That rebuild is the coverage check acting on what it has just read: a guard flat, a
     lifecycle ended, a position without a guard, a side flipped (``waiting``, as
     ``ACCOUNT:SYMBOL``). It adopts the position and gives it its stop, or hands off the
-    close, so it does not wait on any lane's read room: a lane takes any read slot that is
-    left, with no floor, and a lane with none reads on the exit reserve in its floored
-    form, counted (``rebuild_reserve_reads_total``). Only when a lane's reserve is down to
-    the slots kept for order calls as well is the rebuild deferred, whole, on every lane.
-    That is counted on the lane short of room and on every lane that holds a waiting
-    position, and the line says which positions wait.
+    close, so it does not wait on any lane's read room (``_take_rebuild_reads``). A deferral
+    is counted on the lane short of room and on every lane that holds a waiting position.
     """
-    now_s = time.time()
-    plan: list[tuple[AlpacaPaperLane, bool]] = []
-    for lane in farm.lanes.values():
-        if unused_entry_modify_rpm_headroom(lane, now_s=now_s) >= 1:
-            plan.append((lane, False))
-        elif _floored_reserve_has_room(lane, now_s, REBUILD_READS_SECOND_POSITION_LIST):
-            plan.append((lane, True))
-        else:
-            holders = {key.partition(":")[0] for key in waiting}
-            for acct in sorted(holders | {lane.account}):
-                counted_on = farm.lanes.get(acct)
-                if counted_on is not None:
-                    note_deferral(
-                        counted_on,
-                        "rebuild_deferred_total",
-                        "guard rebuild (coverage pass) deferred, nothing applied: "
-                        f"{lane.account} has no read slot and its exit reserve is down to "
-                        f"the slots kept for order calls; waiting: {sorted(waiting)}",
-                    )
-            return False
-    for lane, on_reserve in plan:
-        if on_reserve:
-            if not _take_floored_reserve_reads(lane, now_s, REBUILD_READS_SECOND_POSITION_LIST):
-                raise RuntimeError("Rebuild reserve slot refused after its capacity check")
-        elif not lane.rate_budget.try_consume(now_s, is_exit=False):
-            raise RuntimeError("Rebuild read slot refused after its headroom check")
-    return True
+    return _take_rebuild_reads(
+        farm,
+        REBUILD_READS_SECOND_POSITION_LIST,
+        what="coverage pass",
+        holders={key.partition(":")[0] for key in waiting},
+        waiting=str(sorted(waiting)),
+        note_deferral=note_deferral,
+    )
+
+
+def _take_ledger_rebuild_slots(
+    farm: PaperFarmCoordinator,
+    changed: set[str],
+    note_deferral: Callable[[AlpacaPaperLane, str, str], None],
+) -> bool:
+    """The account refresh of a rebuild after a ledger change: every lane or none.
+
+    The same rule as for the rebuild the coverage pass asks for (``_take_rebuild_reads``),
+    with the three reads of an account refresh. ``changed`` names the accounts whose ledger
+    changed; a deferral is counted on those lanes as well as on the lane short of room.
+    """
+    return _take_rebuild_reads(
+        farm,
+        REBUILD_READS_ACCOUNT_REFRESH,
+        what="ledger change",
+        holders=set(changed),
+        waiting=f"the ledger change of {sorted(changed)}",
+        note_deferral=note_deferral,
+    )
 
 
 def _read_lane_broker_snapshot_pair(
@@ -14433,6 +14671,8 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.exit_skips = max(int(guard.exit_skips), int(prev.exit_skips))
     guard.exit_skip_streak = max(int(guard.exit_skip_streak), int(prev.exit_skip_streak))
     guard.exit_act_due = prev.exit_act_due
+    guard.exit_act_at_mono = prev.exit_act_at_mono
+    guard.exit_cancel_accepted = dict(prev.exit_cancel_accepted)
     guard.last_exit_submit_mono = max(guard.last_exit_submit_mono, prev.last_exit_submit_mono)
     guard.exit_repeg_count = max(int(guard.exit_repeg_count), int(prev.exit_repeg_count))
     if guard.last_exit_repeg_reason is None and prev.last_exit_repeg_reason is not None:
@@ -18486,51 +18726,34 @@ def run_execution(
             LEDGER_REBUILD_FAILURE_HOLD_SECS,
         )
 
+    def take_ledger_rebuild_slots(cur_sig: tuple[object, ...]) -> bool:
+        """The read slots of a rebuild after a ledger change: every lane or none (Item 835).
+
+        Read slots, then the exit reserve in its floored form; deferred whole only when a
+        lane's reserve is down to the slots kept for order calls. A deferral is counted on the
+        lane short of room and on the lanes whose ledger changed, and the next try is held
+        like the one after a failed rebuild. The ledger signature stays as it was, so the
+        change is not lost: the rebuild runs on the first tick after the hold that has slots.
+        """
+        nonlocal ledger_rebuild_hold_until
+        before = cached_ledger_sig or ()
+        changed = {
+            acct
+            for index, acct in enumerate(farm.required_accounts)
+            if index >= len(before) or index >= len(cur_sig) or before[index] != cur_sig[index]
+        }
+        if _take_ledger_rebuild_slots(farm, changed, note_read_deferral):
+            return True
+        ledger_rebuild_hold_until = time.monotonic() + LEDGER_REBUILD_FAILURE_HOLD_SECS
+        return False
+
     def take_pass_rebuild_slots(waiting: set[str]) -> bool:
         """One read a lane for the rebuild the coverage pass asks for: every lane or none."""
         return _take_pass_rebuild_slots(farm, waiting, note_read_deferral)
 
-    def take_rebuild_read_slots(per_lane: int, what: str, *, may_defer: bool = True) -> bool:
-        """Take a rebuild's read slots on every lane, or none of them (Item 835).
-
-        A rebuild for a new scan generation ranks below the coverage pass and the exit ladder:
-        it runs only while every lane keeps the re-peg's headroom floor after its reads. One
-        lane short defers the whole rebuild, which then reads nothing and applies nothing; the
-        caller tries again later. (The rebuild the coverage pass asks for has its own rule:
-        ``take_pass_rebuild_slots``.)
-
-        A rebuild after a ledger change is never held back (``may_defer=False``): a fill was
-        recorded and the guards must follow it. Short of room it runs all the same, takes the
-        read slots that are left, and is counted as over budget on the lane that was short.
-        """
-        now_s = time.time()
-        lanes = list(farm.lanes.values())
-        short = False
-        for lane in lanes:
-            left = unused_entry_modify_rpm_headroom(lane, now_s=now_s)
-            floor = effective_passive_entry_repeg_min_headroom_rpm(lane)
-            if left - per_lane >= floor:
-                continue
-            short = True
-            if may_defer:
-                note_read_deferral(
-                    lane,
-                    "rebuild_deferred_total",
-                    f"guard rebuild ({what}) deferred, nothing applied: {left} read slots left, "
-                    f"needs {per_lane} above a floor of {floor}",
-                )
-                return False
-            note_read_deferral(
-                lane,
-                "rebuild_over_budget_total",
-                f"guard rebuild ({what}) runs short of room: {left} read slots left, "
-                f"needs {per_lane} above a floor of {floor}",
-            )
-        for lane in lanes:
-            for _ in range(per_lane):
-                if not lane.rate_budget.try_consume(now_s, is_exit=False) and not short:
-                    raise RuntimeError("Rebuild read slot refused after its headroom check")
-        return True
+    def take_rebuild_read_slots(per_lane: int, what: str) -> bool:
+        """Take the read slots of a rebuild for a new scan generation: every lane or none."""
+        return _take_last_class_rebuild_slots(farm, per_lane, what, note_read_deferral)
 
     def _reconcile_live_guards(
         now_dt: datetime,
@@ -19386,12 +19609,12 @@ def run_execution(
         # is seen by the coverage pass, whose own rebuild records the re-entry cooldown and the
         # queued reverse (``_reconcile_stop_coverage``). A rebuild here follows a ledger change
         # or a new scanner generation, with its reads counted. One for a new generation that
-        # gets no slots applies nothing and is tried again on the next tick; one after a ledger
-        # change is never held back.
+        # gets no slots applies nothing and is tried again on the next tick. One after a ledger
+        # change takes read slots and then the exit reserve in its floored form; it is deferred
+        # only when a lane's reserve is down to the slots kept for order calls, and then held
+        # for a few seconds. No read of a rebuild goes out without a slot.
         if not 0 <= (now - scan_ts).total_seconds() < 90:
-            if ledger_changed and take_rebuild_read_slots(
-                REBUILD_READS_ACCOUNT_REFRESH, "ledger change", may_defer=False
-            ):
+            if ledger_changed and take_ledger_rebuild_slots(cur_ledger_sig):
                 cur_sess = current_session()
                 try:
                     _reconcile_live_guards(now, cur_sess)
@@ -19418,9 +19641,7 @@ def run_execution(
             cached_tca_sig = tca_sig
         calibration_ok = cached_tca_ok
         if doc["generated_at_utc"] == scan_generation:
-            if ledger_changed and take_rebuild_read_slots(
-                REBUILD_READS_ACCOUNT_REFRESH, "ledger change", may_defer=False
-            ):
+            if ledger_changed and take_ledger_rebuild_slots(cur_ledger_sig):
                 cur_sess = current_session()
                 rows_cached = _merge_scanner_candidate_rows(doc, default_session=cur_sess)
                 try:
@@ -19441,17 +19662,16 @@ def run_execution(
                 note_reconcile_recovered()
             return
         nonlocal disarmed_false_alarms_total, scan_deferred_since
-        if not take_rebuild_read_slots(
-            REBUILD_READS_ACCOUNT_REFRESH,
-            "ledger change with a new scanner generation"
+        if not (
+            take_ledger_rebuild_slots(cur_ledger_sig)
             if ledger_changed
-            else ("new scanner generation"),
-            may_defer=not ledger_changed,
+            else take_rebuild_read_slots(REBUILD_READS_ACCOUNT_REFRESH, "new scanner generation")
         ):
             # Item 835: no room for this generation's account refresh. Nothing is rebuilt, and
             # the candidates of the generation before it are cleared, as for a stale scan: the
             # scanner has replaced that plan, and no entry goes out on it. The next tick tries
-            # again. (A ledger change is never held back, with a new generation or without.)
+            # again. (With a ledger change in the same tick the rebuild follows the rule of the
+            # ledger change: it is not held to the floor, and reads on the reserve when short.)
             candidates.clear()
             ibkr_candidates.clear()
             paper_candidates.clear()
