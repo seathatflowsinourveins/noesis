@@ -634,9 +634,10 @@ _ACCOUNT_REFRESH = ["get_account", "get_all_positions", "get_orders"]
 _STOP_CHECK_PAIR = ["get_all_positions", "get_orders"]
 
 
-def _resting_sims() -> dict[str, FaultInjectingAlpacaSim]:
-    """Three paper simulators in the pre-market that fill nothing by themselves."""
-    return {acct: FaultInjectingAlpacaSim(session="PRE_MARKET", auto_fill=False) for acct in _LANES}
+def _resting_sims(session: str = "PRE_MARKET") -> dict[str, FaultInjectingAlpacaSim]:
+    """Three paper simulators (in the pre-market) that fill nothing by themselves."""
+    assert session in ("PRE_MARKET", "RTH")
+    return {acct: FaultInjectingAlpacaSim(session=session, auto_fill=False) for acct in _LANES}
 
 
 def _supervise(
@@ -648,13 +649,14 @@ def _supervise(
     cadence: float = 0.0,
     scan: bool = True,
     trade_updates: bool = False,
+    session: str = "PRE_MARKET",
 ) -> SimpleNamespace:
     """``run_execution`` over the simulators; ``cadence`` 0 runs a coverage pass on every tick."""
-    scan_doc = tiers._scan_with_one_mover("PRE_MARKET", "LONG")[0] if scan else None
+    scan_doc = tiers._scan_with_one_mover(session, "LONG")[0] if scan else None
     return tiers._run_p3_supervisor(
         root,
         sims,
-        session="PRE_MARKET",
+        session=session,
         ticks=ticks,
         script=script,
         cadence=cadence,
@@ -1063,8 +1065,9 @@ _ADOPTED_FROM = {"ledger change": 1, "new scan": 1, "coverage pass": 2}
 
 @pytest.mark.parametrize("path", sorted(_ADOPTED_FROM))
 @pytest.mark.parametrize("sold", [True, False], ids=["sold", "held"])
+@pytest.mark.parametrize("session", ["PRE_MARKET", "RTH"])
 def test_a_position_sold_while_the_guards_are_rebuilt_gets_no_stop(
-    tmp_path: Path, path: str, sold: bool
+    tmp_path: Path, path: str, sold: bool, session: str
 ) -> None:
     """The stop check of a rebuild acts on lists read after the adoption, on every path.
 
@@ -1072,9 +1075,13 @@ def test_a_position_sold_while_the_guards_are_rebuilt_gets_no_stop(
     owner sells it right after that list was read, before the stop check reads. The check
     reads its own pair after the adoption, sees no position and sends no stop. (The simulator
     would accept a sell stop for a position that is gone as an opening order.) Where the
-    position is still held, the same rebuild sends its stop: the check is not skipped.
+    position is still held, the same rebuild sends its stop, straight after the check's pair:
+    the check is not skipped and the stop does not wait for a later pass.
+
+    In the regular session too: the adoption of a rebuild attaches no stop from the list it
+    was handed, which was read before it; the stop check attaches it.
     """
-    sims = _resting_sims()
+    sims = _resting_sims(session)
     sim = sims[_ACCOUNT]
     seen: dict[str, Any] = {}
     scan_path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
@@ -1087,7 +1094,7 @@ def test_a_position_sold_while_the_guards_are_rebuilt_gets_no_stop(
         if path == "ledger change":
             _record_a_fill(ctx)
         elif path == "new scan":
-            doc = tiers._scan_with_one_mover("PRE_MARKET", "LONG")[0]
+            doc = tiers._scan_with_one_mover(session, "LONG")[0]
             scan_path.write_text(json.dumps(doc), encoding="utf-8")
 
     def after(ctx: SimpleNamespace) -> None:
@@ -1101,6 +1108,7 @@ def test_a_position_sold_while_the_guards_are_rebuilt_gets_no_stop(
         ticks=5,
         # Only the path under test rebuilds: the coverage pass runs on every tick or on none.
         cadence=0.0 if path == "coverage pass" else 3600.0,
+        session=session,
     )
     # ("get_asset" is the adoption's own read of the symbol: it marks where the adoption ran.)
     names = _read_names(sim, seen["from"], seen["to"])
@@ -1132,19 +1140,29 @@ def test_a_position_sold_while_the_guards_are_rebuilt_gets_no_stop(
     else:
         assert _stop_submits(sim, "AMD") == ["ok"]
         assert tiers._stop_cover_qty(sim, "AMD") == 10
+        # Within the same rebuild: the stop is the next call after the check's pair.
+        every_call = [call.name for call in sim.call_log[seen["from"] : seen["to"]]]
+        assert every_call[adoption_at : adoption_at + 4] == [
+            "get_asset",
+            *_STOP_CHECK_PAIR,
+            "submit_order",
+        ], every_call
     assert run.status["supervision_faults"]["process"] == 0
 
 
-@pytest.mark.parametrize("path", ["coverage pass", "ledger change"])
+@pytest.mark.parametrize("path", sorted(_ADOPTED_FROM))
+@pytest.mark.parametrize("session", ["PRE_MARKET", "RTH"])
 def test_a_stop_check_that_cannot_read_a_lane_does_not_act_on_the_lists_before_the_adoption(
-    tmp_path: Path, path: str
+    tmp_path: Path, path: str, session: str
 ) -> None:
     """The pair after the adoption cannot be read: a counted skip, and a later check acts.
 
     The lists read before the adoption show a position without a stop. The check does not
-    fall back on them: no stop goes out until a coverage pass has read the lane again.
+    fall back on them, and in the regular session the adoption does not attach from them
+    either: no stop goes out until a check has read the lane again. The wait is counted on
+    the lane.
     """
-    sims = _resting_sims()
+    sims = _resting_sims(session)
     sim = sims[_ACCOUNT]
     seen: dict[str, Any] = {}
 
@@ -1156,11 +1174,16 @@ def test_a_stop_check_that_cannot_read_a_lane_does_not_act_on_the_lists_before_t
         seen["from"] = len(sim.call_log)
         if path == "ledger change":
             _record_a_fill(ctx)
+        elif path == "new scan":
+            doc = tiers._scan_with_one_mover(session, "LONG")[0]
+            (tmp_path / "manifests" / tiers._SCAN_MANIFEST).write_text(
+                json.dumps(doc), encoding="utf-8"
+            )
 
     def after(ctx: SimpleNamespace) -> None:
         seen["unread"] = ctx.farm.lanes[_ACCOUNT].counters.get("coverage_pass_unread_total", 0)
         seen["adopted"] = "AMD" in ctx.guards
-        if path == "ledger change":
+        if path != "coverage pass":
             # No pass has run since (none is due): the position stands without a stop, and no
             # stop was sent on the lists the refresh read. A fill event asks for the next pass.
             seen["stops_before_the_pass"] = _stop_submits(sim, "AMD")
@@ -1175,6 +1198,7 @@ def test_a_stop_check_that_cannot_read_a_lane_does_not_act_on_the_lists_before_t
         ticks=6,
         cadence=0.0 if path == "coverage pass" else 3600.0,
         trade_updates=True,
+        session=session,
     )
     assert seen["adopted"] is True and seen["unread"] == 1
     assert seen.get("stops_before_the_pass", []) == []
@@ -3396,6 +3420,44 @@ def test_a_deferred_scan_arms_nothing_and_its_length_is_recorded(
     assert tiers._entry_submits(sims, "NVDA") == ["ok"]
     lines = [r.getMessage() for r in caplog.records if "scan_generation_deferred" in r.getMessage()]
     assert len(lines) == 1 and "waited" in lines[0] and "no candidate was armed" in lines[0]
+
+
+@pytest.mark.parametrize(("above_floor", "rebuilt"), [(4, False), (5, True)])
+def test_a_last_class_rebuild_needs_room_above_the_floor_for_its_stop_check_too(
+    tmp_path: Path, above_floor: int, rebuilt: bool
+) -> None:
+    """Three reads for the refresh and two for the pair of the stop check, all above the floor.
+
+    With four slots above the floor on one lane nothing is read on any lane, and it is
+    counted. With five the rebuild runs and ends exactly at the floor: the pair is not read
+    below it and not on the reserve.
+    """
+    sims = _resting_sims()
+    marks: dict[str, dict[str, int]] = {}
+    short = _LANES[2]
+    seen: dict[str, int] = {}
+
+    def fill_recorded(ctx: SimpleNamespace) -> None:
+        _starve_to(ctx.farm.lanes[short], above_floor)
+        _record_a_fill(ctx)
+        _marker(sims, marks, "changed")(ctx)
+
+    def after(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[short]
+        _marker(sims, marks, "after")(ctx)
+        seen["above_floor"] = execution.unused_entry_modify_rpm_headroom(
+            lane
+        ) - execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
+
+    run = _supervise(tmp_path, sims, {3: fill_recorded, 4: after}, ticks=5, cadence=3600.0)
+    for acct, sim in sims.items():
+        names = _read_names(sim, marks["changed"][acct], marks["after"][acct])
+        assert names == ([*_ACCOUNT_REFRESH, *_STOP_CHECK_PAIR] if rebuilt else []), acct
+    counters = run.farm.lanes[short].counters
+    assert seen["above_floor"] == (0 if rebuilt else above_floor)
+    assert (counters.get("rebuild_deferred_total", 0) >= 1) is not rebuilt
+    assert "rebuild_reserve_reads_total" not in counters
+    assert "coverage_pass_unread_total" not in counters
 
 
 def test_a_ledger_change_does_not_lift_a_new_scan_over_the_floor(

@@ -14504,6 +14504,7 @@ def adopt_unmanaged_broker_positions(
     calibration_trails: Mapping[str, float | Decimal] | None = None,
     now_utc: datetime | None = None,
     skipped: dict[str, dict[str, Any]] | None = None,
+    attach_stops: bool = True,
 ) -> list[Guard]:
     """Auto-adopt any unmanaged open position into 24/5 lossless trailing supervision.
 
@@ -14514,6 +14515,11 @@ def adopt_unmanaged_broker_positions(
     its stop at the price at which it was first seen (``adoption_anchor_price``, written once).
     In RTH the native stop is attached here; in every other session the stop-coverage
     reconciler (``ensure_native_protective_stops``) places the resting GTC stop.
+
+    ``attach_stops=False`` (Item 835) is for a caller that ends with a stop check on lists
+    read after this adoption: the check attaches the RTH stop too, from those lists, and this
+    function sends nothing. The position list handed in here was read before the adoption, and
+    a stop attached from it can be a stop for a position sold since.
 
     ``skipped`` receives ``"<account>:<symbol>" -> {"reason", "qty", "side"}`` for every
     position that is not eligible (not a US equity, no whole share, asset not tradable).
@@ -14760,7 +14766,7 @@ def adopt_unmanaged_broker_positions(
             )
             guards[sym] = guard
             adopted.append(guard)
-            if active_session == "RTH":
+            if active_session == "RTH" and attach_stops:
                 # Native stop now: an existing resting stop is tracked and topped up, a missing
                 # one attached. A refusal is counted and leaves the guard tick-supervised.
                 if lane_open_orders is None:
@@ -19003,6 +19009,7 @@ def run_execution(
                 calibration_trails=cal_trails,
                 now_utc=now_dt,
                 skipped=adoption_skips,
+                attach_stops=False,  # the stop check below attaches, from a pair read now
             )
             # Every reconcile ends with the stop-coverage invariant (R1). Item 835: the stop
             # check acts on a pair read now, after the adoption, and never on the lists the
@@ -19347,6 +19354,7 @@ def run_execution(
                     calibration_trails=_get_calibration_trails(),
                     now_utc=now_dt,
                     skipped=adoption_skips,
+                    attach_stops=False,  # the stop check below attaches, from a pair read now
                 )
                 # Item 835: the stop check after the rebuild acts on a pair read now, after
                 # the adoption (the second position list above was read before it, and this
