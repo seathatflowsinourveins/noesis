@@ -16,7 +16,7 @@ import queue
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -755,6 +755,19 @@ STOP_ATTACH_BACKOFF_MAX_SECS = 60.0
 # not hold entries for one cycle on every retry. A retry later than that is overdue and holds.
 CROSSED_STOP_RETRY_GRACE_SECS = 2.0 * STOP_COVERAGE_RECONCILE_SECS
 REBUILD_RETRY_HOLD_SECS = 60.0
+# An entry order whose rest is still unfilled this long after its submit is cancelled by a
+# guard rebuild (``restore_guards``). Item 835: the coverage pass asks for that rebuild itself
+# when it sees such an order in the open orders it has just read, as a fifth reason beside
+# the four of ``_REBUILD_ACTIONS``, so that the cancel does not wait for a ledger change or a
+# new scan. In the regular session the broker stop of the filled shares can depend on it.
+ENTRY_UNFILLED_REST_CANCEL_SECS = 60.0
+ENTRY_REST_REBUILD_REASON = "ENTRY_REST"
+# A request of the coverage pass that its rebuild left unresolved because a fill is still
+# settling (a guard whose entry filled less than _FRESH_FILL_SETTLE_SECS ago and whose position
+# the broker does not show yet is not closed as flat) is looked at again after the settle and
+# one pass, not after REBUILD_RETRY_HOLD_SECS. No position is without a guard or a stop in that
+# case: what waits is the close of a guard that holds nothing.
+REBUILD_SETTLING_RETRY_HOLD_SECS = _FRESH_FILL_SETTLE_SECS + STOP_COVERAGE_RECONCILE_SECS
 # Item 835: broker reads of one guard rebuild, per lane. A rebuild from an account refresh reads
 # the account, the positions and the open orders; the rebuild a coverage pass asks for reads the
 # positions a second time (its first list alone never removes a guard). A rebuild takes all of
@@ -3210,6 +3223,17 @@ class Guard:
             counters[key] = counters.get(key, 0) + 1
         if count >= 2:
             self._note_exit_cancel_accepted(order_id)
+            LOG.warning(
+                "exit_cancel_422_hold on %s %s: the cancel of its %s order %s was answered 422 "
+                "%d times in status %s; not sent again for %.0f s",
+                self.lane.account,
+                self.symbol,
+                kind,
+                order_id,
+                count,
+                status,
+                EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS,
+            )
 
     def _note_exit_cancel_accepted(self, order_id: Any) -> None:
         """The broker accepted a cancel of the ladder for this order."""
@@ -11131,8 +11155,12 @@ def _take_rebuild_reads(
     holders: set[str],
     waiting: str,
     note_deferral: Callable[[AlpacaPaperLane, str, str], None],
+    on_reserve: bool = True,
 ) -> bool:
     """``reads`` reads a lane for a rebuild that does not wait on read room: every lane or none.
+
+    ``on_reserve=False`` is for a request that protects no position (an entry order's
+    unfilled rest with nothing held, or with its broker stop in place): read slots only.
 
     The rule of the rebuild the coverage pass asks for (Item 835); the rebuild after a ledger
     change and the one for a new scan are of the last class
@@ -11151,9 +11179,14 @@ def _take_rebuild_reads(
         left = max(0, unused_entry_modify_rpm_headroom(lane, now_s=now_s))
         if left >= reads:
             plan.append((lane, reads, 0))
-        elif _floored_reserve_has_room(lane, now_s, reads):
+        elif on_reserve and _floored_reserve_has_room(lane, now_s, reads):
             plan.append((lane, left, reads - left))
         else:
+            short_of = (
+                "has no read slot and its exit reserve is down to the slots kept for order calls"
+                if on_reserve
+                else "has no read slot, and this request does not read on the reserve"
+            )
             for acct in sorted(holders | {lane.account}):
                 counted_on = farm.lanes.get(acct)
                 if counted_on is not None:
@@ -11161,8 +11194,7 @@ def _take_rebuild_reads(
                         counted_on,
                         "rebuild_deferred_total",
                         f"guard rebuild ({what}) deferred, nothing applied: "
-                        f"{lane.account} has no read slot and its exit reserve is down to "
-                        f"the slots kept for order calls; waiting: {waiting}",
+                        f"{lane.account} {short_of}; waiting: {waiting}",
                     )
             return False
     for lane, from_read_room, from_reserve in plan:
@@ -11213,6 +11245,7 @@ def _take_pass_rebuild_slots(
     farm: PaperFarmCoordinator,
     waiting: set[str],
     note_deferral: Callable[[AlpacaPaperLane, str, str], None],
+    on_reserve: bool = True,
 ) -> bool:
     """One read a lane for the rebuild the coverage pass asks for: every lane or none.
 
@@ -11229,7 +11262,44 @@ def _take_pass_rebuild_slots(
         holders={key.partition(":")[0] for key in waiting},
         waiting=str(sorted(waiting)),
         note_deferral=note_deferral,
+        on_reserve=on_reserve,
     )
+
+
+def _entry_rest_rebuild_requests(
+    guards: Mapping[str, Guard],
+    snapshots: Mapping[str, tuple[list[Any], list[Any]]],
+    now_utc: datetime,
+) -> dict[str, tuple[str, bool]]:
+    """The fifth reason for the coverage pass's own rebuild (Item 835), from what is in hand.
+
+    A guard that keeps its real entry order (it was not rebuilt from its position) and whose
+    entry order is still among the open orders this pass has just read,
+    ``ENTRY_UNFILLED_REST_CANCEL_SECS`` or more after its submit. No read is made for it.
+    Returns ``ACCOUNT:SYMBOL -> (entry order id, whether the position is without a broker
+    stop)``: with shares held and no resting stop on the exit side, the rebuild that cancels
+    the rest may read on the exit reserve.
+    """
+    requests: dict[str, tuple[str, bool]] = {}
+    for sym, guard in guards.items():
+        parent = guard.parent
+        pair = snapshots.get(guard.lane.account)
+        submitted = getattr(parent, "submitted_at", None)
+        if guard._synthetic_parent or pair is None or not isinstance(submitted, datetime):
+            continue
+        if submitted.tzinfo is None:
+            submitted = submitted.replace(tzinfo=UTC)
+        if (now_utc - submitted).total_seconds() < ENTRY_UNFILLED_REST_CANCEL_SECS:
+            continue
+        parent_id = str(getattr(parent, "id", "") or "")
+        positions, open_orders = pair
+        if not parent_id or all(str(getattr(o, "id", "")) != parent_id for o in open_orders):
+            continue
+        held = any(str(getattr(pos, "symbol", "")) == sym for pos in positions)
+        exit_side = "sell" if guard.side == "LONG" else "buy"
+        stop = _find_open_broker_stop(None, sym, exit_side, open_orders=open_orders)
+        requests[f"{guard.lane.account}:{sym}"] = (parent_id, held and stop is None)
+    return requests
 
 
 def _read_lane_broker_snapshot_pair(
@@ -12808,6 +12878,28 @@ def _reconcile_regt_split_cover(
     return tag, canceled_any or (tag is None and anchor_desired == 0)
 
 
+def _record_regt_trim_snapshot_age(lane: AlpacaPaperLane, symbol: str, now_utc: datetime) -> None:
+    """Record how old the lane's margin snapshot is when an end-of-day trim acts (Item 835).
+
+    The trim takes equity and the multiplier from the snapshot and checks no age. Only an
+    account refresh sets it, and the rebuild after a ledger change, which brings one, now runs
+    no more often than every thirty seconds and only with room above the floor. The age is
+    logged with each trim; the oldest of the day is in the lane's counters, in seconds.
+    """
+    taken = lane.margin_snapshot_at
+    age = -1.0 if taken is None else max(0.0, (now_utc - taken).total_seconds())
+    counters = lane.counters
+    counters["regt_eod_trim_snapshot_age_max_secs"] = max(
+        counters.get("regt_eod_trim_snapshot_age_max_secs", 0), int(age)
+    )
+    LOG.warning(
+        "EOD Reg-T trim of %s on %s: margin snapshot %s",
+        symbol,
+        lane.account,
+        "of unknown age" if taken is None else f"{age:.0f} s old",
+    )
+
+
 def reconcile_eod_regt_trims(
     farm: PaperFarmCoordinator,
     guards: Mapping[str, Guard],
@@ -12848,6 +12940,17 @@ def reconcile_eod_regt_trims(
     for acct, lane in farm.lanes.items():
         lane.assert_integrity()
         if lane.margin_snapshot is None:
+            # Item 835: this skip was silent. The trim cannot size without the snapshot, and
+            # only an account refresh sets it.
+            lane.counters["regt_eod_trim_skipped_no_snapshot"] = (
+                lane.counters.get("regt_eod_trim_skipped_no_snapshot", 0) + 1
+            )
+            if lane.counters["regt_eod_trim_skipped_no_snapshot"] == 1:
+                LOG.warning(
+                    "EOD Reg-T trim skips %s: the lane has no margin snapshot (no account "
+                    "refresh has set one)",
+                    acct,
+                )
             continue
         lane_guards = [
             g
@@ -13219,6 +13322,7 @@ def reconcile_eod_regt_trims(
                     actions.append(f"{acct}:{sym}:REGT_TRIM_REJECTED")
                     continue
                 lane.counters["regt_eod_trims"] = lane.counters.get("regt_eod_trims", 0) + 1
+                _record_regt_trim_snapshot_age(lane, sym, now_utc)
                 lane.record_rpm_activity("exits", now_utc.timestamp())
                 guard.last_exit_submit_mono = time.monotonic()
                 guard.last_heartbeat_mono = guard.last_exit_submit_mono
@@ -13499,6 +13603,7 @@ def reconcile_eod_regt_trims(
                 actions.append(f"{acct}:{sym}:REGT_TRIM_REJECTED")
                 continue
             lane.counters["regt_eod_trims"] = lane.counters.get("regt_eod_trims", 0) + 1
+            _record_regt_trim_snapshot_age(lane, sym, now_utc)
             guard.last_heartbeat_mono = time.monotonic()
             trim_oid = str(getattr(submitted_trim, "id", "") or "")
             if trim_oid:
@@ -15544,7 +15649,8 @@ def restore_guards(
             if (
                 guard.parent.status.value not in TERMINAL | {"pending_cancel"}
                 and guard.parent.submitted_at
-                and (datetime.now(UTC) - guard.parent.submitted_at).total_seconds() >= 60
+                and (datetime.now(UTC) - guard.parent.submitted_at).total_seconds()
+                >= ENTRY_UNFILLED_REST_CANCEL_SECS
             ):
                 lane.broker_cancel(guard.parent.id)
             if sym in guards:
@@ -18383,6 +18489,8 @@ def run_execution(
     # Stop coverage and adoption run from broker truth on their own timer (R1, R5).
     adoption_skips: dict[str, dict[str, Any]] = {}
     rebuild_hold_until: dict[str, float] = {}
+    entry_rest_hold_until: dict[str, float] = {}
+    entry_rest_refused: dict[str, int] = {}
     scan_deferred_since: float | None = None
     ledger_rebuild_hold_until = 0.0
     ledger_rebuild_last_mono = float("-inf")
@@ -18774,9 +18882,67 @@ def run_execution(
         ledger_rebuild_last_mono = time.monotonic()
         return True
 
-    def take_pass_rebuild_slots(waiting: set[str]) -> bool:
+    @contextlib.contextmanager
+    def entry_rest_cancel_outcome(asked: Mapping[str, tuple[str, bool]]) -> Generator[None]:
+        """What became of a rebuild asked for an entry's unfilled rest (Item 835).
+
+        Asked once for each such order, then by outcome. A rebuild that ran holds the order's
+        next request like any other request that does not resolve. A rebuild that failed (a
+        cancel refused for rate, a time-out, any other error) lifts the hold: the reason fires
+        again on the next pass. So does the first 422 on the order; from the second it is
+        held like an accepted cancel, and the reason fires again at the end of that hold.
+        """
+        asked_at = time.monotonic()
+        for order_id, _uncovered in asked.values():
+            entry_rest_hold_until[order_id] = asked_at + REBUILD_RETRY_HOLD_SECS
+            while len(entry_rest_hold_until) > ENDED_ORDER_MEMORY_MAX:
+                entry_rest_hold_until.pop(next(iter(entry_rest_hold_until)))
+        try:
+            yield
+        except BaseException as exc:
+            refused = isinstance(exc, APIError) and exc.status_code == 422
+            for key, (order_id, _uncovered) in asked.items():
+                again = entry_rest_refused.get(order_id, 0) + 1 if refused else 0
+                if refused:
+                    entry_rest_refused[order_id] = again
+                    counted_on = farm.lanes.get(key.partition(":")[0])
+                    for counter in ("exit_cancel_422_total", "exit_cancel_422_entry"):
+                        if counted_on is not None:
+                            counted_on.counters[counter] = counted_on.counters.get(counter, 0) + 1
+                if again >= 2:
+                    entry_rest_hold_until[order_id] = (
+                        time.monotonic() + EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS
+                    )
+                    LOG.warning(
+                        "exit_cancel_422_hold on %s: the cancel of its entry order %s by a "
+                        "rebuild was answered 422 %d times; not asked for again for %.0f s",
+                        key,
+                        order_id,
+                        again,
+                        EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS,
+                    )
+                else:
+                    entry_rest_hold_until.pop(order_id, None)
+            raise
+
+    def unresolved_rebuild_cause(key: str, tags: list[str]) -> tuple[str, float]:
+        """Why a rebuild left ``key`` waiting, and for how long its next try is held."""
+        skipped = adoption_skips.get(key)
+        if skipped:
+            return f"not eligible ({skipped.get('reason')})", REBUILD_RETRY_HOLD_SECS
+        found = {tag.rpartition(":")[2] for tag in tags if tag.rpartition(":")[0] == key}
+        guard = guards.get(key.partition(":")[2])
+        filled_at = getattr(guard.parent, "filled_at", None) if guard is not None else None
+        if "FLAT" in found and isinstance(filled_at, datetime):
+            if filled_at.tzinfo is None:
+                filled_at = filled_at.replace(tzinfo=UTC)
+            if 0 <= (datetime.now(UTC) - filled_at).total_seconds() < _FRESH_FILL_SETTLE_SECS:
+                return "a fill still settling", REBUILD_SETTLING_RETRY_HOLD_SECS
+        return f"not resolved ({', '.join(sorted(found)) or 'no action'})", REBUILD_RETRY_HOLD_SECS
+
+    def take_pass_rebuild_slots(waiting: set[str], *, on_reserve: bool = True) -> bool:
         """One read a lane for the rebuild the coverage pass asks for: every lane or none."""
-        return _take_pass_rebuild_slots(farm, waiting, note_read_deferral)
+        return _take_pass_rebuild_slots(farm, waiting, note_read_deferral, on_reserve)
 
     def take_rebuild_read_slots(per_lane: int, what: str) -> bool:
         """Take the read slots of a rebuild for a new scan generation: every lane or none."""
@@ -19110,13 +19276,43 @@ def run_execution(
             for key in rebuild_keys(actions)
             if forced or key in closing_keys or now_mono >= rebuild_hold_until.get(key, 0.0)
         }
-        if due and take_pass_rebuild_slots(due):
+        # The fifth reason: an entry order still open sixty seconds after its submit, whose
+        # unfilled rest a rebuild cancels. Asked once for each such order and then by outcome
+        # (``entry_rest_hold_until``, by order id).
+        entry_rest = {
+            key: asked
+            for key, asked in _entry_rest_rebuild_requests(guards, snapshots, now_dt).items()
+            if now_mono >= entry_rest_hold_until.get(asked[0], 0.0)
+        }
+        reasons: dict[str, set[str]] = {}
+        for tag in actions:
+            key, _, action = tag.rpartition(":")
+            if key in due and action in _REBUILD_ACTIONS:
+                reasons.setdefault(key, set()).add(action)
+        for key in entry_rest:
+            reasons.setdefault(key, set()).add(ENTRY_REST_REBUILD_REASON)
+        # A request of the four reasons reads on the exit reserve when a lane is short. So
+        # does one for an entry's rest where the position is without a broker stop; one that
+        # protects no position takes read slots only.
+        on_reserve = bool(due) or any(uncovered for _id, uncovered in entry_rest.values())
+        due |= set(entry_rest)
+        if due and take_pass_rebuild_slots(due, on_reserve=on_reserve):
+            for key, why in reasons.items():
+                counted_on = farm.lanes.get(key.partition(":")[0])
+                if counted_on is None:
+                    continue
+                for reason in why:
+                    counter = f"pass_rebuild_{reason.lower()}_total"
+                    counted_on.counters[counter] = counted_on.counters.get(counter, 0) + 1
             # Noted before the rebuild reads the ledgers, as in ``_reconcile_live_guards``.
             ledger_sig_before = _ledger_sig()
-            with open_bounded_duckdb(
-                manifest_dir / "paper_farm_runner.duckdb",
-                lock_attempts=30,
-                lock_retry_base_sec=0.1,
+            with (
+                entry_rest_cancel_outcome(entry_rest),
+                open_bounded_duckdb(
+                    manifest_dir / "paper_farm_runner.duckdb",
+                    lock_attempts=30,
+                    lock_retry_base_sec=0.1,
+                ),
             ):
                 # The positions are read a second time on purpose: the list this pass was read
                 # from named the change, and a guard is removed only when a second list agrees
@@ -19188,19 +19384,24 @@ def run_execution(
                 )
                 _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
             cached_ledger_sig = ledger_sig_before
-            # What a rebuild could not resolve (an ineligible position, a fill still settling)
-            # is looked at again after a pause, not on every tick.
-            unresolved = rebuild_keys(actions) & due
-            for key in unresolved:
-                rebuild_hold_until[key] = time.monotonic() + REBUILD_RETRY_HOLD_SECS
+            # What a rebuild could not resolve is looked at again after a pause, not on every
+            # tick: a position that is not eligible after REBUILD_RETRY_HOLD_SECS, a fill
+            # still settling after the settle and one pass.
+            unresolved = {
+                key: unresolved_rebuild_cause(key, actions)
+                for key in sorted(rebuild_keys(actions) & due)
+            }
+            for key, (_cause, hold_secs) in unresolved.items():
+                rebuild_hold_until[key] = time.monotonic() + hold_secs
             if unresolved:
-                # Seen outside the process: what a rebuild left waiting, and for how long it
-                # is held (a guard in exit is not held; it is tried again on every pass).
+                # Seen outside the process: what a rebuild left waiting, why, and for how long
+                # it is held (a guard in exit is not held; it is tried again on every pass).
                 LOG.warning(
-                    "guard rebuild (coverage pass) left %s unresolved; held for %.0f s before "
-                    "the next try",
-                    sorted(unresolved),
-                    REBUILD_RETRY_HOLD_SECS,
+                    "guard rebuild (coverage pass) left unresolved, held before the next try: %s",
+                    "; ".join(
+                        f"{key}: {cause}, {hold_secs:.0f} s"
+                        for key, (cause, hold_secs) in unresolved.items()
+                    ),
                 )
         stop_coverage_actions = actions
 

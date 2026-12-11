@@ -4127,3 +4127,337 @@ def test_a_second_422_on_the_same_order_is_held_and_the_first_is_not(
     _run(guard)
     assert sim.inspect_order(stop.id).status is OrderStatus.CANCELED
     assert str(stop.id) not in guard.exit_cancel_refused
+
+
+# --------------------------------------------------------------------------------------------
+# The fifth reason: an entry order's unfilled rest
+#
+# A guard rebuild cancels an entry order whose rest is still unfilled sixty seconds after its
+# submit. That rebuild used to come with a ledger change or a new scan; the rebuild after a
+# ledger change now waits its turn in the last class. In the regular session the broker stop
+# of the filled shares can depend on that cancel, so the coverage pass asks for its own
+# rebuild when it sees such an order among the open orders it has just read.
+# --------------------------------------------------------------------------------------------
+
+
+def _backdate(order: Any, seconds: float) -> None:
+    order.submitted_at = datetime.now(UTC) - timedelta(seconds=seconds)
+
+
+def test_the_request_for_an_entrys_unfilled_rest_is_decided_from_what_the_pass_has_read(
+    tmp_path: Path,
+) -> None:
+    sim, farm, guards, _full = tiers._partially_filled_oto_entry(tmp_path, "documented")
+    guard = guards["NVDA"]
+    lane = farm.lanes[_ACCOUNT]
+    key = f"{_ACCOUNT}:NVDA"
+
+    def requests() -> dict[str, tuple[str, bool]]:
+        snapshots = {_ACCOUNT: (sim.get_all_positions(), sim.get_orders())}
+        before = len(sim.call_log)
+        found = execution._entry_rest_rebuild_requests(guards, snapshots, datetime.now(UTC))
+        assert len(sim.call_log) == before  # no read is made for it
+        return found
+
+    # Fresh: nothing is asked for.
+    _backdate(guard.parent, 59.0)
+    assert requests() == {}
+    # Sixty seconds after its submit, still open, four shares held and no resting stop (the
+    # leg is held, and the broker refuses a stop beside the working rest): asked for, and the
+    # position is without a broker stop.
+    _backdate(guard.parent, 61.0)
+    assert requests() == {key: (str(guard.parent.id), True)}
+    # A lane the pass could not read decides nothing.
+    assert execution._entry_rest_rebuild_requests(guards, {}, datetime.now(UTC)) == {}
+    # A guard rebuilt from its position has a stand-in for its entry: never asked for.
+    guard._synthetic_parent = True
+    assert requests() == {}
+    guard._synthetic_parent = False
+    # An entry that is no longer among the open orders: not asked for.
+    lane.broker_cancel(guard.parent.id)
+    assert requests() == {}
+
+
+def test_a_rebuild_for_an_entrys_rest_reads_on_the_reserve_only_where_a_position_lacks_its_stop(
+    tmp_path: Path,
+) -> None:
+    farm, _sim = _paper_farm(tmp_path)
+    busy = farm.lanes[_LANES[2]]
+    _spend_read_room(busy)
+    noted: list[str] = []
+
+    def note(lane: pf.AlpacaPaperLane, counter: str, why: str) -> None:
+        noted.append(f"{lane.account}:{counter}:{why}")
+
+    waiting = {f"{_ACCOUNT}:NVDA"}
+    used = _used(busy)
+    # It protects no position: read slots only. The busy lane has none, so it is deferred,
+    # counted on the lane short of room and on the lane that holds the order.
+    assert execution._take_pass_rebuild_slots(farm, waiting, note, on_reserve=False) is False
+    assert _used(busy) == used and len(noted) == 2
+    assert all("does not read on the reserve" in line for line in noted)
+    # The position is without a broker stop: the busy lane reads on its reserve.
+    assert execution._take_pass_rebuild_slots(farm, waiting, note, on_reserve=True) is True
+    assert _used(busy) == used + 1 and busy.counters["rebuild_reserve_reads_total"] == 1
+
+
+@pytest.mark.parametrize("cancel_fails_first", [None, 429, 500])
+def test_the_coverage_pass_asks_for_the_rebuild_that_cancels_an_entrys_unfilled_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_fails_first: int | None
+) -> None:
+    """The loop test of the fifth reason.
+
+    An entry order rests unfilled. No ledger change and no new scan comes (the rebuild after
+    a ledger change is held off by its interval). Sixty seconds after the submit the coverage
+    pass sees the order among the open orders it has read and asks for its own rebuild, which
+    cancels the rest. It asks once for the order. If the cancel is refused for rate or fails,
+    the reason fires again on the next pass.
+    """
+    monkeypatch.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", 3600.0)
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    sim.set_price("NVDA", "100.00")
+    seen: dict[str, Any] = {}
+
+    def entry(ctx: SimpleNamespace) -> None:
+        placed = ctx.farm.lanes[_ACCOUNT].submit_guarded_entry(
+            symbol="NVDA",
+            side="LONG",
+            ref_price=Decimal("100.00"),
+            session="PRE_MARKET",
+            client_order_id="noesis-entry-rest",
+        )
+        assert placed is not None
+        seen["order"] = placed["broker_order_id"]
+
+    def sixty_seconds_later(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards["NVDA"]
+        assert guard._synthetic_parent is False
+        assert sim.inspect_order(seen["order"]).status in (OrderStatus.NEW, OrderStatus.ACCEPTED)
+        seen["cancels before"] = len(sim.calls("cancel_order_by_id"))
+        _backdate(sim._orders[UUID(str(seen["order"]))], 61.0)
+        _backdate(guard.parent, 61.0)
+        if cancel_fails_first is not None:
+            sim.fail_next("cancel_order_by_id", cancel_fails_first)
+
+    def after(ctx: SimpleNamespace) -> None:
+        seen["status"] = sim.inspect_order(seen["order"]).status
+        seen["cancels"] = len(sim.calls("cancel_order_by_id")) - seen["cancels before"]
+
+    run = _supervise(
+        tmp_path,
+        sims,
+        {3: entry, 6: sixty_seconds_later, 10: after},
+        ticks=12,
+    )
+    assert seen["status"] is OrderStatus.CANCELED
+    asked = _published_counters(run.status, _ACCOUNT)["pass_rebuild_entry_rest_total"]
+    if cancel_fails_first is None:
+        # Asked once, cancelled once.
+        assert (asked, seen["cancels"]) == (1, 1)
+    else:
+        # The first cancel failed: the reason fired again on the next pass.
+        assert (asked, seen["cancels"]) == (2, 2)
+    refused = _published_counters(run.status, _ACCOUNT).get("order_call_rate_refused_cancel", 0)
+    assert refused == int(cancel_fails_first == 429)
+
+
+def test_a_request_left_unresolved_names_its_cause_and_a_settling_fill_is_held_for_less(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """What the coverage pass's rebuild could not resolve, why, and for how long it is held.
+
+    A position of less than one share is not eligible for adoption: held for sixty seconds,
+    as before. A guard whose entry filled a moment ago and whose position the broker does not
+    show is not closed as flat while the fill settles: held for the settle and one pass.
+    No position is without a guard or a stop in that case; what waits is the close of a
+    guard that holds nothing.
+    """
+    assert execution.REBUILD_RETRY_HOLD_SECS == 60.0
+    assert execution.REBUILD_SETTLING_RETRY_HOLD_SECS == 12.0
+    monkeypatch.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", 3600.0)
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    other = sims[_LANES[1]]
+    sim.set_price("NVDA", "100.00")
+    seen: dict[str, Any] = {}
+
+    def entry(ctx: SimpleNamespace) -> None:
+        placed = ctx.farm.lanes[_ACCOUNT].submit_guarded_entry(
+            symbol="NVDA",
+            side="LONG",
+            ref_price=Decimal("100.00"),
+            session="PRE_MARKET",
+            client_order_id="noesis-settling",
+        )
+        assert placed is not None
+        seen["order"] = UUID(str(placed["broker_order_id"]))
+
+    def fills_and_is_not_shown(ctx: SimpleNamespace) -> None:
+        assert "NVDA" in ctx.guards
+        sim.fill(seen["order"])
+        sim._orders[seen["order"]].filled_at = datetime.now(UTC)
+        sim._positions.pop("NVDA")  # the broker does not show the position yet
+        other.open_position("AMD", "0.5", "50.00")  # and a position of half a share elsewhere
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        _supervise(tmp_path, sims, {3: entry, 6: fills_and_is_not_shown}, ticks=10)
+    lines = [r.getMessage() for r in caplog.records if "left unresolved" in r.getMessage()]
+    assert lines, [r.getMessage() for r in caplog.records]
+    text = " | ".join(lines)
+    assert f"{_ACCOUNT}:NVDA: a fill still settling, 12 s" in text
+    assert f"{_LANES[1]}:AMD: not eligible (FRACTIONAL_ONLY), 60 s" in text
+
+
+def test_the_shorter_hold_for_a_settling_fill_and_a_fill_that_shows_after_the_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The hold of the settle and one pass, its draw, and the late fill.
+
+    A guard's entry fills and the broker does not show the position. The coverage pass asks
+    for its rebuild; the rebuild does not close the guard while the fill settles, and the
+    request is held for the settle and one pass (the two times are shortened here so that the
+    test can wait them out; the values built are 10 and 12 seconds). After the hold the next
+    request closes the guard as flat and records the cooldown. The draw: two rebuilds of one
+    read a lane, on the reserve only where a lane has no read slot (none here).
+
+    Then the fill shows after all. The position is one without a guard, as on main: the next
+    pass asks for the rebuild, which adopts it and gives it its stop. No reverse was queued by
+    the flat close; the cooldown it recorded stands.
+    """
+    monkeypatch.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", 3600.0)
+    monkeypatch.setattr(execution, "_FRESH_FILL_SETTLE_SECS", 0.8)
+    monkeypatch.setattr(execution, "REBUILD_SETTLING_RETRY_HOLD_SECS", 1.0)
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    sim.set_price("NVDA", "100.00")
+    seen: dict[str, Any] = {}
+    handed: dict[str, Any] = {}
+    real_handoff = execution.reconcile_closed_guards_for_reverse_and_reentry
+
+    def handoff(*args: Any, **kwargs: Any) -> Any:
+        handed["reverses"] = kwargs["pending_reverses"]
+        handed["cooldowns"] = kwargs["reentry_cooldowns"]
+        return real_handoff(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "reconcile_closed_guards_for_reverse_and_reentry", handoff)
+
+    def state(ctx: SimpleNamespace) -> dict[str, Any]:
+        counters = ctx.farm.lanes[_ACCOUNT].counters
+        guard = ctx.guards.get("NVDA")
+        return {
+            "guard": None if guard is None else ("adopted" if guard._synthetic_parent else "own"),
+            "flat requests": counters.get("pass_rebuild_flat_total", 0),
+            "adoption requests": counters.get("pass_rebuild_unmanaged_total", 0),
+            "reserve reads": counters.get("rebuild_reserve_reads_total", 0),
+            "stop": int(tiers._stop_cover_qty(sim, "NVDA")),
+            "reverses queued": sorted(handed.get("reverses") or {}),
+            "cooldowns": sorted(handed.get("cooldowns") or {}),
+        }
+
+    def entry(ctx: SimpleNamespace) -> None:
+        placed = ctx.farm.lanes[_ACCOUNT].submit_guarded_entry(
+            symbol="NVDA",
+            side="LONG",
+            ref_price=Decimal("100.00"),
+            session="PRE_MARKET",
+            client_order_id="noesis-settling",
+        )
+        assert placed is not None
+        seen["order"] = UUID(str(placed["broker_order_id"]))
+        seen["qty"] = int(placed["qty"])
+
+    def fills_and_is_not_shown(ctx: SimpleNamespace) -> None:
+        sim.fill(seen["order"])
+        sim._orders[seen["order"]].filled_at = datetime.now(UTC)
+        seen["position"] = sim._positions.pop("NVDA")
+        ctx.guards["NVDA"].fetch()  # the guard knows of the fill, as after a fill event
+
+    def the_settle_and_the_hold_pass(ctx: SimpleNamespace) -> None:
+        seen["while it settles"] = state(ctx)
+        time.sleep(1.2)
+
+    def the_fill_shows(ctx: SimpleNamespace) -> None:
+        seen["closed as flat"] = state(ctx)
+        sim._positions["NVDA"] = seen["position"]
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        _supervise(
+            tmp_path,
+            sims,
+            {
+                3: entry,
+                6: fills_and_is_not_shown,
+                8: the_settle_and_the_hold_pass,
+                11: the_fill_shows,
+                13: lambda ctx: seen.update({"two ticks after it shows": state(ctx)}),
+            },
+            ticks=15,
+        )
+    qty = seen["qty"]
+    assert seen["while it settles"] == {
+        "guard": "own",
+        "flat requests": 1,  # asked once, then held
+        "adoption requests": 0,
+        "reserve reads": 0,
+        "stop": 0,
+        "reverses queued": [],
+        "cooldowns": [],
+    }
+    assert seen["closed as flat"] == {
+        "guard": None,
+        "flat requests": 2,  # the draw: two rebuilds of one read a lane
+        "adoption requests": 0,
+        "reserve reads": 0,
+        "stop": 0,
+        "reverses queued": [],
+        "cooldowns": ["NVDA"],
+    }
+    assert seen["two ticks after it shows"] == {
+        "guard": "adopted",
+        "flat requests": 2,
+        "adoption requests": 1,
+        "reserve reads": 0,
+        "stop": qty,
+        "reverses queued": [],
+        "cooldowns": ["NVDA"],
+    }
+    lines = [r.getMessage() for r in caplog.records if "left unresolved" in r.getMessage()]
+    assert lines == [
+        "guard rebuild (coverage pass) left unresolved, held before the next try: "
+        f"{_ACCOUNT}:NVDA: a fill still settling, 1 s"
+    ]
+
+
+def test_the_end_of_day_trim_records_the_age_of_its_margin_snapshot_and_a_skipped_lane(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    farm, _sim = _paper_farm(tmp_path)
+    lane = farm.lanes[_ACCOUNT]
+    now = datetime.now(UTC)
+    # A lane without a snapshot is skipped by the trim: counted on every pass, logged once.
+    assert all(each.margin_snapshot is None for each in farm.lanes.values())
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        for _ in range(2):
+            assert (
+                execution.reconcile_eod_regt_trims(
+                    farm, {}, session="RTH", now_utc=now, minute_of_day_et=15 * 60 + 55
+                )
+                == []
+            )
+    assert lane.counters["regt_eod_trim_skipped_no_snapshot"] == 2
+    skips = [r.getMessage() for r in caplog.records if "EOD Reg-T trim skips" in r.getMessage()]
+    assert len(skips) == len(farm.lanes) and any(_ACCOUNT in line for line in skips)
+    # The age of the snapshot is recorded with each trim; the oldest is kept in the counters.
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        lane.margin_snapshot_at = now - timedelta(seconds=41)
+        execution._record_regt_trim_snapshot_age(lane, "NVDA", now)
+        lane.margin_snapshot_at = now - timedelta(seconds=7)
+        execution._record_regt_trim_snapshot_age(lane, "AMD", now)
+    assert lane.counters["regt_eod_trim_snapshot_age_max_secs"] == 41
+    ages = [r.getMessage() for r in caplog.records]
+    assert ages == [
+        f"EOD Reg-T trim of NVDA on {_ACCOUNT}: margin snapshot 41 s old",
+        f"EOD Reg-T trim of AMD on {_ACCOUNT}: margin snapshot 7 s old",
+    ]

@@ -6207,6 +6207,9 @@ class AlpacaPaperLane:
     broker_last_equity: Decimal | None = None
     broker_equity_synced_at_utc: str | None = None
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
+    # When the account refresh last set the margin snapshot (the snapshot carries no time of
+    # its own). The end-of-day trim records the snapshot's age with each trim (Item 835).
+    margin_snapshot_at: datetime | None = None
     # Advance before dispatch: a lost or rejected reply also invalidates an earlier snapshot.
     broker_mutation_attempts: int = field(default=0, init=False, repr=False, compare=False)
     _last_response: _TradingResponse | None = field(default=None, init=False)
