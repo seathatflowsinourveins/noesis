@@ -18,6 +18,7 @@ import time
 from collections import deque
 from collections.abc import (
     Callable,
+    Collection,
     Generator,
     Iterable,
     Iterator,
@@ -11411,6 +11412,60 @@ def _unslotted_exit_read_allowed(lane: AlpacaPaperLane, now_s: float) -> bool:
     return True
 
 
+def _take_unslotted_reads(lane: AlpacaPaperLane, now_s: float, reads: int) -> bool:
+    """Let ``reads`` reads go out without a slot, under the lane's cap; all or none.
+
+    They are counted in the same sixty seconds as the reads of acting ladder runs
+    (``EXIT_UNSLOTTED_READS_MAX_PER_MINUTE``), so the lane's budget and its reads without a
+    slot together stay where the cap puts them.
+    """
+    stamps: deque[float] = lane.__dict__.setdefault("_exit_unslotted_stamps", deque())
+    while stamps and stamps[0] <= now_s - 60.0:
+        stamps.popleft()
+    if len(stamps) + reads > EXIT_UNSLOTTED_READS_MAX_PER_MINUTE:
+        return False
+    stamps.extend([now_s] * reads)
+    return True
+
+
+def _lanes_owed_a_stop_check(
+    guards: Mapping[str, Guard], *, fill_events: int = 0
+) -> dict[str, frozenset[str]]:
+    """Lanes whose pair the coverage pass reads as a first-class read, and why (Item 835).
+
+    A lane that holds a guard with no stop at the broker, and a lane with an entry order out
+    whose fill may not have been read yet: a position there has no broker stop, or may have
+    none, and the stop check that attaches one acts only on a pair read now. A guard in exit
+    (triggered, asked to flatten, or keeping working stops) has cancelled its stop on its
+    way to its exit order and does not make its lane one of these. The value names what the
+    lane is owed the check for: once a pair of the lane has been read for exactly that, the
+    lane is not owed again until it changes (a stop the broker refuses is not asked for on
+    every tick). For an entry order still out, what it is owed for changes with every fill
+    event the supervisor has received (``fill_events``, their count): a fill that may be
+    this entry's is read once, whatever the lane's read room.
+    """
+    owed: dict[str, set[str]] = {}
+    for guard in guards.values():
+        if (
+            guard.lifecycle_closed
+            or guard.triggered
+            or guard.reverse_flatten
+            or guard.deferred_residual_exit
+        ):
+            continue
+        entry_open = (
+            not guard._synthetic_parent and _order_status_text(guard.parent) not in TERMINAL
+        )
+        no_stop = guard.child is None or _order_status_text(guard.child) in TERMINAL
+        if entry_open:
+            owed.setdefault(guard.lane.account, set()).add(
+                f"{guard.client_id}:entry open:{fill_events}"
+            )
+        elif no_stop:
+            owed.setdefault(guard.lane.account, set()).add(f"{guard.client_id}:no stop")
+    return {acct: frozenset(why) for acct, why in owed.items()}
+
+
 def _floored_reserve_has_room(lane: AlpacaPaperLane, now_s: float, reads: int) -> bool:
     """Whether ``reads`` reads fit in the exit reserve and leave the order calls their slots.
 
@@ -11428,16 +11483,20 @@ def _floored_reserve_has_room(lane: AlpacaPaperLane, now_s: float, reads: int) -
     )
 
 
-def _take_floored_reserve_reads(lane: AlpacaPaperLane, now_s: float, reads: int) -> bool:
+def _take_floored_reserve_reads(
+    lane: AlpacaPaperLane,
+    now_s: float,
+    reads: int,
+    *,
+    counter: str = "rebuild_reserve_reads_total",
+) -> bool:
     """Take ``reads`` slots of the exit reserve in its floored form, counted; all or none."""
     if not _floored_reserve_has_room(lane, now_s, reads):
         return False
     for _ in range(reads):
         if not lane.rate_budget.try_consume(now_s, is_exit=True):
             raise RuntimeError("Reserve read slot refused after its capacity check")
-    lane.counters["rebuild_reserve_reads_total"] = (
-        lane.counters.get("rebuild_reserve_reads_total", 0) + reads
-    )
+    lane.counters[counter] = lane.counters.get(counter, 0) + reads
     return True
 
 
@@ -11619,7 +11678,12 @@ def _entry_rest_rebuild_requests(
 
 
 def _read_lane_broker_snapshot_pair(
-    acct: str, lane: AlpacaPaperLane, now_s: float, *, reserve_when_short: bool = False
+    acct: str,
+    lane: AlpacaPaperLane,
+    now_s: float,
+    *,
+    reserve_when_short: bool = False,
+    first_class: bool = False,
 ) -> tuple[tuple[list[Any], list[Any]] | None, str | None]:
     """Read one lane's ``(positions, open_orders)`` using two budgeted read slots (R14).
 
@@ -11627,12 +11691,35 @@ def _read_lane_broker_snapshot_pair(
     for (Item 835), whatever the reason it was asked for: the adoption in that rebuild may
     have adopted a position, which must not wait for read room to get its stop. A lane with
     no two read slots then reads its pair on the exit reserve in its floored form.
+
+    ``first_class`` is for the coverage pass's own pair on a lane that is owed a stop check
+    (``_lanes_owed_a_stop_check``): a position there has, or may have, no stop at the broker.
+    Its pair is read as a first-class read of the ladder is: on two read slots, else on the
+    reserve in its floored form, else without a slot under the lane's cap, each counted
+    (``coverage_pass_reserve_reads_total``, ``coverage_pass_unslotted_reads_total``). It never
+    takes one of the slots kept for order calls, so it stays below the order call of a guard
+    that has neither stop nor exit order.
     """
     read_room = unused_entry_modify_rpm_headroom(lane, now_s=now_s) >= 2
     if read_room:
         if not (_consume_read_slot(lane, now_s) and _consume_read_slot(lane, now_s)):
             return None, f"{acct}:*:READ_DEFERRED"
-    elif not (reserve_when_short and _take_floored_reserve_reads(lane, now_s, 2)):
+    elif (reserve_when_short or first_class) and _take_floored_reserve_reads(
+        lane,
+        now_s,
+        2,
+        counter=(
+            "rebuild_reserve_reads_total"
+            if reserve_when_short
+            else "coverage_pass_reserve_reads_total"
+        ),
+    ):
+        pass  # on the reserve, counted
+    elif first_class and _take_unslotted_reads(lane, now_s, 2):
+        lane.counters["coverage_pass_unslotted_reads_total"] = (
+            lane.counters.get("coverage_pass_unslotted_reads_total", 0) + 2
+        )
+    else:
         lane.counters["reads_deferred_total"] = lane.counters.get("reads_deferred_total", 0) + 1
         return None, f"{acct}:*:READ_DEFERRED"
     try:
@@ -11653,22 +11740,32 @@ def _read_broker_snapshots(
     same_tick: _BrokerPairs | None = None,
     *,
     reserve_when_short: bool = False,
+    first_class: Collection[str] = (),
+    only: Collection[str] | None = None,
 ) -> tuple[dict[str, tuple[list[Any], list[Any]]], list[str]]:
     """Use the Reg-T pair where available, otherwise take two budgeted reads per lane (R14).
 
     A lane whose read budget is spent (``READ_DEFERRED``) or whose broker cannot be read
     (``READ_FAULT``) is left out and named in the returned tags. Only a broker or transport
-    error is absorbed; anything else propagates to the caller's fault counter.
+    error is absorbed; anything else propagates to the caller's fault counter. The lanes
+    named in ``first_class`` read their pair as a first-class read
+    (``_read_lane_broker_snapshot_pair``); with ``only`` no other lane is read at all.
     """
     snapshots: dict[str, tuple[list[Any], list[Any]]] = {}
     faults: list[str] = []
     for acct, lane in farm.lanes.items():
+        if only is not None and acct not in only:
+            continue
         lane.assert_integrity()
         if same_tick is not None and acct in same_tick:
             snapshots[acct] = same_tick[acct]
             continue
         pair, fault = _read_lane_broker_snapshot_pair(
-            acct, lane, now_s, reserve_when_short=reserve_when_short
+            acct,
+            lane,
+            now_s,
+            reserve_when_short=reserve_when_short,
+            first_class=acct in first_class,
         )
         if fault is not None or pair is None:
             if fault is not None:
@@ -18865,6 +18962,13 @@ def run_execution(
     stop_coverage_actions: list[str] = []
     stop_coverage_faults = 0
     last_stop_coverage = 0.0
+    # Item 835: what each lane that was owed a stop check has had its pair read for
+    # (``_lanes_owed_a_stop_check``). A lane is owed again only when that changes.
+    stop_check_served: dict[str, frozenset[str]] = {}
+    # The fill events received so far, counted where a pass is forced by one.
+    stop_check_fill_events = [0]
+    # The lanes whose pair a stop check sent on this tick and could not read.
+    stop_check_faulted_this_tick: set[str] = set()
     # Entry hold (R13). Entries are held only while a broker position fails the protection
     # check, and the hold clears itself on the first check that every position passes. It is
     # process state: nothing is read back from the status file, so an ``entry_fault: true``
@@ -19217,6 +19321,9 @@ def run_execution(
         for read_tag in read_tags:
             unread_acct, _, unread_why = read_tag.partition(":*:")
             unread_lane = farm.lanes.get(unread_acct)
+            if unread_why == "READ_FAULT":
+                # The pair was sent and failed: the lane has had its try on this tick.
+                stop_check_faulted_this_tick.add(unread_acct)
             if unread_lane is not None:
                 note_read_deferral(
                     unread_lane,
@@ -19434,6 +19541,7 @@ def run_execution(
             # check sent nothing, the coverage pass of this tick acts on the same pair.
             fresh_pairs, fresh_tags = _read_broker_snapshots(farm, now_dt.timestamp())
             note_unread_lanes(fresh_tags, "stop check after a rebuild")
+            note_stop_check_pairs(fresh_pairs)
             attempts_at_read = _broker_mutation_attempts(farm)
             stop_coverage_actions = fresh_tags + ensure_native_protective_stops(
                 farm, guards, session=sess, now_utc=now_dt, snapshots=fresh_pairs
@@ -19587,6 +19695,57 @@ def run_execution(
             supervision_faults["coverage_audit"] += 1
             LOG.exception("Coverage audit failed")
 
+    def owed_stop_checks() -> dict[str, frozenset[str]]:
+        """The lanes owed a stop check that no pair has been read for yet (Item 835)."""
+        now_owed = _lanes_owed_a_stop_check(guards, fill_events=stop_check_fill_events[0])
+        for served_acct in list(stop_check_served):
+            if served_acct not in now_owed:
+                del stop_check_served[served_acct]
+        return {
+            acct: why
+            for acct, why in now_owed.items()
+            if acct in farm.lanes and stop_check_served.get(acct) != why
+        }
+
+    def note_stop_check_pairs(pairs: Mapping[str, Any]) -> None:
+        """A stop check is about to act on ``pairs``: those lanes have had their check.
+
+        Noted for the state as it is read, before the check acts. A lane whose stop the
+        broker then refuses is not owed another check until its guards change.
+        """
+        now_owed = _lanes_owed_a_stop_check(guards, fill_events=stop_check_fill_events[0])
+        for read_acct in pairs:
+            if read_acct in now_owed:
+                stop_check_served[read_acct] = now_owed[read_acct]
+
+    def _stop_check_owed_lanes(now_dt: datetime, sess: str) -> None:
+        """Between two coverage passes: the stop check of the lanes still owed one (Item 835).
+
+        A position with no stop at the broker does not wait for the next pass, nor for read
+        room: on every tick until its lane's pair has been read, that pair is tried as a
+        first-class read and the stop check acts on it. Only the owed lanes are read. A lane
+        that cannot be read, for want of a slot under the cap too or after a read fault, has
+        nothing decided for it (counted, ``coverage_pass_unread_total``) and is tried again
+        on the next tick. A lane whose pair a stop check of this tick sent and could not read
+        (a rebuild's, before this) is not sent again on the same tick: once a tick per lane.
+        What the check finds beyond stops (a position without a guard, a flip) is the next
+        pass's.
+        """
+        owed = {
+            acct: why
+            for acct, why in owed_stop_checks().items()
+            if acct not in stop_check_faulted_this_tick
+        }
+        if not owed:
+            return
+        pairs, tags = _read_broker_snapshots(farm, now_dt.timestamp(), first_class=owed, only=owed)
+        note_unread_lanes(tags, "stop check of a lane owed one")
+        note_stop_check_pairs(pairs)
+        if pairs:
+            ensure_native_protective_stops(
+                farm, guards, session=sess, now_utc=now_dt, snapshots=pairs
+            )
+
     def _reconcile_stop_coverage(
         now_dt: datetime, sess: str, *, forced: bool = False, same_tick: _BrokerPairs | None = None
     ) -> None:
@@ -19600,7 +19759,14 @@ def run_execution(
         stream) rebuilds without waiting out the pause after an unresolved rebuild.
         """
         nonlocal cached_ledger_sig, guards, stop_coverage_actions
-        snapshots, read_tags = _read_broker_snapshots(farm, now_dt.timestamp(), same_tick)
+        # Item 835: a lane owed a stop check (it holds a guard with no stop at the broker, or
+        # an entry order whose fill may be unread) has its pair read as a first-class read:
+        # it does not wait for read room.
+        owed = owed_stop_checks()
+        snapshots, read_tags = _read_broker_snapshots(
+            farm, now_dt.timestamp(), same_tick, first_class=owed
+        )
+        note_stop_check_pairs(snapshots)
         note_unread_lanes(read_tags, "coverage pass")
         audit_coverage(snapshots, now_dt, sess)
         actions = read_tags + ensure_native_protective_stops(
@@ -19786,6 +19952,7 @@ def run_execution(
                     farm, now_dt.timestamp(), reserve_when_short=True
                 )
                 note_unread_lanes(fresh_tags, "stop check after a rebuild")
+                note_stop_check_pairs(fresh_pairs)
                 actions = fresh_tags + ensure_native_protective_stops(
                     farm, guards, session=sess, now_utc=now_dt, snapshots=fresh_pairs
                 )
@@ -23214,6 +23381,10 @@ def run_execution(
                         # and no scanner file is needed, and a failure here is retried on the
                         # next tick. A fill event on a trade-update stream runs it at once.
                         forced = reconcile_requested.is_set()
+                        if forced:
+                            # A fill event: a lane with an entry order out is owed a stop
+                            # check for it (``_lanes_owed_a_stop_check``).
+                            stop_check_fill_events[0] += 1
                         if (
                             forced
                             or time.monotonic() - last_stop_coverage >= STOP_COVERAGE_RECONCILE_SECS
@@ -23272,6 +23443,17 @@ def run_execution(
                             except Exception:
                                 stop_coverage_faults += 1
                                 LOG.exception("Stop-coverage reconcile failed")
+                        else:
+                            # Item 835: no pass is due on this tick. A lane still owed a stop
+                            # check (a position with no stop at the broker whose lane's pair
+                            # has not been read) is tried now, once a tick, as a first-class
+                            # read; no other lane is read.
+                            try:
+                                _stop_check_owed_lanes(datetime.now(UTC), current_session())
+                            except Exception:
+                                stop_coverage_faults += 1
+                                LOG.exception("Stop check of the lanes owed one failed")
+                        stop_check_faulted_this_tick.clear()
                         tick_sess = current_session()
                         price_poll: dict[str, Any] | None = None
                         if time.monotonic() - last_rest_poll >= GUARD_REST_POLL_SECS:

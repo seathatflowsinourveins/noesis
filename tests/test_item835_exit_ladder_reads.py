@@ -661,6 +661,7 @@ def _supervise(
     scan: bool = True,
     trade_updates: bool = False,
     session: str = "PRE_MARKET",
+    minute_et: int = 11 * 60,
 ) -> SimpleNamespace:
     """``run_execution`` over the simulators; ``cadence`` 0 runs a coverage pass on every tick."""
     scan_doc = tiers._scan_with_one_mover(session, "LONG")[0] if scan else None
@@ -673,7 +674,9 @@ def _supervise(
         cadence=cadence,
         scan_doc=scan_doc,
         trade_updates=trade_updates,
-        constants={"GUARD_REST_POLL_SECS": 0.0},
+        # The time of day is fixed: from 15:50 New York time the margin trim reads its own
+        # pair in the regular session, and a run must not depend on the hour it is run at.
+        constants={"GUARD_REST_POLL_SECS": 0.0, "_minute_of_day_et": lambda _now: minute_et},
     )
 
 
@@ -1171,7 +1174,9 @@ def test_a_stop_check_that_cannot_read_a_lane_does_not_act_on_the_lists_before_t
     The lists read before the adoption show a position without a stop. The check does not
     fall back on them, and in the regular session the adoption does not attach from them
     either: no stop goes out until a check has read the lane again. The wait is counted on
-    the lane.
+    the lane. The lane is owed a stop check from then on, but the pair that was sent and
+    failed is not sent a second time on the same tick (once a tick per lane): the next
+    check, here the pass a fill event asks for, reads it.
     """
     sims = _resting_sims(session)
     sim = sims[_ACCOUNT]
@@ -2509,6 +2514,7 @@ def _admit(
         scan_doc=tiers._scan_with_movers(*movers),
         script=script,
         data_client=quotes,
+        constants={"_minute_of_day_et": lambda _now: 11 * 60},  # not the hour it is run at
     )
 
 
@@ -7260,3 +7266,341 @@ def test_measured_three_guards_breached_in_one_second_with_an_order_that_holds_t
     assert run.with_neither == neither
     assert run.without_a_slot == without_a_slot
     assert run.account_calls <= 200 and run.sent_in_the_busiest_minute <= 200
+
+
+# ============================================================================================
+# Part 19: a position with no stop at the broker does not wait for read room
+#
+# The stop that protects an adopted position is attached by a stop check, on a pair of lists
+# read after the adoption. When that pair cannot be read (the lane is near its limit, or the
+# read fails) the guard stands with no stop at the broker. Its lane is then owed a stop
+# check: on every tick until the lane's pair has been read, the pair is tried as a
+# first-class read (two read slots, else the reserve in its floored form, else no slot under
+# the cap) and the stop is attached on it. The same holds for a lane with an entry order out
+# whose fill may not have been read.
+# ============================================================================================
+
+
+def _set_used(lane: pf.AlpacaPaperLane, used: int) -> None:
+    """Put the lane at exactly ``used`` slots in use, all of them recent."""
+    budget = lane.rate_budget
+    budget._timestamps.clear()
+    room = budget.max_rpm - budget.exit_reserve_rpm
+    now_s = time.time()
+    for taken in range(used):
+        assert budget.try_consume(now_s, is_exit=taken >= room)
+    assert _used(lane) == used
+
+
+@pytest.mark.parametrize("minute_et", [11 * 60, 15 * 60 + 55])
+@pytest.mark.parametrize("used_later", [175, 170, 161])
+@pytest.mark.parametrize("route", ["the lane is at 174 used", "the pair's read fails"])
+@pytest.mark.parametrize("what", ["an unmanaged position", "a side flip"])
+def test_a_position_the_pass_adopted_has_its_stop_on_the_next_tick_whatever_its_lanes_room(
+    tmp_path: Path, what: str, route: str, used_later: int, minute_et: int
+) -> None:
+    """A position taken over, or repaired after a side flip, on a lane near its limit.
+
+    Regular session, 180 a minute. The pass's rebuild adopts the position and attaches
+    nothing; the pair its stop check reads after the adoption cannot be read. By the first
+    route the lane is at 174 used and the rebuild was asked for on another lane: after the
+    rebuild's own list there is no room for the pair on the floored reserve. By the second the
+    first read of the pair fails (and nothing is attached on a pair not read). The lane is
+    then held at 175, 170 or 161 used, where the coverage pass's own pair finds no read slot.
+
+    The position has its stop on the next tick: its lane is owed a stop check and its pair
+    is read without waiting for read room. (Before, nothing read that lane again until its
+    use fell to 160, and the position stood with no stop at the broker for as long.)
+    Main, on this fake broker, attaches the stop inside the adoption, in the same pass.
+    """
+    sims = _resting_sims("RTH")
+    sim = sims[_ACCOUNT]
+    other = _LANES[1]
+    if what == "a side flip":
+        sim.open_position("NVDA", 5, "100.00")
+    seen: dict[str, Any] = {"stops": []}
+
+    def changes(ctx: SimpleNamespace) -> None:
+        for each in ctx.farm.lanes.values():
+            each.rate_budget = risk.ProtectiveExitRateBudget(180)  # the host's budget
+        lane = ctx.farm.lanes[_ACCOUNT]
+        if what == "a side flip":
+            assert ctx.guards["NVDA"].side == "LONG" and tiers._stop_cover_qty(sim, "NVDA") == 5
+            for stop in tiers._resting_stops(sim, "NVDA"):
+                sim.external_cancel(stop.id)
+            sim.open_position("NVDA", -10, "100.00")  # sold through zero: short five
+        else:
+            sim.open_position("NVDA", 5, "100.00")
+        if route == "the lane is at 174 used":
+            # The pass cannot read this lane; its rebuild is asked for on another lane.
+            _set_used(lane, 174)
+            sims[other].open_position("AMD", 5, "50.00")
+        else:
+            # The pass reads the lane on its last two read slots; the first read of the pair
+            # after the adoption fails.
+            _set_used(lane, 160)
+            _after_a_position_list(
+                sim, "NVDA", 2, lambda _qty: sim.fail_next("get_all_positions", 500)
+            )
+
+    def after_the_pass(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[_ACCOUNT]
+        guard = ctx.guards.get("NVDA")
+        seen["side"] = None if guard is None else guard.side
+        seen["stops"].append(int(tiers._stop_cover_qty(sim, "NVDA")))
+        seen["owed"] = sorted(execution._lanes_owed_a_stop_check(ctx.guards))
+        seen["first_class_before"] = lane.counters.get(
+            "coverage_pass_reserve_reads_total", 0
+        ) + lane.counters.get("coverage_pass_unslotted_reads_total", 0)
+        _set_used(lane, used_later)
+
+    def a_tick_later(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[_ACCOUNT]
+        seen["stops"].append(int(tiers._stop_cover_qty(sim, "NVDA")))
+        seen["first_class"] = (
+            lane.counters.get("coverage_pass_reserve_reads_total", 0)
+            + lane.counters.get("coverage_pass_unslotted_reads_total", 0)
+            - seen.pop("first_class_before")
+        )
+        seen["kept_slots_free"] = _used(lane) <= lane.rate_budget.max_rpm - 4 + 1
+        seen["owed_after"] = sorted(execution._lanes_owed_a_stop_check(ctx.guards))
+
+    _supervise(
+        tmp_path,
+        sims,
+        {3: changes, 4: after_the_pass, 5: a_tick_later},
+        ticks=6,
+        scan=False,
+        session="RTH",
+        minute_et=minute_et,
+    )
+    assert seen == {
+        "side": "SHORT" if what == "a side flip" else "LONG",
+        # No stop after the pass that adopted it; its stop one tick later.
+        "stops": [0, 5],
+        "owed": [_ACCOUNT],
+        # The lane's pair: two reads, on the floored reserve or without a slot, counted.
+        "first_class": 2,
+        # The stop's submit took one of the slots kept for order calls; the pair took none.
+        "kept_slots_free": True,
+        "owed_after": [],
+    }
+
+
+def test_a_lane_owed_a_stop_check_is_read_without_a_slot_under_the_cap_and_once_for_one_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pair of a lane owed a stop check, with no read slot and no room on the reserve.
+
+    The lane is at its four slots kept for order calls. The pair goes out without a slot and
+    draws on the lane's cap for such reads, two for the pair, counted; with the cap used up it
+    is not sent and the lane stays unread, counted. And a lane is owed the check once for one
+    state: when the broker refuses the stop, the guard still has none, and the pair is not
+    read again as a first-class read on every tick for it.
+    """
+    farm, sim = _paper_farm(tmp_path)
+    for lane in farm.lanes.values():
+        lane.rate_budget = risk.ProtectiveExitRateBudget(180)
+    lane = farm.lanes[_ACCOUNT]
+    sim.open_position("NVDA", 5, "100.00")
+    guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(farm, guards, session=_SESSION, attach_stops=False)
+    owed = execution._lanes_owed_a_stop_check(guards)
+    assert set(owed) == {_ACCOUNT} and owed[_ACCOUNT] == {f"{guards['NVDA'].client_id}:no stop"}
+    _at_the_order_call_slots(lane)
+    now_s = time.time()
+    # Not owed: no read slot, and the pass's ordinary pair does not read on the reserve.
+    assert execution._read_lane_broker_snapshot_pair(_ACCOUNT, lane, now_s)[1] is not None
+    # Owed: without a slot, under the cap, two of its twenty.
+    pair, fault = execution._read_lane_broker_snapshot_pair(_ACCOUNT, lane, now_s, first_class=True)
+    assert fault is None and pair is not None
+    assert lane.counters["coverage_pass_unslotted_reads_total"] == 2
+    assert len(lane.__dict__["_exit_unslotted_stamps"]) == 2 and _used(lane) == 176
+    # With one slot of the reserve's floored form free it is all or none: still no slot.
+    lane.rate_budget._timestamps.pop()
+    execution._read_lane_broker_snapshot_pair(_ACCOUNT, lane, now_s, first_class=True)
+    assert lane.counters["coverage_pass_unslotted_reads_total"] == 4
+    assert lane.counters.get("coverage_pass_reserve_reads_total", 0) == 0
+    # With two free it reads on the reserve and leaves the four kept slots.
+    lane.rate_budget._timestamps.pop()
+    execution._read_lane_broker_snapshot_pair(_ACCOUNT, lane, now_s, first_class=True)
+    assert lane.counters["coverage_pass_reserve_reads_total"] == 2 and _used(lane) == 176
+    # At the cap it is not sent.
+    monkeypatch.setattr(execution, "EXIT_UNSLOTTED_READS_MAX_PER_MINUTE", 5)
+    deferred = lane.counters.get("reads_deferred_total", 0)
+    pair, fault = execution._read_lane_broker_snapshot_pair(_ACCOUNT, lane, now_s, first_class=True)
+    assert pair is None and fault == f"{_ACCOUNT}:*:READ_DEFERRED"
+    assert lane.counters["reads_deferred_total"] == deferred + 1
+    assert lane.counters["coverage_pass_unslotted_reads_total"] == 4
+    # A guard in exit does not make its lane one of these: it cancelled its stop itself.
+    guards["NVDA"]._set_triggered()
+    assert execution._lanes_owed_a_stop_check(guards) == {}
+
+
+def test_a_stop_the_broker_refuses_is_not_asked_for_on_every_tick(tmp_path: Path) -> None:
+    """A lane is owed the stop check once for one state of its guards.
+
+    The broker refuses the stop of an adopted position (scripted: 403 on every submit). The
+    guard stands with no stop, tick-supervised, as before. The lane's pair is read as a
+    first-class read once for that state and then only by the coverage pass on its own read
+    slots: a refused stop does not draw on the reserve or on the cap on every tick.
+    """
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    seen: dict[str, Any] = {}
+
+    def appears(ctx: SimpleNamespace) -> None:
+        for each in ctx.farm.lanes.values():
+            each.rate_budget = risk.ProtectiveExitRateBudget(180)
+        sim.fail_next("submit_order", 403, times=50)
+        sim.open_position("NVDA", 5, "100.00")
+        _set_used(ctx.farm.lanes[_ACCOUNT], 158)
+
+    def adopted(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[_ACCOUNT]
+        seen["adopted"] = "NVDA" in ctx.guards and ctx.guards["NVDA"].child is None
+        seen["refused"] = len([c for c in sim.calls("submit_order") if "403" in str(c.outcome)])
+        _set_used(lane, 175)  # no read slot from here on
+        seen["calls"] = len(sim.call_log)
+
+    def later(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[_ACCOUNT]
+        seen["reads_since"] = len(sim.call_log) - seen.pop("calls")
+        seen["first_class"] = lane.counters.get(
+            "coverage_pass_reserve_reads_total", 0
+        ) + lane.counters.get("coverage_pass_unslotted_reads_total", 0)
+        seen["still_no_stop"] = ctx.guards["NVDA"].child is None
+
+    _supervise(tmp_path, sims, {3: appears, 4: adopted, 9: later}, ticks=10, scan=False)
+    assert seen["adopted"] is True and seen["refused"] >= 1 and seen["still_no_stop"] is True
+    # Five ticks with the lane out of read slots: no read of this lane at all.
+    assert seen["reads_since"] == 0 and seen["first_class"] == 0
+
+
+def test_an_entry_that_fills_on_a_lane_without_read_room_has_its_stop_after_the_fill_event(
+    tmp_path: Path,
+) -> None:
+    """A lane with an entry order out counts like a lane that holds a guard with no stop.
+
+    The entry rests in the pre-market, where it has no stop leg of its own. The lane then
+    runs out of read slots (175 of 180 in use) and the entry fills. The fill event asks for
+    a coverage pass; the pass's ordinary pair has no read slot on that lane, and the guard's
+    own status read has none either. The lane is owed a stop check for the fill event: its
+    pair is read as a first-class read and the stop is attached. Once, for that event: the
+    next ticks do not read the lane again.
+    """
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    sim.set_price("NVDA", "100.00")
+    seen: dict[str, Any] = {}
+
+    def entry(ctx: SimpleNamespace) -> None:
+        for each in ctx.farm.lanes.values():
+            each.rate_budget = risk.ProtectiveExitRateBudget(180)
+        placed = ctx.farm.lanes[_ACCOUNT].submit_guarded_entry(
+            symbol="NVDA",
+            side="LONG",
+            ref_price=Decimal("100.00"),
+            session="PRE_MARKET",
+            client_order_id="noesis-entry-fills-unread",
+        )
+        assert placed is not None
+        seen["order"] = placed["broker_order_id"]
+
+    def another_fill_event(ctx: SimpleNamespace) -> None:
+        # A fill event for something else, while the lane has read room: the pass it asks
+        # for reads the lane and finds the entry unfilled. The lane has had its check.
+        order = SimpleNamespace(id="some-order", symbol="XYZ", side="buy", status="filled")
+        update = SimpleNamespace(event="fill", order=order, timestamp=datetime.now(UTC))
+        asyncio.run(ctx.drive.trade_updates.handler(update))
+
+    def fills(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[_ACCOUNT]
+        guard = ctx.guards["NVDA"]
+        assert execution._order_status_text(guard.parent) not in execution.TERMINAL
+        assert tiers._stop_cover_qty(sim, "NVDA") == 0
+        seen["owed"] = sorted(execution._lanes_owed_a_stop_check(ctx.guards))
+        _set_used(lane, 175)
+        sim.fill(seen["order"])
+        seen["held"] = int(tiers._position_qty(sim, "NVDA"))
+        order = SimpleNamespace(id=seen["order"], symbol="NVDA", side="buy", status="filled")
+        update = SimpleNamespace(event="fill", order=order, timestamp=datetime.now(UTC))
+        asyncio.run(ctx.drive.trade_updates.handler(update))
+        seen["first_class_before"] = lane.counters.get(
+            "coverage_pass_reserve_reads_total", 0
+        ) + lane.counters.get("coverage_pass_unslotted_reads_total", 0)
+
+    def after(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[_ACCOUNT]
+        seen["stop"] = int(tiers._stop_cover_qty(sim, "NVDA"))
+        seen["first_class"] = (
+            lane.counters.get("coverage_pass_reserve_reads_total", 0)
+            + lane.counters.get("coverage_pass_unslotted_reads_total", 0)
+            - seen.pop("first_class_before")
+        )
+        seen["calls"] = len(sim.call_log)
+        _set_used(lane, 175)
+
+    def later(_ctx: SimpleNamespace) -> None:
+        seen["calls_later"] = len(sim.call_log) - seen.pop("calls")
+
+    _supervise(
+        tmp_path,
+        sims,
+        {3: entry, 5: another_fill_event, 7: fills, 9: after, 12: later},
+        ticks=13,
+        cadence=3600.0,
+        trade_updates=True,
+    )
+    assert seen["owed"] == [_ACCOUNT] and seen["held"] >= 1
+    assert seen["stop"] == seen["held"], seen
+    assert seen["first_class"] == 2 and seen["calls_later"] == 0, seen
+
+
+def test_a_lane_still_owed_its_stop_check_is_tried_on_the_ticks_between_two_passes(
+    tmp_path: Path,
+) -> None:
+    """No coverage pass is due, and the position the last one adopted has no stop.
+
+    A fill event asks for one pass. Its rebuild adopts the position; the first read of the
+    pair after the adoption fails, so nothing is attached, and no other pass comes (the
+    timer is an hour). The lane is owed a stop check: on the next tick its pair alone is
+    read and the stop attached, and the ticks after that read nothing.
+    """
+    sims = _resting_sims("RTH")
+    sim = sims[_ACCOUNT]
+    seen: dict[str, Any] = {"stops": []}
+
+    def appears(ctx: SimpleNamespace) -> None:
+        sim.open_position("NVDA", 5, "100.00")
+        _after_a_position_list(sim, "NVDA", 2, lambda _qty: sim.fail_next("get_all_positions", 500))
+        order = SimpleNamespace(id="some-order", symbol="XYZ", side="buy", status="filled")
+        update = SimpleNamespace(event="fill", order=order, timestamp=datetime.now(UTC))
+        asyncio.run(ctx.drive.trade_updates.handler(update))
+        seen["others"] = {acct: len(sims[acct].call_log) for acct in _LANES[1:]}
+
+    def note(ctx: SimpleNamespace) -> None:
+        seen["stops"].append(int(tiers._stop_cover_qty(sim, "NVDA")))
+        seen.setdefault("adopted", "NVDA" in ctx.guards)
+        seen.setdefault("calls", []).append(len(sim.call_log))
+        seen.setdefault("other_calls", []).append(
+            {acct: len(sims[acct].call_log) for acct in _LANES[1:]}
+        )
+
+    run = _supervise(
+        tmp_path,
+        sims,
+        {3: appears, 4: note, 5: note, 6: note, 7: note},
+        ticks=8,
+        cadence=3600.0,
+        scan=False,
+        trade_updates=True,
+        session="RTH",
+    )
+    assert seen["adopted"] is True
+    # No stop after the pass whose pair failed; the stop one tick later, from the lane's pair.
+    assert seen["stops"] == [0, 5, 5, 5]
+    assert seen["calls"][2] == seen["calls"][3] == seen["calls"][1]
+    # The stop check between passes read no other lane.
+    assert seen["other_calls"][0] == seen["other_calls"][3]
+    assert _published_counters(run.status, _ACCOUNT)["coverage_pass_unread_total"] == 1
