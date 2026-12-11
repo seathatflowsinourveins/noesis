@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 
 import pytest
@@ -219,6 +220,11 @@ def test_active_dagster_compounding_assets_and_frontier_telemetry(
     assert refl_rep["active_materialized"] is True
     assert refl_rep["risk_sha256_match"] is True
     assert (manifests_dir / "compounding_self_reflection_manifest.json").is_file()
+    # The reflection opens its default Optuna store under the state root. The shared fixture
+    # points that at this test's own folder, so the store is written here and nowhere else.
+    state_root = pathlib.Path(os.environ["TIER0_STATE_ROOT"])
+    assert state_root.is_relative_to(tmp_path)
+    assert (state_root / "mlflow" / "optuna.db").is_file()
 
 
 def test_sim_vs_paper_parity_perold_order_and_notional_weighting(
