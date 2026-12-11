@@ -51,7 +51,7 @@ from alpaca.trading.requests import (
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from tier0_sota import conviction
+from tier0_sota import conviction, discovery
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
 from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit_safe
@@ -4463,6 +4463,30 @@ def _paper_scanner_rows(
                 row = rows.get(entry.symbol)
                 if row is None or not row.get("extreme_mover_eligible"):
                     continue
+                # Item 834: the rank is admitted by the scan time and the wall, which is later
+                # than the fit end. An entry judged after the close of the last fit session
+                # (2026-10-02T00:00:00Z, as an instant) is not taken: the row is planned
+                # without the rank's signal, and without the rank's restriction too. A filing
+                # acceptance that is present needs no bound of its own: it is refused above
+                # unless it is at or before the entry's as-of, so one later than the fit close
+                # never gets here with an as-of inside it. An entry with no filing has none,
+                # and is taken on its as-of. An as-of or an acceptance that is not a positive
+                # integer refuses the whole rank where it is validated, as before.
+                if entry.as_of_ns > discovery.FIT_END_CLOSE_UTC_NS:
+                    logging.getLogger(__name__).warning(
+                        "conviction rank entry for %s not taken: its as_of_ns=%d is after the "
+                        "fit end %d (sec_accepted_ns=%s; entry_allowed=%s, sized_shares=%s, "
+                        "leverage_stage=%s, leverage_factor=%s go unapplied)",
+                        entry.symbol,
+                        entry.as_of_ns,
+                        discovery.FIT_END_CLOSE_UTC_NS,
+                        entry.sec_accepted_ns,
+                        prior.entry_allowed,
+                        prior.sized_shares,
+                        prior.leverage_stage,
+                        prior.leverage_factor,
+                    )
+                    continue
                 if not prior.entry_allowed or not prior.sized_shares:
                     row["extreme_mover_eligible"] = False
                     continue
@@ -4665,6 +4689,81 @@ def build_grand_ranking_auto_leverage_fields(
         "unprotected_shares_count": 0,
     }
     return auto_plan, lossless_prot
+
+
+def _catalyst_known_by_fit_end(cf: PrePlannedCatalystFactorV1) -> bool:
+    """Whether a catalyst was known by the close of the last fit session (Item 834).
+
+    2026-10-02T00:00:00Z, compared as an instant. No entry takes a catalyst known later than
+    that, whatever as-of it is judged at: a row that carries no playback stamp is judged at the
+    wall, and the wall must not select what became known after the fit end.
+    """
+    return cf.known_at_ns <= discovery.FIT_END_CLOSE_UTC_NS
+
+
+def _warn_catalyst_not_taken(symbol: str, cf: PrePlannedCatalystFactorV1, where: str) -> None:
+    """Say what an entry goes without: a catalyst can restrict as well as support."""
+    logging.getLogger(__name__).warning(
+        "catalyst factor %s for %s not taken: known_at_ns=%d is after the fit end %d "
+        "(event_blackout_active=%s, auto_leverage_multiplier_cap=%s, "
+        "trailing_tightness_mult=%s)",
+        where,
+        symbol,
+        cf.known_at_ns,
+        discovery.FIT_END_CLOSE_UTC_NS,
+        cf.event_blackout_active,
+        cf.auto_leverage_multiplier_cap,
+        cf.trailing_tightness_mult,
+    )
+
+
+def _refuse_filing_after_fit_end(symbol: str, sec_accepted_ns: Any, known_from_date: Any) -> None:
+    """Refuse fundamental evidence filed after the last fit session (Item 834).
+
+    A filing acceptance instant later than 2026-10-02T00:00:00Z, or a known-from date after
+    2026-10-01, is refused, and so is a value that is present but is not an instant or a date.
+    A known-from value is a date: the whole day is held to the last fit session's.
+    """
+    if sec_accepted_ns is not None:
+        if (
+            isinstance(sec_accepted_ns, bool)
+            or not isinstance(sec_accepted_ns, int)
+            or sec_accepted_ns <= 0
+        ):
+            raise ValueError(f"Invalid sec_accepted_ns refused for {symbol}: {sec_accepted_ns!r}")
+        if sec_accepted_ns > discovery.FIT_END_CLOSE_UTC_NS:
+            logging.getLogger(__name__).warning(
+                "row for %s refused: its filing was accepted after the fit end (%d > %d)",
+                symbol,
+                sec_accepted_ns,
+                discovery.FIT_END_CLOSE_UTC_NS,
+            )
+            raise ValueError(
+                f"Post-fit sec_accepted_ns refused: {sec_accepted_ns} > "
+                f"{discovery.FIT_END_CLOSE_UTC_NS}"
+            )
+    if known_from_date is not None:
+        if isinstance(known_from_date, date) and not isinstance(known_from_date, datetime):
+            known_from_day = known_from_date
+        elif isinstance(known_from_date, str):
+            try:
+                known_from_day = date.fromisoformat(known_from_date.strip())
+            except ValueError:
+                raise ValueError(
+                    f"Invalid known_from_date refused for {symbol}: {known_from_date!r}"
+                ) from None
+        else:
+            raise ValueError(f"Invalid known_from_date refused for {symbol}: {known_from_date!r}")
+        if known_from_day > discovery.FIT_END_DATE:
+            logging.getLogger(__name__).warning(
+                "row for %s refused: its filing is known from after the fit end (%s > %s)",
+                symbol,
+                known_from_day,
+                discovery.FIT_END_ISO,
+            )
+            raise ValueError(
+                f"Post-fit known_from_date refused: {known_from_day} > {discovery.FIT_END_ISO}"
+            )
 
 
 def _extract_opportunity_confidence_from_row(
@@ -5028,11 +5127,19 @@ def build_opportunity_from_mover_row(
         or conviction.PREWALL_CUTOFF_ISO
     ).strip()
     raw_as_of = row.get("as_of_ns") if row.get("as_of_ns") is not None else hist_ctx.get("as_of_ns")
+    # Item 834: with no as-of of its own the row is judged at the end of its cutoff stamp's
+    # day, not at the wall. Nanoseconds, because `as_of_date` switches the scoring mode.
     as_of_ns = (
         int(raw_as_of)
         if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) and raw_as_of > 0
         else None
     )
+    if as_of_ns is None:
+        try:
+            as_of_ns = conviction.resolve_pit_as_of_ns(None, prewall_cutoff)
+        except ValueError:
+            # Not a date. Left unset: the model below refuses the stamp and names the field.
+            as_of_ns = None
 
     inp = conviction.SymbolPlaybackQualityInput(
         symbol=sym,
@@ -5148,11 +5255,17 @@ def build_conviction_signal_from_mover_row(
         or conviction.PREWALL_CUTOFF_ISO
     ).strip()
     raw_as_of = row.get("as_of_ns") if row.get("as_of_ns") is not None else hist_ctx.get("as_of_ns")
-    as_of_ns = (
-        int(raw_as_of)
-        if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) and raw_as_of > 0
-        else conviction.PREWALL_CUTOFF_UTC_NS
-    )
+    # Item 834: the signal's as-of follows the row's cutoff stamp (end of that day) when the
+    # row has none of its own; a wall stamp resolves to the wall instant exactly as before.
+    if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) and raw_as_of > 0:
+        as_of_ns = int(raw_as_of)
+    else:
+        try:
+            as_of_ns = conviction.resolve_pit_as_of_ns(None, prewall_cutoff)
+        except ValueError:
+            # Not a date. The wall instant, as before: the model below refuses the stamp and
+            # names the field.
+            as_of_ns = conviction.PREWALL_CUTOFF_UTC_NS
     return conviction.ConvictionSignalInput(
         symbol=tgt,
         as_of_ns=as_of_ns,
@@ -5237,6 +5350,19 @@ def _synthesize_opportunity_signal(
         as_of_date=eff_as_of_date,
         known_from_date=known_from_val,
     )
+    # Item 834: the as-of above defaults to the wall for a row that carries none, and the wall
+    # must not admit fundamental evidence from after the fit end. Refused, not dropped: by
+    # here that evidence has already shaped the opportunity this signal is built for. Every
+    # place the row states a filing is held to it, the row's own keys and its profile alike.
+    _refuse_filing_after_fit_end(
+        source, row_src.get("sec_accepted_ns"), row_src.get("known_from_date")
+    )
+    if isinstance(fund_obj, conviction.FundamentalQualityProfile):
+        _refuse_filing_after_fit_end(source, fund_obj.sec_accepted_ns, fund_obj.known_from_date)
+    elif isinstance(fund_obj, Mapping):
+        _refuse_filing_after_fit_end(
+            source, fund_obj.get("sec_accepted_ns"), fund_obj.get("known_from_date")
+        )
 
     sess_lit: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
     if session == "PRE_MARKET":
@@ -5372,16 +5498,51 @@ def resolve_lane_entry_plan(
             )
         elif eff_cf is None and signal.catalyst_factor is not None:
             eff_cf = signal.catalyst_factor
-    if eff_cf is not None:
+
+    def _refuse_foreign_or_unenforced(cf: PrePlannedCatalystFactorV1) -> None:
         allowed_cf_symbols = {source, "*"}
         if underlying_symbol is not None and underlying_symbol.strip():
             allowed_cf_symbols.add(underlying_symbol.strip().upper())
-        if eff_cf.symbol not in allowed_cf_symbols:
+        if cf.symbol not in allowed_cf_symbols:
             raise ValueError(
-                f"Catalyst factor symbol {eff_cf.symbol!r} does not match entry symbol {source!r}"
+                f"Catalyst factor symbol {cf.symbol!r} does not match entry symbol {source!r}"
             )
-        if not eff_cf.prewall_enforced:
+        if not cf.prewall_enforced:
             raise PermissionError("Paper catalyst factor requires prewall_enforced=True")
+
+    if eff_cf is not None:
+        _refuse_foreign_or_unenforced(eff_cf)
+    # Item 834: no entry plan takes a catalyst that became known after the close of the last
+    # fit session, whether it is offered beside the signal or inside it, at any as-of. Applied
+    # after every refusal above, so a catalyst they refuse is still refused, not dropped. What
+    # is left is then paired as above, as if the one not taken had never been offered.
+    not_taken: PrePlannedCatalystFactorV1 | None = None
+    if eff_cf is not None and not _catalyst_known_by_fit_end(eff_cf):
+        not_taken = eff_cf
+        _warn_catalyst_not_taken(
+            source,
+            eff_cf,
+            "offered for the entry" if catalyst_factor is not None else "inside the signal",
+        )
+        eff_cf = None
+    if (
+        signal is not None
+        and signal.catalyst_factor is not None
+        and not _catalyst_known_by_fit_end(signal.catalyst_factor)
+    ):
+        if signal.catalyst_factor != not_taken:
+            _warn_catalyst_not_taken(source, signal.catalyst_factor, "inside the signal")
+        signal = signal.model_copy(update={"catalyst_factor": None})
+    if signal is not None:
+        if eff_cf is None and signal.catalyst_factor is not None:
+            # The one offered beside the signal was not taken: the signal's own is the
+            # entry's, and is held to the same two refusals as any the entry takes.
+            eff_cf = signal.catalyst_factor
+            _refuse_foreign_or_unenforced(eff_cf)
+        elif signal.catalyst_factor is None and eff_cf is not None:
+            signal = conviction.ConvictionSignalInput.model_validate(
+                signal.model_dump() | {"catalyst_factor": eff_cf}
+            )
     if not archetype and signal is None and eff_cf is not None and eff_cf.archetype_hint:
         archetype = eff_cf.archetype_hint
     prof_session = "OVERNIGHT" if session == "EARLY" else session
@@ -5463,6 +5624,15 @@ def resolve_lane_entry_plan(
         ):
             raise ValueError(
                 "Early-second breaking-point signal does not match symbol, side and session"
+            )
+        if early_second_signal.fundamental_quality is not None:
+            # Item 834: its filing is held to the fit end before the signal shapes anything:
+            # the opportunity built from it, the synthesized signal and the quality row,
+            # with or without a conviction signal beside it.
+            _refuse_filing_after_fit_end(
+                source,
+                early_second_signal.fundamental_quality.sec_accepted_ns,
+                early_second_signal.fundamental_quality.known_from_date,
             )
         if opportunity is None:
             opportunity = conviction.evaluate_symbol_opportunity_confidence(
@@ -9887,9 +10057,19 @@ class PaperFarmCoordinator:
         elif setup_arch and setup_arch.upper() not in generic_tags:
             resolved_archetype = setup_arch
         else:
-            resolved_archetype = (
-                potential_cat or setup_arch or (item_cf.archetype_hint if item_cf else "") or ""
+            # Item 834: a catalyst known after the fit end gives no hint here, and does not
+            # hide the hint of the signal's own earlier one.
+            hint_cf = (
+                item_cf
+                if item_cf is not None and _catalyst_known_by_fit_end(item_cf)
+                else (signal.catalyst_factor if signal is not None else None)
             )
+            cf_hint = (
+                hint_cf.archetype_hint
+                if hint_cf is not None and _catalyst_known_by_fit_end(hint_cf)
+                else ""
+            )
+            resolved_archetype = potential_cat or setup_arch or cf_hint or ""
         merged_row = dict(item) | dict(market_rows.get(target) or {})
         quality_row = merged_row
         # An ADR-0040 rank may carry its measured 20-day dollar volume only in playback.
@@ -9921,6 +10101,14 @@ class PaperFarmCoordinator:
             if (item_cf is not None and (signal is None or item_cf.known_at_ns <= signal.as_of_ns))
             else (signal.catalyst_factor if signal is not None else None)
         )
+        if (
+            item_cf is not None
+            and plan_cf is not item_cf
+            and not _catalyst_known_by_fit_end(item_cf)
+        ):
+            # Item 834: a signal judged inside the fit never pairs with a row catalyst known
+            # after it, so the entry plan is not offered this one and cannot say so itself.
+            _warn_catalyst_not_taken(source, item_cf, "on the row")
         grand_opportunity = _extract_opportunity_confidence_from_row(
             merged_row,
             source=target,

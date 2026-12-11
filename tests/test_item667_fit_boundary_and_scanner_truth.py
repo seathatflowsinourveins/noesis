@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts import build_persymbol_e2e_manifest as e2e_manifest  # noqa: E402
 from scripts import nautilus_mcp_server as mcp_srv  # noqa: E402
 from scripts import run_early_mover_compounding as emc  # noqa: E402
+from tests.summary_fit_receipt_fixtures import add_fit_end_receipt  # noqa: E402
 
 from tier0_sota import discovery as disc  # noqa: E402
 from tier0_sota import research as res  # noqa: E402
@@ -619,6 +620,7 @@ def test_historical_trade_count_and_grand_ranking_entry_obj_preservation(tmp_pat
             "rth_min_trailing_pct": [0.008, 0.011, 0.012],
         }
     ).write_parquet(pq_path)
+    add_fit_end_receipt(pq_path)
 
     by_hist, _ = scanner.load_historical_edge_bridge(
         parquet_path=pq_path, calibration_manifest_path=tmp_path / "missing_cal.json"
@@ -1090,6 +1092,7 @@ def test_p1_1_probe_k_rejected_cal_does_not_leak_parquet_trailing_floor(
             "rth_min_trailing_pct": [0.015],
         }
     ).write_parquet(pq_path)
+    add_fit_end_receipt(pq_path)
 
     post_fit_cal = tmp_path / "prewall_early_mover_calibration_manifest.json"
     post_fit_cal.write_text(
@@ -1415,6 +1418,7 @@ def test_p2_1_explicit_non_default_post_fit_path_refused_identically(tmp_path: P
             "rth_min_trailing_pct": [0.015],
         }
     ).write_parquet(pq_path)
+    add_fit_end_receipt(pq_path)
 
     w_cal, trails_cal, meta_cal = scanner.load_extreme_mover_calibration(explicit_cal)
     assert meta_cal["manifest_loaded"] is False
@@ -1605,10 +1609,24 @@ def test_r3_negative_prewall_edge_disarm_preserved_under_refused_calibration(
     assert weak_row["afterhours_min_trailing_pct"] is None
     assert weak_row["overnight_min_trailing_pct"] is None
 
+    # Item 834: the builder writes no fit-end receipt, so the bridge takes nothing of its file.
+    by_hist_today, prov_today = scanner.load_historical_edge_bridge(
+        parquet_path=pq_path,
+        calibration_manifest_path=cal_path,
+    )
+    assert prov_today[scanner.SUMMARY_GATE_STATUS_FIELD] == scanner.PLAYBACK_GATE_REFUSED
+    assert prov_today[scanner.SUMMARY_GATE_REASON_FIELD] == "missing_fit_receipt"
+    assert by_hist_today == {}
+
+    # Under a receipt the summary file is taken, and its losing label survives the refused
+    # calibration beside it.
+    assert weak_row["sim_rows_count"] >= 1
+    add_fit_end_receipt(pq_path)
     by_hist, prov = scanner.load_historical_edge_bridge(
         parquet_path=pq_path,
         calibration_manifest_path=cal_path,
     )
+    assert prov[scanner.SUMMARY_GATE_STATUS_FIELD] == scanner.PLAYBACK_GATE_ACCEPTED
     assert prov["calibration_loaded"] is False
     assert by_hist["WEAK"]["historical_edge_tier"] == "NEGATIVE_PREWALL_EDGE"
     assert by_hist["WEAK"]["calibrated_min_trailing_pct"] is None

@@ -954,7 +954,11 @@ def test_scan_reads_the_policy_once_per_loop_and_again_on_the_next_scan(
     manifest_dir = tmp_path / "manifests"
     out_file = manifest_dir / "live_whole_market_movers_manifest.json"
     _write_policy(manifest_dir, _policy({"CBRS": _rule()}))
-    monkeypatch.setattr(scanner, "_load_persymbol_mtf_playback_lookup", lambda _d=None, **_kw: {})
+    monkeypatch.setattr(
+        scanner,
+        "_load_persymbol_mtf_playback_gated",
+        lambda _d=None, **_kw: ({}, scanner._playback_gate_not_evaluated("test_no_playback")),
+    )
     monkeypatch.setattr(scanner, "load_historical_edge_bridge", lambda **_kw: ({}, {}))
     sc = _offline_scanner(tmp_path, now_utc)
 

@@ -19,6 +19,7 @@ from tests.test_execution_auto_reverse_reentry import _make_farm
 
 from tier0_sota import catalysts as cat
 from tier0_sota import conviction as conv
+from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
 from tier0_sota.live import execution, paper_farm, scanner
@@ -28,6 +29,9 @@ EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19e
 
 PREWALL_NS = cat.MAX_PREWALL_NS - 3_600_000_000_000  # 2026-10-15T22:59:59.999999999Z
 POSTWALL_NS = cat.MAX_PREWALL_NS + 1  # 2026-10-16T00:00:00.000000000Z
+# Item 834: an entry plan takes no catalyst known after the close of the last fit session, so
+# the tests of what a taken catalyst does stamp theirs one hour before that close.
+FIT_NS = disc.FIT_END_CLOSE_UTC_NS - 3_600_000_000_000  # 2026-10-01T23:00:00Z
 
 _FORBIDDEN_HOT_PATH_IMPORTS = frozenset(
     {
@@ -519,6 +523,8 @@ def test_scanner_pre_topk_multifeed_fusion_and_conviction_blend(
         catalyst_factors={
             "AAPL": _make_factor(
                 symbol="AAPL",
+                as_of_ns=FIT_NS,
+                known_at_ns=FIT_NS - 60_000_000_000,
                 long_incentive_score=Decimal("85.00"),
                 auto_leverage_multiplier_cap=Decimal("1.45"),
             )
@@ -623,7 +629,7 @@ def test_scanner_pre_topk_multifeed_fusion_and_conviction_blend(
 
 def test_paper_farm_and_execution_guard_catalyst_roundtrip(tmp_path: pathlib.Path) -> None:
     farm, _brokers = _make_farm(tmp_path)
-    as_of_ns = PREWALL_NS
+    as_of_ns = FIT_NS
     cf = _make_factor(
         symbol="AAPL",
         as_of_ns=as_of_ns,
@@ -641,6 +647,7 @@ def test_paper_farm_and_execution_guard_catalyst_roundtrip(tmp_path: pathlib.Pat
     sig = _make_signal(
         symbol="AAPL",
         as_of_ns=as_of_ns,
+        sec_accepted_ns=as_of_ns - 600_000_000_000,
         entry_price=Decimal("220.00"),
         catalyst_factor=cf,
     )
@@ -988,7 +995,7 @@ def test_resolve_lane_entry_plan_noise_tick_floors_pit_and_non_signal(
     tmp_path: pathlib.Path,
 ) -> None:
     farm, _ = _make_farm(tmp_path)
-    t0 = PREWALL_NS - 10_000_000_000
+    t0 = FIT_NS - 10_000_000_000
     older_sig = _make_signal(
         symbol="AAPL",
         as_of_ns=t0,
@@ -1222,8 +1229,8 @@ def test_route_situations_inverse_proxy_non_signal_and_stale_rank_fresh_catalyst
     tmp_path: pathlib.Path,
 ) -> None:
     farm, _ = _make_farm(tmp_path)
-    t0 = PREWALL_NS - 20_000_000_000
-    t1 = PREWALL_NS - 5_000_000_000
+    t0 = FIT_NS - 20_000_000_000
+    t1 = FIT_NS - 5_000_000_000
 
     # 1. Non-signal inverse-proxy short (QQQ SELL non-ETB -> SOXS LONG) keeps catalyst_factor
     qqq_cf = _make_factor(
@@ -1322,7 +1329,7 @@ def test_sync_guard_pyramid_metadata_rejects_mismatch_and_restore_guards_roundtr
     tmp_path: pathlib.Path,
 ) -> None:
     farm, _ = _make_farm(tmp_path)
-    as_of_ns = PREWALL_NS
+    as_of_ns = FIT_NS
     blk_cf = _make_factor(
         symbol="AAPL",
         as_of_ns=as_of_ns,
@@ -1336,6 +1343,7 @@ def test_sync_guard_pyramid_metadata_rejects_mismatch_and_restore_guards_roundtr
     sig = _make_signal(
         symbol="AAPL",
         as_of_ns=as_of_ns,
+        sec_accepted_ns=as_of_ns - 600_000_000_000,
         entry_price=Decimal("220.00"),
         catalyst_factor=blk_cf,
     )
@@ -1383,7 +1391,11 @@ def test_sync_guard_pyramid_metadata_rejects_mismatch_and_restore_guards_roundtr
         execution._sync_guard_pyramid_metadata(
             restored_cold,
             macro_regime=1,
-            row_meta={"catalyst_factor": _make_factor(symbol="NVDA", as_of_ns=as_of_ns)},
+            row_meta={
+                "catalyst_factor": _make_factor(
+                    symbol="NVDA", as_of_ns=as_of_ns, known_at_ns=as_of_ns - 60_000_000_000
+                )
+            },
         )
 
     # Warm restore_guards + _merge_guard_runtime_state preserves catalyst_factor
