@@ -1144,6 +1144,9 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     with monkeypatch.context() as reverse:
         _anchor_execution_clock(reverse, fixed_now)
         reverse.setattr(execution, "wait", poll_streams)
+        # Item 835: a flat close is seen by the coverage pass, not by a rebuild on every tick.
+        # A pass on every tick keeps this test bounded by reconciliations rather than seconds.
+        reverse.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0.0)
         execution.run_execution(rev_dir, stop=stop_evt, valkey_publisher=publisher)
 
     status_doc = json.loads(

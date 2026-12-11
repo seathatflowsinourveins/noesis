@@ -12,6 +12,8 @@ counts every round trip.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -492,3 +494,365 @@ def test_a_ladder_fetch_spares_the_read_of_an_adopted_guards_ended_stop(tmp_path
         guard._in_ladder_fetch = False
     assert _reads(sim, before).count("get_order_by_id") == 0
     assert _reads(sim, before).count("get_open_position") == 1
+
+
+# ============================================================================================
+# Part 2: the guard rebuild
+#
+# An exit in progress no longer rebuilds the guards from a full account refresh on every tick.
+# Its close is seen by the coverage pass, whose own rebuild records the re-entry cooldown and
+# the queued reverse (shown end to end by
+# test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry in
+# tests/test_execution_auto_reverse_reentry.py, which has no rebuild on a tick to lean on any
+# more). Every read of a rebuild takes a slot, on
+# every lane or on none, above the floor the entry re-peg yields to; a rebuild that gets no
+# slots reads nothing and applies nothing. The lists an account refresh read also serve the
+# coverage pass of the same tick.
+# ============================================================================================
+
+_LANES = tuple(pf.ALPACA_LANE_PROFILES)
+
+
+def _resting_sims() -> dict[str, FaultInjectingAlpacaSim]:
+    """Three paper simulators in the pre-market that fill nothing by themselves."""
+    return {acct: FaultInjectingAlpacaSim(session="PRE_MARKET", auto_fill=False) for acct in _LANES}
+
+
+def _supervise(
+    root: Path,
+    sims: dict[str, FaultInjectingAlpacaSim],
+    script: dict[int, Any],
+    *,
+    ticks: int,
+    cadence: float = 0.0,
+    scan: bool = True,
+    trade_updates: bool = False,
+) -> SimpleNamespace:
+    """``run_execution`` over the simulators; ``cadence`` 0 runs a coverage pass on every tick."""
+    scan_doc = tiers._scan_with_one_mover("PRE_MARKET", "LONG")[0] if scan else None
+    return tiers._run_p3_supervisor(
+        root,
+        sims,
+        session="PRE_MARKET",
+        ticks=ticks,
+        script=script,
+        cadence=cadence,
+        scan_doc=scan_doc,
+        trade_updates=trade_updates,
+        constants={"GUARD_REST_POLL_SECS": 0.0},
+    )
+
+
+def _read_names(sim: FaultInjectingAlpacaSim, since: int, until: int | None = None) -> list[str]:
+    return [call.name for call in sim.call_log[since:until] if call.kind == "read"]
+
+
+def _marker(
+    sims: dict[str, FaultInjectingAlpacaSim], marks: dict[str, dict[str, int]], name: str
+) -> Any:
+    """A script step that records how long every simulator's call log is at that tick."""
+
+    def step(_ctx: SimpleNamespace) -> None:
+        marks[name] = {acct: len(sim.call_log) for acct, sim in sims.items()}
+
+    return step
+
+
+def _starve_to(lane: pf.AlpacaPaperLane, above_floor: int) -> None:
+    """Use up the lane's read room until ``above_floor`` slots remain above the rebuild floor."""
+    floor = execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
+    while execution.unused_entry_modify_rpm_headroom(lane) > floor + above_floor:
+        assert lane.rate_budget.try_consume(time.time(), is_exit=False)
+    assert execution.unused_entry_modify_rpm_headroom(lane) == floor + above_floor
+
+
+def test_an_exit_in_progress_does_not_refresh_the_accounts_on_every_tick(tmp_path: Path) -> None:
+    sims = _resting_sims()
+    sims[_ACCOUNT].open_position("AMD", 10, "50.00")
+    marks: dict[str, dict[str, int]] = {}
+    seen: dict[str, Any] = {}
+
+    def breach(ctx: SimpleNamespace) -> None:
+        (resting,) = tiers._resting_stops(sims[_ACCOUNT], "AMD")
+        price = Decimal(str(resting.stop_price)) - Decimal("0.50")
+        sims[_ACCOUNT].set_price("AMD", str(price))
+        ctx.sip.deliver("AMD", str(price), datetime.now(UTC))
+
+    def in_exit(ctx: SimpleNamespace) -> None:
+        seen["triggered"] = ctx.guards["AMD"].triggered
+        _marker(sims, marks, "from")(ctx)
+
+    run = _supervise(
+        tmp_path, sims, {3: breach, 5: in_exit, 9: _marker(sims, marks, "to")}, ticks=10
+    )
+    assert seen["triggered"] is True and run.ctx.guards["AMD"].triggered is True
+    for acct, sim in sims.items():
+        names = _read_names(sim, marks["from"][acct], marks["to"][acct])
+        # Four ticks with the exit in progress: no lane's account was read, and a flat lane
+        # was read by the coverage pass alone (one pair a tick).
+        assert "get_account" not in names, (acct, names)
+        if acct != _ACCOUNT:
+            assert names == ["get_all_positions", "get_orders"] * 4, (acct, names)
+
+
+def test_a_new_scanner_generation_is_rebuilt_on_every_lane_or_on_none(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sims = _resting_sims()
+    marks: dict[str, dict[str, int]] = {}
+    used: dict[str, dict[str, int]] = {}
+    short = _LANES[2]
+
+    def budget(ctx: SimpleNamespace, name: str) -> None:
+        used[name] = {
+            acct: len(lane.rate_budget._timestamps) for acct, lane in ctx.farm.lanes.items()
+        }
+
+    def starve(ctx: SimpleNamespace) -> None:
+        # Two slots above the floor on one lane: the refresh needs three.
+        _starve_to(ctx.farm.lanes[short], execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
+        _marker(sims, marks, "starved")(ctx)
+        budget(ctx, "starved")
+
+    def still_starved(ctx: SimpleNamespace) -> None:
+        _marker(sims, marks, "waited")(ctx)
+        budget(ctx, "waited")
+        seen_deferred["count"] = ctx.farm.lanes[short].counters.get("rebuild_deferred_total", 0)
+        for lane in ctx.farm.lanes.values():
+            lane.rate_budget._timestamps.clear()
+        budget(ctx, "freed")
+
+    def rebuilt(ctx: SimpleNamespace) -> None:
+        _marker(sims, marks, "rebuilt")(ctx)
+        budget(ctx, "rebuilt")
+
+    seen_deferred: dict[str, int] = {}
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        run = _supervise(
+            tmp_path, sims, {1: starve, 3: still_starved, 4: rebuilt}, ticks=5, cadence=3600.0
+        )
+    for acct, sim in sims.items():
+        # Two ticks with one lane short of room: no lane was read at all, and no lane's budget
+        # was touched (all of the rebuild's reads, or none).
+        assert _read_names(sim, marks["starved"][acct], marks["waited"][acct]) == [], acct
+        assert used["waited"][acct] == used["starved"][acct], acct
+        # Room is back: the same generation is rebuilt on the next tick, three counted reads a
+        # lane.
+        assert _read_names(sim, marks["waited"][acct], marks["rebuilt"][acct]) == [
+            "get_account",
+            "get_all_positions",
+            "get_orders",
+        ], acct
+        assert (
+            used["rebuilt"][acct] - used["freed"][acct] == execution.REBUILD_READS_ACCOUNT_REFRESH
+        )
+    # Deferred on each of the two ticks, counted on the lane that was short, and logged.
+    assert seen_deferred["count"] == 2
+    assert run.farm.lanes[short].counters["rebuild_deferred_total"] == 2
+    assert "rebuild_deferred_total" not in run.farm.lanes[_LANES[0]].counters
+    lines = [r.getMessage() for r in caplog.records if "rebuild_deferred_total" in r.getMessage()]
+    assert len(lines) == 1 and short in lines[0] and "nothing applied" in lines[0]
+
+
+def test_the_coverage_pass_of_the_same_tick_reads_no_lane_a_second_time(tmp_path: Path) -> None:
+    sims = _resting_sims()
+    marks: dict[str, dict[str, int]] = {}
+    _supervise(
+        tmp_path,
+        sims,
+        {
+            1: _marker(sims, marks, "generation"),
+            2: _marker(sims, marks, "plain"),
+            3: _marker(sims, marks, "end"),
+        },
+        ticks=4,
+    )
+    for acct, sim in sims.items():
+        # The tick that rebuilds for the new generation: the refresh's three reads serve the
+        # coverage pass too.
+        assert _read_names(sim, marks["generation"][acct], marks["plain"][acct]) == [
+            "get_account",
+            "get_all_positions",
+            "get_orders",
+        ], acct
+        # A tick without a rebuild: the pass reads its own pair.
+        assert _read_names(sim, marks["plain"][acct], marks["end"][acct]) == [
+            "get_all_positions",
+            "get_orders",
+        ], acct
+
+
+def test_a_close_is_rebuilt_by_the_coverage_pass_with_counted_reads_or_not_at_all(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    sim.open_position("AMD", 10, "50.00")
+    flat_lane = _LANES[1]
+    marks: dict[str, dict[str, int]] = {}
+    seen: dict[str, Any] = {}
+
+    def breach(ctx: SimpleNamespace) -> None:
+        (resting,) = tiers._resting_stops(sim, "AMD")
+        price = Decimal(str(resting.stop_price)) - Decimal("0.50")
+        sim.set_price("AMD", str(price))
+        ctx.sip.deliver("AMD", str(price), datetime.now(UTC))
+
+    def pause_over(ctx: SimpleNamespace) -> None:
+        # The ladder's one-second pause has passed: this tick's run sends the exit order.
+        assert ctx.guards["AMD"].triggered is True
+        ctx.guards["AMD"].last_exit_check = 0.0
+
+    def exit_fills(ctx: SimpleNamespace) -> None:
+        (rung,) = _exit_orders(sim, "AMD")
+        # A flat lane is left with room for the coverage pass's pair and no more.
+        _starve_to(ctx.farm.lanes[flat_lane], 2)
+        sim.fill(rung.id)
+        assert tiers._position_qty(sim, "AMD") == 0
+        _marker(sims, marks, "flat")(ctx)
+
+    def deferred(ctx: SimpleNamespace) -> None:
+        _marker(sims, marks, "deferred")(ctx)
+        seen["guard_stands"] = "AMD" in ctx.guards
+        seen["deferred"] = ctx.farm.lanes[flat_lane].counters.get("rebuild_deferred_total", 0)
+        seen["cooldowns"] = dict(ctx.drive.docs[tiers._EXECUTION_STATUS][-1]["reentry_cooldowns"])
+        for lane in ctx.farm.lanes.values():
+            lane.rate_budget._timestamps.clear()
+        seen["used"] = {
+            acct: len(lane.rate_budget._timestamps) for acct, lane in ctx.farm.lanes.items()
+        }
+
+    def after(ctx: SimpleNamespace) -> None:
+        _marker(sims, marks, "after")(ctx)
+        seen["used_after"] = {
+            acct: len(lane.rate_budget._timestamps) for acct, lane in ctx.farm.lanes.items()
+        }
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        run = _supervise(
+            tmp_path,
+            sims,
+            {3: breach, 4: pause_over, 5: exit_fills, 6: deferred, 7: after},
+            ticks=8,
+            scan=False,
+        )
+    # The pass saw the close and asked for a rebuild, but one lane had no room above the floor:
+    # nothing was read a second time on any lane and the guard stood.
+    for acct in _LANES:
+        names = _read_names(sims[acct], marks["flat"][acct], marks["deferred"][acct])
+        assert names.count("get_all_positions") == 1, (acct, names)
+    assert seen["guard_stands"] is True and seen["deferred"] == 1
+    assert "AMD" not in seen["cooldowns"]
+    # Room is back: the next pass rebuilds on a second, counted position list of every lane,
+    # removes the guard and records the close.
+    for acct in _LANES:
+        names = _read_names(sims[acct], marks["deferred"][acct], marks["after"][acct])
+        assert names.count("get_all_positions") == 2, (acct, names)
+        assert "get_account" not in names
+        # The pass's pair and the second position list, all counted.
+        assert seen["used_after"][acct] - seen["used"][acct] >= 3, acct
+    assert "AMD" not in run.ctx.guards
+    assert run.status["reentry_cooldowns"]["AMD"]["closed_side"] == "LONG"
+    lines = [r.getMessage() for r in caplog.records if "rebuild_deferred_total" in r.getMessage()]
+    assert len(lines) == 1 and flat_lane in lines[0]
+
+
+def test_a_coverage_pass_that_cannot_read_a_lane_is_counted_and_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sims = _resting_sims()
+    unread = _LANES[1]
+
+    def no_room(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[unread]
+        while lane.rate_budget.try_consume(time.time(), is_exit=False):
+            pass
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        run = _supervise(tmp_path, sims, {2: no_room}, ticks=6, scan=False)
+    # The passes of ticks 2 to 6 could not read that lane and decided nothing. Each is counted;
+    # one line says so (and the next comes no sooner than READ_DEFERRAL_LOG_SECS later).
+    assert run.farm.lanes[unread].counters["coverage_pass_unread_total"] == 5
+    assert "coverage_pass_unread_total" not in run.farm.lanes[_LANES[0]].counters
+    lines = [
+        r.getMessage() for r in caplog.records if "coverage_pass_unread_total" in r.getMessage()
+    ]
+    assert len(lines) == 1 and unread in lines[0] and "READ_DEFERRED" in lines[0]
+    assert execution.READ_DEFERRAL_LOG_SECS == 30.0
+
+
+def test_a_coverage_pass_that_a_fill_event_asked_for_reads_for_itself(tmp_path: Path) -> None:
+    sims = _resting_sims()
+    marks: dict[str, dict[str, int]] = {}
+
+    def fill_event(ctx: SimpleNamespace) -> None:
+        _marker(sims, marks, "generation")(ctx)
+        order = SimpleNamespace(id="some-order", symbol="XYZ", side="buy", status="filled")
+        update = SimpleNamespace(event="fill", order=order, timestamp=datetime.now(UTC))
+        asyncio.run(ctx.drive.trade_updates.handler(update))
+
+    _supervise(
+        tmp_path,
+        sims,
+        {1: fill_event, 2: _marker(sims, marks, "end")},
+        ticks=3,
+        cadence=3600.0,
+        trade_updates=True,
+    )
+    for acct, sim in sims.items():
+        # The fill may be newer than the lists the refresh of this tick read: the pass it asked
+        # for takes its own pair.
+        assert _read_names(sim, marks["generation"][acct], marks["end"][acct]) == [
+            "get_account",
+            "get_all_positions",
+            "get_orders",
+            "get_all_positions",
+            "get_orders",
+        ], acct
+
+
+def test_a_guard_in_exit_is_not_put_on_hold_when_a_rebuild_leaves_it_standing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    sim.open_position("AMD", 10, "50.00")
+    real_restore = execution.restore_guards
+    settling = {"on": False, "rebuilds": 0}
+
+    def restore_guards(*args: Any, **kwargs: Any) -> dict[str, execution.Guard]:
+        if settling["on"]:
+            # A rebuild that cannot resolve the close yet (as while a fresh fill settles): the
+            # guard is left standing.
+            settling["rebuilds"] += 1
+            return dict(kwargs["existing_guards"])
+        return real_restore(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "restore_guards", restore_guards)
+    assert execution.REBUILD_RETRY_HOLD_SECS == 60.0
+
+    def breach(ctx: SimpleNamespace) -> None:
+        (resting,) = tiers._resting_stops(sim, "AMD")
+        price = Decimal(str(resting.stop_price)) - Decimal("0.50")
+        sim.set_price("AMD", str(price))
+        ctx.sip.deliver("AMD", str(price), datetime.now(UTC))
+
+    def pause_over(ctx: SimpleNamespace) -> None:
+        ctx.guards["AMD"].last_exit_check = 0.0
+
+    def exit_fills(_ctx: SimpleNamespace) -> None:
+        (rung,) = _exit_orders(sim, "AMD")
+        settling["on"] = True
+        sim.fill(rung.id)
+
+    def settled(ctx: SimpleNamespace) -> None:
+        assert "AMD" in ctx.guards and settling["rebuilds"] == 2  # ticks 5 and 6
+        settling["on"] = False
+
+    run = _supervise(
+        tmp_path, sims, {3: breach, 4: pause_over, 5: exit_fills, 7: settled}, ticks=9, scan=False
+    )
+    # The pass after the fill settled rebuilt again at once, with no sixty-second pause, and
+    # recorded the close.
+    assert "AMD" not in run.ctx.guards
+    assert run.status["reentry_cooldowns"]["AMD"]["closed_side"] == "LONG"
