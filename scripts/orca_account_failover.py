@@ -56,23 +56,37 @@ MAX_OMNIROUTE_RESPONSE_BYTES = MAX_GATEWAY_RESPONSE_BYTES
 SUPPORTED_STRATEGIES: tuple[str, ...] = ("pre-reset-drain", "lowest-usage")
 FAILOVER_AGENTS = ("claude", "codex")
 SUPPORTED_AGENTS = ("claude", "codex", "antigravity")
-# Antigravity meters two independent weekly quotas per account. Orca reports them as rows of
-# ``rateLimits.buckets``: Gemini models (``gemini-weekly``, with the ``gemini-5h`` session window)
-# and third-party Claude/GPT models (``3p-weekly``). Reporting only: Antigravity is not in
-# ``FAILOVER_AGENTS``. Switching it is left to Orca's built-in automatic account switching, a
-# host setting that is off by default and that this script neither reads nor changes.
+# Antigravity meters two model groups per account, each with a weekly quota and a five-hour
+# session window. Orca reports them as rows of ``rateLimits.buckets``: Gemini models
+# (``gemini-weekly``, ``gemini-5h``) and third-party Claude/GPT models (``3p-weekly``,
+# ``3p-5h``). The ids are the upstream service's own: Orca passes them through and drops a row
+# the service marks disabled. A five-hour row has been seen missing wherever its group's weekly
+# quota was used up. Reporting only: Antigravity is not in ``FAILOVER_AGENTS``. Switching it is
+# left to Orca's built-in automatic account switching, a host setting that is off by default
+# and that this script neither reads nor changes.
 ANTIGRAVITY_WEEKLY_BUCKETS: tuple[str, ...] = ("gemini-weekly", "3p-weekly")
 _ANTIGRAVITY_SESSION_BUCKETS: dict[str, tuple[str, ...]] = {
     "gemini-weekly": ("gemini-5h",),
-    "3p-weekly": (),
+    "3p-weekly": ("3p-5h",),
 }
-_ANTIGRAVITY_KNOWN_BUCKETS: frozenset[str] = frozenset({"gemini-weekly", "gemini-5h", "3p-weekly"})
+_ANTIGRAVITY_KNOWN_BUCKETS: frozenset[str] = frozenset(
+    {"gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"}
+)
 # A bucket id outside the allowlist that still belongs to one of the two model groups means the
 # quota layout changed, so the buckets this script knows no longer tell the whole story. The
 # match is on the group name alone, so a new separator (``gemini_5h``) is caught too.
 _ANTIGRAVITY_BUCKET_GROUP_PREFIXES: tuple[str, ...] = ("gemini", "3p")
-# Member id of the headline ``session`` figure, judged beside the ``gemini-5h`` row.
+# Member id of the headline ``session`` figure, judged beside the ``gemini-5h`` row. Orca builds
+# the headline figures from the Gemini rows, so the figure belongs to this weekly bucket only.
 _ANTIGRAVITY_HEADLINE_SESSION = "session"
+_ANTIGRAVITY_HEADLINE_SESSION_BUCKET = "gemini-weekly"
+# Weekly buckets whose five-hour row has been seen missing on the active account once the
+# weekly quota was used up (``3p-5h``). For these a weekly figure at or over the watermark is
+# conclusive without a session figure.
+_ANTIGRAVITY_WEEKLY_CONCLUSIVE_WITHOUT_SESSION: frozenset[str] = frozenset({"3p-weekly"})
+# A reading may be stamped slightly ahead of this machine's clock. Beyond this allowance it is
+# not a reading this script can date, and it is never called fresh.
+MAX_READING_CLOCK_SKEW_S = 300.0
 # Keys this script adds for Antigravity buckets; any of them in a cached decision or candidate
 # makes the replay downgrade apply.
 _BUCKET_DECISION_KEYS: frozenset[str] = frozenset(
@@ -116,6 +130,9 @@ _REVIEWER_FAMILY_ALIASES: dict[str, str] = {
 # runs Claude and GPT models, so "Antigravity wrote it" does not say which family did.
 _REVIEWER_AMBIGUOUS_AUTHOR_AGENTS: frozenset[str] = frozenset({"antigravity", "agy"})
 _REVIEWER_GEMINI_BUCKET = "gemini-weekly"
+# The one bucket that meters a family, where a family is metered by bucket. A row offered for
+# that family must name it: third-party headroom on an Antigravity account is not Gemini capacity.
+_REVIEWER_FAMILY_BUCKETS: dict[str, str] = {"gemini": _REVIEWER_GEMINI_BUCKET}
 REVIEWER_PICK_SCHEMA_VERSION = "tier0.orca-reviewer-pick.v1"
 REVIEWER_PICK_SELECTED = "selected"
 REVIEWER_PICK_NONE_AVAILABLE = "none_available"
@@ -1223,6 +1240,10 @@ def _parse_candidate_health(
         elif per_bucket_ts and all(per_bucket_ts):
             usage_reading_ts_ms = min(own_bucket_ts)
         signals_out["usage_reading_ts_ms"] = usage_reading_ts_ms
+        # The newest usage timestamp, so a reading stamped in the future is seen even when an
+        # older timestamp beside it sets the age.
+        all_usage_ts = [*reading_level_ts, *own_bucket_ts]
+        signals_out["usage_reading_latest_ts_ms"] = max(all_usage_ts) if all_usage_ts else None
 
     return {
         "account_id": account_id,
@@ -1587,6 +1608,26 @@ def _reading_age_s(reading_ts_ms: int | None, now_ms: int) -> float | None:
     return max(0.0, round((now_ms - reading_ts_ms) / 1000.0, 3))
 
 
+def _reading_is_from_the_future(reading_ts_ms: list[int], now_ms: int) -> bool:
+    """Whether any timestamp of a reading lies past the clock-skew allowance."""
+    return bool(reading_ts_ms) and (max(reading_ts_ms) - now_ms) > MAX_READING_CLOCK_SKEW_S * 1000.0
+
+
+def _duplicated_rate_limit_account_ids(rows: Any) -> set[str]:
+    """Account ids that more than one row of a ``rateLimits`` account list claims.
+
+    Two readings for one account cannot both be right, and nothing says which is: such an
+    account is unknown, never the last row that happened to be listed.
+    """
+    seen: set[str] = set()
+    duplicated: set[str] = set()
+    for item in _as_list(rows):
+        if isinstance(item, dict) and item.get("accountId"):
+            account_key = str(item["accountId"])
+            (duplicated if account_key in seen else seen).add(account_key)
+    return duplicated
+
+
 def _safe_bucket_state(raw: Any) -> str:
     """Allowlist a bucket state; anything else, including a non-string, reads as ``unknown``."""
     return raw if isinstance(raw, str) and raw in _BUCKET_STATES else BUCKET_STATE_UNKNOWN
@@ -1682,16 +1723,21 @@ def _evaluate_antigravity_weekly_bucket(
     """Classify one weekly bucket as ``headroom``, ``exhausted`` or ``unknown``.
 
     The bucket is judged with the session window of the same model group (``gemini-5h`` for
-    ``gemini-weekly``), as ``session`` and ``weekly`` are for Claude and Codex, and never with the
-    figures of the other weekly bucket. The headline ``session`` figure of the reading is a
-    session figure of the Gemini group too: it is judged beside the 5h row, and alone when the
-    row is missing, so whichever is higher decides. The active account is in use, so its Gemini
-    bucket needs a session figure: with neither the row nor the headline figure it is ``unknown``
-    (``session_window_not_reported``). An inactive account usually carries no session figure
-    and is then judged on its weekly figure alone.
+    ``gemini-weekly``, ``3p-5h`` for ``3p-weekly``), as ``session`` and ``weekly`` are for Claude
+    and Codex, and never with a figure of the other group. The headline ``session`` figure of the
+    reading is a session figure of the Gemini group only: for ``gemini-weekly`` it is judged
+    beside the 5h row, and alone when the row is missing, so whichever is higher decides; it
+    never reaches ``3p-weekly``.
+
+    The active account is in use, so a bucket of it needs a session figure before it can be
+    called ``headroom``; without one it is ``unknown`` (``session_window_not_reported``). Orca
+    leaves the ``3p-5h`` row out once ``3p-weekly`` is used up, so for that bucket a weekly
+    figure at or over the watermark is conclusive on its own and stays ``exhausted``. An
+    inactive account that carries no session figure is judged on its weekly figure alone.
 
     ``headroom`` and ``exhausted`` both need a reading that is dated, no older than
-    ``max_snapshot_age_s`` and in range. Everything else is ``unknown`` with a reason: an
+    ``max_snapshot_age_s``, not stamped further ahead of the clock than
+    ``MAX_READING_CLOCK_SKEW_S``, and in range. Everything else is ``unknown`` with a reason: an
     account-level problem (which makes both weekly buckets unknown), a missing or malformed row,
     an undated or stale reading, or a percentage at or above the watermark whose quota window has
     already ended (the same watermark, staleness and expired-window rules
@@ -1707,7 +1753,7 @@ def _evaluate_antigravity_weekly_bucket(
     session_figures: list[tuple[str, Any]] = [
         (session_id, rows[session_id]) for session_id in session_ids if session_id in rows
     ]
-    if session_ids and headline_session is not None:
+    if bucket_id == _ANTIGRAVITY_HEADLINE_SESSION_BUCKET and headline_session is not None:
         session_figures.append((_ANTIGRAVITY_HEADLINE_SESSION, headline_session))
     for member_id, session_raw in session_figures:
         session_pct, session_invalid = _extract_pct_strict(session_raw)
@@ -1726,7 +1772,15 @@ def _evaluate_antigravity_weekly_bucket(
         reason = "invalid_usage_percent"
     elif weekly_pct is None:
         reason = "bucket_not_reported"
-    elif is_active and session_ids and not session_pcts:
+    elif (
+        is_active
+        and session_ids
+        and not session_pcts
+        and not (
+            bucket_id in _ANTIGRAVITY_WEEKLY_CONCLUSIVE_WITHOUT_SESSION
+            and weekly_pct >= threshold_pct
+        )
+    ):
         reason = "session_window_not_reported"
     else:
         for member_id, member_doc, member_pct, _ in members:
@@ -1739,6 +1793,8 @@ def _evaluate_antigravity_weekly_bucket(
                 reason = "invalid_updated_at"
             elif member_ts_ms is None:
                 reason = "reading_age_unknown"
+            elif _reading_is_from_the_future(member_own_ts, now_ms):
+                reason = "reading_from_future"
             elif (now_ms - member_ts_ms) > max_age_ms:
                 reason = "snapshot_expired"
             elif member_pct < threshold_pct:
@@ -1780,16 +1836,18 @@ def _evaluate_antigravity_candidate_buckets(
     """Read-only per-bucket verdicts for one Antigravity account (added candidate keys).
 
     The two weekly buckets are judged on their own figures, but one account-level problem makes
-    both ``unknown``: absent or null rate limits, a ``status`` other than ``ok``, any failure,
-    error or re-auth marker, a malformed usage percentage, a snapshot the shared freshness check
-    already calls stale, a missing or malformed ``buckets`` list, or an unrecognized bucket id in
-    a known model group. ``unknown`` is never headroom. The reading is dated by the usage
-    reading's own timestamps only, never by account metadata.
+    both ``unknown``: absent, null or duplicated rate limits, a ``status`` other than ``ok``, any
+    failure, error or re-auth marker, a malformed usage percentage, a snapshot the shared
+    freshness check already calls stale, a reading stamped in the future, a missing or malformed
+    ``buckets`` list, or an unrecognized bucket id in a known model group. ``unknown`` is never
+    headroom. The reading is dated by the usage reading's own timestamps only, never by account
+    metadata.
     """
     rows: dict[str, dict[str, Any]] = {}
     bucket_problem: str | None = None
     unrecognized = 0
     shared_reading_ts_ms: int | None = None
+    usage_ts: list[int] = []
     if usage_unknown_reason is None:
         rows, bucket_problem, unrecognized = _parse_antigravity_bucket_rows(rl)
         usage_sources = [rl, _as_dict(rl.get("usageMetadata"))]
@@ -1803,6 +1861,7 @@ def _evaluate_antigravity_candidate_buckets(
         None if signals.get("account_ok") else "account_unhealthy",
         "invalid_usage_percent" if signals.get("has_invalid_usage") else None,
         signals.get("snapshot_staleness_reason"),
+        "reading_from_future" if _reading_is_from_the_future(usage_ts, now_ms) else None,
         bucket_problem,
     )
     account_problem = next((problem for problem in problems if problem is not None), None)
@@ -1937,6 +1996,9 @@ def evaluate_antigravity_health(
         or None
     )
     accounts = _as_list(section.get("accounts"))
+    # The headline fields below still read the last row listed for an account, as before. The
+    # per-bucket verdicts do not: an account with more than one row is unknown.
+    duplicated_rl_ids = _duplicated_rate_limit_account_ids(rate_root.get("antigravityAccounts"))
     rl_map: dict[str, tuple[dict[str, Any], dict[str, Any] | None, str | None]] = {}
     for item in _as_list(rate_root.get("antigravityAccounts")):
         if isinstance(item, dict) and item.get("accountId"):
@@ -1989,7 +2051,9 @@ def evaluate_antigravity_health(
                 signals,
                 rl_entry[0] if rl_entry is not None else {},
                 usage_unknown_reason=(
-                    rl_entry[2] if rl_entry is not None else "rate_limits_missing"
+                    "rate_limits_duplicated"
+                    if acc_id in duplicated_rl_ids
+                    else (rl_entry[2] if rl_entry is not None else "rate_limits_missing")
                 ),
                 threshold_pct=threshold_pct,
                 now_ms=eval_now_ms,
@@ -3207,9 +3271,9 @@ def _normalize_reviewer_family(raw: Any) -> str:
         )
     family = _REVIEWER_FAMILY_ALIASES.get(key) if key is not None else None
     if family is None:
+        # The value is not echoed: whatever was passed by mistake stays out of stderr and logs.
         raise ValueError(
-            f"Unknown model family: {raw!r}; expected one of "
-            f"{', '.join(sorted(_REVIEWER_FAMILY_ALIASES))}"
+            f"Unknown model family; expected one of {', '.join(sorted(_REVIEWER_FAMILY_ALIASES))}"
         )
     return family
 
@@ -3223,14 +3287,15 @@ def _reviewer_author_family_arg(raw: str) -> str:
 
 
 def _classify_native_reviewer_candidate(
-    cand: dict[str, Any], signals: dict[str, Any] | None
+    cand: dict[str, Any], signals: dict[str, Any] | None, *, now_ms: int
 ) -> tuple[str, str | None]:
     """Picker verdict ``(state, reason)`` for one Claude or Codex account.
 
     Stricter than the failover ``healthy`` flag, which it reads and never changes. A reading
-    must be dated by usage telemetry (not by account or root metadata) and no older than the age
-    limit before it can say anything, ``headroom`` or ``exhausted``. ``headroom`` also needs a
-    valid weekly percentage; a session figure alone is not room. Everything else is ``unknown``.
+    must be dated by usage telemetry (not by account or root metadata), no older than the age
+    limit and not stamped further ahead of the clock than ``MAX_READING_CLOCK_SKEW_S`` before it
+    can say anything, ``headroom`` or ``exhausted``. ``headroom`` also needs a valid weekly
+    percentage; a session figure alone is not room. Everything else is ``unknown``.
     """
     if signals is None:
         return (BUCKET_STATE_UNKNOWN, "reading_age_unknown")
@@ -3239,8 +3304,11 @@ def _classify_native_reviewer_candidate(
     staleness = signals.get("snapshot_staleness_reason")
     if staleness == "invalid_updated_at":
         return (BUCKET_STATE_UNKNOWN, "invalid_updated_at")
-    if signals.get("usage_reading_ts_ms") is None:
+    latest_ts_ms = signals.get("usage_reading_latest_ts_ms")
+    if signals.get("usage_reading_ts_ms") is None or latest_ts_ms is None:
         return (BUCKET_STATE_UNKNOWN, "reading_age_unknown")
+    if _reading_is_from_the_future([latest_ts_ms], now_ms):
+        return (BUCKET_STATE_UNKNOWN, "reading_from_future")
     if staleness is not None:
         return (BUCKET_STATE_UNKNOWN, _sanitize_enum_token(staleness) or "snapshot_expired")
     if str(cand.get("failure_kind") or "").lower() == "rate-limited":
@@ -3318,6 +3386,7 @@ def build_reviewer_family_headroom(
     * Antigravity: the state of the ``gemini-weekly`` bucket (``3p-weekly`` is not Gemini
       capacity). When Orca reports the Antigravity chat as signed out, or reports that flag as
       anything but a boolean, every row is ``unknown``.
+    * Any agent: an account that more than one rate-limit row claims is ``unknown``.
 
     ``used_pct`` is the highest valid percentage among the buckets the verdict covers, so one
     number below the watermark means every one of them is. Rows carry the full ``account_id``
@@ -3366,6 +3435,17 @@ def build_reviewer_family_headroom(
             max_snapshot_age_s=max_snapshot_age_s,
             signals_by_account_out=signals_by_account,
         )
+        # Claude and Codex: an account that more than one inactive row claims is unknown here.
+        # The failover decision above still reads the last row listed, as it always has.
+        duplicated_rl_ids = (
+            set()
+            if agent == "antigravity"
+            else _duplicated_rate_limit_account_ids(
+                result["rateLimits"].get(
+                    "inactiveClaudeAccounts" if agent == "claude" else "inactiveCodexAccounts"
+                )
+            )
+        )
         rows: list[dict[str, Any]] = []
         for cand in decision["candidates"]:
             state: str
@@ -3380,8 +3460,16 @@ def build_reviewer_family_headroom(
                 bucket: str | None = _REVIEWER_GEMINI_BUCKET
                 reading_age_s = _opt_float(doc.get("reading_age_s"))
             else:
-                signals = signals_by_account.get(str(cand.get("account_id")))
-                state, reason = _classify_native_reviewer_candidate(cand, signals)
+                account_key = str(cand.get("account_id"))
+                signals = signals_by_account.get(account_key)
+                state, reason = _classify_native_reviewer_candidate(
+                    cand, signals, now_ms=eval_now_ms
+                )
+                rate_limit_keys = {account_key}
+                if account_key == "system":
+                    rate_limit_keys.add(f"{agent}-system-default")
+                if rate_limit_keys & duplicated_rl_ids:
+                    state, reason = BUCKET_STATE_UNKNOWN, "rate_limits_duplicated"
                 raw_pcts = [
                     cand.get("session_used_pct"),
                     cand.get("weekly_used_pct"),
@@ -3411,14 +3499,16 @@ def build_reviewer_family_headroom(
 
 
 def _judge_reviewer_row(
-    row: Any, *, threshold_pct: float, max_reading_age_s: float
+    row: Any, *, required_bucket: str | None, threshold_pct: float, max_reading_age_s: float
 ) -> tuple[str, str | None, float | None]:
     """Verdict ``(state, reason, used_pct)`` the picker gives one headroom row.
 
     A row is ``headroom`` only with a usable ``account_id``, a ``headroom`` state, a reading
     age that is a finite non-negative number no greater than ``max_reading_age_s``, and a
     ``used_pct`` that is a finite number in ``[0, 100]`` below ``threshold_pct``. ``exhausted``
-    needs the same dated reading. Everything else is ``unknown`` with a reason.
+    needs the same dated reading. When the family is metered by one bucket
+    (``required_bucket``), the row must name exactly that bucket. Everything else is
+    ``unknown`` with a reason.
     """
     if not isinstance(row, dict):
         return (BUCKET_STATE_UNKNOWN, "invalid_row", None)
@@ -3429,6 +3519,8 @@ def _judge_reviewer_row(
         or _contains_secret_or_email(account_id)
     ):
         return (BUCKET_STATE_UNKNOWN, "invalid_account_id", None)
+    if required_bucket is not None and row.get("bucket") != required_bucket:
+        return (BUCKET_STATE_UNKNOWN, "bucket_mismatch", None)
     state = _safe_bucket_state(row.get("state"))
     if state == BUCKET_STATE_UNKNOWN:
         return (state, _sanitize_enum_token(row.get("reason")) or "state_unknown", None)
@@ -3459,7 +3551,9 @@ def pick_opposite_family_reviewer(
     Pure selection: nothing is launched, selected or written. The author's own family is never a
     candidate. An account counts only on the terms of ``_judge_reviewer_row``; an unknown state,
     an undated or stale reading and a missing, non-finite or out-of-range percentage are
-    rejected, never treated as room.
+    rejected, never treated as room. A Gemini row must name the ``gemini-weekly`` bucket, so a
+    caller cannot offer another bucket of an Antigravity account as Gemini capacity; the
+    ``bucket`` of a pick is that bucket for Gemini and ``None`` for Claude and OpenAI.
 
     With no eligible account in any other family the decision is ``none_available``, and the
     reason says why: ``no_other_family_under_watermark`` when at least one other-family account
@@ -3492,7 +3586,10 @@ def pick_opposite_family_reviewer(
         family_rows = _as_list(family_headroom.get(family))
         for row in family_rows:
             state, reason, pct = _judge_reviewer_row(
-                row, threshold_pct=threshold_pct, max_reading_age_s=max_reading_age_s
+                row,
+                required_bucket=_REVIEWER_FAMILY_BUCKETS.get(family),
+                threshold_pct=threshold_pct,
+                max_reading_age_s=max_reading_age_s,
             )
             if state == BUCKET_STATE_HEADROOM and pct is not None:
                 active_rank = 0 if row.get("is_active") is True else 1
@@ -3557,7 +3654,6 @@ def pick_opposite_family_reviewer(
             "families": families,
         }
     _, reviewer_family, chosen = best
-    chosen_bucket = chosen.get("bucket")
     chosen_is_active = chosen.get("is_active") is True
     return {
         **base,
@@ -3567,11 +3663,7 @@ def pick_opposite_family_reviewer(
         "agent": _REVIEWER_FAMILY_AGENTS[reviewer_family],
         "required_model_family": reviewer_family,
         "account_id": chosen["account_id"],
-        "bucket": (
-            chosen_bucket
-            if isinstance(chosen_bucket, str) and chosen_bucket in ANTIGRAVITY_WEEKLY_BUCKETS
-            else None
-        ),
+        "bucket": _REVIEWER_FAMILY_BUCKETS.get(reviewer_family),
         "used_pct": chosen["used_pct"],
         "reading_age_s": _opt_float(chosen.get("reading_age_s")),
         "is_active": chosen_is_active,
