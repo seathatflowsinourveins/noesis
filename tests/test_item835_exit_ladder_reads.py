@@ -464,6 +464,14 @@ def test_a_refused_read_of_a_rung_is_a_fault_as_before_and_memorises_nothing(
 
 def _owned(root: Path) -> tuple[FaultInjectingAlpacaSim, execution.Guard]:
     """A PAPER guard of an entry the harness sent in regular hours: filled, its stop leg resting."""
+    _farm, sim, guard = _owned_on_a_farm(root)
+    return sim, guard
+
+
+def _owned_on_a_farm(
+    root: Path,
+) -> tuple[pf.PaperFarmCoordinator, FaultInjectingAlpacaSim, execution.Guard]:
+    """The same, with its farm."""
     farm, sim = _paper_farm(root, "RTH")
     sim.set_price("NVDA", "100.00")
     lane = farm.lanes[_ACCOUNT]
@@ -492,7 +500,7 @@ def _owned(root: Path) -> tuple[FaultInjectingAlpacaSim, execution.Guard]:
     )
     guard.fetch()
     assert guard.parent.status.value == "filled" and guard.child.status.value == "new"
-    return sim, guard
+    return farm, sim, guard
 
 
 def test_an_ended_entry_order_and_stop_are_not_read_again(tmp_path: Path) -> None:
@@ -6953,3 +6961,217 @@ def test_a_run_whose_class_cannot_be_worked_out_leaves_no_run_behind(
     _run(guard)
     assert _client_id_reads(sim, before) == [rung.client_order_id]
     assert guard.protection_fault_code is None
+
+
+# ============================================================================================
+# Part 17: a reverse is queued only where the regime flip's own flatten order was sent
+#
+# The flip of a scan whose rebuild waits is applied to the guards as they stand, and a guard
+# whose stop has already filled can be among them: nothing has closed its lifecycle yet. Main
+# rebuilt first, dropped that guard and recorded its cooldown, and the flip never reached it.
+# The close step now queues the regime flip's reverse only for a guard whose ladder sent an
+# exit order; the cooldown is recorded for every close, as before.
+# ============================================================================================
+
+
+def _flip_to(guards: dict[str, execution.Guard], regime: int) -> None:
+    """Apply the regime flip policy of one scan generation, as the scan's tick does."""
+    execution.apply_regime_flip_policy(
+        guards,
+        market_regime=regime,
+        rows={},
+        session="RTH",
+        generation_utc=datetime.now(UTC),
+        already_applied=set(),
+    )
+
+
+def _close_step(
+    farm: pf.PaperFarmCoordinator,
+    guards: dict[str, execution.Guard],
+    pending: dict[str, execution.PendingReverseCandidate],
+    cooldowns: dict[str, execution.RapidReentryCooldown],
+) -> tuple[dict[str, execution.Guard], dict[str, list[str]]]:
+    """The rebuild's restore and its close step, from a position list read now."""
+    positions = {
+        acct: {str(pos.symbol): pos for pos in lane.trading_client.get_all_positions()}
+        for acct, lane in farm.lanes.items()
+    }
+    prev = dict(guards)
+    active = execution.restore_guards(farm, positions, existing_guards=guards)
+    closed = execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards=prev,
+        active_guards=active,
+        positions=positions,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        session="RTH",
+        now_utc=datetime.now(UTC),
+    )
+    return active, closed
+
+
+@pytest.mark.parametrize(
+    "order", ["the flip, then the rebuild", "the rebuild, then the flip"], ids=["deferred", "main"]
+)
+def test_a_stop_out_the_flip_reaches_before_the_rebuild_queues_no_reverse(
+    tmp_path: Path, order: str
+) -> None:
+    """A long position is stopped out; a scan with the regime at -1 follows.
+
+    In main's order the rebuild comes first: the guard is dropped, its cooldown recorded, and
+    the flip finds no guard. With the scan's rebuild waiting the flip comes first and marks
+    the guard of the position that is already gone: it is asked to flatten, its ladder finds
+    the stop leg filled and sends nothing, and the rebuild then drops it. The outcome is the
+    same in both orders: the cooldown is recorded and no reverse entry is queued, because no
+    exit order of the flip's flatten was ever sent.
+    """
+    farm, sim, guard = _owned_on_a_farm(tmp_path)
+    guards = {"NVDA": guard}
+    farm.symbol_lock.try_claim("NVDA", _ACCOUNT)
+    sim.fill(guard.child.id)  # the stop leg fills at the broker
+    assert tiers._position_qty(sim, "NVDA") == 0 and guard.lifecycle_closed is False
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+    if order == "the flip, then the rebuild":
+        _flip_to(guards, -1)
+        assert guard.reverse_flatten is True and guard.regime_flip_flatten is True
+        before = len(sim.call_log)
+        tiers._tick(guard, "100.00", "RTH")
+        assert not [call for call in sim.call_log[before:] if call.kind != "read"]
+    else:
+        guard.fetch()  # the guard's own status read shows its stop leg filled
+    assert guard.last_exit_submit_mono == 0.0
+    active, closed = _close_step(farm, guards, pending, cooldowns)
+    if order == "the rebuild, then the flip":
+        _flip_to(active, -1)
+    assert active == {} and closed["closed_symbols"] == ["NVDA"]
+    assert cooldowns["NVDA"].closed_side == "LONG" and closed["recorded_cooldowns"] == ["NVDA"]
+    assert closed["enqueued_reverses"] == [] and pending == {}
+    not_queued = guard.lane.counters.get("reverse_not_queued_no_flatten_order_total", 0)
+    assert not_queued == int(order == "the flip, then the rebuild")
+
+
+def test_a_close_the_flips_own_flatten_caused_queues_its_reverse_and_a_stop_out_after_it_none(
+    tmp_path: Path,
+) -> None:
+    """The flip's flatten order is sent and fills: its reverse is queued. Then the repeat.
+
+    A long position is asked to flatten by the flip; its ladder cancels the stop leg and
+    sends the exit order, which fills. The close step records the cooldown and queues the
+    reverse (a short). Inside that cooldown the reverse does not go out. The repeat the
+    trading lead names: a short position on the same symbol, the reverse of a moment ago, is
+    stopped out, and the regime flips back while its guard still stands. No second reverse is
+    queued for it, and its cooldown is recorded.
+    """
+    farm, sim, guard = _owned_on_a_farm(tmp_path)
+    guards = {"NVDA": guard}
+    farm.symbol_lock.try_claim("NVDA", _ACCOUNT)
+    _flip_to(guards, -1)
+    assert guard.regime_flip_flatten is True
+    tiers._tick(guard, "100.00", "RTH")  # cancels the stop leg
+    tiers._tick(guard, "100.00", "RTH")  # sends the exit order
+    (rung,) = _exit_orders(sim)
+    assert guard.last_exit_submit_mono > 0.0
+    sim.fill(rung.id)
+    tiers._tick(guard, "100.00", "RTH")  # reads the exit order as filled
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+    active, closed = _close_step(farm, guards, pending, cooldowns)
+    assert active == {} and closed["enqueued_reverses"] == ["NVDA"]
+    assert pending["NVDA"].reverse_side == "SHORT" and cooldowns["NVDA"].closed_side == "LONG"
+    assert guard.lane.counters.get("reverse_not_queued_no_flatten_order_total", 0) == 0
+    # Inside the cooldown a print for the symbol sends no reverse entry.
+    submits = len(sim.calls("submit_order"))
+    now = datetime.now(UTC)
+    admitted = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=rev._FakeDataClient({"NVDA": (99.98, 100.02)}),
+        trade=SimpleNamespace(symbol="NVDA", price=100.00, timestamp=now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert admitted[0] is False and len(sim.calls("submit_order")) == submits
+
+    # The repeat: the short that reverse opened has been stopped out (its entry and its stop
+    # leg read as filled, the account flat), and the regime flips back to +1 before any
+    # rebuild has dropped its guard. The guard is built as the reverse tests build one.
+    pending.clear()
+    short = rev._make_closed_or_open_guard(
+        farm,
+        symbol="NVDA",
+        side="SHORT",
+        entry_px="100.00",
+        stop_px="101.50",
+        reverse_flatten=False,
+    )
+    short_guards = {"NVDA": short}
+    farm.symbol_lock.try_claim("NVDA", _ACCOUNT)
+    assert tiers._position_qty(sim, "NVDA") == 0 and short.last_exit_submit_mono == 0.0
+    _flip_to(short_guards, 1)
+    assert short.reverse_flatten is True and short.regime_flip_flatten is True
+    active, closed = _close_step(farm, short_guards, pending, cooldowns)
+    assert active == {} and closed["closed_symbols"] == ["NVDA"]
+    assert closed["enqueued_reverses"] == [] and pending == {}
+    assert cooldowns["NVDA"].closed_side == "SHORT"
+    assert short.lane.counters["reverse_not_queued_no_flatten_order_total"] == 1
+
+
+def test_a_journalled_reverse_is_queued_after_a_restart_between_the_close_and_the_close_step(
+    tmp_path: Path,
+) -> None:
+    """A close that a reverse caused still queues its reverse across a restart.
+
+    The reverse armed by the climax reconcile writes its intent to the lifecycle's row when it
+    is armed, before the exit order can reach the broker. The rebuild's restore records the
+    close on that row; the process stops before the close step has run. The process that
+    starts next has no guard and no queue in memory, and restores the reverse from the row.
+    (The regime flip's own reverse is in no journal, as on main; the rule above does not
+    touch this one: its flatten is not the regime flip's.)
+    """
+    now = datetime.now(UTC)
+    farm, _brokers = rev._make_farm(tmp_path)
+    guard = rev._make_closed_or_open_guard(farm, now_utc=now)
+    guard.reconcile_reverse_decision = {"flatten_first": True}
+    assert guard.regime_flip_flatten is False and guard.last_exit_submit_mono == 0.0
+    with pf.open_bounded_duckdb(guard.lane.duckdb_path) as db:
+        execution._ensure_entry_decisions_table(db)
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side) VALUES (?, ?, ?)",
+            [guard.client_id, "NVDA", "LONG"],
+        )
+    # Armed: one durable write of the guard's state and of the reverse it stages.
+    staged: dict[str, execution.PendingReverseCandidate] = {}
+    execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"NVDA": guard},
+        active_guards={},
+        positions=dict.fromkeys(farm.lanes, {}),
+        pending_reverses=staged,
+        reentry_cooldowns={},
+        session="RTH",
+        now_utc=now,
+    )
+    intent = staged["NVDA"]
+    assert intent.journal_account == guard.lane.account
+    with pf.open_bounded_duckdb(guard.lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET reverse_queue_state=NULL WHERE client_order_id=?",
+            [guard.client_id],
+        )
+    guard.save(reverse_intent=intent)
+    # The restore records the close; the close step never runs in this process.
+    execution._close_flat_entry_decision(
+        guard.lane, sym="NVDA", cid=guard.client_id, prev_map={"NVDA": guard}
+    )
+    # The next process: nothing in memory.
+    restored: dict[str, execution.PendingReverseCandidate] = {}
+    execution._restore_reverse_queue(farm, restored, now_utc=now + timedelta(seconds=5))
+    assert restored["NVDA"].source_client_id == guard.client_id
+    assert restored["NVDA"].reverse_side == intent.reverse_side == "SHORT"

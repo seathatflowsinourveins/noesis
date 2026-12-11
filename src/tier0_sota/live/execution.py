@@ -16428,6 +16428,26 @@ def reconcile_closed_guards_for_reverse_and_reentry(
 
         if not (prev_guard.reverse_flatten or prev_guard.reverse_candidate is not None):
             continue
+        if prev_guard.regime_flip_flatten and prev_guard.last_exit_submit_mono <= 0.0:
+            # Item 835: the regime flip asked this guard to flatten, and no exit order of its
+            # ladder was ever sent: the position closed by something else. That is a guard
+            # whose stop had filled before the flip reached it, which the flip of a scan
+            # whose rebuild waits can do (it is applied to the guards as they stand). Main
+            # rebuilt first and dropped such a guard before the flip. No reverse is queued
+            # for it; the cooldown above is recorded as for any close. (Only the regime
+            # flip's own flatten is held to this: a reverse armed by the climax reconcile is
+            # journalled when it is armed and is queued as before.)
+            counters = prev_guard.lane.counters
+            counters["reverse_not_queued_no_flatten_order_total"] = (
+                counters.get("reverse_not_queued_no_flatten_order_total", 0) + 1
+            )
+            LOG.warning(
+                "reverse_not_queued on %s %s: the regime flip asked for a flatten and no exit "
+                "order was sent before the position closed; no reverse entry is queued",
+                prev_guard.lane.account,
+                sym,
+            )
+            continue
         prev_guard.lane.assert_integrity()
         is_live_lane = prev_guard.lane.environment == "LIVE"
         has_owner_lineage = (
