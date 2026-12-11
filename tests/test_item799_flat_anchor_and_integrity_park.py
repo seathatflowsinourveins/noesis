@@ -1203,6 +1203,140 @@ def test_past_the_grace_window_the_exit_is_recorded_with_a_null_arrival_and_noth
     assert set(_tca(db)) == set(rows)
 
 
+_QUOTE_DEPENDENT_COLUMNS = frozenset(
+    {
+        "arrival_price",
+        "delay_bps",
+        "execution_bps",
+        "implementation_shortfall_bps",
+        "total_net_cost_bps",
+        "total_is_usd",
+        "causal_quote_status",
+    }
+)
+_WHOLE_TABLE_SQL = {
+    "paper_tca_fills": "SELECT * FROM paper_tca_fills ORDER BY execution_id",
+    "paper_entry_decisions": "SELECT * FROM paper_entry_decisions ORDER BY client_order_id",
+}
+
+
+def _whole_table(db: Path, table: str) -> list[dict[str, Any]]:
+    """Every column of every row, so a difference in a column no test names still shows."""
+    con = duckdb.connect(str(db), read_only=True)
+    try:
+        cursor = con.execute(_WHOLE_TABLE_SQL[table])
+        columns = [str(desc[0]) for desc in cursor.description]
+        return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
+    finally:
+        con.close()
+
+
+def test_a_past_grace_record_differs_from_a_quoted_one_only_in_what_the_quote_gives(
+    tmp_path: Path,
+) -> None:
+    """The same exit recorded with its quote and without it: identity and money are the same."""
+    ledgers: dict[str, Path] = {}
+    for name, quotes in (("quoted", _Quotes()), ("unquoted", _Quotes(empty=True))):
+        root = tmp_path / name
+        root.mkdir()
+        lane, _broker = _birk_lane(root)
+        assert runner.reconcile_fills(lane, quotes, now_utc=BIRK_REF_TS + _m(36)) == 3
+        assert lane.counters.get("reconcile_faults", 0) == 0
+        ledgers[name] = lane.duckdb_path
+    quoted = {
+        row["execution_id"]: row for row in _whole_table(ledgers["quoted"], "paper_tca_fills")
+    }
+    unquoted = {
+        row["execution_id"]: row for row in _whole_table(ledgers["unquoted"], "paper_tca_fills")
+    }
+    assert set(quoted) == set(unquoted) == {"ex-birk-in", "ex-birk-out", "ex-later"}
+    for execution_id, with_quote in quoted.items():
+        without_quote = unquoted[execution_id]
+        differing = {col for col, value in with_quote.items() if without_quote[col] != value}
+        # Only the exit differs, and only in the columns an arrival quote produces: account,
+        # order, symbol, side, shares, prices, session, route, fees and timestamps are equal.
+        expected = _QUOTE_DEPENDENT_COLUMNS if execution_id == "ex-birk-out" else frozenset()
+        assert differing == expected, execution_id
+    assert quoted["ex-birk-out"]["arrival_price"] is not None
+    assert quoted["ex-birk-out"]["causal_quote_status"] is None
+    assert all(
+        unquoted["ex-birk-out"][col] is None
+        for col in _QUOTE_DEPENDENT_COLUMNS - {"causal_quote_status"}
+    )
+    # The entry decisions the fills belong to end in the same state either way, and so does
+    # the cursor and the (empty) parked table.
+    assert _whole_table(ledgers["quoted"], "paper_entry_decisions") == _whole_table(
+        ledgers["unquoted"], "paper_entry_decisions"
+    )
+    for db in ledgers.values():
+        cursor = _cursor(db)
+        assert cursor is not None and cursor[0] == "ex-later"
+        assert _parked(db) == {}
+
+
+def test_adjudicator_waits_inside_the_grace_window_and_records_a_null_arrival_past_it(
+    tmp_path: Path,
+) -> None:
+    """A parked owned exit the broker never quoted: the adjudicator applies the same window."""
+    lane, broker = _birk_lane(tmp_path)
+    db = lane.duckdb_path
+    quotes = _Quotes(empty=True)
+    # The main loop records the entry and waits on the exit (inside the window).
+    with pytest.raises(ValueError, match="Owned exit awaits a causal quote"):
+        runner.reconcile_fills(lane, quotes, now_utc=BIRK_REF_TS + timedelta(seconds=2))
+    # The exit is an open parked fault, as an earlier pass could have left it.
+    exit_fill = next(fill for fill in broker.fills if fill["id"] == "ex-birk-out")
+    con = duckdb.connect(str(db))
+    try:
+        assert runner._park_reconcile_fill(
+            con,
+            lane_account=PA1,
+            fill=exit_fill,
+            order=broker.orders["ord-birk-exit"],
+            reason=paper_farm.INTEGRITY_ERROR_PARK_REASON,
+        )
+    finally:
+        con.close()
+
+    def _adjudicate(now: datetime) -> dict[str, Any]:
+        return runner.adjudicate_parked_fills(
+            lane,
+            quotes,
+            manifest_dir=tmp_path,
+            audit_ref="AUDIT-799",
+            lock_attempts=1,
+            now_utc=now,
+        )
+
+    # Inside the window it keeps waiting, exactly as before: the row stays an open fault.
+    for waited in (150.0, 300.0):
+        out = _adjudicate(BIRK_REF_TS + timedelta(seconds=waited))
+        assert out["left_parked_value_error"] == 1 and out["owned_recorded"] == 0, waited
+        assert "Owned exit awaits a causal quote" in out["outcomes"][0]["detail"]
+        assert "ex-birk-out" not in _tca(db)
+        assert _parked(db)["ex-birk-out"]["resolved_at_utc"] is None
+
+    # Past it the fill is recorded with a NULL arrival and the row is resolved as owned.
+    out = _adjudicate(BIRK_REF_TS + _m(36))
+    assert out["owned_recorded"] == 1 and out["left_parked_value_error"] == 0
+    # An exit names its owner through its own order: no separate owner detail, as when quoted.
+    assert out["outcomes"][0]["detail"] is None
+    exit_row = _tca(db)["ex-birk-out"]
+    assert exit_row["arrival_price"] is None
+    assert exit_row["implementation_shortfall_bps"] is None
+    assert exit_row["causal_quote_status"] == paper_farm.MISSING_CAUSAL_QUOTE_AFTER_GRACE
+    assert (exit_row["symbol"], exit_row["side"]) == ("BIRK", "SELL")
+    assert (exit_row["filled_qty"], exit_row["fill_price"]) == (Decimal("1"), Decimal("49.2"))
+    assert exit_row["decision_price"] == Decimal("49.25")
+    parked = _parked(db)["ex-birk-out"]
+    assert parked["resolved_at_utc"] is not None
+    assert parked["resolution_reason"] == "owned_recorded"
+    # Recorded once: a second run has nothing left to adjudicate.
+    out = _adjudicate(BIRK_REF_TS + _m(37))
+    assert out["owned_recorded"] == 0
+    assert list(_tca(db)).count("ex-birk-out") == 1
+
+
 def test_a_fill_without_an_arrival_quote_needs_explicit_provenance() -> None:
     kwargs: dict[str, Any] = dict(
         account=PA1,
