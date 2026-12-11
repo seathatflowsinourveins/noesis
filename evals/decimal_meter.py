@@ -7,11 +7,16 @@ delegation to `src/tier0_sota/live/genai_model_labels.py` without importing `tie
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
+import os
+import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import Decimal
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType, ModuleType
 from typing import Any, Literal
@@ -145,12 +150,17 @@ class ModelPricing:
 
 
 def _anth_pricing(
-    in_1m: str, out_1m: str, *, max_input_tokens: int, batch_cache_read_1m: str
+    in_1m: str,
+    out_1m: str,
+    *,
+    max_input_tokens: int,
+    batch_cache_read_1m: str,
+    cache_read_multiplier: str = "0.10",
 ) -> ModelPricing:
     return ModelPricing(
         input_usd_per_1m=Decimal(in_1m),
         output_usd_per_1m=Decimal(out_1m),
-        cache_read_multiplier=Decimal("0.10"),
+        cache_read_multiplier=Decimal(cache_read_multiplier),
         cache_write_5m_multiplier=Decimal("1.25"),
         cache_write_1h_multiplier=Decimal("2.00"),
         batch_discount_multiplier=Decimal("0.50"),
@@ -197,6 +207,27 @@ _ANTH_OPUS_45 = _anth_pricing("5.00", "25.00", max_input_tokens=200_000, batch_c
 _ANTH_OPUS_1M = _anth_pricing(
     "5.00", "25.00", max_input_tokens=1_000_000, batch_cache_read_1m="0.25"
 )
+# Audited list price of Claude Opus 5.5, kept beside the pinned row rather than replacing it.
+# List: USD 4.00 input / USD 20.00 output per 1M tokens, cache read 0.05x of input (USD 0.20
+# per 1M), cache write 1.25x (5m) and 2.00x (1h), batch 0.50x. Sources checked 2026-12-10:
+# Anthropic's model table and Promptfoo 0.127.0's bundled `claude-opus-5-5` cost row
+# (`cacheReadMultiplier: 0.05`). The batch cache-read rate is derived, not quoted: the batch
+# 0.50x discount applied to the USD 0.20 cache-read rate, the same stacking the pinned rows use
+# (USD 5.00 x 0.10 x 0.50 = 0.25).
+#
+# The pinned table below still prices `claude-opus-5-5` with the Opus 4.6-4.8 row (USD 5.00 /
+# 25.00, cache read 0.10x). That overstates its cost by 25% and its cache reads by 2x, which is
+# the fail-closed direction for the budget gates, and existing budget-bound tests are calibrated
+# to it. Select the audited row with `pricing_profile="anthropic_list_2026_12"` or
+# `TIER0_GENAI_PRICING_PROFILE=anthropic_list_2026_12`; budget gates and cost telemetry then
+# move together.
+_ANTH_OPUS_55_LIST = _anth_pricing(
+    "4.00",
+    "20.00",
+    max_input_tokens=1_000_000,
+    batch_cache_read_1m="0.10",
+    cache_read_multiplier="0.05",
+)
 _ANTH_SONNET_45 = _anth_pricing(
     "3.00", "15.00", max_input_tokens=200_000, batch_cache_read_1m="0.15"
 )
@@ -224,6 +255,32 @@ DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyTyp
         "claude-haiku-5-5": _ANTH_HAIKU_45,
     }
 )
+
+PRICING_PROFILE_ENV: str = "TIER0_GENAI_PRICING_PROFILE"
+PRICING_PROFILE_PINNED: str = "pinned"
+PRICING_PROFILE_ANTHROPIC_LIST: str = "anthropic_list_2026_12"
+ALLOWED_PRICING_PROFILES: frozenset[str] = frozenset(
+    {PRICING_PROFILE_PINNED, PRICING_PROFILE_ANTHROPIC_LIST}
+)
+# Rows the audited profile replaces. Every other model keeps its pinned row under both profiles.
+ANTHROPIC_AUDITED_LIST_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
+    {"claude-opus-5-5": _ANTH_OPUS_55_LIST}
+)
+
+
+def resolve_pricing_profile(
+    explicit: str | None = None, *, env: Mapping[str, str] | None = None
+) -> str:
+    """Return the active pricing profile (`pinned` by default); fail closed on an unknown one."""
+    source = os.environ if env is None else env
+    raw = explicit if explicit is not None else source.get(PRICING_PROFILE_ENV, "")
+    profile = raw.strip().lower() or PRICING_PROFILE_PINNED
+    if profile not in ALLOWED_PRICING_PROFILES:
+        raise ValueError(
+            f"Unknown pricing profile {raw!r}; expected one of {sorted(ALLOWED_PRICING_PROFILES)}"
+        )
+    return profile
+
 
 _OAI_GPT5 = _oai_pricing(
     "1.25", "10.00", "0.10", max_input_tokens=272_000, batch_cache_read_1m="0.0625"
@@ -285,8 +342,13 @@ def resolve_model_pricing(
     *,
     pricing_override: ModelPricing | None = None,
     total_input_tokens: int | None = None,
+    pricing_profile: str | None = None,
 ) -> ModelPricing:
-    """Resolve exact pinned Decimal pricing profile; fail closed on unknown models."""
+    """Resolve exact pinned Decimal pricing profile; fail closed on unknown models.
+
+    `pricing_profile` (or `TIER0_GENAI_PRICING_PROFILE`) selects the audited list-price rows
+    in `ANTHROPIC_AUDITED_LIST_PRICING_BY_MODEL`; the default is the pinned table.
+    """
     if pricing_override is not None:
         if not isinstance(pricing_override, ModelPricing):
             raise ValueError(
@@ -309,6 +371,11 @@ def resolve_model_pricing(
     if table is None:
         raise ValueError(f"Unsupported provider for pricing: {provider!r}")
     prof = table.get(_normalize_model_id(model))
+    if (
+        provider == "anthropic"
+        and resolve_pricing_profile(pricing_profile) == PRICING_PROFILE_ANTHROPIC_LIST
+    ):
+        prof = ANTHROPIC_AUDITED_LIST_PRICING_BY_MODEL.get(_normalize_model_id(model), prof)
     if prof is None:
         raise ValueError(
             f"Unknown model pricing for {provider}/{model!r}; "
@@ -382,6 +449,144 @@ def _assert_projected_spend_within_budget(
             f"daily_budget_usd={resolved_budget}"
         )
     return projected_total
+
+
+BANKED_API_POOL_FLOOR_USD: Decimal = Decimal("25.00")
+POOL_METERED_BALANCE_ENV: str = "TIER0_BANKED_API_POOL_METERED_BALANCE_USD"
+POOL_METERED_BALANCE_AS_OF_ENV: str = "TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC"
+POOL_STATIC_HEADROOM_ENV: str = "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD"
+POOL_LABEL_ENV: str = "TIER0_BANKED_API_POOL_LABEL"
+DEFAULT_POOL_LABEL: str = "unlabeled"
+PoolBalanceSource = Literal["env_metered_balance", "static_fallback", "unconfigured"]
+_POOL_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
+_SECRET_LIKE_PREFIXES: tuple[str, ...] = ("sk-", "sk_", "pk-", "rk-", "ghp_", "xox", "akia", "eyj")
+
+
+@dataclass(frozen=True, slots=True)
+class BankedPoolBalance:
+    """Headroom above the USD 25.00 pool floor and where that number came from.
+
+    `env_metered_balance` is a balance reading the operator or a metering job supplied through
+    the environment. `static_fallback` is a fixed configured allowance. Neither is read from
+    the provider by this process, and no field here claims a provider balance readback.
+    """
+
+    balance_source: PoolBalanceSource
+    remaining_above_floor_usd: Decimal | None
+    metered_balance_usd: Decimal | None
+    balance_as_of_utc: str | None
+    pool_label: str
+    pool_floor_usd: Decimal = BANKED_API_POOL_FLOOR_USD
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "balance_source": self.balance_source,
+            "remaining_above_floor_usd": str(self.remaining_above_floor_usd)
+            if self.remaining_above_floor_usd is not None
+            else None,
+            "metered_balance_usd": str(self.metered_balance_usd)
+            if self.metered_balance_usd is not None
+            else None,
+            "balance_as_of_utc": self.balance_as_of_utc,
+            "pool_label": self.pool_label,
+            "pool_floor_usd": str(self.pool_floor_usd),
+            "provider_balance_readback": False,
+        }
+
+
+def resolve_pool_label(raw: str | None = None, *, env: Mapping[str, str] | None = None) -> str:
+    """Return a short, non-secret label for the banked-API pool (default `unlabeled`)."""
+    source = os.environ if env is None else env
+    candidate = (raw if raw is not None else source.get(POOL_LABEL_ENV, "")).strip()
+    if not candidate:
+        return DEFAULT_POOL_LABEL
+    if not _POOL_LABEL_RE.fullmatch(candidate) or candidate.lower().startswith(
+        _SECRET_LIKE_PREFIXES
+    ):
+        raise ValueError(
+            f"{POOL_LABEL_ENV} must be 1-48 characters of [A-Za-z0-9_.-] starting with a letter "
+            "or digit, and must not look like a credential"
+        )
+    return candidate
+
+
+def _parse_pool_usd(raw: str, *, name: str) -> Decimal:
+    try:
+        value = Decimal(raw)
+    except InvalidOperation as exc:
+        raise DailyBudgetExceededError(f"Invalid {name}={raw!r}") from exc
+    if not value.is_finite():
+        raise DailyBudgetExceededError(f"Invalid {name}={raw!r}")
+    return value
+
+
+def resolve_banked_api_pool_balance(
+    *,
+    static_headroom_raw: str = "",
+    env: Mapping[str, str] | None = None,
+) -> BankedPoolBalance:
+    """Resolve pool headroom above the USD 25.00 floor, recording its true source.
+
+    Order: a metered balance from `TIER0_BANKED_API_POOL_METERED_BALANCE_USD` (headroom is the
+    balance minus the floor), then the static allowance from `static_headroom_raw` or
+    `TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD`, then `unconfigured`. A configured
+    headroom that is not above zero fails closed.
+    """
+    source = os.environ if env is None else env
+    label = resolve_pool_label(env=source)
+    raw_metered = source.get(POOL_METERED_BALANCE_ENV, "").strip()
+    if raw_metered:
+        balance = _parse_pool_usd(raw_metered, name=POOL_METERED_BALANCE_ENV)
+        headroom = balance - BANKED_API_POOL_FLOOR_USD
+        if headroom <= Decimal("0"):
+            raise DailyBudgetExceededError(
+                "Banked-API pool headroom above USD 25.00 floor must be > 0 "
+                f"(metered balance {raw_metered!r}; USD 0.00 card liability policy)"
+            )
+        raw_as_of = source.get(POOL_METERED_BALANCE_AS_OF_ENV, "").strip()
+        as_of: str | None = None
+        if raw_as_of:
+            iso = f"{raw_as_of[:-1]}+00:00" if raw_as_of.endswith(("Z", "z")) else raw_as_of
+            try:
+                parsed = datetime.fromisoformat(iso)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{POOL_METERED_BALANCE_AS_OF_ENV} must be an ISO-8601 timestamp"
+                ) from exc
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                raise ValueError(f"{POOL_METERED_BALANCE_AS_OF_ENV} must include a timezone")
+            as_of = raw_as_of
+        return BankedPoolBalance(
+            balance_source="env_metered_balance",
+            remaining_above_floor_usd=headroom,
+            metered_balance_usd=balance,
+            balance_as_of_utc=as_of,
+            pool_label=label,
+        )
+
+    raw_static = static_headroom_raw.strip() or source.get(POOL_STATIC_HEADROOM_ENV, "").strip()
+    if raw_static:
+        headroom = _parse_pool_usd(raw_static, name=POOL_STATIC_HEADROOM_ENV)
+        if headroom <= Decimal("0"):
+            raise DailyBudgetExceededError(
+                "Banked-API pool headroom above USD 25.00 floor must be > 0 "
+                f"(got {raw_static!r}; USD 0.00 card liability policy)"
+            )
+        return BankedPoolBalance(
+            balance_source="static_fallback",
+            remaining_above_floor_usd=headroom,
+            metered_balance_usd=None,
+            balance_as_of_utc=None,
+            pool_label=label,
+        )
+
+    return BankedPoolBalance(
+        balance_source="unconfigured",
+        remaining_above_floor_usd=None,
+        metered_balance_usd=None,
+        balance_as_of_utc=None,
+        pool_label=label,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -780,6 +985,61 @@ def validate_genai_low_cardinality_model(
     return str(mod.validate_genai_low_cardinality_model(model, provider=provider))
 
 
+PREFIX_DIGEST_SCHEMA: str = "tier0.genai-prefix-digest.v1"
+
+
+def compute_prefix_digest_sha256(
+    *,
+    provider: Literal["anthropic", "openai"],
+    model: str,
+    prefix_parts: Any,
+) -> str:
+    """SHA-256 of the stable request prefix an emitter controls (provider, model, prompt text).
+
+    Two runs with the same digest sent the same cacheable prefix, so a drop in cache reads
+    between them is not explained by a prompt edit. `prefix_parts` is any JSON value: the system
+    prompt string, or the unrendered prompt templates of a suite.
+    """
+    canonical = json.dumps(
+        {
+            "schema": PREFIX_DIGEST_SCHEMA,
+            "provider": provider,
+            "model": _normalize_model_id(model),
+            "prefix_parts": prefix_parts,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def is_single_shot_cache_exempt(request_count: int | None) -> bool:
+    """True when a run made exactly one request, which cannot read a cache it just wrote.
+
+    Such a run is exempt from cache-read-ratio expectations; a run of several requests is not.
+    """
+    if isinstance(request_count, bool) or not isinstance(request_count, int):
+        return False
+    return request_count == 1
+
+
+def flush_mlflow_trace_logging(mlflow_module: Any) -> str:
+    """Call `mlflow.flush_trace_async_logging()` when the installed MLflow exposes it.
+
+    Returns `flushed`, `unavailable` or `error:<type>`. This drains MLflow's own trace queue; a
+    span sent through a separate OTLP exporter is flushed by that exporter, not by this call.
+    """
+    flush = getattr(mlflow_module, "flush_trace_async_logging", None)
+    if not callable(flush):
+        return "unavailable"
+    try:
+        flush()
+    except Exception as exc:  # the run is already recorded; report, never mask
+        return f"error:{type(exc).__name__}"
+    return "flushed"
+
+
 def count_tokens_o200k(text: str) -> int:
     """Measure exact token count with pinned tiktoken o200k_base encoding."""
     if not isinstance(text, str):
@@ -790,17 +1050,30 @@ def count_tokens_o200k(text: str) -> int:
 __all__ = [
     "ALLOWED_ANTHROPIC_TTLS",
     "ALLOWED_OPENAI_RETENTIONS",
+    "ALLOWED_PRICING_PROFILES",
+    "ANTHROPIC_AUDITED_LIST_PRICING_BY_MODEL",
+    "BANKED_API_POOL_FLOOR_USD",
+    "BankedPoolBalance",
     "DEFAULT_ANTHROPIC_PRICING_BY_MODEL",
     "DEFAULT_CACHE_READ_RATIO_ALERT_THRESHOLD",
     "DEFAULT_OPENAI_PRICING_BY_MODEL",
     "DailyBudgetExceededError",
     "ModelPricing",
+    "PRICING_PROFILE_ANTHROPIC_LIST",
+    "PRICING_PROFILE_ENV",
+    "PRICING_PROFILE_PINNED",
     "PromptCacheTelemetry",
     "_assert_projected_spend_within_budget",
     "_validate_required_daily_budget_usd",
     "canonicalize_genai_model_label",
+    "compute_prefix_digest_sha256",
     "compute_prompt_cache_telemetry",
     "count_tokens_o200k",
+    "flush_mlflow_trace_logging",
+    "is_single_shot_cache_exempt",
+    "resolve_banked_api_pool_balance",
     "resolve_model_pricing",
+    "resolve_pool_label",
+    "resolve_pricing_profile",
     "validate_genai_low_cardinality_model",
 ]

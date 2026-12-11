@@ -10,6 +10,9 @@ Strictly off the synchronous NautilusTrader v2 / Decimal risk execution hot path
 - Emits real OpenTelemetry `gen_ai.*` spans to `http://127.0.0.1:4318/v1/traces` with
   `x-mlflow-experiment-id` / `x-mlflow-run-id` headers, metrics to `:4318/v1/metrics`,
   and live MLflow `:15000` run records (fail-closed on `sqlite:`/`file:` URIs).
+- Records the prefix digest, cache-token counts, single-shot cache exemption, pool label and
+  the true source of the pool headroom in MLflow and the native receipt, and publishes the
+  versioned GenAI meter receipt the paper-farm performance tick reads.
 - All outputs are frozen Pydantic v2 `CatalystTriageBrief` (`advisory_only=True`,
   `order_eligible=False`, `broker_eligible=False`, `live_risk_mutation_allowed=False`).
 """
@@ -52,8 +55,17 @@ from evals.decimal_meter import (
     _assert_projected_spend_within_budget,
     _validate_required_daily_budget_usd,
     canonicalize_genai_model_label,
+    compute_prefix_digest_sha256,
     compute_prompt_cache_telemetry,
     count_tokens_o200k,
+    flush_mlflow_trace_logging,
+    is_single_shot_cache_exempt,
+    resolve_banked_api_pool_balance,
+    resolve_pricing_profile,
+)
+from evals.genai_meter_receipt import (
+    publish_genai_meter_observation,
+    resolve_genai_meter_receipt_dir,
 )
 from evals.pit_seal import (
     FIT_END_DATE,
@@ -199,6 +211,26 @@ class WorkflowRunConfig:
     out_receipt_path: Path | None = None
     cache_instructions_ttl: Literal["none", "5m", "1h"] = "none"
     is_single_shot_cold_cache: bool = True
+    genai_meter_receipt_dir: Path | None = None
+
+
+def build_catalyst_system_prompt() -> str:
+    """Return the frozen system prompt; its digest is recorded as `prefix_digest_sha256`."""
+    return (
+        "You are an off-hot-path SEC catalyst & dilution triage verifier. "
+        f"FIT wall <= {FIT_END_DATE.isoformat()}. "
+        "Always emit advisory_only=true, order_eligible=false, "
+        "broker_eligible=false, live_risk_mutation_allowed=false."
+    )
+
+
+def compute_workflow_prefix_digest(config: WorkflowRunConfig) -> str:
+    """Digest of the cacheable request prefix this workflow controls."""
+    return compute_prefix_digest_sha256(
+        provider=config.provider,
+        model=config.model,
+        prefix_parts=build_catalyst_system_prompt(),
+    )
 
 
 def _preflight_validate(
@@ -243,10 +275,17 @@ def _preflight_validate(
         daily_budget_usd=resolved_budget,
         prior_daily_spend_usd=config.prior_daily_spend_usd,
     )
-    if (
-        config.pool_remaining_above_floor_usd is not None
-        and projected_total - config.prior_daily_spend_usd > config.pool_remaining_above_floor_usd
-    ):
+    # A metered balance from the environment wins; otherwise the configured number is a
+    # static allowance and is labelled as one. Resolved before any spend.
+    pool_balance = resolve_banked_api_pool_balance(
+        static_headroom_raw=(
+            str(config.pool_remaining_above_floor_usd)
+            if config.pool_remaining_above_floor_usd is not None
+            else ""
+        )
+    )
+    pool_headroom = pool_balance.remaining_above_floor_usd
+    if pool_headroom is not None and projected_total - config.prior_daily_spend_usd > pool_headroom:
         raise DailyBudgetExceededError(
             "Projected call spend breaches remaining headroom above USD 25.00 pool floor"
         )
@@ -264,6 +303,8 @@ def _preflight_validate(
         "projected_daily_spend_usd": str(projected_total),
         "daily_budget_usd": str(resolved_budget),
         "idempotency_digest_sha256": idem_digest,
+        "pool_balance": pool_balance.to_dict(),
+        "prefix_digest_sha256": compute_workflow_prefix_digest(config),
     }
 
 
@@ -380,6 +421,36 @@ def extract_usage_for_decimal_meter(
     }
 
 
+def extract_provider_run_facts(result: Any) -> dict[str, Any]:
+    """Read the request count and provider ids a Pydantic AI run result exposes.
+
+    Pydantic AI 2.79 returns the provider message id as `provider_response_id` and does not
+    expose the HTTP request id, so `provider_request_id` is filled only when the response's
+    `provider_details` carries one. Nothing here is a credential.
+    """
+    raw_requests = getattr(getattr(result, "usage", None), "requests", None)
+    request_count = (
+        int(raw_requests)
+        if isinstance(raw_requests, int) and not isinstance(raw_requests, bool)
+        else None
+    )
+    response = getattr(result, "response", None)
+    raw_response_id = getattr(response, "provider_response_id", None)
+    details = getattr(response, "provider_details", None)
+    raw_request_id = details.get("request_id") if isinstance(details, Mapping) else None
+    raw_ts = getattr(response, "timestamp", None)
+    return {
+        "request_count": request_count,
+        "provider_response_id": str(raw_response_id) if raw_response_id else None,
+        "provider_request_id": str(raw_request_id) if raw_request_id else None,
+        "provider_event_at_utc": (
+            raw_ts.astimezone(UTC).isoformat()
+            if isinstance(raw_ts, datetime) and raw_ts.tzinfo is not None
+            else None
+        ),
+    }
+
+
 def _emit_otel_and_mlflow(
     *,
     config: WorkflowRunConfig,
@@ -389,11 +460,22 @@ def _emit_otel_and_mlflow(
     span_exporter: SpanExporter | None = None,
     metric_reader: MetricReader | None = None,
     mlflow_logger: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
+    run_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Emit OTLP gen_ai.* span/metrics and log live MLflow :15000 run when enabled."""
+    """Emit OTLP gen_ai.* span/metrics and log live MLflow :15000 run when enabled.
+
+    `run_context` carries the non-secret run facts recorded beside the token counts: the prefix
+    digest, request count, single-shot cache exemption, pool label and balance source, and the
+    provider response id when the SDK returned one.
+    """
     mlflow_uri = resolve_live_mlflow_tracking_uri(config.mlflow_tracking_uri)
     exp_id = "offline"
     run_id = "offline"
+    ctx_facts: dict[str, Any] = dict(run_context or {})
+    prefix_digest = str(ctx_facts.get("prefix_digest_sha256") or "")
+    single_shot_exempt = bool(ctx_facts.get("single_shot_cache_exempt"))
+    pool_label = str(ctx_facts.get("pool_label") or "")
+    mlflow_trace_flush = "not_attempted"
 
     if mlflow_logger is not None:
         exp_id, run_id = mlflow_logger(
@@ -403,6 +485,7 @@ def _emit_otel_and_mlflow(
                 "idempotency_digest_sha256": idem_digest,
                 "telemetry": telemetry.to_dict(),
                 "brief": brief.model_dump(mode="json"),
+                "run_context": dict(ctx_facts),
             }
         )
         if not exp_id or not run_id:
@@ -411,12 +494,11 @@ def _emit_otel_and_mlflow(
         import mlflow
 
         mlflow.set_tracking_uri(mlflow_uri)
-        exp = mlflow.get_experiment_by_name(config.experiment_name)
-        exp_id = (
-            str(exp.experiment_id)
-            if exp is not None
-            else str(mlflow.create_experiment(config.experiment_name))
-        )
+        # set_experiment before any span: the trace then belongs to this experiment, and the
+        # ids below are the ones the OTLP exporter sends as x-mlflow-* headers.
+        exp_id = str(mlflow.set_experiment(config.experiment_name).experiment_id)
+        if not exp_id:
+            raise ValueError("Live MLflow experiment_id must be non-null")
         with mlflow.start_run(
             experiment_id=exp_id, run_name=f"edgar-catalyst-{idem_digest[:12]}"
         ) as run:
@@ -431,6 +513,20 @@ def _emit_otel_and_mlflow(
                     "triage_verdict": brief.triage_verdict,
                     "advisory_action": brief.advisory.action,
                     "order_eligible": str(brief.advisory.order_eligible),
+                    **{
+                        key: str(ctx_facts[key])
+                        for key in (
+                            "prefix_digest_sha256",
+                            "request_count",
+                            "single_shot_cache_exempt",
+                            "pool_label",
+                            "balance_source",
+                            "pricing_profile",
+                            "provider_request_id",
+                            "provider_response_id",
+                        )
+                        if ctx_facts.get(key) is not None
+                    },
                 }
             )
             mlflow.set_tag("noesis.usage_status", telemetry.usage_status)
@@ -440,6 +536,12 @@ def _emit_otel_and_mlflow(
                 metrics_to_log["input_tokens"] = float(telemetry.total_input_tokens)
             if telemetry.output_tokens is not None:
                 metrics_to_log["output_tokens"] = float(telemetry.output_tokens)
+            if telemetry.cache_creation_input_tokens is not None:
+                metrics_to_log["cache_creation_input_tokens"] = float(
+                    telemetry.cache_creation_input_tokens
+                )
+            if telemetry.cache_read_input_tokens is not None:
+                metrics_to_log["cache_read_input_tokens"] = float(telemetry.cache_read_input_tokens)
             if telemetry.estimated_total_cost_usd is not None:
                 metrics_to_log["estimated_total_cost_usd"] = float(
                     telemetry.estimated_total_cost_usd
@@ -485,11 +587,21 @@ def _emit_otel_and_mlflow(
         if telemetry.estimated_total_cost_usd is not None:
             span.set_attribute("gen_ai.cost.usd", float(telemetry.estimated_total_cost_usd))
         span.set_attribute("noesis.idempotency_digest_sha256", idem_digest)
+        if prefix_digest:
+            span.set_attribute("noesis.prefix_digest_sha256", prefix_digest)
+        span.set_attribute("noesis.single_shot_cache_exempt", single_shot_exempt)
+        if pool_label:
+            span.set_attribute("noesis.pool_label", pool_label)
         span.set_attribute("noesis.advisory_only", True)
         span.set_attribute("noesis.order_eligible", False)
         trace_id_hex = format(span.get_span_context().trace_id, "032x")
     trace_flushed = bool(tp.force_flush(5000))
     tp.shutdown()
+    if mlflow_logger is None and config.emit_live_telemetry:
+        import mlflow
+
+        # After the span is out: drain MLflow's own trace queue before the run is checked.
+        mlflow_trace_flush = flush_mlflow_trace_logging(mlflow)
 
     metrics_flushed: bool | None = None
     if config.emit_live_telemetry or metric_reader is not None:
@@ -579,6 +691,7 @@ def _emit_otel_and_mlflow(
         "otel_metrics_flushed": metrics_flushed,
         "otel_flush_ok": len(flush_failures) == 0,
         "otel_flush_failures": flush_failures,
+        "mlflow_trace_flush": mlflow_trace_flush,
     }
 
 
@@ -637,12 +750,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
         model=resolved_model,
         output_type=prompted_output_cls(CatalystTriageBrief),
         retries=0,
-        system_prompt=(
-            "You are an off-hot-path SEC catalyst & dilution triage verifier. "
-            f"FIT wall <= {FIT_END_DATE.isoformat()}. "
-            "Always emit advisory_only=true, order_eligible=false, "
-            "broker_eligible=false, live_risk_mutation_allowed=false."
-        ),
+        system_prompt=build_catalyst_system_prompt(),
     )
     prompt = (
         f"Filing ID: {ctx.digest.filing_id}\n"
@@ -662,6 +770,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
     return {
         "brief": brief.model_dump(mode="json"),
         "usage": usage_dict,
+        **extract_provider_run_facts(result),
     }
 
 
@@ -683,6 +792,18 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         daily_budget_usd=ctx.config.daily_budget_usd,
         prior_daily_spend_usd=ctx.config.prior_daily_spend_usd,
     )
+    pool_balance = dict(ctx.preflight.get("pool_balance") or {})
+    request_count = sub.get("request_count")
+    run_context: dict[str, Any] = {
+        "prefix_digest_sha256": ctx.preflight.get("prefix_digest_sha256"),
+        "request_count": request_count,
+        "single_shot_cache_exempt": is_single_shot_cache_exempt(request_count),
+        "pool_label": pool_balance.get("pool_label"),
+        "balance_source": pool_balance.get("balance_source"),
+        "pricing_profile": resolve_pricing_profile(),
+        "provider_request_id": sub.get("provider_request_id"),
+        "provider_response_id": sub.get("provider_response_id"),
+    }
     obs = _emit_otel_and_mlflow(
         config=ctx.config,
         telemetry=telemetry,
@@ -691,6 +812,20 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         span_exporter=ctx.span_exporter,
         metric_reader=ctx.metric_reader,
         mlflow_logger=ctx.mlflow_logger,
+        run_context=run_context,
+    )
+    # The performance tick reads this receipt. It is written for a live run or when a
+    # directory is named explicitly, never for an offline run that names none.
+    meter_receipt = publish_genai_meter_observation(
+        telemetry,
+        workload="sec_catalyst",
+        observation_id=f"edgar-catalyst-{ctx.idem_digest[:40]}",
+        receipt_dir=(
+            resolve_genai_meter_receipt_dir(ctx.config.genai_meter_receipt_dir)
+            if ctx.config.emit_live_telemetry or ctx.config.genai_meter_receipt_dir is not None
+            else None
+        ),
+        provider_event_at_utc=sub.get("provider_event_at_utc"),
     )
     receipt = {
         "schema_version": "tier0.edgar-catalyst-workflow.v1",
@@ -703,6 +838,9 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         "brief": brief.model_dump(mode="json"),
         "telemetry": telemetry.to_dict(),
         "observability": obs,
+        **run_context,
+        "pool_balance": pool_balance,
+        "genai_meter_receipt": meter_receipt,
     }
     ctx.register.mark_completed(ctx.idem_digest, receipt)
     if ctx.config.out_receipt_path is not None:
@@ -830,8 +968,11 @@ __all__ = [
     "POOL_FLOOR_USD",
     "PreWallViolationError",
     "WorkflowRunConfig",
+    "build_catalyst_system_prompt",
     "build_submit_model_settings",
     "compute_filing_idempotency_digest",
+    "compute_workflow_prefix_digest",
+    "extract_provider_run_facts",
     "extract_usage_for_decimal_meter",
     "resolve_live_mlflow_tracking_uri",
     "run_edgar_catalyst_workflow",
