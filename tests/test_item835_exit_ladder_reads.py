@@ -5742,6 +5742,12 @@ def test_a_ratchet_replace_that_gets_no_slot_is_counted_and_its_wait_is_logged(
 # Three guards on one lane are breached in the same second while the lane has no read slot.
 # The figures are test figures: the fake broker, budgets of 180, the stop cancels applied at
 # once. They are asserted as measured, so that a change of the rules shows here.
+#
+# Above the read room a full lane has 34 calls in the minute: the reserve of 18 and the 16
+# reads without a slot. A guard going from its trigger to its exit order costs 9 of them: 7
+# reads (2 in its first run, 5 in its second) and 2 order calls. Three guards cost 27 and fit.
+# A fourth and a fifth do not: they cancel their stop and are refused at the cap, with no stop
+# and no exit order out, until the lane's earlier calls leave the window.
 # ============================================================================================
 
 
@@ -5754,6 +5760,8 @@ def _breached_in_one_second(
     budget: int = 180,
     cap: int = 16,
     needs_order_slot: bool = False,
+    how_many: int = 3,
+    ageing: bool = False,
 ) -> SimpleNamespace:
     """Sixty seconds from the second three stops on one lane are breached.
 
@@ -5766,8 +5774,12 @@ def _breached_in_one_second(
     ``budget``, ``cap`` and ``needs_order_slot`` are for the forms measured beside the build
     (their defaults are the build): another budget, another cap on the reads without a slot,
     and the check of an exit slot before a read goes out without one.
+
+    ``how_many`` is the number of guards breached in that second. With ``ageing`` the lane's
+    earlier calls are spread over the minute before and leave the window one by one, so that
+    slots come free before the minute ends; without it they were all made at its start.
     """
-    symbols = ("AAA", "BBB", "CCC")
+    symbols = ("AAA", "BBB", "CCC", "DDD", "EEE")[:how_many]
     farm, sim, guards = _adopted(root, symbols)
     other_lane = _LANES[1]
     for each in farm.lanes.values():
@@ -5779,6 +5791,11 @@ def _breached_in_one_second(
     used_at_start = read_room if free_at_start == "the reserve" else lane.rate_budget.max_rpm - 4
     clock = _Clock()
     monkeypatch.setattr(execution, "time", clock)
+    if ageing:
+        start = clock.time()
+        lane.rate_budget._timestamps.extend(
+            start - 60.0 + (i + 1) * 60.0 / used_at_start for i in range(used_at_start)
+        )
     while _used(lane, clock.time()) < used_at_start:
         on_reserve = _used(lane, clock.time()) >= read_room
         assert lane.rate_budget.try_consume(clock.time(), is_exit=on_reserve)
@@ -5786,6 +5803,8 @@ def _breached_in_one_second(
         symbol: {"reads": 0, "without a slot": 0, "order calls": 0, "exit order in second": -1}
         for symbol in symbols
     }
+    stop_cancelled_in_second = dict.fromkeys(symbols, -1)
+    refused_with_no_stop_and_no_exit_order = dict.fromkeys(symbols, 0)
     first_runs: dict[str, tuple[int, int]] = {}
     pending: set[str] = set()
     busiest_minute = 0
@@ -5809,12 +5828,14 @@ def _breached_in_one_second(
             guard = guards[symbol]
             reads, order_calls = sim.read_call_count, sim.mutating_call_count
             without_slot = lane.counters.get("exit_read_unslotted_total", 0)
+            at_the_cap = lane.counters.get("exit_read_unslotted_cap_refused_total", 0)
+            row = by_guard[symbol]
+            bare = stop_cancelled_in_second[symbol] >= 0 and row["exit order in second"] < 0
             if second == 0:
                 _trigger(guard, sim)
             else:
                 guard.last_exit_check = 0.0
                 execution.advance_guard_exit(guard, _SESSION)
-            row = by_guard[symbol]
             row["reads"] += sim.read_call_count - reads
             row["order calls"] += sim.mutating_call_count - order_calls
             row["without a slot"] += lane.counters.get("exit_read_unslotted_total", 0) - (
@@ -5823,6 +5844,10 @@ def _breached_in_one_second(
             first_runs.setdefault(
                 symbol, (sim.read_call_count - reads, sim.mutating_call_count - order_calls)
             )
+            if bare and lane.counters.get("exit_read_unslotted_cap_refused_total", 0) > at_the_cap:
+                refused_with_no_stop_and_no_exit_order[symbol] += 1
+            if stop_cancelled_in_second[symbol] < 0 and not tiers._resting_stops(sim, symbol):
+                stop_cancelled_in_second[symbol] = second
             if row["exit order in second"] < 0 and _exit_orders(sim, symbol):
                 row["exit order in second"] = second
         # The account's calls in the last sixty seconds: every call took a slot of the
@@ -5835,6 +5860,11 @@ def _breached_in_one_second(
         )
     return SimpleNamespace(
         by_guard={symbol: tuple(row.values()) for symbol, row in by_guard.items()},
+        exit_order_seconds=[row["exit order in second"] for row in by_guard.values()],
+        stop_cancel_seconds=list(stop_cancelled_in_second.values()),
+        refused_with_no_stop_and_no_exit_order=list(
+            refused_with_no_stop_and_no_exit_order.values()
+        ),
         first_runs=first_runs,
         without_a_slot=lane.counters.get("exit_read_unslotted_total", 0),
         refused_at_the_cap=lane.counters.get("exit_read_unslotted_cap_refused_total", 0),
@@ -5900,3 +5930,61 @@ def test_measured_three_guards_breached_in_one_second_on_a_lane_without_read_slo
     assert run.refused_at_the_cap == refused_at_the_cap
     assert run.account_calls <= 180 + 16
     assert run.reserve_reads_of_the_rebuild == (3 if adoption_elsewhere else 0)
+
+
+@pytest.mark.parametrize(
+    ("how_many", "free_at_start", "adoption_elsewhere", "ageing", "exit_orders", "refused"),
+    [
+        # (the second of each guard's exit order; the runs of each guard refused at the cap
+        #  while its stop was cancelled and it had no exit order out)
+        (4, "the reserve", False, False, [1, 1, 1, 59], [0, 0, 0, 58]),
+        (5, "the reserve", False, False, [1, 1, 1, 59, 59], [0, 0, 0, 58, 58]),
+        (4, "the reserve", True, False, [1, 1, 1, 59], [0, 0, 0, 58]),
+        (5, "the reserve", True, False, [1, 1, 59, 59, 59], [0, 0, 58, 58, 58]),
+        (3, "the order-call slots", False, False, [1, 59, 59], [0, 57, 58]),
+        (3, "the order-call slots", False, True, [1, 1, 5], [0, 0, 4]),
+        (4, "the order-call slots", False, True, [1, 1, 6, 9], [0, 0, 5, 8]),
+        (5, "the order-call slots", False, True, [1, 4, 7, 10, 14], [0, 3, 6, 9, 1]),
+    ],
+)
+def test_measured_the_limit_of_the_cap_with_more_guards_and_with_calls_ageing_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    how_many: int,
+    free_at_start: Literal["the reserve", "the order-call slots"],
+    adoption_elsewhere: bool,
+    ageing: bool,
+    exit_orders: list[int],
+    refused: list[int],
+) -> None:
+    """Where the reserve and the cap run out: a guard with its stop cancelled waits. Test figures.
+
+    With a fourth and a fifth guard breached in the same second, and at the four kept slots
+    on a lane whose earlier calls age out one a second, a guard cancels its stop and its next
+    runs are refused at the cap: it has no stop and no exit order out until slots come back.
+    The account's calls stay inside 196 in every row, and the reads without a slot stop at 16.
+
+    Beside it, the same shapes on main (origin/main at c6f00d0, run on this fake broker, which
+    never refuses for rate): every exit order in second 1, except that at the four kept slots
+    with nothing ageing out main has 1, 59, 59 as the build does, and that with five guards
+    and ageing main's fifth guard cancels its stop and sends no exit order within the minute.
+    Main's ladder reads take no slot and are not counted: it reaches those seconds with 226
+    calls and more on an account allowed 200, where a broker that counts would have refused.
+    """
+    with monkeypatch.context() as scoped:
+        run = _breached_in_one_second(
+            tmp_path,
+            scoped,
+            free_at_start,
+            adoption_elsewhere=adoption_elsewhere,
+            how_many=how_many,
+            ageing=ageing,
+        )
+    assert run.exit_order_seconds == exit_orders
+    assert run.refused_with_no_stop_and_no_exit_order == refused
+    # Every guard's stop cancel went out in the second of the breach, but for the fifth guard
+    # on the ageing lane, which had no order slot until second 12.
+    late = (how_many, ageing) == (5, True)
+    assert run.stop_cancel_seconds == [0] * (how_many - 1) + [12 if late else 0]
+    assert run.without_a_slot == execution.EXIT_UNSLOTTED_READS_MAX_PER_MINUTE == 16
+    assert run.account_calls <= 180 + 16 < 200
