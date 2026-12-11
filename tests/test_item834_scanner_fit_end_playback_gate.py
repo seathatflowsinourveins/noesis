@@ -11,6 +11,7 @@ Every fixture is synthetic. Nothing here reads the lake, a ledger or a host mani
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -21,7 +22,12 @@ from typing import Any
 import pytest
 from scripts import build_persymbol_mtf_playback_manifest as pb_builder
 from tests.alpaca_sim import FaultInjectingAlpacaSim
-from tests.summary_fit_receipt_fixtures import write_summary
+from tests.summary_fit_receipt_fixtures import (
+    SIM_INPUT,
+    fit_input,
+    fit_receipt,
+    write_summary,
+)
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -4366,6 +4372,422 @@ def test_a_refused_summary_file_takes_no_tier_key_from_a_row_the_funded_side_mer
     for sym, row in merged.items():
         for key in _TIER_KEYS:
             assert isinstance(row.get(key), str) and row[key].strip(), (sym, key)
+
+
+# --------------------------------------------------------------------------------------
+# Both stored files refused for their bounds, beside neither file
+# --------------------------------------------------------------------------------------
+
+# Three symbols, all with full history in the playback file. WINR has a winning summary row,
+# LOSR a losing one. NEGP has no summary row: its own playback profile carries the losing label.
+_BOTH_SYMBOLS = ("WINR", "LOSR", "NEGP")
+_BOTH_SUMMARY_KIND = {"WINR": "winning", "LOSR": "losing"}
+# Each summary row carries a trail of its own. The calibration file lists LOSR alone, so the
+# summary trail of WINR is the one the bridge would fall back on when the file is taken.
+_BOTH_SUMMARY_TRAIL = {"WINR": 0.012, "LOSR": 0.013}
+_BOTH_CALIBRATION_TRAIL = {"LOSR": 0.0065}
+_BOTH_WALL_CLOSE = "2026-10-15T23:59:00Z"
+_BOTH_OPEN_NOW = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+# state -> (the playback file is cut at the wall, the summary file's receipt).
+_BOTH_STATES: dict[str, tuple[bool, str] | None] = {
+    "neither": None,
+    # As the host's files are today: the playback file stamped at the wall, the summary file
+    # with no receipt at all.
+    "refused_no_receipt": (True, "none"),
+    # The summary file under a receipt that states the wall: refused for its bound.
+    "refused_wall_receipt": (True, "wall"),
+    # The control: the same two files cut at the fit end, and taken.
+    "accepted": (False, "fit_end"),
+}
+_BOTH_SUMMARY_REASON = {
+    "refused_no_receipt": "missing_fit_receipt",
+    "refused_wall_receipt": (
+        f"fit_receipt_input:{SIM_INPUT}:post_fit_cutoff_or_postwall_date:cutoff_iso={WALL_ISO}"
+    ),
+}
+
+
+def _both_scan(root: Path, state: str, *, calibration: bool) -> dict[str, Any]:
+    """The real scan over generated inputs with the two stored files in one state."""
+    base = root / state
+    manifest_dir = base / "manifests"
+    manifest_dir.mkdir(parents=True)
+    # Beside the playback file, as on the host: the scan looks for that file in this folder.
+    calibration_path = manifest_dir / "historical_extreme_mover_calibration_manifest.json"
+    if calibration:
+        calibration_path.write_text(
+            json.dumps(
+                {
+                    "prewall_cutoff_iso": FIT_END_ISO,
+                    "fit_cutoff_iso": FIT_END_ISO,
+                    "per_symbol_min_trailing_pct": _BOTH_CALIBRATION_TRAIL,
+                }
+            ),
+            encoding="utf-8",
+        )
+    summary = base / "bridge" / "persymbol_unified_summary.parquet"
+    summary.parent.mkdir()
+    files = _BOTH_STATES[state]
+    if files is not None:
+        at_the_wall, receipt_kind = files
+        close = _BOTH_WALL_CLOSE if at_the_wall else "2026-10-01T19:59:00Z"
+        profiles = {sym: _profile(sym, max_bar_close_utc=close) for sym in _BOTH_SYMBOLS}
+        profiles["NEGP"] |= {
+            "historical_edge_tier": "NEGATIVE_PREWALL_EDGE",
+            "negative_prewall_edge": True,
+        }
+        playback_base = _production_case_doc() if at_the_wall else _fit_end_doc()
+        _write(manifest_dir, playback_base | {"per_symbol_profiles": profiles})
+        rows = [
+            {
+                "symbol": sym,
+                "sim_prewall_only": True,
+                "sim_rows_count": 1,
+                "rth_min_trailing_pct": _BOTH_SUMMARY_TRAIL[sym],
+                **_BRIDGE_STATISTICS[kind],
+            }
+            for sym, kind in _BOTH_SUMMARY_KIND.items()
+        ]
+        receipt: Any = {"none": None, "fit_end": "fit_end"}.get(receipt_kind)
+        if receipt_kind == "wall":
+            receipt = fit_receipt(
+                tuple(rows[0]),
+                inputs=[fit_input(cutoff_iso=WALL_ISO, max_observed_close_utc=_BOTH_WALL_CLOSE)],
+            )
+        write_summary(summary, rows, receipt=receipt)
+    movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
+    sc = dataclasses.replace(
+        _offline_scanner(manifest_dir, _BOTH_SYMBOLS, summary_parquet=summary, calm_vix=True),
+        calibration_manifest_path=calibration_path,
+    )
+    scan = sc.scan(top_k=10, output_path=movers_path)
+    bundle = scanner.build_live_lane_preset_bundle(
+        scan, output_path=manifest_dir / "live_lane_order_preset_bundle.json"
+    )
+    written = json.loads(movers_path.read_text(encoding="utf-8"))
+    # The supervisor hands the paper ingest and its open guards the calibration file's trails.
+    _weights, calibration_trails, _meta = scanner.load_extreme_mover_calibration(calibration_path)
+    by_hist, _prov = scanner.load_historical_edge_bridge(
+        parquet_path=summary, calibration_manifest_path=calibration_path
+    )
+    ranking = scan["grand_market_ranking"]
+    return {
+        "scan": scan,
+        "entries": {e["symbol"]: e for e in scan["entries"]},
+        "bundle": {i["symbol"]: i for i in bundle["top_potential_symbols"]},
+        "ranking": {r["symbol"]: r for r in _ranking_entries(ranking)},
+        "disarmed": {r["symbol"] for r in ranking["disarmed_candidates"]},
+        "bridge": by_hist,
+        "calibration_path": calibration_path,
+        "calibration_trails": dict(calibration_trails),
+        "paper_rows": pf._paper_scanner_rows(written, dict(calibration_trails)),
+        # The rows the supervisor's own pass over open guards reads.
+        "merged_rows": execution._merge_scanner_candidate_rows(written),
+    }
+
+
+def _both_protective_orders(lane: Any) -> list[str]:
+    """The orders the broker stand-in holds for the lane: type, side, quantity, stop, trail."""
+    return sorted(
+        "/".join(
+            [
+                # An order type and a side print as "OrderType.STOP": the name alone is kept.
+                *(
+                    str(getattr(order, key, None)).rsplit(".", 1)[-1]
+                    for key in ("order_type", "side")
+                ),
+                *(str(getattr(order, key, None)) for key in ("qty", "stop_price", "trail_percent")),
+            ]
+        )
+        for order in lane.trading_client.get_orders()
+    )
+
+
+def _both_print(guard: Any, lane: Any, farm: Any) -> dict[str, Any]:
+    """One print above the entry, delivered to the guard as the stream delivers it."""
+    lane.trading_client.set_price(SYM, "118.00")
+    execution.drive_guard_price(
+        guard, Decimal("118.00"), "RTH", trade_ts=_BOTH_OPEN_NOW, now_utc=_BOTH_OPEN_NOW
+    )
+    execution.ensure_native_protective_stops(
+        farm, {SYM: guard}, session="RTH", now_utc=_BOTH_OPEN_NOW
+    )
+    return {
+        "stop": str(guard.stop),
+        "trail": str(guard.non_noise_min_trail_pct),
+        "orders": _both_protective_orders(lane),
+    }
+
+
+def _both_adopted_position_cells(
+    root: Path, merged_row: dict[str, Any], calibration_trail: Any
+) -> dict[str, Any]:
+    """An open position the owner opened, on the reconcile path and then on a print.
+
+    The reconcile pass adopts it and takes its trail from the scan row, or from the calibration
+    file's trail for the symbol when the row carries none.
+    """
+    farm, sims = _paper_farm(root, _BOTH_OPEN_NOW, "117.00")
+    sims["ALPACA_PA1"].open_position(SYM, 10, "117.00")
+    (adopted,) = execution.adopt_unmanaged_broker_positions(
+        farm,
+        {},
+        session="RTH",
+        movers_by_symbol={SYM: merged_row | {"symbol": SYM}},
+        calibration_trails={} if calibration_trail is None else {SYM: calibration_trail},
+        now_utc=_BOTH_OPEN_NOW,
+    )
+    lane = farm.lanes["ALPACA_PA1"]
+    execution.ensure_native_protective_stops(
+        farm, {SYM: adopted}, session="RTH", now_utc=_BOTH_OPEN_NOW
+    )
+    return {
+        "adopted_position_reconcile_calibrated_trail": str(adopted.calibrated_min_trailing_pct),
+        "adopted_position_reconcile_trail": str(adopted.non_noise_min_trail_pct),
+        "adopted_position_reconcile_stop": str(adopted.stop),
+        "adopted_position_reconcile_orders": _both_protective_orders(lane),
+        "adopted_position_print": _both_print(adopted, lane, farm),
+    }
+
+
+def _both_cells(root: Path, result: dict[str, Any], sym: str) -> dict[str, Any]:
+    """Every cell of the table for one symbol, the plan's leverage target, and the open trails."""
+    entry, item = result["entries"][sym], result["bundle"][sym]
+    ranking_row = result["ranking"].get(sym) or {}
+    paper_row = result["paper_rows"][sym]
+    # A ranking row that is not a scan entry carries no trail of its own: the bridge's is used.
+    bare = {k: v for k, v in entry.items() if k not in ("min_trailing_pct", "historical_context")}
+    bare_ranking = scanner.build_grand_market_ranking(
+        [bare],
+        historical_edge_by_symbol=result["bridge"],
+        active_session="RTH",
+        macro_regime=int(result["scan"]["macro_regime"]["regime"]),
+        generated_at_utc=result["scan"]["generated_at_utc"],
+        top_n=5,
+    )
+    (bare_row,) = (
+        r
+        for r in (*bare_ranking["top_candidates"], *bare_ranking["disarmed_candidates"])
+        if r["symbol"] == sym
+    )
+    plan = _paper_plan(root / "plan", result, sym)
+    cells: dict[str, Any] = {
+        "entry_eligible": entry["extreme_mover_eligible"],
+        "entry_label": entry["mtf_summary"]["historical_edge_tier"],
+        "entry_confidence_tier": entry["confidence_tier"],
+        "entry_quality_tier": entry["symbol_quality_tier"],
+        "entry_decisive_score": entry["decisive_confidence_score"],
+        "entry_disarm_reasons": entry["disarm_reasons"],
+        "entry_initial_stop": entry["initial_stop_px"],
+        "entry_min_trail": entry["min_trailing_pct"],
+        "entry_trailing_schedule": entry["trailing_schedule"],
+        "bundle_order_mode": item["order_mode"],
+        "bundle_stop": item["stop_price"],
+        "bundle_min_trail": item["min_trailing_pct"],
+        "ranking_trail_floor": (ranking_row.get("lossless_protection") or {}).get(
+            "non_noise_min_trail_pct"
+        ),
+        "ranking_trail_floor_of_a_row_that_is_no_entry": (
+            bare_row.get("lossless_protection") or {}
+        ).get("non_noise_min_trail_pct"),
+        "ranking_disarmed": sym in result["disarmed"],
+        "paper_row_eligible": paper_row["extreme_mover_eligible"],
+        "paper_row_min_trail": str(paper_row.get("min_trailing_pct")),
+        "plan": type(plan).__name__,
+        # Quantity, stop, minimum trail and the leverage target of a new entry.
+        "plan_figures": (
+            _bridge_plan_figures(plan) if isinstance(plan, pf.PaperLaneEntryPlan) else None
+        ),
+    }
+
+    # An open position the supervisor opened itself: it has its plan, and its trail is the
+    # plan's. The reconcile pass copies the row's tiers onto its guard; a print moves its stop.
+    farm, lane, guard = _open_guard(root / "own", _BOTH_OPEN_NOW)
+    stop_before, orders_before = guard.stop, _both_protective_orders(lane)
+    execution._sync_guard_pyramid_metadata(
+        guard,
+        macro_regime=1,
+        stress_vix_level=None,
+        crash_detected=False,
+        row_meta=paper_row | {"symbol": SYM},
+    )
+    execution.ensure_native_protective_stops(
+        farm, {SYM: guard}, session="RTH", now_utc=_BOTH_OPEN_NOW
+    )
+    cells |= {
+        "own_position_reconcile_tiers": (guard.confidence_tier, guard.symbol_quality_tier),
+        "own_position_reconcile_stop_unchanged": guard.stop == stop_before,
+        "own_position_reconcile_trail": str(guard.non_noise_min_trail_pct),
+        "own_position_reconcile_orders_unchanged": (
+            bool(orders_before) and _both_protective_orders(lane) == orders_before
+        ),
+        "own_position_print": _both_print(guard, lane, farm),
+        "own_position_add": _add_preflight(root / "add", paper_row | {"symbol": SYM})[0],
+    }
+
+    cells |= _both_adopted_position_cells(
+        root / "adopted", result["merged_rows"][sym], result["calibration_trails"].get(sym)
+    )
+    return cells
+
+
+# The only places in which a row of the refused state may differ from the row of the state with
+# neither file: the gate's own report of the playback file, written on every row, and the path
+# of the calibration file, which lies in each state's own folder here.
+_BOTH_CALIBRATION_SOURCE = "early_detection.calibration_source"
+_BOTH_REPORT_PATHS = frozenset(
+    {
+        scanner.PLAYBACK_GATE_STATUS_FIELD,
+        scanner.PLAYBACK_GATE_REASON_FIELD,
+        _BOTH_CALIBRATION_SOURCE,
+    }
+)
+
+
+# The control: the cells the two files move when they are cut at the fit end and taken.
+_BOTH_MOVED_BY_A_WINNING_ROW = ["entry_decisive_score", "entry_label", "plan_figures"]
+# The same cells for a losing summary row and for a losing label in the playback profile.
+_BOTH_MOVED_BY_A_LOSING_LABEL = [
+    "entry_confidence_tier",
+    "entry_decisive_score",
+    "entry_label",
+    "entry_quality_tier",
+    "own_position_add",
+    "own_position_reconcile_tiers",
+    "paper_row_eligible",
+    "plan",
+    "plan_figures",
+    "ranking_disarmed",
+]
+# A summary row's own trail is taken only beside an accepted calibration file that does not
+# list the symbol, and only by a ranking row that is no scan entry.
+_BOTH_MOVED_BY_A_SUMMARY_TRAIL = ["ranking_trail_floor_of_a_row_that_is_no_entry"]
+# No file moves these, taken or refused: stops, trails, order modes, and everything of an open
+# position but its tiers and its add. Their equality below has no control in the files; the
+# trail an adopted position takes from its row has one of its own at the end of the test.
+_BOTH_MOVED_BY_NO_FILE = frozenset(
+    {
+        "entry_eligible",
+        "entry_disarm_reasons",
+        "entry_initial_stop",
+        "entry_min_trail",
+        "entry_trailing_schedule",
+        "bundle_order_mode",
+        "bundle_stop",
+        "bundle_min_trail",
+        "ranking_trail_floor",
+        "paper_row_min_trail",
+        "own_position_reconcile_stop_unchanged",
+        "own_position_reconcile_trail",
+        "own_position_reconcile_orders_unchanged",
+        "own_position_print",
+        "adopted_position_reconcile_calibrated_trail",
+        "adopted_position_reconcile_trail",
+        "adopted_position_reconcile_stop",
+        "adopted_position_reconcile_orders",
+        "adopted_position_print",
+    }
+)
+
+
+def _both_differing_paths(left: Any, right: Any, path: str = "") -> set[str]:
+    """Every place, down to the leaves, in which two rows differ."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return {
+            found
+            for key in left.keys() | right.keys()
+            for found in _both_differing_paths(
+                left.get(key, "<no key>"), right.get(key, "<no key>"), f"{path}.{key}".lstrip(".")
+            )
+        }
+    return set() if left == right else {path}
+
+
+@pytest.mark.parametrize("calibration", [True, False], ids=["calibration", "no_calibration"])
+def test_both_files_refused_for_their_bounds_leave_every_cell_as_with_neither_file(
+    tmp_path: Path, calibration: bool
+) -> None:
+    """The trading lead's test before the switch: both refusals together equal neither file.
+
+    The playback file is refused for its bound (stamped at the wall, as the host's file is).
+    The summary file is refused once as the host's file is today, with no receipt, and once
+    under a receipt that states the wall. Every cell of the lead's table, the plan's leverage
+    target and the trail of an open position on the reconcile path and on a print are then
+    what they are with neither file. The same two files cut at the fit end are the control:
+    taken, they move cells of every symbol, so the equality is not one of empty states.
+    """
+    neither = _both_scan(tmp_path / "s", "neither", calibration=calibration)
+    accepted = _both_scan(tmp_path / "s", "accepted", calibration=calibration)
+    neither_cells = {
+        sym: _both_cells(tmp_path / "c" / "neither" / sym, neither, sym) for sym in _BOTH_SYMBOLS
+    }
+    accepted_cells = {
+        sym: _both_cells(tmp_path / "c" / "accepted" / sym, accepted, sym) for sym in _BOTH_SYMBOLS
+    }
+    assert accepted["scan"][scanner.PLAYBACK_GATE_DOC_FIELD]["status"] == (
+        scanner.PLAYBACK_GATE_ACCEPTED
+    )
+    assert accepted["scan"]["historical_manifest_provenance"][
+        scanner.SUMMARY_GATE_STATUS_FIELD
+    ] == (scanner.PLAYBACK_GATE_ACCEPTED)
+
+    for state, summary_reason in _BOTH_SUMMARY_REASON.items():
+        refused = _both_scan(tmp_path / "s", state, calibration=calibration)
+        # Each file is refused, and for its bound or its missing receipt, not for its timing.
+        gate = refused["scan"][scanner.PLAYBACK_GATE_DOC_FIELD]
+        assert (gate["status"], gate["reason"]) == (scanner.PLAYBACK_GATE_REFUSED, _WALL_REASON)
+        provenance = refused["scan"]["historical_manifest_provenance"]
+        assert provenance[scanner.SUMMARY_GATE_STATUS_FIELD] == scanner.PLAYBACK_GATE_REFUSED
+        assert provenance[scanner.SUMMARY_GATE_REASON_FIELD] == summary_reason
+        for sym in _BOTH_SYMBOLS:
+            # The rows as wholes: nothing but the gate's own report differs.
+            for rows in ("entries", "paper_rows", "merged_rows", "bundle"):
+                differing = _both_differing_paths(refused[rows][sym], neither[rows][sym])
+                assert differing <= _BOTH_REPORT_PATHS, (state, sym, rows, sorted(differing))
+                if _BOTH_CALIBRATION_SOURCE in differing:
+                    # The same file name, each in its own state's folder: no other difference.
+                    for result in (refused, neither):
+                        assert result[rows][sym]["early_detection"]["calibration_source"] == str(
+                            result["calibration_path"]
+                        )
+            cells = _both_cells(tmp_path / "c" / state / sym, refused, sym)
+            assert cells == neither_cells[sym], (
+                state,
+                sym,
+                sorted(k for k in cells if cells[k] != neither_cells[sym][k]),
+            )
+
+    # The control. Taken, the files move these cells and no others.
+    moved = {
+        sym: sorted(k for k, v in accepted_cells[sym].items() if v != neither_cells[sym][k])
+        for sym in _BOTH_SYMBOLS
+    }
+    assert moved == {
+        "WINR": sorted(
+            _BOTH_MOVED_BY_A_WINNING_ROW + (_BOTH_MOVED_BY_A_SUMMARY_TRAIL if calibration else [])
+        ),
+        "LOSR": _BOTH_MOVED_BY_A_LOSING_LABEL,
+        "NEGP": _BOTH_MOVED_BY_A_LOSING_LABEL,
+    }, json.dumps(moved)
+    every_moved_cell = {cell for cells in moved.values() for cell in cells}
+    assert set(neither_cells["WINR"]) - every_moved_cell - set(_BOTH_MOVED_BY_A_SUMMARY_TRAIL) == (
+        _BOTH_MOVED_BY_NO_FILE
+    )
+    # Both paths of an open position are real readers: the own position holds its orders and
+    # moves its stop on the print, and the adopted one takes its trail from its row.
+    own = neither_cells["LOSR"]
+    assert own["own_position_reconcile_orders_unchanged"] is True
+    assert own["own_position_reconcile_stop_unchanged"] is True
+    assert own["own_position_print"]["orders"], "the own position holds no protective order"
+    adopted_row = neither["merged_rows"]["LOSR"]
+    other_trail = adopted_row | {"min_trailing_pct": 0.019}
+    assert adopted_row["min_trailing_pct"] != other_trail["min_trailing_pct"]
+    with_other_trail = _both_adopted_position_cells(
+        tmp_path / "c" / "other-trail", other_trail, neither["calibration_trails"].get("LOSR")
+    )
+    for cell in ("adopted_position_reconcile_calibrated_trail", "adopted_position_reconcile_trail"):
+        assert with_other_trail[cell] != neither_cells["LOSR"][cell], cell
+    assert neither_cells["LOSR"]["adopted_position_reconcile_orders"]
 
 
 def test_without_a_bridge_row_the_gate_alone_decides_the_plan_on_the_paper_path(
