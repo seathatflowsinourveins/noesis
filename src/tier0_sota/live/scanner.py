@@ -4495,18 +4495,26 @@ def _load_persymbol_mtf_playback_gated(
         for key in _PLAYBACK_PROFILE_CUTOFF_KEYS:
             if _present(raw_prof.get(key)):
                 cutoff_fields.append((f"profile:{raw_sym}:{key}", raw_prof.get(key)))
-        # What the profile will carry once the file's stamp has filled what it lacks.
+        # What the profile will carry once the file's stamp has filled a key it lacks. A key
+        # it has, even empty, is not filled; with neither stamp it would be read at the wall,
+        # and the validator refuses a close that has no cutoff of its own.
         prof_own_cutoff = _earliest_stamp(
-            [
-                raw_prof.get(key) if _present(raw_prof.get(key)) else wall_raw
-                for key in ("prewall_cutoff_iso", "prewall_cutoff_date")
-            ]
+            [raw_prof.get(key, wall_raw) for key in ("prewall_cutoff_iso", "prewall_cutoff_date")]
         )
         for key in _PLAYBACK_PROFILE_CLOSE_KEYS:
             if _present(raw_prof.get(key)):
                 close_label = f"profile:{raw_sym}:{key}"
                 observed_close_fields.append((close_label, raw_prof.get(key)))
                 observed_close_own_cutoffs[close_label] = prof_own_cutoff
+        if prof_own_cutoff != doc_own_cutoff and not any(
+            _present(raw_prof.get(key)) for key in _PLAYBACK_PROFILE_CLOSE_KEYS
+        ):
+            # A profile that states no close of its own has only the file's observed maximum,
+            # which it is handed below. Under a stamp that is not the file's, that close is
+            # held to the profile's cutoff day too.
+            close_label = f"profile:{raw_sym}:max_observed_bar_close_utc:from_file"
+            observed_close_fields.append((close_label, doc.get("max_observed_bar_close_utc")))
+            observed_close_own_cutoffs[close_label] = prof_own_cutoff
     ok_fit, _fit_cutoff, fit_reason = _validate_strict_fit_manifest(
         doc,
         cutoff_fields=cutoff_fields,
@@ -5562,10 +5570,12 @@ def _validate_strict_fit_manifest(
     listed must be present, parse as a timezone-aware instant, and be no later than the close
     of the last fit session, ``STRICT_FIT_END_CLOSE_UTC``. A caller that omits it is unchanged.
 
-    ``observed_close_own_cutoffs`` maps the label of an observed close to the cutoff stamp
-    that close is published under. A close later than the close of that stamp's own day
+    ``observed_close_own_cutoffs`` maps the label of every observed close listed to the cutoff
+    stamp that close is published under. A close later than the close of that stamp's own day
     (00:00:00Z of the day after it) refuses the manifest: the cutoff it states was not applied
     to its data, and a reader that takes the stamp as its as-of would read data from after it.
+    A close with no stamp named for it, or with one that is not a date at or before the fit
+    end, refuses the manifest as well.
     """
     q_marker = _detect_quarantine_marker(doc)
     if q_marker is not None:
@@ -5830,8 +5840,11 @@ def _validate_strict_fit_manifest(
                     resolved_cutoff,
                     f"observed_close_after_fit_end:{close_label}={parsed_close.isoformat()}",
                 )
-            if observed_close_own_cutoffs is None or close_label not in observed_close_own_cutoffs:
+            if observed_close_own_cutoffs is None:
                 continue
+            if close_label not in observed_close_own_cutoffs:
+                # A caller that names own cutoffs names one for every close it lists.
+                return False, resolved_cutoff, f"missing_own_cutoff:{close_label}"
             raw_own_cutoff = observed_close_own_cutoffs[close_label]
             own_cutoff = _parse_strict_iso_date(raw_own_cutoff)
             if own_cutoff is None:
@@ -5839,6 +5852,12 @@ def _validate_strict_fit_manifest(
                     False,
                     resolved_cutoff,
                     f"invalid_or_missing_cutoff:{close_label}:own_cutoff={raw_own_cutoff!r}",
+                )
+            if own_cutoff > STRICT_FIT_CUTOFF_ISO:
+                return (
+                    False,
+                    resolved_cutoff,
+                    f"post_fit_cutoff_or_postwall_date:{close_label}:own_cutoff={own_cutoff}",
                 )
             own_cutoff_close = datetime.fromisoformat(own_cutoff).replace(tzinfo=UTC) + timedelta(
                 days=1
@@ -11726,18 +11745,38 @@ def blend_scanner_entries_with_conviction(
             if isinstance(raw_sig, ConvictionSignalInput)
             else ConvictionSignalInput.model_validate(raw_sig)
         )
-        if sig.catalyst_factor is None:
+        # Item 834: a catalyst that became known after the close of the last fit session
+        # (2026-10-02T00:00:00Z, as an instant) reaches the ranking in no signal, whatever the
+        # signal's own as-of is: neither one the signal brings nor one this blend would attach.
+        if (
+            sig.catalyst_factor is not None
+            and sig.catalyst_factor.known_at_ns > disc.FIT_END_CLOSE_UTC_NS
+        ):
+            logging.getLogger(__name__).warning(
+                "catalyst factor inside the signal for %s not ranked: known_at_ns=%d is after "
+                "the fit end %d",
+                sig.symbol,
+                sig.catalyst_factor.known_at_ns,
+                disc.FIT_END_CLOSE_UTC_NS,
+            )
+            sig = sig.model_copy(update={"catalyst_factor": None})
+        elif sig.catalyst_factor is None:
             cf_match = cf_by_sym.get(sig.symbol) or cf_by_sym.get("*")
             if cf_match is not None:
                 # Validated against the signal as before: a look-ahead still raises here.
                 with_catalyst = ConvictionSignalInput.model_validate(
                     sig.model_dump() | {"catalyst_factor": cf_match}
                 )
-                # Item 834: a catalyst that became known after the close of the last fit
-                # session (2026-10-02T00:00:00Z, as an instant) is attached to no signal,
-                # whatever the signal's own as-of is.
                 if cf_match.known_at_ns <= disc.FIT_END_CLOSE_UTC_NS:
                     sig = with_catalyst
+                else:
+                    logging.getLogger(__name__).warning(
+                        "catalyst factor for %s not attached: known_at_ns=%d is after the fit "
+                        "end %d",
+                        sig.symbol,
+                        cf_match.known_at_ns,
+                        disc.FIT_END_CLOSE_UTC_NS,
+                    )
         validated.append(sig)
     ranked = rank_conviction_universe(
         validated,

@@ -437,6 +437,12 @@ def _with_profile(doc: dict[str, Any], **profile_over: Any) -> dict[str, Any]:
     return doc | {"per_symbol_profiles": profiles}
 
 
+def _profile_without(doc: dict[str, Any], *keys: str) -> dict[str, Any]:
+    profiles = dict(doc["per_symbol_profiles"])
+    profiles[SYM] = {k: v for k, v in profiles[SYM].items() if k not in keys}
+    return doc | {"per_symbol_profiles": profiles}
+
+
 def test_fit_end_file_is_accepted_with_its_stamps(tmp_path: Path) -> None:
     lookup, gate = _load(tmp_path, _fit_end_doc())
     assert set(lookup) == {SYM, "THIN"}
@@ -641,6 +647,14 @@ def _early_doc(**over: Any) -> dict[str, Any]:
             prewall_cutoff_date="2026-09-30",
             max_bar_close_utc="2026-10-01T00:00:00Z",
         ),
+        lambda d: _with_profile(d, max_observed_bar_close_utc=EARLY_CLOSE_Z),
+        lambda d: _with_profile(d, last_included_close_utc=EARLY_CLOSE_Z),
+        # One stamp empty: the key is not filled, the other is the file's, the day is the same.
+        lambda d: _with_profile(d, prewall_cutoff_iso=None),
+        # No close of its own under the file's own stamp: the file's maximum is already held.
+        lambda d: _profile_without(d, "max_bar_close_utc"),
+        # A profile's fit cutoff is not the stamp a reader takes as its as-of: no bound.
+        lambda d: _with_profile(d, fit_cutoff_iso="2026-09-20"),
     ],
     ids=[
         "inside",
@@ -649,6 +663,11 @@ def _early_doc(**over: Any) -> dict[str, Any]:
         "second_close_at_the_close_of_the_cutoff_day",
         "profile_close_at_the_close_of_the_cutoff_day",
         "profile_with_a_later_stamp_of_its_own",
+        "profile_close_under_its_second_name_at_the_close_of_the_cutoff_day",
+        "profile_close_under_its_third_name_at_the_close_of_the_cutoff_day",
+        "profile_with_one_stamp_empty",
+        "profile_with_no_close_of_its_own_under_the_files_stamp",
+        "profile_with_an_earlier_fit_cutoff_of_its_own",
     ],
 )
 def test_closes_no_later_than_the_close_of_the_files_own_cutoff_day_are_accepted(
@@ -705,6 +724,54 @@ _OWN_CUTOFF_REFUSALS: dict[str, tuple[Any, str]] = {
         lambda d: d | {"prewall_cutoff_date": "2026-09-27"},
         f"{_OWN_LATE}max_observed_bar_close_utc=2026-09-28T23:59:00+00:00:cutoff=2026-09-27",
     ),
+    "profile_close_under_its_second_name_after_the_cutoff_day": (
+        lambda d: _with_profile(d, max_observed_bar_close_utc="2026-09-29T00:00:01Z"),
+        f"{_OWN_LATE}profile:CBRS:max_observed_bar_close_utc=2026-09-29T00:00:01+00:00"
+        f":cutoff={EARLY_ISO}",
+    ),
+    "profile_close_under_its_third_name_after_the_cutoff_day": (
+        lambda d: _with_profile(d, last_included_close_utc="2026-09-29T00:00:01Z"),
+        f"{_OWN_LATE}profile:CBRS:last_included_close_utc=2026-09-29T00:00:01+00:00"
+        f":cutoff={EARLY_ISO}",
+    ),
+    "profile_close_after_the_one_stamp_it_states_as_prewall_cutoff_iso": (
+        lambda d: _with_profile(
+            d, prewall_cutoff_iso="2026-09-25", max_bar_close_utc="2026-09-27T12:00:00Z"
+        ),
+        f"{_OWN_LATE}profile:CBRS:max_bar_close_utc=2026-09-27T12:00:00+00:00:cutoff=2026-09-25",
+    ),
+    # A profile under an earlier stamp that states no close is handed the file's maximum,
+    # which is later than the close of the profile's own cutoff day.
+    "profile_with_an_earlier_stamp_and_no_close_of_its_own": (
+        lambda d: _profile_without(
+            _with_profile(d, prewall_cutoff_iso="2026-09-25", prewall_cutoff_date="2026-09-25"),
+            "max_bar_close_utc",
+        ),
+        f"{_OWN_LATE}profile:CBRS:max_observed_bar_close_utc:from_file="
+        "2026-09-28T23:59:00+00:00:cutoff=2026-09-25",
+    ),
+    "profile_with_only_an_earlier_prewall_cutoff_iso_and_no_close_of_its_own": (
+        lambda d: _profile_without(
+            _with_profile(d, prewall_cutoff_iso="2026-09-25"), "max_bar_close_utc"
+        ),
+        f"{_OWN_LATE}profile:CBRS:max_observed_bar_close_utc:from_file="
+        "2026-09-28T23:59:00+00:00:cutoff=2026-09-25",
+    ),
+    # Both stamps present and empty: neither is filled from the file, so a reader would take
+    # the wall as the as-of. The closes then have no cutoff of their own, and the file is
+    # refused with the close named.
+    "profile_with_both_stamps_empty": (
+        lambda d: _with_profile(d, prewall_cutoff_iso=None, prewall_cutoff_date=""),
+        "fit_gate:invalid_or_missing_cutoff:profile:CBRS:max_bar_close_utc:own_cutoff=None",
+    ),
+    "profile_with_both_stamps_empty_and_no_close_of_its_own": (
+        lambda d: _profile_without(
+            _with_profile(d, prewall_cutoff_iso=None, prewall_cutoff_date=None),
+            "max_bar_close_utc",
+        ),
+        "fit_gate:invalid_or_missing_cutoff:profile:CBRS:max_observed_bar_close_utc:from_file"
+        ":own_cutoff=None",
+    ),
 }
 
 
@@ -722,6 +789,26 @@ def test_a_close_later_than_the_close_of_the_files_own_cutoff_day_refuses_the_fi
     assert lookup == {}
     assert gate["negative_disarms_in_file_count"] == 1
     assert gate["history_symbols_count"] == gate["negative_disarms_kept_count"] == 0
+
+
+def test_a_profile_under_an_earlier_stamp_is_judged_on_the_close_it_states(
+    tmp_path: Path,
+) -> None:
+    # Pinned as it is: a profile that states a close inside its own earlier cutoff day is
+    # accepted on that close. The loader still hands it the file's observed maximum under
+    # the name it left empty; that label is what the availability check reads, not a claim
+    # about the profile's own bars.
+    doc = _with_profile(
+        _early_doc(),
+        prewall_cutoff_iso="2026-09-25",
+        prewall_cutoff_date="2026-09-25",
+        max_bar_close_utc="2026-09-25T19:59:00Z",
+    )
+    lookup, gate = _load(tmp_path, doc)
+    assert gate["status"] == scanner.PLAYBACK_GATE_ACCEPTED, gate["reason"]
+    assert lookup[SYM]["prewall_cutoff_iso"] == lookup[SYM]["prewall_cutoff_date"] == "2026-09-25"
+    assert lookup[SYM]["max_bar_close_utc"] == "2026-09-25T19:59:00Z"
+    assert lookup[SYM]["max_observed_bar_close_utc"] == "2026-09-28T23:59:00+00:00"
 
 
 def test_the_own_cutoff_bound_follows_the_pre_wall_stamp_not_the_fit_cutoff(
@@ -1040,11 +1127,17 @@ def test_validator_holds_a_close_to_its_own_cutoff_only_when_told_which() -> Non
     doc = _early_doc()
     late = [("max", "2026-09-29T00:00:01Z")]
     assert _validate(doc, observed_close_fields=late) == (True, EARLY_ISO, None)
+    # A caller that names own cutoffs names one for every close it lists.
     assert _validate(doc, observed_close_fields=late, observed_close_own_cutoffs={}) == (
-        True,
+        False,
         EARLY_ISO,
-        None,
+        "missing_own_cutoff:max",
     )
+    assert _validate(
+        doc,
+        observed_close_fields=[("max", EARLY_CLOSE_Z), ("alias", EARLY_CLOSE_Z)],
+        observed_close_own_cutoffs={"max": EARLY_ISO},
+    ) == (False, EARLY_ISO, "missing_own_cutoff:alias")
     own = {"max": EARLY_ISO}
     assert _validate(doc, observed_close_fields=late, observed_close_own_cutoffs=own) == (
         False,
@@ -1062,6 +1155,18 @@ def test_validator_holds_a_close_to_its_own_cutoff_only_when_told_which() -> Non
         assert _validate(
             doc, observed_close_fields=at_bound, observed_close_own_cutoffs={"max": not_a_date}
         ) == (False, EARLY_ISO, f"invalid_or_missing_cutoff:max:own_cutoff={not_a_date!r}")
+    # A stamp after the fit end is no bound either, whatever the close is.
+    for after_fit in ("2026-10-02", WALL_ISO):
+        assert _validate(
+            doc, observed_close_fields=at_bound, observed_close_own_cutoffs={"max": after_fit}
+        ) == (
+            False,
+            EARLY_ISO,
+            f"post_fit_cutoff_or_postwall_date:max:own_cutoff={after_fit}",
+        )
+    assert _validate(
+        doc, observed_close_fields=at_bound, observed_close_own_cutoffs={"max": FIT_END_ISO}
+    ) == (True, EARLY_ISO, None)
     # The fit-end bound is checked first.
     assert _validate(
         doc,
@@ -1565,7 +1670,11 @@ def _wall_signal(**over: Any) -> conv.ConvictionSignalInput:
     ids=["known_at_the_fit_close", "known_one_nanosecond_later"],
 )
 def test_an_entry_plan_takes_no_catalyst_known_after_the_close_of_the_last_fit_session(
-    tmp_path: Path, offered: str, known_at_ns: int, taken: bool
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    offered: str,
+    known_at_ns: int,
+    taken: bool,
 ) -> None:
     now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
     farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
@@ -1577,30 +1686,220 @@ def test_an_entry_plan_takes_no_catalyst_known_after_the_close_of_the_last_fit_s
     elif offered == "beside_the_signal":
         signal = _wall_signal()
 
-    plan = pf.resolve_lane_entry_plan(
-        farm.lanes,
-        symbol=SYM,
-        side="LONG",
-        session="RTH",
-        market_rows={SYM: {"last_price": Decimal("117.00"), "natr_pct": Decimal("0.015")}},
-        signal=signal,
-        catalyst_factor=beside,
-        now_s=now_utc.timestamp(),
-    )
+    with caplog.at_level("WARNING", logger="tier0_sota.live.paper_farm"):
+        plan = _door_plan(farm, now_utc, signal=signal, catalyst_factor=beside)
 
     assert plan is not None
     assert plan.catalyst_factor_applied is taken
     assert (plan.catalyst_factor == factor) is taken
     assert plan.catalyst_event_ids == (("evt-synthetic-1",) if taken else ())
+    # One warning for the one catalyst not taken, with what the entry goes without.
+    warned = [r.getMessage() for r in caplog.records if "not taken" in r.getMessage()]
+    if taken:
+        assert warned == []
+    else:
+        where = "inside the signal" if offered == "inside_the_signal" else "offered for the entry"
+        assert len(warned) == 1
+        assert f"catalyst factor {where} for {SYM} not taken" in warned[0]
+        assert f"known_at_ns={known_at_ns}" in warned[0]
+        assert "event_blackout_active=False" in warned[0]
+        assert "auto_leverage_multiplier_cap=1.00" in warned[0]
+        assert "trailing_tightness_mult=1.00" in warned[0]
 
 
-def test_a_catalyst_known_after_the_signals_as_of_is_still_refused_outright(
-    tmp_path: Path,
+def _restricting(known_at_ns: int, **over: Any) -> PrePlannedCatalystFactorV1:
+    """A catalyst that restricts an entry: a blackout, a leverage cap and a tighter trail."""
+    fields = _catalyst(known_at_ns) | {
+        "event_blackout_active": True,
+        "auto_leverage_multiplier_cap": "0.60",
+        "trailing_tightness_mult": "1.50",
+        "active_event_ids": ["evt-restricting"],
+    }
+    return PrePlannedCatalystFactorV1.model_validate(fields | over)
+
+
+def _plan_figures(plan: pf.PaperLaneEntryPlan) -> dict[str, Any]:
+    """What an entry is sized and protected by."""
+    return {
+        "qty": plan.qty,
+        "stop_price": plan.stop_price,
+        "limit_price": plan.limit_price,
+        "min_trailing_pct": plan.min_trailing_pct,
+        "conviction_stage": plan.conviction_stage,
+        "leverage_factor": None
+        if plan.auto_leverage is None
+        else plan.auto_leverage.leverage_factor,
+        "sized_shares": None if plan.auto_leverage is None else plan.auto_leverage.sized_shares,
+        "catalyst_leverage_cap": plan.catalyst_leverage_cap,
+        "catalyst_trailing_mult": plan.catalyst_trailing_mult,
+    }
+
+
+@pytest.mark.parametrize("offered", ["beside_the_signal", "inside_the_signal", "with_no_signal"])
+def test_a_restricting_catalyst_known_after_the_fit_close_restricts_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, offered: str
 ) -> None:
-    # The older refusal comes first: the new bound does not turn a look-ahead into a silence.
+    """The consequence, in figures: the entry is the one planned with no catalyst at all.
+
+    Known at the fit close the same catalyst restricts the entry, so the comparison is not
+    empty. One nanosecond later it is not taken, and the warning names what went unapplied.
+    """
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+
+    def _figures(root: Path, factor: PrePlannedCatalystFactorV1 | None) -> dict[str, Any]:
+        farm, _sims = _paper_farm(root, now_utc, "117.00")
+        signal: conv.ConvictionSignalInput | None = None
+        beside = factor
+        if offered == "inside_the_signal":
+            signal, beside = _wall_signal(catalyst_factor=factor), None
+        elif offered == "beside_the_signal":
+            signal = _wall_signal()
+        plan = _door_plan(farm, now_utc, signal=signal, catalyst_factor=beside)
+        assert plan is not None
+        return _plan_figures(plan)
+
+    bare = _figures(tmp_path / "bare", None)
+    at_close = _figures(tmp_path / "at", _restricting(disc.FIT_END_CLOSE_UTC_NS))
+    with caplog.at_level("WARNING", logger="tier0_sota.live.paper_farm"):
+        late = _figures(tmp_path / "late", _restricting(disc.FIT_END_CLOSE_UTC_NS + 1))
+
+    assert at_close["catalyst_trailing_mult"] == Decimal("1.50")
+    assert at_close != bare
+    assert late == bare
+    assert late["catalyst_leverage_cap"] is None and late["catalyst_trailing_mult"] is None
+    warned = [r.getMessage() for r in caplog.records if "not taken" in r.getMessage()]
+    assert len(warned) == 1
+    assert "event_blackout_active=True" in warned[0]
+    assert "auto_leverage_multiplier_cap=0.60" in warned[0]
+    assert "trailing_tightness_mult=1.50" in warned[0]
+
+
+def _door_plan(farm: Any, now_utc: datetime, **kw: Any) -> pf.PaperLaneEntryPlan | None:
+    return pf.resolve_lane_entry_plan(
+        farm.lanes,
+        symbol=SYM,
+        side="LONG",
+        session="RTH",
+        market_rows={SYM: {"last_price": Decimal("117.00"), "natr_pct": Decimal("0.015")}},
+        now_s=now_utc.timestamp(),
+        **kw,
+    )
+
+
+@pytest.mark.parametrize(
+    ("over", "raised", "message"),
+    [
+        ({"symbol": "ZZZZ"}, ValueError, "does not match entry symbol"),
+        ({"prewall_enforced": False}, PermissionError, "requires prewall_enforced=True"),
+    ],
+    ids=["for_another_symbol", "not_pre_wall_enforced"],
+)
+def test_a_late_catalyst_the_entry_plan_refuses_is_still_refused_not_dropped(
+    tmp_path: Path, over: dict[str, Any], raised: type[Exception], message: str
+) -> None:
+    # The bound comes after the refusals: it does not turn one into a silent drop.
     now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
     farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
-    signal = _wall_signal(as_of_ns=disc.FIT_END_CLOSE_UTC_NS - 60_000_000_000)
+    late = PrePlannedCatalystFactorV1.model_validate(
+        _catalyst(disc.FIT_END_CLOSE_UTC_NS + 1) | over
+    )
+    with pytest.raises(raised, match=message):
+        _door_plan(farm, now_utc, catalyst_factor=late)
+    # The same catalyst on a routed row is a hold with that refusal's reason, not a plan.
+    item = _mover_row({}, catalyst_factor=late)
+    held = farm.route_situations(
+        item,
+        {SYM: item},
+        macro_regime=1,
+        session="RTH",
+        market_indicator_mtf_sync={"mtf_sync_state": "SYNCHRONIZED_BULL", "macro_regime": 1},
+        now_s=now_utc.timestamp(),
+    )
+    # (The route reads the row's catalyst before the plan does and refuses either as a
+    # mismatch of its own, as on main.)
+    assert isinstance(held, pf.RouteHold) and held.reason == "HOLD_INVALID_ROW"
+
+
+def test_a_signals_own_catalyst_that_becomes_the_entrys_is_held_to_the_same_refusals(
+    tmp_path: Path,
+) -> None:
+    """With the late one beside it not taken, the signal's own is the entry's, as when none
+    is offered; then it is refused where one offered alone would be."""
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
+    unenforced = PrePlannedCatalystFactorV1.model_validate(
+        _catalyst(disc.FIT_END_CLOSE_UTC_NS) | {"prewall_enforced": False}
+    )
+    signal = _wall_signal(enforce_prewall=False, catalyst_factor=unenforced)
+    # As on main with nothing offered beside it.
+    with pytest.raises(PermissionError, match="requires prewall_enforced=True"):
+        _door_plan(farm, now_utc, signal=signal)
+    # And the same when a late catalyst was offered beside it and not taken.
+    late = PrePlannedCatalystFactorV1.model_validate(_catalyst(disc.FIT_END_CLOSE_UTC_NS + 1))
+    with pytest.raises(PermissionError, match="requires prewall_enforced=True"):
+        _door_plan(farm, now_utc, signal=signal, catalyst_factor=late)
+
+
+def test_two_catalysts_at_once_are_paired_as_if_the_late_one_had_not_been_offered(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    early = PrePlannedCatalystFactorV1.model_validate(
+        _catalyst(disc.FIT_END_CLOSE_UTC_NS) | {"active_event_ids": ["evt-early"]}
+    )
+    late = _restricting(disc.FIT_END_CLOSE_UTC_NS + 1)
+    other_late = _restricting(disc.FIT_END_CLOSE_UTC_NS + 2, active_event_ids=["evt-other"])
+
+    def _plan(root: Path, own: Any, beside: Any) -> pf.PaperLaneEntryPlan:
+        farm, _sims = _paper_farm(root, now_utc, "117.00")
+        signal = _wall_signal() if own is None else _wall_signal(catalyst_factor=own)
+        plan = _door_plan(farm, now_utc, signal=signal, catalyst_factor=beside)
+        assert plan is not None
+        return plan
+
+    def _warned() -> list[str]:
+        found = [r.getMessage() for r in caplog.records if "not taken" in r.getMessage()]
+        caplog.clear()
+        return found
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.paper_farm"):
+        # The signal's own is early, the one beside it late: the signal's own is the entry's.
+        own_early = _plan(tmp_path / "a", early, late)
+        assert own_early.catalyst_factor == early
+        assert [("offered for the entry" in w) for w in _warned()] == [True]
+        assert _plan_figures(own_early) == _plan_figures(_plan(tmp_path / "a0", early, None))
+        # The signal's own is late, the one beside it early: the early one is the entry's.
+        own_late = _plan(tmp_path / "b", late, early)
+        assert own_late.catalyst_factor == early
+        assert [("inside the signal" in w) for w in _warned()] == [True]
+        assert _plan_figures(own_late) == _plan_figures(_plan(tmp_path / "b0", None, early))
+        # Both late and different: neither is taken, and each is named once.
+        both_late = _plan(tmp_path / "c", late, other_late)
+        assert both_late.catalyst_factor is None and not both_late.catalyst_factor_applied
+        assert len(_warned()) == 2
+        assert _plan_figures(both_late) == _plan_figures(_plan(tmp_path / "c0", None, None))
+        # The same late catalyst both ways is named once.
+        same_late = _plan(tmp_path / "d", late, late)
+        assert same_late.catalyst_factor is None
+        assert len(_warned()) == 1
+
+
+@pytest.mark.parametrize("the_signal_has_one_of_its_own", [False, True])
+def test_a_catalyst_known_after_the_signals_as_of_is_still_refused_outright(
+    tmp_path: Path, the_signal_has_one_of_its_own: bool
+) -> None:
+    # The older refusal comes first: the new bound does not turn a look-ahead into a silence.
+    # With a catalyst of the signal's own, the one beside it is never put into the signal, so
+    # only that refusal stands between a look-ahead and a silent drop.
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
+    as_of_ns = disc.FIT_END_CLOSE_UTC_NS - 60_000_000_000
+    own = (
+        {"catalyst_factor": PrePlannedCatalystFactorV1.model_validate(_catalyst(as_of_ns))}
+        if the_signal_has_one_of_its_own
+        else {}
+    )
+    signal = _wall_signal(as_of_ns=as_of_ns, **own)
     later = PrePlannedCatalystFactorV1.model_validate(_catalyst(disc.FIT_END_CLOSE_UTC_NS + 1))
     with pytest.raises(ValueError, match="PIT lookahead violation"):
         pf.resolve_lane_entry_plan(
@@ -1646,30 +1945,243 @@ def test_a_row_that_brings_its_own_signal_selects_no_catalyst_known_after_the_fi
     assert (plan.catalyst_factor == factor) is taken
 
 
+_RANK_ACCEPTED_BEFORE_NS = 600_000_000_000
+
+
+def _ranked_scan_doc(
+    as_of_ns: int,
+    *,
+    with_acceptance: bool = True,
+    allowed: bool = True,
+    scan_at: datetime = SCAN_NOW,
+    catalyst: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """A movers document that embeds a one-entry conviction rank judged at ``as_of_ns``."""
+    stamps: dict[str, Any] = {"as_of_ns": as_of_ns}
+    if with_acceptance:
+        stamps["sec_accepted_ns"] = as_of_ns - _RANK_ACCEPTED_BEFORE_NS
+    rank = conv.rank_conviction_universe(
+        [_wall_signal(**stamps)],
+        scanner_entries=[{"symbol": SYM, "score": 80.0}],
+        generated_at_ns=as_of_ns,
+    ).model_dump(mode="json")
+    if not allowed:
+        rank["entries"][0]["leverage_resolution"]["entry_allowed"] = False
+    row = _mover_row({}) if catalyst is None else _mover_row({}, catalyst_factor=catalyst)
+    return {
+        "generated_at_utc": scan_at.isoformat(),
+        "macro_regime": {"regime": 1, "vix_available": True, "stress_vix_level": "16.0"},
+        "entries": [row],
+        "conviction_universe_rank": rank,
+    }
+
+
+def _rank_rows(
+    tmp_path: Path, scan_doc: dict[str, Any], *, separate_file: bool
+) -> dict[str, dict[str, Any]]:
+    if not separate_file:
+        return pf._paper_scanner_rows(scan_doc, {})
+    rank_path = tmp_path / "conviction_potential_universe.json"
+    rank_path.write_text(json.dumps(scan_doc["conviction_universe_rank"]), encoding="utf-8")
+    return pf._paper_scanner_rows(
+        _without(scan_doc, "conviction_universe_rank"), {}, rank_path=rank_path
+    )
+
+
+_RANK_NOT_TAKEN = "conviction rank entry for CBRS not taken"
+_RANK_AS_OFS = [
+    (disc.FIT_END_CLOSE_UTC_NS - 14 * 86_400_000_000_000, True),
+    (disc.FIT_END_CLOSE_UTC_NS, True),
+    (disc.FIT_END_CLOSE_UTC_NS + 1, False),
+    (conv.PREWALL_CUTOFF_UTC_NS - 60_000_000_000, False),
+]
+_RANK_AS_OF_IDS = [
+    "judged_two_weeks_before_the_fit_close",
+    "judged_at_the_fit_close",
+    "judged_one_nanosecond_later",
+    "judged_a_minute_before_the_wall",
+]
+
+
+@pytest.mark.parametrize("separate_file", [False, True], ids=["embedded", "in_its_own_file"])
+@pytest.mark.parametrize(("as_of_ns", "taken"), _RANK_AS_OFS, ids=_RANK_AS_OF_IDS)
+def test_a_rank_entry_judged_after_the_fit_close_no_longer_authorises(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    as_of_ns: int,
+    taken: bool,
+    separate_file: bool,
+) -> None:
+    """On the host's December clock. An entry inside the fit authorises as on main."""
+    scan_doc = _ranked_scan_doc(as_of_ns)
+    resolution = scan_doc["conviction_universe_rank"]["entries"][0]["leverage_resolution"]
+    assert resolution["entry_allowed"] is True and resolution["sized_shares"] > 0
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.paper_farm"):
+        row = _rank_rows(tmp_path, scan_doc, separate_file=separate_file)[SYM]
+
+    # Taken or not, the row stays a candidate: the bound takes the rank's part away only.
+    assert row["extreme_mover_eligible"] is True
+    if taken:
+        signal = row["conviction_signal"]
+        assert signal.as_of_ns == as_of_ns
+        assert signal.sec_accepted_ns == as_of_ns - _RANK_ACCEPTED_BEFORE_NS
+        assert signal.research_conviction_score == Decimal("90.0")
+        assert row["conviction_stage"] == resolution["leverage_stage"]
+        assert str(row["conviction_leverage_ceiling"]) == resolution["leverage_factor"]
+        assert _RANK_NOT_TAKEN not in caplog.text
+    else:
+        assert "conviction_signal" not in row
+        assert "conviction_stage" not in row
+        assert "conviction_leverage_ceiling" not in row
+        # The warning names what went unapplied.
+        assert _RANK_NOT_TAKEN in caplog.text
+        assert f"as_of_ns={as_of_ns}" in caplog.text
+        assert "entry_allowed=True" in caplog.text
+        assert f"sized_shares={resolution['sized_shares']}" in caplog.text
+        assert f"leverage_stage={resolution['leverage_stage']}" in caplog.text
+        assert f"leverage_factor={resolution['leverage_factor']}" in caplog.text
+
+
+@pytest.mark.parametrize(("as_of_ns", "taken"), _RANK_AS_OFS, ids=_RANK_AS_OF_IDS)
+def test_a_rank_entry_judged_after_the_fit_close_no_longer_restricts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, as_of_ns: int, taken: bool
+) -> None:
+    """The restriction is lost with the authority, and the warning says so.
+
+    Inside the fit a rank entry marked not allowed makes the row ineligible and the row is
+    not planned, as on main. One judged after the fit close is not taken: the row stays
+    eligible and is planned without the rank.
+    """
+    now_utc = datetime(2026, 12, 1, 16, 0, tzinfo=UTC)
+    with caplog.at_level("WARNING", logger="tier0_sota.live.paper_farm"):
+        rows = pf._paper_scanner_rows(_ranked_scan_doc(as_of_ns, allowed=False), {})
+    row = rows[SYM]
+    farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
+    plan = farm.route_situations(
+        row,
+        rows,
+        macro_regime=1,
+        session="RTH",
+        market_indicator_mtf_sync={"mtf_sync_state": "SYNCHRONIZED_BULL", "macro_regime": 1},
+        now_s=now_utc.timestamp(),
+    )
+
+    assert "conviction_signal" not in row
+    if taken:
+        assert row["extreme_mover_eligible"] is False
+        assert plan is None
+        assert _RANK_NOT_TAKEN not in caplog.text
+    else:
+        assert row["extreme_mover_eligible"] is True
+        assert isinstance(plan, pf.PaperLaneEntryPlan)
+        assert _RANK_NOT_TAKEN in caplog.text
+        assert "entry_allowed=False" in caplog.text
+
+
+@pytest.mark.parametrize("allowed", [True, False], ids=["authorising", "restricting"])
 @pytest.mark.parametrize(
-    ("known_at_ns", "taken"),
+    ("as_of_ns", "taken"),
+    [(disc.FIT_END_CLOSE_UTC_NS, True), (disc.FIT_END_CLOSE_UTC_NS + 1, False)],
+    ids=["judged_at_the_fit_close", "judged_one_nanosecond_later"],
+)
+def test_a_rank_entry_with_no_filing_at_all_is_taken_on_its_as_of(
+    caplog: pytest.LogCaptureFixture, as_of_ns: int, taken: bool, allowed: bool
+) -> None:
+    # A missing acceptance for a symbol with no filing is no missing stamp.
+    scan_doc = _ranked_scan_doc(as_of_ns, with_acceptance=False, allowed=allowed)
+    assert scan_doc["conviction_universe_rank"]["entries"][0]["sec_accepted_ns"] is None
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.paper_farm"):
+        row = pf._paper_scanner_rows(scan_doc, {})[SYM]
+
+    if taken:
+        assert _RANK_NOT_TAKEN not in caplog.text
+        assert row["extreme_mover_eligible"] is allowed
+        assert ("conviction_signal" in row) is allowed
+        if allowed:
+            assert row["conviction_signal"].sec_accepted_ns is None
+            assert row["conviction_signal"].as_of_ns == as_of_ns
+    else:
+        assert row["extreme_mover_eligible"] is True
+        assert "conviction_signal" not in row and "conviction_stage" not in row
+        assert _RANK_NOT_TAKEN in caplog.text
+        assert "sec_accepted_ns=None" in caplog.text
+        assert f"entry_allowed={allowed}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("as_of_ns", None),
+        ("as_of_ns", "2026-09-30T20:00:00Z"),
+        ("as_of_ns", 1.79e18),
+        ("as_of_ns", True),
+        ("as_of_ns", 0),
+        ("sec_accepted_ns", "2026-09-30T20:00:00Z"),
+        ("sec_accepted_ns", 1.79e18),
+        ("sec_accepted_ns", True),
+        ("sec_accepted_ns", 0),
+    ],
+)
+def test_a_rank_stamp_that_is_not_an_instant_refuses_the_whole_rank_as_on_main(
+    field: str, value: Any
+) -> None:
+    """Not a per-entry case: the rank model refuses the file before any entry is read."""
+    scan_doc = _ranked_scan_doc(disc.FIT_END_CLOSE_UTC_NS - 86_400_000_000_000)
+    scan_doc["conviction_universe_rank"]["entries"][0][field] = value
+    with pytest.raises(ValueError, match=field):
+        pf._paper_scanner_rows(scan_doc, {})
+    missing = _ranked_scan_doc(disc.FIT_END_CLOSE_UTC_NS - 86_400_000_000_000)
+    del missing["conviction_universe_rank"]["entries"][0]["as_of_ns"]
+    with pytest.raises(ValueError, match="as_of_ns"):
+        pf._paper_scanner_rows(missing, {})
+
+
+def test_a_filing_accepted_after_the_rank_entrys_as_of_is_still_refused_outright() -> None:
+    # Why the acceptance needs no bound of its own: one later than the as-of never gets as
+    # far as the bound, so an acceptance that is present is at or before a bounded as-of.
+    scan_doc = _ranked_scan_doc(disc.FIT_END_CLOSE_UTC_NS)
+    scan_doc["conviction_universe_rank"]["entries"][0]["sec_accepted_ns"] = (
+        disc.FIT_END_CLOSE_UTC_NS + 1
+    )
+    with pytest.raises(ValueError, match="PIT lookahead violation"):
+        pf._paper_scanner_rows(scan_doc, {})
+
+
+@pytest.mark.parametrize(
+    ("known_at_ns", "attached"),
     [(disc.FIT_END_CLOSE_UTC_NS, True), (disc.FIT_END_CLOSE_UTC_NS + 1, False)],
     ids=["known_at_the_fit_close", "known_one_nanosecond_later"],
 )
-def test_a_ranked_signal_judged_at_the_wall_selects_no_row_catalyst_known_after_the_fit_end(
-    known_at_ns: int, taken: bool
+def test_a_rank_entry_inside_the_fit_takes_a_row_catalyst_only_up_to_its_own_as_of(
+    known_at_ns: int, attached: bool
 ) -> None:
-    signal = _wall_signal()
+    # A scan clock before the wall, where a row catalyst passes the ingest. The rank entry is
+    # judged at the fit close, so the catalyst its signal takes is bounded with it.
     factor = PrePlannedCatalystFactorV1.model_validate(_catalyst(known_at_ns))
-    scan_doc = {
-        "generated_at_utc": datetime.fromtimestamp(signal.as_of_ns / 1e9, tz=UTC).isoformat(),
-        "macro_regime": {"regime": 1, "vix_available": True, "stress_vix_level": "16.0"},
-        "entries": [_mover_row({}, catalyst_factor=factor.model_dump(mode="json"))],
-        "conviction_universe_rank": conv.rank_conviction_universe(
-            [signal],
-            scanner_entries=[{"symbol": SYM, "score": 80.0}],
-            generated_at_ns=signal.as_of_ns,
-        ).model_dump(mode="json"),
-    }
+    scan_doc = _ranked_scan_doc(
+        disc.FIT_END_CLOSE_UTC_NS,
+        scan_at=datetime(2026, 10, 14, 15, 0, tzinfo=UTC),
+        catalyst=factor.model_dump(mode="json"),
+    )
+    row = pf._paper_scanner_rows(scan_doc, {})[SYM]
+    assert (row["conviction_signal"].catalyst_factor == factor) is attached
 
-    rows = pf._paper_scanner_rows(scan_doc, {})
 
-    assert (rows[SYM]["conviction_signal"].catalyst_factor == factor) is taken
+def test_a_rank_judged_at_the_wall_puts_no_signal_and_no_catalyst_of_its_own_on_the_row() -> None:
+    # On main this entry's signal took the row's catalyst, whenever before the wall it became
+    # known. Not taken, it leaves the row's catalyst to the bound at the entry plan.
+    as_of_ns = conv.PREWALL_CUTOFF_UTC_NS - 60_000_000_000
+    factor = PrePlannedCatalystFactorV1.model_validate(_catalyst(disc.FIT_END_CLOSE_UTC_NS + 1))
+    scan_doc = _ranked_scan_doc(
+        as_of_ns,
+        scan_at=datetime.fromtimestamp(as_of_ns / 1e9, tz=UTC),
+        catalyst=factor.model_dump(mode="json"),
+    )
+    row = pf._paper_scanner_rows(scan_doc, {})[SYM]
+    assert "conviction_signal" not in row
+    assert row["catalyst_factor"] == factor
 
 
 @pytest.mark.parametrize(
@@ -1741,9 +2253,10 @@ def test_a_catalyst_learned_in_the_live_session_is_refused_at_the_ingest_as_on_m
 
     On the host clock the scan time is after the wall. A restricting catalyst (blackout,
     leverage cap, tighter trail) the live session learns is refused where the paper lane reads
-    the movers file, before any row is routed: the refusal leaves the whole ingest, which the
-    supervisor counts as a reconcile fault and abandons. The fit-end bound on catalysts is
-    never reached with it, so it takes no restriction away that main applies.
+    the movers file, before any row is routed, and the refusal leaves the whole read: no row
+    comes back. This test shows that refusal and nothing further; what the supervisor does
+    with a read that raises is its own code and is not exercised here. The fit-end bound on
+    catalysts is never reached with such a catalyst, so it takes no restriction away.
     """
     sc, manifest_dir = _scan_setup(tmp_path, monkeypatch, state)
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
@@ -1775,6 +2288,13 @@ def test_a_catalyst_learned_in_the_live_session_is_refused_at_the_ingest_as_on_m
     forged["entries"][0]["catalyst_factor"]["prewall_enforced"] = True
     with pytest.raises(ValueError, match="Post-wall as_of_ns refused"):
         pf._paper_scanner_rows(forged, {})
+
+    # The control: on this clock the read refuses an enforced catalyst known in September
+    # just the same, so no row catalyst at all reaches an entry on the host's clock.
+    september = json.loads(json.dumps(written))
+    september["entries"][0]["catalyst_factor"] = _catalyst(datetime(2026, 9, 15, 15, 0, tzinfo=UTC))
+    with pytest.raises(ValueError, match="Post-wall as_of_ns refused"):
+        pf._paper_scanner_rows(september, {})
 
     # Without the catalyst the same file is read.
     plain = json.loads(json.dumps(written))
@@ -1811,6 +2331,18 @@ def _rich_opportunity() -> conv.SymbolOpportunityConfidence:
     )
 
 
+def _fund_profile(**over: Any) -> conv.FundamentalQualityProfile:
+    """A fundamental profile judged at the wall, as one with no as-of of its own is."""
+    return conv.FundamentalQualityProfile(fundamental_quality_score=Decimal("70"), **over)
+
+
+_FUND_AT_THE_FIT_CLOSE = _fund_profile(
+    sec_accepted_ns=disc.FIT_END_CLOSE_UTC_NS, known_from_date=FIT_END_ISO
+)
+_FUND_ACCEPTED_LATE = _fund_profile(sec_accepted_ns=disc.FIT_END_CLOSE_UTC_NS + 1)
+_FUND_KNOWN_FROM_LATE = _fund_profile(known_from_date="2026-10-02")
+
+
 @pytest.mark.parametrize(
     ("row_over", "refusal"),
     [
@@ -1833,6 +2365,44 @@ def _rich_opportunity() -> conv.SymbolOpportunityConfidence:
             "Post-fit known_from_date refused",
         ),
         ({"known_from_date": WALL_ISO}, "Post-fit known_from_date refused"),
+        # The row's fundamental profile states a filing too, as a model or as a mapping.
+        ({"fundamental_quality": _FUND_AT_THE_FIT_CLOSE}, None),
+        ({"fundamental_quality": _FUND_ACCEPTED_LATE}, "Post-fit sec_accepted_ns refused"),
+        ({"fundamental_quality": _FUND_KNOWN_FROM_LATE}, "Post-fit known_from_date refused"),
+        ({"fundamental_quality": _FUND_AT_THE_FIT_CLOSE.model_dump(mode="json")}, None),
+        (
+            {"fundamental_quality": _FUND_ACCEPTED_LATE.model_dump(mode="json")},
+            "Post-fit sec_accepted_ns refused",
+        ),
+        (
+            {"fundamental_quality": _FUND_KNOWN_FROM_LATE.model_dump(mode="json")},
+            "Post-fit known_from_date refused",
+        ),
+        # A filing key of the row's own inside the fit does not hide a later one in the profile.
+        (
+            {
+                "sec_accepted_ns": disc.FIT_END_CLOSE_UTC_NS - 1,
+                "fundamental_quality": _FUND_ACCEPTED_LATE,
+            },
+            "Post-fit sec_accepted_ns refused",
+        ),
+        (
+            {"known_from_date": FIT_END_ISO, "fundamental_quality": _FUND_KNOWN_FROM_LATE},
+            "Post-fit known_from_date refused",
+        ),
+        # A value that is present and is not an instant or a date is refused, not passed over.
+        ({"sec_accepted_ns": str(disc.FIT_END_CLOSE_UTC_NS + 1)}, "Invalid sec_accepted_ns"),
+        ({"sec_accepted_ns": float(disc.FIT_END_CLOSE_UTC_NS + 1)}, "Invalid sec_accepted_ns"),
+        ({"sec_accepted_ns": True}, "Invalid sec_accepted_ns"),
+        ({"sec_accepted_ns": 0}, "Invalid sec_accepted_ns"),
+        (
+            {"fundamental_quality": {"sec_accepted_ns": "2026-10-08T12:00:00Z"}},
+            "Invalid sec_accepted_ns",
+        ),
+        (
+            {"fundamental_quality": {"known_from_date": 20261008}},
+            "Invalid known_from_date",
+        ),
     ],
     ids=[
         "no_fundamental_dates",
@@ -1844,6 +2414,20 @@ def _rich_opportunity() -> conv.SymbolOpportunityConfidence:
         "known_from_the_day_after",
         "known_from_the_day_after_as_a_date",
         "known_from_the_wall",
+        "profile_filed_at_the_fit_close",
+        "profile_accepted_one_nanosecond_later",
+        "profile_known_from_the_day_after",
+        "mapping_profile_filed_at_the_fit_close",
+        "mapping_profile_accepted_one_nanosecond_later",
+        "mapping_profile_known_from_the_day_after",
+        "row_key_inside_the_fit_and_profile_accepted_later",
+        "row_key_inside_the_fit_and_profile_known_from_later",
+        "acceptance_as_text",
+        "acceptance_as_a_float",
+        "acceptance_as_a_bool",
+        "acceptance_of_zero",
+        "mapping_profile_acceptance_as_text",
+        "mapping_profile_known_from_as_a_number",
     ],
 )
 def test_a_signal_synthesized_at_the_wall_admits_no_filing_from_after_the_fit_end(
@@ -1874,6 +2458,186 @@ def test_a_signal_synthesized_at_the_wall_admits_no_filing_from_after_the_fit_en
             _plan()
 
 
+def _early_second(fund: conv.FundamentalQualityProfile) -> conv.EarlySecondBreakingPointSignal:
+    """An early-second signal for ``SYM`` that brings a fundamental profile with it."""
+    return conv.EarlySecondBreakingPointSignal(
+        symbol=SYM,
+        side="LONG",
+        session="RTH",
+        trigger_interval="1s",
+        breaking_point_stage="EARLY_IGNITION",
+        volume_impulse_ratio=Decimal("6.5"),
+        mtf_alignment_count=5,
+        intervals_available_count=5,
+        n_ignition_events=145,
+        hit_1r_rate=Decimal("0.64"),
+        hit_2r_rate=Decimal("0.30"),
+        stop_survival_rate=Decimal("0.88"),
+        fundamental_quality=fund,
+        natr_pct=Decimal("0.015"),
+        tod_rvol=Decimal("3.2"),
+        bar_vol_ratio=Decimal("4.2"),
+        vol_zscore=Decimal("3.5"),
+        move_from_open_pct=Decimal("2.8"),
+        session_count=700,
+        research_conviction_score=Decimal("85.0"),
+    )
+
+
+@pytest.mark.parametrize(
+    "row_over",
+    [{}, {"fundamental_quality": None}, {"fundamental_quality": _FUND_AT_THE_FIT_CLOSE}],
+    ids=["row_without_a_profile", "row_profile_key_empty", "row_with_an_earlier_profile"],
+)
+@pytest.mark.parametrize(
+    ("fund", "refusal"),
+    [
+        (_FUND_AT_THE_FIT_CLOSE, None),
+        (_FUND_ACCEPTED_LATE, "Post-fit sec_accepted_ns refused"),
+        (_FUND_KNOWN_FROM_LATE, "Post-fit known_from_date refused"),
+    ],
+    ids=["filed_at_the_fit_close", "accepted_one_nanosecond_later", "known_from_the_day_after"],
+)
+def test_a_filing_the_early_second_signal_brings_is_held_to_the_fit_end_too(
+    tmp_path: Path,
+    row_over: dict[str, Any],
+    fund: conv.FundamentalQualityProfile,
+    refusal: str | None,
+) -> None:
+    """Whatever the row's own profile key holds, so a key of the row's cannot hide it."""
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
+
+    def _plan() -> Any:
+        row = {"last_price": Decimal("117.00"), "natr_pct": Decimal("0.015")} | row_over
+        return pf.resolve_lane_entry_plan(
+            farm.lanes,
+            symbol=SYM,
+            side="LONG",
+            session="RTH",
+            origin="FIRST_HINT",
+            market_rows={SYM: row},
+            early_second_signal=_early_second(fund),
+            now_s=now_utc.timestamp(),
+        )
+
+    if refusal is None:
+        assert _plan() is not None
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            _plan()
+
+
+def test_a_known_from_value_that_is_an_instant_is_refused_as_not_a_date(tmp_path: Path) -> None:
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
+    row = {
+        "last_price": Decimal("117.00"),
+        "natr_pct": Decimal("0.015"),
+        "known_from_date": datetime(2026, 9, 30, 12, 0, tzinfo=UTC),
+    }
+    with pytest.raises(ValueError, match="known_from_date"):
+        pf.resolve_lane_entry_plan(
+            farm.lanes,
+            symbol=SYM,
+            side="LONG",
+            session="RTH",
+            origin="FIRST_HINT",
+            market_rows={SYM: row},
+            opportunity=_rich_opportunity(),
+            now_s=now_utc.timestamp(),
+        )
+    # The helper itself, for the two shapes the validator before it may let through.
+    for not_a_date in (datetime(2026, 9, 30, 12, 0, tzinfo=UTC), 20260930, "2026/09/30"):
+        with pytest.raises(ValueError, match="Invalid known_from_date refused for CBRS"):
+            pf._refuse_filing_after_fit_end(SYM, None, not_a_date)
+    for not_an_instant in ("1790899200000000000", 1.79e18, True, 0, -1):
+        with pytest.raises(ValueError, match="Invalid sec_accepted_ns refused for CBRS"):
+            pf._refuse_filing_after_fit_end(SYM, not_an_instant, None)
+    pf._refuse_filing_after_fit_end(SYM, None, None)
+    pf._refuse_filing_after_fit_end(SYM, disc.FIT_END_CLOSE_UTC_NS, disc.FIT_END_DATE)
+    pf._refuse_filing_after_fit_end(SYM, 1, " 2026-10-01 ")
+
+
+@pytest.mark.parametrize(
+    ("row_over", "warned"),
+    [
+        ({"sec_accepted_ns": disc.FIT_END_CLOSE_UTC_NS + 1}, "accepted after the fit end"),
+        ({"known_from_date": "2026-10-02"}, "known from after the fit end"),
+    ],
+    ids=["filing_accepted_after_the_fit_close", "known_from_the_day_after"],
+)
+def test_a_filing_refusal_is_logged_with_the_symbol(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, row_over: dict[str, Any], warned: str
+) -> None:
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    farm, _sims = _paper_farm(tmp_path, now_utc, "117.00")
+    row = {"last_price": Decimal("117.00"), "natr_pct": Decimal("0.015")} | row_over
+    with (
+        caplog.at_level("WARNING", logger="tier0_sota.live.paper_farm"),
+        pytest.raises(ValueError, match="Post-fit"),
+    ):
+        pf.resolve_lane_entry_plan(
+            farm.lanes,
+            symbol=SYM,
+            side="LONG",
+            session="RTH",
+            origin="FIRST_HINT",
+            market_rows={SYM: row},
+            opportunity=_rich_opportunity(),
+            now_s=now_utc.timestamp(),
+        )
+    assert f"row for {SYM} refused" in caplog.text and warned in caplog.text
+
+
+@pytest.mark.parametrize(
+    "row_over",
+    [
+        {"sec_accepted_ns": disc.FIT_END_CLOSE_UTC_NS + 1},
+        {"known_from_date": "2026-10-02"},
+    ],
+    ids=["filing_accepted_after_the_fit_close", "known_from_the_day_after"],
+)
+def test_open_condition_a_row_whose_signal_is_built_from_the_row_does_not_read_filing_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row_over: dict[str, Any]
+) -> None:
+    """Pinned as it is, on main and here: the bound is on the synthesized signal only.
+
+    A scan row that yields a signal of its own (``build_conviction_signal_from_mover_row``)
+    is planned on that signal, which carries no filing acceptance and no known-from date, so
+    a filing key on such a row is not read and the row is planned as without it. Nothing in
+    the tree writes those keys on a scan row.
+    """
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    synthesized: list[Any] = []
+    real = pf._synthesize_opportunity_signal
+
+    def _spy(**kwargs: Any) -> Any:
+        synthesized.append(kwargs["row_src"])
+        return real(**kwargs)
+
+    monkeypatch.setattr(pf, "_synthesize_opportunity_signal", _spy)
+
+    def _route(root: Path, item: dict[str, Any]) -> Any:
+        farm, _sims = _paper_farm(root, now_utc, "117.00")
+        return farm.route_situations(
+            item,
+            {SYM: item},
+            macro_regime=1,
+            session="RTH",
+            market_indicator_mtf_sync={"mtf_sync_state": "SYNCHRONIZED_BULL", "macro_regime": 1},
+            now_s=now_utc.timestamp(),
+        )
+
+    plain = _route(tmp_path / "plain", _mover_row({}))
+    late = _route(tmp_path / "late", _mover_row({}, **row_over))
+
+    assert synthesized == []
+    assert isinstance(plain, pf.PaperLaneEntryPlan) and isinstance(late, pf.PaperLaneEntryPlan)
+    assert _plan_figures(late) == _plan_figures(plain)
+    assert late.auto_leverage is not None and late.auto_leverage.cost_model is not None
+
+
 @pytest.mark.parametrize(
     "row_over",
     [
@@ -1886,7 +2650,9 @@ def test_a_row_with_a_filing_from_after_the_fit_end_is_held_not_entered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row_over: dict[str, Any]
 ) -> None:
     now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
-    # A row no conviction signal is built from: its opportunity's signal is synthesized.
+    # The routing reaches the synthesized signal only for a row no signal is built from. The
+    # fixture row always yields one, so that step is switched off here; the test above pins
+    # what the same row does with it on.
     monkeypatch.setattr(pf, "build_conviction_signal_from_mover_row", lambda *_a, **_kw: None)
     synthesized: list[Any] = []
     real = pf._synthesize_opportunity_signal
@@ -1920,6 +2686,7 @@ def _signals_ranked(
     *,
     entry_catalyst: Any = None,
     passed_catalyst: Any = None,
+    signal: conv.ConvictionSignalInput | None = None,
 ) -> list[conv.ConvictionSignalInput]:
     """The signals the watchlist blend hands to the ranking, catalysts attached or not."""
     handed: list[conv.ConvictionSignalInput] = []
@@ -1935,7 +2702,7 @@ def _signals_ranked(
         entry["catalyst_factor"] = entry_catalyst
     scanner.blend_scanner_entries_with_conviction(
         [entry],
-        [_wall_signal()],
+        [_wall_signal() if signal is None else signal],
         catalyst_factors={SYM: passed_catalyst} if passed_catalyst is not None else None,
     )
     return handed
@@ -1948,16 +2715,22 @@ def _signals_ranked(
     ids=["known_at_the_fit_close", "known_one_nanosecond_later"],
 )
 def test_the_watchlist_blend_attaches_no_catalyst_known_after_the_fit_close(
-    monkeypatch: pytest.MonkeyPatch, offered: str, known_at_ns: int, attached: bool
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    offered: str,
+    known_at_ns: int,
+    attached: bool,
 ) -> None:
     factor = PrePlannedCatalystFactorV1.model_validate(_catalyst(known_at_ns))
-    if offered == "on_the_scan_entry":
-        handed = _signals_ranked(monkeypatch, entry_catalyst=factor.model_dump(mode="json"))
-    else:
-        handed = _signals_ranked(monkeypatch, passed_catalyst=factor)
+    with caplog.at_level("WARNING", logger="tier0_sota.live.scanner"):
+        if offered == "on_the_scan_entry":
+            handed = _signals_ranked(monkeypatch, entry_catalyst=factor.model_dump(mode="json"))
+        else:
+            handed = _signals_ranked(monkeypatch, passed_catalyst=factor)
     assert len(handed) == 1
     assert (handed[0].catalyst_factor == factor) is attached
     assert (handed[0].catalyst_factor is None) is not attached
+    assert (f"catalyst factor for {SYM} not attached" in caplog.text) is not attached
 
 
 def test_the_blend_does_not_fall_back_from_a_late_catalyst_to_an_earlier_one(
@@ -1969,6 +2742,45 @@ def test_the_blend_does_not_fall_back_from_a_late_catalyst_to_an_earlier_one(
     late = PrePlannedCatalystFactorV1.model_validate(_catalyst(disc.FIT_END_CLOSE_UTC_NS + 1))
     handed = _signals_ranked(monkeypatch, entry_catalyst=early, passed_catalyst=late)
     assert [sig.catalyst_factor for sig in handed] == [None]
+
+
+def test_no_catalyst_for_every_symbol_exists_to_be_bounded() -> None:
+    # The blend and the entry plan both allow a catalyst whose symbol is "*". The model
+    # refuses that symbol, so there is no such catalyst and no bound to prove on one.
+    with pytest.raises(ValueError, match="Invalid symbol"):
+        PrePlannedCatalystFactorV1.model_validate(
+            _catalyst(disc.FIT_END_CLOSE_UTC_NS) | {"symbol": "*"}
+        )
+
+
+@pytest.mark.parametrize(
+    ("known_at_ns", "kept"),
+    [(disc.FIT_END_CLOSE_UTC_NS, True), (disc.FIT_END_CLOSE_UTC_NS + 1, False)],
+    ids=["known_at_the_fit_close", "known_one_nanosecond_later"],
+)
+@pytest.mark.parametrize("an_earlier_one_is_passed", [False, True])
+def test_the_blend_ranks_no_catalyst_a_signal_already_carries_from_after_the_fit_close(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    known_at_ns: int,
+    kept: bool,
+    an_earlier_one_is_passed: bool,
+) -> None:
+    own = PrePlannedCatalystFactorV1.model_validate(
+        _catalyst(known_at_ns) | {"active_event_ids": ["evt-own"]}
+    )
+    earlier = PrePlannedCatalystFactorV1.model_validate(_catalyst(disc.FIT_END_CLOSE_UTC_NS - 1))
+    with caplog.at_level("WARNING", logger="tier0_sota.live.scanner"):
+        handed = _signals_ranked(
+            monkeypatch,
+            signal=_wall_signal(catalyst_factor=own),
+            passed_catalyst=earlier if an_earlier_one_is_passed else None,
+        )
+    # A signal's own catalyst is never replaced by the blend, as before. Known after the fit
+    # close it is taken out, with a warning, and an earlier one passed in is not put in.
+    assert [sig.catalyst_factor for sig in handed] == [own if kept else None]
+    assert (f"catalyst factor inside the signal for {SYM} not ranked" in caplog.text) is not kept
+    assert "not attached" not in caplog.text
 
 
 def test_the_blend_still_refuses_a_catalyst_known_after_the_signals_own_as_of(
@@ -2158,6 +2970,7 @@ def test_a_reverse_armed_from_the_guards_own_context_records_its_event_count(
         )
     } | {"n_reconcile_events": events, "reconcile_reversal_hit_rate": hit_rate}
 
+    stop_before = guard.stop
     request = guard._build_extreme_volume_reconcile_input(Decimal("123.00"), "RTH")
     assert request is not None and request.n_reconcile_events == events
     triggered, _decision, candidate = guard.maybe_trigger_extreme_volume_reconcile_reverse(
@@ -2165,6 +2978,8 @@ def test_a_reverse_armed_from_the_guards_own_context_records_its_event_count(
     )
 
     assert triggered and candidate is not None
+    # Arming a reverse does not move the stop.
+    assert guard.stop == stop_before
     assert guard.reconcile_reverse_decision["n_reconcile_events"] == events
     assert candidate["reconcile_reverse_decision"]["n_reconcile_events"] == events
     assert (
@@ -2173,6 +2988,30 @@ def test_a_reverse_armed_from_the_guards_own_context_records_its_event_count(
         ]
         == events
     )
+
+
+@pytest.mark.parametrize(
+    "context",
+    [None, {}, {"n_reconcile_events": 32, "reconcile_reversal_hit_rate": "0.68"}],
+    ids=["no_context", "empty_context", "a_context_with_no_level"],
+)
+def test_a_guard_with_no_stored_level_is_not_judged_from_a_print_at_all(
+    tmp_path: Path, context: dict[str, Any] | None
+) -> None:
+    """The print path arms nothing and holds nothing: there is no request to judge.
+
+    A guard has a stored context only after a scan row with a reconcile level was copied onto
+    it. Until then a print builds no request, so no reverse comes from this path, and the stop
+    the print drove is left as it is.
+    """
+    now_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    _farm, _lane, guard = _open_guard(tmp_path, now_utc)
+    guard.reconcile_context = context
+    stop_before = guard.stop
+
+    assert guard._build_extreme_volume_reconcile_input(Decimal("123.00"), "RTH") is None
+    assert guard.stop == stop_before
+    assert guard.reverse_candidate is None and guard.reconcile_reverse_decision is None
 
 
 def test_supervisor_readers_do_not_raise_on_the_no_history_row(
