@@ -18,10 +18,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import polars as pl
 import pytest
 from scripts import build_persymbol_mtf_playback_manifest as pb_builder
 from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.summary_fit_receipt_fixtures import write_summary
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -3869,7 +3869,7 @@ def test_a_disarm_the_refused_file_carried_no_longer_forbids_an_open_positions_a
 
 
 # --------------------------------------------------------------------------------------
-# The edge bridge: a second stored file, which the gate does not judge
+# The edge bridge: a second stored file, taken only under a fit-end receipt of its own
 # --------------------------------------------------------------------------------------
 
 # Statistics only: the loader derives the tier from them (40 trades are enough for one).
@@ -3887,7 +3887,9 @@ _BRIDGE_SYMBOLS = ("RICH", "NOPB")
 _BRIDGE_FILE_STATES = ("accepted", "refused", "absent")
 
 
-def _bridge_scan(tmp_path: Path, state: str, bridge: str) -> dict[str, Any]:
+def _bridge_scan(
+    tmp_path: Path, state: str, bridge: str, *, summary_receipt: bool = True
+) -> dict[str, Any]:
     """The real scan with the real bridge loader over a synthetic summary file.
 
     The loader is not replaced: the summary file is a parquet written here, the loader derives
@@ -3895,8 +3897,11 @@ def _bridge_scan(tmp_path: Path, state: str, bridge: str) -> dict[str, Any]:
     back as the paper lane reads it. The calibration manifests the loader also looks for are
     absent, because this module's shared fixture points every scanner default path at an
     empty folder.
+
+    The summary file carries a fit-end receipt, so the bridge takes it. With
+    ``summary_receipt=False`` it is written as today's builder writes it, with none.
     """
-    base = tmp_path / f"{state}-{bridge}"
+    base = tmp_path / f"{state}-{bridge}{'' if summary_receipt else '-unreceipted'}"
     manifest_dir = base / "manifests"
     manifest_dir.mkdir(parents=True)
     if state == "accepted":
@@ -3918,12 +3923,19 @@ def _bridge_scan(tmp_path: Path, state: str, bridge: str) -> dict[str, Any]:
     summary = base / "bridge" / "persymbol_unified_summary.parquet"
     summary.parent.mkdir()
     if bridge != "none":
-        pl.DataFrame(
+        write_summary(
+            summary,
             [
-                {"symbol": sym, "sim_prewall_only": True, **_BRIDGE_STATISTICS[bridge]}
+                {
+                    "symbol": sym,
+                    "sim_prewall_only": True,
+                    "sim_rows_count": 1,
+                    **_BRIDGE_STATISTICS[bridge],
+                }
                 for sym in _BRIDGE_SYMBOLS
-            ]
-        ).write_parquet(summary)
+            ],
+            receipt="fit_end" if summary_receipt else None,
+        )
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     scan = _offline_scanner(
         manifest_dir, _BRIDGE_SYMBOLS, summary_parquet=summary, calm_vix=True
@@ -3934,6 +3946,8 @@ def _bridge_scan(tmp_path: Path, state: str, bridge: str) -> dict[str, Any]:
     ranking = scan["grand_market_ranking"]
     return {
         "scan": scan,
+        "movers_file": json.loads(movers_path.read_text(encoding="utf-8")),
+        "bundle_doc": bundle,
         "entries": {e["symbol"]: e for e in scan["entries"]},
         "bundle": {i["symbol"]: i for i in bundle["top_potential_symbols"]},
         "disarmed": {r["symbol"]: r["disarm_reasons"] for r in ranking["disarmed_candidates"]},
@@ -3976,7 +3990,7 @@ _BRIDGE_UNTOUCHED_ITEM = ("order_mode", "collar_bps", "stop_price", "min_trailin
 def test_a_losing_bridge_row_blocks_the_symbol_whatever_the_playback_gate_says(
     tmp_path: Path, state: str
 ) -> None:
-    """Disclosed, not bounded here: the gate judges the playback file only.
+    """A losing row of a summary file that carries a fit-end receipt.
 
     A losing row in the bridge's summary file lowers the symbol's tiers and allocation, puts
     it on the ranking's disarmed list, makes its paper-farm row ineligible (so there is no
@@ -4034,7 +4048,7 @@ def test_a_losing_bridge_row_blocks_the_symbol_whatever_the_playback_gate_says(
 def test_a_winning_bridge_row_raises_the_score_and_the_plans_leverage_target(
     tmp_path: Path, state: str
 ) -> None:
-    """The other direction, disclosed as well: the gate does not judge this file."""
+    """The other direction, from a summary file that carries a fit-end receipt."""
     without = _bridge_scan(tmp_path, state, "none")
     winning = _bridge_scan(tmp_path, state, "winning")
 
@@ -4072,6 +4086,74 @@ def test_a_winning_bridge_row_raises_the_score_and_the_plans_leverage_target(
             assert hit[key] == plain[key], (sym, key)
         for key in _BRIDGE_UNTOUCHED_ITEM:
             assert winning["bundle"][sym][key] == without["bundle"][sym][key], (sym, key)
+
+
+def _bridge_plan_figures(plan: Any) -> tuple[Any, ...] | None:
+    if plan is None:
+        return None
+    assert plan.opportunity_leverage is not None
+    return (
+        plan.qty,
+        plan.stop_price,
+        plan.min_trailing_pct,
+        plan.opportunity_leverage.target_cumulative_notional_mult,
+    )
+
+
+@pytest.mark.parametrize("bridge", ["losing", "winning"])
+@pytest.mark.parametrize("state", _BRIDGE_FILE_STATES)
+def test_a_summary_file_without_a_receipt_is_refused_and_the_scan_goes_on_without_it(
+    tmp_path: Path, state: str, bridge: str
+) -> None:
+    """Today's summary file: nothing of it is taken, the scan says why, paper still enters.
+
+    The scan, the bundle and the paper lane's rows and plans are what they are with no
+    summary file at all, whatever the playback gate says. The reason stands in the provenance
+    of the scan, of the movers file it writes and of the bundle.
+    """
+    without = _bridge_scan(tmp_path, state, "none")
+    refused = _bridge_scan(tmp_path, state, bridge, summary_receipt=False)
+    taken = _bridge_scan(tmp_path, state, bridge)
+
+    for result, status, reason in (
+        (refused, scanner.PLAYBACK_GATE_REFUSED, "missing_fit_receipt"),
+        (without, scanner.PLAYBACK_GATE_ABSENT, "summary_file_absent"),
+        (taken, scanner.PLAYBACK_GATE_ACCEPTED, None),
+    ):
+        provenance = result["scan"]["historical_manifest_provenance"]
+        assert provenance[scanner.SUMMARY_GATE_STATUS_FIELD] == status
+        assert provenance[scanner.SUMMARY_GATE_REASON_FIELD] == reason
+        assert result["movers_file"]["historical_manifest_provenance"] == provenance
+        assert result["bundle_doc"]["historical_manifest_provenance"] == provenance
+    assert refused["scan"]["historical_manifest_provenance"]["summary_rows_taken"] == 0
+    assert refused["scan"]["historical_manifest_provenance"]["symbols_enriched_count"] == 0
+    assert taken["scan"]["historical_manifest_provenance"]["summary_rows_taken"] == 2
+
+    for sym in _BRIDGE_SYMBOLS:
+        plain, hit = without["entries"][sym], refused["entries"][sym]
+        # The control: the same file under a receipt does move the entry.
+        assert taken["entries"][sym]["mtf_summary"]["historical_edge_tier"] == _BRIDGE_TIER[bridge]
+        assert (
+            taken["entries"][sym]["decisive_confidence_score"]
+            != (plain["decisive_confidence_score"])
+        )
+        # Refused: the entry, the bundle item and the paper row are those of no file.
+        assert hit == plain, sym
+        assert refused["bundle"][sym] == without["bundle"][sym], sym
+        assert refused["paper_rows"][sym] == without["paper_rows"][sym], sym
+        assert hit["mtf_summary"]["historical_edge_tier"] == "UNMAPPED"
+        for stat in ("historical_win_rate", "historical_profit_factor", "historical_edge_tier"):
+            assert stat not in hit["historical_context"] or (
+                hit["historical_context"][stat] == plain["historical_context"].get(stat)
+            )
+        # Paper keeps scanning and entering.
+        assert refused["paper_rows"][sym]["extreme_mover_eligible"] is True
+        plan_plain = _paper_plan(tmp_path / f"p0-{sym}", without, sym)
+        plan_hit = _paper_plan(tmp_path / f"p1-{sym}", refused, sym)
+        assert isinstance(plan_hit, pf.PaperLaneEntryPlan)
+        assert _bridge_plan_figures(plan_hit) == _bridge_plan_figures(plan_plain)
+    assert refused["disarmed"] == without["disarmed"]
+    assert sorted(refused["entries"]) == sorted(without["entries"]) == sorted(_BRIDGE_SYMBOLS)
 
 
 def test_without_a_bridge_row_the_gate_alone_decides_the_plan_on_the_paper_path(

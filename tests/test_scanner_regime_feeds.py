@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.summary_fit_receipt_fixtures import add_fit_end_receipt
 
 from tier0_sota.live.scanner import (
     DEFAULT_PIN_SYMBOLS,
@@ -450,6 +451,7 @@ def test_historical_edge_bridge_pit_and_decision_manifest_e2e(tmp_path: Path) ->
             "rth_min_trailing_pct": [0.05, 0.0075, 0.015],  # NVDA 0.05 -> clamped to 0.02
         }
     ).write_parquet(pq_path)
+    add_fit_end_receipt(pq_path)
 
     cal_path = tmp_path / "historical_extreme_mover_calibration_manifest.json"
     cal_path.write_text(

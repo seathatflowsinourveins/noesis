@@ -173,6 +173,15 @@ PLAYBACK_GATE_REFUSED: Final[str] = "REFUSED"
 PLAYBACK_GATE_TIMING_REFUSED: Final[str] = "TIMING_REFUSED"
 PLAYBACK_GATE_ABSENT: Final[str] = "ABSENT"
 PLAYBACK_GATE_NOT_EVALUATED: Final[str] = "NOT_EVALUATED"
+# Item 834: the edge bridge takes nothing from the per-symbol summary parquet unless the file
+# carries, in its own footer metadata, a receipt that bounds every input of the file at the fit
+# end. The receipt is written in the same replace as the rows it describes, so one from another
+# build cannot stand beside them.
+SUMMARY_RECEIPT_METADATA_KEY: Final[str] = "tier0.persymbol-summary-fit-receipt"
+SUMMARY_RECEIPT_SCHEMA_VERSION: Final[str] = "tier0.persymbol-summary-fit-receipt.v1"
+SUMMARY_GATE_STATUS_FIELD: Final[str] = "summary_gate_status"
+SUMMARY_GATE_REASON_FIELD: Final[str] = "summary_gate_reason"
+SUMMARY_SIMULATION_ROWS_COLUMN: Final[str] = "sim_rows_count"
 
 
 def classify_playback_provenance(
@@ -3067,6 +3076,71 @@ def compute_market_indicator_mtf_sync(
     }
 
 
+def _summary_file_fit_receipt_refusal(
+    metadata: Mapping[str, Any], columns: Sequence[str]
+) -> str | None:
+    """Why the summary parquet's own receipt does not admit the file; None when it does.
+
+    The receipt is the JSON under ``SUMMARY_RECEIPT_METADATA_KEY`` in the parquet's footer
+    metadata. It names every input of the file with a cutoff day and an observed maximum, and
+    for every column of the file the inputs that column comes from. Each input is held to the
+    playback gate's own bound, by the same validator: a cutoff day at or before the fit end, an
+    observed maximum that is an instant at or before the close of the last fit session and at or
+    before the close of the input's own cutoff day. A column the receipt does not attribute to a
+    named input is an input the receipt does not bound, and refuses the file.
+    """
+    raw_receipt = metadata.get(SUMMARY_RECEIPT_METADATA_KEY)
+    if raw_receipt is None:
+        return "missing_fit_receipt"
+    try:
+        receipt = json.loads(raw_receipt)
+    except (ValueError, TypeError):
+        return "unparseable_fit_receipt"
+    if not isinstance(receipt, Mapping):
+        return "non_object_fit_receipt"
+    if receipt.get("schema_version") != SUMMARY_RECEIPT_SCHEMA_VERSION:
+        return f"fit_receipt_schema_version={receipt.get('schema_version')!r}"
+    raw_inputs = receipt.get("inputs")
+    if (
+        isinstance(raw_inputs, (str, bytes))
+        or not isinstance(raw_inputs, Sequence)
+        or not raw_inputs
+    ):
+        return "fit_receipt_inputs_missing"
+    input_names: set[str] = set()
+    for idx, item in enumerate(raw_inputs):
+        if not isinstance(item, Mapping):
+            return f"fit_receipt_input_malformed:[{idx}]"
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return f"fit_receipt_input_unnamed:[{idx}]"
+        if name in input_names:
+            return f"fit_receipt_input_duplicate:{name}"
+        raw_cutoff = item.get("cutoff_iso")
+        close_label = f"{name}:max_observed_close_utc"
+        ok_input, _, input_reason = _validate_strict_fit_manifest(
+            {"fit_cutoff_iso": raw_cutoff},
+            cutoff_fields=(("fit_cutoff_iso", raw_cutoff),),
+            require_split_bounds=False,
+            observed_close_fields=((close_label, item.get("max_observed_close_utc")),),
+            observed_close_own_cutoffs={close_label: raw_cutoff},
+        )
+        if not ok_input:
+            return f"fit_receipt_input:{name}:{input_reason}"
+        input_names.add(name)
+    raw_columns = receipt.get("columns")
+    if not isinstance(raw_columns, Mapping):
+        return "fit_receipt_columns_missing"
+    for col in columns:
+        sources = raw_columns.get(col)
+        if isinstance(sources, (str, bytes)) or not isinstance(sources, Sequence) or not sources:
+            return f"fit_receipt_column_unattributed:{col}"
+        for source in sources:
+            if not isinstance(source, str) or source not in input_names:
+                return f"fit_receipt_column_names_unknown_input:{col}:{source!r}"
+    return None
+
+
 def load_historical_edge_bridge(
     parquet_path: Path | None = None,
     calibration_manifest_path: Path | None = None,
@@ -3075,6 +3149,14 @@ def load_historical_edge_bridge(
 
     Rows are labeled `playback_provenance="FROZEN_PREWALL_ADR0040_0044"` (legacy
     `prewall_cutoff_iso <= 2026-10-15`), never strict FIT (`<= STRICT_FIT_CUTOFF_ISO`).
+
+    Item 834: nothing of the summary parquet is taken unless its own footer receipt bounds every
+    input of the file at the fit end (``_summary_file_fit_receipt_refusal``). A refused file
+    gives no row, no statistic, no label and no trail or category fallback; the calibration
+    manifest's rows stay as they are. The provenance states the file's standing under
+    ``SUMMARY_GATE_STATUS_FIELD`` (accepted, refused or absent) with the reason beside it, and a
+    refusal is logged. From an accepted file, a row whose simulation row count is not at least
+    one is not taken either, whatever put the symbol into the file.
     """
     eff_pq = parquet_path if parquet_path is not None else DEFAULT_PERSYMBOL_SUMMARY_PARQUET
     eff_cal = (
@@ -3128,15 +3210,38 @@ def load_historical_edge_bridge(
             cal_rejected_reason = "unreadable_or_invalid_json"
 
     by_sym: dict[str, dict[str, Any]] = {}
-    pq_exists = eff_pq.is_file()
+    summary_rows: dict[str, dict[str, Any]] = {}
+    summary_rows_without_simulation = 0
+    summary_status = PLAYBACK_GATE_ABSENT
+    summary_reason: str | None = "summary_file_absent"
+    try:
+        pq_exists = eff_pq.is_file()
+    except OSError as exc:
+        pq_exists = False
+        summary_status = PLAYBACK_GATE_REFUSED
+        summary_reason = f"unreadable_summary_file:{type(exc).__name__}"
     if pq_exists:
         try:
-            df = pl.read_parquet(eff_pq)
+            # One read of the bytes: the receipt and the rows it admits are the same file.
+            raw_pq = eff_pq.read_bytes()
+            pq_columns = list(pl.read_parquet_schema(raw_pq))
+            summary_reason = _summary_file_fit_receipt_refusal(
+                pl.read_parquet_metadata(raw_pq), pq_columns
+            )
+            if summary_reason is None and SUMMARY_SIMULATION_ROWS_COLUMN not in pq_columns:
+                summary_reason = f"missing_column:{SUMMARY_SIMULATION_ROWS_COLUMN}"
+            # A refused file is not decoded: the loop below runs over no row.
+            df = pl.read_parquet(raw_pq) if summary_reason is None else pl.DataFrame()
             if "sim_prewall_only" in df.columns:
                 df = df.filter(pl.col("sim_prewall_only").fill_null(False))
             for row in df.to_dicts():
                 sym = str(row.get("symbol") or "").strip().upper()
                 if not sym:
+                    continue
+                # A count that is not a number, a true or false included, is no simulation row.
+                sim_rows_f = _safe_finite(row.get(SUMMARY_SIMULATION_ROWS_COLUMN))
+                if sim_rows_f is None or sim_rows_f < 1.0:
+                    summary_rows_without_simulation += 1
                     continue
                 win_rate = _safe_finite(row.get("sim_nautilus_60d_win_rate"))
                 if win_rate is None:
@@ -3191,7 +3296,7 @@ def load_historical_edge_bridge(
                     edge_tier = "NEGATIVE_PREWALL_EDGE"
                 else:
                     edge_tier = "NEUTRAL_PREWALL_EDGE"
-                by_sym[sym] = {
+                summary_rows[sym] = {
                     "prewall_cutoff_iso": PREWALL_PIT_WALL_DATE,
                     "historical_sharpe": round(sharpe, 3) if sharpe is not None else None,
                     "historical_win_rate": round(win_rate, 4) if win_rate is not None else None,
@@ -3204,8 +3309,19 @@ def load_historical_edge_bridge(
                     "historical_edge_tier": edge_tier,
                     "playback_provenance": PLAYBACK_PROVENANCE_FROZEN_PREWALL,
                 }
-        except (OSError, ValueError, TypeError, RuntimeError):
-            pq_exists = False
+        except (OSError, ValueError, TypeError, RuntimeError, pl.exceptions.PolarsError) as exc:
+            summary_reason = f"unreadable_summary_file:{type(exc).__name__}"
+            # Rows read before the failure are not kept beside a file reported as refused.
+            summary_rows.clear()
+            summary_rows_without_simulation = 0
+        summary_status = PLAYBACK_GATE_ACCEPTED if summary_reason is None else PLAYBACK_GATE_REFUSED
+        by_sym.update(summary_rows)
+    if summary_status == PLAYBACK_GATE_REFUSED:
+        logging.getLogger(__name__).warning(
+            "historical_edge_bridge summary file refused (%s), nothing of it is taken: path=%s",
+            summary_reason,
+            eff_pq,
+        )
 
     for sym, min_tr in cal_trails.items():
         if sym not in by_sym:
@@ -3231,6 +3347,10 @@ def load_historical_edge_bridge(
         "source_calibration_manifest": str(eff_cal),
         "calibration_loaded": cal_loaded,
         "symbols_enriched_count": len(by_sym),
+        SUMMARY_GATE_STATUS_FIELD: summary_status,
+        SUMMARY_GATE_REASON_FIELD: summary_reason,
+        "summary_rows_taken": len(summary_rows),
+        "summary_rows_without_simulation": summary_rows_without_simulation,
     }
     if cal_rejected_reason is not None:
         provenance["calibration_rejected_reason"] = cal_rejected_reason
