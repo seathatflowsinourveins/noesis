@@ -2857,7 +2857,6 @@ class Guard:
     ended_reads_session: str = ""
     # The position ``fetch`` read for an adopted guard in the current ladder run, so that the
     # ladder does not read it a second time in that run.
-    _ladder_run_position: Any = None
     _in_ladder_fetch: bool = False
     # Item 835: the ladder's reads and order calls take slots. When and in which session a read
     # last showed an exit order of this guard working; when the ladder last sent an order call;
@@ -3628,10 +3627,7 @@ class Guard:
         if not memo_key or status not in BROKER_FINAL_ORDER_STATUSES:
             return False
         if memo_key not in self.ended_order_reads:
-            # An order ended since it was last read: the position a ladder run read before
-            # this may be older than the fill. The run reads it again after its rungs, and the
-            # ladder has something to act on.
-            self._ladder_run_position = None
+            # An order ended since it was last read: the ladder has something to act on.
             self._note_exit_act()
         filled = str(getattr(order, "filled_qty", None) or "0")
         self.ended_order_reads.pop(memo_key, None)
@@ -6830,8 +6826,6 @@ class Guard:
                 self.position_grew_since_fetch = False
                 self._clear_child_fill_event()
                 return
-            if self._in_ladder_fetch:
-                self._ladder_run_position = pos
             raw_qty = abs(Decimal(str(getattr(pos, "qty", "0") or "0")))
             avg_px = getattr(pos, "avg_entry_price", None)
             exit_side_str = "sell" if self.side == "LONG" else "buy"
@@ -8543,7 +8537,6 @@ class Guard:
         preserve_working_stops = bool(
             self.deferred_residual_exit and not force_exit and not self.adverse_below_entry_cut
         )
-        self._ladder_run_position = None
         if self.ended_reads_session != session:
             # Item 835: the session changed since the last run (or this is the first run): what
             # was read as ended is read once more before it is relied on again.
@@ -8551,9 +8544,10 @@ class Guard:
             self.ended_reads_session = session
             self._note_exit_act()
         if self._synthetic_parent or not self._entry_and_stop_ended_by_read():
-            # Item 835: an adopted guard has no entry order to read; its position is read here
-            # once and serves the whole run. An entry order and stop that a read showed as ended
-            # are not read again until the guard tracks another order id.
+            # Item 835: an adopted guard has no entry order to read; its fetch reads the
+            # position, for the filled quantity. (What the run sends is sized on the position
+            # read after the rungs, below, never on this one.) An entry order and stop that a
+            # read showed as ended are not read again until the guard tracks another order id.
             self._in_ladder_fetch = True
             try:
                 self.fetch()
@@ -8620,8 +8614,7 @@ class Guard:
                             order.id,
                             exc,
                         )
-                        # The cancel raced a change at the broker: read again. For an adopted
-                        # guard this replaces the position kept for the run with a newer one.
+                        # The cancel raced a change at the broker: read again.
                         self._in_ladder_fetch = True
                         try:
                             self.fetch()
@@ -8780,8 +8773,11 @@ class Guard:
             # time at which the ladder is due to act: the run then is an acting run.
             self._arm_exit_act_at(self.next_exit_attempt_mono)
             return
-        position = self._ladder_run_position
-        self._ladder_run_position = None
+        # The position is the last read of a run that sends an exit order, in every mode: it
+        # is read here, after the entry order, the stop and the rungs (and after the open
+        # orders, where working stops are kept). A sale this process does not track that
+        # lands between two reads of the run is then in the position the run sizes its order
+        # on. The position an adopted guard's fetch read at the start of the run is not used.
         open_orders: list[Any] | None = None
         if preserve_working_stops:
             # Item 835: in the mode that keeps working stops the orders are read first and the
@@ -8789,7 +8785,7 @@ class Guard:
             # lands between two reads of the run then shows in the position and not yet in an
             # order, so the run can only send less than is uncovered, never more: the working
             # orders that reduce the position, an owner's stop included, do not total more
-            # than the shares the broker shows. A position read earlier in the run is not used.
+            # than the shares the broker shows.
             open_orders, book_complete = _read_open_order_book(broker)
             if open_orders is None or not book_complete:
                 self._note_protection_fault(
@@ -8800,15 +8796,13 @@ class Guard:
                 # still owed, and the next run is an acting run, not a wait on the broker.
                 self._note_exit_act()
                 return
-            position = None
-        if position is None:
-            try:
-                position = broker.get_open_position(self.symbol)
-            except APIError as exc:
-                if exc.status_code != 404:
-                    raise
-                self._end_lifecycle_when_flat()
-                return
+        try:
+            position = broker.get_open_position(self.symbol)
+        except APIError as exc:
+            if exc.status_code != 404:
+                raise
+            self._end_lifecycle_when_flat()
+            return
         exposure = Decimal(str(position.qty))
         if exposure == 0:
             return

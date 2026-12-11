@@ -3,8 +3,9 @@
 Part 1 (ended orders). An order is *ended* for the ladder when a read of that order showed one of
 the four statuses the broker documents as final (``execution.BROKER_FINAL_ORDER_STATUSES``). An
 ended exit rung, and an ended entry order and stop, are not read again until the guard tracks
-another order id; the position is read once in a run. Nothing that ran before is skipped: the
-current working rung and the not-found check of the next rung are read on every run.
+another order id. Nothing that ran before is skipped: the current working rung and the
+not-found check of the next rung are read on every run, and the position is the last read of
+every run that sends an exit order.
 
 The guards here are adopted or owned on the fault-injecting broker simulator, whose call log
 counts every round trip.
@@ -5454,7 +5455,6 @@ _LADDER_STATE_OF_ONE_RUN = (
     "_ladder_reads",
     "_ladder_repeg_granted",
     "_ladder_run_acting",
-    "_ladder_run_position",
     "_ladder_run_rank",
     "_ladder_session",
     "_ladder_timer_run",
@@ -6264,7 +6264,7 @@ def _breached_in_one_second(
             False,
             False,
             {
-                "by guard": {"AAA": (9, 7, 2, 1), "BBB": (9, 7, 2, 59), "CCC": (8, 6, 2, 59)},
+                "by guard": {"AAA": (9, 7, 2, 1), "BBB": (10, 7, 2, 59), "CCC": (9, 6, 2, 59)},
                 "without a slot": 20,
                 "refused at the cap": 172,
                 "seconds with neither": [1, 59, 59],
@@ -6351,7 +6351,7 @@ def test_measured_three_guards_breached_in_one_second_on_a_lane_without_read_slo
             [1, 1, 0, 0, 0],
         ),
         (4, "the order-call slots", False, True, [1, 1, 5, 8], [0, 0, 4, 7], [0, 0, 0, 0]),
-        (5, "the order-call slots", False, True, [1, 1, 5, 8, 2], [0, 0, 4, 7, 1], [0, 0, 0, 0, 0]),
+        (5, "the order-call slots", False, True, [1, 1, 6, 9, 2], [0, 0, 5, 8, 1], [0, 0, 0, 0, 0]),
     ],
 )
 def test_measured_above_the_records_size_a_guard_stands_with_neither_stop_nor_exit_order(
@@ -6400,3 +6400,202 @@ def test_measured_above_the_records_size_a_guard_stands_with_neither_stop_nor_ex
     assert run.no_order_slot_with_no_stop_and_no_exit_order == slot
     assert run.without_a_slot == execution.EXIT_UNSLOTTED_READS_MAX_PER_MINUTE == 20
     assert run.account_calls <= 180 + 20 <= 200 and run.sent_in_the_busiest_minute <= 200
+
+
+# ============================================================================================
+# Part 14: the position is the last read of a run that sends an exit order, in every mode
+#
+# What a run sends is sized on the position, and the position is read after everything else
+# the run reads: the entry order and stop, the rungs, the open orders. A sale that is not
+# tracked (the owner's hand, a fill of an order of the owner's) landing between any two reads
+# of the run then shows in the position the run acts on. An adopted guard's fetch reads the
+# position too, at the start of the run, for the filled quantity; that reading sizes nothing.
+# ============================================================================================
+
+_SALES = {"part": 4, "all": 10, "through zero": 15}
+
+
+def _exit_owed_while_flattening(
+    root: Path, owned: bool
+) -> tuple[FaultInjectingAlpacaSim, execution.Guard, str, Decimal]:
+    """A guard that flattens everything, its stop read as ended and its exit order not out.
+
+    The submit of the run before failed in transit, so this run reads no order as newly ended.
+    Returns the session and the price of its prints too.
+    """
+    if owned:
+        sim, guard = _owned(root)
+        guard._set_reverse_flatten()
+        session, price = "RTH", Decimal("100.00")
+        tiers._tick(guard, price, session)  # cancels the stop leg
+    else:
+        _farm, sim, guards = _adopted(root)
+        guard = guards["NVDA"]
+        session, price = _SESSION, _trigger(guard, sim)  # the first run cancels the stop
+    sim.fail_next("submit_order", 500)
+    tiers._tick(guard, price, session)
+    assert guard.protection_fault_code == "EXIT_REFUSED_HTTP_500" and _exit_orders(sim) == []
+    assert guard.child is None or guard.ended_by_read(guard.child)
+    assert tiers._stop_cover_qty(sim, "NVDA") == 0
+    return sim, guard, session, price
+
+
+def _exit_owed_while_keeping_stops(
+    root: Path, owned: bool
+) -> tuple[FaultInjectingAlpacaSim, execution.Guard, str, Decimal]:
+    """A guard about to send its first exit order in the mode that keeps working stops.
+
+    Half the position is under a stop of the owner's, the other half under nothing. The
+    adopted guard reaches the mode by its own path (``_residual``). The owned guard is put in
+    it by the guard's own setters, with the state the entry leaves behind: its stop leg gone
+    and the owner's stop read as the working cover.
+    """
+    if not owned:
+        sim, guard, _owner_stop, breach = _residual(root)
+        return sim, guard, "RTH", breach
+    sim, guard = _owned(root)
+    held = int(tiers._position_qty(sim, "NVDA"))
+    sim.external_cancel(guard.child.id)
+    sim.submit_order(
+        StopOrderRequest(
+            symbol="NVDA",
+            qty=held // 2,
+            side=OrderSide.SELL,
+            stop_price=95.0,
+            time_in_force=TimeInForce.GTC,
+        )
+    )
+    breach = Decimal(str(guard.stop)) - Decimal("0.50")
+    sim.set_price("NVDA", str(breach))
+    guard._set_triggered()
+    guard._set_deferred_residual_exit()
+    guard.deferred_residual_allow_nonstop_release = True
+    return sim, guard, "RTH", breach
+
+
+def _a_run_with_a_sale(
+    monkeypatch: pytest.MonkeyPatch,
+    sim: FaultInjectingAlpacaSim,
+    guard: execution.Guard,
+    session: str,
+    price: Decimal,
+    *,
+    after_read: int,
+    shares: int,
+    free_quantity_shown: bool,
+) -> list[str]:
+    """One print for the guard; the owner sells ``shares`` right after its ``after_read``-th read.
+
+    Returns the names of the reads the run made, in order. With ``free_quantity_shown`` unset
+    every position read comes back without its free quantity.
+    """
+    names: list[str] = []
+
+    def counted(real: Any, name: str) -> Any:
+        def read(*args: Any, **kwargs: Any) -> Any:
+            try:
+                answer = real(*args, **kwargs)
+                if name == "get_open_position" and not free_quantity_shown:
+                    answer = SimpleNamespace(
+                        symbol=answer.symbol,
+                        qty=answer.qty,
+                        side=answer.side,
+                        avg_entry_price=answer.avg_entry_price,
+                        current_price=answer.current_price,
+                    )
+                return answer
+            finally:
+                names.append(name)
+                if len(names) == after_read:
+                    sim.open_position("NVDA", -shares, "99.00")
+
+        return read
+
+    with monkeypatch.context() as patched:
+        for name in _RESIDUAL_READS:
+            patched.setattr(sim, name, counted(getattr(sim, name), name))
+        guard.partial_cover_check_mono = 0.0
+        tiers._tick(guard, price, session)
+    return names
+
+
+@pytest.mark.parametrize("free_quantity_shown", [True, False])
+@pytest.mark.parametrize("sale", sorted(_SALES))
+@pytest.mark.parametrize("owned", [False, True], ids=["adopted", "owned"])
+@pytest.mark.parametrize("keeps_stops", [False, True], ids=["flattens", "keeps stops"])
+def test_a_sale_between_two_reads_of_a_run_is_in_the_position_the_run_sizes_its_exit_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    keeps_stops: bool,
+    owned: bool,
+    sale: str,
+    free_quantity_shown: bool,
+) -> None:
+    """An untracked sale lands between two reads of the run that sends the exit order.
+
+    Every gap of the run is tried, in both modes, for an owned and an adopted guard, with the
+    position's free quantity shown and absent. The owner sells part of the free shares, all of
+    them, or sells through zero into a short. After the run no exit order of the ladder works
+    for more than the shares the broker shows on the guard's side, none was refused for
+    quantity, and a position on the other side is left alone.
+
+    (The adopted guard that flattens everything sized its exit on the position its fetch read
+    at the start of the run when no order was newly read as ended in it: a sale of all ten
+    shares after that read was followed by an exit order for ten into a flat account.)
+    """
+    if keeps_stops and sale == "through zero":
+        pytest.skip("the owner's stop holds the other shares: the broker refuses such a sale")
+    build = _exit_owed_while_keeping_stops if keeps_stops else _exit_owed_while_flattening
+
+    def scenario(root: Path, after_read: int) -> tuple[Decimal, Decimal, Decimal, list[str]]:
+        sim, guard, session, price = build(root, owned)
+        held = tiers._position_qty(sim, "NVDA")
+        free = held - _reducing_orders_qty(sim)
+        assert free >= 5 and _exit_orders(sim) == []
+        # The sale is 4, 10 or 15 tenths of the shares no order holds.
+        shares = int(free * _SALES[sale] / 10)
+        since = len(sim.call_log)
+        _a_run_with_a_sale(
+            monkeypatch,
+            sim,
+            guard,
+            session,
+            price,
+            after_read=after_read,
+            shares=shares,
+            free_quantity_shown=free_quantity_shown,
+        )
+        shown = tiers._position_qty(sim, "NVDA")
+        assert shown == held - shares, "the sale landed inside the run"
+        return (
+            shown,
+            _working_exit_qty(sim),
+            _reducing_orders_qty(sim),
+            _refused_for_quantity(sim, since),
+        )
+
+    def rehearsal() -> list[str]:
+        sim, guard, session, price = build(tmp_path / "rehearsal", owned)
+        names = _a_run_with_a_sale(
+            monkeypatch,
+            sim,
+            guard,
+            session,
+            price,
+            after_read=10_000,
+            shares=1,
+            free_quantity_shown=free_quantity_shown,
+        )
+        assert len(_exit_orders(sim)) == 1  # this is the run that sends the exit order
+        return names
+
+    reads = rehearsal()
+    assert len(reads) >= 2, reads
+    for after_read in range(1, len(reads)):
+        shown, working, reducing, refused = scenario(tmp_path / f"gap{after_read}", after_read)
+        assert working <= max(shown, Decimal("0")), (after_read, shown, working)
+        assert reducing <= max(shown, Decimal("0")), (after_read, shown, reducing)
+        assert refused == [], (after_read, refused)
+    # Which is to say: the position is the last read of the run.
+    assert reads[-1] == "get_open_position", reads
+
