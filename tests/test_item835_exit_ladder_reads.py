@@ -3264,6 +3264,17 @@ def test_a_failed_rebuild_after_a_ledger_change_is_held_before_the_next_try(
 # --------------------------------------------------------------------------------------------
 
 
+def _unread_runs(unread_at: list[int]) -> tuple[int, int | None]:
+    """Of the seconds at which a lane's coverage pass went unread (one pass every two
+    seconds): the most passes in a row, and the last such second (None: every pass read)."""
+    longest = run = 0
+    before: int | None = None
+    for second in unread_at:
+        run = run + 1 if before is not None and second - before == 2 else 1
+        longest, before = max(longest, run), second
+    return longest, (unread_at[-1] if unread_at else None)
+
+
 def _session_open(
     root: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3372,6 +3383,7 @@ def _session_open(
     late_submit: int | None = None
     calls_by_second: list[int] = []
     unslotted_by_guard: dict[str, int] = dict.fromkeys(guards, 0)
+    unread_at: list[int] = []
     ledger_since: int | None = None
     ledger_hold_until = 0
     ledger_last_rebuild = -ledger_interval
@@ -3435,6 +3447,8 @@ def _session_open(
             for acct, each in farm.lanes.items():
                 pair, _fault = execution._read_lane_broker_snapshot_pair(acct, each, now_s)
                 unread[acct] += int(pair is None)
+                if pair is None and acct == _ACCOUNT:
+                    unread_at.append(second)
             if events and closing.lifecycle_closed and "DDD" not in rebuild_waits:
                 pending.setdefault(f"{_ACCOUNT}:DDD", second)
             if pending and execution._take_pass_rebuild_slots(
@@ -3493,6 +3507,8 @@ def _session_open(
             unserved_at_the_end=ledger_since is not None,
         ),
         unread=unread,
+        unread_in_a_row=_unread_runs(unread_at)[0],
+        last_unread_second=_unread_runs(unread_at)[1],
         skips_owed=skips_owed,
         skips_waiting=skips_waiting,
         reads={symbol: reads[symbol] for symbol in watched},
@@ -3724,6 +3740,8 @@ def test_measured_a_session_open_with_three_exit_orders_not_accepted_for_405_sec
         "rebuild_waits": run.rebuild_waits,
     }
     assert measured == figures
+    if stuck_cancel == "accepted":
+        assert (run.unread_in_a_row, run.last_unread_second) == (5, 58)
     # The cap holds the account's calls inside the broker's allowance in both.
     assert run.busiest_minute <= 180 + execution.EXIT_UNSLOTTED_READS_MAX_PER_MINUTE < 200
 
@@ -3850,6 +3868,7 @@ def _stuck_stops(
     deferred: list[bool] = []
     lowest_free = lane.rate_budget.max_rpm
     unread = dict.fromkeys(farm.lanes, 0)
+    unread_at: list[int] = []
     served = {"acting": 0, "acting skipped": 0, "waiting": 0, "waiting skipped": 0}
     further: dict[str, int | None] = {"first read": None, "first order call": None, "exit": None}
 
@@ -3879,6 +3898,8 @@ def _stuck_stops(
             for acct, each in farm.lanes.items():
                 pair, _fault = execution._read_lane_broker_snapshot_pair(acct, each, now_s)
                 unread[acct] += int(pair is None)
+                if pair is None and acct == _ACCOUNT:
+                    unread_at.append(second)
         now_mono = clock.monotonic()
         for guard in sorted(in_exit, key=lambda g: g.exit_reads_order(_SESSION, now_mono)):
             if guard.lifecycle_closed or (
@@ -3906,6 +3927,8 @@ def _stuck_stops(
         further=further,
         lowest_free=lowest_free,
         unread=unread[_ACCOUNT],
+        unread_in_a_row=_unread_runs(unread_at)[0],
+        last_unread_second=_unread_runs(unread_at)[1],
         unread_elsewhere=sum(unread.values()) - unread[_ACCOUNT],
         shares=[round(100 * sum(deferred[:end]) / end) for end in (60, 120, 260, seconds)],
         deferred_after_the_first_two_minutes=sum(deferred[120:]),
