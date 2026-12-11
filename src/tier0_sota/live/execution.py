@@ -11382,6 +11382,7 @@ def _take_last_class_rebuild_slots(
     note_deferral: Callable[[AlpacaPaperLane, str, str], None],
     *,
     room_for: int = 0,
+    consume: bool = True,
 ) -> bool:
     """The read slots of a rebuild of the last class: every lane or none (Item 835).
 
@@ -11392,6 +11393,10 @@ def _take_last_class_rebuild_slots(
     again later. ``room_for`` further reads (the pair of the stop check that ends the rebuild)
     must fit above the floor as well; they are taken when they are made. (The rebuild the
     coverage pass asks for has its own rule: ``_take_rebuild_reads``.)
+
+    ``consume=False`` only asks whether the room is there (and counts the deferral when it is
+    not): the caller decides on it, and the rebuild takes the slots itself once the runner
+    database has opened, so that a rebuild that fails before it reads takes none.
     """
     now_s = time.time()
     lanes = list(farm.lanes.values())
@@ -11406,6 +11411,8 @@ def _take_last_class_rebuild_slots(
                 f"needs {per_lane + room_for} above a floor of {floor}",
             )
             return False
+    if not consume:
+        return True
     for lane in lanes:
         for _ in range(per_lane):
             if not lane.rate_budget.try_consume(now_s, is_exit=False):
@@ -19066,15 +19073,15 @@ def run_execution(
             LEDGER_REBUILD_FAILURE_HOLD_SECS,
         )
 
-    def take_ledger_rebuild_slots() -> bool:
-        """The read slots of a rebuild after a ledger change: every lane or none (Item 835).
+    def ledger_rebuild_has_room() -> bool:
+        """Room for the reads of a rebuild after a ledger change, on every lane (Item 835).
 
-        Last class: above the floor on every lane, never on the reserve. Without them nothing
+        Last class: above the floor on every lane, never on the reserve. Without it nothing
         is read; the ledger signature stays as it was, so the change is not lost, and the next
-        tick tries again. With them the interval starts.
+        tick tries again. With it the interval starts; the rebuild takes the slots itself.
         """
         nonlocal ledger_rebuild_last_mono
-        if not take_rebuild_read_slots(REBUILD_READS_ACCOUNT_REFRESH, "ledger change"):
+        if not rebuild_read_room("ledger change"):
             return False
         ledger_rebuild_last_mono = time.monotonic()
         return True
@@ -19187,22 +19194,37 @@ def run_execution(
                     now_utc=now_dt,
                 )
 
-    def take_rebuild_read_slots(per_lane: int, what: str) -> bool:
-        """Take the read slots of a rebuild for a new scan generation: every lane or none."""
+    def rebuild_read_room(what: str, *, consume: bool = False) -> bool:
+        """Whether a rebuild from an account refresh has its read room on every lane.
+
+        Three reads for the refresh and room for the pair of the stop check, above the floor.
+        With ``consume`` the refresh's slots are taken, on every lane or on none.
+        """
         return _take_last_class_rebuild_slots(
-            farm, per_lane, what, note_read_deferral, room_for=REBUILD_READS_STOP_CHECK_PAIR
+            farm,
+            REBUILD_READS_ACCOUNT_REFRESH,
+            what,
+            note_read_deferral,
+            room_for=REBUILD_READS_STOP_CHECK_PAIR,
+            consume=consume,
         )
 
     def _reconcile_live_guards(
         now_dt: datetime,
         sess: str,
         rows_map: dict[str, dict[str, Any]] | None = None,
-    ) -> None:
-        """Rebuild the guards from an account refresh of every lane.
+        *,
+        what: str,
+    ) -> bool:
+        """Rebuild the guards from an account refresh of every lane; False if it read nothing.
 
-        The caller has taken the refresh's read slots (``take_rebuild_read_slots``). The stop
-        check that ends it acts on a pair read after the adoption, and that pair also serves
-        the coverage pass of the same tick when nothing was sent to the broker since
+        The caller has found room for the refresh's reads (``rebuild_read_room``). The slots
+        are taken here, after the runner database has opened: a rebuild that fails before it
+        reads (a database that cannot be opened, on every tick) takes none, and so cannot
+        take the read room from the coverage pass. Should the room be gone by then, nothing
+        is read and nothing applied, as for any rebuild that gets no slots. The stop check
+        that ends the rebuild acts on a pair read after the adoption, and that pair also
+        serves the coverage pass of the same tick when nothing was sent to the broker since
         (Item 835).
         """
         nonlocal cached_ledger_sig, guards, stop_coverage_actions
@@ -19216,6 +19238,8 @@ def run_execution(
             lock_attempts=30,
             lock_retry_base_sec=0.1,
         ):
+            if not rebuild_read_room(what, consume=True):
+                return False
             positions = refresh_accounts(farm, now_dt, sess, publish=False) or {}
             guards = restore_guards(farm, positions, existing_guards=guards)
             adoption_skips.clear()
@@ -19291,6 +19315,7 @@ def run_execution(
                             sess, ref_px, guard._trail_spec(sess, ref_px)
                         )
         cached_ledger_sig = ledger_sig_before
+        return True
 
     def audit_coverage(
         snapshots: Mapping[str, tuple[list[Any], list[Any]]], now_dt: datetime, sess: str
@@ -20071,10 +20096,11 @@ def run_execution(
         # change runs no more often than LEDGER_REBUILD_MIN_INTERVAL_SECS. No read of a
         # rebuild goes out without a slot.
         if not 0 <= (now - scan_ts).total_seconds() < 90:
-            if ledger_changed and take_ledger_rebuild_slots():
+            if ledger_changed and ledger_rebuild_has_room():
                 cur_sess = current_session()
                 try:
-                    _reconcile_live_guards(now, cur_sess)
+                    if not _reconcile_live_guards(now, cur_sess, what="ledger change"):
+                        ledger_rebuild_last_mono = float("-inf")  # nothing read: no interval
                 except Exception:
                     note_ledger_rebuild_failed()
                     raise
@@ -20098,11 +20124,12 @@ def run_execution(
             cached_tca_sig = tca_sig
         calibration_ok = cached_tca_ok
         if doc["generated_at_utc"] == scan_generation:
-            if ledger_changed and take_ledger_rebuild_slots():
+            if ledger_changed and ledger_rebuild_has_room():
                 cur_sess = current_session()
                 rows_cached = _merge_scanner_candidate_rows(doc, default_session=cur_sess)
                 try:
-                    _reconcile_live_guards(now, cur_sess, rows_cached)
+                    if not _reconcile_live_guards(now, cur_sess, rows_cached, what="ledger change"):
+                        ledger_rebuild_last_mono = float("-inf")  # nothing read: no interval
                 except Exception:
                     note_ledger_rebuild_failed()
                     raise
@@ -20119,7 +20146,7 @@ def run_execution(
                 note_reconcile_recovered()
             return
         nonlocal disarmed_false_alarms_total, scan_deferred_since
-        if not take_rebuild_read_slots(REBUILD_READS_ACCOUNT_REFRESH, "new scanner generation"):
+        if not rebuild_read_room("new scanner generation"):
             # Item 835: no room for this generation's account refresh. Nothing is rebuilt, and
             # the candidates of the generation before it are cleared, as for a stale scan: the
             # scanner has replaced that plan, and no entry goes out on it. The next tick tries
@@ -20184,7 +20211,12 @@ def run_execution(
                         mtf_watch_symbols.add(b_sym)
         # Serialize ledger reconciliation with the scheduled observation.
         rows = _merge_scanner_candidate_rows(doc, default_session=session)
-        _reconcile_live_guards(now, session, rows)
+        if not _reconcile_live_guards(now, session, rows, what="new scanner generation"):
+            # The room found above was gone when the runner database had opened: nothing was
+            # read. As for a deferred generation, the next tick tries again.
+            if scan_deferred_since is None:
+                scan_deferred_since = time.monotonic()
+            return
         scan_generation = doc["generated_at_utc"]
         attempts.clear()
         macro_regime = doc["macro_regime"]["regime"]

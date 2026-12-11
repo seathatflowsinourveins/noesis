@@ -5406,3 +5406,81 @@ def test_the_regime_flip_of_a_new_scan_is_applied_on_its_first_tick_though_its_r
     # After the rebuild of the same generation the guard was not counted again.
     assert seen["generations_end"] == first
     assert run.ctx.guards["AMD"].reverse_flatten is True
+
+
+# ============================================================================================
+# Part 11: a rebuild that fails before it reads
+# ============================================================================================
+
+
+@pytest.mark.parametrize("path", ["ledger change", "new scan"])
+def test_a_rebuild_that_cannot_open_the_runner_database_takes_no_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """The runner database cannot be opened, on every tick, while a rebuild is owed.
+
+    The rebuild takes its read slots only after the database has opened, so each failed try
+    takes none: the lanes' budgets move only by what was really read. The coverage pass goes
+    on reading on every tick, and a stop cancelled from outside meanwhile is put back by it.
+    (The hold after a failed rebuild and its interval are set to nothing here, so that the
+    rebuild after a ledger change is tried on every tick like the one for a new scan.)
+    """
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    sim.open_position("AMD", 10, "50.00")
+    marks: dict[str, dict[str, int]] = {}
+    used: dict[str, dict[str, int]] = {}
+    seen: dict[str, Any] = {}
+    failing = {"on": False, "tries": 0}
+    real_open = execution.open_bounded_duckdb
+
+    def open_database(database: Any, *args: Any, **kwargs: Any) -> Any:
+        if failing["on"] and Path(database).name == "paper_farm_runner.duckdb":
+            failing["tries"] += 1
+            raise RuntimeError("scripted: the runner database cannot be opened")
+        return real_open(database, *args, **kwargs)
+
+    monkeypatch.setattr(execution, "open_bounded_duckdb", open_database)
+    monkeypatch.setattr(execution, "LEDGER_REBUILD_FAILURE_HOLD_SECS", 0.0)
+    monkeypatch.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", 0.0)
+
+    def budgets(ctx: SimpleNamespace, name: str) -> None:
+        used[name] = {acct: _used(lane) for acct, lane in ctx.farm.lanes.items()}
+
+    def breaks(ctx: SimpleNamespace) -> None:
+        failing["on"] = True
+        if path == "ledger change":
+            _record_a_fill(ctx)
+        else:
+            doc = tiers._scan_with_one_mover("PRE_MARKET", "LONG")[0]
+            (tmp_path / "manifests" / tiers._SCAN_MANIFEST).write_text(
+                json.dumps(doc), encoding="utf-8"
+            )
+        _marker(sims, marks, "from")(ctx)
+        budgets(ctx, "from")
+
+    def stop_cancelled(_ctx: SimpleNamespace) -> None:
+        (stop,) = tiers._resting_stops(sim, "AMD")
+        sim.external_cancel(stop.id)
+        seen["tries_by_then"] = failing["tries"]
+
+    def after(ctx: SimpleNamespace) -> None:
+        _marker(sims, marks, "to")(ctx)
+        budgets(ctx, "to")
+        seen["cover"] = tiers._stop_cover_qty(sim, "AMD")
+
+    _supervise(tmp_path, sims, {3: breaks, 5: stop_cancelled, 7: after}, ticks=8)
+    # The rebuild was tried on every tick and failed before it read.
+    assert seen["tries_by_then"] >= 2 and failing["tries"] >= 4
+    for acct, each in sims.items():
+        calls = each.call_log[marks["from"][acct] : marks["to"][acct]]
+        names = [call.name for call in calls if call.kind == "read"]
+        # Only the coverage pass read: its pair on each of the four ticks, no account refresh.
+        assert "get_account" not in names, (acct, names)
+        assert names.count("get_all_positions") == 4, (acct, names)
+        # No slot went without a call: the budget moved by no more than the calls made (on
+        # a lane with nothing held, by exactly the pass's four pairs).
+        assert used["to"][acct] - used["from"][acct] <= len(calls), acct
+        if acct != _ACCOUNT:
+            assert used["to"][acct] - used["from"][acct] == len(calls) == 8, acct
+    assert seen["cover"] == 10  # the pass put the stop back
