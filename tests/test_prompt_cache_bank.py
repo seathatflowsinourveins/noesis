@@ -509,18 +509,19 @@ def test_dspy_gepa_gap3_v1_base_operational_timestamps_port_and_spend_cap(
         daily_budget_usd=Decimal("0.01"),
     )
     assert isinstance(cb, BaseCallback)
-    # 1,000 input ($0.005) + 100 output ($0.0025) = $0.0075 <= $0.01 -> allowed.
+    # Claude Opus 5.5 list price is USD 4.00 / 20.00 per 1M tokens:
+    # 1,000 input ($0.004) + 100 output ($0.002) = $0.0060 <= $0.01 -> allowed.
     cb.meter_entry(
         {"uuid": "call-1", "usage": {"input_tokens": 1000, "output_tokens": 100}},
     )
     assert cb.lm_calls == 1
-    assert cb.cumulative_spend_usd == Decimal("0.0075")
+    assert cb.cumulative_spend_usd == Decimal("0.0060")
     # Duplicate metering of same uuid must not double-count.
     cb.meter_entry(
         {"uuid": "call-1", "usage": {"input_tokens": 1000, "output_tokens": 100}},
     )
     assert cb.lm_calls == 1
-    # Second call pushes total to $0.015 > $0.01 -> DailyBudgetExceededError.
+    # Second call pushes total to $0.012 > $0.01 -> DailyBudgetExceededError.
     with pytest.raises(DailyBudgetExceededError):
         cb.meter_entry(
             {"uuid": "call-2", "usage": {"input_tokens": 1000, "output_tokens": 100}},

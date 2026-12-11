@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic WSL /tmp Age-Prune (every 30 minutes)
+
+[Timer]
+OnBootSec=15m
+OnUnitActiveSec=30m
+RandomizedDelaySec=60s
+Persistent=false
+Unit=tier0-wsl-tmp-prune.service
+
+[Install]
+WantedBy=timers.target

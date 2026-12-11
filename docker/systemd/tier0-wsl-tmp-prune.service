@@ -1,0 +1,17 @@
+# User-scope systemd unit: age-prune stale pytest and temp entries under the WSL /tmp tmpfs.
+# Install path: ~/.config/systemd/user/tier0-wsl-tmp-prune.service
+# Enable:       systemctl --user daemon-reload && systemctl --user enable --now tier0-wsl-tmp-prune.timer
+#
+# scripts/prune_wsl_tmp.py removes an entry only when it is stale, its pytest lock names no live
+# process, and no process has its working directory, an open file or a memory mapping inside it.
+# A systemd-tmpfiles rule cannot make that last check, so this unit carries the prune.
+[Unit]
+Description=Tier-0 SOTA WSL /tmp Age-Prune (stale pytest and temp entries with no open references)
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -I -B %h/noesis/scripts/prune_wsl_tmp.py --root /tmp --min-age-minutes 120 --target-bytes 2147483648 --apply
+TimeoutStartSec=120

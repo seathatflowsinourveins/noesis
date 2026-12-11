@@ -7397,6 +7397,32 @@ def _compute_tv_cloud_watchlist_delta(
     }
 
 
+_CLOUD_VERIFICATION_FUTURE_SKEW_S: float = 60.0
+
+
+def _cloud_verification_is_from_today(raw_verified_at: Any, *, now_utc: datetime) -> bool:
+    """True only when a cloud verification timestamp is from the refresh's New York date.
+
+    The timestamp must parse, carry a timezone, be no more than 24 hours old and not lie in the
+    future beyond a 60 s clock skew. A missing, naive or unparseable value is not "today".
+    """
+    if not isinstance(raw_verified_at, str) or not raw_verified_at.strip():
+        return False
+    raw = raw_verified_at.strip()
+    try:
+        verified_at = datetime.fromisoformat(
+            f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+        )
+    except ValueError:
+        return False
+    if verified_at.tzinfo is None or verified_at.utcoffset() is None:
+        return False
+    age_s = (now_utc - verified_at).total_seconds()
+    if age_s < -_CLOUD_VERIFICATION_FUTURE_SKEW_S or age_s > 86400.0:
+        return False
+    return verified_at.astimezone(NY_TZ).date() == now_utc.astimezone(NY_TZ).date()
+
+
 def refresh_tv_mcp_sync_receipt(
     *,
     out_dir: Path,
@@ -7435,6 +7461,10 @@ def refresh_tv_mcp_sync_receipt(
     refreshed["semi_auto_confirmed"] = False
     refreshed["live_execution_enabled"] = False
     refreshed["qty"] = 1
+    # The TradingView cloud sync shows charts, watchlists and compile results. It carries no
+    # order eligibility.
+    refreshed["display_only"] = True
+    refreshed["order_eligible"] = False
 
     # Preserve verbatim TradingView Cloud MCP quota/error state; never fabricate cloud IDs.
     raw_rec_off = existing_receipt.get("official_tv_mcp")
@@ -7489,6 +7519,16 @@ def refresh_tv_mcp_sync_receipt(
                     entry["local_sha256"] = local_sha
                     if entry.get("sha256"):
                         entry["sha256_matches_cloud"] = str(entry["sha256"]) == local_sha
+                # This refresh rewrites the receipt every tick without contacting the cloud,
+                # so it can only withdraw the flag: it stays true while the cloud's own
+                # verification timestamp is from today, and is never set to true here.
+                if "runtime_verified_today" in entry:
+                    still_today = _cloud_verification_is_from_today(
+                        entry.get("verified_at_utc"), now_utc=ts_utc
+                    )
+                    entry["runtime_verified_today"] = (
+                        entry["runtime_verified_today"] is True and still_today
+                    )
                 updated_vals[str(k)] = entry
             else:
                 updated_vals[str(k)] = v
