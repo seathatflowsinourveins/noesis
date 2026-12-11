@@ -8094,8 +8094,6 @@ class Guard:
             except APIError as exc:
                 if exc.status_code != 404:
                     raise
-                if not working_rung_read:
-                    self.exit_working_read_mono = 0.0  # this run read no working exit order
                 break
             visited_exit: set[str] = set()
             while getattr(existing, "replaced_by", None):
@@ -8697,6 +8695,53 @@ def _consume_read_slot(lane: AlpacaPaperLane, now_s: float) -> bool:
         return True
     lane.counters["reads_deferred_total"] = lane.counters.get("reads_deferred_total", 0) + 1
     return False
+
+
+_admission_deferral_logged: dict[int, float] = {}
+
+
+def take_admission_refresh_slots(farm: PaperFarmCoordinator, now_s: float, what: str) -> bool:
+    """Take the read slots of the account refresh before an admission, every lane or none.
+
+    Item 835. The refresh before an entry is admitted reads the account, the positions and the
+    open orders of every lane. It is the last in rank among the readers: it is made only while
+    every lane keeps the re-peg's headroom floor after its reads. With one lane short it is not
+    made, on any lane, and nothing is admitted on this print: an entry never goes out on an
+    inventory that was not read. The deferral is counted on the lane that was short
+    (``admission_refresh_deferred_total``) and logged, at once and then at most every
+    ``READ_DEFERRAL_LOG_SECS`` per lane. ``now_s`` is the admission's own clock, the one its
+    other budget tests use.
+    """
+    lanes = list(farm.lanes.values())
+    for lane in lanes:
+        left = unused_entry_modify_rpm_headroom(lane, now_s=now_s)
+        floor = effective_passive_entry_repeg_min_headroom_rpm(lane)
+        if left - REBUILD_READS_ACCOUNT_REFRESH >= floor:
+            continue
+        total = lane.counters.get("admission_refresh_deferred_total", 0) + 1
+        lane.counters["admission_refresh_deferred_total"] = total
+        now_mono = time.monotonic()
+        if now_mono - _admission_deferral_logged.get(id(lane), float("-inf")) >= (
+            READ_DEFERRAL_LOG_SECS
+        ):
+            _admission_deferral_logged[id(lane)] = now_mono
+            LOG.warning(
+                "admission_refresh_deferred_total on %s: account refresh before %s not made, "
+                "nothing admitted on this print: %d read slots left, needs %d above a floor of "
+                "%d (admission_refresh_deferred_total=%d)",
+                lane.account,
+                what,
+                left,
+                REBUILD_READS_ACCOUNT_REFRESH,
+                floor,
+                total,
+            )
+        return False
+    for lane in lanes:
+        for _ in range(REBUILD_READS_ACCOUNT_REFRESH):
+            if not lane.rate_budget.try_consume(now_s, is_exit=False):
+                raise RuntimeError("Admission read slot refused after its headroom check")
+    return True
 
 
 def _as_utc(moment: Any) -> datetime | None:
@@ -15709,7 +15754,73 @@ def admit_pending_reverse_on_tick(
     ):
         return False, farm.ibkr.submitter_block_reason(now_utc=now) or "IBKR_SUBMITTER_UNARMED"
 
-    # Re-verify live broker inventory immediately before admission.
+    pref_lane = farm.lanes.get(pending_rev.preferred_account) or next(iter(farm.lanes.values()))
+    ibkr_ready = (
+        not is_live_farm
+        and session == "OVERNIGHT"
+        and pending_rev.source_side == "LONG"
+        and farm.ibkr.is_gateway_ready(now_utc=now)
+        and farm.ibkr.daily_breaker_allows_entry()
+        and _lane_exit_reserve_intact(farm.ibkr, now.timestamp())
+    )
+    rev_hold_intent: engine.VenueOrderIntent = (
+        "OPERATOR_CONFIRMED_ENTRY"
+        if (is_micro_live_rev or is_conf_scaled_live_rev)
+        else "OWNER_LINEAGE_ENTRY"
+    )
+
+    def cooldown_reason(on_lane: AlpacaPaperLane, symbol: str, side: risk.Side) -> tuple[bool, str]:
+        return is_rapid_reentry_ready_for_lane(
+            on_lane,
+            reentry_cooldowns.get(symbol),
+            side=side,
+            now_utc=now,
+            opposite_side_cooldown_secs=float(
+                on_lane.profile.get(
+                    "opposite_side_cooldown_secs", OPPOSITE_SIDE_REVERSE_COOLDOWN_SECS
+                )
+            ),
+        )
+
+    # Item 835: a reverse the cooldown is going to refuse, or one that finds no lane with an
+    # entry slot, is refused here, before any request goes to the broker. The route and the
+    # lane are resolved as they are further down; where the route itself needs a broker read
+    # (the IBKR overnight short), the decision is left to its place below, behind the refresh,
+    # which takes read slots.
+    if not ibkr_ready:
+        early_sym, early_side, early_origin = resolve_reverse_candidate_for_session(
+            pending_rev.to_dict(),
+            session=session,
+            venue_profile=pref_lane.venue_profile,
+        )
+        early_lane, early_lane_reason = None, ""
+        if early_sym == sym:
+            early_lane, early_lane_reason = _select_reverse_lane(
+                farm,
+                pending_rev,
+                origin=early_origin,
+                now_s=now.timestamp(),
+                session=session,
+                side=early_side,
+                ibkr_ready=False,
+            )
+        if early_lane_reason == "EXIT_RESERVE_EXHAUSTED":
+            # No lane has an entry slot left, so none has room for the refresh either.
+            return False, early_lane_reason
+        if early_lane is not None and not (
+            is_live_farm and early_lane.entry_hold_reason(rev_hold_intent) is not None
+        ):
+            _, early_reason = cooldown_reason(early_lane, early_sym, early_side)
+            if early_reason in ("REENTRY_COOLDOWN_ACTIVE", "OPPOSITE_SIDE_COOLDOWN_ACTIVE"):
+                early_lane.counters["reentry_cooldown_blocks"] = (
+                    early_lane.counters.get("reentry_cooldown_blocks", 0) + 1
+                )
+                return False, early_reason
+
+    # Re-verify live broker inventory immediately before admission. The refresh takes its read
+    # slots on every lane or is not made (Item 835); without it nothing is admitted.
+    if not take_admission_refresh_slots(farm, now.timestamp(), f"the reverse into {sym}"):
+        return False, "ADMISSION_REFRESH_DEFERRED"
     positions = refresh_accounts(farm, now, session, publish=False) or {}
     lock_snap_live = farm.symbol_lock.snapshot()
     if (
@@ -15724,15 +15835,6 @@ def admit_pending_reverse_on_tick(
         return False, "NOT_CONFIRMED_FLAT"
 
     # Re-resolve route for the live session (e.g., AFTER_HOURS -> OVERNIGHT inverse substitution).
-    pref_lane = farm.lanes.get(pending_rev.preferred_account) or next(iter(farm.lanes.values()))
-    ibkr_ready = (
-        not is_live_farm
-        and session == "OVERNIGHT"
-        and pending_rev.source_side == "LONG"
-        and farm.ibkr.is_gateway_ready(now_utc=now)
-        and farm.ibkr.daily_breaker_allows_entry()
-        and _lane_exit_reserve_intact(farm.ibkr, now.timestamp())
-    )
     if (
         ibkr_ready
         and lookup_alpaca_paper_borrow([src_sym], pref_lane.trading_client)
@@ -15796,23 +15898,9 @@ def admit_pending_reverse_on_tick(
         )
         if lane is None:
             return False, lane_reason
-        rev_hold_intent: engine.VenueOrderIntent = (
-            "OPERATOR_CONFIRMED_ENTRY"
-            if (is_micro_live_rev or is_conf_scaled_live_rev)
-            else "OWNER_LINEAGE_ENTRY"
-        )
         if is_live_farm and (hold_reason := lane.entry_hold_reason(rev_hold_intent)) is not None:
             return False, hold_reason
-        opp_cd_secs = float(
-            lane.profile.get("opposite_side_cooldown_secs", OPPOSITE_SIDE_REVERSE_COOLDOWN_SECS)
-        )
-        cd_ok, cd_reason = is_rapid_reentry_ready_for_lane(
-            lane,
-            target_cd,
-            side=eff_side,
-            now_utc=now,
-            opposite_side_cooldown_secs=opp_cd_secs,
-        )
+        cd_ok, cd_reason = cooldown_reason(lane, eff_sym, eff_side)
         if not cd_ok:
             if cd_reason in ("REENTRY_COOLDOWN_ACTIVE", "OPPOSITE_SIDE_COOLDOWN_ACTIVE"):
                 lane.counters["reentry_cooldown_blocks"] = (
@@ -17986,6 +18074,26 @@ def run_execution(
     def _record_tick_skip(reason: str) -> None:
         tick_admission_skips[reason] = tick_admission_skips.get(reason, 0) + 1
 
+    def admissible_entry_quote(
+        sym: str, feed: DataFeed, session: str
+    ) -> tuple[Decimal, Decimal, datetime] | None:
+        """The latest quote of ``sym`` as ``(bid, ask, time)`` if an entry may go out on it.
+
+        One request to the data service. The quote must be uncrossed, no older than five
+        seconds and pass the session's microstructure test.
+        """
+        quote = data.get_stock_latest_quote(
+            StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
+        )[sym]
+        bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
+        if (
+            not 0 < bid <= ask
+            or not 0 <= (datetime.now(UTC) - quote.timestamp).total_seconds() <= 5
+            or not quote_microstructure_allows_entry(bid, ask, session)
+        ):
+            return None
+        return bid, ask, quote.timestamp
+
     def _calibration_allows_entry() -> bool:
         nonlocal tca_calibration_block_reason
         if is_live:
@@ -20055,7 +20163,20 @@ def run_execution(
                 else "EXTERNAL_FARM_ACTIVE"
             )
             return  # A distinct live external farm owns execution; do not poison attempts.
-        # Recheck all three account inventories immediately before admission.
+        # Item 835: the quote is tested before the account refresh. It is a request to the
+        # data service and needs no account read, so a candidate refused on its quote print
+        # after print costs no read slot on any lane. The entry is not priced on this quote:
+        # the admit path takes it again below, after the refresh. A refusal here has a reason
+        # of its own, so that the count of the test after the refresh stays what it was.
+        if admissible_entry_quote(sym, feed, session) is None:
+            _record_tick_skip("QUOTE_MICROSTRUCTURE_OR_STALE_BEFORE_READ")
+            return
+        # Recheck all three account inventories immediately before admission. The refresh
+        # takes its read slots on every lane or is not made (Item 835): without it this print
+        # admits nothing, and the candidate stays for the next print.
+        if not take_admission_refresh_slots(farm, now.timestamp(), f"the entry into {sym}"):
+            _record_tick_skip("ADMISSION_REFRESH_DEFERRED")
+            return
         positions = refresh_accounts(farm, now, session, publish=False) or {}
         if (
             not is_live and not set(farm.required_accounts).issubset(positions)
@@ -20119,17 +20240,12 @@ def run_execution(
         if not asset_ok:
             _record_tick_skip(asset_skip_reason or "ASSET_UNTRADABLE_OR_NOT_OVERNIGHT")
             return
-        quote = data.get_stock_latest_quote(
-            StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
-        )[sym]
-        bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
-        if (
-            not 0 < bid <= ask
-            or not 0 <= (datetime.now(UTC) - quote.timestamp).total_seconds() <= 5
-            or not quote_microstructure_allows_entry(bid, ask, session)
-        ):
+        # The quote the entry is priced on is taken here, after the refresh, as before.
+        entry_quote = admissible_entry_quote(sym, feed, session)
+        if entry_quote is None:
             _record_tick_skip("QUOTE_MICROSTRUCTURE_OR_STALE")
             return
+        bid, ask, quote_ts = entry_quote
         cid = (
             "noesis-"
             + hashlib.sha256(f"{sym}:{effective_bar_close}:{side}".encode()).hexdigest()[:32]
@@ -20262,7 +20378,7 @@ def run_execution(
             current_session() != session
             or not _calibration_allows_entry()
             or not pre_bar_ok
-            or (now_pre - quote.timestamp).total_seconds() > 5
+            or (now_pre - quote_ts).total_seconds() > 5
         ):
             return
         # Live: a first-time scanner candidate is an autonomous (tier-3) entry gated by Key A

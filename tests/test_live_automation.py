@@ -1794,9 +1794,12 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
         ("MSFT", "ALPACA_PA3"),
     }
 
-    # 4. Execution worker honors liquid_ge10 TCA pass, keeps PAPER K2 record-only on PA1,
-    # and falls back PA1 -> PA2 when PA1's entry RPM reserve is exhausted (without tripping
-    # farm-wide R9 account gating across healthy PA2/PA3).
+    # 4. Execution worker with PA1's request budget used up. Item 835: the account refresh that
+    # a new scan generation and an admission need is made on every lane or on none, and only
+    # while each lane keeps read room. A lane without room therefore defers them on every lane:
+    # nothing is admitted on PA2 or PA3 either, where before Item 835 the entry fell back from
+    # PA1 to PA2. The deferral is counted on the lane that was short, and the healthy lanes are
+    # not gated (no farm-wide R9 account gating).
     from tier0_sota import risk as rk
 
     exec_dir = tmp_path / "exec_route"
@@ -1851,8 +1854,8 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
                 filled_avg_price=None,
             )
 
-    # PA1 tripped (-2% K2 drawdown, PAPER record-only) with entry RPM reserve exhausted;
-    # PA2 & PA3 healthy so routing falls back cleanly PA1 -> PA2 without farm-wide R9 gating.
+    # PA1 at a -2% K2 drawdown (PAPER record-only) with a request budget of one a minute;
+    # PA2 & PA3 healthy.
     brokers = {
         "ALPACA_PA1": _RoutedBroker("98000"),
         "ALPACA_PA2": _RoutedBroker("100000"),
@@ -1953,12 +1956,13 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
     monkeypatch.setattr(execution, "datetime", _RthClock)
     monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _: "RTH")
     execution.run_execution(exec_dir, stop=stop)
-    assert farm.lanes["ALPACA_PA1"].breaker.tripped is True
-    assert farm.lanes["ALPACA_PA1"].is_under_paper_breaker_override is True
     assert farm.lanes["ALPACA_PA2"]._account_entries_gated is False
-    assert len(brokers["ALPACA_PA1"].orders) == 0
-    assert len(brokers["ALPACA_PA2"].orders) == 1
-    assert len(brokers["ALPACA_PA3"].orders) == 0
+    assert farm.lanes["ALPACA_PA3"]._account_entries_gated is False
+    assert [len(brokers[acct].orders) for acct in sorted(brokers)] == [0, 0, 0]
+    assert farm.lanes["ALPACA_PA1"].counters["rebuild_deferred_total"] >= 1
+    for acct in ("ALPACA_PA2", "ALPACA_PA3"):
+        assert "rebuild_deferred_total" not in farm.lanes[acct].counters
+        assert "admission_refresh_deferred_total" not in farm.lanes[acct].counters
 
 
 def test_guard_flatten_first_regime_flip_and_auto_reverse(tmp_path: Path) -> None:
