@@ -16,7 +16,15 @@ import queue
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import (
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from collections.abc import Set as AbstractSet
 from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -785,8 +793,11 @@ REBUILD_READS_STOP_CHECK_PAIR = 2
 # change seen inside the interval is served at its end. (The ledgers change several times a
 # minute whether or not a lane holds anything: another process stamps its cursor there.)
 LEDGER_REBUILD_MIN_INTERVAL_SECS = 30.0
-# If that rebuild fails, the next try waits this long, so that a rebuild that keeps failing
-# does not take its read slots on every tick.
+# If that rebuild fails, the next try waits at least this long, so that a rebuild that keeps
+# failing does not take its read slots on every tick. A failed try has started the interval
+# above like any other, so as the two values stand the interval governs: the next try comes
+# LEDGER_REBUILD_MIN_INTERVAL_SECS after the failed one began. This value is what holds where
+# the interval is shorter than it.
 LEDGER_REBUILD_FAILURE_HOLD_SECS = 5.0
 # A deferred rebuild or an unread coverage pass is logged at once and then at most this often.
 READ_DEFERRAL_LOG_SECS = 30.0
@@ -847,7 +858,9 @@ GUARD_EXIT_ADVANCE_SECS = 1.0
 # accepted EXIT_REPEG_MIN_AGE_SECS after its submit, the end of the back-off after a refused
 # close-position order, the end of the hold on a cancel the broker accepted). The first run at
 # or after that time is an acting run, once for each such time; if it finds nothing to do the
-# guard waits again.
+# guard waits again. This is a rule of class 1: a guard whose exit order reads as working is
+# in class 3 or 2 whatever time has come, and what it may be due for, the re-peg of that
+# order, is asked on what the guard holds before every run (``_exit_repeg_due_locally``).
 EXIT_WORKING_READ_MAX_AGE_SECS = GUARD_DATA_STALE_SECS
 EXIT_LADDER_LAST_RANK_SHARE_SLOTS = 30
 EXIT_WAITING_RUN_CLASS = 3
@@ -3196,8 +3209,9 @@ class Guard:
     def _note_stop_ratchet_deferred(self) -> None:
         """The ratchet replace of the broker stop got no slot and waits (Item 835).
 
-        The stop at the broker stays where it is, which is looser than the guard's own; the
-        next print tries again. Each refusal is counted on the lane
+        The stop at the broker stays where it is, and so does the guard's own (it is moved
+        only with the replace, as before this change); the next print tries again. Each
+        refusal is counted on the lane
         (``stop_ratchet_deferred_total``), the longest wait of a replace on the lane is kept
         in milliseconds (``stop_ratchet_deferred_longest_ms``, a wait still going on
         included), and the start of a wait is logged.
@@ -8453,17 +8467,17 @@ class Guard:
         self._exit_act_at_rearmed = 0.0
         act_events = self._exit_act_events
         order_call_before = self.exit_last_order_call_mono
-        # The class and the acting state are set here, once, for the whole run. A run in which
-        # the re-peg rule can fire on what the guard already holds is an acting run of the
-        # first class: a re-peg that is due is not a wait on the broker.
-        rank, acting = self._ladder_read_class(session, now_mono)
-        self._ladder_repeg_granted = not acting and self._exit_repeg_due_locally(
-            price, session, now_mono, profile=profile, now_utc=now_utc
-        )
-        if self._ladder_repeg_granted:
-            rank, acting = 1, True
-        self._ladder_run_rank, self._ladder_run_acting = rank, acting
         try:
+            # The class and the acting state are set here, once, for the whole run. A run in
+            # which the re-peg rule can fire on what the guard already holds is an acting run
+            # of the first class: a re-peg that is due is not a wait on the broker.
+            rank, acting = self._ladder_read_class(session, now_mono)
+            self._ladder_repeg_granted = not acting and self._exit_repeg_due_locally(
+                price, session, now_mono, profile=profile, now_utc=now_utc
+            )
+            if self._ladder_repeg_granted:
+                rank, acting = 1, True
+            self._ladder_run_rank, self._ladder_run_acting = rank, acting
             # A run with a working exit order does not start unless the reads it cannot do
             # without fit: above the floor and the share for class 3, in the read room for
             # class 2. Class 1 is never held here.
@@ -8777,6 +8791,9 @@ class Guard:
                     "DEFERRED_STOP_FILLED_COVER_UNKNOWN",
                     "residual exit cannot verify stop cover on an incomplete open-order page",
                 )
+                # The run could not read what it acts on and has sent nothing: the act is
+                # still owed, and the next run is an acting run, not a wait on the broker.
+                self._note_exit_act()
                 return
             position = None
         if position is None:
@@ -8893,6 +8910,7 @@ class Guard:
                         "DEFERRED_STOP_FILLED_COVER_UNKNOWN",
                         "residual exit cannot verify stop cover after releasing non-stop orders",
                     )
+                    self._note_exit_act()  # as above: not read, nothing sent, still owed
                     return
                 if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
                     raise _ExitLadderDeferred("the position read after a release")
@@ -9183,6 +9201,25 @@ def guard_should_flatten_for_flip(
     return target_sym != sym and guard.side == "LONG" and origin.startswith("INVERSE_HEDGE_")
 
 
+def _guards_owed_a_flip_generation(
+    guards: Mapping[str, Guard], already_applied: set[str] | None
+) -> Iterator[tuple[str, Guard]]:
+    """The open guards a scan generation's flip policy has not reached yet (Item 835).
+
+    A guard is added to ``already_applied`` when the caller comes back for the next one, that
+    is, when the policy has finished with it. If the policy raises on a guard, that guard is
+    not marked, and the next try of the same generation reaches it again.
+    """
+    for sym, guard in guards.items():
+        if guard.lifecycle_closed:
+            continue
+        if already_applied is not None and guard.client_id in already_applied:
+            continue
+        yield sym, guard
+        if already_applied is not None:
+            already_applied.add(guard.client_id)
+
+
 def apply_regime_flip_policy(
     guards: Mapping[str, Guard],
     *,
@@ -9208,16 +9245,11 @@ def apply_regime_flip_policy(
     ``already_applied`` holds the client ids of the guards this generation was applied to
     (Item 835). The policy counts generations, so a generation that is applied on its first
     tick and again after its deferred rebuild must reach each guard once: a guard in the set
-    is skipped, every other guard is added.
+    is skipped, and a guard is added once the policy has finished with it (one it raised on
+    is reached again by the next try).
     """
     actions: list[str] = []
-    for sym, guard in guards.items():
-        if guard.lifecycle_closed:
-            continue
-        if already_applied is not None:
-            if guard.client_id in already_applied:
-                continue
-            already_applied.add(guard.client_id)
+    for sym, guard in _guards_owed_a_flip_generation(guards, already_applied):
         guard.adverse_macro_regime = int(market_regime)
         if not guard_should_flatten_for_flip(
             guard, market_regime=market_regime, rows=rows, session=session
@@ -11400,11 +11432,17 @@ def _take_rebuild_reads(
     waiting: str,
     note_deferral: Callable[[AlpacaPaperLane, str, str], None],
     on_reserve: bool = True,
+    consume: bool = True,
 ) -> bool:
     """``reads`` reads a lane for a rebuild that does not wait on read room: every lane or none.
 
+    ``consume=False`` asks only whether the slots are there (a deferral is counted all the
+    same) and takes none: the rebuild takes them once its runner database has opened.
+
     ``on_reserve=False`` is for a request that protects no position (an entry order's
-    unfilled rest with nothing held, or with its broker stop in place): read slots only.
+    unfilled rest with nothing held, or with its broker stop in place): read slots only for
+    these reads. (The pair of the stop check that ends the rebuild is another matter: it
+    reads on the reserve where a lane is short, see ``_read_lane_broker_snapshot_pair``.)
 
     The rule of the rebuild the coverage pass asks for (Item 835); the rebuild after a ledger
     change and the one for a new scan are of the last class
@@ -11441,6 +11479,8 @@ def _take_rebuild_reads(
                         f"{lane.account} {short_of}; waiting: {waiting}",
                     )
             return False
+    if not consume:
+        return True
     for lane, from_read_room, from_reserve in plan:
         for _ in range(from_read_room):
             if not lane.rate_budget.try_consume(now_s, is_exit=False):
@@ -11500,6 +11540,7 @@ def _take_pass_rebuild_slots(
     waiting: set[str],
     note_deferral: Callable[[AlpacaPaperLane, str, str], None],
     on_reserve: bool = True,
+    consume: bool = True,
 ) -> bool:
     """One read a lane for the rebuild the coverage pass asks for: every lane or none.
 
@@ -11517,6 +11558,7 @@ def _take_pass_rebuild_slots(
         waiting=str(sorted(waiting)),
         note_deferral=note_deferral,
         on_reserve=on_reserve,
+        consume=consume,
     )
 
 
@@ -11561,9 +11603,10 @@ def _read_lane_broker_snapshot_pair(
 ) -> tuple[tuple[list[Any], list[Any]] | None, str | None]:
     """Read one lane's ``(positions, open_orders)`` using two budgeted read slots (R14).
 
-    ``reserve_when_short`` is for the stop check that ends a rebuild which sent something
-    (Item 835): a position that rebuild adopted must not wait for read room to get its stop,
-    so a lane with no two read slots reads its pair on the exit reserve in its floored form.
+    ``reserve_when_short`` is for the stop check that ends the rebuild a coverage pass asked
+    for (Item 835), whatever the reason it was asked for: the adoption in that rebuild may
+    have adopted a position, which must not wait for read room to get its stop. A lane with
+    no two read slots then reads its pair on the exit reserve in its floored form.
     """
     read_room = unused_entry_modify_rpm_headroom(lane, now_s=now_s) >= 2
     if read_room:
@@ -18772,7 +18815,7 @@ def run_execution(
     scan_deferred_since: float | None = None
     # Item 835: the scan generation whose regime flip was applied, and the client ids of the
     # guards it was applied to (``apply_generation_flip``).
-    flip_applied: dict[str, Any] = {"generation": None, "guards": set()}
+    flip_applied: dict[str, Any] = {"generation": None, "guards": set(), "complete": None}
     ledger_rebuild_hold_until = 0.0
     ledger_rebuild_last_mono = float("-inf")
     # Item 835: what the account refresh of this tick read, for the coverage pass of the same
@@ -19142,11 +19185,17 @@ def run_execution(
                 )
 
     def note_ledger_rebuild_failed() -> None:
-        """Hold the next rebuild after a ledger change for a few seconds, and say so."""
+        """Hold the next rebuild after a ledger change, and say so.
+
+        The failed try started the interval (``ledger_rebuild_has_room``) and that is not
+        undone, so the next try waits for the longer of the hold and the interval.
+        """
         nonlocal ledger_rebuild_hold_until
         ledger_rebuild_hold_until = time.monotonic() + LEDGER_REBUILD_FAILURE_HOLD_SECS
         LOG.warning(
-            "guard rebuild (ledger change) failed; held for %.0f s before the next try",
+            "guard rebuild (ledger change) failed; held for %.0f s before the next try "
+            "(its interval, and never less than %.0f s)",
+            max(LEDGER_REBUILD_FAILURE_HOLD_SECS, LEDGER_REBUILD_MIN_INTERVAL_SECS),
             LEDGER_REBUILD_FAILURE_HOLD_SECS,
         )
 
@@ -19221,9 +19270,11 @@ def run_execution(
                 return "a fill still settling", REBUILD_SETTLING_RETRY_HOLD_SECS
         return f"not resolved ({', '.join(sorted(found)) or 'no action'})", REBUILD_RETRY_HOLD_SECS
 
-    def take_pass_rebuild_slots(waiting: set[str], *, on_reserve: bool = True) -> bool:
+    def take_pass_rebuild_slots(
+        waiting: set[str], *, on_reserve: bool = True, consume: bool = True
+    ) -> bool:
         """One read a lane for the rebuild the coverage pass asks for: every lane or none."""
-        return _take_pass_rebuild_slots(farm, waiting, note_read_deferral, on_reserve)
+        return _take_pass_rebuild_slots(farm, waiting, note_read_deferral, on_reserve, consume)
 
     def apply_generation_flip(
         doc: Mapping[str, Any],
@@ -19270,6 +19321,7 @@ def run_execution(
                     guard._trail_spec(sess, entry_ref),
                     now_utc=now_dt,
                 )
+        flip_applied["complete"] = doc["generated_at_utc"]
 
     def rebuild_read_room(what: str, *, consume: bool = False) -> bool:
         """Whether a rebuild from an account refresh has its read room on every lane.
@@ -19631,14 +19683,7 @@ def run_execution(
         # protects no position takes read slots only.
         on_reserve = bool(due) or any(uncovered for _id, uncovered in entry_rest.values())
         due |= set(entry_rest)
-        if due and take_pass_rebuild_slots(due, on_reserve=on_reserve):
-            for key, why in reasons.items():
-                counted_on = farm.lanes.get(key.partition(":")[0])
-                if counted_on is None:
-                    continue
-                for reason in why:
-                    counter = f"pass_rebuild_{reason.lower()}_total"
-                    counted_on.counters[counter] = counted_on.counters.get(counter, 0) + 1
+        if due and take_pass_rebuild_slots(due, on_reserve=on_reserve, consume=False):
             # Noted before the rebuild reads the ledgers, as in ``_reconcile_live_guards``.
             ledger_sig_before = _ledger_sig()
             with (
@@ -19649,6 +19694,19 @@ def run_execution(
                     lock_retry_base_sec=0.1,
                 ),
             ):
+                # The slots are taken here, after the runner database has opened, and the
+                # rebuild is counted here: one that cannot start takes nothing and is not
+                # counted as a rebuild. (The room found above cannot shrink meanwhile: nothing
+                # else of this process reads between the two.)
+                if not take_pass_rebuild_slots(due, on_reserve=on_reserve):
+                    raise RuntimeError("The pass's rebuild lost its read slots before it read")
+                for key, why in reasons.items():
+                    counted_on = farm.lanes.get(key.partition(":")[0])
+                    if counted_on is None:
+                        continue
+                    for reason in why:
+                        counter = f"pass_rebuild_{reason.lower()}_total"
+                        counted_on.counters[counter] = counted_on.counters.get(counter, 0) + 1
                 # The positions are read a second time on purpose: the list this pass was read
                 # from named the change, and a guard is removed only when a second list agrees
                 # (see the orphan-stop release in ``ensure_native_protective_stops``).
@@ -20237,8 +20295,9 @@ def run_execution(
             # The regime flip of this generation is applied on its first tick all the same,
             # as it was before the rebuild could be deferred: to the guards as they stand. A
             # flatten does not wait for read room, and it is not lost if the scan goes stale
-            # before its rebuild runs.
-            if flip_applied["generation"] != doc["generated_at_utc"]:
+            # before its rebuild runs. A try that raised part of the way is finished on the
+            # next tick: each guard is reached once.
+            if flip_applied["complete"] != doc["generated_at_utc"]:
                 deferred_sess = current_session()
                 apply_generation_flip(
                     doc,

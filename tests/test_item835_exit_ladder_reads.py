@@ -3593,7 +3593,7 @@ def test_a_failed_rebuild_after_a_ledger_change_is_held_before_the_next_try(
 ) -> None:
     assert execution.LEDGER_REBUILD_FAILURE_HOLD_SECS == 5.0
 
-    def account_reads_after_a_failure(root: Path, hold: float) -> int:
+    def account_reads_after_a_failure(root: Path, hold: float, interval: float = 0.0) -> int:
         sims = _resting_sims()
         marks: dict[str, dict[str, int]] = {}
         failing = {"on": False}
@@ -3614,7 +3614,7 @@ def test_a_failed_rebuild_after_a_ledger_change_is_held_before_the_next_try(
         with monkeypatch.context() as patched:
             patched.setattr(execution, "adopt_unmanaged_broker_positions", adopt)
             patched.setattr(execution, "LEDGER_REBUILD_FAILURE_HOLD_SECS", hold)
-            patched.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", 0.0)
+            patched.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", interval)
             _supervise(root, sims, {3: fill_recorded}, ticks=9, cadence=3600.0)
         return len(sims[_ACCOUNT].calls("get_account")) - sum(
             1
@@ -3632,6 +3632,10 @@ def test_a_failed_rebuild_after_a_ledger_change_is_held_before_the_next_try(
     )
     # Without a hold it is tried again on every tick, each try with its account refresh.
     assert account_reads_after_a_failure(tmp_path / "unheld", 0.0) >= 4
+    # As built the interval governs: the failed try started it, and a failure does not undo
+    # that. With no hold at all and the interval of thirty seconds there is still one try.
+    assert execution.LEDGER_REBUILD_MIN_INTERVAL_SECS == 30.0
+    assert account_reads_after_a_failure(tmp_path / "interval", 0.0, 30.0) == 1
 
 
 # --------------------------------------------------------------------------------------------
@@ -3897,7 +3901,10 @@ def _session_open(
                 guard.last_exit_check and now_mono - guard.last_exit_check < 1.0
             ):
                 continue
-            owed = guard.exit_act_due and guard.exit_reads_rank(_SESSION, now_mono) == 1
+            # An acting run as the ladder itself will class it: an act owed (an order call, an
+            # order newly read as ended, a time of the ladder's own that has come) or a re-peg
+            # due on what the guard holds.
+            owed = guard.exit_reads_order(_SESSION, now_mono)[:2] == (1, 0)
             first_class = guard.exit_reads_rank(_SESSION, now_mono) == 1
             skips, calls = guard.exit_skips, sim.read_call_count
             without_slot = lane.counters.get("exit_read_unslotted_total", 0)
@@ -4767,6 +4774,53 @@ def test_the_coverage_pass_asks_for_the_rebuild_that_cancels_an_entrys_unfilled_
     assert refused == int(cancel_fails_first == 429)
 
 
+def test_a_cancel_of_an_entrys_rest_refused_422_twice_is_not_asked_for_again_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The broker answers the rebuild's cancel of the rest with 422, twice.
+
+    As on main, a 422 on that cancel ends the rebuild it was sent in. The first makes the
+    reason fire again on the next pass; from the second the request is held like an accepted
+    cancel, so the pass does not ask for a rebuild that fails on every pass. Both are counted
+    on the lane (``exit_cancel_422_entry``) and the hold is logged.
+    """
+    monkeypatch.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", 3600.0)
+    assert execution.EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS == 30.0
+    sims = _resting_sims()
+    sim = sims[_ACCOUNT]
+    sim.set_price("NVDA", "100.00")
+    seen: dict[str, Any] = {}
+
+    def entry(ctx: SimpleNamespace) -> None:
+        placed = ctx.farm.lanes[_ACCOUNT].submit_guarded_entry(
+            symbol="NVDA",
+            side="LONG",
+            ref_price=Decimal("100.00"),
+            session="PRE_MARKET",
+            client_order_id="noesis-entry-rest-422",
+        )
+        assert placed is not None
+        seen["order"] = placed["broker_order_id"]
+
+    def sixty_seconds_later(ctx: SimpleNamespace) -> None:
+        seen["cancels before"] = len(sim.calls("cancel_order_by_id"))
+        _backdate(sim._orders[UUID(str(seen["order"]))], 61.0)
+        _backdate(ctx.guards["NVDA"].parent, 61.0)
+        sim.fail_next("cancel_order_by_id", 422, times=5)
+
+    def after(_ctx: SimpleNamespace) -> None:
+        seen["cancels"] = len(sim.calls("cancel_order_by_id")) - seen["cancels before"]
+
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        run = _supervise(tmp_path, sims, {3: entry, 6: sixty_seconds_later, 12: after}, ticks=14)
+    counters = _published_counters(run.status, _ACCOUNT)
+    # Asked twice, refused twice, and then held: no third request in the passes that follow.
+    assert (counters["pass_rebuild_entry_rest_total"], seen["cancels"]) == (2, 2)
+    assert counters["exit_cancel_422_entry"] == 2 and counters["exit_cancel_422_total"] == 2
+    assert sim.inspect_order(seen["order"]).status in (OrderStatus.NEW, OrderStatus.ACCEPTED)
+    assert any("exit_cancel_422_hold" in r.getMessage() for r in caplog.records)
+
+
 def test_a_request_left_unresolved_names_its_cause_and_a_settling_fill_is_held_for_less(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -5055,6 +5109,47 @@ def _residual_run(
         guard.partial_cover_check_mono = 0.0
         guard.on_price(breach, "RTH")
     return state["reads"]
+
+
+def test_a_run_that_could_not_read_the_open_orders_still_owes_its_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In the mode that keeps working stops the open-order read fails, twice in a row.
+
+    Neither run sends anything: the cover could not be read. The guard still owes its exit
+    order, so its next run is an acting run and not a wait on the broker: with the lane at the
+    four slots kept for order calls it reads without a slot and the exit order goes out.
+    (Before this was noted, the second failed run ended as a completed run that had learned
+    nothing, the guard was served as a waiting run, and with no read room it was skipped
+    while it had no exit order out for the shares no stop covers.)
+    """
+    sim, guard, _owner_stop, breach = _residual(tmp_path)
+    lane = guard.lane
+    # The run that enters the mode: its read of the open orders, the seventh, fails.
+    _residual_run(
+        monkeypatch,
+        sim,
+        guard,
+        breach,
+        after_read=6,
+        event=lambda: sim.fail_next("get_orders", 500),
+    )
+    assert guard.deferred_residual_exit is True and _exit_orders(sim) == []
+    assert guard.protection_fault_code == "DEFERRED_STOP_FILLED_COVER_UNKNOWN"
+    # The next run fails on the same read, with nothing else new in it.
+    sim.fail_next("get_orders", 500)
+    before = len(sim.call_log)
+    _residual_run(monkeypatch, sim, guard, breach)
+    assert sim.call_log[-1].name == "get_orders" and sim.call_log[-1].outcome == "fault:500"
+    assert not [call for call in sim.call_log[before:] if call.kind != "read"]
+    assert _exit_orders(sim) == [] and guard._ladder_read_class("RTH") == (1, True)
+    # At the kept slots the run after it is served all the same, and sends the exit order.
+    _spend_to(lane, 4)
+    skips = guard.exit_skips
+    _residual_run(monkeypatch, sim, guard, breach)
+    assert guard.exit_skips == skips and len(_exit_orders(sim)) == 1
+    assert lane.counters["exit_read_unslotted_total"] >= 1
+    assert _reducing_orders_qty(sim) <= Decimal("10")
 
 
 def _reducing_orders_qty(sim: FaultInjectingAlpacaSim, symbol: str = "NVDA") -> Decimal:
@@ -5557,17 +5652,37 @@ def test_a_change_of_what_the_ladder_is_asked_to_do_makes_its_next_run_an_acting
 # ============================================================================================
 
 
-@pytest.mark.parametrize("goes_stale", [False, True], ids=["rebuilt later", "stale first"])
+@pytest.mark.parametrize(
+    ("goes_stale", "raises_first"),
+    [(False, False), (True, False), (True, True)],
+    ids=["rebuilt later", "stale first", "stale first after a try that raised"],
+)
 def test_the_regime_flip_of_a_new_scan_is_applied_on_its_first_tick_though_its_rebuild_waits(
-    tmp_path: Path, goes_stale: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    goes_stale: bool,
+    raises_first: bool,
 ) -> None:
     """A new scan flips the regime while a lane has no room for the scan's account refresh.
 
     The rebuild is deferred, and the flip is applied all the same on the scan's first tick,
     to the guards as they stand: the long guard is asked to flatten. When the rebuild runs
     later the same generation is not counted a second time for that guard. And if the scan
-    goes stale before its rebuild ever runs, the flatten was still asked for.
+    goes stale before its rebuild ever runs, the flatten was still asked for. In the third
+    case the policy raises on the scan's first tick: the next tick finishes it, though the
+    rebuild still waits.
     """
+    real_should_flatten = execution.guard_should_flatten_for_flip
+    raised = {"left": int(raises_first)}
+
+    def should_flatten(guard: execution.Guard, **kwargs: Any) -> bool:
+        if raised["left"]:
+            raised["left"] -= 1
+            raise RuntimeError("scripted: the flip policy fails once")
+        return real_should_flatten(guard, **kwargs)
+
+    monkeypatch.setattr(execution, "guard_should_flatten_for_flip", should_flatten)
     sims = _resting_sims()
     sims[_ACCOUNT].open_position("AMD", 10, "50.00")
     short = _LANES[2]
@@ -5595,30 +5710,103 @@ def test_the_regime_flip_of_a_new_scan_is_applied_on_its_first_tick_though_its_r
 
     def still_deferred(ctx: SimpleNamespace) -> None:
         seen["generations_later"] = ctx.guards["AMD"].regime_flip_generations
+        # A long position appears that only the scan's rebuild will adopt (no pass is due).
+        sims[_ACCOUNT].open_position("TSLA", 5, "100.00")
         if goes_stale:
             time.sleep(1.6)  # the scan passes ninety seconds with its rebuild still waiting
         else:
             ctx.farm.lanes[short].rate_budget._timestamps.clear()
 
+    def room_is_back(ctx: SimpleNamespace) -> None:
+        # In the stale case too the short lane has its read room again, one tick later: from
+        # here it is the age of the scan alone that keeps its rebuild from running.
+        ctx.farm.lanes[short].rate_budget._timestamps.clear()
+
     def at_the_end(ctx: SimpleNamespace) -> None:
         seen["generations_end"] = ctx.guards["AMD"].regime_flip_generations
-        seen["rebuilt"] = len(sims[_ACCOUNT].calls("get_account")) > seen["account_reads"]
 
-    run = _supervise(
-        tmp_path,
-        sims,
-        {3: flipping_scan, 4: first_tick_done, 6: still_deferred, 8: at_the_end},
-        ticks=9,
-        cadence=3600.0,
-    )
+    with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
+        run = _supervise(
+            tmp_path,
+            sims,
+            {
+                3: flipping_scan,
+                5: first_tick_done,  # two ticks on: the one that raised has had its next try
+                6: still_deferred,
+                7: room_is_back,
+                9: at_the_end,
+            },
+            ticks=10,
+            cadence=3600.0,
+        )
+    # The scan's own rebuild says so when it runs after a wait. (An account refresh alone
+    # does not show it: the flatten's own ledger change has a rebuild too.)
+    seen["rebuilt"] = any("scan_generation_deferred" in r.getMessage() for r in caplog.records)
     assert seen["deferred"] >= 1 and seen["not_rebuilt_yet"] is True
     assert seen["flatten_while_deferred"] is True and seen["flip_flatten"] is True
     first = seen["generations_before"] + 1
     assert seen["generations_first_tick"] == seen["generations_later"] == first
-    assert seen["rebuilt"] is not goes_stale
+    assert seen["rebuilt"] is not goes_stale and raised["left"] == 0
     # After the rebuild of the same generation the guard was not counted again.
     assert seen["generations_end"] == first
     assert run.ctx.guards["AMD"].reverse_flatten is True
+    # The guard that rebuild adopted is reached by the same generation, once: it is asked to
+    # flatten too. A scan gone stale is applied to no guard that comes later.
+    adopted = run.ctx.guards.get("TSLA")
+    if goes_stale:
+        assert adopted is None or (adopted.reverse_flatten, adopted.regime_flip_generations) == (
+            False,
+            0,
+        )
+    else:
+        assert adopted is not None
+        assert adopted.reverse_flatten is True and adopted.regime_flip_generations == 1
+
+
+def test_a_flip_that_raises_on_one_guard_reaches_it_on_the_next_try_and_no_other_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The policy of a scan generation raises on the second of three guards.
+
+    The first guard is marked as reached, the second and third are not. The next try of the
+    same generation reaches the second and the third and leaves the first alone: every guard
+    has the generation counted once.
+    """
+    _farm, _sim, guards = _adopted(tmp_path, ("AAA", "BBB", "CCC"))
+    first, second, third = list(guards.values())
+    failing = {"on": second.symbol}
+
+    def should_flatten(guard: execution.Guard, **_kwargs: Any) -> bool:
+        if guard.symbol == failing["on"]:
+            raise RuntimeError("scripted: the policy fails on this guard")
+        return True
+
+    monkeypatch.setattr(execution, "guard_should_flatten_for_flip", should_flatten)
+    reached: set[str] = set()
+
+    def apply() -> None:
+        execution.apply_regime_flip_policy(
+            guards,
+            market_regime=-1,
+            rows={},
+            session=_SESSION,
+            generation_utc=datetime.now(UTC),
+            already_applied=reached,
+        )
+
+    with pytest.raises(RuntimeError, match="scripted"):
+        apply()
+    assert reached == {first.client_id}
+    assert (first.reverse_flatten, second.reverse_flatten, third.reverse_flatten) == (
+        True,
+        False,
+        False,
+    )
+    failing["on"] = ""
+    apply()
+    assert reached == {first.client_id, second.client_id, third.client_id}
+    assert [guard.regime_flip_generations for guard in guards.values()] == [1, 1, 1]
+    assert all(guard.reverse_flatten for guard in guards.values())
 
 
 # ============================================================================================
@@ -5697,6 +5885,62 @@ def test_a_rebuild_that_cannot_open_the_runner_database_takes_no_slot(
         if acct != _ACCOUNT:
             assert used["to"][acct] - used["from"][acct] == len(calls) == 8, acct
     assert seen["cover"] == 10  # the pass put the stop back
+
+
+def test_the_pass_rebuild_that_cannot_open_the_runner_database_takes_no_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same for the rebuild the coverage pass asks for, with a lane out of read slots.
+
+    A position appears without a guard, so every pass asks for its rebuild, and the runner
+    database cannot be opened. Each failed try takes no slot, on the read room or on the
+    reserve, and is not counted as a rebuild. When the database opens again the position is
+    adopted.
+    """
+    sims = _resting_sims()
+    other = _LANES[1]
+    marks: dict[str, dict[str, int]] = {}
+    used: dict[str, dict[str, int]] = {}
+    seen: dict[str, Any] = {}
+    failing = {"on": False, "tries": 0}
+    real_open = execution.open_bounded_duckdb
+
+    def open_database(database: Any, *args: Any, **kwargs: Any) -> Any:
+        if failing["on"] and Path(database).name == "paper_farm_runner.duckdb":
+            failing["tries"] += 1
+            raise RuntimeError("scripted: the runner database cannot be opened")
+        return real_open(database, *args, **kwargs)
+
+    monkeypatch.setattr(execution, "open_bounded_duckdb", open_database)
+
+    def appears(ctx: SimpleNamespace) -> None:
+        failing["on"] = True
+        sims[other].open_position("AMD", 10, "50.00")
+        # This lane has no read slot: a rebuild that started would read on its reserve.
+        _spend_read_room(ctx.farm.lanes[_ACCOUNT])
+        _marker(sims, marks, "from")(ctx)
+        used["from"] = {acct: _used(lane) for acct, lane in ctx.farm.lanes.items()}
+
+    def after(ctx: SimpleNamespace) -> None:
+        _marker(sims, marks, "to")(ctx)
+        used["to"] = {acct: _used(lane) for acct, lane in ctx.farm.lanes.items()}
+        seen["reserve"] = {
+            acct: lane.counters.get("rebuild_reserve_reads_total", 0)
+            for acct, lane in ctx.farm.lanes.items()
+        }
+        seen["counted"] = ctx.farm.lanes[other].counters.get("pass_rebuild_unmanaged_total", 0)
+        seen["guarded"] = "AMD" in ctx.guards
+        failing["on"] = False
+
+    run = _supervise(tmp_path, sims, {3: appears, 7: after}, ticks=10)
+    assert failing["tries"] >= 3 and seen["guarded"] is False
+    for acct, each in sims.items():
+        calls = each.call_log[marks["from"][acct] : marks["to"][acct]]
+        # No slot went without a call, and nothing was read on the reserve for a rebuild.
+        assert used["to"][acct] - used["from"][acct] <= len(calls), acct
+    assert seen["reserve"] == dict.fromkeys(_LANES, 0) and seen["counted"] == 0
+    # The database opens again: the position is adopted and has its stop.
+    assert "AMD" in run.ctx.guards and tiers._stop_cover_qty(sims[other], "AMD") == 10
 
 
 # ============================================================================================
