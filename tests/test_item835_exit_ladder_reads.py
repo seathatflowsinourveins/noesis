@@ -1271,9 +1271,11 @@ def test_the_accounts_are_refreshed_no_less_often_during_an_exit_than_outside_on
 
     plain, plain_verified = supervise(tmp_path / "plain", False)
     exiting, exit_verified = supervise(tmp_path / "exit", True)
-    # Outside an exit: start-up and the first generation read the account, tick 5 does not,
-    # the generation written at tick 6 does, once.
-    assert plain[5] == plain[6] == 2 and plain[7] == plain[8] == 3
+    # Outside an exit: start-up and the first generation read the account, and where that
+    # generation's rebuild wrote the adopted position's rows to the ledger, one rebuild more
+    # reads what it wrote. Tick 5 reads nothing; the generation written at tick 6 does, once.
+    assert plain[5] == plain[6] and plain[6] in (2, 3)
+    assert plain[7] == plain[8] == plain[6] + 1
     for tick in (5, 6, 7, 8):
         assert exiting[tick] >= plain[tick], tick
     # The new generation is refreshed during the exit as outside it, and equity is verified
@@ -3674,20 +3676,20 @@ def test_measured_a_session_open_with_three_waiting_guards_for_405_seconds(
     ("stuck_cancel", "figures"),
     [
         # The broker refuses the cancel of an order it has not accepted (the fake broker's
-        # answer): the ladder sends it again on every run, each an acting run.
+        # answer, 422): the first refusal is sent again on the next run, the second is held.
         (
             "refused",
             {
-                "pass_unread": 193,
-                "lowest_free": 0,
-                "runs": 145,
-                "longest_wait": 39,
-                "shares": [73, 87, 94, 96],
-                "busiest_minute": 196,
-                "unslotted": 112,
-                "acting_runs_skipped": 774,
-                "late_submit": 3,
-                "rebuild_waits": {"FFF": 0},
+                "pass_unread": 8,
+                "lowest_free": 5,
+                "runs": 48,
+                "longest_wait": 29,
+                "shares": [73, 41, 19, 12],
+                "busiest_minute": 175,
+                "unslotted": 0,
+                "acting_runs_skipped": 0,
+                "late_submit": 1,
+                "rebuild_waits": {"DDD": 0, "FFF": 0},
             },
         ),
         # The broker accepts the cancel and the order reads pending cancel from then on.
@@ -3713,15 +3715,18 @@ def test_measured_a_session_open_with_three_exit_orders_not_accepted_for_405_sec
 ) -> None:
     """The same shape with the other kind of waiting guard: its exit order is not accepted.
 
-    Test figures, and a finding. After fifteen seconds the ladder's own rule cancels such an
-    order. What follows turns on the broker's answer. If it accepts the cancel, the guards
-    wait as the guards of the first shape do (the pass loses its pair on five passes of the
-    first minute, where the three acting runs of second fifteen come on top of the cold
-    start). If it refuses, the ladder sends the cancel again on every run, as it did before
-    this change, and each such run is an acting run: the lane's budget goes to nothing, its
-    four kept slots included, the cap on reads without a slot is reached, the coverage pass
-    of the lane is not read, and the close of the fourth guard is not seen. That is what the
-    build does; the figures are asserted so that a change to it is seen here.
+    Test figures. After fifteen seconds the ladder's own rule cancels such an order. What
+    follows turns on the broker's answer. If it accepts the cancel, the guards wait as the
+    guards of the first shape do (the pass loses its pair on five passes in a row of the first
+    minute, where the three acting runs of second fifteen come on top of the cold start). If
+    it refuses with 422, the first refusal is sent again on the next run and the second is
+    held like an accepted cancel: the pass loses its pair on eight passes in a row, seconds 46
+    to 60, the four kept slots are not touched, no acting run is skipped, and the close of the
+    fourth guard is seen at once. (Without that hold the ladder sent the refused cancel again
+    on every run, as before this change, each an acting run: 193 of 203 passes unread, the
+    budget at nothing, 774 acting runs skipped at the cap, and the close not seen. The storm
+    rests on the fake broker's answer; the paper record holds no 422 that came a second time
+    on one order.)
     """
     with monkeypatch.context() as scoped:
         run = _session_open(
@@ -3740,8 +3745,9 @@ def test_measured_a_session_open_with_three_exit_orders_not_accepted_for_405_sec
         "rebuild_waits": run.rebuild_waits,
     }
     assert measured == figures
-    if stuck_cancel == "accepted":
-        assert (run.unread_in_a_row, run.last_unread_second) == (5, 58)
+    assert (run.unread_in_a_row, run.last_unread_second) == (
+        (8, 60) if stuck_cancel == "refused" else (5, 58)
+    )
     # The cap holds the account's calls inside the broker's allowance in both.
     assert run.busiest_minute <= 180 + execution.EXIT_UNSLOTTED_READS_MAX_PER_MINUTE < 200
 
@@ -4081,3 +4087,43 @@ def test_the_hold_on_an_accepted_cancel_is_the_shortest_that_passes(
             )
         assert run.further == {"first read": 0, "first order call": 0, "exit": 1}, further_at
         assert run.lowest_free >= 1 and run.served["acting skipped"] == 0, further_at
+
+
+def test_a_second_422_on_the_same_order_is_held_and_the_first_is_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancel answered 422: refused for the order's status. Counted by the kind of order.
+
+    The first is sent again on the next run, as before. The second on the same order is held
+    like an accepted cancel; the end of the hold is a time at which the ladder is due to act.
+    A read that shows the order in another status than the one refused ends the hold.
+    """
+    assert execution.EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS == 30.0
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    lane = guard.lane
+    (stop,) = tiers._resting_stops(sim, "NVDA")
+    sim.fail_next("cancel_order_by_id", 422, times=3)
+    clock = _Clock()
+    monkeypatch.setattr(execution, "time", clock)
+    _trigger(guard, sim)  # the first 422
+    sent_at = [0]
+    for second in range(1, 40):
+        clock.offset += 1.0
+        cancels = len(sim.calls("cancel_order_by_id"))
+        guard.last_exit_check = 0.0
+        execution.advance_guard_exit(guard, _SESSION)
+        if len(sim.calls("cancel_order_by_id")) > cancels:
+            sent_at.append(second)
+    # Sent again on the next run; the second 422 is held for thirty seconds; then once more.
+    assert sent_at == [0, 1, 31]
+    assert lane.counters["exit_cancel_422_stop"] == 3 == lane.counters["exit_cancel_422_total"]
+    assert _exit_orders(sim) == []  # the stop was never read as ended
+    # The third 422 is held as well. A read that shows the order in another status than the
+    # one refused ends the hold: the cancel goes out on that run.
+    assert guard._exit_cancel_is_held(sim.inspect_order(stop.id)) is True
+    sim._orders[stop.id].status = "new"
+    clock.offset += 1.0
+    _run(guard)
+    assert sim.inspect_order(stop.id).status is OrderStatus.CANCELED
+    assert str(stop.id) not in guard.exit_cancel_refused

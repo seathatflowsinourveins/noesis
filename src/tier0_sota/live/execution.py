@@ -848,9 +848,12 @@ EXIT_UNSLOTTED_READS_MAX_PER_MINUTE = 16
 # exit slots, the four kept for order calls included, and a guard that triggers beside them
 # waits for its first read. The end of the hold is a time at which the ladder is due to act:
 # that run is an acting run and sends the cancel again if the order still reads as working.
-# Ended is never inferred from the cancel. A cancel that the broker refused, that failed, or
-# that found no exit slot was never accepted and is sent again on the next run. The value is
-# the shortest of those measured at which the coverage pass still reads on every pass.
+# Ended is never inferred from the cancel. A cancel that failed (a rate refusal, a time-out,
+# any other error) or that found no exit slot was never accepted and is sent again on the next
+# run. So is the first cancel the broker answers 422, refused for the order's status. A second
+# 422 on the same order in the same status is held like an accepted cancel: the order cannot
+# be cancelled now, and asking again on every run changes nothing. The value is the shortest
+# of those measured at which the coverage pass still reads on every pass.
 EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS = 30.0
 EXIT_SKIP_LOG_SECS = 10.0
 _EXIT_ORDER_WORKING_STATUSES = frozenset({"new", "accepted", "partially_filled"})
@@ -2830,6 +2833,8 @@ class Guard:
     _exit_act_at_rearmed: float = 0.0
     _ladder_timer_run: bool = False
     exit_cancel_accepted: dict[str, float] = field(default_factory=dict)
+    # Cancels the broker answered 422, by order id: how many in a row, and in which status.
+    exit_cancel_refused: dict[str, tuple[int, str]] = field(default_factory=dict)
     _exit_act_events: int = 0
     _ladder_reads: Any = None
     _ladder_session: str = ""
@@ -3160,12 +3165,22 @@ class Guard:
         elif self.exit_act_at_mono <= 0.0 or at_mono < self.exit_act_at_mono:
             self.exit_act_at_mono = at_mono
 
-    def _exit_cancel_is_held(self, order_id: Any) -> bool:
-        """Whether a cancel the broker accepted for this order is too recent to send again.
+    def _exit_cancel_is_held(self, order: Any) -> bool:
+        """Whether a cancel for this order, as just read, is too recent to send again.
 
-        While it is, the ladder waits; the end of the hold is a time at which it is due to act.
+        Held are a cancel the broker accepted and a cancel it has answered 422 twice. The hold
+        is on sending the cancel again and on nothing else; the order goes on being read.
+        While it lasts the ladder waits, and its end is a time at which the ladder is due to
+        act. A read that shows the order in another status than the one the broker refused
+        ends the hold of a 422. A successor is another order and carries no hold.
         """
-        accepted = self.exit_cancel_accepted.get(str(order_id))
+        order_id = str(getattr(order, "id", "") or "")
+        refused = self.exit_cancel_refused.get(order_id)
+        if refused is not None and refused[1] != _order_status_text(order):
+            self.exit_cancel_refused.pop(order_id, None)
+            self.exit_cancel_accepted.pop(order_id, None)
+            return False
+        accepted = self.exit_cancel_accepted.get(order_id)
         if accepted is None:
             return False
         due = accepted + EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS
@@ -3173,6 +3188,28 @@ class Guard:
             return False
         self._arm_exit_act_at(due)
         return True
+
+    def _note_exit_cancel_refused_for_status(self, order: Any, kind: str) -> None:
+        """The broker answered a cancel of the ladder with 422: the order cannot be cancelled now.
+
+        Counted by the kind of order (``exit_cancel_422_entry``, ``_stop``, ``_exit``). The
+        first such answer on an order changes nothing: the cancel is sent again on the next
+        run. From the second on the same order, in the same status, it is held like an
+        accepted cancel.
+        """
+        order_id = str(getattr(order, "id", "") or "")
+        status = _order_status_text(order)
+        before = self.exit_cancel_refused.get(order_id)
+        count = (before[0] if before is not None and before[1] == status else 0) + 1
+        self.exit_cancel_refused.pop(order_id, None)
+        self.exit_cancel_refused[order_id] = (count, status)
+        while len(self.exit_cancel_refused) > ENDED_ORDER_MEMORY_MAX:
+            self.exit_cancel_refused.pop(next(iter(self.exit_cancel_refused)))
+        counters = self.lane.counters
+        for key in ("exit_cancel_422_total", f"exit_cancel_422_{kind}"):
+            counters[key] = counters.get(key, 0) + 1
+        if count >= 2:
+            self._note_exit_cancel_accepted(order_id)
 
     def _note_exit_cancel_accepted(self, order_id: Any) -> None:
         """The broker accepted a cancel of the ladder for this order."""
@@ -8304,7 +8341,7 @@ class Guard:
                 ):
                     return
                 if order.status.value != "pending_cancel":
-                    if self._exit_cancel_is_held(order.id):
+                    if self._exit_cancel_is_held(order):
                         return  # the broker accepted a cancel for this order a moment ago
                     self._take_exit_order_slot("the cancel of its stop")
                     try:
@@ -8313,6 +8350,10 @@ class Guard:
                     except APIError as exc:
                         if exc.status_code not in (404, 422):
                             raise
+                        if exc.status_code == 422:
+                            self._note_exit_cancel_refused_for_status(
+                                order, "entry" if order is self.parent else "stop"
+                            )
                         LOG.warning(
                             "Protective order cancel race for %s (%s): %s; reconciling state",
                             self.symbol,
@@ -8408,7 +8449,7 @@ class Guard:
                     )
                     return
                 if should_cancel:
-                    if self._exit_cancel_is_held(existing.id):
+                    if self._exit_cancel_is_held(existing):
                         return  # the broker accepted a cancel for this order a moment ago
                     self._take_exit_order_slot("the cancel of its stale exit order")
                     try:
@@ -8417,6 +8458,8 @@ class Guard:
                     except APIError as exc:
                         if exc.status_code not in (404, 422):
                             raise
+                        if exc.status_code == 422:
+                            self._note_exit_cancel_refused_for_status(existing, "exit")
                         LOG.warning(
                             "Supervised exit cancel race for %s (%s): %s",
                             self.symbol,
@@ -14663,6 +14706,7 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.exit_act_due = prev.exit_act_due
     guard.exit_act_at_mono = prev.exit_act_at_mono
     guard.exit_cancel_accepted = dict(prev.exit_cancel_accepted)
+    guard.exit_cancel_refused = dict(prev.exit_cancel_refused)
     guard.last_exit_submit_mono = max(guard.last_exit_submit_mono, prev.last_exit_submit_mono)
     guard.exit_repeg_count = max(int(guard.exit_repeg_count), int(prev.exit_repeg_count))
     if guard.last_exit_repeg_reason is None and prev.last_exit_repeg_reason is not None:
