@@ -206,11 +206,17 @@ def test_an_ended_rung_is_not_read_again(tmp_path: Path) -> None:
 
     before = len(sim.call_log)
     _run(guard)
-    # This run reads the rung (and learns that it ended), finds the next one free, and sends it
-    # on the position it read once.
+    # This run reads the rung (and learns that it ended) and finds the next one free. The
+    # position it read before the rungs may be older than what ended the rung, so it reads the
+    # position again and sends the next rung on that.
     second_id = f"{rung.client_order_id}-1"
     assert _client_id_reads(sim, before) == [rung.client_order_id, second_id]
-    assert _reads(sim, before).count("get_open_position") == 1
+    assert _reads(sim, before) == [
+        "get_open_position",
+        "get_order_by_client_id",
+        "get_order_by_client_id",
+        "get_open_position",
+    ]
     assert [order.client_order_id for order in _exit_orders(sim)] == [
         rung.client_order_id,
         second_id,
@@ -670,6 +676,14 @@ def _starve_to(lane: pf.AlpacaPaperLane, above_floor: int) -> None:
     while execution.unused_entry_modify_rpm_headroom(lane) > floor + above_floor:
         assert lane.rate_budget.try_consume(time.time(), is_exit=False)
     assert execution.unused_entry_modify_rpm_headroom(lane) == floor + above_floor
+
+
+def _starve_above_share(lane: pf.AlpacaPaperLane, above: int) -> None:
+    """Leave ``above`` read slots over the line the ladder's repeat reads stop at.
+
+    That line is the re-peg floor plus the share held back for the last rank.
+    """
+    _starve_to(lane, execution.EXIT_LADDER_LAST_RANK_SHARE_SLOTS + above)
 
 
 def test_an_exit_in_progress_does_not_refresh_the_accounts_on_every_tick(tmp_path: Path) -> None:
@@ -1139,16 +1153,28 @@ def test_the_accounts_are_refreshed_no_less_often_during_an_exit_than_outside_on
 
 
 class _Clock:
-    """The ``time`` module as the execution module sees it, with a hand to move both clocks."""
+    """The ``time`` module as the execution module sees it, moved by hand.
+
+    Both clocks stand still at the moment the clock was made, plus ``offset``; every reading
+    is a millionth of a second later than the one before, so that readings keep their order.
+    The second-by-second runs below therefore do not depend on how fast the machine is.
+    """
 
     def __init__(self) -> None:
         self.offset = 0.0
+        self._time = time.time()
+        self._monotonic = time.monotonic()
+        self._readings = 0
+
+    def _tick(self) -> float:
+        self._readings += 1
+        return self.offset + self._readings * 1e-6
 
     def time(self) -> float:
-        return time.time() + self.offset
+        return self._time + self._tick()
 
     def monotonic(self) -> float:
-        return time.monotonic() + self.offset
+        return self._monotonic + self._tick()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(time, name)
@@ -1179,7 +1205,7 @@ def _working(root: Path) -> tuple[FaultInjectingAlpacaSim, execution.Guard, Any]
     _farm, sim, guard, rung = _in_exit(root)
     assert guard.exit_reads_rank(_SESSION) == 1  # sent, not yet read back
     _run(guard)
-    assert guard.exit_reads_rank(_SESSION) == 2
+    assert guard.exit_reads_rank(_SESSION) == 3
     return sim, guard, rung
 
 
@@ -1194,17 +1220,17 @@ def test_the_rank_of_a_guards_reads() -> None:
     assert guard.exit_reads_rank("PRE_MARKET", now) == 1
     guard.exit_working_read_mono = now
     guard.exit_working_read_session = "PRE_MARKET"
-    assert guard.exit_reads_rank("PRE_MARKET", now) == 2
+    assert guard.exit_reads_rank("PRE_MARKET", now) == 3
     # The reading ages out after thirty seconds, and does not carry into another session.
-    assert guard.exit_reads_rank("PRE_MARKET", now + 30.0) == 2
-    assert guard.exit_reads_rank("PRE_MARKET", now + 30.1) == 1
+    assert guard.exit_reads_rank("PRE_MARKET", now + 30.0) == 3
+    assert guard.exit_reads_rank("PRE_MARKET", now + 30.1) == 2
     assert guard.exit_reads_rank("AFTER_HOURS", now) == 1
     # An order call sent since (the stop or a rung cancelled, a rung sent) makes it first rank
     # until an exit order is read as working again.
     guard.exit_last_order_call_mono = now + 1.0
     assert guard.exit_reads_rank("PRE_MARKET", now + 2.0) == 1
     guard.exit_working_read_mono = now + 3.0
-    assert guard.exit_reads_rank("PRE_MARKET", now + 4.0) == 2
+    assert guard.exit_reads_rank("PRE_MARKET", now + 4.0) == 3
 
 
 def test_a_guard_with_a_working_exit_order_and_no_read_slot_sends_nothing(
@@ -1212,10 +1238,14 @@ def test_a_guard_with_a_working_exit_order_and_no_read_slot_sends_nothing(
 ) -> None:
     sim, guard, rung = _working(tmp_path)
     lane = guard.lane
-    floor = execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
-    # At the floor: one more read slot than the floor would be needed for the two reads of a
-    # run (the position and the rung), so the run does not start and no half-run spends a slot.
-    _starve_to(lane, 0)
+    line = (
+        execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
+        + execution.EXIT_LADDER_LAST_RANK_SHARE_SLOTS
+    )
+    # At the line the repeat reads stop at (the floor plus the share): one more read slot
+    # would be needed for the two reads of a run (the position and the rung), so the run does
+    # not start and no half-run spends a slot.
+    _starve_above_share(lane, 0)
     used = _used(lane)
     calls = len(sim.call_log)
     with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
@@ -1233,16 +1263,16 @@ def test_a_guard_with_a_working_exit_order_and_no_read_slot_sends_nothing(
     lines = [r.getMessage() for r in caplog.records if "exit_ladder_skips" in r.getMessage()]
     assert len(lines) == 1
     assert "skips in a row=1" in lines[0] and "seconds since the last completed run=" in lines[0]
-    assert "NVDA" in lines[0] and "rank=2" in lines[0]
+    assert "NVDA" in lines[0] and "class=3" in lines[0]
     assert execution.EXIT_SKIP_LOG_SECS == 10.0
-    # One slot above the floor: both reads fit, the run completes and the run of skips ends.
+    # One slot above the line: both reads fit, the run completes and the run of skips ends.
     lane.rate_budget._timestamps.clear()
-    _starve_to(lane, 1)
+    _starve_above_share(lane, 1)
     before = len(sim.call_log)
     _run(guard)
     assert _reads(sim, before) == ["get_open_position", "get_order_by_client_id"]
     assert guard.exit_skip_streak == 0 and guard.exit_skips == 3
-    assert execution.unused_entry_modify_rpm_headroom(lane) == floor - 1
+    assert execution.unused_entry_modify_rpm_headroom(lane) == line - 1
 
 
 def test_a_guard_with_a_working_exit_order_never_reads_from_the_reserve(tmp_path: Path) -> None:
@@ -1280,13 +1310,15 @@ def test_a_guard_with_no_working_exit_order_reads_from_the_reserve_and_its_order
     # The next run reads the rung as working, from the reserve; from then on the guard is
     # second rank and waits for read room.
     _run(guard)
-    assert guard.exit_reads_rank(_SESSION) == 2 and guard.exit_skips == 0
+    assert guard.exit_reads_rank(_SESSION) == 3 and guard.exit_skips == 0
     calls = len(sim.call_log)
     _run(guard)
     assert len(sim.call_log) == calls and guard.exit_skips == 1
 
 
-def test_first_rank_reads_stop_where_four_slots_are_left_for_order_calls(tmp_path: Path) -> None:
+def test_a_waiting_run_stops_reading_where_four_slots_are_left_for_order_calls(
+    tmp_path: Path,
+) -> None:
     _farm, sim, guards = _adopted(tmp_path)
     guard = guards["NVDA"]
     lane = guard.lane
@@ -1297,7 +1329,10 @@ def test_first_rank_reads_stop_where_four_slots_are_left_for_order_calls(tmp_pat
         )
         + 1
     )
-    assert keep == 5
+    assert keep == 5 and execution.EXIT_WAITING_RUN_CLASS == 1
+    # A waiting run: the guard is first class (no exit order known to work), and its last run
+    # completed with nothing new to act on.
+    guard.exit_act_due = False
     _spend_to(lane, keep)
     before = len(sim.call_log)
     _run(guard)
@@ -1306,12 +1341,40 @@ def test_first_rank_reads_stop_where_four_slots_are_left_for_order_calls(tmp_pat
     assert _reads(sim, before) == ["get_open_position"]
     assert _exit_orders(sim) == [] and len(sim.call_log) == before + 1
     assert guard.exit_skips == 1 and guard.protection_fault_code is None
+    assert "exit_read_unslotted_total" not in lane.counters
     # The four slots left are the order calls': an order call still gets its slot.
     assert _used(lane) == lane.rate_budget.max_rpm - 4
     for _ in range(4):
         guard._take_exit_order_slot("an order call")
     with pytest.raises(execution._ExitLadderDeferred):
         guard._take_exit_order_slot("an order call")
+
+
+def test_an_acting_run_is_never_refused_a_read_and_leaves_the_order_calls_their_slots(
+    tmp_path: Path,
+) -> None:
+    """The run after a trigger, with the budget used up to the four slots kept for order calls.
+
+    Its reads take no slot of those four. They are sent all the same, each counted as a read
+    without a slot, because the order calls the four are kept for cannot be decided without
+    them; the submit then goes out on one of the four.
+    """
+    _farm, sim, guards = _adopted(tmp_path)
+    guard = guards["NVDA"]
+    lane = guard.lane
+    _trigger(guard, sim)  # an order call (the cancel of the stop): the next run is an acting run
+    assert guard.exit_act_due is True and guard.exit_reads_rank(_SESSION) == 1
+    _spend_to(lane, 4)
+    before = len(sim.call_log)
+    _run(guard)
+    reads = _reads(sim, before)
+    assert reads and lane.counters["exit_read_unslotted_total"] == len(reads)
+    assert len(_exit_orders(sim)) == 1 and guard.exit_skips == 0
+    assert _used(lane) == lane.rate_budget.max_rpm - 3
+    # The run after the submit is an acting run as well: it reads the new rung. That run
+    # completes with nothing new, and the runs after it are waiting runs.
+    _run(guard)
+    assert guard.exit_reads_rank(_SESSION) == 3 and guard.exit_act_due is False
 
 
 def test_an_order_call_that_gets_no_exit_slot_is_not_sent_and_is_a_counted_skip(
@@ -1393,13 +1456,12 @@ def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
 ) -> None:
     """Term 2 over a full window: three exits rest on one lane and the ladder ticks once a second.
 
-    The lane's read room is used to the floor by the coverage pass and the three ladders. A
-    guard read as working within thirty seconds never touches the exit reserve, every guard is
-    served in turn, and at the end, with the read room used up altogether, an exit submit, a
-    stop cancel, a re-peg cancel and a stop replace still go out. The coverage pass reads its
-    pair on every pass once the window has filled; in the first minute after a cold start,
-    where the three ladders take everything above the floor within twenty seconds, it goes
-    without its pair for a few passes at the end of that minute, and each is counted.
+    The share and the pass run together (term a of the ruling on the share). The three ladders
+    read above the floor plus the share, and a guard left unread for thirty seconds reads on
+    any read slot; none of them touches the exit reserve. The coverage pass reads its pair on
+    every pass, from the cold start on. Every guard is served in turn, and at the end, with the
+    read room used up altogether, an exit submit, a stop cancel, a re-peg cancel and a stop
+    replace still go out.
     """
     symbols = ("AAA", "BBB", "CCC", "DDD", "EEE")
     farm, sim, guards = _adopted(tmp_path, symbols)
@@ -1412,7 +1474,7 @@ def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
         _trigger(guard, sim)
         _run(guard)
         _run(guard)
-        assert guard.exit_reads_rank(_SESSION) == 2
+        assert guard.exit_reads_rank(_SESSION) == 3
     clock = _Clock()
     monkeypatch.setattr(execution, "time", clock)
     budget._timestamps.clear()
@@ -1420,9 +1482,9 @@ def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
     def used_now() -> int:
         return _used(lane, clock.time())
 
+    share = execution.EXIT_LADDER_LAST_RANK_SHARE_SLOTS
     completed = {guard.symbol: 0 for guard in in_exit}
     passes_read = 0
-    cold_start_unread: list[int] = []
     reads_before = sim.read_call_count
     peak = 0
     for second in range(180):
@@ -1431,41 +1493,30 @@ def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
             # Measure the last minute, once the window has filled.
             completed = dict.fromkeys(completed, 0)
             passes_read, reads_before = 0, sim.read_call_count
-            window_start_used = used_now()
-            assert window_start_used >= room - floor - 2
         if second % 2 == 0:
             pair, fault = execution._read_lane_broker_snapshot_pair(_ACCOUNT, lane, clock.time())
-            if pair is None:
-                assert fault == f"{_ACCOUNT}:*:READ_DEFERRED" and second < 60, (second, fault)
-                cold_start_unread.append(second)
-            passes_read += int(pair is not None)
+            assert pair is not None and fault is None, (second, fault)
+            passes_read += 1
         now_mono = clock.monotonic()
         for guard in sorted(
             in_exit,
-            key=lambda g: (g.exit_reads_rank(_SESSION, now_mono), g.exit_last_complete_mono),
+            key=lambda g: g.exit_reads_order(_SESSION, now_mono),
         ):
             skips = guard.exit_skips
             assert execution.advance_guard_exit(guard, _SESSION) is True
             completed[guard.symbol] += int(guard.exit_skips == skips)
             assert guard.protection_fault_code is None
         peak = max(peak, used_now())
-        # A guard whose exit order was read as working within the last thirty seconds never
-        # takes from the exit reserve: in the first twenty-five seconds nothing can have aged.
-        if second < 25:
-            assert used_now() <= room, second
-        # Later, a guard left unread for thirty seconds may read from the reserve, which keeps
-        # four slots for order calls whatever happens.
-        assert used_now() <= budget.max_rpm - 4, second
+        # No read of these guards takes from the exit reserve, at any second: each of them has
+        # an exit order known to work.
+        assert used_now() <= room, second
     # In the measured minute: every coverage pass read its pair, the broker saw no more reads
-    # than the read room, and each of the three guards completed runs in turn.
+    # than the read room, the share was left to the last rank, and each of the three guards
+    # completed runs in turn.
     assert passes_read == 30
-    # The cold start: the pair went unread on four passes at most, at the end of the first
-    # minute, and never again.
-    assert 0 < len(cold_start_unread) <= 4 and min(cold_start_unread) >= 50
-    assert lane.counters["reads_deferred_total"] >= len(cold_start_unread)
-    assert sim.read_call_count - reads_before <= budget.max_rpm - 4
-    assert peak <= budget.max_rpm - 4 and used_now() >= room - floor - 2
-    assert min(completed.values()) >= 10 and max(completed.values()) - min(completed.values()) <= 2
+    assert sim.read_call_count - reads_before <= room
+    assert peak <= room and room - floor - share - 2 <= used_now() <= room - floor - share + 2
+    assert min(completed.values()) >= 7 and max(completed.values()) - min(completed.values()) <= 2
     assert all(guard.exit_skips > 0 for guard in in_exit)
 
     # Now the read room is used up altogether, and order calls still go out.
@@ -1523,11 +1574,12 @@ def test_guards_short_of_read_room_are_served_in_turn(tmp_path: Path) -> None:
             guard.last_exit_check = 0.0
 
     def room_for_one(ctx: SimpleNamespace) -> None:
-        # After the coverage pass's pair, one run of two reads fits above the floor, not two.
+        # After the coverage pass's pair, one run of two reads fits above the line the repeat
+        # reads stop at, not two.
         seen.setdefault("skips_before", {s: g.exit_skips for s, g in ctx.guards.items()})
         lane = ctx.farm.lanes[_ACCOUNT]
         lane.rate_budget._timestamps.clear()
-        _starve_to(lane, 2 + 2)
+        _starve_above_share(lane, 2 + 2)
         pause_over(ctx)
 
     run = _supervise(
@@ -1539,39 +1591,89 @@ def test_guards_short_of_read_room_are_served_in_turn(tmp_path: Path) -> None:
         scan=False,
     )
     guards = run.ctx.guards
-    assert all(guard.exit_reads_rank("PRE_MARKET") == 2 for guard in guards.values())
+    assert all(guard.exit_reads_rank("PRE_MARKET") == 3 for guard in guards.values())
     skipped = {s: guards[s].exit_skips - seen["skips_before"][s] for s in ("AMD", "NVDA")}
     # Six ticks with room for one run each: the two guards take turns, three runs and three
     # skips apiece. In symbol order one of them would never run.
     assert skipped == {"AMD": 3, "NVDA": 3}, skipped
 
 
-def test_a_second_rank_read_takes_a_read_slot_above_the_floor_and_nothing_else(
-    tmp_path: Path,
-) -> None:
+def test_the_three_classes_of_ladder_reads_and_the_share(tmp_path: Path) -> None:
+    """One read slot at a time: what each class may take, and where it stops."""
+    assert execution.EXIT_LADDER_LAST_RANK_SHARE_SLOTS == 30
     _sim, guard, _rung = _working(tmp_path)
     lane = guard.lane
     guard._ladder_session = _SESSION
-    # At the floor line a read slot is still granted.
-    _starve_to(lane, 0)
-    used = _used(lane)
-    guard._take_ladder_read_slot("a read")
-    assert _used(lane) == used + 1
-    # One below it the read is refused, though read slots are left on the lane.
-    with pytest.raises(execution._ExitLadderDeferred):
-        guard._take_ladder_read_slot("a read")
-    assert _used(lane) == used + 1
-    # With the read room gone it does not go on to the exit reserve either.
-    _spend_read_room(lane)
-    used = _used(lane)
-    with pytest.raises(execution._ExitLadderDeferred):
-        guard._take_ladder_read_slot("a read")
-    assert _used(lane) == used
-    assert lane.counters["reads_deferred_total"] == 2
-    # The same guard after an order call is first rank and reads from the reserve.
+    floor = execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
+
+    def refused() -> bool:
+        used = _used(lane)
+        try:
+            guard._take_ladder_read_slot("a read")
+        except execution._ExitLadderDeferred:
+            assert _used(lane) == used
+            return True
+        assert _used(lane) == used + 1
+        return False
+
+    # Class 3, a fresh working reading: a read slot at the line (the floor plus the share),
+    # none below it, though sixty and more read slots are left on the lane.
+    assert guard.exit_reads_rank(_SESSION) == 3
+    _starve_above_share(lane, 0)
+    assert refused() is False
+    assert refused() is True
+    assert execution.unused_entry_modify_rpm_headroom(lane) == floor + 30 - 1
+    # Class 2, the same reading grown older than thirty seconds: any read slot, the share and
+    # the room below the floor included.
+    fresh = guard.exit_working_read_mono
+    guard.exit_working_read_mono = time.monotonic() - 31.0
+    guard.exit_last_order_call_mono = min(guard.exit_last_order_call_mono, fresh - 60.0)
+    assert guard.exit_reads_rank(_SESSION) == 2
+    assert refused() is False
+    _spend_read_room(lane, leave=1)
+    assert refused() is False
+    # ... and never the exit reserve, which is untouched and free.
+    assert refused() is True
+    assert _used(lane) == lane.rate_budget.max_rpm - lane.rate_budget.exit_reserve_rpm
+    # Class 3 with the read room gone does not go on to the reserve either.
+    guard.exit_working_read_mono = time.monotonic()
+    assert guard.exit_reads_rank(_SESSION) == 3 and refused() is True
+    assert lane.counters["reads_deferred_total"] == 3
+    # Class 1 reads on the reserve: after an order call of the ladder ...
     guard.exit_last_order_call_mono = time.monotonic()
-    guard._take_ladder_read_slot("a read")
-    assert _used(lane) == used + 1
+    assert guard.exit_reads_rank(_SESSION) == 1 and refused() is False
+    # ... and with a working reading that was made in another session.
+    guard.exit_last_order_call_mono = 0.0
+    guard.exit_working_read_mono = time.monotonic()
+    assert guard.exit_reads_rank(_SESSION) == 3
+    assert guard.exit_reads_rank("AFTER_HOURS") == 1
+    guard._ladder_session = "AFTER_HOURS"
+    assert refused() is False
+
+
+def test_the_order_of_the_tick_drive_within_the_first_class() -> None:
+    def guard(working_read: float, order_call: float, complete: float) -> execution.Guard:
+        made = execution.Guard.__new__(execution.Guard)
+        made.exit_working_read_mono = working_read
+        made.exit_working_read_session = "PRE_MARKET"
+        made.exit_last_order_call_mono = order_call
+        made.exit_last_complete_mono = complete
+        return made
+
+    now = 1000.0
+    none_working = guard(0.0, 990.0, 999.0)
+    other_session = guard(995.0, 990.0, 1.0)
+    aged = guard(960.0, 950.0, 1.0)
+    fresh = guard(995.0, 990.0, 1.0)
+    order = sorted(
+        [fresh, aged, other_session, none_working],
+        key=lambda each: each.exit_reads_order(
+            "AFTER_HOURS" if each is other_session else "PRE_MARKET", now
+        ),
+    )
+    # No exit order known to work at all, then a reading of another session, then a reading
+    # gone old, then a fresh one; the oldest completed run decides only within a class.
+    assert order == [none_working, other_session, aged, fresh]
 
 
 def test_a_re_peg_cancel_that_gets_no_exit_slot_is_not_sent_and_is_a_counted_skip(
@@ -1629,7 +1731,7 @@ def test_the_tick_drive_serves_the_first_rank_before_the_oldest_run(tmp_path: Pa
 
     def arrange(ctx: SimpleNamespace) -> None:
         amd, nvda = ctx.guards["AMD"], ctx.guards["NVDA"]
-        assert amd.exit_reads_rank("PRE_MARKET") == nvda.exit_reads_rank("PRE_MARKET") == 2
+        assert amd.exit_reads_rank("PRE_MARKET") == nvda.exit_reads_rank("PRE_MARKET") == 3
         # NVDA has sent an order call since its rung was read (first rank); AMD's last
         # completed run is the older one by far.
         nvda.exit_last_order_call_mono = time.monotonic()
@@ -2078,17 +2180,25 @@ def _measure(
     seconds: int,
     guards_in_exit: int = 0,
     refused_behind_read: int = 0,
+    share: int | None = None,
+    late_trigger_at: int | None = None,
 ) -> SimpleNamespace:
-    symbols = ("AAA", "BBB", "CCC")
+    """One lane's minutes, second by second; ``share`` 0 is the build without the share.
+
+    Call it inside ``monkeypatch.context()``: each run sets its own clock.
+    """
+    symbols = ("AAA", "BBB", "CCC", "DDD")
     farm, sim, guards = _adopted(root, symbols)
     for lane in farm.lanes.values():
         lane.rate_budget = risk.ProtectiveExitRateBudget(180)
+    if share is not None:
+        monkeypatch.setattr(execution, "EXIT_LADDER_LAST_RANK_SHARE_SLOTS", share)
     in_exit = [guards[symbol] for symbol in symbols[:guards_in_exit]]
     for guard in in_exit:
         _trigger(guard, sim)
         _run(guard)
         _run(guard)
-        assert guard.exit_reads_rank(_SESSION) == 2
+        assert guard.exit_reads_rank(_SESSION) == 3
     clock = _Clock()
     monkeypatch.setattr(execution, "time", clock)
     for lane in farm.lanes.values():
@@ -2101,8 +2211,11 @@ def _measure(
     deferred: list[set[str]] = []
     repeg: list[dict[str, bool]] = []
     exit_slot: list[bool] = []
+    rebuild_slot: list[bool] = []
     unread = dict.fromkeys(farm.lanes, 0)
+    completed: dict[str, list[int]] = {guard.symbol: [] for guard in in_exit}
     refreshes = 0
+    late_submit: int | None = None
     for second in range(seconds):
         clock.offset += 1.0
         now_s = clock.time()
@@ -2110,12 +2223,34 @@ def _measure(
             for acct, lane in farm.lanes.items():
                 pair, _fault = execution._read_lane_broker_snapshot_pair(acct, lane, now_s)
                 unread[acct] += int(pair is None)
+            # What the rebuild the pass asks for would find at its turn: one read slot a lane.
+            rebuild_slot.append(
+                all(
+                    execution.unused_entry_modify_rpm_headroom(lane, now_s) >= 1
+                    for lane in farm.lanes.values()
+                )
+            )
+        if second == late_trigger_at:
+            late = guards[symbols[guards_in_exit]]
+            _trigger(late, sim)
+            in_exit.append(late)
+            completed[late.symbol] = []
         now_mono = clock.monotonic()
-        for guard in sorted(
-            in_exit,
-            key=lambda g: (g.exit_reads_rank(_SESSION, now_mono), g.exit_last_complete_mono),
-        ):
+        for guard in sorted(in_exit, key=lambda g: g.exit_reads_order(_SESSION, now_mono)):
+            skips = guard.exit_skips
+            if guard.last_exit_check and now_mono - guard.last_exit_check < 1.0:
+                continue  # triggered within this second: its next run is a second away
             assert execution.advance_guard_exit(guard, _SESSION) is True
+            if guard.exit_skips == skips:
+                completed[guard.symbol].append(second)
+            assert guard.protection_fault_code is None
+        if (
+            late_trigger_at is not None
+            and late_submit is None
+            and second >= late_trigger_at
+            and _exit_orders(sim, symbols[guards_in_exit])
+        ):
+            late_submit = second - late_trigger_at
         for _ in range(refused_behind_read):
             refreshes += int(execution.take_admission_refresh_slots(farm, now_s, "an entry"))
         left = {
@@ -2128,20 +2263,136 @@ def _measure(
             all(_used(lane, now_s) < lane.rate_budget.max_rpm for lane in farm.lanes.values())
         )
 
-    def share(marks: list[Any], start: int, end: int) -> int:
+    def share_of(marks: list[Any], start: int, end: int) -> int:
         chosen = marks[start:end]
         return round(100 * sum(1 for mark in chosen if mark) / len(chosen))
+
+    def longest_gap(symbol: str) -> int:
+        """The longest stretch, in seconds, between two completed runs of one guard."""
+        seen = completed[symbol]
+        return max(later - earlier for earlier, later in zip(seen, seen[1:], strict=False))
 
     return SimpleNamespace(
         deferred=deferred,
         repeg=repeg,
         exit_slot=exit_slot,
+        rebuild_slot=rebuild_slot,
         unread=unread,
         refreshes=refreshes,
         in_exit=in_exit,
-        share=share,
+        completed=completed,
+        longest_gap=longest_gap,
+        late_submit=late_submit,
+        share=share_of,
         first_deferred=next((i for i, lanes in enumerate(deferred) if lanes), None),
+        last_deferred=max((i for i, lanes in enumerate(deferred) if lanes), default=None),
     )
+
+
+def _shares(run: SimpleNamespace, *ends: int) -> list[int]:
+    """Share of the first ``ends`` seconds in which an admission is deferred, in percent."""
+    deferred = [bool(lanes) for lanes in run.deferred]
+    return [run.share(deferred, 0, end) for end in ends]
+
+
+def test_measured_one_guard_in_exit_defers_no_admission_with_the_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One guard in exit on PA1, driven once a second, for 300 seconds, no refused candidate.
+
+    With the share the ladder's repeat reads stop thirty slots above the floor, and the refresh
+    before an admission always finds its three slots: no entry waits on any lane. The guard
+    completes 113 runs; the longest stretch between two of them is 30 seconds, which is where
+    a guard left unread joins the second class. Without the share (the build as it stood) the
+    lane reached the floor after 42 seconds and no entry was admitted on any lane from then on.
+    """
+    with monkeypatch.context() as shipped:
+        run = _measure(tmp_path / "share", shipped, seconds=300, guards_in_exit=1)
+    assert run.first_deferred is None and _shares(run, 60, 120, 260) == [0, 0, 0]
+    (guard,) = run.in_exit
+    assert len(run.completed["AAA"]) == 113 and guard.exit_skips == 187
+    assert run.longest_gap("AAA") == 30
+    assert run.unread == dict.fromkeys(_LANES, 0) and all(run.exit_slot)
+    assert all(run.rebuild_slot)
+    with monkeypatch.context() as without:
+        before = _measure(tmp_path / "none", without, seconds=300, guards_in_exit=1, share=0)
+    assert before.first_deferred == 42 and _shares(before, 60, 120, 260) == [30, 65, 84]
+    assert all(lanes <= {_ACCOUNT} for lanes in before.deferred)
+    assert len(before.completed["AAA"]) == 183 and before.longest_gap("AAA") == 26
+
+
+def test_measured_three_guards_in_exit_with_the_share_and_the_pass_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three guards in exit on PA1 (the most the paper record shows on one lane), 300 seconds.
+
+    Terms a, c and f of the ruling on the share. With the share the coverage pass reads its
+    pair on every pass and the rebuild it asks for finds its slot on every pass. Admissions
+    are deferred in part of the first minute only (the cold start, where the three guards go
+    unread for thirty seconds and then read below the share). Each guard completes 41 or 42
+    runs, and the longest stretch between two completed runs of one guard is 30 seconds, inside
+    the 60 seconds after which a position is classed unprotected. Without the share the
+    stretch was 42 seconds, the pass went unread on six passes, and no entry was admitted on
+    any lane after the first minute.
+    """
+    with monkeypatch.context() as shipped:
+        run = _measure(tmp_path / "share", shipped, seconds=300, guards_in_exit=3)
+    assert run.unread == dict.fromkeys(_LANES, 0) and all(run.rebuild_slot)
+    assert run.first_deferred == 42 and _shares(run, 60, 120, 260) == [30, 18, 8]
+    # Seconds 42 to 62 and never again: a long exit does not stop the entries on other lanes.
+    assert run.last_deferred == 62
+    assert all(lanes <= {_ACCOUNT} for lanes in run.deferred)
+    assert [len(run.completed[symbol]) for symbol in ("AAA", "BBB", "CCC")] == [42, 42, 41]
+    assert [run.longest_gap(symbol) for symbol in ("AAA", "BBB", "CCC")] == [30, 30, 30]
+    assert all(run.exit_slot)
+    with monkeypatch.context() as without:
+        before = _measure(tmp_path / "none", without, seconds=300, guards_in_exit=3, share=0)
+    assert before.first_deferred == 18 and _shares(before, 60, 120, 260) == [70, 85, 93]
+    assert all(before.deferred[60:]) and before.last_deferred == 299
+    assert [len(before.completed[symbol]) for symbol in ("AAA", "BBB", "CCC")] == [68, 68, 68]
+    assert [before.longest_gap(symbol) for symbol in ("AAA", "BBB", "CCC")] == [42, 30, 30]
+    assert before.unread == {_LANES[0]: 6, _LANES[1]: 0, _LANES[2]: 0}
+    assert before.share(before.rebuild_slot, 0, 150) == 96
+
+
+def test_measured_two_guards_in_exit_with_the_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as shipped:
+        run = _measure(tmp_path, shipped, seconds=300, guards_in_exit=2)
+    assert run.first_deferred == 46 and _shares(run, 60, 120, 260) == [23, 15, 7]
+    assert run.last_deferred == 63
+    assert [len(run.completed[symbol]) for symbol in ("AAA", "BBB")] == [61, 61]
+    assert [run.longest_gap(symbol) for symbol in ("AAA", "BBB")] == [30, 30]
+    assert run.unread == dict.fromkeys(_LANES, 0) and all(run.rebuild_slot)
+
+
+def test_measured_a_guard_that_triggers_while_three_are_in_exit_is_not_held_by_the_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Term b of the ruling on the share.
+
+    Ninety seconds into three exits on the lane a fourth guard is breached. Its first run, at
+    the trigger, cancels its stop; its next run, a second later, reads the stop as ended and
+    submits the first exit order. Neither waits for the share: the guard has no exit order
+    known to work, so it reads on any read slot or on the reserve. From the trigger to the
+    submit it is one second, with the share and without it.
+    """
+    with monkeypatch.context() as shipped:
+        run = _measure(
+            tmp_path / "share", shipped, seconds=150, guards_in_exit=3, late_trigger_at=90
+        )
+    assert run.late_submit == 1
+    late = run.in_exit[-1]
+    # Its two first runs complete at once; from the third on its exit order is known to work
+    # and it takes its turn with the others.
+    assert late.symbol == "DDD" and run.completed["DDD"][:3] == [91, 92, 122]
+    assert run.longest_gap("DDD") == 30
+    with monkeypatch.context() as without:
+        before = _measure(
+            tmp_path / "none", without, seconds=150, guards_in_exit=3, late_trigger_at=90, share=0
+        )
+    assert before.late_submit == 1
 
 
 def test_measured_a_candidate_refused_behind_the_read_starves_the_other_candidates(
@@ -2152,68 +2403,74 @@ def test_measured_a_candidate_refused_behind_the_read_starves_the_other_candidat
     (A candidate refused on its quote takes no slot at all since the early gate; this is the
     refusal that does need the read.) It takes three slots a lane on every lane until every
     lane stands at the floor, 31 seconds in; from then on it takes each slot as it frees, and a
-    print of any other candidate is deferred, on its own lane and on every other alike.
+    print of any other candidate is deferred, on its own lane and on every other alike. The
+    share does not change this: it is held back from the ladder, not from another candidate.
     """
-    run = _measure(tmp_path, monkeypatch, seconds=240, refused_behind_read=1)
-    assert run.first_deferred == 31
-    other = [bool(lanes) for lanes in run.deferred]
-    assert run.share(other, 0, 60) == 48
-    assert run.share(other, 60, 120) == run.share(other, 180, 240) == 100
+    with monkeypatch.context() as alone:
+        run = _measure(tmp_path / "alone", alone, seconds=300, refused_behind_read=1)
+    assert run.first_deferred == 31 and _shares(run, 60, 120, 260) == [48, 74, 88]
+    assert all(run.deferred[60:])
     # Every lane alike: the refresh takes from all of them.
     assert all(lanes in (set(), set(_LANES)) for lanes in run.deferred)
     # The refused candidate itself is read about 25 times a minute.
-    assert run.refreshes == 101
+    assert run.refreshes == 124
     # The coverage pass reads its pair on every pass, a stop attach always has its exit slot,
     # and the entry re-peg, which stands at the same floor line, is allowed 57% of the first
     # minute and all of a later one.
     assert run.unread == dict.fromkeys(_LANES, 0)
     assert all(run.exit_slot)
     repeg = [marks[_ACCOUNT] for marks in run.repeg]
-    assert run.share(repeg, 0, 60) == 57 and run.share(repeg, 180, 240) == 100
-
-
-def test_measured_one_guard_in_exit_defers_admissions_on_every_lane_after_42_seconds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """One guard in exit on PA1, driven once a second, and no refused candidate.
-
-    Its ladder reads above the floor only, and takes everything above it: after 42 seconds PA1
-    stands at the floor and stays there for as long as the exit lasts. The refresh before an
-    admission needs three slots above the floor on every lane, so from then on no entry is
-    admitted on any lane, PA2 and PA3 included, though they have all their room.
-    """
-    run = _measure(tmp_path, monkeypatch, seconds=300, guards_in_exit=1)
-    assert run.first_deferred == 42
-    other = [bool(lanes) for lanes in run.deferred]
-    assert [run.share(other, 0, end) for end in (60, 120, 260)] == [30, 65, 84]
-    assert run.share(other, 60, 120) == run.share(other, 240, 300) == 100
-    # It is PA1 that is short, never the other lanes.
-    assert all(lanes <= {_ACCOUNT} for lanes in run.deferred)
-    # The exit itself is served: 183 completed runs in the five minutes, the coverage pass
-    # read on every pass, and an order call always had its exit slot.
-    (guard,) = run.in_exit
-    assert guard.exit_skips == 117 and guard.protection_fault_code is None
-    assert run.unread == dict.fromkeys(_LANES, 0) and all(run.exit_slot)
-
-
-def test_measured_three_guards_in_exit_defer_admissions_after_18_seconds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    run = _measure(tmp_path, monkeypatch, seconds=300, guards_in_exit=3)
-    assert run.first_deferred == 18
-    other = [bool(lanes) for lanes in run.deferred]
-    assert [run.share(other, 0, end) for end in (60, 120, 260)] == [70, 85, 93]
-    assert all(lanes <= {_ACCOUNT} for lanes in run.deferred)
-    # Each guard completed 68 runs in the five minutes; the coverage pass of PA1 went without
-    # its pair on six passes, all in the first minute after the cold start.
-    assert [guard.exit_skips for guard in run.in_exit] == [232, 232, 232]
-    assert run.unread == {_LANES[0]: 6, _LANES[1]: 0, _LANES[2]: 0}
-    assert all(run.exit_slot)
+    assert run.share(repeg, 0, 60) == 57 and run.share(repeg, 240, 300) == 100
+    # With a guard in exit on the same lane, that candidate also takes the room the ladder's
+    # repeat reads would use: the guard completes 26 runs in 300 seconds, one every thirty
+    # seconds, each as a guard left unread (second class). It is never left longer than that.
+    with monkeypatch.context() as both:
+        beside = _measure(
+            tmp_path / "beside", both, seconds=300, guards_in_exit=1, refused_behind_read=1
+        )
+    assert len(beside.completed["AAA"]) == 26 and beside.longest_gap("AAA") == 30
+    assert _shares(beside, 60, 120, 260) == [62, 64, 83]
+    assert beside.unread == {_LANES[0]: 3, _LANES[1]: 0, _LANES[2]: 0}
 
 
 def test_measured_an_idle_farm_defers_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    run = _measure(tmp_path, monkeypatch, seconds=120)
+    with monkeypatch.context() as idle:
+        run = _measure(tmp_path, idle, seconds=120)
     assert run.first_deferred is None and run.unread == dict.fromkeys(_LANES, 0)
     assert all(all(marks.values()) for marks in run.repeg) and all(run.exit_slot)
+
+
+def test_an_account_refresh_with_nothing_new_leaves_the_ledger_signature_as_it_was(
+    tmp_path: Path,
+) -> None:
+    """The refresh before an admission writes the day's fuse row into every lane's ledger.
+
+    A rebuild follows a change of the ledgers' signature (the stat of each ledger and its WAL),
+    and that rebuild is never held back. The fuse row does not change from one refresh to the
+    next within a day, and writing it again leaves the stat as it was, also after the
+    account's equity has moved: an admission refresh is not followed by a rebuild.
+    """
+    farm, sim, _guards = _adopted(tmp_path)
+
+    def signature() -> list[tuple[int, int, int] | None]:
+        stats: list[tuple[int, int, int] | None] = []
+        for lane in farm.lanes.values():
+            for path in (Path(lane.duckdb_path), Path(f"{lane.duckdb_path}.wal")):
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
+                    stats.append(None)
+                else:
+                    stats.append((stat.st_mtime_ns, stat.st_size, stat.st_ino))
+        return stats
+
+    execution.refresh_accounts(farm, datetime.now(UTC), _SESSION, publish=False)
+    first = signature()
+    assert any(stat is not None for stat in first)
+    for price in ("100.00", "90.00"):
+        sim.set_price("NVDA", price)
+        time.sleep(0.02)
+        execution.refresh_accounts(farm, datetime.now(UTC), _SESSION, publish=False)
+        assert signature() == first, price

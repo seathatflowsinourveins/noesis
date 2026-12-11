@@ -147,6 +147,14 @@ TERMINAL = {"filled", "expired", "canceled", "rejected"}
 # read of that order showed one of these four (``Guard.note_order_read``), never because a
 # cancel was asked for; an ended order is not read again (``Guard.ended_by_read``).
 BROKER_FINAL_ORDER_STATUSES = frozenset({"filled", "canceled", "expired", "rejected"})
+
+
+def _order_status_text(order: Any) -> str:
+    """The status of a broker order object as lower-case text ("" when it has none)."""
+    raw_status = getattr(order, "status", "")
+    return str(getattr(raw_status, "value", raw_status) or "").strip().lower()
+
+
 # The memory of ended orders is per guard and small: the exit rungs of one lifecycle (at most
 # MAX_SUPERVISED_EXIT_ATTEMPTS + CLOSE_RUNG_MAX_ATTEMPTS), the entry order and its stops.
 ENDED_ORDER_MEMORY_MAX = 64
@@ -780,13 +788,38 @@ GUARD_DATA_STALE_SECS = 30.0
 # An exit in progress that no price has driven for this long is driven by the supervisor's tick
 # (Item 736). It equals the pause Guard.on_price keeps between two runs of the exit ladder.
 GUARD_EXIT_ADVANCE_SECS = 1.0
-# Item 835, the exit ladder's reads. A guard reads in the second rank only while a read of this
-# session, no older than this, showed its exit order working and no order call was sent since;
-# every other guard in exit reads in the first rank and may take its reads from the exit
-# reserve. A run that ends before a read is logged with the guard's skip count and the seconds
-# since its last completed run, at once and then at most every EXIT_SKIP_LOG_SECS, so that a
-# bound on those seconds can be watched from outside the process.
+# Item 835, the exit ladder's reads. Three classes, served in this order on a lane
+# (``Guard.exit_reads_rank``):
+#   1  no exit order of the guard is known to work in this session since its last order call:
+#      the first run after a trigger, the run after any cancel or submit of the ladder, a rung
+#      read as ended, and a working reading made in another session (the broker may have ended
+#      the order at the boundary, and the ladder re-pegs on a session change). It reads on any
+#      read slot and, failing that, on the exit reserve in its floored form.
+#   2  its exit order was read as working in this session, but longer ago than
+#      EXIT_WORKING_READ_MAX_AGE_SECS. It reads on any read slot, the share below included, and
+#      never on the reserve. This age must stay below the bound for a position classed
+#      unprotected (60 seconds).
+#   3  a fresh working reading: the ladder's repeat reads. Only above the re-peg floor plus
+#      EXIT_LADDER_LAST_RANK_SHARE_SLOTS.
+# The share is the part of each lane's read room, above the floor, that the repeat reads leave
+# to the last rank: the account refresh before an admission and the rebuild for a new scan
+# generation, which need only the floor. Without it a long exit holds its lane at the floor
+# and no entry is admitted on any lane. Thirty slots are ten admission refreshes a minute. It
+# is held back from class 3 only: order calls, classes 1 and 2, the coverage pass and the
+# rebuild the pass asks for are never refused for it.
+# A run that ends before a read is logged with the guard's skip count and the seconds since its
+# last completed run, at once and then at most every EXIT_SKIP_LOG_SECS, so that a bound on
+# those seconds can be watched from outside the process.
+# Within class 1 a run is either one in which the ladder has just acted or is about to act (the
+# first run after a trigger, the run after each cancel or submit of the ladder, the run after
+# an order is newly read as ended, the first run of a new session), or a waiting run (the same
+# guard still waiting for the cancel of its stop or for its exit order to be accepted). A read
+# of an acting run is never refused: with no read slot and the floored reserve used up it is
+# sent without a slot and counted, so that the order calls can use the slots kept for them. A
+# waiting run reads as the class named here.
 EXIT_WORKING_READ_MAX_AGE_SECS = GUARD_DATA_STALE_SECS
+EXIT_LADDER_LAST_RANK_SHARE_SLOTS = 30
+EXIT_WAITING_RUN_CLASS = 1
 EXIT_SKIP_LOG_SECS = 10.0
 _EXIT_ORDER_WORKING_STATUSES = frozenset({"new", "accepted", "partially_filled"})
 # Host clock against the broker clock: read at start and on this cadence. Above the limit
@@ -2555,8 +2588,14 @@ def _fallback_fill_event_key(ev: _QueuedTradeUpdate) -> tuple[str, ...]:
     )
 
 
-class _ExitLadderDeferred(Exception):
-    """A read or an order call of the exit ladder got no slot: the run ends there (Item 835)."""
+class _ExitLadderDeferred(BaseException):  # noqa: N818 - a signal, not an error
+    """A read or an order call of the exit ladder got no slot: the run ends there (Item 835).
+
+    It is raised only inside a run of the ladder and caught only by ``Guard._run_exit_ladder``.
+    It does not derive from ``Exception`` on purpose: the helpers the ladder calls with its
+    reads (the open-order list among them) catch ``Exception`` to treat a broker fault as "not
+    readable", and a read that was never sent must not be mistaken for one that failed.
+    """
 
 
 # The trading-client reads the exit ladder makes, directly or through the helpers it calls.
@@ -2740,6 +2779,8 @@ class Guard:
     exit_first_run_mono: float = 0.0
     exit_skips: int = 0
     exit_skip_streak: int = 0
+    exit_act_due: bool = True
+    _exit_act_events: int = 0
     _ladder_reads: Any = None
     _ladder_session: str = ""
     _ladder_chain_hop: bool = False
@@ -3004,48 +3045,91 @@ class Guard:
         return False
 
     def exit_reads_rank(self, session: str, now_mono: float | None = None) -> int:
-        """The rank of this guard's ladder reads: 2 with a known working exit order, else 1.
+        """The class of this guard's ladder reads, 1 to 3 (see EXIT_WORKING_READ_MAX_AGE_SECS).
 
-        Second rank needs a read of an exit order as working that is of this session, no older
-        than ``EXIT_WORKING_READ_MAX_AGE_SECS`` and later than the ladder's last order call.
-        Everything else is first rank: no exit order yet, the moment after the stop or a rung
-        was cancelled or a rung was sent, a reading that has aged out, another session.
+        3 needs a read of an exit order as working that is of this session, later than the
+        ladder's last order call and no older than ``EXIT_WORKING_READ_MAX_AGE_SECS``; 2 is the
+        same reading once it is older than that. Everything else is 1: no exit order yet, the
+        moment after the stop or a rung was cancelled or a rung was sent, a rung read as ended,
+        a reading of another session.
         """
-        now = time.monotonic() if now_mono is None else now_mono
-        fresh = (
+        known_working = (
             self.exit_working_read_mono > 0.0
             and self.exit_working_read_mono > self.exit_last_order_call_mono
             and self.exit_working_read_session == session
-            and now - self.exit_working_read_mono <= EXIT_WORKING_READ_MAX_AGE_SECS
         )
-        return 2 if fresh else 1
+        if not known_working:
+            return 1
+        now = time.monotonic() if now_mono is None else now_mono
+        return 3 if now - self.exit_working_read_mono <= EXIT_WORKING_READ_MAX_AGE_SECS else 2
+
+    def exit_reads_order(self, session: str, now_mono: float) -> tuple[int, int, int, float]:
+        """Where this guard stands in the tick drive: class, then the oldest completed run.
+
+        Within the first class a run in which the ladder acts comes before a waiting run, and
+        a guard with no exit order known to work at all before one whose working reading is of
+        another session.
+        """
+        other_session = int(self.exit_working_read_mono > self.exit_last_order_call_mono)
+        return (
+            self.exit_reads_rank(session, now_mono),
+            int(not self.exit_act_due),
+            other_session,
+            self.exit_last_complete_mono,
+        )
+
+    def _note_exit_act(self) -> None:
+        """The ladder has acted, or has learned something to act on: its next run is one."""
+        self._exit_act_events += 1
+        self.exit_act_due = True
+
+    def _ladder_read_class(self, session: str, now_mono: float | None = None) -> tuple[int, bool]:
+        """The class this run's reads are served in, and whether it is an acting run."""
+        rank = self.exit_reads_rank(session, now_mono)
+        acting = rank == 1 and self.exit_act_due
+        if rank == 1 and not acting:
+            rank = EXIT_WAITING_RUN_CLASS
+        return rank, acting
 
     def _ladder_min_reads(self) -> int:
-        """The reads a run with a working exit order cannot do without."""
-        fetch_reads = 1 if self._synthetic_parent or not self._entry_and_stop_ended_by_read() else 0
-        return fetch_reads + 1  # the position or the entry order, and the current rung
+        """The reads a run with a working exit order cannot do without.
+
+        The fetch (an adopted guard: its position, and its stop while that has not been read
+        as ended; an owned guard: its entry order, until that and its stop were read as ended),
+        the current rung, and the open-order list while working stops are kept. A run may need
+        more (rungs ended since, hops of a replacement chain); what such a run has read when it
+        ends for want of a slot is not acted on.
+        """
+        if self._synthetic_parent:
+            fetch_reads = 1 if self.child is None or self.ended_by_read(self.child) else 2
+        else:
+            fetch_reads = 0 if self._entry_and_stop_ended_by_read() else 1
+        keeps_working_stops = bool(self.deferred_residual_exit and not self.adverse_below_entry_cut)
+        return fetch_reads + 1 + int(keeps_working_stops)
 
     def _take_ladder_read_slot(self, what: str) -> None:
         """Take the slot for one read of the exit ladder, or end the run (Item 835).
 
-        Second rank (an exit order of this guard is known to work) takes a read slot, and only
-        above the floor the entry re-peg yields to; without one the run ends. First rank takes
-        any read slot and, failing that, a slot of the exit reserve in the floored form the stop
-        verification uses, which leaves the order calls their slots. A hop along a replacement
-        chain is never refused in the middle of the chain: without a slot it is sent and
-        counted.
+        Class 3 (a fresh working reading) takes a read slot, and only above the re-peg floor
+        plus the share held back for the last rank; without one the run ends. Classes 1 and 2
+        take any read slot. Class 1 alone goes on, failing that, to a slot of the exit reserve
+        in the floored form the stop verification uses, which leaves the order calls their
+        slots. Two reads are never refused, and go out without a slot, counted
+        (``exit_read_unslotted_total``): a read of an acting run of class 1, because the order
+        calls the last slots are kept for cannot be decided without it, and a hop along a
+        replacement chain, which is not cut short in the middle of the chain.
         """
         lane = self.lane
         now_s = time.time()
-        first_rank = self.exit_reads_rank(self._ladder_session) == 1
-        if first_rank or unused_entry_modify_rpm_headroom(
-            lane, now_s=now_s
-        ) >= effective_passive_entry_repeg_min_headroom_rpm(lane):
+        rank, acting = self._ladder_read_class(self._ladder_session)
+        if rank < 3 or unused_entry_modify_rpm_headroom(lane, now_s=now_s) >= (
+            effective_passive_entry_repeg_min_headroom_rpm(lane) + EXIT_LADDER_LAST_RANK_SHARE_SLOTS
+        ):
             granted = _consume_read_slot(lane, now_s)  # counts its own refusal
         else:
             granted = False
             lane.counters["reads_deferred_total"] = lane.counters.get("reads_deferred_total", 0) + 1
-        if not granted and first_rank:
+        if not granted and rank == 1:
             granted = _rate_budget_has_capacity(
                 lane.rate_budget,
                 now_s,
@@ -3057,7 +3141,7 @@ class Guard:
             ) and lane.rate_budget.try_consume(now_s, is_exit=True)
         if granted:
             return
-        if self._ladder_chain_hop:
+        if self._ladder_chain_hop or acting:
             lane.counters["exit_read_unslotted_total"] = (
                 lane.counters.get("exit_read_unslotted_total", 0) + 1
             )
@@ -3078,6 +3162,7 @@ class Guard:
         if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
             raise _ExitLadderDeferred(what)
         self.exit_last_order_call_mono = time.monotonic()
+        self._note_exit_act()
 
     def _note_exit_skip(self, what: str) -> None:
         """Count a ladder run that ended for want of a slot, on guard and lane, and say so."""
@@ -3095,7 +3180,7 @@ class Guard:
             LOG.warning(
                 "exit_ladder_skips on %s %s: run ended before %s for want of a slot; nothing "
                 "was cancelled, replaced or submitted on a state not read (skips in a row=%d, "
-                "total=%d, seconds since the last completed run=%.1f, rank=%d)",
+                "total=%d, seconds since the last completed run=%.1f, class=%d)",
                 self.lane.account,
                 self.symbol,
                 what,
@@ -3111,11 +3196,16 @@ class Guard:
         Called only with an order object a broker read has just returned. ``key`` names an exit
         rung by its client order id; otherwise the broker's order id is the key.
         """
-        raw_status = getattr(order, "status", "")
-        status = str(getattr(raw_status, "value", raw_status) or "").strip().lower()
+        status = _order_status_text(order)
         memo_key = key if key is not None else str(getattr(order, "id", "") or "")
         if not memo_key or status not in BROKER_FINAL_ORDER_STATUSES:
             return False
+        if memo_key not in self.ended_order_reads:
+            # An order ended since it was last read: the position a ladder run read before
+            # this may be older than the fill. The run reads it again after its rungs, and the
+            # ladder has something to act on.
+            self._ladder_run_position = None
+            self._note_exit_act()
         filled = str(getattr(order, "filled_qty", None) or "0")
         self.ended_order_reads.pop(memo_key, None)
         self.ended_order_reads[memo_key] = (status, filled)
@@ -6328,7 +6418,11 @@ class Guard:
             listed_only_by_page = False
             # Item 835: on a ladder run a child that a read already showed as ended is not read
             # again; the snapshot of that read stands.
-            child_read_spared = self._in_ladder_fetch and self.ended_by_read(staged_child)
+            child_read_spared = (
+                self._in_ladder_fetch
+                and self.ended_by_read(staged_child)
+                and _order_status_text(staged_child) in BROKER_FINAL_ORDER_STATUSES
+            )
             if staged_child and getattr(staged_child, "id", None) and not child_read_spared:
                 try:
                     fetched_child = broker.get_order_by_id(staged_child.id)
@@ -7853,8 +7947,9 @@ class Guard:
                 superseded_order_ids=self.superseded_stop_order_ids,
             ):
                 continue
-            if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
-                return True  # Out of budget this second: retry release on the next tick.
+            # Item 835: without an exit slot the cancel is not sent and the run ends there, as
+            # a counted skip; the release is tried again on the next run.
+            self._take_exit_order_slot("the cancel of an order that holds the shares")
             try:
                 self.lane.broker_cancel(order.id)
             except APIError as exc:
@@ -7937,14 +8032,20 @@ class Guard:
             self.exit_first_run_mono = now_mono
         self._ladder_reads = _LadderReads(self)
         self._ladder_session = session
+        act_events = self._exit_act_events
         try:
-            if self.exit_reads_rank(session, now_mono) == 2 and unused_entry_modify_rpm_headroom(
-                self.lane
-            ) < (
+            rank, _acting = self._ladder_read_class(session, now_mono)
+            # A run with a working exit order does not start unless the reads it cannot do
+            # without fit: above the floor and the share for class 3, in the read room for
+            # class 2. Class 1 is never held here.
+            needs_left = self._ladder_min_reads() + (
                 effective_passive_entry_repeg_min_headroom_rpm(self.lane)
-                + self._ladder_min_reads()
+                + EXIT_LADDER_LAST_RANK_SHARE_SLOTS
                 - 1
-            ):
+                if rank == 3
+                else 0
+            )
+            if rank > 1 and unused_entry_modify_rpm_headroom(self.lane) < needs_left:
                 counters = self.lane.counters
                 counters["reads_deferred_total"] = counters.get("reads_deferred_total", 0) + 1
                 raise _ExitLadderDeferred("its first read")
@@ -7956,6 +8057,10 @@ class Guard:
         else:
             self.exit_skip_streak = 0
             self.exit_last_complete_mono = time.monotonic()
+            if self._exit_act_events == act_events:
+                # This run completed and neither sent nor learned anything new: until it
+                # does, the guard's runs are waiting runs.
+                self.exit_act_due = False
         finally:
             self._ladder_reads = None
             self._in_ladder_fetch = False
@@ -7986,6 +8091,7 @@ class Guard:
             # was read as ended is read once more before it is relied on again.
             self.ended_order_reads.clear()
             self.ended_reads_session = session
+            self._note_exit_act()
         if self._synthetic_parent or not self._entry_and_stop_ended_by_read():
             # Item 835: an adopted guard has no entry order to read; its position is read here
             # once and serves the whole run. An entry order and stop that a read showed as ended
@@ -8109,8 +8215,8 @@ class Guard:
             )
             self.note_order_read(existing, key=exit_client_id)
             # Item 835: what this run's reads have shown of the exit orders so far. A rung read
-            # as working puts the guard's later reads in the second rank; once the rung that
-            # worked is read as ended and none works, they are first rank again.
+            # as working puts the guard's later reads in the third class; once the rung that
+            # worked is read as ended and none works, they are first class again.
             if exit_status in _EXIT_ORDER_WORKING_STATUSES:
                 working_rung_read = True
                 self.exit_working_read_mono = time.monotonic()
@@ -8297,10 +8403,11 @@ class Guard:
                     market_prices=market_obs,
                 )
             ):
+                # This read keeps the exit-class slot it has always taken. Item 835: without
+                # one it is not sent and the run ends there, as a counted skip.
                 if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
-                    return
+                    raise _ExitLadderDeferred("the position read after a release")
                 try:
-                    # This read keeps the exit-class slot it has always taken, just above.
                     position = self.lane.trading_client.get_open_position(self.symbol)
                 except APIError as exc:
                     if exc.status_code != 404:
@@ -8401,10 +8508,11 @@ class Guard:
                 # R10 P1-1: Re-read position within the reserved exit budget right after releasing
                 # resting same-side orders so a broker that frees shares synchronously submits the
                 # protective exit in this same breach callback instead of deferring to a later tick.
+                # This read keeps the exit-class slot it has always taken. Item 835: without
+                # one it is not sent and the run ends there, as a counted skip.
                 if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
-                    return
+                    raise _ExitLadderDeferred("the position read after a release")
                 try:
-                    # This read keeps the exit-class slot it has always taken, just above.
                     position = self.lane.trading_client.get_open_position(self.symbol)
                 except APIError as exc:
                     if exc.status_code != 404:
@@ -14201,6 +14309,7 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.exit_first_run_mono = guard.exit_first_run_mono or prev.exit_first_run_mono
     guard.exit_skips = max(int(guard.exit_skips), int(prev.exit_skips))
     guard.exit_skip_streak = max(int(guard.exit_skip_streak), int(prev.exit_skip_streak))
+    guard.exit_act_due = prev.exit_act_due
     guard.last_exit_submit_mono = max(guard.last_exit_submit_mono, prev.last_exit_submit_mono)
     guard.exit_repeg_count = max(int(guard.exit_repeg_count), int(prev.exit_repeg_count))
     if guard.last_exit_repeg_reason is None and prev.last_exit_repeg_reason is not None:
@@ -18226,6 +18335,23 @@ def run_execution(
             read_deferral_logged[key] = now_mono
             LOG.warning("%s on %s: %s (%s=%d)", counter, lane.account, why, counter, total)
 
+    def note_unread_lanes(read_tags: list[str], what: str) -> None:
+        """Count and log each lane a stop check could not read (Item 835).
+
+        A check that could not read a lane decides nothing for it. Each one is counted on its
+        lane (``coverage_pass_unread_total``) and logged, so that it is seen outside the
+        process: the coverage pass itself, and the stop check that ends a rebuild.
+        """
+        for read_tag in read_tags:
+            unread_acct, _, unread_why = read_tag.partition(":*:")
+            unread_lane = farm.lanes.get(unread_acct)
+            if unread_lane is not None:
+                note_read_deferral(
+                    unread_lane,
+                    "coverage_pass_unread_total",
+                    f"{what} did not read this lane ({unread_why}) and decided nothing",
+                )
+
     def take_rebuild_read_slots(
         per_lane: int, what: str, *, may_defer: bool = True, floored: bool = True
     ) -> bool:
@@ -18330,6 +18456,7 @@ def run_execution(
                     rebuild_share.update(pairs=snapshots, attempts=mutation_attempts)
             else:
                 fresh_pairs, fresh_tags = _read_broker_snapshots(farm, now_dt.timestamp())
+                note_unread_lanes(fresh_tags, "stop check after a rebuild")
                 stop_coverage_actions = fresh_tags + ensure_native_protective_stops(
                     farm, guards, session=sess, now_utc=now_dt, snapshots=fresh_pairs
                 )
@@ -18492,17 +18619,7 @@ def run_execution(
         nonlocal cached_ledger_sig, guards, stop_coverage_actions
         snapshots, read_tags = _read_broker_snapshots(farm, now_dt.timestamp(), same_tick)
         attempts_at_read = _broker_mutation_attempts(farm)
-        for read_tag in read_tags:
-            # Item 835: a pass that could not read a lane decides nothing. Each one is counted
-            # on its lane and logged, so that it is seen outside the process.
-            unread_acct, _, unread_why = read_tag.partition(":*:")
-            unread_lane = farm.lanes.get(unread_acct)
-            if unread_lane is not None:
-                note_read_deferral(
-                    unread_lane,
-                    "coverage_pass_unread_total",
-                    f"coverage pass did not read this lane ({unread_why}) and decided nothing",
-                )
+        note_unread_lanes(read_tags, "coverage pass")
         audit_coverage(snapshots, now_dt, sess)
         actions = read_tags + ensure_native_protective_stops(
             farm, guards, session=sess, now_utc=now_dt, snapshots=snapshots
@@ -18661,6 +18778,7 @@ def run_execution(
                     # pair of reads per lane, and a lane with no read slot waits for the next
                     # pass.
                     fresh_pairs, fresh_tags = _read_broker_snapshots(farm, now_dt.timestamp())
+                    note_unread_lanes(fresh_tags, "stop check after a rebuild")
                     actions = fresh_tags + ensure_native_protective_stops(
                         farm, guards, session=sess, now_utc=now_dt, snapshots=fresh_pairs
                     )
@@ -19166,9 +19284,16 @@ def run_execution(
                 note_reconcile_recovered()
             return
         nonlocal disarmed_false_alarms_total
-        if not take_rebuild_read_slots(REBUILD_READS_ACCOUNT_REFRESH, "new scanner generation"):
+        if not take_rebuild_read_slots(
+            REBUILD_READS_ACCOUNT_REFRESH,
+            "ledger change with a new scanner generation"
+            if ledger_changed
+            else ("new scanner generation"),
+            may_defer=not ledger_changed,
+        ):
             # Item 835: no room for this generation's account refresh. Nothing is rebuilt and
-            # the candidates of the generation before it stand; the next tick tries again.
+            # the candidates of the generation before it stand; the next tick tries again. (A
+            # ledger change is never held back, with a new generation or without one.)
             return
         session = current_session()
         candidates.clear()
@@ -21871,16 +21996,13 @@ def run_execution(
             return
         now_mono = time.monotonic()
         unprot_cnt = int(coverage_summary.get("unprotected_shares_count", 0))
-        # Item 835: first the guards whose reads are first rank (no working exit order known),
-        # then the guard whose last completed run is oldest, so that a lane short of read room
-        # serves its exits in turn and none of them waits behind the others.
+        # Item 835: the guards by the class of their reads (no working exit order known, then
+        # a working reading gone old, then a fresh one), and within a class the guard whose
+        # last completed run is oldest, so that a lane short of read room serves its exits in
+        # turn and none of them waits behind the others.
         for _sym, guard in sorted(
             guards.items(),
-            key=lambda item: (
-                item[1].exit_reads_rank(sess, now_mono),
-                item[1].exit_last_complete_mono,
-                item[0],
-            ),
+            key=lambda item: (*item[1].exit_reads_order(sess, now_mono), item[0]),
         ):
             if (
                 guard.last_price is None

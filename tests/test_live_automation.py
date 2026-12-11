@@ -1306,10 +1306,15 @@ def test_overnight_rejects_symbol_without_overnight_tradable(tmp_path: Path, mon
     monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
     monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _: farm)
     monkeypatch.setattr(execution, "StockDataStream", Stream)
+    # Item 835: the quote is tested before the account refresh, so the print needs a quote to
+    # get as far as the asset test this case is about.
+    good_quote = SimpleNamespace(bid_price=100.0, ask_price=100.01, timestamp=fixed_now)
     monkeypatch.setattr(
         execution.ExtremeMoverScanner,
         "from_env",
-        lambda: SimpleNamespace(data_client=SimpleNamespace()),
+        lambda: SimpleNamespace(
+            data_client=SimpleNamespace(get_stock_latest_quote=lambda _req: {"NVDA": good_quote})
+        ),
     )
     _anchor_execution_clock(monkeypatch, fixed_now)
     execution.run_execution(tmp_path, stop=stop)
@@ -11839,7 +11844,9 @@ def test_run_execution_sip_23x5_cutover_feed_selection_regimes(
     execution.run_execution(exec_dir, stop=stop)
 
     assert len(brokers["ALPACA_PA3"].orders) == 1
-    assert quotes.requested_feeds == [expected_feed]
+    # Item 835: the quote is asked for before the account refresh and again after it, on the
+    # same feed.
+    assert quotes.requested_feeds == [expected_feed, expected_feed]
     status_doc = json.loads(
         (exec_dir / "paper_farm_execution_status.json").read_text(encoding="utf-8")
     )
