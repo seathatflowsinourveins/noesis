@@ -7920,7 +7920,8 @@ def test_a_lane_full_through_the_close_has_its_last_skipped_trim_start_on_record
     )
     # Carried over the close: untrimmed, its stop at the full size, no trim under way.
     assert guard.regt_trim_target_qty is None and tiers._stop_cover_qty(sim, "NVDA") == 3000
-    assert sim.inspect_position("NVDA").qty == "3000"
+    carried = sim.inspect_position("NVDA")
+    assert carried is not None and carried.qty == "3000"
     after_close = execution.reconcile_eod_regt_trims(
         farm, guards, session="AFTER_HOURS", now_utc=passes[-1] + timedelta(seconds=2)
     )
