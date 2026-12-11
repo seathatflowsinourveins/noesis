@@ -1517,7 +1517,11 @@ def _anchor_execution_clock(stack: contextlib.ExitStack, fixed_now: datetime) ->
 
 
 class _FreshQuotes:
-    """Market-data client stand-in: a tight, fresh quote for whatever symbol is asked."""
+    """Market-data client stand-in: a tight, fresh quote for whatever symbol is asked.
+
+    ``symbol_or_symbols`` is one symbol (an entry or pyramid lookup) or a list of them (the
+    guard keepalive poll), as on the real client.
+    """
 
     def __init__(self, now_utc: datetime | None = None) -> None:
         self.now_utc = now_utc
@@ -1525,7 +1529,9 @@ class _FreshQuotes:
     def get_stock_latest_quote(self, request: Any) -> dict[str, Any]:
         ts = self.now_utc if self.now_utc is not None else datetime.now(UTC)
         quote = SimpleNamespace(bid_price=100.0, ask_price=100.01, timestamp=ts)
-        return {request.symbol_or_symbols: quote}
+        symbols = request.symbol_or_symbols
+        wanted = [symbols] if isinstance(symbols, str) else list(symbols)
+        return dict.fromkeys(wanted, quote)
 
 
 class _ScriptedTradeStream:
@@ -14212,7 +14218,11 @@ def _scan_with_movers(*symbols: str) -> dict[str, Any]:
 
 
 class _LatestTrades:
-    """Market-data client stand-in with a scriptable REST latest trade per symbol."""
+    """Market-data client stand-in with a scriptable REST latest trade per symbol.
+
+    It has no quote for the guard keepalive poll (a list of symbols), so the poll falls back to
+    the latest trade scripted here. A single-symbol quote lookup gets a fresh quote.
+    """
 
     def __init__(self) -> None:
         self.latest: dict[str, Any] = {}
@@ -14220,6 +14230,8 @@ class _LatestTrades:
         self.broken = False
 
     def get_stock_latest_quote(self, request: Any) -> dict[str, Any]:
+        if not isinstance(request.symbol_or_symbols, str):
+            return {}
         return _FreshQuotes().get_stock_latest_quote(request)
 
     def get_stock_latest_trade(self, request: Any) -> dict[str, Any]:

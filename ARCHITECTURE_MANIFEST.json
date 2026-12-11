@@ -1582,6 +1582,7 @@
     "tests/test_item667_fit_boundary_and_scanner_truth.py",
     "tests/test_item717_wsl_24x5_daemon_ranker_grader.py",
     "tests/test_item736_early_below_entry_autosell.py",
+    "tests/test_item736_feed_backlog_honest_liveness.py",
     "tests/test_item736_final_residuals_and_24x5_sip.py",
     "tests/test_item736_paper_k2_record_only.py",
     "tests/test_item736_pr319_prom_mntz_finos_openbb.py",
