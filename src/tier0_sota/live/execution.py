@@ -3262,16 +3262,16 @@ class Guard:
 
         The fetch (an adopted guard: its position, and its stop while that has not been read
         as ended; an owned guard: its entry order, until that and its stop were read as ended),
-        the current rung, and the open-order list while working stops are kept. A run may need
-        more (rungs ended since, hops of a replacement chain); what such a run has read when it
-        ends for want of a slot is not acted on.
+        the current rung, and while working stops are kept the open-order list and the
+        position read after it. A run may need more (rungs ended since, hops of a replacement
+        chain); what such a run has read when it ends for want of a slot is not acted on.
         """
         if self._synthetic_parent:
             fetch_reads = 1 if self.child is None or self.ended_by_read(self.child) else 2
         else:
             fetch_reads = 0 if self._entry_and_stop_ended_by_read() else 1
         keeps_working_stops = bool(self.deferred_residual_exit and not self.adverse_below_entry_cut)
-        return fetch_reads + 1 + int(keeps_working_stops)
+        return fetch_reads + 1 + 2 * int(keeps_working_stops)
 
     def _take_ladder_read_slot(self, what: str) -> bool:
         """Take the slot for one read of the exit ladder, or end the run (Item 835).
@@ -8540,6 +8540,22 @@ class Guard:
             return
         position = self._ladder_run_position
         self._ladder_run_position = None
+        open_orders: list[Any] | None = None
+        if preserve_working_stops:
+            # Item 835: in the mode that keeps working stops the orders are read first and the
+            # position last. A fill of any order on this position, in part or in whole, that
+            # lands between two reads of the run then shows in the position and not yet in an
+            # order, so the run can only send less than is uncovered, never more: the working
+            # orders that reduce the position, an owner's stop included, do not total more
+            # than the shares the broker shows. A position read earlier in the run is not used.
+            open_orders, book_complete = _read_open_order_book(broker)
+            if open_orders is None or not book_complete:
+                self._note_protection_fault(
+                    "DEFERRED_STOP_FILLED_COVER_UNKNOWN",
+                    "residual exit cannot verify stop cover on an incomplete open-order page",
+                )
+                return
+            position = None
         if position is None:
             try:
                 position = broker.get_open_position(self.symbol)
@@ -8567,16 +8583,9 @@ class Guard:
         self.fractional_remainder = held - whole
         stated_available = _available_qty(position, long=long)
         available = stated_available if stated_available is not None else held
-        if preserve_working_stops:
+        if preserve_working_stops and open_orders is not None:
             if whole < 1:
                 self._end_lifecycle_when_flat()
-                return
-            open_orders, book_complete = _read_open_order_book(broker)
-            if open_orders is None or not book_complete:
-                self._note_protection_fault(
-                    "DEFERRED_STOP_FILLED_COVER_UNKNOWN",
-                    "residual exit cannot verify stop cover on an incomplete open-order page",
-                )
                 return
             pos_px = runner._positive_decimal(getattr(position, "current_price", None))
             self._observe_open_orders_provenance(open_orders, exit_side=exit_side)
@@ -8651,8 +8660,17 @@ class Guard:
                     market_prices=market_obs,
                 )
             ):
-                # This read keeps the exit-class slot it has always taken. Item 835: without
-                # one it is not sent and the run ends there, as a counted skip.
+                # After the release the orders are read again first and the position last,
+                # as above. The position read keeps the exit-class slot it has always taken.
+                # Item 835: without one it is not sent and the run ends there, as a counted
+                # skip.
+                open_orders, book_complete = _read_open_order_book(broker)
+                if open_orders is None or not book_complete:
+                    self._note_protection_fault(
+                        "DEFERRED_STOP_FILLED_COVER_UNKNOWN",
+                        "residual exit cannot verify stop cover after releasing non-stop orders",
+                    )
+                    return
                 if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
                     raise _ExitLadderDeferred("the position read after a release")
                 try:
@@ -8682,13 +8700,6 @@ class Guard:
                     return
                 stated_available = _available_qty(position, long=long)
                 available = stated_available if stated_available is not None else held
-                open_orders, book_complete = _read_open_order_book(broker)
-                if open_orders is None or not book_complete:
-                    self._note_protection_fault(
-                        "DEFERRED_STOP_FILLED_COVER_UNKNOWN",
-                        "residual exit cannot verify stop cover after releasing non-stop orders",
-                    )
-                    return
                 re_pos_px = runner._positive_decimal(getattr(position, "current_price", None))
                 self._observe_open_orders_provenance(open_orders, exit_side=exit_side)
                 re_market_obs = self._stop_market_prices(price=price, broker_price=re_pos_px)

@@ -27,7 +27,12 @@ import pytest
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.trading.enums import OrderSide, OrderStatus, TimeInForce
-from alpaca.trading.requests import GetOrderByIdRequest, LimitOrderRequest, ReplaceOrderRequest
+from alpaca.trading.requests import (
+    GetOrderByIdRequest,
+    LimitOrderRequest,
+    ReplaceOrderRequest,
+    StopOrderRequest,
+)
 from tests import test_execution_auto_reverse_reentry as rev
 from tests import test_live_tiers as tiers
 from tests.alpaca_sim import FaultInjectingAlpacaSim
@@ -4461,3 +4466,173 @@ def test_the_end_of_day_trim_records_the_age_of_its_margin_snapshot_and_a_skippe
         f"EOD Reg-T trim of NVDA on {_ACCOUNT}: margin snapshot 41 s old",
         f"EOD Reg-T trim of AMD on {_ACCOUNT}: margin snapshot 7 s old",
     ]
+
+
+# --------------------------------------------------------------------------------------------
+# Working orders never total more than the shares the broker shows
+#
+# The mode that keeps working stops: part of the position is covered by a stop the owner
+# placed, the guard is breached, and the ladder sells only the shares no stop covers. A fill,
+# in part, of any order on the position lands between two reads of one run. The run reads its
+# orders first and the position last, so such a fill shows in the position and not yet in an
+# order, and the run can only send less than is uncovered. Every gap between two reads of the
+# run is tried, with the free-quantity field absent and present.
+# --------------------------------------------------------------------------------------------
+
+_RESIDUAL_READS = ("get_open_position", "get_orders", "get_order_by_id", "get_order_by_client_id")
+
+
+def _residual(root: Path) -> tuple[FaultInjectingAlpacaSim, execution.Guard, Any, Decimal]:
+    """Ten shares in the regular session, five under a stop of the owner's, the price through
+    the guard's stop. The mode is reached by its own path: the next print finds the cover
+    short and starts the exit of the shares no stop covers."""
+    farm, sim = _paper_farm(root, "RTH")
+    sim.set_price("NVDA", "100.00")
+    sim.open_position("NVDA", 10, "100.00")
+    owner_stop = sim.submit_order(
+        StopOrderRequest(
+            symbol="NVDA",
+            qty=5,
+            side=OrderSide.SELL,
+            stop_price=95.0,
+            time_in_force=TimeInForce.GTC,
+        )
+    )
+    guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    guard = guards["NVDA"]
+    # The adoption put a stop of the harness under the other five. It is cancelled from
+    # outside, and the price falls through the guard's stop before the cover is put back.
+    for stop in tiers._resting_stops(sim, "NVDA"):
+        if stop.id != owner_stop.id:
+            sim.external_cancel(stop.id)
+    breach = Decimal(str(guard.stop)) - Decimal("0.50")
+    sim.set_price("NVDA", str(breach))
+    return sim, guard, owner_stop, breach
+
+
+def _residual_run(
+    monkeypatch: pytest.MonkeyPatch,
+    sim: FaultInjectingAlpacaSim,
+    guard: execution.Guard,
+    breach: Decimal,
+    *,
+    after_read: int = 0,
+    event: Any = None,
+    free_quantity_shown: bool = True,
+) -> int:
+    """One print for the guard; ``event`` lands right after the run's ``after_read``-th read.
+
+    Returns how many reads the run made. With ``free_quantity_shown`` unset the position is
+    shown without its free quantity.
+    """
+    state = {"reads": 0}
+
+    def counted(real: Any, name: str) -> Any:
+        def read(*args: Any, **kwargs: Any) -> Any:
+            try:
+                answer = real(*args, **kwargs)
+                if name == "get_open_position" and not free_quantity_shown:
+                    answer = SimpleNamespace(
+                        symbol=answer.symbol,
+                        qty=answer.qty,
+                        side=answer.side,
+                        avg_entry_price=answer.avg_entry_price,
+                        current_price=answer.current_price,
+                    )
+                return answer
+            finally:
+                state["reads"] += 1
+                if event is not None and state["reads"] == after_read:
+                    event()
+
+        return read
+
+    with monkeypatch.context() as patched:
+        for name in _RESIDUAL_READS:
+            patched.setattr(sim, name, counted(getattr(sim, name), name))
+        guard.last_exit_check = 0.0
+        guard.partial_cover_check_mono = 0.0
+        guard.on_price(breach, "RTH")
+    return state["reads"]
+
+
+def _reducing_orders_qty(sim: FaultInjectingAlpacaSim, symbol: str = "NVDA") -> Decimal:
+    """Shares all working orders that reduce the position ask to sell, the owner's included."""
+    return sum(
+        (
+            Decimal(str(order.qty)) - Decimal(str(order.filled_qty or "0"))
+            for order in sim.inspect_orders("open", symbol)
+            if order.side is OrderSide.SELL
+        ),
+        Decimal("0"),
+    )
+
+
+def _refused_for_quantity(sim: FaultInjectingAlpacaSim, since: int) -> list[str]:
+    return [
+        call.name
+        for call in sim.call_log[since:]
+        if call.kind == "mutating" and str(call.outcome).startswith("error:403")
+    ]
+
+
+@pytest.mark.parametrize("free_quantity_shown", [False, True])
+@pytest.mark.parametrize(
+    "case",
+    ["the exit fills in part", "the owner's stop fills in part", "the owner's stop, first exit"],
+)
+def test_a_fill_between_any_two_reads_never_leaves_more_working_orders_than_shares(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, free_quantity_shown: bool
+) -> None:
+    """The lead's third and fifth case in the mode that keeps working stops.
+
+    Ten shares, five under the owner's stop, five under the ladder's exit order. Two shares of
+    one of the two orders fill between two reads of a run: every gap of the run is tried. In
+    the third case the fill of the owner's stop lands in the run that sends the first exit
+    order. After that run and after each later one, all working orders that reduce the
+    position, the owner's stop included, total no more than the shares the broker shows; no
+    order is sent that the broker has to refuse for quantity; and the cover ends complete.
+    """
+
+    def scenario(root: Path, after_read: int) -> tuple[int, list[Decimal], list[str], Decimal]:
+        sim, guard, owner_stop, breach = _residual(root)
+        if case != "the owner's stop, first exit":
+            # The run that starts the exit of the uncovered five and sends its order.
+            _residual_run(monkeypatch, sim, guard, breach, free_quantity_shown=free_quantity_shown)
+            (rung,) = _exit_orders(sim)
+            assert _reducing_orders_qty(sim) == tiers._position_qty(sim, "NVDA") == 10
+        since = len(sim.call_log)
+
+        def lands() -> None:
+            if case == "the exit fills in part":
+                sim.fill_partial(_exit_orders(sim)[0].id, 2)
+            else:
+                sim.fill_partial(owner_stop.id, 2)
+
+        reads = _residual_run(
+            monkeypatch,
+            sim,
+            guard,
+            breach,
+            after_read=after_read,
+            event=lands,
+            free_quantity_shown=free_quantity_shown,
+        )
+        over: list[Decimal] = [_reducing_orders_qty(sim) - tiers._position_qty(sim, "NVDA")]
+        for _ in range(3):
+            _residual_run(monkeypatch, sim, guard, breach, free_quantity_shown=free_quantity_shown)
+            over.append(_reducing_orders_qty(sim) - tiers._position_qty(sim, "NVDA"))
+        assert guard.deferred_residual_exit is True  # the mode held throughout
+        return reads, over, _refused_for_quantity(sim, since), tiers._position_qty(sim, "NVDA")
+
+    reads, _over, _refused, _held = scenario(tmp_path / "rehearsal", after_read=10_000)
+    assert reads >= 4
+    for after_read in range(1, reads):
+        _reads, over, refused, held = scenario(tmp_path / f"gap{after_read}", after_read)
+        assert held == 8, after_read
+        # Never more working orders than shares, at any point; none refused for quantity.
+        assert max(over) <= 0, (after_read, over)
+        assert refused == [], (after_read, refused)
+        # And the cover ends complete: what is short after the run is sent by a later one.
+        assert over[-1] == 0, (after_read, over)
