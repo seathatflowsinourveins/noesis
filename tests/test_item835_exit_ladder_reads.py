@@ -5811,6 +5811,63 @@ def test_the_regime_flip_of_a_new_scan_is_applied_on_its_first_tick_though_its_r
         assert adopted.reverse_flatten is True and adopted.regime_flip_generations == 1
 
 
+def test_the_flip_of_a_deferred_scan_reaches_a_position_the_pass_adopts_while_it_waits(
+    tmp_path: Path,
+) -> None:
+    """The owner buys a position just before a scan arrives that flips the regime.
+
+    The scan's rebuild has no room on one lane and waits, and its flip reaches the guards as
+    they stand on its first tick. A coverage pass (a fill event asks for it) then adopts the
+    owner's position while the rebuild still waits, and the scan goes stale before its rebuild
+    ever runs. The adopted position is asked to flatten all the same, once: on main the
+    scan's rebuild adopted it before the flip was applied.
+
+    (With the flip applied on the first deferred tick only, the position the pass adopted a
+    tick later was never reached by that generation.)
+    """
+    sims = _resting_sims()
+    sims[_ACCOUNT].open_position("AMD", 10, "50.00")
+    short = _LANES[2]
+    seen: dict[str, Any] = {}
+    scan_path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+
+    def flipping_scan(ctx: SimpleNamespace) -> None:
+        sims[_ACCOUNT].open_position("TSLA", 5, "100.00")
+        _starve_to(ctx.farm.lanes[short], execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
+        doc = tiers._scan_with_one_mover(
+            "PRE_MARKET", "SHORT", now_utc=datetime.now(UTC) - timedelta(seconds=88.0)
+        )[0]
+        assert doc["macro_regime"]["regime"] == -1
+        scan_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def a_pass_is_asked_for(ctx: SimpleNamespace) -> None:
+        # The scan's first tick is behind us: the guard that stood was reached, the owner's
+        # position has no guard yet, and the rebuild waits.
+        seen["first_tick"] = (ctx.guards["AMD"].reverse_flatten, "TSLA" in ctx.guards)
+        seen["deferred"] = ctx.farm.lanes[short].counters.get("rebuild_deferred_total", 0)
+        order = SimpleNamespace(id="some-order", symbol="XYZ", side="buy", status="filled")
+        update = SimpleNamespace(event="fill", order=order, timestamp=datetime.now(UTC))
+        asyncio.run(ctx.drive.trade_updates.handler(update))
+
+    def adopted(ctx: SimpleNamespace) -> None:
+        seen["adopted_while_deferred"] = "TSLA" in ctx.guards
+        time.sleep(2.1)  # the scan passes ninety seconds with its rebuild still waiting
+
+    run = _supervise(
+        tmp_path,
+        sims,
+        {3: flipping_scan, 4: a_pass_is_asked_for, 6: adopted},
+        ticks=9,
+        cadence=3600.0,
+        trade_updates=True,
+    )
+    assert seen == {"first_tick": (True, False), "deferred": 1, "adopted_while_deferred": True}
+    late = run.ctx.guards["TSLA"]
+    assert (late.reverse_flatten, late.regime_flip_generations) == (True, 1)
+    first = run.ctx.guards["AMD"]
+    assert first.reverse_flatten is True and first.regime_flip_generations == 1
+
+
 def test_a_flip_that_raises_on_one_guard_reaches_it_on_the_next_try_and_no_other_twice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

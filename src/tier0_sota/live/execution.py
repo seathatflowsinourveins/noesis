@@ -18838,7 +18838,7 @@ def run_execution(
     scan_deferred_since: float | None = None
     # Item 835: the scan generation whose regime flip was applied, and the client ids of the
     # guards it was applied to (``apply_generation_flip``).
-    flip_applied: dict[str, Any] = {"generation": None, "guards": set(), "complete": None}
+    flip_applied: dict[str, Any] = {"generation": None, "guards": set()}
     ledger_rebuild_hold_until = 0.0
     ledger_rebuild_last_mono = float("-inf")
     # Item 835: what the account refresh of this tick read, for the coverage pass of the same
@@ -19308,9 +19308,11 @@ def run_execution(
     ) -> None:
         """Apply the regime flip of a scan generation, once to each guard (R7, Item 835).
 
-        Called on the generation's first tick when its rebuild is deferred, and again after
-        the rebuild, where it reaches only the guards the rebuild added. A guard asked to
-        flatten gets its reverse candidate recorded here.
+        Called on every tick of a generation whose rebuild is deferred, and again after the
+        rebuild. Each call reaches only the guards the generation has not reached yet: the
+        guards as they stand on its first tick, then a guard the coverage pass adopted while
+        the rebuild waited, then the guards the rebuild added. A guard asked to flatten gets
+        its reverse candidate recorded here.
         """
         if flip_applied["generation"] != doc["generated_at_utc"]:
             flip_applied["generation"] = doc["generated_at_utc"]
@@ -19344,7 +19346,6 @@ def run_execution(
                     guard._trail_spec(sess, entry_ref),
                     now_utc=now_dt,
                 )
-        flip_applied["complete"] = doc["generated_at_utc"]
 
     def rebuild_read_room(what: str, *, consume: bool = False) -> bool:
         """Whether a rebuild from an account refresh has its read room on every lane.
@@ -20318,17 +20319,18 @@ def run_execution(
             # The regime flip of this generation is applied on its first tick all the same,
             # as it was before the rebuild could be deferred: to the guards as they stand. A
             # flatten does not wait for read room, and it is not lost if the scan goes stale
-            # before its rebuild runs. A try that raised part of the way is finished on the
-            # next tick: each guard is reached once.
-            if flip_applied["complete"] != doc["generated_at_utc"]:
-                deferred_sess = current_session()
-                apply_generation_flip(
-                    doc,
-                    _merge_scanner_candidate_rows(doc, default_session=deferred_sess),
-                    deferred_sess,
-                    scan_ts,
-                    now,
-                )
+            # before its rebuild runs. It is applied again on every tick the rebuild waits:
+            # each guard is reached once, so a later tick reaches only a guard that is new
+            # since (a position the coverage pass adopted meanwhile, which the rebuild would
+            # have adopted before the flip) or one a try that raised did not get to.
+            deferred_sess = current_session()
+            apply_generation_flip(
+                doc,
+                _merge_scanner_candidate_rows(doc, default_session=deferred_sess),
+                deferred_sess,
+                scan_ts,
+                now,
+            )
             return
         if ledger_pending:
             # This rebuild reads the ledgers too: the interval of the other one starts here.
