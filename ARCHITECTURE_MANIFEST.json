@@ -469,8 +469,8 @@
     "src_files_mapped_ratio": "53/53",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 57,
-      "imported_packages_count": 45,
+      "checked_default_packages": 58,
+      "imported_packages_count": 46,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
         "dagster-webserver",
@@ -1439,6 +1439,7 @@
     "src/tier0_sota/tv/live_meta_trend_manifest.v1.schema.json",
     "src/tier0_sota/tv/publisher.py",
     "src/tier0_sota/tv/schema_v1.json",
+    "src/tier0_sota/tv/staged_preset_v1.schema.json",
     "src/tier0_sota/tv/tickets.py",
     "src/tier0_sota/tv/tv_alert_publication.v1.schema.json",
     "src/tier0_sota/tv/tv_publication_receipt.v1.schema.json",

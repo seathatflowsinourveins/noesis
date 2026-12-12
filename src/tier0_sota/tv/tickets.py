@@ -3899,11 +3899,12 @@ def _atomic_write_text(path: Path, text: str) -> Path:
 
 
 def sync_pine_scripts_to_pack(
-    out_dir: Path, *, repo_pine_dir: Path | None = None
+    out_dir: Path, *, repo_pine_dir: Path | None = None, write: bool = True
 ) -> dict[str, str]:
     """Sync all canonical Pine v6 scripts into out_dir and return filename -> SHA-256 map."""
     src_dir = repo_pine_dir if repo_pine_dir is not None else _REPO_PINE_DIR
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if write:
+        out_dir.mkdir(parents=True, exist_ok=True)
     shas: dict[str, str] = {}
     if not src_dir.is_dir():
         return shas
@@ -3921,11 +3922,12 @@ def sync_pine_scripts_to_pack(
     for src_file in ordered:
         raw_bytes = src_file.read_bytes()
         digest = hashlib.sha256(raw_bytes).hexdigest()
-        dest = out_dir / src_file.name
-        if not dest.is_file() or hashlib.sha256(dest.read_bytes()).hexdigest() != digest:
-            tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
-            tmp.write_bytes(raw_bytes)
-            os.replace(tmp, dest)
+        if write:
+            dest = out_dir / src_file.name
+            if not dest.is_file() or hashlib.sha256(dest.read_bytes()).hexdigest() != digest:
+                tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+                tmp.write_bytes(raw_bytes)
+                os.replace(tmp, dest)
         shas[src_file.name] = digest
     return shas
 
@@ -7433,6 +7435,7 @@ def refresh_tv_mcp_sync_receipt(
     pine_shas: Mapping[str, str],
     staged_manual_count: int = 0,
     now_utc: datetime | None = None,
+    write: bool = True,
 ) -> dict[str, Any]:
     """Refresh tv_mcp_sync_receipt.json timestamp & local counts while preserving Cloud MCP."""
     receipt_path = out_dir / "tv_mcp_sync_receipt.json"
@@ -7604,7 +7607,8 @@ def refresh_tv_mcp_sync_receipt(
         "watchlist_alert_bound_symbol_count": int(alert_wl.get("symbol_count") or 0),
         "pine_scripts_synced_count": len(pine_shas),
     }
-    _atomic_write_text(receipt_path, json.dumps(refreshed, indent=2) + "\n")
+    if write:
+        _atomic_write_text(receipt_path, json.dumps(refreshed, indent=2) + "\n")
     return refreshed
 
 
@@ -7679,12 +7683,12 @@ def refresh_tickets_from_paths(
     if manual_staged:
         doc["manual_staged_presets"] = manual_staged
 
-    persisted_audit = False
+    staged_scan_doc: dict[str, Any] | None = None
+    extreme_presets: list[dict[str, Any]] = []
+    early_ignition_presets: list[dict[str, Any]] = []
+    meta_by_id: dict[str, dict[str, Any]] = {}
     if movers.get("schema_version") == "tier0.whole-market-movers.v2":
         # Replace only the scanner-owned snapshot; manual/Pine intake has its own history.
-        extreme_presets: list[dict[str, Any]] = []
-        early_ignition_presets: list[dict[str, Any]] = []
-        meta_by_id: dict[str, dict[str, Any]] = {}
         macro_regime_int = int((doc.get("macro_regime") or {}).get("regime", 0))
         for t in doc["tickets"]:
             if str(t.get("action_gate") or "").startswith("HOLD"):
@@ -7717,22 +7721,140 @@ def refresh_tickets_from_paths(
                 }
         presets = [*extreme_presets, *early_ignition_presets]
         doc["staged_count"] = len(presets)
+        staged_scan_doc = {
+            "schema_version": "tier0.staged-tv-presets.v1",
+            "scan_generated_at_utc": movers["generated_at_utc"],
+            "active_session": doc["active_session"],
+            "venue_profile": vp,
+            "semi_auto_confirmed": False,
+            "extreme_mover_confirmed_count": len(extreme_presets),
+            "session_early_ignition_count": len(early_ignition_presets),
+            "presets": presets,
+        }
+
+    # Build and validate all regenerated pack documents in memory before writing any pack file,
+    # so a refusal in ticket/alert validation never leaves a mixed-generation pack on disk.
+    pine_shas = sync_pine_scripts_to_pack(out_dir, write=False)
+    ex_map = _build_exchange_map_from_movers(movers, manifest_dir=manifest_dir)
+    grand_ranking = _resolve_grand_market_ranking(movers, manifest_dir=manifest_dir)
+    workflow_manifest = _read_json_optional(
+        manifest_dir / "1000rpm_lossless_workflow_manifest.json"
+    )
+
+    order_presets = build_tv_order_presets(
+        doc,
+        manual_staged_presets=manual_staged,
+        paper_coordination=paper_coord,
+        tv_cloud_sync=tv_cloud_sync,
+        movers_entries=movers.get("entries") or (),
+        exchange_map=ex_map,
+        full_market_sweep_summary=movers.get("full_market_sweep_summary"),
+        full_market_top_movers=movers.get("full_market_top_movers") or (),
+        early_stage_ignition_movers=movers.get("early_stage_ignition_movers") or (),
+    )
+    tickets_md = render_tickets_markdown(doc)
+    order_preset_cards_md = render_order_preset_cards_markdown(order_presets)
+    wl_movers_first_txt = render_tv_movers_first_watchlist(
+        doc["tickets"],
+        exchange_map=ex_map,
+        ranked_entries=movers.get("entries"),
+        staged_presets=manual_staged,
+        first_hint_movers=movers.get("first_hint_unusual_volume_movers"),
+        early_stage_movers=movers.get("early_stage_ignition_movers"),
+        full_market_movers=movers.get("full_market_top_movers"),
+        grand_ranking=grand_ranking or None,
+    )
+    wl_landscape_txt = render_tv_landscape_extreme_movers_watchlist(
+        doc["tickets"],
+        exchange_map=ex_map,
+        ranked_entries=movers.get("entries"),
+        first_hint_movers=movers.get("first_hint_unusual_volume_movers"),
+        early_stage_movers=movers.get("early_stage_ignition_movers"),
+        full_market_movers=movers.get("full_market_top_movers"),
+        grand_ranking=grand_ranking or None,
+    )
+    wl_high_liq_txt = render_tv_high_liq_mid_large_caps_watchlist(
+        doc["tickets"],
+        exchange_map=ex_map,
+        ranked_entries=movers.get("entries"),
+        grand_ranking=grand_ranking or None,
+    )
+    watchlist_payload = build_tv_watchlist_sync_payload(
+        doc,
+        movers=movers,
+        manual_staged_presets=manual_staged,
+        sync_receipt=tv_cloud_sync or None,
+        exchange_map=ex_map,
+        grand_ranking=grand_ranking or None,
+        workflow_manifest=workflow_manifest,
+    )
+    refreshed_receipt = refresh_tv_mcp_sync_receipt(
+        out_dir=out_dir,
+        manifest_dir=manifest_dir,
+        doc=doc,
+        order_presets=order_presets,
+        watchlist_payload=watchlist_payload,
+        pine_shas=pine_shas,
+        staged_manual_count=len(manual_staged),
+        now_utc=now_utc,
+        write=False,
+    )
+    if refreshed_receipt:
+        tv_cloud_sync = refreshed_receipt
+        watchlist_payload = build_tv_watchlist_sync_payload(
+            doc,
+            movers=movers,
+            manual_staged_presets=manual_staged,
+            sync_receipt=tv_cloud_sync,
+            exchange_map=ex_map,
+            grand_ranking=grand_ranking or None,
+            workflow_manifest=workflow_manifest,
+        )
+
+    layout_bp = build_tv_layout_blueprints(
+        doc,
+        order_presets=order_presets,
+        pine_shas=pine_shas,
+        early_mover_tuning=early_mover_tuning,
+        historical_audit=historical_audit,
+        tv_cloud_sync=tv_cloud_sync,
+        starred_frontier=starred_frontier,
+        l15_formal_audit=l15_formal_audit,
+        movers=movers,
+        exchange_map=ex_map,
+        grand_ranking=grand_ranking or None,
+    )
+    layout_quickstart_md = render_tv_layout_quickstart_markdown(layout_bp)
+    alert_screener_bp = build_tv_alert_and_screener_blueprints(
+        doc,
+        layout_bp=layout_bp,
+        movers=movers,
+        watchlist_payload=watchlist_payload,
+        exchange_map=ex_map,
+        now_utc=now_utc,
+        grand_ranking=grand_ranking or None,
+    )
+    grand_alerts_doc = build_tv_grand_rank_alerts_document(
+        alert_screener_bp, grand_ranking=grand_ranking or None
+    )
+    alerts_playbook_md = render_tv_alerts_and_screener_playbook_markdown(alert_screener_bp)
+    convergence_doc = build_tv_upstream_sota_convergence_manifest(
+        doc,
+        movers=movers,
+        order_presets=order_presets,
+        watchlist_payload=watchlist_payload,
+        layout_bp=layout_bp,
+        pine_shas=pine_shas,
+        tv_cloud_sync=tv_cloud_sync,
+        now_utc=now_utc,
+        grand_ranking=grand_ranking or None,
+    )
+
+    # All validations passed; commit audit state and regenerated pack artifacts together.
+    persisted_audit = False
+    if staged_scan_doc is not None:
         _atomic_write_text(
-            out_dir / "staged_scan_presets.json",
-            json.dumps(
-                {
-                    "schema_version": "tier0.staged-tv-presets.v1",
-                    "scan_generated_at_utc": movers["generated_at_utc"],
-                    "active_session": doc["active_session"],
-                    "venue_profile": vp,
-                    "semi_auto_confirmed": False,
-                    "extreme_mover_confirmed_count": len(extreme_presets),
-                    "session_early_ignition_count": len(early_ignition_presets),
-                    "presets": presets,
-                },
-                indent=2,
-            )
-            + "\n",
+            out_dir / "staged_scan_presets.json", json.dumps(staged_scan_doc, indent=2) + "\n"
         )
         if extreme_presets:
             persist_tv_presets_duckdb(
@@ -7756,94 +7878,21 @@ def refresh_tickets_from_paths(
 
     pine_shas = sync_pine_scripts_to_pack(out_dir)
     audit_summary = load_tv_audit_summary(audit_db_path)
-    ex_map = _build_exchange_map_from_movers(movers, manifest_dir=manifest_dir)
-    grand_ranking = _resolve_grand_market_ranking(movers, manifest_dir=manifest_dir)
-    workflow_manifest = _read_json_optional(
-        manifest_dir / "1000rpm_lossless_workflow_manifest.json"
-    )
 
-    order_presets = build_tv_order_presets(
-        doc,
-        manual_staged_presets=manual_staged,
-        paper_coordination=paper_coord,
-        tv_cloud_sync=tv_cloud_sync,
-        movers_entries=movers.get("entries") or (),
-        exchange_map=ex_map,
-        full_market_sweep_summary=movers.get("full_market_sweep_summary"),
-        full_market_top_movers=movers.get("full_market_top_movers") or (),
-        early_stage_ignition_movers=movers.get("early_stage_ignition_movers") or (),
-    )
     _atomic_write_text(out_dir / "live_half_auto_tickets.json", json.dumps(doc, indent=2) + "\n")
-    _atomic_write_text(out_dir / "LIVE_HALF_AUTO_ORDER_TICKETS.md", render_tickets_markdown(doc))
+    _atomic_write_text(out_dir / "LIVE_HALF_AUTO_ORDER_TICKETS.md", tickets_md)
     _atomic_write_text(
         out_dir / "tv_order_presets.json", json.dumps(order_presets, indent=2) + "\n"
     )
+    _atomic_write_text(out_dir / "TV_ORDER_PRESET_CARDS.md", order_preset_cards_md)
+    _atomic_write_text(out_dir / "tier0_sota_tv_movers_first_live.txt", wl_movers_first_txt)
     _atomic_write_text(
-        out_dir / "TV_ORDER_PRESET_CARDS.md", render_order_preset_cards_markdown(order_presets)
+        out_dir / "tier0_sota_tv_landscape_extreme_movers_live.txt", wl_landscape_txt
     )
-    _atomic_write_text(
-        out_dir / "tier0_sota_tv_movers_first_live.txt",
-        render_tv_movers_first_watchlist(
-            doc["tickets"],
-            exchange_map=ex_map,
-            ranked_entries=movers.get("entries"),
-            staged_presets=manual_staged,
-            first_hint_movers=movers.get("first_hint_unusual_volume_movers"),
-            early_stage_movers=movers.get("early_stage_ignition_movers"),
-            full_market_movers=movers.get("full_market_top_movers"),
-            grand_ranking=grand_ranking or None,
-        ),
-    )
-    _atomic_write_text(
-        out_dir / "tier0_sota_tv_landscape_extreme_movers_live.txt",
-        render_tv_landscape_extreme_movers_watchlist(
-            doc["tickets"],
-            exchange_map=ex_map,
-            ranked_entries=movers.get("entries"),
-            first_hint_movers=movers.get("first_hint_unusual_volume_movers"),
-            early_stage_movers=movers.get("early_stage_ignition_movers"),
-            full_market_movers=movers.get("full_market_top_movers"),
-            grand_ranking=grand_ranking or None,
-        ),
-    )
-    _atomic_write_text(
-        out_dir / "tier0_sota_tv_high_liq_mid_large_caps_live.txt",
-        render_tv_high_liq_mid_large_caps_watchlist(
-            doc["tickets"],
-            exchange_map=ex_map,
-            ranked_entries=movers.get("entries"),
-            grand_ranking=grand_ranking or None,
-        ),
-    )
-    watchlist_payload = build_tv_watchlist_sync_payload(
-        doc,
-        movers=movers,
-        manual_staged_presets=manual_staged,
-        sync_receipt=tv_cloud_sync or None,
-        exchange_map=ex_map,
-        grand_ranking=grand_ranking or None,
-        workflow_manifest=workflow_manifest,
-    )
-    refreshed_receipt = refresh_tv_mcp_sync_receipt(
-        out_dir=out_dir,
-        manifest_dir=manifest_dir,
-        doc=doc,
-        order_presets=order_presets,
-        watchlist_payload=watchlist_payload,
-        pine_shas=pine_shas,
-        staged_manual_count=len(manual_staged),
-        now_utc=now_utc,
-    )
+    _atomic_write_text(out_dir / "tier0_sota_tv_high_liq_mid_large_caps_live.txt", wl_high_liq_txt)
     if refreshed_receipt:
-        tv_cloud_sync = refreshed_receipt
-        watchlist_payload = build_tv_watchlist_sync_payload(
-            doc,
-            movers=movers,
-            manual_staged_presets=manual_staged,
-            sync_receipt=tv_cloud_sync,
-            exchange_map=ex_map,
-            grand_ranking=grand_ranking or None,
-            workflow_manifest=workflow_manifest,
+        _atomic_write_text(
+            out_dir / "tv_mcp_sync_receipt.json", json.dumps(refreshed_receipt, indent=2) + "\n"
         )
 
     artifacts_map = {
@@ -7875,61 +7924,19 @@ def refresh_tickets_from_paths(
         )
     if (manifest_dir / "l15_supply_chain_and_formal_audit.json").is_file():
         artifacts_map["l15_formal_audit_json"] = "../l15_supply_chain_and_formal_audit.json"
-    layout_bp = build_tv_layout_blueprints(
-        doc,
-        order_presets=order_presets,
-        pine_shas=pine_shas,
-        early_mover_tuning=early_mover_tuning,
-        historical_audit=historical_audit,
-        tv_cloud_sync=tv_cloud_sync,
-        starred_frontier=starred_frontier,
-        l15_formal_audit=l15_formal_audit,
-        movers=movers,
-        exchange_map=ex_map,
-        grand_ranking=grand_ranking or None,
-    )
     _atomic_write_text(
         out_dir / "tv_layout_blueprints.json", json.dumps(layout_bp, indent=2) + "\n"
     )
-    _atomic_write_text(
-        out_dir / "TV_LAYOUT_AND_PRESET_QUICKSTART.md",
-        render_tv_layout_quickstart_markdown(layout_bp),
-    )
-    alert_screener_bp = build_tv_alert_and_screener_blueprints(
-        doc,
-        layout_bp=layout_bp,
-        movers=movers,
-        watchlist_payload=watchlist_payload,
-        exchange_map=ex_map,
-        now_utc=now_utc,
-        grand_ranking=grand_ranking or None,
-    )
+    _atomic_write_text(out_dir / "TV_LAYOUT_AND_PRESET_QUICKSTART.md", layout_quickstart_md)
     _atomic_write_text(
         out_dir / "tv_alert_and_screener_blueprints.json",
         json.dumps(alert_screener_bp, indent=2) + "\n",
-    )
-    grand_alerts_doc = build_tv_grand_rank_alerts_document(
-        alert_screener_bp, grand_ranking=grand_ranking or None
     )
     _atomic_write_text(
         out_dir / "tv_grand_rank_alerts.json",
         json.dumps(grand_alerts_doc, indent=2) + "\n",
     )
-    _atomic_write_text(
-        out_dir / "TV_ALERTS_AND_SCREENER_PLAYBOOK.md",
-        render_tv_alerts_and_screener_playbook_markdown(alert_screener_bp),
-    )
-    convergence_doc = build_tv_upstream_sota_convergence_manifest(
-        doc,
-        movers=movers,
-        order_presets=order_presets,
-        watchlist_payload=watchlist_payload,
-        layout_bp=layout_bp,
-        pine_shas=pine_shas,
-        tv_cloud_sync=tv_cloud_sync,
-        now_utc=now_utc,
-        grand_ranking=grand_ranking or None,
-    )
+    _atomic_write_text(out_dir / "TV_ALERTS_AND_SCREENER_PLAYBOOK.md", alerts_playbook_md)
     _atomic_write_text(
         out_dir / "tv_upstream_sota_convergence_manifest.json",
         json.dumps(convergence_doc, indent=2) + "\n",
@@ -9554,6 +9561,9 @@ def render_tv_alerts_and_screener_playbook_markdown(bp: Mapping[str, Any]) -> st
         "|---|---|---|---|\n"
         f"{pine_flag_rows}\n\n"
         "## 3. Schema-Validated `TvAlertV1` Webhook Templates\n\n"
+        "- **Alert Conditions vs. Inbound Wires:** Pine `alertcondition()` messages "
+        "(`tier0.tv-display-alert.v1`) are display-only; only the `alert()` templates "
+        "are candidate inbound wires.\n\n"
         "| Template ID | Symbol | Side | Session | Order Type | Collar | Script | Guards |\n"
         "|---|---|---|---|---|---:|---|---|\n"
         f"{tpl_rows}\n"
@@ -9818,6 +9828,7 @@ def run_preset_setup_automation(
     # 2. Re-enrich any surviving fresh staged presets so 100% carry full 4-session 24/5 specs.
     kept_doc = _read_json_optional(staged_path)
     kept_presets: list[dict[str, Any]] = []
+    revalidation_refused: list[dict[str, str]] = []
     upgraded = False
     for raw_p in kept_doc.get("presets") or ():
         if not isinstance(raw_p, Mapping) or not raw_p.get("symbol"):
@@ -9837,7 +9848,14 @@ def run_preset_setup_automation(
                     enriched["staged_at_utc"] = str(p_dict["staged_at_utc"])
                 kept_presets.append(enriched)
                 upgraded = True
-            except ValueError:
+            except ValueError as exc:
+                revalidation_refused.append(
+                    {
+                        "alert_id": str(p_dict.get("alert_id") or "").strip(),
+                        "symbol": str(p_dict.get("symbol") or "").strip().upper(),
+                        "reason": str(exc),
+                    }
+                )
                 kept_presets.append(p_dict)
         else:
             kept_presets.append(p_dict)
@@ -10097,6 +10115,8 @@ def run_preset_setup_automation(
         "live_execution_enabled": False,
         "qty": 1,
         "prune_summary": prune_report,
+        "revalidation_refused_count": len(revalidation_refused),
+        "revalidation_refused": revalidation_refused,
         "newly_staged_count": len(newly_staged),
         "newly_staged_symbols": [str(p["symbol"]) for p in newly_staged],
         "active_staged_count": len(final_staged),

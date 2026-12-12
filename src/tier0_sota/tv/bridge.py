@@ -87,6 +87,7 @@ _ENDPOINT_KEY_RE = re.compile(
     r"(?:$|[_\-.]|\d)",
     re.IGNORECASE,
 )
+_ENDPOINT_KEY_EXEMPT_PRICE_KEYS: frozenset[str] = frozenset({"reconcile_target_price"})
 _REFUSE_LIVE_ENDPOINT_MSG = "Refused live broker endpoint or port marker in alert payload"
 MAX_INPUT_AGE_MS = 15 * 60_000
 
@@ -241,6 +242,18 @@ class TvAlertV1(BaseModel):
     """Strict Pydantic v2 contract for tier0.tv-alert.v1 webhook payloads."""
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_explicit_null_optional_fields(cls, value: Any) -> Any:
+        """Refuse explicit null values on wire fields to match schema_v1.json."""
+        if not isinstance(value, Mapping):
+            return value
+        null_keys = [str(k) for k, v in value.items() if v is None and str(k) in cls.model_fields]
+        if null_keys:
+            joined = ", ".join(sorted(null_keys))
+            raise ValueError(f"Explicit null is not allowed in TvAlertV1 payload fields: {joined}")
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -428,7 +441,10 @@ def refuse_live_endpoints(payload: Mapping[str, Any]) -> None:
             for k, v in val.items():
                 key_str = str(k)
                 _check_endpoint_str(key_str, key_is_endpoint=False)
-                child_ctx = in_endpoint_ctx or bool(_ENDPOINT_KEY_RE.search(key_str))
+                is_endpoint_key = key_str.lower() not in _ENDPOINT_KEY_EXEMPT_PRICE_KEYS and bool(
+                    _ENDPOINT_KEY_RE.search(key_str)
+                )
+                child_ctx = in_endpoint_ctx or is_endpoint_key
                 stack.append((v, child_ctx))
         elif isinstance(val, str):
             _check_endpoint_str(val, key_is_endpoint=in_endpoint_ctx)
@@ -2005,6 +2021,8 @@ def prune_and_archive_staged_presets(
                 "active_session": cur_sess,
                 "kept_count": 0,
                 "archived_count": 0,
+                "refused_count": 0,
+                "refused_records": [],
                 "pruned_counts": pruned_counts,
                 "archived_alert_ids": [],
                 "kept_alert_ids": [],
@@ -2088,27 +2106,53 @@ def prune_and_archive_staged_presets(
             if archive_status is not None:
                 pruned_counts[archive_status] += 1
                 archived_records.append((item, archive_status))
-                archived_summary.append({"alert_id": aid, "symbol": sym, "status": archive_status})
             else:
                 kept.append(item)
 
         safe_to_archive: list[dict[str, Any]] = []
         archive_meta: dict[str, dict[str, Any]] = {}
+        refused_records: list[dict[str, str]] = []
         for rec, st in archived_records:
             aid = str(rec.get("alert_id") or "").strip()
+            sym = str(rec.get("symbol") or "").strip().upper()
             if not aid or not rec.get("symbol") or not rec.get("side") or not rec.get("session"):
+                refused_records.append(
+                    {
+                        "alert_id": aid,
+                        "symbol": sym,
+                        "status": st,
+                        "reason": "Missing required alert fields (alert_id/symbol/side/session)",
+                    }
+                )
                 continue
             if (
                 rec.get("semi_auto_confirmed") is not False
                 or type(rec.get("qty")) is not int
                 or rec.get("qty") != 1
             ):
+                refused_records.append(
+                    {
+                        "alert_id": aid,
+                        "symbol": sym,
+                        "status": st,
+                        "reason": "Invalid semi_auto_confirmed or qty for archive",
+                    }
+                )
                 continue
             try:
                 refuse_live_endpoints(rec)
-            except ValueError:
+            except ValueError as exc:
+                refused_records.append(
+                    {
+                        "alert_id": aid,
+                        "symbol": sym,
+                        "status": st,
+                        "reason": str(exc),
+                    }
+                )
                 continue
             safe_to_archive.append(rec)
+            archived_summary.append({"alert_id": aid, "symbol": sym, "status": st})
             archive_meta[aid] = {
                 "status": st,
                 "venue_profile": rec.get("venue_profile"),
@@ -2159,7 +2203,9 @@ def prune_and_archive_staged_presets(
         "duckdb_path": str(eff_duckdb),
         "active_session": cur_sess,
         "kept_count": len(kept),
-        "archived_count": len(archived_records),
+        "archived_count": len(safe_to_archive),
+        "refused_count": len(refused_records),
+        "refused_records": refused_records,
         "pruned_counts": pruned_counts,
         "archived_alert_ids": archived_summary,
         "kept_alert_ids": [str(p.get("alert_id") or "") for p in kept],

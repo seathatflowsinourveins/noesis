@@ -13,6 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import jsonschema
 import pytest
 from tests.tv_pack_fixtures import refresh_with_payload
 
@@ -1249,8 +1250,15 @@ def test_watchlist_fallback_standby_presets_and_tv_order_template(tmp_path: Path
 
 
 def test_schema_v1_json_exact_parity_with_pydantic_tv_alert_v1() -> None:
+    from tier0_sota.tv.bridge import _STAGED_DERIVED_BROKER_FIELDS
+
     schema_path = REPO_ROOT / "src" / "tier0_sota" / "tv" / "schema_v1.json"
-    s1 = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema_bytes = schema_path.read_bytes()
+    assert (
+        hashlib.sha256(schema_bytes).hexdigest()
+        == "f78dcb144641f3b4eedba5b2cbb7fda6524d34b5aa134923829121a91cbbe5ce"
+    )
+    s1 = json.loads(schema_bytes.decode("utf-8"))
     pyd = TvAlertV1.model_json_schema()
 
     assert s1["additionalProperties"] is False
@@ -1272,6 +1280,22 @@ def test_schema_v1_json_exact_parity_with_pydantic_tv_alert_v1() -> None:
         "maximum": 1.0,
     }
     assert s1["properties"]["script_kind"]["enum"] == ["indicator", "strategy"]
+
+    # Finding 3: Staged preset schema has wire's 46 properties + 4 derived broker keys,
+    # requires wire's 17 + alert_id + 4 derived keys, and reuses neither taken schema name.
+    staged_schema_path = REPO_ROOT / "src" / "tier0_sota" / "tv" / "staged_preset_v1.schema.json"
+    staged_schema = json.loads(staged_schema_path.read_text(encoding="utf-8"))
+    assert staged_schema["additionalProperties"] is False
+    for taken in ("tier0.staged-tv-presets.v1", "tier0.staged-preset-contract.v1"):
+        assert taken not in staged_schema_path.name
+        assert taken not in str(staged_schema.get("$id", ""))
+    assert set(staged_schema["properties"].keys()) == (
+        set(s1["properties"].keys()) | _STAGED_DERIVED_BROKER_FIELDS
+    )
+    assert set(s1["required"]) | {"alert_id"} | _STAGED_DERIVED_BROKER_FIELDS <= set(
+        staged_schema["required"]
+    )
+    staged_validator = jsonschema.Draft202012Validator(staged_schema)
 
     # validate_tv_alert_payload must preserve optional fields (and omit None keys).
     out = validate_tv_alert_payload(
@@ -1300,6 +1324,7 @@ def test_schema_v1_json_exact_parity_with_pydantic_tv_alert_v1() -> None:
     assert out["order_preset_id"] == "tight_near_lossless:PRE_MARKET:EARLY_EP_MOMENTUM_BURST"
     assert all(v is not None for v in out.values())
     TvAlertV1.model_validate(out)
+    assert list(staged_validator.iter_errors(out)) == []
 
     # Reject out-of-range TRF ratio and bool coercion on optional float fields.
     with pytest.raises(ValueError, match="Invalid TV alert schema"):
@@ -6352,3 +6377,391 @@ def test_retired_console_display_commands_refuse_existing_pack_files(tmp_path, c
         publisher.WATCH_FILE: b"fictional retired content",
         publisher.PAYLOAD_FILE: b"fictional retired content",
     }
+
+
+def test_item400_f2_reconcile_target_price_exemption_and_endpoint_key_words() -> None:
+    """Finding 2: reconcile_target_price passes 5 port numbers; endpoint words stay refused."""
+    for port_num in (4001, 7496, 8796, 8798, 9223):
+        for val in (port_num, float(port_num)):
+            alert = _valid_alert(
+                symbol="FQZA",
+                momentum_trigger_reason={
+                    "alert_type": "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE",
+                    "reversal_stage": "AT_DECISIVE_REVERSAL",
+                    "reconcile_target_price": val,
+                },
+            )
+            refuse_live_endpoints(alert)
+            staged = validate_tv_alert_payload(alert, venue="IBKR", live_intake=False)
+            assert staged["momentum_trigger_reason"]["reconcile_target_price"] == val
+
+    # A price key under a parent that names an endpoint keeps its refusal.
+    for parent in ("endpoint", "target", "host", "broker_cfg"):
+        with pytest.raises(ValueError, match="live broker endpoint"):
+            refuse_live_endpoints({parent: {"reconcile_target_price": 4001}})
+
+    # Every word listed in _ENDPOINT_KEY_RE still refuses forbidden port numbers.
+    kept_words = (
+        "port",
+        "ports",
+        "endpoint",
+        "endpoints",
+        "host",
+        "hosts",
+        "url",
+        "urls",
+        "uri",
+        "uris",
+        "cdp",
+        "broker",
+        "gateway",
+        "socket",
+        "addr",
+        "address",
+        "target",
+        "proxy",
+        "relay",
+        "webhook",
+        "server",
+        "listen",
+        "bind",
+    )
+    for word in kept_words:
+        with pytest.raises(ValueError, match="live broker endpoint"):
+            refuse_live_endpoints({f"cfg_{word}_val": 4001})
+    with pytest.raises(ValueError, match="live broker endpoint"):
+        refuse_live_endpoints({"momentum_trigger_reason": {"target_leverage_factor": 4001.0}})
+
+
+def test_item400_f2_refresh_pack_atomic_on_alert_refusal(tmp_path: Path) -> None:
+    """Finding 2: Refusal in alert build keeps all regenerated pack files from the prior run."""
+    manifest_dir = tmp_path / "manifests"
+    pack_dir = manifest_dir / "tv_sota_pack"
+    manifest_dir.mkdir(parents=True)
+    movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
+    t1 = datetime(2025, 10, 15, 15, 30, 5, tzinfo=UTC)
+    t2 = datetime(2025, 10, 15, 15, 31, 5, tzinfo=UTC)
+
+    def _mk_movers(symbol: str, *, bar_iso: str, target_lev: float) -> dict[str, Any]:
+        return {
+            "schema_version": "tier0.whole-market-movers.v2",
+            "generated_at_utc": bar_iso,
+            "feed_sources": ["alpaca_sip"],
+            "macro_regime": {"regime": 1, "regime_label": "RISK_ON"},
+            "entries": [
+                {
+                    "rank": 1,
+                    "symbol": symbol,
+                    "exchange": "NASDAQ",
+                    "side": "BUY",
+                    "last_price": 120.0,
+                    "session_move_pct": 4.2,
+                    "change_pct": 4.2,
+                    "rvol_normalized": 3.5,
+                    "natr_pct": 0.014,
+                    "dollar_vol": 45_000_000.0,
+                    "spread_bps": 4.0,
+                    "extreme_mover_eligible": True,
+                    "watch_tier": "TECHNICAL_BREAKOUT_LEADER",
+                    "bar_close_utc": bar_iso,
+                }
+            ],
+            "grand_market_ranking": {
+                "schema_version": "tier0.grand-market-ranking.v1",
+                "generated_at_utc": bar_iso,
+                "top_candidates": [
+                    {
+                        "symbol": symbol,
+                        "exchange": "NASDAQ",
+                        "side": "BUY",
+                        "grand_rank": 1,
+                        "grand_rank_score": 92.0,
+                        "confidence_score": 88.0,
+                        "confidence_tier": "DECISIVE_TIER_S",
+                        "opportunity_track": "EARLY_EXTREME_VOL_BREAKPOINT",
+                        "last_price": 120.0,
+                        "natr_pct": 0.014,
+                        "auto_leverage_plan": {
+                            "leverage_stage": "BASE_1X",
+                            "resolved_symbol": symbol,
+                            "target_leverage_factor": target_lev,
+                        },
+                        "reversal_convergence": {
+                            "reconcile_level_px": 4001.0,
+                            "reversal_stage": "NONE",
+                        },
+                    }
+                ],
+            },
+        }
+
+    # Prior run succeeds (including reconcile_target_price = 4001.0!).
+    movers_path.write_text(
+        json.dumps(_mk_movers("FQZB", bar_iso="2025-10-15T15:30:00+00:00", target_lev=1.0)),
+        encoding="utf-8",
+    )
+    refresh_tickets_from_paths(
+        movers_path=movers_path,
+        out_dir=pack_dir,
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        now_utc=t1,
+    )
+    compounding_before = json.loads(
+        (pack_dir / "tv_compounding_manifest.json").read_text(encoding="utf-8")
+    )
+    artifacts = compounding_before["artifacts"]
+    governed_files = [
+        fname
+        for key, fname in artifacts.items()
+        if key not in {"audit_duckdb", "audit_parquet"} and not str(fname).startswith("..")
+    ]
+    governed_files.append("tv_compounding_manifest.json")
+    prior_snapshots = {
+        fname: (pack_dir / fname).read_bytes() for fname in sorted(set(governed_files))
+    }
+    assert len(prior_snapshots) >= 15
+
+    # Second run carries a forbidden port under a kept key (target_leverage_factor = 4001.0).
+    movers_path.write_text(
+        json.dumps(_mk_movers("FQZC", bar_iso="2025-10-15T15:31:00+00:00", target_lev=4001.0)),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="live broker endpoint"):
+        refresh_tickets_from_paths(
+            movers_path=movers_path,
+            out_dir=pack_dir,
+            venue="IBKR",
+            venue_profile="IBKR_PAPER_4002",
+            now_utc=t2,
+        )
+
+    # Every regenerated document must remain byte-identical to the prior run and none missing.
+    for fname, expected_bytes in prior_snapshots.items():
+        target_path = pack_dir / fname
+        assert target_path.is_file(), f"Missing regenerated pack file after refusal: {fname}"
+        assert target_path.read_bytes() == expected_bytes, (
+            f"Mixed-generation write detected in {fname} after alert-build refusal"
+        )
+
+
+def test_item400_f2_explicit_refusal_reporting_in_prune_and_preset_setup(
+    tmp_path: Path,
+) -> None:
+    """Finding 2: Prune and re-validation report refused counts and reasons explicitly."""
+    import duckdb
+
+    manifest_dir = tmp_path / "manifests"
+    pack_dir = manifest_dir / "tv_sota_pack"
+    pack_dir.mkdir(parents=True)
+    staged_path = pack_dir / "staged_tv_presets.json"
+    now_dt = datetime(2025, 10, 15, 15, 30, 5, tzinfo=UTC)  # RTH
+    bar_ms = int(datetime(2025, 10, 15, 15, 30, 0, tzinfo=UTC).timestamp() * 1000)
+
+    valid_expired = validate_tv_alert_payload(
+        _valid_alert(
+            symbol="FQZE",
+            session="PRE_MARKET",
+            order_type="STOP_LIMIT",
+            limit_collar_bps=35.0,
+            trigger_price=100.0,
+            stop_price=98.75,
+            ts_utc_ms=bar_ms,
+        ),
+        venue="IBKR",
+    )
+    tainted_expired = {
+        **validate_tv_alert_payload(
+            _valid_alert(
+                symbol="FQZD",
+                session="PRE_MARKET",
+                order_type="STOP_LIMIT",
+                limit_collar_bps=35.0,
+                trigger_price=100.0,
+                stop_price=98.75,
+                ts_utc_ms=bar_ms,
+            ),
+            venue="IBKR",
+        ),
+        "alert_id": "deadbeef11223344",
+        "momentum_trigger_reason": {"port": 4001},
+    }
+    missing_fields_expired = {
+        "alert_id": "1111222233334444",
+        "symbol": "",
+        "session": "PRE_MARKET",
+        "venue_profile": "IBKR_PAPER_4002",
+        "qty": 1,
+        "semi_auto_confirmed": False,
+    }
+    bad_qty_legacy = {
+        **valid_expired,
+        "alert_id": "5555666677778888",
+        "symbol": "FQZQ",
+        "qty": 2,
+    }
+    staged_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "presets": [
+                    valid_expired,
+                    tainted_expired,
+                    missing_fields_expired,
+                    bad_qty_legacy,
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    prune_res = prune_and_archive_staged_presets(
+        staged_path=staged_path,
+        manifest_dir=manifest_dir,
+        now_utc=now_dt,
+        active_session="RTH",
+    )
+    assert prune_res["archived_count"] == 1
+    assert prune_res["refused_count"] == 3
+    refused_by_id = {r["alert_id"]: r for r in prune_res["refused_records"]}
+    assert "live broker endpoint" in refused_by_id["deadbeef11223344"]["reason"]
+    assert "Missing required alert fields" in refused_by_id["1111222233334444"]["reason"]
+    assert "Invalid semi_auto_confirmed or qty" in refused_by_id["5555666677778888"]["reason"]
+    with duckdb.connect(str(pack_dir / "tv_half_auto_audit.duckdb"), read_only=True) as conn:
+        archived_ids = {
+            r[0] for r in conn.execute("SELECT alert_id FROM tv_staged_presets").fetchall()
+        }
+    assert archived_ids == {valid_expired["alert_id"]}
+
+    # Path 2: run_preset_setup_automation reports re-validation refusals and reasons.
+    tainted_current = {
+        **_valid_alert(
+            symbol="FQZF",
+            session="RTH",
+            order_type="STOP_MARKET",
+            limit_collar_bps=0.0,
+            trigger_price=100.0,
+            stop_price=98.5,
+            ts_utc_ms=bar_ms,
+        ),
+        "venue_profile": "IBKR_PAPER_4002",
+        "alert_id": "aabbccdd11223344",
+        "staged_at_utc": now_dt.isoformat(),
+        "momentum_trigger_reason": {"port": 4001},
+    }
+    staged_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "presets": [tainted_current],
+            }
+        ),
+        encoding="utf-8",
+    )
+    setup_res = run_preset_setup_automation(
+        manifest_dir=manifest_dir,
+        out_dir=pack_dir,
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        now_utc=now_dt,
+        live_intake=False,
+    )
+    assert setup_res["revalidation_refused_count"] == 1
+    assert setup_res["revalidation_refused"][0]["symbol"] == "FQZF"
+    assert setup_res["revalidation_refused"][0]["alert_id"] == "aabbccdd11223344"
+    assert "live broker endpoint" in setup_res["revalidation_refused"][0]["reason"]
+
+
+def test_item400_f4_pack_payloads_have_stable_key_sets_and_pass_schemas(tmp_path: Path) -> None:
+    """Finding 4 & 3: Pack wire templates pass schema_v1 and grand-rank payloads pass staged."""
+    manifest_dir = tmp_path / "manifests"
+    pack_dir = manifest_dir / "tv_sota_pack"
+    manifest_dir.mkdir(parents=True)
+    movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
+    fixed_now = datetime(2025, 10, 15, 15, 30, 5, tzinfo=UTC)
+    bar_iso = "2025-10-15T15:30:00+00:00"
+    movers_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": bar_iso,
+                "feed_sources": ["alpaca_sip"],
+                "macro_regime": {"regime": 1, "regime_label": "RISK_ON"},
+                "entries": [
+                    {
+                        "rank": 1,
+                        "symbol": "FQZM",
+                        "exchange": "NASDAQ",
+                        "side": "BUY",
+                        "last_price": 110.0,
+                        "session_move_pct": 3.8,
+                        "change_pct": 3.8,
+                        "rvol_normalized": 3.2,
+                        "natr_pct": 0.014,
+                        "dollar_vol": 30_000_000.0,
+                        "spread_bps": 4.0,
+                        "extreme_mover_eligible": True,
+                        "watch_tier": "TECHNICAL_BREAKOUT_LEADER",
+                        "bar_close_utc": bar_iso,
+                    }
+                ],
+                "grand_market_ranking": {
+                    "schema_version": "tier0.grand-market-ranking.v1",
+                    "generated_at_utc": bar_iso,
+                    "top_candidates": [
+                        {
+                            "symbol": "FQZM",
+                            "exchange": "NASDAQ",
+                            "side": "BUY",
+                            "grand_rank": 1,
+                            "grand_rank_score": 90.0,
+                            "confidence_score": 86.0,
+                            "confidence_tier": "DECISIVE_TIER_S",
+                            "opportunity_track": "EARLY_EXTREME_VOL_BREAKPOINT",
+                            "last_price": 110.0,
+                            "natr_pct": 0.014,
+                            "reversal_convergence": {
+                                "reconcile_level_px": 108.5,
+                                "reversal_stage": "NONE",
+                            },
+                        }
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    refresh_tickets_from_paths(
+        movers_path=movers_path,
+        out_dir=pack_dir,
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        now_utc=fixed_now,
+    )
+    schema_v1 = json.loads(
+        (REPO_ROOT / "src" / "tier0_sota" / "tv" / "schema_v1.json").read_text(encoding="utf-8")
+    )
+    staged_schema = json.loads(
+        (REPO_ROOT / "src" / "tier0_sota" / "tv" / "staged_preset_v1.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    wire_validator = jsonschema.Draft202012Validator(schema_v1)
+    staged_validator = jsonschema.Draft202012Validator(staged_schema)
+
+    bp = json.loads(
+        (pack_dir / "tv_alert_and_screener_blueprints.json").read_text(encoding="utf-8")
+    )
+    assert bp["tv_alert_v1_templates"]
+    for tpl in bp["tv_alert_v1_templates"]:
+        wire_payload = tpl["payload"]
+        assert all(v is not None for v in wire_payload.values())
+        assert list(wire_validator.iter_errors(wire_payload)) == []
+        TvAlertV1.model_validate(wire_payload)
+
+    grand_doc = json.loads((pack_dir / "tv_grand_rank_alerts.json").read_text(encoding="utf-8"))
+    assert grand_doc["alerts"]
+    for entry in grand_doc["alerts"]:
+        staged_payload = entry["payload"]
+        assert all(v is not None for v in staged_payload.values())
+        assert list(staged_validator.iter_errors(staged_payload)) == []
+        TvAlertV1.model_validate(staged_payload)
