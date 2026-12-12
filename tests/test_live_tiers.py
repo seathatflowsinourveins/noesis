@@ -1698,6 +1698,7 @@ def _drive_live_supervisor(
     tca_receipt: dict[str, Any] | None = _MEASURED_TCA_RECEIPT,
     live_dir: Path | None = None,
     now_utc: datetime | None = None,
+    data_client: Any = None,
 ) -> SimpleNamespace:
     """Run ``run_execution`` once on a simulator-backed live coordinator with one scanner mover.
 
@@ -1763,7 +1764,9 @@ def _drive_live_supervisor(
             farm = pf.AlpacaLiveVenueCoordinator(
                 manifest_dir,
                 trading_client=sim,
-                data_client=_FreshQuotes(now_utc=effective_now),
+                data_client=(
+                    _FreshQuotes(now_utc=effective_now) if data_client is None else data_client
+                ),
                 autonomous_opt_in=autonomous_opt_in,
                 market_streams=drive.streams,
             )

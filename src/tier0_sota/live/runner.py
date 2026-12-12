@@ -5397,6 +5397,7 @@ def refresh_accounts(
     for lane_pos, (lane, (account, positions, _orders)) in enumerate(lane_snap_pairs):
         inventory[lane.account] = {p.symbol: p for p in positions}
         lane.margin_snapshot = conviction.extract_broker_margin_snapshot(account)
+        lane.margin_snapshot_at = datetime.now(UTC)
         equity = _positive_decimal(account.equity)
         yesterday = _positive_decimal(account.last_equity)
         if equity is not None:

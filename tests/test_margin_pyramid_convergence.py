@@ -121,6 +121,23 @@ def _make_pyramid_input(**overrides: Any) -> conv.HouseMoneyPyramidInput:
     return conv.HouseMoneyPyramidInput.model_validate(base)
 
 
+def _leave_exit_tokens_for_the_trim(lane: pf.AlpacaPaperLane, now_ts: float, tokens: int) -> None:
+    """Leave the trim exactly ``tokens`` exit tokens to decide with.
+
+    Item 835: the trim's pair of lists is counted. It takes two read slots, so a trim starts
+    only on a lane that has them, and a lane filled to its last ``tokens`` slots is not read
+    at all. The lane gets a budget whose exit reserve is ``tokens`` slots, used up to its
+    last two read slots: the pair takes those two and the trim then decides with ``tokens``
+    exit tokens, as these tests had it when the pair took no slot.
+    """
+    assert 1 <= tokens <= 3
+    lane.rate_budget = rk.ProtectiveExitRateBudget(max_rpm=tokens * 10)
+    assert lane.rate_budget.exit_reserve_rpm == tokens
+    for _ in range(lane.rate_budget.max_rpm - tokens - 2):
+        assert lane.rate_budget.try_consume(now_ts, is_exit=False) is True
+    assert execution.unused_entry_modify_rpm_headroom(lane, now_s=now_ts) == 2
+
+
 def test_risk_kernel_sha256_untouched_by_adr0036() -> None:
     """ADR-0036 Option A leaves src/tier0_sota/risk.py byte-identical."""
     risk_path = REPO_ROOT / "src" / "tier0_sota" / "risk.py"
@@ -2344,9 +2361,7 @@ def test_eod_regt_trim_zero_cap_tight_rate_budget_preserves_stop_protection(
 
     # Leave exactly 1 exit token in rate_budget (2 needed: cancel stop + submit market flatten).
     now_ts = sim.now.timestamp()
-    lane.rate_budget._timestamps.clear()
-    for _ in range(lane.rate_budget.max_rpm - 1):
-        assert lane.rate_budget.try_consume(now_ts, is_exit=True) is True
+    _leave_exit_tokens_for_the_trim(lane, now_ts, 1)
 
     res_def = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
     assert res_def == ["ALPACA_PA1:NVDA:REGT_TRIM_DEFERRED_RATE_BUDGET"]
@@ -2414,9 +2429,7 @@ def test_eod_regt_trim_partial_keep_tight_rate_budget_preserves_stop_protection(
     # Leave exactly 1 exit token in rate_budget (2 needed: resize stop + submit trim).
     guard.last_stop_replace_mono = 0.0
     now_ts = sim.now.timestamp()
-    lane.rate_budget._timestamps.clear()
-    for _ in range(lane.rate_budget.max_rpm - 1):
-        assert lane.rate_budget.try_consume(now_ts, is_exit=True) is True
+    _leave_exit_tokens_for_the_trim(lane, now_ts, 1)
 
     res_def = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
     assert res_def == ["ALPACA_PA1:NVDA:REGT_TRIM_DEFERRED_RATE_BUDGET"]
@@ -2720,9 +2733,7 @@ def test_eod_regt_trim_multi_symbol_pending_replace_reserves_followup_exit_budge
 
     # Leave exactly 3 exit tokens in rate_budget (2 needed per symbol: stop resize + trim).
     now_ts = sim.now.timestamp()
-    lane.rate_budget._timestamps.clear()
-    for _ in range(lane.rate_budget.max_rpm - 3):
-        assert lane.rate_budget.try_consume(now_ts, is_exit=True) is True
+    _leave_exit_tokens_for_the_trim(lane, now_ts, 3)
 
     r1 = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
     assert set(r1) == {
@@ -2813,9 +2824,7 @@ def test_eod_regt_trim_single_symbol_pending_replace_two_token_race_protected(
     guard.last_stop_replace_mono = 0.0
 
     now_ts = sim.now.timestamp()
-    lane.rate_budget._timestamps.clear()
-    for _ in range(lane.rate_budget.max_rpm - 2):
-        assert lane.rate_budget.try_consume(now_ts, is_exit=True) is True
+    _leave_exit_tokens_for_the_trim(lane, now_ts, 2)
 
     r1 = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
     assert r1 == ["ALPACA_PA1:NVDA:REGT_TRIM_STOP_RESIZE_PENDING"]
@@ -3438,9 +3447,7 @@ def test_eod_regt_trim_price_dip_after_partial_cancel_never_leaves_uncovered_sha
     for o in sim_zero.inspect_orders("open", "NVDA"):
         sim_zero.external_cancel(o.id)
     now_ts = sim_zero.now.timestamp()
-    zero_lane.rate_budget._timestamps.clear()
-    for _ in range(zero_lane.rate_budget.max_rpm - 1):
-        assert zero_lane.rate_budget.try_consume(now_ts, is_exit=True) is True
+    _leave_exit_tokens_for_the_trim(zero_lane, now_ts, 1)
     res_z1 = execution.reconcile_eod_regt_trims(
         zero_farm, zero_guards, session="RTH", now_utc=sim_zero.now
     )
