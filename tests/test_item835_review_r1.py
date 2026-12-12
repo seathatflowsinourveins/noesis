@@ -1,0 +1,1000 @@
+"""Item 835, review round 1 (PR 343 at 3d234f2): the findings of the opposite-family review.
+
+Each test here fails on 3d234f2 and passes after the fix, unless its docstring says it is a
+control. Everything runs on the fault-injecting broker simulator (``tests/alpaca_sim.py``) with
+synthetic fixtures; no broker, no network and no stored data.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import time
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import UUID
+
+import pytest
+from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.requests import LimitOrderRequest, ReplaceOrderRequest
+from tests import test_item835_exit_ladder_reads as ladder
+from tests import test_live_tiers as tiers
+from tests.alpaca_sim import FaultInjectingAlpacaSim
+
+from tier0_sota import risk
+from tier0_sota.live import execution
+from tier0_sota.live import paper_farm as pf
+
+_SOXL, _SOXS = "SOXL", "SOXS"
+
+
+def _fresh_budget(lane: pf.AlpacaPaperLane) -> None:
+    """Give the lane a new, empty budget of the same size (no risk object is written)."""
+    old = lane.rate_budget
+    lane.rate_budget = risk.ProtectiveExitRateBudget(old.max_rpm, old.exit_reserve_fraction)
+
+
+def _bearish_scan(path: Path, *, now_utc: datetime | None = None) -> None:
+    """A fresh scanner manifest with a bearish macro regime and no candidate to enter."""
+    now_iso = (now_utc or datetime.now(UTC)).isoformat()
+    doc = {"generated_at_utc": now_iso, "macro_regime": {"regime": -1}, "entries": []}
+    path.write_text(json.dumps(doc), encoding="utf-8")
+
+
+def _bullish_scan() -> dict[str, Any]:
+    now_iso = datetime.now(UTC).isoformat()
+    return {"generated_at_utc": now_iso, "macro_regime": {"regime": 1}, "entries": []}
+
+
+def _sells(sim: FaultInjectingAlpacaSim, symbol: str) -> list[str]:
+    """Types of every sell order sent for ``symbol`` that is not a stop."""
+    return [
+        str(call.payload["type"])
+        for call in sim.calls("submit_order")
+        if call.payload.get("symbol") == symbol
+        and str(call.payload.get("side")) in ("sell", "OrderSide.SELL")
+        and "stop" not in str(call.payload.get("type"))
+    ]
+
+
+# ============================================================================================
+# P0: a deferred live scan must not sell one leg of the owner's hedge
+# ============================================================================================
+
+
+def test_a_deferred_live_scan_does_not_flatten_one_leg_of_a_pair_the_owner_just_completed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SOXL is guarded on the funded lane; two bearish generations have stood.
+
+    The owner buys SOXS just before the qualifying third generation, whose rebuild the lane
+    has no read room for. On 3d234f2 the flip was applied to the old guards on that tick: the
+    pair veto saw SOXL alone and armed REGIME_FLIP_FLATTEN; the rebuild later adopted SOXS
+    but the flatten stood, and the guard cancelled the SOXL stop and sold SOXL. Now the live
+    decision waits for the rebuild, which reads both legs, and the veto holds the pair. The
+    live profile runs with LIVE_EXECUTION_ENABLED false.
+    """
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    # The persistence time is measured between scan timestamps; the generations of this test
+    # come seconds apart, so the time part of the rule is lifted and the count decides.
+    monkeypatch.setattr(execution.engine, "REGIME_FLIP_MIN_SECONDS", 0)
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price(_SOXL, "20.00")
+    sim.set_price(_SOXS, "30.00")
+    sim.open_position(_SOXL, 82, "20.00")
+    scan_path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+    seen: dict[str, Any] = {}
+
+    def lane_of(ctx: SimpleNamespace) -> pf.AlpacaPaperLane:
+        return ctx.farm.lanes[tiers._LIVE_ACCOUNT]
+
+    def bearish(ctx: SimpleNamespace) -> None:
+        _bearish_scan(scan_path)
+
+    def two_stood(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards[_SOXL]
+        seen["pending"] = (guard.regime_flip_generations, guard.reverse_flatten)
+
+    def owner_buys_and_the_scan_waits(ctx: SimpleNamespace) -> None:
+        sim.open_position(_SOXS, 24, "30.00")
+        ladder._starve_to(lane_of(ctx), execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
+        _bearish_scan(scan_path)
+        seen["deferred_before"] = lane_of(ctx).counters.get("rebuild_deferred_total", 0)
+
+    def after_the_deferred_tick(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards[_SOXL]
+        seen["deferred"] = lane_of(ctx).counters.get("rebuild_deferred_total", 0)
+        seen["armed_while_deferred"] = guard.reverse_flatten
+        seen["soxs_known_while_deferred"] = _SOXS in ctx.guards
+        seen["cover_while_deferred"] = tiers._stop_cover_qty(sim, _SOXL)
+
+    def room_is_back(ctx: SimpleNamespace) -> None:
+        _fresh_budget(lane_of(ctx))
+
+    run = tiers._run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=14,
+        script={
+            2: bearish,
+            4: bearish,
+            5: two_stood,
+            6: owner_buys_and_the_scan_waits,
+            7: after_the_deferred_tick,
+            8: after_the_deferred_tick,
+            9: room_is_back,
+        },
+        cadence=3600.0,
+        scan_doc=_bullish_scan(),
+        constants={"GUARD_REST_POLL_SECS": 0.0, "_minute_of_day_et": lambda _now: 11 * 60},
+    )
+    assert seen["pending"] == (2, False)
+    assert seen["deferred"] > seen["deferred_before"]
+    # Not armed while the rebuild waited, and the stop stayed where it was.
+    assert seen["armed_while_deferred"] is False
+    assert seen["soxs_known_while_deferred"] is False
+    assert seen["cover_while_deferred"] == 82
+    # After the rebuild both legs are guarded, and the veto holds the pair.
+    soxl, soxs = run.ctx.guards[_SOXL], run.ctx.guards[_SOXS]
+    assert (soxl.reverse_flatten, soxl.regime_flip_flatten) == (False, False)
+    assert soxs.reverse_flatten is False
+    assert tiers._position_qty(sim, _SOXL) == 82 and tiers._position_qty(sim, _SOXS) == 24
+    assert tiers._stop_cover_qty(sim, _SOXL) == 82
+    assert _sells(sim, _SOXL) == [] and _sells(sim, _SOXS) == []
+
+
+@pytest.mark.parametrize("cancelled_first", [False, True], ids=["before", "after"])
+def test_a_live_flatten_armed_on_one_leg_is_withdrawn_when_the_owner_opens_the_other(
+    tmp_path: Path, cancelled_first: bool
+) -> None:
+    """The book changes after a funded regime flatten was armed on a leg held alone.
+
+    SOXL alone on the funded lane, three bearish generations over 200 s: the flatten is armed
+    (correctly, on that book). The owner then buys SOXS, and the adoption of SOXS withdraws the
+    SOXL flatten before its first cancellation ("before"), or after it and before any exit
+    order ("after", where the stop check puts the stop back). On 3d234f2 an armed flatten
+    skipped the pair check, and SOXL was sold.
+    """
+    sim = tiers._live_sim(session="RTH")
+    sim.open_position(_SOXL, 82, "20.00")
+    farm, lane = tiers._live_farm(tmp_path / "live", sim)
+    guards: dict[str, execution.Guard] = {}
+    (soxl,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    assert tiers._stop_cover_qty(sim, _SOXL) == 82
+    start = datetime.now(UTC)
+    for seconds in (0, 100, 200):
+        tags = execution.apply_regime_flip_policy(
+            guards,
+            market_regime=-1,
+            rows={},
+            session="RTH",
+            generation_utc=start + timedelta(seconds=seconds),
+        )
+    assert tags == [f"{_SOXL}:REGIME_FLIP_FLATTEN"] and soxl.reverse_flatten is True
+    if cancelled_first:
+        tiers._tick(soxl, "20.00", "RTH")  # the flatten's first step: the stop is cancelled
+        assert tiers._stop_cover_qty(sim, _SOXL) == 0 and soxl.triggered is True
+    sim.open_position(_SOXS, 24, "30.00")
+    adopted = execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    assert [guard.symbol for guard in adopted] == [_SOXS]
+    assert (soxl.reverse_flatten, soxl.regime_flip_flatten, soxl.triggered) == (
+        False,
+        False,
+        False,
+    )
+    assert lane.counters["regime_flip_withdrawn_opposing_pair_total"] == 1
+    if cancelled_first:
+        assert f"{tiers._LIVE_ACCOUNT}:{_SOXL}:STOP_ATTACHED" in tiers._cover(farm, guards, "RTH")
+    for _ in range(2):
+        tiers._tick(soxl, "20.00", "RTH")
+    assert tiers._position_qty(sim, _SOXL) == 82 and tiers._stop_cover_qty(sim, _SOXL) == 82
+    assert _sells(sim, _SOXL) == []
+    # A later generation sees the pair and holds it; the flatten is not armed again.
+    tags = execution.apply_regime_flip_policy(
+        guards,
+        market_regime=-1,
+        rows={},
+        session="RTH",
+        generation_utc=start + timedelta(seconds=300),
+    )
+    assert f"{_SOXL}:REGIME_FLIP_HELD_OPPOSING_PAIR" in tags and soxl.reverse_flatten is False
+
+
+def test_a_paper_flip_of_a_deferred_scan_still_flattens_at_once_control(tmp_path: Path) -> None:
+    """Control (passes on 3d234f2 and after): paper keeps its R7 behaviour.
+
+    Paper has no pair veto and flips on the first generation. The same sequence on a paper lane
+    (SOXL guarded, SOXS bought just before a bearish scan whose rebuild waits) asks SOXL to
+    flatten on the deferred tick, and the rebuild adopts SOXS without flattening it: the
+    outcome main's rebuild-first order gives. The review round 1 deferral is live-only.
+    """
+    sims = ladder._resting_sims("RTH")
+    sims[ladder._ACCOUNT].set_price(_SOXL, "20.00")
+    sims[ladder._ACCOUNT].set_price(_SOXS, "30.00")
+    sims[ladder._ACCOUNT].open_position(_SOXL, 82, "20.00")
+    short = ladder._LANES[2]
+    scan_path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+    seen: dict[str, Any] = {}
+
+    def owner_buys_and_the_scan_waits(ctx: SimpleNamespace) -> None:
+        sims[ladder._ACCOUNT].open_position(_SOXS, 24, "30.00")
+        ladder._starve_to(ctx.farm.lanes[short], execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
+        _bearish_scan(scan_path)
+
+    def after_the_deferred_tick(ctx: SimpleNamespace) -> None:
+        seen["armed_while_deferred"] = ctx.guards[_SOXL].reverse_flatten
+        seen["soxs_known_while_deferred"] = _SOXS in ctx.guards
+
+    def room_is_back(ctx: SimpleNamespace) -> None:
+        _fresh_budget(ctx.farm.lanes[short])
+
+    run = tiers._run_p3_supervisor(
+        tmp_path,
+        sims,
+        session="RTH",
+        ticks=8,
+        script={3: owner_buys_and_the_scan_waits, 4: after_the_deferred_tick, 5: room_is_back},
+        cadence=3600.0,
+        scan_doc=_bullish_scan(),
+        constants={"GUARD_REST_POLL_SECS": 0.0, "_minute_of_day_et": lambda _now: 11 * 60},
+    )
+    assert seen == {"armed_while_deferred": True, "soxs_known_while_deferred": False}
+    soxs = run.ctx.guards.get(_SOXS)
+    assert soxs is not None and soxs.reverse_flatten is False
+
+
+# ============================================================================================
+# P0: a successful but empty release read is followed by a new position read
+# ============================================================================================
+
+_OWNER_EVENTS = (
+    "the reserved two fill and the free eight are sold",
+    "the order is cancelled and all ten are sold",
+)
+
+
+def _owner_limit(sim: FaultInjectingAlpacaSim, session: str) -> Any:
+    """An ordinary limit sell of the owner's that holds two of the ten shares."""
+    return sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=2,
+            side=OrderSide.SELL,
+            limit_price=150.0,
+            time_in_force=TimeInForce.DAY,
+            extended_hours=session != "RTH",
+        )
+    )
+
+
+def _owner_event(sim: FaultInjectingAlpacaSim, limit: Any, event: str, held: int) -> None:
+    if event == _OWNER_EVENTS[0]:
+        sim.fill(limit.id)
+        sim.open_position("NVDA", -(held - 2), "99.00")
+    else:
+        sim.external_cancel(limit.id)
+        sim.open_position("NVDA", -held, "99.00")
+    assert sim.inspect_position("NVDA") is None
+
+
+def _run_with_the_event_before_the_release_list(
+    monkeypatch: pytest.MonkeyPatch,
+    sim: FaultInjectingAlpacaSim,
+    guard: execution.Guard,
+    session: str,
+    price: Decimal,
+    then: Any,
+) -> None:
+    """One print; ``then`` runs once, right before the run's open-order list is answered."""
+    real_get_orders = sim.get_orders
+    state = {"done": False}
+
+    def get_orders(*args: Any, **kwargs: Any) -> Any:
+        if not state["done"]:
+            state["done"] = True
+            then()
+        return real_get_orders(*args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(sim, "get_orders", get_orders)
+        tiers._tick(guard, price, session)
+    assert state["done"], "the run read no open-order list"
+
+
+def _owed_with_an_owner_limit(
+    root: Path, owned: bool
+) -> tuple[FaultInjectingAlpacaSim, execution.Guard, str, Decimal, Any, int]:
+    """A guard that flattens everything, its exit owed, an owner's limit holding two shares.
+
+    The adopted guard holds ten (eight free), the owned one the entry's quantity.
+    """
+    sim, guard, session, price = ladder._exit_owed_while_flattening(root, owned)
+    limit = _owner_limit(sim, session)
+    position = sim.get_open_position("NVDA")
+    held = int(Decimal(str(position.qty)))
+    assert Decimal(str(position.qty_available)) == held - 2 and (owned or held == 10)
+    return sim, guard, session, price, limit, held
+
+
+@pytest.mark.parametrize("event", _OWNER_EVENTS)
+@pytest.mark.parametrize("owned", [False, True], ids=["adopted", "owned"])
+def test_an_empty_release_list_is_followed_by_a_new_position_read_and_sends_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owned: bool, event: str
+) -> None:
+    """Between the run's position read and its release list the owner empties the account.
+
+    The list is read successfully and holds no order to cancel. On 3d234f2 the run then sent
+    an exit for the eight free shares of the older position read into a flat account (a short
+    on a shortable symbol). Now a successful release query is always followed by a new
+    position read, and the flat, side and quantity checks are repeated on it.
+    """
+    sim, guard, session, price, limit, held = _owed_with_an_owner_limit(tmp_path, owned)
+    since = len(sim.call_log)
+    _run_with_the_event_before_the_release_list(
+        monkeypatch, sim, guard, session, price, lambda: _owner_event(sim, limit, event, held)
+    )
+    names = ladder._reads(sim, since)
+    assert names[-2:] == ["get_orders", "get_open_position"], names
+    assert ladder._exit_orders(sim) == []
+    assert sim.inspect_position("NVDA") is None  # still flat, never short
+    assert not [call for call in sim.call_log[since:] if call.name == "cancel_order_by_id"]
+
+
+@pytest.mark.parametrize("owned", [False, True], ids=["adopted", "owned"])
+def test_a_new_position_read_after_an_empty_release_list_refused_at_the_cap_sends_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owned: bool
+) -> None:
+    """The same, with the new position read refused at the cap.
+
+    The lane is left with only the four slots kept for order calls and the cap of reads without
+    a slot is used up. The new read is not sent, the run ends as a counted skip, and nothing is
+    submitted. (On 3d234f2 no new read was asked for, and the exit for eight went out on one of
+    the kept slots.)
+    """
+    sim, guard, session, price, limit, held = _owed_with_an_owner_limit(tmp_path, owned)
+    lane = guard.lane
+
+    def empty_and_starve() -> None:
+        _owner_event(sim, limit, _OWNER_EVENTS[1], held)
+        ladder._at_the_order_call_slots(lane)
+        while execution._unslotted_exit_read_allowed(lane, time.time()):
+            pass
+
+    skips = guard.exit_skips
+    refused = lane.counters.get("exit_read_unslotted_cap_refused_total", 0)
+    since = len(sim.call_log)
+    _run_with_the_event_before_the_release_list(
+        monkeypatch, sim, guard, session, price, empty_and_starve
+    )
+    assert ladder._exit_orders(sim) == []
+    assert [call for call in sim.call_log[since:] if call.kind == "mutating"] == []
+    assert ladder._reads(sim, since)[-1] == "get_orders"
+    assert guard.exit_skips == skips + 1
+    assert lane.counters["exit_read_unslotted_cap_refused_total"] == refused + 1
+    assert sim.inspect_position("NVDA") is None
+
+
+# --------------------------------------------------------------------------------------------
+# The addendum's matrix: every outcome of the release read, both sides, both read budgets
+#
+# Ten shares (or ten short), the guard flattening in the regular session, its stop cancelled by
+# the run before; an owner's order holds two of them. Right before the run's open-order list is
+# answered, the list or the account changes as named. The run either sends nothing (an
+# unreadable or unverified page, a flat account) or an exit sized on a position read after the
+# list. A later healthy run then sends the exit that is right for what is left (or nothing on a
+# flat account): the deferral is a retry, not a blanket suppression. No run takes one of the
+# four slots kept for order calls without making an order call.
+# --------------------------------------------------------------------------------------------
+
+
+def _flattening(
+    root: Path, long: bool, held_by_owner: int = 2
+) -> tuple[FaultInjectingAlpacaSim, execution.Guard, Any]:
+    """An adopted guard asked to flatten, its stop cancelled, an owner's order holding shares."""
+    farm, sim = ladder._paper_farm(root, "RTH")
+    sim.set_price("NVDA", "100.00")
+    sim.open_position("NVDA", 10 if long else -10, "100.00")
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    assert tiers._stop_cover_qty(sim, "NVDA") == 10
+    guard._set_reverse_flatten()
+    tiers._tick(guard, "100.00", "RTH")  # the first run cancels the stop and sends nothing
+    assert tiers._stop_cover_qty(sim, "NVDA") == 0 and ladder._exit_orders(sim) == []
+    limit = sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=held_by_owner,
+            side=OrderSide.SELL if long else OrderSide.BUY,
+            limit_price=150.0 if long else 50.0,
+            time_in_force=TimeInForce.DAY,
+        )
+    )
+    position = sim.get_open_position("NVDA")
+    free = abs(Decimal(str(position.qty_available)))
+    assert (abs(Decimal(str(position.qty))), free) == (10, 10 - held_by_owner)
+    return sim, guard, limit
+
+
+def _owner_reduces(sim: FaultInjectingAlpacaSim, long: bool, shares: int) -> None:
+    sim.open_position("NVDA", -shares if long else shares, "100.00")
+
+
+def _unrelated_orders(sim: FaultInjectingAlpacaSim, count: int) -> None:
+    for symbol in ("AMD", "AAPL", "MSFT", "INTC")[:count]:
+        sim.set_price(symbol, "100.00")
+        sim.submit_order(
+            LimitOrderRequest(
+                symbol=symbol,
+                qty=1,
+                side=OrderSide.BUY,
+                limit_price=10.0,
+                time_in_force=TimeInForce.DAY,
+            )
+        )
+
+
+def _exit_qtys(sim: FaultInjectingAlpacaSim) -> list[Decimal]:
+    return [Decimal(str(order.qty)) for order in ladder._exit_orders(sim)]
+
+
+# (case, side, budget): what the page and the account do, what the run sends, and what a
+# later healthy run sends. ``None``: nothing.
+_MATRIX = {
+    "timeout with a slot": ("timeout", "sells the free shares", None, 2),
+    "timeout without a slot": ("timeout", "sells the free shares", None, 2),
+    "empty list, flat": ("as read", "fill and sale of the rest", None, None),
+    "null page": ("null", "sells the free shares", None, 2),
+    "one unrelated order, flat": ("one unrelated", "cancel and sale of all", None, None),
+    "full page of unrelated orders": ("full page", "cancel and sale of the free", None, 2),
+    "reduced to 3": ("as read", "cancel and reduction to three", 3, None),
+    "unchanged, 8 free (control)": ("pending cancel", "none", 8, None),
+    "no free quantity (control)": ("pending cancel of all", "none", None, 10),
+    "matching order, then flat (control)": ("as read", "sale of all after the cancel", None, None),
+}
+
+_ROWS = [
+    pytest.param(case, long, id=f"{case}-{'long' if long else 'short'}")
+    for case in _MATRIX
+    for long in (True, False)
+]
+
+
+@pytest.mark.parametrize(("case", "long"), _ROWS)
+def test_the_release_read_outcomes_never_send_a_stale_size_and_a_healthy_run_acts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, long: bool
+) -> None:
+    page, event, sends, healthy_sends = _MATRIX[case]
+    sim, guard, limit = _flattening(tmp_path, long, held_by_owner=10 if "of all" in page else 2)
+    lane = guard.lane
+    if page == "one unrelated":
+        _unrelated_orders(sim, 1)
+    if page == "full page":
+        _unrelated_orders(sim, 3)
+    if page.startswith("pending cancel"):
+        sim.defer_cancels(limit.id, show_pending_cancel=True)
+        sim.cancel_order_by_id(limit.id)  # the owner's own cancel, accepted and not applied
+    if case == "timeout without a slot":
+        ladder._at_the_order_call_slots(lane)
+    real_get_orders = sim.get_orders
+    real_cancel = sim.cancel_order_by_id
+    state = {"lists": 0}
+
+    def get_orders(*args: Any, **kwargs: Any) -> Any:
+        state["lists"] += 1
+        if state["lists"] == 1:
+            # The first list of the run is the fetch's (it looks for the adopted guard's stop);
+            # the second is the release's own, after the run's position read.
+            answer = real_get_orders(*args, **kwargs)
+            if page == "full page":
+                patched.setattr(execution.runner, "OPEN_ORDER_READ_LIMIT", 3)
+            return answer
+        if state["lists"] == 2:
+            if event == "sells the free shares":
+                _owner_reduces(sim, long, 8)
+            elif event == "fill and sale of the rest":
+                sim.fill(limit.id)
+                _owner_reduces(sim, long, 8)
+            elif event == "cancel and sale of all":
+                sim.external_cancel(limit.id)
+                _owner_reduces(sim, long, 10)
+            elif event == "cancel and sale of the free":
+                sim.external_cancel(limit.id)
+                _owner_reduces(sim, long, 8)
+            elif event == "cancel and reduction to three":
+                sim.external_cancel(limit.id)
+                _owner_reduces(sim, long, 7)
+            if page == "timeout":
+                sim.fail_next("get_orders", "timeout")
+            elif page == "null":
+                real_get_orders(*args, **kwargs)
+                return None
+        return real_get_orders(*args, **kwargs)
+
+    def cancel_order_by_id(order_id: Any) -> Any:
+        answer = real_cancel(order_id)
+        if event == "sale of all after the cancel":
+            _owner_reduces(sim, long, 10)
+        return answer
+
+    since = len(sim.call_log)
+    with monkeypatch.context() as patched:
+        patched.setattr(sim, "get_orders", get_orders)
+        patched.setattr(sim, "cancel_order_by_id", cancel_order_by_id)
+        tiers._tick(guard, "100.00", "RTH")
+    position = sim.inspect_position("NVDA")
+    held = Decimal("0") if position is None else Decimal(str(position.qty))
+    # Never the other side, and never an exit order for more than is held.
+    assert held == 0 or (held > 0) is long, held
+    if sends is None:
+        submits = [call for call in sim.call_log[since:] if call.name == "submit_order"]
+        assert submits == [], case
+    assert _exit_qtys(sim) == ([] if sends is None else [Decimal(sends)]), (case, _exit_qtys(sim))
+    assert state["lists"] == 2, "the run read the fetch's list and the release's"
+    # The four slots kept for order calls are still free (what this run used, it used for reads
+    # or for its one order call).
+    order_calls = len([call for call in sim.call_log[since:] if call.kind == "mutating"])
+    assert ladder._used(lane) <= lane.rate_budget.max_rpm - max(0, 4 - order_calls)
+    if page in ("timeout", "null", "full page"):
+        assert guard.protection_fault_code in (
+            "EXIT_RELEASE_ORDERS_UNVERIFIED",
+            "EXIT_BROKER_ERROR_IO",
+        ) or (case == "timeout without a slot"), guard.protection_fault_code
+
+    # A later healthy run.
+    if case == "timeout without a slot":
+        _fresh_budget(lane)
+    if page == "pending cancel of all":
+        sim.complete_cancel(limit.id)
+    before = len(ladder._exit_orders(sim))
+    tiers._tick(guard, "100.00", "RTH")
+    later = _exit_qtys(sim)[before:]
+    assert later == ([] if healthy_sends is None else [Decimal(healthy_sends)]), (case, later)
+    position = sim.inspect_position("NVDA")
+    held = Decimal("0") if position is None else Decimal(str(position.qty))
+    assert held == 0 or (held > 0) is long, held
+    assert sum(_exit_qtys(sim), Decimal("0")) <= 10
+
+
+# --------------------------------------------------------------------------------------------
+# Addendum 2: the position's free quantity, stated, unknown or invalid
+#
+# Ruling: with no free quantity stated, the exit is sized on the holding of a position read in
+# the same run after any release read. An absent or null field, an empty string, a boolean,
+# non-numeric text and NaN are unknown (counted, never parsed). An explicit zero and a signed
+# figure keep their meaning: for a long a negative figure is nothing free; for a short the
+# magnitude of the signed figure is free. (A fresh read narrows the race with an owner's order;
+# it is not atomic with the submit that follows.)
+# --------------------------------------------------------------------------------------------
+
+_MISSING = object()
+_FIELDS: dict[str, Any] = {
+    "absent": _MISSING,
+    "null": None,
+    "NaN": "NaN",
+    "NA": "NA",
+    "empty": "",
+    "boolean": False,
+    "zero": "0",
+    "full": "full",
+    "signed -1": "-1",
+}
+_UNKNOWN = {"absent": "missing", "null": "missing"} | {
+    name: "invalid" for name in ("NaN", "NA", "empty", "boolean")
+}
+
+
+def _with_field(answer: Any, value: Any, long: bool) -> Any:
+    fields = {
+        "symbol": answer.symbol,
+        "qty": answer.qty,
+        "side": answer.side,
+        "avg_entry_price": answer.avg_entry_price,
+        "current_price": answer.current_price,
+    }
+    if value is not _MISSING:
+        fields["qty_available"] = answer.qty if value == "full" else value
+    return SimpleNamespace(**fields)
+
+
+def _plain_flattening(
+    root: Path, long: bool, held: int
+) -> tuple[FaultInjectingAlpacaSim, execution.Guard]:
+    """An adopted guard asked to flatten, its stop cancelled; no other order on the symbol."""
+    farm, sim = ladder._paper_farm(root, "RTH")
+    sim.set_price("NVDA", "100.00")
+    sim.open_position("NVDA", held if long else -held, "100.00")
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    guard._set_reverse_flatten()
+    tiers._tick(guard, "100.00", "RTH")
+    assert tiers._stop_cover_qty(sim, "NVDA") == 0 and ladder._exit_orders(sim) == []
+    return sim, guard
+
+
+# Initial read: what the run sends. 10 held, except the signed case (3 held, -1).
+_INITIAL = {
+    "absent": 10,
+    "null": 10,
+    "NaN": 10,
+    "NA": 10,
+    "empty": 10,
+    "boolean": 10,
+    "zero": None,
+    "full": 10,
+}
+
+
+@pytest.mark.parametrize("long", [True, False], ids=["long", "short"])
+@pytest.mark.parametrize("field", [*_FIELDS, "known free 8 of 10"])
+def test_the_free_quantity_of_the_initial_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, long: bool
+) -> None:
+    held = 3 if field == "signed -1" else 10
+    sim, guard = _plain_flattening(tmp_path, long, held)
+    value = "8" if field == "known free 8 of 10" else _FIELDS[field]
+    if field == "known free 8 of 10" and not long:
+        value = "-8"
+    real = sim.get_open_position
+    monkeypatch.setattr(sim, "get_open_position", lambda sym: _with_field(real(sym), value, long))
+    counters = guard.lane.counters
+    before = {kind: counters.get(f"position_qty_available_{kind}_total", 0) for kind in _KINDS}
+    tiers._tick(guard, "100.00", "RTH")
+    if field == "signed -1":
+        expected = None if long else 1
+    elif field == "known free 8 of 10":
+        expected = 8
+    else:
+        expected = _INITIAL[field]
+    assert _exit_qtys(sim) == ([] if expected is None else [Decimal(expected)]), field
+    if expected is None:
+        assert guard.protection_fault_code == "EXIT_BLOCKED_NO_QTY_AVAILABLE"
+    after = {kind: counters.get(f"position_qty_available_{kind}_total", 0) for kind in _KINDS}
+    for kind in _KINDS:
+        assert (after[kind] > before[kind]) is (_UNKNOWN.get(field) == kind), (field, kind)
+
+
+_KINDS = ("missing", "invalid")
+
+# Refreshed read, after a release that cancelled the owner's order holding two: the owner has
+# sold seven meanwhile, three are left, and the new read states the field as named.
+_REFRESHED = {
+    "absent": 3,
+    "null": 3,
+    "NaN": 3,
+    "NA": 3,
+    "empty": 3,
+    "boolean": 3,
+    "zero": None,  # a cancel was sent this run: settling, retried on the next run
+    "full": 3,
+    "signed -1": None,  # the same, on both sides
+}
+
+
+@pytest.mark.parametrize("long", [True, False], ids=["long", "short"])
+@pytest.mark.parametrize("field", list(_FIELDS))
+def test_the_free_quantity_of_the_read_after_a_matched_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, long: bool
+) -> None:
+    sim, guard = _plain_flattening(tmp_path, long, 10)
+    limit = sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=2,
+            side=OrderSide.SELL if long else OrderSide.BUY,
+            limit_price=150.0 if long else 50.0,
+            time_in_force=TimeInForce.DAY,
+        )
+    )
+    real_position = sim.get_open_position
+    real_cancel = sim.cancel_order_by_id
+    state = {"cancelled": False}
+
+    def get_open_position(symbol: str) -> Any:
+        answer = real_position(symbol)
+        return _with_field(answer, _FIELDS[field], long) if state["cancelled"] else answer
+
+    def cancel_order_by_id(order_id: Any) -> Any:
+        answer = real_cancel(order_id)
+        assert str(order_id) == str(limit.id)
+        state["cancelled"] = True
+        _owner_reduces(sim, long, 7)
+        return answer
+
+    monkeypatch.setattr(sim, "get_open_position", get_open_position)
+    monkeypatch.setattr(sim, "cancel_order_by_id", cancel_order_by_id)
+    counters = guard.lane.counters
+    before = {kind: counters.get(f"position_qty_available_{kind}_total", 0) for kind in _KINDS}
+    tiers._tick(guard, "100.00", "RTH")
+    assert state["cancelled"], "the run released the owner's order"
+    expected = _REFRESHED[field]
+    assert _exit_qtys(sim) == ([] if expected is None else [Decimal(expected)]), field
+    assert abs(tiers._position_qty(sim, "NVDA")) == 3
+    # The refreshed read's unknown field is counted as such (the first read stated it).
+    after = {kind: counters.get(f"position_qty_available_{kind}_total", 0) for kind in _KINDS}
+    for kind in _KINDS:
+        assert (after[kind] > before[kind]) is (_UNKNOWN.get(field) == kind), (field, kind)
+
+
+@pytest.mark.parametrize("long", [True, False], ids=["long", "short"])
+def test_an_exit_sized_on_the_holding_that_meets_a_hidden_reservation_is_not_sent_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, long: bool
+) -> None:
+    """No free quantity is stated, and an owner's order whose cancel is pending holds two.
+
+    The first exit is sized on the holding (ten) and the broker refuses it for quantity. The
+    next run does not send ten again: it reads the position and the open orders and sends the
+    eight no order holds. Once the reservation clears, a later run sends the last two. (On
+    3d234f2 every run sent ten and was refused.)
+    """
+    sim, guard = _plain_flattening(tmp_path, long, 10)
+    limit = sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=2,
+            side=OrderSide.SELL if long else OrderSide.BUY,
+            limit_price=150.0 if long else 50.0,
+            time_in_force=TimeInForce.DAY,
+        )
+    )
+    sim.defer_cancels(limit.id, show_pending_cancel=True)
+    sim.cancel_order_by_id(limit.id)  # the owner's own cancel, accepted and not applied
+    real = sim.get_open_position
+    monkeypatch.setattr(
+        sim, "get_open_position", lambda sym: _with_field(real(sym), _MISSING, long)
+    )
+    since = len(sim.call_log)
+    tiers._tick(guard, "100.00", "RTH")
+    refused = ladder._refused_for_quantity(sim, since)
+    assert refused == ["submit_order"] and _exit_qtys(sim) == []
+    tiers._tick(guard, "100.00", "RTH")
+    assert ladder._refused_for_quantity(sim, since) == ["submit_order"]
+    assert _exit_qtys(sim) == [Decimal(8)]
+    assert getattr(guard, "exit_fallback_size_refused", None) is False
+    # The exit for eight fills; the owner's order is cancelled at last.
+    sim.fill(ladder._exit_orders(sim)[0].id)
+    sim.complete_cancel(limit.id)
+    for _ in range(2):
+        tiers._tick(guard, "100.00", "RTH")
+    assert _exit_qtys(sim) == [Decimal(8), Decimal(2)]
+    assert ladder._refused_for_quantity(sim, since) == ["submit_order"]
+
+
+# ============================================================================================
+# P2: a 422 is charged to the order whose cancel raised it
+# ============================================================================================
+
+
+def test_a_422_on_one_entrys_rest_is_not_charged_to_another_lanes_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two entries rest unfilled past sixty seconds, A on the first lane and B on the second.
+
+    The coverage pass asks one rebuild for both. The broker answers A's cancel with 422, and
+    the rebuild ends there, before it reaches B. The refusal is counted on A's lane and A's
+    request is held from the second refusal; B was never tried, so nothing is counted on B's
+    lane and its request is not held for the thirty seconds of a refused cancel. (On 3d234f2
+    both refusals were charged to B as well, and B was held as if it had been refused.)
+    """
+    monkeypatch.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", 3600.0)
+    sims = ladder._resting_sims()
+    first, second = ladder._LANES[0], ladder._LANES[1]
+    for sim in sims.values():
+        sim.set_price("NVDA", "100.00")
+        sim.set_price("AMD", "50.00")
+    seen: dict[str, Any] = {}
+
+    def entries(ctx: SimpleNamespace) -> None:
+        for acct, symbol, price in ((first, "NVDA", "100.00"), (second, "AMD", "50.00")):
+            placed = ctx.farm.lanes[acct].submit_guarded_entry(
+                symbol=symbol,
+                side="LONG",
+                ref_price=Decimal(price),
+                session="PRE_MARKET",
+                client_order_id=f"noesis-entry-rest-422-{symbol.lower()}",
+            )
+            assert placed is not None
+            seen[symbol] = placed["broker_order_id"]
+
+    def sixty_seconds_later(ctx: SimpleNamespace) -> None:
+        for acct, symbol in ((first, "NVDA"), (second, "AMD")):
+            order_id = seen[symbol]
+            ladder._backdate(sims[acct]._orders[UUID(str(order_id))], 61.0)
+            ladder._backdate(ctx.guards[symbol].parent, 61.0)
+        sims[first].fail_next("cancel_order_by_id", 422, times=50)
+
+    run = ladder._supervise(tmp_path, sims, {3: entries, 6: sixty_seconds_later}, ticks=14)
+    on_a = ladder._published_counters(run.status, first)
+    on_b = ladder._published_counters(run.status, second)
+    assert on_a["exit_cancel_422_entry"] >= 2 and on_a["exit_cancel_422_total"] >= 2
+    assert on_b.get("exit_cancel_422_entry", 0) == 0
+    assert on_b.get("exit_cancel_422_total", 0) == 0
+    # B was asked for again on the passes after each failed rebuild, not held for thirty seconds.
+    assert on_b["pass_rebuild_entry_rest_total"] > on_a["pass_rebuild_entry_rest_total"]
+
+
+# ============================================================================================
+# P1: every request of a rebuild's restore and adoption is charged to its lane
+#
+# The rebuild charges its account refresh (three reads a lane) and the pair of its stop check
+# (two) up front. What restore and adoption ask for besides (the open-order list of a lane
+# with an adopted guard, the entry order of an owned guard by client id and by id, each hop
+# along a replacement chain, the asset of a position adopted now, the cancel of an entry's
+# unfilled rest) is now charged as it is sent: a read slot above the floor, else one of the
+# lane's reads without a slot under the shared cap; an order call an exit slot. Each case
+# compares the simulator's own log with what the lane was charged.
+# ============================================================================================
+
+
+def _positions(farm: pf.PaperFarmCoordinator) -> dict[str, dict[str, Any]]:
+    return {
+        acct: {str(pos.symbol): pos for pos in lane.trading_client.get_all_positions()}
+        for acct, lane in farm.lanes.items()
+    }
+
+
+_CHARGE_COUNTERS = (
+    "rebuild_reads_slotted_total",
+    "rebuild_reads_unslotted_total",
+    "rebuild_reads_over_cap_total",
+    "rebuild_order_calls_slotted_total",
+    "rebuild_order_calls_unslotted_total",
+)
+
+
+def _charged_restore_and_adoption(
+    farm: pf.PaperFarmCoordinator, guards: dict[str, execution.Guard], session: str
+) -> tuple[dict[str, execution.Guard], dict[str, Any]]:
+    """Restore and adopt as the supervisor's rebuilds do; what the first lane sent and paid."""
+    lane = farm.lanes[ladder._ACCOUNT]
+    sim = lane.trading_client
+    positions = _positions(farm)
+    since = len(sim.call_log)
+    used = ladder._used(lane)
+    stamps = len(lane.__dict__.get("_exit_unslotted_stamps", ()))
+    before = {name: lane.counters.get(name, 0) for name in _CHARGE_COUNTERS}
+    # On 3d234f2 there is no such context: nothing was charged.
+    charging = getattr(execution, "_charging_rebuild_requests", None)
+    with charging(farm) if charging is not None else contextlib.nullcontext():
+        rebuilt = execution.restore_guards(farm, positions, existing_guards=guards)
+        execution.adopt_unmanaged_broker_positions(
+            farm, rebuilt, positions=positions, session=session, attach_stops=False
+        )
+    assert lane.trading_client is sim  # the lane's own client is back
+    wrapper = getattr(execution, "_ChargedRebuildClient", ())  # () on 3d234f2: none exists
+    for guard in rebuilt.values():  # and no guard kept the charging one
+        assert not any(isinstance(value, wrapper) for value in vars(guard).values()), guard.symbol
+    calls = sim.call_log[since:]
+    return rebuilt, {
+        "reads": [call.name for call in calls if call.kind == "read"],
+        "order_calls": [call.name for call in calls if call.kind == "mutating"],
+        "slots": ladder._used(lane) - used,
+        "unslotted": len(lane.__dict__.get("_exit_unslotted_stamps", ())) - stamps,
+        **{name: lane.counters.get(name, 0) - before[name] for name in _CHARGE_COUNTERS},
+    }
+
+
+def test_an_unchanged_adopted_guard_has_its_open_order_list_charged(tmp_path: Path) -> None:
+    farm, _sim, guards = ladder._adopted(tmp_path)
+    _rebuilt, paid = _charged_restore_and_adoption(farm, guards, ladder._SESSION)
+    assert paid["reads"] == ["get_orders"] and paid["order_calls"] == []
+    assert paid["slots"] == 1 == paid["rebuild_reads_slotted_total"]
+
+
+def test_an_owned_guard_has_its_entry_reads_charged(tmp_path: Path) -> None:
+    farm, _sim, guard = ladder._owned_on_a_farm(tmp_path)
+    _rebuilt, paid = _charged_restore_and_adoption(farm, {"NVDA": guard}, "RTH")
+    assert paid["reads"] == ["get_order_by_client_id", "get_order_by_id"]
+    assert paid["slots"] == 2 == paid["rebuild_reads_slotted_total"]
+
+
+def test_each_hop_along_a_replacement_chain_is_charged(tmp_path: Path) -> None:
+    farm, sim, guard = ladder._owned_on_a_farm(tmp_path)
+    # The owner (or a ratchet) replaced the stop leg twice: a chain of three.
+    stop_id = guard.child.id
+    for price in ("97.0", "97.5"):
+        stop_id = sim.replace_order_by_id(stop_id, ReplaceOrderRequest(stop_price=float(price))).id
+        sim.complete_replace(stop_id)  # the leg works again before the next replace
+    rebuilt, paid = _charged_restore_and_adoption(farm, {"NVDA": guard}, "RTH")
+    # The entry by client id, then by id with its legs, then one read per hop (two replaces).
+    assert paid["reads"] == ["get_order_by_client_id", *["get_order_by_id"] * 3], paid["reads"]
+    assert paid["slots"] == len(paid["reads"]) == paid["rebuild_reads_slotted_total"]
+    assert rebuilt["NVDA"].child is not None and str(rebuilt["NVDA"].child.id) == str(stop_id)
+
+
+def test_a_position_adopted_by_the_rebuild_has_its_requests_charged(tmp_path: Path) -> None:
+    farm, sim, guards = ladder._adopted(tmp_path)
+    sim.open_position("AMD", 5, "50.00")
+    rebuilt, paid = _charged_restore_and_adoption(farm, guards, ladder._SESSION)
+    assert "AMD" in rebuilt
+    # The restore's list of the changed lane, then the asset of the whole-share symbol adopted.
+    assert paid["reads"] == ["get_orders", "get_asset"] and paid["order_calls"] == []
+    assert paid["slots"] == len(paid["reads"]) == paid["rebuild_reads_slotted_total"]
+
+
+def test_the_cancel_of_an_entrys_rest_by_the_restore_takes_an_exit_slot(tmp_path: Path) -> None:
+    farm, sim = ladder._paper_farm(tmp_path)
+    sim.set_price("NVDA", "100.00")
+    lane = farm.lanes[ladder._ACCOUNT]
+    placed = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("100.00"),
+        session=ladder._SESSION,
+        client_order_id="noesis-entry-rest-charged",
+    )
+    assert placed is not None
+    ladder._backdate(sim._orders[UUID(str(placed["broker_order_id"]))], 61.0)
+    _rebuilt, paid = _charged_restore_and_adoption(farm, {}, ladder._SESSION)
+    assert paid["order_calls"] == ["cancel_order_by_id"]
+    assert paid["rebuild_order_calls_slotted_total"] == 1
+    assert paid["slots"] == len(paid["reads"]) + 1
+
+
+@pytest.mark.parametrize("cap_left", [20, 0], ids=["under the cap", "at the cap"])
+def test_a_rebuild_at_the_floor_charges_the_cap_and_never_the_reserve(
+    tmp_path: Path, cap_left: int
+) -> None:
+    """The lane stands at the re-peg floor: no read slot is left for the rebuild's class.
+
+    The restore's reads take reads without a slot under the shared cap and no slot at all, so
+    the exit reserve and the slots above it are as they were. At the cap they are still sent
+    (a restore is never cut off half-way) and counted as over the cap.
+    """
+    farm, _sim, guard = ladder._owned_on_a_farm(tmp_path)
+    lane = guard.lane
+    ladder._starve_to(lane, 0)
+    for _ in range(execution.EXIT_UNSLOTTED_READS_MAX_PER_MINUTE - cap_left):
+        assert execution._unslotted_exit_read_allowed(lane, time.time())
+    headroom = execution.unused_entry_modify_rpm_headroom(lane)
+    _rebuilt, paid = _charged_restore_and_adoption(farm, {"NVDA": guard}, "RTH")
+    assert paid["slots"] == 0 and execution.unused_entry_modify_rpm_headroom(lane) == headroom
+    if cap_left:
+        assert paid["unslotted"] == len(paid["reads"]) == paid["rebuild_reads_unslotted_total"]
+    else:
+        assert paid["unslotted"] == 0
+        assert paid["rebuild_reads_over_cap_total"] == len(paid["reads"]) == 2
+
+
+def test_the_rebuild_of_a_new_scan_charges_every_read_it_sends(tmp_path: Path) -> None:
+    """The supervisor's own rebuild, with one unchanged adopted guard on the first lane.
+
+    The account refresh, the restore's open-order list and the stop check's pair: six reads on
+    that lane and six slots taken; five and five on the flat lanes. (On 3d234f2 the restore's
+    list was sent without a slot: six reads for five slots.)
+    """
+    sims = ladder._resting_sims()
+    sims[ladder._ACCOUNT].open_position("AMD", 10, "50.00")
+    marks: dict[str, dict[str, int]] = {}
+    used: dict[str, dict[str, int]] = {}
+    short = ladder._LANES[2]
+    scan_path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+
+    def budget(ctx: SimpleNamespace, name: str) -> None:
+        used[name] = {acct: ladder._used(lane) for acct, lane in ctx.farm.lanes.items()}
+
+    def starve(ctx: SimpleNamespace) -> None:
+        ladder._starve_to(ctx.farm.lanes[short], execution.REBUILD_READS_ACCOUNT_REFRESH - 1)
+        scan_path.write_text(
+            json.dumps(tiers._scan_with_one_mover("PRE_MARKET", "LONG")[0]), encoding="utf-8"
+        )
+
+    def freed(ctx: SimpleNamespace) -> None:
+        for lane in ctx.farm.lanes.values():
+            _fresh_budget(lane)
+        ladder._marker(sims, marks, "freed")(ctx)
+        budget(ctx, "freed")
+
+    def rebuilt(ctx: SimpleNamespace) -> None:
+        ladder._marker(sims, marks, "rebuilt")(ctx)
+        budget(ctx, "rebuilt")
+
+    ladder._supervise(tmp_path, sims, {2: starve, 4: freed, 5: rebuilt}, ticks=6, cadence=3600.0)
+    for acct, sim in sims.items():
+        names = ladder._read_names(sim, marks["freed"][acct], marks["rebuilt"][acct])
+        restore = ["get_orders"] if acct == ladder._ACCOUNT else []
+        assert names == [*ladder._ACCOUNT_REFRESH, *restore, *ladder._STOP_CHECK_PAIR], acct
+        assert used["rebuilt"][acct] - used["freed"][acct] == len(names), acct

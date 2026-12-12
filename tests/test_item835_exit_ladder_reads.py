@@ -767,7 +767,7 @@ def test_a_new_scanner_generation_is_rebuilt_on_every_lane_or_on_none(
         budget(ctx, "waited")
         seen_deferred["count"] = ctx.farm.lanes[short].counters.get("rebuild_deferred_total", 0)
         for lane in ctx.farm.lanes.values():
-            lane.rate_budget._timestamps.clear()
+            _fresh_budget(lane)
         budget(ctx, "freed")
 
     def rebuilt(ctx: SimpleNamespace) -> None:
@@ -801,19 +801,39 @@ def test_a_new_scanner_generation_is_rebuilt_on_every_lane_or_on_none(
     assert len(lines) == 1 and short in lines[0] and "nothing applied" in lines[0]
 
 
-def test_the_coverage_pass_of_the_same_tick_reads_no_lane_a_second_time(tmp_path: Path) -> None:
+def test_the_coverage_pass_of_the_same_tick_reads_no_lane_a_second_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     sims = _resting_sims()
     marks: dict[str, dict[str, int]] = {}
-    _supervise(
-        tmp_path,
-        sims,
-        {
-            1: _marker(sims, marks, "generation"),
-            2: _marker(sims, marks, "plain"),
-            3: _marker(sims, marks, "end"),
-        },
-        ticks=4,
-    )
+    # The pairs each stop check and coverage pass acts on, by tick (review round 1: counting the
+    # names alone passes on main too, where the pass reuses the lists read before the adoption).
+    acted_on: dict[str, list[Any]] = {}
+    tick = {"name": "start"}
+    real_ensure = execution.ensure_native_protective_stops
+
+    def ensure(*args: Any, **kwargs: Any) -> Any:
+        acted_on.setdefault(tick["name"], []).append(kwargs.get("snapshots"))
+        return real_ensure(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "ensure_native_protective_stops", ensure)
+
+    def at(name: str) -> Any:
+        mark = _marker(sims, marks, name)
+
+        def step(ctx: SimpleNamespace) -> None:
+            mark(ctx)
+            tick["name"] = name
+
+        return step
+
+    _supervise(tmp_path, sims, {1: at("generation"), 2: at("plain"), 3: at("end")}, ticks=4)
+    # The tick of the generation: the stop check after the rebuild, then the coverage pass, and
+    # the pass acts on the very lists the stop check read after the adoption.
+    check, coverage = acted_on["generation"]
+    assert check is not None and coverage is not None and set(check) == set(sims)
+    for acct in sims:
+        assert coverage[acct][0] is check[acct][0] and coverage[acct][1] is check[acct][1], acct
     for acct, sim in sims.items():
         # The tick that rebuilds for the new generation: the refresh's three reads, then the
         # pair the stop check acts on, read after the adoption. That pair serves the coverage
@@ -870,7 +890,7 @@ def test_a_close_is_rebuilt_by_the_coverage_pass_with_counted_reads_or_not_at_al
         }
         seen["cooldowns"] = dict(ctx.drive.docs[tiers._EXECUTION_STATUS][-1]["reentry_cooldowns"])
         for lane in ctx.farm.lanes.values():
-            lane.rate_budget._timestamps.clear()
+            _fresh_budget(lane)
         seen["used"] = {
             acct: len(lane.rate_budget._timestamps) for acct, lane in ctx.farm.lanes.items()
         }
@@ -1298,7 +1318,7 @@ def test_a_rebuild_after_a_ledger_change_waits_for_room_above_the_floor_on_every
 
     def room_again(ctx: SimpleNamespace) -> None:
         _marker(sims, marks, "room")(ctx)
-        ctx.farm.lanes[short].rate_budget._timestamps.clear()
+        _fresh_budget(ctx.farm.lanes[short])
 
     with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
         run = _supervise(
@@ -1596,6 +1616,31 @@ def _used(lane: pf.AlpacaPaperLane, now_s: float | None = None) -> int:
     return sum(1 for stamp in lane.rate_budget._timestamps if stamp > now - 60.0)
 
 
+def _fresh_budget(lane: pf.AlpacaPaperLane) -> None:
+    """Give the lane a new, empty budget of the same size.
+
+    The tests never write the state of a ``risk.py`` object (the keeper's ruling, review round 1
+    of PR 343): where a reset is meant, the lane gets a new budget, and slots are only ever
+    taken through ``try_consume``.
+    """
+    old = lane.rate_budget
+    lane.rate_budget = risk.ProtectiveExitRateBudget(old.max_rpm, old.exit_reserve_fraction)
+
+
+def _set_used(lane: pf.AlpacaPaperLane, used: int, now_s: float | None = None) -> None:
+    """Put the lane at exactly ``used`` slots in use, all taken at ``now_s`` (default: now).
+
+    A new budget, filled through ``try_consume``: the read room first, then the reserve.
+    """
+    _fresh_budget(lane)
+    budget = lane.rate_budget
+    room = budget.max_rpm - budget.exit_reserve_rpm
+    at = time.time() if now_s is None else now_s
+    for taken in range(used):
+        assert budget.try_consume(at, is_exit=taken >= room)
+    assert _used(lane, at) == used
+
+
 def _spend_read_room(lane: pf.AlpacaPaperLane, leave: int = 0) -> None:
     """Use up the lane's read room, down to ``leave`` slots; the exit reserve is not touched."""
     room = lane.rate_budget.max_rpm - lane.rate_budget.exit_reserve_rpm
@@ -1676,7 +1721,7 @@ def test_a_guard_with_a_working_exit_order_and_no_read_slot_sends_nothing(
     assert "NVDA" in lines[0] and "class=3" in lines[0]
     assert execution.EXIT_SKIP_LOG_SECS == 10.0
     # One slot above the line: both reads fit, the run completes and the run of skips ends.
-    lane.rate_budget._timestamps.clear()
+    _fresh_budget(lane)
     _starve_above_share(lane, 1)
     before = len(sim.call_log)
     _run(guard)
@@ -1771,8 +1816,7 @@ def test_a_waiting_run_reads_like_the_last_class_and_never_on_the_reserve(
     # The wait ends. The first run that is served reads the stop as ended, and from that read
     # on the run is an acting run: the exit order goes out in the same run, on the reserve.
     sim.complete_cancel(stop.id)
-    for _ in range(guard._ladder_min_reads()):
-        lane.rate_budget._timestamps.pop()
+    _set_used(lane, _used(lane) - guard._ladder_min_reads())
     _run(guard)
     assert len(_exit_orders(sim)) == 1 and guard.exit_act_owed(_SESSION) is True
 
@@ -1850,7 +1894,7 @@ def test_an_order_call_that_gets_no_exit_slot_is_not_sent_and_is_a_counted_skip(
     assert lane.counters["exit_ladder_skips_total"] == 1
     assert guard.protection_fault_code is None
     # With one slot free the submit goes out, on an exit slot of its own.
-    lane.rate_budget._timestamps.pop()
+    _set_used(lane, _used(lane) - 1)
     _run(guard)
     assert len(_exit_orders(sim)) == 1 and _used(lane) == lane.rate_budget.max_rpm
     assert guard.exit_last_order_call_mono > stamp
@@ -1976,7 +2020,8 @@ def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
         assert guard.exit_reads_rank(_SESSION) == 3
     clock = _Clock()
     monkeypatch.setattr(execution, "time", clock)
-    budget._timestamps.clear()
+    _fresh_budget(lane)
+    budget = lane.rate_budget
 
     def used_now() -> int:
         return _used(lane, clock.time())
@@ -2087,7 +2132,7 @@ def test_guards_short_of_read_room_are_served_in_turn(tmp_path: Path) -> None:
         # reads stop at, not two.
         seen.setdefault("skips_before", {s: g.exit_skips for s, g in ctx.guards.items()})
         lane = ctx.farm.lanes[_ACCOUNT]
-        lane.rate_budget._timestamps.clear()
+        _fresh_budget(lane)
         _starve_above_share(lane, 2 + 2)
         pause_over(ctx)
 
@@ -2223,7 +2268,7 @@ def test_a_re_peg_cancel_that_gets_no_exit_slot_is_not_sent_and_is_a_counted_ski
     assert guard.protection_fault_code is None
     # That run read the rung as working, so the guard now waits for read room (second rank).
     # With room the cancel goes out, on an exit slot of its own.
-    lane.rate_budget._timestamps.clear()
+    _fresh_budget(lane)
     _run(guard, "AFTER_HOURS")
     assert len(sim.calls("cancel_order_by_id")) == cancels + 1 and guard.exit_repeg_count == 1
     assert _used(lane) == 1 and guard.exit_skips == 1
@@ -2444,7 +2489,7 @@ def test_a_reverse_without_read_room_on_one_lane_reads_no_lane_and_admits_nothin
     ]
     assert len(lines) == 1 and short.account in lines[0] and "the reverse into NVDA" in lines[0]
     # One slot more and the same print is admitted.
-    short.rate_budget._timestamps.pop()
+    _set_used(short, _used(short, after.timestamp()) - 1, now_s=after.timestamp())
     assert queued.admit(after) == (True, "AUTO_REVERSE_DISPATCHED")
     assert short.counters["admission_refresh_deferred_total"] == 3
 
@@ -2611,7 +2656,7 @@ def test_an_entry_without_read_room_on_one_lane_is_deferred_on_every_lane_and_co
         _marker(sims, marks, "after")(ctx)
 
     def room_again(ctx: SimpleNamespace) -> None:
-        ctx.farm.lanes[short].rate_budget._timestamps.clear()
+        _fresh_budget(ctx.farm.lanes[short])
         ctx.sip.deliver("NVDA", "100.00")
 
     with caplog.at_level("WARNING", logger="tier0_sota.live.execution"):
@@ -2717,7 +2762,7 @@ def _measure(
     clock = _Clock()
     monkeypatch.setattr(execution, "time", clock)
     for lane in farm.lanes.values():
-        lane.rate_budget._timestamps.clear()
+        _fresh_budget(lane)
     floor = {
         acct: execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
         for acct, lane in farm.lanes.items()
@@ -3348,10 +3393,16 @@ def test_a_not_found_answer_to_a_read_without_a_slot_is_an_answer(tmp_path: Path
     _trigger(guard, sim)
     _spend_to(lane, 4)
     before = len(sim.call_log)
+    used = _used(lane)
+    unslotted = len(lane.__dict__.get("_exit_unslotted_stamps", ()))
     _run(guard)
     assert "get_order_by_client_id" in _reads(sim, before)  # answered with 404
     assert len(_exit_orders(sim)) == 1
     assert "exit_read_unslotted_failed_total" not in lane.counters
+    # The reads went out without a slot, under the cap (main has no such reads), and the one
+    # slot taken is the submit's: the four kept for order calls paid for the exit alone.
+    assert len(lane.__dict__.get("_exit_unslotted_stamps", ())) > unslotted
+    assert _used(lane) - used == 1
 
 
 def test_an_order_call_refused_for_rate_is_counted_apart_from_other_refusals(
@@ -3455,7 +3506,7 @@ def test_an_adoption_deferred_at_the_order_call_slots_follows_on_the_first_pass_
             "rebuild_deferred_total", 0
         )
         seen["slots kept"] = ctx.farm.lanes[busy].rate_budget.max_rpm - _used(ctx.farm.lanes[busy])
-        ctx.farm.lanes[busy].rate_budget._timestamps.clear()  # the room comes back
+        _fresh_budget(ctx.farm.lanes[busy])  # the room comes back
 
     def first_pass_with_slots(ctx: SimpleNamespace) -> None:
         seen["adopted"] = "NVDA" in ctx.guards
@@ -3516,7 +3567,7 @@ def test_a_deferred_scan_arms_nothing_and_its_length_is_recorded(
         seen["quotes_while_deferred"] = len(quotes.requests)
 
     def room_again(ctx: SimpleNamespace) -> None:
-        ctx.farm.lanes[short].rate_budget._timestamps.clear()
+        _fresh_budget(ctx.farm.lanes[short])
 
     def new_candidate_prints(ctx: SimpleNamespace) -> None:
         ctx.sip.deliver("NVDA", "100.00")
@@ -3800,7 +3851,7 @@ def _session_open(
         _age_by_the_patched_clock(monkeypatch)
     lane = farm.lanes[_ACCOUNT]
     for each in farm.lanes.values():
-        each.rate_budget._timestamps.clear()
+        _fresh_budget(each)
     floor = execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
     pending: dict[str, int] = {}
     rebuild_waits: dict[str, int] = {}
@@ -4412,7 +4463,7 @@ def _stuck_stops(
     clock = _Clock()
     monkeypatch.setattr(execution, "time", clock)
     for each in farm.lanes.values():
-        each.rate_budget._timestamps.clear()
+        _fresh_budget(each)
     floor = execution.effective_passive_entry_repeg_min_headroom_rpm(lane)
     in_exit: list[execution.Guard] = []
     calls_by_second: list[int] = []
@@ -4549,7 +4600,7 @@ def test_a_cancel_that_was_not_accepted_is_sent_again_on_the_next_run(
     _trigger(guard, sim)  # the cancel fails, or finds no slot
     assert sim.inspect_order(stop.id).status is OrderStatus.ACCEPTED  # resting, not cancelled
     assert guard.exit_cancel_accepted == {}
-    lane.rate_budget._timestamps.clear()
+    _fresh_budget(lane)
     cancels = len(sim.calls("cancel_order_by_id"))
     _run(guard)  # the next run sends it again, and the broker applies it
     assert len(sim.calls("cancel_order_by_id")) == cancels + 1
@@ -5472,6 +5523,7 @@ _LADDER_STATE_CARRIED = (
     "exit_cancel_refused",
     "exit_rungs_seen",
     "exit_repeg_grant_spent_mono",
+    "exit_fallback_size_refused",
     "ended_order_reads",
     "ended_reads_session",
 )
@@ -5508,6 +5560,7 @@ def test_every_field_of_the_ladders_state_is_carried_across_a_rebuild(tmp_path: 
     guard.exit_cancel_accepted["a"] = time.monotonic()
     guard.exit_cancel_refused["b"] = (2, "pending_new")
     guard.exit_repeg_grant_spent_mono = time.monotonic()
+    guard.exit_fallback_size_refused = True
     assert guard.exit_rungs_seen and guard.ended_order_reads
     fresh = dataclasses.replace(
         guard,
@@ -5526,6 +5579,7 @@ def test_every_field_of_the_ladders_state_is_carried_across_a_rebuild(tmp_path: 
         exit_cancel_refused={},
         exit_rungs_seen={},
         exit_repeg_grant_spent_mono=0.0,
+        exit_fallback_size_refused=False,
     )
     merged = execution._merge_guard_runtime_state(fresh, guard)
     for name in _LADDER_STATE_CARRIED:
@@ -5778,12 +5832,12 @@ def test_the_regime_flip_of_a_new_scan_is_applied_on_its_first_tick_though_its_r
         if goes_stale:
             time.sleep(1.6)  # the scan passes ninety seconds with its rebuild still waiting
         else:
-            ctx.farm.lanes[short].rate_budget._timestamps.clear()
+            _fresh_budget(ctx.farm.lanes[short])
 
     def room_is_back(ctx: SimpleNamespace) -> None:
         # In the stale case too the short lane has its read room again, one tick later: from
         # here it is the age of the scan alone that keeps its rebuild from running.
-        ctx.farm.lanes[short].rate_budget._timestamps.clear()
+        _fresh_budget(ctx.farm.lanes[short])
 
     def at_the_end(ctx: SimpleNamespace) -> None:
         seen["generations_end"] = ctx.guards["AMD"].regime_flip_generations
@@ -6059,8 +6113,10 @@ def test_the_pass_rebuild_that_cannot_open_the_runner_database_takes_no_slot(
         # No slot went without a call, and nothing was read on the reserve for a rebuild.
         assert used["to"][acct] - used["from"][acct] <= len(calls), acct
     assert seen["reserve"] == dict.fromkeys(_LANES, 0) and seen["counted"] == 0
-    # The database opens again: the position is adopted and has its stop.
+    # The database opens again: the position is adopted and has its stop, by a pass rebuild
+    # that is counted now that it ran (main has no such rebuild, nor its counter).
     assert "AMD" in run.ctx.guards and tiers._stop_cover_qty(sims[other], "AMD") == 10
+    assert run.ctx.farm.lanes[other].counters.get("pass_rebuild_unmanaged_total", 0) >= 1
 
 
 # ============================================================================================
@@ -6107,7 +6163,7 @@ def test_a_ratchet_replace_that_gets_no_slot_is_counted_and_its_wait_is_logged(
         assert 4000 <= lane.counters["stop_ratchet_deferred_longest_ms"] < 4100
         assert guard.stop_ratchet_deferrals == 2 and guard.stop_ratchet_deferred_since_mono > 0.0
         # A slot is free again: the replace goes out, and the wait of seven seconds is kept.
-        lane.rate_budget._timestamps.pop()
+        _set_used(lane, _used(lane) - 1)
         print_at("103")
     assert len(sim.calls("replace_order_by_id")) == 1
     assert lane.counters["stop_ratchet_deferred_total"] == 2
@@ -6212,9 +6268,11 @@ def _breached_in_one_second(
     monkeypatch.setattr(execution, "time", clock)
     if ageing:
         start = clock.time()
-        lane.rate_budget._timestamps.extend(
-            start - 60.0 + (i + 1) * 60.0 / used_at_start for i in range(used_at_start)
-        )
+        # Real ages: each slot taken through the budget's own method, in time order.
+        for i in range(used_at_start):
+            assert lane.rate_budget.try_consume(
+                start - 60.0 + (i + 1) * 60.0 / used_at_start, is_exit=i >= read_room
+            )
     while _used(lane, clock.time()) < used_at_start:
         on_reserve = _used(lane, clock.time()) >= read_room
         assert lane.rate_budget.try_consume(clock.time(), is_exit=on_reserve)
@@ -6737,9 +6795,7 @@ _ENDS_BEFORE_AN_ORDER_CALL = (
 
 def _free_order_call_slots(lane: pf.AlpacaPaperLane) -> None:
     """Leave the lane with exactly the four slots kept for order calls free."""
-    stamps = lane.rate_budget._timestamps
-    while _used(lane) > lane.rate_budget.max_rpm - 4:
-        stamps.pop()
+    _set_used(lane, min(_used(lane), lane.rate_budget.max_rpm - 4))
     _at_the_order_call_slots(lane)
 
 
@@ -6993,7 +7049,7 @@ def test_a_run_whose_class_cannot_be_worked_out_leaves_no_run_behind(
     skips = guard.exit_skips
     guard.fetch()
     assert guard.exit_skips == skips and len(sim.call_log) > before
-    guard.lane.rate_budget._timestamps.clear()
+    _fresh_budget(guard.lane)
     before = len(sim.call_log)
     _run(guard)
     assert _client_id_reads(sim, before) == [rung.client_order_id]
@@ -7282,17 +7338,6 @@ def test_measured_three_guards_breached_in_one_second_with_an_order_that_holds_t
 # ============================================================================================
 
 
-def _set_used(lane: pf.AlpacaPaperLane, used: int) -> None:
-    """Put the lane at exactly ``used`` slots in use, all of them recent."""
-    budget = lane.rate_budget
-    budget._timestamps.clear()
-    room = budget.max_rpm - budget.exit_reserve_rpm
-    now_s = time.time()
-    for taken in range(used):
-        assert budget.try_consume(now_s, is_exit=taken >= room)
-    assert _used(lane) == used
-
-
 @pytest.mark.parametrize("minute_et", [11 * 60, 15 * 60 + 55])
 @pytest.mark.parametrize("used_later", [175, 170, 161])
 @pytest.mark.parametrize("route", ["the lane is at 174 used", "the pair's read fails"])
@@ -7418,12 +7463,12 @@ def test_a_lane_owed_a_stop_check_is_read_without_a_slot_under_the_cap_and_once_
     assert lane.counters["coverage_pass_unslotted_reads_total"] == 2
     assert len(lane.__dict__["_exit_unslotted_stamps"]) == 2 and _used(lane) == 176
     # With one slot of the reserve's floored form free it is all or none: still no slot.
-    lane.rate_budget._timestamps.pop()
+    _set_used(lane, _used(lane) - 1)
     execution._read_lane_broker_snapshot_pair(_ACCOUNT, lane, now_s, first_class=True)
     assert lane.counters["coverage_pass_unslotted_reads_total"] == 4
     assert lane.counters.get("coverage_pass_reserve_reads_total", 0) == 0
     # With two free it reads on the reserve and leaves the four kept slots.
-    lane.rate_budget._timestamps.pop()
+    _set_used(lane, _used(lane) - 1)
     execution._read_lane_broker_snapshot_pair(_ACCOUNT, lane, now_s, first_class=True)
     assert lane.counters["coverage_pass_reserve_reads_total"] == 2 and _used(lane) == 176
     # At the cap it is not sent.
@@ -7778,11 +7823,7 @@ def _a_lane_to_trim(
 
 def _use_at(lane: pf.AlpacaPaperLane, now_s: float, used: int) -> None:
     """Put the lane at exactly ``used`` slots in use at ``now_s`` (the simulator's clock)."""
-    budget = lane.rate_budget
-    budget._timestamps.clear()
-    room = budget.max_rpm - budget.exit_reserve_rpm
-    for taken in range(used):
-        assert budget.try_consume(now_s, is_exit=taken >= room)
+    _set_used(lane, used, now_s=now_s)
 
 
 def test_a_trim_does_not_start_on_a_lane_with_no_read_slot(tmp_path: Path) -> None:

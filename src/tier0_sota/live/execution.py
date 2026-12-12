@@ -771,6 +771,8 @@ REBUILD_RETRY_HOLD_SECS = 60.0
 # new scan. In the regular session the broker stop of the filled shares can depend on it.
 ENTRY_UNFILLED_REST_CANCEL_SECS = 60.0
 ENTRY_REST_REBUILD_REASON = "ENTRY_REST"
+# The attribute a refused cancel of an entry's rest carries: the id of the order it was for.
+_REFUSED_CANCEL_ORDER_ATTR = "tier0_refused_cancel_order_id"
 # A request of the coverage pass that its rebuild left unresolved because a fill is still
 # settling (a guard whose entry filled less than _FRESH_FILL_SETTLE_SECS ago and whose position
 # the broker does not show yet is not closed as flat) is looked at again after the settle and
@@ -2734,6 +2736,109 @@ class _LadderReads:
         return read
 
 
+# The trading-client calls a guard rebuild's restore and adoption make (Item 835, review round
+# 1): the reads, and the one order call (the cancel of an entry's unfilled rest, or of a stop
+# of a lifecycle that flipped).
+_REBUILD_CHARGED_READS = frozenset(
+    {
+        "get_orders",
+        "get_order_by_id",
+        "get_order_by_client_id",
+        "get_open_position",
+        "get_all_positions",
+        "get_asset",
+        "get_account",
+    }
+)
+_REBUILD_CHARGED_ORDER_CALLS = frozenset({"cancel_order_by_id"})
+
+
+def _charge_rebuild_request(lane: AlpacaPaperLane, name: str) -> None:
+    """Charge one request of a rebuild's restore or adoption to the lane (review round 1).
+
+    A read takes a read slot while the lane keeps the re-peg floor after it (the class of the
+    rebuild, never the exit reserve); failing that, one of the reads the lane may make without
+    a slot in a minute, the same cap the exit ladder's acting runs and the owed stop checks use
+    (``EXIT_UNSLOTTED_READS_MAX_PER_MINUTE``). An order call takes an exit-class slot. The
+    request is sent in every case, so that a restore is never cut off half-way with some guards
+    rebuilt and others lost; one that found neither a slot nor room under the cap is counted
+    (``rebuild_reads_over_cap_total``, ``rebuild_order_calls_unslotted_total``) and logged.
+    """
+    now_s = time.time()
+    counters = lane.counters
+    if name in _REBUILD_CHARGED_ORDER_CALLS:
+        if lane.rate_budget.try_consume(now_s, is_exit=True):
+            counter = "rebuild_order_calls_slotted_total"
+        else:
+            counter = "rebuild_order_calls_unslotted_total"
+            LOG.warning(
+                "rebuild_order_call_unslotted on %s: %s of a guard rebuild found no exit slot "
+                "and was sent all the same",
+                lane.account,
+                name,
+            )
+        counters[counter] = counters.get(counter, 0) + 1
+        return
+    left = unused_entry_modify_rpm_headroom(lane, now_s=now_s)
+    if left - 1 >= effective_passive_entry_repeg_min_headroom_rpm(lane) and (
+        lane.rate_budget.try_consume(now_s, is_exit=False)
+    ):
+        counter = "rebuild_reads_slotted_total"
+    elif _unslotted_exit_read_allowed(lane, now_s):
+        counter = "rebuild_reads_unslotted_total"
+    else:
+        counter = "rebuild_reads_over_cap_total"
+        LOG.warning(
+            "rebuild_read_over_cap on %s: %s of a guard rebuild found no read slot above the "
+            "floor and the lane's reads without a slot are at their cap; sent all the same",
+            lane.account,
+            name,
+        )
+    counters[counter] = counters.get(counter, 0) + 1
+
+
+class _ChargedRebuildClient:
+    """A lane's trading client while a guard rebuild restores and adopts (review round 1).
+
+    Every read and order call of the restore and the adoption, made on the thread that runs the
+    rebuild, is charged to the lane first (``_charge_rebuild_request``). Anything else, and any
+    call from another thread, is the client's own.
+    """
+
+    __slots__ = ("_client", "_lane", "_thread")
+
+    def __init__(self, lane: AlpacaPaperLane, client: Any) -> None:
+        self._lane = lane
+        self._client = client
+        self._thread = threading.get_ident()
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._client, name)
+        if name not in _REBUILD_CHARGED_READS and name not in _REBUILD_CHARGED_ORDER_CALLS:
+            return target
+        lane, thread = self._lane, self._thread
+
+        def charged(*args: Any, **kwargs: Any) -> Any:
+            if threading.get_ident() == thread:
+                _charge_rebuild_request(lane, name)
+            return target(*args, **kwargs)
+
+        return charged
+
+
+@contextlib.contextmanager
+def _charging_rebuild_requests(farm: PaperFarmCoordinator) -> Generator[None]:
+    """Charge every request of a rebuild's restore and adoption to its lane (review round 1)."""
+    clients = {acct: lane.trading_client for acct, lane in farm.lanes.items()}
+    for acct, lane in farm.lanes.items():
+        lane.trading_client = _ChargedRebuildClient(lane, clients[acct])
+    try:
+        yield
+    finally:
+        for acct, lane in farm.lanes.items():
+            lane.trading_client = clients[acct]
+
+
 @dataclass
 class Guard:
     lane: AlpacaPaperLane
@@ -2937,6 +3042,9 @@ class Guard:
     protection_fault_code: str | None = None
     protection_fault_count: int = 0
     exit_refusal_count: int = 0
+    # Item 835, review round 1: the last exit, sized on the whole holding because the position
+    # stated no free quantity, was refused for quantity. The next run sizes from the open orders.
+    exit_fallback_size_refused: bool = False
     next_exit_attempt_mono: float = 0.0
     stop_attach_fault_count: int = 0
     next_stop_attach_mono: float = 0.0
@@ -8849,7 +8957,7 @@ class Guard:
         held = abs(exposure)
         whole = held.to_integral_value(rounding=ROUND_FLOOR)
         self.fractional_remainder = held - whole
-        stated_available = _available_qty(position, long=long)
+        stated_available = _available_qty(position, long=long, counters=self.lane.counters)
         available = stated_available if stated_available is not None else held
         if preserve_working_stops and open_orders is not None:
             if whole < 1:
@@ -8967,7 +9075,7 @@ class Guard:
                 if whole < 1:
                     self._end_lifecycle_when_flat()
                     return
-                stated_available = _available_qty(position, long=long)
+                stated_available = _available_qty(position, long=long, counters=self.lane.counters)
                 available = stated_available if stated_available is not None else held
                 re_pos_px = runner._positive_decimal(getattr(position, "current_price", None))
                 self._observe_open_orders_provenance(open_orders, exit_side=exit_side)
@@ -9032,12 +9140,36 @@ class Guard:
                     return  # Non-stop cancel is still settling; retry on the next tick.
             qty = min(uncovered_need, available.to_integral_value(rounding=ROUND_FLOOR))
         else:
-            if whole >= 1 and available < whole and self._release_reserved_shares(broker):
+            sizes_from_book = stated_available is None and self.exit_fallback_size_refused
+            if whole >= 1 and (available < whole or sizes_from_book):
+                # Item 835, review round 1: the release reads the open orders itself here, and
+                # tells a list it could not read or verify from a list that holds nothing to
+                # cancel. A list that failed (a time-out, also one sent with a slot), came back
+                # malformed (not a list) or filled a whole page (a match may be on the next
+                # page) is a failed read: this run sends nothing on the older position, and the
+                # act stays owed, so the next run is an acting run and tries again.
+                release_orders, release_complete = _read_open_order_book(broker)
+                if release_orders is None or not release_complete:
+                    self._ladder_read_failed = True
+                    self._note_protection_fault(
+                        "EXIT_RELEASE_ORDERS_UNVERIFIED",
+                        "the open orders that may hold the shares could not be read whole; "
+                        "no exit is sized on the earlier position read",
+                    )
+                    self._note_exit_act()
+                    return
+                # The release query was answered. Whether or not it cancelled anything, the
+                # position read above is older than that answer: an order that held shares may
+                # have filled, and the owner may have cancelled it and sold, before the list was
+                # read. The position is read again and every check repeated on it, so the exit
+                # is never sized on the free quantity of the earlier read.
+                released = self._release_reserved_shares(broker, open_orders=release_orders)
                 # R10 P1-1: Re-read position right after releasing resting same-side orders so a
                 # broker that frees shares synchronously submits the protective exit in this same
                 # breach callback instead of deferring to a later tick. Item 835: a read of an
                 # acting run of the first class, like the run's other reads, and not on one of
-                # the slots kept for order calls, which the submit below needs.
+                # the slots kept for order calls, which the submit below needs. A read refused
+                # at the cap ends the run here, before any order call.
                 try:
                     position = broker.get_open_position(self.symbol)
                 except APIError as exc:
@@ -9060,11 +9192,24 @@ class Guard:
                 held = abs(exposure)
                 whole = held.to_integral_value(rounding=ROUND_FLOOR)
                 self.fractional_remainder = held - whole
-                stated_available = _available_qty(position, long=long)
+                stated_available = _available_qty(position, long=long, counters=self.lane.counters)
                 available = stated_available if stated_available is not None else held
-                if whole >= 1 and available < whole:
+                if stated_available is None and self.exit_fallback_size_refused:
+                    # The last exit sized on the whole holding was refused for quantity, and the
+                    # position still states no free quantity: an order the release could not
+                    # cancel (a cancel pending, say) holds shares. The size is the holding less
+                    # what the open orders hold, never the refused size again; a cancel sent in
+                    # this run is left to settle first.
+                    if released:
+                        return
+                    available = max(
+                        Decimal("0"),
+                        held - _reserving_exit_side_qty(release_orders, self.symbol, exit_side),
+                    )
+                if released and whole >= 1 and available < whole:
                     return  # Shares are still settling after cancel; retry on the next tick.
             qty = min(whole, available.to_integral_value(rounding=ROUND_FLOOR))
+        sized_on_the_holding = stated_available is None and qty == whole
         if qty < 1:
             if whole >= 1:
                 self._note_protection_fault(
@@ -9114,6 +9259,11 @@ class Guard:
             status_code = exc.status_code
             if status_code == 403 and self._release_opposite_side_orders(broker):
                 return
+            if status_code == 403 and sized_on_the_holding:
+                # Refused for quantity with no free quantity stated: the next run does not
+                # send the same size again, it sizes from a fresh position read and the open
+                # orders (review round 1).
+                self.exit_fallback_size_refused = True
             # Refused outright: no order exists, so this client id is still free. A definitive
             # refusal (4xx other than rate limiting) climbs the ladder, and a refused
             # close-position order backs off. A transient error (429, 5xx) is retried on the
@@ -9128,6 +9278,7 @@ class Guard:
             self._note_protection_fault(f"EXIT_REFUSED_HTTP_{status_code}", exc)
             return
         self.last_exit_submit_mono = time.monotonic()
+        self.exit_fallback_size_refused = False
         self.lane.record_rpm_activity("exits")
         exit_ack = _enum_text(getattr(submitted_exit, "status", ""))
         exit_oid = str(getattr(submitted_exit, "id", "") or "")
@@ -9254,6 +9405,7 @@ def apply_regime_flip_policy(
     session: str,
     generation_utc: datetime,
     already_applied: set[str] | None = None,
+    defer_live_arming: bool = False,
 ) -> list[str]:
     """Regime-flip flatten for one scan generation (R7); returns ``"<symbol>:<ACTION>"`` tags.
 
@@ -9273,53 +9425,157 @@ def apply_regime_flip_policy(
     tick and again after its deferred rebuild must reach each guard once: a guard in the set
     is skipped, and a guard is added once the policy has finished with it (one it raised on
     is reached again by the next try).
+
+    ``defer_live_arming`` (Item 835, review round 1) is set for a generation whose rebuild is
+    deferred. The guards as they stand then are not the lane's current holdings: a leg the owner
+    opened since the last read is not among them, and the opposing-pair veto cannot see it. A
+    live guard the generation flips against is therefore neither counted nor armed on such a
+    tick and is left unmarked: the same generation reaches it after its rebuild, on the current
+    holdings. A live guard the generation does not flip against is handled at once (a count
+    starts over and a flatten this policy set is withdrawn), as that needs no holdings. Paper
+    has no pair veto and keeps flipping at once.
+
+    A live flatten this policy armed earlier is withdrawn, while no exit order has been sent,
+    once the opposing leg is held on the same lane
+    (``withdraw_regime_flatten_held_by_opposing_pair``).
     """
     actions: list[str] = []
-    for sym, guard in _guards_owed_a_flip_generation(guards, already_applied):
-        guard.adverse_macro_regime = int(market_regime)
-        if not guard_should_flatten_for_flip(
-            guard, market_regime=market_regime, rows=rows, session=session
-        ):
-            guard.regime_flip_generations = 0
-            guard.regime_flip_since = None
-            if not guard.regime_flip_flatten:
-                continue
-            guard.regime_flip_flatten = False
-            if guard.last_exit_submit_mono > 0.0 or not guard.reverse_flatten:
-                actions.append(f"{sym}:REGIME_REVERTED_EXIT_ALREADY_SENT")
-                continue
-            guard.reverse_flatten = False
-            if guard.triggered and guard.trigger_cause == "REVERSE_FLATTEN":
-                guard.triggered = False
-                guard.trigger_cause = ""
-                guard.save()
-            actions.append(f"{sym}:REGIME_FLIP_CLEARED")
-            continue
-        guard.regime_flip_generations += 1
-        if guard.regime_flip_since is None:
-            guard.regime_flip_since = generation_utc
-        if guard.reverse_flatten:
-            continue
-        if guard.lane.environment == "LIVE":
-            same_lane = {
-                other_sym.strip().upper(): (other.side, other.lane.account)
-                for other_sym, other in guards.items()
-                if other.lane is guard.lane and not other.lifecycle_closed
-            }
-            if find_opposing_inverse_pair_conflict(sym, guard.side, same_lane) is not None:
-                actions.append(f"{sym}:REGIME_FLIP_HELD_OPPOSING_PAIR")
-                continue
-            stood_secs = (generation_utc - guard.regime_flip_since).total_seconds()
-            if (
-                guard.regime_flip_generations < engine.REGIME_FLIP_MIN_GENERATIONS
-                or stood_secs < engine.REGIME_FLIP_MIN_SECONDS
+    deferred: list[str] = []
+    try:
+        for sym, guard in _guards_owed_a_flip_generation(guards, already_applied):
+            if _apply_regime_flip_to_guard(
+                sym,
+                guard,
+                guards,
+                market_regime=market_regime,
+                rows=rows,
+                session=session,
+                generation_utc=generation_utc,
+                defer_live_arming=defer_live_arming,
+                actions=actions,
             ):
-                actions.append(f"{sym}:REGIME_FLIP_PENDING")
-                continue
-        guard._set_reverse_flatten()
-        guard.regime_flip_flatten = True
-        actions.append(f"{sym}:REGIME_FLIP_FLATTEN")
+                deferred.append(guard.client_id)
+    finally:
+        if already_applied is not None:
+            already_applied.difference_update(deferred)
     return actions
+
+
+def _same_lane_opposing_pair_held(sym: str, guard: Guard, guards: Mapping[str, Guard]) -> bool:
+    """Whether the opposing leveraged/inverse partner of ``guard`` is held on its lane."""
+    same_lane = {
+        other_sym.strip().upper(): (other.side, other.lane.account)
+        for other_sym, other in guards.items()
+        if other.lane is guard.lane and not other.lifecycle_closed
+    }
+    return find_opposing_inverse_pair_conflict(sym, guard.side, same_lane) is not None
+
+
+def _withdraw_regime_flip_flatten(guard: Guard) -> None:
+    """Withdraw a flatten the regime flip set and the trigger it alone caused (R7)."""
+    guard.regime_flip_flatten = False
+    guard.reverse_flatten = False
+    if guard.triggered and guard.trigger_cause == "REVERSE_FLATTEN":
+        guard.triggered = False
+        guard.trigger_cause = ""
+        guard.save()
+
+
+def withdraw_regime_flatten_held_by_opposing_pair(guards: Mapping[str, Guard]) -> list[str]:
+    """Withdraw a live regime flatten whose opposing leg is now held on its lane (Item 835).
+
+    The pair veto of ``apply_regime_flip_policy`` is decided on the guards a generation sees. A
+    leg the owner opens after a flatten was armed on the other leg changes that book: while no
+    exit order of the flatten has been sent (before its first cancellation, or after it with
+    the stop to be put back by the stop check), the flatten is withdrawn as for a revert. Only
+    the regime flip's own flatten on a live lane is touched; a flatten set by the peak-climax
+    reverse or the stop is not. Returns ``"<symbol>:REGIME_FLIP_WITHDRAWN_OPPOSING_PAIR"`` tags.
+    """
+    return [
+        f"{sym}:REGIME_FLIP_WITHDRAWN_OPPOSING_PAIR"
+        for sym, guard in list(guards.items())
+        if _withdraw_if_opposing_pair_held(sym, guard, guards)
+    ]
+
+
+def _withdraw_if_opposing_pair_held(sym: str, guard: Guard, guards: Mapping[str, Guard]) -> bool:
+    """Withdraw ``guard``'s live regime flatten if its opposing leg is held; True if it did."""
+    if (
+        guard.lifecycle_closed
+        or guard.lane.environment != "LIVE"
+        or not (guard.regime_flip_flatten and guard.reverse_flatten)
+        or guard.last_exit_submit_mono > 0.0
+        or not _same_lane_opposing_pair_held(sym, guard, guards)
+    ):
+        return False
+    _withdraw_regime_flip_flatten(guard)
+    guard.lane.counters["regime_flip_withdrawn_opposing_pair_total"] = (
+        guard.lane.counters.get("regime_flip_withdrawn_opposing_pair_total", 0) + 1
+    )
+    LOG.warning(
+        "regime_flip_withdrawn on %s %s: its opposing leg is now held on the same lane; the "
+        "flatten is withdrawn before any exit order was sent",
+        guard.lane.account,
+        sym,
+    )
+    return True
+
+
+def _apply_regime_flip_to_guard(
+    sym: str,
+    guard: Guard,
+    guards: Mapping[str, Guard],
+    *,
+    market_regime: int,
+    rows: dict[str, dict[str, Any]],
+    session: str,
+    generation_utc: datetime,
+    defer_live_arming: bool,
+    actions: list[str],
+) -> bool:
+    """One guard's step of ``apply_regime_flip_policy``; True if its decision is deferred."""
+    guard.adverse_macro_regime = int(market_regime)
+    live = guard.lane.environment == "LIVE"
+    if not guard_should_flatten_for_flip(
+        guard, market_regime=market_regime, rows=rows, session=session
+    ):
+        guard.regime_flip_generations = 0
+        guard.regime_flip_since = None
+        if not guard.regime_flip_flatten:
+            return False
+        if guard.last_exit_submit_mono > 0.0 or not guard.reverse_flatten:
+            guard.regime_flip_flatten = False
+            actions.append(f"{sym}:REGIME_REVERTED_EXIT_ALREADY_SENT")
+            return False
+        _withdraw_regime_flip_flatten(guard)
+        actions.append(f"{sym}:REGIME_FLIP_CLEARED")
+        return False
+    if live and defer_live_arming:
+        # Item 835, review round 1: decided after the rebuild, on the current holdings.
+        actions.append(f"{sym}:REGIME_FLIP_DEFERRED_TO_REBUILD")
+        return True
+    guard.regime_flip_generations += 1
+    if guard.regime_flip_since is None:
+        guard.regime_flip_since = generation_utc
+    if guard.reverse_flatten:
+        if _withdraw_if_opposing_pair_held(sym, guard, guards):
+            actions.append(f"{sym}:REGIME_FLIP_WITHDRAWN_OPPOSING_PAIR")
+        return False
+    if live:
+        if _same_lane_opposing_pair_held(sym, guard, guards):
+            actions.append(f"{sym}:REGIME_FLIP_HELD_OPPOSING_PAIR")
+            return False
+        stood_secs = (generation_utc - guard.regime_flip_since).total_seconds()
+        if (
+            guard.regime_flip_generations < engine.REGIME_FLIP_MIN_GENERATIONS
+            or stood_secs < engine.REGIME_FLIP_MIN_SECONDS
+        ):
+            actions.append(f"{sym}:REGIME_FLIP_PENDING")
+            return False
+    guard._set_reverse_flatten()
+    guard.regime_flip_flatten = True
+    actions.append(f"{sym}:REGIME_FLIP_FLATTEN")
+    return False
 
 
 def protection_fault_alerts(code: str | None, consecutive: int) -> bool:
@@ -9725,23 +9981,62 @@ def _is_harness_stop(order: Any) -> bool:
     )
 
 
-def _available_qty(position: Any, *, long: bool) -> Decimal | None:
+def _available_qty(
+    position: Any, *, long: bool, counters: dict[str, int] | None = None
+) -> Decimal | None:
     """Shares of a position no resting order has reserved; ``None`` when the broker states none.
 
     For a long the figure goes below zero when resting orders hold more than is left: that is
     read as nothing free. For a short the broker reports it with the position's sign, so the
-    magnitude is taken.
+    magnitude is taken. An absent or null field, and a value that is not a finite number (an
+    empty string, a boolean, text such as ``NA``, NaN or infinity), are all ``None``: the
+    figure is unknown, never a parsed number. With ``counters`` (Item 835, review round 1) the
+    first is counted as ``position_qty_available_missing_total`` and the second as
+    ``position_qty_available_invalid_total``, so that an exit sized without the figure is
+    visible.
     """
+
+    def unknown(counter: str) -> None:
+        if counters is not None:
+            counters[counter] = counters.get(counter, 0) + 1
+
     raw = getattr(position, "qty_available", None)
-    if raw in (None, "") or isinstance(raw, bool):
+    if raw is None:
+        unknown("position_qty_available_missing_total")
+        return None
+    if raw == "" or isinstance(raw, bool):
+        unknown("position_qty_available_invalid_total")
         return None
     try:
         available = Decimal(str(raw))
     except (InvalidOperation, ValueError):
+        unknown("position_qty_available_invalid_total")
         return None
     if not available.is_finite():
+        unknown("position_qty_available_invalid_total")
         return None
     return max(Decimal("0"), available) if long else abs(available)
+
+
+def _reserving_exit_side_qty(open_orders: Iterable[Any], symbol: str, exit_side: str) -> Decimal:
+    """Shares the open exit-side orders of ``symbol`` still hold (Item 835, review round 1).
+
+    Working orders and orders whose cancel is pending (which still hold their shares and can
+    fill) count; a ``held`` leg, which waits for its parent, does not.
+    """
+    held_qty = Decimal("0")
+    for order in open_orders:
+        if str(getattr(order, "symbol", "") or "").strip().upper() != symbol:
+            continue
+        if _enum_text(getattr(order, "side", "")) != exit_side:
+            continue
+        status = _enum_text(getattr(order, "status", ""))
+        if status not in _WORKING_ORDER_STATUSES and status != "pending_cancel":
+            continue
+        remaining = _order_remaining_qty(order)
+        if remaining is not None and remaining > 0:
+            held_qty += remaining
+    return held_qty
 
 
 def _order_type_text(order: Any) -> str:
@@ -15251,6 +15546,11 @@ def adopt_unmanaged_broker_positions(
                 if guard.child is not None:
                     guard._observe_order_provenance(guard.child)
                     parent_stub.legs = [guard.child]
+    # Item 835, review round 1: a position adopted now (or restored from the ledger before this
+    # adoption) can be the other leg of a pair the owner holds on purpose. A regime flatten armed
+    # on the first leg while it stood alone is withdrawn before its first cancellation (or
+    # before its exit order, after it). Run on every adoption, not only one that adopted.
+    withdraw_regime_flatten_held_by_opposing_pair(guards)
     return adopted
 
 
@@ -15304,6 +15604,9 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.exit_cancel_refused = dict(prev.exit_cancel_refused)
     guard.exit_rungs_seen = dict(prev.exit_rungs_seen)
     guard.exit_repeg_grant_spent_mono = prev.exit_repeg_grant_spent_mono
+    # Review round 1: an exit sized on the holding and refused for quantity is not sent at that
+    # size again after a rebuild either.
+    guard.exit_fallback_size_refused = prev.exit_fallback_size_refused
     guard.stop_ratchet_deferred_since_mono = prev.stop_ratchet_deferred_since_mono
     guard.stop_ratchet_deferrals = prev.stop_ratchet_deferrals
     guard.last_exit_submit_mono = max(guard.last_exit_submit_mono, prev.last_exit_submit_mono)
@@ -16159,7 +16462,13 @@ def restore_guards(
                 and (datetime.now(UTC) - guard.parent.submitted_at).total_seconds()
                 >= ENTRY_UNFILLED_REST_CANCEL_SECS
             ):
-                lane.broker_cancel(guard.parent.id)
+                try:
+                    lane.broker_cancel(guard.parent.id)
+                except APIError as exc:
+                    # Item 835, review round 1: the refusal names the order whose cancel raised
+                    # it, so that the caller charges that order alone.
+                    setattr(exc, _REFUSED_CANCEL_ORDER_ATTR, str(guard.parent.id))
+                    raise
             if sym in guards:
                 raise PermissionError("Overlapping managed paper orders")
             prev_managed = prev_map.get(sym)
@@ -19446,8 +19755,19 @@ def run_execution(
         try:
             yield
         except BaseException as exc:
-            refused = isinstance(exc, APIError) and exc.status_code == 422
+            # Review round 1: a 422 is charged to the order whose cancel raised it, never to
+            # every order the rebuild was asked for. Any other order of the batch was not tried:
+            # its hold is lifted, and its reason fires again on the next pass. The restore's
+            # cancel of an entry's rest is the one cancel whose 422 leaves the restore, and it
+            # names its order (the cancels of a flipped lifecycle's stops take 404 and 422 as
+            # done); a 422 that names no order is a failed rebuild like any other error.
+            refused_id = (
+                getattr(exc, _REFUSED_CANCEL_ORDER_ATTR, None)
+                if isinstance(exc, APIError) and exc.status_code == 422
+                else None
+            )
             for key, (order_id, _uncovered) in asked.items():
+                refused = refused_id is not None and str(order_id) == refused_id
                 again = entry_rest_refused.get(order_id, 0) + 1 if refused else 0
                 if refused:
                     entry_rest_refused[order_id] = again
@@ -19498,6 +19818,8 @@ def run_execution(
         sess: str,
         generation_utc: datetime,
         now_dt: datetime,
+        *,
+        deferred: bool = False,
     ) -> None:
         """Apply the regime flip of a scan generation, once to each guard (R7, Item 835).
 
@@ -19506,6 +19828,9 @@ def run_execution(
         guards as they stand on its first tick, then a guard the coverage pass adopted while
         the rebuild waited, then the guards the rebuild added. A guard asked to flatten gets
         its reverse candidate recorded here.
+
+        ``deferred`` marks a tick whose rebuild waits: a live guard the generation flips against
+        is decided after the rebuild, on the lane's current holdings (review round 1).
         """
         if flip_applied["generation"] != doc["generated_at_utc"]:
             flip_applied["generation"] = doc["generated_at_utc"]
@@ -19517,6 +19842,7 @@ def run_execution(
             session=sess,
             generation_utc=generation_utc,
             already_applied=flip_applied["guards"],
+            defer_live_arming=deferred,
         )
         for guard in guards.values():
             if (
@@ -19587,19 +19913,21 @@ def run_execution(
             if not rebuild_read_room(what, consume=True):
                 return False
             positions = refresh_accounts(farm, now_dt, sess, publish=False) or {}
-            guards = restore_guards(farm, positions, existing_guards=guards)
-            adoption_skips.clear()
-            adopt_unmanaged_broker_positions(
-                farm,
-                guards,
-                positions=positions,
-                session=sess,
-                movers_by_symbol=rows_map,
-                calibration_trails=cal_trails,
-                now_utc=now_dt,
-                skipped=adoption_skips,
-                attach_stops=False,  # the stop check below attaches, from a pair read now
-            )
+            # Review round 1: every request of the restore and the adoption is charged.
+            with _charging_rebuild_requests(farm):
+                guards = restore_guards(farm, positions, existing_guards=guards)
+                adoption_skips.clear()
+                adopt_unmanaged_broker_positions(
+                    farm,
+                    guards,
+                    positions=positions,
+                    session=sess,
+                    movers_by_symbol=rows_map,
+                    calibration_trails=cal_trails,
+                    now_utc=now_dt,
+                    skipped=adoption_skips,
+                    attach_stops=False,  # the stop check below attaches, from a pair read now
+                )
             # Every reconcile ends with the stop-coverage invariant (R1). Item 835: the stop
             # check acts on a pair read now, after the adoption, and never on the lists the
             # refresh read before it: a position sold while the guards were rebuilt gets no
@@ -19994,23 +20322,25 @@ def run_execution(
                     for acct, lane in farm.lanes.items()
                 }
                 prev_guards = dict(guards)
-                guards = restore_guards(farm, positions, existing_guards=guards)
-                adoption_skips.clear()
-                adopt_unmanaged_broker_positions(
-                    farm,
-                    guards,
-                    positions=positions,
-                    session=sess,
-                    movers_by_symbol=(
-                        _merge_scanner_candidate_rows(cached_scan_doc, default_session=sess)
-                        if cached_scan_doc is not None
-                        else None
-                    ),
-                    calibration_trails=_get_calibration_trails(),
-                    now_utc=now_dt,
-                    skipped=adoption_skips,
-                    attach_stops=False,  # the stop check below attaches, from a pair read now
-                )
+                # Review round 1: every request of the restore and the adoption is charged.
+                with _charging_rebuild_requests(farm):
+                    guards = restore_guards(farm, positions, existing_guards=guards)
+                    adoption_skips.clear()
+                    adopt_unmanaged_broker_positions(
+                        farm,
+                        guards,
+                        positions=positions,
+                        session=sess,
+                        movers_by_symbol=(
+                            _merge_scanner_candidate_rows(cached_scan_doc, default_session=sess)
+                            if cached_scan_doc is not None
+                            else None
+                        ),
+                        calibration_trails=_get_calibration_trails(),
+                        now_utc=now_dt,
+                        skipped=adoption_skips,
+                        attach_stops=False,  # the stop check below attaches, from a pair read now
+                    )
                 # Item 835: the stop check after the rebuild acts on a pair read now, after
                 # the adoption (the second position list above was read before it, and this
                 # pass's orders before that). A position sold while the guards were rebuilt
@@ -20570,12 +20900,16 @@ def run_execution(
             if scan_deferred_since is None:
                 scan_deferred_since = time.monotonic()
             # The regime flip of this generation is applied on its first tick all the same,
-            # as it was before the rebuild could be deferred: to the guards as they stand. A
-            # flatten does not wait for read room, and it is not lost if the scan goes stale
-            # before its rebuild runs. It is applied again on every tick the rebuild waits:
-            # each guard is reached once, so a later tick reaches only a guard that is new
-            # since (a position the coverage pass adopted meanwhile, which the rebuild would
-            # have adopted before the flip) or one a try that raised did not get to.
+            # as it was before the rebuild could be deferred: to the guards as they stand. On
+            # paper a flatten does not wait for read room, and it is not lost if the scan goes
+            # stale before its rebuild runs. It is applied again on every tick the rebuild
+            # waits: each guard is reached once, so a later tick reaches only a guard that is
+            # new since (a position the coverage pass adopted meanwhile, which the rebuild
+            # would have adopted before the flip) or one a try that raised did not get to.
+            # Review round 1: a live guard the generation flips against is not armed on these
+            # ticks. Its opposing-pair veto needs the lane's current holdings, which only the
+            # rebuild reads (a leg the owner opened since the last pass would not be seen), so
+            # its decision waits for the rebuild, as on main.
             deferred_sess = current_session()
             apply_generation_flip(
                 doc,
@@ -20583,6 +20917,7 @@ def run_execution(
                 deferred_sess,
                 scan_ts,
                 now,
+                deferred=True,
             )
             return
         if ledger_pending:
