@@ -798,7 +798,11 @@ _REMAINDER_ROWS = [
         for recovery in (
             "free quantity stated",
             "order ends",
-            *(("order works again",) if case == "GTC done for the day" else ()),
+            *(
+                ("same GTC order works again the next day",)
+                if case == "GTC done for the day"
+                else ()
+            ),
         )
     ),
     *(pytest.param(case, False, "", id=case) for case in _CONTROL_REMAINDERS),
@@ -853,6 +857,7 @@ def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
     real_orders = sim.get_orders
     update = _UNKNOWN_REMAINDERS.get(case)
     page = {"as read": update}
+    served: list[Any] = []  # the rows of the ambiguous order the page served
 
     def get_open_position(symbol: str) -> Any:
         answer = real_position(symbol)
@@ -862,15 +867,28 @@ def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
         answer = real_orders(*args, **kwargs)
         if page["as read"] is None or not isinstance(answer, list):
             return answer
-        return [
+        rows = [
             type(order).model_validate({**order.model_dump(), **page["as read"]})
             if str(order.id) == str(limit.id)
             else order
             for order in answer
         ]
+        served.extend(row for row in rows if str(row.id) == str(limit.id))
+        return rows
 
     monkeypatch.setattr(sim, "get_open_position", get_open_position)
     monkeypatch.setattr(sim, "get_orders", get_orders)
+    # What the guard's reservation sum was given and found, call by call.
+    consumed: list[tuple[list[Any], Decimal | None]] = []
+    real_reserving = execution._reserving_exit_side_qty
+
+    def reserving(orders: Any, symbol: str, exit_side: str) -> Decimal | None:
+        orders = list(orders)
+        found = real_reserving(orders, symbol, exit_side)
+        consumed.append((orders, found))
+        return found
+
+    monkeypatch.setattr(execution, "_reserving_exit_side_qty", reserving)
     counters = guard.lane.counters
     since = len(sim.call_log)
     tiers._tick(guard, "100.00", "RTH")
@@ -895,17 +913,44 @@ def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
         if recovery == "free quantity stated":
             stated["free"] = True  # the broker states the free shares again
             expected = 10 - 2 - reserved_known
-        elif recovery == "order works again":
-            # The next trading day the same order is listed again with its two shares (as the
-            # broker holds them): the page is verifiable, and the exit is sized from it.
-            page["as read"] = None
-            expected = 10 - 2 - reserved_known
+        elif recovery == "same GTC order works again the next day":
+            # The next trading day the same order (same id, good till cancelled) is listed
+            # working again, partially filled, with two shares left (as the broker holds them):
+            # the page is verifiable, and the exit is sized from it.
+            paused_at = sim.inspect_order(limit.id).updated_at
+            page["as read"] = {
+                "status": "partially_filled",
+                "time_in_force": "gtc",
+                "qty": "3",
+                "filled_qty": "1",
+                "updated_at": paused_at + timedelta(days=1),
+            }
+            expected = 10 - reserved_known
+            served.clear()
+            calls_before = len(sim.call_log)
+            # A working order holds shares the flatten needs: the guard releases it (its cancel
+            # goes to that very order) rather than sizing around it, and sends nothing this run.
+            tiers._tick(guard, "100.00", "RTH")
+            assert _exit_qtys(sim) == [], (case, recovery)
+            again = served[-1]
+            assert str(again.id) == str(limit.id)
+            assert execution._enum_text(again.time_in_force) == "gtc"
+            assert execution._enum_text(again.status) == "partially_filled"
+            assert again.updated_at > paused_at
+            cancels = [
+                call for call in sim.call_log[calls_before:] if call.name == "cancel_order_by_id"
+            ]
+            assert [call.path for call in cancels] == [f"/orders/{limit.id}"], cancels
+            sim.complete_cancel(limit.id)  # the cancel takes effect; the page is verifiable
         else:
             sim.complete_cancel(limit.id)  # the ambiguous order ends; the page is verifiable
             expected = 10 - reserved_known
         tiers._tick(guard, "100.00", "RTH")
         assert _exit_qtys(sim) == [Decimal(expected)], (case, recovery)
         assert guard.protection_fault_code != "EXIT_RESERVATION_UNKNOWN"
+        if recovery == "same GTC order works again the next day":
+            # Sized on the verified page that is left: the known order's remainder alone.
+            assert consumed[-1][1] == Decimal(reserved_known)
     else:
         expected = {
             "known quantity (control)": 8,
