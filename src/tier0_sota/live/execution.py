@@ -15742,8 +15742,7 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.exit_cancel_refused = dict(prev.exit_cancel_refused)
     guard.exit_rungs_seen = dict(prev.exit_rungs_seen)
     guard.exit_repeg_grant_spent_mono = prev.exit_repeg_grant_spent_mono
-    # Review round 1: an exit sized on the holding and refused for quantity is not sent at that
-    # size again after a rebuild either.
+    # Preserve the need to verify reservations after a refusal or an unsettled release.
     guard.exit_fallback_size_refused = prev.exit_fallback_size_refused
     guard.exit_release_unverified = prev.exit_release_unverified
     guard.stop_ratchet_deferred_since_mono = prev.stop_ratchet_deferred_since_mono
