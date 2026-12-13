@@ -571,16 +571,14 @@ _RESTIC_ENV = (
 _PS1_MARK = "@@PS1_JSON@@"
 
 
-def _run_pwsh(body: str, **env: str) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
-    """Dot-source preflight_resume.ps1 (helpers only, no probes) and run `body` under pwsh."""
+def _pwsh_json(
+    script: str, scrubbed: tuple[str, ...], **env: str
+) -> tuple[subprocess.CompletedProcess[str], Any]:
+    """Run `script` under pwsh (TIER0_TEST_PS1 names the script) and parse its marked JSON line."""
     pwsh = shutil.which("pwsh")
     assert pwsh is not None, "installed pwsh is required for the preflight_resume.ps1 parity gate"
-    run_env = {k: v for k, v in os.environ.items() if k not in _RESTIC_ENV}
+    run_env = {k: v for k, v in os.environ.items() if k not in scrubbed}
     run_env.update(env, TIER0_TEST_PS1=str(PREFLIGHT_PS1))
-    script = (
-        "$ErrorActionPreference='Stop'; . $env:TIER0_TEST_PS1; $Json = $true; "
-        f"$out = & {{ {body} }}; '{_PS1_MARK}' + ($out | ConvertTo-Json -Depth 6 -Compress)"
-    )
     proc = subprocess.run(
         [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
         env=run_env,
@@ -592,6 +590,15 @@ def _run_pwsh(body: str, **env: str) -> tuple[subprocess.CompletedProcess[str], 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     line = next(ln for ln in proc.stdout.splitlines() if ln.startswith(_PS1_MARK))
     return proc, json.loads(line.removeprefix(_PS1_MARK))
+
+
+def _run_pwsh(body: str, **env: str) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
+    """Dot-source preflight_resume.ps1 (helpers only, no probes) and run `body` under pwsh."""
+    script = (
+        "$ErrorActionPreference='Stop'; . $env:TIER0_TEST_PS1; $Json = $true; "
+        f"$out = & {{ {body} }}; '{_PS1_MARK}' + ($out | ConvertTo-Json -Depth 6 -Compress)"
+    )
+    return _pwsh_json(script, _RESTIC_ENV, **env)
 
 
 def _ps1_restic_gate(receipt: Path, **env: str) -> tuple[str, dict[str, Any] | None]:
@@ -728,6 +735,423 @@ def test_ps1_manifest_wires_verdict_and_restic_gate_source_contract() -> None:
     assert "[System.Text.Json.JsonDocument]::Parse(" in receipt_fn
     assert "ConvertFrom-Json" not in receipt_fn
     assert "switch -CaseSensitive ($mode)" in text
+
+
+# --- Item 899: preflight_resume.ps1 gate 7 (disk_z_env) after the native ext4 cutover --------
+# Gate 7 no longer expects the retired Z:\noesis checkout or Z:\workspaces. It keeps the one
+# Windows-side fact left, the Z:\sota-data directory, and says so in its own output.
+#
+# The harness lifts the script's own code from its AST: Get-PersistedEnvValue, Record-Gate, the
+# statement that resolves $DataRoot and the gate statements. They run unmodified against a
+# double for the environment scopes (a class that answers [Environment]::GetEnvironmentVariable)
+# and a double for the filesystem (Test-Path and Get-Item over a synthetic path map). Nothing
+# reads a real variable, drive or WSL distribution, and the script itself is never run.
+
+_GATE7_VAR = "TIER0_DATA_ROOT"
+_GATE7_ROOT = "Z:\\sota-data"
+_GATE7_STALE_ROOT = "D:\\stale-data"
+_GATE7_NOT_CERTIFIED = [
+    "wsl_view_of_this_root",
+    "paper_farm_wsl_fallback",
+    "document_age_or_receipt",
+]
+# What the gate on main also required. Scenarios that carry it reproduce a defect on main too.
+_LEGACY_VARS = {"TIER0_REPO_ROOT": "Z:\\noesis"}
+_LEGACY_DIRS = {"Z:\\noesis": "directory", "Z:\\workspaces": "directory"}
+_LAYOUT_ENV = ("TIER0_REPO_ROOT", "TIER0_DATA_ROOT")
+_GATE7_HARNESS = (
+    r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+class Environment {
+    static [object] GetEnvironmentVariable([string]$Name, [object]$Scope) {
+        $values = $global:Tier0TestScopes[[string]$Scope]
+        if ($null -ne $values -and $values.ContainsKey($Name)) { return $values[$Name] }
+        return $null
+    }
+}
+function Test-Path {
+    [CmdletBinding()]
+    param([string]$LiteralPath, [string]$PathType = 'Any')
+    $global:Tier0TestProbes.Add($LiteralPath)
+    $kind = $global:Tier0TestFs[$LiteralPath]
+    if ($null -eq $kind) { return $false }
+    if ($PathType -eq 'Container') { return ($kind -ne 'file') }
+    if ($PathType -eq 'Leaf') { return ($kind -eq 'file') }
+    return $true
+}
+function Get-Item {
+    [CmdletBinding()]
+    param([string]$LiteralPath, [switch]$Force)
+    $kind = $global:Tier0TestFs[$LiteralPath]
+    if ($null -eq $kind) { return $null }
+    $attributes = [System.IO.FileAttributes]::Directory
+    if ($kind -eq 'file') { $attributes = [System.IO.FileAttributes]::Archive }
+    if ($kind -in @('junction', 'symlink')) {
+        $attributes = $attributes -bor [System.IO.FileAttributes]::ReparsePoint
+    }
+    return [pscustomobject]@{ PSIsContainer = ($kind -ne 'file'); Attributes = $attributes }
+}
+
+$tokens = $null
+$errors = $null
+$parser = [System.Management.Automation.Language.Parser]
+$ast = $parser::ParseFile($env:TIER0_TEST_PS1, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { throw ($errors | Out-String) }
+$statements = @($ast.EndBlock.Statements)
+function Find-Statement {
+    param([string]$Prefix)
+    for ($i = 0; $i -lt $statements.Count; $i++) {
+        if ($statements[$i].Extent.Text.StartsWith($Prefix)) { return $i }
+    }
+    throw "statement not found: $Prefix"
+}
+foreach ($name in @('Get-PersistedEnvValue', 'Record-Gate')) {
+    . ([scriptblock]::Create($statements[(Find-Statement "function $name ")].Extent.Text))
+}
+$resolveIndex = Find-Statement 'if ([string]::IsNullOrWhiteSpace($DataRoot))'
+$resolveDataRoot = [scriptblock]::Create($statements[$resolveIndex].Extent.Text)
+$gateFirst = (Find-Statement 'foreach ($ep in $ExtendedPortalResults)') + 1
+$gateLast = Find-Statement 'Record-Gate -Name "disk_z_env"'
+if ($gateLast -lt $gateFirst) { throw 'gate 7 statements not found' }
+$gateSource = ($statements[$gateFirst..$gateLast] | ForEach-Object { $_.Extent.Text }) -join "`n"
+$gate7 = [scriptblock]::Create($gateSource)
+
+$global:Tier0TestScopes = @{ User = @{ TIER0_TEST_PROBE = 'double' } }
+$probe = [scriptblock]::Create("[Environment]::GetEnvironmentVariable('TIER0_TEST_PROBE', 'User')")
+if ((& $probe) -ne 'double') { throw 'the environment double is not in effect for lifted code' }
+
+function Invoke-Gate7Scenario {
+    param($Scenario)
+    $global:Tier0TestScopes = $Scenario['scopes']
+    $global:Tier0TestFs = $Scenario['fs']
+    $global:Tier0TestProbes = [System.Collections.Generic.List[string]]::new()
+    $Json = $true
+    $Gates = [ordered]@{}
+    $Failures = [System.Collections.Generic.List[string]]::new()
+    $DataRoot = ''
+    . $resolveDataRoot
+    . $gate7
+    return [ordered]@{
+        gate      = $Gates['disk_z_env']
+        gates     = @($Gates.Keys)
+        failures  = @($Failures)
+        data_root = $DataRoot
+        probes    = @($global:Tier0TestProbes)
+    }
+}
+$scenarios = @($env:TIER0_TEST_SCENARIOS | ConvertFrom-Json -AsHashtable)
+$results = @($scenarios | ForEach-Object { Invoke-Gate7Scenario $_ })
+"""
+    + f"'{_PS1_MARK}' + (ConvertTo-Json -InputObject $results -Depth 8 -Compress)\n"
+)
+
+
+def _gate7_scenario(
+    *,
+    user: str | None = None,
+    machine: str | None = None,
+    process: str | None = None,
+    fs: dict[str, str] | None = None,
+    legacy: bool = False,
+) -> dict[str, Any]:
+    """One synthetic Windows host: the data root variable per scope, and what the paths are.
+
+    `legacy` adds what the gate on main also wanted (a TIER0_REPO_ROOT value in every scope that
+    holds a data root, plus the two retired directories), so the scenario's result does not turn
+    on the retired half.
+    """
+    scopes: dict[str, dict[str, str]] = {}
+    for name, value in (("User", user), ("Machine", machine), ("Process", process)):
+        scopes[name] = {} if value is None else {_GATE7_VAR: value}
+        if legacy and value is not None:
+            scopes[name].update(_LEGACY_VARS)
+    paths = {_GATE7_ROOT: "directory"} if fs is None else dict(fs)
+    if legacy:
+        paths.update(_LEGACY_DIRS)
+    return {"scopes": scopes, "fs": paths}
+
+
+def _gate7(*scenarios: dict[str, Any]) -> list[dict[str, Any]]:
+    """Run the script's own lookup and gate 7 statements once per scenario, in one pwsh process."""
+    _, out = _pwsh_json(_GATE7_HARNESS, _LAYOUT_ENV, TIER0_TEST_SCENARIOS=json.dumps(scenarios))
+    assert len(out) == len(scenarios), out
+    return out
+
+
+# Pass controls: green on main, on the first head of this change and now.
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _gate7_scenario(user=_GATE7_ROOT, process=_GATE7_ROOT, legacy=True),
+        _gate7_scenario(machine=_GATE7_ROOT, process=_GATE7_ROOT, legacy=True),
+        # A session opened before the variable was persisted is reported, never failed.
+        _gate7_scenario(user=_GATE7_ROOT, legacy=True),
+    ],
+    ids=["user_scope", "machine_scope", "session_not_restarted"],
+)
+def test_ps1_gate7_pass_controls(scenario: dict[str, Any]) -> None:
+    (out,) = _gate7(scenario)
+    assert out["gates"] == ["disk_z_env"]
+    assert out["gate"]["ok"] is True, out
+    assert out["failures"] == []
+    assert out["data_root"] == _GATE7_ROOT
+
+
+# The defect this change is for: main fails these although the host is laid out correctly.
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _gate7_scenario(user=_GATE7_ROOT, process=_GATE7_ROOT),
+        # A leftover Windows TIER0_REPO_ROOT is inert once Z:\noesis is gone (its readers test
+        # the path before using it), so the gate does not judge it.
+        {
+            "scopes": {
+                "User": {_GATE7_VAR: _GATE7_ROOT, **_LEGACY_VARS},
+                "Machine": {},
+                "Process": {_GATE7_VAR: _GATE7_ROOT, **_LEGACY_VARS},
+            },
+            "fs": {_GATE7_ROOT: "directory"},
+        },
+    ],
+    ids=["data_root_only", "leftover_repo_root_variable"],
+)
+def test_ps1_gate7_passes_on_the_post_cutover_layout(scenario: dict[str, Any]) -> None:
+    (out,) = _gate7(scenario)
+    assert out["gate"]["ok"] is True, out
+    assert out["failures"] == []
+    assert out["probes"] == [_GATE7_ROOT]
+
+
+# Wrong successes closed here: main and the first head of this change report these green.
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        # (a) Only this session holds the value; neither persisted scope does.
+        _gate7_scenario(process=_GATE7_ROOT, legacy=True),
+        # (c) The path exists but is not a directory.
+        _gate7_scenario(
+            user=_GATE7_ROOT, process=_GATE7_ROOT, fs={_GATE7_ROOT: "file"}, legacy=True
+        ),
+        # A redirect: the name resolves, but to somewhere else.
+        _gate7_scenario(
+            user=_GATE7_ROOT, process=_GATE7_ROOT, fs={_GATE7_ROOT: "junction"}, legacy=True
+        ),
+        _gate7_scenario(
+            user=_GATE7_ROOT, process=_GATE7_ROOT, fs={_GATE7_ROOT: "symlink"}, legacy=True
+        ),
+    ],
+    ids=["session_only_value", "path_is_a_file", "path_is_a_junction", "path_is_a_symlink"],
+)
+def test_ps1_gate7_fails_closed_where_it_used_to_pass(scenario: dict[str, Any]) -> None:
+    (out,) = _gate7(scenario)
+    assert out["gate"]["ok"] is False, out
+    assert [failure.split(":", 1)[0] for failure in out["failures"]] == ["disk_z_env"]
+
+
+# Negative controls: refused on main, on the first head of this change and now.
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _gate7_scenario(user=_GATE7_ROOT, process=_GATE7_ROOT, fs={}, legacy=True),
+        {
+            "scopes": {"User": dict(_LEGACY_VARS), "Machine": {}, "Process": {}},
+            "fs": dict(_LEGACY_DIRS),
+        },
+        _gate7_scenario(
+            user="C:\\sota-data",
+            fs={_GATE7_ROOT: "directory", "C:\\sota-data": "directory"},
+            legacy=True,
+        ),
+        # A mounted root: the WSL share of the same folder, persisted in place of the drive path.
+        _gate7_scenario(
+            user="\\\\wsl.localhost\\Noesis-SOTA\\mnt\\z\\sota-data",
+            fs={
+                _GATE7_ROOT: "directory",
+                "\\\\wsl.localhost\\Noesis-SOTA\\mnt\\z\\sota-data": "directory",
+            },
+            legacy=True,
+        ),
+        # (b) Nothing is persisted and the session carries a stale root.
+        _gate7_scenario(
+            process=_GATE7_STALE_ROOT,
+            fs={_GATE7_ROOT: "directory", _GATE7_STALE_ROOT: "directory"},
+            legacy=True,
+        ),
+    ],
+    ids=[
+        "data_root_dir_missing",
+        "data_root_variable_unset",
+        "persisted_elsewhere",
+        "mounted_wsl_share_persisted",
+        "stale_session_value_only",
+    ],
+)
+def test_ps1_gate7_negative_controls(scenario: dict[str, Any]) -> None:
+    (out,) = _gate7(scenario)
+    assert out["gate"]["ok"] is False, out
+    assert [failure.split(":", 1)[0] for failure in out["failures"]] == ["disk_z_env"]
+
+
+def _gate7_scope_matrix() -> list[tuple[str | None, str | None, str | None]]:
+    persisted = (None, "   ", _GATE7_ROOT, _GATE7_STALE_ROOT)
+    session = (None, _GATE7_ROOT, _GATE7_STALE_ROOT)
+    return [(u, m, p) for u in persisted for m in persisted for p in session]
+
+
+def _gate7_run_scope_matrix() -> list[tuple[tuple[str | None, ...], dict[str, Any]]]:
+    combos = _gate7_scope_matrix()
+    fs = {_GATE7_ROOT: "directory", _GATE7_STALE_ROOT: "directory"}
+    scenarios = [_gate7_scenario(user=u, machine=m, process=p, fs=fs) for u, m, p in combos]
+    for scenario in scenarios:  # keep the retired half of main's gate satisfied in every combo
+        scenario["fs"].update(_LEGACY_DIRS)
+        for values in scenario["scopes"].values():
+            values.update(_LEGACY_VARS)
+    return list(zip(combos, _gate7(*scenarios), strict=True))
+
+
+def test_ps1_gate7_is_never_green_when_a_session_value_redirects_the_manifest_root() -> None:
+    """(b) A control over all 48 scope combinations: green implies the run's own data root.
+
+    The manifest is written under $DataRoot, which falls back to the session value when nothing
+    is persisted. That fallback may redirect the manifest, but never together with a green gate.
+    """
+    redirected = 0
+    for combo, out in _gate7_run_scope_matrix():
+        user, machine, process = combo
+        persisted_blank = all(value is None or not value.strip() for value in (user, machine))
+        if persisted_blank and process == _GATE7_STALE_ROOT:
+            redirected += 1
+            assert out["data_root"] == _GATE7_STALE_ROOT, (combo, out)
+            assert out["gate"]["ok"] is False, (combo, out)
+        if out["gate"]["ok"]:
+            assert out["data_root"] == _GATE7_ROOT, (combo, out)
+    assert redirected == 4
+
+
+def test_ps1_gate7_is_green_exactly_when_a_persisted_scope_holds_the_root() -> None:
+    """(a) over all 48 scope combinations: the session value never decides the gate."""
+    for combo, out in _gate7_run_scope_matrix():
+        user, machine, _process = combo
+        persisted = next((v.strip() for v in (user, machine) if v is not None and v.strip()), "")
+        assert out["gate"]["ok"] is (persisted == _GATE7_ROOT), (combo, out)
+        assert out["gate"]["variables"][_GATE7_VAR]["persisted"] == persisted, (combo, out)
+
+
+def test_ps1_gate7_green_states_its_scope_and_nothing_more() -> None:
+    (out,) = _gate7(_gate7_scenario(user=_GATE7_ROOT, process=_GATE7_ROOT))
+    assert out["gate"] == {
+        "ok": True,
+        "detail": "windows_data_dir_ok=True session_needs_restart_vars=none",
+        "variables": {
+            _GATE7_VAR: {
+                "expected": _GATE7_ROOT,
+                "persisted": _GATE7_ROOT,
+                "process": _GATE7_ROOT,
+                "real_directory": True,
+                "redirect": False,
+                "persisted_ok": True,
+                "session_stale": False,
+            }
+        },
+        "scope": "windows_directory_only",
+        "not_certified": _GATE7_NOT_CERTIFIED,
+    }
+
+
+def test_ps1_names_no_retired_disk_z_checkout_or_workspaces_gate_path() -> None:
+    text = PREFLIGHT_PS1.read_text(encoding="utf-8")
+    assert "Z:\\noesis" not in text
+    # The opt-in -CleanLegacyLocked switch is the one remaining Z:\workspaces reference.
+    workspaces_lines = [ln for ln in text.splitlines() if "Z:\\workspaces" in ln]
+    assert all("finish_post_restart_cleanup.ps1" in ln for ln in workspaces_lines), workspaces_lines
+
+
+# What a green gate 7 does not certify, shown with the checks the repository already has and
+# synthetic data. Gate 7 names Z:\sota-data; WSL sees that folder as /mnt/z/sota-data.
+_GATE7_ROOT_IN_WSL = "/mnt/z/sota-data"
+_SYNTHETIC_MOUNTINFO = (
+    "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n45 22 0:39 / /mnt/z rw,noatime - 9p drvfs rw\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "accepted"),
+    [("mounted_9p_root", False), ("symlink_into_the_mount", False), ("native_ext4_root", True)],
+)
+def test_operational_root_check_refuses_the_wsl_view_of_the_gate7_root(
+    tmp_path: Path, kind: str, accepted: bool
+) -> None:
+    from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
+
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(_SYNTHETIC_MOUNTINFO, encoding="utf-8")
+    target = Path(_GATE7_ROOT_IN_WSL)
+    if kind == "symlink_into_the_mount":
+        target = tmp_path / "sota-data"
+        target.symlink_to(_GATE7_ROOT_IN_WSL)
+    elif kind == "native_ext4_root":
+        target = tmp_path / "sota-data"
+        target.mkdir()
+    result = validate_operational_data_root_filesystem(target, mountinfo_path=mountinfo)
+    assert result["ok"] is accepted, result
+    assert result["fstype"] == ("ext4" if accepted else "9p")
+    if not accepted:
+        assert result["resolved_path"].startswith("/mnt/z")
+        assert result["reason"] == "non_native_operational_filesystem:9p"
+
+
+@pytest.mark.parametrize(
+    ("kind", "status"),
+    [
+        ("two_flag_legacy_document", "legacy"),
+        ("stale_document", "stale"),
+        ("missing_receipt", "missing_witness"),
+        ("mismatched_receipt", "digest_mismatch"),
+        ("receipted_document", "valid"),
+    ],
+)
+def test_performance_snapshot_check_needs_a_current_receipted_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, status: str
+) -> None:
+    import hashlib
+
+    from tier0_sota.definitions import paper_farm_performance_snapshot
+    from tier0_sota.live.performance import (
+        PAPER_FARM_PERFORMANCE_SCHEMA_VERSION,
+        compute_paper_farm_performance_payload_sha256,
+    )
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.delenv("TIER0_PAPER_PERF_EXPECTED_SHA256", raising=False)
+    monkeypatch.delenv("TIER0_PAPER_PERF_MAX_AGE_SECONDS", raising=False)
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    path = manifests / "paper_farm_live_performance_manifest.json"
+    # The two flags are all that gate 12 of the Windows preflight reads from this file.
+    document: dict[str, Any] = {"paper_only": True, "live_execution_enabled": False}
+    if kind != "two_flag_legacy_document":
+        age = timedelta(days=30) if kind == "stale_document" else timedelta(seconds=5)
+        document.update(
+            schema_version=PAPER_FARM_PERFORMANCE_SCHEMA_VERSION,
+            generated_at_utc=(datetime.now(tz=UTC) - age).isoformat(),
+            summary={"combined_equity_usd": 400000.0},
+            per_lane={"ALPACA_PA1": {}},
+        )
+        document["payload_sha256"] = compute_paper_farm_performance_payload_sha256(document)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    receipt = hashlib.sha256(path.read_bytes()).hexdigest()
+    if kind == "mismatched_receipt":
+        receipt = "0" * 64
+    if kind != "missing_receipt":
+        path.with_name(f"{path.name}.sha256").write_text(f"{receipt}  {path.name}\n", "utf-8")
+
+    snapshot = paper_farm_performance_snapshot()
+    assert isinstance(snapshot, dict)
+    assert snapshot["status"] == status, snapshot
+    assert snapshot["valid"] is (status == "valid")
+    assert snapshot["present"] is (status == "valid")
 
 
 # Advisory timer state transitions, with no external transport.

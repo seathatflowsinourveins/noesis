@@ -14,7 +14,7 @@
       - Optional -CleanLegacyLocked: invokes Z:\workspaces\finish_post_restart_cleanup.ps1 cleanly
       - Probes all 15/15 local portals (including real otelcol_* lines on :9464/metrics and
         Server: Caddy header on :8793)
-      - Verifies Disk-Z persisted env vars, AGY native MCP config, 8/8 Windows+WSL2 Global Charter
+      - Verifies the persisted Windows data directory, AGY native MCP config, 8/8 Windows+WSL2 Global Charter
         SHA-256, immutable risk.py SHA-256, git status & origin, and Paper Farm preflight readiness
       - Atomically writes Z:\sota-data\manifests\workstation_preflight_resume_manifest.json
 #>
@@ -62,12 +62,13 @@ $CandidateLanes = @("sim-backtest", "paper", "half-auto-tv", "live")
 $CleanupScriptPath = "Z:\workspaces\finish_post_restart_cleanup.ps1"
 
 function Get-PersistedEnvValue {
-    param([string]$Name)
+    param([string]$Name, [switch]$PersistedOnly)
     $val = [Environment]::GetEnvironmentVariable($Name, "User")
     if ([string]::IsNullOrWhiteSpace($val)) {
         $val = [Environment]::GetEnvironmentVariable($Name, "Machine")
     }
-    if ([string]::IsNullOrWhiteSpace($val)) {
+    # The session value stands in only where the caller accepts an unpersisted one.
+    if ([string]::IsNullOrWhiteSpace($val) -and -not $PersistedOnly) {
         $val = [Environment]::GetEnvironmentVariable($Name, "Process")
     }
     return $(if ($null -eq $val) { "" } else { $val.Trim() })
@@ -741,42 +742,53 @@ foreach ($ep in $ExtendedPortalResults) {
     Write-InfoLine -Tag "INFO" -Message ("extended_portal.{0}: ok={1} {2}" -f $ep.name, $ep.ok, $ep.note) -Color "DarkCyan"
 }
 
-# 7. Disk Z environment variables (persisted User/Machine env + directories on disk; Orca worktree base path is configured via `orca project setup-update --worktree-base-path`)
-#    These are the legacy Windows-side values: Z:\noesis is the Disk-Z cold archive, never the production tree
-#    (canonical repo: native WSL2 ext4 ~/noesis). The expectation below is unchanged.
+# 7. Windows data directory. A pass states two Windows-side facts and nothing more:
+#    - the User or Machine scope persists TIER0_DATA_ROOT=Z:\sota-data (a value held only by this
+#      session does not count), and
+#    - that path is a real directory, not a file, junction or symlink.
+#    A pass does not certify the WSL view of that root (/mnt/z/sota-data is a 9p mount, not the ext4
+#    operational data root), the WSL fallback of run_live_paper_farm.ps1, or the age or receipt of any
+#    document under it. The repository and the Orca worktree base are no longer Windows paths
+#    (ADR-0022 addendum 2026-12-09: canonical ext4 ~/noesis; ADR-0033 living amendment 2026-12-01:
+#    ext4 ~/workspaces), so neither is expected here.
 $ExpectedEnv = [ordered]@{
-    TIER0_REPO_ROOT = "Z:\noesis"
     TIER0_DATA_ROOT = "Z:\sota-data"
 }
 $EnvReport = [ordered]@{}
 $EnvOk = $true
 foreach ($k in $ExpectedEnv.Keys) {
     $expectedVal = $ExpectedEnv[$k]
-    $persistedVal = Get-PersistedEnvValue -Name $k
+    $persistedVal = Get-PersistedEnvValue -Name $k -PersistedOnly
     $processVal = [Environment]::GetEnvironmentVariable($k, "Process")
-    $dirExists = Test-Path -LiteralPath $expectedVal
+    $dirItem = $null
+    if (Test-Path -LiteralPath $expectedVal -PathType Container) {
+        $dirItem = Get-Item -LiteralPath $expectedVal -Force -ErrorAction SilentlyContinue
+    }
+    $isRedirect = ($null -ne $dirItem -and $dirItem.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint))
+    $isRealDirectory = ($null -ne $dirItem -and -not $isRedirect)
     $matchesPersisted = ($persistedVal -eq $expectedVal)
-    if (-not ($matchesPersisted -and $dirExists)) {
+    if (-not ($matchesPersisted -and $isRealDirectory)) {
         $EnvOk = $false
     }
     $EnvReport[$k] = [ordered]@{
         expected         = $expectedVal
         persisted        = $persistedVal
         process          = $(if ($null -eq $processVal) { "" } else { $processVal })
-        path_exists      = $dirExists
+        real_directory   = $isRealDirectory
+        redirect         = $isRedirect
         persisted_ok     = $matchesPersisted
         session_stale    = ($processVal -ne $expectedVal)
     }
 }
-$WorkspacesDirExists = Test-Path -LiteralPath "Z:\workspaces"
-if (-not $WorkspacesDirExists) {
-    $EnvOk = $false
-}
 $StaleSessionVars = @($EnvReport.Keys | Where-Object { $EnvReport[$_].session_stale })
 Record-Gate -Name "disk_z_env" `
     -Passed $EnvOk `
-    -Detail ("persisted_2x2={0} workspaces_dir={1} session_needs_restart_vars={2}" -f $EnvOk, $WorkspacesDirExists, $(if ($StaleSessionVars.Count -eq 0) { "none" } else { $StaleSessionVars -join "," })) `
-    -Meta @{ variables = $EnvReport; workspaces_dir = "Z:\workspaces"; workspaces_dir_exists = $WorkspacesDirExists }
+    -Detail ("windows_data_dir_ok={0} session_needs_restart_vars={1}" -f $EnvOk, $(if ($StaleSessionVars.Count -eq 0) { "none" } else { $StaleSessionVars -join "," })) `
+    -Meta @{
+        variables     = $EnvReport
+        scope         = "windows_directory_only"
+        not_certified = @("wsl_view_of_this_root", "paper_farm_wsl_fallback", "document_age_or_receipt")
+    }
 
 # 8. AGY native MCP config ($env:USERPROFILE\.gemini\config\mcp_config.json)
 $AgyMcpPath = Join-Path $env:USERPROFILE ".gemini\config\mcp_config.json"
