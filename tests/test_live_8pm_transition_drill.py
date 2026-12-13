@@ -465,7 +465,8 @@ def test_tier3_off_preserves_owner_flatten_first_reverse_and_60s_reentry(
         data=SimpleNamespace(get_stock_latest_quote=lambda request: {"SOXS": quote}),
         trade=SimpleNamespace(symbol="SOXS", price=100, timestamp=sim.now),
         now_utc=sim.now,
-        coverage_snapshot=audit | {"complete": True, "accounts_not_read": []},
+        coverage_snapshot=audit
+        | {"complete": True, "accounts_not_read": [], "observed_mono": execution.time.monotonic()},
     ) == (True, "AUTO_REVERSE_DISPATCHED")
     assert sim.inspect_position("SOXS") is not None and not pending
 

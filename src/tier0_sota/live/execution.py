@@ -1756,9 +1756,10 @@ def _session_fee_buffer_pct(manifest_dir: Path | None, session: str) -> Decimal:
 LOSSLESS_COVERAGE_SCHEMA = "tier0.lossless-coverage.v1"
 LOSSLESS_COVERAGE_MANIFEST = "lossless_coverage_manifest.json"
 LOSSLESS_COVERAGE_GENERATOR = "tier0_sota.live.execution.build_lossless_coverage_record"
-LOSSLESS_COVERAGE_REPORT_SECS = 5.0
-# Allow one publication interval (normally more than two stop-coverage cycles).
-COVERAGE_MAX_AGE_SECS = LOSSLESS_COVERAGE_REPORT_SECS
+COVERAGE_MAX_AGE_SECS = 5.0
+# Publish each normal two-second reconciliation. Throttle only faster repeated reads,
+# leaving room for the supervisor's one-second wait and jitter before the file expires.
+LOSSLESS_COVERAGE_REPORT_SECS = 1.0
 SYNTHETIC_PRICE_AGE_MAX_SECS = 5.0
 SYNTHETIC_HEARTBEAT_MAX_SECS = 10.0
 _SUPERVISION_FAULT_PREFIX = "SUPERVISION_ERROR_"
@@ -12671,8 +12672,9 @@ def _coverage_increase_hold(
     environment: str,
     now_utc: datetime,
     account: str | None = None,
+    from_file: bool = False,
 ) -> str | None:
-    """Classify the latest audit only. An unknown result is observational on PAPER."""
+    """Only file readers use UTC for age. In-process audits require a local observation."""
     unknown = "COVERAGE_UNKNOWN"
     if not isinstance(snapshot, Mapping) or environment not in {"LIVE", "PAPER"}:
         return unknown
@@ -12701,8 +12703,13 @@ def _coverage_increase_hold(
     ):
         return unknown
     try:
-        observed = datetime.fromisoformat(stamp)
-        age = (now_utc - observed).total_seconds()
+        if from_file:
+            age = (now_utc - datetime.fromisoformat(stamp)).total_seconds()
+        else:
+            observed_mono = snapshot.get("observed_mono")
+            if isinstance(observed_mono, bool) or not isinstance(observed_mono, (int, float)):
+                return unknown
+            age = time.monotonic() - observed_mono
     except (TypeError, ValueError, OverflowError):
         return unknown
     fractional = _parse_finite_decimal(fraction)
@@ -15083,11 +15090,11 @@ def execute_house_money_pyramid_tranche(
         if add_qty < 1:
             return _blocked("CAPITAL_LADDER_CAPPED", plan=plan)
 
-    # Broker reads may have aged the audit since the print. Check on the host clock
-    # used by audit_coverage, before touching the resting stop or consuming an exit slot.
+    # Broker reads may have aged the audit since the print. Recheck before touching
+    # the resting stop or consuming an exit slot.
     if lane.environment == "LIVE":
         coverage_hold = _coverage_increase_hold(
-            coverage_snapshot, environment="LIVE", account=lane.account, now_utc=datetime.now(UTC)
+            coverage_snapshot, environment="LIVE", account=lane.account, now_utc=now_utc
         )
         if coverage_hold:
             return _blocked(coverage_hold, plan=plan)
@@ -17920,18 +17927,20 @@ def admit_pending_reverse_on_tick(
         if rev_max_qty is None or rev_max_qty > MICRO_LIVE_MAX_QTY:
             # A bare legacy count can veto an increase, never authorize one. An explicit
             # empty supervisor snapshot must not fall back to an older file.
+            from_file = coverage_snapshot is None and unprotected_shares_count is None
             if unprotected_shares_count is not None:
                 if type(unprotected_shares_count) is not int or unprotected_shares_count < 0:
                     return False, "COVERAGE_UNKNOWN"
                 if unprotected_shares_count:
                     return False, "UNPROTECTED_SHARES_PRESENT"
-            elif coverage_snapshot is None:
+            elif from_file:
                 coverage_snapshot = _read_json_mapping(manifest_dir / LOSSLESS_COVERAGE_MANIFEST)
             coverage_hold = _coverage_increase_hold(
                 coverage_snapshot,
                 environment="LIVE",
                 account=lane.account,
                 now_utc=now_utc or datetime.now(UTC),
+                from_file=from_file,
             )
             if coverage_hold:
                 return False, coverage_hold
@@ -19713,6 +19722,7 @@ def run_execution(
             return {"coverage_state": hold, "all_shares_protected": False, "complete": False}
         status = {**coverage_summary, "coverage_state": hold or "PROTECTED"}
         status.pop("rate_budget")  # Account membership is used internally for admission.
+        status.pop("observed_mono")  # Only meaningful within this supervisor.
         return status
 
     def current_session() -> str:
@@ -19984,6 +19994,7 @@ def run_execution(
         undone, so the next try waits for the longer of the hold and the interval.
         """
         nonlocal ledger_rebuild_hold_until
+        invalidate_coverage()
         ledger_rebuild_hold_until = time.monotonic() + LEDGER_REBUILD_FAILURE_HOLD_SECS
         LOG.warning(
             "guard rebuild (ledger change) failed; held for %.0f s before the next try "
@@ -20266,6 +20277,7 @@ def run_execution(
         """
         nonlocal coverage_summary, last_coverage_hash, last_coverage_write
         try:
+            observed_mono = time.monotonic()
             positions = {
                 acct: {str(getattr(pos, "symbol", "")): pos for pos in lane_positions}
                 for acct, (lane_positions, _orders) in snapshots.items()
@@ -20316,10 +20328,10 @@ def run_execution(
             digest = hashlib.sha256(
                 json.dumps([stated, gaps, complete], default=str).encode()
             ).hexdigest()
-            due = time.monotonic() - last_coverage_write >= LOSSLESS_COVERAGE_REPORT_SECS
+            due = observed_mono - last_coverage_write >= LOSSLESS_COVERAGE_REPORT_SECS
             if digest == last_coverage_hash and not due and hold_report_status is None:
-                # Same coverage, fresh reads. Publication throttling must not age the audit.
-                coverage_summary["generated_at_utc"] = now_dt.isoformat()
+                # Confirm the read locally. The UTC stamp identifies the published record.
+                coverage_summary["observed_mono"] = observed_mono
                 return
             record = build_lossless_coverage_record(
                 farm,
@@ -20339,8 +20351,9 @@ def run_execution(
                 record["all_shares_protected"] = False
             record["entry_hold"] = dict(entry_hold)
             _atomic_write_json(coverage_path, record)
-            last_coverage_write, last_coverage_hash = time.monotonic(), digest
+            last_coverage_write, last_coverage_hash = observed_mono, digest
             coverage_summary = {
+                "observed_mono": observed_mono,
                 "manifest": coverage_path.name,
                 "schema_version": record["schema_version"],
                 "environment": record["environment"],
@@ -21230,9 +21243,14 @@ def run_execution(
         # Serialize ledger reconciliation with the scheduled observation.
         rows = _merge_scanner_candidate_rows(doc, default_session=session)
         flip_positions: dict[str, list[Any]] = {}
-        if not _reconcile_live_guards(
-            now, session, rows, what="new scanner generation", flip_positions=flip_positions
-        ):
+        try:
+            rebuilt = _reconcile_live_guards(
+                now, session, rows, what="new scanner generation", flip_positions=flip_positions
+            )
+        except Exception:
+            invalidate_coverage()
+            raise
+        if not rebuilt:
             # The room found above was gone when the runner database had opened: nothing was
             # read. As for a deferred generation, the next tick tries again.
             if scan_deferred_since is None:
@@ -24412,7 +24430,9 @@ def _read_unprotected_shares_count(manifest_dir: Path) -> int | None:
     doc = _read_json_mapping(manifest_dir / LOSSLESS_COVERAGE_MANIFEST)
     if doc is None:
         return None
-    hold = _coverage_increase_hold(doc, environment="LIVE", now_utc=datetime.now(UTC))
+    hold = _coverage_increase_hold(
+        doc, environment="LIVE", now_utc=datetime.now(UTC), from_file=True
+    )
     if hold == "COVERAGE_UNKNOWN" or (hold and not doc["unprotected_shares_count"]):
         return None
     return doc["unprotected_shares_count"]

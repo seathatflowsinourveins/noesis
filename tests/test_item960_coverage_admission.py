@@ -13,9 +13,11 @@ from unittest import mock
 import pytest
 from alpaca.data.enums import DataFeed
 from tests import test_item736_feed_backlog_honest_liveness as ticks
+from tests import test_live_8pm_transition_drill as drill
 from tests import test_live_tiers as tiers
 
 from tier0_sota.live import execution as exe
+from tier0_sota.openbb_backend.main import _check_summary
 
 
 def _flat(now: datetime) -> dict[str, Any]:
@@ -116,7 +118,7 @@ def test_uncapped_owner_reverse(tmp_path: Path, case: str) -> None:
     args: dict[str, Any] = {}
     if case.startswith("memory_"):
         # Even a fresh, clean file cannot replace an explicit unknown audit.
-        snapshot = doc.copy()
+        snapshot = doc | {"observed_mono": exe.time.monotonic()}
         if case == "memory_empty":
             snapshot.clear()
         elif case == "memory_failed":
@@ -220,6 +222,167 @@ def test_supervisor_add_after_refresh(
         assert summary["coverage_state"] == "COVERAGE_UNKNOWN"
         assert summary.get("unprotected_shares_count") is None
         assert not summary.get("all_shares_protected")
+
+
+@pytest.mark.parametrize(
+    ("now_mono", "wall_delta", "hold"),
+    [
+        (108.0, 3.0, "COVERAGE_UNKNOWN"),  # Eight seconds elapsed, wall stepped back five.
+        (100.1, -0.1, None),
+        (105.0, 15.0, None),
+        (99.9, 0.1, "COVERAGE_UNKNOWN"),
+    ],
+)
+def test_memory_age_ignores_wall_steps(
+    now_mono: float, wall_delta: float, hold: str | None
+) -> None:
+    wall = datetime(2026, 9, 15, 12, tzinfo=UTC)
+    with mock.patch.object(exe, "time", monotonic=lambda: now_mono):
+        assert (
+            exe._coverage_increase_hold(
+                _flat(wall) | {"observed_mono": 100.0},
+                environment="LIVE",
+                now_utc=wall + timedelta(seconds=wall_delta),
+            )
+            == hold
+        )
+
+
+@pytest.mark.parametrize("reading", [None, False, "100", float("nan"), float("inf")])
+def test_memory_requires_monotonic_observation(reading: Any) -> None:
+    wall = datetime.now(UTC)
+    doc = _flat(wall)
+    if reading is not None:
+        doc["observed_mono"] = reading
+    with mock.patch.object(exe, "time", monotonic=lambda: 100.0):
+        assert (
+            exe._coverage_increase_hold(doc, environment="LIVE", now_utc=wall) == "COVERAGE_UNKNOWN"
+        )
+
+
+def test_throttled_status_matches_published_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim = tiers._live_sim(session="RTH", start=drill._OPEN)
+    drill._use_sim_clock(monkeypatch, sim)
+    initial = sim.now
+
+    def stop_reads(ctx: Any) -> None:
+        # The initial observation has expired, but the last throttled read is fresh.
+        # _run_p3_supervisor restores this patched cadence on return.
+        exe.STOP_COVERAGE_RECONCILE_SECS = 3600.0
+        sim.advance(4.75)
+
+    run = tiers._run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=3,
+        cadence=0.2,
+        script={1: lambda ctx: sim.advance(0.3), 2: lambda ctx: sim.advance(0.3), 3: stop_reads},
+        constants={"STATUS_HEARTBEAT_SECS": 0.0},
+    )
+    (published,) = run.drive.docs[exe.LOSSLESS_COVERAGE_MANIFEST]
+    assert datetime.fromisoformat(published["generated_at_utc"]) == initial
+    assert (sim.now - initial).total_seconds() > exe.COVERAGE_MAX_AGE_SECS
+    assert run.status["lossless_coverage"]["coverage_state"] == "PROTECTED"
+    assert "observed_mono" not in published
+    statuses = run.drive.docs[tiers._EXECUTION_STATUS]
+    assert len(statuses) >= 2
+    for status in statuses:
+        nested = status["lossless_coverage"]
+        assert "observed_mono" not in nested
+        assert nested["generated_at_utc"] == published["generated_at_utc"]
+        _check_summary(published, status)
+
+
+def test_file_fresh_through_jitter_then_stalled_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sim = tiers._live_sim(session="RTH", start=drill._OPEN)
+    drill._use_sim_clock(monkeypatch, sim)
+    directory = tmp_path / "live" / "manifests"
+    reads: list[int | None] = []
+
+    def tick(ctx: Any) -> None:
+        sim.advance(steps[ctx.drive.loop_ticks - 1])
+        # A reader just before the next audit sees the oldest healthy publication.
+        reads.append(exe._read_unprotected_shares_count(directory))
+
+    steps = [2.6, 2.75, 2.1, 2.95]
+    run = tiers._run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=len(steps),
+        cadence=exe.STOP_COVERAGE_RECONCILE_SECS,
+        script=dict.fromkeys(range(1, len(steps) + 1), tick),
+    )
+    assert reads == [0] * len(steps)
+    assert exe.COVERAGE_MAX_AGE_SECS == 5.0
+    assert run.coverage["generated_at_utc"] == sim.now.isoformat()
+    sim.advance(5.01)
+    assert exe._read_unprotected_shares_count(directory) is None
+
+
+def test_pyramid_uses_supplied_clock_before_touching_stop(tmp_path: Path) -> None:
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 9, 15, 15, tzinfo=UTC))
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "103.00")
+    sim.open_position("NVDA", 1000, "100.00")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    lane.start_equity = Decimal("100000")
+    lane.equity_verified_at = sim.now.timestamp()
+    lane.margin_snapshot = exe.conviction.extract_broker_margin_snapshot(sim.get_account())
+    (guard,) = exe.adopt_unmanaged_broker_positions(farm, {}, session="RTH", now_utc=sim.now)
+    guard.lock_tier = 1
+    guard.stop = Decimal("100.20")
+    guard.last_stop_replace_mono = 0.0
+    with mock.patch.object(
+        exe, "_coverage_increase_hold", wraps=exe._coverage_increase_hold
+    ) as check:
+        result = exe.execute_house_money_pyramid_tranche(
+            lane,
+            guard,
+            session="RTH",
+            now_utc=sim.now,
+            quote_price=Decimal("103"),
+            spread_bps=Decimal("2"),
+            macro_regime=1,
+            conviction_score=Decimal("85"),
+            realized_vol_annual=Decimal("0.15"),
+            stress_vix_level=Decimal("16"),
+            entry_authority="OWNER_LINEAGE",
+        )
+    assert result["reason"] == "COVERAGE_UNKNOWN"
+    check.assert_called_once_with(None, environment="LIVE", account=lane.account, now_utc=sim.now)
+    assert not sim.calls("cancel_order_by_id")
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1000
+
+
+def test_rebuild_failure_invalidates_clean_audit(tmp_path: Path) -> None:
+    sim = tiers._live_sim(session="RTH")
+    adopt = exe.adopt_unmanaged_broker_positions
+
+    def fail_rebuild(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("attach_stops") is False:
+            raise OSError("invented rebuild failure")
+        return adopt(*args, **kwargs)
+
+    with mock.patch.object(exe, "adopt_unmanaged_broker_positions", fail_rebuild):
+        run = tiers._run_p3_supervisor(
+            tmp_path,
+            sim,
+            session="RTH",
+            ticks=2,
+            cadence=3600,
+            scan_doc=tiers._scan_with_movers("NVDA"),
+        )
+    assert run.coverage["all_shares_protected"] is True
+    assert run.status["supervision_faults"]["reconcile"] > 0
+    assert run.status["lossless_coverage"]["coverage_state"] == "COVERAGE_UNKNOWN"
+    assert run.status["lossless_coverage"].get("unprotected_shares_count") is None
 
 
 def test_file_distinguishes_zero_and_known_whole_gap(tmp_path: Path) -> None:
