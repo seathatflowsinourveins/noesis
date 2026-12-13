@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
-# Include only the managed unit names and their drop-ins. Never traverse /etc as a root.
+# Units without tier0-/sota- and drop-ins not ending in .conf are outside this scope.
+# Never back up /etc as a root or dereference an enablement link.
 select_system_config() {
-  local etc=$1 file
+  local etc=$1 file wants
+  SYSTEM_CONFIG_ROOT=$etc
   SYSTEM_CONFIG=()
   for file in "$etc"/systemd/system/{tier0,sota}-*.{service,timer,target,socket,path,mount,automount,slice,scope,swap,device}{,.d/*.conf} \
               "$etc/systemd/journald.conf.d/99-tier0-sota-journal.conf" "$etc/wsl.conf"; do
-    if [[ -f $file || -L $file ]]; then SYSTEM_CONFIG+=("$file"); fi
+    if [[ -L $file || -f $file ]]; then SYSTEM_CONFIG+=("$file"); fi
+  done
+  for wants in "$etc"/systemd/system/*.wants; do
+    [[ ! -L $wants && -d $wants ]] || continue
+    for file in "$wants"/{tier0,sota}-*.{service,timer,target,socket,path,mount,automount,slice,scope,swap,device}; do
+      if [[ -L $file ]]; then SYSTEM_CONFIG+=("$file"); fi
+    done
   done
   if [[ -d $etc/noesis ]]; then SYSTEM_CONFIG+=("$etc/noesis"); fi
 }
@@ -44,14 +52,24 @@ if [[ ! -f "$SECONDARY_REPO/config" ]]; then
   exit 1
 fi
 
-WORK_TMP="$(mktemp -d -t tier0-restic-work.XXXXXX)"
+# The new absolute path identifies this job even as the unit list changes. Atomic
+# creation excludes concurrent runs and refuses stale staging after a hard kill.
+STAGE_DIR="$HOME/.tier0-ext4-restic-stage"
+if ! mkdir -m 700 -- "$STAGE_DIR"; then
+  echo "RESTIC_BACKUP_FAIL: cannot acquire private staging directory" >&2
+  exit 1
+fi
+WORK_TMP=
 cleanup() {
-  rm -rf "$WORK_TMP"
+  rm -rf -- "$STAGE_DIR"
+  if [[ -n $WORK_TMP ]]; then rm -rf -- "$WORK_TMP"; fi
 }
 trap cleanup EXIT
-
-STAGE_DIR="$WORK_TMP/duckdb-stage"
+WORK_TMP="$(mktemp -d -t tier0-restic-work.XXXXXX)"
 mkdir -p "$STAGE_DIR/paper" "$STAGE_DIR/live"
+JOB_HOST="$(hostname)"
+RETENTION=(--host "$JOB_HOST" --tag tier0-ext4 --path "$STAGE_DIR" --group-by host
+           --keep-daily 14 --keep-weekly 8 --keep-monthly 6)
 
 # Copy live DuckDB files to scratch staging without opening or locking them in place.
 shopt -s nullglob
@@ -127,6 +145,7 @@ STARTED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 BACKUP_JSON="$WORK_TMP/backup_summary.json"
 select_system_config /etc
 nice -n 19 restic backup \
+  --host "$JOB_HOST" \
   --tag tier0-ext4 \
   --exclude-caches \
   --exclude-file "$EXCLUDES_FILE" \
@@ -156,6 +175,7 @@ RESTORE_DIR="$WORK_TMP/restore-verify"
 mkdir -p "$RESTORE_DIR"
 nice -n 19 restic restore "$SNAPSHOT_ID" \
   --target "$RESTORE_DIR" \
+  --include "$SYSTEM_CONFIG_ROOT" \
   --include "$VERIFY_MANIFEST" \
   --include "$VERIFY_NOTE" \
   --include "$VERIFY_DUCKDB" >/dev/null
@@ -168,32 +188,25 @@ if [[ "$SRC_SHA_MANIFEST" != "$RES_SHA_MANIFEST" ]] || [[ "$SRC_SHA_NOTE" != "$R
   echo "RESTIC_RESTORE_VERIFY_FAIL: SHA-256 mismatch" >&2
   exit 1
 fi
-rm -rf "$RESTORE_DIR"
 
 # Integrity check & retention on primary Z: repository
 nice -n 19 restic check >/dev/null
-nice -n 19 restic forget --tag tier0-ext4 --keep-daily 14 --keep-weekly 8 --keep-monthly 6 --prune >/dev/null
+nice -n 19 restic forget "${RETENTION[@]}" --prune >/dev/null
 PRIMARY_FINISHED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # Replicate snapshot to separate physical drive C: secondary repository + integrity check + retention
 COPY_STARTED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-nice -n 19 restic -r "$SECONDARY_REPO" --password-file "$RESTIC_PASSWORD_FILE" copy \
+nice -n 19 restic snapshots --json "$SNAPSHOT_ID" > "$WORK_TMP/source.json"
+# restic 0.18.1 reports saved vs skipped at verbosity two. Only the JSON
+# inventories can supply full ids. Unrecognized output proves neither action.
+nice -n 19 restic -r "$SECONDARY_REPO" --password-file "$RESTIC_PASSWORD_FILE" copy -vv \
   --from-repo "$RESTIC_REPOSITORY" \
   --from-password-file "$RESTIC_PASSWORD_FILE" \
-  "$SNAPSHOT_ID" >/dev/null
+  "$SNAPSHOT_ID" > "$WORK_TMP/copy.log"
 nice -n 19 restic -r "$SECONDARY_REPO" --password-file "$RESTIC_PASSWORD_FILE" check >/dev/null
 nice -n 19 restic -r "$SECONDARY_REPO" --password-file "$RESTIC_PASSWORD_FILE" forget \
-  --tag tier0-ext4 --keep-daily 14 --keep-weekly 8 --keep-monthly 6 --prune >/dev/null
-SECONDARY_SNAPSHOT_JSON="$WORK_TMP/secondary_snapshots.json"
-nice -n 19 restic -r "$SECONDARY_REPO" --password-file "$RESTIC_PASSWORD_FILE" snapshots --latest 1 --json > "$SECONDARY_SNAPSHOT_JSON"
-SECONDARY_SNAPSHOT_ID="$("$REPO_ROOT/.venv/bin/python" -B -c '
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as fh:
-    snaps = json.load(fh)
-if not snaps:
-    raise SystemExit("No secondary snapshots found")
-print(snaps[-1]["id"])
-' "$SECONDARY_SNAPSHOT_JSON")"
+  "${RETENTION[@]}" --prune >/dev/null
+nice -n 19 restic -r "$SECONDARY_REPO" --password-file "$RESTIC_PASSWORD_FILE" snapshots --json > "$WORK_TMP/destination.json"
 SECONDARY_FINISHED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 FINISHED_UTC="$SECONDARY_FINISHED_UTC"
@@ -201,8 +214,67 @@ IFS= read -r RESTIC_VER < <(restic version)
 RISK_SHA="$(sha256sum "$REPO_ROOT/src/tier0_sota/risk.py" | awk '{print $1}')"
 
 "$REPO_ROOT/.venv/bin/python" -B -c '
-import json, os, re, sys
+import hashlib, json, os, re, stat, sys
 from pathlib import Path
+
+def copy_identity(work, source_id):
+    source, = json.loads((work / "source.json").read_bytes())
+    if source["id"] != source_id:
+        raise SystemExit("Primary snapshot id mismatch")
+    original = source.get("original") or source_id
+    # restic v0.18.1 cmd_copy.go: similarSnapshots ignores parent and compares
+    # paths/tags without ordering. A retag keeps the earliest original id.
+    def matches(row):
+        return (
+            original in (row.get("original"), row["id"])
+            and all(row.get(k) == source.get(k) for k in
+                    ("tree", "time", "hostname", "username", "uid", "gid", "excludes"))
+            and all(sorted(row.get(k) or []) == sorted(source.get(k) or [])
+                    for k in ("paths", "tags"))
+        )
+    rows = json.loads((work / "destination.json").read_bytes())
+    ids = [row["id"] for row in rows if matches(row)]
+    log = (work / "copy.log").read_text(errors="replace")
+    saved = re.findall(r"^snapshot ([0-9a-f]{8}) saved$", log, re.M)
+    skipped = re.findall(r"^skipping source snapshot ([0-9a-f]{8}), was already copied "
+                         r"to snapshot [0-9a-f]{8}$", log, re.M)
+    action = "unknown"
+    if len(saved) == 1 and not skipped:
+        action = "written"
+    elif skipped == [source_id[:8]] and not saved:
+        action = "reused"
+    reason = None
+    if len(ids) != 1:
+        reason = "ambiguous" if ids else "missing"
+    elif action == "reused":
+        reason = "reused"
+    elif action != "written" or not ids[0].startswith(saved[0]):
+        reason = "copy_output_mismatch"
+    return {"snapshot_id": None if reason else ids[0], "source_original": original,
+            "copy_action": action, "snapshot_id_unproven_reason": reason}
+
+def system_config(root, restored):
+    # Hash the actual restored selection (including nested /etc/noesis files),
+    # never the live paths. For a symlink the bytes are the raw link target.
+    digests = {}
+    base = restored / root.relative_to("/")
+    def fail(error):
+        raise error
+    if base.exists():
+        for directory, _, names in base.walk(on_error=fail):
+            for name in names:
+                path = directory / name
+                mode = path.lstat().st_mode
+                if stat.S_ISLNK(mode):
+                    digest = hashlib.sha256(os.fsencode(os.readlink(path)))
+                elif stat.S_ISREG(mode):
+                    with path.open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256")
+                else:
+                    raise SystemExit("Unsupported system config file type")
+                digests[str(root / path.relative_to(base))] = digest.hexdigest()
+    return {"count": len(digests), "sha256": digests}
+
 def _sanitize_path(p: str) -> str:
     p = re.sub(r"^/mnt/([A-Za-z])/[Uu]sers/[^/]+/", r"~win-\1/", p)
     p = re.sub(r"^/home/[^/]+/", "~/", p)
@@ -232,12 +304,13 @@ receipt = {
     "secondary_c": {
         "status": "OK",
         "repo_path": _sanitize_path(sys.argv[13]),
-        "snapshot_id": sys.argv[14],
+        **copy_identity(Path(sys.argv[14]), sys.argv[4]),
         "copy_started_at_utc": sys.argv[15],
         "finished_at_utc": sys.argv[16],
         "restic_copy_ok": True,
         "restic_check_ok": True,
     },
+    "system_config": system_config(Path(sys.argv[17]), Path(sys.argv[18])),
     "restic_version": sys.argv[6],
     "live_execution_enabled": False,
     "risk_kernel_sha256": sys.argv[7],
@@ -262,10 +335,13 @@ receipt = {
 out = Path(sys.argv[11])
 out.parent.mkdir(parents=True, exist_ok=True)
 tmp = out.with_suffix(".json.tmp")
-tmp.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+payload = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+if len(payload.encode()) > 2**20:
+    raise SystemExit("Backup receipt exceeds preflight limit of 1 MiB")
+tmp.write_text(payload, encoding="utf-8")
 os.chmod(tmp, 0o644)
 os.replace(tmp, out)
-print(json.dumps(receipt, indent=2, sort_keys=True))
+print(payload, end="")
 ' \
   "$BACKUP_JSON" \
   "$STARTED_UTC" \
@@ -280,6 +356,8 @@ print(json.dumps(receipt, indent=2, sort_keys=True))
   "$RECEIPT_PATH" \
   "$PRIMARY_FINISHED_UTC" \
   "$SECONDARY_REPO" \
-  "$SECONDARY_SNAPSHOT_ID" \
+  "$WORK_TMP" \
   "$COPY_STARTED_UTC" \
-  "$SECONDARY_FINISHED_UTC"
+  "$SECONDARY_FINISHED_UTC" \
+  "$SYSTEM_CONFIG_ROOT" \
+  "$RESTORE_DIR"
