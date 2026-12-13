@@ -42,6 +42,101 @@ def _write_healthy_lanes(directory: Path) -> None:
         )
 
 
+GUARD_PATH = (
+    "$HOME/.local/share/mise/shims:$HOME/.local/bin:"
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+)
+
+
+def test_guard_unit_path_order() -> None:
+    unit = (ROOT / "docker/systemd/tier0-workstation-sota-guard.service").read_text()
+    start = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+    assert f'export PATH="{GUARD_PATH}";' in start.replace("$$", "$")
+
+
+def _run_reconcile(home: Path, path: str, reason: str = "OPEN") -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "/bin/bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            'source "$1"; check_paper_farm_reconcile_health "$HOME" "$2"',
+            "_",
+            str(ROOT / "scripts/preflight_resume.sh"),
+            reason,
+        ],
+        env={"HOME": str(home), "PATH": path},
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+
+
+@pytest.mark.parametrize("reason", ["OPEN", "weekend"])
+def test_reconcile_bypasses_mise_shims_under_memory_cap(tmp_path: Path, reason: str) -> None:
+    shims = tmp_path / ".local/share/mise/shims"
+    shims.mkdir(parents=True)
+    mise = tmp_path / ".local/bin/mise"
+    mise.parent.mkdir()
+    # Like mise, the dispatcher cannot start under the cap. Simulate SIGSEGV's exit status.
+    mise.write_text(
+        "#!/bin/bash\n"
+        'if [[ $(ulimit -v) == 131072 ]]; then echo crash >> "$HOME/calls"; exit 139; fi\n'
+        "[[ $1 == which ]] || exit 1\n"
+        'echo "$2" >> "$HOME/calls"\n'
+        'echo "$HOME/$2"\n'
+    )
+    mise.chmod(0o755)
+    for tool in ("jq", "python3"):
+        (shims / tool).symlink_to(mise)
+        binary = tmp_path / tool
+        binary.write_text(
+            f'#!/bin/bash\n[[ $(ulimit -v) == 131072 ]] || exit 1\nexec /usr/bin/{tool} "$@"\n'
+        )
+        binary.chmod(0o755)
+
+    _write_healthy_lanes(tmp_path)
+    closed = reason == "weekend"
+    (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
+        _fresh_paper_farm_manifest(
+            execution_status="CLOSED" if closed else "SUPERVISING",
+            paper_live_deployed=not closed,
+            paper_live_deployed_blockers=["SUPERVISOR:CLOSED"] if closed else [],
+        )
+    )
+    proc = _run_reconcile(tmp_path, GUARD_PATH.replace("$HOME", str(tmp_path)), reason)
+    assert proc.returncode == (3 if closed else 0), proc.stdout + proc.stderr
+    expected = "session=CLOSED reason=weekend" if closed else "reconcile_health=ok lanes_checked=3"
+    assert expected in proc.stdout
+    assert sorted((tmp_path / "calls").read_text().splitlines()) == ["jq", "python3"]
+
+
+@pytest.mark.parametrize("missing", ["jq", "python3"])
+def test_reconcile_unresolved_tool_fails_closed(tmp_path: Path, missing: str) -> None:
+    (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
+        _fresh_paper_farm_manifest()
+    )
+    if missing == "python3":
+        (tmp_path / "jq").symlink_to("/usr/bin/jq")
+    proc = _run_reconcile(tmp_path, str(tmp_path))
+    assert proc.returncode == 1
+    assert f"DEGRADED reconcile=UNVERIFIED {missing}_unresolved" in proc.stdout
+
+
+def test_reconcile_rejects_shim_after_failed_mise_lookup(tmp_path: Path) -> None:
+    (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
+        _fresh_paper_farm_manifest()
+    )
+    mise = tmp_path / "mise"
+    mise.write_text("#!/bin/bash\nexit 1\n")
+    mise.chmod(0o755)
+    (tmp_path / "jq").symlink_to(mise)
+    proc = _run_reconcile(tmp_path, str(tmp_path))
+    assert proc.returncode == 1
+    assert "DEGRADED reconcile=UNVERIFIED jq_unresolved" in proc.stdout
+
+
 # Only these simulated peers are visible inside the private mount/network namespace.
 SYSTEMCTL = r"""
 echo "systemctl $*" >> /fixture/calls

@@ -230,15 +230,27 @@ print(f"{lane} unprotected_shares_count=0 generated_at_utc={stamp}")
 ' "$1" "$2" "${TIER0_RECEIPT_MAX_AGE_SECS:-120}"
 }
 
+# The guard puts mise shims first. The dispatcher cannot start under the 128 MiB cap.
+reconcile_binary() {
+  local bin
+  bin=$(mise which "$1" 2>/dev/null) || bin=$(command -v "$1") || return 1
+  # A failed mise lookup can leave command -v pointing back at the shim.
+  [[ -f "$bin" && -x "$bin" && "$bin" != */shims/* && ! "$bin" -ef "$(command -v mise)" ]] || return 1
+  printf '%s\n' "$bin"
+}
+
 # Project just the producer fields used below, once, even when the history is large.
 # Bound individual tokens and reject malformed or concatenated documents.
-check_paper_farm_reconcile_health() (
-  set -o pipefail
-  local path="$1/paper_farm_live_performance_manifest.json"
-  ulimit -v 131072 || return 1
+check_paper_farm_reconcile_health() {
+  local path="$1/paper_farm_live_performance_manifest.json" jq_bin python_bin
   [[ -f "$path" ]] || { echo "DEGRADED reconcile=UNVERIFIED manifest_missing"; return 1; }
-  # shellcheck disable=SC2016  # jq program variables
-  timeout 40s jq -nce --stream '
+  jq_bin=$(reconcile_binary jq) || { echo "DEGRADED reconcile=UNVERIFIED jq_unresolved"; return 1; }
+  python_bin=$(reconcile_binary python3) || { echo "DEGRADED reconcile=UNVERIFIED python3_unresolved"; return 1; }
+  (
+    set -o pipefail
+    ulimit -v 131072 || return 1
+    # shellcheck disable=SC2016  # jq program variables
+    timeout 40s "$jq_bin" -nce --stream '
     reduce (inputs | select((.[0] | length) <= 1 or .[0][0] == "paper_live_deployed_blockers")) as $event ({};
       ($event[0]) as $p |
       if .done then error("multiple documents")
@@ -254,7 +266,7 @@ check_paper_farm_reconcile_health() (
         else setpath($p; $event[1]) end
       else error("unexpected field shape") end)
     | if .done then del(.done) else error("incomplete manifest") end
-  ' "$path" | python3 -I -S -c '
+    ' "$path" | "$python_bin" -I -S -c '
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -350,7 +362,8 @@ if closed:
     raise SystemExit(3)
 print("reconcile_health=ok lanes_checked=3 paper_live_deployed=true")
 ' "$1" "${PAPER_FARM_MANIFEST_MAX_AGE_SECONDS:-600}" "${2:-OPEN}"
-)
+  )
+}
 
 probe_all_portals() {
   local -a PORTAL_SPECS=(
