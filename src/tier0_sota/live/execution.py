@@ -8695,17 +8695,24 @@ class Guard:
     def _verified_regime_position(self, broker: Any) -> Any | None:
         """Use the same fresh position list for both the veto and the exit size."""
         self._note_exit_act()
-        positions = broker.get_all_positions()
-        paired = _regime_pair_held(self, positions, require_source=True)
-        if paired is None:
+        holdings = _regime_holdings(self, broker.get_all_positions())
+        if holdings is None:
             self._note_protection_fault(
                 "REGIME_HOLDINGS_UNVERIFIED", "cannot verify same-lane holdings"
             )
             return None
-        if paired:
+        if holdings.source is None:
+            LOG.info("REGIME_SOURCE_FLAT on %s %s", self.lane.account, self.symbol)
+            self._end_lifecycle_when_flat()
+            return None
+        if holdings.source_side != self.side:
+            LOG.warning("REGIME_SOURCE_SIDE_FLIPPED on %s %s", self.lane.account, self.symbol)
+            self.side_flip_detected = True
+            return None
+        if holdings.paired:
             _withdraw_paired_flatten(self)
             return None
-        return next(pos for pos in positions if str(pos.symbol).strip().upper() == self.symbol)
+        return holdings.source
 
     def _exit_book_capacity(
         self, held: Decimal, orders: list[Any], exit_side: str
@@ -9051,6 +9058,7 @@ class Guard:
         self.fractional_remainder = held - whole
         stated_available = _available_qty(position, long=long, counters=self.lane.counters)
         available = stated_available if stated_available is not None else held
+        verify = self.exit_fallback_size_refused or self.exit_release_unverified
         if preserve_working_stops and open_orders is not None:
             if whole < 1:
                 self._end_lifecycle_when_flat()
@@ -9117,6 +9125,14 @@ class Guard:
             )
             if uncovered_need < 1:
                 return  # Uncovered shares already have a working exit in flight.
+            if stated_available is None and verify:
+                # A refused holding is no evidence of free shares. Compare capacity with
+                # the uncovered need before deciding whether to cancel working limits.
+                # Both already account for retained stops and working exits.
+                capacity = self._exit_book_capacity(held, open_orders, exit_side)
+                if capacity is None:
+                    return
+                available = capacity
             if (
                 available < uncovered_need
                 and self.deferred_residual_allow_nonstop_release
@@ -9228,20 +9244,17 @@ class Guard:
                 )
                 if uncovered_need < 1:
                     return
-                if available < uncovered_need:
+                if stated_available is None:
+                    # Acknowledgement alone does not free the reservation. Size only
+                    # against the refreshed page and the position read after it.
+                    capacity = self._exit_book_capacity(held, open_orders, exit_side)
+                    if capacity is None:
+                        return
+                    available = capacity
+                elif available < uncovered_need:
                     return  # Non-stop cancel is still settling; retry on the next tick.
-            if stated_available is None and (
-                self.exit_fallback_size_refused or self.exit_release_unverified
-            ):
-                # Both bounds already include retained stops and working exits. Subtracting
-                # the page from uncovered_need would charge that cover a second time.
-                capacity = self._exit_book_capacity(held, open_orders, exit_side)
-                if capacity is None:
-                    return
-                available = capacity
-            qty = min(uncovered_need, available.to_integral_value(rounding=ROUND_FLOOR))
+            target = uncovered_need
         else:
-            verify = self.exit_fallback_size_refused or self.exit_release_unverified
             if whole >= 1 and (available < whole or (stated_available is None and verify)):
                 release_orders = self._exit_release_book(broker)
                 if release_orders is None:
@@ -9277,7 +9290,8 @@ class Guard:
                 if released and whole >= 1 and available < whole:
                     self._note_exit_act()
                     return
-            qty = min(whole, available.to_integral_value(rounding=ROUND_FLOOR))
+            target = whole
+        qty = min(target, available.to_integral_value(rounding=ROUND_FLOOR))
         if qty < 1:
             if whole >= 1:
                 self._note_exit_act()
@@ -9346,8 +9360,11 @@ class Guard:
             self._note_protection_fault(f"EXIT_REFUSED_HTTP_{status_code}", exc)
             return
         self.last_exit_submit_mono = time.monotonic()
-        self.exit_fallback_size_refused = False
-        self.exit_release_unverified = False
+        # A partial acknowledgement says nothing about the remaining reservation.
+        # Keep verifying on the next tick even if this slice fills in the meantime.
+        if qty == target:
+            self.exit_fallback_size_refused = False
+            self.exit_release_unverified = False
         self.lane.record_rpm_activity("exits")
         exit_ack = _enum_text(getattr(submitted_exit, "status", ""))
         exit_oid = str(getattr(submitted_exit, "id", "") or "")
@@ -9523,10 +9540,19 @@ def apply_regime_flip_policy(
     return actions
 
 
-def _regime_pair_held(guard: Guard, positions: Any, *, require_source: bool = False) -> bool | None:
-    """Only a verified list from this lane can rule out the owner's inverse leg."""
+@dataclass(frozen=True, slots=True)
+class _RegimeHoldings:
+    source: Any | None
+    source_side: risk.Side | None
+    paired: bool
+
+
+def _regime_holdings(guard: Guard, positions: Any) -> _RegimeHoldings | None:
+    """Only a verified list from this lane can establish a flat source or rule out a hedge."""
     if not isinstance(positions, list):
         return None
+    source = None
+    source_side = None
     sides: dict[str, tuple[risk.Side, str]] = {}
     for pos in positions:
         identity = _position_identity(pos)
@@ -9536,9 +9562,15 @@ def _regime_pair_held(guard: Guard, positions: Any, *, require_source: bool = Fa
         if symbol in sides:
             return None
         sides[symbol] = (side, guard.lane.account)
-    if require_source and sides.get(guard.symbol) != (guard.side, guard.lane.account):
-        return None
-    return find_opposing_inverse_pair_conflict(guard.symbol, guard.side, sides) is not None
+        if symbol == guard.symbol:
+            source, source_side = pos, side
+    paired = find_opposing_inverse_pair_conflict(guard.symbol, guard.side, sides) is not None
+    return _RegimeHoldings(source, source_side, paired)
+
+
+def _regime_pair_held(guard: Guard, positions: Any) -> bool | None:
+    holdings = _regime_holdings(guard, positions)
+    return holdings.paired if holdings is not None else None
 
 
 def _withdraw_regime_flip_flatten(guard: Guard) -> None:

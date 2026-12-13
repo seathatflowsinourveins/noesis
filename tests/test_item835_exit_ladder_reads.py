@@ -471,13 +471,15 @@ def _owned(root: Path) -> tuple[FaultInjectingAlpacaSim, execution.Guard]:
 
 def _owned_on_a_farm(
     root: Path,
+    *,
+    symbol: str = "NVDA",
 ) -> tuple[pf.PaperFarmCoordinator, FaultInjectingAlpacaSim, execution.Guard]:
     """The same, with its farm."""
     farm, sim = _paper_farm(root, "RTH")
-    sim.set_price("NVDA", "100.00")
+    sim.set_price(symbol, "100.00")
     lane = farm.lanes[_ACCOUNT]
     entry = lane.submit_guarded_entry(
-        symbol="NVDA",
+        symbol=symbol,
         side="LONG",
         ref_price=Decimal("100.00"),
         session="RTH",
@@ -490,7 +492,7 @@ def _owned_on_a_farm(
     guard = execution.Guard(
         lane,
         "noesis-item835-owned",
-        "NVDA",
+        symbol,
         "LONG",
         stop,
         stop,
@@ -5120,19 +5122,21 @@ def test_the_end_of_day_trim_records_the_age_of_its_margin_snapshot_and_a_skippe
 _RESIDUAL_READS = ("get_open_position", "get_orders", "get_order_by_id", "get_order_by_client_id")
 
 
-def _residual(root: Path) -> tuple[FaultInjectingAlpacaSim, execution.Guard, Any, Decimal]:
+def _residual(
+    root: Path, *, long: bool = True
+) -> tuple[FaultInjectingAlpacaSim, execution.Guard, Any, Decimal]:
     """Ten shares in the regular session, five under a stop of the owner's, the price through
     the guard's stop. The mode is reached by its own path: the next print finds the cover
     short and starts the exit of the shares no stop covers."""
     farm, sim = _paper_farm(root, "RTH")
     sim.set_price("NVDA", "100.00")
-    sim.open_position("NVDA", 10, "100.00")
+    sim.open_position("NVDA", 10 if long else -10, "100.00")
     owner_stop = sim.submit_order(
         StopOrderRequest(
             symbol="NVDA",
             qty=5,
-            side=OrderSide.SELL,
-            stop_price=95.0,
+            side=OrderSide.SELL if long else OrderSide.BUY,
+            stop_price=95.0 if long else 105.0,
             time_in_force=TimeInForce.GTC,
         )
     )
@@ -5140,11 +5144,11 @@ def _residual(root: Path) -> tuple[FaultInjectingAlpacaSim, execution.Guard, Any
     execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
     guard = guards["NVDA"]
     # The adoption put a stop of the harness under the other five. It is cancelled from
-    # outside, and the price falls through the guard's stop before the cover is put back.
+    # outside, and the price crosses the guard's stop before the cover is put back.
     for stop in tiers._resting_stops(sim, "NVDA"):
         if stop.id != owner_stop.id:
             sim.external_cancel(stop.id)
-    breach = Decimal(str(guard.stop)) - Decimal("0.50")
+    breach = Decimal(str(guard.stop)) + Decimal("-0.50" if long else "0.50")
     sim.set_price("NVDA", str(breach))
     return sim, guard, owner_stop, breach
 
@@ -5281,12 +5285,9 @@ def test_a_fill_between_any_two_reads_never_leaves_more_working_orders_than_shar
     In the fourth case a limit sell of the owner's holds two of the uncovered shares. The run
     releases it, reads the orders again and the position after them, and sends the rest; the
     fill of the owner's stop lands in that run, in every gap, the two after the release
-    included. (That case runs with the free quantity shown only. With the field absent the
-    run cannot see that the limit sell holds shares, and the broker refuses its order for
-    quantity on every run, as on main; the release is never reached.)
+    included. With free quantity missing, the first fallback is refused. Start counting
+    at the retry so every gap around the release is exercised in both cases.
     """
-    if case == "the owner's stop, after a release" and not free_quantity_shown:
-        pytest.skip("the release is reached only when the position shows its free quantity")
 
     def scenario(root: Path, after_read: int) -> tuple[int, list[Decimal], list[str], Decimal]:
         sim, guard, owner_stop, breach = _residual(root)
@@ -5303,8 +5304,11 @@ def test_a_fill_between_any_two_reads_never_leaves_more_working_orders_than_shar
         if case != "the owner's stop, first exit":
             # The run that starts the exit of the uncovered five and sends its order.
             _residual_run(monkeypatch, sim, guard, breach, free_quantity_shown=free_quantity_shown)
-            (rung,) = _exit_orders(sim)
-            assert _reducing_orders_qty(sim) == tiers._position_qty(sim, "NVDA") == 10
+            if case == "the owner's stop, after a release" and not free_quantity_shown:
+                assert not _exit_orders(sim) and guard.exit_fallback_size_refused
+            else:
+                (rung,) = _exit_orders(sim)
+                assert _reducing_orders_qty(sim) == tiers._position_qty(sim, "NVDA") == 10
         if case == "the owner's stop, after a release":
             # The guard may release orders that are not stops (its own state; set here).
             guard.deferred_residual_allow_nonstop_release = True
@@ -5335,7 +5339,8 @@ def test_a_fill_between_any_two_reads_never_leaves_more_working_orders_than_shar
     reads, _over, _refused, _held = scenario(tmp_path / "rehearsal", after_read=10_000)
     assert reads >= 4
     if case == "the owner's stop, after a release":
-        assert reads == 8  # the run's six reads and the two after the release
+        # The first fallback left no working exit rung to read when free quantity was absent.
+        assert reads == (8 if free_quantity_shown else 7)
     for after_read in range(1, reads):
         _reads, over, refused, held = scenario(tmp_path / f"gap{after_read}", after_read)
         assert held == 8, after_read

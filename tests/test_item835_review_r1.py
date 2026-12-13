@@ -1,7 +1,8 @@
-"""Item 835, PR 343 review regressions against rounds one and two.
+"""Item 835, PR 343 review regressions against rounds one through three.
 
 The original cases target 3d234f2. Round two adds timing, ownership, reservation and
-accounting cases against 3db8cac4. All orders and holdings are synthetic.
+accounting cases against 3db8cac4. Round three extends retries against abe600cb.
+All orders and holdings are synthetic.
 """
 
 from __future__ import annotations
@@ -748,12 +749,13 @@ def test_an_exit_sized_on_the_holding_that_meets_a_hidden_reservation_is_not_sen
     tiers._tick(guard, "100.00", "RTH")
     assert ladder._refused_for_quantity(sim, since) == ["submit_order"]
     assert _exit_qtys(sim) == [Decimal(8)]
-    assert getattr(guard, "exit_fallback_size_refused", None) is False
+    assert guard.exit_fallback_size_refused
     # The exit for eight fills; the owner's order is cancelled at last.
     sim.fill(ladder._exit_orders(sim)[0].id)
     sim.complete_cancel(limit.id)
     for _ in range(2):
         tiers._tick(guard, "100.00", "RTH")
+    assert not guard.exit_fallback_size_refused
     assert _exit_qtys(sim) == [Decimal(8), Decimal(2)]
     assert ladder._refused_for_quantity(sim, since) == ["submit_order"]
 
@@ -1431,9 +1433,10 @@ def test_the_rebuild_of_a_new_scan_charges_every_read_it_sends(
         assert used["floor"] == {"room": 0, "extra": 1}
 
 
+@pytest.mark.parametrize("missing_after_fill", [False, True], ids=["at-cancel", "after-fill"])
 @pytest.mark.parametrize("long", [True, False])
 def test_pending_gtc_cancel_then_missing_free_quantity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, long: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, long: bool, missing_after_fill: bool
 ) -> None:
     sim, guard = _plain_flattening(tmp_path, long, 10)
     limit = sim.submit_order(
@@ -1450,7 +1453,9 @@ def test_pending_gtc_cancel_then_missing_free_quantity(
 
     def changing(symbol: str) -> Any:
         answer = position(symbol)
-        if sim.inspect_order(limit.id).status.value == "pending_cancel":
+        if sim.inspect_order(limit.id).status.value == "pending_cancel" and (
+            not missing_after_fill or abs(Decimal(str(answer.qty))) == 2
+        ):
             return _with_field(answer, _MISSING, long)
         return answer
 
@@ -1462,6 +1467,104 @@ def test_pending_gtc_cancel_then_missing_free_quantity(
         assert ladder._reads(sim, mark)[-1] == "get_open_position"
     assert sim.inspect_order(limit.id).status.value == "pending_cancel"
     assert _exit_qtys(sim) == [Decimal(8)]
+
+    sim.fill(ladder._exit_orders(sim)[0].id)
+    tick_three = len(sim.call_log)
+    tiers._tick(guard, "100.00", "RTH")
+    assert not [call for call in sim.call_log[tick_three:] if call.name == "submit_order"]
+    assert guard.exit_release_unverified and guard.exit_act_owed("RTH")
+    assert sim.inspect_order(limit.id).status.value == "pending_cancel"
+    sim.complete_cancel(limit.id)
+    tiers._tick(guard, "100.00", "RTH")
+    assert ladder._reads(sim, tick_three)[-1] == "get_open_position"
+    assert _exit_qtys(sim) == [Decimal(8), Decimal(2)]
+    assert not guard.exit_release_unverified
+    assert not ladder._refused_for_quantity(sim, mark)
+
+
+@pytest.mark.parametrize("long", [True, False], ids=["long", "short"])
+@pytest.mark.parametrize(
+    ("reserved", "cancel", "fill"),
+    [
+        pytest.param(2, "working", False, id="1A"),
+        pytest.param(5, "working", False, id="1B"),
+        pytest.param(2, "pending", False, id="2B-working"),
+        pytest.param(2, "pending", True, id="2B-filled"),
+        pytest.param(2, "deferred", True, id="1A-deferred"),
+        pytest.param(2, "retained", True, id="no-release-permission"),
+    ],
+)
+def test_residual_gtc_retry_without_free_quantity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    long: bool,
+    reserved: int,
+    cancel: str,
+    fill: bool,
+) -> None:
+    """Ten held, five under an executable stop. Release only the working owner limit."""
+    sim, guard, stop, price = ladder._residual(tmp_path, long=long)
+    limit = sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=reserved,
+            side=OrderSide.SELL if long else OrderSide.BUY,
+            limit_price=150.0 if long else 50.0,
+            time_in_force=TimeInForce.GTC,
+        )
+    )
+    # The crossed-price path permits release only with a confirmed late stop fill.
+    # The review's working-limit probes require that permission. Keep a control without it.
+    guard.deferred_late_own_fill_confirmed = cancel in {"working", "deferred"}
+    if cancel in {"pending", "deferred"}:
+        sim.defer_cancels(limit.id, show_pending_cancel=True)
+    if cancel == "pending":
+        sim.cancel_order_by_id(limit.id)
+    position = sim.get_open_position
+    monkeypatch.setattr(
+        sim, "get_open_position", lambda symbol: _with_field(position(symbol), _MISSING, long)
+    )
+    mark = len(sim.call_log)
+    tiers._tick(guard, price, "RTH")
+    assert ladder._refused_for_quantity(sim, mark) == ["submit_order"]
+    assert guard.exit_fallback_size_refused
+    assert guard.deferred_residual_allow_nonstop_release == (cancel in {"working", "deferred"})
+    retry = len(sim.call_log)
+    tiers._tick(guard, price, "RTH")
+    assert ladder._reads(sim, retry)[-1] == "get_open_position"
+    if cancel != "working":
+        assert _exit_qtys(sim) == [Decimal(3)]
+        if fill:
+            sim.fill(ladder._exit_orders(sim)[0].id)
+        tick_three = len(sim.call_log)
+        tiers._tick(guard, price, "RTH")
+        assert not [call for call in sim.call_log[tick_three:] if call.name == "submit_order"]
+        assert guard.exit_fallback_size_refused and guard.exit_act_owed("RTH")
+        status = "new" if cancel == "retained" else "pending_cancel"
+        assert sim.inspect_order(limit.id).status.value == status
+        cancels = [call for call in sim.call_log[retry:] if call.name == "cancel_order_by_id"]
+        assert len(cancels) == int(cancel == "deferred")
+        assert guard.exit_release_unverified == (cancel == "deferred")
+        if cancel == "retained":
+            sim.external_cancel(limit.id)
+        else:
+            sim.complete_cancel(limit.id)
+        tiers._tick(guard, price, "RTH")
+        assert _exit_qtys(sim) == [Decimal(3), Decimal(2)]
+    else:
+        assert sim.inspect_order(limit.id).status.value == "canceled"
+        names = [call.name for call in sim.call_log[retry:]]
+        assert names[names.index("cancel_order_by_id") :] == [
+            "cancel_order_by_id",
+            "get_orders",
+            "get_open_position",
+            "submit_order",
+        ]
+        assert _exit_qtys(sim) == [Decimal(5)]
+    assert not guard.exit_fallback_size_refused and not guard.exit_release_unverified
+    assert ladder._refused_for_quantity(sim, mark) == ["submit_order"]
+    assert sim.inspect_order(stop.id).status.value == "new"
+    assert tiers._stop_cover_qty(sim, "NVDA") == 5
 
 
 @pytest.mark.parametrize("case", ["residual", "unknown residual", "opposite buy"])
@@ -1714,3 +1817,37 @@ def test_regime_veto_preserves_independent_protection(tmp_path: Path, independen
         else:
             assert not guard.triggered and not guard.reverse_flatten
             assert tiers._stop_cover_qty(sim, _SOXL) == 82
+
+
+@pytest.mark.parametrize("state", ["flat", "flipped", "unverified"])
+def test_owned_regime_exit_after_stop_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, state: str
+) -> None:
+    """A complete same-lane read can prove a close or flip. A malformed one cannot."""
+    _, sim, guard = ladder._owned_on_a_farm(tmp_path, symbol=_SOXL)
+    ladder._flip_to({_SOXL: guard}, -1)
+    tiers._tick(guard, "100.00", "RTH")
+    assert sim.inspect_order(guard.child.id).status.value == "canceled"
+    if state == "unverified":
+        monkeypatch.setattr(sim, "get_all_positions", lambda: [SimpleNamespace(symbol=_SOXL)])
+    else:
+        held = tiers._position_qty(sim, _SOXL)
+        sim.open_position(_SOXL, -held - int(state == "flipped"), "100.00")
+        # Model a settled entry so the normal flat lifecycle can close.
+        monkeypatch.setattr(execution, "_FRESH_FILL_SETTLE_SECS", 0.0)
+    mark = len(sim.call_log)
+    with caplog.at_level("INFO", logger=execution.LOG.name):
+        for _ in range(3):
+            tiers._tick(guard, "100.00", "RTH")
+    assert all(call.kind == "read" for call in sim.call_log[mark:])
+    assert not ladder._exit_orders(sim, _SOXL)
+    if state == "unverified":
+        assert guard.protection_fault_code == "REGIME_HOLDINGS_UNVERIFIED"
+        assert guard.exit_act_owed("RTH")
+        assert not guard.lifecycle_closed and not guard.side_flip_detected
+    else:
+        assert guard.protection_fault_count == 0
+        if state == "flat":
+            assert guard.lifecycle_closed and "REGIME_SOURCE_FLAT" in caplog.text
+        else:
+            assert guard.side_flip_detected and "REGIME_SOURCE_SIDE_FLIPPED" in caplog.text
