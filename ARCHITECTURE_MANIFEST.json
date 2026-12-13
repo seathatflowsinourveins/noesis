@@ -1098,6 +1098,7 @@
     ".pi/mcp.json",
     ".pre-commit-config.yaml",
     ".python-version",
+    ".test_durations",
     ".vscode/tasks.json",
     "AGENTS.md",
     "ARCHITECTURE_MANIFEST.json",
