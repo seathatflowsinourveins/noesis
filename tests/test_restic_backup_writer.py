@@ -198,6 +198,8 @@ def test_copy_provenance(tmp_path, case):
     if case in ("reused", "ambiguous"):
         before = COPY
     if case == "ambiguous":
+        # restic 0.18.1 only persists direct exclusions in snapshot metadata.
+        script = script.replace("--exclude-caches", "--exclude-caches --exclude invented.bak")
         before += DEST_TAG + "--add changed\n" + COPY + DEST_TAG + "--remove changed\n"
     if case == "missing":
         marker = ' --password-file "$RESTIC_PASSWORD_FILE" check'
