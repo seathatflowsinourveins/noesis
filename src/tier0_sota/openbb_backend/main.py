@@ -776,6 +776,7 @@ _UUID_RE = re.compile(
 _FINOS_POS_COLS: list[dict[str, Any]] = [
     {"field": "protection_status", "headerName": "Protection"},
     {"field": "adverse_unprotected_shares", "headerName": "Reported gap (book)"},
+    {"field": "adverse_observed_at_utc", "headerName": "Gap observed UTC"},
     {"field": "protection_reason", "headerName": "Protection issue"},
     {"field": "id", "headerName": "Row ID", "pinned": "left"},
     {"field": "row_kind", "headerName": "Kind"},
@@ -831,6 +832,7 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
 _FINOS_TIER1_COLS: list[dict[str, Any]] = [
     {"field": "protection_status", "headerName": "Protection"},
     {"field": "adverse_unprotected_shares", "headerName": "Reported gap (book)"},
+    {"field": "adverse_observed_at_utc", "headerName": "Gap observed UTC"},
     {"field": "protection_reason", "headerName": "Protection issue"},
     {"field": "id", "headerName": "Symbol", "pinned": "left"},
     {"field": "active_session", "headerName": "Session"},
@@ -1972,13 +1974,48 @@ def _gap(doc: dict[str, Any]) -> Decimal:
     )
 
 
+def _observer_gap(observer: dict[str, Any]) -> dict[str, Any] | None:
+    """Project only positive reports, independent of the current position payload."""
+    stamp = _parse_utc_iso(observer.get("generated_at_utc"))
+    if stamp is None:
+        return None
+
+    def quantity(value: Any) -> Decimal:
+        if type(value) in (int, float):
+            with contextlib.suppress(_InvalidEvidence):
+                return _quantity(value)
+        return Decimal(0)
+
+    positions = []
+    rows_total = Decimal(0)
+    for raw in _as_list(observer.get("open_positions")):
+        row = _as_dict(raw)
+        symbol = _key(row.get("symbol"))
+        gap = quantity(row.get("unprotected_shares"))
+        if gap and _is_valid_symbol_token(symbol):
+            positions.append(dict(symbol=symbol, unprotected_shares=float(gap)))
+            rows_total += gap
+    # The observer and audit repeat the same book. Never add them to the rows.
+    audit = _as_dict(observer.get("lossless_coverage_audit"))
+    largest = max(
+        rows_total,
+        quantity(observer.get("live_unprotected_shares_count")),
+        quantity(audit.get("live_unprotected_shares_count")),
+    )
+    if not largest:
+        return None
+    return dict(
+        generated_at_utc=stamp.isoformat(), unprotected_shares=float(largest), positions=positions
+    )
+
+
 def _adverse_gap(
     cov: dict[str, Any],
     exe: dict[str, Any],
     ibkr: dict[str, Any],
     *,
     observer: dict[str, Any] | None = None,
-) -> float | None:
+) -> dict[str, Any]:
     # Preserve the largest reported gap even if its source cannot certify the book.
     def reported(doc: dict[str, Any]) -> Decimal:
         value = Decimal(0)
@@ -1987,29 +2024,30 @@ def _adverse_gap(
                 value += _quantity(doc.get(field, 0))
         return value
 
-    gaps = [Decimal(0)]
-    for doc in (cov, _as_dict(exe.get("lossless_coverage")), ibkr):
-        gaps.append(reported(doc))
-    rows_total = Decimal(0)
-    for row in _as_list(cov.get("share_protection_table")):
-        rows_total += reported(_as_dict(row))
+    # Keep the observation time of the winning source, never the display refresh time.
+    nested = _as_dict(exe.get("lossless_coverage"))
+    rows_total = sum(reported(_as_dict(row)) for row in _as_list(cov.get("share_protection_table")))
+    gaps = [
+        (max(reported(cov), rows_total), cov),
+        (reported(nested), nested),
+        (reported(ibkr), ibkr),
+    ]
     if observer is not None:
-        # The observer repeats its book total in the audit. Compare independent
-        # reports without adding the same exposure twice or changing the verdict.
-        def observer_quantity(value: Any) -> Decimal:
-            if type(value) in (int, float):
-                with contextlib.suppress(_InvalidEvidence):
-                    return _quantity(value)
-            return Decimal(0)
-
-        for source in (observer, _as_dict(observer.get("lossless_coverage_audit"))):
-            gaps.append(observer_quantity(source.get("live_unprotected_shares_count")))
-        observer_total = Decimal(0)
-        for pos in _as_list(observer.get("open_positions")):
-            observer_total += observer_quantity(_as_dict(pos).get("unprotected_shares"))
-        gaps.append(observer_total)
-    largest = max(*gaps, rows_total)
-    return float(largest) if largest else None
+        gaps.append((Decimal(str(observer["unprotected_shares"])), observer))
+    # Prefer the latest dated observation when multiple sources report the same gap.
+    largest, stamp = max(
+        (
+            (value, _parse_utc_iso(source.get("generated_at_utc")))
+            for value, source in gaps
+            if value
+        ),
+        key=lambda pair: (pair[0], pair[1] or datetime.min.replace(tzinfo=UTC)),
+        default=(None, None),
+    )
+    return dict(
+        adverse_unprotected_shares=float(largest) if largest else None,
+        adverse_observed_at_utc=stamp.isoformat() if stamp else None,
+    )
 
 
 def _check_summary(cov: dict[str, Any], exe: dict[str, Any]) -> None:
@@ -2080,6 +2118,33 @@ def _check_summary(cov: dict[str, Any], exe: dict[str, Any]) -> None:
             raise _InvalidEvidence("NESTED_COVERAGE_CONFLICT")
 
 
+def _supervisor_session(exe: dict[str, Any], now: datetime) -> str:
+    # Mirror live.execution.current_session. Feed handoff times do not gate credit.
+    try:
+        from tier0_sota.engine import classify_us_equity_session_et
+    except ImportError as exc:
+        raise _InvalidEvidence("SESSION_CLASSIFIER_UNAVAILABLE") from exc
+
+    clock = exe.get("clock_skew", {})
+    if not isinstance(clock, dict):
+        raise _InvalidEvidence("INVALID_SUPERVISOR_CLOCK")
+    offset_ns = 0
+    if clock.get("status") == "SKEWED":
+        skew = _safe_decimal(clock.get("skew_secs"))
+        if skew is None or clock.get("entries_blocked") is not True:
+            raise _InvalidEvidence("INVALID_SUPERVISOR_CLOCK")
+        offset_ns = int(skew * 1_000_000_000)
+    elif clock.get("entries_blocked") or clock.get("status", "UNVERIFIED") not in (
+        "OK",
+        "UNVERIFIED",
+    ):
+        raise _InvalidEvidence("INVALID_SUPERVISOR_CLOCK")
+    try:
+        return classify_us_equity_session_et(int(now.timestamp() * 1_000_000_000) + offset_ns)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise _InvalidEvidence("INVALID_SUPERVISOR_CLOCK") from exc
+
+
 def _verified_positions(
     cov: dict[str, Any],
     exe: dict[str, Any],
@@ -2104,8 +2169,12 @@ def _verified_positions(
     if not _fresh(cov, now, paper) or not _fresh(exe, now, paper):
         raise _InvalidEvidence("STALE_COVERAGE_OR_EXECUTION")
     session = cov.get("session")
-    if session not in _OPEN_SESSIONS or exe.get("active_session") != session:
+    if exe.get("active_session") != session:
         raise _InvalidEvidence("SESSION_MISMATCH")
+    if session != _supervisor_session(exe, now):
+        raise _InvalidEvidence("SESSION_CLOCK_MISMATCH")
+    if session not in _OPEN_SESSIONS:
+        raise _InvalidEvidence("SESSION_CLOSED")
     for doc in (cov, exe):
         _check_guard(doc)
         for key in ("orders_unreadable_accounts", "accounts_not_read"):
@@ -2130,7 +2199,22 @@ def _verified_positions(
         observed = _positions(observer.get("open_positions"), account, observer=True)
         if observed.keys() != coverage.keys():
             raise _InvalidEvidence("OBSERVER_POSITION_CONFLICT")
+        row_gaps = {
+            symbol: _quantity(position["unprotected_shares"])
+            for symbol, position in observed.items()
+            if "unprotected_shares" in position
+        }
+        row_total = sum(row_gaps.values()) if len(row_gaps) == len(observed) else None
         for totals in (observer, _as_dict(observer.get("lossless_coverage_audit"))):
+            reported = totals.get("live_unprotected_shares_count")
+            if row_total is not None and (
+                (type(reported) in (int, float) and _quantity(reported) != row_total)
+                or (
+                    "all_live_shares_protected" in totals
+                    and totals["all_live_shares_protected"] is not (row_total == 0)
+                )
+            ):
+                raise _InvalidEvidence("OBSERVER_SHARE_CONFLICT")
             if (
                 "live_unprotected_shares_count" in totals
                 and _quantity(totals["live_unprotected_shares_count"]) != _gap(cov)
@@ -2139,6 +2223,8 @@ def _verified_positions(
                 and totals["all_live_shares_protected"] is not cov["all_shares_protected"]
             ):
                 raise _InvalidEvidence("OBSERVER_COVERAGE_CONFLICT")
+        if any(gap != _gap(coverage[symbol]) for symbol, gap in row_gaps.items()):
+            raise _InvalidEvidence("OBSERVER_SHARE_CONFLICT")
     for symbol, row in coverage.items():
         _row_gap(row)
         for source in (row, active[symbol], observed[symbol] if observed is not None else {}):
@@ -2277,7 +2363,7 @@ def _paper_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, An
             protection_status="UNAVAILABLE" if reason else "CURRENT",
             protection_reason=reason,
             lossless_unprotected_shares=gap,
-            adverse_unprotected_shares=_adverse_gap(cov, exe, broker),
+            **_adverse_gap(cov, exe, broker),
             reported_protection_failure=cov.get("all_shares_protected") is False,
         )
     return docs, verdicts
@@ -3735,6 +3821,11 @@ def _sanitize_tier1_obj(val: Any) -> Any:
 
 def live_account_tier1_telemetry() -> dict[str, Any]:
     """Read the sanitized observer. It cannot independently certify protection."""
+    return _observer_snapshot()[0]
+
+
+def _observer_snapshot() -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Read once so current validity and adverse history describe the same file."""
     path = MANIFEST_DIR / _OBSERVER
     doc, reason = _read_evidence(path)
     if not reason:
@@ -3742,7 +3833,7 @@ def live_account_tier1_telemetry() -> dict[str, Any]:
             if (
                 doc.get("schema_version") != "tier0.live-account-tier1-telemetry.v1"
                 or not isinstance(doc.get("open_orders"), list)
-                or doc.get("active_session") not in _OPEN_SESSIONS
+                or doc.get("active_session") not in (*_OPEN_SESSIONS, "CLOSED")
             ):
                 raise _InvalidEvidence("INVALID_TELEMETRY")
             if not _fresh(doc, datetime.now(UTC), False):
@@ -3796,10 +3887,10 @@ def live_account_tier1_telemetry() -> dict[str, Any]:
             out = _sanitize_tier1_obj(doc)
             out.pop("protection_reason", None)
             out.update(read_only=True, orders_placed=0, manifest_source=str(path))
-            return out
+            return out, _observer_gap(out)
         except _InvalidEvidence as exc:
             reason = str(exc)
-    return dict(
+    unavailable = dict(
         status="UNAVAILABLE",
         protection_reason=f"TELEMETRY_{reason}",
         read_only=True,
@@ -3812,12 +3903,15 @@ def live_account_tier1_telemetry() -> dict[str, Any]:
         open_positions=None,
         open_orders=None,
     )
+    if reason in ("STALE_TELEMETRY", "GUARD_FAULT", "INVALID_GUARD_AGE"):
+        return unavailable, _observer_gap(doc)
+    return unavailable, None
 
 
 def _live_snapshot() -> tuple[
-    dict[str, Any], dict[str, Any], dict[str, Any], dict[str, dict[str, Any]], str | None
+    dict[str, Any], dict[str, Any], dict[str, Any], dict[str, dict[str, Any]], dict[str, Any]
 ]:
-    doc = live_account_tier1_telemetry()
+    doc, observation = _observer_snapshot()
     cov, cov_error = _read_evidence(LIVE_MANIFEST_DIR / _COVERAGE)
     exe, exe_error = _read_evidence(LIVE_MANIFEST_DIR / _EXECUTION)
     reason = doc.get("protection_reason")
@@ -3832,11 +3926,21 @@ def _live_snapshot() -> tuple[
                 coverage = _verified_positions(cov, exe, _LIVE_ACCOUNT, datetime.now(UTC), doc)
             except _InvalidEvidence as exc:
                 reason = str(exc)
-    return doc, cov, exe, coverage, reason
+    assessment = dict(
+        protection_status="UNAVAILABLE" if reason else "CURRENT",
+        protection_reason=reason,
+        **_adverse_gap(cov, exe, {}, observer=observation),
+        past_observer_gap=observation
+        if doc.get("protection_reason") or reason == "SESSION_CLOCK_MISMATCH"
+        else None,
+        reported_protection_failure=cov.get("all_shares_protected") is False,
+    )
+    return doc, cov, exe, coverage, assessment
 
 
 def _raw_telemetry() -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-    doc, _, _, _, reason = _live_snapshot()
+    doc, _, _, _, assessment = _live_snapshot()
+    reason = assessment["protection_reason"]
     positions = {} if reason else {_key(p["symbol"]): p for p in doc["open_positions"]}
     return positions, dict(
         telemetry_source_kind="RAW_UNVERIFIED_TELEMETRY",
@@ -6373,16 +6477,11 @@ def _build_live_tier1_stream_rows(
 ) -> list[dict[str, Any]]:
     now_utc = datetime.now(UTC)
     ts = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-    doc, live_cov, live_exe, coverage, reason = _live_snapshot()
+    doc, live_cov, live_exe, coverage, assessment = _live_snapshot()
+    reason = assessment["protection_reason"]
     active_session = str(doc.get("active_session") or "UNAVAILABLE")
     safe_exe = None if reason else live_exe
     safe_cov = None if reason else live_cov
-    assessment = dict(
-        protection_status="UNAVAILABLE" if reason else "CURRENT",
-        protection_reason=reason,
-        adverse_unprotected_shares=_adverse_gap(live_cov, live_exe, {}, observer=doc),
-        reported_protection_failure=live_cov.get("all_shares_protected") is False,
-    )
     feed_info = _resolve_feed_telemetry(active_session, safe_exe, safe_cov)
     live_runtime = _exec_runtime_summary(safe_exe, safe_cov)
     live_rpm = live_runtime["rpm_by_acct"].get("ALPACA_LIVE1") or {}
