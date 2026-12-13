@@ -303,8 +303,11 @@ groups:
 
   # Historical batch snapshots over (now - 24h, now]. Collector expiry
   # does not shorten that range. The two maxima select the largest last
-  # value among qualifying series per key. The presence rule counts
-  # qualifying token series. None measures live activity or complete spend.
+  # value among qualifying series per key. All three require at least two
+  # stored samples and no resets. One valid timestamped export alone is
+  # unavailable, never zero, even if scraped repeatedly. Presence also
+  # counts token series with missing instances or other scopes that the
+  # maxima exclude. None measures invocations, live activity or full spend.
   - name: tier0_sota_genai_eval_recording_rules
     interval: 1m
     rules:

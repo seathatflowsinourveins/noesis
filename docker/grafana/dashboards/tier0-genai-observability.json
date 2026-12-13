@@ -651,8 +651,8 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "Runs reporting tokens",
-      "description": "Distinct emitter runs with a token series in the selected range. Each run reports once under its own instance id and its series expires from the collector after five minutes, so this panel reads the last value of every series in the window instead of a rate.",
+      "title": "Observed job/instance groups reporting tokens",
+      "description": "Counts distinct exported_job and exported_instance pairs with token data in the selected range. A missing instance forms one group per job. Multiple invocations can share an instance, so this count cannot establish how many ran.",
       "gridPos": {
         "h": 4,
         "w": 4,
@@ -738,8 +738,8 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Input tokens",
-      "description": "Sum of the input-token counters each run reported. Each run reports once under its own instance id and its series expires from the collector after five minutes, so this panel reads the last value of every series in the window instead of a rate.",
+      "title": "Input tokens · latest per series",
+      "description": "Sum of the last reported value per input-token series in the selected range. When invocations share a series, only its latest value contributes.",
       "gridPos": {
         "h": 4,
         "w": 4,
@@ -825,8 +825,8 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "Output tokens",
-      "description": "Sum of the output-token counters each run reported. Each run reports once under its own instance id and its series expires from the collector after five minutes, so this panel reads the last value of every series in the window instead of a rate.",
+      "title": "Output tokens · latest per series",
+      "description": "Sum of the last reported value per output-token series in the selected range. When invocations share a series, only its latest value contributes.",
       "gridPos": {
         "h": 4,
         "w": 4,
@@ -912,8 +912,8 @@
     {
       "id": 5,
       "type": "stat",
-      "title": "Estimated cost (USD) · reported estimates only",
-      "description": "Sum of reported batch estimates in the selected range. Pricing coverage may be partial. This excludes native subscription usage and cannot establish billing.",
+      "title": "Estimated cost (USD) · latest per series",
+      "description": "Sum of the last reported value per cost series in the selected range. When invocations share a series, only its latest estimate contributes. Pricing coverage may be partial. This excludes native subscription usage and cannot establish billing.",
       "gridPos": {
         "h": 4,
         "w": 4,
@@ -1287,7 +1287,7 @@
       "id": 9,
       "type": "stat",
       "title": "Tokens by type",
-      "description": "Token counters by type per window. Each run reports once under its own instance id and its series expires from the collector after five minutes, so this panel reads the last value of every series in the window instead of a rate. Sparkline shows the selected range. The value is the latest interval snapshot.",
+      "description": "Each interval sums the last reported value per series by token type. Invocations can share a series. The sparkline shows the selected range and the value shows the latest interval.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1564,7 +1564,7 @@
       "id": 13,
       "type": "stat",
       "title": "Estimated cost by framework · reported estimates only",
-      "description": "Estimated USD per window by emitting framework. Each run reports once under its own instance id and its series expires from the collector after five minutes, so this panel reads the last value of every series in the window instead of a rate. Sparkline shows the selected range. The value is the latest interval snapshot.",
+      "description": "Each interval sums the last reported USD estimate per series by framework. Invocations can share a series. The sparkline shows the selected range and the value shows the latest interval.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1652,7 +1652,7 @@
       "id": 14,
       "type": "bargauge",
       "title": "Estimated cost by job (selected range) · reported estimates only",
-      "description": "The fifteen jobs with the highest estimated USD in the selected range.",
+      "description": "Ranks up to fifteen jobs by the sum of the last reported USD estimate per series in the selected range. Invocations can share a series.",
       "gridPos": {
         "h": 8,
         "w": 12,

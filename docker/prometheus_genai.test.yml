@@ -1806,3 +1806,130 @@ tests:
         exp_samples:
           - labels: 'tier0:gen_ai_eval_series_present_24h{}'
             value: 1
+
+  # Panels 2, 3 and 5 with both filters set to All and a 24h range.
+  # An export with one timestamp supplies only one stored sample.
+  - name: batch scope one timestamped export supplies snapshots only
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_token_usage_total{exported_job="batch",exported_instance="worker",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="input"}'
+        values: '17 stale'
+      - series: 'gen_ai_client_cost_usd_total{exported_job="batch",exported_instance="worker",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
+        values: '3 stale'
+    promql_expr_test: &batch_latest_only
+      - expr: &batch_groups 'count(count by (exported_job, exported_instance) (last_over_time(gen_ai_client_token_usage_total{gen_ai_request_model=~".*", noesis_framework=~".*"}[24h])))'
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+      - expr: &batch_input 'sum(last_over_time(gen_ai_client_token_usage_total{gen_ai_token_type="input", gen_ai_request_model=~".*", noesis_framework=~".*"}[24h]))'
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 17
+      - expr: &batch_estimate 'sum(last_over_time(gen_ai_client_cost_usd_total{gen_ai_request_model=~".*", noesis_framework=~".*"}[24h]))'
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 3
+      - expr: 'tier0:gen_ai_client_token_usage_last_24h'
+        eval_time: 7m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_client_cost_usd_last_24h'
+        eval_time: 7m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_eval_series_present_24h'
+        eval_time: 7m
+        exp_samples: []
+
+  - name: batch scope two calls share an instance and only the last contributes
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_token_usage_total{exported_job="batch",exported_instance="worker",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="input"}'
+        values: '17 29 stale'
+      - series: 'gen_ai_client_cost_usd_total{exported_job="batch",exported_instance="worker",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
+        values: '3 7 stale'
+    promql_expr_test:
+      - expr: *batch_groups
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+      - expr: *batch_input
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 29
+      - expr: *batch_estimate
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 7
+      - expr: 'tier0:gen_ai_client_token_usage_last_24h'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'tier0:gen_ai_client_token_usage_last_24h{exported_job="batch",gen_ai_token_type="input"}'
+            value: 29
+      - expr: 'tier0:gen_ai_client_cost_usd_last_24h'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'tier0:gen_ai_client_cost_usd_last_24h{exported_job="batch"}'
+            value: 7
+      - expr: 'tier0:gen_ai_eval_series_present_24h'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'tier0:gen_ai_eval_series_present_24h{}'
+            value: 1
+
+  - name: batch scope reversed calls share an instance and historical rules exclude resets
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_token_usage_total{exported_job="batch",exported_instance="worker",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="input"}'
+        values: '29 17 stale'
+      - series: 'gen_ai_client_cost_usd_total{exported_job="batch",exported_instance="worker",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
+        values: '7 3 stale'
+    promql_expr_test: *batch_latest_only
+
+  - name: batch scope missing instance still forms a group and contributes to presence
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_token_usage_total{exported_job="batch",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="input"}'
+        values: '17 17 stale'
+      - series: 'gen_ai_client_cost_usd_total{exported_job="batch",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
+        values: '3 3 stale'
+    promql_expr_test: &batch_broad_presence
+      - expr: *batch_groups
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+      - expr: *batch_input
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 17
+      - expr: *batch_estimate
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 3
+      - expr: 'tier0:gen_ai_client_token_usage_last_24h'
+        eval_time: 7m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_client_cost_usd_last_24h'
+        eval_time: 7m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_eval_series_present_24h'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'tier0:gen_ai_eval_series_present_24h{}'
+            value: 1
+
+  - name: batch scope another scope contributes to presence but neither maximum
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_token_usage_total{exported_job="batch",exported_instance="worker",otel_scope_name="other",otel_scope_version="1.0.0",gen_ai_token_type="input"}'
+        values: '17 17 stale'
+      - series: 'gen_ai_client_cost_usd_total{exported_job="batch",exported_instance="worker",otel_scope_name="other",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
+        values: '3 3 stale'
+    promql_expr_test: *batch_broad_presence

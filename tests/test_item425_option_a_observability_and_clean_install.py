@@ -2214,7 +2214,7 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
                 assert not target.get("hide")
                 continue
             assert re.search(r"\b(gen_ai_client_|tier0_genai_)", target["expr"]), panel["title"]
-            # These series report once per run and expire, so a rate() would read as zero.
+            # Short-lived series may have just one stored sample or span multiple calls.
             assert "last_over_time(" in target["expr"], panel["title"]
     joined = "\n".join(exprs)
     for series in (
@@ -2232,9 +2232,10 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
 
     titles = {panel["title"] for panel in panels}
     assert {
-        "Input tokens",
-        "Output tokens",
-        "Estimated cost (USD) · reported estimates only",
+        "Observed job/instance groups reporting tokens",
+        "Input tokens · latest per series",
+        "Output tokens · latest per series",
+        "Estimated cost (USD) · latest per series",
         "Receipt · observed cache reads (5m)",
         "Operation duration (p50 / p95)",
         "Receipt · validation snapshot (5m)",
@@ -2242,6 +2243,11 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
     assert {var["name"] for var in dashboard["templating"]["list"]} == {"model", "framework"}
 
     by_id = {panel["id"]: panel for panel in panels}
+    assert "missing instance" in by_id[2]["description"]
+    assert "Multiple invocations can share an instance" in by_id[2]["description"]
+    for panel_id in (3, 4, 5):
+        assert "Sum of the last reported value per" in by_id[panel_id]["description"]
+    assert "Pricing coverage may be partial" in by_id[5]["description"]
     (cache_by_job,) = by_id[11]["targets"]
     assert not cache_by_job.get("hide")
     assert 'gen_ai_token_type="cache_read"' in cache_by_job["expr"]
