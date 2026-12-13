@@ -2260,10 +2260,15 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
         for override in status["fieldConfig"]["overrides"]
     }
     assert states == {"invalid", "unavailable", "verified empty", "valid"}
+    assert all("first token" not in title.lower() for title in titles)
+    assert "time to first message" in by_id[26]["title"]
+    assert "tool-estimated USD" in by_id[23]["title"]
+    assert "neither a bill nor a subscription debit" in by_id[23]["description"]
     for index in (22, 23, 24, 25):
         panel = by_id[index]
         assert "per wall-clock second" in panel["title"]
         assert "300 wall-clock seconds" in panel["description"]
+        assert "No missing time is extrapolated" in panel["description"]
         record = records[panel["targets"][0]["expr"].split()[0]]
         assert " / 300" in record and "exported_instance" in record
         assert ("cost_usage_USD" in record) == (index == 23)

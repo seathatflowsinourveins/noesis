@@ -170,6 +170,13 @@ tests:
       - expr: 'tier0:genai_claude_estimated_usd_per_second'
         eval_time: 5m
         exp_samples: []
+      # Prometheus corrects this synthetic reset to
+      # 9. Native spend still requires uninterrupted writer evidence.
+      - expr: 'sum(increase(claude_code_cost_usage_USD_total[5m30s]))'
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 9
 
   - name: missing interior point
     interval: 30s
@@ -388,83 +395,83 @@ tests:
         eval_time: 5m
         exp_samples: []
 
-  - name: ttfm milliseconds by model
+  - name: ttfm milliseconds by model then non-monotonic buckets then missing +Inf
     interval: 30s
     input_series:
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="0.0"}'
-        values: '0+0x10'
+        values: '0+0x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5.0"}'
-        values: '0+0x10'
+        values: '0+0x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="10.0"}'
-        values: '0+1x10'
+        values: '0+1x10 12 12+1x12'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="25.0"}'
-        values: '0+1x10'
+        values: '0+1x23 _'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="50.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="75.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="100.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="250.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="500.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="750.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1250.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1500.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1750.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2250.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2500.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="3000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="3500.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="4000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="4500.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="6000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="7000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="7500.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="8000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="9000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="10000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="12000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="15000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="20000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="30000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="60000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="120000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="+Inf"}'
-        values: '0+1x10'
+        values: '0+1x11 _ 13+1x11'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
-        values: '0+8x10'
+        values: '0+8x24'
     promql_expr_test:
       - expr: 'tier0:genai_codex_ttfm_p50_ms'
         eval_time: 5m
@@ -476,6 +483,32 @@ tests:
         exp_samples:
           - labels: 'tier0:genai_codex_ttfm_p95_ms{model="a"}'
             value: 9.75
+      # At 5m30s the 10 ms bucket exceeds 25 ms even though no series
+      # reset. At 6m those deltas agree but +Inf is missing.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 5m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 5m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 6m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 6m
+        exp_samples: []
+      # A full window recovers before an interior bound disappears.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 12m
+        exp_samples: []
 
   - name: ttfm stuck count and moving sum
     interval: 30s
@@ -492,83 +525,83 @@ tests:
         eval_time: 5m
         exp_samples: []
 
-  - name: e2e milliseconds by model
+  - name: e2e milliseconds by model then non-monotonic buckets then missing +Inf
     interval: 30s
     input_series:
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="0.0"}'
-        values: '0+0x10'
+        values: '0+0x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5.0"}'
-        values: '0+0x10'
+        values: '0+0x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="10.0"}'
-        values: '0+1x10'
+        values: '0+1x10 12 12+1x12'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="25.0"}'
-        values: '0+1x10'
+        values: '0+1x23 _'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="50.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="75.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="100.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="250.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="500.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="750.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1250.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1500.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1750.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2250.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2500.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="3000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="3500.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="4000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="4500.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="6000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="7000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="7500.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="8000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="9000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="10000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="12000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="15000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="20000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="30000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="60000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="120000.0"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="+Inf"}'
-        values: '0+1x10'
+        values: '0+1x11 _ 13+1x11'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
-        values: '0+1x10'
+        values: '0+1x24'
       - series: 'codex_turn_e2e_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
-        values: '0+8x10'
+        values: '0+8x24'
     promql_expr_test:
       - expr: 'tier0:genai_codex_e2e_p50_ms'
         eval_time: 5m
@@ -580,6 +613,32 @@ tests:
         exp_samples:
           - labels: 'tier0:genai_codex_e2e_p95_ms{model="a"}'
             value: 9.75
+      # At 5m30s the 10 ms bucket exceeds 25 ms even though no series
+      # reset. At 6m those deltas agree but +Inf is missing.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 5m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 5m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 6m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 6m
+        exp_samples: []
+      # A full window recovers before an interior bound disappears.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 12m
+        exp_samples: []
 
   - name: e2e stuck count and moving sum
     interval: 30s
@@ -870,3 +929,23 @@ tests:
         exp_samples:
           - labels: 'incoming_tokens{session="shared"}'
             value: 40
+
+  - name: absent model and missing model label
+    interval: 30s
+    input_series:
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="known",type="output"}'
+        values: '0+30x10'
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="two",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",type="output"}'
+        values: '0+30x10'
+    promql_expr_test:
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_claude_tokens_per_second{model="known",type="output"}'
+            value: 1
+      - expr: 'tier0:genai_claude_tokens_per_second{model="absent"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 11m
+        exp_samples: []

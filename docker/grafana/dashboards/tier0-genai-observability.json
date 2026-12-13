@@ -99,7 +99,7 @@
       "id": 22,
       "type": "stat",
       "title": "Claude Code · tokens by type per wall-clock second",
-      "description": "Claude Code 2.1.337 token counter change by model and type divided by 300 wall-clock seconds. Input excludes cacheRead and cacheCreation. Output is separate. Subscription usage supplies no price. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
+      "description": "Claude Code 2.1.337 token counter change by model and type divided by 300 wall-clock seconds. No missing time is extrapolated. Input excludes cacheRead and cacheCreation. Output is separate. Subscription usage supplies no price. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
       "gridPos": {
         "h": 6,
         "w": 12,
@@ -187,7 +187,7 @@
       "id": 23,
       "type": "stat",
       "title": "Claude Code · tool-estimated USD per wall-clock second",
-      "description": "Claude Code 2.1.337 tool estimate change per model divided by 300 wall-clock seconds. This is neither a bill nor a subscription debit. No gateway or Orca subtotal enters this figure. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
+      "description": "Claude Code 2.1.337 tool estimate change per model divided by 300 wall-clock seconds. No missing time is extrapolated. This is neither a bill nor a subscription debit. No gateway or Orca subtotal enters this figure. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
       "gridPos": {
         "h": 6,
         "w": 12,
@@ -275,7 +275,7 @@
       "id": 24,
       "type": "stat",
       "title": "Codex · total tokens per wall-clock second",
-      "description": "Codex 0.177.3 sum change for token_type=total per model divided by 300 wall-clock seconds. One sample per model per turn. Concurrent turns share this clock. No summed turn-time or per-turn inference is possible. A zero can mean no usage reported and cannot establish measured zero. Use reported total alone. Input already includes cache subsets. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
+      "description": "Codex 0.177.3 sum change for token_type=total per model divided by 300 wall-clock seconds. No missing time is extrapolated. One sample per model per turn. Concurrent turns share this clock. No summed turn-time or per-turn inference is possible. A zero can mean no usage reported and cannot establish measured zero. Use reported total alone. Input already includes cache subsets. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
       "gridPos": {
         "h": 6,
         "w": 12,
@@ -363,7 +363,7 @@
       "id": 25,
       "type": "stat",
       "title": "Codex · output tokens per wall-clock second",
-      "description": "Codex 0.177.3 sum change for token_type=output per model divided by 300 wall-clock seconds. One sample per model per turn. Concurrent turns share this clock. No summed turn-time or per-turn inference is possible. A zero can mean no usage reported and cannot establish measured zero. Reasoning is a subset of output. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
+      "description": "Codex 0.177.3 sum change for token_type=output per model divided by 300 wall-clock seconds. No missing time is extrapolated. One sample per model per turn. Concurrent turns share this clock. No summed turn-time or per-turn inference is possible. A zero can mean no usage reported and cannot establish measured zero. Reasoning is a subset of output. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
       "gridPos": {
         "h": 6,
         "w": 12,
@@ -451,7 +451,7 @@
       "id": 26,
       "type": "stat",
       "title": "Codex · time to first message (p50 / p95)",
-      "description": "Codex 0.177.3 time until first message, distinct from first token in milliseconds. Quantiles interpolate changes in the model’s cumulative histogram buckets. Requires increasing count and sum, all 35 bounds and no overflow. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
+      "description": "Codex 0.177.3 time to first message in milliseconds. First token is a separate event. Quantiles interpolate changes in the model’s cumulative histogram buckets. Requires increasing count and sum, all 35 bounds in nondecreasing order and no overflow. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
       "gridPos": {
         "h": 6,
         "w": 12,
@@ -545,7 +545,7 @@
       "id": 27,
       "type": "stat",
       "title": "Codex · end-to-end turn duration (p50 / p95)",
-      "description": "Codex 0.177.3 end-to-end elapsed turn duration in milliseconds. Quantiles interpolate changes in the model’s cumulative histogram buckets. Requires increasing count and sum, all 35 bounds and no overflow. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
+      "description": "Codex 0.177.3 end-to-end elapsed turn duration in milliseconds. Quantiles interpolate changes in the model’s cumulative histogram buckets. Requires increasing count and sum, all 35 bounds in nondecreasing order and no overflow. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
       "gridPos": {
         "h": 6,
         "w": 12,
