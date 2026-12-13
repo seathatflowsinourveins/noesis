@@ -147,7 +147,7 @@ def _load_json(
         return default
     try:
         return json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return default
 
 
@@ -155,8 +155,9 @@ def _num(val: Any, digits: int = 4, default: float = 0.0) -> float:
     if val is None or isinstance(val, bool):
         return default
     try:
-        return round(float(val), digits)
-    except (TypeError, ValueError):
+        number = float(val)
+        return round(number, digits) if math.isfinite(number) else default
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -365,9 +366,9 @@ WIDGETS: dict[str, dict[str, Any]] = {
     },
     # --- Tab 4: Per-Symbol Performance Manifest Cockpit ---
     "tier0_persymbol_unified_scorecard": {
-        "name": "Per-Symbol 4-Lane Unified Scorecard (Sim · Paper TCA · Live Tier-1 · TV)",
+        "name": "Per-Symbol Scorecard (Sim · Paper TCA · Raw Tier-1 · TV)",
         "description": (
-            "Unified 4-lane per-symbol scorecard over persymbol_unified_summary.parquet "
+            "Raw, unverified Tier-1 telemetry and per-symbol scores from Parquet "
             "(with live fallback to persymbol_e2e_2020_2026_manifest.json + TCA/Tier-1/TV manifests)."  # noqa: E501
         ),
         "category": "Tier-0 Per-Symbol Cockpit",
@@ -501,10 +502,10 @@ WIDGETS: dict[str, dict[str, Any]] = {
         ],
     },
     "tier0_persymbol_trailing_live_protection": {
-        "name": "Per-Symbol Calibrated 24/5 Trailing, Live Tier-1 & Active Protection",
+        "name": "Per-Symbol Calibrated 24/5 Trailing, Raw Tier-1 (Unverified)",
         "description": (
             "Joins DuckDB calibrated min trailing & indicator profiles, ADR-0029 Live Tier-1 "
-            "coverage, active Paper Farm trailed positions, and staged TV half-auto presets."
+            "uncertified telemetry, active paper positions, and staged TV half-auto presets."
         ),
         "category": "Tier-0 Per-Symbol Cockpit",
         "type": "aggrid-table",
@@ -773,6 +774,9 @@ _UUID_RE = re.compile(
 )
 
 _FINOS_POS_COLS: list[dict[str, Any]] = [
+    {"field": "protection_status", "headerName": "Protection"},
+    {"field": "adverse_unprotected_shares", "headerName": "Reported gap (book)"},
+    {"field": "protection_reason", "headerName": "Protection issue"},
     {"field": "id", "headerName": "Row ID", "pinned": "left"},
     {"field": "row_kind", "headerName": "Kind"},
     {"field": "symbol", "headerName": "Symbol", "pinned": "left"},
@@ -800,6 +804,7 @@ _FINOS_POS_COLS: list[dict[str, Any]] = [
 ]
 
 _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
+    {"field": "protection_reason", "headerName": "Protection issue"},
     {"field": "rank", "headerName": "Rank", "type": "numericColumn"},
     {"field": "id", "headerName": "Symbol", "pinned": "left"},
     {"field": "session", "headerName": "Session"},
@@ -824,6 +829,9 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
 ]
 
 _FINOS_TIER1_COLS: list[dict[str, Any]] = [
+    {"field": "protection_status", "headerName": "Protection"},
+    {"field": "adverse_unprotected_shares", "headerName": "Reported gap (book)"},
+    {"field": "protection_reason", "headerName": "Protection issue"},
     {"field": "id", "headerName": "Symbol", "pinned": "left"},
     {"field": "active_session", "headerName": "Session"},
     {"field": "feed_source", "headerName": "Feed"},
@@ -1524,7 +1532,7 @@ def _exec_runtime_summary(
     active_session = str(exe_doc.get("active_session") or cov_doc.get("session") or "CLOSED")
     feed = _resolve_feed_telemetry(active_session, exe_doc, cov_doc)
 
-    raw_rpm_per_acct = (exe_doc.get("rate_budget_live_rpm") or {}).get("per_account")
+    raw_rpm_per_acct = _as_dict(exe_doc.get("rate_budget_live_rpm")).get("per_account")
     cov_rate = cov_doc.get("rate_budget")
     rpm_by_acct: dict[str, dict[str, Any]] = {}
     for src in (cov_rate, raw_rpm_per_acct):
@@ -1613,7 +1621,7 @@ def _exec_runtime_summary(
         len(pending_rev) if isinstance(pending_rev, list) else 0,
     )
     pos_by_sym: dict[str, str] = {}
-    for pos in exe_doc.get("active_positions") or []:
+    for pos in _as_list(exe_doc.get("active_positions")):
         if isinstance(pos, dict) and pos.get("symbol"):
             pos_by_sym[str(pos["symbol"]).upper()] = str(pos.get("account") or "ALPACA_PA3").upper()
 
@@ -1631,11 +1639,52 @@ def _exec_runtime_summary(
 
 
 def live_movers() -> list[dict[str, Any]]:
-    doc = _load_json(MANIFEST_DIR / "live_whole_market_movers_manifest.json", {})
-    exe = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
-    cov = _load_json(MANIFEST_DIR / "lossless_coverage_manifest.json", {})
+    doc, issue = _read_evidence(MANIFEST_DIR / "live_whole_market_movers_manifest.json")
+    fields = ("full_market_top_movers", "early_stage_ignition_movers", "entries", "ranked_movers")
+    if (
+        issue
+        or not any(k in doc for k in fields)
+        or any(
+            not isinstance(doc.get(k, []), list)
+            or any(not isinstance(r, dict) or not _key(r.get("symbol")) for r in doc.get(k, []))
+            for k in fields
+        )
+    ):
+        return [
+            {
+                "symbol": "UNAVAILABLE",
+                "execution_state": "UNAVAILABLE",
+                "protection_reason": f"MOVERS_{issue or 'INVALID_SHAPE'}",
+            }
+        ]
+    exe, exe_error = _read_evidence(MANIFEST_DIR / _EXECUTION)
+    cov, cov_error = _read_evidence(MANIFEST_DIR / _COVERAGE)
+    reason = None
+    if exe_error:
+        reason = f"EXECUTION_{exe_error}"
+    elif cov_error:
+        reason = f"COVERAGE_{cov_error}"
+    else:
+        try:
+            now = datetime.now(UTC)
+            if not _fresh(doc, now, True) or doc.get("session", cov.get("session")) != cov.get(
+                "session"
+            ):
+                raise _InvalidEvidence("MOVERS_STALE_OR_SESSION_MISMATCH")
+            for lane in _PAPER_ACCOUNTS:
+                _verified_positions(cov, exe, lane, now)
+        except _InvalidEvidence as exc:
+            reason = str(exc)
+    for path in (
+        MANIFEST_DIR / "grand_market_ranking_manifest.json",
+        MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME,
+        LIVE_MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME,
+    ):
+        _, read_error = _read_evidence(path)
+        if read_error:
+            reason = reason or f"{path.stem.upper()}_{read_error}"
     runtime = _exec_runtime_summary(exe, cov)
-    mv_feeds = [str(f) for f in (doc.get("feed_sources") or []) if f]
+    mv_feeds = [str(f) for f in _as_list(doc.get("feed_sources")) if f]
     full_rows = [r for r in (doc.get("full_market_top_movers") or []) if isinstance(r, dict)]
     early_rows = [r for r in (doc.get("early_stage_ignition_movers") or []) if isinstance(r, dict)]
     inst_rows = [
@@ -1707,7 +1756,8 @@ def live_movers() -> list[dict[str, Any]]:
                 "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
                 "bar_close_utc": str(r.get("bar_close_utc") or ""),
                 "overnight_tradable": bool(r.get("overnight_tradable", sess == "OVERNIGHT")),
-                "execution_state": exec_state,
+                "execution_state": "UNAVAILABLE" if reason else exec_state,
+                "protection_reason": reason,
                 "active_account": active_acct,
                 "reentry_cooldown_until_utc": str(cd.get("reentry_eligible_after_utc") or "")
                 if cd
@@ -1757,7 +1807,7 @@ def live_movers() -> list[dict[str, Any]]:
                 "hidden_volume_ratio": _num(r.get("hidden_volume_ratio"), 3, 0.0),
                 "darkpool_trf_ratio": _num(r.get("darkpool_trf_ratio"), 4, 0.0),
                 "trf_block_ratio": _num(r.get("trf_block_ratio"), 4, 0.0),
-                "darkpool_block_count": int(r.get("darkpool_block_count") or 0),
+                "darkpool_block_count": _safe_int(r.get("darkpool_block_count")),
                 "darkpool_trf_source": str(r.get("darkpool_trf_source") or ""),
                 "natr_pct": _num(r.get("natr_pct"), 5, 0.0),
                 "min_trailing_pct": _num(r.get("min_trailing_pct"), 5, 0.0),
@@ -1772,17 +1822,510 @@ def live_movers() -> list[dict[str, Any]]:
     return out
 
 
+_LIVE_ACCOUNT = "ALPACA_LIVE1"
+_PAPER_ACCOUNTS = ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002")
+_COVERAGE = "lossless_coverage_manifest.json"
+_EXECUTION = "paper_farm_execution_status.json"
+_OBSERVER = "live_account_tier1_telemetry_manifest.json"
+_AUTO = "paper_farm_live_auto_entry_status.json"
+_PERFORMANCE = "paper_farm_live_performance_manifest.json"
+_IBKR = "ibkr_du_4002_live_automation_status.json"
+_OPEN_SESSIONS = ("RTH", "OVERNIGHT", "PRE_MARKET", "AFTER_HOURS")
+
+
+class _InvalidEvidence(ValueError):
+    """A display precondition failed. Only fixed reason codes reach the grid."""
+
+
+def _unique_fields(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    doc = dict(items)
+    if len(doc) != len(items):
+        raise _InvalidEvidence("DUPLICATE_FIELD")
+    return doc
+
+
+def _finite_float(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number) or (number == 0 and Decimal(text) != 0):
+        raise _InvalidEvidence("INVALID_NUMBER")
+    return number
+
+
+def _read_evidence(path: Path) -> tuple[dict[str, Any], str | None]:
+    """Uncached. Keep missing, unreadable and malformed distinct from an empty book."""
+    try:
+        if not path.stat().st_mode & 0o444:
+            return {}, "UNREADABLE"
+        doc = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_fields,
+            parse_float=_finite_float,
+            parse_constant=_finite_float,
+        )
+    except FileNotFoundError:
+        return {}, "MISSING"
+    except OSError:
+        return {}, "UNREADABLE"
+    except (ValueError, RecursionError, InvalidOperation):
+        return {}, "INVALID_JSON"
+    if not isinstance(doc, dict) or not doc:
+        return {}, "INVALID_SHAPE"
+    return doc, None
+
+
+def _fresh(doc: dict[str, Any], now: datetime, paper: bool) -> bool:
+    age = _parse_utc_age_secs(doc.get("generated_at_utc"), now)
+    return age is not None and (-60 <= age <= 180 if paper else -5 <= age <= 60)
+
+
+def _quantity(value: Any) -> Decimal:
+    qty = _safe_decimal(value)
+    if qty is None or not 0 <= qty <= 10**12 or qty != qty.quantize(Decimal("1e-12")):
+        raise _InvalidEvidence("INVALID_QUANTITY")
+    return qty
+
+
+def _shares(value: Any) -> int:
+    if type(value) is not int or not 0 <= value <= 10**12:
+        raise _InvalidEvidence("INVALID_SHARE_COUNT")
+    return value
+
+
+def _key(value: Any) -> str:
+    return value.strip().upper() if isinstance(value, str) else ""
+
+
+def _check_guard(doc: dict[str, Any], *, synthetic: bool = False) -> None:
+    if (
+        doc.get("protection_fault_code") not in (None, "")
+        or doc.get("protection_faults")
+        or _shares(doc.get("protection_fault_count", 0))
+    ):
+        raise _InvalidEvidence("GUARD_FAULT")
+    for key in ("guard_price_age_secs", "guard_heartbeat_age_secs"):
+        age = doc.get(key)
+        if (synthetic or age is not None) and (
+            isinstance(age, bool) or not isinstance(age, (int, float)) or not 0 <= age <= 60
+        ):
+            raise _InvalidEvidence("INVALID_GUARD_AGE")
+    if doc.get("orders_readable", True) is not True:
+        raise _InvalidEvidence("ORDERS_UNREADABLE")
+
+
+def _positions(rows: Any, account: str, *, observer: bool = False) -> dict[str, dict[str, Any]]:
+    if not isinstance(rows, list):
+        raise _InvalidEvidence("POSITIONS_MISSING_OR_INVALID")
+    positions: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise _InvalidEvidence("INVALID_POSITION")
+        owner = row.get("account", account if observer else None)
+        if account == _LIVE_ACCOUNT:
+            if _key(owner) != account:
+                raise _InvalidEvidence("WRONG_ACCOUNT")
+        elif owner not in _PAPER_ACCOUNTS:
+            raise _InvalidEvidence("INVALID_ACCOUNT")
+        elif owner != account:
+            continue
+        symbol = _key(row.get("symbol"))
+        if (
+            not _is_valid_symbol_token(symbol)
+            or symbol in positions
+            or _key(row.get("side")) not in ("LONG", "SHORT")
+        ):
+            raise _InvalidEvidence("INVALID_OR_DUPLICATE_POSITION")
+        _check_guard(row)
+        positions[symbol] = row
+    return positions
+
+
+def _row_gap(row: dict[str, Any]) -> Decimal:
+    whole = _shares(row.get("whole_shares"))
+    native = _shares(row.get("natively_protected_shares"))
+    synth = _shares(row.get("synthetically_supervised_shares"))
+    uncovered = _shares(row.get("unprotected_shares_count"))
+    fractional = _quantity(row.get("fractional_unprotected_qty"))
+    if not whole or fractional >= 1 or native + synth + uncovered != whole:
+        raise _InvalidEvidence("POSITION_TOTAL_CONFLICT")
+    if not native <= _shares(row.get("resting_stop_shares")) <= whole:
+        raise _InvalidEvidence("RESTING_STOP_CONFLICT")
+    for key in ("qty", "position_qty"):
+        if key in row and _quantity(row[key]) != whole + fractional:
+            raise _InvalidEvidence("COVERAGE_QUANTITY_CONFLICT")
+    if row.get("orders_readable") is not True:
+        raise _InvalidEvidence("ORDERS_UNREADABLE")
+    _check_guard(row, synthetic=bool(synth))
+    mode = _key(row.get("mode"))
+    if not (
+        (mode == "NATIVE_BROKER_STOP" and native == whole)
+        or (mode == "NATIVE_PARTIAL" and 0 < native < whole)
+        or (mode == "SYNTHETIC_TICK_SUPERVISED" and synth > 0)
+        or (mode.startswith("UNPROTECTED") and uncovered == whole)
+    ) or (row.get("unprotected_reason") not in ("", None) and (native or synth)):
+        raise _InvalidEvidence("ADVERSE_MODE_CONFLICT")
+    return uncovered + fractional
+
+
+def _gap(doc: dict[str, Any]) -> Decimal:
+    return _shares(doc.get("unprotected_shares_count")) + _quantity(
+        doc.get("fractional_unprotected_qty", 0)
+    )
+
+
+def _adverse_gap(
+    cov: dict[str, Any],
+    exe: dict[str, Any],
+    ibkr: dict[str, Any],
+    *,
+    observer: dict[str, Any] | None = None,
+) -> float | None:
+    # Preserve the largest reported gap even if its source cannot certify the book.
+    def reported(doc: dict[str, Any]) -> Decimal:
+        value = Decimal(0)
+        for field in ("unprotected_shares_count", "fractional_unprotected_qty"):
+            with contextlib.suppress(_InvalidEvidence):
+                value += _quantity(doc.get(field, 0))
+        return value
+
+    gaps = [Decimal(0)]
+    for doc in (cov, _as_dict(exe.get("lossless_coverage")), ibkr):
+        gaps.append(reported(doc))
+    rows_total = Decimal(0)
+    for row in _as_list(cov.get("share_protection_table")):
+        rows_total += reported(_as_dict(row))
+    if observer is not None:
+        # The observer repeats its book total in the audit. Compare independent
+        # reports without adding the same exposure twice or changing the verdict.
+        def observer_quantity(value: Any) -> Decimal:
+            if type(value) in (int, float):
+                with contextlib.suppress(_InvalidEvidence):
+                    return _quantity(value)
+            return Decimal(0)
+
+        for source in (observer, _as_dict(observer.get("lossless_coverage_audit"))):
+            gaps.append(observer_quantity(source.get("live_unprotected_shares_count")))
+        observer_total = Decimal(0)
+        for pos in _as_list(observer.get("open_positions")):
+            observer_total += observer_quantity(_as_dict(pos).get("unprotected_shares"))
+        gaps.append(observer_total)
+    largest = max(*gaps, rows_total)
+    return float(largest) if largest else None
+
+
+def _check_summary(cov: dict[str, Any], exe: dict[str, Any]) -> None:
+    table = cov.get("share_protection_table")
+    if not isinstance(table, list) or any(not isinstance(row, dict) for row in table):
+        raise _InvalidEvidence("INVALID_COVERAGE_TABLE")
+    for key in (
+        "unprotected_shares_count",
+        "position_shares_total",
+        "natively_protected_shares",
+        "synthetically_supervised_shares",
+    ):
+        if key in cov or key == "unprotected_shares_count":
+            field = "whole_shares" if key == "position_shares_total" else key
+            if _shares(cov.get(key)) != sum(_shares(r.get(field)) for r in table):
+                raise _InvalidEvidence("AGGREGATE_COUNT_CONFLICT")
+    fraction = _quantity(cov.get("fractional_unprotected_qty"))
+    if fraction != sum(_quantity(r.get("fractional_unprotected_qty")) for r in table):
+        raise _InvalidEvidence("AGGREGATE_FRACTION_CONFLICT")
+    clear = (
+        _gap(cov) == 0
+        and not cov.get("accounts_not_read")
+        and not cov.get("orders_unreadable_accounts")
+    )
+    if cov.get("all_shares_protected") is not clear:
+        raise _InvalidEvidence("AGGREGATE_PROTECTION_CONFLICT")
+    if "lossless_coverage" not in exe:
+        return
+    nested = _as_dict(exe["lossless_coverage"])
+    stamp = _parse_utc_iso(nested.get("generated_at_utc"))
+    current = _parse_utc_iso(cov.get("generated_at_utc"))
+    if (
+        nested.get("manifest") != _COVERAGE
+        or stamp is None
+        or current is None
+        or not _key(nested.get("inputs_hash"))
+        or type(nested.get("complete")) is not bool
+        or type(nested.get("all_shares_protected")) is not bool
+    ):
+        raise _InvalidEvidence("INVALID_NESTED_COVERAGE")
+    _gap(nested)
+    for key in (
+        "position_shares_total",
+        "natively_protected_shares",
+        "synthetically_supervised_shares",
+    ):
+        if key in nested:
+            _shares(nested[key])
+    if stamp < current:
+        return
+    if stamp > current:
+        raise _InvalidEvidence("NESTED_COVERAGE_NEWER")
+    for key in (
+        "inputs_hash",
+        "complete",
+        "all_shares_protected",
+        "unprotected_shares_count",
+        "position_shares_total",
+        "natively_protected_shares",
+        "synthetically_supervised_shares",
+        "fractional_unprotected_qty",
+        "environment",
+        "session",
+        "paper_only",
+        "schema_version",
+    ):
+        if key in nested and nested[key] != cov.get(key):
+            raise _InvalidEvidence("NESTED_COVERAGE_CONFLICT")
+
+
+def _verified_positions(
+    cov: dict[str, Any],
+    exe: dict[str, Any],
+    account: str,
+    now: datetime,
+    observer: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    paper = account != _LIVE_ACCOUNT
+    if (
+        cov.get("schema_version") != "tier0.lossless-coverage.v1"
+        or cov.get("paper_only") is not paper
+        or cov.get("environment") != ("PAPER" if paper else "LIVE")
+        or cov.get("complete") is not True
+    ):
+        raise _InvalidEvidence("INVALID_OR_INCOMPLETE_COVERAGE")
+    if (
+        exe.get("paper_only") is not paper
+        or exe.get("status") != "SUPERVISING"
+        or exe.get("environment", cov["environment"]) != cov["environment"]
+    ):
+        raise _InvalidEvidence("SUPERVISOR_NOT_ACTIVE")
+    if not _fresh(cov, now, paper) or not _fresh(exe, now, paper):
+        raise _InvalidEvidence("STALE_COVERAGE_OR_EXECUTION")
+    session = cov.get("session")
+    if session not in _OPEN_SESSIONS or exe.get("active_session") != session:
+        raise _InvalidEvidence("SESSION_MISMATCH")
+    for doc in (cov, exe):
+        _check_guard(doc)
+        for key in ("orders_unreadable_accounts", "accounts_not_read"):
+            accounts = doc.get(key, [] if doc is exe else None)
+            if not isinstance(accounts, list) or any(
+                not paper or a not in _PAPER_ACCOUNTS or a == account for a in accounts
+            ):
+                raise _InvalidEvidence(key.upper())
+    _check_summary(cov, exe)
+    coverage = _positions(cov["share_protection_table"], account)
+    active = _positions(exe.get("active_positions"), account)
+    if _shares(exe.get("active_positions_count", len(exe["active_positions"]))) != len(
+        exe["active_positions"]
+    ):
+        raise _InvalidEvidence("EXECUTION_COUNT_CONFLICT")
+    if active.keys() != coverage.keys():
+        raise _InvalidEvidence("EXECUTION_POSITION_CONFLICT")
+    observed = None
+    if observer is not None:
+        if observer.get("active_session") != session:
+            raise _InvalidEvidence("OBSERVER_SESSION_MISMATCH")
+        observed = _positions(observer.get("open_positions"), account, observer=True)
+        if observed.keys() != coverage.keys():
+            raise _InvalidEvidence("OBSERVER_POSITION_CONFLICT")
+        for totals in (observer, _as_dict(observer.get("lossless_coverage_audit"))):
+            if (
+                "live_unprotected_shares_count" in totals
+                and _quantity(totals["live_unprotected_shares_count"]) != _gap(cov)
+            ) or (
+                "all_live_shares_protected" in totals
+                and totals["all_live_shares_protected"] is not cov["all_shares_protected"]
+            ):
+                raise _InvalidEvidence("OBSERVER_COVERAGE_CONFLICT")
+    for symbol, row in coverage.items():
+        _row_gap(row)
+        for source in (row, active[symbol], observed[symbol] if observed is not None else {}):
+            if (
+                source.get("active_session", session) != session
+                or source.get("session", session) != session
+            ):
+                raise _InvalidEvidence("POSITION_SESSION_CONFLICT")
+        qty = _shares(row["whole_shares"]) + _quantity(row["fractional_unprotected_qty"])
+        if paper and qty != int(qty):
+            raise _InvalidEvidence("FRACTIONAL_PAPER_POSITION")
+        for position in (active[symbol], observed[symbol] if observed is not None else None):
+            if position is not None and (
+                _key(position["side"]) != _key(row["side"]) or _quantity(position.get("qty")) != qty
+            ):
+                raise _InvalidEvidence("SIDE_OR_QUANTITY_CONFLICT")
+    return coverage
+
+
+def _check_paper_lane(
+    account: str,
+    now: datetime,
+    coverage: dict[str, dict[str, Any]],
+    auto: dict[str, Any],
+    perf: dict[str, Any],
+    ibkr: dict[str, Any],
+    session: str,
+) -> None:
+    for doc, field in ((auto, "accounts"), (perf, "per_lane")):
+        if (
+            not _fresh(doc, now, True)
+            or doc.get("paper_only", True) is not True
+            or doc.get("live_execution_enabled", False) is not False
+        ):
+            raise _InvalidEvidence("STALE_OR_INVALID_" + field.upper())
+        if doc.get("session", session) != session or doc.get("active_session", session) != session:
+            raise _InvalidEvidence("PAPER_SESSION_CONFLICT")
+        lanes = _as_dict(doc.get(field))
+        if any(_key(key) == account and key != account for key in lanes):
+            raise _InvalidEvidence("AMBIGUOUS_ACCOUNT_KEY")
+        if not isinstance(lanes.get(account), dict):
+            raise _InvalidEvidence("MISSING_LANE")
+    info = auto["accounts"][account]
+    metrics = perf["per_lane"][account]
+    if info.get("ready") is not True or metrics.get("status_present", True) is not True:
+        raise _InvalidEvidence("LANE_NOT_READY")
+    names = metrics.get("open_positions")
+    if (
+        not isinstance(names, list)
+        or _shares(metrics.get("open_positions_count")) != len(names)
+        or sorted(_key(n) for n in names) != sorted(coverage)
+    ):
+        raise _InvalidEvidence("PERFORMANCE_POSITION_CONFLICT")
+    if account != "IBKR_DU_4002":
+        if info.get("venue", "ALPACA") != "ALPACA":
+            raise _InvalidEvidence("VENUE_CONFLICT")
+        return
+    if (
+        not _fresh(ibkr, now, True)
+        or ibkr.get("account_alias") != account
+        or not re.fullmatch(r"DU[0-9]{4,}", str(ibkr.get("account_id", "")))
+        or auto.get("ibkr_tcp_reachable", True) is not True
+        or auto.get("ibkr_gateway_ready", True) is not True
+        or info.get("venue", "IBKR") != "IBKR"
+        or ibkr.get("live_execution_enabled", False) is not False
+        or ibkr.get("active_session", session) != session
+        or ibkr.get("session", session) != session
+        or ibkr.get("worker_active", True) is not True
+        or ibkr.get("native_submitter_wired", True) is not True
+        or metrics.get("account_id", ibkr["account_id"]) != ibkr["account_id"]
+        or ibkr.get("paper_only", True) is not True
+        or ibkr.get("ready") is not True
+        or ibkr.get("tcp_reachable") is not True
+        or ibkr.get("last_read_fault")
+        or ibkr.get("reconnecting")
+        or ibkr.get("entitlement_fault")
+    ):
+        raise _InvalidEvidence("IBKR_IDENTITY_OR_HEALTH")
+    for key, field in (
+        ("native_covered_shares", "natively_protected_shares"),
+        ("enforceable_managed_covered_shares", "synthetically_supervised_shares"),
+        ("unprotected_shares_count", "unprotected_shares_count"),
+    ):
+        count = _shares(ibkr.get(key))
+        if count != sum(row[field] for row in coverage.values()) or (
+            key in metrics and _shares(metrics[key]) != count
+        ):
+            raise _InvalidEvidence("IBKR_COVERAGE_CONFLICT")
+    if ibkr["enforceable_managed_covered_shares"] and (
+        ibkr.get("synthetic_supervisor_armed") is not True
+        or ibkr.get("synthetic_exit_route_verified") is not True
+    ):
+        raise _InvalidEvidence("IBKR_MANAGED_COVERAGE_UNVERIFIED")
+    if ibkr["unprotected_shares_count"]:
+        raise _InvalidEvidence("IBKR_UNPROTECTED")
+
+
+def _paper_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    docs: dict[str, dict[str, Any]] = {}
+    errors: dict[str, str] = {}
+    for key, filename in (
+        ("execution", _EXECUTION),
+        ("coverage", _COVERAGE),
+        ("performance", _PERFORMANCE),
+        ("auto", _AUTO),
+        ("ibkr", _IBKR),
+    ):
+        docs[key], error = _read_evidence(MANIFEST_DIR / filename)
+        if error:
+            errors[key] = f"{key.upper()}_{error}"
+    now = datetime.now(UTC)
+    cov, exe = docs["coverage"], docs["execution"]
+    verdicts: dict[str, dict[str, Any]] = {}
+    for account in _PAPER_ACCOUNTS:
+        broker = docs["ibkr"] if account == "IBKR_DU_4002" else {}
+        reason = next(
+            (v for k, v in errors.items() if k != "ibkr" or account == "IBKR_DU_4002"), None
+        )
+        gap = None
+        if not reason:
+            try:
+                coverage = _verified_positions(cov, exe, account, now)
+                _check_paper_lane(
+                    account,
+                    now,
+                    coverage,
+                    docs["auto"],
+                    docs["performance"],
+                    broker,
+                    cov["session"],
+                )
+                gap = sum(row["unprotected_shares_count"] for row in coverage.values())
+            except _InvalidEvidence as exc:
+                reason = str(exc)
+        verdicts[account] = dict(
+            protection_status="UNAVAILABLE" if reason else "CURRENT",
+            protection_reason=reason,
+            lossless_unprotected_shares=gap,
+            adverse_unprotected_shares=_adverse_gap(cov, exe, broker),
+            reported_protection_failure=cov.get("all_shares_protected") is False,
+        )
+    return docs, verdicts
+
+
+def _paper_display(
+    rows: list[dict[str, Any]], verdicts: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    result = []
+    for row in rows:
+        if row["account"] not in verdicts:
+            continue
+        row.update(verdicts[row["account"]])
+        if row["protection_reason"]:
+            row.update(
+                status="UNAVAILABLE",
+                ready=False,
+                rapid_reentry_ready=False,
+                tcp_reachable=False,
+                open_positions=None,
+                active_stop=None,
+                lock_tier=0,
+                execution_mechanism=None,
+                extended_hours_protected=None,
+                existing_stops_rule_612_compliant=None,
+            )
+            if row.get("side") == "FLAT":
+                row["side"] = "UNAVAILABLE"
+            if row.get("row_kind") == "ACCOUNT_SUMMARY":
+                row.update(symbol="UNAVAILABLE", side="UNAVAILABLE", qty=None)
+        result.append(row)
+    return result
+
+
 def live_positions() -> list[dict[str, Any]]:
-    exe = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
-    cov = _load_json(MANIFEST_DIR / "lossless_coverage_manifest.json", {})
-    perf = _load_json(MANIFEST_DIR / "paper_farm_live_performance_manifest.json", {})
-    auto = _load_json(MANIFEST_DIR / "paper_farm_live_auto_entry_status.json", {})
-    ibkr = _load_json(MANIFEST_DIR / "ibkr_du_4002_live_automation_status.json", {})
+    docs, verdicts = _paper_snapshot()
+    exe, cov, perf, auto, ibkr = (
+        docs[key] for key in ("execution", "coverage", "performance", "auto", "ibkr")
+    )
     runtime = _exec_runtime_summary(exe, cov)
-    per_lane = perf.get("per_lane") or {}
-    auto_accts = auto.get("accounts") or {}
-    per_acct_handles = (exe.get("venue_order_handles") or {}).get("per_account") or {}
-    active_positions = [p for p in (exe.get("active_positions") or []) if isinstance(p, dict)]
+    per_lane = _as_dict(perf.get("per_lane"))
+    auto_accts = _as_dict(auto.get("accounts"))
+    per_acct_handles = _as_dict(_as_dict(exe.get("venue_order_handles")).get("per_account"))
+    active_positions = [
+        p
+        for p in _as_list(exe.get("active_positions"))
+        if isinstance(p, dict) and p.get("account") in _PAPER_ACCOUNTS
+    ]
     exec_status = str(exe.get("status") or "SUPERVISING")
     active_session = str(
         exe.get("active_session")
@@ -1924,19 +2467,12 @@ def live_positions() -> list[dict[str, Any]]:
         )
 
     # 2. Live per-account lane summary rows across ALPACA_PA1..PA3 + IBKR_DU_4002.
-    account_order = ["ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002"]
-    for extra_acct in list(per_lane.keys()) + list(auto_accts.keys()):
-        if extra_acct not in account_order:
-            account_order.append(str(extra_acct))
-
-    for acct in account_order:
+    for acct in _PAPER_ACCOUNTS:
         metrics = _as_dict(per_lane.get(acct))
         acct_info = _as_dict(auto_accts.get(acct))
         handle = _as_dict(per_acct_handles.get(acct))
         rpm_info = runtime["rpm_by_acct"].get(acct) or {}
-        if not (metrics or acct_info or handle or rpm_info):
-            continue
-        is_ibkr = acct == "IBKR_DU_4002" or str(acct_info.get("venue") or "").upper() == "IBKR"
+        is_ibkr = acct == "IBKR_DU_4002"
         acct_pos_list = pos_by_acct.get(acct) or []
         acct_syms = [str(p.get("symbol") or "") for p in acct_pos_list if p.get("symbol")]
         acct_cds = sorted(runtime["cooldowns_by_acct"].get(acct) or [])
@@ -2110,7 +2646,7 @@ def live_positions() -> list[dict[str, Any]]:
                 "used_rpm_60s": _safe_int(rpm_info.get("used_rpm_60s"), 0),
                 "rpm_utilization_pct": _num(rpm_info.get("rpm_utilization_pct"), 2, 0.0),
                 "remaining_entry_rpm": _safe_int(rpm_info.get("remaining_entry_rpm"), 0),
-                "equity": _num((per_lane.get(acct) or {}).get("equity"), 2, 0.0),
+                "equity": _num(_as_dict(per_lane.get(acct)).get("equity"), 2, 0.0),
                 "status": f"COOLDOWN_60S ({cd.get('reentry_eligible_after_utc') or ''})",
                 "paper_only": paper_only,
                 "live_execution_enabled": live_exec,
@@ -2148,13 +2684,13 @@ def live_positions() -> list[dict[str, Any]]:
                 "used_rpm_60s": _safe_int(rpm_info.get("used_rpm_60s"), 0),
                 "rpm_utilization_pct": _num(rpm_info.get("rpm_utilization_pct"), 2, 0.0),
                 "remaining_entry_rpm": _safe_int(rpm_info.get("remaining_entry_rpm"), 0),
-                "equity": _num((per_lane.get(acct) or {}).get("equity"), 2, 0.0),
+                "equity": _num(_as_dict(per_lane.get(acct)).get("equity"), 2, 0.0),
                 "status": str(rev.get("reason") or "REVERSE_CANDIDATE_ARMED"),
                 "paper_only": paper_only,
                 "live_execution_enabled": live_exec,
             }
         )
-    return out
+    return _paper_display(out, verdicts)
 
 
 def _wave8_telemetry_summary(
@@ -2170,7 +2706,7 @@ def _wave8_telemetry_summary(
     scanner = _as_dict(doc_m.get("market_scanner_summary"))
     comp_sub = _as_dict(doc_m.get("compounding_loop_summary"))
     if not comp_sub.get("present"):
-        loop_doc = _load_json(MANIFEST_DIR / "nonstop_compounding_loop_status.json", {})
+        loop_doc = _as_dict(_load_json(MANIFEST_DIR / "nonstop_compounding_loop_status.json", {}))
         tot = _as_dict(loop_doc.get("compounding_totals"))
         comp_sub = {
             "cycles_completed": _safe_int(tot.get("cycles_completed"), 0),
@@ -2181,7 +2717,7 @@ def _wave8_telemetry_summary(
         mv_doc = _load_json(MANIFEST_DIR / "live_whole_market_movers_manifest.json", {})
         by_sym: dict[str, dict[str, Any]] = {}
         for key in ("full_market_top_movers", "early_stage_ignition_movers", "entries"):
-            for r in mv_doc.get(key) or []:
+            for r in _as_list(_as_dict(mv_doc).get(key)):
                 if isinstance(r, dict) and r.get("symbol"):
                     by_sym.setdefault(str(r["symbol"]).upper(), {}).update(r)
         el, es = 0, 0
@@ -2231,23 +2767,20 @@ def _wave8_telemetry_summary(
 @app.get("/tier0/paper-farm")
 @app.get("/tier0/paper-farm-status")
 def paper_farm() -> list[dict[str, Any]]:
-    auto = _load_json(MANIFEST_DIR / "paper_farm_live_auto_entry_status.json", {})
-    perf = _load_json(MANIFEST_DIR / "paper_farm_live_performance_manifest.json", {})
-    ibkr = _load_json(MANIFEST_DIR / "ibkr_du_4002_live_automation_status.json", {})
-    exe = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
-    cov = _load_json(MANIFEST_DIR / "lossless_coverage_manifest.json", {})
+    docs, verdicts = _paper_snapshot()
+    exe, cov, perf, auto, ibkr = (
+        docs[key] for key in ("execution", "coverage", "performance", "auto", "ibkr")
+    )
     live_t1 = live_account_tier1_telemetry()
-    live_exe = _load_json(LIVE_MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    live_exe, _ = _read_evidence(LIVE_MANIFEST_DIR / _EXECUTION)
     wave8 = _wave8_telemetry_summary(live_t1, live_exe, 0)
     runtime = _exec_runtime_summary(exe, cov)
     active_session = str(
         exe.get("active_session") or cov.get("session") or auto.get("session") or "CLOSED"
     )
     feed_info = runtime["feed"]
-    cov_summary = _as_dict(exe.get("lossless_coverage"))
-    unprot_total = _safe_int(cov_summary.get("unprotected_shares_count"), 0)
-    accts = auto.get("accounts") or {}
-    per_lane = perf.get("per_lane") or {}
+    accts = _as_dict(auto.get("accounts"))
+    per_lane = _as_dict(perf.get("per_lane"))
     live_exec = bool(
         auto.get("live_execution_enabled", False)
         or perf.get("live_execution_enabled", False)
@@ -2258,18 +2791,12 @@ def paper_farm() -> list[dict[str, Any]]:
         and perf.get("paper_only", True)
         and ibkr.get("paper_only", True)
     )
-    account_order = ["ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002"]
-    for extra in list(accts.keys()) + list(per_lane.keys()):
-        if extra not in account_order:
-            account_order.append(str(extra))
     out: list[dict[str, Any]] = []
-    for acct in account_order:
+    for acct in _PAPER_ACCOUNTS:
         info = _as_dict(accts.get(acct))
         metrics = _as_dict(per_lane.get(acct))
         rpm_info = runtime["rpm_by_acct"].get(acct) or {}
-        if not (info or metrics or rpm_info):
-            continue
-        is_ibkr = acct == "IBKR_DU_4002" or str(info.get("venue") or "").upper() == "IBKR"
+        is_ibkr = acct == "IBKR_DU_4002"
         acct_id = str(
             (ibkr.get("account_id") if is_ibkr else None) or metrics.get("account_id") or acct
         )
@@ -2371,7 +2898,6 @@ def paper_farm() -> list[dict[str, Any]]:
                 "compounding_cycles_completed": wave8["compounding_cycles_completed"],
                 "compounding_overall_verdict": wave8["compounding_overall_verdict"],
                 "compounding_next_scheduled_utc": wave8["compounding_next_scheduled_utc"],
-                "lossless_unprotected_shares": unprot_total,
                 "equity_usd": _num(eq_val, 2, 0.0),
                 "drawdown_pct": _num(metrics.get("drawdown_pct"), 6, 0.0),
                 "open_positions": _safe_int(metrics.get("open_positions_count"), 0),
@@ -2384,7 +2910,7 @@ def paper_farm() -> list[dict[str, Any]]:
                 "live_execution_enabled": live_exec,
             }
         )
-    return out
+    return _paper_display(out, verdicts)
 
 
 _LANE_HANDBOOK_VARIANTS: dict[str, str] = {
@@ -3208,30 +3734,116 @@ def _sanitize_tier1_obj(val: Any) -> Any:
 
 
 def live_account_tier1_telemetry() -> dict[str, Any]:
-    """Serve sanitized read-only ADR-0029 Tier-1 live account telemetry with graceful fallback."""
-    manifest_path = MANIFEST_DIR / "live_account_tier1_telemetry_manifest.json"
-    doc = _load_json(manifest_path, None)
-    if isinstance(doc, dict) and doc:
-        out = _sanitize_tier1_obj(doc)
-        out["read_only"] = True
-        out["orders_placed"] = 0
-        out.setdefault("manifest_source", str(manifest_path))
-        return out
-    return {
-        "schema_version": "tier0.live-account-tier1-telemetry.v1",
-        "manifest_source": "fallback_awaiting_tier1_telemetry_manifest",
-        "status": "AWAITING_MANIFEST",
-        "venue_profile": "ALPACA_LIVE_PRO_LINE_1000",
-        "read_only": True,
-        "orders_placed": 0,
-        "live_open_positions_count": 0,
-        "live_total_open_shares": 0,
-        "live_protected_shares_count": 0,
-        "live_unprotected_shares_count": 0,
-        "all_live_shares_protected": True,
-        "open_positions": [],
-        "open_orders": [],
-    }
+    """Read the sanitized observer. It cannot independently certify protection."""
+    path = MANIFEST_DIR / _OBSERVER
+    doc, reason = _read_evidence(path)
+    if not reason:
+        try:
+            if (
+                doc.get("schema_version") != "tier0.live-account-tier1-telemetry.v1"
+                or not isinstance(doc.get("open_orders"), list)
+                or doc.get("active_session") not in _OPEN_SESSIONS
+            ):
+                raise _InvalidEvidence("INVALID_TELEMETRY")
+            if not _fresh(doc, datetime.now(UTC), False):
+                raise _InvalidEvidence("STALE_TELEMETRY")
+            _check_guard(doc)
+            if any(
+                doc.get(key, []) != []
+                for key in ("orders_unreadable_accounts", "accounts_not_read")
+            ) or any(not isinstance(order, dict) for order in doc["open_orders"]):
+                raise _InvalidEvidence("OBSERVER_ORDERS_UNREADABLE")
+            positions = _positions(doc.get("open_positions"), _LIVE_ACCOUNT, observer=True)
+            total = Decimal(0)
+            for pos in positions.values():
+                qty = _quantity(pos.get("qty"))
+                if qty < 1:
+                    raise _InvalidEvidence("INVALID_OBSERVER_QUANTITY")
+                total += qty
+                if (
+                    "protected_shares" in pos
+                    and "unprotected_shares" in pos
+                    and _quantity(pos["protected_shares"]) + _quantity(pos["unprotected_shares"])
+                    != qty
+                ):
+                    raise _InvalidEvidence("OBSERVER_SHARE_CONFLICT")
+                if "existing_stops_rule_612_compliant" in pos and not isinstance(
+                    pos["existing_stops_rule_612_compliant"], bool
+                ):
+                    raise _InvalidEvidence("INVALID_RULE_612")
+                for field in (
+                    "protected_shares",
+                    "unprotected_shares",
+                    "native_resting_protected_shares",
+                    "synthetically_supervised_shares",
+                    "extended_hours_protective_stop_shares",
+                ):
+                    if field in pos and _quantity(pos[field]) > qty:
+                        raise _InvalidEvidence("OBSERVER_QUANTITY_CONFLICT")
+            for source in (doc, _as_dict(doc.get("lossless_coverage_audit"))):
+                if (
+                    _shares(source.get("live_open_positions_count", len(positions)))
+                    != len(positions)
+                    or _quantity(source.get("live_total_open_shares", total)) != total
+                ):
+                    raise _InvalidEvidence("OBSERVER_POSITION_CONFLICT")
+                if not positions and (
+                    source.get("all_live_shares_protected", True) is not True
+                    or _quantity(source.get("live_unprotected_shares_count", 0))
+                    or _quantity(source.get("live_protected_shares_count", 0))
+                ):
+                    raise _InvalidEvidence("OBSERVER_FLAT_CONFLICT")
+            out = _sanitize_tier1_obj(doc)
+            out.pop("protection_reason", None)
+            out.update(read_only=True, orders_placed=0, manifest_source=str(path))
+            return out
+        except _InvalidEvidence as exc:
+            reason = str(exc)
+    return dict(
+        status="UNAVAILABLE",
+        protection_reason=f"TELEMETRY_{reason}",
+        read_only=True,
+        orders_placed=0,
+        live_open_positions_count=None,
+        live_total_open_shares=None,
+        live_protected_shares_count=None,
+        live_unprotected_shares_count=None,
+        all_live_shares_protected=False,
+        open_positions=None,
+        open_orders=None,
+    )
+
+
+def _live_snapshot() -> tuple[
+    dict[str, Any], dict[str, Any], dict[str, Any], dict[str, dict[str, Any]], str | None
+]:
+    doc = live_account_tier1_telemetry()
+    cov, cov_error = _read_evidence(LIVE_MANIFEST_DIR / _COVERAGE)
+    exe, exe_error = _read_evidence(LIVE_MANIFEST_DIR / _EXECUTION)
+    reason = doc.get("protection_reason")
+    coverage: dict[str, dict[str, Any]] = {}
+    if not reason:
+        if cov_error:
+            reason = f"COVERAGE_{cov_error}"
+        elif exe_error:
+            reason = f"EXECUTION_{exe_error}"
+        else:
+            try:
+                coverage = _verified_positions(cov, exe, _LIVE_ACCOUNT, datetime.now(UTC), doc)
+            except _InvalidEvidence as exc:
+                reason = str(exc)
+    return doc, cov, exe, coverage, reason
+
+
+def _raw_telemetry() -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    doc, _, _, _, reason = _live_snapshot()
+    positions = {} if reason else {_key(p["symbol"]): p for p in doc["open_positions"]}
+    return positions, dict(
+        telemetry_source_kind="RAW_UNVERIFIED_TELEMETRY",
+        telemetry_protection_certified=False,
+        protection_status="UNVERIFIED",
+        protection_reason=reason or "RAW_OBSERVER_ONLY",
+    )
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -3258,8 +3870,9 @@ def _opt_num(val: Any, digits: int = 4) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     try:
-        return round(float(val), digits)
-    except (TypeError, ValueError):
+        value = float(val)
+        return round(value, digits) if math.isfinite(value) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -4744,8 +5357,30 @@ def persymbol_unified_scorecard(
     """4-lane unified per-symbol scorecard (Parquet-first with clean JSON/DuckDB fallback)."""
     sym_f = _norm_filter(symbol)
     scope_f = _norm_filter(scope) or "ALL_SORTED"
+    live_by_sym, raw = _raw_telemetry()
     from_parquet = _query_unified_summary_parquet(sym_f, scope_f)
     if from_parquet is not None:
+        # Materialized observer columns may outlive their source. Refresh all of them.
+        for col in from_parquet["columnDefs"]:
+            if col["field"].startswith("live_"):
+                col["headerName"] = f"Raw {col['headerName']} (Unverified)"
+        from_parquet["columnDefs"].append(
+            {"field": "protection_reason", "headerName": "Unverified telemetry"}
+        )
+        for record in from_parquet["rowData"]:
+            position = live_by_sym.get(_key(record.get("symbol")), {})
+            for key in record:
+                if key.startswith("live_"):
+                    field = key.removeprefix("live_tier1_")
+                    field = {
+                        "ext_hours_protected_shares": "extended_hours_protective_stop_shares",
+                        "rule_612_compliant": "existing_stops_rule_612_compliant",
+                        "unrealized_pl_usd": "unrealized_pl",
+                    }.get(field, field)
+                    record[key] = (
+                        True if field == "has_position" and position else position.get(field)
+                    )
+            record.update(raw)
         return from_parquet
 
     doc = _load_persymbol_manifest()
@@ -4793,16 +5428,10 @@ def persymbol_unified_scorecard(
         entry["notional"] += notional
         entry["slip_w"] += float(st.get("slippage_bps_drift") or 0.0) * max(notional, 1.0)
 
-    tier1_doc = live_account_tier1_telemetry()
-    live_by_sym: dict[str, dict[str, Any]] = {
-        str(p.get("symbol") or "").upper(): p
-        for p in (tier1_doc.get("open_positions") or [])
-        if isinstance(p, dict) and p.get("symbol")
-    }
-    exec_doc = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    exec_doc, _ = _read_evidence(MANIFEST_DIR / _EXECUTION)
     paper_pos_by_sym: dict[str, dict[str, Any]] = {
         str(p.get("symbol") or "").upper(): p
-        for p in (exec_doc.get("active_positions") or [])
+        for p in _as_list(exec_doc.get("active_positions"))
         if isinstance(p, dict) and p.get("symbol")
     }
     tv_by_sym = _load_staged_tv_by_symbol()
@@ -4863,10 +5492,11 @@ def persymbol_unified_scorecard(
                 "paper_mean_is_bps": _opt_num(tca.get("mean_is_bps"), 2),
                 "paper_markout_60s_bps": _opt_num(tca.get("mean_markout_60s_bps"), 2),
                 "tca_parity_2x_ok": par.get("within_2x") if par else None,
-                "live_qty": _opt_num(lv.get("qty"), 4) if lv else 0.0,
-                "live_unprot_shares": _opt_num(lv.get("unprotected_shares"), 4) if lv else 0.0,
-                "live_r612_ok": bool(lv.get("existing_stops_rule_612_compliant")) if lv else None,
-                "paper_active_lock": int(pp.get("lock_tier") or 0) if pp else None,
+                **raw,
+                "live_qty": lv.get("qty"),
+                "live_unprot_shares": lv.get("unprotected_shares"),
+                "live_r612_ok": lv.get("existing_stops_rule_612_compliant"),
+                "paper_active_lock": _safe_int(pp.get("lock_tier")) if pp else None,
                 "tv_staged": len(tv),
                 "source_mode": "FALLBACK_MANIFEST_V1",
             }
@@ -4890,9 +5520,14 @@ def persymbol_unified_scorecard(
             "type": "numericColumn",
         },
         {"field": "tca_parity_2x_ok", "headerName": "TCA 2x OK"},
-        {"field": "live_qty", "headerName": "Live Qty", "type": "numericColumn"},
-        {"field": "live_unprot_shares", "headerName": "Live Unprot", "type": "numericColumn"},
-        {"field": "live_r612_ok", "headerName": "Live R612 OK"},
+        {"field": "protection_reason", "headerName": "Unverified telemetry"},
+        {"field": "live_qty", "headerName": "Raw Live Qty (Unverified)", "type": "numericColumn"},
+        {
+            "field": "live_unprot_shares",
+            "headerName": "Raw Live Unprot (Unverified)",
+            "type": "numericColumn",
+        },
+        {"field": "live_r612_ok", "headerName": "Raw Live R612 OK (Unverified)"},
         {"field": "paper_active_lock", "headerName": "Paper Lock Tier", "type": "numericColumn"},
         {"field": "tv_staged", "headerName": "TV Staged", "type": "numericColumn"},
         {"field": "source_mode", "headerName": "Source"},
@@ -5094,15 +5729,10 @@ def persymbol_trailing_live_protection(symbol: str = "NVDA") -> list[dict[str, A
                 with contextlib.suppress(*_DUCKDB_ERRORS):
                     con.close()
 
-    tier1_doc = live_account_tier1_telemetry()
-    live_by_sym: dict[str, dict[str, Any]] = {
-        str(p.get("symbol") or "").upper(): p
-        for p in (tier1_doc.get("open_positions") or [])
-        if isinstance(p, dict) and p.get("symbol")
-    }
-    exec_doc = _load_json(MANIFEST_DIR / "paper_farm_execution_status.json", {})
+    live_by_sym, raw = _raw_telemetry()
+    exec_doc, _ = _read_evidence(MANIFEST_DIR / _EXECUTION)
     paper_by_sym: dict[str, list[dict[str, Any]]] = {}
-    for p in exec_doc.get("active_positions") or []:
+    for p in _as_list(exec_doc.get("active_positions")):
         if isinstance(p, dict) and p.get("symbol"):
             paper_by_sym.setdefault(str(p["symbol"]).upper(), []).append(p)
     tv_by_sym = _load_staged_tv_by_symbol()
@@ -5144,15 +5774,14 @@ def persymbol_trailing_live_protection(symbol: str = "NVDA") -> list[dict[str, A
                 or _opt_num(pp0.get("adaptive_breakeven_trigger_pct"), 5),
                 "fast_sell_pct": pr.get("fast_sell_pct")
                 or _opt_num(pp0.get("fast_sell_non_noise_reversal_pct"), 5),
-                "live_qty": _opt_num(lv.get("qty"), 4) if lv else 0.0,
-                "live_protected": _opt_num(lv.get("protected_shares"), 4) if lv else 0.0,
-                "live_unprotected": _opt_num(lv.get("unprotected_shares"), 4) if lv else 0.0,
-                "live_ext_hrs_prot": _opt_num(lv.get("extended_hours_protective_stop_shares"), 4)
-                if lv
-                else 0.0,
-                "live_r612_ok": bool(lv.get("existing_stops_rule_612_compliant")) if lv else None,
+                **raw,
+                "live_qty": lv.get("qty"),
+                "live_protected": lv.get("protected_shares"),
+                "live_unprotected": lv.get("unprotected_shares"),
+                "live_ext_hrs_prot": lv.get("extended_hours_protective_stop_shares"),
+                "live_r612_ok": lv.get("existing_stops_rule_612_compliant"),
                 "paper_account": str(pp0.get("account") or ""),
-                "paper_lock_tier": int(pp0.get("lock_tier") or 0) if pp0 else None,
+                "paper_lock_tier": _safe_int(pp0.get("lock_tier")) if pp0 else None,
                 "paper_active_stop": _opt_num(pp0.get("active_stop"), 2) if pp0 else None,
                 "paper_order_mode": str(pp0.get("order_mode") or ""),
                 "tv_staged_count": len(tvs),
@@ -5207,7 +5836,10 @@ def _parse_utc_iso(raw_ts: Any) -> datetime | None:
         return None
     if dt.tzinfo is None:
         return None
-    return dt.astimezone(UTC)
+    try:
+        return dt.astimezone(UTC)
+    except OverflowError:
+        return None
 
 
 _MOVERS_PARTIAL_PROTECTED_KEYS: frozenset[str] = frozenset(
@@ -5216,6 +5848,8 @@ _MOVERS_PARTIAL_PROTECTED_KEYS: frozenset[str] = frozenset(
         "symbol",
         "generation_hash",
         "ranking_status",
+        "execution_state",
+        "protection_reason",
         "feed_status",
         "stream_channel",
         "stream_source",
@@ -5330,7 +5964,9 @@ def _extract_movers_partial_fields(parsed: dict[str, Any]) -> dict[str, Any]:
     return {
         key: value
         for key, value in parsed.items()
-        if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None
+        if key not in _MOVERS_PARTIAL_PROTECTED_KEYS
+        and value is not None
+        and key in {column["field"] for column in _FINOS_MOVERS_COLS}
     }
 
 
@@ -5688,8 +6324,17 @@ def _build_live_movers_stream_rows(
     limit: int = 60,
 ) -> list[dict[str, Any]]:
     ts = _now_iso_utc()
-    gen_hash, ranking_status, feed_by_sym = _resolve_movers_provenance()
     rows = live_movers()[:limit]
+    try:
+        gen_hash, ranking_status, feed_by_sym = _resolve_movers_provenance()
+    except (OSError, ValueError, RecursionError, OverflowError, TypeError):
+        return [
+            {
+                "symbol": "UNAVAILABLE",
+                "execution_state": "UNAVAILABLE",
+                "protection_reason": "INVALID_MOVERS_PROVENANCE",
+            }
+        ]
     out: list[dict[str, Any]] = []
     for row in rows:
         item = dict(row)
@@ -5705,65 +6350,20 @@ def _build_live_movers_stream_rows(
 
 
 def _parse_utc_age_secs(raw_ts: Any, now_utc: datetime) -> float | None:
-    if not isinstance(raw_ts, str) or not raw_ts.strip():
-        return None
-    try:
-        dt = datetime.fromisoformat(raw_ts)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return None
-    return (now_utc - dt.astimezone(UTC)).total_seconds()
+    stamp = _parse_utc_iso(raw_ts)
+    return (now_utc - stamp).total_seconds() if stamp else None
 
 
 def _safe_decimal(val: Any) -> Decimal | None:
-    if val is None or isinstance(val, bool) or val == "":
+    if isinstance(val, bool) or not isinstance(val, (Decimal, str, float, int)):
         return None
     try:
-        return Decimal(str(val))
-    except (InvalidOperation, TypeError, ValueError):
+        number = Decimal(str(val))
+        if number.is_finite() and -100 <= number.adjusted() <= 100:
+            return number
+    except (InvalidOperation, ValueError):
         return None
-
-
-def _is_fresh_live_coverage(
-    doc: Any,
-    *,
-    now_utc: datetime,
-    active_session: str,
-    max_age_secs: float = 60.0,
-) -> bool:
-    if not isinstance(doc, dict):
-        return False
-    if doc.get("schema_version") != "tier0.lossless-coverage.v1":
-        return False
-    if doc.get("environment") != "LIVE":
-        return False
-    if doc.get("paper_only") is not False:
-        return False
-    if doc.get("complete") is not True:
-        return False
-    if doc.get("orders_unreadable_accounts"):
-        return False
-    if active_session == "CLOSED" or doc.get("session") != active_session:
-        return False
-    age_secs = _parse_utc_age_secs(doc.get("generated_at_utc"), now_utc)
-    return age_secs is not None and -5.0 <= age_secs <= max_age_secs
-
-
-def _is_fresh_live_exec_status(
-    doc: Any,
-    *,
-    now_utc: datetime,
-    max_age_secs: float = 60.0,
-) -> bool:
-    if not isinstance(doc, dict):
-        return False
-    if doc.get("paper_only") is not False:
-        return False
-    if str(doc.get("status") or "").upper() == "STOPPED":
-        return False
-    age_secs = _parse_utc_age_secs(doc.get("generated_at_utc"), now_utc)
-    return age_secs is not None and -5.0 <= age_secs <= max_age_secs
+    return None
 
 
 def _build_live_tier1_stream_rows(
@@ -5773,45 +6373,16 @@ def _build_live_tier1_stream_rows(
 ) -> list[dict[str, Any]]:
     now_utc = datetime.now(UTC)
     ts = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-    doc = live_account_tier1_telemetry()
-    live_cov = _load_json(LIVE_MANIFEST_DIR / "lossless_coverage_manifest.json", {})
-    live_exe = _load_json(LIVE_MANIFEST_DIR / "paper_farm_execution_status.json", {})
-
-    exe_age = (
-        _parse_utc_age_secs(live_exe.get("generated_at_utc"), now_utc)
-        if isinstance(live_exe, dict)
-        else None
+    doc, live_cov, live_exe, coverage, reason = _live_snapshot()
+    active_session = str(doc.get("active_session") or "UNAVAILABLE")
+    safe_exe = None if reason else live_exe
+    safe_cov = None if reason else live_cov
+    assessment = dict(
+        protection_status="UNAVAILABLE" if reason else "CURRENT",
+        protection_reason=reason,
+        adverse_unprotected_shares=_adverse_gap(live_cov, live_exe, {}, observer=doc),
+        reported_protection_failure=live_cov.get("all_shares_protected") is False,
     )
-    exe_stopped = bool(
-        isinstance(live_exe, dict)
-        and live_exe.get("paper_only") is False
-        and str(live_exe.get("status") or "").strip().upper() == "STOPPED"
-        and exe_age is not None
-        and -5.0 <= exe_age <= 60.0
-    )
-    exe_fresh = _is_fresh_live_exec_status(live_exe, now_utc=now_utc)
-    cov_cand_sess = str(live_cov.get("session") or "") if isinstance(live_cov, dict) else ""
-    cov_self_fresh = bool(
-        not exe_stopped
-        and cov_cand_sess
-        and cov_cand_sess != "CLOSED"
-        and _is_fresh_live_coverage(live_cov, now_utc=now_utc, active_session=cov_cand_sess)
-    )
-    doc_session = str(doc.get("active_session") or "")
-    active_session = str(
-        (live_exe.get("active_session") if exe_fresh and isinstance(live_exe, dict) else None)
-        or doc_session
-        or (cov_cand_sess if cov_self_fresh else None)
-        or "CLOSED"
-    )
-    cov_fresh = (
-        False
-        if exe_stopped
-        else _is_fresh_live_coverage(live_cov, now_utc=now_utc, active_session=active_session)
-    )
-
-    safe_exe = live_exe if exe_fresh and isinstance(live_exe, dict) else None
-    safe_cov = live_cov if cov_fresh and isinstance(live_cov, dict) else None
     feed_info = _resolve_feed_telemetry(active_session, safe_exe, safe_cov)
     live_runtime = _exec_runtime_summary(safe_exe, safe_cov)
     live_rpm = live_runtime["rpm_by_acct"].get("ALPACA_LIVE1") or {}
@@ -5819,34 +6390,8 @@ def _build_live_tier1_stream_rows(
     rpm_utilization_pct = _num(live_rpm.get("rpm_utilization_pct"), 2, 0.0)
     wave8 = _wave8_telemetry_summary(doc, safe_exe, used_rpm_60s)
 
-    cov_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    if cov_fresh and isinstance(live_cov, dict):
-        for row in live_cov.get("share_protection_table") or []:
-            if not isinstance(row, dict) or not row.get("symbol"):
-                continue
-            acct_k = str(row.get("account") or "").strip().upper()
-            if acct_k and acct_k != "ALPACA_LIVE1":
-                continue
-            sym_k = str(row["symbol"]).strip().upper()
-            side_k = str(row.get("side") or "LONG").strip().upper()
-            if sym_k and ((sym_k, side_k) not in cov_by_key or acct_k == "ALPACA_LIVE1"):
-                cov_by_key[(sym_k, side_k)] = row
-
-    exe_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    if exe_fresh and isinstance(live_exe, dict):
-        for row in live_exe.get("active_positions") or []:
-            if not isinstance(row, dict) or not row.get("symbol"):
-                continue
-            acct_k = str(row.get("account") or "").strip().upper()
-            if acct_k and acct_k != "ALPACA_LIVE1":
-                continue
-            sym_k = str(row["symbol"]).strip().upper()
-            side_k = str(row.get("side") or "LONG").strip().upper()
-            if sym_k and ((sym_k, side_k) not in exe_by_key or acct_k == "ALPACA_LIVE1"):
-                exe_by_key[(sym_k, side_k)] = row
-
-    open_orders = _as_list(doc.get("open_orders"))
-    open_orders_count = len(open_orders)
+    active = {_key(p["symbol"]): p for p in safe_exe["active_positions"]} if safe_exe else {}
+    open_orders_count = len(doc["open_orders"]) if doc.get("open_orders") is not None else None
     open_pos = _as_list(doc.get("open_positions"))
     out: list[dict[str, Any]] = []
     for raw_pos in open_pos:
@@ -5857,82 +6402,33 @@ def _build_live_tier1_stream_rows(
         if not sym:
             continue
         side = str(pos.get("side") or "LONG").strip().upper()
-        qty = _num(pos.get("qty"), 4, 0.0)
-        qty_abs = abs(qty)
-        whole_expected = math.floor(qty_abs)
-        rec_cur = (
-            (pos.get("rule_612_recommended_stops") or {}).get("from_current_price") or {}
-            if isinstance(pos.get("rule_612_recommended_stops"), dict)
-            else {}
+        qty = float(pos["qty"])
+        rec_cur = _as_dict(
+            _as_dict(pos.get("rule_612_recommended_stops")).get("from_current_price")
         )
-        rth_stop = (
-            (rec_cur.get("RTH") or {}).get("stop_price") if isinstance(rec_cur, dict) else None
-        )
-        ah_stop = (
-            (rec_cur.get("AFTER_HOURS") or {}).get("stop_price_profile_150bps")
-            if isinstance(rec_cur, dict)
-            else None
-        )
-        if pos.get("native_resting_protected_shares") is not None:
-            native_prot = max(0.0, _num(pos.get("native_resting_protected_shares"), 4, 0.0))
-        else:
-            raw_obs_prot = max(0.0, _num(pos.get("protected_shares"), 4, 0.0))
-            raw_obs_synth = max(0.0, _num(pos.get("synthetically_supervised_shares"), 4, 0.0))
-            native_prot = max(0.0, round(raw_obs_prot - raw_obs_synth, 4))
-        native_unprot = _num(
-            pos.get("native_resting_unprotected_shares")
-            if pos.get("native_resting_unprotected_shares") is not None
-            else pos.get("unprotected_shares"),
-            4,
-            0.0,
-        )
-        cov_row = cov_by_key.get((sym, side)) if cov_fresh else None
-        exe_pos = (exe_by_key.get((sym, side)) or {}) if exe_fresh else {}
-        cov_whole = cov_row.get("whole_shares") if cov_row is not None else None
-        cov_matched = bool(
-            cov_fresh
-            and cov_row is not None
-            and isinstance(cov_whole, int)
-            and not isinstance(cov_whole, bool)
-            and int(cov_whole) == whole_expected
-        )
-        if cov_matched and cov_row is not None:
-            cov_native = max(0.0, _num(cov_row.get("natively_protected_shares"), 4, 0.0))
-            cov_synth = max(0.0, _num(cov_row.get("synthetically_supervised_shares"), 4, 0.0))
-            if active_session == "RTH":
-                native_prot = min(float(cov_whole), max(native_prot, cov_native))
-            else:
-                native_prot = min(float(cov_whole), cov_native)
-            synth_sup = min(max(0.0, float(cov_whole) - native_prot), cov_synth)
-            prot = round(min(qty_abs, native_prot + synth_sup), 4)
-            unprot = max(0.0, round(qty_abs - prot, 4))
-            raw_mode = str(cov_row.get("mode") or "")
-            if native_prot == 0.0 and synth_sup == 0.0 and not raw_mode.startswith("UNPROTECTED"):
-                supervision_mode = "UNPROTECTED:NO_COVERAGE_SHARES"
-            else:
-                supervision_mode = raw_mode
-        elif exe_stopped:
-            synth_sup = 0.0
-            prot = round(min(qty_abs, native_prot), 4)
-            unprot = max(0.0, round(qty_abs - prot, 4))
-            supervision_mode = (
-                "UNPROTECTED:SUPERVISOR_STOPPED" if unprot > 0 else "NATIVE_BROKER_STOP"
+        rth_stop = _as_dict(rec_cur.get("RTH")).get("stop_price")
+        ah_stop = _as_dict(rec_cur.get("AFTER_HOURS")).get("stop_price_profile_150bps")
+        exe_pos = active.get(sym, {})
+        cov_row = coverage.get(sym)
+        native_prot = synth_sup = prot = ext_prot = 0
+        unprot = frac_unprot = r612_ok = None
+        supervision_mode = "UNAVAILABLE"
+        if cov_row is not None:
+            native_prot = cov_row["natively_protected_shares"]
+            synth_sup = cov_row["synthetically_supervised_shares"]
+            prot = native_prot + synth_sup
+            frac_unprot = float(cov_row["fractional_unprotected_qty"])
+            unprot = float(_row_gap(cov_row))
+            supervision_mode = str(_sanitize_tier1_obj(cov_row["mode"]))
+            if unprot and not supervision_mode.startswith("UNPROTECTED"):
+                supervision_mode = "UNPROTECTED:PARTIAL_COVERAGE"
+            ext_prot = (
+                prot
+                if synth_sup
+                else min(prot, _num(pos.get("extended_hours_protective_stop_shares")))
             )
-        else:
-            synth_sup = _num(pos.get("synthetically_supervised_shares"), 4, 0.0)
-            prot = _num(pos.get("protected_shares"), 4, native_prot + synth_sup)
-            unprot = _num(pos.get("unprotected_shares"), 4, native_unprot)
-            supervision_mode = str(
-                pos.get("supervision_mode")
-                or ("SYNTHETIC_TICK_SUPERVISED" if synth_sup > 0 and unprot == 0 else "")
-            )
-
-        frac_unprot = round(min(unprot, max(0.0, qty_abs - whole_expected)), 4)
-        ext_prot = _num(pos.get("extended_hours_protective_stop_shares"), 4, 0.0)
-        if synth_sup > 0 and ext_prot < prot:
-            ext_prot = prot
-
-        r612_ok = bool(pos.get("existing_stops_rule_612_compliant", False))
+            measured = pos.get("existing_stops_rule_612_compliant")
+            r612_ok = measured if isinstance(measured, bool) else None
         active_stop_d = _safe_decimal(exe_pos.get("active_stop"))
         entry_px_d = _safe_decimal(pos.get("avg_entry_price"))
         if entry_px_d is None or entry_px_d <= Decimal(0):
@@ -5942,7 +6438,7 @@ def _build_live_tier1_stream_rows(
             and native_prot == 0.0
             and unprot == 0.0
             and synth_sup > 0.0
-            and exe_fresh
+            and safe_exe is not None
             and active_stop_d is not None
             and active_stop_d > Decimal(0)
             and entry_px_d is not None
@@ -5956,7 +6452,9 @@ def _build_live_tier1_stream_rows(
             if loss_pct <= Decimal("0.02"):
                 r612_ok = True
 
-        if unprot > 0:
+        if unprot is None:
+            adv_status = "UNAVAILABLE"
+        elif unprot > 0:
             adv_status = "ALERT_UNPROTECTED_SHARES"
         elif not r612_ok:
             adv_status = "ADVISORY_RULE_612"
@@ -5967,18 +6465,11 @@ def _build_live_tier1_stream_rows(
         else:
             adv_status = "OK_24X5_PROTECTED"
 
-        raw_active_stop = (
-            exe_pos.get("active_stop")
-            if exe_pos.get("active_stop") is not None
-            else pos.get("active_stop")
-        )
-        lock_tier_raw = (
-            exe_pos.get("lock_tier")
-            if exe_pos.get("lock_tier") is not None
-            else pos.get("lock_tier")
-        )
+        raw_active_stop = exe_pos.get("active_stop")
+        lock_tier_raw = exe_pos.get("lock_tier")
         out.append(
             {
+                **assessment,
                 "symbol": sym,
                 "active_session": active_session,
                 "feed_source": feed_info["feed_source"],
@@ -6035,26 +6526,27 @@ def _build_live_tier1_stream_rows(
     if not out:
         out.append(
             {
-                "symbol": "PORTFOLIO_SUMMARY",
+                **assessment,
+                "symbol": "LIVE_TIER1_UNAVAILABLE" if reason else "PORTFOLIO_SUMMARY",
                 "active_session": active_session,
                 "feed_source": feed_info["feed_source"],
                 "boats_last_trade_utc": feed_info["boats_last_trade_utc"],
                 "sip_last_trade_utc": feed_info["sip_last_trade_utc"],
                 "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
                 "open_orders_count": open_orders_count,
-                "side": "FLAT",
-                "supervision_mode": "FLAT_READ_ONLY",
-                "qty": 0.0,
+                "side": "UNAVAILABLE" if reason else "FLAT",
+                "supervision_mode": "UNAVAILABLE" if reason else "FLAT_READ_ONLY",
+                "qty": None if reason else 0.0,
                 "avg_entry_price": 0.0,
                 "current_price": 0.0,
                 "unrealized_pl": 0.0,
                 "unrealized_plpc": 0.0,
                 "protected_shares": 0.0,
                 "synthetically_supervised_shares": 0.0,
-                "unprotected_shares": 0.0,
-                "fractional_unprotected_qty": 0.0,
+                "unprotected_shares": None if reason else 0.0,
+                "fractional_unprotected_qty": None if reason else 0.0,
                 "extended_hours_protective_stop_shares": 0.0,
-                "existing_stops_rule_612_compliant": True,
+                "existing_stops_rule_612_compliant": None if reason else True,
                 "lock_tier": 0,
                 "active_stop": None,
                 "used_rpm_60s": used_rpm_60s,
@@ -6072,7 +6564,7 @@ def _build_live_tier1_stream_rows(
                 "compounding_overall_verdict": wave8["compounding_overall_verdict"],
                 "rec_rth_stop": None,
                 "rec_ah_stop": None,
-                "advisory_status": "FLAT_READ_ONLY",
+                "advisory_status": "UNAVAILABLE" if reason else "FLAT_READ_ONLY",
                 "read_only": True,
                 "orders_placed": 0,
                 "stream_channel": channel,
@@ -6378,6 +6870,20 @@ def _compute_aggrid_delta_frames(
         if last_fingerprints.get(rid) != fp:
             last_fingerprints[rid] = fp
             upserted.append(row)
+    if full_membership and (
+        any(
+            rid in ("UNAVAILABLE", "LIVE_TIER1_UNAVAILABLE")
+            for f in frames
+            for rid in f.get("ids", [])
+        )
+        or any(
+            r.get("protection_status") == "UNAVAILABLE"
+            or r.get("symbol") == "UNAVAILABLE"
+            and "execution_state" in r
+            for r in upserted
+        )
+    ):
+        return [{"op": "snapshot", "rows": keyed_rows}]
     if upserted:
         frames.append({"op": "upsert", "rows": upserted})
     return frames
@@ -6599,39 +7105,9 @@ async def _valkey_subscribe_loop(
                                     await out_queue.put(delta_frame)
                                 break
                         continue
-                    if isinstance(parsed_msg, dict) and parsed_msg.get("op") == "remove":
-                        raw_ids = parsed_msg.get("ids")
-                        if isinstance(raw_ids, list):
-                            rem_ids = [str(x) for x in raw_ids if str(x)]
-                            async with eff_lock:
-                                for rid in rem_ids:
-                                    eff_fps.pop(rid, None)
-                            if rem_ids:
-                                await out_queue.put({"op": "remove", "ids": rem_ids})
-                        continue
-                    if (
-                        isinstance(parsed_msg, dict)
-                        and parsed_msg.get("event") == "manifest_updated"
-                        and wake_event is not None
-                    ):
+                    # Only local, reconciled snapshots can publish account state.
+                    if wake_event is not None:
                         wake_event.set()
-                        continue
-                    norm_rows = _normalize_valkey_rows(
-                        raw_msg,
-                        channel=channel,
-                        row_id_col=row_id_col,
-                        sanitize_tier1=sanitize_tier1,
-                    )
-                    full_mem = _valkey_payload_is_full_membership(raw_msg)
-                    async with eff_lock:
-                        delta_frames = _compute_aggrid_delta_frames(
-                            norm_rows,
-                            row_id_col=row_id_col,
-                            last_fingerprints=eff_fps,
-                            full_membership=full_mem,
-                        )
-                    for delta_frame in delta_frames:
-                        await out_queue.put(delta_frame)
         except asyncio.CancelledError:
             raise
         except (OSError, EOFError, ValueError, asyncio.IncompleteReadError, TimeoutError):
@@ -6644,24 +7120,21 @@ async def _valkey_subscribe_loop(
                     await writer.wait_closed()
 
 
-def _stat_signature(paths: tuple[Path, ...]) -> tuple[tuple[int, int, int], ...]:
-    sig: list[tuple[int, int, int]] = []
-    for path in paths:
-        try:
-            st = path.stat()
-            sig.append((int(st.st_mtime_ns), int(st.st_size), int(st.st_ino)))
-        except OSError:
-            sig.append((0, 0, 0))
-    return tuple(sig)
+def _stat_signature(paths: tuple[Path, ...]) -> tuple[str, ...]:
+    # Content and read errors catch ACL changes and same-size, preserved-mtime writes.
+    return _files_content_signature(paths)
 
 
 def _files_content_signature(paths: tuple[Path, ...]) -> tuple[str, ...]:
     digests: list[str] = []
     for path in paths:
         try:
-            digests.append(hashlib.sha256(path.read_bytes()).hexdigest())
-        except OSError:
-            digests.append("")
+            if not path.stat().st_mode & 0o444:
+                digests.append("UNREADABLE")
+            else:
+                digests.append(hashlib.sha256(path.read_bytes()).hexdigest())
+        except OSError as exc:
+            digests.append(f"{type(exc).__name__}:{exc.errno}")
     return tuple(digests)
 
 
@@ -6682,7 +7155,7 @@ async def _manifest_mtime_watcher(
     out_queue: asyncio.Queue[dict[str, Any]],
     *,
     poll_seconds: float = 0.25,
-    initial_sig: tuple[tuple[int, int, int], ...] | None = None,
+    initial_sig: tuple[str, ...] | None = None,
     state_lock: asyncio.Lock | None = None,
     stop_event: asyncio.Event | None = None,
     wake_event: asyncio.Event | None = None,
@@ -6694,7 +7167,11 @@ async def _manifest_mtime_watcher(
     eff_stop = stop_event or asyncio.Event()
     eff_wake = wake_event or asyncio.Event()
     eff_lock = state_lock or asyncio.Lock()
-    last_sig = initial_sig if initial_sig is not None else _stat_signature(watch_paths)
+    last_sig = (
+        initial_sig
+        if initial_sig is not None
+        else await asyncio.to_thread(_stat_signature, watch_paths)
+    )
     eff_auth_state: dict[str, Any] | None = (
         authoritative_state
         if authoritative_state is not None
@@ -6738,7 +7215,7 @@ async def _manifest_mtime_watcher(
             woke = False
         if eff_stop.is_set():
             break
-        cur_sig = _stat_signature(watch_paths)
+        cur_sig = await asyncio.to_thread(_stat_signature, watch_paths)
         now_t = loop.time()
         watch_triggered = woke or cur_sig != last_sig
         idle_due = (now_t - last_eval_t) >= idle_reval_seconds
@@ -6812,11 +7289,11 @@ async def _stream_finos_aggrid_ws(
 
     # Capture initial stat & authoritative content signatures bracketed around initial_fn
     # so initial_rows matches authoritative_state and post-boot replacements are caught.
-    initial_sig = _stat_signature(watch_paths)
+    initial_sig = await asyncio.to_thread(_stat_signature, watch_paths)
     if authoritative_watch_paths is not None:
         initial_snap: tuple[list[dict[str, Any]], tuple[str, ...] | None] | None = None
         for _ in range(3):
-            initial_sig = _stat_signature(watch_paths)
+            initial_sig = await asyncio.to_thread(_stat_signature, watch_paths)
             initial_snap = await asyncio.to_thread(
                 _read_authoritative_snapshot,
                 initial_fn,
@@ -6828,7 +7305,7 @@ async def _stream_finos_aggrid_ws(
         if initial_snap is not None:
             raw_initial_rows, initial_auth_sig = initial_snap
         else:
-            initial_sig = _stat_signature(watch_paths)
+            initial_sig = await asyncio.to_thread(_stat_signature, watch_paths)
             raw_initial_rows = await asyncio.to_thread(initial_fn)
             initial_auth_sig = None
         authoritative_state: dict[str, Any] | None = {
@@ -6957,7 +7434,9 @@ async def ws_finos_live_positions(websocket: WebSocket) -> None:
         watch_paths=(
             MANIFEST_DIR / "paper_farm_execution_status.json",
             MANIFEST_DIR / "paper_farm_live_performance_manifest.json",
-            MANIFEST_DIR / "lossless_coverage_manifest.json",
+            MANIFEST_DIR / _COVERAGE,
+            MANIFEST_DIR / _AUTO,
+            MANIFEST_DIR / _IBKR,
         ),
         initial_fn=lambda: _build_live_positions_stream_rows(
             source="initial_snapshot",
@@ -6980,7 +7459,8 @@ async def ws_finos_live_movers(websocket: WebSocket) -> None:
     movers_watch: list[Path] = [
         *authoritative_movers_watch,
         MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME,
-        MANIFEST_DIR / "paper_farm_execution_status.json",
+        MANIFEST_DIR / _EXECUTION,
+        MANIFEST_DIR / _COVERAGE,
     ]
     live_feed_path = LIVE_MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME
     if live_feed_path not in movers_watch:

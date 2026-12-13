@@ -214,7 +214,7 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
             "url": f"{OPENBB_BASE}/widgets.json",
             "http_status": obb_code,
             "status": obb_st,
-            "primary_role": "Declarative JSON/Plotly widget data plane with interactive params",
+            "primary_role": "Widget availability only. Check protection status on each row.",
             "counts_summary": f"widgets={obb_widgets} | tabs={obb_tabs}",
             "upstream_engine": "OpenBB Workspace Custom Backend (MIT)",
             "zero_custom_html_js": True,
