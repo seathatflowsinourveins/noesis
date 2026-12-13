@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "6d8eb2a3102d7decdafc7e127891d7ded2947f746e88e168fbd0acc6b52525db"
+    "corpus_sha256": "a3677a7b389aac546f5cfde811151744858d0411dc4ddd345dcb15f036e9eed7"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -469,8 +469,8 @@
     "src_files_mapped_ratio": "53/53",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 57,
-      "imported_packages_count": 45,
+      "checked_default_packages": 58,
+      "imported_packages_count": 46,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
         "dagster-webserver",
@@ -1439,6 +1439,7 @@
     "src/tier0_sota/tv/live_meta_trend_manifest.v1.schema.json",
     "src/tier0_sota/tv/publisher.py",
     "src/tier0_sota/tv/schema_v1.json",
+    "src/tier0_sota/tv/staged_preset_v1.schema.json",
     "src/tier0_sota/tv/tickets.py",
     "src/tier0_sota/tv/tv_alert_publication.v1.schema.json",
     "src/tier0_sota/tv/tv_publication_receipt.v1.schema.json",
@@ -1634,6 +1635,7 @@
     "tests/test_prewall_h109.py",
     "tests/test_project_charter_instructions.py",
     "tests/test_prompt_cache_bank.py",
+    "tests/test_promptfoo_cold_cache.py",
     "tests/test_promptfoo_live.py",
     "tests/test_protection_gap_sampler.py",
     "tests/test_provenance_and_ducklake.py",

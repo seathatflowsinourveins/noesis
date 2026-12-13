@@ -14,7 +14,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -207,15 +207,9 @@ _ANTH_OPUS_45 = _anth_pricing("5.00", "25.00", max_input_tokens=200_000, batch_c
 _ANTH_OPUS_1M = _anth_pricing(
     "5.00", "25.00", max_input_tokens=1_000_000, batch_cache_read_1m="0.25"
 )
-# Claude Opus 5.5 at its list price: USD 4.00 input / USD 20.00 output per 1M tokens, cache read
-# 0.05x of input (USD 0.20 per 1M). Sources checked 2026-12-10: Anthropic's model table and
-# Promptfoo 0.127.0's bundled `claude-opus-5-5` cost row (`cacheReadMultiplier: 0.05`). Until
-# then this model shared the Opus 4.6-4.8 row (USD 5.00 / 25.00, cache read 0.10x), which
-# overstated its cost by 25% and its cache reads by 2.5x.
-# Not re-verified and left as they were: the cache-write multipliers (1.25x for 5m, 2.00x for
-# 1h) and the 0.50x batch discount. The batch cache-read rate is derived, not quoted: the batch
-# discount applied to the USD 0.20 cache-read rate, the same stacking the other rows use
-# (USD 5.00 x 0.10 x 0.50 = 0.25).
+# https://platform.claude.com/docs/en/about-claude/pricing (2026-12-12).
+# 5m and 1h writes are 1.25x and 2x. The 0.50x batch discount stacks with caching.
+# Both Opus and Sonnet 5.5 hits cost 0.05x input. Haiku hits cost 0.10x in either tier.
 _ANTH_OPUS_55 = _anth_pricing(
     "4.00",
     "20.00",
@@ -228,6 +222,20 @@ _ANTH_SONNET_45 = _anth_pricing(
 )
 _ANTH_SONNET_1M = _anth_pricing(
     "3.00", "15.00", max_input_tokens=1_000_000, batch_cache_read_1m="0.15"
+)
+_ANTH_SONNET_55 = _anth_pricing(
+    "2.00",
+    "10.00",
+    max_input_tokens=1_000_000,
+    batch_cache_read_1m="0.05",
+    cache_read_multiplier="0.05",
+)
+_ANTH_HAIKU_55 = replace(
+    _anth_pricing("0.10", "0.50", max_input_tokens=1_000_000, batch_cache_read_1m="0.005"),
+    long_context_threshold_tokens=100_000,
+    long_context_input_usd_per_1m=Decimal("0.50"),
+    long_context_output_usd_per_1m=Decimal("2.50"),
+    long_context_batch_cache_read_usd_per_1m=Decimal("0.025"),
 )
 _ANTH_HAIKU_45 = _anth_pricing("1.00", "5.00", max_input_tokens=200_000, batch_cache_read_1m="0.05")
 
@@ -244,10 +252,10 @@ DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyTyp
         "claude-sonnet-4-5": _ANTH_SONNET_45,
         "claude-sonnet-4-5-20250929": _ANTH_SONNET_45,
         "claude-sonnet-4-6": _ANTH_SONNET_1M,
-        "claude-sonnet-5-5": _ANTH_SONNET_1M,
+        "claude-sonnet-5-5": _ANTH_SONNET_55,
         "claude-haiku-4-5": _ANTH_HAIKU_45,
         "claude-haiku-4-5-20251001": _ANTH_HAIKU_45,
-        "claude-haiku-5-5": _ANTH_HAIKU_45,
+        "claude-haiku-5-5": _ANTH_HAIKU_55,
     }
 )
 
