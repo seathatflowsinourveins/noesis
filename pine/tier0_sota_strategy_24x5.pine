@@ -252,6 +252,20 @@ hard_stop(float ref_px, int side, float cap) =>
     int distance = side * (ref_ticks - stop_ticks)
     stop_ticks > 0 and distance > 0 and distance * 10000 <= cap_bps * ref_ticks ? stop_ticks / 10000.0 : na
 
+session_initial_stop(float ref_px, int side, float cap, string venue_str, string sess_str) =>
+    float base_stp = hard_stop(ref_px, side, cap)
+    if venue_str != "ALPACA" or sess_str != "RTH" or na(base_stp)
+        base_stp
+    else
+        int ref_ticks = math.round(ref_px * 10000)
+        int lim_num = ref_ticks * (10000 + side * 5)
+        int lim_raw = math.max(1, math.floor((lim_num + (side == 1 ? 0 : 9999)) / 10000))
+        int lim_step = lim_raw >= 10000 ? 100 : 1
+        int lim_ticks = side == 1 ? math.floor(lim_raw / lim_step) * lim_step : math.floor((lim_raw + lim_step - 1) / lim_step) * lim_step
+        float lim_px = math.max(0.0001, lim_ticks / 10000.0)
+        float lim_stp = hard_stop(lim_px, side, cap)
+        na(lim_stp) ? na : (side == 1 ? math.max(base_stp, lim_stp) : math.min(base_stp, lim_stp))
+
 size_by_risk(float eq, float entry_p, float stop_p, float risk_pct, float max_notl_pct) =>
     float dist = math.abs(entry_p - stop_p)
     if dist <= 0.0 or entry_p <= 0.0
@@ -479,11 +493,11 @@ target_farm_lane = resolve_farm_lane(setup_archetype, sess_label, vh.broker)
 emit_alert_json(string sig_side, float trig_px, float stp_px) =>
     int side_int = sig_side == "BUY" ? 1 : -1
     float safe_trig = math.max(0.0001, nz(trig_px, close))
-    float bridge_stp = nz(hard_stop(safe_trig, side_int, auto_init_cap), nz(stp_px, safe_trig))
-    float stp_dist = math.min(0.02, math.max(0.0, math.round(math.abs(safe_trig - bridge_stp) / safe_trig, 6)))
     bool force_ibkr_on = vh.broker == "ALPACA" and sig_side == "SELL" and sess_label == "OVERNIGHT"
     string eff_venue = force_ibkr_on ? "IBKR" : vh.broker
     string eff_venue_profile = force_ibkr_on ? "IBKR_PAPER_4002" : i_venue_profile
+    float bridge_stp = nz(session_initial_stop(safe_trig, side_int, auto_init_cap, eff_venue, sess_label), nz(stp_px, safe_trig))
+    float stp_dist = math.min(0.02, math.max(0.0, math.round(math.abs(safe_trig - bridge_stp) / safe_trig, 6)))
     float nn_trail_out = math.min(auto_init_cap, math.max(0.0001, nz(min_non_noise_trail_pct, 0.0025)))
     string exec_mech_str = is_rth ? "NATIVE_BROKER_STOP_MARKET_RATCHET" : is_ext ? "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT" : "SYNTHETIC_BOATS_COLLARED_LIMIT"
     string pair_json = pair_sym != "" ? ",\"pair_symbol\":\"" + pair_sym + "\"" : ""
@@ -584,11 +598,11 @@ bool  extreme_vol_ign        = extreme_vol_ign_raw and (not i_disarm_low_quality
 emit_grand_rank_alert_json(string sig_side, float trig_px, string setup_arch, string cal_cat, string rev_stage) =>
     int side_int = sig_side == "BUY" ? 1 : -1
     float safe_trig = math.max(0.0001, nz(trig_px, close))
-    float bridge_stp = nz(hard_stop(safe_trig, side_int, auto_init_cap), safe_trig * (1.0 - side_int * auto_init_cap))
-    float stp_dist = math.min(0.02, math.max(0.0, math.round(math.abs(safe_trig - bridge_stp) / safe_trig, 6)))
     bool force_ibkr_on = vh.broker == "ALPACA" and sig_side == "SELL" and sess_label == "OVERNIGHT"
     string eff_venue = force_ibkr_on ? "IBKR" : vh.broker
     string eff_venue_profile = force_ibkr_on ? "IBKR_PAPER_4002" : i_venue_profile
+    float bridge_stp = nz(session_initial_stop(safe_trig, side_int, auto_init_cap, eff_venue, sess_label), safe_trig * (1.0 - side_int * auto_init_cap))
+    float stp_dist = math.min(0.02, math.max(0.0, math.round(math.abs(safe_trig - bridge_stp) / safe_trig, 6)))
     float nn_trail_out = math.min(auto_init_cap, math.max(0.0001, nz(min_non_noise_trail_pct, 0.0025)))
     float rec_px = math.max(0.0001, nz(reconcile_target_px, safe_trig))
     (
@@ -871,7 +885,7 @@ plot(extreme_vol_ign ? 1.0 : 0.0, title="T0_PINE_SCREENER_EXTREME_VOL_IGN", colo
 plotshape(approaching_rev_sig != 0, title="Approaching Reversal Reconcile", style=shape.circle,  location=location.abovebar, color=color.orange,  size=size.tiny)
 plotshape(reconcile_rev_sig != 0,   title="Decisive Reversal Reconcile",    style=shape.diamond, location=location.abovebar, color=color.fuchsia, size=size.small)
 
-if i_emit_alert_fn and standard_minute and (not i_disarm_low_quality_alerts or dec_gate_ok)
+if is_24x5_open and i_emit_alert_fn and standard_minute and (not i_disarm_low_quality_alerts or dec_gate_ok)
     if extreme_vol_ign
         alert(emit_grand_rank_alert_json("BUY", close, "EARLY_EP_MOMENTUM_BURST", "EARLY_EXTREME_VOL_BREAKPOINT", "NONE"), alert.freq_once_per_bar_close)
     if approaching_rev_sig != 0
