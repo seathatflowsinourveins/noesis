@@ -1136,23 +1136,20 @@ def _empty_generation() -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize(
-    "case", ["flat", "adoption-stop", "premarket-reuse", "premarket-independent"]
-)
-def test_fresh_generation_reads_after_adoption_only_if_it_sent(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str
+@pytest.mark.parametrize("case", ["flat", "adoption-stop", "premarket"])
+def test_fresh_generation_reads_a_pair_after_adoption_for_its_stop_check(
+    tmp_path: pathlib.Path, case: str
 ) -> None:
-    session = "PRE_MARKET" if case.startswith("premarket") else "RTH"
+    """Item 835: the stop check of a rebuild acts on lists read after the adoption.
+
+    Main read again after the adoption only if the adoption had sent something, and in the
+    regular session the adoption attached the stop itself from the list read before it. Now
+    the adoption of a rebuild sends nothing; the stop check reads its own pair after it, in
+    every session, and attaches the stop from that pair.
+    """
+    session = "PRE_MARKET" if case == "premarket" else "RTH"
     sims = _paper_sims(session=session)
     broker = sims["ALPACA_PA1"]
-    if case == "premarket-independent":
-        original = execution.refresh_accounts
-
-        def independent(*args: Any, **kwargs: Any) -> Any:
-            kwargs.pop("raw_snapshots", None)
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(execution, "refresh_accounts", independent)
 
     def start_generation(_ctx: SimpleNamespace) -> None:
         broker.reset_call_log()
@@ -1171,18 +1168,15 @@ def test_fresh_generation_reads_after_adoption_only_if_it_sent(
             scan_doc=_empty_generation(),
         )
     calls = [c.name for c in broker.calls()]
-    assert calls[:3] == ["get_account", *_PAIR]
-    if case == "adoption-stop":
-        assert calls[calls.index("submit_order") + 1 :] == _PAIR
-    elif case == "flat":
-        assert calls == ["get_account", *_PAIR]
+    if case == "flat":
+        assert calls == ["get_account", *_PAIR, *_PAIR]
+        assert run.status["stop_coverage"]["last_actions"] == []
     else:
-        assert calls.count("get_all_positions") == (2 if case == "premarket-independent" else 1)
-    if case != "flat":
+        # The refresh, the adoption's read of the asset, the check's pair, then the stop.
+        assert calls == ["get_account", *_PAIR, "get_asset", *_PAIR, "submit_order"]
         assert len(broker.calls("submit_order")) == 1
         assert _stop_cover_qty(broker, "NVDA") == 1
-    expected = ["ALPACA_PA1:NVDA:STOP_ATTACHED"] if session == "PRE_MARKET" else []
-    assert run.status["stop_coverage"]["last_actions"] == expected
+        assert run.status["stop_coverage"]["last_actions"] == ["ALPACA_PA1:NVDA:STOP_ATTACHED"]
 
 
 @pytest.mark.parametrize("fault", ["get_all_positions", "get_orders", "local-refusal"])
