@@ -138,6 +138,14 @@ def _leave_exit_tokens_for_the_trim(lane: pf.AlpacaPaperLane, now_ts: float, tok
     assert execution.unused_entry_modify_rpm_headroom(lane, now_s=now_ts) == 2
 
 
+def _refill_trim_budget(lane: pf.AlpacaPaperLane) -> None:
+    """Start a fresh window without refunding a single slot on the spent budget."""
+    spent = lane.rate_budget
+    before = tuple(spent._timestamps)
+    lane.rate_budget = rk.ProtectiveExitRateBudget(spent.max_rpm, spent.exit_reserve_fraction)
+    assert before and tuple(spent._timestamps) == before
+
+
 def test_risk_kernel_sha256_untouched_by_adr0036() -> None:
     """ADR-0036 Option A leaves src/tier0_sota/risk.py byte-identical."""
     risk_path = REPO_ROOT / "src" / "tier0_sota" / "risk.py"
@@ -2383,7 +2391,7 @@ def test_eod_regt_trim_zero_cap_tight_rate_budget_preserves_stop_protection(
     assert cov["entry_hold_positions"] == []
 
     # Once budget refills (>= 2 exit slots), full flatten executes cleanly.
-    lane.rate_budget._timestamps.clear()
+    _refill_trim_budget(lane)
     res_flat = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
     assert res_flat == ["ALPACA_PA1:NVDA:REGT_TRIM_FULL_FLATTEN"]
     sim.advance(1)
@@ -2459,7 +2467,7 @@ def test_eod_regt_trim_partial_keep_tight_rate_budget_preserves_stop_protection(
     assert cov["entry_hold_positions"] == []
 
     # Once budget refills (>= 2 exit slots), stop resizes and trim submits cleanly to 1500.
-    lane.rate_budget._timestamps.clear()
+    _refill_trim_budget(lane)
     guard.last_stop_replace_mono = 0.0
     res_trim = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
     assert res_trim == ["ALPACA_PA1:NVDA:REGT_TRIM_SUBMITTED"]
@@ -3462,7 +3470,7 @@ def test_eod_regt_trim_price_dip_after_partial_cancel_never_leaves_uncovered_sha
     # Now clear stops & refill budget (>= 2 slots): attaches 1052 first and trims 1948 cleanly.
     for o in sim_zero.inspect_orders("open", "NVDA"):
         sim_zero.external_cancel(o.id)
-    zero_lane.rate_budget._timestamps.clear()
+    _refill_trim_budget(zero_lane)
     res_z2 = execution.reconcile_eod_regt_trims(
         zero_farm, zero_guards, session="RTH", now_utc=sim_zero.now
     )

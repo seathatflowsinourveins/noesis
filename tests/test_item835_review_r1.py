@@ -1,8 +1,7 @@
-"""Item 835, review round 1 (PR 343 at 3d234f2): the findings of the opposite-family review.
+"""Item 835, PR 343 review regressions against rounds one and two.
 
-Each test here fails on 3d234f2 and passes after the fix, unless its docstring says it is a
-control. Everything runs on the fault-injecting broker simulator (``tests/alpaca_sim.py``) with
-synthetic fixtures; no broker, no network and no stored data.
+The original cases target 3d234f2. Round two adds timing, ownership, reservation and
+accounting cases against 3db8cac4. All orders and holdings are synthetic.
 """
 
 from __future__ import annotations
@@ -10,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import json
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -205,14 +205,8 @@ def test_a_live_flatten_armed_on_one_leg_is_withdrawn_when_the_owner_opens_the_o
     assert f"{_SOXL}:REGIME_FLIP_HELD_OPPOSING_PAIR" in tags and soxl.reverse_flatten is False
 
 
-def test_a_paper_flip_of_a_deferred_scan_still_flattens_at_once_control(tmp_path: Path) -> None:
-    """Control (passes on 3d234f2 and after): paper keeps its R7 behaviour.
-
-    Paper has no pair veto and flips on the first generation. The same sequence on a paper lane
-    (SOXL guarded, SOXS bought just before a bearish scan whose rebuild waits) asks SOXL to
-    flatten on the deferred tick, and the rebuild adopts SOXS without flattening it: the
-    outcome main's rebuild-first order gives. The review round 1 deferral is live-only.
-    """
+def test_a_deferred_paper_scan_holds_the_unadopted_pair(tmp_path: Path) -> None:
+    """The owner completes a paper hedge on the deferred generation."""
     sims = ladder._resting_sims("RTH")
     sims[ladder._ACCOUNT].set_price(_SOXL, "20.00")
     sims[ladder._ACCOUNT].set_price(_SOXS, "30.00")
@@ -243,7 +237,7 @@ def test_a_paper_flip_of_a_deferred_scan_still_flattens_at_once_control(tmp_path
         scan_doc=_bullish_scan(),
         constants={"GUARD_REST_POLL_SECS": 0.0, "_minute_of_day_et": lambda _now: 11 * 60},
     )
-    assert seen == {"armed_while_deferred": True, "soxs_known_while_deferred": False}
+    assert seen == {"armed_while_deferred": False, "soxs_known_while_deferred": False}
     soxs = run.ctx.guards.get(_SOXS)
     assert soxs is not None and soxs.reverse_flatten is False
 
@@ -780,8 +774,8 @@ _UNKNOWN_REMAINDERS: dict[str, dict[str, Any]] = {
     # in that state; the release does not cancel it): whether it holds is not known.
     "stopped": {"status": "stopped"},
     "accepted for bidding": {"status": "accepted_for_bidding"},
-    # Paused until the next trading day with its leaves intact (FIX EP284 H.1.a): a good-till-
-    # cancelled order done for the day holds what it held. (A day order done for the day is
+    # The remaining reservation of a paused GTC order is unknown until verified.
+    # (A day order done for the day is
     # ended: see test_the_reservation_boundaries_controls.)
     "GTC done for the day": {"status": "done_for_day", "time_in_force": "gtc"},
 }
@@ -914,9 +908,8 @@ def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
             stated["free"] = True  # the broker states the free shares again
             expected = 10 - 2 - reserved_known
         elif recovery == "same GTC order works again the next day":
-            # The next trading day the same order (same id, good till cancelled) is listed
-            # working again, partially filled, with two shares left (as the broker holds them):
-            # the page is verifiable, and the exit is sized from it.
+            # Inject a later GTC partial on the page only. The simulator order underneath
+            # remains DAY pending cancel until complete_cancel. This checks cancel routing.
             paused_at = sim.inspect_order(limit.id).updated_at
             page["as read"] = {
                 "status": "partially_filled",
@@ -945,6 +938,10 @@ def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
         else:
             sim.complete_cancel(limit.id)  # the ambiguous order ends; the page is verifiable
             expected = 10 - reserved_known
+        if recovery != "same GTC order works again the next day":
+            assert guard.exit_act_owed("RTH")
+            assert guard._ladder_read_class("RTH") == (1, True)
+            ladder._spend_read_room(guard.lane)
         tiers._tick(guard, "100.00", "RTH")
         assert _exit_qtys(sim) == [Decimal(expected)], (case, recovery)
         assert guard.protection_fault_code != "EXIT_RESERVATION_UNKNOWN"
@@ -1052,7 +1049,7 @@ def test_the_sdk_and_read_path_of_open_states_are_as_they_were(side: str, status
 @pytest.mark.parametrize("side", ["sell", "buy"])
 @pytest.mark.parametrize("status", ["stopped", "accepted_for_bidding"])
 @pytest.mark.parametrize("adjacent", [False, True], ids=["alone", "beside a known one"])
-def test_an_order_in_an_unresolved_open_state_is_not_a_known_zero(
+def test_stopped_and_accepted_for_bidding_have_unknown_reservations(
     side: str, status: str, adjacent: bool
 ) -> None:
     orders = [_status_order(side, status)]
@@ -1151,16 +1148,14 @@ def test_the_shared_remainder_and_stop_coverage_keep_their_meaning() -> None:
 # ============================================================================================
 
 
+@pytest.mark.parametrize("other_only", [False, True])
 def test_a_422_on_one_entrys_rest_is_not_charged_to_another_lanes_entry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other_only: bool
 ) -> None:
     """Two entries rest unfilled past sixty seconds, A on the first lane and B on the second.
 
-    The coverage pass asks one rebuild for both. The broker answers A's cancel with 422, and
-    the rebuild ends there, before it reaches B. The refusal is counted on A's lane and A's
-    request is held from the second refusal; B was never tried, so nothing is counted on B's
-    lane and its request is not held for the thirty seconds of a refused cancel. (On 3d234f2
-    both refusals were charged to B as well, and B was held as if it had been refused.)
+    The rebuild starts for both orders or for B alone. A aborts two restores with 422.
+    While A is held the next restore must reach B, without a third attempt on A.
     """
     monkeypatch.setattr(execution, "LEDGER_REBUILD_MIN_INTERVAL_SECS", 3600.0)
     sims = ladder._resting_sims()
@@ -1189,14 +1184,26 @@ def test_a_422_on_one_entrys_rest_is_not_charged_to_another_lanes_entry(
             ladder._backdate(ctx.guards[symbol].parent, 61.0)
         sims[first].fail_next("cancel_order_by_id", 422, times=50)
 
+    if other_only:
+        real_requests = execution._entry_rest_rebuild_requests
+
+        def only_b(*args: Any, **kwargs: Any) -> dict[str, tuple[str, bool]]:
+            return {
+                k: v
+                for k, v in real_requests(*args, **kwargs).items()
+                if k.startswith(second + ":")
+            }
+
+        monkeypatch.setattr(execution, "_entry_rest_rebuild_requests", only_b)
     run = ladder._supervise(tmp_path, sims, {3: entries, 6: sixty_seconds_later}, ticks=14)
     on_a = ladder._published_counters(run.status, first)
     on_b = ladder._published_counters(run.status, second)
     assert on_a["exit_cancel_422_entry"] >= 2 and on_a["exit_cancel_422_total"] >= 2
     assert on_b.get("exit_cancel_422_entry", 0) == 0
     assert on_b.get("exit_cancel_422_total", 0) == 0
-    # B was asked for again on the passes after each failed rebuild, not held for thirty seconds.
-    assert on_b["pass_rebuild_entry_rest_total"] > on_a["pass_rebuild_entry_rest_total"]
+    assert len(sims[first].calls("cancel_order_by_id")) == on_a["exit_cancel_422_entry"] == 2
+    assert [c.path for c in sims[second].calls("cancel_order_by_id")] == [f"/orders/{seen['AMD']}"]
+    assert sims[second].inspect_order(seen["AMD"]).status.value == "canceled"
 
 
 # ============================================================================================
@@ -1342,7 +1349,10 @@ def test_a_rebuild_at_the_floor_charges_the_cap_and_never_the_reserve(
         assert paid["rebuild_reads_over_cap_total"] == len(paid["reads"]) == 2
 
 
-def test_the_rebuild_of_a_new_scan_charges_every_read_it_sends(tmp_path: Path) -> None:
+@pytest.mark.parametrize("scenario", ["normal", "five", "missing"])
+def test_the_rebuild_of_a_new_scan_charges_every_read_it_sends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
     """The supervisor's own rebuild, with one unchanged adopted guard on the first lane.
 
     The account refresh, the restore's open-order list and the stop check's pair: six reads on
@@ -1368,16 +1378,339 @@ def test_the_rebuild_of_a_new_scan_charges_every_read_it_sends(tmp_path: Path) -
     def freed(ctx: SimpleNamespace) -> None:
         for lane in ctx.farm.lanes.values():
             _fresh_budget(lane)
+        lane = ctx.farm.lanes[ladder._ACCOUNT]
+        if scenario == "five":
+            ladder._starve_to(lane, 5)
+        if scenario == "missing":
+            real = execution._read_broker_snapshots
+
+            def disappear(*args: Any, **kwargs: Any) -> Any:
+                monkeypatch.setattr(execution, "_read_broker_snapshots", real)
+                sim = sims[ladder._ACCOUNT]
+                sim.external_cancel(tiers._resting_stops(sim, "AMD")[0].id)
+                return real(*args, **kwargs)
+
+            monkeypatch.setattr(execution, "_read_broker_snapshots", disappear)
         ladder._marker(sims, marks, "freed")(ctx)
         budget(ctx, "freed")
 
     def rebuilt(ctx: SimpleNamespace) -> None:
         ladder._marker(sims, marks, "rebuilt")(ctx)
         budget(ctx, "rebuilt")
+        lane = ctx.farm.lanes[ladder._ACCOUNT]
+        if scenario == "five":
+            used["floor"] = {
+                "room": execution.unused_entry_modify_rpm_headroom(lane)
+                - execution.effective_passive_entry_repeg_min_headroom_rpm(lane),
+                "extra": lane.counters.get("rebuild_reads_unslotted_total", 0),
+            }
 
     ladder._supervise(tmp_path, sims, {2: starve, 4: freed, 5: rebuilt}, ticks=6, cadence=3600.0)
     for acct, sim in sims.items():
         names = ladder._read_names(sim, marks["freed"][acct], marks["rebuilt"][acct])
         restore = ["get_orders"] if acct == ladder._ACCOUNT else []
-        assert names == [*ladder._ACCOUNT_REFRESH, *restore, *ladder._STOP_CHECK_PAIR], acct
-        assert used["rebuilt"][acct] - used["freed"][acct] == len(names), acct
+        missing = scenario == "missing" and acct == ladder._ACCOUNT
+        verify = ["get_open_position", "get_order_by_id", "get_orders"] if missing else []
+        assert names == [*ladder._ACCOUNT_REFRESH, *restore, *ladder._STOP_CHECK_PAIR, *verify], (
+            acct
+        )
+        if missing:
+            assert tiers._stop_cover_qty(sim, "AMD") == 10
+            assert (
+                sum(
+                    c.name == "submit_order"
+                    for c in sim.call_log[marks["freed"][acct] : marks["rebuilt"][acct]]
+                )
+                == 1
+            )
+        extra = int(scenario == "five" and acct == ladder._ACCOUNT)
+        assert used["rebuilt"][acct] - used["freed"][acct] == len(names) + int(missing) - extra, (
+            acct
+        )
+    if scenario == "five":
+        assert used["floor"] == {"room": 0, "extra": 1}
+
+
+@pytest.mark.parametrize("long", [True, False])
+def test_pending_gtc_cancel_then_missing_free_quantity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, long: bool
+) -> None:
+    sim, guard = _plain_flattening(tmp_path, long, 10)
+    limit = sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=2,
+            side=OrderSide.SELL if long else OrderSide.BUY,
+            limit_price=150.0 if long else 50.0,
+            time_in_force=TimeInForce.GTC,
+        )
+    )
+    sim.defer_cancels(limit.id, show_pending_cancel=True)
+    position = sim.get_open_position
+
+    def changing(symbol: str) -> Any:
+        answer = position(symbol)
+        if sim.inspect_order(limit.id).status.value == "pending_cancel":
+            return _with_field(answer, _MISSING, long)
+        return answer
+
+    monkeypatch.setattr(sim, "get_open_position", changing)
+    mark = len(sim.call_log)
+    for _ in range(2):
+        tiers._tick(guard, "100.00", "RTH")
+        assert not ladder._refused_for_quantity(sim, mark)
+        assert ladder._reads(sim, mark)[-1] == "get_open_position"
+    assert sim.inspect_order(limit.id).status.value == "pending_cancel"
+    assert _exit_qtys(sim) == [Decimal(8)]
+
+
+@pytest.mark.parametrize("case", ["residual", "unknown residual", "opposite buy"])
+def test_retry_sizing_after_uncertain_403(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    residual = case != "opposite buy"
+    if residual:
+        sim, guard, _stop, price = ladder._residual(tmp_path)
+    else:
+        sim, guard = _plain_flattening(tmp_path, True, 10)
+        price = Decimal("100")
+        buy = sim.submit_order(
+            LimitOrderRequest(
+                symbol="NVDA",
+                qty=1,
+                side=OrderSide.BUY,
+                limit_price=50.0,
+                time_in_force=TimeInForce.DAY,
+            )
+        )
+    limit = sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=2,
+            side=OrderSide.SELL,
+            limit_price=150.0,
+            time_in_force=TimeInForce.GTC,
+        )
+    )
+    sim.defer_cancels(limit.id, show_pending_cancel=True)
+    sim.cancel_order_by_id(limit.id)
+    position = sim.get_open_position
+    orders = sim.get_orders
+
+    def missing(symbol: str) -> Any:
+        return _with_field(position(symbol), _MISSING, True)
+
+    def page(*args: Any, **kwargs: Any) -> Any:
+        return [
+            o.model_copy(update={"qty": None}) if o.id == limit.id and case != "residual" else o
+            for o in orders(*args, **kwargs)
+        ]
+
+    monkeypatch.setattr(sim, "get_open_position", missing)
+    monkeypatch.setattr(sim, "get_orders", page)
+    mark = len(sim.call_log)
+    tiers._tick(guard, price, "RTH")
+    assert ladder._refused_for_quantity(sim, mark) == ["submit_order"]
+    assert guard.exit_fallback_size_refused
+    if not residual:
+        assert sim.inspect_order(buy.id).status.value == "canceled"
+    tiers._tick(guard, price, "RTH")
+    assert ladder._refused_for_quantity(sim, mark) == ["submit_order"]
+    if residual:
+        assert tiers._stop_cover_qty(sim, "NVDA") == 5
+    if case == "residual":
+        assert _exit_qtys(sim) == [Decimal(3)]
+    else:
+        assert _exit_qtys(sim) == [] and guard.exit_act_owed("RTH")
+        assert guard.protection_fault_code == "EXIT_RESERVATION_UNKNOWN"
+        sim.complete_cancel(limit.id)
+        tiers._tick(guard, price, "RTH")
+        assert _exit_qtys(sim) == [Decimal(5 if residual else 10)]
+
+
+@pytest.mark.parametrize("live", [True, False], ids=["funded", "paper"])
+@pytest.mark.parametrize("cancelled_first", [False, True], ids=["before_cancel", "before_submit"])
+def test_armed_flip_rechecks_unadopted_pair_on_each_act(
+    tmp_path: Path, live: bool, cancelled_first: bool
+) -> None:
+    if live:
+        sim = tiers._live_sim(session="RTH")
+        farm, lane = tiers._live_farm(tmp_path / "live", sim)
+    else:
+        farm, sim = ladder._paper_farm(tmp_path, "RTH", auto_fill=True)
+        lane = farm.lanes[ladder._ACCOUNT]
+    sim.open_position(_SOXL, 82, "20.00")
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    start = datetime.now(UTC)
+    for seconds in (0, 100, 200):
+        execution.apply_regime_flip_policy(
+            guards,
+            market_regime=-1,
+            rows={},
+            session="RTH",
+            generation_utc=start + timedelta(seconds=seconds),
+        )
+    assert guard.regime_flip_flatten and guard.reverse_flatten
+    if cancelled_first:
+        tiers._tick(guard, "20.00", "RTH")
+        assert tiers._stop_cover_qty(sim, _SOXL) == 0
+    sim.open_position(_SOXS, 24, "30.00")
+    ladder._starve_to(lane, 4)
+    assert not execution._take_last_class_rebuild_slots(
+        farm, 3, "scan", lambda *a: None, room_for=2, consume=False
+    )
+    # Before submit there is no intervening scan to discover the partner.
+    if not cancelled_first:
+        execution.apply_regime_flip_policy(
+            guards,
+            market_regime=-1,
+            rows={},
+            session="RTH",
+            generation_utc=start + timedelta(seconds=300),
+            defer_live_arming=True,
+        )
+    mark = len(sim.call_log)
+    for _ in range(2):
+        tiers._tick(guard, "20.00", "RTH")
+    assert not [call for call in sim.call_log[mark:] if call.name == "cancel_order_by_id"]
+    assert _sells(sim, _SOXL) == [] and tiers._position_qty(sim, _SOXL) == 82
+    assert not guard.reverse_flatten and not guard.triggered
+    assert guard.reverse_candidate is None
+
+
+@pytest.mark.parametrize("live", [True, False], ids=["funded", "paper"])
+@pytest.mark.parametrize("event", ["after adoption", "deferred", "owner close", "native fill"])
+def test_supervisor_regime_hedge_and_withdrawal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool, event: str
+) -> None:
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.setattr(execution.engine, "REGIME_FLIP_MIN_SECONDS", 0)
+    sims = ladder._resting_sims("RTH")
+    sim = tiers._live_sim(session="RTH") if live else sims[ladder._ACCOUNT]
+    sim.set_price(_SOXL, "20.00")
+    sim.set_price(_SOXS, "30.00")
+    sim.open_position(_SOXL, 82, "20.00")
+    scan_path = tmp_path / "manifests" / tiers._SCAN_MANIFEST
+    seen: dict[str, Any] = {}
+
+    def bearish(ctx: SimpleNamespace) -> None:
+        _bearish_scan(scan_path)
+
+    def qualifying(ctx: SimpleNamespace) -> None:
+        if event == "after adoption":
+            original = execution._read_broker_snapshots
+
+            def buy(*args: Any, **kwargs: Any) -> Any:
+                monkeypatch.setattr(execution, "_read_broker_snapshots", original)
+                sim.open_position(_SOXS, 24, "30.00")
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(execution, "_read_broker_snapshots", buy)
+        bearish(ctx)
+
+    def after_scan(ctx: SimpleNamespace) -> None:
+        guard = ctx.guards[_SOXL]
+        seen["armed"] = guard.regime_flip_flatten and guard.reverse_candidate is not None
+        if event == "after adoption":
+            seen["unadopted"] = _SOXS not in ctx.guards
+            for _ in range(2):
+                tiers._tick(guard, "20.20", "RTH")
+        elif event == "deferred":
+            sim.open_position(_SOXS, 24, "30.00")
+            ladder._starve_to(guard.lane, 4)
+            bearish(ctx)
+
+    def print_price(ctx: SimpleNamespace) -> None:
+        if event == "deferred":
+            guard = ctx.guards[_SOXL]
+            if seen.get("printed"):
+                time.sleep(1.05)
+            guard.on_price(Decimal("20.20"), "RTH")
+            seen["printed"] = guard.lane.counters.get("rebuild_deferred_total", 0)
+
+    script: dict[int, Callable[[SimpleNamespace], Any]] = {
+        2: bearish,
+        3: bearish,
+        4: qualifying,
+        5: after_scan,
+        6: print_price,
+        7: print_price,
+    }
+    if not live:
+        del script[2], script[3]
+    run = tiers._run_p3_supervisor(
+        tmp_path,
+        sim if live else sims,
+        session="RTH",
+        ticks=7,
+        script=script,
+        cadence=2.0,
+        scan_doc=_bullish_scan(),
+        constants={"GUARD_REST_POLL_SECS": 0.0, "_minute_of_day_et": lambda _now: 11 * 60},
+    )
+    if event in ("after adoption", "deferred"):
+        assert not sim.calls("cancel_order_by_id")
+        # A price ratchet may leave both the stop and its successor visible until settlement.
+        sim.set_price(_SOXL, "20.20")
+        sim.advance(1)
+        assert tiers._position_qty(sim, _SOXL) == 82
+        assert _sells(sim, _SOXL) == [] and tiers._stop_cover_qty(sim, _SOXL) == 82
+        assert tiers._position_qty(sim, _SOXS) == 24
+        if event == "after adoption":
+            assert seen["unadopted"] and not seen["armed"]
+        else:
+            assert seen["armed"] and seen["printed"] >= 2
+        return
+    assert seen["armed"]
+    guards = run.ctx.guards
+    guard = guards[_SOXL]
+    farm = run.ctx.farm
+    if event == "owner close":
+        tiers._tick(guard, "20.00", "RTH")
+        assert tiers._stop_cover_qty(sim, _SOXL) == 0
+    sim.open_position(_SOXS, 24, "30.00")
+    execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    assert not guard.regime_flip_flatten
+    if event == "owner close":
+        sim.open_position(_SOXL, -82, "20.00")
+    else:
+        sim.fill(guard.child.id)
+    guard.child = sim.get_order_by_id(guard.child.id)
+    assert any(tag.endswith(":SOXL:FLAT") for tag in tiers._cover(farm, guards, "RTH"))
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    _, closed = ladder._close_step(farm, guards, pending, {})
+    assert _SOXL in closed["recorded_cooldowns"]
+    assert closed["enqueued_reverses"] == [] and pending == {}
+    assert guard.reverse_candidate is None
+
+
+@pytest.mark.parametrize("independent", ["climax", "stop", "unverified"])
+def test_regime_veto_preserves_independent_protection(tmp_path: Path, independent: str) -> None:
+    farm, sim = ladder._paper_farm(tmp_path, "RTH")
+    sim.open_position(_SOXL, 82, "20.00")
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    ladder._flip_to(guards, -1)
+    if independent == "unverified":
+        sim.fail_next("get_all_positions", 503)
+        tiers._tick(guard, "20.00", "RTH")
+        assert not sim.calls("cancel_order_by_id") and not _sells(sim, _SOXL)
+        assert guard.exit_act_owed("RTH")
+    elif independent == "climax":
+        candidate = guard._arm_climax_reverse(Decimal("20.00"), "RTH", now_utc=datetime.now(UTC))
+        guard.save()
+    else:
+        tiers._tick(guard, "20.00", "RTH")
+        assert guard.trigger_cause == "REVERSE_FLATTEN"
+    sim.open_position(_SOXS, 24, "30.00")
+    if independent == "stop":
+        tiers._tick(guard, guard.stop - Decimal("0.10"), "RTH")
+        assert guard.trigger_cause == "STOP_BREACH" and _sells(sim, _SOXL) == ["market"]
+    else:
+        execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+        if independent == "climax":
+            assert guard.reverse_flatten and guard.reverse_candidate == candidate
+        else:
+            assert not guard.triggered and not guard.reverse_flatten
+            assert tiers._stop_cover_qty(sim, _SOXL) == 82
