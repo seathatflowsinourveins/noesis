@@ -155,15 +155,33 @@ probe_omniroute() {
 
 paper_farm_preflight() {
   PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$2/src" "$1" -c '
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
+from zoneinfo import ZoneInfo
 from tier0_sota import engine, risk
 from tier0_sota.live import ALPACA_LANE_PROFILES, PAPER_ALPACA_ENDPOINT, IbkrPaperAdapter
 ibkr = IbkrPaperAdapter(Path(sys.argv[1]))
 if PAPER_ALPACA_ENDPOINT != "https://paper-api.alpaca.markets" or ibkr.connection_spec["port"] != 4002:
     raise SystemExit("unexpected paper endpoint or IBKR port")
-print("PREFLIGHT_OK", list(ALPACA_LANE_PROFILES), ibkr.connection_spec["port"], risk.MAX_STOP_LOSS_PCT)
-' "$3"
+now = datetime.fromisoformat(sys.argv[2]) if sys.argv[2] else datetime.now(timezone.utc)
+et = now.astimezone(ZoneInfo("America/New_York"))
+day = et.date() + timedelta(days=int(et.hour >= 20))
+calendar = engine.session_calendar_consistency(day)
+if calendar["consistent"] is not True:
+    raise SystemExit("calendar_unverified=" + calendar["reason"])
+reason = "OPEN"
+if not calendar["is_session"]:
+    reason = "weekend" if day.weekday() >= 5 else "holiday"
+elif et.hour == 20:
+    # The NMS pause only explains an explicit CLOSED from the supervisor.
+    # An overnight ATS can still be supervising during this hour.
+    reason = "nightly_pause"
+elif engine.classify_us_equity_session_et(int(now.timestamp()) * 10**9) == "CLOSED":
+    reason = "early_close"
+print("PREFLIGHT_OK", list(ALPACA_LANE_PROFILES), ibkr.connection_spec["port"],
+      risk.MAX_STOP_LOSS_PCT, "session=" + reason)
+' "$3" "${4:-}"
 }
 
 check_lossless_coverage() {
@@ -180,7 +198,11 @@ def unsafe(reason):
 if not max_age.isascii() or not max_age.isdecimal():
     sys.exit("TIER0_RECEIPT_MAX_AGE_SECS must be a nonnegative integer")
 try:
-    doc = json.loads(Path(path).read_bytes())
+    with Path(path).open("rb") as stream:
+        raw = stream.read(2**20 + 1)
+    if len(raw) > 2**20:
+        unsafe("receipt exceeds 1 MiB")
+    doc = json.loads(raw)
 except (OSError, ValueError) as exc:
     unsafe(f"{path}: {exc}")
 if not isinstance(doc, dict) or not (
@@ -208,23 +230,63 @@ print(f"{lane} unprotected_shares_count=0 generated_at_utc={stamp}")
 ' "$1" "$2" "${TIER0_RECEIPT_MAX_AGE_SECS:-120}"
 }
 
-check_paper_farm_performance_manifest() {
-  python3 -I -S -c '
+# The guard puts mise shims first. The dispatcher cannot start under the 128 MiB cap.
+reconcile_binary() {
+  local bin target
+  if ! bin=$(timeout -k 1s 5s mise which "$1" 2>/dev/null) || [[ -z "$bin" ]]; then
+    bin=$(command -v "$1") || return 1
+  fi
+  # A failed mise lookup can leave command -v pointing back at the shim.
+  [[ -f "$bin" && -x "$bin" && "$bin" != */shims/* ]] || return 1
+  target=$(command -p realpath -e -- "$bin") || return 1
+  [[ ${target##*/} != mise && ! "$target" -ef "$(command -v mise)" ]] || return 1
+  printf '%s\n' "$bin"
+}
+
+# Project just the producer fields used below, once, even when the history is large.
+# Bound individual tokens and reject malformed or concatenated documents.
+check_paper_farm_reconcile_health() {
+  local path="$1/paper_farm_live_performance_manifest.json" jq_bin python_bin
+  [[ -f "$path" ]] || { echo "DEGRADED reconcile=UNVERIFIED manifest_missing"; return 1; }
+  jq_bin=$(reconcile_binary jq) || { echo "DEGRADED reconcile=UNVERIFIED jq_unresolved"; return 1; }
+  python_bin=$(reconcile_binary python3) || { echo "DEGRADED reconcile=UNVERIFIED python3_unresolved"; return 1; }
+  (
+    set -o pipefail
+    ulimit -v 131072 || return 1
+    # shellcheck disable=SC2016  # jq program variables
+    timeout 40s "$jq_bin" -nce --stream '
+    reduce (inputs | select((.[0] | length) <= 1 or .[0][0] == "paper_live_deployed_blockers")) as $event ({};
+      ($event[0]) as $p |
+      if .done then error("multiple documents")
+      elif ($p | length) == 0 or ($p[0] | type) != "string" then error("expected object")
+      elif ($event | length) == 1 then
+        if ($p | length) == 1 then .done = true else . end
+      elif (["schema_version","paper_only","live_execution_enabled","generated_at_utc",
+             "paper_live_deployed","paper_live_deployed_blockers","execution_status"] | index($p[0])) == null then .
+      elif ($p | length) == 1 or
+           (($p | length) == 2 and $p[0] == "paper_live_deployed_blockers" and
+            ($p[1] | type) == "number" and $p[1] < 128) then
+        if (getpath($p) != null or ($event[1] | tostring | length) > 512) then error("invalid field")
+        else setpath($p; $event[1]) end
+      else error("unexpected field shape") end)
+    | if .done then del(.done) else error("incomplete manifest") end
+    ' "$path" | "$python_bin" -I -S -c '
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import sys
 
-path, max_age = sys.argv[1:]
+directory, max_age, reason = sys.argv[1:]
 def unsafe(reason):
-    sys.exit(f"invalid or unsafe paper farm performance manifest: {reason}")
+    sys.exit(f"DEGRADED reconcile=UNVERIFIED invalid or unsafe paper farm performance manifest: {reason}")
 
 if not max_age.isascii() or not max_age.isdecimal() or int(max_age) <= 0:
     unsafe("PAPER_FARM_MANIFEST_MAX_AGE_SECONDS must be a positive integer")
 try:
-    doc = json.loads(Path(path).read_bytes())
-except (OSError, ValueError) as exc:
-    unsafe(f"{path}: {exc}")
+    doc = json.load(sys.stdin)
+except ValueError:
+    unsafe("missing or unreadable projection")
 if not isinstance(doc, dict):
     unsafe("manifest root must be a JSON object")
 schema = doc.get("schema_version")
@@ -251,88 +313,60 @@ age = (datetime.now(timezone.utc) - generated).total_seconds()
 if not -60 <= age <= int(max_age):
     unsafe(f"manifest age {age:.3f}s outside [-60, {max_age}] seconds")
 print(f"schema={schema} generated_at_utc={stamp} age_s={age:.1f}")
-' "$1" "${PAPER_FARM_MANIFEST_MAX_AGE_SECONDS:-600}"
-}
+deployed = doc.get("paper_live_deployed")
+blockers = doc.get("paper_live_deployed_blockers")
+if type(deployed) is not bool or not isinstance(blockers, list) or not all(
+    isinstance(b, str) and b for b in blockers
+):
+    unsafe("missing or malformed deployment evidence")
 
-check_paper_farm_reconcile_health() {
-  python3 -I -S -c '
-import json
-from pathlib import Path
-import sys
-
-manifests_dir = Path(sys.argv[1])
-perf_path = manifests_dir / "paper_farm_live_performance_manifest.json"
-lane_specs = (
-    ("ALPACA_PA1", manifests_dir / "alpaca_pa1_live_automation_status.json"),
-    ("ALPACA_PA2", manifests_dir / "alpaca_pa2_live_automation_status.json"),
-    ("ALPACA_PA3", manifests_dir / "alpaca_pa3_live_automation_status.json"),
-)
-present_lanes = [(alias, p) for alias, p in lane_specs if p.is_file()]
-if not perf_path.is_file() and not present_lanes:
-    print("reconcile_health=skipped_absent")
-    raise SystemExit(0)
-
+closed = (reason in {"weekend", "nightly_pause", "holiday", "early_close"}
+          and doc.get("execution_status") == "CLOSED"
+          and "SUPERVISOR:CLOSED" in blockers and not deployed)
+if closed:
+    print(f"session=CLOSED reason={reason}")
+faults = [b for b in blockers if not closed or not re.fullmatch(
+    r"SUPERVISOR:CLOSED|ALPACA_PA[123]:worker_fills=[0-9]+", b
+)]
 issues = []
-degraded_lanes = []
-blockers_out = []
-deployed_state = "unset"
-
-if perf_path.is_file():
+if not closed and reason in {"weekend", "holiday", "early_close"}:
+    issues.append(f"session=CLOSED reason={reason} supervisor_inconsistent")
+if faults or (not deployed and not closed) or (deployed and doc.get("execution_status") not in ("SUPERVISING", "ORDER_ACKNOWLEDGED")):
+    issues.append(f"paper_live_deployed={str(deployed).lower()} blockers=" + ",".join(faults))
+for n in (1, 2, 3):
+    alias = f"ALPACA_PA{n}"
+    path = Path(directory) / f"alpaca_pa{n}_live_automation_status.json"
     try:
-        perf_doc = json.loads(perf_path.read_bytes())
-    except (OSError, ValueError) as exc:
-        issues.append(f"perf_manifest_parse_error={exc}")
-    else:
-        if not isinstance(perf_doc, dict):
-            issues.append("perf_manifest_not_object")
-        else:
-            deployed = perf_doc.get("paper_live_deployed")
-            if deployed is False:
-                deployed_state = "false"
-                issues.append("paper_live_deployed=false")
-                raw_blockers = perf_doc.get("paper_live_deployed_blockers")
-                if isinstance(raw_blockers, list):
-                    blockers_out = [str(b) for b in raw_blockers if b is not None]
-            elif deployed is True:
-                deployed_state = "true"
-            elif deployed is not None:
-                deployed_state = "invalid"
-                issues.append(f"paper_live_deployed_invalid={deployed!r}")
-
-for default_alias, lane_path in present_lanes:
-    try:
-        lane_doc = json.loads(lane_path.read_bytes())
-    except (OSError, ValueError) as exc:
-        degraded_lanes.append(f"{default_alias}(parse_error={exc})")
+        with path.open("rb") as stream:
+            data = stream.read(2**20 + 1)
+        if len(data) > 2**20:
+            raise ValueError("oversized")
+        lane = json.loads(data)
+    except (OSError, ValueError, RecursionError):
+        lane = None
+    if not isinstance(lane, dict) or lane.get("account_alias") != alias:
+        issues.append(f"{alias}(reconcile_status=UNVERIFIED)")
         continue
-    if not isinstance(lane_doc, dict):
-        degraded_lanes.append(f"{default_alias}(invalid_json_object)")
-        continue
-    lane_name = str(lane_doc.get("account_alias") or default_alias).strip() or default_alias
-    rec_status = str(lane_doc.get("reconcile_status") or "").strip().upper()
-    raw_parked = lane_doc.get("reconcile_parked_fills_count")
-    try:
-        parked = int(raw_parked) if raw_parked is not None and not isinstance(raw_parked, bool) else 0
-    except (TypeError, ValueError):
-        parked = -1
-    if rec_status == "FAILING":
-        degraded_lanes.append(
-            f"{lane_name}(reconcile_status={rec_status},reconcile_parked_fills_count={parked})"
-        )
+    parked = lane.get("reconcile_parked_fills_count")
+    status = lane.get("reconcile_status")
+    count = lane.get("reconcile_faults", 0)
+    if (status == "FAILING" or (type(parked) is int and parked > 0)
+        or (type(count) is int and count > 0) or lane.get("inventory_parity_reason") == "share_mismatch"):
+        status = "FAILING"
+    elif (status != "OK" or type(parked) is not int or parked != 0 or type(count) is not int
+          or count != 0 or lane.get("inventory_parity_ok") is not True):
+        status = "UNVERIFIED"
+    if status != "OK":
+        issues.append(f"{alias}(reconcile_status={status},reconcile_parked_fills_count={str(parked)[:32]})")
 
-if issues or degraded_lanes:
-    parts = ["DEGRADED"]
-    if issues:
-        parts.extend(issues)
-    if degraded_lanes:
-        parts.append("lanes=" + ";".join(degraded_lanes))
-    if blockers_out:
-        parts.append("blockers=" + ",".join(blockers_out[:12]))
-    print(" ".join(parts))
+if issues:
+    print("DEGRADED", *issues)
     raise SystemExit(1)
-
-print(f"reconcile_health=ok lanes_checked={len(present_lanes)} paper_live_deployed={deployed_state}")
-' "$1"
+if closed:
+    raise SystemExit(3)
+print("reconcile_health=ok lanes_checked=3 paper_live_deployed=true")
+' "$1" "${PAPER_FARM_MANIFEST_MAX_AGE_SECONDS:-600}" "${2:-OPEN}"
+  )
 }
 
 probe_all_portals() {
@@ -463,7 +497,11 @@ def unsafe(reason):
 if not max_age.isascii() or not max_age.isdecimal() or int(max_age) <= 0:
     unsafe("TIER0_RESTIC_BACKUP_MAX_AGE_SECS must be a positive integer")
 try:
-    doc = json.loads(Path(path).read_bytes())
+    with Path(path).open("rb") as stream:
+        raw = stream.read(2**20 + 1)
+    if len(raw) > 2**20:
+        unsafe("receipt exceeds 1 MiB")
+    doc = json.loads(raw)
 except (OSError, ValueError) as exc:
     unsafe(f"{path}: {exc}")
 if not isinstance(doc, dict):
@@ -623,6 +661,8 @@ record_gate() {
   if [[ "$ok" == "true" ]]; then
     GATES_PASSED=$((GATES_PASSED + 1))
     log_line "OK" "${name}: ${detail}"
+  elif [[ "$ok" == null ]]; then
+    log_line "CLOSED" "${name}: ${detail}"
   else
     log_line "FAIL" "${name}: ${detail}"
     FAILURES_JSON="$(jq --arg msg "${name}: ${detail}" '. + [$msg]' <<<"$FAILURES_JSON")"
@@ -885,7 +925,7 @@ for tmr in "${SYSTEMD_TIMERS[@]}"; do
     tier0-multi-runtime-convergence.timer|tier0-workstation-sota-guard.timer)
       if [[ "$tstate" == inactive && "$tenabled" =~ ^(disabled|masked|masked-runtime)$ &&
             "$sactive_rc" -eq 0 && "$sload_rc" -eq 0 &&
-            ( "$sactive" == inactive || ( "$tmr" == tier0-workstation-sota-guard.timer && "$sactive" == activating ) ) &&
+            ( "$sactive" == inactive || ( "$tmr" == tier0-workstation-sota-guard.timer && ( "$sactive" == activating || "$sactive" == failed ) ) ) &&
             "$sload" == loaded ]]; then
         TMR_HELD+=("$tmr(parked)")
         TMR_OK=$((TMR_OK + 1))
@@ -907,6 +947,13 @@ for tmr in "${SYSTEMD_TIMERS[@]}"; do
     if [[ "$sresult" == "success" ]] || [[ -z "$sresult" && "$sexec_rc" -eq 0 && "$sexec_ts" == "0" ]]; then
       svc_result_ok=true
     fi
+  fi
+  # Never feed the previous guard failure back into this run. The timer,
+  # service load, state reads and every other paired Result remain mandatory.
+  if [[ "$tmr" == tier0-workstation-sota-guard.timer && "$sload" == loaded &&
+        "$sload_rc" == 0 && "$sactive_rc" == 0 && "$sresult_rc" == 0 &&
+        "$sactive" =~ ^(inactive|active|activating|failed)$ ]]; then
+    svc_result_ok=true
   fi
   if [[ "$tstate_rc" -eq 0 && "$tstate" == "active" && "$tenabled_rc" -eq 0 && ( "$tenabled" == "enabled" || "$tenabled" == "enabled-runtime" ) && "$svc_result_ok" == "true" ]]; then
     TMR_OK=$((TMR_OK + 1))
@@ -1184,29 +1231,22 @@ fi
 PF_OK=false
 PF_OUT="python_venv_missing"
 PAPER_MANIFESTS_DIR="${TIER0_PAPER_MANIFESTS_DIR:-${DATA_ROOT}/manifests}"
-PERF_MANIFEST="${PAPER_MANIFESTS_DIR}/paper_farm_live_performance_manifest.json"
-PERF_OK=false
-PERF_DETAIL="manifest_missing"
-RECONCILE_HEALTH_OK=false
-RECONCILE_HEALTH_DETAIL="not_checked"
+PAPER_CLOSED=false
 if [[ -n "$PY_BIN" ]]; then
   if PF_OUT=$(paper_farm_preflight "$PY_BIN" "$REPO_ROOT" "$PAPER_MANIFESTS_DIR" 2>&1); then
     PF_OK=true
   fi
 fi
-if [[ -f "$PERF_MANIFEST" ]]; then
-  if PERF_DETAIL=$(check_paper_farm_performance_manifest "$PERF_MANIFEST" 2>&1); then
-    PERF_OK=true
-  fi
+health_rc=0
+health=$(check_paper_farm_reconcile_health "$PAPER_MANIFESTS_DIR" "${PF_OUT##*session=}" 2>&1) || health_rc=$?
+paper_ok=false
+if [[ $PF_OK == true && $health_rc == 0 ]]; then
+  paper_ok=true
+elif [[ $PF_OK == true && $health_rc == 3 && "$health" == *"session=CLOSED reason="* ]]; then
+  PAPER_CLOSED=true
+  paper_ok=null
 fi
-if RECONCILE_HEALTH_DETAIL=$(check_paper_farm_reconcile_health "$PAPER_MANIFESTS_DIR" 2>&1); then
-  RECONCILE_HEALTH_OK=true
-fi
-if [[ "$PF_OK" == "true" && "$PERF_OK" == "true" && "$RECONCILE_HEALTH_OK" == "true" ]]; then
-  record_gate "paper_farm_preflight" "true" "preflight=true manifest_safe=true reconcile_health=true manifest=${PERF_DETAIL} reconcile=${RECONCILE_HEALTH_DETAIL} output=${PF_OUT}"
-else
-  record_gate "paper_farm_preflight" "false" "preflight=${PF_OK} manifest_safe=${PERF_OK} reconcile_health=${RECONCILE_HEALTH_OK} manifest=${PERF_DETAIL} reconcile=${RECONCILE_HEALTH_DETAIL} output=${PF_OUT}"
-fi
+record_gate paper_farm_preflight "$paper_ok" "preflight=$PF_OK reconcile=$health output=$PF_OUT"
 
 # 12. OmniRoute local router (:20128)
 OMNI_OK=false
@@ -1382,7 +1422,11 @@ esac
 
 # Atomically write workstation_preflight_resume_manifest.json
 FAIL_COUNT="$(jq 'length' <<<"$FAILURES_JSON")"
-if [[ "$FAIL_COUNT" -eq 0 && "$GATES_TOTAL" -gt 0 ]]; then
+if [[ "$FAIL_COUNT" -eq 0 && $PAPER_CLOSED == true ]]; then
+  VERDICT="CLOSED"
+  PASSED_BOOL=false
+  READY_LANES_JSON='[]'
+elif [[ "$FAIL_COUNT" -eq 0 && "$GATES_TOTAL" -gt 0 ]]; then
   VERDICT="PASS"
   PASSED_BOOL="true"
   READY_LANES_JSON='["sim-backtest","paper","half-auto-tv","live"]'
@@ -1392,7 +1436,7 @@ else
   READY_LANES_JSON='[]'
 fi
 # Finding #4: lanes are ready only on PASS; zero ready lanes can never publish PASS.
-if [[ "$(jq 'length' <<<"$READY_LANES_JSON")" -eq 0 ]]; then
+if [[ $VERDICT == PASS && "$(jq 'length' <<<"$READY_LANES_JSON")" -eq 0 ]]; then
   VERDICT="FAIL"
   PASSED_BOOL="false"
 fi
@@ -1565,7 +1609,7 @@ else
     "$VERDICT" "$GATES_PASSED" "$GATES_TOTAL" "$PORTALS_HEALTHY" "$READY_LANES_CSV" "$MANIFEST_PATH"
 fi
 
-if [[ "$VERDICT" != "PASS" ]]; then
+if [[ "$VERDICT" != "PASS" && "$VERDICT" != "CLOSED" ]]; then
   exit 1
 fi
 exit 0

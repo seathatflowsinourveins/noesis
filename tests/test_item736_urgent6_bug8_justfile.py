@@ -249,7 +249,7 @@ def test_item665_bug8a_active_midpage_cursor_advance_clears_false_stall_while_re
 def test_item665_bug8b_preflight_paper_reconcile_health_gate_pass_and_degraded(
     tmp_path: Path,
 ) -> None:
-    """Bug #8B: check_paper_farm_reconcile_health passes when healthy/absent and fails DEGRADED."""
+    """Bug #8B: check_paper_farm_reconcile_health passes when healthy and fails DEGRADED."""
     bash = shutil.which("bash")
     assert bash is not None
     preflight = REPO_ROOT / "scripts" / "preflight_resume.sh"
@@ -272,10 +272,10 @@ def test_item665_bug8b_preflight_paper_reconcile_health_gate_pass_and_degraded(
             check=False,
         )
 
-    # 1. Absent manifests directory -> offline/CI safe pass.
+    # 1. Absent evidence cannot verify a reconcile.
     absent_res = _run_check(tmp_path / "absent")
-    assert absent_res.returncode == 0
-    assert "reconcile_health=skipped_absent" in absent_res.stdout
+    assert absent_res.returncode == 1
+    assert "reconcile=UNVERIFIED" in absent_res.stdout
 
     # 2. Healthy deployed manifests -> PASS.
     ok_dir = tmp_path / "ok_manifests"
@@ -287,6 +287,7 @@ def test_item665_bug8b_preflight_paper_reconcile_health_gate_pass_and_degraded(
                 "generated_at_utc": datetime.now(UTC).isoformat(),
                 "paper_only": True,
                 "live_execution_enabled": False,
+                "execution_status": "SUPERVISING",
                 "paper_live_deployed": True,
                 "paper_live_deployed_blockers": [],
             }
@@ -298,6 +299,7 @@ def test_item665_bug8b_preflight_paper_reconcile_health_gate_pass_and_degraded(
             json.dumps(
                 {
                     "account_alias": f"ALPACA_PA{n}",
+                    "inventory_parity_ok": True,
                     "reconcile_status": "OK",
                     "reconcile_parked_fills_count": 0,
                 }

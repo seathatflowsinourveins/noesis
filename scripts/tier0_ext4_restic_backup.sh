@@ -1,4 +1,16 @@
 #!/usr/bin/env bash
+# Include only the managed unit names and their drop-ins. Never traverse /etc as a root.
+select_system_config() {
+  local etc=$1 file
+  SYSTEM_CONFIG=()
+  for file in "$etc"/systemd/system/{tier0,sota}-*.{service,timer,target,socket,path,mount,automount,slice,scope,swap,device}{,.d/*.conf} \
+              "$etc/systemd/journald.conf.d/99-tier0-sota-journal.conf" "$etc/wsl.conf"; do
+    if [[ -f $file || -L $file ]]; then SYSTEM_CONFIG+=("$file"); fi
+  done
+  if [[ -d $etc/noesis ]]; then SYSTEM_CONFIG+=("$etc/noesis"); fi
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -euo pipefail
 
 export LIVE_EXECUTION_ENABLED="false"
@@ -113,6 +125,7 @@ EXEOF
 
 STARTED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 BACKUP_JSON="$WORK_TMP/backup_summary.json"
+select_system_config /etc
 nice -n 19 restic backup \
   --tag tier0-ext4 \
   --exclude-caches \
@@ -123,6 +136,7 @@ nice -n 19 restic backup \
   "$HOME/.config" \
   "$HOME/.local/state" \
   "$HOME/.orca/bots" \
+  "${SYSTEM_CONFIG[@]}" \
   "$STAGE_DIR" > "$BACKUP_JSON"
 
 SNAPSHOT_ID="$("$REPO_ROOT/.venv/bin/python" -B -c '
