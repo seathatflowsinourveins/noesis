@@ -13,6 +13,7 @@ the SDK would send is counted and answered here. No test reaches a network.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import stat
@@ -431,7 +432,7 @@ def test_the_sdk_and_the_agent_are_built_for_one_attempt(
     funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Every retry setting between the workflow and the wire, read where it is handed over."""
-    import pydantic_ai.providers.google as google_provider_mod
+    google_provider_mod = importlib.import_module("pydantic_ai.providers.google")
 
     provider_kwargs: list[dict[str, Any]] = []
     agent_kwargs: list[dict[str, Any]] = []
