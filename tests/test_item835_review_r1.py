@@ -776,6 +776,10 @@ _UNKNOWN_REMAINDERS: dict[str, dict[str, Any]] = {
     "zero quantity": {"qty": "0", "filled_qty": "0"},
     "overfilled": {"qty": "2", "filled_qty": "3"},
     "negative filled": {"qty": "2", "filled_qty": "-1"},
+    # Open states outside the working and cancellation sets (the page lists the order for two
+    # in that state; the release does not cancel it): whether it holds is not known.
+    "stopped": {"status": "stopped"},
+    "accepted for bidding": {"status": "accepted_for_bidding"},
 }
 _CONTROL_REMAINDERS = (
     "known quantity (control)",
@@ -965,6 +969,55 @@ def test_the_reservation_of_well_formed_and_unknown_orders_controls(
 ) -> None:
     order = _book_order(side, **changes)
     assert execution._reserving_exit_side_qty([order], "SYNX", side) == expected
+
+
+def _status_order(side: str, status: str, **changes: Any) -> Any:
+    """``_book_order`` in another state (the companion probe of the open-states case)."""
+    order = _book_order(side, status=status, **changes)
+    assert execution._enum_text(order.status) == status
+    return order
+
+
+@pytest.mark.parametrize("side", ["sell", "buy"])
+@pytest.mark.parametrize(
+    "status", ["stopped", "accepted_for_bidding", "new", "pending_cancel", "held"]
+)
+def test_the_sdk_and_read_path_of_open_states_are_as_they_were(side: str, status: str) -> None:
+    """Characterization, unchanged: neither the remainder nor the working set is widened."""
+    order = _status_order(side, status)
+    assert execution._order_remaining_qty(order) == Decimal("2")
+    working = execution._exit_side_orders([order], "SYNX", side)
+    assert working == ([order] if status == "new" else [])
+
+
+@pytest.mark.parametrize("side", ["sell", "buy"])
+@pytest.mark.parametrize("status", ["stopped", "accepted_for_bidding"])
+@pytest.mark.parametrize("adjacent", [False, True], ids=["alone", "beside a known one"])
+def test_an_order_in_an_unresolved_open_state_is_not_a_known_zero(
+    side: str, status: str, adjacent: bool
+) -> None:
+    orders = [_status_order(side, status)]
+    if adjacent:
+        orders.append(_status_order(side, "pending_cancel", id=UUID(int=2), qty="1"))
+    assert execution._reserving_exit_side_qty(orders, "SYNX", side) is None
+
+
+@pytest.mark.parametrize("side", ["sell", "buy"])
+def test_the_reservation_boundaries_controls(side: str) -> None:
+    other = "buy" if side == "sell" else "sell"
+    active = _status_order(side, "new")
+    cancel = _status_order(side, "pending_cancel", filled_qty="1")
+    held = _status_order(side, "held")
+    other_order = _status_order(other, "stopped")
+    reserve = execution._reserving_exit_side_qty
+    assert reserve([], "SYNX", side) == 0
+    assert reserve([active], "SYNX", side) == Decimal("2")
+    assert reserve([cancel], "SYNX", side) == Decimal("1")
+    assert reserve([held], "SYNX", side) == 0
+    assert reserve([other_order], "SYNX", side) == 0
+    assert reserve([active], "ALT", side) == 0
+    for ended in ("filled", "canceled", "expired", "rejected", "replaced", "done_for_day"):
+        assert reserve([_status_order(side, ended)], "SYNX", side) == 0, ended
 
 
 def test_the_shared_remainder_and_stop_coverage_keep_their_meaning() -> None:

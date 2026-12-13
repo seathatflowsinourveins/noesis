@@ -10031,13 +10031,20 @@ def _available_qty(
     return max(Decimal("0"), available) if long else abs(available)
 
 
+# The states in which an order holds nothing any more, for the reservation sum (Item 835, review
+# round 1): the final ones, a replaced order (its successor is listed on its own) and an order
+# done for the day.
+_RESERVATION_ENDED_STATUSES = frozenset(TERMINAL | {"replaced", "done_for_day"})
+
+
 def _reserving_exit_side_qty(
     open_orders: Iterable[Any], symbol: str, exit_side: str
 ) -> Decimal | None:
     """Shares the open exit-side orders of ``symbol`` still hold (Item 835, review round 1).
 
     Working orders and orders whose cancel is pending (which still hold their shares and can
-    fill) count; a ``held`` leg, which waits for its parent, does not. ``None`` when such an
+    fill) count; a ``held`` leg, which waits for its parent, and an ended order do not; an order
+    in any other state makes the reservation unknown (``None``). ``None`` also when such an
     order states no remaining share count it can be held to (``_reservation_remaining_qty``: a
     notional order, a malformed, non-finite or contradictory quantity): the reservation is
     then unknown, never taken as zero.
@@ -10049,8 +10056,15 @@ def _reserving_exit_side_qty(
         if _enum_text(getattr(order, "side", "")) != exit_side:
             continue
         status = _enum_text(getattr(order, "status", ""))
-        if status not in _WORKING_ORDER_STATUSES and status != "pending_cancel":
+        if status == "held" or status in _RESERVATION_ENDED_STATUSES:
             continue
+        if status not in _WORKING_ORDER_STATUSES and status != "pending_cancel":
+            # Any other state an open page can list (``stopped``: a guaranteed trade not yet
+            # executed; ``accepted_for_bidding``, ``pending_review``, ``suspended``,
+            # ``calculated``, or no status at all): whether and how much it holds is not
+            # known, so the reservation is unknown, never a silent zero. The shared working
+            # and cancellation sets are not widened for this.
+            return None
         remaining = _reservation_remaining_qty(order)
         if remaining is None:
             return None
