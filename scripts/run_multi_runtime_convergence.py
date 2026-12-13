@@ -1146,10 +1146,13 @@ def _summary_source(report: Mapping[str, Any]) -> tuple[str, str | None]:
     return "unbound", None
 
 
-def _router_summary(omni: Mapping[str, Any], *, offline: bool) -> dict[str, str | bool | None]:
+def _router_summary(
+    omni: Mapping[str, Any], *, offline: bool
+) -> dict[str, str | int | bool | None]:
     """Allowlist destination and observation, including pre-liveness catalog records."""
     target, scope, result = "none", "none", "skipped"
     reachable = None
+    http_status = transport_error = None
     if not offline and not omni.get("skipped"):
         origin, _ = _validate_loopback_base_url(omni.get("base_url"))
         if origin is None:
@@ -1160,6 +1163,18 @@ def _router_summary(omni: Mapping[str, Any], *, offline: bool) -> dict[str, str 
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
             target = f"{parsed.scheme}_{host[parsed.hostname or '']}:{port}"
             reachable = omni.get("reachable") is True
+            status = omni.get("http_status")
+            if isinstance(status, int) and 100 <= status <= 599:
+                http_status = status
+            error = omni.get("error")
+            if error in (
+                "request_timeout",
+                "connection_failed",
+                "body_timeout",
+                "body_read_failed",
+                "incomplete_read",
+            ):
+                transport_error = error
             healthy = omni.get("healthy") is True
             if omni.get("availability_scope") == "router_liveness":
                 scope = "router_liveness"
@@ -1178,6 +1193,8 @@ def _router_summary(omni: Mapping[str, Any], *, offline: bool) -> dict[str, str 
         "omniroute_scope": scope,
         "omniroute_result": result,
         "omniroute_reachable": reachable,
+        "omniroute_http_status": http_status,
+        "omniroute_transport_error": transport_error,
     }
 
 
@@ -1431,7 +1448,9 @@ def main(argv: list[str] | None = None) -> int:
             f"invocation_id={summary['invocation_id']} "
             f"generated_at_utc={summary['generated_at_utc']} "
             f"omniroute=(target={hosts['omniroute_target']} "
-            f"scope={hosts['omniroute_scope']} result={hosts['omniroute_result']})"
+            f"scope={hosts['omniroute_scope']} result={hosts['omniroute_result']}) "
+            f"omniroute_http_status={hosts['omniroute_http_status']} "
+            f"omniroute_transport_error={hosts['omniroute_transport_error']}"
         )
         if report["errors"]:
             for err in report["errors"]:

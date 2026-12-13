@@ -349,44 +349,49 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
     monkeypatch.delenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", raising=False)
     monkeypatch.delenv("TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    # Both jobs default to Google since Item 827. This test is about the Anthropic path, so it
+    # selects it in the run config where it used to rely on the default.
+    anthropic = {"config": {"provider": "anthropic", "model": "claude-opus-5-5"}}
+    edgar_config = {"ops": {"pydantic_dbos_edgar_catalyst_op": anthropic}}
+    promptfoo_config = {"ops": {"promptfoo_regression_op": anthropic}}
 
     # 1. Fail-closed on missing daily budget cap.
     with pytest.raises(DailyBudgetExceededError):
-        pydantic_dbos_edgar_catalyst_job.execute_in_process()
+        pydantic_dbos_edgar_catalyst_job.execute_in_process(run_config=edgar_config)
     with pytest.raises(DailyBudgetExceededError):
-        promptfoo_regression_job.execute_in_process()
+        promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
 
     # 2. Fail-closed on zero/negative budget cap.
     monkeypatch.setenv("TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD", "0")
     with pytest.raises(DailyBudgetExceededError):
-        pydantic_dbos_edgar_catalyst_job.execute_in_process()
+        pydantic_dbos_edgar_catalyst_job.execute_in_process(run_config=edgar_config)
     monkeypatch.setenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", "-1.00")
     with pytest.raises(DailyBudgetExceededError):
-        promptfoo_regression_job.execute_in_process()
+        promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
 
     # 3. Fail-closed on missing banked-API credential (zero paid-card fallback / silent fake-green).
     monkeypatch.setenv("TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD", "1.00")
     monkeypatch.setenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", "2.00")
     with pytest.raises(PermissionError, match="ANTHROPIC_API_KEY"):
-        pydantic_dbos_edgar_catalyst_job.execute_in_process()
+        pydantic_dbos_edgar_catalyst_job.execute_in_process(run_config=edgar_config)
     with pytest.raises(PermissionError, match="ANTHROPIC_API_KEY"):
-        promptfoo_regression_job.execute_in_process()
+        promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
 
     # 4. Fail-closed on LIVE_EXECUTION_ENABLED=true.
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-banked-key-not-real")
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "true")
     with pytest.raises(PermissionError, match="LIVE_EXECUTION_ENABLED"):
-        pydantic_dbos_edgar_catalyst_job.execute_in_process()
+        pydantic_dbos_edgar_catalyst_job.execute_in_process(run_config=edgar_config)
     with pytest.raises(PermissionError, match="LIVE_EXECUTION_ENABLED"):
-        promptfoo_regression_job.execute_in_process()
+        promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
 
     # 5. Fail-closed on $25 pool floor breach (headroom <= 0).
     monkeypatch.setenv("TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD", "0")
     with pytest.raises(DailyBudgetExceededError, match="USD 25.00"):
-        pydantic_dbos_edgar_catalyst_job.execute_in_process()
+        pydantic_dbos_edgar_catalyst_job.execute_in_process(run_config=edgar_config)
     with pytest.raises(DailyBudgetExceededError, match="USD 25.00"):
-        promptfoo_regression_job.execute_in_process()
+        promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
     monkeypatch.setenv("TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD", "10.00")
 
     # 6. Passing execution for pydantic_dbos_edgar_catalyst_job (mocked runner, zero network).
@@ -413,7 +418,7 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
         }
 
     monkeypatch.setattr(wf_mod, "run_edgar_catalyst_workflow", _fake_edgar_runner)
-    edgar_res = pydantic_dbos_edgar_catalyst_job.execute_in_process()
+    edgar_res = pydantic_dbos_edgar_catalyst_job.execute_in_process(run_config=edgar_config)
     assert edgar_res.success is True
     assert captured_edgar["use_dbos"] is True
     assert captured_edgar["config"].allow_postwall_live is False
@@ -445,7 +450,7 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
         }
 
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", _fake_promptfoo_ok)
-    pf_res = promptfoo_regression_job.execute_in_process()
+    pf_res = promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
     assert pf_res.success is True
     assert captured_pf["offline"] is False
     assert captured_pf["emit_live_telemetry"] is True
@@ -466,7 +471,7 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
         lambda **_kw: {"status": "REGRESSION_FAILED", "summary": {"failed_cases": 2}},
     )
     with pytest.raises(RuntimeError, match="REGRESSION_FAILED"):
-        promptfoo_regression_job.execute_in_process()
+        promptfoo_regression_job.execute_in_process(run_config=promptfoo_config)
 
 
 def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:

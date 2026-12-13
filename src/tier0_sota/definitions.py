@@ -2052,15 +2052,21 @@ def _resolve_off_hot_path_otel_endpoints(explicit: str = "") -> tuple[str, str, 
 
 def _assert_off_hot_path_banked_api_guards(
     *,
-    provider: Literal["anthropic", "openai"],
+    provider: Literal["anthropic", "openai", "google"],
     budget_raw: str,
     budget_env_var: str,
     pool_headroom_raw: str = "",
 ) -> tuple[Decimal, Decimal | None]:
-    """Enforce fail-closed off-hot-path safety, explicit budget cap, $25 floor, and credentials."""
+    """Enforce fail-closed off-hot-path safety, explicit budget cap, $25 floor, and credentials.
+
+    The credential is the provider's own: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or for Google
+    `GEMINI_API_KEY` with none of the variables that would select another Google key. A provider
+    this function does not know is refused, not mapped onto another provider's key.
+    """
     from evals.decimal_meter import (
         DailyBudgetExceededError,
         _validate_required_daily_budget_usd,
+        resolve_google_api_key,
     )
 
     live_flag = os.environ.get("LIVE_EXECUTION_ENABLED", "false").strip().lower()
@@ -2084,12 +2090,17 @@ def _assert_off_hot_path_banked_api_guards(
         ) from exc
     resolved_budget = _validate_required_daily_budget_usd(parsed_budget)
 
-    env_key = "ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY"
-    if not os.environ.get(env_key, "").strip():
-        raise PermissionError(
-            f"Missing banked-API credential {env_key} for provider={provider!r} "
-            "(fail-closed; zero paid-card fallback and zero silent fake-green)"
-        )
+    if provider == "google":
+        resolve_google_api_key()
+    elif provider in ("anthropic", "openai"):
+        env_key = "ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY"
+        if not os.environ.get(env_key, "").strip():
+            raise PermissionError(
+                f"Missing banked-API credential {env_key} for provider={provider!r} "
+                "(fail-closed; zero paid-card fallback and zero silent fake-green)"
+            )
+    else:
+        raise ValueError(f"Unknown banked-API provider {provider!r}: no credential is mapped")
 
     pool_balance = _resolve_off_hot_path_pool_balance(pool_headroom_raw)
     return resolved_budget, pool_balance.remaining_above_floor_usd
@@ -2107,6 +2118,24 @@ def _resolve_off_hot_path_pool_balance(pool_headroom_raw: str = "") -> "BankedPo
     from evals.decimal_meter import resolve_banked_api_pool_balance
 
     return resolve_banked_api_pool_balance(static_headroom_raw=pool_headroom_raw)
+
+
+def _assert_off_hot_path_pool_ledger() -> dict[str, str]:
+    """Second layer of the Google pool guard: the monthly pool ledger exists and validates.
+
+    The workflow preflight and `run_promptfoo_suite` make the same check and take the reserves;
+    this one refuses in the op before anything else runs. Raises `PoolLedgerError`.
+    """
+    from evals.banked_api_pool_ledger import BANKED_API_POOL_MONTHLY_CAP_USD, PoolLedger
+
+    ledger = PoolLedger.from_env()
+    state = ledger.read()
+    return {
+        "pool": ledger.pool,
+        "ledger_file": ledger.path.name,
+        "monthly_cap_usd": str(BANKED_API_POOL_MONTHLY_CAP_USD),
+        "month_total_usd": str(state.month_total_usd(datetime.now(UTC))),
+    }
 
 
 def _load_prewall_edgar_digest(manifests_dir: Path, explicit_path: str = "") -> Any:
@@ -2152,10 +2181,13 @@ def _load_prewall_edgar_digest(manifests_dir: Path, explicit_path: str = "") -> 
 
 
 class EdgarCatalystScheduleConfig(Config):
-    """Config for weekday off-hot-path Pydantic AI + DBOS SEC catalyst triage schedule."""
+    """Config for weekday off-hot-path Pydantic AI + DBOS SEC catalyst triage schedule.
 
-    provider: Literal["anthropic", "openai"] = "anthropic"
-    model: str = "claude-opus-5-5"
+    The job runs on Google's Gemini Developer API by default, behind the monthly pool ledger.
+    """
+
+    provider: Literal["anthropic", "openai", "google"] = "google"
+    model: str = "gemini-3.5-flash-lite"
     daily_budget_usd: str = ""
     pool_remaining_above_floor_usd: str = ""
     max_output_tokens: int = 1024
@@ -2179,6 +2211,7 @@ def pydantic_dbos_edgar_catalyst_op(
         pool_headroom_raw=config.pool_remaining_above_floor_usd,
     )
     pool_balance = _resolve_off_hot_path_pool_balance(config.pool_remaining_above_floor_usd)
+    pool_ledger = _assert_off_hot_path_pool_ledger() if config.provider == "google" else None
     mlflow_uri = _resolve_off_hot_path_mlflow_uri(config.mlflow_tracking_uri)
     otel_base, otel_traces_url, otel_metrics_url = _resolve_off_hot_path_otel_endpoints(
         config.otel_otlp_endpoint
@@ -2206,6 +2239,22 @@ def pydantic_dbos_edgar_catalyst_op(
         genai_meter_receipt_dir=manifests_dir,
     )
     wf_receipt = run_edgar_catalyst_workflow(digest, wf_cfg, use_dbos=True)
+    if wf_receipt.get("deduplicated") is True:
+        # Never stamp an old trace, response or settlement as a new completion.
+        reused = {
+            "schema_version": "tier0.weekday-pydantic-dbos-edgar-catalyst-receipt.v1",
+            "schedule_name": "weekday_pydantic_dbos_edgar_catalyst_schedule",
+            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "status": "REUSED",
+            "original_receipt_id": wf_receipt["idempotency_digest_sha256"],
+            "original_status": wf_receipt["status"],
+            "deduplicated": True,
+            "request_count": 0,
+        }
+        _write_json_atomic(schedule_receipt_path, reused)
+        if wf_receipt["status"] != "OK":
+            raise RuntimeError(f"Reused failed EDGAR receipt: {wf_receipt['status']}")
+        return reused
     if (
         wf_receipt.get("status") != "OK"
         or wf_receipt.get("advisory_only") is not True
@@ -2233,6 +2282,7 @@ def pydantic_dbos_edgar_catalyst_op(
                 "daily_budget_usd": str(daily_budget),
                 "pool_floor_usd": str(_BANKED_API_POOL_FLOOR_USD),
                 "pool_balance": pool_balance.to_dict(),
+                "pool_ledger_at_start": pool_ledger,
                 "card_liability_usd": str(_BANKED_API_CARD_LIABILITY_USD),
                 "mlflow_tracking_uri": mlflow_uri,
                 "otel_otlp_endpoint": otel_base,
@@ -2272,10 +2322,13 @@ weekday_pydantic_dbos_edgar_catalyst_schedule = ScheduleDefinition(
 
 
 class PromptfooRegressionScheduleConfig(Config):
-    """Config for weekday off-hot-path Promptfoo regression suite schedule."""
+    """Config for weekday off-hot-path Promptfoo regression suite schedule.
 
-    provider: Literal["anthropic", "openai"] = "anthropic"
-    model: str = "claude-opus-5-5"
+    The job runs on Google's Gemini Developer API by default, behind the monthly pool ledger.
+    """
+
+    provider: Literal["anthropic", "openai", "google"] = "google"
+    model: str = "gemini-3.5-flash-lite"
     daily_budget_usd: str = ""
     pool_remaining_above_floor_usd: str = ""
     mlflow_tracking_uri: str = ""
@@ -2299,7 +2352,10 @@ def promptfoo_regression_op(
         pool_headroom_raw=config.pool_remaining_above_floor_usd,
     )
     pool_balance = _resolve_off_hot_path_pool_balance(config.pool_remaining_above_floor_usd)
-    if pool_headroom is None:
+    # Google: the monthly pool ledger is the pool guard, and it is mandatory. The floor variables
+    # are not required for it; when an operator sets them they still apply below.
+    pool_ledger = _assert_off_hot_path_pool_ledger() if config.provider == "google" else None
+    if pool_headroom is None and config.provider != "google":
         # This op always makes funded calls. With no headroom configured there is nothing to
         # hold the spend above the pool floor, so the run is refused, not waved through.
         raise DailyBudgetExceededError(
@@ -2309,7 +2365,7 @@ def promptfoo_regression_op(
             "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD, or op config "
             "pool_remaining_above_floor_usd"
         )
-    if daily_budget > pool_headroom:
+    if pool_headroom is not None and daily_budget > pool_headroom:
         raise DailyBudgetExceededError(
             "Promptfoo daily budget cap exceeds remaining banked-API headroom above "
             f"USD 25.00 pool floor ({daily_budget} > {pool_headroom})"
@@ -2357,6 +2413,7 @@ def promptfoo_regression_op(
                 "daily_budget_usd": str(daily_budget),
                 "pool_floor_usd": str(_BANKED_API_POOL_FLOOR_USD),
                 "pool_balance": pool_balance.to_dict(),
+                "pool_ledger_at_start": pool_ledger,
                 "card_liability_usd": str(_BANKED_API_CARD_LIABILITY_USD),
                 "promptfoo_disable_telemetry": "1",
                 "promptfoo_disable_update": "1",
@@ -2381,7 +2438,9 @@ def summarize_promptfoo_regression_for_journal(receipt: Mapping[str, Any]) -> di
 
     `run_promptfoo_suite` returns the case counts and telemetry under
     `suite_result["summary"]`. A key missing there is read from the top level of
-    `suite_result`, so an older result shape still reports its counts.
+    `suite_result`, so an older result shape still reports its counts. `stop` says why a funded
+    run ended early (a 402, a 429, the ledger) and `pool_ledger` what it reserved and settled;
+    both are None for a run that has neither.
     """
     raw_suite = receipt.get("suite_result")
     suite: Mapping[str, Any] = raw_suite if isinstance(raw_suite, Mapping) else {}
@@ -2400,13 +2459,15 @@ def summarize_promptfoo_regression_for_journal(receipt: Mapping[str, Any]) -> di
         "observability": suite.get("observability"),
         "pool_balance": receipt.get("pool_balance"),
         "genai_meter_receipt": suite.get("genai_meter_receipt"),
+        "stop": suite.get("stop"),
+        "pool_ledger": suite.get("pool_ledger"),
     }
 
 
 @job(
     name="promptfoo_regression_job",
     description=(
-        "Off-hot-path weekday Promptfoo 0.126.0 regression suite job "
+        "Off-hot-path weekday Promptfoo 0.127.0 regression suite job "
         "(PROMPTFOO_DISABLE_TELEMETRY=1, PROMPTFOO_DISABLE_UPDATE=1, FIT <= 2026-10-01, "
         "explicit daily USD budget cap, $25 pool floor, $0 card liability, "
         "MLflow :15000 + OTel :4318 gen_ai.* telemetry, atomic receipt)."
