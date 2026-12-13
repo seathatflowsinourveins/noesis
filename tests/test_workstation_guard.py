@@ -18,11 +18,28 @@ def _fresh_paper_farm_manifest(**overrides: object) -> str:
     doc: dict[str, object] = {
         "schema_version": "tier0.paper-farm-live-performance.v1",
         "generated_at_utc": datetime.now(UTC).isoformat(),
+        "paper_live_deployed": True,
+        "paper_live_deployed_blockers": [],
+        "execution_status": "SUPERVISING",
         "paper_only": True,
         "live_execution_enabled": False,
     }
     doc.update(overrides)
     return json.dumps(doc)
+
+
+def _write_healthy_lanes(directory: Path) -> None:
+    for number in range(1, 4):
+        (directory / f"alpaca_pa{number}_live_automation_status.json").write_text(
+            json.dumps(
+                {
+                    "account_alias": f"ALPACA_PA{number}",
+                    "reconcile_status": "OK",
+                    "reconcile_parked_fills_count": 0,
+                    "inventory_parity_ok": True,
+                }
+            )
+        )
 
 
 # Only these simulated peers are visible inside the private mount/network namespace.
@@ -169,8 +186,9 @@ def workstation(tmp_path):
         (repo / "src/tier0_sota").mkdir(parents=True)
         shutil.copyfile(ROOT / "src/tier0_sota/risk.py", repo / "src/tier0_sota/risk.py")
         (repo / ".venv/bin").mkdir(parents=True)
-        executable(repo / ".venv/bin/python", "echo PREFLIGHT_OK")
+        executable(repo / ".venv/bin/python", 'echo "PREFLIGHT_OK session=${CLOCK_STATE:-OPEN}"')
         (data / "manifests").mkdir(parents=True)
+        _write_healthy_lanes(data / "manifests")
         (data / "manifests/paper_farm_live_performance_manifest.json").write_text(
             _fresh_paper_farm_manifest(), encoding="utf-8"
         )
@@ -647,8 +665,9 @@ def preflight_entry(tmp_path: Path):
     (repo / "src/tier0_sota").mkdir(parents=True)
     shutil.copyfile(ROOT / "src/tier0_sota/risk.py", repo / "src/tier0_sota/risk.py")
     (repo / ".venv/bin").mkdir(parents=True)
-    executable(repo / ".venv/bin/python", "echo PREFLIGHT_OK")
+    executable(repo / ".venv/bin/python", 'echo "PREFLIGHT_OK session=${CLOCK_STATE:-OPEN}"')
     (data / "manifests").mkdir(parents=True)
+    _write_healthy_lanes(data / "manifests")
     perf_manifest_path = data / "manifests/paper_farm_live_performance_manifest.json"
     perf_manifest_path.write_text(_fresh_paper_farm_manifest(), encoding="utf-8")
     (home / "workspaces").mkdir()
@@ -1664,3 +1683,183 @@ def test_restic_gate_enforced_fresh_receipt_passes_with_all_ready_lanes(
     assert receipt["gates_passed"] == receipt["gates_total"] == 17
     assert receipt["gates"]["restic_backup_fresh"]["ok"] is True
     assert receipt["ready_lanes"] == ["sim-backtest", "paper", "half-auto-tv", "live"]
+
+
+@pytest.mark.parametrize(
+    ("when", "reason"),
+    [
+        ("2026-12-10T20:15:00-05:00", "nightly_pause"),
+        ("2026-12-12T11:00:00-05:00", "weekend"),
+        ("2026-12-25T10:00:00-05:00", "holiday"),
+    ],
+)
+def test_guard_closed_window(preflight_entry, when: str, reason: str) -> None:
+    clock = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            'source "$1"; paper_farm_preflight "$2" "$3" "$4" "$5"',
+            "_",
+            str(ROOT / "scripts/preflight_resume.sh"),
+            sys.executable,
+            str(ROOT),
+            str(preflight_entry.home / "sota-data/manifests"),
+            when,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"session={reason}" in clock.stdout
+    proc, receipt, calls = preflight_entry(
+        CLOCK_STATE=reason,
+        perf_manifest=_fresh_paper_farm_manifest(
+            execution_status="CLOSED",
+            paper_live_deployed=False,
+            paper_live_deployed_blockers=["SUPERVISOR:CLOSED", "ALPACA_PA1:worker_fills=5"],
+        ),
+    )
+    assert proc.returncode == 0 and receipt["verdict"] == "CLOSED"
+    assert not receipt["passed"] and not receipt["ready_lanes"] and not receipt["failures"]
+    gate = receipt["gates"]["paper_farm_preflight"]
+    assert gate["ok"] is None and reason in gate["detail"]
+    assert not any(" start " in line or " enable " in line for line in calls)
+
+
+@pytest.mark.parametrize(
+    "blocker",
+    [
+        "IBKR_DU_4002:du_handshake_unverified",
+        "ALPACA_PA2:reconcile_faults=1",
+        "SUPERVISOR:reconcile_failing",
+    ],
+)
+def test_guard_fault_during_closure(preflight_entry, blocker: str) -> None:
+    proc, receipt, calls = preflight_entry(
+        reconcile=True,
+        CLOCK_STATE="weekend",
+        perf_manifest=_fresh_paper_farm_manifest(
+            execution_status="CLOSED",
+            paper_live_deployed=False,
+            paper_live_deployed_blockers=["SUPERVISOR:CLOSED", blocker],
+        ),
+    )
+    assert proc.returncode == 1 and receipt["verdict"] == "FAIL"
+    detail = receipt["gates"]["paper_farm_preflight"]["detail"]
+    assert "session=CLOSED reason=weekend" in detail and blocker in detail
+    assert "DEGRADED" in detail
+    assert not any(
+        "paper-farm-execution" in line and (" start " in line or " enable " in line)
+        for line in calls
+    )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        "{",
+        "{}",
+        '{"reconcile_status":"UNVERIFIED"}',
+        '{"reconcile_status":"OK","inventory_parity_ok":false}',
+    ],
+)
+def test_guard_unverified_lane(preflight_entry, answer: str | None) -> None:
+    path = preflight_entry.home / "sota-data/manifests/alpaca_pa2_live_automation_status.json"
+    if answer is None:
+        path.unlink()
+    else:
+        path.write_text(answer)
+    proc, receipt, _ = preflight_entry()
+    assert proc.returncode == 1 and receipt["verdict"] == "FAIL"
+    detail = receipt["gates"]["paper_farm_preflight"]["detail"]
+    assert "DEGRADED" in detail and "ALPACA_PA2" in detail and "UNVERIFIED" in detail
+
+
+@pytest.mark.parametrize("service", ["tier0-workstation-sota-guard", "tier0-paper-farm-observe"])
+def test_guard_failed_service(preflight_entry, service: str) -> None:
+    proc, receipt, _ = preflight_entry(
+        SVC_ACTIVE_OVERRIDE=f"{service}.service:failed:0",
+        SVC_RESULT_OVERRIDE=f"{service}.service:exit-code:0",
+    )
+    own = service == "tier0-workstation-sota-guard"
+    assert receipt["gates"]["wsl_systemd_timers"]["ok"] is own
+    assert proc.returncode == (0 if own else 1)
+
+
+def test_guard_restic_scope(tmp_path: Path) -> None:
+    if not shutil.which("restic"):
+        pytest.skip("restic required for local snapshot roundtrip")
+    etc = tmp_path / "etc"
+    targets = [
+        "systemd/system/tier0-test.service",
+        "systemd/system/sota-watch.timer",
+        "systemd/system/tier0-test.service.d/10-hold.conf",
+        "systemd/system/sota-watch.timer.d/20-delay.conf",
+        "systemd/journald.conf.d/99-tier0-sota-journal.conf",
+        "wsl.conf",
+        "noesis/control",
+    ]
+    for name in [
+        *targets,
+        "systemd/system/other.service",
+        "systemd/system/tier0-test.service.bak",
+        "systemd/journald.conf.d/other.conf",
+        "unrelated",
+    ]:
+        path = etc / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    subprocess.run(
+        [
+            "/bin/bash",
+            "-euc",
+            'grep -q "^select_system_config()" "$1"; source "$1"; select_system_config "$2"; '
+            'export RESTIC_REPOSITORY="$3/repo"; '
+            "restic init --insecure-no-password; "
+            'restic backup --insecure-no-password "${SYSTEM_CONFIG[@]}"; '
+            'restic restore --insecure-no-password latest --target "$3/out"',
+            "_",
+            str(ROOT / "scripts/tier0_ext4_restic_backup.sh"),
+            "etc",
+            str(tmp_path),
+        ],
+        check=True,
+        cwd=tmp_path,
+    )
+    restored = tmp_path / "out" / "etc"
+    assert {p.read_text() for p in restored.rglob("*") if p.is_file()} == set(targets)
+
+
+def test_guard_active_timer_does_not_inherit_previous_result(preflight_entry) -> None:
+    timer = "tier0-workstation-sota-guard.timer"
+    service = "tier0-workstation-sota-guard.service"
+    proc, receipt, _ = preflight_entry(
+        IS_ACTIVE_ERR_UNIT=timer,
+        IS_ACTIVE_ERR_OUT="active",
+        IS_ACTIVE_ERR_RC="0",
+        TIMER_ENABLED_OVERRIDE=f"{timer}:enabled:0",
+        SVC_ACTIVE_OVERRIDE=f"{service}:activating:0",
+        SVC_RESULT_OVERRIDE=f"{service}:exit-code:0",
+    )
+    assert proc.returncode == 0 and receipt["gates"]["wsl_systemd_timers"]["ok"]
+
+
+@pytest.mark.parametrize("parity", [None, "live_positions_unreadable", "share_mismatch"])
+def test_guard_requires_broker_answer(preflight_entry, parity: str | None) -> None:
+    path = preflight_entry.home / "sota-data/manifests/alpaca_pa1_live_automation_status.json"
+    lane = json.loads(path.read_text())
+    lane.pop("inventory_parity_ok")
+    if parity:
+        lane.update(inventory_parity_ok=False, inventory_parity_reason=parity)
+    path.write_text(json.dumps(lane))
+    proc, receipt, _ = preflight_entry()
+    expected = "FAILING" if parity == "share_mismatch" else "UNVERIFIED"
+    assert proc.returncode == 1
+    assert expected in receipt["gates"]["paper_farm_preflight"]["detail"]
+
+
+@pytest.mark.parametrize("suffix", ["{", "{}", "null"])
+def test_guard_rejects_trailing_performance_document(preflight_entry, suffix: str) -> None:
+    proc, receipt, _ = preflight_entry(perf_manifest=_fresh_paper_farm_manifest() + suffix)
+    assert proc.returncode == 1 and receipt["gates"]["paper_farm_preflight"]["ok"] is False
