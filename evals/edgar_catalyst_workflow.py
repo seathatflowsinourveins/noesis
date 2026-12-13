@@ -237,14 +237,15 @@ class IdempotencyRegister:
 
     def mark_completed(self, digest_sha256: str, receipt: Mapping[str, Any]) -> None:
         now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        terminal = "METER_FAILED" if receipt["status"] == "METER_FAILED" else "COMPLETED"
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """
                 UPDATE edgar_catalyst_idempotency
-                SET status = 'COMPLETED', receipt_json = ?, updated_at_utc = ?
+                SET status = ?, receipt_json = ?, updated_at_utc = ?
                 WHERE idempotency_digest_sha256 = ?
                 """,
-                (canonical_serialize(dict(receipt)), now, digest_sha256),
+                (terminal, canonical_serialize(dict(receipt)), now, digest_sha256),
             )
             conn.commit()
 
@@ -552,6 +553,44 @@ class SingleRequestGuard:
             )
         self.sent += 1
 
+    async def validate_response(self, response: Any) -> None:
+        """Check the raw body before the Google SDK drops unknown fields."""
+        if not response.is_success:
+            # Preserve the SDK's HTTP error and numeric status.
+            return
+        await response.aread()
+        body = response.json()
+        if not isinstance(body, dict) or "error" in body:
+            raise PaidRequestLimitError(
+                "Gemini returned a conflicting or invalid response", reason="provider_error"
+            )
+        usage = body.get("usageMetadata")
+        if usage is None:
+            return
+        if not isinstance(usage, dict):
+            raise ValueError("Invalid Gemini usage metadata")
+        prompt, cached, tools, candidates, thoughts = (
+            usage.get(name, 0)
+            for name in (
+                "promptTokenCount",
+                "cachedContentTokenCount",
+                "toolUsePromptTokenCount",
+                "candidatesTokenCount",
+                "thoughtsTokenCount",
+            )
+        )
+        total = prompt + tools + candidates + thoughts
+        reported = usage.get("totalTokenCount", total)
+        if (
+            any(
+                type(n) is not int or n < 0
+                for n in (prompt, cached, tools, candidates, thoughts, reported)
+            )
+            or cached > prompt
+            or reported != total
+        ):
+            raise ValueError("Invalid or contradictory Gemini token counts")
+
 
 def _build_live_google_model(
     config: WorkflowRunConfig, api_key: str | None, *, max_request_bytes: int
@@ -565,7 +604,7 @@ def _build_live_google_model(
     key = resolve_google_api_key(explicit_key=api_key)
     guard = SingleRequestGuard(max_request_bytes=max_request_bytes)
     http_client = _build_strict_async_sdk_http_client(config.timeout_seconds)
-    http_client.event_hooks = {"request": [guard], "response": []}
+    http_client.event_hooks = {"request": [guard], "response": [guard.validate_response]}
     retry_options = importlib.import_module("google.genai.types").HttpRetryOptions(attempts=1)
     provider = importlib.import_module("pydantic_ai.providers.google").GoogleProvider(
         api_key=key,
@@ -631,7 +670,8 @@ def extract_usage_for_decimal_meter(
     - OpenAI (`evals/decimal_meter.py`): expects `input_tokens` = total input inclusive of
       `input_tokens_details.cached_tokens`, and computes `uncached = total - cached`.
     - Google (verified against the locked genai-prices 0.3.0 extractor): `input_tokens` is
-      `promptTokenCount`, cached tokens included, and `output_tokens` is `candidatesTokenCount`
+      `promptTokenCount` (cached tokens included) plus `toolUsePromptTokenCount`, and
+      `output_tokens` is `candidatesTokenCount`
       plus `thoughtsTokenCount`, so thinking is already inside the output and is not added again.
       Zero input or zero output after a response is unknown usage, not free, and returns `None`.
     - Returns `None` (`UNMEASURED`) if usage is missing or `unmeasured_requests > 0`.
@@ -1197,7 +1237,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
             raise PaidCallStoppedError(
                 f"The funded Gemini call stopped ({stop_reason}); its reserve "
                 f"{reservation.entry_id} is settled at the reserved worst case and nothing is "
-                f"retried: {type(exc).__name__}: {str(exc)[:300]}",
+                f"retried: {type(exc).__name__}",
                 stop_reason=stop_reason,
                 http_status=http_status,
             ) from exc
@@ -1297,6 +1337,8 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
     stop_flags = [str(flag) for flag in (sub.get("stop_flags") or [])]
     if stop_flags:
         status = f"{STOPPED_STATUS_PREFIX}{stop_flags[0].upper()}"
+    elif meter_receipt.get("error"):
+        status = "METER_FAILED"
     receipt = {
         "schema_version": "tier0.edgar-catalyst-workflow.v1",
         "status": status,
@@ -1385,7 +1427,7 @@ def run_edgar_catalyst_workflow(
     try:
         existing = register.get(idem_digest)
         if existing is not None:
-            if existing["status"] == "COMPLETED":
+            if existing["status"] in {"COMPLETED", "METER_FAILED"}:
                 cached = dict(existing["receipt"])
                 cached["deduplicated"] = True
                 return cached

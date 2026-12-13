@@ -2239,6 +2239,22 @@ def pydantic_dbos_edgar_catalyst_op(
         genai_meter_receipt_dir=manifests_dir,
     )
     wf_receipt = run_edgar_catalyst_workflow(digest, wf_cfg, use_dbos=True)
+    if wf_receipt.get("deduplicated") is True:
+        # Never stamp an old trace, response or settlement as a new completion.
+        reused = {
+            "schema_version": "tier0.weekday-pydantic-dbos-edgar-catalyst-receipt.v1",
+            "schedule_name": "weekday_pydantic_dbos_edgar_catalyst_schedule",
+            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "status": "REUSED",
+            "original_receipt_id": wf_receipt["idempotency_digest_sha256"],
+            "original_status": wf_receipt["status"],
+            "deduplicated": True,
+            "request_count": 0,
+        }
+        _write_json_atomic(schedule_receipt_path, reused)
+        if wf_receipt["status"] != "OK":
+            raise RuntimeError(f"Reused failed EDGAR receipt: {wf_receipt['status']}")
+        return reused
     if (
         wf_receipt.get("status") != "OK"
         or wf_receipt.get("advisory_only") is not True

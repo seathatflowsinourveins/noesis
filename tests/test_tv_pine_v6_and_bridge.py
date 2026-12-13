@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -260,7 +261,7 @@ def test_pine_v6_mtf_1m_to_1d_sync_hud() -> None:
 
 
 def test_pine_v6_alertcondition_and_darkpool_json_templates() -> None:
-    """Alertcondition templates and emit_dp_alert_json produce valid TvAlertV1-compatible JSON."""
+    """Display-only alertcondition uses display label; emit_dp_alert_json is TvAlertV1."""
     for name in ("tier0_omni_sota_24x5.pine", "tier0_darkpool_uv_buildup.pine"):
         src = (PINE_DIR / name).read_text(encoding="utf-8")
         msgs = re.findall(r'alertcondition\([^\n]*message="((?:\\.|[^"\\])*)"', src)
@@ -270,7 +271,7 @@ def test_pine_v6_alertcondition_and_darkpool_json_templates() -> None:
             expanded = json.loads(f'"{raw_msg}"')
             expanded = expanded.replace("{{ticker}}", "NVDA").replace("{{close}}", "138.45")
             doc = json.loads(expanded)
-            assert doc["schema_version"] == "tier0.tv-alert.v1"
+            assert doc["schema_version"] == "tier0.tv-display-alert.v1"
             assert doc["symbol"] == "NVDA"
             assert doc["side"] in {"BUY", "SELL"}
             assert doc["qty"] == 1
@@ -592,3 +593,648 @@ def test_bridge_stage_first_hint_disarms_false_alarms_and_dedups(tmp_path: Path)
     assert rec["semi_auto_confirmed"] is False
     assert isinstance(rec["momentum_trigger_reason"], dict)
     assert rec["momentum_trigger_reason"]["decisive_confidence_score"] >= 70.0
+
+
+def _split_top_level_and(expr: str) -> list[str]:
+    """Split a Pine boolean expression on top-level `and` tokens outside parentheses."""
+    terms: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            i += 1
+        elif ch == ")":
+            depth -= 1
+            buf.append(ch)
+            i += 1
+        elif depth == 0 and expr[i : i + 5] == " and ":
+            terms.append("".join(buf).strip())
+            buf = []
+            i += 5
+        else:
+            buf.append(ch)
+            i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        terms.append(tail)
+    return terms
+
+
+def _has_top_level_or(expr: str) -> bool:
+    depth = 0
+    for i, ch in enumerate(expr):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and expr[i : i + 4] == " or ":
+            return True
+    return False
+
+
+def _has_and_term(cond: str, target: str) -> bool:
+    if _has_top_level_or(cond):
+        return False
+    return target in _split_top_level_and(cond)
+
+
+def _iter_pine_lines_with_if_stack(src: str) -> list[tuple[int, str, list[str]]]:
+    """Return (lineno, stripped_code, enclosing_if_conditions) for each Pine code line."""
+    stack: list[tuple[int, str]] = []
+    out: list[tuple[int, str, list[str]]] = []
+    for lineno, raw_line in enumerate(src.splitlines(), start=1):
+        code = raw_line.split("//", 1)[0].rstrip()
+        stripped = code.strip()
+        if not stripped:
+            continue
+        indent = len(code) - len(code.lstrip(" "))
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        out.append((lineno, stripped, [c for _, c in stack]))
+        if stripped.startswith("if "):
+            stack.append((indent, stripped[3:].strip()))
+        elif stripped.startswith("else if "):
+            stack.append((indent, stripped[8:].strip()))
+    return out
+
+
+def test_item400_f1_pine_alerts_gated_on_is_24x5_open_and_four_sessions_preserved() -> None:
+    """Finding 1: Every alert() in omni & strategy is gated by is_24x5_open; 4 sessions kept."""
+    for name in ("tier0_omni_sota_24x5.pine", "tier0_sota_strategy_24x5.pine"):
+        src = (PINE_DIR / name).read_text(encoding="utf-8")
+        rows = _iter_pine_lines_with_if_stack(src)
+        alert_rows = [(ln, st, conds) for ln, st, conds in rows if re.match(r"^alert\s*\(", st)]
+        assert alert_rows, f"{name} must contain alert() calls"
+        for ln, st, conds in alert_rows:
+            gated_direct = any(_has_and_term(c, "is_24x5_open") for c in conds)
+            gated_entry_flag = any(
+                not _has_top_level_or(c)
+                and (
+                    "entered_long" in _split_top_level_and(c)
+                    or "entered_short" in _split_top_level_and(c)
+                )
+                for c in conds
+            )
+            assert gated_direct or gated_entry_flag, (
+                f"{name}:{ln} alert() is not gated by is_24x5_open: {conds!r} ({st})"
+            )
+
+    # In omni, verify entered_long / entered_short assign only at reset or inside is_24x5_open.
+    omni_src = (PINE_DIR / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
+    for ln, st, conds in _iter_pine_lines_with_if_stack(omni_src):
+        if re.match(r"^(?:bool\s+)?entered_(?:long|short)\s*(?::=|=)", st):
+            is_reset = st.endswith("= false") and not conds
+            in_window = any(_has_and_term(c, "is_24x5_open") for c in conds)
+            assert is_reset or in_window, (
+                f"tier0_omni_sota_24x5.pine:{ln} entered flag assigned outside is_24x5_open: {st}"
+            )
+
+    schema_v1 = json.loads(
+        (REPO_ROOT / "src" / "tier0_sota" / "tv" / "schema_v1.json").read_text(encoding="utf-8")
+    )
+    expected_sessions = ["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"]
+    assert schema_v1["properties"]["session"]["enum"] == expected_sessions
+    assert TvAlertV1.model_json_schema()["properties"]["session"]["enum"] == expected_sessions
+
+
+def _pine_hard_stop(entry: Decimal, cap: Decimal, side_int: int) -> Decimal | None:
+    """Exact integer mirror of Pine hard_stop(ref_px, side, cap)."""
+    ref_ticks = int((entry * Decimal("10000")).to_integral_value())
+    cap_bps = min(200, max(1, int((cap * Decimal("10000")).to_integral_value())))
+    numerator = ref_ticks * (10000 - side_int * cap_bps)
+    raw_ticks = max(1, (numerator + (9999 if side_int == 1 else 0)) // 10000)
+    step_ticks = 100 if raw_ticks >= 10000 else 1
+    inward_offset = step_ticks - 1 if side_int == 1 else 0
+    stop_ticks = ((raw_ticks + inward_offset) // step_ticks) * step_ticks
+    if side_int == 1 and stop_ticks >= ref_ticks:
+        back_step = 100 if ref_ticks > 10000 else 1
+        cand = max(1, ref_ticks - back_step)
+        cs = 100 if cand >= 10000 else 1
+        stop_ticks = ((cand + cs - 1) // cs) * cs
+    elif side_int == -1 and stop_ticks <= ref_ticks:
+        fwd_step = 100 if ref_ticks >= 10000 else 1
+        cand = ref_ticks + fwd_step
+        cs = 100 if cand >= 10000 else 1
+        stop_ticks = (cand // cs) * cs
+    distance = side_int * (ref_ticks - stop_ticks)
+    if stop_ticks > 0 and distance > 0 and distance * 10000 <= cap_bps * ref_ticks:
+        return Decimal(stop_ticks) / Decimal("10000")
+    return None
+
+
+def _pine_session_initial_stop(
+    entry: Decimal, cap: Decimal, side_int: int, *, venue: str, session: str
+) -> Decimal | None:
+    """Exact integer mirror of Pine session_initial_stop(ref_px, side, cap, venue_str, sess_str)."""
+    base_stp = _pine_hard_stop(entry, cap, side_int)
+    if venue != "ALPACA" or session != "RTH" or base_stp is None:
+        return base_stp
+    ref_ticks = int((entry * Decimal("10000")).to_integral_value())
+    lim_num = ref_ticks * (10000 + side_int * 5)
+    lim_raw = max(1, (lim_num + (0 if side_int == 1 else 9999)) // 10000)
+    lim_step = 100 if lim_raw >= 10000 else 1
+    lim_ticks = (
+        (lim_raw // lim_step) * lim_step
+        if side_int == 1
+        else ((lim_raw + lim_step - 1) // lim_step) * lim_step
+    )
+    lim_px = max(Decimal("0.0001"), Decimal(lim_ticks) / Decimal("10000"))
+    lim_stp = _pine_hard_stop(lim_px, cap, side_int)
+    if lim_stp is None:
+        return None
+    return max(base_stp, lim_stp) if side_int == 1 else min(base_stp, lim_stp)
+
+
+def _render_omni_or_strategy_rth_template(
+    pine_name: str,
+    fn_name: str,
+    *,
+    symbol: str,
+    side: str,
+    venue: str,
+    venue_profile: str,
+    trigger_px: Decimal,
+    natr_pct: Decimal,
+    bar_ms: int,
+) -> dict[str, Any]:
+    """Render one of the 4 omni/strategy alert() templates from Pine source using Pine stop math."""
+    from tier0_sota.engine import get_session_protection_profile, select_pooled_trailing_schedule
+
+    src = (PINE_DIR / pine_name).read_text(encoding="utf-8")
+    sched, profiles = select_pooled_trailing_schedule(natr_pct)
+    cap = get_session_protection_profile("RTH", profiles).initial_max_loss_pct
+    side_int = 1 if side == "BUY" else -1
+    stop_dec = _pine_session_initial_stop(trigger_px, cap, side_int, venue=venue, session="RTH")
+    assert stop_dec is not None
+    stop_dist = min(0.02, max(0.0, round(float(abs(trigger_px - stop_dec) / trigger_px), 6)))
+    subs: dict[str, str] = {
+        "tkr": symbol,
+        'str.tostring(time_close, "0")': str(bar_ms),
+        "sig_side": side,
+        "eff_venue": venue,
+        "eff_venue_profile": venue_profile,
+        "sess_label": "RTH",
+        "order_type": "STOP_MARKET",
+        'str.tostring(safe_trig, "0.####")': f"{float(trigger_px):.4f}".rstrip("0").rstrip("."),
+        'str.tostring(bridge_stp, "0.####")': f"{float(stop_dec):.4f}".rstrip("0").rstrip("."),
+        'str.tostring(stp_dist, "0.######")': f"{stop_dist:.6f}",
+        'str.tostring(collar_bps, "0")': "0",
+        "auto_sched": sched,
+        'str.tostring(natr_out, "0.######")': f"{float(natr_pct):.6f}",
+        'str.tostring(nn_trail_out, "0.######")': "0.0035",
+        "exec_mech_str": "NATIVE_BROKER_STOP_MARKET_RATCHET",
+        "str.tostring(i_auto_reverse)": "true",
+        "str.tostring(i_auto_reentry)": "true",
+        'str.tostring(i_cooldown_sec, "0")': "60",
+        "setup_archetype": "EARLY_EP_MOMENTUM_BURST",
+        "setup_arch": "EARLY_EP_MOMENTUM_BURST" if side == "BUY" else "PEAK_REVERSAL",
+        "cal_cat": "EARLY_EXTREME_VOL_BREAKPOINT"
+        if side == "BUY"
+        else "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE",
+        'str.tostring(eff_regime, "0")': "1",
+        'str.tostring(math.max(0.0, nz(rvol, 1.0)), "0.##")': "2.8",
+        'str.tostring(math.max(0.0, nz(hidden_vol_ratio, 0.0)), "0.##")': "1.9",
+        'str.tostring(math.max(0.0, nz(vol_buildup_ratio, 1.0)), "0.##")': "2.4",
+        "str.tostring(vol_buildup)": "true",
+        "str.tostring(peak_confirmed)": "false",
+        "str.tostring(reconcile_rev_sig != 0)": "true" if side == "SELL" else "false",
+        "str.tostring(is_lev_or_inv)": "false",
+        "pair_json": "",
+        "resolved_mode": "AUTO_REGIME_ADAPTIVE",
+        "rev_stage": "NONE" if side == "BUY" else "AT_DECISIVE_REVERSAL",
+        'str.tostring(rec_px, "0.####")': f"{float(trigger_px):.4f}".rstrip("0").rstrip("."),
+        'str.tostring(omni_vwap_dist_natr, "0.##")': "1.25",
+        'str.tostring(strat_vwap_dist_natr, "0.##")': "1.25",
+    }
+    return _render_pine_function_json(src, fn_name, subs)
+
+
+def test_item400_f3_all_six_pine_templates_pass_wire_and_staged_schemas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 3: All 6 Pine alert() templates pass schema_v1, TvAlertV1, and staged schema."""
+    import jsonschema
+
+    schema_v1 = json.loads(
+        (REPO_ROOT / "src" / "tier0_sota" / "tv" / "schema_v1.json").read_text(encoding="utf-8")
+    )
+    staged_schema = json.loads(
+        (REPO_ROOT / "src" / "tier0_sota" / "tv" / "staged_preset_v1.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    wire_validator = jsonschema.Draft202012Validator(schema_v1)
+    staged_validator = jsonschema.Draft202012Validator(staged_schema)
+
+    bar_ms = 1760542200000  # 2025-10-15 15:30:00Z, inside XNYS RTH
+    monkeypatch.setattr("tier0_sota.tv.bridge.time.time_ns", lambda: (bar_ms + 5_000) * 1_000_000)
+
+    rendered_six: list[tuple[str, dict[str, Any]]] = [
+        (
+            "omni:emit_alert_json",
+            _render_omni_or_strategy_rth_template(
+                "tier0_omni_sota_24x5.pine",
+                "emit_alert_json",
+                symbol="FQZA",
+                side="BUY",
+                venue="IBKR",
+                venue_profile="IBKR_PAPER_4002",
+                trigger_px=Decimal("100"),
+                natr_pct=Decimal("0.012"),
+                bar_ms=bar_ms,
+            ),
+        ),
+        (
+            "omni:emit_grand_rank_alert_json",
+            _render_omni_or_strategy_rth_template(
+                "tier0_omni_sota_24x5.pine",
+                "emit_grand_rank_alert_json",
+                symbol="FQZB",
+                side="BUY",
+                venue="IBKR",
+                venue_profile="IBKR_PAPER_4002",
+                trigger_px=Decimal("100"),
+                natr_pct=Decimal("0.012"),
+                bar_ms=bar_ms,
+            ),
+        ),
+        (
+            "strategy:emit_alert_json",
+            _render_omni_or_strategy_rth_template(
+                "tier0_sota_strategy_24x5.pine",
+                "emit_alert_json",
+                symbol="FQZC",
+                side="BUY",
+                venue="IBKR",
+                venue_profile="IBKR_PAPER_4002",
+                trigger_px=Decimal("100"),
+                natr_pct=Decimal("0.012"),
+                bar_ms=bar_ms,
+            ),
+        ),
+        (
+            "strategy:emit_grand_rank_alert_json",
+            _render_omni_or_strategy_rth_template(
+                "tier0_sota_strategy_24x5.pine",
+                "emit_grand_rank_alert_json",
+                symbol="FQZD",
+                side="BUY",
+                venue="IBKR",
+                venue_profile="IBKR_PAPER_4002",
+                trigger_px=Decimal("100"),
+                natr_pct=Decimal("0.012"),
+                bar_ms=bar_ms,
+            ),
+        ),
+        (
+            "darkpool:emit_dp_alert_json",
+            _render_darkpool_rth_payload(
+                "emit_dp_alert_json",
+                {
+                    "str.upper(syminfo.ticker)": "FQZE",
+                    'str.tostring(time_close, "0")': str(bar_ms),
+                    'str.tostring(trig_px, "0.####")': "100",
+                    'str.tostring(stp_px, "0.####")': "98.5",
+                    'str.tostring(stp_d, "0.######")': "0.015",
+                },
+            ),
+        ),
+        (
+            "darkpool:emit_dp_grand_alert_json",
+            _render_darkpool_rth_payload(
+                "emit_dp_grand_alert_json",
+                {
+                    "str.upper(syminfo.ticker)": "FQZF",
+                    'str.tostring(time_close, "0")': str(bar_ms),
+                    'str.tostring(trig_px, "0.####")': "100",
+                    'str.tostring(stp_px, "0.####")': "98.5",
+                    'str.tostring(stp_d, "0.######")': "0.015",
+                    "cal_cat": "EARLY_EXTREME_VOL_BREAKPOINT",
+                    "rev_stage": "NONE",
+                    "str.tostring(reconcile_rev_sig != 0)": "false",
+                    'str.tostring(rec_px, "0.####")': "101",
+                    'str.tostring(dp_vwap_dist_natr, "0.##")': "0.75",
+                },
+            ),
+        ),
+    ]
+    assert len(rendered_six) == 6
+    for label, wire in rendered_six:
+        wire_errors = list(wire_validator.iter_errors(wire))
+        assert wire_errors == [], f"{label} failed schema_v1.json: {wire_errors}"
+        TvAlertV1.model_validate(wire)
+        staged = validate_tv_alert_payload(wire, venue="IBKR", live_intake=True)
+        staged_errors = list(staged_validator.iter_errors(staged))
+        assert staged_errors == [], f"{label} failed staged schema: {staged_errors}"
+
+
+def test_item400_f4_explicit_null_refused_on_all_28_optional_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 4: Explicit null on each of the 28 optional wire fields is refused; absent passes."""
+    import jsonschema
+    from pydantic import ValidationError
+
+    schema_v1 = json.loads(
+        (REPO_ROOT / "src" / "tier0_sota" / "tv" / "schema_v1.json").read_text(encoding="utf-8")
+    )
+    wire_validator = jsonschema.Draft202012Validator(schema_v1)
+    optional_28 = sorted(
+        set(schema_v1["properties"].keys()) - set(schema_v1["required"]) - {"semi_auto_confirmed"}
+    )
+    assert len(optional_28) == 28
+
+    bar_ms = 1760542200000  # 2025-10-15 15:30:00Z, inside XNYS RTH
+    monkeypatch.setattr("tier0_sota.tv.bridge.time.time_ns", lambda: (bar_ms + 5_000) * 1_000_000)
+
+    base_wire = _render_omni_or_strategy_rth_template(
+        "tier0_omni_sota_24x5.pine",
+        "emit_alert_json",
+        symbol="FQZG",
+        side="BUY",
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        trigger_px=Decimal("100"),
+        natr_pct=Decimal("0.012"),
+        bar_ms=bar_ms,
+    )
+    for field in optional_28:
+        with_null = {**base_wire, field: None}
+        assert list(wire_validator.iter_errors(with_null)), (
+            f"schema_v1.json unexpectedly accepted explicit null on {field}"
+        )
+        with pytest.raises(ValidationError, match="Explicit null is not allowed"):
+            TvAlertV1.model_validate(with_null)
+        with pytest.raises(ValueError, match="Invalid TV alert schema"):
+            validate_tv_alert_payload(with_null, venue="IBKR", live_intake=True)
+        with pytest.raises(ValueError, match="Invalid TV alert schema"):
+            validate_tv_alert_payload(with_null, venue="IBKR", live_intake=False)
+
+        without_key = {k: v for k, v in base_wire.items() if k != field}
+        assert list(wire_validator.iter_errors(without_key)) == [], (
+            f"schema_v1.json rejected absent optional field {field}"
+        )
+        validate_tv_alert_payload(without_key, venue="IBKR", live_intake=False)
+        if field != "data_source":
+            validate_tv_alert_payload(without_key, venue="IBKR", live_intake=True)
+
+
+def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5: ALPACA RTH templates match compute_session_initial_stop across 6 cases."""
+    from tier0_sota import engine as _eng
+    from tier0_sota.tv.bridge import _RTH_ENTRY_COLLAR_PCT, compute_session_initial_stop
+
+    # Both omni and strategy must define identical session_initial_stop kernels and call them
+    # in both emit_alert_json and emit_grand_rank_alert_json.
+    kernels: list[str] = []
+    for name in ("tier0_omni_sota_24x5.pine", "tier0_sota_strategy_24x5.pine"):
+        src = (PINE_DIR / name).read_text(encoding="utf-8")
+        (body,) = re.findall(r"^session_initial_stop\([^\n]+\n((?:    [^\n]*\n)+)", src, re.M)
+        kernels.append(body)
+        for fn in ("emit_alert_json", "emit_grand_rank_alert_json"):
+            (fn_body,) = re.findall(rf"^{fn}\([^\n]+\n((?:    [^\n]*\n)+)", src, re.M)
+            assert (
+                "session_initial_stop(safe_trig, side_int, auto_init_cap, eff_venue, sess_label)"
+                in fn_body
+            )
+    assert kernels[0] == kernels[1]
+
+    # Exact parity with compute_session_initial_stop (pinning cap & RTH 5 bps entry collar).
+    for natr_str in ("0.012", "0.022", "0.040"):
+        _, profiles = _eng.select_pooled_trailing_schedule(Decimal(natr_str))
+        for session in ("RTH", "PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"):
+            prof = _eng.get_session_protection_profile(session, profiles)
+            cap = prof.initial_max_loss_pct
+            for venue in ("ALPACA", "IBKR"):
+                for side_name, side_int in (("LONG", 1), ("SHORT", -1)):
+                    for px_str in (
+                        "100",
+                        "10.03",
+                        "10.01",
+                        "1.01",
+                        "1.0006",
+                        "1.0005",
+                        "1.00",
+                        "0.9999",
+                        "0.9996",
+                        "0.9995",
+                        "0.69",
+                        "0.68",
+                        "0.67",
+                    ):
+                        px = Decimal(px_str)
+                        expected = compute_session_initial_stop(
+                            px,
+                            side_name,
+                            venue=venue,
+                            session=session,
+                            max_loss_pct=cap,
+                        )
+                        got = _pine_session_initial_stop(
+                            px, cap, side_int, venue=venue, session=session
+                        )
+                        assert got == expected, (
+                            f"Mismatch for {venue}/{session}/{side_name}/natr={natr_str}/px={px}: "
+                            f"{got} != {expected}"
+                        )
+                        if venue == "ALPACA" and session == "RTH":
+                            lim = _eng.compute_collared_entry_limit_price(
+                                px, side_name, _RTH_ENTRY_COLLAR_PCT
+                            )
+                            assert abs(lim - expected) / lim <= cap
+                            assert abs(px - expected) / px <= cap
+
+    # Six cases (trigger 100.0, both sides, 3 schedules) across all 4 omni/strategy templates.
+    bar_ms = 1760542200000  # 2025-10-15 15:30:00Z, inside XNYS RTH
+    monkeypatch.setattr("tier0_sota.tv.bridge.time.time_ns", lambda: (bar_ms + 5_000) * 1_000_000)
+    fresh_borrow_iso = datetime.fromtimestamp((bar_ms + 1_000) / 1000, tz=UTC).isoformat()
+
+    def _borrow_wl(sym: str, venue: str) -> dict[str, Any]:
+        return {
+            "entries": [
+                {
+                    "symbol": sym,
+                    "shortable": True,
+                    "easy_to_borrow": True,
+                    "borrow_source": (
+                        "alpaca_paper_asset" if venue == "ALPACA" else "ibkr_paper_4002"
+                    ),
+                    "borrow_as_of_utc": fresh_borrow_iso,
+                }
+            ]
+        }
+
+    templates = (
+        ("tier0_omni_sota_24x5.pine", "emit_alert_json"),
+        ("tier0_omni_sota_24x5.pine", "emit_grand_rank_alert_json"),
+        ("tier0_sota_strategy_24x5.pine", "emit_alert_json"),
+        ("tier0_sota_strategy_24x5.pine", "emit_grand_rank_alert_json"),
+    )
+    for pine_name, fn_name in templates:
+        for side in ("BUY", "SELL"):
+            for natr_str in ("0.012", "0.022", "0.040"):
+                sym = "FQZH"
+                alp_wire = _render_omni_or_strategy_rth_template(
+                    pine_name,
+                    fn_name,
+                    symbol=sym,
+                    side=side,
+                    venue="ALPACA",
+                    venue_profile="ALPACA_PAPER_1000",
+                    trigger_px=Decimal("100"),
+                    natr_pct=Decimal(natr_str),
+                    bar_ms=bar_ms,
+                )
+                validate_tv_alert_payload(alp_wire, venue="ALPACA", live_intake=False)
+                validate_tv_alert_payload(
+                    alp_wire,
+                    venue="ALPACA",
+                    live_intake=True,
+                    watchlist_manifest=_borrow_wl(sym, "ALPACA") if side == "SELL" else None,
+                )
+
+                ibkr_wire = _render_omni_or_strategy_rth_template(
+                    pine_name,
+                    fn_name,
+                    symbol=sym,
+                    side=side,
+                    venue="IBKR",
+                    venue_profile="IBKR_PAPER_4002",
+                    trigger_px=Decimal("100"),
+                    natr_pct=Decimal(natr_str),
+                    bar_ms=bar_ms,
+                )
+                validate_tv_alert_payload(ibkr_wire, venue="IBKR", live_intake=False)
+                validate_tv_alert_payload(
+                    ibkr_wire,
+                    venue="IBKR",
+                    live_intake=True,
+                    watchlist_manifest=_borrow_wl(sym, "IBKR") if side == "SELL" else None,
+                )
+
+    # Live profile and SELL without borrow evidence remain refused on live intake.
+    live_wire = _render_omni_or_strategy_rth_template(
+        "tier0_omni_sota_24x5.pine",
+        "emit_alert_json",
+        symbol="FQZI",
+        side="BUY",
+        venue="ALPACA",
+        venue_profile="ALPACA_LIVE_PRO_LINE_1000",
+        trigger_px=Decimal("100"),
+        natr_pct=Decimal("0.012"),
+        bar_ms=bar_ms,
+    )
+    with pytest.raises(ValueError, match="Refused Stage-5 LIVE venue_profile"):
+        validate_tv_alert_payload(live_wire, venue="ALPACA", live_intake=True)
+
+    sell_no_borrow = _render_omni_or_strategy_rth_template(
+        "tier0_omni_sota_24x5.pine",
+        "emit_alert_json",
+        symbol="FQZJ",
+        side="SELL",
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        trigger_px=Decimal("100"),
+        natr_pct=Decimal("0.012"),
+        bar_ms=bar_ms,
+    )
+    with pytest.raises(ValueError, match="No affirmative ALPACA watchlist borrow evidence"):
+        validate_tv_alert_payload(sell_no_borrow, venue="ALPACA", live_intake=True)
+
+    # Low-priced BUY (0.68 on 1.5% tight schedule): tighter stop 0.6701 < $0.01 -> refused.
+    low_px_wire = _render_omni_or_strategy_rth_template(
+        "tier0_omni_sota_24x5.pine",
+        "emit_alert_json",
+        symbol="FQZK",
+        side="BUY",
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        trigger_px=Decimal("0.68"),
+        natr_pct=Decimal("0.012"),
+        bar_ms=bar_ms,
+    )
+    assert low_px_wire["stop_price"] == pytest.approx(0.6701)
+    with pytest.raises(ValueError, match=r"violates Alpaca minimum \$0\.01 distance"):
+        validate_tv_alert_payload(low_px_wire, venue="ALPACA", live_intake=False)
+
+
+def test_item400_f6_alertcondition_display_only_contract() -> None:
+    """Finding 6: No alertcondition claims tier0.tv-alert.v1; 44 relabeled display-only."""
+    import jsonschema
+
+    from tier0_sota.tv.tickets import render_tv_alerts_and_screener_playbook_markdown
+
+    schema_v1 = json.loads(
+        (REPO_ROOT / "src" / "tier0_sota" / "tv" / "schema_v1.json").read_text(encoding="utf-8")
+    )
+    wire_validator = jsonschema.Draft202012Validator(schema_v1)
+
+    display_json_count = 0
+    for name in (
+        "tier0_omni_sota_24x5.pine",
+        "tier0_sota_strategy_24x5.pine",
+        "tier0_darkpool_uv_buildup.pine",
+        "tier0_market_regime.pine",
+    ):
+        src = (PINE_DIR / name).read_text(encoding="utf-8")
+        raw_msgs = re.findall(r'alertcondition\([^\n]*message="((?:\\.|[^"\\])*)"', src)
+        if name == "tier0_sota_strategy_24x5.pine":
+            assert raw_msgs == []
+            continue
+        assert raw_msgs, f"{name} missing alertcondition() calls"
+        for raw_msg in raw_msgs:
+            expanded = json.loads(f'"{raw_msg}"')
+            expanded = re.sub(
+                r"\{\{[^}]+\}\}",
+                lambda m: "100.0" if "close" in m.group(0) else "FQZL",
+                expanded,
+            )
+            try:
+                doc = json.loads(expanded)
+            except json.JSONDecodeError:
+                # Non-JSON plain text (market regime) does not name the wire schema.
+                continue
+            assert isinstance(doc, dict)
+            if doc.get("schema_version") == "tier0.tv-alert.v1":
+                TvAlertV1.model_validate(doc)
+                assert list(wire_validator.iter_errors(doc)) == []
+            else:
+                assert doc["schema_version"] == "tier0.tv-display-alert.v1"
+                display_json_count += 1
+                with pytest.raises(ValueError, match="Invalid TV alert schema"):
+                    validate_tv_alert_payload(doc, venue="IBKR", live_intake=False)
+
+    assert display_json_count == 44
+
+    # Both alertcondition block comments and the playbook explicitly mark them display-only.
+    for name in ("tier0_omni_sota_24x5.pine", "tier0_darkpool_uv_buildup.pine"):
+        lines = (PINE_DIR / name).read_text(encoding="utf-8").splitlines()
+        first_ac = next(
+            i for i, line in enumerate(lines) if line.lstrip().startswith("alertcondition(")
+        )
+        block_header = "\n".join(lines[max(0, first_ac - 3) : first_ac])
+        assert "display-only" in block_header, f"{name} missing display-only block comment"
+
+    playbook = render_tv_alerts_and_screener_playbook_markdown(
+        {
+            "generated_at_et": "2025-10-15T11:30:00-04:00",
+            "active_session": "RTH",
+            "primary_focus_symbol": "NASDAQ:FQZL",
+            "decisive_min_score": 70,
+            "decisive_candidates": [],
+            "disarmed_false_alarms_count": 0,
+            "tv_alert_v1_templates": [],
+            "pine_screener_plot_flags": [],
+            "native_stock_screener_2_0": {"filters": {}},
+        }
+    )
+    assert "display-only" in playbook
+    assert "alertcondition()" in playbook
+    assert "alert()" in playbook

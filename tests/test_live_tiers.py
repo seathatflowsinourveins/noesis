@@ -1698,6 +1698,7 @@ def _drive_live_supervisor(
     tca_receipt: dict[str, Any] | None = _MEASURED_TCA_RECEIPT,
     live_dir: Path | None = None,
     now_utc: datetime | None = None,
+    data_client: Any = None,
 ) -> SimpleNamespace:
     """Run ``run_execution`` once on a simulator-backed live coordinator with one scanner mover.
 
@@ -1763,7 +1764,9 @@ def _drive_live_supervisor(
             farm = pf.AlpacaLiveVenueCoordinator(
                 manifest_dir,
                 trading_client=sim,
-                data_client=_FreshQuotes(now_utc=effective_now),
+                data_client=(
+                    _FreshQuotes(now_utc=effective_now) if data_client is None else data_client
+                ),
                 autonomous_opt_in=autonomous_opt_in,
                 market_streams=drive.streams,
             )
@@ -14553,6 +14556,8 @@ def test_live_regime_flip_requires_persistence_and_clears_on_revert(tmp_path: Pa
         assert scan(pair, -1, seconds) == ["SOXL:REGIME_FLIP_HELD_OPPOSING_PAIR"]
     assert not pair["SOXL"].reverse_flatten and not pair["SOXS"].reverse_flatten
     # Held alone, the inverse leg does flatten once a bullish regime has stood long enough.
+    pair_sim.external_cancel(pair["SOXL"].child.id)
+    pair_sim.open_position("SOXL", -82, "20.00")
     del pair["SOXL"]
     assert [scan(pair, 1, seconds) for seconds in (400, 500, 600)][-1] == [
         "SOXS:REGIME_FLIP_FLATTEN"

@@ -142,7 +142,7 @@ def test_worst_case_projection_prices_every_byte_as_an_uncached_token() -> None:
     assert (
         projected == (Decimal(3975) * Decimal("0.30") + Decimal(1024) * Decimal("2.50")) / MILLION
     )
-    # The EDGAR feasibility number of the spec: one run, worst case.
+    # Fixed arithmetic example. The scheduled reference digest has its own byte bound.
     assert projected == Decimal("0.0037525")
     assert projected < Decimal("0.50")
     for bad_bytes in (0, -1):
@@ -851,6 +851,7 @@ def test_edgar_job_runs_google_by_default_and_records_the_ledger_it_started_from
         captured.update(config=config, use_dbos=use_dbos)
         # The real preflight and gate, so the op's config is one the workflow accepts.
         preflight = wf._preflight_validate(digest, config)
+        assert Decimal(preflight["projected_worst_case_usd"]) == Decimal("0.0037573")
         wf._funded_run_gate(config, preflight, api_key=None, now=pool.now)
         return {"status": "OK", "advisory_only": True, "order_eligible": False}
 
@@ -872,6 +873,31 @@ def test_edgar_job_runs_google_by_default_and_records_the_ledger_it_started_from
     assert POOL_FIXTURE_GEMINI_KEY not in json.dumps(receipt)
 
 
+def test_edgar_schedule_marks_reuse_without_republishing_a_charge(
+    funded_google_pool: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _job_env(monkeypatch)
+    old = {
+        "status": "OK",
+        "deduplicated": True,
+        "idempotency_digest_sha256": "a" * 64,
+        "pool_ledger": {"settled_usd": "0.000645"},
+        "provider_response_id": "prior",
+    }
+    monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", lambda *_a, **_k: old)
+    assert defs.pydantic_dbos_edgar_catalyst_job.execute_in_process().success
+    path = (
+        funded_google_pool.data_root
+        / "manifests"
+        / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    )
+    receipt = json.loads(path.read_text())
+    assert receipt["status"] == "REUSED" and receipt["request_count"] == 0
+    assert receipt["original_receipt_id"] == old["idempotency_digest_sha256"]
+    assert "prior" not in path.read_text() and "settled_usd" not in path.read_text()
+    assert funded_google_pool.kinds() == ["opening"]
+
+
 def test_edgar_job_fails_when_the_workflow_reports_a_stopped_call(
     funded_google_pool: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -889,6 +915,25 @@ def test_edgar_job_fails_when_the_workflow_reports_a_stopped_call(
         defs.pydantic_dbos_edgar_catalyst_job.execute_in_process()
 
 
+def test_google_promptfoo_refuses_before_probe_key_reserve_or_eval(
+    funded_google_pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = install_fake_promptfoo(tmp_path, config_path=pf.DEFAULT_LIVE_CONFIG)
+    monkeypatch.delenv("GEMINI_API_KEY")
+    kwargs: dict[str, Any] = dict(
+        daily_budget_usd=Decimal("1"),
+        offline=False,
+        provider="google",
+        model=MODEL,
+        promptfoo_bin=str(fake.bin_path),
+    )
+    assert pf.run_promptfoo_suite(**kwargs, dry_run=True)["status"] == "DRY_RUN_OK"
+    with pytest.raises(PermissionError, match="GOOGLE_HTTP_STATUS_UNAVAILABLE"):
+        pf.run_promptfoo_suite(**kwargs)
+    assert fake.invocations() == []
+    assert funded_google_pool.kinds() == ["opening"]
+
+
 def test_promptfoo_job_runs_the_tracked_google_suite_through_the_ledger(
     funded_google_pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -896,6 +941,7 @@ def test_promptfoo_job_runs_the_tracked_google_suite_through_the_ledger(
     pool = funded_google_pool
     _job_env(monkeypatch)
     fake = install_fake_promptfoo(tmp_path, config_path=pf.DEFAULT_LIVE_CONFIG)
+    monkeypatch.setattr(pf, "_require_google_http_status", lambda: None)
     monkeypatch.setenv("PATH", f"{fake.bin_path.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(
         pf, "emit_promptfoo_telemetry", lambda *_a, **_k: {"otel_flush_ok": True, "stubbed": True}
@@ -928,6 +974,7 @@ def test_promptfoo_job_fails_and_keeps_its_receipt_when_the_suite_stops_on_a_429
     _job_env(monkeypatch)
     fake = install_fake_promptfoo(tmp_path, config_path=pf.DEFAULT_LIVE_CONFIG)
     fake.behave(2, mode="http_429")
+    monkeypatch.setattr(pf, "_require_google_http_status", lambda: None)
     monkeypatch.setenv("PATH", f"{fake.bin_path.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(pf, "emit_promptfoo_telemetry", lambda *_a, **_k: {"stubbed": True})
     with pytest.raises(RuntimeError, match="STOPPED_PROVIDER_HTTP_429"):

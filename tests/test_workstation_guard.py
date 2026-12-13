@@ -18,11 +18,166 @@ def _fresh_paper_farm_manifest(**overrides: object) -> str:
     doc: dict[str, object] = {
         "schema_version": "tier0.paper-farm-live-performance.v1",
         "generated_at_utc": datetime.now(UTC).isoformat(),
+        "paper_live_deployed": True,
+        "paper_live_deployed_blockers": [],
+        "execution_status": "SUPERVISING",
         "paper_only": True,
         "live_execution_enabled": False,
     }
     doc.update(overrides)
     return json.dumps(doc)
+
+
+def _write_healthy_lanes(directory: Path) -> None:
+    for number in range(1, 4):
+        (directory / f"alpaca_pa{number}_live_automation_status.json").write_text(
+            json.dumps(
+                {
+                    "account_alias": f"ALPACA_PA{number}",
+                    "reconcile_status": "OK",
+                    "reconcile_parked_fills_count": 0,
+                    "inventory_parity_ok": True,
+                }
+            )
+        )
+
+
+GUARD_PATH = (
+    "$HOME/.local/share/mise/shims:$HOME/.local/bin:"
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+)
+
+
+def test_guard_unit_path_order() -> None:
+    unit = (ROOT / "docker/systemd/tier0-workstation-sota-guard.service").read_text()
+    start = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+    assert "WorkingDirectory=~" in unit.splitlines()
+    assert 'cd -- "${TIER0_REPO_ROOT:-$HOME/noesis}";' in start.replace("$$", "$")
+    assert f'export PATH="{GUARD_PATH}";' in start.replace("$$", "$")
+
+
+def _run_reconcile(home: Path, path: str, reason: str = "OPEN") -> subprocess.CompletedProcess[str]:
+    # ExecStart changes from ~ into the checkout before invoking preflight.
+    checkout = home / "noesis"
+    checkout.mkdir()
+    return subprocess.run(
+        [
+            "/bin/bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            'source "$1"; check_paper_farm_reconcile_health "$HOME" "$2"',
+            "_",
+            str(ROOT / "scripts/preflight_resume.sh"),
+            reason,
+        ],
+        cwd=checkout,
+        env={"HOME": str(home), "PATH": path},
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+
+
+@pytest.mark.parametrize("reason", ["OPEN", "weekend"])
+def test_reconcile_bypasses_mise_shims_under_memory_cap(tmp_path: Path, reason: str) -> None:
+    shims = tmp_path / ".local/share/mise/shims"
+    shims.mkdir(parents=True)
+    mise = tmp_path / ".local/bin/mise"
+    mise.parent.mkdir()
+    # Like mise, the dispatcher cannot start under the cap. Simulate SIGSEGV's exit status.
+    mise.write_text(
+        "#!/bin/bash\n"
+        'if [[ $(ulimit -v) == 131072 ]]; then echo crash >> "$HOME/calls"; exit 139; fi\n'
+        '[[ $1 == which && $PWD == "$HOME/noesis" ]] || exit 1\n'
+        'echo "which $2" >> "$HOME/calls"\n'
+        'echo "$HOME/$2"\n'
+    )
+    mise.chmod(0o755)
+    for tool in ("jq", "python3"):
+        (shims / tool).symlink_to(mise)
+        binary = tmp_path / tool
+        binary.write_text(
+            "#!/bin/bash\n"
+            "[[ $(ulimit -v) == 131072 ]] || exit 1\n"
+            f'echo "exec {tool}" >> "$HOME/calls"\n'
+            f'exec /usr/bin/{tool} "$@"\n'
+        )
+        binary.chmod(0o755)
+
+    _write_healthy_lanes(tmp_path)
+    closed = reason == "weekend"
+    (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
+        _fresh_paper_farm_manifest(
+            execution_status="CLOSED" if closed else "SUPERVISING",
+            paper_live_deployed=not closed,
+            paper_live_deployed_blockers=["SUPERVISOR:CLOSED"] if closed else [],
+        )
+    )
+    proc = _run_reconcile(tmp_path, GUARD_PATH.replace("$HOME", str(tmp_path)), reason)
+    assert proc.returncode == (3 if closed else 0), proc.stdout + proc.stderr
+    expected = "session=CLOSED reason=weekend" if closed else "reconcile_health=ok lanes_checked=3"
+    assert expected in proc.stdout
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert calls[:2] == ["which jq", "which python3"]
+    assert sorted(calls[2:]) == ["exec jq", "exec python3"]
+
+
+@pytest.mark.parametrize("missing", ["jq", "python3"])
+def test_reconcile_unresolved_tool_fails_closed(tmp_path: Path, missing: str) -> None:
+    (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
+        _fresh_paper_farm_manifest()
+    )
+    if missing == "python3":
+        (tmp_path / "jq").symlink_to("/usr/bin/jq")
+    proc = _run_reconcile(tmp_path, str(tmp_path))
+    assert proc.returncode == 1
+    assert f"DEGRADED reconcile=UNVERIFIED {missing}_unresolved" in proc.stdout
+
+
+@pytest.mark.parametrize("inactive", ["jq", "python3"])
+@pytest.mark.parametrize("resolver_rc", [1, 0])
+def test_reconcile_rejects_inactive_mise_shim(
+    tmp_path: Path, inactive: str, resolver_rc: int
+) -> None:
+    (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
+        _fresh_paper_farm_manifest()
+    )
+    # A symlink outside the default shims directory must also be recognized by identity.
+    tools = tmp_path / ".local/bin"
+    tools.mkdir(parents=True)
+    downstream = tools / "downstream"
+    downstream.write_text('#!/bin/bash\necho unexpected_exec >> "$HOME/calls"\nexit 1\n')
+    downstream.chmod(0o755)
+    mise = tools / "mise"
+    mise.write_text(
+        "#!/bin/bash\n"
+        'echo "${0##*/} $1 $2" >> "$HOME/calls"\n'
+        f"if [[ $1 == which && $2 == {inactive} ]]; then exit {resolver_rc}; fi\n"
+        'echo "$HOME/.local/bin/downstream"\n'
+    )
+    mise.chmod(0o755)
+    (tools / inactive).symlink_to(mise)
+    proc = _run_reconcile(tmp_path, GUARD_PATH.replace("$HOME", str(tmp_path)))
+    assert proc.returncode == 1
+    assert f"DEGRADED reconcile=UNVERIFIED {inactive}_unresolved" in proc.stdout
+    expected = ["mise which jq"]
+    if inactive == "python3":
+        expected.append("mise which python3")
+    assert (tmp_path / "calls").read_text().splitlines() == expected
+
+
+def test_reconcile_empty_mise_lookup_uses_real_path_tools(tmp_path: Path) -> None:
+    _write_healthy_lanes(tmp_path)
+    (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
+        _fresh_paper_farm_manifest()
+    )
+    mise = tmp_path / "mise"
+    mise.write_text("#!/bin/bash\nexit 0\n")
+    mise.chmod(0o755)
+    proc = _run_reconcile(tmp_path, f"{tmp_path}:/usr/bin")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "reconcile_health=ok lanes_checked=3" in proc.stdout
 
 
 # Only these simulated peers are visible inside the private mount/network namespace.
@@ -169,8 +324,9 @@ def workstation(tmp_path):
         (repo / "src/tier0_sota").mkdir(parents=True)
         shutil.copyfile(ROOT / "src/tier0_sota/risk.py", repo / "src/tier0_sota/risk.py")
         (repo / ".venv/bin").mkdir(parents=True)
-        executable(repo / ".venv/bin/python", "echo PREFLIGHT_OK")
+        executable(repo / ".venv/bin/python", 'echo "PREFLIGHT_OK session=${CLOCK_STATE:-OPEN}"')
         (data / "manifests").mkdir(parents=True)
+        _write_healthy_lanes(data / "manifests")
         (data / "manifests/paper_farm_live_performance_manifest.json").write_text(
             _fresh_paper_farm_manifest(), encoding="utf-8"
         )
@@ -340,6 +496,7 @@ DIRECT_SYSTEMCTL = r"""
 echo "systemctl $*" >> "$CALLS_LOG"
 unit=${!#}
 case "$*" in
+  *"show -p InvocationID"*) printf "%s\n" "$CONVERGENCE_PROPERTIES" ;;
   *is-enabled*)
     if [[ -n "${TIMER_ENABLED_OVERRIDE:-}" ]]; then
       IFS=':' read -r ov_unit ov_state ov_rc <<<"$TIMER_ENABLED_OVERRIDE"
@@ -647,8 +804,9 @@ def preflight_entry(tmp_path: Path):
     (repo / "src/tier0_sota").mkdir(parents=True)
     shutil.copyfile(ROOT / "src/tier0_sota/risk.py", repo / "src/tier0_sota/risk.py")
     (repo / ".venv/bin").mkdir(parents=True)
-    executable(repo / ".venv/bin/python", "echo PREFLIGHT_OK")
+    executable(repo / ".venv/bin/python", 'echo "PREFLIGHT_OK session=${CLOCK_STATE:-OPEN}"')
     (data / "manifests").mkdir(parents=True)
+    _write_healthy_lanes(data / "manifests")
     perf_manifest_path = data / "manifests/paper_farm_live_performance_manifest.json"
     perf_manifest_path.write_text(_fresh_paper_farm_manifest(), encoding="utf-8")
     (home / "workspaces").mkdir()
@@ -1664,3 +1822,374 @@ def test_restic_gate_enforced_fresh_receipt_passes_with_all_ready_lanes(
     assert receipt["gates_passed"] == receipt["gates_total"] == 17
     assert receipt["gates"]["restic_backup_fresh"]["ok"] is True
     assert receipt["ready_lanes"] == ["sim-backtest", "paper", "half-auto-tv", "live"]
+
+
+@pytest.mark.parametrize(
+    ("when", "reason"),
+    [
+        ("2026-12-10T20:15:00-05:00", "nightly_pause"),
+        ("2026-12-12T11:00:00-05:00", "weekend"),
+        ("2026-12-25T10:00:00-05:00", "holiday"),
+    ],
+)
+def test_guard_closed_window(preflight_entry, when: str, reason: str) -> None:
+    clock = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            'source "$1"; paper_farm_preflight "$2" "$3" "$4" "$5"',
+            "_",
+            str(ROOT / "scripts/preflight_resume.sh"),
+            sys.executable,
+            str(ROOT),
+            str(preflight_entry.home / "sota-data/manifests"),
+            when,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f"session={reason}" in clock.stdout
+    proc, receipt, calls = preflight_entry(
+        CLOCK_STATE=reason,
+        perf_manifest=_fresh_paper_farm_manifest(
+            execution_status="CLOSED",
+            paper_live_deployed=False,
+            paper_live_deployed_blockers=["SUPERVISOR:CLOSED", "ALPACA_PA1:worker_fills=5"],
+        ),
+    )
+    assert proc.returncode == 0 and receipt["verdict"] == "CLOSED"
+    assert not receipt["passed"] and not receipt["ready_lanes"] and not receipt["failures"]
+    gate = receipt["gates"]["paper_farm_preflight"]
+    assert gate["ok"] is None and reason in gate["detail"]
+    assert not any(" start " in line or " enable " in line for line in calls)
+
+
+@pytest.mark.parametrize(
+    "blocker",
+    [
+        "IBKR_DU_4002:du_handshake_unverified",
+        "ALPACA_PA2:reconcile_faults=1",
+        "SUPERVISOR:reconcile_failing",
+    ],
+)
+def test_guard_fault_during_closure(preflight_entry, blocker: str) -> None:
+    proc, receipt, calls = preflight_entry(
+        reconcile=True,
+        CLOCK_STATE="weekend",
+        perf_manifest=_fresh_paper_farm_manifest(
+            execution_status="CLOSED",
+            paper_live_deployed=False,
+            paper_live_deployed_blockers=["SUPERVISOR:CLOSED", blocker],
+        ),
+    )
+    assert proc.returncode == 1 and receipt["verdict"] == "FAIL"
+    detail = receipt["gates"]["paper_farm_preflight"]["detail"]
+    assert "session=CLOSED reason=weekend" in detail and blocker in detail
+    assert "DEGRADED" in detail
+    assert not any(
+        "paper-farm-execution" in line and (" start " in line or " enable " in line)
+        for line in calls
+    )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        "{",
+        "{}",
+        '{"reconcile_status":"UNVERIFIED"}',
+        '{"reconcile_status":"OK","inventory_parity_ok":false}',
+    ],
+)
+def test_guard_unverified_lane(preflight_entry, answer: str | None) -> None:
+    path = preflight_entry.home / "sota-data/manifests/alpaca_pa2_live_automation_status.json"
+    if answer is None:
+        path.unlink()
+    else:
+        path.write_text(answer)
+    proc, receipt, _ = preflight_entry()
+    assert proc.returncode == 1 and receipt["verdict"] == "FAIL"
+    detail = receipt["gates"]["paper_farm_preflight"]["detail"]
+    assert "DEGRADED" in detail and "ALPACA_PA2" in detail and "UNVERIFIED" in detail
+
+
+@pytest.mark.parametrize("service", ["tier0-workstation-sota-guard", "tier0-paper-farm-observe"])
+def test_guard_failed_service(preflight_entry, service: str) -> None:
+    proc, receipt, _ = preflight_entry(
+        SVC_ACTIVE_OVERRIDE=f"{service}.service:failed:0",
+        SVC_RESULT_OVERRIDE=f"{service}.service:exit-code:0",
+    )
+    own = service == "tier0-workstation-sota-guard"
+    assert receipt["gates"]["wsl_systemd_timers"]["ok"] is own
+    assert proc.returncode == (0 if own else 1)
+
+
+def test_guard_restic_scope(tmp_path: Path) -> None:
+    if not shutil.which("restic"):
+        pytest.skip("restic required for local snapshot roundtrip")
+    etc = tmp_path / "etc"
+    targets = [
+        "systemd/system/tier0-test.service",
+        "systemd/system/sota-watch.timer",
+        "systemd/system/tier0-test.service.d/10-hold.conf",
+        "systemd/system/sota-watch.timer.d/20-delay.conf",
+        "systemd/journald.conf.d/99-tier0-sota-journal.conf",
+        "wsl.conf",
+        "noesis/control",
+    ]
+    for name in [
+        *targets,
+        "systemd/system/other.service",
+        "systemd/system/tier0-test.service.bak",
+        "systemd/journald.conf.d/other.conf",
+        "unrelated",
+    ]:
+        path = etc / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    subprocess.run(
+        [
+            "/bin/bash",
+            "-euc",
+            'grep -q "^select_system_config()" "$1"; source "$1"; select_system_config "$2"; '
+            'export RESTIC_REPOSITORY="$3/repo"; '
+            "restic init --insecure-no-password; "
+            'restic backup --insecure-no-password "${SYSTEM_CONFIG[@]}"; '
+            'restic restore --insecure-no-password latest --target "$3/out"',
+            "_",
+            str(ROOT / "scripts/tier0_ext4_restic_backup.sh"),
+            "etc",
+            str(tmp_path),
+        ],
+        check=True,
+        cwd=tmp_path,
+    )
+    restored = tmp_path / "out" / "etc"
+    assert {p.read_text() for p in restored.rglob("*") if p.is_file()} == set(targets)
+
+
+def test_guard_active_timer_does_not_inherit_previous_result(preflight_entry) -> None:
+    timer = "tier0-workstation-sota-guard.timer"
+    service = "tier0-workstation-sota-guard.service"
+    proc, receipt, _ = preflight_entry(
+        IS_ACTIVE_ERR_UNIT=timer,
+        IS_ACTIVE_ERR_OUT="active",
+        IS_ACTIVE_ERR_RC="0",
+        TIMER_ENABLED_OVERRIDE=f"{timer}:enabled:0",
+        SVC_ACTIVE_OVERRIDE=f"{service}:activating:0",
+        SVC_RESULT_OVERRIDE=f"{service}:exit-code:0",
+    )
+    assert proc.returncode == 0 and receipt["gates"]["wsl_systemd_timers"]["ok"]
+
+
+@pytest.mark.parametrize("parity", [None, "live_positions_unreadable", "share_mismatch"])
+def test_guard_requires_broker_answer(preflight_entry, parity: str | None) -> None:
+    path = preflight_entry.home / "sota-data/manifests/alpaca_pa1_live_automation_status.json"
+    lane = json.loads(path.read_text())
+    lane.pop("inventory_parity_ok")
+    if parity:
+        lane.update(inventory_parity_ok=False, inventory_parity_reason=parity)
+    path.write_text(json.dumps(lane))
+    proc, receipt, _ = preflight_entry()
+    expected = "FAILING" if parity == "share_mismatch" else "UNVERIFIED"
+    assert proc.returncode == 1
+    assert expected in receipt["gates"]["paper_farm_preflight"]["detail"]
+
+
+@pytest.mark.parametrize("suffix", ["{", "{}", "null"])
+def test_guard_rejects_trailing_performance_document(preflight_entry, suffix: str) -> None:
+    proc, receipt, _ = preflight_entry(perf_manifest=_fresh_paper_farm_manifest() + suffix)
+    assert proc.returncode == 1 and receipt["gates"]["paper_farm_preflight"]["ok"] is False
+
+
+def _stage_role(name: str) -> dict[str, object]:
+    if name == "multi_runtime_convergence_status":
+        return {"schema_version": "tier0.multi-runtime-convergence.v1", "offline": False}
+    assert name == "sota_multi_runtime_tracking_manifest"
+    return {
+        "schema_version": "tier0.sota-multi-runtime-tracking.v1",
+        "mode": "live",
+        "tab_enforced": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("prior", "exit_code", "expected"),
+    [(False, 0, "PASS"), (True, 0, "unavailable"), (False, 1, "FAIL")],
+)
+def test_guard_reports_current_attempt(preflight_entry, prior, exit_code, expected):
+    manifests = preflight_entry.home / "sota-data/manifests"
+    for name in ("multi_runtime_convergence_status", "sota_multi_runtime_tracking_manifest"):
+        (manifests / f"{name}.json").write_text(
+            json.dumps(
+                {
+                    **_stage_role(name),
+                    "invocation_id": "1" * 32,
+                    "verdict": "PASS",
+                    "ok": True,
+                    "exit_code": 0,
+                    "tab_evidence": {"verdict": "unverified"},
+                }
+            )
+        )
+    timer = "tier0-multi-runtime-convergence.timer"
+    props = (
+        f"InvocationID={('2' if prior else '1') * 32}\nActiveState=inactive\n"
+        f"Result=success\nExecMainCode=1\nExecMainStatus={exit_code}"
+    )
+    proc, doc, _ = preflight_entry(
+        TIMER_ENABLED_OVERRIDE=f"{timer}:enabled:0",
+        IS_ACTIVE_ERR_UNIT=timer,
+        IS_ACTIVE_ERR_OUT="active",
+        IS_ACTIVE_ERR_RC="0",
+        CONVERGENCE_PROPERTIES=props,
+    )
+    gate = doc["gates"]["wsl_systemd_timers"]
+    assert proc.returncode == int(expected == "FAIL")
+    assert f'"verdict":"{expected}"' in gate["detail"]
+    assert ('"tab":"unverified"' in gate["detail"]) is (not prior)
+
+
+@pytest.mark.parametrize("case", ["resolved", "inactive", "alias", "failed", "empty"])
+def test_convergence_interpreter(tmp_path: Path, case: str) -> None:
+    """Mirror ExecStart after its cd, with only synthetic resolver and stage inputs."""
+    home = tmp_path
+    checkout = home / "noesis"
+    checkout.mkdir()
+    shims = home / ".local/share/mise/shims"
+    shims.mkdir(parents=True)
+    tools = home / ".local/bin"
+    tools.mkdir()
+    mise = tools / "mise"
+    mise.write_text(
+        "#!/bin/bash\n"
+        'echo "${0##*/} $1 $2" >> "$HOME/calls"\n'
+        '[[ $PWD == "$HOME/noesis" && $1 == which && $2 == python3 ]] || exit 70\n'
+        'case "$CASE" in\n'
+        " inactive) exit 1 ;;\n"
+        ' alias) echo "$HOME/.local/bin/alias" ;;\n'
+        ' *) echo "$HOME/interpreter" ;;\n'
+        "esac\n"
+    )
+    mise.chmod(0o755)
+    (tools / "alias").symlink_to(mise)
+    (shims / "python3").symlink_to(mise)
+    interpreter = home / "interpreter"
+    interpreter.write_text(
+        '#!/bin/bash\necho resolved >> "$HOME/calls"\n'
+        "[[ $CASE == failed ]] && exit 73\n"
+        '[[ $CASE == empty ]] && exit 0\nexec /usr/bin/python3 "$@"\n'
+    )
+    interpreter.chmod(0o755)
+    for name in ("multi_runtime_convergence_status", "sota_multi_runtime_tracking_manifest"):
+        (home / f"{name}.json").write_text(
+            json.dumps(
+                {
+                    **_stage_role(name),
+                    "invocation_id": "a" * 32,
+                    "exit_code": 0,
+                    "ok": True,
+                    "verdict": "PASS",
+                    "tab_evidence": {
+                        "verdict": "self-attested",
+                        "execution_bound": False,
+                        "producer": "fixture",
+                        "recorded_revision": "a" * 40,
+                        "producer_completed": True,
+                        "ended_at_utc": "2026-12-13T01:00:00+00:00",
+                    },
+                }
+            )
+        )
+    properties = (
+        f"InvocationID={'a' * 32}\nActiveState=inactive\n"
+        "Result=success\nExecMainCode=1\nExecMainStatus=0"
+    )
+    proc = subprocess.run(
+        [
+            "/bin/bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            'source "$1"; bin=$(command -v python3); test -x "$bin"; '
+            'convergence_attempt "$HOME" "$2"',
+            "_",
+            str(ROOT / "scripts/preflight_resume.sh"),
+            properties,
+        ],
+        cwd=checkout,
+        env={"HOME": str(home), "PATH": GUARD_PATH.replace("$HOME", str(home)), "CASE": case},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    calls = (home / "calls").read_text().splitlines()
+    assert calls == ["mise which python3"] + ([] if case in {"inactive", "alias"} else ["resolved"])
+    doc = json.loads(proc.stdout)
+    if case == "resolved":
+        assert proc.returncode == 0 and doc["verdict"] == "PASS" and doc["tab"] == "self-attested"
+    else:
+        assert proc.returncode != 0 and doc["verdict"] == "unavailable"
+        assert (
+            doc["reason"]
+            == {
+                "inactive": "python3_unresolved",
+                "alias": "python3_unresolved",
+                "failed": "reader_failed",
+                "empty": "reader_invalid_output",
+            }[case]
+        )
+
+
+@pytest.mark.parametrize("case", ["missing_id", "missing", "stale", "invalid", "legacy"])
+def test_convergence_readback_reason(tmp_path: Path, case: str) -> None:
+    properties = "ActiveState=inactive\nResult=success\nExecMainCode=1\nExecMainStatus=0"
+    if case != "missing_id":
+        properties += "\nInvocationID=" + "a" * 32
+    for name in ("multi_runtime_convergence_status", "sota_multi_runtime_tracking_manifest"):
+        doc = {
+            **_stage_role(name),
+            "invocation_id": "a" * 32,
+            "exit_code": 0,
+            "ok": True,
+            "verdict": "PASS",
+            "tab_evidence": {"verdict": "verified"},
+        }
+        if name.startswith("sota"):
+            if case == "missing":
+                continue
+            if case == "stale":
+                doc["invocation_id"] = "b" * 32
+        (tmp_path / f"{name}.json").write_text("null" if case == "invalid" else json.dumps(doc))
+    proc = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            'source "$1"; convergence_attempt "$2" "$3"',
+            "_",
+            str(ROOT / "scripts/preflight_resume.sh"),
+            str(tmp_path),
+            properties,
+        ],
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    result = json.loads(proc.stdout)
+    if case == "legacy":
+        assert result["verdict"] == "PASS" and result["tab"] == "unverified"
+    else:
+        assert (
+            result["verdict"] == "unavailable"
+            and result["reason"]
+            == {
+                "missing_id": "invocation_unavailable",
+                "missing": "tracking_missing",
+                "stale": "tracking_stale",
+                "invalid": "audit_invalid",
+            }[case]
+        )

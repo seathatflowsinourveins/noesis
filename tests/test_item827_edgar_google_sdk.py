@@ -345,6 +345,33 @@ def test_an_error_status_is_one_request_settled_at_the_worst_case(
     assert not (tmp_path / "out" / "brief.json").exists()
 
 
+@pytest.mark.parametrize("status", [200, 402, 403, 429, 500])
+def test_candidate_cannot_hide_an_error(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, status: int
+) -> None:
+    wire.status = status
+    if status == 200:
+        wire.body.update(_error_body(402))
+    with pytest.raises(wf.PaidCallStoppedError):
+        _run(funded_google_pool, tmp_path)
+    assert len(wire.requests) == 1
+    _assert_stopped_at_worst_case(funded_google_pool, tmp_path)
+
+
+def test_timeout_is_not_retried(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def timeout(request: Any) -> None:
+        wire.requests.append(request)
+        raise httpx2.ReadTimeout("offline timeout", request=request)
+
+    monkeypatch.setattr(wire, "answer", timeout)
+    with pytest.raises(wf.PaidCallStoppedError):
+        _run(funded_google_pool, tmp_path)
+    assert len(wire.requests) == 1
+    _assert_stopped_at_worst_case(funded_google_pool, tmp_path)
+
+
 @pytest.mark.parametrize("status", [402, 429])
 def test_a_stopped_run_is_not_repeated_by_dbos_or_by_a_second_start(
     funded_google_pool: Any, wire: Wire, tmp_path: Path, status: int
@@ -544,6 +571,29 @@ def test_thinking_tokens_are_billed_as_output(
     assert with_thinking - without == 30 * Decimal("2.50") / MILLION
 
 
+@pytest.mark.parametrize("total", [1140, 1890, 1110])
+def test_google_usage_counts_tool_and_thought_tokens_once(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path, total: int
+) -> None:
+    wire.body["usageMetadata"] = {
+        "promptTokenCount": 1000,
+        "cachedContentTokenCount": 750,
+        "toolUsePromptTokenCount": 40,
+        "candidatesTokenCount": 70,
+        "thoughtsTokenCount": 30,
+        "totalTokenCount": total,
+    }
+    if total != 1140:
+        with pytest.raises(wf.PaidCallStoppedError):
+            _run(funded_google_pool, tmp_path)
+        _assert_stopped_at_worst_case(funded_google_pool, tmp_path)
+    else:
+        receipt = _run(funded_google_pool, tmp_path)
+        assert receipt["status"] == "OK"
+        assert Decimal(_settle(funded_google_pool)["amount_usd"]) == Decimal("0.0003595")
+    assert len(wire.requests) == 1
+
+
 def test_cached_prompt_tokens_are_priced_at_the_cached_rate(
     funded_google_pool: Any, wire: Wire, tmp_path: Path
 ) -> None:
@@ -627,8 +677,10 @@ def test_settle_is_written_when_the_step_after_the_call_raises(
         raise RuntimeError("assessment broke after the provider answered")
 
     monkeypatch.setattr(wf, "_assess_google_response", boom)
-    with pytest.raises(wf.PaidCallStoppedError, match="assessment broke"):
+    with pytest.raises(wf.PaidCallStoppedError, match="call_failed_RuntimeError") as raised:
         _run(pool, tmp_path)
+    assert "assessment broke" not in str(raised.value)
+    assert "assessment broke" in str(raised.value.__cause__)
     assert len(wire.requests) == 1
     _assert_stopped_at_worst_case(pool, tmp_path)
 

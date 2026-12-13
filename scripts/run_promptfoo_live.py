@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -35,8 +36,9 @@ import tempfile
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -74,6 +76,7 @@ from evals.decimal_meter import (  # noqa: E402
     PromptCacheTelemetry,
     _assert_projected_spend_within_budget,
     _normalize_model_id,
+    _validate_positive_int,
     _validate_required_daily_budget_usd,
     build_failed_telemetry_observability,
     canonicalize_genai_model_label,
@@ -86,6 +89,7 @@ from evals.decimal_meter import (  # noqa: E402
     resolve_google_api_key,
     resolve_google_lowest_thinking_level,
     resolve_google_output_bound_tokens,
+    resolve_model_pricing,
     resolve_otel_genai_provider_name,
 )
 from evals.genai_meter_receipt import (  # noqa: E402
@@ -108,8 +112,8 @@ DEFAULT_OTEL_METRICS_URL: str = "http://127.0.0.1:4318/v1/metrics"
 DEFAULT_EXPERIMENT_NAME: str = "noesis-promptfoo-live-regression"
 FRAMEWORK_LABEL: str = "promptfoo"
 DEFAULT_MODEL_ID: str = "claude-opus-5-5"
+ANTHROPIC_CACHE_TTL: Literal["5m"] = "5m"
 DEFAULT_GOOGLE_MODEL_ID: str = "gemini-3.5-flash-lite"
-DEFAULT_MAX_OUTPUT_TOKENS_PER_CASE: int = 512
 # The installed version whose bundle was read for this runner: `--filter-range` is zero-based
 # with an exclusive end, `maxRetries: 0` reaches the fetch layer as one attempt,
 # PROMPTFOO_DISABLE_ADAPTIVE_SCHEDULER turns the adaptive scheduler off, and `google:<model>`
@@ -138,64 +142,193 @@ _PROVIDER_KEY_ENV: Mapping[str, str] = {
     "openai": "OPENAI_API_KEY",
     "google": GOOGLE_API_KEY_ENV,
 }
+LIVE_LOCK_PATH = Path.home() / ".cache" / "noesis" / "promptfoo-live.lock"
+# This provider always reports synthetic usage (evals/promptfoo_live/offline_provider.cjs).
+_OFFLINE_INPUT_TOKENS = 120
+_OFFLINE_OUTPUT_TOKENS = 32
 
 
-def _extract_max_tokens_from_config(cfg_doc: Mapping[str, Any]) -> int | None:
-    providers = cfg_doc.get("providers")
-    if not isinstance(providers, list):
-        return None
-    found: list[int] = []
-    for entry in providers:
-        if not isinstance(entry, Mapping):
-            continue
-        p_cfg = entry.get("config")
-        if not isinstance(p_cfg, Mapping):
-            continue
-        raw_mt = p_cfg.get("max_tokens")
-        if raw_mt is not None and not isinstance(raw_mt, bool):
-            val = int(raw_mt)
-            if val <= 0:
-                raise ValueError(f"Promptfoo provider max_tokens must be positive, got {raw_mt!r}")
-            found.append(val)
-    return max(found) if found else None
+@contextmanager
+def _exclusive_live_run() -> Generator[tuple[int]]:
+    """Serialize funded Promptfoo invocations across worktrees and temporary directories."""
+    lock = LIVE_LOCK_PATH
+    lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Never unlink the inode while another process might hold it open.
+    with lock.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise DailyBudgetExceededError("Another live Promptfoo run is in flight") from exc
+        yield (handle.fileno(),)
 
 
-def _resolve_promptfoo_preflight_spec(cfg: Path, *, paid: bool = False) -> tuple[int, int, Path]:
-    """Fail-closed resolution of expected cases count and worst-case max_tokens per case.
+def _estimate_prompt_tokens(template: str, case: Any, tools: list[Any]) -> int:
+    """Conservative offline estimate for one text packet, including serialized tool schemas."""
+    if not isinstance(case, dict) or case.keys() - {"description", "vars"}:
+        raise ValueError("Unsupported case overrides or missing token estimate")
+    variables = case.get("vars")
+    if not isinstance(variables, dict) or not all(isinstance(v, str) for v in variables.values()):
+        raise ValueError("Expected scalar text variables for one request per case")
+    packet = variables.get("packet_json")
+    if not packet or packet.startswith("file://"):
+        raise ValueError("Missing inline packet_json for prompt token estimate")
+    rendered = template.replace("{{packet_json}}", packet)
+    # Count one token per escaped byte of the text request, including message framing.
+    # Reject any expansion that could change the payload after this measurement.
+    payload = json.dumps({"messages": [{"role": "user", "content": rendered}], "tools": tools})
+    if any(marker in payload for marker in ("{{", "{%", "{#", "file://", "${")):
+        raise ValueError("Cannot estimate dynamic Promptfoo content")
+    # Claude 5.5 adds a 286-token system prompt for auto tool choice.
+    return len(payload.encode("utf-8")) + (286 if tools else 0)
 
-    A paid run must name its output cap in its own config: no sibling config and no default
-    stands in for it.
-    """
+
+@dataclass(frozen=True)
+class _Preflight:
+    estimates: list[int]
+    max_tokens: int
+    cases_path: Path
+    config: dict[str, Any]
+
+
+def _resolve_promptfoo_preflight_spec(
+    cfg: Path, *, offline: bool, provider: str, model: str
+) -> _Preflight:
+    """Accept only the single-call text suite whose full cost can be bounded offline."""
     loaded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
-    if not isinstance(loaded, Mapping):
-        raise ValueError(f"Promptfoo config must be a YAML mapping: {cfg}")
-
-    tests_ref = loaded.get("tests")
-    if isinstance(tests_ref, str) and tests_ref.strip().startswith("file://"):
-        cases_path = (cfg.parent / tests_ref.strip().removeprefix("file://")).resolve()
-    else:
-        cases_path = (cfg.parent / "cases.json").resolve()
-    if not cases_path.is_file():
-        raise FileNotFoundError(f"Promptfoo cases file not found: {cases_path}")
-    cases_data = json.loads(cases_path.read_text(encoding="utf-8"))
-    if not isinstance(cases_data, list) or len(cases_data) == 0:
-        raise ValueError(f"Promptfoo cases file must be a non-empty JSON list: {cases_path}")
-
-    max_tokens = _extract_max_tokens_from_config(loaded)
-    if max_tokens is None and paid:
-        raise ValueError(
-            f"Promptfoo config {cfg.name} names no provider max_tokens: a paid run needs an "
-            "explicit output cap (no default is assumed)"
+    if not isinstance(loaded, dict) or loaded.keys() - {
+        "description",
+        "providers",
+        "prompts",
+        "defaultTest",
+        "tests",
+    }:
+        raise ValueError("Unsupported Promptfoo config or unpriced overrides")
+    if loaded.get("tests") != "file://cases.json":
+        raise ValueError("Expected explicit Promptfoo tests: file://cases.json")
+    cases_path = (cfg.parent / "cases.json").resolve()
+    cases = json.loads(cases_path.read_text(encoding="utf-8"))
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("Promptfoo cases must be a non-empty JSON list")
+    # Dispatch the exact inputs we priced. No later YAML parsing, globbing or case reload.
+    loaded["tests"] = cases
+    providers = loaded.get("providers")
+    if offline:
+        if providers != ["file://offline_provider.cjs"] or cfg.resolve() != DEFAULT_OFFLINE_CONFIG:
+            raise ValueError("Offline dispatch requires the tracked offline provider")
+        return _Preflight(
+            [_OFFLINE_INPUT_TOKENS] * len(cases), _OFFLINE_OUTPUT_TOKENS, cases_path, loaded
         )
-    if max_tokens is None:
-        sibling_live = cfg.parent / "promptfooconfig.live.yaml"
-        if sibling_live.is_file() and sibling_live.resolve() != cfg.resolve():
-            sib_loaded = yaml.safe_load(sibling_live.read_text(encoding="utf-8"))
-            if isinstance(sib_loaded, Mapping):
-                max_tokens = _extract_max_tokens_from_config(sib_loaded)
-    if max_tokens is None:
-        max_tokens = DEFAULT_MAX_OUTPUT_TOKENS_PER_CASE
-    return len(cases_data), max_tokens, cases_path
+
+    if not isinstance(providers, list) or len(providers) != 1 or not isinstance(providers[0], dict):
+        raise ValueError("Expected a single priced Promptfoo provider")
+    entry = providers[0]
+    if (
+        provider != "anthropic"
+        or model not in {"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}
+        or entry.get("id") != f"anthropic:messages:{model}"
+        or entry.keys() != {"id", "config"}
+    ):
+        raise ValueError("Missing, unsupported or mismatched Promptfoo model id")
+    config = entry["config"]
+    if not isinstance(config, dict) or config.keys() - {
+        "max_tokens",
+        "temperature",
+        "cache_control",
+        "tools",
+    }:
+        raise ValueError("Only standard global Messages pricing is supported")
+    max_tokens = _validate_positive_int(config.get("max_tokens"), name="max_tokens")
+    if "cache_control" in config and config["cache_control"] != {"type": "ephemeral"}:
+        raise ValueError("Expected 5-minute ephemeral cache writes")
+    tools = config.get("tools", [])
+    if not isinstance(tools, list) or any(
+        not isinstance(tool, dict)
+        or tool.keys() - {"name", "description", "input_schema"}
+        or not tool.get("name")
+        or not isinstance(tool.get("input_schema"), dict)
+        for tool in tools
+    ):
+        raise ValueError("Expected inline client tool definitions")
+    if "defaultTest" in loaded and loaded["defaultTest"] != {
+        "assert": [{"type": "javascript", "value": "file://grade_live_harness.cjs"}]
+    }:
+        raise ValueError("Unsupported test overrides or paid graders")
+    if "defaultTest" in loaded:
+        grader = cfg.resolve().parent / "grade_live_harness.cjs"
+        loaded["defaultTest"]["assert"][0]["value"] = f"file://{grader}"
+    prompts = loaded.get("prompts")
+    if (
+        not isinstance(prompts, list)
+        or len(prompts) != 1
+        or not isinstance(prompts[0], str)
+        or not prompts[0].strip()
+    ):
+        raise ValueError("Expected one non-empty inline text prompt")
+    template = prompts[0]
+    if template.lstrip().startswith(("[", "{")) and not template.startswith("{{"):
+        messages = json.loads(template)
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("Expected inline text messages")
+        for message in messages:
+            if not isinstance(message, dict) or message.keys() != {"role", "content"}:
+                raise ValueError("Unsupported message shape")
+            content = message["content"]
+            if isinstance(content, str):
+                continue
+            if not isinstance(content, list) or any(
+                not isinstance(block, dict)
+                or block.get("type") != "text"
+                or not isinstance(block.get("text"), str)
+                or block.keys() - {"type", "text", "cache_control"}
+                or ("cache_control" in block and block["cache_control"] != {"type": "ephemeral"})
+                for block in content
+            ):
+                raise ValueError("Only text and 5-minute cache blocks are priced")
+    return _Preflight(
+        [_estimate_prompt_tokens(template, case, tools) for case in cases],
+        max_tokens,
+        cases_path,
+        loaded,
+    )
+
+
+def _project_cold_suite(
+    estimates: list[int],
+    *,
+    model: str,
+    max_tokens: int,
+    cap: Decimal,
+    is_batch: bool,
+    cache_ttl: Literal["5m", "1h"],
+    inference_geo: str,
+) -> Decimal:
+    """Price each request in its own tier, then enforce the cumulative cap."""
+    if is_batch is not False or cache_ttl != ANTHROPIC_CACHE_TTL or inference_geo != "global":
+        raise ValueError("Unpriced Promptfoo billing mode")
+    if not estimates:
+        raise ValueError("Missing prompt token estimates")
+    projected = Decimal("0")
+    for tokens in estimates:
+        cost = compute_prompt_cache_telemetry(
+            {
+                "input_tokens": 0,
+                "cache_creation_input_tokens": _validate_positive_int(tokens, name="prompt tokens"),
+                "output_tokens": max_tokens,
+            },
+            provider="anthropic",
+            model=model,
+            is_batch=is_batch,
+            cache_ttl=cache_ttl,
+        )
+        if not cost.estimated_input_cost_usd or not cost.estimated_output_cost_usd:
+            raise ValueError("Missing positive Promptfoo input or output rate")
+        projected += cost.estimated_input_cost_usd + cost.estimated_output_cost_usd
+    if projected > cap:
+        raise DailyBudgetExceededError(
+            f"Pre-flight daily budget cap exceeded: projected_daily_spend_usd={projected} > "
+            f"daily_budget_usd={cap}"
+        )
+    return projected
 
 
 def compute_promptfoo_prefix_digest(
@@ -231,7 +364,10 @@ def _google_row_usage(usage: Any) -> tuple[int, int, int] | None:
     is billed as output, so it is added here. A row with no input or no output is unknown usage,
     not a free call.
     """
-    if not isinstance(usage, Mapping):
+    if not isinstance(usage, Mapping) or (
+        "numRequests" in usage
+        and (type(usage["numRequests"]) is not int or usage["numRequests"] != 1)
+    ):
         return None
     details = usage.get("completionDetails")
     raw = (
@@ -278,7 +414,7 @@ def _case_usage_map(
 
 def _cache_ttl_for(provider: GenAiProvider) -> Literal["5m", "24h", "implicit"]:
     if provider == "anthropic":
-        return "5m"
+        return ANTHROPIC_CACHE_TTL
     return GOOGLE_IMPLICIT_CACHE if provider == "google" else "24h"
 
 
@@ -433,27 +569,65 @@ def _parse_promptfoo_output_with_cases(
             case_usages.append(None)
 
     total_cases = passed + failed
-    usage_map: dict[str, Any] | None
-    if total_cases > 0 and missing_usage_rows == 0 and not malformed:
-        usage_map = _case_usage_map(
-            provider,
-            uncached_input=input_tokens,
-            output=output_tokens,
-            cache_read=cache_read_tokens,
-            cache_creation=cache_creation_tokens,
-        )
-    else:
-        usage_map = None
-
+    # Tier and context limits belong to a request. Summing tokens first can reprice
+    # every Haiku case or reject a valid suite as a single oversized message.
+    ttl = _cache_ttl_for(provider)
     telemetry = compute_prompt_cache_telemetry(
-        usage_map,
+        None,
         provider=provider,
         model=model,
         is_batch=False,
-        cache_ttl=_cache_ttl_for(provider),
+        cache_ttl=ttl,
         daily_budget_usd=daily_budget_usd,
         prior_daily_spend_usd=prior_daily_spend_usd,
     )
+    if total_cases and not missing_usage_rows and not malformed:
+        input_cost = output_cost = full_cost = Decimal("0")
+        cumulative = prior_daily_spend_usd
+        for case_usage in case_usages:
+            telemetry = compute_prompt_cache_telemetry(
+                case_usage,
+                provider=provider,
+                model=model,
+                is_batch=False,
+                cache_ttl=ttl,
+                daily_budget_usd=daily_budget_usd,
+                prior_daily_spend_usd=cumulative,
+            )
+            if (
+                telemetry.estimated_input_cost_usd is None
+                or telemetry.estimated_output_cost_usd is None
+                or telemetry.total_input_tokens is None
+                or telemetry.cumulative_daily_spend_usd is None
+            ):
+                raise ValueError("Missing cost for a measured Promptfoo case")
+            cumulative = telemetry.cumulative_daily_spend_usd
+            input_cost += telemetry.estimated_input_cost_usd
+            output_cost += telemetry.estimated_output_cost_usd
+            n = telemetry.total_input_tokens
+            rate = resolve_model_pricing(provider, model, total_input_tokens=n)
+            full_cost += n * rate.input_usd_per_1m / 1_000_000
+        total_input = input_tokens + cache_read_tokens + cache_creation_tokens
+        ratio = Decimal(cache_read_tokens) / total_input if total_input else Decimal("0")
+        effective = input_cost / full_cost if full_cost else Decimal("0")
+        telemetry = replace(
+            telemetry,
+            uncached_input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_input_tokens=cache_read_tokens,
+            total_input_tokens=total_input,
+            cache_creation_input_tokens=cache_creation_tokens if provider == "anthropic" else None,
+            cache_creation_5m_input_tokens=cache_creation_tokens
+            if provider == "anthropic"
+            else None,
+            estimated_input_cost_usd=input_cost,
+            estimated_output_cost_usd=output_cost,
+            estimated_total_cost_usd=input_cost + output_cost,
+            cache_read_ratio=ratio,
+            effective_input_cost_multiplier=effective,
+            input_savings_pct=(1 - effective) * 100 if full_cost else Decimal("0"),
+            prefix_drift_alert=total_input > 0 and ratio < telemetry.alert_threshold,
+        )
     case_count_matches = (
         total_cases == expected_cases if expected_cases is not None else total_cases > 0
     )
@@ -1045,7 +1219,7 @@ def _run_one_paid_google_case(
     if exit_code not in (0, 100):
         return stop(
             "PROMPTFOO_EXIT",
-            f"case {index} exit={exit_code}: {proc.stderr.strip()[:400]}",
+            f"case {index} exit={exit_code}",
             exit_code=exit_code,
         )
     if not case_output_path.is_file():
@@ -1080,7 +1254,7 @@ def _run_one_paid_google_case(
         error_text = (resp.get("error") if isinstance(resp, Mapping) else None) or row.get("error")
         label = classify_promptfoo_provider_error(error_text)
         status = f"PROVIDER_HTTP_{label}" if label != "other" else "PROVIDER_ERROR"
-        return stop(status, f"case {index}: {str(error_text)[:400]}", **facts)
+        return stop(status, f"case {index}: {status}", **facts)
     if resp.get("cached") is True:
         return stop(
             "CACHED_RESPONSE", f"case {index}: served from a cache under --no-cache", **facts
@@ -1163,6 +1337,14 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _require_google_http_status() -> None:
+    """Refuse before key lookup, version probe, reservation or evaluation (item 827 e26737)."""
+    raise PermissionError(
+        "GOOGLE_HTTP_STATUS_UNAVAILABLE: Promptfoo 0.127.0 AIStudioChatProvider "
+        "drops HTTP status and can accept a candidate on HTTP 402. Funded dispatch refused."
+    )
+
+
 def _run_google_paid_suite(
     *,
     cfg: Path,
@@ -1183,6 +1365,8 @@ def _run_google_paid_suite(
     case_timeout_seconds: float,
 ) -> dict[str, Any]:
     """The funded Google suite: refuse early, then reserve, run and settle one case at a time."""
+    if not dry_run:
+        _require_google_http_status()
     suite = load_paid_google_suite(cfg, model=model)
     num_cases = len(suite.cases)
     suite_worst_case = suite.suite_worst_case_usd
@@ -1460,9 +1644,8 @@ def run_promptfoo_suite(
 ) -> dict[str, Any]:
     """Pre-flight budget-check and run Promptfoo 0.127.0 suite (offline default for CI).
 
-    A funded Google run takes its own path (`_run_google_paid_suite`): one ledger-gated
-    process per case. `clock` supplies the UTC time its ledger month and day are read from.
-    Offline runs and funded Anthropic or OpenAI runs are one invocation of the whole suite.
+    Google dry runs price the suite. Funded Google dispatch is blocked until the native
+    provider preserves the HTTP status. Offline and Anthropic runs use one invocation.
     """
     resolved_budget = _validate_required_daily_budget_usd(daily_budget_usd)
     resolved_mlflow = resolve_live_mlflow_uri(mlflow_uri)
@@ -1494,211 +1677,236 @@ def run_promptfoo_suite(
             case_timeout_seconds=case_timeout_seconds,
         )
 
-    num_cases, max_tokens_per_case, cases_path = _resolve_promptfoo_preflight_spec(
-        cfg, paid=not offline and not dry_run
-    )
-    projected_max_output_tokens = num_cases * max_tokens_per_case
-    projected = _assert_projected_spend_within_budget(
-        provider=provider,
-        model=model,
-        estimated_input_tokens=num_cases * 400,
-        max_output_tokens=projected_max_output_tokens,
-        is_batch=False,
-        daily_budget_usd=resolved_budget,
-    )
-    # Resolved before any spend. When a metered balance and a static allowance are both set the
-    # smaller headroom is enforced, and the receipt names the source of the enforced number.
-    pool = pool_balance if pool_balance is not None else resolve_banked_api_pool_balance()
-    if pool.remaining_above_floor_usd is None:
-        if not offline and not dry_run:
-            # A funded run with nothing to hold its spend above the pool floor is refused.
-            # An offline run or a dry run spends nothing and may stay unconfigured.
+    with nullcontext(()) if offline or dry_run else _exclusive_live_run() as lock_fds:
+        spec = _resolve_promptfoo_preflight_spec(
+            cfg, offline=offline, provider=provider, model=model
+        )
+        estimates = spec.estimates
+        max_tokens_per_case = spec.max_tokens
+        num_cases = len(estimates)
+        projected_max_output_tokens = num_cases * max_tokens_per_case
+        if offline and provider != "anthropic":
+            projected = _assert_projected_spend_within_budget(
+                provider=provider,
+                model=model,
+                estimated_input_tokens=sum(estimates),
+                max_output_tokens=projected_max_output_tokens,
+                is_batch=False,
+                daily_budget_usd=resolved_budget,
+            )
+        else:
+            projected = _project_cold_suite(
+                estimates,
+                model=model,
+                max_tokens=max_tokens_per_case,
+                cap=resolved_budget,
+                is_batch=False,
+                cache_ttl=ANTHROPIC_CACHE_TTL,
+                inference_geo="global",
+            )
+        # Resolved before any spend. When a metered balance and a static allowance are both set the
+        # smaller headroom is enforced, and the receipt names the source of the enforced number.
+        pool = pool_balance if pool_balance is not None else resolve_banked_api_pool_balance()
+        if pool.remaining_above_floor_usd is None:
+            if not offline and not dry_run:
+                # A funded run with nothing to hold its spend above the pool floor is refused.
+                # An offline run or a dry run spends nothing and may stay unconfigured.
+                raise DailyBudgetExceededError(
+                    "A funded Promptfoo run needs the banked-API pool headroom configured "
+                    "(USD 25.00 pool floor; fail-closed): set "
+                    "TIER0_BANKED_API_POOL_METERED_BALANCE_USD with "
+                    "TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC, or "
+                    "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD"
+                )
+        elif projected > pool.remaining_above_floor_usd:
             raise DailyBudgetExceededError(
-                "A funded Promptfoo run needs the banked-API pool headroom configured "
-                "(USD 25.00 pool floor; fail-closed): set "
-                "TIER0_BANKED_API_POOL_METERED_BALANCE_USD with "
-                "TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC, or "
-                "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD"
+                "Projected suite spend breaches remaining headroom above USD 25.00 pool floor"
             )
-    elif projected > pool.remaining_above_floor_usd:
-        raise DailyBudgetExceededError(
-            "Projected suite spend breaches remaining headroom above USD 25.00 pool floor"
+        prefix_digest = compute_prefix_digest_sha256(
+            provider=provider, model=model, prefix_parts=spec.config["prompts"]
         )
-    prefix_digest = compute_promptfoo_prefix_digest(cfg, provider=provider, model=model)
-    out_file = (
-        output_json_path
-        if output_json_path is not None
-        else Path(tempfile.gettempdir()) / f"noesis_promptfoo_{uuid.uuid4().hex}.json"
-    )
-    cmd = build_promptfoo_command(
-        config_path=cfg,
-        output_path=out_file,
-        promptfoo_bin=promptfoo_bin,
-        max_concurrency=max_concurrency,
-    )
-    # Built from an allowlist, never from the parent environment minus some names. A funded
-    # run gets its own provider's key and no other.
-    key_env = _PROVIDER_KEY_ENV[provider]
-    env = build_promptfoo_subprocess_env(
-        provider=None if offline else provider,
-        api_key=None if offline else os.environ.get(key_env, "").strip() or None,
-    )
-
-    if dry_run:
-        return {
-            "status": "DRY_RUN_OK",
-            "offline": offline,
-            "config_path": str(cfg),
-            "cases_path": str(cases_path),
-            "cases_count": num_cases,
-            "max_tokens_per_case": max_tokens_per_case,
-            "projected_max_output_tokens": projected_max_output_tokens,
-            "daily_budget_usd": str(resolved_budget),
-            "projected_worst_case_usd": str(projected),
-            "mlflow_tracking_uri": resolved_mlflow,
-            "command": cmd,
-            "prefix_digest_sha256": prefix_digest,
-            "pool_balance": pool.to_dict(),
-        }
-
-    # Never silently reuse a stale output file from a prior run.
-    if out_file.exists():
-        out_file.unlink()
-    pre_run_epoch = time.time()
-
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)  # noqa: S603
-    if proc.returncode != 0 or not out_file.is_file():
-        raise RuntimeError(
-            f"Promptfoo invocation failed (exit={proc.returncode}): {proc.stderr.strip()[:400]}"
+        out_file = (
+            output_json_path
+            if output_json_path is not None
+            else Path(tempfile.gettempdir()) / f"noesis_promptfoo_{uuid.uuid4().hex}.json"
         )
-    stat_after = out_file.stat()
-    if stat_after.st_size == 0:
-        raise RuntimeError(f"Promptfoo produced an empty output file: {out_file}")
-    if stat_after.st_mtime < pre_run_epoch - 1.0:
-        raise RuntimeError(
-            f"Promptfoo output file appears stale (mtime={stat_after.st_mtime} < "
-            f"run_start={pre_run_epoch}): {out_file}"
+        cmd = build_promptfoo_command(
+            config_path=cfg,
+            output_path=out_file,
+            promptfoo_bin=promptfoo_bin,
+            max_concurrency=max_concurrency,
         )
+        if dry_run:
+            return {
+                "status": "DRY_RUN_OK",
+                "offline": offline,
+                "config_path": str(cfg),
+                "cases_path": str(spec.cases_path),
+                "cases_count": num_cases,
+                "max_tokens_per_case": max_tokens_per_case,
+                "projected_max_output_tokens": projected_max_output_tokens,
+                "projected_input_tokens": sum(estimates),
+                "daily_budget_usd": str(resolved_budget),
+                "projected_worst_case_usd": str(projected),
+                "mlflow_tracking_uri": resolved_mlflow,
+                "command": cmd,
+                "prefix_digest_sha256": prefix_digest,
+                "pool_balance": pool.to_dict(),
+            }
 
-    raw_bytes = out_file.read_bytes()
-    output_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    output_mtime_utc = datetime.fromtimestamp(stat_after.st_mtime, tz=UTC).isoformat()
-    try:
-        raw = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"Malformed Promptfoo JSON output in {out_file}: {exc}") from exc
+        env = build_promptfoo_subprocess_env(
+            provider=None if offline else provider,
+            api_key=None if offline else os.environ.get(_PROVIDER_KEY_ENV[provider]),
+        )
+        # Never silently reuse a stale output file from a prior run.
+        if out_file.exists():
+            out_file.unlink()
+        pre_run_epoch = time.time()
 
-    summary, case_usages = _parse_promptfoo_output_with_cases(
-        raw,
-        provider=provider,
-        model=model,
-        daily_budget_usd=resolved_budget,
-        expected_cases=num_cases,
-    )
-    request_count = int(summary["total_cases"])
-    run_context: dict[str, Any] = {
-        "prefix_digest_sha256": prefix_digest,
-        "request_count": request_count,
-        "single_shot_cache_exempt": is_single_shot_cache_exempt(request_count),
-        "pool_label": pool.pool_label,
-        "balance_source": pool.balance_source,
-        # Promptfoo's JSON output carries no provider request id, so none is claimed.
-        "provider_request_id": None,
-    }
-    live_telemetry = emit_live_telemetry and not offline
-    # The suite has run and, when live, been paid for, so nothing after this point may lose it.
-    # The meter receipt goes first: the performance tick reads it.
-    # One observation per case: each is one provider chat call. Written for a live run or when
-    # a directory is named explicitly, never for an offline run that names none.
-    # A case without token usage is published as an unmeasured observation, which the consumer
-    # counts as absent rather than as zero tokens.
-    cache_ttl = _cache_ttl_for(provider)
-    meter_items: list[tuple[str, PromptCacheTelemetry]] = []
-    meter_build_error: str | None = None
-    try:
-        meter_items = [
-            (
-                f"promptfoo-{output_sha256[:40]}-{index:04d}",
-                compute_prompt_cache_telemetry(
-                    usage, provider=provider, model=model, is_batch=False, cache_ttl=cache_ttl
-                ),
+        with tempfile.TemporaryDirectory(prefix="promptfoo-") as directory:
+            if not offline:
+                snapshot = Path(directory) / "promptfooconfig.json"
+                snapshot.write_text(json.dumps(spec.config, allow_nan=False), encoding="utf-8")
+                cmd[cmd.index("-c") + 1] = str(snapshot)
+            # Retain the lock in the child even if this process exits early.
+            proc = subprocess.run(  # noqa: S603
+                cmd, env=env, capture_output=True, text=True, check=False, pass_fds=lock_fds
             )
-            for index, usage in enumerate(case_usages)
-        ]
-    except (TypeError, ValueError) as exc:
-        # The suite has already run and been paid for: report this in the receipt, never raise.
-        meter_build_error = f"{type(exc).__name__}: {exc}"
-    meter_receipt = publish_genai_meter_observations(
-        meter_items,
-        workload="unspecified",
-        receipt_dir=(
-            resolve_genai_meter_receipt_dir(genai_meter_receipt_dir)
-            # Google observations are never published: the receipt's consumer rejects them.
-            if provider != "google" and (live_telemetry or genai_meter_receipt_dir is not None)
-            else None
-        ),
-        source_generated_at_utc=output_mtime_utc,
-    )
-    if provider == "google":
-        meter_receipt["skipped_reason"] = GOOGLE_METER_RECEIPT_SKIPPED_REASON
-    if meter_build_error is not None:
-        meter_receipt["error"] = meter_build_error
-    # MLflow and OTel logging can fail for reasons that have nothing to do with the suite (the
-    # tracking server is down). That is recorded and gives a status that is not OK; it is not
-    # raised, so the caller still gets the case counts and writes its receipt.
-    telemetry_failed = False
-    try:
-        obs = emit_promptfoo_telemetry(
-            summary,
+        if proc.returncode != 0 or not out_file.is_file():
+            raise RuntimeError(
+                f"Promptfoo invocation failed (exit={proc.returncode}): {proc.stderr.strip()[:400]}"
+            )
+        stat_after = out_file.stat()
+        if stat_after.st_size == 0:
+            raise RuntimeError(f"Promptfoo produced an empty output file: {out_file}")
+        if stat_after.st_mtime < pre_run_epoch - 1.0:
+            raise RuntimeError(
+                f"Promptfoo output file appears stale (mtime={stat_after.st_mtime} < "
+                f"run_start={pre_run_epoch}): {out_file}"
+            )
+
+        raw_bytes = out_file.read_bytes()
+        output_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        output_mtime_utc = datetime.fromtimestamp(stat_after.st_mtime, tz=UTC).isoformat()
+        try:
+            raw = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Malformed Promptfoo JSON output in {out_file}: {exc}") from exc
+
+        summary, case_usages = _parse_promptfoo_output_with_cases(
+            raw,
             provider=provider,
             model=model,
-            mlflow_uri=resolved_mlflow,
-            experiment_name=experiment_name,
-            otel_traces_url=otel_traces_url,
-            otel_metrics_url=otel_metrics_url,
-            emit_live=live_telemetry,
-            span_exporter=span_exporter,
-            metric_reader=metric_reader,
-            run_context=run_context,
+            daily_budget_usd=resolved_budget,
+            expected_cases=num_cases,
         )
-    except Exception as exc:
-        obs = build_failed_telemetry_observability(exc, mlflow_tracking_uri=resolved_mlflow)
-        telemetry_failed = True
-    # A wrong suite result outranks a telemetry failure: it is the more important thing to see.
-    if summary["malformed_output"] or summary["total_cases"] == 0:
-        status = "MALFORMED_OUTPUT"
-    elif summary["total_cases"] != num_cases:
-        status = "CASE_COUNT_MISMATCH"
-    elif summary["failed_cases"] > 0:
-        status = "REGRESSION_FAILED"
-    elif telemetry_failed:
-        status = TELEMETRY_FAILED_STATUS
-    else:
-        status = "OK"
+        request_count = int(summary["total_cases"])
+        run_context: dict[str, Any] = {
+            "prefix_digest_sha256": prefix_digest,
+            "request_count": request_count,
+            "single_shot_cache_exempt": is_single_shot_cache_exempt(request_count),
+            "pool_label": pool.pool_label,
+            "balance_source": pool.balance_source,
+            # Promptfoo's JSON output carries no provider request id, so none is claimed.
+            "provider_request_id": None,
+        }
+        live_telemetry = emit_live_telemetry and not offline
+        # The suite has run and, when live, been paid for, so nothing after this point may lose it.
+        # The meter receipt goes first: the performance tick reads it.
+        # One observation per case: each is one provider chat call. Written for a live run or when
+        # a directory is named explicitly, never for an offline run that names none.
+        # A case without token usage is published as an unmeasured observation, which the consumer
+        # counts as absent rather than as zero tokens.
+        cache_ttl = _cache_ttl_for(provider)
+        meter_items: list[tuple[str, PromptCacheTelemetry]] = []
+        meter_build_error: str | None = None
+        try:
+            meter_items = [
+                (
+                    f"promptfoo-{output_sha256[:40]}-{index:04d}",
+                    compute_prompt_cache_telemetry(
+                        usage, provider=provider, model=model, is_batch=False, cache_ttl=cache_ttl
+                    ),
+                )
+                for index, usage in enumerate(case_usages)
+            ]
+        except (TypeError, ValueError) as exc:
+            # The suite has already run and been paid for: report this in the receipt, never raise.
+            meter_build_error = f"{type(exc).__name__}: {exc}"
+        meter_receipt = publish_genai_meter_observations(
+            meter_items,
+            workload="unspecified",
+            receipt_dir=(
+                resolve_genai_meter_receipt_dir(genai_meter_receipt_dir)
+                if provider != "google" and (live_telemetry or genai_meter_receipt_dir is not None)
+                else None
+            ),
+            source_generated_at_utc=output_mtime_utc,
+        )
+        if provider == "google":
+            meter_receipt["skipped_reason"] = GOOGLE_METER_RECEIPT_SKIPPED_REASON
+        if meter_build_error is not None:
+            meter_receipt["error"] = meter_build_error
+        # MLflow and OTel logging can fail for reasons that have nothing to do with the suite (the
+        # tracking server is down). That is recorded and gives a status that is not OK; it is not
+        # raised, so the caller still gets the case counts and writes its receipt.
+        telemetry_failed = False
+        try:
+            obs = emit_promptfoo_telemetry(
+                summary,
+                provider=provider,
+                model=model,
+                mlflow_uri=resolved_mlflow,
+                experiment_name=experiment_name,
+                otel_traces_url=otel_traces_url,
+                otel_metrics_url=otel_metrics_url,
+                emit_live=live_telemetry,
+                span_exporter=span_exporter,
+                metric_reader=metric_reader,
+                run_context=run_context,
+            )
+        except Exception as exc:
+            obs = build_failed_telemetry_observability(exc, mlflow_tracking_uri=resolved_mlflow)
+            telemetry_failed = True
+        # A wrong suite result outranks a telemetry failure: it is the more important thing to see.
+        if summary["malformed_output"] or summary["total_cases"] == 0:
+            status = "MALFORMED_OUTPUT"
+        elif summary["total_cases"] != num_cases:
+            status = "CASE_COUNT_MISMATCH"
+        elif summary["failed_cases"] > 0:
+            status = "REGRESSION_FAILED"
+        elif meter_receipt.get("error"):
+            status = "METER_FAILED"
+        elif telemetry_failed:
+            status = TELEMETRY_FAILED_STATUS
+        else:
+            status = "OK"
 
-    return {
-        "status": status,
-        "offline": offline,
-        "config_path": str(cfg),
-        "expected_cases": num_cases,
-        "max_tokens_per_case": max_tokens_per_case,
-        "projected_max_output_tokens": projected_max_output_tokens,
-        "output_receipt": {
-            "output_path": str(out_file),
-            "output_sha256": output_sha256,
-            "output_mtime_epoch": stat_after.st_mtime,
-            "output_mtime_utc": output_mtime_utc,
-            "freshly_created": True,
+        return {
+            "status": status,
+            "offline": offline,
+            "config_path": str(cfg),
             "expected_cases": num_cases,
-            "total_cases": summary["total_cases"],
-            "case_count_matches": summary["total_cases"] == num_cases,
-        },
-        "summary": summary,
-        "observability": obs,
-        **run_context,
-        "pool_balance": pool.to_dict(),
-        "genai_meter_receipt": meter_receipt,
-    }
+            "projected_worst_case_usd": str(projected),
+            "projected_input_tokens": sum(estimates),
+            "max_tokens_per_case": max_tokens_per_case,
+            "projected_max_output_tokens": projected_max_output_tokens,
+            "output_receipt": {
+                "output_path": str(out_file),
+                "output_sha256": output_sha256,
+                "output_mtime_epoch": stat_after.st_mtime,
+                "output_mtime_utc": output_mtime_utc,
+                "freshly_created": True,
+                "expected_cases": num_cases,
+                "total_cases": summary["total_cases"],
+                "case_count_matches": summary["total_cases"] == num_cases,
+            },
+            "summary": summary,
+            "observability": obs,
+            **run_context,
+            "pool_balance": pool.to_dict(),
+            "genai_meter_receipt": meter_receipt,
+        }
 
 
 def _parse_decimal_arg(raw: str) -> Decimal:
@@ -1724,10 +1932,10 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=(
             "Run the funded live config of the provider (default is the CI zero-network "
-            "offline config). A funded Google run needs GEMINI_API_KEY and an opened pool ledger."
+            "offline config). Google supports dry runs only until HTTP status is preserved."
         ),
     )
-    parser.add_argument("--provider", choices=("google", "anthropic", "openai"), default="google")
+    parser.add_argument("--provider", choices=("google", "anthropic", "openai"))
     parser.add_argument(
         "--model", default=None, help="Model id (default: the provider's pinned suite model)."
     )
@@ -1739,6 +1947,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--emit-live-telemetry", action="store_true")
     parser.add_argument("--max-concurrency", type=int, default=1)
     args = parser.parse_args(argv)
+    args.provider = args.provider or ("google" if args.live else "anthropic")
     model = args.model or (
         DEFAULT_GOOGLE_MODEL_ID if args.provider == "google" else DEFAULT_MODEL_ID
     )
@@ -1757,13 +1966,7 @@ def main(argv: list[str] | None = None) -> int:
             emit_live_telemetry=args.emit_live_telemetry,
             max_concurrency=args.max_concurrency,
         )
-    except (
-        DailyBudgetExceededError,
-        PermissionError,
-        ValueError,
-        FileNotFoundError,
-        RuntimeError,
-    ) as exc:
+    except (ValueError, OSError, RuntimeError, yaml.YAMLError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, sort_keys=True))

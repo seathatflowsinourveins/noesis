@@ -569,7 +569,7 @@ def test_pool_balance_source_is_reported_honestly_and_fails_closed() -> None:
             dm.resolve_pool_label(bad_label)
 
 
-def test_opus_55_is_priced_at_its_list_price_and_other_rows_are_unchanged() -> None:
+def test_claude_55_list_prices_and_earlier_opus_rows() -> None:
     row = dm.resolve_model_pricing("anthropic", "claude-opus-5-5")
     assert row.input_usd_per_1m == Decimal("4.00")
     assert row.output_usd_per_1m == Decimal("20.00")
@@ -578,7 +578,6 @@ def test_opus_55_is_priced_at_its_list_price_and_other_rows_are_unchanged() -> N
     assert row.input_usd_per_1m * row.cache_read_multiplier == Decimal("0.20")
     assert row.batch_cache_read_usd_per_1m == Decimal("0.10")
     assert row.max_input_tokens == 1_000_000
-    # The cache-write multipliers and the batch discount were not re-verified and did not move.
     assert row.cache_write_5m_multiplier == Decimal("1.25")
     assert row.cache_write_1h_multiplier == Decimal("2.00")
     assert row.batch_discount_multiplier == Decimal("0.50")
@@ -592,8 +591,6 @@ def test_opus_55_is_priced_at_its_list_price_and_other_rows_are_unchanged() -> N
     }
     assert _telemetry(usage).estimated_total_cost_usd == Decimal("0.62")
 
-    # Only the Opus 5.5 row moved. Earlier Opus models keep USD 5.00 / 25.00, and the Sonnet
-    # and Haiku rows are as they were (they price above the list, the safe side for the caps).
     for earlier_opus in ("claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8"):
         earlier = dm.resolve_model_pricing("anthropic", earlier_opus)
         assert (earlier.input_usd_per_1m, earlier.output_usd_per_1m) == (
@@ -603,13 +600,14 @@ def test_opus_55_is_priced_at_its_list_price_and_other_rows_are_unchanged() -> N
         assert earlier.cache_read_multiplier == Decimal("0.10")
     sonnet = dm.resolve_model_pricing("anthropic", "claude-sonnet-5-5")
     assert (sonnet.input_usd_per_1m, sonnet.output_usd_per_1m) == (
-        Decimal("3.00"),
-        Decimal("15.00"),
+        Decimal("2.00"),
+        Decimal("10.00"),
     )
+    assert sonnet.cache_read_multiplier == Decimal("0.05")
     haiku = dm.resolve_model_pricing("anthropic", "claude-haiku-5-5")
-    assert (haiku.input_usd_per_1m, haiku.output_usd_per_1m) == (Decimal("1.00"), Decimal("5.00"))
-    # No row is a flat price below a model's highest list tier.
-    assert haiku.input_usd_per_1m >= Decimal("0.50") and haiku.output_usd_per_1m >= Decimal("2.50")
+    assert (haiku.input_usd_per_1m, haiku.output_usd_per_1m) == (Decimal("0.10"), Decimal("0.50"))
+    long = haiku.for_input_tokens(100001)
+    assert (long.input_usd_per_1m, long.output_usd_per_1m) == (Decimal("0.50"), Decimal("2.50"))
     with pytest.raises(ValueError, match="Unknown model pricing"):
         dm.resolve_model_pricing("anthropic", "claude-not-a-model")
 
@@ -1202,6 +1200,30 @@ def test_edgar_workflow_with_the_model_sdk_counts_one_request_and_writes_the_rec
     assert _validate(receipt_dir, now=published + timedelta(seconds=5))["status"] == "valid"
 
 
+def test_edgar_meter_failure_is_terminal_and_never_resubmitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = pytest.importorskip("pydantic_ai.models.test").TestModel
+    cfg = wf_mod.WorkflowRunConfig(daily_budget_usd=Decimal("0.50"), state_dir=tmp_path)
+    monkeypatch.setattr(
+        wf_mod,
+        "publish_genai_meter_observation",
+        lambda *_a, **_k: {"written": False, "error": "simulated"},
+    )
+    result = wf_mod.run_edgar_catalyst_workflow(
+        _sample_filing(),
+        cfg,
+        model_override=model(custom_output_text=json.dumps(_brief_args())),
+        use_dbos=False,
+    )
+    assert result["status"] == "METER_FAILED"
+    register = wf_mod.IdempotencyRegister(tmp_path / "idempotency_register.sqlite")
+    stored = register.get(result["idempotency_digest_sha256"])
+    assert stored and stored["status"] == "METER_FAILED"
+    replay = wf_mod.run_edgar_catalyst_workflow(_sample_filing(), cfg, use_dbos=False)
+    assert replay["deduplicated"] and replay["status"] == "METER_FAILED"
+
+
 def _fake_promptfoo_bin(script_path: Path, payload: Mapping[str, object]) -> Path:
     script_path.write_text(
         "\n".join(
@@ -1239,11 +1261,41 @@ def _mini_suite(suite_dir: Path, *, num_cases: int) -> Path:
     return cfg
 
 
+def test_promptfoo_meter_failure_keeps_quality_and_uses_the_gate_cache_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
+    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
+    monkeypatch.setattr(
+        pf_mod,
+        "publish_genai_meter_observations",
+        lambda *_a, **_k: {"written": False, "error": "simulated"},
+    )
+    ttls = []
+
+    def record_ttl(*args: Any, **kwargs: Any) -> Any:
+        ttls.append(kwargs["cache_ttl"])
+        return dm.compute_prompt_cache_telemetry(*args, **kwargs)
+
+    monkeypatch.setattr(pf_mod, "compute_prompt_cache_telemetry", record_ttl)
+    result = pf_mod.run_promptfoo_suite(
+        daily_budget_usd=Decimal("1.00"),
+        offline=False,
+        config_path=_mini_suite(tmp_path / "suite", num_cases=2),
+        output_json_path=tmp_path / "out.json",
+        promptfoo_bin=str(_fake_promptfoo_bin(tmp_path / "fake.py", _passing_rows(2))),
+    )
+    assert result["status"] == "METER_FAILED"
+    assert result["summary"]["passed_cases"] == 2
+    assert len(ttls) >= 4 and set(ttls) == {pf_mod.ANTHROPIC_CACHE_TTL} == {"5m"}
+
+
 def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
     monkeypatch.setenv(dm.POOL_LABEL_ENV, "banked-test-pool")
+    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
     cfg = _mini_suite(tmp_path / "suite", num_cases=2)
     payload = {
         "results": {
@@ -1264,7 +1316,7 @@ def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_recei
 
     res = pf_mod.run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
-        offline=True,
+        offline=False,
         config_path=cfg,
         output_json_path=tmp_path / "out.json",
         promptfoo_bin=str(fake_bin),
@@ -1305,7 +1357,6 @@ def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_recei
     offline = pf_mod.run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
         offline=True,
-        config_path=cfg,
         output_json_path=tmp_path / "out_offline.json",
         promptfoo_bin=str(fake_bin),
     )
@@ -1313,7 +1364,7 @@ def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_recei
     assert not (data_root / "manifests" / gmr.GENAI_METER_RECEIPT_FILENAME).exists()
 
     dry = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"), offline=True, dry_run=True, config_path=cfg
+        daily_budget_usd=Decimal("1.00"), offline=False, dry_run=True, config_path=cfg
     )
     assert dry["prefix_digest_sha256"] == res["prefix_digest_sha256"]
     assert dry["pool_balance"]["balance_source"] == "static_fallback"
@@ -1323,23 +1374,23 @@ def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_recei
     monkeypatch.setenv(dm.POOL_METERED_BALANCE_ENV, "26.00")
     with pytest.raises(dm.DailyBudgetExceededError, match="needs TIER0_BANKED_API_POOL_METERED"):
         pf_mod.run_promptfoo_suite(
-            daily_budget_usd=Decimal("1.00"), offline=True, dry_run=True, config_path=cfg
+            daily_budget_usd=Decimal("1.00"), offline=False, dry_run=True, config_path=cfg
         )
     monkeypatch.setenv(dm.POOL_METERED_BALANCE_AS_OF_ENV, datetime.now(UTC).isoformat())
     metered = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"), offline=True, dry_run=True, config_path=cfg
+        daily_budget_usd=Decimal("1.00"), offline=False, dry_run=True, config_path=cfg
     )
     assert metered["pool_balance"]["balance_source"] == "env_metered_balance"
     assert metered["pool_balance"]["remaining_above_floor_usd"] == "1.00"
     monkeypatch.setenv(dm.POOL_METERED_BALANCE_ENV, "25.01")
     with pytest.raises(dm.DailyBudgetExceededError, match="Projected suite spend breaches"):
         pf_mod.run_promptfoo_suite(
-            daily_budget_usd=Decimal("1.00"), offline=True, dry_run=True, config_path=cfg
+            daily_budget_usd=Decimal("1.00"), offline=False, dry_run=True, config_path=cfg
         )
     # A looser reading does not lift the static allowance.
     monkeypatch.setenv(dm.POOL_METERED_BALANCE_ENV, "500.00")
     loose = pf_mod.run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.00"), offline=True, dry_run=True, config_path=cfg
+        daily_budget_usd=Decimal("1.00"), offline=False, dry_run=True, config_path=cfg
     )
     assert loose["pool_balance"]["remaining_above_floor_usd"] == "10.00"
     assert loose["pool_balance"]["balance_source"] == "static_fallback"
@@ -1404,6 +1455,7 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
     """Pre-review B2: a funded run with no pool headroom configured stops before any call."""
     import tier0_sota.definitions as defs
 
+    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
     cfg = _mini_suite(tmp_path / "suite", num_cases=2)
     calls_log = _promptfoo_on_path(tmp_path / "bin", _passing_rows(2), monkeypatch)
     out_file = tmp_path / "out.json"
@@ -1447,11 +1499,11 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
     offline = pf_mod.run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
         offline=True,
-        config_path=cfg,
         output_json_path=tmp_path / "out_offline.json",
+        promptfoo_bin=str(_fake_promptfoo_bin(tmp_path / "offline.py", _passing_rows(40))),
     )
     assert offline["status"] == "OK" and offline["balance_source"] == "unconfigured"
-    assert calls_log.read_text(encoding="utf-8").count("call") == 1
+    assert not calls_log.exists()
 
     # The scheduled op is always a funded run: it refuses too, before the suite is started.
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "op-root"))
@@ -1482,7 +1534,7 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
         output_json_path=out_file,
     )
     assert funded["status"] == "OK" and funded["balance_source"] == "static_fallback"
-    assert calls_log.read_text(encoding="utf-8").count("call") == 2
+    assert calls_log.read_text(encoding="utf-8").count("call") == 1
 
 
 def test_promptfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is_not_ok(
@@ -1492,6 +1544,7 @@ def test_promptfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is
     import tier0_sota.definitions as defs
 
     monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
+    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
     cfg = _mini_suite(tmp_path / "suite", num_cases=2)
     _promptfoo_on_path(tmp_path / "bin", _passing_rows(2), monkeypatch)
     attempts = _mlflow_goes_down(monkeypatch)
@@ -1588,7 +1641,7 @@ def test_promptfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is
     op_root = tmp_path / "op-root"
     monkeypatch.setenv("TIER0_DATA_ROOT", str(op_root))
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
-    monkeypatch.setenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", "1.00")
+    monkeypatch.setenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", "5.00")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-banked-key-not-real")
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
     _promptfoo_on_path(tmp_path / "bin-op", _passing_rows(40), monkeypatch)
@@ -1615,7 +1668,10 @@ def test_promptfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is
 
 def test_promptfoo_case_without_usage_is_published_unmeasured_and_bad_usage_is_reported(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
+    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
     cfg = _mini_suite(tmp_path / "suite", num_cases=2)
     measured = {
         "success": True,
@@ -1628,7 +1684,7 @@ def test_promptfoo_case_without_usage_is_published_unmeasured_and_bad_usage_is_r
     receipt_dir = tmp_path / "manifests"
     res = pf_mod.run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
-        offline=True,
+        offline=False,
         config_path=cfg,
         output_json_path=tmp_path / "out.json",
         promptfoo_bin=str(
@@ -1657,7 +1713,7 @@ def test_promptfoo_case_without_usage_is_published_unmeasured_and_bad_usage_is_r
     bad_usage = {"success": True, "response": {"tokenUsage": {"prompt": 200, "completion": -1}}}
     bad = pf_mod.run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
-        offline=True,
+        offline=False,
         config_path=cfg,
         output_json_path=tmp_path / "out_bad.json",
         promptfoo_bin=str(

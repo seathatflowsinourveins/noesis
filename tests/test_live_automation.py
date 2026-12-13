@@ -1306,10 +1306,15 @@ def test_overnight_rejects_symbol_without_overnight_tradable(tmp_path: Path, mon
     monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
     monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _: farm)
     monkeypatch.setattr(execution, "StockDataStream", Stream)
+    # Item 835: the quote is tested before the account refresh, so the print needs a quote to
+    # get as far as the asset test this case is about.
+    good_quote = SimpleNamespace(bid_price=100.0, ask_price=100.01, timestamp=fixed_now)
     monkeypatch.setattr(
         execution.ExtremeMoverScanner,
         "from_env",
-        lambda: SimpleNamespace(data_client=SimpleNamespace()),
+        lambda: SimpleNamespace(
+            data_client=SimpleNamespace(get_stock_latest_quote=lambda _req: {"NVDA": good_quote})
+        ),
     )
     _anchor_execution_clock(monkeypatch, fixed_now)
     execution.run_execution(tmp_path, stop=stop)
@@ -1674,7 +1679,9 @@ def test_cost_calibration_allows_liquid_ge10_and_fails_closed_on_adverse(tmp_pat
         assert execution.cost_calibration_allows_entry(tmp_path) is False
 
 
-def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monkeypatch) -> None:
+def test_situation_aware_lane_routing_and_no_admission_while_a_lane_has_no_read_room(
+    tmp_path: Path, monkeypatch
+) -> None:
     clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
     coord = PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
 
@@ -1794,9 +1801,12 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
         ("MSFT", "ALPACA_PA3"),
     }
 
-    # 4. Execution worker honors liquid_ge10 TCA pass, keeps PAPER K2 record-only on PA1,
-    # and falls back PA1 -> PA2 when PA1's entry RPM reserve is exhausted (without tripping
-    # farm-wide R9 account gating across healthy PA2/PA3).
+    # 4. Execution worker with PA1's request budget used up. Item 835: the account refresh that
+    # a new scan generation and an admission need is made on every lane or on none, and only
+    # while each lane keeps read room. A lane without room therefore defers them on every lane:
+    # nothing is admitted on PA2 or PA3 either, where before Item 835 the entry fell back from
+    # PA1 to PA2. The deferral is counted on the lane that was short, and the healthy lanes are
+    # not gated (no farm-wide R9 account gating).
     from tier0_sota import risk as rk
 
     exec_dir = tmp_path / "exec_route"
@@ -1851,8 +1861,8 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
                 filled_avg_price=None,
             )
 
-    # PA1 tripped (-2% K2 drawdown, PAPER record-only) with entry RPM reserve exhausted;
-    # PA2 & PA3 healthy so routing falls back cleanly PA1 -> PA2 without farm-wide R9 gating.
+    # PA1 at a -2% K2 drawdown (PAPER record-only) with a request budget of one a minute;
+    # PA2 & PA3 healthy.
     brokers = {
         "ALPACA_PA1": _RoutedBroker("98000"),
         "ALPACA_PA2": _RoutedBroker("100000"),
@@ -1878,27 +1888,32 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
         def get_stock_latest_quote(self, request):
             return {"SMCI": SimpleNamespace(bid_price=50.00, ask_price=50.02, timestamp=rth_now)}
 
+    smci_subscribed = threading.Event()
+
     class _Stream:
         def __init__(self, *args, feed) -> None:
             self.feed = feed
-            self.subscribed = threading.Event()
 
         def subscribe_trades(self, callback, *symbols) -> None:
             self.callback = callback
             if "SMCI" in symbols:
-                self.subscribed.set()
+                smci_subscribed.set()
 
         def run(self) -> None:
             try:
-                assert self.subscribed.wait(15)
-                if self.feed.value == "sip":
+                # Item 835: with PA1 short of read room the scan's rebuild is deferred and no
+                # candidate is armed, so SMCI is never subscribed. Wait for the deferral to be
+                # counted, then send the print all the same: it must reach no admission.
+                deadline = time.monotonic() + 15
+                pa1 = farm.lanes["ALPACA_PA1"]
+                while not pa1.counters.get("rebuild_deferred_total"):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                callback = getattr(self, "callback", None)
+                if self.feed.value == "sip" and callback is not None:
                     asyncio.run(
-                        self.callback(
-                            SimpleNamespace(symbol="SMCI", price=50.01, timestamp=rth_now)
-                        )
+                        callback(SimpleNamespace(symbol="SMCI", price=50.01, timestamp=rth_now))
                     )
-                    stop.set()
-                assert stop.wait(15)
             finally:
                 stop.set()
 
@@ -1956,9 +1971,14 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
     assert farm.lanes["ALPACA_PA1"].breaker.tripped is True
     assert farm.lanes["ALPACA_PA1"].is_under_paper_breaker_override is True
     assert farm.lanes["ALPACA_PA2"]._account_entries_gated is False
-    assert len(brokers["ALPACA_PA1"].orders) == 0
-    assert len(brokers["ALPACA_PA2"].orders) == 1
-    assert len(brokers["ALPACA_PA3"].orders) == 0
+    assert farm.lanes["ALPACA_PA3"]._account_entries_gated is False
+    assert [len(brokers[acct].orders) for acct in sorted(brokers)] == [0, 0, 0]
+    assert farm.lanes["ALPACA_PA1"].counters["rebuild_deferred_total"] >= 1
+    # The candidate of the deferred scan was never armed, so its symbol was never subscribed.
+    assert not smci_subscribed.is_set()
+    for acct in ("ALPACA_PA2", "ALPACA_PA3"):
+        assert "rebuild_deferred_total" not in farm.lanes[acct].counters
+        assert "admission_refresh_deferred_total" not in farm.lanes[acct].counters
 
 
 def test_guard_flatten_first_regime_flip_and_auto_reverse(tmp_path: Path) -> None:
@@ -11839,7 +11859,9 @@ def test_run_execution_sip_23x5_cutover_feed_selection_regimes(
     execution.run_execution(exec_dir, stop=stop)
 
     assert len(brokers["ALPACA_PA3"].orders) == 1
-    assert quotes.requested_feeds == [expected_feed]
+    # Item 835: the quote is asked for before the account refresh and again after it, on the
+    # same feed.
+    assert quotes.requested_feeds == [expected_feed, expected_feed]
     status_doc = json.loads(
         (exec_dir / "paper_farm_execution_status.json").read_text(encoding="utf-8")
     )

@@ -23,7 +23,12 @@ Environment=TIER0_WSL_24X5_BARS_SOURCE=alpaca_sip
 Nice=19
 IOSchedulingClass=idle
 TimeoutStartSec=60
+CacheDirectory=tier0-wsl-24x5-daemon
+RuntimeDirectory=tier0-wsl-24x5-daemon
 ExecStart=%h/.local/share/mise/shims/fnox exec --profile paper -- %h/noesis/.venv/bin/python %h/noesis/scripts/run_wsl_24x5_daemon.py --once --bars-source alpaca_sip
+
+# fnox can fail before the child has a chance to report. Preserve the original result.
+ExecStopPost=/bin/sh -c 'if [ "$$SERVICE_RESULT" = timeout ]; then echo state=DEPENDENCY_TIMEOUT reason=service_timeout; elif [ "$$SERVICE_RESULT" = exit-code ] && [ ! -f "$$RUNTIME_DIRECTORY/python-started" ]; then echo state=SECRET_INJECTOR_FAILURE reason=fnox_child_not_started; fi'
 
 [Install]
 WantedBy=default.target

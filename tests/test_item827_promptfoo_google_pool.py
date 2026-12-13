@@ -29,6 +29,7 @@ from tests.item827_support import (
     FAKE_PROMPTFOO_MODEL,
     POOL_FIXTURE_FORBIDDEN_ENV,
     POOL_FIXTURE_GEMINI_KEY,
+    install_fake_promptfoo,
     write_paid_google_suite,
 )
 
@@ -440,6 +441,7 @@ def test_the_priced_bound_covers_the_prompt_promptfoo_renders(
         {"prompt": 1500.5, "completion": 40},
         {"prompt": True, "completion": 40},
         {"prompt": -5, "completion": 40},
+        {"prompt": 100, "completion": 40, "numRequests": 2},
     ],
 )
 def test_unknown_usage_settles_at_the_worst_case_not_at_zero(
@@ -551,9 +553,10 @@ def test_a_paid_run_of_another_provider_needs_its_own_output_cap(tmp_path: Path)
     (suite / "promptfooconfig.live.yaml").write_text(
         yaml.safe_dump({"providers": [{"id": "x", "config": {"max_tokens": 64}}]})
     )
-    with pytest.raises(ValueError, match="explicit output cap"):
-        pf._resolve_promptfoo_preflight_spec(cfg, paid=True)
-    assert pf._resolve_promptfoo_preflight_spec(cfg, paid=False)[1] == 64
+    with pytest.raises(ValueError, match="max_tokens must be a positive int"):
+        pf._resolve_promptfoo_preflight_spec(
+            cfg, offline=False, provider="anthropic", model=pf.DEFAULT_MODEL_ID
+        )
 
 
 @pytest.mark.parametrize(
@@ -1110,12 +1113,20 @@ def test_google_observations_are_not_published_to_the_meter_receipt(
 
 
 def test_google_observations_are_not_published_on_the_single_invocation_path(
-    funded_google_pool: Any, fake_promptfoo: Any, tmp_path: Path
+    funded_google_pool: Any, tmp_path: Path
 ) -> None:
     """The offline path can be given `provider='google'` too; it publishes nothing either."""
-    pool, fake = funded_google_pool, fake_promptfoo
+    pool = funded_google_pool
+    fake = install_fake_promptfoo(tmp_path, config_path=pf.DEFAULT_LIVE_CONFIG)
     receipt_dir = tmp_path / "meter-receipts"
-    result = _run(pool, fake, tmp_path, offline=True, genai_meter_receipt_dir=receipt_dir)
+    result = _run(
+        pool,
+        fake,
+        tmp_path,
+        offline=True,
+        config_path=pf.DEFAULT_OFFLINE_CONFIG,
+        genai_meter_receipt_dir=receipt_dir,
+    )
     assert result["status"] == "OK"
     assert result["genai_meter_receipt"]["written"] is False
     assert result["genai_meter_receipt"]["skipped_reason"] == (
