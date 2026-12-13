@@ -305,8 +305,256 @@ groups:
     interval: 1m
     rules:
       - record: tier0:gen_ai_client_cost_usd_last_24h
-        expr: max by (exported_job, gen_ai_system, gen_ai_request_model) (last_over_time(gen_ai_client_cost_usd_total{gen_ai_token_type="total"}[24h]))
+        expr: |
+          max by (exported_job, gen_ai_system, gen_ai_request_model) (
+            last_over_time(gen_ai_client_cost_usd_total{gen_ai_token_type="total",exported_instance!="",otel_scope_name=~"noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version="1.0.0"}[24h])
+            and (count_over_time(gen_ai_client_cost_usd_total[24h]) >= 2)
+            and (resets(gen_ai_client_cost_usd_total[24h]) == 0)
+            and (min_over_time(gen_ai_client_cost_usd_total[24h]) >= 0)
+            and (sum_over_time(gen_ai_client_cost_usd_total[24h]) < +Inf)
+            and (time() - timestamp(gen_ai_client_cost_usd_total) < 300)
+          )
       - record: tier0:gen_ai_client_token_usage_last_24h
-        expr: max by (exported_job, gen_ai_system, gen_ai_request_model, gen_ai_token_type) (last_over_time(gen_ai_client_token_usage_total[24h]))
+        expr: |
+          max by (exported_job, gen_ai_system, gen_ai_request_model, gen_ai_token_type) (
+            last_over_time(gen_ai_client_token_usage_total{exported_instance!="",otel_scope_name=~"noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version="1.0.0"}[24h])
+            and (count_over_time(gen_ai_client_token_usage_total[24h]) >= 2)
+            and (resets(gen_ai_client_token_usage_total[24h]) == 0)
+            and (min_over_time(gen_ai_client_token_usage_total[24h]) >= 0)
+            and (sum_over_time(gen_ai_client_token_usage_total[24h]) < +Inf)
+            and (time() - timestamp(gen_ai_client_token_usage_total) < 300)
+          )
       - record: tier0:gen_ai_eval_series_present_24h
-        expr: count(last_over_time(gen_ai_client_token_usage_total[24h])) or vector(0)
+        expr: |
+          count(
+            last_over_time(gen_ai_client_token_usage_total[24h])
+            and (count_over_time(gen_ai_client_token_usage_total[24h]) >= 2)
+            and (resets(gen_ai_client_token_usage_total[24h]) == 0)
+            and (min_over_time(gen_ai_client_token_usage_total[24h]) >= 0)
+            and (sum_over_time(gen_ai_client_token_usage_total[24h]) < +Inf)
+            and (time() - timestamp(gen_ai_client_token_usage_total) < 300)
+          )
+
+  # Fixed five-minute deltas require both endpoints and all 11 distinct
+  # 30s samples, including the baseline. Export timestamps are preserved.
+  # Scrape instance identifies the collector. Native series currently lack
+  # exported_instance, so they fail closed even if they appear monotonic.
+  # Accept only a single complete stream per displayed key. Never add a
+  # healthy subset of writers or persist session/user labels in new records.
+  - name: tier0_genai_observations
+    interval: 30s
+    rules:
+      - record: tier0:genai_claude_tokens_per_second
+        expr: |
+          max by (model, type) (
+            ((claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance!="",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id!="",model!="",type=~"input|cacheRead|cacheCreation|output"} - claude_code_token_usage_tokens_total offset 5m) > 0)
+            and (time() - timestamp(claude_code_token_usage_tokens_total) < 30)
+            and (timestamp(claude_code_token_usage_tokens_total) - timestamp(claude_code_token_usage_tokens_total offset 5m) == 300)
+            and (count_over_time(claude_code_token_usage_tokens_total[5m30s]) == 11)
+            and (count_over_time((time() - timestamp(claude_code_token_usage_tokens_total) < 30)[5m30s:30s]) == 11)
+            and (resets(claude_code_token_usage_tokens_total[5m30s]) == 0)
+            and (min_over_time(claude_code_token_usage_tokens_total[5m30s]) >= 0)
+            and (sum_over_time(claude_code_token_usage_tokens_total[5m30s]) < +Inf)
+          ) / 300
+          and (count by (model, type) (present_over_time(claude_code_token_usage_tokens_total[5m30s])) == 1)
+      - record: tier0:genai_claude_estimated_usd_per_second
+        expr: |
+          max by (model) (
+            ((claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance!="",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id!="",model!=""} - claude_code_cost_usage_USD_total offset 5m) > 0)
+            and (time() - timestamp(claude_code_cost_usage_USD_total) < 30)
+            and (timestamp(claude_code_cost_usage_USD_total) - timestamp(claude_code_cost_usage_USD_total offset 5m) == 300)
+            and (count_over_time(claude_code_cost_usage_USD_total[5m30s]) == 11)
+            and (count_over_time((time() - timestamp(claude_code_cost_usage_USD_total) < 30)[5m30s:30s]) == 11)
+            and (resets(claude_code_cost_usage_USD_total[5m30s]) == 0)
+            and (min_over_time(claude_code_cost_usage_USD_total[5m30s]) >= 0)
+            and (sum_over_time(claude_code_cost_usage_USD_total[5m30s]) < +Inf)
+          ) / 300
+          and (count by (model) (present_over_time(claude_code_cost_usage_USD_total[5m30s])) == 1)
+      # Each model's total and output are independent projections. A
+      # positive count with zero reported usage is ambiguous in Codex.
+      - record: tier0:genai_codex_total_tokens_per_second
+        expr: |
+          max by (model) (
+            ((codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance!="",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model!="",token_type="total"} - codex_turn_token_usage_sum{token_type="total"} offset 5m) > 0)
+            and (time() - timestamp(codex_turn_token_usage_sum{token_type="total"}) < 30)
+            and (timestamp(codex_turn_token_usage_sum{token_type="total"}) == timestamp(codex_turn_token_usage_count{token_type="total"}))
+            and (timestamp(codex_turn_token_usage_sum{token_type="total"}) - timestamp(codex_turn_token_usage_sum{token_type="total"} offset 5m) == 300)
+            and (count_over_time(codex_turn_token_usage_sum{token_type="total"}[5m30s]) == 11)
+            and (count_over_time((time() - timestamp(codex_turn_token_usage_sum{token_type="total"}) < 30)[5m30s:30s]) == 11)
+            and (resets(codex_turn_token_usage_sum{token_type="total"}[5m30s]) == 0)
+            and (min_over_time(codex_turn_token_usage_sum{token_type="total"}[5m30s]) >= 0)
+            and (sum_over_time(codex_turn_token_usage_sum{token_type="total"}[5m30s]) < +Inf)
+            and (
+              ((codex_turn_token_usage_count{token_type="total"} - codex_turn_token_usage_count{token_type="total"} offset 5m) > 0)
+              and (time() - timestamp(codex_turn_token_usage_count{token_type="total"}) < 30)
+              and (timestamp(codex_turn_token_usage_count{token_type="total"}) - timestamp(codex_turn_token_usage_count{token_type="total"} offset 5m) == 300)
+              and (count_over_time(codex_turn_token_usage_count{token_type="total"}[5m30s]) == 11)
+              and (count_over_time((time() - timestamp(codex_turn_token_usage_count{token_type="total"}) < 30)[5m30s:30s]) == 11)
+              and (resets(codex_turn_token_usage_count{token_type="total"}[5m30s]) == 0)
+              and (min_over_time(codex_turn_token_usage_count{token_type="total"}[5m30s]) >= 0)
+              and (sum_over_time(codex_turn_token_usage_count{token_type="total"}[5m30s]) < +Inf)
+            )
+          ) / 300
+          and (count by (model) (present_over_time(codex_turn_token_usage_sum{token_type="total"}[5m30s])) == 1)
+      - record: tier0:genai_codex_output_tokens_per_second
+        expr: |
+          max by (model) (
+            ((codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance!="",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model!="",token_type="output"} - codex_turn_token_usage_sum{token_type="output"} offset 5m) > 0)
+            and (time() - timestamp(codex_turn_token_usage_sum{token_type="output"}) < 30)
+            and (timestamp(codex_turn_token_usage_sum{token_type="output"}) == timestamp(codex_turn_token_usage_count{token_type="output"}))
+            and (timestamp(codex_turn_token_usage_sum{token_type="output"}) - timestamp(codex_turn_token_usage_sum{token_type="output"} offset 5m) == 300)
+            and (count_over_time(codex_turn_token_usage_sum{token_type="output"}[5m30s]) == 11)
+            and (count_over_time((time() - timestamp(codex_turn_token_usage_sum{token_type="output"}) < 30)[5m30s:30s]) == 11)
+            and (resets(codex_turn_token_usage_sum{token_type="output"}[5m30s]) == 0)
+            and (min_over_time(codex_turn_token_usage_sum{token_type="output"}[5m30s]) >= 0)
+            and (sum_over_time(codex_turn_token_usage_sum{token_type="output"}[5m30s]) < +Inf)
+            and (
+              ((codex_turn_token_usage_count{token_type="output"} - codex_turn_token_usage_count{token_type="output"} offset 5m) > 0)
+              and (time() - timestamp(codex_turn_token_usage_count{token_type="output"}) < 30)
+              and (timestamp(codex_turn_token_usage_count{token_type="output"}) - timestamp(codex_turn_token_usage_count{token_type="output"} offset 5m) == 300)
+              and (count_over_time(codex_turn_token_usage_count{token_type="output"}[5m30s]) == 11)
+              and (count_over_time((time() - timestamp(codex_turn_token_usage_count{token_type="output"}) < 30)[5m30s:30s]) == 11)
+              and (resets(codex_turn_token_usage_count{token_type="output"}[5m30s]) == 0)
+              and (min_over_time(codex_turn_token_usage_count{token_type="output"}[5m30s]) >= 0)
+              and (sum_over_time(codex_turn_token_usage_count{token_type="output"}[5m30s]) < +Inf)
+            )
+          ) / 300
+          and (count by (model) (present_over_time(codex_turn_token_usage_sum{token_type="output"}[5m30s])) == 1)
+      # Classic histograms. Validate each component before dropping writer
+      # labels. Require the 35 observed bounds, +Inf equal to the count,
+      # and no overflow above the last finite bound. TTFM and E2E have
+      # distinct populations. No pairing with token counts is possible.
+      - record: tier0:genai_codex_ttfm_bucket_delta_5m
+        expr: |
+          max by (model, le) (
+            ((codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance!="",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model!=""} - codex_turn_ttfm_duration_ms_milliseconds_bucket offset 5m) >= 0)
+            and (time() - timestamp(codex_turn_ttfm_duration_ms_milliseconds_bucket) < 30)
+            and (timestamp(codex_turn_ttfm_duration_ms_milliseconds_bucket) - timestamp(codex_turn_ttfm_duration_ms_milliseconds_bucket offset 5m) == 300)
+            and (count_over_time(codex_turn_ttfm_duration_ms_milliseconds_bucket[5m30s]) == 11)
+            and (count_over_time((time() - timestamp(codex_turn_ttfm_duration_ms_milliseconds_bucket) < 30)[5m30s:30s]) == 11)
+            and (resets(codex_turn_ttfm_duration_ms_milliseconds_bucket[5m30s]) == 0)
+            and (min_over_time(codex_turn_ttfm_duration_ms_milliseconds_bucket[5m30s]) >= 0)
+            and (sum_over_time(codex_turn_ttfm_duration_ms_milliseconds_bucket[5m30s]) < +Inf)
+            and ignoring (le) (
+              ((codex_turn_ttfm_duration_ms_milliseconds_count{job="tier0_sota_telemetry",exported_instance!="",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model!=""} - codex_turn_ttfm_duration_ms_milliseconds_count offset 5m) > 0)
+              and (time() - timestamp(codex_turn_ttfm_duration_ms_milliseconds_count) < 30)
+              and (timestamp(codex_turn_ttfm_duration_ms_milliseconds_count) - timestamp(codex_turn_ttfm_duration_ms_milliseconds_count offset 5m) == 300)
+              and (count_over_time(codex_turn_ttfm_duration_ms_milliseconds_count[5m30s]) == 11)
+              and (count_over_time((time() - timestamp(codex_turn_ttfm_duration_ms_milliseconds_count) < 30)[5m30s:30s]) == 11)
+              and (resets(codex_turn_ttfm_duration_ms_milliseconds_count[5m30s]) == 0)
+              and (min_over_time(codex_turn_ttfm_duration_ms_milliseconds_count[5m30s]) >= 0)
+              and (sum_over_time(codex_turn_ttfm_duration_ms_milliseconds_count[5m30s]) < +Inf)
+            )
+            and ignoring (le) (
+              ((codex_turn_ttfm_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance!="",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model!=""} - codex_turn_ttfm_duration_ms_milliseconds_sum offset 5m) > 0)
+              and (time() - timestamp(codex_turn_ttfm_duration_ms_milliseconds_sum) < 30)
+              and (timestamp(codex_turn_ttfm_duration_ms_milliseconds_sum) == timestamp(codex_turn_ttfm_duration_ms_milliseconds_count))
+              and (timestamp(codex_turn_ttfm_duration_ms_milliseconds_sum) - timestamp(codex_turn_ttfm_duration_ms_milliseconds_sum offset 5m) == 300)
+              and (count_over_time(codex_turn_ttfm_duration_ms_milliseconds_sum[5m30s]) == 11)
+              and (count_over_time((time() - timestamp(codex_turn_ttfm_duration_ms_milliseconds_sum) < 30)[5m30s:30s]) == 11)
+              and (resets(codex_turn_ttfm_duration_ms_milliseconds_sum[5m30s]) == 0)
+              and (min_over_time(codex_turn_ttfm_duration_ms_milliseconds_sum[5m30s]) >= 0)
+              and (sum_over_time(codex_turn_ttfm_duration_ms_milliseconds_sum[5m30s]) < +Inf)
+            )
+            and ignoring (le) (codex_turn_ttfm_duration_ms_milliseconds_bucket{le="+Inf"} == ignoring (le) codex_turn_ttfm_duration_ms_milliseconds_count)
+            and ignoring (le) (codex_turn_ttfm_duration_ms_milliseconds_bucket{le="+Inf"} offset 5m == ignoring (le) codex_turn_ttfm_duration_ms_milliseconds_count offset 5m)
+          )
+          and on (model) (count by (model) (present_over_time(codex_turn_ttfm_duration_ms_milliseconds_count[5m30s])) == 1)
+          and on (model) (count by (model) (present_over_time(codex_turn_ttfm_duration_ms_milliseconds_bucket[5m30s])) == 35)
+      - record: tier0:genai_codex_ttfm_p50_ms
+        expr: |
+          (histogram_quantile(0.50, tier0:genai_codex_ttfm_bucket_delta_5m) >= 0) < +Inf
+          and (count by (model) (tier0:genai_codex_ttfm_bucket_delta_5m) == 35)
+          and on (model) (tier0:genai_codex_ttfm_bucket_delta_5m{le="120000.0"} == ignoring (le) tier0:genai_codex_ttfm_bucket_delta_5m{le="+Inf"})
+      - record: tier0:genai_codex_ttfm_p95_ms
+        expr: |
+          (histogram_quantile(0.95, tier0:genai_codex_ttfm_bucket_delta_5m) >= 0) < +Inf
+          and (count by (model) (tier0:genai_codex_ttfm_bucket_delta_5m) == 35)
+          and on (model) (tier0:genai_codex_ttfm_bucket_delta_5m{le="120000.0"} == ignoring (le) tier0:genai_codex_ttfm_bucket_delta_5m{le="+Inf"})
+      - record: tier0:genai_codex_e2e_bucket_delta_5m
+        expr: |
+          max by (model, le) (
+            ((codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance!="",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model!=""} - codex_turn_e2e_duration_ms_milliseconds_bucket offset 5m) >= 0)
+            and (time() - timestamp(codex_turn_e2e_duration_ms_milliseconds_bucket) < 30)
+            and (timestamp(codex_turn_e2e_duration_ms_milliseconds_bucket) - timestamp(codex_turn_e2e_duration_ms_milliseconds_bucket offset 5m) == 300)
+            and (count_over_time(codex_turn_e2e_duration_ms_milliseconds_bucket[5m30s]) == 11)
+            and (count_over_time((time() - timestamp(codex_turn_e2e_duration_ms_milliseconds_bucket) < 30)[5m30s:30s]) == 11)
+            and (resets(codex_turn_e2e_duration_ms_milliseconds_bucket[5m30s]) == 0)
+            and (min_over_time(codex_turn_e2e_duration_ms_milliseconds_bucket[5m30s]) >= 0)
+            and (sum_over_time(codex_turn_e2e_duration_ms_milliseconds_bucket[5m30s]) < +Inf)
+            and ignoring (le) (
+              ((codex_turn_e2e_duration_ms_milliseconds_count{job="tier0_sota_telemetry",exported_instance!="",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model!=""} - codex_turn_e2e_duration_ms_milliseconds_count offset 5m) > 0)
+              and (time() - timestamp(codex_turn_e2e_duration_ms_milliseconds_count) < 30)
+              and (timestamp(codex_turn_e2e_duration_ms_milliseconds_count) - timestamp(codex_turn_e2e_duration_ms_milliseconds_count offset 5m) == 300)
+              and (count_over_time(codex_turn_e2e_duration_ms_milliseconds_count[5m30s]) == 11)
+              and (count_over_time((time() - timestamp(codex_turn_e2e_duration_ms_milliseconds_count) < 30)[5m30s:30s]) == 11)
+              and (resets(codex_turn_e2e_duration_ms_milliseconds_count[5m30s]) == 0)
+              and (min_over_time(codex_turn_e2e_duration_ms_milliseconds_count[5m30s]) >= 0)
+              and (sum_over_time(codex_turn_e2e_duration_ms_milliseconds_count[5m30s]) < +Inf)
+            )
+            and ignoring (le) (
+              ((codex_turn_e2e_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance!="",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model!=""} - codex_turn_e2e_duration_ms_milliseconds_sum offset 5m) > 0)
+              and (time() - timestamp(codex_turn_e2e_duration_ms_milliseconds_sum) < 30)
+              and (timestamp(codex_turn_e2e_duration_ms_milliseconds_sum) == timestamp(codex_turn_e2e_duration_ms_milliseconds_count))
+              and (timestamp(codex_turn_e2e_duration_ms_milliseconds_sum) - timestamp(codex_turn_e2e_duration_ms_milliseconds_sum offset 5m) == 300)
+              and (count_over_time(codex_turn_e2e_duration_ms_milliseconds_sum[5m30s]) == 11)
+              and (count_over_time((time() - timestamp(codex_turn_e2e_duration_ms_milliseconds_sum) < 30)[5m30s:30s]) == 11)
+              and (resets(codex_turn_e2e_duration_ms_milliseconds_sum[5m30s]) == 0)
+              and (min_over_time(codex_turn_e2e_duration_ms_milliseconds_sum[5m30s]) >= 0)
+              and (sum_over_time(codex_turn_e2e_duration_ms_milliseconds_sum[5m30s]) < +Inf)
+            )
+            and ignoring (le) (codex_turn_e2e_duration_ms_milliseconds_bucket{le="+Inf"} == ignoring (le) codex_turn_e2e_duration_ms_milliseconds_count)
+            and ignoring (le) (codex_turn_e2e_duration_ms_milliseconds_bucket{le="+Inf"} offset 5m == ignoring (le) codex_turn_e2e_duration_ms_milliseconds_count offset 5m)
+          )
+          and on (model) (count by (model) (present_over_time(codex_turn_e2e_duration_ms_milliseconds_count[5m30s])) == 1)
+          and on (model) (count by (model) (present_over_time(codex_turn_e2e_duration_ms_milliseconds_bucket[5m30s])) == 35)
+      - record: tier0:genai_codex_e2e_p50_ms
+        expr: |
+          (histogram_quantile(0.50, tier0:genai_codex_e2e_bucket_delta_5m) >= 0) < +Inf
+          and (count by (model) (tier0:genai_codex_e2e_bucket_delta_5m) == 35)
+          and on (model) (tier0:genai_codex_e2e_bucket_delta_5m{le="120000.0"} == ignoring (le) tier0:genai_codex_e2e_bucket_delta_5m{le="+Inf"})
+      - record: tier0:genai_codex_e2e_p95_ms
+        expr: |
+          (histogram_quantile(0.95, tier0:genai_codex_e2e_bucket_delta_5m) >= 0) < +Inf
+          and (count by (model) (tier0:genai_codex_e2e_bucket_delta_5m) == 35)
+          and on (model) (tier0:genai_codex_e2e_bucket_delta_5m{le="120000.0"} == ignoring (le) tier0:genai_codex_e2e_bucket_delta_5m{le="+Inf"})
+      # Only explicit validation status advances carry evidence of a new
+      # check. A verified_empty status says nothing about token quantities.
+      - record: tier0:genai_receipt_status_advanced_5m
+        expr: |
+          group by (tier0_genai_receipt_status) (
+            ((tier0_genai_receipt_status_total{job="tier0_sota_telemetry",exported_instance!="",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",tier0_genai_receipt_status!=""} - tier0_genai_receipt_status_total offset 5m) > 0)
+            and (time() - timestamp(tier0_genai_receipt_status_total) < 30)
+            and (timestamp(tier0_genai_receipt_status_total) - timestamp(tier0_genai_receipt_status_total offset 5m) == 300)
+            and (count_over_time(tier0_genai_receipt_status_total[5m30s]) == 11)
+            and (count_over_time((time() - timestamp(tier0_genai_receipt_status_total) < 30)[5m30s:30s]) == 11)
+            and (resets(tier0_genai_receipt_status_total[5m30s]) == 0)
+            and (min_over_time(tier0_genai_receipt_status_total[5m30s]) >= 0)
+            and (sum_over_time(tier0_genai_receipt_status_total[5m30s]) < +Inf)
+          )
+      # A genuine measured zero needs new observations. Missing splits
+      # never produce an increment. This is neither a ratio nor a total.
+      - record: tier0:genai_cache_read_tokens_observed_5m
+        expr: |
+          max by (gen_ai_request_model) (
+            ((tier0_genai_client_cache_token_usage_sum{job="tier0_sota_telemetry",exported_instance!="",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model!="",tier0_genai_cache_token_type="cache_read"} - tier0_genai_client_cache_token_usage_sum offset 5m) >= 0)
+            and (time() - timestamp(tier0_genai_client_cache_token_usage_sum) < 30)
+            and (timestamp(tier0_genai_client_cache_token_usage_sum) == timestamp(tier0_genai_client_cache_token_usage_count))
+            and (timestamp(tier0_genai_client_cache_token_usage_sum) - timestamp(tier0_genai_client_cache_token_usage_sum offset 5m) == 300)
+            and (count_over_time(tier0_genai_client_cache_token_usage_sum[5m30s]) == 11)
+            and (count_over_time((time() - timestamp(tier0_genai_client_cache_token_usage_sum) < 30)[5m30s:30s]) == 11)
+            and (resets(tier0_genai_client_cache_token_usage_sum[5m30s]) == 0)
+            and (min_over_time(tier0_genai_client_cache_token_usage_sum[5m30s]) >= 0)
+            and (sum_over_time(tier0_genai_client_cache_token_usage_sum[5m30s]) < +Inf)
+            and (
+              ((tier0_genai_client_cache_token_usage_count{tier0_genai_cache_token_type="cache_read"} - tier0_genai_client_cache_token_usage_count offset 5m) > 0)
+              and (time() - timestamp(tier0_genai_client_cache_token_usage_count) < 30)
+              and (timestamp(tier0_genai_client_cache_token_usage_count) - timestamp(tier0_genai_client_cache_token_usage_count offset 5m) == 300)
+              and (count_over_time(tier0_genai_client_cache_token_usage_count[5m30s]) == 11)
+              and (count_over_time((time() - timestamp(tier0_genai_client_cache_token_usage_count) < 30)[5m30s:30s]) == 11)
+              and (resets(tier0_genai_client_cache_token_usage_count[5m30s]) == 0)
+              and (min_over_time(tier0_genai_client_cache_token_usage_count[5m30s]) >= 0)
+              and (sum_over_time(tier0_genai_client_cache_token_usage_count[5m30s]) < +Inf)
+            )
+          )
+          and (count by (gen_ai_request_model) (present_over_time(tier0_genai_client_cache_token_usage_sum{tier0_genai_cache_token_type="cache_read"}[5m30s])) == 1)
