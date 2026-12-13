@@ -298,6 +298,15 @@ def _parse_line(raw: str, *, line_no: int, pool: str) -> LedgerEntry:
     )
 
 
+def _check_worst_case_amount(
+    reserve: LedgerEntry, amount: Decimal, usage_source: str | None
+) -> None:
+    if usage_source == USAGE_SOURCE_WORST_CASE and amount != reserve.amount_usd:
+        raise PoolLedgerError(
+            f"reserved_worst_case amount must equal the amount of reserve {reserve.entry_id}"
+        )
+
+
 def parse_pool_ledger_text(text: str, *, pool: str) -> LedgerState:
     """Validate ledger text for `pool`; any line that cannot be vouched for is a refusal."""
     if not text:
@@ -334,6 +343,7 @@ def parse_pool_ledger_text(text: str, *, pool: str) -> LedgerState:
                 reserve.model,
             ):
                 raise PoolLedgerError(f"{where} does not name the job and model of its reserve")
+            _check_worst_case_amount(reserve, entry.amount_usd, entry.usage_source)
             settles[reserve.entry_id] = entry
         entries.append(entry)
     return LedgerState(pool=pool, entries=tuple(entries), settles_by_reserve=settles)
@@ -586,7 +596,7 @@ class PoolLedger:
         usage_source: UsageSource,
         now: datetime,
     ) -> Settlement:
-        """Record what a reserved call cost. An amount above the reserve is written as it is.
+        """Record a measured cost in full, or retain the exact reserve for unmeasured usage.
 
         The caller flags `above_reserve` in its receipt and stops the job. A reserve that is
         not in the ledger, or is already settled, is a refusal.
@@ -619,6 +629,7 @@ class PoolLedger:
                     f"reserve {reservation.entry_id} is already settled: refusing a duplicate "
                     "settle"
                 )
+            _check_worst_case_amount(reserve, amount, usage_source)
             line = self._line(
                 _KIND_SETTLE,
                 amount=amount,

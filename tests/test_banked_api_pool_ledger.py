@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import stat
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from multiprocessing import get_context
@@ -445,6 +446,106 @@ def _bring_month_total_to(pool: Any, target: str) -> None:
     delta = Decimal(target) - pool.ledger.read().month_total_usd(pool.now)
     pool.ledger.adjust(amount_usd=delta, reason="test: set month total", now=pool.now)
     assert pool.ledger.read().month_total_usd(pool.now) == Decimal(target)
+
+
+@pytest.mark.parametrize("amount", ["0", "0.004", "0.011"])
+def test_worst_case_settlement_requires_the_reserved_amount(
+    funded_google_pool: Any, amount: str
+) -> None:
+    pool = funded_google_pool
+    reserve = _reserve(pool, "0.010")
+    before = pool.ledger.path.read_bytes()
+    with pytest.raises(PoolLedgerError, match="reserved_worst_case amount must equal"):
+        pool.ledger.settle(
+            reserve, amount_usd=Decimal(amount), usage_source=USAGE_SOURCE_WORST_CASE, now=pool.now
+        )
+    assert pool.ledger.path.read_bytes() == before
+    assert pool.ledger.read().unsettled_reserves()[0].entry_id == reserve.entry_id
+
+
+def test_worst_case_checks_the_persisted_reserve_instead_of_the_caller_copy(
+    funded_google_pool: Any,
+) -> None:
+    pool = funded_google_pool
+    reserve = _reserve(pool, "0.010")
+    copy = replace(reserve, amount_usd=Decimal("0.004"))
+    before = pool.ledger.path.read_bytes()
+    with pytest.raises(PoolLedgerError, match="reserved_worst_case amount must equal"):
+        pool.ledger.settle(
+            copy, amount_usd=copy.amount_usd, usage_source=USAGE_SOURCE_WORST_CASE, now=pool.now
+        )
+    assert pool.ledger.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("amount", ["0", "0.004", "0.011"])
+def test_ledger_refuses_a_worst_case_line_that_disagrees_with_its_reserve(
+    funded_google_pool: Any, amount: str
+) -> None:
+    pool = funded_google_pool
+    reserve = _reserve(pool, "0.010")
+    pool.ledger.settle(
+        reserve, amount_usd=reserve.amount_usd, usage_source=USAGE_SOURCE_WORST_CASE, now=pool.now
+    )
+    _rewrite(pool, lambda lines: lines[-1].update(amount_usd=amount))
+    _assert_refused_and_unchanged(pool, "reserved_worst_case amount must equal")
+
+
+@pytest.mark.parametrize("limit", ["day", "month"])
+@pytest.mark.parametrize("amount", [None, "0.0100", "0", "0.004"])
+def test_unmeasured_use_keeps_the_full_reserve_at_each_limit(
+    funded_google_pool: Any, limit: str, amount: str | None
+) -> None:
+    pool = funded_google_pool
+    daily = Decimal("0.010") if limit == "day" else None
+    _bring_month_total_to(pool, "0" if limit == "day" else "24.99")
+    reserve = _reserve(pool, "0.010", job_daily_budget_usd=daily)
+    before = pool.ledger.path.read_bytes()
+    if amount == "0.0100":
+        pool.ledger.settle(
+            reserve, amount_usd=Decimal(amount), usage_source=USAGE_SOURCE_WORST_CASE, now=pool.now
+        )
+        assert not pool.ledger.read().unsettled_reserves()
+    elif amount is not None:
+        with pytest.raises(PoolLedgerError, match="reserved_worst_case amount must equal"):
+            pool.ledger.settle(
+                reserve,
+                amount_usd=Decimal(amount),
+                usage_source=USAGE_SOURCE_WORST_CASE,
+                now=pool.now,
+            )
+        assert pool.ledger.path.read_bytes() == before
+    before = pool.ledger.path.read_bytes()
+    reason = "daily budget" if limit == "day" else "monthly cap"
+    with pytest.raises(PoolLedgerCapExceededError, match=reason):
+        _reserve(pool, "0.006", job_daily_budget_usd=daily)
+    assert pool.ledger.path.read_bytes() == before
+    state = pool.ledger.read()
+    assert state.job_day_total_usd(JOB, pool.now) == Decimal("0.010")
+    assert state.month_total_usd(pool.now) == Decimal("0.010" if limit == "day" else "25")
+
+
+@pytest.mark.parametrize("amount", ["0", "0.004", "0.010", "0.011"])
+def test_measured_usage_replaces_the_reserve_at_both_limits(
+    funded_google_pool: Any, amount: str
+) -> None:
+    pool = funded_google_pool
+    _bring_month_total_to(pool, "24.99")
+    daily = Decimal("0.010")
+    reserve = _reserve(pool, "0.010", job_daily_budget_usd=daily)
+    cost = Decimal(amount)
+    settlement = pool.ledger.settle(
+        reserve, amount_usd=cost, usage_source=USAGE_SOURCE_PROVIDER, now=pool.now
+    )
+    assert settlement.above_reserve == (cost > reserve.amount_usd)
+    state = pool.ledger.read()
+    assert state.job_day_total_usd(JOB, pool.now) == cost
+    assert state.month_total_usd(pool.now) == Decimal("24.99") + cost
+    if cost <= Decimal("0.004"):
+        following = _reserve(pool, "0.006", job_daily_budget_usd=daily)
+        assert following.job_day_total_after_usd == cost + Decimal("0.006")
+    else:
+        with pytest.raises(PoolLedgerCapExceededError):
+            _reserve(pool, "0.006", job_daily_budget_usd=daily)
 
 
 def test_cap_boundary_24_90_plus_0_11_is_refused(funded_google_pool: Any) -> None:
