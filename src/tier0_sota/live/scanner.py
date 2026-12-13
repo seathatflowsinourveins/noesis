@@ -69,8 +69,11 @@ from tier0_sota import engine as eng
 from tier0_sota import risk as rk
 from tier0_sota.live import terminal_feed_store
 from tier0_sota.live.compounding_feedback import (
+    PAPER_POLICY_OBSERVATION,
     CompoundingFeedbackPolicySnapshot,
     evaluate_symbol_feedback_gate,
+    feedback_policy_fields,
+    paper_feedback_policy_tags,
     resolve_session_be_plus_fee_bps,
     snapshot_compounding_feedback_policy,
 )
@@ -3313,6 +3316,7 @@ def evaluate_decisive_moment_and_quality(
     lane_account: str | None = None,
     policy_snapshot: CompoundingFeedbackPolicySnapshot | None = None,
     environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
+    paper_feedback_reporting: bool = False,
 ) -> dict[str, Any]:
     """Compute canonical Wave 12 decisive confidence score, mode, quality tier, & disarm reasons.
 
@@ -3643,6 +3647,20 @@ def evaluate_decisive_moment_and_quality(
         "compounding_feedback_status": str(feedback_gate["status"]),
         "compounding_notional_multiplier": float(feedback_gate["notional_multiplier"]),
         "compounding_auto_leverage_allowed": bool(feedback_gate["auto_leverage_allowed"]),
+        **paper_feedback_policy_tags(
+            feedback_gate,
+            environment="PAPER"
+            if paper_feedback_reporting and environment is None
+            else environment,
+            lane_account=eff_lane,
+            meta=meta,
+            stage="scanner",
+            side=eff_side,
+            snapshot=eff_policy_snapshot,
+            inline=policy_override is not None,
+            admitted=False if conf_tier == "DISARMED_FALSE_ALARM" else None,
+            hold_reasons=disarm_reasons,
+        ),
     } | (
         {
             "compounding_feedback_observational_would_block": bool(
@@ -4740,6 +4758,7 @@ def compute_first_hint_unusual_volume_movers(
     min_darkpool_trf_ratio: float = FIRST_HINT_MIN_DARKPOOL_TRF_RATIO,
     top_n: int = 15,
     environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
+    paper_feedback_reporting: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Isolate pre-parabolic First-Hint Unusual Volume Ignition before parabolic extension."""
     merged = _merge_first_hint_rows(candidates, snap_meta)
@@ -5020,6 +5039,7 @@ def compute_first_hint_unusual_volume_movers(
             mtf_sync=market_indicator_mtf_sync,
             side=side,
             environment=environment,
+            paper_feedback_reporting=paper_feedback_reporting,
         )
         record.update(dec)
         record.update(
@@ -6399,6 +6419,9 @@ class ExtremeMoverScanner:
     # Item 785: execution environment threaded into decisive/quality/feedback gating. `None`
     # (default) and "LIVE" stay strictly fail-closed; "PAPER" enables observational pass-through.
     environment: Literal["PAPER", "LIVE", "SIM"] | None = None
+    # The PAPER observer uses strict, unspecified gate semantics. Reporting must not
+    # switch those gates (or the SEC advisory mode) to environment="PAPER".
+    paper_feedback_reporting: bool = False
 
     def _market_data_budgeter(self) -> AlgoTraderPlusBudgeter:
         budgeter = self.market_data_budgeter or _DEFAULT_MARKET_DATA_BUDGETER
@@ -9088,6 +9111,7 @@ class ExtremeMoverScanner:
                 manifest_dir=eff_manifest_dir,
                 policy_snapshot=scan_policy_snapshot,
                 environment=self.environment,
+                paper_feedback_reporting=self.paper_feedback_reporting,
             )
             enriched.update(dec)
             opp_enrich = _compute_first_hint_opportunity_enrichment(
@@ -9127,6 +9151,7 @@ class ExtremeMoverScanner:
                 "symbol_quality_tier": dec["symbol_quality_tier"],
                 "recommended_cash_alloc_pct": dec["recommended_cash_alloc_pct"],
                 "disarm_reasons": dec["disarm_reasons"],
+                **feedback_policy_fields(dec),
                 "mtf_summary": mtf_summary_entry,
                 "intervals": sym_per_iv,
                 "historical_context": hist_ctx or None,
@@ -9181,6 +9206,7 @@ class ExtremeMoverScanner:
                 playback_by_symbol=playback_by_sym,
                 top_n=max(10, int(top_k)),
                 environment=self.environment,
+                paper_feedback_reporting=self.paper_feedback_reporting,
             )
         )
         for fh_row in (*first_hint_movers, *unusual_vol_anomalies):
@@ -9197,6 +9223,34 @@ class ExtremeMoverScanner:
                 ]
                 fh_row["ranking_reason"] = " | ".join(fh_parts)
 
+        report_policy = self.environment == "PAPER" or (
+            self.environment is None and self.paper_feedback_reporting
+        )
+        scan_observation = paper_feedback_policy_tags(
+            None,
+            environment="PAPER" if report_policy else None,
+            snapshot=scan_policy_snapshot,
+            stage="scan",
+        )
+        if report_policy and scan_policy_snapshot is not None:
+            # First-hint evaluates without a policy input. Preserve that verdict
+            # alongside the independently observed scan file state.
+            for hint in (*first_hint_movers, *unusual_vol_anomalies):
+                tag = hint.get(PAPER_POLICY_OBSERVATION)
+                if tag is not None:
+                    tag["file_state"] = scan_policy_snapshot.state
+                    tag["file_reason"] = scan_observation[PAPER_POLICY_OBSERVATION]["file_reason"]
+                    tag["effect"]["stage"] = "first_hint_without_policy"
+            for observed in (*early_stage_top, *full_market_top):
+                observed.update(
+                    paper_feedback_policy_tags(
+                        None,
+                        environment="PAPER",
+                        meta=observed,
+                        snapshot=scan_policy_snapshot,
+                        stage="discovery",
+                    )
+                )
         feed_sources = (
             (["alpaca_boats", "finra_trf_exchange_d"] if trf_stats else ["alpaca_boats"])
             if feed == DataFeed.BOATS
@@ -9285,12 +9339,14 @@ class ExtremeMoverScanner:
             scan_clock_evidence=scan_clock_evidence,
             observer=observer,
             environment=self.environment,
+            paper_feedback_reporting=self.paper_feedback_reporting,
         )
         if observer:
             observer.timings["ranking_and_write"] = time.monotonic() - ranking_started
         manifest = {
             **({"observer": observer.evidence()} if observer else {}),
             "schema_version": "tier0.whole-market-movers.v2",
+            **scan_observation,
             "generated_at_utc": now.isoformat(),
             SCAN_CODE_DIGEST_FIELD: scan_code_digest,
             "scan_clock_evidence": scan_clock_evidence,
@@ -10268,6 +10324,7 @@ def build_grand_market_ranking(
     calibration_pin: Mapping[str, Any] | None = None,
     observer: ObserverCycle | None = None,
     environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
+    paper_feedback_reporting: bool = False,
 ) -> dict[str, Any]:
     """Build `tier0.grand-market-ranking.v1` across momentum ignition & decisive reversals.
 
@@ -10459,6 +10516,7 @@ def build_grand_market_ranking(
             manifest_dir=manifest_dir,
             policy_snapshot=eff_policy_snapshot,
             environment=environment,
+            paper_feedback_reporting=paper_feedback_reporting,
         )
         pb_stats, credibility, scarcity_penalized = _compute_scarcity_and_playback_stats(
             row_for_playback,
@@ -10705,6 +10763,7 @@ def build_grand_market_ranking(
 
         entry_obj: dict[str, Any] = {
             "grand_rank": None,
+            **feedback_policy_fields(dec),
             "symbol": sym,
             "tv_symbol": tv_sym,
             "exchange": tv_ex,

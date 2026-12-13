@@ -22,6 +22,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
+from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -59,6 +60,7 @@ from tier0_sota.live import ibkr_submitter as _ibkr_submitter
 from tier0_sota.live.compounding_feedback import (
     atomic_write_json,
     evaluate_symbol_feedback_gate,
+    paper_feedback_policy_tags,
     read_json_retry,
 )
 from tier0_sota.live.ibkr_submitter import (
@@ -2391,6 +2393,7 @@ def classify_symbol_liquidity_quality(
     quarantined = False
     fb_status_qual = "NEUTRAL"
     fb_would_block_qual = False
+    gate = None
     if manifest_dir is not None or policy_override is not None:
         gate = evaluate_symbol_feedback_gate(
             manifest_dir,
@@ -2477,6 +2480,14 @@ def classify_symbol_liquidity_quality(
         "max_leverage_cap": max_leverage_cap,
         "compounding_feedback_status": fb_status_qual,
         "compounding_feedback_observational_would_block": fb_would_block_qual,
+        **paper_feedback_policy_tags(
+            gate,
+            environment=environment,
+            lane_account=eff_lane,
+            meta=row,
+            stage="quality",
+            inline=policy_override is not None,
+        ),
         "reasons": reasons,
     }
 
@@ -2817,6 +2828,7 @@ def evaluate_mtf_decisive_entry(
     manifest_dir: Path | None = None,
     lane_account: str | None = None,
     environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
+    paper_feedback_reporting: bool = False,
 ) -> dict[str, Any]:
     """Score 1m/5m/15m/1h/1D decisive-moment quality (0..100) and disarm weak false alarms."""
     row: Mapping[str, Any] = meta or {}
@@ -2843,6 +2855,7 @@ def evaluate_mtf_decisive_entry(
         "compounding_feedback_reasons": list(fb_gate.get("reasons") or ()),
     }
     raw_side = str(side or row.get("side") or "BUY").strip().upper()
+    report_env = eff_env if environment is not None or paper_feedback_reporting else None
     eff_side: rk.Side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
     qual = classify_symbol_liquidity_quality(
         row,
@@ -2921,6 +2934,16 @@ def evaluate_mtf_decisive_entry(
             "disarm_reasons": fail_reasons,
             "side": eff_side,
             **fb_meta,
+            **paper_feedback_policy_tags(
+                fb_gate,
+                environment=report_env,
+                stage="decisive",
+                lane_account=eff_lane,
+                meta=row,
+                inline=policy_override is not None,
+                admitted=False,
+                hold_reasons=fail_reasons,
+            ),
         }
 
     disarm_reasons: list[str] = list(dict.fromkeys(upstream_disarm))
@@ -3171,6 +3194,16 @@ def evaluate_mtf_decisive_entry(
         "disarm_reasons": disarm_reasons,
         "side": eff_side,
         **fb_meta,
+        **paper_feedback_policy_tags(
+            fb_gate,
+            environment=report_env,
+            stage="decisive",
+            lane_account=eff_lane,
+            meta=row,
+            inline=policy_override is not None,
+            admitted=admitted,
+            hold_reasons=disarm_reasons,
+        ),
         "breakdown": {
             "mtf_confluence_pts": mtf_pts,
             "volume_dp_pts": vol_pts,
@@ -3217,6 +3250,7 @@ def resolve_dynamic_confidence_sizing(
         if isinstance(decision.get("compounding_feedback_policy"), Mapping)
         else None
     )
+    fb_gate = None
     if (manifest_dir is not None or eff_policy is not None) and eff_sym:
         fb_gate = evaluate_symbol_feedback_gate(
             manifest_dir,
@@ -3282,6 +3316,16 @@ def resolve_dynamic_confidence_sizing(
             "compounding_feedback_observational_would_block": fb_would_block,
             "compounding_notional_multiplier": fb_mult,
             "compounding_feedback_reasons": fb_reasons,
+            **paper_feedback_policy_tags(
+                fb_gate,
+                environment=environment,
+                lane_account=eff_lane,
+                meta=decision,
+                stage="sizing",
+                inline=eff_policy is not None,
+                admitted=False,
+                hold_reasons=disarm_list,
+            ),
         }
 
     if not admitted:
@@ -3339,6 +3383,16 @@ def resolve_dynamic_confidence_sizing(
             "compounding_feedback_observational_would_block": fb_would_block,
             "compounding_notional_multiplier": fb_mult,
             "compounding_feedback_reasons": fb_reasons,
+            **paper_feedback_policy_tags(
+                fb_gate,
+                environment=environment,
+                lane_account=eff_lane,
+                meta=decision,
+                stage="sizing",
+                inline=eff_policy is not None,
+                admitted=True,
+                applied=fb_mult,
+            ),
         }
 
     # LIVE environment: strictly fail-closed opt-in + hard equity & portfolio bounds
@@ -4103,6 +4157,14 @@ class PaperLaneEntryPlan(BaseModel):
     excluded_from_fit: bool = True
     paper_only: Literal[True] = True
     live_execution_enabled: Literal[False] = False
+
+    @cached_property
+    def _feedback_policy_tags(self) -> dict[str, Any]:
+        """Non-field metadata stays out of plan equality, schema and journal JSON."""
+        return {}
+
+    def feedback_policy_tags(self) -> dict[str, Any]:
+        return self._feedback_policy_tags.copy()
 
     def capped_notional_pct(self, base: Decimal) -> Decimal:
         """Only Stage 2 can scale margin; never multiply ETF share count by its beta."""
@@ -5990,7 +6052,7 @@ def resolve_lane_entry_plan(
     )
     prio_score_dec = Decimal(str(compute_potential_priority_score(combined_row)))
     lane_aggr_profile = LANE_AGGRESSIVENESS_PROFILES.get(account)
-    return PaperLaneEntryPlan(
+    plan = PaperLaneEntryPlan(
         account=account,
         lane_id=lane_id,
         source_symbol=source,
@@ -6036,6 +6098,19 @@ def resolve_lane_entry_plan(
         observational_postwall_paper=True,
         excluded_from_fit=True,
     )
+    plan._feedback_policy_tags.update(
+        paper_feedback_policy_tags(
+            fb_gate,
+            environment=eff_env,
+            lane_account=account,
+            meta=row,
+            stage="plan",
+            inline=fb_policy_ovr is not None,
+            admitted=True,
+            applied=dyn.get("compounding_notional_multiplier") if dyn_applied else fb_mult,
+        )
+    )
+    return plan
 
 
 LIVE_ORDER_LIMIT_OF_RECORD = 200
@@ -7617,6 +7692,18 @@ class AlpacaPaperLane:
             "excluded_from_fit": eff_excl_fit,
             "compounding_feedback_status": eff_fb_status,
             "compounding_feedback_observational_would_block": eff_fb_would_block,
+            **paper_feedback_policy_tags(
+                fb_gate,
+                environment=self.environment,
+                stage="entry",
+                lane_account=self.account,
+                admitted=True,
+                applied=fb_mult
+                if fb_gate.get("policy_present")
+                and entry_plan is None
+                and confidence_notional_pct is None
+                else None,
+            ),
         }
 
     def trigger_supervised_stop(
@@ -8467,6 +8554,20 @@ class AlpacaPaperLane:
             return doc
 
 
+def _ibkr_policy_tags(
+    plan: PaperLaneEntryPlan | None, reason: str | None = None, *, admitted: bool | None = None
+) -> dict[str, Any]:
+    """Only the upstream plan has a feedback verdict. IBKR does not load a policy."""
+    return paper_feedback_policy_tags(
+        None,
+        environment="PAPER",
+        stage="ibkr_entry",
+        meta=plan.feedback_policy_tags() if plan is not None else None,
+        admitted=False if reason else admitted,
+        hold_reasons=[reason] if reason else (),
+    )
+
+
 @dataclass
 class IbkrPaperAdapter:
     """IBKR :4002 Paper adapter wired to pinned NautilusTrader 2.0.0rc9 native submitter."""
@@ -8912,6 +9013,7 @@ class IbkrPaperAdapter:
             "tif": contract.tif,
             "origin": origin,
             "is_exit": is_exit,
+            **({} if is_exit else _ibkr_policy_tags(entry_plan)),
             **({"plan_only": True} if entry_plan is not None else {}),
             "trailing_schedule": sched,
             "entry_order_type": "LIMIT" if (is_ext or not is_exit) else "MARKET",
@@ -8953,6 +9055,7 @@ class IbkrPaperAdapter:
                 "admitted": False,
                 "status": "REFUSED",
                 "reason": "IBKR_SUBMITTER_UNARMED",
+                **_ibkr_policy_tags(entry_plan, "IBKR_SUBMITTER_UNARMED"),
                 "account": IBKR_PAPER_ACCOUNT,
                 "symbol": symbol.strip().upper(),
                 "side": side,
@@ -8973,6 +9076,9 @@ class IbkrPaperAdapter:
                 "admitted": False,
                 "status": "REFUSED",
                 "reason": contract.refusal_reason or "SESSION_CLOSED_NO_IBKR_ROUTE",
+                **_ibkr_policy_tags(
+                    entry_plan, contract.refusal_reason or "SESSION_CLOSED_NO_IBKR_ROUTE"
+                ),
                 "account": IBKR_PAPER_ACCOUNT,
                 "symbol": sym,
                 "side": side,
@@ -9011,6 +9117,7 @@ class IbkrPaperAdapter:
                 "admitted": False,
                 "status": "REFUSED",
                 "reason": "RISK_QTY_ZERO",
+                **_ibkr_policy_tags(entry_plan, "RISK_QTY_ZERO"),
                 "account": IBKR_PAPER_ACCOUNT,
                 "symbol": sym,
                 "side": side,
@@ -9053,7 +9160,11 @@ class IbkrPaperAdapter:
                 observation=True,
                 now_utc=ref_now,
             )
-        return res
+        return res | _ibkr_policy_tags(
+            entry_plan,
+            res.get("reason") if res.get("admitted") is False else None,
+            admitted=res.get("admitted"),
+        )
 
     def submit_guarded_exit(
         self,
@@ -10121,7 +10232,8 @@ class PaperFarmCoordinator:
                     | {
                         "account": plan.account,
                         "lane_id": plan.lane_id,
-                        "strategy_assignment": plan.model_dump(mode="json"),
+                        "strategy_assignment": plan.model_dump(mode="json")
+                        | plan.feedback_policy_tags(),
                     }
                 )
         return routed

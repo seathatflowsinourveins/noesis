@@ -71,7 +71,9 @@ from tier0_sota.live.compounding_feedback import (
     COMPOUNDING_FEEDBACK_MANIFEST_FILENAME,
     TCA_PARITY_MANIFEST_FILENAME,
     evaluate_symbol_feedback_gate,
+    feedback_policy_fields,
     load_compounding_feedback_policy,
+    paper_feedback_policy_tags,
     read_json_retry,
     resolve_be_activation_r_multiple,
     resolve_session_be_plus_fee_bps,
@@ -14802,6 +14804,7 @@ def execute_house_money_pyramid_tranche(
     """
     lane.assert_integrity()
     sym = guard.symbol.strip().upper()
+    fb_gate = None
 
     def _blocked(
         reason: str,
@@ -14817,6 +14820,14 @@ def execute_house_money_pyramid_tranche(
             "reason": reason,
             "symbol": sym,
             "plan": plan,
+            **paper_feedback_policy_tags(
+                fb_gate,
+                environment=getattr(lane, "environment", None),
+                stage="pyramid",
+                lane_account=lane.account,
+                admitted=False,
+                hold_reasons=[reason],
+            ),
         }
 
     minute_et = _minute_of_day_et(now_utc)
@@ -15229,6 +15240,13 @@ def execute_house_money_pyramid_tranche(
         "ok": True,
         "allowed": True,
         "reason": "PYRAMID_EXECUTED",
+        **paper_feedback_policy_tags(
+            fb_gate,
+            environment=lane.environment,
+            stage="pyramid",
+            lane_account=lane.account,
+            admitted=True,
+        ),
         "symbol": sym,
         "add_qty": new_whole_qty - existing_qty,
         "total_qty_after": new_whole_qty,
@@ -19439,6 +19457,7 @@ def run_execution(
     cal_path = evidence_dir / "historical_extreme_mover_calibration_manifest.json"
     tca_path = evidence_dir / "tca_calibration_manifest.json"
     state_path = manifest_dir / "paper_farm_execution_status.json"
+    report_options: dict[str, Any] = {} if is_live else {"paper_feedback_reporting": True}
     owned_valkey_pub = valkey_publisher is None
     valkey_pub = (
         valkey_publisher if valkey_publisher is not None else ValkeyExecutionPublisher.from_env()
@@ -20751,9 +20770,15 @@ def run_execution(
             "mtf_sync_buffer_summary": mtf_sync_buffer.snapshot_summary(),
             **(
                 {
+                    # This is the observer's file evidence, not a new read on the trade path.
+                    **(
+                        feedback_policy_fields(cached_scan_doc)
+                        or paper_feedback_policy_tags(None, environment="PAPER", stage="scan")
+                    ),
                     "paper_lane_assignments": {
                         "candidates": {
                             s: plan.model_dump(mode="json")
+                            | plan.feedback_policy_tags()
                             | {
                                 "plan_only": (
                                     plan.account == IBKR_PAPER_ACCOUNT
@@ -20766,7 +20791,7 @@ def run_execution(
                         "positions": {
                             p["symbol"]: p["strategy_assignment"] for p in active_positions
                         },
-                    }
+                    },
                 }
                 if not is_live
                 else {}
@@ -21287,6 +21312,17 @@ def run_execution(
                 eff_reason = "ALREADY_OPEN_GUARD"
                 eff_actionable = False
             raw_rvol = _row_rvol(src_row)
+            if rot_fb_gate is not None:
+                observation = paper_feedback_policy_tags(
+                    rot_fb_gate,
+                    environment="LIVE" if is_live else "PAPER",
+                    stage="rotation",
+                    lane_account=tgt_acct,
+                    admitted=eff_actionable,
+                    hold_reasons=[] if eff_actionable else [eff_reason],
+                )
+            else:
+                observation = rotation_observation
             next_mover_rotation_queue.append(
                 {
                     "symbol": raw_sym,
@@ -21303,6 +21339,7 @@ def run_execution(
                     "target_lane_id": tgt_lane,
                     "actionable_now": eff_actionable,
                     "hold_reason": eff_reason,
+                    **observation,
                     "reentry_eligible": cd_ready,
                     "cooldown_remaining_secs": cd_rem,
                 }
@@ -21327,6 +21364,8 @@ def run_execution(
                 )
 
         for row in sources:
+            rot_fb_gate = None
+            rotation_observation = {} if is_live else feedback_policy_fields(row)
             if not row.get("extreme_mover_eligible"):
                 _append_rotation(
                     row,
@@ -21369,7 +21408,10 @@ def run_execution(
                 mtf_sync=mtf_sync_doc,
                 market_rows=rows,
                 manifest_dir=evidence_dir,
+                **report_options,
             )
+            if not is_live:
+                rotation_observation = feedback_policy_fields(decisive_row)
             if not decisive_row["admitted"]:
                 disarmed_false_alarms_total += 1
                 _append_rotation(
@@ -22298,6 +22340,7 @@ def run_execution(
             side=side,
             manifest_dir=evidence_dir,
             lane_account=lane.account,
+            **report_options,
         )
         if not decisive["admitted"]:
             disarmed_false_alarms_total += 1
@@ -24584,7 +24627,10 @@ def submit_confirmed_tv_preset_paper(
             "ok": True,
             "dry_run": True,
             "would_submit": True,
-            "strategy_assignment": plan.model_dump(mode="json"),
+            **paper_feedback_policy_tags(
+                tv_fb_gate, environment="PAPER", stage="confirm", lane_account=lane.account
+            ),
+            "strategy_assignment": plan.model_dump(mode="json") | plan.feedback_policy_tags(),
             "auto_leverage": (
                 plan.opportunity_leverage.model_dump(mode="json")
                 if plan.opportunity_leverage is not None
@@ -24779,6 +24825,13 @@ def submit_confirmed_tv_preset_paper(
             "dry_run": False,
             "would_submit": False,
             "submitted": True,
+            **paper_feedback_policy_tags(
+                tv_fb_gate,
+                environment="PAPER",
+                stage="confirm",
+                lane_account=lane.account,
+                admitted=True,
+            ),
             "broker_order_id": broker_order_id,
             "client_order_id": cid,
             "broker_status": order_status,

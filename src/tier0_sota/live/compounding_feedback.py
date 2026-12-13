@@ -1536,6 +1536,99 @@ def snapshot_compounding_feedback_policy(
     )
 
 
+PAPER_POLICY_OBSERVATION = "compounding_feedback_policy_observation"
+_FILE_FAULT = "POLICY_FILE_PRESENT_BUT_UNREADABLE_OR_INVALID_SCHEMA"
+
+
+def feedback_policy_fields(row: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Forward only the report field. The similarly named policy is an execution input."""
+    observation = row.get(PAPER_POLICY_OBSERVATION) if row else None
+    return {PAPER_POLICY_OBSERVATION: observation} if isinstance(observation, Mapping) else {}
+
+
+def paper_feedback_policy_tags(
+    gate: Mapping[str, Any] | None,
+    *,
+    environment: str | None,
+    stage: str,
+    lane_account: str | None = None,
+    side: str | None = None,
+    meta: Mapping[str, Any] | None = None,
+    snapshot: CompoundingFeedbackPolicySnapshot | None = None,
+    inline: bool = False,
+    admitted: bool | None = None,
+    hold_reasons: Sequence[str] = (),
+    applied: Decimal | None = None,
+) -> dict[str, Any]:
+    """Describe one observed stage without loading, reevaluating or applying a policy."""
+    if environment != "PAPER":
+        return {}
+    row = meta or {}
+    if (
+        str(lane_account or "").strip().upper().startswith("ALPACA_LIVE")
+        or str(row.get("lane_account") or "").strip().upper().startswith("ALPACA_LIVE")
+        or str(row.get("environment") or "").strip().upper() == "LIVE"
+        or row.get("paper_only") is False
+        or row.get("live_execution_enabled") is True
+    ):
+        return {}
+
+    # A decision projected into sizing can carry an earlier observation. Never infer
+    # a file read from a neutral result or from an inline override.
+    state = "UNKNOWN"
+    verdict: dict[str, Any] | str = "UNKNOWN"
+    if gate is None and stage in {"sizing", "ibkr_entry"}:
+        prior = row.get(PAPER_POLICY_OBSERVATION)
+        if isinstance(prior, Mapping):
+            state = prior.get("file_state", state)
+            verdict = prior.get("verdict", verdict)
+    elif gate is not None and {
+        "status",
+        "allowed",
+        "notional_multiplier",
+        "auto_leverage_allowed",
+        "policy_present",
+    }.issubset(gate):
+        fault = None
+        if gate["status"] == "POLICY_CORRUPT_FAIL_CLOSED":
+            disarm = str(gate.get("disarm_reason") or "").partition(":")[0]
+            reasons = gate.get("reasons")
+            # Zero budget emits only a disarm code. Other faults append their code
+            # after any rule-supplied reasons.
+            fault = disarm if disarm == "FEEDBACK_NOTIONAL_ZERO" or not reasons else reasons[-1]
+        if not inline:
+            state = (
+                "CORRUPT"
+                if fault == _FILE_FAULT
+                else ("VALID" if gate.get("policy_present") else "ABSENT")
+            )
+        verdict = {
+            "status": gate["status"],
+            "lane_account": lane_account,
+            "side": side,
+            "reason": fault or gate.get("disarm_reason"),
+            "would_block": gate.get("would_block", gate.get("allowed") is not True),
+            "multiplier": str(gate["notional_multiplier"]),
+            "auto_leverage_allowed": gate["auto_leverage_allowed"],
+        }
+    if snapshot is not None:
+        state = snapshot.state
+    return {
+        PAPER_POLICY_OBSERVATION: {
+            "file_state": state,
+            "file_reason": _FILE_FAULT if state == "CORRUPT" else None,
+            "verdict": verdict,
+            "effect": {
+                "stage": stage,
+                "admitted": admitted if admitted is not None else "UNKNOWN",
+                "hold_reasons": list(hold_reasons),
+                "sizing_multiplier_applied": str(applied) if applied is not None else "UNKNOWN",
+                "leverage_used": "UNKNOWN",
+            },
+        }
+    }
+
+
 def evaluate_symbol_feedback_gate(
     manifest_dir: Path | None,
     symbol: str,
