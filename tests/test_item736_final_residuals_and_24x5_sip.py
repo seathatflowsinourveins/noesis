@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1152,6 +1154,406 @@ def test_performance_snapshot_check_needs_a_current_receipted_document(
     assert snapshot["status"] == status, snapshot
     assert snapshot["valid"] is (status == "valid")
     assert snapshot["present"] is (status == "valid")
+
+
+# --- Item 479: preflight_resume.ps1 gate 13 (omniroute_local_router) and the unread count ----
+# Gate 13 passes on a healthy router with at least one active connection. It reads that count
+# with the checkout's Windows venv Python from OmniRoute's storage file. A count it cannot read
+# (no Python, no storage file, a query that fails) is not a zero: the gate reports UNKNOWN,
+# which is never a pass and blocks the preflight like a failure.
+#
+# The harness lifts the script's own code from its AST: Record-Gate, Resolve-PreflightVerdict,
+# the gate 13 statements and the statements that settle the verdict. They run unmodified on a
+# fixture host. The health request and Join-Path are doubles, so no request is made and each
+# path the gate asks for is a fixture file under tmp_path. The count query itself is real: the
+# interpreter running this test reads a fixture SQLite file. Where the interpreter has to
+# misbehave, a small PowerShell script stands in for it. Start-Process and Start-Sleep throw, so
+# the -Reconcile start path cannot run, and the script itself is never run.
+
+_GATE13 = "omniroute_local_router"
+_GATE13_PYTHON = ".venv\\Scripts\\python.exe"
+_GATE13_STORAGE = ".omniroute\\storage.sqlite"
+_GATE13_AUTOSTART = "Microsoft\\Windows\\Start Menu\\Programs\\Startup\\OmniRoute.vbs"
+_GATE13_REPO_ROOT = "fixture-repo-root"
+# The fixture host's variables. The harness sets them around the gate statements only.
+_GATE13_HOST_ENV = {
+    "USERPROFILE": "fixture-userprofile",
+    "APPDATA": "fixture-appdata",
+    "LOCALAPPDATA": "fixture-localappdata",
+}
+_GATE13_LANES = ["sim-backtest", "paper", "half-auto-tv", "live"]
+_GATE13_HEALTH: dict[str, dict[str, Any] | None] = {
+    "ok": {"status_code": 200, "body": '{"status":"ok"}'},
+    "down": None,
+    "degraded": {"status_code": 200, "body": '{"status":"degraded"}'},
+    "http_503": {"status_code": 503, "body": '{"status":"ok"}'},
+    "no_status_field": {"status_code": 200, "body": "{}"},
+}
+# Stand-ins for an interpreter that runs but does not answer with a count.
+_GATE13_STAND_INS = {
+    "noisy": "'Traceback: not a count'\nexit 0\n",
+    "silent": "exit 0\n",
+    "exits_3": "'4'\nexit 3\n",
+    "throws": "throw 'fixture: this interpreter cannot be run'\n",
+    "overflows": "'99999999999999999999'\nexit 0\n",
+}
+_GATE13_HARNESS = (
+    r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+function Invoke-WebRequest {
+    [CmdletBinding()]
+    param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing)
+    $global:Tier0TestRequests.Add($Uri)
+    $health = $global:Tier0TestScenario['health']
+    if ($null -eq $health) { throw 'fixture: connection refused' }
+    return [pscustomobject]@{ StatusCode = $health['status_code']; Content = $health['body'] }
+}
+function Join-Path {
+    [CmdletBinding()]
+    param(
+        [Parameter(Position = 0)][AllowNull()][AllowEmptyString()][string]$Path,
+        [Parameter(Position = 1)][string]$ChildPath
+    )
+    $global:Tier0TestJoins.Add("$Path|$ChildPath")
+    $mapped = $global:Tier0TestScenario['paths'][$ChildPath]
+    if ($null -eq $mapped) { throw "fixture: gate 13 asked for an unexpected path: $ChildPath" }
+    return $mapped
+}
+function Start-Process { throw 'fixture: gate 13 must not start a process here' }
+function Start-Sleep { throw 'fixture: gate 13 must not wait here' }
+function Write-Host {
+    param([Parameter(Position = 0)][object]$Object, [string]$ForegroundColor)
+    $global:Tier0TestConsole.Add("$ForegroundColor $Object")
+}
+$doubles = @('Invoke-WebRequest', 'Join-Path', 'Start-Process', 'Start-Sleep', 'Write-Host')
+foreach ($name in $doubles) {
+    if ((Get-Command $name).CommandType -ne 'Function') { throw "$name is not a double here" }
+}
+
+$tokens = $null
+$errors = $null
+$parser = [System.Management.Automation.Language.Parser]
+$ast = $parser::ParseFile($env:TIER0_TEST_PS1, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { throw ($errors | Out-String) }
+$statements = @($ast.EndBlock.Statements)
+function Find-Statement {
+    param([string]$Prefix)
+    for ($i = 0; $i -lt $statements.Count; $i++) {
+        if ($statements[$i].Extent.Text.StartsWith($Prefix)) { return $i }
+    }
+    throw "statement not found: $Prefix"
+}
+function Get-Statements {
+    param([string]$First, [string]$Last)
+    $from = Find-Statement $First
+    $to = Find-Statement $Last
+    if ($to -lt $from) { throw "statements out of order: $First .. $Last" }
+    $source = ($statements[$from..$to] | ForEach-Object { $_.Extent.Text }) -join "`n"
+    return [scriptblock]::Create($source)
+}
+foreach ($name in @('Record-Gate', 'Resolve-PreflightVerdict')) {
+    . ([scriptblock]::Create($statements[(Find-Statement "function $name ")].Extent.Text))
+}
+$candidateLanes = Get-Statements '$CandidateLanes = ' '$CandidateLanes = '
+$gate13 = Get-Statements '$OmniUrl = ' 'Record-Gate -Name "omniroute_local_router"'
+$settleVerdict = Get-Statements '$GatesPassed = ' '$ReadyLanes = '
+
+function Invoke-Gate13Scenario {
+    param($Scenario)
+    $global:Tier0TestScenario = $Scenario
+    $global:Tier0TestRequests = [System.Collections.Generic.List[string]]::new()
+    $global:Tier0TestJoins = [System.Collections.Generic.List[string]]::new()
+    $global:Tier0TestConsole = [System.Collections.Generic.List[string]]::new()
+    $Json = $false
+    $Reconcile = $false
+    $RepoRoot = $Scenario['repo_root']
+    $Gates = [ordered]@{}
+    $Failures = [System.Collections.Generic.List[string]]::new()
+    $ReconcileActions = [System.Collections.Generic.List[object]]::new()
+    $hostEnv = $Scenario['env']
+    $savedEnv = @{}
+    foreach ($name in $hostEnv.Keys) {
+        $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+    . $candidateLanes
+    try {
+        foreach ($name in $hostEnv.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $hostEnv[$name], 'Process')
+        }
+        . $gate13
+    } finally {
+        foreach ($name in $savedEnv.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process')
+        }
+    }
+    . $settleVerdict
+    return [ordered]@{
+        gate              = $Gates['omniroute_local_router']
+        gates             = @($Gates.Keys)
+        failures          = @($Failures)
+        console           = @($global:Tier0TestConsole)
+        requests          = @($global:Tier0TestRequests)
+        joins             = @($global:Tier0TestJoins)
+        reconcile_actions = $ReconcileActions.Count
+        verdict           = $Verdict
+        passed            = $AllPassed
+        gates_passed      = $GatesPassed
+        ready_lanes       = @($ReadyLanes)
+    }
+}
+$scenarios = @($env:TIER0_TEST_SCENARIOS | ConvertFrom-Json -AsHashtable)
+$results = @($scenarios | ForEach-Object { Invoke-Gate13Scenario $_ })
+"""
+    + f"'{_PS1_MARK}' + (ConvertTo-Json -InputObject $results -Depth 8 -Compress)\n"
+)
+
+
+def _gate13_storage(path: Path, active: int) -> None:
+    """A fixture OmniRoute storage file: `active` active connections and one inactive one."""
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "CREATE TABLE provider_connections (id INTEGER PRIMARY KEY, is_active INTEGER)"
+        )
+        rows = [(1,)] * active + [(0,)]
+        conn.executemany("INSERT INTO provider_connections (is_active) VALUES (?)", rows)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _gate13_scenario(
+    tmp_path: Path,
+    *,
+    health: str = "ok",
+    python: str = "real",
+    storage: int | str = 2,
+) -> dict[str, Any]:
+    """One fixture Windows host: the health answer, the venv Python and the storage file.
+
+    `python` is "real" (the interpreter running this test), "missing", or a stand-in from
+    _GATE13_STAND_INS. `storage` is a number of active connections, "missing", "not_sqlite"
+    or "no_table".
+    """
+    host = tmp_path / f"host-{len(list(tmp_path.iterdir()))}"
+    host.mkdir()
+    python_path = host / "absent-venv" / "python.exe"
+    if python == "real":
+        python_path = Path(sys.executable)
+    elif python != "missing":
+        python_path = host / f"{python}.ps1"
+        python_path.write_text(_GATE13_STAND_INS[python], encoding="utf-8")
+    storage_path = host / "storage.sqlite"
+    if isinstance(storage, int):
+        _gate13_storage(storage_path, storage)
+    elif storage == "not_sqlite":
+        storage_path.write_bytes(b"this is not an SQLite file\n" * 8)
+    elif storage == "no_table":
+        storage_path.write_bytes(b"")  # an empty file is an SQLite database with no tables
+    else:
+        assert storage == "missing", storage
+    return {
+        "health": _GATE13_HEALTH[health],
+        "env": _GATE13_HOST_ENV,
+        "repo_root": _GATE13_REPO_ROOT,
+        "paths": {
+            _GATE13_PYTHON: str(python_path),
+            _GATE13_STORAGE: str(storage_path),
+            _GATE13_AUTOSTART: str(host / "OmniRoute.vbs"),
+        },
+    }
+
+
+def _gate13(*scenarios: dict[str, Any]) -> list[dict[str, Any]]:
+    """Run the script's own gate 13 and verdict statements once per scenario, in one pwsh."""
+    _, out = _pwsh_json(_GATE13_HARNESS, (), TIER0_TEST_SCENARIOS=json.dumps(scenarios))
+    assert len(out) == len(scenarios), out
+    for result in out:
+        # The gate asked the loopback router once, started nothing, and looked for the Python
+        # under the checkout and for the storage file under the user profile.
+        assert result["requests"] == ["http://127.0.0.1:20128/api/health"], result
+        assert result["reconcile_actions"] == 0, result
+        assert sorted(result["joins"]) == sorted(
+            [
+                f"{_GATE13_HOST_ENV['USERPROFILE']}|{_GATE13_STORAGE}",
+                f"{_GATE13_HOST_ENV['APPDATA']}|{_GATE13_AUTOSTART}",
+                f"{_GATE13_REPO_ROOT}|{_GATE13_PYTHON}",
+            ]
+        ), result
+        assert result["gates"] == [_GATE13], result
+    return out
+
+
+# Pass control: green on main and now. The pass condition is unchanged.
+def test_ps1_gate13_passes_on_a_healthy_router_with_a_measured_positive_count(
+    tmp_path: Path,
+) -> None:
+    counts = (1, 2)
+    outs = _gate13(*(_gate13_scenario(tmp_path, storage=active) for active in counts))
+    for active, out in zip(counts, outs, strict=True):
+        gate = out["gate"]
+        assert gate["ok"] is True, out
+        assert "status" not in gate
+        assert gate["healthy"] is True
+        assert gate["active_oauth_connections"] == active
+        assert f"health=True active_oauth_connections={active} " in gate["detail"]
+        assert out["failures"] == []
+        assert out["console"] == [f"Green [OK] {_GATE13}: {gate['detail']}"]
+        assert (out["verdict"], out["passed"], out["gates_passed"]) == ("PASS", True, 1)
+        assert out["ready_lanes"] == _GATE13_LANES
+
+
+# Fail control: red on main and now. A measured zero is a failure, not an unknown.
+def test_ps1_gate13_fails_on_a_measured_zero(tmp_path: Path) -> None:
+    (out,) = _gate13(_gate13_scenario(tmp_path, storage=0))
+    gate = out["gate"]
+    assert gate["ok"] is False, out
+    assert "status" not in gate
+    assert gate["healthy"] is True
+    assert gate["active_oauth_connections"] == 0
+    assert "health=True active_oauth_connections=0 " in gate["detail"]
+    assert out["failures"] == [f"{_GATE13}: {gate['detail']}"]
+    assert out["console"] == [f"Red [FAIL] {_GATE13}: {gate['detail']}"]
+    assert (out["verdict"], out["passed"], out["gates_passed"]) == ("FAIL", False, 0)
+    assert out["ready_lanes"] == []
+
+
+# The defect this change is for: main reports each of these as a count of zero.
+@pytest.mark.parametrize(
+    ("python", "storage", "reason"),
+    [
+        ("missing", 2, "venv_python_missing"),
+        ("real", "missing", "storage_missing"),
+        ("missing", "missing", "venv_python_missing+storage_missing"),
+        ("real", "not_sqlite", "count_exit_1"),
+        ("real", "no_table", "count_exit_1"),
+        ("exits_3", 2, "count_exit_3"),
+        ("noisy", 2, "count_unparsable"),
+        ("silent", 2, "count_unparsable"),
+        ("throws", 2, "count_exception: fixture: this interpreter cannot be run"),
+        ("overflows", 2, "count_exception: "),
+    ],
+    ids=[
+        "python_missing",
+        "storage_missing",
+        "python_and_storage_missing",
+        "storage_is_not_sqlite",
+        "storage_has_no_connection_table",
+        "query_exits_non_zero",
+        "query_output_is_not_a_count",
+        "query_prints_nothing",
+        "interpreter_cannot_be_run",
+        "count_does_not_fit_an_integer",
+    ],
+)
+def test_ps1_gate13_reports_a_blocking_unknown_when_the_count_is_not_measured(
+    tmp_path: Path, python: str, storage: int | str, reason: str
+) -> None:
+    scenario = _gate13_scenario(tmp_path, python=python, storage=storage)
+    (out,) = _gate13(scenario)
+    gate = out["gate"]
+    # UNKNOWN is never a pass, and it does not claim a count.
+    assert gate["ok"] is False, out
+    assert gate["status"] == "UNKNOWN"
+    assert gate["healthy"] is True
+    assert gate["active_oauth_connections"] is None
+    assert gate["count_unknown_reason"].startswith(reason), gate
+    assert (
+        f"health=True active_oauth_connections=unknown({gate['count_unknown_reason']}) "
+        in gate["detail"]
+    )
+    # It blocks like a failure: it is on the failures list and the verdict is FAIL.
+    assert out["failures"] == [f"{_GATE13}: UNKNOWN {gate['detail']}"]
+    assert out["console"] == [f"Red [UNKNOWN] {_GATE13}: {gate['detail']}"]
+    assert (out["verdict"], out["passed"], out["gates_passed"]) == ("FAIL", False, 0)
+    assert out["ready_lanes"] == []
+    if storage == "missing":
+        # Opening a missing SQLite file would create it, so the query must not have run.
+        assert not Path(scenario["paths"][_GATE13_STORAGE]).exists()
+
+
+# Health that is not ok is a failure whatever the count, as on main. With the count measured
+# these are red on main too; with it unread, main reported a zero and now names the reason.
+@pytest.mark.parametrize(
+    ("python", "count_text"),
+    [("real", "2"), ("missing", "unknown(venv_python_missing)")],
+    ids=["count_measured", "count_not_measured"],
+)
+def test_ps1_gate13_fails_when_health_is_not_ok(
+    tmp_path: Path, python: str, count_text: str
+) -> None:
+    answers = [name for name in _GATE13_HEALTH if name != "ok"]
+    outs = _gate13(*(_gate13_scenario(tmp_path, health=h, python=python) for h in answers))
+    for health, out in zip(answers, outs, strict=True):
+        gate = out["gate"]
+        assert gate["ok"] is False, (health, out)
+        assert "status" not in gate, (health, out)
+        assert gate["healthy"] is False, (health, out)
+        assert f"health=False active_oauth_connections={count_text} " in gate["detail"], health
+        assert out["failures"] == [f"{_GATE13}: {gate['detail']}"], (health, out)
+        assert out["console"] == [f"Red [FAIL] {_GATE13}: {gate['detail']}"], (health, out)
+        assert (out["verdict"], out["passed"], out["gates_passed"]) == ("FAIL", False, 0)
+
+
+def test_ps1_gate13_entries_state_the_count_or_why_it_is_unknown(tmp_path: Path) -> None:
+    measured, unknown = _gate13(
+        _gate13_scenario(tmp_path, storage=3),
+        _gate13_scenario(tmp_path, python="missing"),
+    )
+    shared = {"url": "http://127.0.0.1:20128/api/health", "healthy": True}
+    assert measured["gate"] == {
+        "ok": True,
+        "detail": "health=True active_oauth_connections=3 autostart_vbs=False",
+        **shared,
+        "active_oauth_connections": 3,
+        "count_unknown_reason": "",
+        "autostart_vbs_present": False,
+    }
+    assert unknown["gate"] == {
+        "ok": False,
+        "detail": (
+            "health=True active_oauth_connections=unknown(venv_python_missing) autostart_vbs=False"
+        ),
+        **shared,
+        "active_oauth_connections": None,
+        "count_unknown_reason": "venv_python_missing",
+        "autostart_vbs_present": False,
+        "status": "UNKNOWN",
+    }
+
+
+def test_ps1_record_gate_unknown_is_never_ok_and_other_gates_keep_their_shape() -> None:
+    _, out = _run_pwsh(
+        "Record-Gate -Name 'unknown_even_if_passed' -Passed $true -Unknown -Detail 'd1'; "
+        "Record-Gate -Name 'unknown' -Passed $false -Unknown -Detail 'd2' "
+        "-Meta @{ status = 'OK' }; "
+        "Record-Gate -Name 'pass' -Passed $true -Detail 'd3'; "
+        "Record-Gate -Name 'fail' -Passed $false -Detail 'd4'; "
+        "$v = Resolve-PreflightVerdict -FailureCount $Failures.Count -GatesTotal $Gates.Count "
+        "-CandidateLanes $CandidateLanes; "
+        "[ordered]@{ gates = $Gates; failures = @($Failures); verdict = $v.Verdict }"
+    )
+    assert out["gates"] == {
+        "unknown_even_if_passed": {"ok": False, "detail": "d1", "status": "UNKNOWN"},
+        "unknown": {"ok": False, "detail": "d2", "status": "UNKNOWN"},
+        "pass": {"ok": True, "detail": "d3"},
+        "fail": {"ok": False, "detail": "d4"},
+    }
+    assert out["failures"] == [
+        "unknown_even_if_passed: UNKNOWN d1",
+        "unknown: UNKNOWN d2",
+        "fail: d4",
+    ]
+    assert out["verdict"] == "FAIL"
+
+
+def test_ps1_exits_non_zero_whenever_the_verdict_is_not_a_pass() -> None:
+    text = PREFLIGHT_PS1.read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert text.endswith("if (-not $AllPassed) {\n    exit 1\n}\nexit 0\n")
+    assert "$AllPassed = $VerdictInfo.Passed" in text
+    assert "-FailureCount $Failures.Count" in text
 
 
 # Advisory timer state transitions, with no external transport.
