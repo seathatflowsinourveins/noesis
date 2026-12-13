@@ -447,6 +447,12 @@ def test_tier3_off_preserves_owner_flatten_first_reverse_and_60s_reentry(
         ),
         encoding="utf-8",
     )
+    inventory = runner.refresh_accounts(farm, sim.now, sim.market_session, publish=False)
+    assert inventory == {lane.account: {}}
+    audit = execution.build_lossless_coverage_record(
+        farm, guards, inventory, session=sim.market_session, now_utc=sim.now, last_feed_trade={}
+    )
+    assert audit["all_shares_protected"] is True
     quote = SimpleNamespace(bid_price=100, ask_price=100.01, timestamp=sim.now)
     assert execution.admit_pending_reverse_on_tick(
         farm=farm,
@@ -459,6 +465,7 @@ def test_tier3_off_preserves_owner_flatten_first_reverse_and_60s_reentry(
         data=SimpleNamespace(get_stock_latest_quote=lambda request: {"SOXS": quote}),
         trade=SimpleNamespace(symbol="SOXS", price=100, timestamp=sim.now),
         now_utc=sim.now,
+        coverage_snapshot=audit | {"complete": True, "accounts_not_read": []},
     ) == (True, "AUTO_REVERSE_DISPATCHED")
     assert sim.inspect_position("SOXS") is not None and not pending
 
