@@ -26,8 +26,21 @@ _FORBIDDEN_SUBSTRINGS = (
 )
 
 
+_RTH = datetime(2026, 12, 14, 16, tzinfo=UTC)
+_OVERNIGHT = datetime(2026, 12, 14, 1, 30, tzinfo=UTC)
+
+
+def _set_clock(monkeypatch: pytest.MonkeyPatch, instant: datetime) -> None:
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant.astimezone(tz)
+
+    monkeypatch.setattr(main, "datetime", Clock)
+
+
 def _fresh_ts(offset_secs: float = -3.0) -> str:
-    return (datetime.now(UTC) + timedelta(seconds=offset_secs)).isoformat()
+    return (main.datetime.now(UTC) + timedelta(seconds=offset_secs)).isoformat()
 
 
 def _assert_no_forbidden_keys(obj: Any) -> None:
@@ -65,6 +78,7 @@ def _setup_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, 
 def test_offhours_synthetic_tick_supervised_reconciliation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _set_clock(monkeypatch, _OVERNIGHT)
     manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
     (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
         json.dumps(
@@ -82,8 +96,8 @@ def test_offhours_synthetic_tick_supervised_reconciliation(
                         "current_price": 38.88,
                         "unrealized_pl": 0.43,
                         "unrealized_plpc": 0.0112,
-                        "protected_shares": 0,
-                        "unprotected_shares": 1,
+                        "protected_shares": 1,
+                        "unprotected_shares": 0,
                         "extended_hours_protective_stop_shares": 0,
                         "existing_stops_rule_612_compliant": False,
                         "rule_612_recommended_stops": {
@@ -206,6 +220,7 @@ def test_offhours_synthetic_tick_supervised_reconciliation(
 def test_genuine_protection_fault_preserves_alert(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _set_clock(monkeypatch, _OVERNIGHT)
     manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
     (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
         json.dumps(
@@ -326,6 +341,7 @@ def test_no_credit_from_observer_when_live_cov_missing_or_incomplete(
 
 
 def test_rth_native_stop_and_sip_feed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_clock(monkeypatch, _RTH)
     manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
     (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
         json.dumps(
@@ -412,6 +428,7 @@ def test_rth_native_stop_and_sip_feed(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_ws_finos_live_tier1_snapshot_and_watch_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _set_clock(monkeypatch, _OVERNIGHT)
     manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
     (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
         json.dumps(
@@ -426,8 +443,8 @@ def test_ws_finos_live_tier1_snapshot_and_watch_paths(
                         "side": "LONG",
                         "qty": 1,
                         "avg_entry_price": 38.45,
-                        "protected_shares": 0,
-                        "unprotected_shares": 1,
+                        "protected_shares": 1,
+                        "unprotected_shares": 0,
                     }
                 ],
             }
@@ -708,6 +725,7 @@ def test_fail_closed_on_wrong_account_side_or_whole_shares_mismatch(
 def test_fractional_share_remainder_is_never_dropped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _set_clock(monkeypatch, _OVERNIGHT)
     manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
     (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
         json.dumps(
@@ -722,8 +740,8 @@ def test_fractional_share_remainder_is_never_dropped(
                         "side": "LONG",
                         "qty": 1.35,
                         "avg_entry_price": 220.0,
-                        "protected_shares": 0,
-                        "unprotected_shares": 1.35,
+                        "protected_shares": 1,
+                        "unprotected_shares": 0.35,
                         "existing_stops_rule_612_compliant": True,
                     }
                 ],
@@ -810,6 +828,7 @@ def test_rule_612_not_masked_by_synthetic_supervision(
     expected_status: str,
     expected_r612: bool,
 ) -> None:
+    _set_clock(monkeypatch, _OVERNIGHT)
     manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
     (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
         json.dumps(
@@ -824,8 +843,8 @@ def test_rule_612_not_masked_by_synthetic_supervision(
                         "side": side,
                         "qty": 2,
                         "avg_entry_price": entry_price,
-                        "protected_shares": 0,
-                        "unprotected_shares": 2,
+                        "protected_shares": 2,
+                        "unprotected_shares": 0,
                         "existing_stops_rule_612_compliant": False,
                     }
                 ],
@@ -1203,6 +1222,7 @@ def test_sanitize_tier1_obj_strips_stop_order_id_order_id_and_embedded_uuids() -
 def test_mixed_rth_partial_preserves_advisory_rule_612_when_native_stop_violates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _set_clock(monkeypatch, _RTH)
     manifest_dir, live_dir = _setup_dirs(tmp_path, monkeypatch)
     (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
         json.dumps(
@@ -1218,8 +1238,8 @@ def test_mixed_rth_partial_preserves_advisory_rule_612_when_native_stop_violates
                         "qty": 2,
                         "avg_entry_price": 100.0,
                         "native_resting_protected_shares": 1,
-                        "protected_shares": 1,
-                        "unprotected_shares": 1,
+                        "protected_shares": 2,
+                        "unprotected_shares": 0,
                         "existing_stops_rule_612_compliant": False,
                     }
                 ],
@@ -2563,6 +2583,7 @@ _LIVE = "ALPACA_LIVE1"
 
 @pytest.fixture
 def evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    _set_clock(monkeypatch, _RTH)
     paper, live = _setup_dirs(tmp_path, monkeypatch)
     monkeypatch.setattr(main, "TV_PACK_DIR", tmp_path / "tv")
     monkeypatch.setenv("TIER0_VALKEY_ENABLED", "0")
@@ -2965,7 +2986,10 @@ def test_629_watch(evidence, stream, source):
         "stopped",
     ],
 )
-def test_629_synthetic(evidence, fault):
+def test_629_synthetic(evidence, fault, monkeypatch):
+    _set_clock(monkeypatch, _OVERNIGHT)
+    for source in ("live", "live_exec", "observer"):
+        _change(evidence[source], generated_at_utc=_fresh_ts())
     path = evidence["live"]
     row = json.loads(path.read_text())["share_protection_table"][0]
     row.update(
@@ -3049,6 +3073,10 @@ def test_629_opposite_side(evidence, source):
 
 @pytest.mark.parametrize("plane", ["paper", "live"])
 def test_629_adverse_recovery(evidence, plane):
+    if plane == "live":
+        positions = json.loads(evidence["observer"].read_text())["open_positions"]
+        positions[0].update(protected_shares=1, unprotected_shares=2)
+        _change(evidence["observer"], open_positions=positions)
     path = evidence[plane]
     row = json.loads(path.read_text())["share_protection_table"][0]
     row.update(natively_protected_shares=1, unprotected_shares_count=2, mode="NATIVE_PARTIAL")
@@ -3154,3 +3182,181 @@ def test_629_observer_gap_stream_update(evidence):
         _denied(updated)
         assert updated["adverse_unprotected_shares"] == 3
         assert updated["protection_reason"] == initial["protection_reason"] == "COVERAGE_MISSING"
+
+
+@pytest.mark.parametrize(
+    "row_gap,total_gap",
+    [(2, None), (2, 0), (0.25, 0), (0, 2), (0, 0.25), (0, 0)],
+)
+def test_629_observer_reconciliation(evidence, row_gap, total_gap):
+    if total_gap == 2:
+        # Coverage agrees with the adverse aggregate. Only the observer row disagrees.
+        _publish_session(evidence, _RTH, "RTH", gap=2)
+    path = evidence["observer"]
+    doc = json.loads(path.read_text())
+    doc["open_positions"][0].update(protected_shares=3 - row_gap, unprotected_shares=row_gap)
+    if total_gap is not None:
+        doc.update(live_unprotected_shares_count=total_gap, all_live_shares_protected=not total_gap)
+    path.write_text(json.dumps(doc))
+    with TestClient(main.app).websocket_connect("/ws/finos_live_tier1") as ws:
+        for row in (_display("finos-live-tier1"), ws.receive_json()["rows"][0]):
+            if row_gap or total_gap:
+                _denied(row)
+                assert row["protection_reason"] == "OBSERVER_SHARE_CONFLICT"
+                assert row["adverse_unprotected_shares"] == max(row_gap, total_gap or 0)
+            else:
+                assert row["advisory_status"] == "OK_24X5_PROTECTED"
+                assert row["adverse_unprotected_shares"] is None
+                assert row.get("past_observer_gap") is None
+
+
+def _publish_session(evidence, instant, session, gap=0):
+    for name, path in evidence.items():
+        doc = json.loads(path.read_text())
+        doc["generated_at_utc"] = instant.isoformat()
+        for key in ("session", "active_session"):
+            if key in doc:
+                doc[key] = session
+        if name == "observer":
+            doc.update(live_unprotected_shares_count=gap, all_live_shares_protected=not gap)
+            doc["open_positions"][0].update(
+                protected_shares=3 - gap,
+                unprotected_shares=gap,
+                extended_hours_protective_stop_shares=3 - gap,
+            )
+        if name in ("paper", "live"):
+            doc.update(unprotected_shares_count=gap, all_shares_protected=not gap)
+            doc["share_protection_table"][0].update(
+                natively_protected_shares=3 - gap,
+                unprotected_shares_count=gap,
+                mode="NATIVE_PARTIAL" if gap else "NATIVE_BROKER_STOP",
+            )
+        path.write_text(json.dumps(doc))
+
+
+@pytest.mark.parametrize("day,previous", [(14, "CLOSED"), (15, "AFTER_HOURS")])
+@pytest.mark.parametrize("gap", [0, 2])
+def test_629_session_rollover(evidence, monkeypatch, day, previous, gap):
+    # Sunday and Monday at 20:00 ET. The SIP feed handoff is a separate transition.
+    before = datetime(2026, 12, day, 0, 59, 59, tzinfo=UTC)
+    after = before + timedelta(seconds=2)
+    _set_clock(monkeypatch, before)
+    _publish_session(evidence, before, previous, gap)
+    with TestClient(main.app).websocket_connect("/ws/finos_live_tier1") as ws:
+        initial = ws.receive_json()["rows"][0]
+        if previous == "CLOSED":
+            _denied(initial)
+        else:
+            assert initial["advisory_status"] == (
+                "ALERT_UNPROTECTED_SHARES" if gap else "OK_24X5_PROTECTED"
+            )
+            assert _display("paper-farm")["lossless_unprotected_shares"] == gap
+
+        # No writes or feed events. The connected client must receive an idle revalidation.
+        _set_clock(monkeypatch, after)
+        for row in (_display("finos-live-tier1"), _display("paper-farm")):
+            _denied(row)
+            assert row["protection_reason"] == "SESSION_CLOCK_MISMATCH"
+            assert row["adverse_unprotected_shares"] == (gap or None)
+            assert row["adverse_observed_at_utc"] == (before.isoformat() if gap else None)
+        expired = ws.receive_json()["rows"][0]
+        _denied(expired)
+        assert expired["protection_reason"] == "SESSION_CLOCK_MISMATCH"
+        assert expired["adverse_unprotected_shares"] == (gap or None)
+        assert expired["adverse_observed_at_utc"] == (before.isoformat() if gap else None)
+
+        _publish_session(evidence, after, "OVERNIGHT")
+        assert _display("paper-farm")["ready"]
+        for row in (_display("finos-live-tier1"), ws.receive_json()["rows"][0]):
+            assert row["active_session"] == "OVERNIGHT"
+            assert row["advisory_status"] == "OK_24X5_PROTECTED"
+            assert row["adverse_unprotected_shares"] is None
+            assert row["adverse_observed_at_utc"] is None
+
+
+@pytest.mark.parametrize("offset", ["5", "invalid"])
+def test_629_supervisor_clock(evidence, monkeypatch, offset):
+    before = datetime(2026, 12, 15, 0, 59, 59, tzinfo=UTC)
+    _set_clock(monkeypatch, before)
+    _publish_session(evidence, before, "AFTER_HOURS")
+    skew = dict(status="SKEWED", entries_blocked=True, skew_secs=offset)
+    for name in ("live_exec", "paper_exec"):
+        _change(evidence[name], clock_skew=skew)
+    for route in ("finos-live-tier1", "paper-farm"):
+        row = _display(route)
+        _denied(row)
+        assert row["protection_reason"] == (
+            "SESSION_CLOCK_MISMATCH" if offset == "5" else "INVALID_SUPERVISOR_CLOCK"
+        )
+
+
+def test_629_sip_handoff(evidence, monkeypatch):
+    before = datetime(2026, 12, 14, 1, 59, 59, tzinfo=UTC)
+    _publish_session(evidence, before, "OVERNIGHT")
+    _set_clock(monkeypatch, before + timedelta(seconds=2))
+    assert _display("finos-live-tier1")["advisory_status"] == "OK_24X5_PROTECTED"
+    assert _display("paper-farm")["ready"]
+
+
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "zero"])
+@pytest.mark.parametrize("fault", ["STALE_TELEMETRY", "GUARD_FAULT"])
+@pytest.mark.parametrize("totals", [True, False], ids=["aggregate", "rows"])
+def test_629_observer_history(evidence, monkeypatch, missing, fault, totals):
+    if missing:
+        evidence["live"].unlink()
+        evidence["live_exec"].unlink()
+    else:
+        for name in ("live", "live_exec"):
+            _change(evidence[name], generated_at_utc=_RTH.isoformat())
+    path = evidence["observer"]
+    observer = json.loads(path.read_text())
+    stamp = observer["generated_at_utc"]
+    pos = observer["open_positions"][0]
+    pos.update(protected_shares=0, broker_order_id="must-not-escape")
+    if totals:
+        del pos["unprotected_shares"]
+        observer.update(live_unprotected_shares_count=3, all_live_shares_protected=False)
+    else:
+        pos["unprotected_shares"] = 3
+    path.write_text(json.dumps(observer))
+    with TestClient(main.app).websocket_connect("/ws/finos_live_tier1") as ws:
+        assert ws.receive_json()["rows"][0]["adverse_unprotected_shares"] == 3
+        if fault == "STALE_TELEMETRY":
+            # The observer is now 61 s old. The zero peers are still fresh.
+            _set_clock(monkeypatch, _RTH + timedelta(seconds=58))
+        else:
+            _change(path, protection_fault_code="FAULT")
+        change = ws.receive_json()
+        if change["op"] == "remove":
+            change = ws.receive_json()
+        for row in (_display("finos-live-tier1"), change["rows"][0]):
+            _denied(row)
+            assert row["protection_status"] == "UNAVAILABLE"
+            assert row["protection_reason"] == "TELEMETRY_" + fault
+            assert row["adverse_unprotected_shares"] == 3
+            assert row["adverse_observed_at_utc"] == stamp
+            assert row["past_observer_gap"] == {
+                "generated_at_utc": stamp,
+                "unprotected_shares": 3,
+                "positions": [] if totals else [{"symbol": "TEST", "unprotected_shares": 3}],
+            }
+            assert row["qty"] is None
+            assert "must-not-escape" not in json.dumps(row)
+            _assert_no_forbidden_keys(row)
+        assert main.live_account_tier1_telemetry()["open_positions"] is None
+
+
+def test_629_gap_source_time(evidence):
+    _publish_session(evidence, _RTH, "RTH", gap=1)
+    stamp = _fresh_ts(-4)
+    _change(
+        evidence["observer"],
+        generated_at_utc=stamp,
+        lossless_coverage_audit={
+            "live_unprotected_shares_count": 2.5,
+        },
+    )
+    row = _display("finos-live-tier1")
+    _denied(row)
+    assert row["adverse_unprotected_shares"] == 2.5
+    assert row["adverse_observed_at_utc"] == stamp
