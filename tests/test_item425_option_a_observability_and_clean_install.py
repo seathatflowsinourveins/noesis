@@ -1723,7 +1723,8 @@ def test_promptfoo_case_without_usage_is_published_unmeasured_and_bad_usage_is_r
         ),
         genai_meter_receipt_dir=bad_dir,
     )
-    assert bad["status"] == "OK"
+    assert bad["status"] == "METER_FAILED"
+    assert bad["summary"]["passed_cases"] == 2
     assert bad["genai_meter_receipt"]["written"] is False
     assert bad["genai_meter_receipt"]["error"].startswith("ValueError")
     assert not (bad_dir / gmr.GENAI_METER_RECEIPT_FILENAME).exists()
