@@ -536,6 +536,8 @@ class SingleRequestGuard:
 
     max_request_bytes: int
     sent: int = 0
+    # None means no raw observation. An absent, null or empty value triggers the SDK fallback.
+    raw_model_version: str | None = None
 
     async def __call__(self, request: Any) -> None:
         if self.sent >= 1:
@@ -564,6 +566,8 @@ class SingleRequestGuard:
             raise PaidRequestLimitError(
                 "Gemini returned a conflicting or invalid response", reason="provider_error"
             )
+        version = body.get("modelVersion")
+        self.raw_model_version = version if isinstance(version, str) else ""
         usage = body.get("usageMetadata")
         if usage is None:
             return
@@ -1054,23 +1058,29 @@ def _run_preflight_step_impl(run_token: str) -> dict[str, Any]:
     return ctx.preflight
 
 
-def extract_google_response_facts(result: Any) -> dict[str, Any]:
-    """What a Gemini response says about how it was served: model, service tier, finish reason.
+def extract_google_response_facts(
+    result: Any, *, requested_model: str = "UNKNOWN", raw_model_version: str | None = None
+) -> dict[str, Any]:
+    """Keep the wire evidence separate from the name used for the existing SDK comparison.
 
-    Pydantic AI 2.79.0 sets `response.model_name` to the response's `modelVersion`, and to the
-    requested id when the response carries none, so a response that names no model reads as a
-    match. The service tier comes from the `x-gemini-service-tier` response header.
+    Pydantic AI 2.79.0 uses `response.model_version or self._model_name`. Whitespace
+    survives this fallback but supplies no model evidence. Overrides have no raw hook.
     """
     response = getattr(result, "response", None)
     details = getattr(response, "provider_details", None)
     details = details if isinstance(details, Mapping) else {}
-    served = getattr(response, "model_name", None)
+    sdk_name = getattr(response, "model_name", None)
     tier = details.get("service_tier")
     usage = getattr(result, "usage", None)
     usage_details = getattr(usage, "details", None)
     thoughts = usage_details.get("thoughts_tokens") if isinstance(usage_details, Mapping) else None
     return {
-        "served_model": str(served) if served else None,
+        "requested_model": requested_model,
+        "served_model": raw_model_version
+        if raw_model_version and raw_model_version.strip()
+        else "UNKNOWN",
+        "sdk_model_name": str(sdk_name) if sdk_name else None,
+        "sdk_fallback_used": "UNKNOWN" if raw_model_version is None else not raw_model_version,
         "service_tier": str(tier) if tier else None,
         "finish_reason": str(details["finish_reason"]) if details.get("finish_reason") else None,
         "thinking_tokens": int(thoughts) if isinstance(thoughts, int) else None,
@@ -1112,13 +1122,15 @@ def _assess_google_response(
     is recorded in the facts; like an unmeasured call on the other providers, it does not by
     itself fail the run.
     """
-    facts = extract_google_response_facts(result)
+    facts = extract_google_response_facts(
+        result, requested_model=config.model, raw_model_version=guard.raw_model_version
+    )
     usage_obj = getattr(result, "usage", None)
     flags: list[str] = []
     if guard.sent != 1 or getattr(usage_obj, "requests", None) != 1:
         flags.append("request_count_not_one")
-    served = facts["served_model"]
-    if served is None or _normalize_model_id(served) != _normalize_model_id(config.model):
+    sdk_name = facts["sdk_model_name"]
+    if sdk_name is None or _normalize_model_id(sdk_name) != _normalize_model_id(config.model):
         flags.append("served_model_mismatch")
     if facts["service_tier"] is not None and facts["service_tier"] != "standard":
         flags.append("service_tier_not_standard")
@@ -1191,7 +1203,9 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
             "brief": brief.model_dump(mode="json"),
             "usage": extract_usage_for_decimal_meter(result.usage, provider="google"),
             **extract_provider_run_facts(result),
-            "google_response": extract_google_response_facts(result),
+            "google_response": extract_google_response_facts(
+                result, requested_model=ctx.config.model
+            ),
             "stop_flags": [],
             "pool_ledger": None,
         }
@@ -1340,7 +1354,11 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
     elif meter_receipt.get("error"):
         status = "METER_FAILED"
     receipt = {
-        "schema_version": "tier0.edgar-catalyst-workflow.v1",
+        "schema_version": (
+            "tier0.edgar-catalyst-workflow.v2"
+            if ctx.config.provider == "google"
+            else "tier0.edgar-catalyst-workflow.v1"
+        ),
         "status": status,
         "deduplicated": False,
         "idempotency_digest_sha256": ctx.idem_digest,

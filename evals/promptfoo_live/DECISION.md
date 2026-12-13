@@ -22,6 +22,22 @@ an error all appeared successful. A later native release must preserve status
 and pass these cases before reconsideration. No alternate adapter or provider
 substitution is authorized.
 
+## EDGAR model evidence
+
+Google workflow receipts use `tier0.edgar-catalyst-workflow.v2`. In v1,
+`google_response.served_model` held the SDK name, which could come from the
+request. Preserve those receipts as written. In v2, `served_model` holds the
+observed `modelVersion` or `UNKNOWN` when absent, null, blank or unobserved.
+The workflow and the nested schedule report carry `requested_model`,
+`sdk_model_name` and `sdk_fallback_used` alongside it.
+
+Pydantic AI 2.79.0 substitutes the requested name for an absent, null or
+empty version. It keeps whitespace-only strings, so their fallback flag is
+false even though the observed version is unknown. With no raw response hook
+the flag is `UNKNOWN`. The existing comparison uses the SDK name. An OK status
+alone cannot confirm the served version. Pricing, settlement and activation
+rules stay unchanged.
+
 ## Accounting and release
 
 The shared ledger caps the two jobs at USD 25 per UTC calendar month. Other use

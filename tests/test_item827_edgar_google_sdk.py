@@ -6,13 +6,15 @@ not installed. Run them where they are, with exactly:
     uv run --frozen --group off-hot-path-llm python -m pytest -p no:xdist \
         tests/test_item827_edgar_google_sdk.py
 
-Nothing is stubbed between the workflow and the wire: the production builders make the model,
-the provider and the HTTP client, and only the client's transport is replaced, so every request
-the SDK would send is counted and answered here. No test reaches a network.
+The transport tests use production builders and replace only the client's transport, so every
+request the SDK would send is counted and answered here. The model evidence tests feed a reply
+directly through the response hook and SDK parser without constructing a provider or a ledger.
+No test reaches a network.
 """
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import os
@@ -22,7 +24,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -197,6 +201,145 @@ def _assert_stopped_at_worst_case(pool: Any, tmp_path: Path) -> None:
     assert pool.ledger.read().unsettled_reserves() == ()
 
 
+@pytest.fixture
+def evidence_context(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> wf._WorkflowRuntimeContext:
+    """A receipt sink in memory. No client, ledger, external telemetry or durable state."""
+    ctx = wf._WorkflowRuntimeContext(
+        digest=_digest(),
+        config=_config(tmp_path, out_receipt_path=None, state_dir=None),
+        preflight={
+            "projected_worst_case_usd": "0.0037573",
+            "issuer_alias": "fixture",
+            "pit_date": "2026-09-24",
+            "sanitized_text": "Synthetic filing.",
+        },
+        idem_digest="a" * 64,
+        register=Mock(spec=wf.IdempotencyRegister),
+        model_override=None,
+        api_key=None,
+        span_exporter=None,
+        metric_reader=None,
+        mlflow_logger=None,
+        use_dbos=False,
+    )
+    monkeypatch.setitem(wf._ACTIVE_WORKFLOW_CONTEXTS, "evidence", ctx)
+    monkeypatch.setattr(wf, "_emit_otel_and_mlflow", lambda **kwargs: {})
+    monkeypatch.setattr(wf.PoolLedger, "from_env", lambda: pytest.fail("unexpected ledger access"))
+    return ctx
+
+
+def _parse_in_memory(body: dict[str, Any], tier: str, guard: wf.SingleRequestGuard) -> Any:
+    """Run the production hook and locked non-streaming SDK parser on the same HTTP reply."""
+    raw = httpx2.Response(200, json=body, headers={"x-gemini-service-tier": tier})
+    asyncio.run(guard.validate_response(raw))
+    types = importlib.import_module("google.genai.types")
+    models = importlib.import_module("pydantic_ai.models")
+    google = importlib.import_module("pydantic_ai.models.google")
+    response = types.GenerateContentResponse.model_validate(raw.json())
+    response.sdk_http_response = types.HttpResponse(headers=dict(raw.headers))
+    # Only the SDK's response conversion runs. Supply its metadata without a provider client.
+    processor: Any = SimpleNamespace(
+        _model_name=MODEL,
+        _provider=SimpleNamespace(name="google", base_url=wf.DEFAULT_GOOGLE_API_BASE + "/"),
+        profile={},
+        _canonical_system_stamp=None,
+    )
+    parsed = google.GoogleModel._process_response(
+        processor, response, models.ModelRequestParameters()
+    )
+    usage = importlib.import_module("pydantic_ai.usage").RunUsage(requests=1)
+    usage.incr(parsed.usage)
+    return SimpleNamespace(response=parsed, usage=usage)
+
+
+@pytest.mark.parametrize(
+    ("case", "version", "tier", "observed", "sdk_name", "fallback", "flags"),
+    [
+        ("match", MODEL, "standard", MODEL, MODEL, False, []),
+        ("mismatch", "other", "standard", "other", "other", False, ["served_model_mismatch"]),
+        ("absent", None, "standard", "UNKNOWN", MODEL, True, []),
+        ("null", None, "standard", "UNKNOWN", MODEL, True, []),
+        ("empty", "", "standard", "UNKNOWN", MODEL, True, []),
+        ("spaces", "  ", "standard", "UNKNOWN", "  ", False, ["served_model_mismatch"]),
+        ("priority", MODEL, "priority", MODEL, MODEL, False, ["service_tier_not_standard"]),
+        ("flex", MODEL, "flex", MODEL, MODEL, False, ["service_tier_not_standard"]),
+        ("no_usage", MODEL, "standard", MODEL, MODEL, False, []),
+        (
+            "both",
+            "other",
+            "flex",
+            "other",
+            "other",
+            False,
+            ["served_model_mismatch", "service_tier_not_standard"],
+        ),
+    ],
+)
+def test_model_evidence_preserves_the_assessment(
+    evidence_context: wf._WorkflowRuntimeContext,
+    case: str,
+    version: str | None,
+    tier: str,
+    observed: str,
+    sdk_name: str,
+    fallback: bool,
+    flags: list[str],
+) -> None:
+    body = _ok_body(modelVersion=version)
+    if case == "absent":
+        del body["modelVersion"]
+    if case == "no_usage":
+        del body["usageMetadata"]
+    guard = wf.SingleRequestGuard(max_request_bytes=10_000, sent=1)
+    result = _parse_in_memory(body, tier, guard)
+    amount, source, stops, usage, facts = wf._assess_google_response(
+        result, config=evidence_context.config, guard=guard, reserved_usd=Decimal("0.0037573")
+    )
+    receipt = wf._run_emit_step_impl(
+        "evidence",
+        {
+            "brief": json.loads(result.response.text),
+            "google_response": facts,
+            "stop_flags": stops,
+            "usage": usage,
+            "pool_ledger": None,
+            **wf.extract_provider_run_facts(result),
+        },
+    )
+    # Exact 920f0f56 policy results. USD 0.000645 covers 900 inputs and 150 outputs.
+    held = bool(flags) or case == "no_usage"
+    assert str(amount) == ("0.0037573" if held else "0.000645")
+    assert source == ("reserved_worst_case" if held else "provider_usage")
+    assert receipt["stop_flags"] == flags
+    assert receipt["status"] == ("STOPPED_" + flags[0].upper() if flags else "OK")
+    assert receipt["google_response"]["usage_known"] is (case != "no_usage")
+    assert receipt["google_response"]["service_tier"] == tier
+    assert receipt["request_count"] == 1
+    assert result.response.model_name == sdk_name
+    assert receipt["schema_version"] == "tier0.edgar-catalyst-workflow.v2"
+    evidence = receipt["google_response"]
+    assert evidence["requested_model"] == MODEL
+    assert evidence["served_model"] == observed
+    assert evidence["sdk_fallback_used"] is fallback
+    assert evidence["sdk_model_name"] == sdk_name
+
+
+def test_model_evidence_without_a_raw_hook(evidence_context: wf._WorkflowRuntimeContext) -> None:
+    test_model = importlib.import_module("pydantic_ai.models.test").TestModel
+    evidence_context.model_override = test_model(
+        model_name=MODEL, custom_output_text=json.dumps(BRIEF)
+    )
+    submitted = wf._run_submit_step_impl("evidence", evidence_context.preflight)
+    receipt = wf._run_emit_step_impl("evidence", submitted)
+    assert receipt["pool_ledger"] is None
+    assert receipt["status"] == "OK"
+    assert receipt["stop_flags"] == []
+    assert receipt["schema_version"] == "tier0.edgar-catalyst-workflow.v2"
+    evidence = receipt["google_response"]
+    assert evidence["requested_model"] == evidence["sdk_model_name"] == MODEL
+    assert evidence["served_model"] == evidence["sdk_fallback_used"] == "UNKNOWN"
+
+
 # --- The fixture run: one request, reserved before and settled after ---------------------------
 
 
@@ -235,7 +378,10 @@ def test_fixture_run_sends_one_request_reserved_before_and_settled_after(
     assert receipt["pool_ledger_preflight"]["month_total_usd"] == "4.84"
     assert Decimal(receipt["projected_worst_case_usd"]) == _worst_case(tmp_path)
     assert receipt["google_response"] == {
+        "requested_model": MODEL,
         "served_model": MODEL,
+        "sdk_model_name": MODEL,
+        "sdk_fallback_used": False,
         "service_tier": "standard",
         "finish_reason": "STOP",
         "thinking_tokens": 30,
