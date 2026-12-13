@@ -2267,6 +2267,22 @@ def _verified_positions(
                 _key(position["side"]) != _key(row["side"]) or _quantity(position.get("qty")) != qty
             ):
                 raise _InvalidEvidence("SIDE_OR_QUANTITY_CONFLICT")
+    if observed and observer is not None:
+        # Each admitted row has a verified gap. Legacy rows can omit protected_shares,
+        # so compute the same protected quantity from the row's own split.
+        protected_total = sum(
+            _quantity(pos["qty"]) - _quantity(pos["unprotected_shares"])
+            for pos in observed.values()
+        )
+        for summary in (observer, _as_dict(observer.get("lossless_coverage_audit"))):
+            if "live_protected_shares_count" not in summary:
+                continue
+            try:
+                reported_protected = _quantity(summary["live_protected_shares_count"])
+            except _InvalidEvidence as exc:
+                raise _InvalidEvidence("INVALID_OBSERVER_PROTECTED_TOTAL") from exc
+            if reported_protected != protected_total:
+                raise _InvalidEvidence("OBSERVER_PROTECTED_TOTAL_CONFLICT")
     return coverage
 
 
