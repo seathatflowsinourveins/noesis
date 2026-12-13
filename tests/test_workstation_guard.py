@@ -496,6 +496,7 @@ DIRECT_SYSTEMCTL = r"""
 echo "systemctl $*" >> "$CALLS_LOG"
 unit=${!#}
 case "$*" in
+  *"show -p InvocationID"*) printf "%s\n" "$CONVERGENCE_PROPERTIES" ;;
   *is-enabled*)
     if [[ -n "${TIMER_ENABLED_OVERRIDE:-}" ]]; then
       IFS=':' read -r ov_unit ov_state ov_rc <<<"$TIMER_ENABLED_OVERRIDE"
@@ -2001,3 +2002,39 @@ def test_guard_requires_broker_answer(preflight_entry, parity: str | None) -> No
 def test_guard_rejects_trailing_performance_document(preflight_entry, suffix: str) -> None:
     proc, receipt, _ = preflight_entry(perf_manifest=_fresh_paper_farm_manifest() + suffix)
     assert proc.returncode == 1 and receipt["gates"]["paper_farm_preflight"]["ok"] is False
+
+
+@pytest.mark.parametrize(
+    ("prior", "exit_code", "expected"),
+    [(False, 0, "PASS"), (True, 0, "unavailable"), (False, 1, "FAIL")],
+)
+def test_guard_reports_current_attempt(preflight_entry, prior, exit_code, expected):
+    manifests = preflight_entry.home / "sota-data/manifests"
+    for name in ("multi_runtime_convergence_status", "sota_multi_runtime_tracking_manifest"):
+        (manifests / f"{name}.json").write_text(
+            json.dumps(
+                {
+                    "invocation_id": "1" * 32,
+                    "verdict": "PASS",
+                    "ok": True,
+                    "exit_code": 0,
+                    "tab_evidence": {"verdict": "unverified"},
+                }
+            )
+        )
+    timer = "tier0-multi-runtime-convergence.timer"
+    props = (
+        f"InvocationID={('2' if prior else '1') * 32}\nActiveState=inactive\n"
+        f"Result=success\nExecMainCode=1\nExecMainStatus={exit_code}"
+    )
+    proc, doc, _ = preflight_entry(
+        TIMER_ENABLED_OVERRIDE=f"{timer}:enabled:0",
+        IS_ACTIVE_ERR_UNIT=timer,
+        IS_ACTIVE_ERR_OUT="active",
+        IS_ACTIVE_ERR_RC="0",
+        CONVERGENCE_PROPERTIES=props,
+    )
+    gate = doc["gates"]["wsl_systemd_timers"]
+    assert proc.returncode == int(expected == "FAIL")
+    assert f'"verdict":"{expected}"' in gate["detail"]
+    assert ('"tab":"unverified"' in gate["detail"]) is (not prior)

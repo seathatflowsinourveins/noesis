@@ -1546,6 +1546,7 @@
     "tests/test_claude_model_tiering.py",
     "tests/test_closed_loop_compounding_feedback.py",
     "tests/test_compounding_loop_convergence.py",
+    "tests/test_convergence_evidence.py",
     "tests/test_conviction_leverage.py",
     "tests/test_conviction_wave_d_bridge.py",
     "tests/test_core_engine.py",

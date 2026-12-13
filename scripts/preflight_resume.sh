@@ -553,6 +553,62 @@ print(f"exit_code=0 verified_restore_ok=true finished_at_utc={stamp} age_s={age:
 ' "$1" "${TIER0_RESTIC_BACKUP_MAX_AGE_SECS:-129600}"
 }
 
+# Consume one systemctl show snapshot. Never infer process success from files,
+# or attribute a skipped stage to this invocation using checkout or mtime.
+convergence_attempt() {
+  python3 -I -S -c '
+import json, pathlib, re, sys
+
+directory = pathlib.Path(sys.argv[1])
+props = dict(line.split("=", 1) for line in sys.argv[2].splitlines() if "=" in line)
+identity = props.get("InvocationID", "")
+missing = "unavailable"
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("ambiguous verdict")
+    return obj
+
+def stage(name):
+    if not re.fullmatch("[0-9a-f]{32}", identity) or identity == "0" * 32:
+        return {}
+    try:
+        doc = json.loads((directory / name).read_bytes(), object_pairs_hook=unique)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(doc, dict) or doc.get("invocation_id") != identity:
+        return {}
+    code = doc.get("exit_code")
+    if type(code) is not int or code not in (0, 1):
+        return {}
+    if doc.get("verdict") != ("FAIL" if code else "PASS") or doc.get("ok") is not (code == 0):
+        return {}
+    return doc
+
+audit = stage("multi_runtime_convergence_status.json")
+tracking = stage("sota_multi_runtime_tracking_manifest.json")
+result = props.get("Result")
+code = props.get("ExecMainCode")
+status = props.get("ExecMainStatus", "")
+observed = int(status) if code == "1" and status.isdecimal() else None
+tab = tracking.get("tab_evidence")
+state = tab.get("verdict") if isinstance(tab, dict) else None
+verdict = missing
+if (result and result != "success") or props.get("ActiveState") == "failed":
+    verdict = "FAIL"
+elif code in ("2", "3") or observed or audit.get("exit_code") or tracking.get("exit_code"):
+    verdict = "FAIL"
+elif (props.get("ActiveState") == "inactive" and result == "success"
+      and observed == 0 and audit and tracking):
+    verdict = "PASS"
+print(json.dumps(dict(verdict=verdict, audit=audit.get("verdict", missing),
+    tracking=tracking.get("verdict", missing), declared_exit_code=tracking.get("exit_code"),
+    observed_exit_code=observed, tab=state if state in ("verified", "unverified") else missing),
+    separators=(",", ":")))
+' "$1" "$2"
+}
+
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -euo pipefail
 
@@ -848,6 +904,7 @@ fi
 TMR_OK=0
 TMR_ISSUES=()
 TMR_HELD=()
+convergence='{"verdict":"unavailable"}'
 for tmr in "${SYSTEMD_TIMERS[@]}"; do
   tstate_rc=0
   tstate="$(systemctl is-active "$tmr" 2>/dev/null)" || tstate_rc=$?
@@ -948,6 +1005,15 @@ for tmr in "${SYSTEMD_TIMERS[@]}"; do
       svc_result_ok=true
     fi
   fi
+  if [[ "$tmr" == tier0-multi-runtime-convergence.timer ]]; then
+    if properties="$(systemctl show -p InvocationID -p ActiveState -p Result -p ExecMainCode -p ExecMainStatus "$svc" 2>/dev/null)"; then
+      convergence="$(convergence_attempt "$DATA_ROOT/manifests" "$properties")" || convergence='{"verdict":"unavailable"}'
+      # Preserve known failures. Absent evidence alone adds no new timer gate.
+      if jq -e '.verdict == "FAIL"' <<<"$convergence" >/dev/null 2>&1; then
+        svc_result_ok=false
+      fi
+    fi
+  fi
   # Never feed the previous guard failure back into this run. The timer,
   # service load, state reads and every other paired Result remain mandatory.
   if [[ "$tmr" == tier0-workstation-sota-guard.timer && "$sload" == loaded &&
@@ -972,9 +1038,9 @@ for tmr in "${OPTIONAL_SYSTEMD_TIMERS[@]}"; do
   TMR_OPTIONAL+=("${tmr}(active=${ostate:-unknown},enabled=${oenabled:-unknown})")
 done
 if [[ "$TMR_OK" -eq "${#SYSTEMD_TIMERS[@]}" ]]; then
-  record_gate "wsl_systemd_timers" "true" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]} held=${TMR_HELD[*]:-none} optional=${TMR_OPTIONAL[*]:-none}"
+  record_gate "wsl_systemd_timers" "true" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]} held=${TMR_HELD[*]:-none} convergence=$convergence optional=${TMR_OPTIONAL[*]:-none}"
 else
-  record_gate "wsl_systemd_timers" "false" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]} held=${TMR_HELD[*]:-none} optional=${TMR_OPTIONAL[*]:-none} issues=${TMR_ISSUES[*]}"
+  record_gate "wsl_systemd_timers" "false" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]} held=${TMR_HELD[*]:-none} convergence=$convergence optional=${TMR_OPTIONAL[*]:-none} issues=${TMR_ISSUES[*]}"
 fi
 
 # 4. Verify Docker Compose stack
@@ -1567,6 +1633,7 @@ MANIFEST_CONTENT="$(jq -n \
   --argjson reconcile_actions "$ACTIONS_JSON" \
   --argjson failures "$FAILURES_JSON" \
   --argjson gates "$GATES_JSON" \
+  --argjson convergence_attempt "$convergence" \
   --argjson ready_lanes "$READY_LANES_JSON" \
   --argjson workstation_resource_profile "$WORKSTATION_RESOURCE_PROFILE" \
   '{
@@ -1592,6 +1659,7 @@ MANIFEST_CONTENT="$(jq -n \
     extended_portals_total: $extended_portals_total,
     extended_portals: $extended_portals,
     workstation_resource_profile: $workstation_resource_profile,
+    convergence_attempt: $convergence_attempt,
     reconcile_actions: $reconcile_actions,
     failures: $failures,
     gates: $gates
