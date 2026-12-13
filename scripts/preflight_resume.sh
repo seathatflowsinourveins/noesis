@@ -556,7 +556,12 @@ print(f"exit_code=0 verified_restore_ok=true finished_at_utc={stamp} age_s={age:
 # Consume one systemctl show snapshot. Never infer process success from files,
 # or attribute a skipped stage to this invocation using checkout or mtime.
 convergence_attempt() {
-  python3 -I -S -c '
+  local python_bin output
+  python_bin=$(reconcile_binary python3) || {
+    echo '{"verdict":"unavailable","reason":"python3_unresolved"}'
+    return 1
+  }
+  if ! output=$(timeout -k 1s 5s "$python_bin" -I -S -c '
 import json, pathlib, re, sys
 
 directory = pathlib.Path(sys.argv[1])
@@ -570,43 +575,64 @@ def unique(pairs):
         raise ValueError("ambiguous verdict")
     return obj
 
-def stage(name):
+def stage(name, label):
     if not re.fullmatch("[0-9a-f]{32}", identity) or identity == "0" * 32:
-        return {}
+        return {}, "invocation_unavailable"
     try:
         doc = json.loads((directory / name).read_bytes(), object_pairs_hook=unique)
-    except (OSError, ValueError, RecursionError):
-        return {}
-    if not isinstance(doc, dict) or doc.get("invocation_id") != identity:
-        return {}
+    except FileNotFoundError:
+        return {}, label + "_missing"
+    except OSError:
+        return {}, label + "_unreadable"
+    except (ValueError, RecursionError):
+        return {}, label + "_invalid"
+    if not isinstance(doc, dict):
+        return {}, label + "_invalid"
+    if doc.get("invocation_id") != identity:
+        return {}, label + "_stale"
     code = doc.get("exit_code")
     if type(code) is not int or code not in (0, 1):
-        return {}
+        return {}, label + "_invalid"
     if doc.get("verdict") != ("FAIL" if code else "PASS") or doc.get("ok") is not (code == 0):
-        return {}
-    return doc
+        return {}, label + "_inconsistent"
+    return doc, None
 
-audit = stage("multi_runtime_convergence_status.json")
-tracking = stage("sota_multi_runtime_tracking_manifest.json")
+audit, audit_error = stage("multi_runtime_convergence_status.json", "audit")
+tracking, tracking_error = stage("sota_multi_runtime_tracking_manifest.json", "tracking")
 result = props.get("Result")
 code = props.get("ExecMainCode")
 status = props.get("ExecMainStatus", "")
 observed = int(status) if code == "1" and status.isdecimal() else None
 tab = tracking.get("tab_evidence")
 state = tab.get("verdict") if isinstance(tab, dict) else None
+# Legacy positive claims were never independently authenticated.
+if state == "verified":
+    state = "unverified"
 verdict = missing
+reason = audit_error or tracking_error or "service_result_unavailable"
 if (result and result != "success") or props.get("ActiveState") == "failed":
-    verdict = "FAIL"
-elif code in ("2", "3") or observed or audit.get("exit_code") or tracking.get("exit_code"):
-    verdict = "FAIL"
+    verdict, reason = "FAIL", "service_failed"
+elif code in ("2", "3") or observed:
+    verdict, reason = "FAIL", "process_failed"
+elif audit.get("exit_code") or tracking.get("exit_code"):
+    verdict, reason = "FAIL", "stage_failed"
 elif (props.get("ActiveState") == "inactive" and result == "success"
       and observed == 0 and audit and tracking):
-    verdict = "PASS"
-print(json.dumps(dict(verdict=verdict, audit=audit.get("verdict", missing),
+    verdict, reason = "PASS", None
+print(json.dumps(dict(verdict=verdict, reason=reason, audit=audit.get("verdict", missing),
+    audit_error=audit_error, tracking_error=tracking_error,
     tracking=tracking.get("verdict", missing), declared_exit_code=tracking.get("exit_code"),
-    observed_exit_code=observed, tab=state if state in ("verified", "unverified") else missing),
+    observed_exit_code=observed, tab=state if state in ("self-attested", "unverified") else missing),
     separators=(",", ":")))
-' "$1" "$2"
+' "$1" "$2"); then
+    echo '{"verdict":"unavailable","reason":"reader_failed"}'
+    return 1
+  fi
+  if ! jq -se 'length == 1 and (.[0].verdict | IN("PASS","FAIL","unavailable"))' <<<"$output" >/dev/null 2>&1; then
+    echo '{"verdict":"unavailable","reason":"reader_invalid_output"}'
+    return 1
+  fi
+  printf '%s\n' "$output"
 }
 
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
@@ -904,7 +930,7 @@ fi
 TMR_OK=0
 TMR_ISSUES=()
 TMR_HELD=()
-convergence='{"verdict":"unavailable"}'
+convergence='{"verdict":"unavailable","reason":"timer_parked"}'
 for tmr in "${SYSTEMD_TIMERS[@]}"; do
   tstate_rc=0
   tstate="$(systemctl is-active "$tmr" 2>/dev/null)" || tstate_rc=$?
@@ -1007,11 +1033,14 @@ for tmr in "${SYSTEMD_TIMERS[@]}"; do
   fi
   if [[ "$tmr" == tier0-multi-runtime-convergence.timer ]]; then
     if properties="$(systemctl show -p InvocationID -p ActiveState -p Result -p ExecMainCode -p ExecMainStatus "$svc" 2>/dev/null)"; then
-      convergence="$(convergence_attempt "$DATA_ROOT/manifests" "$properties")" || convergence='{"verdict":"unavailable"}'
+      # The reader emits a named unavailable result on resolver or interpreter failure.
       # Preserve known failures. Absent evidence alone adds no new timer gate.
-      if jq -e '.verdict == "FAIL"' <<<"$convergence" >/dev/null 2>&1; then
+      if convergence="$(convergence_attempt "$DATA_ROOT/manifests" "$properties")" &&
+         jq -e '.verdict == "FAIL"' <<<"$convergence" >/dev/null 2>&1; then
         svc_result_ok=false
       fi
+    else
+      convergence='{"verdict":"unavailable","reason":"systemctl_show_failed"}'
     fi
   fi
   # Never feed the previous guard failure back into this run. The timer,

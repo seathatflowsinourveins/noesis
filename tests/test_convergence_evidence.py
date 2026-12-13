@@ -18,9 +18,6 @@ ROOT = Path(__file__).resolve().parents[1]
 HEAD = "a" * 40
 OLD = "b" * 40
 TAB = "AGY-EXT4-CONV"
-PR_B = pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="Item 899 PR B runtime/model scope"
-)
 
 
 @pytest.fixture
@@ -80,6 +77,12 @@ def station(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             )
         assert args[0] == "fixture-orca"
         machine.calls.append(args[1])
+        if args[1] == "worktree":
+            machine.worktree_args = args[2:]
+            if hasattr(machine, "page"):
+                return SimpleNamespace(returncode=0, stdout=json.dumps(machine.page))
+        if args[1] == "status" and hasattr(machine, "rpc"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(machine.rpc))
         reachable = machine.state in {"ready", "graph_not_ready"}
         payload = (
             {"worktrees": []}
@@ -305,34 +308,18 @@ def test_offline_isolated(station, capsys):
     assert not station.calls
 
 
-@PR_B
 def test_unknown_model(station, capsys):
     rc, fleet = dedicated(station, capsys, "no_model")
-    assert rc or fleet["tabs"][0].get("model") in {None, "", "unknown", "UNKNOWN"}
+    assert rc == 0 and fleet["tabs"][0]["model"] is None
 
 
-@pytest.mark.parametrize(
-    "state",
-    [
-        "ready",
-        *(
-            pytest.param(s, marks=PR_B)
-            for s in ("not_running", "stale_bootstrap", "graph_not_ready")
-        ),
-    ],
-)
+@pytest.mark.parametrize("state", ["ready", "not_running", "stale_bootstrap", "graph_not_ready"])
 def test_runtime_readiness(station, state):
     station.state = state
     assert audit._probe_orca_runtime()["healthy"] is (state == "ready")
 
 
-@pytest.mark.parametrize(
-    "state",
-    [
-        "graph_not_ready",
-        *(pytest.param(s, marks=PR_B) for s in ("not_running", "stale_bootstrap", "ready")),
-    ],
-)
+@pytest.mark.parametrize("state", ["ready", "not_running", "stale_bootstrap", "graph_not_ready"])
 def test_runtime_projection(station, capsys, state):
     station.state = state
     _, fleet = dedicated(station, capsys, "good")
@@ -368,8 +355,8 @@ def scheduled(station, case):
 @pytest.mark.parametrize(
     ("case", "state"),
     [
-        ("execution", "verified"),
-        ("historical", "verified"),
+        ("execution", "self-attested"),
+        ("historical", "self-attested"),
         ("rewrite", "unverified"),
         ("inconsistent", "unverified"),
         ("missing_start", "unverified"),
@@ -397,7 +384,7 @@ def test_scheduled_release_fields(station, case, state, monkeypatch):
     assert len(station.git) == 2 and station.head == OLD
     assert doc["applied_marker"] == OLD and doc["applied_marker_matches_head"] is False
     tab = doc["tab_evidence"]
-    assert tab["verdict"] == state and tab["execution_bound"] is (state == "verified")
+    assert tab["verdict"] == state and tab["execution_bound"] is False
     if case != "absent":
         assert tab["producer"] == ("old-run" if case == "rewrite" else "fixture-run")
         assert tab["recorded_revision"] == (OLD if case == "historical" else HEAD)
@@ -469,6 +456,7 @@ def test_service_attempt(station, monkeypatch, fault, exits, observed, stages, v
             str(repo),
             props,
         ],
+        env={"HOME": str(repo), "PATH": "/usr/bin:/bin"},
         capture_output=True,
         text=True,
         check=False,
@@ -512,3 +500,182 @@ def test_native_snapshot(tmp_path):
     assert snapshot["head_sha"] == invoke("rev-parse", "HEAD")
     assert snapshot["tree_sha"] == invoke("rev-parse", "HEAD^{tree}")
     assert snapshot["dirty"] == 2 and snapshot["branch"] == "synthetic"
+
+
+@pytest.mark.parametrize(
+    "fault", ["rpc_failed", "string_ok", "unreachable", "graph_missing", "graph_starting", "stale"]
+)
+def test_status_requires_ready_graph_and_runtime(station, capsys, fault):
+    result: dict[str, Any] = {
+        "runtime": {"state": "ready", "reachable": True},
+        "graph": {"state": "ready"},
+    }
+    rpc: dict[str, Any] = {"ok": True, "result": result}
+    station.rpc = rpc
+    if fault == "rpc_failed":
+        station.rpc["ok"] = False
+    elif fault == "string_ok":
+        station.rpc["ok"] = "false"
+    elif fault == "unreachable":
+        result["runtime"] = {"state": "ready", "reachable": 1}
+    elif fault == "graph_missing":
+        del result["graph"]
+    elif fault == "graph_starting":
+        result["graph"]["state"] = "starting"
+    else:
+        result["runtime"]["state"] = "stale_bootstrap"
+    rc, fleet = dedicated(station, capsys, "good")
+    assert rc == 0
+    for status in (audit._probe_orca_runtime(), fleet["status"]):
+        assert status["rpc_ok"] is (fault not in {"rpc_failed", "string_ok"})
+        assert status["healthy"] is False and status["error"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "complete",
+        "truncated",
+        "omitted",
+        "empty_omitted",
+        "unknown",
+        "bad_count",
+        "failed_rpc",
+        "unknown_host",
+    ],
+)
+def test_repo_worktree_coverage(station, capsys, case):
+    row = {"name": "fixture", "hostId": "host-private", "comment": "do not publish"}
+    page: dict[str, Any] = {
+        "worktrees": [row],
+        "totalCount": 1,
+        "truncated": False,
+        "hostScope": {"hostIds": ["host-private"], "omittedHostIds": []},
+    }
+    if case == "truncated":
+        page.update(totalCount=3, truncated=True)
+    elif case == "omitted":
+        page["hostScope"]["omittedHostIds"] = ["hidden-host"]
+    elif case == "empty_omitted":
+        page.update(
+            worktrees=[], totalCount=0, hostScope={"hostIds": [], "omittedHostIds": ["hidden-host"]}
+        )
+    elif case == "unknown":
+        page = {"worktrees": [row]}
+    elif case == "bad_count":
+        page["totalCount"] = 2
+    elif case == "unknown_host":
+        row["hostId"] = "other"
+    station.page = {"ok": case != "failed_rpc", "result": page}
+    rc, fleet = dedicated(station, capsys, "good")
+    assert rc == 0 and fleet["tab_manifest_ok"]
+    assert station.worktree_args == ["list", "--repo", f"path:{station.repo}", "--json"]
+    assert fleet["worktrees_ok"] is (case == "complete")
+    assert bool(fleet["worktrees_error"]) is (case != "complete")
+    assert fleet["worktrees_count"] == int(case not in {"failed_rpc", "empty_omitted"})
+    scope = fleet["worktrees_scope"]
+    if case != "failed_rpc":
+        assert scope["total_count"] == page.get("totalCount")
+        assert scope["truncated"] is page.get("truncated")
+        if case != "unknown":
+            assert scope["omitted_hosts"] == int(case in {"omitted", "empty_omitted"})
+            assert scope["covered_hosts"] == int(case != "empty_omitted")
+    assert not any(
+        value in json.dumps(fleet) for value in ("host-private", "hidden-host", "do not publish")
+    )
+
+
+def timed_tab(station, capsys, case, scheduled_mode):
+    path = write_tab(station.repo, "historical" if case == "prior" else "execution")
+    envelope = json.loads(path.read_bytes())
+    row = envelope["tabs"][0]
+    artifact = Path(row["output_artifact"])
+    doc = json.loads(artifact.read_bytes())
+    run = doc["execution"]
+    now = datetime.fromisoformat(doc["generated_at_utc"])
+    skew = timedelta(seconds=tracking.TAB_MANIFEST_MAX_FUTURE_SKEW_SECONDS)
+    if case in {"before_end", "at_skew", "outside_skew", "old_package", "before_artifact"}:
+        lag = {
+            "before_end": timedelta(hours=12),
+            "at_skew": skew,
+            "outside_skew": skew + timedelta(microseconds=1),
+            "old_package": timedelta(hours=169),
+            "before_artifact": timedelta(hours=2),
+        }[case]
+        envelope["generated_at_utc"] = (now - lag).isoformat()
+    if case in {"delay_1", "delay_172", "before_artifact"}:
+        age = {"delay_1": 1, "delay_172": 172, "before_artifact": 3}[case]
+        run["ended_at_utc"] = (now - timedelta(hours=age)).isoformat()
+        run["started_at_utc"] = (now - timedelta(hours=age + 1)).isoformat()
+    elif case == "long_run":
+        run["started_at_utc"] = (now - timedelta(hours=173)).isoformat()
+    elif case == "inverted":
+        run["started_at_utc"] = (now + timedelta(hours=1)).isoformat()
+    elif case == "late_finish":
+        run["ended_at_utc"] = (now + timedelta(hours=1)).isoformat()
+    elif case == "exit":
+        run["exit_code"] = 1
+    elif case == "adverse":
+        doc["checks"] = {"parity": False}
+    raw = json.dumps(doc).encode()
+    artifact.write_bytes(raw)
+    row["output_artifact_sha256"] = hashlib.sha256(raw).hexdigest()
+    path.write_text(json.dumps(envelope))
+    rc = tracking.main(
+        [
+            "--strict",
+            "--json",
+            "--no-output",
+            "--tab-manifest",
+            str(path),
+            "--repo-root",
+            str(station.repo),
+            *(["--scheduled"] if scheduled_mode else []),
+        ]
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["tab_enforced"] is (not scheduled_mode)
+    assert (
+        report["ok"] is (rc == 0)
+        and report["risk_kernel_ok"]
+        and not report["live_execution_enabled"]
+    )
+    if scheduled_mode:
+        assert rc == 0 and report["verdict"] == "PASS"
+    return rc, report, run["ended_at_utc"]
+
+
+@pytest.mark.parametrize("mode", [False, True], ids=["dedicated", "scheduled"])
+@pytest.mark.parametrize("case", ["before_end", "outside_skew", "before_artifact"])
+def test_inconsistent_package(station, capsys, case, mode):
+    rc, report, _ = timed_tab(station, capsys, case, mode)
+    assert rc == int(not mode)
+    assert report["tab_evidence"]["verdict"] == "unverified"
+    assert not report["orca_fleet"]["tab_manifest_ok"]
+    assert "manifest_predates_artifact" in " ".join(report["orca_fleet"]["tab_errors"])
+
+
+@pytest.mark.parametrize("mode", [False, True], ids=["dedicated", "scheduled"])
+@pytest.mark.parametrize("case", ["forged", "delay_1", "delay_172", "adverse"])
+def test_self_attested_event(station, capsys, case, mode):
+    rc, report, end = timed_tab(station, capsys, case, mode)
+    tab = report["tab_evidence"]
+    assert rc == 0 and report["orca_fleet"]["tab_manifest_ok"]
+    assert tab["verdict"] == "self-attested" and tab["execution_bound"] is False
+    assert tab["ended_at_utc"] == end and tab["producer_completed"] is True
+    assert tab["reported_checks_passed"] is (case != "adverse")
+
+
+@pytest.mark.parametrize("mode", [False, True], ids=["dedicated", "scheduled"])
+@pytest.mark.parametrize(
+    "case",
+    ["ordinary", "long_run", "at_skew", "prior", "inverted", "late_finish", "old_package", "exit"],
+)
+def test_event_controls(station, capsys, case, mode):
+    rc, report, _ = timed_tab(station, capsys, case, mode)
+    accepted = case in {"ordinary", "long_run", "at_skew"} or (mode and case == "prior")
+    assert rc == int(not mode and not accepted)
+    assert report["orca_fleet"]["tab_manifest_ok"] is accepted
+    assert report["tab_evidence"]["matches_live_head"] is (case != "prior")
+    if not accepted:
+        assert report["tab_evidence"]["verdict"] == "unverified"
