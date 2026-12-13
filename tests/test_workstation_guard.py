@@ -51,10 +51,15 @@ GUARD_PATH = (
 def test_guard_unit_path_order() -> None:
     unit = (ROOT / "docker/systemd/tier0-workstation-sota-guard.service").read_text()
     start = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+    assert "WorkingDirectory=~" in unit.splitlines()
+    assert 'cd -- "${TIER0_REPO_ROOT:-$HOME/noesis}";' in start.replace("$$", "$")
     assert f'export PATH="{GUARD_PATH}";' in start.replace("$$", "$")
 
 
 def _run_reconcile(home: Path, path: str, reason: str = "OPEN") -> subprocess.CompletedProcess[str]:
+    # ExecStart changes from ~ into the checkout before invoking preflight.
+    checkout = home / "noesis"
+    checkout.mkdir()
     return subprocess.run(
         [
             "/bin/bash",
@@ -66,6 +71,7 @@ def _run_reconcile(home: Path, path: str, reason: str = "OPEN") -> subprocess.Co
             str(ROOT / "scripts/preflight_resume.sh"),
             reason,
         ],
+        cwd=checkout,
         env={"HOME": str(home), "PATH": path},
         capture_output=True,
         text=True,
@@ -83,8 +89,8 @@ def test_reconcile_bypasses_mise_shims_under_memory_cap(tmp_path: Path, reason: 
     mise.write_text(
         "#!/bin/bash\n"
         'if [[ $(ulimit -v) == 131072 ]]; then echo crash >> "$HOME/calls"; exit 139; fi\n'
-        "[[ $1 == which ]] || exit 1\n"
-        'echo "$2" >> "$HOME/calls"\n'
+        '[[ $1 == which && $PWD == "$HOME/noesis" ]] || exit 1\n'
+        'echo "which $2" >> "$HOME/calls"\n'
         'echo "$HOME/$2"\n'
     )
     mise.chmod(0o755)
@@ -92,7 +98,10 @@ def test_reconcile_bypasses_mise_shims_under_memory_cap(tmp_path: Path, reason: 
         (shims / tool).symlink_to(mise)
         binary = tmp_path / tool
         binary.write_text(
-            f'#!/bin/bash\n[[ $(ulimit -v) == 131072 ]] || exit 1\nexec /usr/bin/{tool} "$@"\n'
+            "#!/bin/bash\n"
+            "[[ $(ulimit -v) == 131072 ]] || exit 1\n"
+            f'echo "exec {tool}" >> "$HOME/calls"\n'
+            f'exec /usr/bin/{tool} "$@"\n'
         )
         binary.chmod(0o755)
 
@@ -109,7 +118,9 @@ def test_reconcile_bypasses_mise_shims_under_memory_cap(tmp_path: Path, reason: 
     assert proc.returncode == (3 if closed else 0), proc.stdout + proc.stderr
     expected = "session=CLOSED reason=weekend" if closed else "reconcile_health=ok lanes_checked=3"
     assert expected in proc.stdout
-    assert sorted((tmp_path / "calls").read_text().splitlines()) == ["jq", "python3"]
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert calls[:2] == ["which jq", "which python3"]
+    assert sorted(calls[2:]) == ["exec jq", "exec python3"]
 
 
 @pytest.mark.parametrize("missing", ["jq", "python3"])
@@ -124,17 +135,49 @@ def test_reconcile_unresolved_tool_fails_closed(tmp_path: Path, missing: str) ->
     assert f"DEGRADED reconcile=UNVERIFIED {missing}_unresolved" in proc.stdout
 
 
-def test_reconcile_rejects_shim_after_failed_mise_lookup(tmp_path: Path) -> None:
+@pytest.mark.parametrize("inactive", ["jq", "python3"])
+@pytest.mark.parametrize("resolver_rc", [1, 0])
+def test_reconcile_rejects_inactive_mise_shim(
+    tmp_path: Path, inactive: str, resolver_rc: int
+) -> None:
+    (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
+        _fresh_paper_farm_manifest()
+    )
+    # A symlink outside the default shims directory must also be recognized by identity.
+    tools = tmp_path / ".local/bin"
+    tools.mkdir(parents=True)
+    downstream = tools / "downstream"
+    downstream.write_text('#!/bin/bash\necho unexpected_exec >> "$HOME/calls"\nexit 1\n')
+    downstream.chmod(0o755)
+    mise = tools / "mise"
+    mise.write_text(
+        "#!/bin/bash\n"
+        'echo "${0##*/} $1 $2" >> "$HOME/calls"\n'
+        f"if [[ $1 == which && $2 == {inactive} ]]; then exit {resolver_rc}; fi\n"
+        'echo "$HOME/.local/bin/downstream"\n'
+    )
+    mise.chmod(0o755)
+    (tools / inactive).symlink_to(mise)
+    proc = _run_reconcile(tmp_path, GUARD_PATH.replace("$HOME", str(tmp_path)))
+    assert proc.returncode == 1
+    assert f"DEGRADED reconcile=UNVERIFIED {inactive}_unresolved" in proc.stdout
+    expected = ["mise which jq"]
+    if inactive == "python3":
+        expected.append("mise which python3")
+    assert (tmp_path / "calls").read_text().splitlines() == expected
+
+
+def test_reconcile_empty_mise_lookup_uses_real_path_tools(tmp_path: Path) -> None:
+    _write_healthy_lanes(tmp_path)
     (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
         _fresh_paper_farm_manifest()
     )
     mise = tmp_path / "mise"
-    mise.write_text("#!/bin/bash\nexit 1\n")
+    mise.write_text("#!/bin/bash\nexit 0\n")
     mise.chmod(0o755)
-    (tmp_path / "jq").symlink_to(mise)
-    proc = _run_reconcile(tmp_path, str(tmp_path))
-    assert proc.returncode == 1
-    assert "DEGRADED reconcile=UNVERIFIED jq_unresolved" in proc.stdout
+    proc = _run_reconcile(tmp_path, f"{tmp_path}:/usr/bin")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "reconcile_health=ok lanes_checked=3" in proc.stdout
 
 
 # Only these simulated peers are visible inside the private mount/network namespace.

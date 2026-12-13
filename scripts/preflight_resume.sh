@@ -232,10 +232,14 @@ print(f"{lane} unprotected_shares_count=0 generated_at_utc={stamp}")
 
 # The guard puts mise shims first. The dispatcher cannot start under the 128 MiB cap.
 reconcile_binary() {
-  local bin
-  bin=$(mise which "$1" 2>/dev/null) || bin=$(command -v "$1") || return 1
+  local bin target
+  if ! bin=$(timeout -k 1s 5s mise which "$1" 2>/dev/null) || [[ -z "$bin" ]]; then
+    bin=$(command -v "$1") || return 1
+  fi
   # A failed mise lookup can leave command -v pointing back at the shim.
-  [[ -f "$bin" && -x "$bin" && "$bin" != */shims/* && ! "$bin" -ef "$(command -v mise)" ]] || return 1
+  [[ -f "$bin" && -x "$bin" && "$bin" != */shims/* ]] || return 1
+  target=$(command -p realpath -e -- "$bin") || return 1
+  [[ ${target##*/} != mise && ! "$target" -ef "$(command -v mise)" ]] || return 1
   printf '%s\n' "$bin"
 }
 
