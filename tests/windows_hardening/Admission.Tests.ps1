@@ -30,6 +30,55 @@ Describe 'Authenticated evidence' {
             $receipt.Data[0]=0
             { Read-SignedEvidence $receipt $script:trust } | Should -Throw
         }
+        Context '57/e7224 restart entry point' {
+            BeforeEach {
+                Mock Assert-Elevation {}
+                Mock Assert-Window {}
+                Mock Restart-Computer {}
+                Mock Get-HostPin { 'lab' }
+                Mock Get-WindowsBoot { 600L }
+                Mock Get-GuestBoot { $script:identity.GuestBoot }
+                Mock Get-RegistryEntry {
+                    $value=if ($Name -eq 'MasterKeySha256') { $script:trust } else { Get-Canonical $script:units }
+                    @{Kind='String';Value=(Get-Digest ([Text.Encoding]::UTF8.GetBytes($value)))}
+                }
+                $script:proof.Identity=Get-Plane3Challenge
+                $issued=[datetimeoffset]::UtcNow.ToUnixTimeSeconds()
+                $script:proof.ConfigAt=$issued-100
+                $script:proof.DrainAt=$issued-80
+                $script:proof.FlatAt=$issued-5
+                $script:proof.Issued=$issued
+                $script:restartContext=@{Challenge=$script:proof.Identity.Challenge;MasterKey=$script:trust;Inventory=$script:units}
+            }
+            It 'rejects <Case> without a fallback' -ForEach @(
+                @{Case='missing';Reason='*Receipt*'}
+                @{Case='stale';Reason='*Expired proof*'}
+                @{Case='empty inventory';Reason='*Incomplete inventory*'}
+                @{Case='legacy';Reason='*Missing drain authority*'}
+                @{Case='mismatched boot';Reason='*Wrong target or boot*'}
+            ) {
+                switch ($Case) {
+                    'stale' { $script:proof.Issued-=40; $script:proof.FlatAt-=40 }
+                    'empty inventory' { $script:proof.Inventory=@() }
+                    'legacy' { $script:proof.Inhibition=$true }
+                    'mismatched boot' { $script:proof.Identity.GuestBoot=[guid]::NewGuid().ToString() }
+                }
+                if ($Case -ne 'missing') { $script:restartContext.Receipt=Get-TestProof $script:proof }
+                { Invoke-Plane3Restart $script:restartContext -Confirm:$false } | Should -Throw -ExpectedMessage $Reason
+                Should -Invoke Restart-Computer -Exactly -Times 0
+            }
+            It 'rejects an empty signed object and never dispatches' {
+                $script:restartContext.Receipt=Get-TestProof @{}
+                { Invoke-Plane3Restart $script:restartContext -Confirm:$false } | Should -Throw
+                Should -Invoke Restart-Computer -Exactly -Times 0
+            }
+            It 'admits a fresh signed proof with an explicitly empty effective file list and zero exposure' {
+                $script:proof.Effective.Files.Count | Should -Be 0
+                $script:restartContext.Receipt=Get-TestProof $script:proof
+                Invoke-Plane3Restart $script:restartContext -Confirm:$false
+                Should -Invoke Restart-Computer -Exactly -Times 1
+            }
+        }
         It 'rejects invalid drain fields' -ForEach @(
             'ConfigAt','FlatAt','Issued','Inventory','Inhibition','Complete','Active','Queued','Processes','Positions',
             'Unprotected','OpenOrders','FillPaths','FlatOwner','Attended','Issuer','Purpose','Effective'

@@ -17,31 +17,31 @@ concurrency:
   group: plane3-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   windows:
     name: Windows hardening
+    permissions:
+      contents: read
     runs-on: windows-latest
     timeout-minutes: 15
     defaults:
       run:
         shell: pwsh
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Verify action pins and parse PowerShell
+      - name: Parse PowerShell
         run: |
-          $workflow = Get-Content .github/workflows/windows-hardening-ps-ci.yml
-          $uses = @($workflow | Where-Object { $_ -match '^\s*(?:-\s*)?uses\s*:' })
-          if (!$uses.Count -or @($uses | Where-Object { $_ -cnotmatch '^\s*(?:-\s*)?uses:\s+[\w./-]+@[a-f0-9]{40}\s*(?:#.*)?$' }).Count) {
-            throw 'Action reference without a full SHA'
-          }
           if ($PSVersionTable.PSVersion -lt [version]'7.4') { throw 'PowerShell 7.4+ required' }
           $files = @(Get-ChildItem scripts/windows_hardening,tests/windows_hardening -Recurse -File -Include *.ps1,*.psm1)
           if (!$files.Count) { throw 'Missing PowerShell sources' }

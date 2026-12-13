@@ -81,3 +81,55 @@ Describe 'Evidence' {
         }
     }
 }
+
+Describe '425/e7225 Windows workflow provenance' {
+    BeforeAll {
+        # Pester is a required step of this same workflow. The repository YAML
+        # policy checks every action. Bind each one to its reviewed publisher and release.
+        function Assert-ActionProvenance([string]$Path) {
+            $pins=@(
+                'step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0'
+                'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1'
+            )
+            try { $source=Get-Content -LiteralPath $Path -ErrorAction Stop }
+            catch { throw 'UNKNOWN: workflow unavailable' }
+            $lines=@($source | Where-Object { $_ -cmatch '^\s*(?:-\s*)?uses\s*:' })
+            if ($lines.Count -ne $pins.Count) { throw 'UNKNOWN: ambiguous action evidence' }
+            for ($i=0; $i -lt $pins.Count; $i++) {
+                if ($lines[$i] -cnotmatch '^\s*(?:-\s*)?uses:\s+([^@\s]+@[a-f0-9]{40}\s+#\s*\S+)\s*$') {
+                    throw 'Unpinned action or missing release tag'
+                }
+                if ($Matches[1] -cne $pins[$i]) { throw 'Action provenance drift' }
+            }
+        }
+        $workflow=[IO.Path]::GetFullPath("$PSScriptRoot/../../.github/workflows/windows-hardening-ps-ci.yml")
+        $script:originalWorkflow=[IO.File]::ReadAllText($workflow)
+    }
+    It 'accepts the checked-in runner and checkout releases and full SHAs' {
+        Assert-ActionProvenance $workflow
+    }
+    It 'rejects <Case> in the workflow fixture' -ForEach @(
+        @{Case='floating tag';Replacement='v7';Reason='*Unpinned action*'}
+        @{Case='short SHA';Replacement='3d3c42e';Reason='*Unpinned action*'}
+        @{Case='different SHA';Replacement=('0'*40);Reason='*provenance drift*'}
+        @{Case='wrong publisher';Replacement='mirror/checkout';Reason='*provenance drift*'}
+        @{Case='wrong release';Replacement='v7.0.0';Reason='*provenance drift*'}
+        @{Case='runner branch';Replacement='main';Reason='*Unpinned action*'}
+    ) {
+        $needle=switch ($Case) {
+            'wrong publisher' { 'actions/checkout' }
+            'wrong release' { 'v7.0.1' }
+            'runner branch' { 'aebdcf6156ab6691adf63218240e476564a1ed4c' }
+            default { '3d3c42e5aac5ba805825da76410c181273ba90b1' }
+        }
+        $path=Join-Path $TestDrive 'changed.yml'
+        [IO.File]::WriteAllText($path,$script:originalWorkflow.Replace($needle,$Replacement))
+        { Assert-ActionProvenance $path } | Should -Throw -ExpectedMessage $Reason
+    }
+    It 'fails explicitly as UNKNOWN for unavailable or inconclusive evidence' {
+        $path=Join-Path $TestDrive 'absent.yml'
+        { Assert-ActionProvenance $path } | Should -Throw '*UNKNOWN*unavailable*'
+        [IO.File]::WriteAllText($path,'')
+        { Assert-ActionProvenance $path } | Should -Throw '*UNKNOWN*ambiguous*'
+    }
+}
