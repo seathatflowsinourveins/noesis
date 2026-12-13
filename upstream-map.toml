@@ -674,8 +674,8 @@ why = "Uses native OS systemd timers instead of custom background polling script
 how = "integrate"
 upstream = "orca"
 secondary_upstreams = ["omniroute", "systemd", "mcp", "pi", "oh-my-pi"]
-feature = "Tracked deterministic multi-runtime parity, egress, generated-agent drift & OmniRoute combo audit CLI retiring the 86.9 KB untracked off-repo Bash convergence scripts"
-why = "Delegates runtime verification, Orca status, and OmniRoute combo probes to official CLIs and sync_manifest SSOT under Git/ruff/ty/pytest governance"
+feature = "Tracked multi-runtime parity, egress, generated-agent drift and loopback OmniRoute liveness audit CLI"
+why = "Uses official CLIs and sync_manifest for runtime checks and the OmniRoute v3.8.54 liveness contract (https://github.com/cheaper-inference/OmniRoute/blob/1c880c5c95b3f0240d5e4c6c8f0947ec46b5d25e/src/app/api/health/route.ts) for informational router status"
 
 [files."docker/systemd/tier0-multi-runtime-convergence.service"]
 how = "integrate"
