@@ -429,6 +429,10 @@ groups:
           max by (model, le) (
             ((codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance!="",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model!=""} - codex_turn_ttfm_duration_ms_milliseconds_bucket offset 5m) >= 0)
             and (time() - timestamp(codex_turn_ttfm_duration_ms_milliseconds_bucket) < 30)
+            # Match raw endpoints before dropping writer identity. A common
+            # shift is valid. Interior jitter does not change the delta.
+            and (timestamp(codex_turn_ttfm_duration_ms_milliseconds_bucket) == ignoring (le) group_left timestamp(codex_turn_ttfm_duration_ms_milliseconds_count))
+            and (timestamp(codex_turn_ttfm_duration_ms_milliseconds_bucket offset 5m) == ignoring (le) group_left timestamp(codex_turn_ttfm_duration_ms_milliseconds_count offset 5m))
             and (timestamp(codex_turn_ttfm_duration_ms_milliseconds_bucket) - timestamp(codex_turn_ttfm_duration_ms_milliseconds_bucket offset 5m) == 300)
             and (count_over_time(codex_turn_ttfm_duration_ms_milliseconds_bucket[5m30s]) == 11)
             and (count_over_time((time() - timestamp(codex_turn_ttfm_duration_ms_milliseconds_bucket) < 30)[5m30s:30s]) == 11)
@@ -449,6 +453,7 @@ groups:
               ((codex_turn_ttfm_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance!="",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model!=""} - codex_turn_ttfm_duration_ms_milliseconds_sum offset 5m) > 0)
               and (time() - timestamp(codex_turn_ttfm_duration_ms_milliseconds_sum) < 30)
               and (timestamp(codex_turn_ttfm_duration_ms_milliseconds_sum) == timestamp(codex_turn_ttfm_duration_ms_milliseconds_count))
+              and (timestamp(codex_turn_ttfm_duration_ms_milliseconds_sum offset 5m) == timestamp(codex_turn_ttfm_duration_ms_milliseconds_count offset 5m))
               and (timestamp(codex_turn_ttfm_duration_ms_milliseconds_sum) - timestamp(codex_turn_ttfm_duration_ms_milliseconds_sum offset 5m) == 300)
               and (count_over_time(codex_turn_ttfm_duration_ms_milliseconds_sum[5m30s]) == 11)
               and (count_over_time((time() - timestamp(codex_turn_ttfm_duration_ms_milliseconds_sum) < 30)[5m30s:30s]) == 11)
@@ -513,6 +518,10 @@ groups:
           max by (model, le) (
             ((codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance!="",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model!=""} - codex_turn_e2e_duration_ms_milliseconds_bucket offset 5m) >= 0)
             and (time() - timestamp(codex_turn_e2e_duration_ms_milliseconds_bucket) < 30)
+            # Match raw endpoints before dropping writer identity. A common
+            # shift is valid. Interior jitter does not change the delta.
+            and (timestamp(codex_turn_e2e_duration_ms_milliseconds_bucket) == ignoring (le) group_left timestamp(codex_turn_e2e_duration_ms_milliseconds_count))
+            and (timestamp(codex_turn_e2e_duration_ms_milliseconds_bucket offset 5m) == ignoring (le) group_left timestamp(codex_turn_e2e_duration_ms_milliseconds_count offset 5m))
             and (timestamp(codex_turn_e2e_duration_ms_milliseconds_bucket) - timestamp(codex_turn_e2e_duration_ms_milliseconds_bucket offset 5m) == 300)
             and (count_over_time(codex_turn_e2e_duration_ms_milliseconds_bucket[5m30s]) == 11)
             and (count_over_time((time() - timestamp(codex_turn_e2e_duration_ms_milliseconds_bucket) < 30)[5m30s:30s]) == 11)
@@ -533,6 +542,7 @@ groups:
               ((codex_turn_e2e_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance!="",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model!=""} - codex_turn_e2e_duration_ms_milliseconds_sum offset 5m) > 0)
               and (time() - timestamp(codex_turn_e2e_duration_ms_milliseconds_sum) < 30)
               and (timestamp(codex_turn_e2e_duration_ms_milliseconds_sum) == timestamp(codex_turn_e2e_duration_ms_milliseconds_count))
+              and (timestamp(codex_turn_e2e_duration_ms_milliseconds_sum offset 5m) == timestamp(codex_turn_e2e_duration_ms_milliseconds_count offset 5m))
               and (timestamp(codex_turn_e2e_duration_ms_milliseconds_sum) - timestamp(codex_turn_e2e_duration_ms_milliseconds_sum offset 5m) == 300)
               and (count_over_time(codex_turn_e2e_duration_ms_milliseconds_sum[5m30s]) == 11)
               and (count_over_time((time() - timestamp(codex_turn_e2e_duration_ms_milliseconds_sum) < 30)[5m30s:30s]) == 11)
