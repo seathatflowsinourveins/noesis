@@ -886,8 +886,10 @@ def test_timer_clock_cache(daemon_cycle, monkeypatch, tmp_path):
 def test_timer_maintenance_timeout(minute, paper_creds):
     # During 19:00-22:44Z the stream and paper APIs may also be down. An
     # already attempted REST request still has to report its own timeout.
+    from tier0_sota.live.scanner import Timeout as ObserverTimeout
+
     now = datetime.fromisoformat(f"2026-12-12T{minute}:00+00:00")
-    client = _FakeBarsClient(exc=TimeoutError())
+    client = _FakeBarsClient(exc=ObserverTimeout())
     with pytest.raises(AlpacaSipBarsError) as failure:
         _fetch(client, now_utc=now)
     assert getattr(failure.value, "state", None) == "DEPENDENCY_TIMEOUT"

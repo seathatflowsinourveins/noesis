@@ -41,7 +41,6 @@ from alpaca.data.enums import Adjustment, DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
-from requests.exceptions import Timeout
 
 from tier0_sota import engine as eng
 from tier0_sota.discovery import get_xnys_calendar
@@ -56,6 +55,7 @@ from tier0_sota.live.durable_alert_grader import (
     DurableAlertBatchGrader,
     classify_r5_deterministic_offline,
 )
+from tier0_sota.live.scanner import Timeout as ObserverTimeout
 from tier0_sota.live.scanner import resolve_alpaca_env_creds, resolve_session_market_feed
 from tier0_sota.live.sip_outcome_grader import (
     AlertSide,
@@ -751,7 +751,7 @@ def fetch_alpaca_sip_bars(
         # all fail closed; the secret-bearing request is never echoed.
         status = exc.status_code if isinstance(exc, APIError) else None
         state, reason = "DATA_ERROR", "bars_request_failed"
-        if isinstance(exc, (TimeoutError, Timeout)) or status in (408, 504):
+        if isinstance(exc, (TimeoutError, ObserverTimeout)) or status in (408, 504):
             state, reason = "DEPENDENCY_TIMEOUT", "bars_timeout"
         elif status == 403:
             state, reason = "ENTITLEMENT_UNKNOWN", "sip_access_denied"
