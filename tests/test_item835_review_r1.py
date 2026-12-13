@@ -763,6 +763,107 @@ def test_an_exit_sized_on_the_holding_that_meets_a_hidden_reservation_is_not_sen
     assert ladder._refused_for_quantity(sim, since) == ["submit_order"]
 
 
+# The remainder an open exit-side order states when the page is read, by case. The broker (the
+# simulator) still holds what the order really holds; only what the page says changes.
+_REMAINDERS = {
+    "null quantity": None,  # a notional order: alpaca-py 0.45.0 accepts qty=None
+    "malformed quantity": "NaN",
+    "known quantity (control)": "as sent",
+    "partially filled (control)": "as sent",
+    "verified empty book (control)": "as sent",
+}
+
+
+@pytest.mark.parametrize("long", [True, False], ids=["long", "short"])
+@pytest.mark.parametrize("case", list(_REMAINDERS))
+def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, long: bool
+) -> None:
+    """After a refused exit sized on the holding, an order of unknown remainder is not zero.
+
+    Ten held, no free quantity stated, and the owner's order for two has a cancel pending.
+    The first exit (ten) is refused for quantity. On 1dc981c5 the next run sized from the
+    open orders and counted an order with no share count as holding nothing: it sent ten
+    again into the same refusal. Now an unknown remainder makes the reservation unknown: no
+    exit is sized from the book, the refused size is not sent again, and the run says so.
+    Sizing resumes once the order ends, or once the position states its free quantity.
+    """
+    sim, guard = _plain_flattening(tmp_path, long, 10)
+    limit = sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=2,
+            side=OrderSide.SELL if long else OrderSide.BUY,
+            limit_price=150.0 if long else 50.0,
+            time_in_force=TimeInForce.DAY,
+        )
+    )
+    sim.defer_cancels(limit.id, show_pending_cancel=True)
+    sim.cancel_order_by_id(limit.id)  # the owner's own cancel, accepted and not applied
+    stated = {"free": False}
+    real_position = sim.get_open_position
+    real_orders = sim.get_orders
+
+    def get_open_position(symbol: str) -> Any:
+        answer = real_position(symbol)
+        return answer if stated["free"] else _with_field(answer, _MISSING, long)
+
+    def get_orders(*args: Any, **kwargs: Any) -> Any:
+        answer = real_orders(*args, **kwargs)
+        remainder = _REMAINDERS[case]
+        if remainder == "as sent" or not isinstance(answer, list):
+            return answer
+        return [
+            order.model_copy(update={"qty": remainder, "notional": "200"})
+            if str(order.id) == str(limit.id)
+            else order
+            for order in answer
+        ]
+
+    monkeypatch.setattr(sim, "get_open_position", get_open_position)
+    monkeypatch.setattr(sim, "get_orders", get_orders)
+    counters = guard.lane.counters
+    since = len(sim.call_log)
+    tiers._tick(guard, "100.00", "RTH")
+    assert ladder._refused_for_quantity(sim, since) == ["submit_order"] and _exit_qtys(sim) == []
+    assert guard.exit_fallback_size_refused is True
+    if case == "partially filled (control)":
+        sim.fill_partial(limit.id, 1)  # one of the two fills: nine held, one still reserved
+    if case == "verified empty book (control)":
+        sim.complete_cancel(limit.id)  # the page now holds nothing on the symbol
+    unknown_before = counters.get("exit_reservation_unknown_total", 0)
+    tiers._tick(guard, "100.00", "RTH")
+    # Never the refused size again, whatever the page says.
+    assert ladder._refused_for_quantity(sim, since) == ["submit_order"], case
+    if _REMAINDERS[case] != "as sent":
+        assert _exit_qtys(sim) == [], case
+        assert guard.protection_fault_code == "EXIT_RESERVATION_UNKNOWN"
+        assert counters.get("exit_reservation_unknown_total", 0) == unknown_before + 1
+        assert guard.exit_fallback_size_refused is True
+        # Recovery, either way: the position states its free quantity again (8), or the order
+        # ends and the verified page holds nothing.
+        if long:
+            stated["free"] = True
+            tiers._tick(guard, "100.00", "RTH")
+            assert _exit_qtys(sim) == [Decimal(8)], case
+        else:
+            sim.complete_cancel(limit.id)
+            tiers._tick(guard, "100.00", "RTH")
+            assert _exit_qtys(sim) == [Decimal(10)], case
+    else:
+        expected = {
+            "known quantity (control)": 8,
+            "partially filled (control)": 8,  # nine held less the one still reserved
+            "verified empty book (control)": 10,
+        }[case]
+        assert _exit_qtys(sim) == [Decimal(expected)], case
+        assert counters.get("exit_reservation_unknown_total", 0) == unknown_before
+    assert ladder._refused_for_quantity(sim, since) == ["submit_order"]
+    position = sim.inspect_position("NVDA")
+    held = Decimal("0") if position is None else Decimal(str(position.qty))
+    assert held == 0 or (held > 0) is long, held
+
+
 # ============================================================================================
 # P2: a 422 is charged to the order whose cancel raised it
 # ============================================================================================

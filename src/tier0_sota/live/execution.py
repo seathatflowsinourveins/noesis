@@ -9202,10 +9202,23 @@ class Guard:
                     # this run is left to settle first.
                     if released:
                         return
-                    available = max(
-                        Decimal("0"),
-                        held - _reserving_exit_side_qty(release_orders, self.symbol, exit_side),
-                    )
+                    reserved = _reserving_exit_side_qty(release_orders, self.symbol, exit_side)
+                    if reserved is None:
+                        # An open order on the exit side states no share count it still holds
+                        # (a notional order, or a malformed quantity): what is free is unknown,
+                        # not the whole holding. Nothing is sized from the book and the refused
+                        # size is not sent again. Sizing resumes once the position states its
+                        # free quantity or the order ends.
+                        self.lane.counters["exit_reservation_unknown_total"] = (
+                            self.lane.counters.get("exit_reservation_unknown_total", 0) + 1
+                        )
+                        self._note_protection_fault(
+                            "EXIT_RESERVATION_UNKNOWN",
+                            "an open exit-side order states no remaining quantity and the "
+                            "position states no free quantity; the refused size is not resent",
+                        )
+                        return
+                    available = max(Decimal("0"), held - reserved)
                 if released and whole >= 1 and available < whole:
                     return  # Shares are still settling after cancel; retry on the next tick.
             qty = min(whole, available.to_integral_value(rounding=ROUND_FLOOR))
@@ -10018,11 +10031,15 @@ def _available_qty(
     return max(Decimal("0"), available) if long else abs(available)
 
 
-def _reserving_exit_side_qty(open_orders: Iterable[Any], symbol: str, exit_side: str) -> Decimal:
+def _reserving_exit_side_qty(
+    open_orders: Iterable[Any], symbol: str, exit_side: str
+) -> Decimal | None:
     """Shares the open exit-side orders of ``symbol`` still hold (Item 835, review round 1).
 
     Working orders and orders whose cancel is pending (which still hold their shares and can
-    fill) count; a ``held`` leg, which waits for its parent, does not.
+    fill) count; a ``held`` leg, which waits for its parent, does not. ``None`` when such an
+    order states no remaining share count (a notional order, a malformed or non-finite
+    quantity): the reservation is then unknown, never taken as zero.
     """
     held_qty = Decimal("0")
     for order in open_orders:
@@ -10034,8 +10051,9 @@ def _reserving_exit_side_qty(open_orders: Iterable[Any], symbol: str, exit_side:
         if status not in _WORKING_ORDER_STATUSES and status != "pending_cancel":
             continue
         remaining = _order_remaining_qty(order)
-        if remaining is not None and remaining > 0:
-            held_qty += remaining
+        if remaining is None:
+            return None
+        held_qty += remaining
     return held_qty
 
 
