@@ -3360,3 +3360,102 @@ def test_629_gap_source_time(evidence):
     _denied(row)
     assert row["adverse_unprotected_shares"] == 2.5
     assert row["adverse_observed_at_utc"] == stamp
+
+
+def _observer_update(path: Path, observer: dict[str, Any]) -> dict[str, Any]:
+    """Compare REST with the next update on a stream opened before publication."""
+    path.unlink()
+    with TestClient(main.app).websocket_connect("/ws/finos_live_tier1") as ws:
+        assert ws.receive_json()["rows"][0]["protection_reason"] == "TELEMETRY_MISSING"
+        incoming = path.with_suffix(".tmp")
+        incoming.write_text(json.dumps(observer))
+        incoming.replace(path)
+        frame = ws.receive_json()
+        if frame["op"] == "remove":
+            frame = ws.receive_json()
+        streamed = frame["rows"][0]
+    row = _display("finos-live-tier1")
+    for key in (
+        "advisory_status",
+        "protection_status",
+        "protection_reason",
+        "qty",
+        "unprotected_shares",
+        "adverse_unprotected_shares",
+        "adverse_observed_at_utc",
+        "past_observer_gap",
+    ):
+        assert row[key] == streamed[key]
+    return row
+
+
+@pytest.mark.parametrize("fault", ["STALE_TELEMETRY", "GUARD_FAULT"])
+@pytest.mark.parametrize("damage", ["duplicate", "foreign", "over_qty", "mixed"])
+def test_629_projection_rows(evidence, fault, damage):
+    path = evidence["observer"]
+    observer = json.loads(path.read_text())
+    if fault == "STALE_TELEMETRY":
+        observer["generated_at_utc"] = _fresh_ts(-61)
+    else:
+        observer["protection_fault_code"] = "FAULT"
+    row = observer["open_positions"][0]
+    row.update(protected_shares=0, unprotected_shares=3)
+    if damage == "foreign":
+        row.update(account=_PA, symbol="OTHER", qty=5, unprotected_shares=5)
+    elif damage == "over_qty":
+        row.pop("protected_shares")
+        row["unprotected_shares"] = 10
+    else:
+        observer["open_positions"].append(dict(row, symbol=" test "))
+        if damage == "mixed":
+            valid = dict(row, symbol="VALID", protected_shares=2.75, unprotected_shares=0.25)
+            if fault == "GUARD_FAULT":
+                valid["protection_fault_code"] = "FAULT"
+            observer["open_positions"].append(valid)
+    result = _observer_update(path, observer)
+    _denied(result)
+    assert result["protection_reason"] == "TELEMETRY_" + fault
+    assert result["qty"] is None
+    if damage == "mixed":
+        assert result["adverse_unprotected_shares"] == 0.25
+        assert result["past_observer_gap"] == {
+            "generated_at_utc": observer["generated_at_utc"],
+            "unprotected_shares": 0.25,
+            "positions": [{"symbol": "VALID", "unprotected_shares": 0.25}],
+        }
+    else:
+        assert result["adverse_unprotected_shares"] is None
+        assert result["adverse_observed_at_utc"] is None
+        assert result["past_observer_gap"] is None
+
+
+@pytest.mark.parametrize("protected", [1, 2.75, 3, None])
+def test_629_missing_observer_gap(evidence, protected):
+    path = evidence["observer"]
+    observer = json.loads(path.read_text())
+    pos = observer["open_positions"][0]
+    del pos["unprotected_shares"]
+    if protected is None:
+        del pos["protected_shares"]
+    else:
+        pos["protected_shares"] = protected
+    row = _observer_update(path, observer)
+    _denied(row)
+    assert row["protection_reason"] == "OBSERVER_GAP_MISSING"
+    assert row["adverse_unprotected_shares"] is None
+
+
+@pytest.mark.parametrize("peer_gap", [0, 2])
+@pytest.mark.parametrize("seconds", [5.001, 120])
+def test_629_future_observer_gap(evidence, peer_gap, seconds):
+    _publish_session(evidence, _RTH, "RTH", gap=peer_gap)
+    path = evidence["observer"]
+    observer = json.loads(path.read_text())
+    observer.update(generated_at_utc=_fresh_ts(seconds), live_unprotected_shares_count=2)
+    observer["open_positions"][0].update(protected_shares=1, unprotected_shares=2)
+    result = _observer_update(path, observer)
+    _denied(result)
+    assert result["protection_reason"] == "TELEMETRY_STALE_TELEMETRY"
+    assert result["adverse_unprotected_shares"] == (peer_gap or None)
+    assert result["adverse_observed_at_utc"] == (_RTH.isoformat() if peer_gap else None)
+    assert result["past_observer_gap"] is None

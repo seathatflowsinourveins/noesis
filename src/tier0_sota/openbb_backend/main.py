@@ -1833,6 +1833,7 @@ _AUTO = "paper_farm_live_auto_entry_status.json"
 _PERFORMANCE = "paper_farm_live_performance_manifest.json"
 _IBKR = "ibkr_du_4002_live_automation_status.json"
 _OPEN_SESSIONS = ("RTH", "OVERNIGHT", "PRE_MARKET", "AFTER_HOURS")
+_LIVE_FUTURE_SKEW_SECS = 5
 
 
 class _InvalidEvidence(ValueError):
@@ -1877,7 +1878,9 @@ def _read_evidence(path: Path) -> tuple[dict[str, Any], str | None]:
 
 def _fresh(doc: dict[str, Any], now: datetime, paper: bool) -> bool:
     age = _parse_utc_age_secs(doc.get("generated_at_utc"), now)
-    return age is not None and (-60 <= age <= 180 if paper else -5 <= age <= 60)
+    return age is not None and (
+        -60 <= age <= 180 if paper else -_LIVE_FUTURE_SKEW_SECS <= age <= 60
+    )
 
 
 def _quantity(value: Any) -> Decimal:
@@ -1914,6 +1917,21 @@ def _check_guard(doc: dict[str, Any], *, synthetic: bool = False) -> None:
         raise _InvalidEvidence("ORDERS_UNREADABLE")
 
 
+def _position_symbol(row: dict[str, Any], account: str, *, observer: bool) -> str | None:
+    owner = row.get("account", account if observer else None)
+    if account == _LIVE_ACCOUNT:
+        if _key(owner) != account:
+            raise _InvalidEvidence("WRONG_ACCOUNT")
+    elif owner not in _PAPER_ACCOUNTS:
+        raise _InvalidEvidence("INVALID_ACCOUNT")
+    elif owner != account:
+        return None
+    symbol = _key(row.get("symbol"))
+    if not _is_valid_symbol_token(symbol) or _key(row.get("side")) not in ("LONG", "SHORT"):
+        raise _InvalidEvidence("INVALID_OR_DUPLICATE_POSITION")
+    return symbol
+
+
 def _positions(rows: Any, account: str, *, observer: bool = False) -> dict[str, dict[str, Any]]:
     if not isinstance(rows, list):
         raise _InvalidEvidence("POSITIONS_MISSING_OR_INVALID")
@@ -1921,20 +1939,10 @@ def _positions(rows: Any, account: str, *, observer: bool = False) -> dict[str, 
     for row in rows:
         if not isinstance(row, dict):
             raise _InvalidEvidence("INVALID_POSITION")
-        owner = row.get("account", account if observer else None)
-        if account == _LIVE_ACCOUNT:
-            if _key(owner) != account:
-                raise _InvalidEvidence("WRONG_ACCOUNT")
-        elif owner not in _PAPER_ACCOUNTS:
-            raise _InvalidEvidence("INVALID_ACCOUNT")
-        elif owner != account:
+        symbol = _position_symbol(row, account, observer=observer)
+        if symbol is None:
             continue
-        symbol = _key(row.get("symbol"))
-        if (
-            not _is_valid_symbol_token(symbol)
-            or symbol in positions
-            or _key(row.get("side")) not in ("LONG", "SHORT")
-        ):
+        if symbol in positions:
             raise _InvalidEvidence("INVALID_OR_DUPLICATE_POSITION")
         _check_guard(row)
         positions[symbol] = row
@@ -1974,10 +1982,10 @@ def _gap(doc: dict[str, Any]) -> Decimal:
     )
 
 
-def _observer_gap(observer: dict[str, Any]) -> dict[str, Any] | None:
+def _observer_gap(observer: dict[str, Any], now: datetime) -> dict[str, Any] | None:
     """Project only positive reports, independent of the current position payload."""
     stamp = _parse_utc_iso(observer.get("generated_at_utc"))
-    if stamp is None:
+    if stamp is None or (stamp - now).total_seconds() > _LIVE_FUTURE_SKEW_SECS:
         return None
 
     def quantity(value: Any) -> Decimal:
@@ -1986,13 +1994,31 @@ def _observer_gap(observer: dict[str, Any]) -> dict[str, Any] | None:
                 return _quantity(value)
         return Decimal(0)
 
+    # Check identity even when a guard failure prevents certification. A fault
+    # on a row must not erase that row's own adverse reading.
+    candidates: dict[str, dict[str, Any] | None] = {}
+    for raw in _as_list(observer.get("open_positions")):
+        if not isinstance(raw, dict):
+            continue
+        try:
+            symbol = _position_symbol(raw, _LIVE_ACCOUNT, observer=True)
+        except _InvalidEvidence:
+            continue
+        if symbol is not None:
+            # No copy of a duplicate is independently identifiable.
+            candidates[symbol] = None if symbol in candidates else raw
+
     positions = []
     rows_total = Decimal(0)
-    for raw in _as_list(observer.get("open_positions")):
-        row = _as_dict(raw)
-        symbol = _key(row.get("symbol"))
+    for symbol, row in candidates.items():
+        if row is None:
+            continue
         gap = quantity(row.get("unprotected_shares"))
-        if gap and _is_valid_symbol_token(symbol):
+        try:
+            qty = _quantity(row.get("qty"))
+        except _InvalidEvidence:
+            continue
+        if qty >= 1 and 0 < gap <= qty:
             positions.append(dict(symbol=symbol, unprotected_shares=float(gap)))
             rows_total += gap
     # The observer and audit repeat the same book. Never add them to the rows.
@@ -2199,20 +2225,20 @@ def _verified_positions(
         observed = _positions(observer.get("open_positions"), account, observer=True)
         if observed.keys() != coverage.keys():
             raise _InvalidEvidence("OBSERVER_POSITION_CONFLICT")
+        # The observer producer always supplies this field. Its omission cannot
+        # certify a position, even if the summary and coverage both claim zero.
+        if any("unprotected_shares" not in position for position in observed.values()):
+            raise _InvalidEvidence("OBSERVER_GAP_MISSING")
         row_gaps = {
             symbol: _quantity(position["unprotected_shares"])
             for symbol, position in observed.items()
-            if "unprotected_shares" in position
         }
-        row_total = sum(row_gaps.values()) if len(row_gaps) == len(observed) else None
+        row_total = sum(row_gaps.values())
         for totals in (observer, _as_dict(observer.get("lossless_coverage_audit"))):
             reported = totals.get("live_unprotected_shares_count")
-            if row_total is not None and (
-                (type(reported) in (int, float) and _quantity(reported) != row_total)
-                or (
-                    "all_live_shares_protected" in totals
-                    and totals["all_live_shares_protected"] is not (row_total == 0)
-                )
+            if (type(reported) in (int, float) and _quantity(reported) != row_total) or (
+                "all_live_shares_protected" in totals
+                and totals["all_live_shares_protected"] is not (row_total == 0)
             ):
                 raise _InvalidEvidence("OBSERVER_SHARE_CONFLICT")
             if (
@@ -3828,6 +3854,7 @@ def _observer_snapshot() -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Read once so current validity and adverse history describe the same file."""
     path = MANIFEST_DIR / _OBSERVER
     doc, reason = _read_evidence(path)
+    now = datetime.now(UTC)
     if not reason:
         try:
             if (
@@ -3836,7 +3863,7 @@ def _observer_snapshot() -> tuple[dict[str, Any], dict[str, Any] | None]:
                 or doc.get("active_session") not in (*_OPEN_SESSIONS, "CLOSED")
             ):
                 raise _InvalidEvidence("INVALID_TELEMETRY")
-            if not _fresh(doc, datetime.now(UTC), False):
+            if not _fresh(doc, now, False):
                 raise _InvalidEvidence("STALE_TELEMETRY")
             _check_guard(doc)
             if any(
@@ -3887,7 +3914,7 @@ def _observer_snapshot() -> tuple[dict[str, Any], dict[str, Any] | None]:
             out = _sanitize_tier1_obj(doc)
             out.pop("protection_reason", None)
             out.update(read_only=True, orders_placed=0, manifest_source=str(path))
-            return out, _observer_gap(out)
+            return out, _observer_gap(out, now)
         except _InvalidEvidence as exc:
             reason = str(exc)
     unavailable = dict(
@@ -3904,7 +3931,7 @@ def _observer_snapshot() -> tuple[dict[str, Any], dict[str, Any] | None]:
         open_orders=None,
     )
     if reason in ("STALE_TELEMETRY", "GUARD_FAULT", "INVALID_GUARD_AGE"):
-        return unavailable, _observer_gap(doc)
+        return unavailable, _observer_gap(doc, now)
     return unavailable, None
 
 
