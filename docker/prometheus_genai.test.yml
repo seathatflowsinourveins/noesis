@@ -952,7 +952,7 @@ tests:
 
   # Histogram endpoint controls. Each block starts six minutes after
   # the previous block. Ten synthetic 8 ms events occur at 46, 76, ...,
-  # 316 seconds, except in the last block where all occur 15s earlier.
+  # 316 seconds, except in the fifth block where all occur 15s earlier.
   # Rows share the four clocks below. The raw bucket named 10.0 is the
   # only one whose clock can differ from the count and sum.
   - name: ttfm raw endpoint alignment and interior timing through panel 26
@@ -964,6 +964,10 @@ tests:
           _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ _
           _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
           _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
+          _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
+          _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
+          _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
+          _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
           _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5.0"}'
         values: *empty_bounds
@@ -973,11 +977,19 @@ tests:
           _ 0 _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ _
           _ 0 _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ _
           _ _ 0 _ 1 _ 2 _ 3 _ 4 4 _ _ 6 _ 7 _ 8 _ 9 _ 10 _
-          _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _ _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10
       - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="25.0"}'
         values: &events >-
           _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
           _ 0 _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
           _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
           _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
           _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10
@@ -1051,7 +1063,17 @@ tests:
           _ 0 _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ _
           _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
           _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
+          _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
+          _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
+          _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
+          _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
           _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80
+      # The complete stream repeats the aligned control in four more
+      # windows. Only a sum fragment competes, then the stream recovers.
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="two",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '_x122 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _x13 48'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '_x170 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80'
     promql_expr_test:
       # Aligned samples from 30s through 330s.
       - expr: 'tier0:genai_codex_ttfm_p50_ms'
@@ -1142,6 +1164,66 @@ tests:
       - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
         eval_time: 29m30s
         exp_samples: []
+      # Second sum without a second count or bucket.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 35m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 35m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 35m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 35m30s
+        exp_samples: []
+      # One interior tick of the second sum.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 41m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 41m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 41m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 41m30s
+        exp_samples: []
+      # Extra sum with no exported_instance.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 47m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 47m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 47m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 47m30s
+        exp_samples: []
+      # One complete stream again after the competing sums expire.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p95_ms{model="a"}'
+            value: 9.75
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p95_ms{model="a"}'
+            value: 9.75
 
   - name: e2e raw endpoint alignment and interior timing through panel 27
     interval: 15s
@@ -1220,6 +1302,12 @@ tests:
         values: *events
       - series: 'codex_turn_e2e_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
         values: *duration_sum
+      # The complete stream repeats the aligned control in four more
+      # windows. Only a sum fragment competes, then the stream recovers.
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="two",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '_x122 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _x13 48'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '_x170 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80'
     promql_expr_test:
       # Aligned samples from 30s through 330s.
       - expr: 'tier0:genai_codex_e2e_p50_ms'
@@ -1310,3 +1398,63 @@ tests:
       - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
         eval_time: 29m30s
         exp_samples: []
+      # Second sum without a second count or bucket.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 35m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 35m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 35m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 35m30s
+        exp_samples: []
+      # One interior tick of the second sum.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 41m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 41m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 41m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 41m30s
+        exp_samples: []
+      # Extra sum with no exported_instance.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 47m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 47m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 47m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 47m30s
+        exp_samples: []
+      # One complete stream again after the competing sums expire.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p95_ms{model="a"}'
+            value: 9.75
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p95_ms{model="a"}'
+            value: 9.75

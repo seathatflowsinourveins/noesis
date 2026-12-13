@@ -451,7 +451,7 @@
       "id": 26,
       "type": "stat",
       "title": "Codex · time to first message (p50 / p95)",
-      "description": "Codex 0.177.3 time to first message in milliseconds. First token is a separate event. Quantiles interpolate changes in the model’s cumulative histogram buckets. Requires increasing count and sum, all 35 bounds in nondecreasing order, matching raw window endpoints and no overflow. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
+      "description": "Codex 0.177.3 time to first message in milliseconds. First token is a separate event. Percentiles estimate the bucket distribution only. An increasing sum cannot prove it fits those buckets. Each model requires one count series, one sum series and all 35 ordered bounds with matching endpoints and no overflow. Extra series, missing exported_instance or incomplete reset-free five-minute coverage make the estimate unavailable. Writers sharing identical labels cannot be distinguished.",
       "gridPos": {
         "h": 6,
         "w": 12,
@@ -545,7 +545,7 @@
       "id": 27,
       "type": "stat",
       "title": "Codex · end-to-end turn duration (p50 / p95)",
-      "description": "Codex 0.177.3 end-to-end elapsed turn duration in milliseconds. Quantiles interpolate changes in the model’s cumulative histogram buckets. Requires increasing count and sum, all 35 bounds in nondecreasing order, matching raw window endpoints and no overflow. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
+      "description": "Codex 0.177.3 end-to-end elapsed turn duration in milliseconds. Percentiles estimate the bucket distribution only. An increasing sum cannot prove it fits those buckets. Each model requires one count series, one sum series and all 35 ordered bounds with matching endpoints and no overflow. Extra series, missing exported_instance or incomplete reset-free five-minute coverage make the estimate unavailable. Writers sharing identical labels cannot be distinguished.",
       "gridPos": {
         "h": 6,
         "w": 12,

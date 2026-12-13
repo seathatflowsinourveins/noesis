@@ -420,10 +420,11 @@ groups:
             )
           ) / 300
           and (count by (model) (present_over_time(codex_turn_token_usage_sum{token_type="output"}[5m30s])) == 1)
-      # Classic histograms. Validate each component before dropping writer
-      # labels. Require the 35 observed bounds, +Inf equal to the count,
-      # and no overflow above the last finite bound. TTFM and E2E have
-      # distinct populations. No pairing with token counts is possible.
+      # Classic histograms. Count all raw components per model, including
+      # fragments that cannot join the selected writer. An increasing sum
+      # checks activity only. It cannot prove that the sum fits the buckets
+      # or distinguish writers sharing a label set. Quantiles estimate the
+      # bucket distribution only. TTFM and E2E have separate populations.
       - record: tier0:genai_codex_ttfm_bucket_delta_5m
         expr: |
           max by (model, le) (
@@ -465,6 +466,7 @@ groups:
             and ignoring (le) (codex_turn_ttfm_duration_ms_milliseconds_bucket{le="+Inf"} offset 5m == ignoring (le) codex_turn_ttfm_duration_ms_milliseconds_count offset 5m)
           )
           and on (model) (count by (model) (present_over_time(codex_turn_ttfm_duration_ms_milliseconds_count[5m30s])) == 1)
+          and on (model) (count by (model) (present_over_time(codex_turn_ttfm_duration_ms_milliseconds_sum[5m30s])) == 1)
           and on (model) (count by (model) (present_over_time(codex_turn_ttfm_duration_ms_milliseconds_bucket[5m30s])) == 35)
       # histogram_quantile can silently repair a decreasing classic CDF
       # in Grafana. Require every adjacent pair in the pinned layout and
@@ -554,6 +556,7 @@ groups:
             and ignoring (le) (codex_turn_e2e_duration_ms_milliseconds_bucket{le="+Inf"} offset 5m == ignoring (le) codex_turn_e2e_duration_ms_milliseconds_count offset 5m)
           )
           and on (model) (count by (model) (present_over_time(codex_turn_e2e_duration_ms_milliseconds_count[5m30s])) == 1)
+          and on (model) (count by (model) (present_over_time(codex_turn_e2e_duration_ms_milliseconds_sum[5m30s])) == 1)
           and on (model) (count by (model) (present_over_time(codex_turn_e2e_duration_ms_milliseconds_bucket[5m30s])) == 35)
       # histogram_quantile can silently repair a decreasing classic CDF
       # in Grafana. Require every adjacent pair in the pinned layout and

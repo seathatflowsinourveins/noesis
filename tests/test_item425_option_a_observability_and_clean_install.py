@@ -2273,11 +2273,28 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
         assert " / 300" in record and "exported_instance" in record
         assert ("cost_usage_USD" in record) == (index == 23)
         assert ("token_usage" in record) == (index != 23)
+    fixtures = yaml.safe_load((REPO_ROOT / "docker/prometheus_genai.test.yml").read_text("utf-8"))
     for index, kind in ((26, "ttfm"), (27, "e2e")):
         assert by_id[index]["fieldConfig"]["defaults"]["unit"] == "ms"
+        assert "one sum series" in by_id[index]["description"]
+        assert "estimate the bucket distribution only" in by_id[index]["description"]
         assert [t["expr"].split()[0] for t in by_id[index]["targets"]] == [
             f"tier0:genai_codex_{kind}_p{q}_ms" for q in (50, 95)
         ]
+        # Bind both recording rules and the actual instant queries to the
+        # extra sum, single tick, missing identity and recovery controls.
+        (timing,) = [
+            case for case in fixtures["tests"] if case["name"].endswith(f"through panel {index}")
+        ]
+        for target in by_id[index]["targets"]:
+            for expr in (target["expr"].split()[0], target["expr"]):
+                results = {
+                    case["eval_time"]: case["exp_samples"]
+                    for case in timing["promql_expr_test"]
+                    if case["expr"] == expr
+                }
+                assert results["35m30s"] == results["41m30s"] == results["47m30s"] == []
+                assert results["53m30s"] == results["5m30s"] != []
 
     # The counters the dashboard reads are the ones the emitters create.
     for emitter in ("evals/edgar_catalyst_workflow.py", "scripts/run_promptfoo_live.py"):
