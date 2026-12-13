@@ -8,7 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from evals.decimal_meter import DailyBudgetExceededError
+from evals.decimal_meter import POOL_STATIC_HEADROOM_ENV, DailyBudgetExceededError
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from scripts.run_promptfoo_live import (
     DEFAULT_LIVE_CONFIG,
@@ -22,6 +22,12 @@ from scripts.run_promptfoo_live import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _isolated_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("scripts.run_promptfoo_live.LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
+    monkeypatch.setenv(POOL_STATIC_HEADROOM_ENV, "10.00")
 
 
 def test_promptfoo_live_assets_present_and_40_cases_well_formed() -> None:
@@ -152,7 +158,8 @@ def _write_mini_suite(suite_dir: Path, *, num_cases: int = 3, max_tokens: int = 
     (suite_dir / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
     cfg = suite_dir / "promptfooconfig.live.yaml"
     cfg.write_text(
-        f"description: mini\nproviders:\n  - id: anthropic:messages:claude-opus-5-5\n"
+        "description: mini\nprompts:\n  - 'Packet: {{packet_json}}'\n"
+        "providers:\n  - id: anthropic:messages:claude-opus-5-5\n"
         f"    config:\n      max_tokens: {max_tokens}\n      temperature: 0\n"
         f"tests: file://cases.json\n",
         encoding="utf-8",
@@ -170,7 +177,7 @@ def test_promptfoo_fail_closed_empty_rows_and_cli_nonzero(
     out_path = tmp_path / "empty_out.json"
     res = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
-        offline=True,
+        offline=False,
         config_path=cfg,
         output_json_path=out_path,
         promptfoo_bin=str(fake_bin),
@@ -185,6 +192,7 @@ def test_promptfoo_fail_closed_empty_rows_and_cli_nonzero(
         [
             "--daily-budget-usd",
             "1.00",
+            "--live",
             "--config",
             str(cfg),
             "--output-json",
@@ -220,7 +228,7 @@ def test_promptfoo_fail_closed_stale_file_and_wrong_case_count(
     with pytest.raises(RuntimeError, match="Promptfoo invocation failed"):
         run_promptfoo_suite(
             daily_budget_usd=Decimal("1.00"),
-            offline=True,
+            offline=False,
             config_path=cfg,
             output_json_path=stale_out,
             promptfoo_bin=str(noop_bin),
@@ -243,7 +251,7 @@ def test_promptfoo_fail_closed_stale_file_and_wrong_case_count(
     )
     res = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
-        offline=True,
+        offline=False,
         config_path=cfg,
         output_json_path=tmp_path / "short_out.json",
         promptfoo_bin=str(short_bin),
@@ -259,6 +267,7 @@ def test_promptfoo_fail_closed_stale_file_and_wrong_case_count(
             [
                 "--daily-budget-usd",
                 "1.00",
+                "--live",
                 "--config",
                 str(cfg),
                 "--output-json",
@@ -330,21 +339,23 @@ def test_promptfoo_missing_cases_json_fails_closed(tmp_path: Path) -> None:
 def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_path: Path) -> None:
     import hashlib
 
-    # At the Claude Opus 5.5 list price (USD 4.00 / 20.00 per 1M tokens) the live 40-case suite
-    # projects $0.4736 at max_tokens=512, and would project $0.2688 at 256.
-    # A $0.40 cap MUST fail closed at 512 tokens, proving we budget num_cases * 512 (not * 256).
+    # Bound all rendered text cold and reserve the full output allowance.
     dry = run_promptfoo_suite(
-        daily_budget_usd=Decimal("1.50"),
+        daily_budget_usd=Decimal("5.00"),
         offline=False,
         dry_run=True,
         config_path=DEFAULT_LIVE_CONFIG,
     )
     assert dry["max_tokens_per_case"] == 512
     assert dry["projected_max_output_tokens"] == 40 * 512
-    assert Decimal(dry["projected_worst_case_usd"]) == Decimal("0.4736")
+    assert dry["projected_input_tokens"] >= 136011
+    assert (
+        Decimal(dry["projected_worst_case_usd"])
+        == (dry["projected_input_tokens"] * Decimal("5") + 20480 * Decimal("20")) / 1_000_000
+    )
     with pytest.raises(DailyBudgetExceededError):
         run_promptfoo_suite(
-            daily_budget_usd=Decimal("0.40"),
+            daily_budget_usd=Decimal("1.00"),
             offline=False,
             dry_run=True,
             config_path=DEFAULT_LIVE_CONFIG,
@@ -369,7 +380,7 @@ def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_p
     out_file = tmp_path / "fresh_ok_out.json"
     res = run_promptfoo_suite(
         daily_budget_usd=Decimal("1.00"),
-        offline=True,
+        offline=False,
         config_path=cfg,
         output_json_path=out_file,
         promptfoo_bin=str(ok_bin),
