@@ -24,6 +24,7 @@ import json
 import math
 import os
 import re
+import signal
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -35,6 +36,7 @@ from zoneinfo import ZoneInfo
 import duckdb
 import polars as pl
 from alpaca.common.enums import Sort
+from alpaca.common.exceptions import APIError
 from alpaca.data.enums import Adjustment, DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest
@@ -53,7 +55,8 @@ from tier0_sota.live.durable_alert_grader import (
     DurableAlertBatchGrader,
     classify_r5_deterministic_offline,
 )
-from tier0_sota.live.scanner import resolve_alpaca_env_creds
+from tier0_sota.live.scanner import Timeout as ObserverTimeout
+from tier0_sota.live.scanner import resolve_alpaca_env_creds, resolve_session_market_feed
 from tier0_sota.live.sip_outcome_grader import (
     AlertSide,
     SipAlertEvent,
@@ -132,7 +135,20 @@ BarsClientFactory = Callable[[str, str], StockBarsClient]
 
 
 class AlpacaSipBarsError(RuntimeError):
-    """Fail-closed error for the read-only Alpaca SIP bars source (never falls back)."""
+    """A reason safe to report without logging raw SDK exceptions or request headers."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        state: str = "DATA_ERROR",
+        reason: str = "invalid_bars",
+        age: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.state = state
+        self.reason = reason
+        self.age = age
 
 
 class BarDerivedMetrics(NamedTuple):
@@ -403,6 +419,78 @@ def _ts_utc_ns(ts_utc: datetime) -> int:
     return int(utc_dt.timestamp()) * 1_000_000_000 + utc_dt.microsecond * 1_000
 
 
+def _sip_closure(now: datetime) -> str | None:
+    """Use the instrument and feed schedule even outside the regular clock."""
+    et = now.astimezone(NY_TZ)
+    day = et.date() + timedelta(days=int(et.hour >= 20))
+    authority = eng.session_calendar_consistency(day)
+    if authority["consistent"] is not True:
+        raise AlpacaSipBarsError(
+            "Calendar authority unavailable",
+            state="UNKNOWN",
+            reason=f"calendar_{authority['reason']}",
+        )
+    stamp = _ts_utc_ns(now)
+    session = eng.classify_us_equity_session_et(stamp)
+    if session == "CLOSED":
+        if authority["is_session"]:
+            return "early_close"
+        return "weekend" if day.weekday() >= 5 else "holiday"
+    if resolve_session_market_feed(session, stamp) != DataFeed.SIP:
+        return "sip_nightly_pause" if et.hour == 20 else "overnight_feed_unavailable"
+    return None
+
+
+def _regular_clock(now: datetime, cache: Path) -> datetime:
+    """Reuse XNYS edges across timer invocations. Never spend a paper /clock call.
+
+    Only the previous regular close anchors the history request. The two next
+    edges expire the cache. None of these values decides SIP availability.
+    """
+    if cache.is_file():
+        with cache.open("rb") as stream:
+            raw = stream.read(1025)
+        if len(raw) > 1024:
+            raise ValueError("Oversized calendar cache")
+        doc = json.loads(raw)
+        observed, previous, opening, closing = (
+            datetime.fromisoformat(doc[key])
+            for key in ("observed", "previous_close", "next_open", "next_close")
+        )
+        if previous <= observed <= now < min(opening, closing) and opening != closing:
+            return previous
+    calendar = get_xnys_calendar()
+    minute = now.replace(second=0, microsecond=0)
+    opening = calendar.next_open(minute).to_pydatetime()
+    closing = calendar.next_close(minute).to_pydatetime()
+    # previous_close is strictly earlier. Include a close at the current minute.
+    previous = calendar.previous_close(minute + timedelta(minutes=1)).to_pydatetime()
+    if not previous <= now < min(opening, closing) or opening == closing:
+        raise ValueError("expired calendar edges")
+    _atomic_write_json(
+        cache,
+        {
+            "observed": now.isoformat(),
+            "previous_close": previous.isoformat(),
+            "next_open": opening.isoformat(),
+            "next_close": closing.isoformat(),
+        },
+    )
+    return previous
+
+
+def _check_freshness(now: datetime, stamp: datetime, limit: float) -> None:
+    age = (now - stamp).total_seconds()
+    if age > limit:
+        raise AlpacaSipBarsError(
+            f"Alpaca SIP bar {stamp.isoformat()} is {age:g}s old "
+            f"(> max_bar_age_sec={limit:g}); refusing stale bars",
+            state="STALE_OPEN",
+            reason="bar_age_exceeded",
+            age=age,
+        )
+
+
 def classify_session_bucket_et(ts_utc: datetime) -> str:
     """Classify a UTC bar timestamp into its real ET 24/5 session bucket (fail-closed).
 
@@ -603,6 +691,7 @@ def fetch_alpaca_sip_bars(
     account: str = ALPACA_SIP_ACCOUNT,
     bars_client_factory: BarsClientFactory | None = None,
     max_bars: int = ALPACA_MAX_BARS,
+    previous_close: datetime | None = None,
     max_bar_age_sec: float = DEFAULT_MAX_BAR_AGE_SEC,
 ) -> tuple[pl.DataFrame, list[SipBar]]:
     """Fetch read-only Alpaca SIP 1m bars and shape them for `run_once()` (fail-closed).
@@ -627,13 +716,19 @@ def fetch_alpaca_sip_bars(
     if not key or not secret:
         raise AlpacaSipBarsError(
             f"Missing {account} Alpaca paper credentials in process env; run under "
-            "`fnox exec --profile paper --`."
+            "`fnox exec --profile paper --`.",
+            state="SECRET_INJECTOR_FAILURE",
+            reason="missing_credentials",
         )
 
     try:
-        prev_close_utc = get_xnys_calendar().previous_close(now).to_pydatetime().astimezone(UTC)
+        prev_close_utc = previous_close or get_xnys_calendar().previous_close(
+            now
+        ).to_pydatetime().astimezone(UTC)
     except Exception as exc:
-        raise AlpacaSipBarsError(f"XNYS previous close unavailable for {now}: {exc}") from exc
+        raise AlpacaSipBarsError(
+            "XNYS previous close unavailable", state="UNKNOWN", reason="calendar_previous_close"
+        ) from exc
     start = prev_close_utc - timedelta(minutes=30)
     request = StockBarsRequest(
         symbol_or_symbols=list(universe),
@@ -649,11 +744,23 @@ def fetch_alpaca_sip_bars(
     try:
         client = factory(key, secret)
         raw_bars = client.get_stock_bars(request)
+    except AlpacaSipBarsError:
+        raise
     except Exception as exc:
         # SDK APIError (HTTP status), requests transport errors and malformed-body ValueErrors
         # all fail closed; the secret-bearing request is never echoed.
+        status = exc.status_code if isinstance(exc, APIError) else None
+        state, reason = "DATA_ERROR", "bars_request_failed"
+        if isinstance(exc, (TimeoutError, ObserverTimeout)) or status in (408, 504):
+            state, reason = "DEPENDENCY_TIMEOUT", "bars_timeout"
+        elif status == 403:
+            state, reason = "ENTITLEMENT_UNKNOWN", "sip_access_denied"
+        elif status == 401:
+            state, reason = "AUTHENTICATION_FAILURE", "credentials_rejected"
         raise AlpacaSipBarsError(
-            f"Alpaca SIP bars request failed: {type(exc).__name__}: {exc}"
+            f"Alpaca SIP bars request failed: {type(exc).__name__}",
+            state=state,
+            reason=reason,
         ) from exc
     if not isinstance(raw_bars, Mapping):
         raise AlpacaSipBarsError(
@@ -704,12 +811,11 @@ def fetch_alpaca_sip_bars(
         raise AlpacaSipBarsError("Alpaca SIP returned zero bars for the requested universe")
 
     latest_ts = max(row["bar_ts_utc"] for rows in parsed.values() for row in rows)
-    bar_age_sec = (now - latest_ts).total_seconds()
-    if bar_age_sec > max_bar_age_sec:
-        raise AlpacaSipBarsError(
-            f"Alpaca SIP newest bar {latest_ts.isoformat()} is {bar_age_sec:.0f}s old "
-            f"(> max_bar_age_sec={max_bar_age_sec:g}); refusing stale bars"
-        )
+    _check_freshness(now, latest_ts, max_bar_age_sec)
+    # A single fresh symbol cannot make a stale cross-section current.
+    newest = sorted((max(r["bar_ts_utc"] for r in rows) for rows in parsed.values()), reverse=True)
+    if len(newest) >= MIN_COHORT_SIZE:
+        _check_freshness(now, newest[MIN_COHORT_SIZE - 1], max_bar_age_sec)
     segment_start = _session_segment_start(
         [row["bar_ts_utc"] for rows in parsed.values() for row in rows], latest_ts
     )
@@ -772,6 +878,7 @@ def run_once(
     external_sip_bars: Sequence[SipBar] | None = None,
     now_utc: datetime | None = None,
     bars_source: BarsSource | None = None,
+    max_bar_age_sec: float = DEFAULT_MAX_BAR_AGE_SEC,
 ) -> Path:
     """Execute one complete WSL-native 24/5 advisory cycle and publish atomic manifest."""
     resolved_root = resolve_repo_root(repo_root)
@@ -807,6 +914,11 @@ def run_once(
         latest_rows = polars_ranked.filter(pl.col("bar_ts_utc") == latest_ts).to_dicts()
     else:
         latest_ts, latest_rows = _select_alert_cross_section(polars_ranked)
+        if bars_source == "alpaca_sip":
+            classify_session_bucket_et(latest_ts)
+            _check_freshness(now_utc or datetime.now(UTC), latest_ts, max_bar_age_sec)
+            if latest_ts != bars_df["bar_ts_utc"].max():
+                raise AlpacaSipBarsError("Refusing to carry an earlier cohort forward")
 
     sample_alert_records: list[XsRankedAlertRecord] = []
     sample_alert_sides: list[AlertSide] = []
@@ -987,6 +1099,8 @@ def run_once(
         sample_alerts_out.append(alert_dict)
 
     generated_at_utc = datetime.now(tz=UTC) if now_utc is None else _normalize_bar_ts_utc(now_utc)
+    if bars_source == "alpaca_sip":
+        _check_freshness(generated_at_utc, _normalize_bar_ts_utc(latest_ts), max_bar_age_sec)
     source_freshness_sec = max(0.0, (generated_at_utc - source_latest_bar_utc).total_seconds())
 
     manifest_payload: dict[str, Any] = {
@@ -1129,8 +1243,10 @@ FAIL_CLOSED_EXIT_CODE: Final[int] = 2
 
 def _fail_closed(*, stage: str, bars_source: str, mode: str, exc: BaseException) -> int:
     """Emit one structured JSON fail-closed record on stderr and return exit code 2."""
-    record = {
+    record: dict[str, Any] = {
         "event": "wsl_24x5_daemon_fail_closed",
+        "state": "DATA_ERROR",
+        "reason": stage,
         "status": "FAIL-CLOSED",
         "stage": stage,
         "bars_source": bars_source,
@@ -1141,6 +1257,10 @@ def _fail_closed(*, stage: str, bars_source: str, mode: str, exc: BaseException)
         "manifest_published": False,
         "generated_at_utc": datetime.now(tz=UTC).isoformat(),
     }
+    if isinstance(exc, AlpacaSipBarsError):
+        record.update(state=exc.state, reason=exc.reason)
+        if exc.age is not None:
+            record["bar_age_sec"] = exc.age
     sys.stderr.write(
         f"FAIL-CLOSED bars_source={bars_source} stage={stage}: {exc}\n"
         + json.dumps(record, sort_keys=True)
@@ -1149,8 +1269,26 @@ def _fail_closed(*, stage: str, bars_source: str, mode: str, exc: BaseException)
     return FAIL_CLOSED_EXIT_CODE
 
 
+def _bars_deadline(_signal: int, _frame: object) -> None:
+    raise AlpacaSipBarsError(
+        "SIP request deadline exceeded", state="DEPENDENCY_TIMEOUT", reason="bars_timeout"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(argv)
+    try:
+        args = _parse_args(argv)
+    except SystemExit as exc:
+        if exc.code != 2:
+            raise
+        return _fail_closed(
+            stage="config",
+            bars_source="unknown",
+            mode="unknown",
+            exc=AlpacaSipBarsError(
+                "Invalid daemon arguments", state="CONFIG_ERROR", reason="invalid_arguments"
+            ),
+        )
     if not args.once:
         raise RuntimeError(
             "Polling loops are prohibited; invoke with --once (systemd timer drives cadence)."
@@ -1160,13 +1298,56 @@ def main(argv: list[str] | None = None) -> int:
     if args.bars_source == "alpaca_sip":
         verify_risk_kernel_sha256(resolve_repo_root(args.repo_root))
         enforce_live_execution_disabled()
+        now = datetime.now(UTC)
         try:
-            external_bars_df, external_sip_bars = fetch_alpaca_sip_bars(
-                args.symbols,
-                now_utc=datetime.now(tz=UTC),
-                max_bar_age_sec=args.max_bar_age_sec,
-            )
+            if not all(resolve_alpaca_env_creds(ALPACA_SIP_ACCOUNT)):
+                raise AlpacaSipBarsError(
+                    "Missing paper credentials",
+                    state="SECRET_INJECTOR_FAILURE",
+                    reason="missing_credentials",
+                )
+            try:
+                closed = _sip_closure(now)
+                cache = os.environ.get("CACHE_DIRECTORY")
+                previous = _regular_clock(now, Path(cache) / "xnys.json") if cache else None
+            except AlpacaSipBarsError:
+                raise
+            except Exception as exc:
+                raise AlpacaSipBarsError(
+                    "Calendar unavailable", state="UNKNOWN", reason="calendar_unavailable"
+                ) from exc
+            if closed:
+                (args.manifest_dir / MANIFEST_FILENAME).unlink(missing_ok=True)
+                print(
+                    json.dumps(
+                        {
+                            "event": "wsl_24x5_daemon_closed",
+                            "state": "CLOSED",
+                            "reason": closed,
+                            "generated_at_utc": now.isoformat(),
+                            "manifest_published": False,
+                            "order_eligible": False,
+                        }
+                    )
+                )
+                return 0
+            # alpaca-py has no transport timeout. Bound all pages and retries
+            # inside the 60 second service deadline, leaving time for diagnostics.
+            old_handler = signal.signal(signal.SIGALRM, _bars_deadline)
+            try:
+                signal.alarm(35)
+                external_bars_df, external_sip_bars = fetch_alpaca_sip_bars(
+                    args.symbols,
+                    now_utc=now,
+                    previous_close=previous,
+                    max_bar_age_sec=args.max_bar_age_sec,
+                )
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, old_handler)
         except (AlpacaSipBarsError, PermissionError) as exc:
+            # A failed tick cannot leave yesterday's advisory in the current slot.
+            (args.manifest_dir / MANIFEST_FILENAME).unlink(missing_ok=True)
             return _fail_closed(
                 stage="fetch", bars_source=args.bars_source, mode=args.mode, exc=exc
             )
@@ -1179,8 +1360,11 @@ def main(argv: list[str] | None = None) -> int:
             external_bars_df=external_bars_df,
             external_sip_bars=external_sip_bars,
             bars_source=args.bars_source,
+            max_bar_age_sec=args.max_bar_age_sec,
         )
     except RuntimeError as exc:
+        if args.bars_source == "alpaca_sip":
+            (args.manifest_dir / MANIFEST_FILENAME).unlink(missing_ok=True)
         # CLOSED-session bars, degenerate cross-sections and parity/provenance violations
         # refuse to publish; exit 2 with a structured record instead of a traceback.
         return _fail_closed(stage="run_once", bars_source=args.bars_source, mode=args.mode, exc=exc)
@@ -1189,4 +1373,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if runtime := os.environ.get("RUNTIME_DIRECTORY"):
+        (Path(runtime) / "python-started").touch()
     raise SystemExit(main())

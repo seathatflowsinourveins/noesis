@@ -399,7 +399,10 @@ def test_main_run_once_runtime_error_exits_2_with_structured_json(
 
 
 def test_main_closed_session_real_bars_exit_2_without_manifest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    paper_creds: None,
 ) -> None:
     """A weekend (CLOSED) external cross-section is refused by run_once and main exits 2."""
     import scripts.run_wsl_24x5_daemon as daemon
@@ -426,6 +429,8 @@ def test_main_closed_session_real_bars_exit_2_without_manifest(
         return pl.DataFrame(rows, schema_overrides={"bar_ts_utc": pl.Datetime("us", "UTC")}), []
 
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    # An open timer tick with invalid weekend data must still fail.
+    monkeypatch.setattr(daemon, "_sip_closure", lambda _: None)
     monkeypatch.setattr(daemon, "fetch_alpaca_sip_bars", _fake_fetch)
     rc = main(["--once", "--bars-source", "alpaca_sip", "--manifest-dir", str(tmp_path / "out")])
     assert rc == 2
@@ -723,3 +728,243 @@ def test_ps1_manifest_wires_verdict_and_restic_gate_source_contract() -> None:
     assert "[System.Text.Json.JsonDocument]::Parse(" in receipt_fn
     assert "ConvertFrom-Json" not in receipt_fn
     assert "switch -CaseSensitive ($mode)" in text
+
+
+# Advisory timer state transitions, with no external transport.
+@pytest.fixture
+def daemon_cycle(monkeypatch, capsys, tmp_path, paper_creds):
+    import scripts.run_wsl_24x5_daemon as daemon
+
+    def invoke(now: datetime, client: _FakeBarsClient, *args: str):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls.fromtimestamp(now.timestamp(), tz)
+
+        monkeypatch.setattr(daemon, "datetime", Clock)
+        monkeypatch.setattr(daemon, "_default_bars_client", client.factory)
+        rc = main(
+            [
+                "--once",
+                "--bars-source",
+                "alpaca_sip",
+                "--manifest-dir",
+                str(tmp_path / "out"),
+                *args,
+            ]
+        )
+        captured = capsys.readouterr()
+        raw = captured.err if rc else captured.out
+        return rc, json.loads(raw.strip().splitlines()[-1])
+
+    return invoke
+
+
+@pytest.mark.parametrize(
+    ("when", "reason"),
+    [
+        ("2026-12-11T20:03:00-05:00", "weekend"),
+        ("2026-12-12T15:00:00-05:00", "weekend"),
+        ("2026-12-25T11:00:00-05:00", "holiday"),
+        ("2021-12-25T11:00:00-05:00", "weekend"),
+        ("2026-11-27T17:01:00-05:00", "early_close"),
+        ("2026-12-10T20:15:00-05:00", "sip_nightly_pause"),
+    ],
+)
+def test_timer_closed(daemon_cycle, when, reason, tmp_path):
+    client = _FakeBarsClient(exc=TimeoutError())
+    rc, record = daemon_cycle(datetime.fromisoformat(when).astimezone(UTC), client)
+    assert rc == 0 and record["state"] == "CLOSED" and record["reason"] == reason
+    assert not client.requests and not record["manifest_published"]
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "when",
+    [
+        "2026-12-10T04:01:00-05:00",
+        "2026-12-10T09:30:00-05:00",
+        "2026-12-10T19:59:00-05:00",
+        "2026-12-10T21:00:00-05:00",
+        "2026-12-11T03:59:00-05:00",
+        "2026-11-27T16:59:00-05:00",
+        "2026-12-13T21:00:00-05:00",
+    ],
+)
+def test_timer_eligible_feed_timeout(daemon_cycle, when):
+    client = _FakeBarsClient(exc=TimeoutError("private transport error"))
+    rc, record = daemon_cycle(datetime.fromisoformat(when).astimezone(UTC), client)
+    assert rc == 2 and record["state"] == "DEPENDENCY_TIMEOUT"
+    assert record["reason"] == "bars_timeout" and len(client.requests) == 1
+    assert "private transport error" not in str(record)
+
+
+@pytest.mark.parametrize("fault", ["expired", "failure"])
+def test_timer_unknown_calendar(daemon_cycle, monkeypatch, fault):
+    import scripts.run_wsl_24x5_daemon as daemon
+
+    def broken(_day):
+        if fault == "failure":
+            raise ValueError("no calendar")
+        return {"consistent": False, "reason": "exchange_calendars_out_of_range"}
+
+    monkeypatch.setattr(daemon.eng, "session_calendar_consistency", broken)
+    client = _FakeBarsClient(exc=TimeoutError())
+    rc, record = daemon_cycle(datetime(2026, 12, 12, 19, 19, tzinfo=UTC), client)
+    assert rc == 2 and record["state"] == "UNKNOWN" and record["reason"].startswith("calendar_")
+    assert not client.requests
+
+
+def test_timer_entitlement_unknown(daemon_cycle):
+    error = SimpleNamespace(response=SimpleNamespace(status_code=403), request=None)
+    client = _FakeBarsClient(exc=APIError('{"message":"fixture"}', error))
+    rc, record = daemon_cycle(NOW_UTC, client)
+    assert rc == 2 and record["state"] == "ENTITLEMENT_UNKNOWN"
+    assert record["reason"] == "sip_access_denied" and not record["manifest_published"]
+
+
+def test_timer_missing_injection(daemon_cycle, monkeypatch):
+    for name in _CRED_ENV:
+        monkeypatch.delenv(name, raising=False)
+    rc, record = daemon_cycle(NOW_UTC, _FakeBarsClient())
+    assert rc == 2 and record["state"] == "SECRET_INJECTOR_FAILURE"
+    assert record["reason"] == "missing_credentials"
+
+
+def test_timer_corrupt_config(daemon_cycle):
+    rc, record = daemon_cycle(NOW_UTC, _FakeBarsClient(), "--max-bar-age-sec", "bad")
+    assert rc == 2 and record["state"] == "CONFIG_ERROR"
+    assert record["reason"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize("age", [301, 601])
+def test_timer_stale_open(daemon_cycle, age, tmp_path):
+    client = _FakeBarsClient()
+    rc, record = daemon_cycle(NOW_UTC + timedelta(seconds=age), client)
+    assert rc == 2 and record["state"] == "STALE_OPEN"
+    assert record["reason"] == "bar_age_exceeded" and record["bar_age_sec"] == age
+    assert len(client.requests) == 1 and not record["manifest_published"]
+    assert "sample_alerts" not in record and not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("age", [299, 300])
+def test_timer_fresh_limit(age, paper_creds):
+    client = _FakeBarsClient()
+    df, _ = _fetch(client, now_utc=NOW_UTC + timedelta(seconds=age))
+    assert df.height and len(client.requests) == 1
+
+
+def test_timer_no_older_cohort_carry(paper_creds):
+    payload = _fake_bars_payload()["bars"]
+    for sym in SYMBOLS[1:]:
+        payload[sym] = payload[sym][:-6]
+    with pytest.raises(AlpacaSipBarsError, match="stale"):
+        _fetch(_FakeBarsClient(payload=payload))
+
+
+def test_timer_clock_cache(daemon_cycle, monkeypatch, tmp_path):
+    import scripts.run_wsl_24x5_daemon as daemon
+
+    cal = daemon.get_xnys_calendar()
+    calls = []
+    original = cal.next_open
+
+    def counted(minute):
+        calls.append(minute)
+        return original(minute)
+
+    monkeypatch.setattr(cal, "next_open", counted)
+    monkeypatch.setenv("CACHE_DIRECTORY", str(tmp_path / "cache"))
+    client = _FakeBarsClient(exc=TimeoutError())
+    for hour, minute in [(14, 28), (14, 29), (14, 30), (20, 59), (21, 0), (21, 1)]:
+        rc, _ = daemon_cycle(NOW_UTC.replace(hour=hour, minute=minute), client)
+        assert rc == 2
+    assert len(calls) == 3 and len(client.requests) == 6
+
+
+@pytest.mark.parametrize("minute", ["19:19", "21:26", "22:43"])
+def test_timer_maintenance_timeout(minute, paper_creds):
+    # During 19:00-22:44Z the stream and paper APIs may also be down. An
+    # already attempted REST request still has to report its own timeout.
+    from tier0_sota.live.scanner import Timeout as ObserverTimeout
+
+    now = datetime.fromisoformat(f"2026-12-12T{minute}:00+00:00")
+    client = _FakeBarsClient(exc=ObserverTimeout())
+    with pytest.raises(AlpacaSipBarsError) as failure:
+        _fetch(client, now_utc=now)
+    assert getattr(failure.value, "state", None) == "DEPENDENCY_TIMEOUT"
+    assert len(client.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [("exit-code", "SECRET_INJECTOR_FAILURE"), ("timeout", "DEPENDENCY_TIMEOUT")],
+)
+def test_timer_launcher_failure(result, expected, tmp_path):
+    import shlex
+
+    text = DAEMON_UNIT.read_text()
+    assert "SuccessExitStatus" not in text
+    command = next(
+        line.split("=", 1)[1] for line in text.splitlines() if line.startswith("ExecStopPost=")
+    )
+    proc = subprocess.run(
+        shlex.split(command.replace("$$", "$")),
+        env={
+            "RUNTIME_DIRECTORY": str(tmp_path),
+            "SERVICE_RESULT": result,
+            "EXIT_STATUS": "2",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert expected in proc.stdout and "reason=" in proc.stdout
+
+
+def test_timer_sdk_blocked_during_request(daemon_cycle):
+    import signal
+
+    class BlockedClient(_FakeBarsClient):
+        def get_stock_bars(self, request_params):
+            signal.raise_signal(signal.SIGALRM)
+            raise AssertionError("deadline did not interrupt transport")
+
+    previous = signal.signal(signal.SIGALRM, signal.SIG_IGN)
+    try:
+        rc, record = daemon_cycle(NOW_UTC, BlockedClient())
+        assert signal.getsignal(signal.SIGALRM) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+    assert rc == 2 and record["state"] == "DEPENDENCY_TIMEOUT"
+
+
+def test_timer_no_stale_previous_manifest(daemon_cycle, tmp_path):
+    from scripts.run_wsl_24x5_daemon import MANIFEST_FILENAME
+
+    bars, sip = _fetch(_FakeBarsClient())
+    path = run_once(
+        manifest_dir=tmp_path / "out",
+        external_bars_df=bars,
+        external_sip_bars=sip,
+        bars_source="alpaca_sip",
+        now_utc=NOW_UTC + timedelta(seconds=299),
+    )
+    assert path.name == MANIFEST_FILENAME and json.loads(path.read_text())["sample_alerts"]
+    rc, _ = daemon_cycle(NOW_UTC + timedelta(seconds=301), _FakeBarsClient())
+    assert rc == 2 and not path.exists()
+
+
+def test_timer_valid_clock_cannot_override_failed_authority(daemon_cycle, tmp_path, monkeypatch):
+    import scripts.run_wsl_24x5_daemon as daemon
+
+    monkeypatch.setenv("CACHE_DIRECTORY", str(tmp_path / "cache"))
+    client = _FakeBarsClient(exc=TimeoutError())
+    daemon_cycle(NOW_UTC, client)
+    monkeypatch.setattr(
+        daemon.eng,
+        "session_calendar_consistency",
+        lambda _: {"consistent": False, "reason": "inconsistent"},
+    )
+    rc, report = daemon_cycle(NOW_UTC + timedelta(minutes=1), client)
+    assert rc == 2 and report["state"] == "UNKNOWN" and len(client.requests) == 1
