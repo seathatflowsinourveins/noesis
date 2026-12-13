@@ -3064,3 +3064,93 @@ def test_629_adverse_recovery(evidence, plane):
     assert error["adverse_unprotected_shares"] == 2
     evidence[plane + "_exec"].chmod(0o600)
     assert _display(route)[field] == 2
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["rest", "ws"])
+@pytest.mark.parametrize(
+    "scenario,expected,reason",
+    [
+        ("missing_coverage", 3, "COVERAGE_MISSING"),
+        ("missing_execution", 3, "EXECUTION_MISSING"),
+        ("positions_only", 2.75, "COVERAGE_MISSING"),
+        ("audit_only", 1.5, "COVERAGE_MISSING"),
+        ("observer_larger", 3, "OBSERVER_COVERAGE_CONFLICT"),
+        ("coverage_larger", 2, "OBSERVER_COVERAGE_CONFLICT"),
+        ("protected", None, None),
+    ],
+)
+def test_629_observer_gap(evidence, stream, scenario, expected, reason):
+    observer = json.loads(evidence["observer"].read_text())
+    position = observer["open_positions"][0]
+    if scenario in ("observer_larger", "coverage_larger"):
+        row = json.loads(evidence["live"].read_text())["share_protection_table"][0]
+        row.update(natively_protected_shares=1, unprotected_shares_count=2, mode="NATIVE_PARTIAL")
+        _change(
+            evidence["live"],
+            share_protection_table=[row],
+            all_shares_protected=False,
+            unprotected_shares_count=2,
+        )
+    elif scenario != "protected":
+        evidence["live_exec" if scenario == "missing_execution" else "live"].unlink()
+
+    if scenario == "positions_only":
+        position.update(protected_shares=1, unprotected_shares=2)
+        observer["open_positions"].append(
+            dict(position, symbol="SECOND", protected_shares=2.25, unprotected_shares=0.75)
+        )
+    elif scenario == "audit_only":
+        observer["lossless_coverage_audit"] = {"live_unprotected_shares_count": 1.5}
+    else:
+        gap = {"protected": 0, "coverage_larger": 1}.get(scenario, 3)
+        observer.update(live_unprotected_shares_count=gap, all_live_shares_protected=gap == 0)
+        position.update(protected_shares=3 - gap, unprotected_shares=gap)
+        if scenario == "missing_execution":
+            del position["unprotected_shares"]
+    evidence["observer"].write_text(json.dumps(observer))
+
+    if stream:
+        with TestClient(main.app).websocket_connect("/ws/finos_live_tier1") as ws:
+            rows = ws.receive_json()["rows"]
+    else:
+        rows = TestClient(main.app).get("/tier0/finos-live-tier1").json()["rowData"]
+    assert rows
+    for result in rows:
+        assert result["protection_reason"] == reason
+        if reason:
+            _denied(result)
+            assert result["protected_shares"] == 0
+        else:
+            assert result["advisory_status"] == "OK_24X5_PROTECTED"
+        assert result["adverse_unprotected_shares"] == expected
+
+
+@pytest.mark.parametrize(
+    "value,reason",
+    [
+        (-1, "INVALID_QUANTITY"),
+        (True, "INVALID_QUANTITY"),
+        ("3", "OBSERVER_COVERAGE_CONFLICT"),
+        (float("inf"), "TELEMETRY_INVALID_JSON"),
+    ],
+)
+def test_629_observer_gap_invalid(evidence, value, reason):
+    _change(evidence["observer"], live_unprotected_shares_count=value)
+    result = _display("finos-live-tier1")
+    _denied(result)
+    assert result["protection_reason"] == reason
+    assert result["adverse_unprotected_shares"] is None
+
+
+def test_629_observer_gap_stream_update(evidence):
+    evidence["live"].unlink()
+    _change(evidence["observer"], live_unprotected_shares_count=1)
+    with TestClient(main.app).websocket_connect("/ws/finos_live_tier1") as ws:
+        initial = ws.receive_json()["rows"][0]
+        _denied(initial)
+        assert initial["adverse_unprotected_shares"] == 1
+        _change(evidence["observer"], live_unprotected_shares_count=3)
+        updated = ws.receive_json()["rows"][0]
+        _denied(updated)
+        assert updated["adverse_unprotected_shares"] == 3
+        assert updated["protection_reason"] == initial["protection_reason"] == "COVERAGE_MISSING"

@@ -1972,7 +1972,13 @@ def _gap(doc: dict[str, Any]) -> Decimal:
     )
 
 
-def _adverse_gap(cov: dict[str, Any], exe: dict[str, Any], ibkr: dict[str, Any]) -> float | None:
+def _adverse_gap(
+    cov: dict[str, Any],
+    exe: dict[str, Any],
+    ibkr: dict[str, Any],
+    *,
+    observer: dict[str, Any] | None = None,
+) -> float | None:
     # Preserve the largest reported gap even if its source cannot certify the book.
     def reported(doc: dict[str, Any]) -> Decimal:
         value = Decimal(0)
@@ -1987,6 +1993,21 @@ def _adverse_gap(cov: dict[str, Any], exe: dict[str, Any], ibkr: dict[str, Any])
     rows_total = Decimal(0)
     for row in _as_list(cov.get("share_protection_table")):
         rows_total += reported(_as_dict(row))
+    if observer is not None:
+        # The observer repeats its book total in the audit. Compare independent
+        # reports without adding the same exposure twice or changing the verdict.
+        def observer_quantity(value: Any) -> Decimal:
+            if type(value) in (int, float):
+                with contextlib.suppress(_InvalidEvidence):
+                    return _quantity(value)
+            return Decimal(0)
+
+        for source in (observer, _as_dict(observer.get("lossless_coverage_audit"))):
+            gaps.append(observer_quantity(source.get("live_unprotected_shares_count")))
+        observer_total = Decimal(0)
+        for pos in _as_list(observer.get("open_positions")):
+            observer_total += observer_quantity(_as_dict(pos).get("unprotected_shares"))
+        gaps.append(observer_total)
     largest = max(*gaps, rows_total)
     return float(largest) if largest else None
 
@@ -6359,7 +6380,7 @@ def _build_live_tier1_stream_rows(
     assessment = dict(
         protection_status="UNAVAILABLE" if reason else "CURRENT",
         protection_reason=reason,
-        adverse_unprotected_shares=_adverse_gap(live_cov, live_exe, {}),
+        adverse_unprotected_shares=_adverse_gap(live_cov, live_exe, {}, observer=doc),
         reported_protection_failure=live_cov.get("all_shares_protected") is False,
     )
     feed_info = _resolve_feed_telemetry(active_session, safe_exe, safe_cov)
