@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +26,7 @@ class Job:
         self.etc = self.home / "etc"
         self.primary = root / "primary"
         self.secondary = root / "secondary"
+        self.output = ""
         self.env = {
             "HOME": str(self.home),
             "TMPDIR": str(root),
@@ -89,6 +91,7 @@ class Job:
         writer.write_text(script)
         proc = subprocess.run(
             ["/bin/bash", "-e", str(writer)],
+            umask=0o022,
             cwd=self.root,
             env=self.env,
             check=False,
@@ -100,7 +103,7 @@ class Job:
         return proc.stdout
 
     def receipt(self, script: str = WRITER) -> dict[str, Any]:
-        self.run(script)
+        self.output = self.run(script)
         return json.loads((self.root / "receipt.json").read_text())
 
     def rows(self, store: Path) -> list[dict[str, Any]]:
@@ -125,7 +128,13 @@ def captured(tmp_path_factory: pytest.TempPathFactory) -> tuple[Job, dict[str, A
         os.utime(link, ns=(stamp, stamp), follow_symlinks=False)
     (wants / "tier0-regular.service").touch()
     (units / "fake.target.wants").symlink_to(wants)
-    receipt = job.receipt()
+    # Observe actual creation permissions at the caller before any chmod.
+    observe = 'Path(sys.argv[11] + ".initial").write_text(str(tmp.stat().st_mode))'
+    script = WRITER.replace(
+        "stream.write(payload)", f"if mode == 0o600: {observe}\n        stream.write(payload)"
+    )
+    script = script.replace("os.chmod(tmp, 0o644)", observe + "\nos.chmod(tmp, 0o644)")
+    receipt = job.receipt(script)
     job.restic(job.primary, "restore", receipt["snapshot_id"], "--target", str(job.root / "out"))
     return job, receipt
 
@@ -164,7 +173,125 @@ def test_system_config_digests(captured):
         path = job.etc / name
         data = os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes()
         files[str(path)] = hashlib.sha256(data).hexdigest()
-    assert receipt["system_config"] == {"count": len(files), "sha256": files}
+    assert receipt["system_config"]["count"] == len(files)
+    assert inventory(job, receipt) == files
+
+
+def inventory(job, receipt):
+    config = receipt["system_config"]
+    # The pre-custody draft stored the inventory inline.
+    if "sha256" in config:
+        return config["sha256"]
+    detail = json.loads((job.root / config["detail_file"]).read_bytes())
+    assert detail["snapshot_id"] == receipt["snapshot_id"]
+    assert detail["count"] == config["count"] == len(detail["sha256"])
+    return detail["sha256"]
+
+
+@pytest.mark.parametrize("kind", ["nested-name", "link-name", "nested-digest", "link-digest"])
+def test_omit_file_details_from_stdout(captured, kind):
+    job, receipt = captured
+    path = job.etc / (
+        "noesis/nested/control"
+        if kind.startswith("nested")
+        else "systemd/system/multi-user.target.wants/tier0-unit.service"
+    )
+    value = str(path) if kind.endswith("name") else inventory(job, receipt)[str(path)]
+    assert value not in job.output
+    assert value not in (job.root / "receipt.json").read_text()
+
+
+def test_primary_summary(captured):
+    job, receipt = captured
+    public = json.loads(job.output)
+    for doc in (receipt, public):
+        assert doc["snapshot_id"] == doc["primary_z"]["snapshot_id"] == receipt["snapshot_id"]
+        assert doc["primary_z"]["status"] == "OK"
+        assert doc["verified_restore_ok"] is True and doc["exit_code"] == 0
+        assert doc["live_execution_enabled"] is False
+        assert doc["restic_version"] == receipt["restic_version"]
+        assert doc["system_config"]["count"] == 5
+
+
+def test_private_detail_permissions(captured):
+    job, receipt = captured
+    initial = stat.S_IMODE(int((job.root / "receipt.json.initial").read_text()))
+    public = job.root / "receipt.json"
+    detail = job.root / receipt["system_config"].get("detail_file", public.name)
+    assert (initial, stat.S_IMODE(detail.stat().st_mode)) == (0o600, 0o600)
+    assert stat.S_IMODE(public.stat().st_mode) == 0o644
+
+
+def test_raw_bytes_only(tmp_path):
+    job = Job(tmp_path)
+    path = job.etc / "noesis/nested/control"
+    target = "../invented"
+    path.write_bytes(os.fsencode(target))
+    regular = inventory(job, job.receipt())
+    path.unlink()
+    path.symlink_to(target)
+    linked = job.receipt()
+    assert inventory(job, linked) == regular
+    assert "Paths and raw bytes only" in linked["system_config"]["description"]
+
+
+def test_changed_target_preserves_neighbor(tmp_path):
+    job = Job(tmp_path)
+    path = job.etc / "noesis/link"
+    path.symlink_to("../first")
+    first = inventory(job, job.receipt())
+    path.unlink()
+    path.symlink_to("../second")
+    second = inventory(job, job.receipt())
+    assert first.pop(str(path)) != second.pop(str(path))
+    assert first == second
+
+
+def test_empty_config(tmp_path):
+    job = Job(tmp_path)
+    shutil.rmtree(job.etc)
+    doc = job.receipt()
+    assert inventory(job, doc) == {}
+    assert json.loads(job.output)["system_config"]["count"] == 0
+
+
+@pytest.mark.parametrize("kind", ["present", "missing", "legacy"])
+def test_receipt_readers(captured, tmp_path, kind):
+    job, receipt = captured
+    path = tmp_path / "receipt.json"
+    if kind == "legacy":
+        receipt = {k: receipt[k] for k in ("exit_code", "finished_at_utc", "verified_restore_ok")}
+    elif kind == "present" and "detail_file" in receipt["system_config"]:
+        detail = job.root / receipt["system_config"]["detail_file"]
+        (tmp_path / detail.name).hardlink_to(detail)
+    path.write_text(json.dumps(receipt))
+    pwsh = shutil.which("pwsh")
+    assert pwsh
+    for command in (
+        [
+            "/bin/bash",
+            "-ec",
+            'source scripts/preflight_resume.sh; check_restic_backup_receipt "$TEST_RECEIPT"',
+        ],
+        [
+            pwsh,
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            '$ErrorActionPreference="Stop"; . ./scripts/preflight_resume.ps1; '
+            "Test-ResticBackupReceipt -Path $env:TEST_RECEIPT",
+        ],
+    ):
+        result = subprocess.run(
+            command,
+            check=True,
+            cwd=ROOT,
+            env=dict(os.environ, TEST_RECEIPT=str(path)),
+            capture_output=True,
+            timeout=30,
+            text=True,
+        )
+        assert "verified_restore_ok=true" in result.stdout
 
 
 @pytest.mark.parametrize("tag", ["different", "tier0-ext4"])

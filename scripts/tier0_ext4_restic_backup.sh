@@ -214,7 +214,7 @@ IFS= read -r RESTIC_VER < <(restic version)
 RISK_SHA="$(sha256sum "$REPO_ROOT/src/tier0_sota/risk.py" | awk '{print $1}')"
 
 "$REPO_ROOT/.venv/bin/python" -B -c '
-import hashlib, json, os, re, stat, sys
+import hashlib, json, os, re, stat, sys, tempfile
 from pathlib import Path
 
 def copy_identity(work, source_id):
@@ -254,8 +254,8 @@ def copy_identity(work, source_id):
             "copy_action": action, "snapshot_id_unproven_reason": reason}
 
 def system_config(root, restored):
-    # Hash the actual restored selection (including nested /etc/noesis files),
-    # never the live paths. For a symlink the bytes are the raw link target.
+    # Paths and raw bytes only. Even a digest of readlink bytes cannot establish
+    # link type, target, mtime or enablement. Hash the restored selection.
     digests = {}
     base = restored / root.relative_to("/")
     def fail(error):
@@ -287,6 +287,9 @@ for line in reversed(lines):
     if obj.get("message_type") == "summary":
         summary = obj
         break
+out = Path(sys.argv[11])
+detail = out.with_name(out.name + ".system-config.json")
+inventory = system_config(Path(sys.argv[17]), Path(sys.argv[18]))
 receipt = {
     "schema_version": "tier0.restic-ext4-backup-receipt.v2",
     "started_at_utc": sys.argv[2],
@@ -310,7 +313,12 @@ receipt = {
         "restic_copy_ok": True,
         "restic_check_ok": True,
     },
-    "system_config": system_config(Path(sys.argv[17]), Path(sys.argv[18])),
+    "system_config": {
+        "count": inventory["count"],
+        "detail_file": detail.name,
+        "description": "Paths and raw bytes only. Link type, target, mtime and enablement "
+                       "are unverified. Require a matching primary snapshot_id in the detail.",
+    },
     "restic_version": sys.argv[6],
     "live_execution_enabled": False,
     "risk_kernel_sha256": sys.argv[7],
@@ -332,16 +340,34 @@ receipt = {
         "total_duration_secs": summary.get("total_duration"),
     },
 }
-out = Path(sys.argv[11])
+def publish(out, payload, mode):
+    # NamedTemporaryFile creates exclusively at 0600 or narrower, before any
+    # bytes are written. Only the metadata-only v2 file receives its old 0644.
+    with tempfile.NamedTemporaryFile(dir=out.parent, delete_on_close=False) as stream:
+        tmp = Path(stream.name)
+        stream.write(payload)
+        stream.flush()
+        os.fchmod(stream.fileno(), mode)
+        os.replace(tmp, out)
+
 out.parent.mkdir(parents=True, exist_ok=True)
-tmp = out.with_suffix(".json.tmp")
-payload = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
-if len(payload.encode()) > 2**20:
+payload = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
+if len(payload) > 2**20:
     raise SystemExit("Backup receipt exceeds preflight limit of 1 MiB")
-tmp.write_text(payload, encoding="utf-8")
-os.chmod(tmp, 0o644)
-os.replace(tmp, out)
-print(payload, end="")
+# Each replace is atomic. Bind the two files by snapshot id so an interrupted
+# publication can never pass off a newer inventory as the previous one.
+inventory["snapshot_id"] = receipt["snapshot_id"]
+publish(detail, json.dumps(inventory, sort_keys=True).encode(), 0o600)
+publish(out, payload, 0o644)
+print(json.dumps({
+    "snapshot_id": receipt["snapshot_id"],
+    "primary_z": {key: receipt["primary_z"][key] for key in ("snapshot_id", "status")},
+    "restic_version": receipt["restic_version"],
+    "exit_code": receipt["exit_code"],
+    "verified_restore_ok": receipt["verified_restore_ok"],
+    "live_execution_enabled": receipt["live_execution_enabled"],
+    "system_config": {"count": inventory["count"]},
+}))
 ' \
   "$BACKUP_JSON" \
   "$STARTED_UTC" \
