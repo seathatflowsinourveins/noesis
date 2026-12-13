@@ -1031,6 +1031,137 @@ def test_fail_closed_breaker_exit_reserve_tca_quote_and_live_refusal(tmp_path: P
         )
 
 
+def test_run_execution_e2e_a_position_gone_before_the_flatten_order_queues_no_reverse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The regime flip arms AMD to flatten and the position is gone before any order went out.
+
+    Item 835, a difference from main. This is the sequence the end-to-end reverse test below
+    used to stage: the broker's position disappears as soon as the guard is armed, before the
+    supervisor has sent its flatten order. On main that closed the guard and queued the
+    reverse. On this build a reverse is queued only where the regime flip's own flatten
+    order was sent: here the guard is dropped, the cooldown of AMD is recorded as for any
+    close, and nothing is queued or dispatched (counted,
+    ``reverse_not_queued_no_flatten_order_total``).
+    """
+    rev_dir = tmp_path / "e2e_no_reverse"
+    amd_pos = SimpleNamespace(
+        symbol="AMD",
+        qty="10",
+        qty_available="10",
+        side="long",
+        avg_entry_price="150.00",
+        current_price="150.00",
+    )
+    pa1 = _FakePaperBroker(positions=[amd_pos], overnight_symbols={"AMD", "SOXS"})
+    pa2 = _FakePaperBroker(overnight_symbols={"AMD", "SOXS"})
+    pa3 = _FakePaperBroker(overnight_symbols={"AMD", "SOXS"})
+    farm, _ = _make_farm(rev_dir, pa1=pa1, pa2=pa2, pa3=pa3)
+    stop_evt = threading.Event()
+    amd_subscribed = threading.Event()
+    subscribed: set[str] = set()
+    armed_seen: list[bool] = []
+
+    def settle_armed_reverse(snapshot: dict[str, Any]) -> None:
+        if any(p["symbol"] == "AMD" and p["reverse_flatten"] for p in snapshot["active_positions"]):
+            armed_seen.append(True)
+            pa1.positions.clear()  # gone as soon as the guard is armed, before any order
+
+    publisher = Mock(spec_set=execution.ValkeyExecutionPublisher)
+    publisher.publish.side_effect = settle_armed_reverse
+
+    fixed_now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
+    (rev_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": fixed_now.isoformat(),
+                "macro_regime": {"regime": -1},
+                "entries": [
+                    {
+                        "symbol": "AMD",
+                        "side": "BUY",
+                        "session": "OVERNIGHT",
+                        "last_price": 150.00,
+                        "prior_close": 150.00,
+                        "natr_pct": 0.02,
+                        "extreme_mover_eligible": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    data_client = _FakeDataClient({"AMD": (149.98, 150.02), "SOXS": (24.99, 25.01)})
+    data_client.now_override = fixed_now
+
+    class _Stream:
+        def __init__(self, *_a: Any, feed: Any) -> None:
+            self.feed = feed
+
+        def subscribe_trades(self, _callback: Any, *symbols: str) -> None:
+            subscribed.update(symbols)
+            if "AMD" in symbols:
+                amd_subscribed.set()
+
+        def unsubscribe_trades(self, *_symbols: str) -> None:
+            return None
+
+        def run(self) -> None:
+            assert stop_evt.wait(15)
+
+        def stop(self) -> None:
+            stop_evt.set()
+
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _d: farm)
+    monkeypatch.setattr(execution, "StockDataStream", _Stream)
+    monkeypatch.setattr(
+        execution.ExtremeMoverScanner,
+        "from_env",
+        lambda *_a, **_kw: SimpleNamespace(data_client=data_client),
+    )
+    # Bounded by reconciliations, as below: the flat position is found and its close handed
+    # off within the first passes; the run ends some passes after that.
+    wait_for_stream = execution.wait
+    polls = 0
+
+    def poll_streams(futures: Any, *, timeout: float, return_when: str) -> Any:
+        nonlocal polls
+        polls += 1
+        if polls > 6:
+            stop_evt.set()
+        return wait_for_stream(
+            futures, timeout=0 if polls <= 6 else timeout, return_when=return_when
+        )
+
+    with monkeypatch.context() as reverse:
+        _anchor_execution_clock(reverse, fixed_now)
+        reverse.setattr(execution, "wait", poll_streams)
+        reverse.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0.0)
+        execution.run_execution(rev_dir, stop=stop_evt, valkey_publisher=publisher)
+
+    status_doc = json.loads(
+        (rev_dir / "paper_farm_execution_status.json").read_text(encoding="utf-8")
+    )
+    assert armed_seen and amd_subscribed.is_set()
+    # The guard is dropped and the cooldown recorded, as for any close.
+    assert not any(p["symbol"] == "AMD" for p in status_doc["active_positions"])
+    assert status_doc["reentry_cooldowns"]["AMD"]["closed_side"] == "LONG"
+    # No flatten order of the supervisor went out, so no reverse: none queued, none sent.
+    assert not any(
+        str(getattr(r, "client_order_id", "") or "").startswith(execution._HARNESS_EXIT_PREFIX)
+        for r in pa1.submitted_requests
+    )
+    counters = farm.lanes["ALPACA_PA1"].counters
+    assert counters["reverse_not_queued_no_flatten_order_total"] == 1
+    assert status_doc["pending_reverse_count"] == 0 and not status_doc["pending_reverse_queue"]
+    assert status_doc["auto_reverses_dispatched_total"] == 0
+    assert counters.get("auto_reverses_dispatched", 0) == 0
+    assert "SOXS" not in subscribed
+    assert not any(str(getattr(r, "symbol", "")) == "SOXS" for r in pa1.submitted_requests)
+
+
 def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1053,12 +1184,24 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     soxs_subscribed = threading.Event()
     amd_subscribed = threading.Event()
 
-    def settle_armed_reverse(snapshot: dict[str, Any]) -> None:
-        if any(p["symbol"] == "AMD" and p["reverse_flatten"] for p in snapshot["active_positions"]):
-            pa1.positions.clear()  # Broker settles only after the supervisor actually arms AMD.
+    # Item 835: a reverse is queued only where the regime flip's own flatten order was sent
+    # (a position that closes before that order goes out queues none). The broker therefore
+    # settles AMD when the supervisor's flatten order arrives, not when the guard is armed:
+    # this fake fills every order at once and sets the position to the order's own quantity,
+    # so the flatten's fill is made to leave the lane flat.
+    submit_to_broker = pa1.submit_order
+
+    def submit_and_settle_the_flatten(req: Any) -> SimpleNamespace:
+        order = submit_to_broker(req)
+        if str(getattr(req, "client_order_id", "") or "").startswith(
+            execution._HARNESS_EXIT_PREFIX
+        ):
+            pa1.positions.clear()
+        return order
+
+    pa1.submit_order = submit_and_settle_the_flatten  # type: ignore[method-assign]
 
     publisher = Mock(spec_set=execution.ValkeyExecutionPublisher)
-    publisher.publish.side_effect = settle_armed_reverse
 
     # Bearish macro regime (-1) flips AMD LONG guard into reverse_flatten=True on first refresh.
     fixed_now = _PRE_CUTOVER_OVERNIGHT_BOATS_UTC
@@ -1144,6 +1287,9 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     with monkeypatch.context() as reverse:
         _anchor_execution_clock(reverse, fixed_now)
         reverse.setattr(execution, "wait", poll_streams)
+        # Item 835: a flat close is seen by the coverage pass, not by a rebuild on every tick.
+        # A pass on every tick keeps this test bounded by reconciliations rather than seconds.
+        reverse.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0.0)
         execution.run_execution(rev_dir, stop=stop_evt, valkey_publisher=publisher)
 
     status_doc = json.loads(

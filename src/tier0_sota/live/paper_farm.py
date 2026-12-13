@@ -6207,6 +6207,9 @@ class AlpacaPaperLane:
     broker_last_equity: Decimal | None = None
     broker_equity_synced_at_utc: str | None = None
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
+    # When the account refresh last set the margin snapshot (the snapshot carries no time of
+    # its own). The end-of-day trim records the snapshot's age with each trim (Item 835).
+    margin_snapshot_at: datetime | None = None
     # Advance before dispatch: a lost or rejected reply also invalidates an earlier snapshot.
     broker_mutation_attempts: int = field(default=0, init=False, repr=False, compare=False)
     _last_response: _TradingResponse | None = field(default=None, init=False)
@@ -6714,6 +6717,7 @@ class AlpacaPaperLane:
             self.broker_mutation_attempts += 1
             order = self.trading_client.submit_order(request)
         except APIError as exc:
+            self._count_order_call_rate_refusal("submit", exc)
             if journaled_entry and intent in _ENTRY_INTENTS and (code := _entry_refusal_http(exc)):
                 # All entry paths (scanner, reverse, TV and batch) journal before sending.
                 # Commit the outcome before releasing the symbol. Never infer it from a 404.
@@ -6807,13 +6811,37 @@ class AlpacaPaperLane:
         """Choke point: the only place this lane replaces a working order."""
         self._authorize_broker_mutation(intent)
         self.broker_mutation_attempts += 1
-        return self.trading_client.replace_order_by_id(order_id, request)
+        try:
+            return self.trading_client.replace_order_by_id(order_id, request)
+        except APIError as exc:
+            self._count_order_call_rate_refusal("replace", exc)
+            raise
 
     def broker_cancel(self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE") -> Any:
         """Choke point: the only place this lane cancels one order."""
         self._authorize_broker_mutation(intent)
         self.broker_mutation_attempts += 1
-        return self.trading_client.cancel_order_by_id(order_id)
+        try:
+            return self.trading_client.cancel_order_by_id(order_id)
+        except APIError as exc:
+            self._count_order_call_rate_refusal("cancel", exc)
+            raise
+
+    def _count_order_call_rate_refusal(self, call: str, exc: APIError) -> None:
+        """Count a submit, cancel or replace the broker refused for rate (HTTP 429).
+
+        Apart from every other refusal of an order call, in total and by call
+        (``order_call_rate_refused_total``, ``order_call_rate_refused_<call>``).
+        """
+        if exc.status_code != 429:
+            return
+        for key in ("order_call_rate_refused_total", f"order_call_rate_refused_{call}"):
+            self.counters[key] = self.counters.get(key, 0) + 1
+        logging.getLogger(__name__).warning(
+            "order_call_rate_refused on %s: the broker refused a %s for rate (HTTP 429)",
+            self.account,
+            call,
+        )
 
     def broker_flatten(
         self, *, intent: eng.VenueOrderIntent = "PROTECTIVE"
