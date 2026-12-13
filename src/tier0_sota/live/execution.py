@@ -3110,6 +3110,10 @@ class Guard:
     regt_trim_target_qty: int | None = None
     regt_trim_reserved_exit_ts: float | None = None
     last_pyramid_mono: float = 0.0
+    # None is settled. An empty IOC id means only the protective leg remains to verify.
+    pyramid_pending_cid: str | None = None
+    pyramid_start_qty: Decimal | None = None
+    pyramid_protective_cid: str | None = None
     macro_regime: int | None = None
     stress_vix_level: Decimal | None = None
     crash_detected: bool = False
@@ -4050,6 +4054,7 @@ class Guard:
             and not self.reverse_flatten
             and not self.peak_reverse_armed
             and not self.deferred_residual_exit
+            and self.pyramid_pending_cid is None
         ):
             return None
         payload: dict[str, Any] = {
@@ -4061,6 +4066,10 @@ class Guard:
             "peak_reverse_armed": bool(self.peak_reverse_armed),
             "reconcile_context": self.reconcile_context,
         }
+        if self.pyramid_pending_cid is not None:
+            payload["pyramid_pending_cid"] = self.pyramid_pending_cid
+            payload["pyramid_start_qty"] = self.pyramid_start_qty
+            payload["pyramid_protective_cid"] = self.pyramid_protective_cid
         if self.deferred_residual_exit:
             payload["deferred_residual_exit"] = True
             payload["deferred_residual_allow_nonstop_release"] = bool(
@@ -4083,6 +4092,9 @@ class Guard:
             return
         if not isinstance(parsed, Mapping):
             return
+        self.pyramid_pending_cid = parsed.get("pyramid_pending_cid")
+        self.pyramid_start_qty = runner._positive_decimal(parsed.get("pyramid_start_qty"))
+        self.pyramid_protective_cid = parsed.get("pyramid_protective_cid")
         rev_dec = parsed.get("reconcile_reverse_decision")
         if self.reconcile_reverse_decision is None and isinstance(rev_dec, Mapping):
             self.reconcile_reverse_decision = dict(rev_dec)
@@ -11801,6 +11813,22 @@ def ensure_native_protective_stops(
                 guard.side_flip_detected = True
                 actions.append(f"{acct}:{sym}:SIDE_FLIP")
                 continue
+            if (
+                session == "RTH"
+                and guard.pyramid_pending_cid is not None
+                and not guard.triggered
+                and not guard.reverse_flatten
+            ):
+                before = (guard.pyramid_pending_cid, guard.pyramid_protective_cid, guard.stop)
+                book, fault = _pyramid_reconcile(guard, now_utc)
+                if before != (guard.pyramid_pending_cid, guard.pyramid_protective_cid, guard.stop):
+                    guard.save()
+                if fault:
+                    actions.append(f"{acct}:{sym}:{fault}")
+                if book is None or book.verified or book.free or guard.pyramid_protective_cid:
+                    continue
+                # No new mutation and no free quantity. Leave existing stop-price repair
+                # to the normal reconciler (an inadequate stop can reserve every share).
             actions.extend(
                 _ensure_guard_stop_coverage(
                     lane,
@@ -12612,6 +12640,7 @@ def _coverage_rows(
                 and key not in skipped
                 and (
                     guard is None
+                    or (lane.environment == "LIVE" and guard.pyramid_pending_cid is not None)
                     or (
                         resting_shares + creditable_exit_qty < whole
                         and not offhours_crossed_price_supervised
@@ -14578,42 +14607,250 @@ def reconcile_eod_regt_trims(
     return actions
 
 
-def _restore_protective_stop_after_pyramid_abort(
-    lane: AlpacaPaperLane,
-    guard: Guard,
-    *,
-    sym: str,
-    qty: int,
-    stop_side: OrderSide,
-    exit_side: str,
-) -> bool:
-    """Immediately re-attach a resting GTC stop for ``qty`` at ``guard.stop`` after an abort."""
-    restore_req = StopOrderRequest(
-        symbol=sym,
-        qty=qty,
-        side=stop_side,
-        stop_price=float(guard.stop),
-        time_in_force=TimeInForce.GTC,
-        client_order_id=guard._next_stop_client_id(),
-    )
+@dataclass(frozen=True)
+class _PyramidBook:
+    qty: Decimal
+    avg_price: Decimal
+    current: Decimal
+    free: int
+    stops: list[Any]
+    verified: bool
+    stop_absent_and_free: bool
+
+
+def _pyramid_book(guard: Guard, broker: Any) -> _PyramidBook | None:
+    """Read actual inventory and reservations together after each tranche mutation."""
+    sym, long = guard.symbol, guard.side == "LONG"
+    exit_side = "sell" if long else "buy"
+    orders, complete = _read_open_order_book(broker)
+    if orders is None or not complete:
+        return None
     try:
-        restored = lane.broker_submit(restore_req, intent="PROTECTIVE")
-    except APIError as exc:
-        guard.child = None
-        guard._note_protection_fault(f"PYRAMID_STOP_RESTORE_HTTP_{exc.status_code}", exc)
-        return False
-    if _enum_text(getattr(restored, "status", "")) == "rejected":
-        guard.child = None
-        guard._note_protection_fault(
-            "PYRAMID_STOP_RESTORE_REJECTED",
-            f"restore stop {restore_req.client_order_id} returned status=rejected",
+        pos = broker.get_open_position(sym)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("Tranche position read failed for %s: %s", sym, exc)
+        return None
+    try:
+        held = _parse_position_for_adoption(pos)
+    except (InvalidOperation, ValueError):
+        return None
+    if held is None or held[:2] != (sym, guard.side):
+        return None
+    _, _, qty, avg, current = held
+    available = _available_qty(pos, long=long)
+    reserved = _reserving_exit_side_qty(orders, sym, exit_side)
+    if reserved is None or available is None:
+        return None
+    # Pending cancels and replacements still reserve shares. Neither proves protection.
+    free = int(max(Decimal(0), min(available, qty - reserved)))
+    stops = [o for o in _exit_side_orders(orders, sym, exit_side) if _is_resting_cover_stop(o)]
+    proven = []
+    for order in stops:
+        price = runner._positive_decimal(getattr(order, "stop_price", None))
+        if (
+            price is not None
+            and (price >= guard.stop if long else price <= guard.stop)
+            and _order_status_text(order) in _CONFIRMED_WORKING_STOP_STATUSES
+        ):
+            proven.append(order)
+    covered = _working_stop_cover_qty(
+        proven,
+        sym,
+        exit_side,
+        session="RTH",
+        market_price=current,
+        require_gtc=True,
+        elected_order_ids=guard.elected_stop_order_ids,
+        terminal_order_ids=guard.terminal_stop_order_ids,
+        superseded_order_ids=guard.superseded_stop_order_ids,
+    )
+    verified = covered == qty == reserved and available == 0
+    # A missing order lookup alone cannot release a reservation. Require the complete
+    # page to agree with the broker's free quantity as well, even for an HTTP timeout.
+    cid = guard.pyramid_protective_cid
+    stop_absent_and_free = (
+        cid is not None
+        and cid.startswith(_HARNESS_STOP_PREFIX)
+        and free > 0
+        and available == qty - reserved
+        and not any(getattr(o, "client_order_id", None) == cid for o in orders)
+        and not any(
+            _order_status_text(o) in {"pending_cancel", "pending_new", "pending_replace"}
+            for o in orders
+            if getattr(o, "symbol", None) == sym
         )
-        return False
-    guard._synthetic_parent = True
-    guard.child = _verify_normalized_stop_child(lane, restored, symbol=sym, exit_side=exit_side)
-    guard.last_stop_replace_mono = time.monotonic()
-    guard._reset_stop_attach_backoff()
-    return True
+    )
+    return _PyramidBook(qty, avg, current, free, stops, verified, stop_absent_and_free)
+
+
+def _pyramid_order(broker: Any, cid: str, symbol: str) -> tuple[Any | None, bool]:
+    """Return a matching broker order and whether the lookup explicitly returned 404."""
+    try:
+        order = broker.get_order_by_client_id(cid)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("Unresolved tranche order %s for %s: %s", cid, symbol, exc)
+        return None, isinstance(exc, APIError) and exc.status_code == 404
+    if getattr(order, "client_order_id", None) != cid or getattr(order, "symbol", None) != symbol:
+        return None, False
+    return order, False
+
+
+def _pyramid_reconcile(
+    guard: Guard, now: datetime, *, pooled_stop: Decimal | None = None, ioc: Any = None
+) -> tuple[_PyramidBook | None, str | None]:
+    """Verify protection or repair only free shares. Never cancel the prior cover.
+
+    A failed acknowledgement leaves the client id outstanding until a broker read
+    settles it. A confirmed refusal permits one recovery stop, then a protective exit.
+    """
+    lane, sym = guard.lane, guard.symbol
+    broker = _LadderReads(guard, protective=True)
+    long = guard.side == "LONG"
+    side = OrderSide.SELL if long else OrderSide.BUY
+    better = max if long else min
+    fault = None
+    if guard.pyramid_pending_cid and ioc is None:
+        ioc, _ = _pyramid_order(broker, guard.pyramid_pending_cid, sym)
+    for attempt in range(3):
+        # Size only from a pair read after the last order lookup (including an exit fill).
+        cid = guard.pyramid_protective_cid
+        order, missing = _pyramid_order(broker, cid, sym) if cid else (None, False)
+        book = _pyramid_book(guard, broker)
+        if book is None:
+            # A failed read immediately after a fill leaves the add at risk. Retry the
+            # complete pair once, without reusing either half of a failed snapshot.
+            book = _pyramid_book(guard, broker)
+            if book is None:
+                return None, "PYRAMID_BOOK_UNREADABLE"
+        if guard.pyramid_pending_cid and _order_status_text(ioc) in TERMINAL:
+            # A terminal acknowledgement can lead the position by several cycles. Do
+            # not release the hold on the unchanged, still fully covered old inventory.
+            filled = _parse_finite_decimal(getattr(ioc, "filled_qty", None))
+            requested = runner._positive_decimal(getattr(ioc, "qty", None))
+            if (
+                guard.pyramid_start_qty is not None
+                and _enum_text(getattr(ioc, "side", "")) == ("buy" if long else "sell")
+                and filled is not None
+                and requested is not None
+                and 0 <= filled <= requested
+                and book.qty == guard.pyramid_start_qty + filled
+            ):
+                guard.pyramid_pending_cid = ""
+            else:
+                fault = "PYRAMID_FILL_UNCONFIRMED"
+        retry_cid = cid if missing and book.stop_absent_and_free else None
+        if cid:
+            if (
+                not retry_cid
+                and _order_status_text(order) not in TERMINAL
+                and not any(
+                    getattr(o, "client_order_id", None) == cid
+                    and _order_status_text(o) in _CONFIRMED_WORKING_STOP_STATUSES
+                    for o in book.stops
+                )
+            ):
+                return book, "PYRAMID_PROTECTION_PENDING"
+            guard.pyramid_protective_cid = None
+        if book.verified:
+            if len(book.stops) == 1:
+                guard.child = book.stops[0]
+                guard._observe_order_provenance(guard.child)
+            guard._reset_stop_attach_backoff()
+            if not guard.pyramid_pending_cid:
+                guard.pyramid_pending_cid = None
+                guard.pyramid_start_qty = None
+            return book, fault
+        if not book.free or any(
+            _order_status_text(o) in {"pending_replace", "pending_new"} for o in book.stops
+        ):
+            return book, fault or "PYRAMID_PROTECTION_PENDING"
+
+        stop_px = better(guard.stop, pooled_stop or guard.stop)
+        exit_now = attempt == 2 or runner._at_or_through(book.current, stop_px, long=long)
+        if exit_now:
+            if not lane.rate_budget.try_consume(now.timestamp(), is_exit=True):
+                return book, "PYRAMID_EXIT_RATE_DEFERRED"
+            cid = f"exit-pyr-{uuid4().hex}"
+            req = MarketOrderRequest(
+                symbol=sym,
+                qty=book.free,
+                side=side,
+                time_in_force=TimeInForce.DAY,
+                client_order_id=cid,
+            )
+            guard.pyramid_protective_cid = cid
+            try:
+                exit_order = lane.broker_submit(req, intent="PROTECTIVE")
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, APIError) and _entry_refusal_http(exc):
+                    guard.pyramid_protective_cid = None
+                LOG.error("Unconfirmed tranche exit %s on %s: %s", cid, sym, exc)
+                return book, "PYRAMID_EXIT_UNCONFIRMED"
+            if _order_status_text(exit_order) == "rejected":
+                guard.pyramid_protective_cid = None
+                return book, "PYRAMID_EXIT_REJECTED"
+            guard.last_exit_submit_mono = time.monotonic()
+            lane.record_rpm_activity("exits", now.timestamp())
+            # Do not publish the pre-exit inventory as a successful enlarged position.
+            return _pyramid_book(guard, broker), "PYRAMID_PROTECTIVE_EXIT"
+
+        if (gate := _stop_mutation_gate(lane, guard, now)) is not None:
+            return book, f"PYRAMID_STOP_{gate}"
+        # Retain the original id on a corroborated missing acknowledgement so even
+        # a late arrival cannot create a second working stop under a different id.
+        cid = retry_cid or guard._next_stop_client_id()
+        guard.pyramid_protective_cid = cid
+        prior = book.stops[0] if len(book.stops) == 1 else None
+        try:
+            if (
+                attempt == 0
+                and prior is not None
+                and _order_status_text(prior) == "new"
+                and (
+                    _is_harness_stop(prior)
+                    or (
+                        not guard.adopted_external
+                        and str(prior.id) == str(getattr(guard.child, "id", ""))
+                    )
+                )
+                and runner._positive_decimal(getattr(prior, "stop_price", None)) is not None
+            ):
+                # PATCH leaves the predecessor at the venue until its successor takes over.
+                stop_px = better(stop_px, Decimal(str(prior.stop_price)))
+                response = lane.broker_replace(
+                    prior.id,
+                    ReplaceOrderRequest(
+                        qty=int(_reservation_remaining_qty(prior) or 0) + book.free,
+                        stop_price=float(stop_px),
+                        client_order_id=cid,
+                    ),
+                )
+            else:
+                response = lane.broker_submit(
+                    StopOrderRequest(
+                        symbol=sym,
+                        qty=book.free,
+                        side=side,
+                        stop_price=float(stop_px),
+                        time_in_force=TimeInForce.GTC,
+                        client_order_id=cid,
+                    ),
+                    intent="PROTECTIVE",
+                )
+        except Exception as exc:  # noqa: BLE001
+            fault = "PYRAMID_STOP_ATTACH_UNCONFIRMED"
+            if isinstance(exc, APIError) and _entry_refusal_http(exc):
+                guard.pyramid_protective_cid = None
+                fault = f"PYRAMID_STOP_ATTACH_HTTP_{exc.status_code}"
+            LOG.warning("Tranche stop %s for %s: %s", cid, sym, exc)
+        else:
+            if _order_status_text(response) == "rejected":
+                guard.pyramid_protective_cid = None
+                fault = "PYRAMID_STOP_ATTACH_REJECTED"
+            else:
+                guard.last_stop_replace_mono = time.monotonic()
+                guard.stop = stop_px
+    raise AssertionError("Tranche protection must end in verification, deferral or exit")
 
 
 def _pyramid_in_memory_preflight_reason(
@@ -14638,6 +14875,8 @@ def _pyramid_in_memory_preflight_reason(
 ) -> tuple[str | None, dict[str, Any]]:
     """Cheap in-memory pyramid eligibility check run BEFORE any DuckDB or broker REST reads."""
     sym = guard.symbol.strip().upper()
+    if lane.environment == "LIVE" and guard.pyramid_pending_cid is not None:
+        return "PYRAMID_PROTECTION_PENDING", {}
     if entry_hold_held:
         return "ENTRY_HOLD_ACTIVE", {}
     if unprotected_shares_count != 0:
@@ -14795,10 +15034,9 @@ def execute_house_money_pyramid_tranche(
     ``unprotected_shares_count == 0``, ``STOP_REPLACE_MIN_INTERVAL_SECS`` cooldown,
     ``LIVE`` Tier-3 merit + opt-in + ``CAPITAL_LADDER`` caps (or ``OWNER_LINEAGE``),
     and ``conviction.evaluate_house_money_pyramid_tranche`` before executing:
-    1. Cancel existing resting protective stop (abort cleanly if ``defer_cancels`` leaves it open).
-    2. Submit IOC ``LimitOrderRequest`` via ``lane.broker_submit``.
-    3. Read updated position, monotonically tighten ``guard.stop``, and immediately attach
-       the pooled GTC ``StopOrderRequest`` (or restore the prior stop on any refusal/0-fill).
+    1. Keep the resting protective stop through the IOC, including venue refusal.
+    2. Reconcile actual inventory, tighten or extend cover and verify the broker book.
+    3. On failed repair, use a protective exit only for shares free of reservations.
     """
     lane.assert_integrity()
     sym = guard.symbol.strip().upper()
@@ -14811,6 +15049,10 @@ def execute_house_money_pyramid_tranche(
     ) -> dict[str, Any]:
         if touch_cooldown:
             guard.last_pyramid_mono = time.monotonic()
+        if guard.pyramid_pending_cid is not None:
+            lane.counters["pyramid_protection_pending_total"] = (
+                lane.counters.get("pyramid_protection_pending_total", 0) + 1
+            )
         return {
             "ok": False,
             "allowed": False,
@@ -14909,7 +15151,7 @@ def execute_house_money_pyramid_tranche(
     if existing_qty < 1:
         return _blocked("NO_WHOLE_SHARES")
 
-    open_orders = _read_open_orders(broker)
+    open_orders, complete = _read_open_order_book(broker)
     if open_orders is None:
         return _blocked("OPEN_ORDERS_UNREADABLE")
     exit_side = "sell" if guard.side == "LONG" else "buy"
@@ -14920,7 +15162,14 @@ def execute_house_money_pyramid_tranche(
     ):
         return _blocked("EXIT_IN_FLIGHT")
     if _pending_cancel_cover_stops(open_orders, sym, exit_side):
-        return _blocked("STOP_CANCEL_DEFERRED")
+        # Cancellation was requested elsewhere. It can still fill or still reserve stock.
+        if guard.pyramid_pending_cid is None:
+            guard.pyramid_pending_cid = ""
+        _pyramid_reconcile(guard, now_utc)
+        guard.save()
+        return _blocked("STOP_CANCEL_DEFERRED") | {
+            "protection_pending": guard.pyramid_pending_cid is not None
+        }
     cover = [order for order in working_exits if _is_resting_cover_stop(order)]
     if any(
         _enum_text(getattr(order, "status", "")) in ("pending_replace", "pending_new")
@@ -15023,58 +15272,31 @@ def execute_house_money_pyramid_tranche(
         if add_qty < 1:
             return _blocked("CAPITAL_LADDER_CAPPED", plan=plan)
 
-    with lane._budget_lock:
-        if not _rate_budget_has_capacity(lane.rate_budget, now_utc.timestamp(), is_exit=False):
-            return _blocked("PROTECTIVE_EXIT_RATE_RESERVE_ONLY", plan=plan)
-        can_cancel_and_reattach = lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True)
-    if not can_cancel_and_reattach:
-        return _blocked("PROTECTIVE_EXIT_RATE_RESERVE_EXHAUSTED", plan=plan)
-
-    stop_side = OrderSide.SELL if guard.side == "LONG" else OrderSide.BUY
-    try:
-        lane.broker_cancel(stop_order.id)
-    except APIError as exc:
-        if exc.status_code == 422:
-            return _blocked("STOP_CANCEL_DEFERRED_422", plan=plan)
-        return _blocked(f"STOP_CANCEL_HTTP_{exc.status_code}", plan=plan)
-
-    post_cancel_orders = _read_open_orders(broker)
-    if post_cancel_orders is None:
-        still_open = False
-        try:
-            pos_chk = broker.get_open_position(sym)
-            avail_chk = _available_qty(pos_chk, long=guard.side == "LONG")
-            if avail_chk is not None and avail_chk < Decimal(existing_qty):
-                still_open = True
-        except APIError:
-            try:
-                ord_chk = broker.get_order_by_id(stop_order.id)
-                if _enum_text(getattr(ord_chk, "status", "")) not in TERMINAL:
-                    still_open = True
-            except APIError:
-                still_open = False
-        if still_open:
-            return _blocked("STOP_CANCEL_DEFERRED", plan=plan)
-        _restore_protective_stop_after_pyramid_abort(
-            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
+    original_px = runner._positive_decimal(getattr(stop_order, "stop_price", None))
+    if (
+        not complete
+        or original_px is None
+        or _order_status_text(stop_order) != "new"
+        or _reservation_remaining_qty(stop_order) != abs_qty
+        or _working_stop_cover_qty(
+            cover,
+            sym,
+            exit_side,
+            market_price=_curr_px,
+            require_gtc=True,
+            elected_order_ids=guard.elected_stop_order_ids,
+            terminal_order_ids=guard.terminal_stop_order_ids,
+            superseded_order_ids=guard.superseded_stop_order_ids,
         )
-        return _blocked("STOP_CANCEL_READ_FAULT_RESTORED", plan=plan)
-    if any(
-        str(getattr(o, "symbol", "") or "").strip().upper() == sym
-        and _enum_text(getattr(o, "side", "")) == exit_side
-        and _enum_text(getattr(o, "status", "")) not in TERMINAL
-        and (str(getattr(o, "id", "") or "") == str(stop_order.id) or _is_resting_cover_stop(o))
-        for o in post_cancel_orders
+        != abs_qty
     ):
-        return _blocked("STOP_CANCEL_DEFERRED", plan=plan)
-
-    with lane._budget_lock:
-        can_submit_entry = lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=False)
-    if not can_submit_entry:
-        _restore_protective_stop_after_pyramid_abort(
-            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
+        lane.counters["pyramid_stop_unverified_total"] = (
+            lane.counters.get("pyramid_stop_unverified_total", 0) + 1
         )
-        return _blocked("PROTECTIVE_EXIT_RATE_RESERVE_ONLY", plan=plan)
+        if lane.environment == "LIVE":
+            return _blocked("PYRAMID_STOP_UNVERIFIED", plan=plan)
+    if original_px is not None:
+        guard.stop = (max if guard.side == "LONG" else min)(guard.stop, original_px)
 
     limit_px = engine.compute_collared_entry_limit_price(
         quote_price, guard.side, RTH_ENTRY_COLLAR_PCT
@@ -15088,122 +15310,85 @@ def execute_house_money_pyramid_tranche(
         time_in_force=TimeInForce.IOC,
         client_order_id=add_cid,
     )
+    # Never cancel to make the add admissible. A venue that prohibits the IOC
+    # against a resting stop can refuse the add with the original stop intact.
+    with lane._budget_lock:
+        if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=False):
+            return _blocked("PROTECTIVE_EXIT_RATE_RESERVE_ONLY", plan=plan)
+    guard.pyramid_pending_cid = add_cid
+    guard.pyramid_start_qty = abs_qty
+    guard.save()
+    reason = None
+    add_order = None
+    attempts = lane.broker_mutation_attempts
     try:
-        add_order = lane.submit_house_money_pyramid_entry(
+        lane.submit_house_money_pyramid_entry(
             add_req, entry_authority=authority, leg_merit=leg_merit
         )
-    except (APIError, PermissionError, ValueError) as exc:
-        _restore_protective_stop_after_pyramid_abort(
-            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
-        )
-        code = getattr(exc, "status_code", None)
-        reason = (
-            f"PYRAMID_ENTRY_REFUSED_HTTP_{code}" if code is not None else "PYRAMID_ENTRY_REFUSED"
-        )
-        return _blocked(reason, plan=plan)
-    except Exception:
-        _restore_protective_stop_after_pyramid_abort(
-            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
-        )
-        raise
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, APIError) and _entry_refusal_http(exc):
+            reason = f"PYRAMID_ENTRY_REFUSED_HTTP_{exc.status_code}"
+            guard.pyramid_pending_cid = ""
+        elif lane.broker_mutation_attempts == attempts and isinstance(
+            exc, (PermissionError, ValueError)
+        ):
+            reason = "PYRAMID_ENTRY_REFUSED"
+            guard.pyramid_pending_cid = ""
+        else:
+            LOG.warning("Tranche IOC %s needs reconciliation: %s", add_cid, exc)
+            reason = "PYRAMID_ENTRY_UNCONFIRMED"
 
-    try:
-        updated_pos = broker.get_open_position(sym)
-    except APIError:
-        _restore_protective_stop_after_pyramid_abort(
-            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
-        )
-        return _blocked("PYRAMID_POSITION_UNREADABLE", plan=plan)
-
-    updated_parsed = _parse_position_for_adoption(updated_pos)
-    new_whole_qty = (
-        int(updated_parsed[2].to_integral_value(rounding=ROUND_FLOOR))
-        if updated_parsed is not None
-        else existing_qty
-    )
-    new_avg_px = updated_parsed[3] if updated_parsed is not None else avg_entry_price
-
-    if new_whole_qty <= existing_qty:
-        _restore_protective_stop_after_pyramid_abort(
-            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
-        )
-        return _blocked("PYRAMID_IOC_UNFILLED", plan=plan)
-
-    better = max if guard.side == "LONG" else min
-    guard.stop = better(guard.stop, plan.pooled_stop_price)
-    guard._synthetic_parent = True
-    guard.parent = SimpleNamespace(
-        id=str(getattr(guard.parent, "id", "") or guard.client_id),
-        client_order_id=guard.client_id,
-        symbol=sym,
-        status=SimpleNamespace(value="filled"),
-        filled_qty=str(new_whole_qty),
-        filled_avg_price=str(new_avg_px),
-        submitted_at=getattr(guard.parent, "submitted_at", None),
-        filled_at=getattr(guard.parent, "filled_at", None),
-    )
+    if guard.pyramid_pending_cid:
+        add_order, _ = _pyramid_order(_LadderReads(guard, protective=True), add_cid, sym)
     guard.last_pyramid_mono = time.monotonic()
     guard.last_heartbeat_mono = guard.last_pyramid_mono
-    guard.save()
-    if lane.duckdb_path.is_file():
+    book, fault = _pyramid_reconcile(
+        guard, now_utc, pooled_stop=plan.pooled_stop_price, ioc=add_order
+    )
+    if book is None:
+        guard.save()
+        return _blocked(fault or "PYRAMID_BOOK_UNREADABLE", plan=plan) | {
+            "protection_pending": True
+        }
+    new_whole_qty = int(book.qty)
+    if new_whole_qty > existing_qty:
+        guard._synthetic_parent = True
+        guard.parent = SimpleNamespace(
+            id=str(getattr(guard.parent, "id", "") or guard.client_id),
+            client_order_id=guard.client_id,
+            symbol=sym,
+            status=SimpleNamespace(value="filled"),
+            filled_qty=str(book.qty),
+            filled_avg_price=str(book.avg_price),
+            submitted_at=getattr(guard.parent, "submitted_at", None),
+            filled_at=getattr(guard.parent, "filled_at", None),
+        )
         with open_bounded_duckdb(lane.duckdb_path) as db:
-            _ensure_entry_decisions_table(db)
             db.execute(
                 "UPDATE paper_entry_decisions SET entry_qty=? "
                 "WHERE client_order_id=? AND closed_at IS NULL",
                 (new_whole_qty, guard.client_id),
             )
+    guard.save()
+    if guard.pyramid_pending_cid is not None:
+        reason = fault or reason or "PYRAMID_PROTECTION_PENDING"
+    elif new_whole_qty <= existing_qty:
+        reason = reason or "PYRAMID_IOC_UNFILLED"
+    elif new_whole_qty != existing_qty + add_qty:
+        reason = fault or "PYRAMID_IOC_PARTIAL"
+    if reason or fault:
+        return _blocked(reason or str(fault), plan=plan) | {
+            "protection_pending": guard.pyramid_pending_cid is not None,
+            "add_qty": max(0, new_whole_qty - existing_qty),
+            "total_qty_after": new_whole_qty,
+            "pooled_stop_price": str(guard.stop),
+        }
+
     lane.counters["house_money_pyramids"] = lane.counters.get("house_money_pyramids", 0) + 1
     lane.counters["pyramid_tranches_executed"] = (
         lane.counters.get("pyramid_tranches_executed", 0) + 1
     )
     lane.counters["orders_submitted"] = lane.counters.get("orders_submitted", 0) + 1
-
-    pooled_stop_req = StopOrderRequest(
-        symbol=sym,
-        qty=new_whole_qty,
-        side=stop_side,
-        stop_price=float(guard.stop),
-        time_in_force=TimeInForce.GTC,
-        client_order_id=guard._next_stop_client_id(),
-    )
-    try:
-        attached_stop = lane.broker_submit(pooled_stop_req, intent="PROTECTIVE")
-    except APIError as exc:
-        guard.child = None
-        guard._note_protection_fault(f"PYRAMID_STOP_ATTACH_HTTP_{exc.status_code}", exc)
-        return {
-            "ok": False,
-            "allowed": True,
-            "reason": f"PYRAMID_STOP_ATTACH_HTTP_{exc.status_code}",
-            "symbol": sym,
-            "add_qty": new_whole_qty - existing_qty,
-            "total_qty_after": new_whole_qty,
-            "pooled_stop_price": str(guard.stop),
-            "plan": plan,
-        }
-    if _enum_text(getattr(attached_stop, "status", "")) == "rejected":
-        guard.child = None
-        guard._note_protection_fault(
-            "PYRAMID_STOP_ATTACH_REJECTED",
-            f"pooled stop {pooled_stop_req.client_order_id} returned status=rejected",
-        )
-        return {
-            "ok": False,
-            "allowed": True,
-            "reason": "PYRAMID_STOP_ATTACH_REJECTED",
-            "symbol": sym,
-            "add_qty": new_whole_qty - existing_qty,
-            "total_qty_after": new_whole_qty,
-            "pooled_stop_price": str(guard.stop),
-            "plan": plan,
-        }
-
-    guard.child = _verify_normalized_stop_child(
-        lane, attached_stop, symbol=sym, exit_side=exit_side
-    )
-    guard.last_stop_replace_mono = time.monotonic()
-    guard._reset_stop_attach_backoff()
     add_oid = str(getattr(add_order, "id", "") or "")
     if add_oid:
         add_raw_st = getattr(add_order, "status", "submitted")
@@ -21835,7 +22020,7 @@ def run_execution(
                         # ``lock`` on the trade path.
                         guard.last_pyramid_mono = time.monotonic()
                     else:
-                        execute_house_money_pyramid_tranche(
+                        tranche = execute_house_money_pyramid_tranche(
                             guard.lane,
                             guard,
                             session=session,
@@ -21854,6 +22039,17 @@ def run_execution(
                             conviction_score=guard.conviction_score,
                             realized_vol_annual=guard.realized_vol_annual,
                         )
+                        if tranche and tranche.get("protection_pending"):
+                            reconcile_requested.set()
+                            if is_live and not entry_hold["held"]:
+                                entry_hold["holds_total"] += 1
+                                entry_hold.update(
+                                    held=True,
+                                    cause=tranche["reason"],
+                                    since_utc=now_et_dt.isoformat(),
+                                    positions=[f"{guard.lane.account}:{sym}"],
+                                    status_before=base_status,
+                                )
             # Item 736: the trade path publishes nothing. A status flush writes the whole state
             # file, the terminal feed snapshot and the Valkey message, and a ratcheting stop
             # changes the state on nearly every print, so doing it here held ``lock`` for a

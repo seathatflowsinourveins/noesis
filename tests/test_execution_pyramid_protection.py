@@ -1,0 +1,341 @@
+"""Item 960 A3. A tranche never buys an opportunity by dropping an existing stop."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.test_live_tiers import (
+    _position_qty,
+    _resting_stops,
+    _run_p3_supervisor,
+    _stop_cover_qty,
+    _tick,
+)
+
+from tier0_sota import conviction
+from tier0_sota.live import execution as ex
+from tier0_sota.live import paper_farm as pf
+from tier0_sota.live import runner
+
+pytestmark = pytest.mark.usefixtures("no_live_broker_access")
+
+_NOW = datetime(2026, 10, 12, 15, 0, tzinfo=UTC)
+_SYM = "NVDA"
+
+
+def _covered(
+    root: Path, *, live: bool = True, documented: bool = False, short: bool = False
+) -> tuple[pf.PaperFarmCoordinator, ex.Guard, FaultInjectingAlpacaSim]:
+    # The documented venue rejects a crossing add. Model a venue allowing it separately.
+    sim = FaultInjectingAlpacaSim(
+        paper=not live,
+        start=_NOW,
+        session="RTH",
+        wash_trade_protection=documented,
+        replace_pending="never",
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset(_SYM, marginable=True, shortable=True, margin_requirement_long="25")
+    sim.set_price(_SYM, "100")
+    sim.open_position(_SYM, -1000 if short else 1000, "100")
+    farm: pf.PaperFarmCoordinator
+    if live:
+        farm = pf.AlpacaLiveVenueCoordinator(root, trading_client=sim)
+    else:
+        farm = pf.PaperFarmCoordinator(
+            root,
+            alpaca_clients={
+                acct: sim if acct == "ALPACA_PA1" else FaultInjectingAlpacaSim(start=_NOW)
+                for acct in pf.ALPACA_LANE_PROFILES
+            },
+        )
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    (guard,) = ex.adopt_unmanaged_broker_positions(farm, {}, session="RTH", now_utc=sim.now)
+    px = Decimal("95" if short else "105")
+    sim.set_price(_SYM, px)
+    ex.drive_guard_price(guard, px, "RTH", trade_ts=sim.now, now_utc=sim.now)
+    guard.fetch()
+    assert guard.lock_tier >= 1 and _stop_cover_qty(sim, _SYM) == 1000
+    sim.reset_call_log()
+    return farm, guard, sim
+
+
+def _add(guard: ex.Guard) -> dict[str, Any]:
+    guard.last_stop_replace_mono = guard.last_pyramid_mono = 0
+    long = guard.side == "LONG"
+    return ex.execute_house_money_pyramid_tranche(
+        guard.lane,
+        guard,
+        session="RTH",
+        now_utc=_NOW,
+        quote_price=Decimal("105" if long else "95"),
+        spread_bps=Decimal("2"),
+        macro_regime=1 if long else -1,
+        conviction_score=Decimal("90"),
+        realized_vol_annual=Decimal("0.15"),
+        stress_vix_level=Decimal("16"),
+        entry_authority=guard.entry_authority,
+    )
+
+
+def _partial(sim: FaultInjectingAlpacaSim, *, lose_stop: bool = False) -> Any:
+    after_submit = sim._after_submit
+
+    def fill(order: Any) -> None:
+        if order.time_in_force == "ioc":
+            # Lose the original reservation to an external cancel racing the IOC.
+            if lose_stop:
+                for stop in _resting_stops(sim, _SYM):
+                    sim.external_cancel(stop.id)
+            with patch.object(sim, "auto_fill", False):
+                sim.fill_partial(order.id, 7)
+                after_submit(order)
+        else:
+            after_submit(order)
+
+    return patch.object(sim, "_after_submit", fill)
+
+
+@pytest.mark.parametrize("failure", ["http", "timeout", "rejected"])
+@pytest.mark.parametrize("lose_stop", [False, True])
+@pytest.mark.parametrize("short", [False, True])
+def test_partial_ioc_double_refusal_exits_only_free_inventory(
+    tmp_path: Path, failure: str, lose_stop: bool, short: bool
+) -> None:
+    farm, guard, sim = _covered(tmp_path, short=short)
+    original = guard.stop
+    real_add = guard.lane.submit_house_money_pyramid_entry
+
+    def refuse_cover(*args: Any, **kwargs: Any) -> Any:
+        order = real_add(*args, **kwargs)
+        if failure in {"http", "timeout"}:
+            status = 403 if failure == "http" else 504
+            if not lose_stop:
+                sim.fail_next("replace_order_by_id", status)
+            sim.fail_next("submit_order", status, times=2 if lose_stop else 1)
+        else:
+            sim.reject_next_order(times=2)
+        return order
+
+    with (
+        _partial(sim, lose_stop=lose_stop),
+        patch.object(guard.lane, "submit_house_money_pyramid_entry", refuse_cover),
+    ):
+        result = _add(guard)
+    assert not result["ok"]
+    assert guard.stop <= original if short else guard.stop >= original
+    assert not guard.lane.counters.get("house_money_pyramids")
+    exits = [c.payload for c in sim.calls("submit_order") if c.payload["type"] == "market"]
+    assert len(exits) == 1 and exits[0]["side"] == ("buy" if short else "sell")
+    assert Decimal(str(exits[0]["qty"])) == (1007 if lose_stop else 7)
+    residual = 0 if lose_stop else 1000
+    assert _position_qty(sim, _SYM) == (-residual if short else residual)
+    assert _stop_cover_qty(sim, _SYM) == residual
+    assert result["protection_pending"]
+    assert _add(guard)["reason"] == "PYRAMID_PROTECTION_PENDING"
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert len([c for c in sim.calls("submit_order") if c.payload["type"] == "market"]) == 1
+
+
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("short", [True, False])
+def test_covered_add_preserves_stop_and_verifies_pooled_quantity(
+    tmp_path: Path, live: bool, short: bool
+) -> None:
+    _, guard, sim = _covered(tmp_path, live=live, short=short)
+    prior = guard.stop
+    result = _add(guard)
+    assert not sim.calls("cancel_order_by_id")
+    assert result["ok"], result["reason"]
+    assert _stop_cover_qty(sim, _SYM) == abs(_position_qty(sim, _SYM)) > 1000
+    (stop,) = _resting_stops(sim, _SYM)
+    assert str(stop.id) == str(guard.child.id)
+    assert Decimal(str(stop.stop_price)) == guard.stop
+    assert guard.stop <= prior if short else guard.stop >= prior
+
+
+def test_documented_wash_refusal_keeps_old_stop_and_protective_exit(tmp_path: Path) -> None:
+    _, guard, sim = _covered(tmp_path, documented=True)
+    (old,) = _resting_stops(sim, _SYM)
+    result = _add(guard)
+    assert not result["ok"] and result["reason"] == "PYRAMID_ENTRY_REFUSED_HTTP_403"
+    assert not sim.calls("cancel_order_by_id")
+    assert _resting_stops(sim, _SYM)[0].id == old.id
+    guard.flatten_first_climax_reverse(Decimal("105"), "RTH", now_utc=sim.now)
+    for _ in range(2):
+        _tick(guard, "105", "RTH")
+    assert sim.inspect_position(_SYM) is None
+
+
+def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
+    _, guard, sim = _covered(tmp_path)
+    (old,) = _resting_stops(sim, _SYM)
+    with patch.object(sim, "auto_fill", False):
+        result = _add(guard)
+    assert not result["ok"] and result["reason"] == "PYRAMID_IOC_UNFILLED"
+    assert not sim.calls("cancel_order_by_id")
+    assert _resting_stops(sim, _SYM)[0].id == old.id
+
+
+def test_delayed_cancel_reconciles_before_next_add(tmp_path: Path) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    sim.defer_cancels(show_pending_cancel=True)
+    sim.cancel_order_by_id(guard.child.id)
+    result = _add(guard)
+    assert not result["ok"] and not sim.calls("submit_order")
+    assert result["protection_pending"]
+    assert _add(guard)["reason"] == "PYRAMID_PROTECTION_PENDING"
+    sim.complete_cancel()
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert _stop_cover_qty(sim, _SYM) == 1000
+    assert guard.pyramid_pending_cid is None
+
+
+def test_partial_ioc_recovery_is_verified_before_success(tmp_path: Path) -> None:
+    _, guard, sim = _covered(tmp_path)
+    prior = guard.stop
+    sim.fail_next("replace_order_by_id", 403)
+    with _partial(sim):
+        result = _add(guard)
+    assert not result["ok"]
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1007
+    assert all(Decimal(str(o.stop_price)) >= prior for o in _resting_stops(sim, _SYM))
+    assert not [c for c in sim.calls("submit_order") if c.payload["type"] == "market"]
+
+
+def test_pending_resize_survives_restart_until_confirmed(tmp_path: Path) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    sim.replace_pending = "until_completed"
+    result = _add(guard)
+    assert not result["ok"] and result["protection_pending"]
+    assert not sim.calls("cancel_order_by_id")
+    positions = {guard.lane.account: {_SYM: sim.get_open_position(_SYM)}}
+    restored = ex.restore_guards(farm, positions)[_SYM]
+    assert _add(restored)["reason"] == "PYRAMID_PROTECTION_PENDING"
+    sim.complete_replace()
+    ex.ensure_native_protective_stops(farm, {_SYM: restored}, session="RTH", now_utc=_NOW)
+    assert restored.pyramid_pending_cid is None
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM)
+    assert len(sim.calls("replace_order_by_id")) == 1
+
+
+def test_lost_stop_ack_does_not_duplicate_or_flatten(tmp_path: Path) -> None:
+    _, guard, sim = _covered(tmp_path)
+    replace = guard.lane.broker_replace
+
+    def lose_ack(*args: Any, **kwargs: Any) -> None:
+        replace(*args, **kwargs)
+        raise TimeoutError("lost the response")
+
+    with patch.object(guard.lane, "broker_replace", lose_ack):
+        result = _add(guard)
+    assert not result["ok"]
+    assert not result["protection_pending"]
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) > 1000
+    assert len(sim.calls("replace_order_by_id")) == len(sim.calls("submit_order")) == 1
+
+
+def test_timeout_with_unknown_reservations_waits_for_fresh_evidence(tmp_path: Path) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    replace = guard.lane.broker_replace
+
+    def lose_ack(*args: Any, **kwargs: Any) -> None:
+        replace(*args, **kwargs)
+        sim.fail_next("get_order_by_client_id", 404)
+        sim.fail_next("get_orders", 503, times=2)
+        raise TimeoutError("lost the response")
+
+    with patch.object(guard.lane, "broker_replace", lose_ack):
+        result = _add(guard)
+    assert not result["ok"] and result["protection_pending"]
+    assert _add(guard)["reason"] == "PYRAMID_PROTECTION_PENDING"
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert guard.pyramid_pending_cid is None
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) > 1000
+    assert len(sim.calls("replace_order_by_id")) == len(sim.calls("submit_order")) == 1
+
+
+def test_transient_position_read_failure_still_covers_partial_fill(tmp_path: Path) -> None:
+    _, guard, sim = _covered(tmp_path)
+    submit = guard.lane.submit_house_money_pyramid_entry
+
+    def fail_read(*args: Any, **kwargs: Any) -> Any:
+        order = submit(*args, **kwargs)
+        sim.fail_next("get_open_position", 503)
+        return order
+
+    with _partial(sim), patch.object(guard.lane, "submit_house_money_pyramid_entry", fail_read):
+        result = _add(guard)
+    assert not result["ok"]
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1007
+
+
+def test_terminal_ioc_does_not_clear_hold_while_position_lags(tmp_path: Path) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    old = sim.get_open_position(_SYM)
+    with patch.object(sim, "get_open_position", return_value=old):
+        result = _add(guard)
+        assert not result["ok"] and result["protection_pending"]
+        ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+        assert _add(guard)["reason"] == "PYRAMID_PROTECTION_PENDING"
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) > 1000
+    assert guard.pyramid_pending_cid is None
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_unknown_stop_evidence_only_holds_live(tmp_path: Path, live: bool) -> None:
+    _, guard, sim = _covered(tmp_path, live=live)
+    with patch.object(ex, "_working_stop_cover_qty", return_value=Decimal(0)):
+        result = _add(guard)
+    assert guard.lane.counters["pyramid_stop_unverified_total"] == 1
+    if live:
+        assert result["reason"] == "PYRAMID_STOP_UNVERIFIED"
+        assert not sim.calls("submit_order")
+    else:
+        assert sim.calls("submit_order") and result["protection_pending"]
+        assert guard.lane.counters["pyramid_protection_pending_total"] == 1
+
+
+def test_supervisor_holds_immediately_when_tranche_reports_pending(tmp_path: Path) -> None:
+    sim = FaultInjectingAlpacaSim(session="RTH", paper=False)
+    sim.set_price(_SYM, "100")
+    sim.open_position(_SYM, 10, "100")
+
+    def prints(ctx: Any) -> None:
+        guard = ctx.guards[_SYM]
+        guard.lane.margin_snapshot = conviction.extract_broker_margin_snapshot(sim.get_account())
+        guard.lock_tier = 1
+        for _ in range(2):
+            guard.last_pyramid_mono = guard.last_stop_replace_mono = 0.0
+            ctx.sip.deliver(_SYM, "100.00", datetime.now(UTC))
+
+    with (
+        patch.object(ex, "_pyramid_in_memory_preflight_reason", return_value=(None, {})),
+        patch.object(
+            ex,
+            "execute_house_money_pyramid_tranche",
+            return_value={
+                "ok": False,
+                "reason": "PYRAMID_PROTECTION_PENDING",
+                "protection_pending": True,
+            },
+        ) as add,
+    ):
+        run = _run_p3_supervisor(
+            tmp_path,
+            sim,
+            session="RTH",
+            ticks=5,
+            script={3: prints},
+            constants={"_minute_of_day_et": lambda _dt: 660, "GUARD_REST_POLL_SECS": 3600.0},
+        )
+    assert run.status["supervision_faults"]["process"] == 0
+    assert add.call_count == 1
+    assert run.status["entry_hold"]["holds_total"] == 1
