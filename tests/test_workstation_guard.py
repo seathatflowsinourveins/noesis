@@ -2004,6 +2004,17 @@ def test_guard_rejects_trailing_performance_document(preflight_entry, suffix: st
     assert proc.returncode == 1 and receipt["gates"]["paper_farm_preflight"]["ok"] is False
 
 
+def _stage_role(name: str) -> dict[str, object]:
+    if name == "multi_runtime_convergence_status":
+        return {"schema_version": "tier0.multi-runtime-convergence.v1", "offline": False}
+    assert name == "sota_multi_runtime_tracking_manifest"
+    return {
+        "schema_version": "tier0.sota-multi-runtime-tracking.v1",
+        "mode": "live",
+        "tab_enforced": False,
+    }
+
+
 @pytest.mark.parametrize(
     ("prior", "exit_code", "expected"),
     [(False, 0, "PASS"), (True, 0, "unavailable"), (False, 1, "FAIL")],
@@ -2014,6 +2025,7 @@ def test_guard_reports_current_attempt(preflight_entry, prior, exit_code, expect
         (manifests / f"{name}.json").write_text(
             json.dumps(
                 {
+                    **_stage_role(name),
                     "invocation_id": "1" * 32,
                     "verdict": "PASS",
                     "ok": True,
@@ -2038,3 +2050,146 @@ def test_guard_reports_current_attempt(preflight_entry, prior, exit_code, expect
     assert proc.returncode == int(expected == "FAIL")
     assert f'"verdict":"{expected}"' in gate["detail"]
     assert ('"tab":"unverified"' in gate["detail"]) is (not prior)
+
+
+@pytest.mark.parametrize("case", ["resolved", "inactive", "alias", "failed", "empty"])
+def test_convergence_interpreter(tmp_path: Path, case: str) -> None:
+    """Mirror ExecStart after its cd, with only synthetic resolver and stage inputs."""
+    home = tmp_path
+    checkout = home / "noesis"
+    checkout.mkdir()
+    shims = home / ".local/share/mise/shims"
+    shims.mkdir(parents=True)
+    tools = home / ".local/bin"
+    tools.mkdir()
+    mise = tools / "mise"
+    mise.write_text(
+        "#!/bin/bash\n"
+        'echo "${0##*/} $1 $2" >> "$HOME/calls"\n'
+        '[[ $PWD == "$HOME/noesis" && $1 == which && $2 == python3 ]] || exit 70\n'
+        'case "$CASE" in\n'
+        " inactive) exit 1 ;;\n"
+        ' alias) echo "$HOME/.local/bin/alias" ;;\n'
+        ' *) echo "$HOME/interpreter" ;;\n'
+        "esac\n"
+    )
+    mise.chmod(0o755)
+    (tools / "alias").symlink_to(mise)
+    (shims / "python3").symlink_to(mise)
+    interpreter = home / "interpreter"
+    interpreter.write_text(
+        '#!/bin/bash\necho resolved >> "$HOME/calls"\n'
+        "[[ $CASE == failed ]] && exit 73\n"
+        '[[ $CASE == empty ]] && exit 0\nexec /usr/bin/python3 "$@"\n'
+    )
+    interpreter.chmod(0o755)
+    for name in ("multi_runtime_convergence_status", "sota_multi_runtime_tracking_manifest"):
+        (home / f"{name}.json").write_text(
+            json.dumps(
+                {
+                    **_stage_role(name),
+                    "invocation_id": "a" * 32,
+                    "exit_code": 0,
+                    "ok": True,
+                    "verdict": "PASS",
+                    "tab_evidence": {
+                        "verdict": "self-attested",
+                        "execution_bound": False,
+                        "producer": "fixture",
+                        "recorded_revision": "a" * 40,
+                        "producer_completed": True,
+                        "ended_at_utc": "2026-12-13T01:00:00+00:00",
+                    },
+                }
+            )
+        )
+    properties = (
+        f"InvocationID={'a' * 32}\nActiveState=inactive\n"
+        "Result=success\nExecMainCode=1\nExecMainStatus=0"
+    )
+    proc = subprocess.run(
+        [
+            "/bin/bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            'source "$1"; bin=$(command -v python3); test -x "$bin"; '
+            'convergence_attempt "$HOME" "$2"',
+            "_",
+            str(ROOT / "scripts/preflight_resume.sh"),
+            properties,
+        ],
+        cwd=checkout,
+        env={"HOME": str(home), "PATH": GUARD_PATH.replace("$HOME", str(home)), "CASE": case},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    calls = (home / "calls").read_text().splitlines()
+    assert calls == ["mise which python3"] + ([] if case in {"inactive", "alias"} else ["resolved"])
+    doc = json.loads(proc.stdout)
+    if case == "resolved":
+        assert proc.returncode == 0 and doc["verdict"] == "PASS" and doc["tab"] == "self-attested"
+    else:
+        assert proc.returncode != 0 and doc["verdict"] == "unavailable"
+        assert (
+            doc["reason"]
+            == {
+                "inactive": "python3_unresolved",
+                "alias": "python3_unresolved",
+                "failed": "reader_failed",
+                "empty": "reader_invalid_output",
+            }[case]
+        )
+
+
+@pytest.mark.parametrize("case", ["missing_id", "missing", "stale", "invalid", "legacy"])
+def test_convergence_readback_reason(tmp_path: Path, case: str) -> None:
+    properties = "ActiveState=inactive\nResult=success\nExecMainCode=1\nExecMainStatus=0"
+    if case != "missing_id":
+        properties += "\nInvocationID=" + "a" * 32
+    for name in ("multi_runtime_convergence_status", "sota_multi_runtime_tracking_manifest"):
+        doc = {
+            **_stage_role(name),
+            "invocation_id": "a" * 32,
+            "exit_code": 0,
+            "ok": True,
+            "verdict": "PASS",
+            "tab_evidence": {"verdict": "verified"},
+        }
+        if name.startswith("sota"):
+            if case == "missing":
+                continue
+            if case == "stale":
+                doc["invocation_id"] = "b" * 32
+        (tmp_path / f"{name}.json").write_text("null" if case == "invalid" else json.dumps(doc))
+    proc = subprocess.run(
+        [
+            "/bin/bash",
+            "-c",
+            'source "$1"; convergence_attempt "$2" "$3"',
+            "_",
+            str(ROOT / "scripts/preflight_resume.sh"),
+            str(tmp_path),
+            properties,
+        ],
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    result = json.loads(proc.stdout)
+    if case == "legacy":
+        assert result["verdict"] == "PASS" and result["tab"] == "unverified"
+    else:
+        assert (
+            result["verdict"] == "unavailable"
+            and result["reason"]
+            == {
+                "missing_id": "invocation_unavailable",
+                "missing": "tracking_missing",
+                "stale": "tracking_stale",
+                "invalid": "audit_invalid",
+            }[case]
+        )

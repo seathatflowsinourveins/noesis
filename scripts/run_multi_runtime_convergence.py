@@ -255,6 +255,38 @@ def _probe_cli_version(binary_name: str) -> dict[str, Any]:
         }
 
 
+def orca_status(data: object) -> dict[str, Any]:
+    """Project Orca status without inferring runtime readiness from a successful RPC."""
+    envelope = _as_mapping(data)
+    rpc_ok = envelope.get("ok") is True
+    result = _as_mapping(envelope.get("result")) if rpc_ok else {}
+    runtime = _as_mapping(result.get("runtime"))
+    graph = _as_mapping(result.get("graph"))
+    app = _as_mapping(result.get("app"))
+    reachable = runtime.get("reachable") is True
+    error = None
+    if not rpc_ok:
+        error = "not_ok"
+    elif not reachable:
+        error = "runtime_unreachable"
+    elif runtime.get("state") != "ready":
+        error = "runtime_not_ready"
+    elif graph.get("state") != "ready":
+        error = "graph_not_ready"
+    return {
+        "rpc_ok": rpc_ok,
+        "reachable": reachable,
+        "state": runtime.get("state"),
+        "graph_state": graph.get("state"),
+        "healthy": error is None,
+        "error": error,
+        "appVersion": runtime.get("appVersion"),
+        "desktopWindowStatus": app.get("desktopWindowStatus"),
+        "runtimeId": runtime.get("runtimeId"),
+        "capabilities": runtime.get("capabilities"),
+    }
+
+
 def _probe_orca_runtime() -> dict[str, Any]:
     """Probe Orca CLI status safely via `_resolve_orca_executable` (refusing GNOME orca)."""
     try:
@@ -285,8 +317,7 @@ def _probe_orca_runtime() -> dict[str, Any]:
     return {
         "installed": True,
         "path": orca_bin,
-        "healthy": bool(isinstance(data, dict) and data.get("ok")),
-        "error": None if (isinstance(data, dict) and data.get("ok")) else "not_ok",
+        **orca_status(data),
     }
 
 

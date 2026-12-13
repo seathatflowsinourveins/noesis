@@ -18,9 +18,6 @@ ROOT = Path(__file__).resolve().parents[1]
 HEAD = "a" * 40
 OLD = "b" * 40
 TAB = "AGY-EXT4-CONV"
-PR_B = pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason="Item 899 PR B runtime/model scope"
-)
 
 
 @pytest.fixture
@@ -80,6 +77,12 @@ def station(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             )
         assert args[0] == "fixture-orca"
         machine.calls.append(args[1])
+        if args[1] == "worktree":
+            machine.worktree_args = args[2:]
+            if hasattr(machine, "page"):
+                return SimpleNamespace(returncode=0, stdout=json.dumps(machine.page))
+        if args[1] == "status" and hasattr(machine, "rpc"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(machine.rpc))
         reachable = machine.state in {"ready", "graph_not_ready"}
         payload = (
             {"worktrees": []}
@@ -305,34 +308,18 @@ def test_offline_isolated(station, capsys):
     assert not station.calls
 
 
-@PR_B
 def test_unknown_model(station, capsys):
     rc, fleet = dedicated(station, capsys, "no_model")
-    assert rc or fleet["tabs"][0].get("model") in {None, "", "unknown", "UNKNOWN"}
+    assert rc == 0 and fleet["tabs"][0]["model"] is None
 
 
-@pytest.mark.parametrize(
-    "state",
-    [
-        "ready",
-        *(
-            pytest.param(s, marks=PR_B)
-            for s in ("not_running", "stale_bootstrap", "graph_not_ready")
-        ),
-    ],
-)
+@pytest.mark.parametrize("state", ["ready", "not_running", "stale_bootstrap", "graph_not_ready"])
 def test_runtime_readiness(station, state):
     station.state = state
     assert audit._probe_orca_runtime()["healthy"] is (state == "ready")
 
 
-@pytest.mark.parametrize(
-    "state",
-    [
-        "graph_not_ready",
-        *(pytest.param(s, marks=PR_B) for s in ("not_running", "stale_bootstrap", "ready")),
-    ],
-)
+@pytest.mark.parametrize("state", ["ready", "not_running", "stale_bootstrap", "graph_not_ready"])
 def test_runtime_projection(station, capsys, state):
     station.state = state
     _, fleet = dedicated(station, capsys, "good")
@@ -368,8 +355,8 @@ def scheduled(station, case):
 @pytest.mark.parametrize(
     ("case", "state"),
     [
-        ("execution", "verified"),
-        ("historical", "verified"),
+        ("execution", "self-attested"),
+        ("historical", "self-attested"),
         ("rewrite", "unverified"),
         ("inconsistent", "unverified"),
         ("missing_start", "unverified"),
@@ -397,7 +384,7 @@ def test_scheduled_release_fields(station, case, state, monkeypatch):
     assert len(station.git) == 2 and station.head == OLD
     assert doc["applied_marker"] == OLD and doc["applied_marker_matches_head"] is False
     tab = doc["tab_evidence"]
-    assert tab["verdict"] == state and tab["execution_bound"] is (state == "verified")
+    assert tab["verdict"] == state and tab["execution_bound"] is False
     if case != "absent":
         assert tab["producer"] == ("old-run" if case == "rewrite" else "fixture-run")
         assert tab["recorded_revision"] == (OLD if case == "historical" else HEAD)
@@ -452,29 +439,7 @@ def test_service_attempt(station, monkeypatch, fault, exits, observed, stages, v
     if fault == "stale":
         assert json.loads(last.read_bytes())["tab_evidence"]["verdict"] == "unverified"
     assert not list(repo.glob("*.tmp.*"))
-    props = (
-        f"InvocationID={'2' * 32}\nActiveState=inactive\n"
-        f"Result={'exit-code' if observed else 'success'}\n"
-        f"ExecMainCode=1\nExecMainStatus={observed}"
-    )
-    bash = shutil.which("bash")
-    assert bash
-    result = subprocess.run(
-        [
-            bash,
-            "-c",
-            'source "$1"; convergence_attempt "$2" "$3"',
-            "fixture",
-            str(ROOT / "scripts/preflight_resume.sh"),
-            str(repo),
-            props,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    readback = json.loads(result.stdout)
+    readback = guard_attempt(repo, "2" * 32, observed)
     assert (readback["audit"], readback["tracking"]) == stages
     assert readback["observed_exit_code"] == observed and readback["verdict"] == verdict
     assert readback["declared_exit_code"] == (y if isinstance(y, int) else None)
@@ -512,3 +477,403 @@ def test_native_snapshot(tmp_path):
     assert snapshot["head_sha"] == invoke("rev-parse", "HEAD")
     assert snapshot["tree_sha"] == invoke("rev-parse", "HEAD^{tree}")
     assert snapshot["dirty"] == 2 and snapshot["branch"] == "synthetic"
+
+
+@pytest.mark.parametrize(
+    "fault", ["rpc_failed", "string_ok", "unreachable", "graph_missing", "graph_starting", "stale"]
+)
+def test_status_requires_ready_graph_and_runtime(station, capsys, fault):
+    result: dict[str, Any] = {
+        "runtime": {"state": "ready", "reachable": True},
+        "graph": {"state": "ready"},
+    }
+    rpc: dict[str, Any] = {"ok": True, "result": result}
+    station.rpc = rpc
+    if fault == "rpc_failed":
+        station.rpc["ok"] = False
+    elif fault == "string_ok":
+        station.rpc["ok"] = "false"
+    elif fault == "unreachable":
+        result["runtime"] = {"state": "ready", "reachable": 1}
+    elif fault == "graph_missing":
+        del result["graph"]
+    elif fault == "graph_starting":
+        result["graph"]["state"] = "starting"
+    else:
+        result["runtime"]["state"] = "stale_bootstrap"
+    rc, fleet = dedicated(station, capsys, "good")
+    assert rc == 0
+    for status in (audit._probe_orca_runtime(), fleet["status"]):
+        assert status["rpc_ok"] is (fault not in {"rpc_failed", "string_ok"})
+        assert status["healthy"] is False and status["error"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "complete",
+        "truncated",
+        "omitted",
+        "empty_omitted",
+        "unknown",
+        "bad_count",
+        "failed_rpc",
+        "unknown_host",
+    ],
+)
+def test_repo_worktree_coverage(station, capsys, case):
+    row = {"name": "fixture", "hostId": "host-private", "comment": "do not publish"}
+    page: dict[str, Any] = {
+        "worktrees": [row],
+        "totalCount": 1,
+        "truncated": False,
+        "hostScope": {"hostIds": ["host-private"], "omittedHostIds": []},
+    }
+    if case == "truncated":
+        page.update(totalCount=3, truncated=True)
+    elif case == "omitted":
+        page["hostScope"]["omittedHostIds"] = ["hidden-host"]
+    elif case == "empty_omitted":
+        page.update(
+            worktrees=[], totalCount=0, hostScope={"hostIds": [], "omittedHostIds": ["hidden-host"]}
+        )
+    elif case == "unknown":
+        page = {"worktrees": [row]}
+    elif case == "bad_count":
+        page["totalCount"] = 2
+    elif case == "unknown_host":
+        row["hostId"] = "other"
+    station.page = {"ok": case != "failed_rpc", "result": page}
+    rc, fleet = dedicated(station, capsys, "good")
+    assert rc == 0 and fleet["tab_manifest_ok"]
+    assert station.worktree_args == ["list", "--repo", f"path:{station.repo}", "--json"]
+    assert fleet["worktrees_ok"] is (case == "complete")
+    assert bool(fleet["worktrees_error"]) is (case != "complete")
+    assert fleet["worktrees_count"] == int(case not in {"failed_rpc", "empty_omitted"})
+    scope = fleet["worktrees_scope"]
+    if case != "failed_rpc":
+        assert scope["total_count"] == page.get("totalCount")
+        assert scope["truncated"] is page.get("truncated")
+        if case != "unknown":
+            assert scope["omitted_hosts"] == int(case in {"omitted", "empty_omitted"})
+            assert scope["covered_hosts"] == int(case != "empty_omitted")
+    assert not any(
+        value in json.dumps(fleet) for value in ("host-private", "hidden-host", "do not publish")
+    )
+
+
+def timed_tab(station, capsys, case, scheduled_mode):
+    path = write_tab(station.repo, "historical" if case == "prior" else "execution")
+    envelope = json.loads(path.read_bytes())
+    row = envelope["tabs"][0]
+    artifact = Path(row["output_artifact"])
+    doc = json.loads(artifact.read_bytes())
+    run = doc["execution"]
+    now = datetime.fromisoformat(doc["generated_at_utc"])
+    skew = timedelta(seconds=tracking.TAB_MANIFEST_MAX_FUTURE_SKEW_SECONDS)
+    if case in {"before_end", "at_skew", "outside_skew", "old_package", "before_artifact"}:
+        lag = {
+            "before_end": timedelta(hours=12),
+            "at_skew": skew,
+            "outside_skew": skew + timedelta(microseconds=1),
+            "old_package": timedelta(hours=169),
+            "before_artifact": timedelta(hours=2),
+        }[case]
+        envelope["generated_at_utc"] = (now - lag).isoformat()
+    if case in {"delay_1", "delay_172", "before_artifact"}:
+        age = {"delay_1": 1, "delay_172": 172, "before_artifact": 3}[case]
+        run["ended_at_utc"] = (now - timedelta(hours=age)).isoformat()
+        run["started_at_utc"] = (now - timedelta(hours=age + 1)).isoformat()
+    elif case == "long_run":
+        run["started_at_utc"] = (now - timedelta(hours=173)).isoformat()
+    elif case == "inverted":
+        run["started_at_utc"] = (now + timedelta(hours=1)).isoformat()
+    elif case == "late_finish":
+        run["ended_at_utc"] = (now + timedelta(hours=1)).isoformat()
+    elif case == "exit":
+        run["exit_code"] = 1
+    elif case == "adverse":
+        doc["checks"] = {"parity": False}
+    raw = json.dumps(doc).encode()
+    artifact.write_bytes(raw)
+    row["output_artifact_sha256"] = hashlib.sha256(raw).hexdigest()
+    path.write_text(json.dumps(envelope))
+    rc = tracking.main(
+        [
+            "--strict",
+            "--json",
+            "--no-output",
+            "--tab-manifest",
+            str(path),
+            "--repo-root",
+            str(station.repo),
+            *(["--scheduled"] if scheduled_mode else []),
+        ]
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["tab_enforced"] is (not scheduled_mode)
+    assert (
+        report["ok"] is (rc == 0)
+        and report["risk_kernel_ok"]
+        and not report["live_execution_enabled"]
+    )
+    if scheduled_mode:
+        assert rc == 0 and report["verdict"] == "PASS"
+    return rc, report, run["ended_at_utc"]
+
+
+@pytest.mark.parametrize("mode", [False, True], ids=["dedicated", "scheduled"])
+@pytest.mark.parametrize("case", ["before_end", "outside_skew", "before_artifact"])
+def test_inconsistent_package(station, capsys, case, mode):
+    rc, report, _ = timed_tab(station, capsys, case, mode)
+    assert rc == int(not mode)
+    assert report["tab_evidence"]["verdict"] == "unverified"
+    assert not report["orca_fleet"]["tab_manifest_ok"]
+    assert "manifest_predates_artifact" in " ".join(report["orca_fleet"]["tab_errors"])
+
+
+@pytest.mark.parametrize("mode", [False, True], ids=["dedicated", "scheduled"])
+@pytest.mark.parametrize("case", ["forged", "delay_1", "delay_172", "adverse"])
+def test_self_attested_event(station, capsys, case, mode):
+    rc, report, end = timed_tab(station, capsys, case, mode)
+    tab = report["tab_evidence"]
+    assert rc == 0 and report["orca_fleet"]["tab_manifest_ok"]
+    assert tab["verdict"] == "self-attested" and tab["execution_bound"] is False
+    assert tab["ended_at_utc"] == end and tab["producer_completed"] is True
+    assert tab["reported_checks_passed"] is (case != "adverse")
+
+
+@pytest.mark.parametrize("mode", [False, True], ids=["dedicated", "scheduled"])
+@pytest.mark.parametrize(
+    "case",
+    ["ordinary", "long_run", "at_skew", "prior", "inverted", "late_finish", "old_package", "exit"],
+)
+def test_event_controls(station, capsys, case, mode):
+    rc, report, _ = timed_tab(station, capsys, case, mode)
+    accepted = case in {"ordinary", "long_run", "at_skew"} or (mode and case == "prior")
+    assert rc == int(not mode and not accepted)
+    assert report["orca_fleet"]["tab_manifest_ok"] is accepted
+    assert report["tab_evidence"]["matches_live_head"] is (case != "prior")
+    if not accepted:
+        assert report["tab_evidence"]["verdict"] == "unverified"
+
+
+def guard_attempt(repo: Path, identity: str, observed: int = 0) -> dict[str, Any]:
+    props = (
+        f"InvocationID={identity}\nActiveState=inactive\n"
+        f"Result={'exit-code' if observed else 'success'}\n"
+        f"ExecMainCode=1\nExecMainStatus={observed}"
+    )
+    bash = shutil.which("bash")
+    assert bash
+    result = subprocess.run(
+        [
+            bash,
+            "-c",
+            'source "$1"; convergence_attempt "$2" "$3"',
+            "fixture",
+            str(ROOT / "scripts/preflight_resume.sh"),
+            str(repo),
+            props,
+        ],
+        env={"HOME": str(repo), "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    readback = json.loads(result.stdout)
+    assert readback["observed_exit_code"] == observed
+    return readback
+
+
+CYCLE = "7" * 32
+
+
+def stage_pair(station, monkeypatch, case="execution") -> tuple[Path, Path]:
+    """Use actual CLI outputs, including offline variants sharing the same unit cycle."""
+    monkeypatch.setenv("INVOCATION_ID", CYCLE)
+    repo = station.repo
+    audit_path = repo / audit.DEFAULT_OUTPUT_PATH.name
+    tracking_path = repo / tracking.DEFAULT_OUTPUT_PATH.name
+    args = ["--repo-root", str(repo), "--output"]
+    assert (
+        audit.main([*args, str(audit_path), *(["--offline"] if case == "audit_offline" else [])])
+        == 0
+    )
+    if case == "tracking_offline":
+        assert tracking.main([*args, str(tracking_path), "--offline", "--strict"]) == 0
+    else:
+        assert scheduled(station, "execution" if case == "audit_offline" else case) == 0
+    a, b = (json.loads(p.read_bytes()) for p in (audit_path, tracking_path))
+    assert a["invocation_id"] == b["invocation_id"] == CYCLE
+    assert a["schema_version"] == "tier0.multi-runtime-convergence.v1"
+    assert a["offline"] is (case == "audit_offline")
+    assert b["schema_version"] == "tier0.sota-multi-runtime-tracking.v1"
+    assert b["mode"] == ("offline" if case == "tracking_offline" else "live")
+    assert b["tab_enforced"] is False
+    return audit_path, tracking_path
+
+
+@pytest.mark.parametrize(
+    ("case", "audit_error", "tracking_error"),
+    [
+        ("swapped", "audit_schema", "tracking_schema"),
+        ("audit_twice", None, "tracking_schema"),
+        ("tracking_twice", "audit_schema", None),
+        ("audit_offline", "audit_mode", None),
+        ("tracking_offline", None, "tracking_mode"),
+        ("audit_no_type", "audit_schema", None),
+        ("tracking_no_type", None, "tracking_schema"),
+        ("audit_zero_not_false", "audit_mode", None),
+        ("tracking_zero_not_false", None, "tracking_mode"),
+        ("tracking_dedicated", None, "tracking_mode"),
+        ("tracking_no_mode", None, "tracking_mode"),
+        ("audit_missing_flag", "audit_mode", None),
+        ("tracking_missing_flag", None, "tracking_mode"),
+    ],
+)
+def test_stage_roles(station, monkeypatch, case, audit_error, tracking_error):
+    a, b = stage_pair(station, monkeypatch, case if case.endswith("_offline") else "execution")
+    x, y = a.read_bytes(), b.read_bytes()
+    if case in {"swapped", "tracking_twice"}:
+        a.write_bytes(y)
+    if case in {"swapped", "audit_twice"}:
+        b.write_bytes(x)
+    if case not in {
+        "swapped",
+        "audit_twice",
+        "tracking_twice",
+        "audit_offline",
+        "tracking_offline",
+    }:
+        path, flag = (a, "offline") if case.startswith("audit_") else (b, "tab_enforced")
+        doc = json.loads(path.read_bytes())
+        if case.endswith("_no_type"):
+            del doc["schema_version"]
+        elif case.endswith("_zero_not_false"):
+            doc[flag] = 0
+        elif case.endswith("_missing_flag"):
+            del doc[flag]
+        elif case == "tracking_dedicated":
+            doc[flag] = True
+        else:
+            del doc["mode"]
+        path.write_text(json.dumps(doc))
+    result = guard_attempt(station.repo, CYCLE)
+    assert result["verdict"] == "unavailable", result
+    assert result["reason"] == (audit_error or tracking_error)
+    assert result["audit_error"] == audit_error and result["tracking_error"] == tracking_error
+    assert result["audit"] == ("unavailable" if audit_error else "PASS")
+    assert result["tracking"] == ("unavailable" if tracking_error else "PASS")
+    assert result["declared_exit_code"] == (None if tracking_error else 0)
+    assert result["tab"] == ("unavailable" if tracking_error else "self-attested")
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("execution_bound", True, "tab_execution_bound"),
+        ("execution_bound", 1, "tab_execution_bound"),
+        ("execution_bound", 0, "tab_execution_bound"),
+        ("execution_bound", None, "tab_execution_bound"),
+        ("producer", "  ", "tab_producer"),
+        ("producer", None, "tab_producer"),
+        ("recorded_revision", None, "tab_revision"),
+        ("recorded_revision", "x" * 40, "tab_revision"),
+        ("producer_completed", False, "tab_completion"),
+        ("producer_completed", 1, "tab_completion"),
+        ("ended_at_utc", "invalid", "tab_end_time"),
+        ("ended_at_utc", None, "tab_end_time"),
+        ("verdict", "verified", "tab_legacy_verified"),
+    ],
+)
+def test_tab_contradictions(station, monkeypatch, field, value, error):
+    _, b = stage_pair(station, monkeypatch)
+    doc = json.loads(b.read_bytes())
+    tab = doc["tab_evidence"]
+    assert tab["producer"] == "fixture-run" and tab["recorded_revision"] == HEAD
+    # Main predates the self-attested projection. Use the synthetic producer end,
+    # never the envelope time, when testing that reader against the new contract.
+    if "producer_completed" not in tab:
+        run = json.loads((station.repo / "output.json").read_bytes())["execution"]
+        tab.update(
+            verdict="self-attested",
+            execution_bound=False,
+            producer_completed=True,
+            ended_at_utc=run["ended_at_utc"],
+        )
+    assert tab["verdict"] == "self-attested" and tab["execution_bound"] is False
+    if value is None:
+        del tab[field]
+    else:
+        tab[field] = value
+    b.write_text(json.dumps(doc))
+    result = guard_attempt(station.repo, CYCLE)
+    assert (
+        result["audit"],
+        result["tracking"],
+        result["verdict"],
+        result["declared_exit_code"],
+    ) == ("PASS", "PASS", "PASS", 0)
+    assert result["tab"] == "unverified" and result.get("tab_error") == error, result
+
+
+@pytest.mark.parametrize(
+    ("case", "observed"),
+    [
+        ("execution", 0),
+        ("historical", 0),
+        ("rewrite", 0),
+        ("absent", 0),
+        ("execution", 1),
+        ("other_id", 0),
+        ("duplicate_key", 0),
+        ("boolean_exit", 0),
+        ("missing", 0),
+        ("observed_failure", 1),
+    ],
+)
+def test_stage_controls(station, monkeypatch, case, observed):
+    a, b = stage_pair(
+        station, monkeypatch, case if case in {"historical", "rewrite", "absent"} else "execution"
+    )
+    doc = json.loads(b.read_bytes())
+    if case == "historical":
+        assert doc["tab_evidence"]["matches_live_head"] is False
+    if case == "other_id":
+        doc["invocation_id"] = "8" * 32
+        b.write_text(json.dumps(doc))
+    elif case == "duplicate_key":
+        b.write_text('{"ok":true,' + b.read_text().lstrip()[1:])
+    elif case == "boolean_exit":
+        doc["exit_code"] = False
+        b.write_text(json.dumps(doc))
+    elif case == "missing":
+        b.unlink()
+    elif case == "observed_failure":
+        b.write_bytes(a.read_bytes())
+    result = guard_attempt(station.repo, CYCLE, observed)
+    assert result["audit"] == "PASS"
+    if case == "observed_failure":
+        assert result["verdict"] == "FAIL"
+    elif case in {"other_id", "duplicate_key", "boolean_exit", "missing"}:
+        assert result["verdict"] == result["tracking"] == result["tab"] == "unavailable"
+        assert result["declared_exit_code"] is None
+    else:
+        assert result["verdict"] == ("FAIL" if observed else "PASS")
+        assert result["tracking"] == "PASS" and result["declared_exit_code"] == 0
+        assert result["tab"] == doc["tab_evidence"]["verdict"]
+
+
+def test_wrong_role_preserves_known_failure(station, monkeypatch):
+    _, b = stage_pair(station, monkeypatch)
+    doc = json.loads(b.read_bytes())
+    del doc["schema_version"]
+    doc.update(verdict="FAIL", exit_code=1, ok=False)
+    b.write_text(json.dumps(doc))
+    result = guard_attempt(station.repo, CYCLE)
+    assert result["verdict"] == "FAIL" and result["audit"] == "PASS"
+    assert result["tracking"] == result["tab"] == "unavailable"
+    assert result["tracking_error"] == "tracking_schema"
+    assert result["declared_exit_code"] is None
