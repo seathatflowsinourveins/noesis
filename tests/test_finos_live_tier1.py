@@ -3500,6 +3500,7 @@ def _protected_view(evidence, doc):
             "protection_reason",
             "unprotected_shares",
             "adverse_unprotected_shares",
+            "adverse_observed_at_utc",
         ):
             assert row[key] == other[key]
     return row
@@ -3520,7 +3521,10 @@ class TestObserverProtectedTotal:
         monkeypatch.setattr(f"{__name__}._RTH", datetime(2024, 2, 13, 16, tzinfo=UTC))
 
     @pytest.mark.parametrize("place", ["outer", "audit"])
-    @pytest.mark.parametrize("value", [0, 2.75, 4, None, True])
+    @pytest.mark.parametrize(
+        "value",
+        [0, 2.75, 4, None, True, False, -1, "invalid", "NaN", "Infinity", 10**12 + 1, [], {}],
+    )
     def test_629_one_present_total(self, evidence, place, value):
         doc = _protected_document(evidence)
         dest = doc if place == "outer" else doc[_OBSERVER_AUDIT]
@@ -3530,7 +3534,7 @@ class TestObserverProtectedTotal:
         _refuse_protection(row)
         assert row["protection_reason"] == (
             "INVALID_OBSERVER_PROTECTED_TOTAL"
-            if value is None or value is True
+            if type(value) not in (int, float) or not 0 <= value <= 10**12
             else "OBSERVER_PROTECTED_TOTAL_CONFLICT"
         )
 
@@ -3704,3 +3708,340 @@ class TestObserverProtectedTotal:
             assert raw["telemetry_protection_certified"] is False
             assert raw["protection_reason"] == reason
             assert raw[field] is None
+
+
+def _book_verdicts(evidence, plane, doc, account=_PA):
+    path = evidence[plane]
+    paper = plane == "paper"
+    route = "finos_live_positions" if paper else "finos_live_tier1"
+    endpoints = _PAPER_VIEWS if paper else ("finos-live-tier1",)
+
+    def pick(rows):
+        if not paper:
+            return rows[0]
+        return next(
+            r for r in rows if r["account"] == account and r["row_kind"] == "ACCOUNT_SUMMARY"
+        )
+
+    reports = []
+
+    def pair(row):
+        reports.append(
+            (
+                row["adverse_report_status"],
+                row["adverse_source"],
+                row["adverse_unverified_count"],
+                row["adverse_unverified_reasons"],
+            )
+        )
+        _denied(row)
+        return (
+            row["adverse_unprotected_shares"],
+            row["adverse_observed_at_utc"],
+            row["protection_reason"],
+        )
+
+    assert doc["generated_at_utc"].startswith("2024-02-13")
+    path.unlink()
+    with TestClient(main.app).websocket_connect("/ws/" + route) as ws:
+        assert pick(ws.receive_json()["rows"])["protection_reason"] == "COVERAGE_MISSING"
+        incoming = path.with_suffix(".tmp")
+        incoming.write_text(json.dumps(doc))
+        incoming.replace(path)
+        frame = ws.receive_json()
+        if frame["op"] == "remove":
+            frame = ws.receive_json()
+        received = pair(pick(frame["rows"]))
+    with TestClient(main.app).websocket_connect("/ws/" + route) as ws:
+        first = pair(pick(ws.receive_json()["rows"]))
+    assert received == first
+    for endpoint in endpoints:
+        for _ in range(2):
+            assert pair(_display(endpoint, account)) == first
+    assert all(report == reports[0] for report in reports)
+    return first
+
+
+def _book_case(evidence, plane, kind, rev):
+    doc = json.loads(evidence[plane].read_text())
+    doc["generated_at_utc"] = _fresh_ts(-650)
+    base = doc["share_protection_table"][0]
+    row: dict[str, object] = dict(
+        base,
+        natively_protected_shares=1,
+        unprotected_shares_count=2,
+        mode="NATIVE_PARTIAL",
+    )
+    rows = [row]
+    expected = None
+    if kind in ("duplicate", "mixed", "same_symbol", "duplicate_with_total"):
+        rows.append(dict(row, symbol=" test "))
+        if kind == "duplicate_with_total":
+            doc.update(unprotected_shares_count=2, all_shares_protected=False)
+            expected = 2
+        if kind == "same_symbol":
+            assert plane == "paper"
+            rows[-1]["account"] = "ALPACA_PA2"
+            expected = 4
+        if kind == "mixed":
+            rows.append(dict(base, symbol="VALID", qty=3.25, fractional_unprotected_qty="0.25"))
+            expected = 0.25
+    elif kind == "foreign":
+        row.update(account=_LIVE if plane == "paper" else _PA)
+    elif kind == "over":
+        row["unprotected_shares_count"] = 10
+    elif kind == "fraction":
+        row.update(fractional_unprotected_qty="0.25", qty=3.25)
+        expected = 2.25
+    elif kind == "distinct":
+        rows.append(dict(row, symbol="VALID"))
+        expected = 4
+    elif kind == "aggregate_only":
+        rows = []
+        doc.update(unprotected_shares_count=2, all_shares_protected=False)
+        expected = 2
+    elif kind == "with_aggregate":
+        doc.update(unprotected_shares_count=2, all_shares_protected=False)
+        expected = 2
+    elif kind == "guard":
+        row.update(protection_fault_code="FAULT")
+        expected = 2
+    else:
+        raise AssertionError(kind)
+    doc["share_protection_table"] = rows[::-1] if rev else rows
+    got = _book_verdicts(evidence, plane, doc)
+    assert got[2] == "STALE_COVERAGE_OR_EXECUTION"
+    assert got[:2] == (expected, doc["generated_at_utc"] if expected else None), got
+
+
+class TestAdverseBookIdentity:
+    @pytest.fixture(autouse=True)
+    def invented_day(self, monkeypatch):
+        monkeypatch.setattr(f"{__name__}._RTH", datetime(2024, 2, 13, 16, tzinfo=UTC))
+
+    @pytest.mark.parametrize("plane", ["paper", "live"])
+    @pytest.mark.parametrize("rev", [False, True])
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            "duplicate",
+            "duplicate_with_total",
+            "mixed",
+            "foreign",
+            "over",
+            "fraction",
+            "distinct",
+            "aggregate_only",
+            "with_aggregate",
+            "guard",
+        ],
+    )
+    def test_629_book(self, evidence, plane, kind, rev):
+        _book_case(evidence, plane, kind, rev)
+
+    @pytest.mark.parametrize("rev", [False, True])
+    def test_629_same_symbol_in_different_accounts_is_not_a_duplicate(self, evidence, rev):
+        _book_case(evidence, "paper", "same_symbol", rev)
+
+    @pytest.mark.parametrize("future", [5, 5.001, 120])
+    @pytest.mark.parametrize("peer", [0, 1])
+    def test_629_source_date(self, evidence, future, peer):
+        # Observe the existing live allowance, not a new tolerance.
+        _publish_session(evidence, _RTH, "RTH", gap=peer)
+        doc = json.loads(evidence["live"].read_text())
+        doc.update(
+            generated_at_utc=_fresh_ts(future),
+            unprotected_shares_count=2,
+            all_shares_protected=False,
+        )
+        doc["share_protection_table"][0].update(
+            natively_protected_shares=1, unprotected_shares_count=2, mode="NATIVE_PARTIAL"
+        )
+        got = _book_verdicts(evidence, "live", doc)
+        if future == 5:
+            assert got[:2] == (2, doc["generated_at_utc"])
+        else:
+            assert got[2] == "STALE_COVERAGE_OR_EXECUTION"
+            assert got[:2] == (peer or None, _RTH.isoformat() if peer else None), got
+
+    @pytest.mark.parametrize("rev", [False, True])
+    def test_629_bad_sum_cannot_displace_independent_report(self, evidence, rev):
+        _publish_session(evidence, _RTH, "RTH", gap=1)
+        doc = json.loads(evidence["live"].read_text())
+        doc.update(generated_at_utc=_fresh_ts(-650), unprotected_shares_count=0)
+        row = doc["share_protection_table"][0]
+        rows = [row, dict(row, symbol=" test ")]
+        doc["share_protection_table"] = rows[::-1] if rev else rows
+        got = _book_verdicts(evidence, "live", doc)
+        assert got[2] == "STALE_COVERAGE_OR_EXECUTION"
+        assert got[:2] == (1, _RTH.isoformat()), got
+
+    @pytest.mark.parametrize("offset", [60, 60.001, 120])
+    def test_629_paper_source_date(self, evidence, offset):
+        # Keep the validly dated contradictory aggregate as an adverse report.
+        doc = json.loads(evidence["paper"].read_text())
+        doc.update(
+            generated_at_utc=_fresh_ts(offset),
+            unprotected_shares_count=2,
+            all_shares_protected=False,
+        )
+        got = _book_verdicts(evidence, "paper", doc)
+        if offset == 60:
+            assert got == (2, doc["generated_at_utc"], "AGGREGATE_COUNT_CONFLICT")
+        else:
+            assert got[2] == "STALE_COVERAGE_OR_EXECUTION"
+            assert got[:2] == (None, None), got
+
+    @pytest.mark.parametrize("rev", [False, True])
+    @pytest.mark.parametrize(
+        "change,count,reason",
+        [
+            ({}, 0, None),
+            ({"symbol": " test "}, 2, "IDENTITY_CONFLICT"),
+            ({"unprotected_shares_count": 1}, 2, "IDENTITY_CONFLICT"),
+            ({"symbol": "BAD", "unprotected_shares_count": True}, 1, "INVALID_AMOUNT"),
+            ({"symbol": "BAD", "fractional_unprotected_qty": "NaN"}, 1, "INVALID_AMOUNT"),
+            ({"symbol": "BAD", "position_qty": None}, 1, "INVALID_QUANTITY"),
+            ({"symbol": "BAD", "unprotected_shares_count": 4}, 1, "GAP_EXCEEDS_QUANTITY"),
+            ({"account": _PA}, 1, "WRONG_ACCOUNT"),
+            ({"environment": "PAPER"}, 1, "PLANE_MISMATCH"),
+        ],
+    )
+    def test_629_book_exclusions(self, evidence, change, count, reason, rev):
+        doc = json.loads(evidence["live"].read_text())
+        doc["generated_at_utc"] = _fresh_ts(-650)
+        row = dict(doc["share_protection_table"][0], unprotected_shares_count=2)
+        rows = [
+            row,
+            dict(row, **change),
+            dict(row, symbol="OTHER", unprotected_shares_count=1),
+            dict(
+                row,
+                symbol="PART",
+                qty=3.25,
+                unprotected_shares_count=0,
+                fractional_unprotected_qty="0.25",
+            ),
+        ]
+        doc["share_protection_table"] = rows[::-1] if rev else rows
+        got = _book_verdicts(evidence, "live", doc)
+        assert got[:2] == (1.25 if count == 2 else 3.25, doc["generated_at_utc"])
+        view = _display("finos-live-tier1")
+        assert view["adverse_source"] == "COVERAGE_ROWS"
+        assert view["adverse_report_status"] == "REPORTED"
+        assert view["adverse_unverified_count"] == count
+        assert view["adverse_unverified_reasons"] == (["COVERAGE_ROW_" + reason] if reason else [])
+
+    @pytest.mark.parametrize(
+        "whole,fraction,expected,invalid",
+        [(1, "0.25", 1.25, None), (None, "0.25", 0.25, "WHOLE"), (2, False, 2, "FRACTION")],
+    )
+    def test_629_independent_components(self, evidence, whole, fraction, expected, invalid):
+        _change(
+            evidence["paper"], unprotected_shares_count=whole, fractional_unprotected_qty=fraction
+        )
+        view = _display("paper-farm")
+        assert view["adverse_source"] == "COVERAGE_TOTAL"
+        assert view["adverse_unprotected_shares"] == expected
+        assert view["adverse_unverified_reasons"] == (
+            ["COVERAGE_TOTAL_INVALID_" + invalid] if invalid else []
+        )
+
+    @pytest.mark.parametrize(
+        "fields,status,reason",
+        [
+            (None, "UNAVAILABLE", None),
+            ({"generated_at_utc": "invalid"}, "UNVERIFIED", "TIME_INVALID"),
+            ({"environment": "LIVE"}, "UNVERIFIED", "PLANE_MISMATCH"),
+            ({}, "UNVERIFIED", "TIME_MISSING"),
+            ({"unprotected_shares_count": 0}, "ZERO", None),
+            ({"unprotected_shares_count": -1}, "UNVERIFIED", "TOTAL_INVALID_WHOLE"),
+        ],
+    )
+    def test_629_no_positive_report(self, evidence, fields, status, reason):
+        path = evidence["paper"]
+        if fields is None:
+            path.unlink()
+        else:
+            doc: dict[str, Any] = dict(unprotected_shares_count=2)
+            if fields:
+                doc.update(generated_at_utc=_fresh_ts())
+            doc.update(fields)
+            path.write_text(json.dumps(doc))
+        view = _display("paper-farm")
+        assert view["adverse_report_status"] == status
+        assert view["adverse_source"] == ("COVERAGE_TOTAL" if status == "ZERO" else None)
+        assert view["adverse_unprotected_shares"] is view["adverse_observed_at_utc"] is None
+        assert view["adverse_unverified_count"] == int(bool(reason))
+        assert view["adverse_unverified_reasons"] == (["COVERAGE_" + reason] if reason else [])
+
+    @pytest.mark.parametrize(
+        "offset,change,reason",
+        [
+            (-650, {}, None),
+            (5, {}, None),
+            (5.001, {}, "TIME_FUTURE"),
+            (0, {"manifest": "other"}, "INVALID_MANIFEST"),
+            (0, {"inputs_hash": "other"}, "INVALID_HASH"),
+            (0, {"environment": "PAPER"}, "PLANE_MISMATCH"),
+            (0, {"generated_at_utc": None}, "TIME_INVALID"),
+            (0, {"parent_paper": True}, "PLANE_MISMATCH"),
+        ],
+    )
+    def test_629_nested_source(self, evidence, offset, change, reason):
+        _change(evidence["observer"], live_unprotected_shares_count=1)
+        nested = dict(
+            manifest=main._COVERAGE,
+            generated_at_utc=_fresh_ts(offset),
+            inputs_hash="current",
+            unprotected_shares_count=2,
+        )
+        nested.update(change)
+        _change(
+            evidence["live_exec"],
+            generated_at_utc=_fresh_ts(120),
+            paper_only=nested.pop("parent_paper", False),
+            lossless_coverage=nested,
+        )
+        doc = json.loads(evidence["live"].read_text())
+        doc["generated_at_utc"] = _fresh_ts(0)
+        got = _book_verdicts(evidence, "live", doc)
+        assert got[:2] == ((1, _fresh_ts()) if reason else (2, nested["generated_at_utc"]))
+        view = _display("finos-live-tier1")
+        assert view["adverse_source"] == ("OBSERVER" if reason else "NESTED_EXECUTION")
+        assert view["adverse_unverified_reasons"] == (
+            ["NESTED_EXECUTION_" + reason] if reason else []
+        )
+
+    @pytest.mark.parametrize(
+        "observed,original,change,reason",
+        [
+            (False, None, {}, None),
+            (True, None, {}, "ORIGINAL_TIME_UNKNOWN"),
+            (True, 0, {}, "ORIGINAL_TIME_UNKNOWN"),
+            (True, -650, {}, None),
+            (True, 60, {}, None),
+            (True, 60.001, {}, "TIME_FUTURE"),
+            (False, None, {"account_alias": _PA}, "WRONG_ACCOUNT"),
+            (False, None, {"account_id": "OTHER"}, "INVALID_IDENTITY"),
+            (False, None, {"paper_only": False}, "PLANE_MISMATCH"),
+        ],
+    )
+    def test_629_broker_source(self, evidence, observed, original, change, reason):
+        broker: dict[str, Any] = dict(
+            paper_only=True, unprotected_shares_count=2, generated_at_utc=_fresh_ts(0)
+        )
+        if observed:
+            broker["last_observer_utc"] = _fresh_ts(0)
+        if original is not None:
+            broker["unprotected_shares_count_at_utc"] = _fresh_ts(original)
+        broker.update(change)
+        _change(evidence["ibkr"], **broker)
+        doc = json.loads(evidence["paper"].read_text())
+        doc.update(generated_at_utc=_fresh_ts(-700), unprotected_shares_count=1)
+        got = _book_verdicts(evidence, "paper", doc, account=_IB)
+        assert got[:2] == ((1, _fresh_ts(-700)) if reason else (2, _fresh_ts(original or 0)))
+        view = _display("paper-farm", _IB)
+        assert view["adverse_source"] == ("COVERAGE_TOTAL" if reason else "BROKER")
+        assert view["adverse_unverified_reasons"] == (["BROKER_" + reason] if reason else [])
+        assert _display("paper-farm", _PA)["adverse_source"] == "COVERAGE_TOTAL"
