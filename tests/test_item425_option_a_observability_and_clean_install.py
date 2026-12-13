@@ -2242,6 +2242,10 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
     assert {var["name"] for var in dashboard["templating"]["list"]} == {"model", "framework"}
 
     by_id = {panel["id"]: panel for panel in panels}
+    (cache_by_job,) = by_id[11]["targets"]
+    assert not cache_by_job.get("hide")
+    assert 'gen_ai_token_type="cache_read"' in cache_by_job["expr"]
+    assert "/" not in cache_by_job["expr"]
     cache = by_id[6]
     assert "matched request coverage" in cache["description"]
     assert "Zero requires a new measured cache sample" in cache["description"]

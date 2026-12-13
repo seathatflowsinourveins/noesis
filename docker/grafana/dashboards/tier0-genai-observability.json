@@ -1463,7 +1463,7 @@
       "id": 11,
       "type": "stat",
       "title": "Reported cache reads by job",
-      "description": "Individual counters only. Input scope varies by emitter. The quotient is disabled because complete, co-timed support and a positive denominator are unproven. Sparkline shows the selected range. The value is the latest interval snapshot.",
+      "description": "Reported cache-read counters by job. Input scope varies by emitter, and matched request coverage is unproven. The sparkline shows the selected range and the value shows the latest interval.",
       "gridPos": {
         "h": 8,
         "w": 24,
@@ -1540,12 +1540,6 @@
       },
       "interval": "5m",
       "targets": [
-        {
-          "expr": "sum by (exported_job) (last_over_time(gen_ai_client_token_usage_total{gen_ai_token_type=\"cache_read\", gen_ai_request_model=~\"$model\", noesis_framework=~\"$framework\"}[$__interval])) / sum by (exported_job) (last_over_time(gen_ai_client_token_usage_total{gen_ai_token_type=\"input\", gen_ai_request_model=~\"$model\", noesis_framework=~\"$framework\"}[$__interval]))",
-          "legendFormat": "{{exported_job}}",
-          "refId": "A",
-          "hide": true
-        },
         {
           "expr": "sum by (exported_job) (last_over_time(gen_ai_client_token_usage_total{gen_ai_token_type=\"cache_read\", gen_ai_request_model=~\"$model\", noesis_framework=~\"$framework\"}[$__interval]))",
           "legendFormat": "{{exported_job}} · cache reads",
