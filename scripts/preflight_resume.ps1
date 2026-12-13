@@ -14,7 +14,7 @@
       - Optional -CleanLegacyLocked: invokes Z:\workspaces\finish_post_restart_cleanup.ps1 cleanly
       - Probes all 15/15 local portals (including real otelcol_* lines on :9464/metrics and
         Server: Caddy header on :8793)
-      - Verifies Disk-Z persisted env vars, AGY native MCP config, 8/8 Windows+WSL2 Global Charter
+      - Verifies the persisted Disk-Z data root, AGY native MCP config, 8/8 Windows+WSL2 Global Charter
         SHA-256, immutable risk.py SHA-256, git status & origin, and Paper Farm preflight readiness
       - Atomically writes Z:\sota-data\manifests\workstation_preflight_resume_manifest.json
 #>
@@ -741,11 +741,12 @@ foreach ($ep in $ExtendedPortalResults) {
     Write-InfoLine -Tag "INFO" -Message ("extended_portal.{0}: ok={1} {2}" -f $ep.name, $ep.ok, $ep.note) -Color "DarkCyan"
 }
 
-# 7. Disk Z environment variables (persisted User/Machine env + directories on disk; Orca worktree base path is configured via `orca project setup-update --worktree-base-path`)
-#    These are the legacy Windows-side values: Z:\noesis is the Disk-Z cold archive, never the production tree
-#    (canonical repo: native WSL2 ext4 ~/noesis). The expectation below is unchanged.
+# 7. Disk Z data root (persisted User/Machine env, else the process value, + directory on disk).
+#    The canonical repository is native WSL2 ext4 ~/noesis (ADR-0022 addendum 2026-12-09) and the Orca
+#    worktree base is ext4 ~/workspaces (ADR-0033 living amendment 2026-12-01); scripts/preflight_resume.sh
+#    checks both there (gates disk_z_env and orca_wsl_runtime_readiness). No Windows-side repository or
+#    workspaces path is expected here.
 $ExpectedEnv = [ordered]@{
-    TIER0_REPO_ROOT = "Z:\noesis"
     TIER0_DATA_ROOT = "Z:\sota-data"
 }
 $EnvReport = [ordered]@{}
@@ -768,15 +769,11 @@ foreach ($k in $ExpectedEnv.Keys) {
         session_stale    = ($processVal -ne $expectedVal)
     }
 }
-$WorkspacesDirExists = Test-Path -LiteralPath "Z:\workspaces"
-if (-not $WorkspacesDirExists) {
-    $EnvOk = $false
-}
 $StaleSessionVars = @($EnvReport.Keys | Where-Object { $EnvReport[$_].session_stale })
 Record-Gate -Name "disk_z_env" `
     -Passed $EnvOk `
-    -Detail ("persisted_2x2={0} workspaces_dir={1} session_needs_restart_vars={2}" -f $EnvOk, $WorkspacesDirExists, $(if ($StaleSessionVars.Count -eq 0) { "none" } else { $StaleSessionVars -join "," })) `
-    -Meta @{ variables = $EnvReport; workspaces_dir = "Z:\workspaces"; workspaces_dir_exists = $WorkspacesDirExists }
+    -Detail ("data_root_ok={0} session_needs_restart_vars={1}" -f $EnvOk, $(if ($StaleSessionVars.Count -eq 0) { "none" } else { $StaleSessionVars -join "," })) `
+    -Meta @{ variables = $EnvReport }
 
 # 8. AGY native MCP config ($env:USERPROFILE\.gemini\config\mcp_config.json)
 $AgyMcpPath = Join-Path $env:USERPROFILE ".gemini\config\mcp_config.json"

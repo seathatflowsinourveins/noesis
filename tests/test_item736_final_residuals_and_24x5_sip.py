@@ -571,16 +571,14 @@ _RESTIC_ENV = (
 _PS1_MARK = "@@PS1_JSON@@"
 
 
-def _run_pwsh(body: str, **env: str) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
-    """Dot-source preflight_resume.ps1 (helpers only, no probes) and run `body` under pwsh."""
+def _pwsh_json(
+    script: str, scrubbed: tuple[str, ...], **env: str
+) -> tuple[subprocess.CompletedProcess[str], Any]:
+    """Run `script` under pwsh (TIER0_TEST_PS1 names the script) and parse its marked JSON line."""
     pwsh = shutil.which("pwsh")
     assert pwsh is not None, "installed pwsh is required for the preflight_resume.ps1 parity gate"
-    run_env = {k: v for k, v in os.environ.items() if k not in _RESTIC_ENV}
+    run_env = {k: v for k, v in os.environ.items() if k not in scrubbed}
     run_env.update(env, TIER0_TEST_PS1=str(PREFLIGHT_PS1))
-    script = (
-        "$ErrorActionPreference='Stop'; . $env:TIER0_TEST_PS1; $Json = $true; "
-        f"$out = & {{ {body} }}; '{_PS1_MARK}' + ($out | ConvertTo-Json -Depth 6 -Compress)"
-    )
     proc = subprocess.run(
         [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
         env=run_env,
@@ -592,6 +590,15 @@ def _run_pwsh(body: str, **env: str) -> tuple[subprocess.CompletedProcess[str], 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     line = next(ln for ln in proc.stdout.splitlines() if ln.startswith(_PS1_MARK))
     return proc, json.loads(line.removeprefix(_PS1_MARK))
+
+
+def _run_pwsh(body: str, **env: str) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
+    """Dot-source preflight_resume.ps1 (helpers only, no probes) and run `body` under pwsh."""
+    script = (
+        "$ErrorActionPreference='Stop'; . $env:TIER0_TEST_PS1; $Json = $true; "
+        f"$out = & {{ {body} }}; '{_PS1_MARK}' + ($out | ConvertTo-Json -Depth 6 -Compress)"
+    )
+    return _pwsh_json(script, _RESTIC_ENV, **env)
 
 
 def _ps1_restic_gate(receipt: Path, **env: str) -> tuple[str, dict[str, Any] | None]:
@@ -728,6 +735,171 @@ def test_ps1_manifest_wires_verdict_and_restic_gate_source_contract() -> None:
     assert "[System.Text.Json.JsonDocument]::Parse(" in receipt_fn
     assert "ConvertFrom-Json" not in receipt_fn
     assert "switch -CaseSensitive ($mode)" in text
+
+
+# --- Item 899: preflight_resume.ps1 disk_z_env gate after the native ext4 cutover ----------
+# The canonical repository moved from the Disk-Z drvfs checkout Z:\noesis to WSL native ext4
+# ~/noesis (ADR-0022 addendum 2026-12-09) and the Orca worktree base from Z:\workspaces to ext4
+# ~/workspaces (ADR-0033 living amendment 2026-12-01), so the Windows gate keeps only the
+# Z:\sota-data data root. The gate's own statements are lifted from the script AST and run
+# against stubbed probes: no persisted variable, drive or WSL distribution is read. The
+# Get-PersistedEnvValue stub stands for the User/Machine scopes; the real helper falls back to
+# the process value only when both are empty, which no case below relies on.
+
+_DISK_Z_DATA_ROOT = "Z:\\sota-data"
+_RETIRED_DISK_Z_DIRS = ("Z:\\noesis", "Z:\\workspaces")
+_LAYOUT_ENV = ("TIER0_REPO_ROOT", "TIER0_DATA_ROOT")
+_DISK_Z_ENV_HARNESS = (
+    r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$tokens = $null
+$errors = $null
+$parser = [System.Management.Automation.Language.Parser]
+$ast = $parser::ParseFile($env:TIER0_TEST_PS1, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { throw ($errors | Out-String) }
+$statements = @($ast.EndBlock.Statements)
+$first = -1
+$last = -1
+for ($i = 0; $i -lt $statements.Count; $i++) {
+    $text = $statements[$i].Extent.Text
+    if ($first -lt 0 -and $text.StartsWith('$ExpectedEnv =')) { $first = $i }
+    if ($first -ge 0 -and $last -lt 0 -and $text.StartsWith('Record-Gate -Name "disk_z_env"')) {
+        $last = $i
+    }
+}
+if ($first -lt 0 -or $last -lt 0) { throw 'disk_z_env gate statements not found' }
+$gateSource = ($statements[$first..$last] | ForEach-Object { $_.Extent.Text }) -join "`n"
+$persisted = $env:TIER0_TEST_PERSISTED | ConvertFrom-Json -AsHashtable
+$existing = @($env:TIER0_TEST_EXISTING | ConvertFrom-Json)
+$probed = [System.Collections.Generic.List[string]]::new()
+$Gates = [ordered]@{}
+function Get-PersistedEnvValue {
+    param([string]$Name)
+    if ($persisted.ContainsKey($Name)) { return [string]$persisted[$Name] }
+    return ''
+}
+function Test-Path {
+    param([string]$LiteralPath)
+    $probed.Add($LiteralPath)
+    return ($existing -contains $LiteralPath)
+}
+function Record-Gate {
+    param([string]$Name, [bool]$Passed, [string]$Detail, [hashtable]$Meta = @{})
+    $Gates[$Name] = [ordered]@{ ok = $Passed; detail = $Detail; meta = $Meta }
+}
+. ([scriptblock]::Create($gateSource))
+$result = [ordered]@{ gate = $Gates['disk_z_env']; probed = @($probed); gates = @($Gates.Keys) }
+"""
+    + f"'{_PS1_MARK}' + ($result | ConvertTo-Json -Depth 6 -Compress)\n"
+)
+
+
+def _ps1_disk_z_env_gate(
+    persisted: dict[str, str], existing: list[str], process_env: dict[str, str]
+) -> dict[str, Any]:
+    """Run the script's disk_z_env statements under pwsh against a described Windows layout."""
+    _, out = _pwsh_json(
+        _DISK_Z_ENV_HARNESS,
+        _LAYOUT_ENV,
+        **process_env,
+        TIER0_TEST_PERSISTED=json.dumps(persisted),
+        TIER0_TEST_EXISTING=json.dumps(existing),
+    )
+    return out
+
+
+@pytest.mark.parametrize(
+    ("persisted", "process_env", "restart_vars"),
+    [
+        ({"TIER0_DATA_ROOT": _DISK_Z_DATA_ROOT}, {"TIER0_DATA_ROOT": _DISK_Z_DATA_ROOT}, "none"),
+        # A leftover Windows TIER0_REPO_ROOT is inert once Z:\noesis is gone (its readers test
+        # the path before using it), so the gate does not judge it.
+        (
+            {"TIER0_DATA_ROOT": _DISK_Z_DATA_ROOT, "TIER0_REPO_ROOT": "Z:\\noesis"},
+            {"TIER0_DATA_ROOT": _DISK_Z_DATA_ROOT},
+            "none",
+        ),
+        # A session opened before the variable was persisted is reported, never failed.
+        ({"TIER0_DATA_ROOT": _DISK_Z_DATA_ROOT}, {}, "TIER0_DATA_ROOT"),
+    ],
+    ids=["data_root_only", "leftover_repo_root_variable", "session_not_restarted"],
+)
+def test_ps1_disk_z_env_gate_passes_on_the_post_cutover_layout(
+    persisted: dict[str, str], process_env: dict[str, str], restart_vars: str
+) -> None:
+    out = _ps1_disk_z_env_gate(persisted, [_DISK_Z_DATA_ROOT], process_env)
+    gate = out["gate"]
+    assert out["gates"] == ["disk_z_env"]
+    assert gate["ok"] is True, gate
+    assert gate["detail"] == f"data_root_ok=True session_needs_restart_vars={restart_vars}"
+    assert out["probed"] == [_DISK_Z_DATA_ROOT]
+    assert gate["meta"] == {
+        "variables": {
+            "TIER0_DATA_ROOT": {
+                "expected": _DISK_Z_DATA_ROOT,
+                "persisted": _DISK_Z_DATA_ROOT,
+                "process": process_env.get("TIER0_DATA_ROOT", ""),
+                "path_exists": True,
+                "persisted_ok": True,
+                "session_stale": restart_vars != "none",
+            }
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("persisted", "existing", "process_env", "restart_vars"),
+    [
+        ({"TIER0_DATA_ROOT": _DISK_Z_DATA_ROOT}, [], {}, "TIER0_DATA_ROOT"),
+        ({"TIER0_DATA_ROOT": _DISK_Z_DATA_ROOT}, list(_RETIRED_DISK_Z_DIRS), {}, "TIER0_DATA_ROOT"),
+        ({}, [_DISK_Z_DATA_ROOT], {}, "TIER0_DATA_ROOT"),
+        (
+            {"TIER0_DATA_ROOT": "C:\\sota-data"},
+            [_DISK_Z_DATA_ROOT, "C:\\sota-data"],
+            {},
+            "TIER0_DATA_ROOT",
+        ),
+        (
+            {"TIER0_REPO_ROOT": "Z:\\noesis"},
+            [_DISK_Z_DATA_ROOT, *_RETIRED_DISK_Z_DIRS],
+            {},
+            "TIER0_DATA_ROOT",
+        ),
+        # The persisted value decides: a correct session value does not rescue a wrong one.
+        (
+            {"TIER0_DATA_ROOT": "C:\\sota-data"},
+            [_DISK_Z_DATA_ROOT, "C:\\sota-data"],
+            {"TIER0_DATA_ROOT": _DISK_Z_DATA_ROOT},
+            "none",
+        ),
+    ],
+    ids=[
+        "data_root_dir_missing",
+        "only_retired_dirs_present",
+        "data_root_variable_unset",
+        "data_root_persisted_elsewhere",
+        "legacy_layout_without_data_root_variable",
+        "session_value_does_not_override_persisted",
+    ],
+)
+def test_ps1_disk_z_env_gate_still_fails_closed_on_the_data_root(
+    persisted: dict[str, str], existing: list[str], process_env: dict[str, str], restart_vars: str
+) -> None:
+    out = _ps1_disk_z_env_gate(persisted, existing, process_env)
+    gate = out["gate"]
+    assert gate["ok"] is False, gate
+    assert gate["detail"] == f"data_root_ok=False session_needs_restart_vars={restart_vars}"
+    assert out["probed"] == [_DISK_Z_DATA_ROOT]
+    assert list(gate["meta"]["variables"]) == ["TIER0_DATA_ROOT"]
+
+
+def test_ps1_names_no_retired_disk_z_checkout_or_workspaces_gate_path() -> None:
+    text = PREFLIGHT_PS1.read_text(encoding="utf-8")
+    assert "Z:\\noesis" not in text
+    # The opt-in -CleanLegacyLocked switch is the one remaining Z:\workspaces reference.
+    workspaces_lines = [ln for ln in text.splitlines() if "Z:\\workspaces" in ln]
+    assert all("finish_post_restart_cleanup.ps1" in ln for ln in workspaces_lines), workspaces_lines
 
 
 # Advisory timer state transitions, with no external transport.
