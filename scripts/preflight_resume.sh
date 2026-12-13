@@ -562,7 +562,7 @@ convergence_attempt() {
     return 1
   }
   if ! output=$(timeout -k 1s 5s "$python_bin" -I -S -c '
-import json, pathlib, re, sys
+import datetime, json, pathlib, re, sys
 
 directory = pathlib.Path(sys.argv[1])
 props = dict(line.split("=", 1) for line in sys.argv[2].splitlines() if "=" in line)
@@ -595,26 +595,67 @@ def stage(name, label):
         return {}, label + "_invalid"
     if doc.get("verdict") != ("FAIL" if code else "PASS") or doc.get("ok") is not (code == 0):
         return {}, label + "_inconsistent"
+    # One invocation covers both commands. Keep a coherent failure, but do not
+    # attribute a result to a slot unless its schema and mode match the unit.
+    if label == "audit":
+        if doc.get("schema_version") != "tier0.multi-runtime-convergence.v1":
+            return doc, "audit_schema"
+        if doc.get("offline") is not False:
+            return doc, "audit_mode"
+    else:
+        if doc.get("schema_version") != "tier0.sota-multi-runtime-tracking.v1":
+            return doc, "tracking_schema"
+        if doc.get("mode") != "live" or doc.get("tab_enforced") is not False:
+            return doc, "tracking_mode"
     return doc, None
+
+def tab_claim(tab):
+    if not isinstance(tab, dict):
+        return missing, "tab_missing"
+    state = tab.get("verdict")
+    if state in ("unverified", missing):
+        return state, None
+    if state == "verified":
+        return "unverified", "tab_legacy_verified"
+    if state != "self-attested":
+        return missing, "tab_invalid"
+    if tab.get("execution_bound") is not False:
+        return "unverified", "tab_execution_bound"
+    producer = tab.get("producer")
+    if not isinstance(producer, str) or not producer.strip():
+        return "unverified", "tab_producer"
+    revision = tab.get("recorded_revision")
+    if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision):
+        return "unverified", "tab_revision"
+    if tab.get("producer_completed") is not True:
+        return "unverified", "tab_completion"
+    try:
+        end = datetime.datetime.fromisoformat(tab.get("ended_at_utc"))
+    except (TypeError, ValueError):
+        return "unverified", "tab_end_time"
+    if end.tzinfo != datetime.timezone.utc:
+        return "unverified", "tab_end_time"
+    return state, None
 
 audit, audit_error = stage("multi_runtime_convergence_status.json", "audit")
 tracking, tracking_error = stage("sota_multi_runtime_tracking_manifest.json", "tracking")
+stage_failed = audit.get("exit_code") == 1 or tracking.get("exit_code") == 1
+if audit_error:
+    audit = {}
+if tracking_error:
+    tracking = {}
 result = props.get("Result")
 code = props.get("ExecMainCode")
 status = props.get("ExecMainStatus", "")
 observed = int(status) if code == "1" and status.isdecimal() else None
-tab = tracking.get("tab_evidence")
-state = tab.get("verdict") if isinstance(tab, dict) else None
-# Legacy positive claims were never independently authenticated.
-if state == "verified":
-    state = "unverified"
+state, tab_error = tab_claim(tracking.get("tab_evidence")) if tracking else (missing, None)
 verdict = missing
 reason = audit_error or tracking_error or "service_result_unavailable"
 if (result and result != "success") or props.get("ActiveState") == "failed":
     verdict, reason = "FAIL", "service_failed"
 elif code in ("2", "3") or observed:
     verdict, reason = "FAIL", "process_failed"
-elif audit.get("exit_code") or tracking.get("exit_code"):
+elif stage_failed:
     verdict, reason = "FAIL", "stage_failed"
 elif (props.get("ActiveState") == "inactive" and result == "success"
       and observed == 0 and audit and tracking):
@@ -622,7 +663,7 @@ elif (props.get("ActiveState") == "inactive" and result == "success"
 print(json.dumps(dict(verdict=verdict, reason=reason, audit=audit.get("verdict", missing),
     audit_error=audit_error, tracking_error=tracking_error,
     tracking=tracking.get("verdict", missing), declared_exit_code=tracking.get("exit_code"),
-    observed_exit_code=observed, tab=state if state in ("self-attested", "unverified") else missing),
+    observed_exit_code=observed, tab=state, tab_error=tab_error),
     separators=(",", ":")))
 ' "$1" "$2"); then
     echo '{"verdict":"unavailable","reason":"reader_failed"}'

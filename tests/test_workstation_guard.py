@@ -2004,6 +2004,17 @@ def test_guard_rejects_trailing_performance_document(preflight_entry, suffix: st
     assert proc.returncode == 1 and receipt["gates"]["paper_farm_preflight"]["ok"] is False
 
 
+def _stage_role(name: str) -> dict[str, object]:
+    if name == "multi_runtime_convergence_status":
+        return {"schema_version": "tier0.multi-runtime-convergence.v1", "offline": False}
+    assert name == "sota_multi_runtime_tracking_manifest"
+    return {
+        "schema_version": "tier0.sota-multi-runtime-tracking.v1",
+        "mode": "live",
+        "tab_enforced": False,
+    }
+
+
 @pytest.mark.parametrize(
     ("prior", "exit_code", "expected"),
     [(False, 0, "PASS"), (True, 0, "unavailable"), (False, 1, "FAIL")],
@@ -2014,6 +2025,7 @@ def test_guard_reports_current_attempt(preflight_entry, prior, exit_code, expect
         (manifests / f"{name}.json").write_text(
             json.dumps(
                 {
+                    **_stage_role(name),
                     "invocation_id": "1" * 32,
                     "verdict": "PASS",
                     "ok": True,
@@ -2075,11 +2087,19 @@ def test_convergence_interpreter(tmp_path: Path, case: str) -> None:
         (home / f"{name}.json").write_text(
             json.dumps(
                 {
+                    **_stage_role(name),
                     "invocation_id": "a" * 32,
                     "exit_code": 0,
                     "ok": True,
                     "verdict": "PASS",
-                    "tab_evidence": {"verdict": "self-attested"},
+                    "tab_evidence": {
+                        "verdict": "self-attested",
+                        "execution_bound": False,
+                        "producer": "fixture",
+                        "recorded_revision": "a" * 40,
+                        "producer_completed": True,
+                        "ended_at_utc": "2026-12-13T01:00:00+00:00",
+                    },
                 }
             )
         )
@@ -2130,6 +2150,7 @@ def test_convergence_readback_reason(tmp_path: Path, case: str) -> None:
         properties += "\nInvocationID=" + "a" * 32
     for name in ("multi_runtime_convergence_status", "sota_multi_runtime_tracking_manifest"):
         doc = {
+            **_stage_role(name),
             "invocation_id": "a" * 32,
             "exit_code": 0,
             "ok": True,
