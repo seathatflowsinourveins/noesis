@@ -104,8 +104,12 @@ function Open-PinnedFile([string]$Path,[string]$Digest) {
     } catch { $stream.Dispose(); throw }
 }
 
+function Get-ExporterPath {
+    return Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'windows_exporter\windows_exporter.exe'
+}
+
 function Get-ExporterState {
-    $exe=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'windows_exporter\windows_exporter.exe'
+    $exe=Get-ExporterPath
     $rules=@(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Inbound | Sort-Object Name)
     $snapshot=@(foreach ($rule in $rules) {
         $row=Get-RuleSnapshot $rule.Name ActiveStore $rule
@@ -133,20 +137,17 @@ function Invoke-ExporterChange([bool]$Install,[hashtable]$Context) {
     $package=Join-Path (Get-Stage $Context) $script:Package
     Assert-StageItem $package $false
     $held=Open-PinnedFile $package $script:MsiDigest
-    $binary=$null
     try {
         $options=if ($Install) {
             @('/i',$package,'/qn','/norestart','REMOVE=FirewallException','LISTEN_ADDR=127.0.0.1','LISTEN_PORT=9182',('ENABLED_COLLECTORS='+($script:Collectors -join ',')))
         } else {
-            $exe=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'windows_exporter\windows_exporter.exe'
-            $binary=Open-PinnedFile $exe $script:ExeDigest
+            $exe=Get-ExporterPath
+            # Release the verified executable so Windows Installer can delete it.
+            (Open-PinnedFile $exe $script:ExeDigest).Dispose()
             @('/x',$package,'/qn','/norestart')
         }
         $null=Invoke-SystemTool msiexec.exe $options -Write
-    } finally {
-        if ($binary) { $binary.Dispose() }
-        $held.Dispose()
-    }
+    } finally { $held.Dispose() }
 }
 
 function Invoke-Plane3 {
