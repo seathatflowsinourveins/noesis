@@ -26,7 +26,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 try:
     import duckdb
@@ -2184,13 +2184,16 @@ def _adverse_gap(
     exe: dict[str, Any],
     ibkr: dict[str, Any],
     *,
-    paper: bool,
+    plane: Literal["PAPER", "LIVE"],
     now: datetime,
     issues: list[str],
     observer: dict[str, Any] | None = None,
     broker_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Choose one valid report. Keep exclusions separate from certification."""
+    if plane not in ("PAPER", "LIVE"):
+        raise ValueError(f"Unsupported adverse-gap plane: {plane!r}")
+    is_paper_plane = plane == "PAPER"
     reports: list[tuple[Decimal, datetime, str]] = []
 
     def add_total(doc: dict[str, Any], source: str, stamp: datetime) -> None:
@@ -2198,16 +2201,16 @@ def _adverse_gap(
         if total is not None:
             reports.append((total, stamp, source))
 
-    if cov and (stamp := _report_time(cov, "COVERAGE", now, paper, issues)):
+    if cov and (stamp := _report_time(cov, "COVERAGE", now, is_paper_plane, issues)):
         add_total(cov, "COVERAGE_TOTAL", stamp)
         if "share_protection_table" in cov:
-            rows_total = _reported_rows(cov["share_protection_table"], paper, issues)
+            rows_total = _reported_rows(cov["share_protection_table"], is_paper_plane, issues)
             if rows_total is not None:
                 reports.append((rows_total, stamp, "COVERAGE_ROWS"))
 
     if "lossless_coverage" in exe:
         nested = _as_dict(exe["lossless_coverage"])
-        if not _matches_plane(exe, paper) or exe.get("paper_only") is not paper:
+        if not _matches_plane(exe, is_paper_plane) or exe.get("paper_only") is not is_paper_plane:
             issues.append("NESTED_EXECUTION_PLANE_MISMATCH")
         elif nested.get("manifest") != _COVERAGE:
             issues.append("NESTED_EXECUTION_INVALID_MANIFEST")
@@ -2218,12 +2221,12 @@ def _adverse_gap(
             and nested["inputs_hash"] != cov["inputs_hash"]
         ):
             issues.append("NESTED_EXECUTION_INVALID_HASH")
-        elif stamp := _report_time(nested, "NESTED_EXECUTION", now, paper, issues):
+        elif stamp := _report_time(nested, "NESTED_EXECUTION", now, is_paper_plane, issues):
             add_total(nested, "NESTED_EXECUTION", stamp)
 
     if ibkr:
         account_id = ibkr.get("account_id")
-        if not paper or not _matches_plane(ibkr, True):
+        if not is_paper_plane or not _matches_plane(ibkr, True):
             issues.append("BROKER_PLANE_MISMATCH")
         elif "paper_only" not in ibkr and "environment" not in ibkr:
             issues.append("BROKER_PLANE_MISSING")
@@ -2234,7 +2237,7 @@ def _adverse_gap(
             or (broker_metrics or {}).get("account_id", account_id) != account_id
         ):
             issues.append("BROKER_INVALID_IDENTITY")
-        elif stamp := _report_time(ibkr, "BROKER", now, paper, issues):
+        elif stamp := _report_time(ibkr, "BROKER", now, is_paper_plane, issues):
             add_total(ibkr, "BROKER", stamp)
 
     if observer is not None:
@@ -2600,7 +2603,7 @@ def _paper_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, An
             protection_reason=reason,
             lossless_unprotected_shares=gap,
             **_adverse_gap(
-                cov, exe, broker, paper=True, now=now, issues=issues, broker_metrics=metrics
+                cov, exe, broker, plane="PAPER", now=now, issues=issues, broker_metrics=metrics
             ),
             reported_protection_failure=cov.get("all_shares_protected") is False,
         )
@@ -4179,7 +4182,7 @@ def _live_snapshot() -> tuple[
         protection_status="UNAVAILABLE" if reason else "CURRENT",
         protection_reason=reason,
         **_adverse_gap(
-            cov, exe, {}, paper=False, now=datetime.now(UTC), issues=issues, observer=observation
+            cov, exe, {}, plane="LIVE", now=datetime.now(UTC), issues=issues, observer=observation
         ),
         past_observer_gap=observation
         if observation

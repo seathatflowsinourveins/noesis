@@ -4045,3 +4045,46 @@ class TestAdverseBookIdentity:
         assert view["adverse_source"] == ("COVERAGE_TOTAL" if reason else "BROKER")
         assert view["adverse_unverified_reasons"] == (["BROKER_" + reason] if reason else [])
         assert _display("paper-farm", _PA)["adverse_source"] == "COVERAGE_TOTAL"
+
+    def test_629_adverse_gap_plane_provenance_and_fail_closed(self) -> None:
+        now = _RTH
+        stamp = (now - timedelta(seconds=3)).isoformat()
+        paper_cov = {
+            "environment": "PAPER",
+            "paper_only": True,
+            "generated_at_utc": stamp,
+            "unprotected_shares_count": 2,
+        }
+        live_cov = {
+            "environment": "LIVE",
+            "paper_only": False,
+            "generated_at_utc": stamp,
+            "unprotected_shares_count": 3,
+        }
+
+        paper_ok = main._adverse_gap(paper_cov, {}, {}, plane="PAPER", now=now, issues=[])
+        assert paper_ok["adverse_report_status"] == "REPORTED"
+        assert paper_ok["adverse_unprotected_shares"] == 2.0
+        assert paper_ok["adverse_source"] == "COVERAGE_TOTAL"
+        assert paper_ok["adverse_unverified_reasons"] == []
+
+        paper_reject = main._adverse_gap(live_cov, {}, {}, plane="PAPER", now=now, issues=[])
+        assert paper_reject["adverse_report_status"] == "UNVERIFIED"
+        assert paper_reject["adverse_unprotected_shares"] is None
+        assert paper_reject["adverse_unverified_reasons"] == ["COVERAGE_PLANE_MISMATCH"]
+
+        live_ok = main._adverse_gap(live_cov, {}, {}, plane="LIVE", now=now, issues=[])
+        assert live_ok["adverse_report_status"] == "REPORTED"
+        assert live_ok["adverse_unprotected_shares"] == 3.0
+        assert live_ok["adverse_source"] == "COVERAGE_TOTAL"
+        assert live_ok["adverse_unverified_reasons"] == []
+
+        live_reject = main._adverse_gap(paper_cov, {}, {}, plane="LIVE", now=now, issues=[])
+        assert live_reject["adverse_report_status"] == "UNVERIFIED"
+        assert live_reject["adverse_unprotected_shares"] is None
+        assert live_reject["adverse_unverified_reasons"] == ["COVERAGE_PLANE_MISMATCH"]
+
+        for raw_plane in ("paper", "live", "", "UNKNOWN"):
+            invalid_plane: Any = raw_plane
+            with pytest.raises(ValueError, match="Unsupported adverse-gap plane"):
+                main._adverse_gap(paper_cov, {}, {}, plane=invalid_plane, now=now, issues=[])
