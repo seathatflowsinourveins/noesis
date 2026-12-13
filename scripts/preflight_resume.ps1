@@ -91,27 +91,34 @@ $Failures = [System.Collections.Generic.List[string]]::new()
 $ReconcileActions = [System.Collections.Generic.List[object]]::new()
 $Gates = [ordered]@{}
 
+# -Unknown records a gate that could not measure what it checks. UNKNOWN is never ok, whatever
+# -Passed says, and it blocks like a failure: it is added to $Failures.
 function Record-Gate {
     param(
         [string]$Name,
         [bool]$Passed,
         [string]$Detail,
-        [hashtable]$Meta = @{}
+        [hashtable]$Meta = @{},
+        [switch]$Unknown
     )
+    $ok = ($Passed -and -not $Unknown)
     $entry = [ordered]@{
-        ok     = $Passed
+        ok     = $ok
         detail = $Detail
     }
     foreach ($k in $Meta.Keys) {
         $entry[$k] = $Meta[$k]
     }
+    if ($Unknown) {
+        $entry["status"] = "UNKNOWN"
+    }
     $Gates[$Name] = $entry
-    if (-not $Passed) {
-        $Failures.Add("${Name}: $Detail")
+    if (-not $ok) {
+        $Failures.Add($(if ($Unknown) { "${Name}: UNKNOWN $Detail" } else { "${Name}: $Detail" }))
     }
     if (-not $Json) {
-        $tag = if ($Passed) { "OK" } else { "FAIL" }
-        $color = if ($Passed) { "Green" } else { "Red" }
+        $tag = if ($Unknown) { "UNKNOWN" } elseif ($ok) { "OK" } else { "FAIL" }
+        $color = if ($ok) { "Green" } else { "Red" }
         Write-Host ("[{0}] {1}: {2}" -f $tag, $Name, $Detail) -ForegroundColor $color
     }
 }
@@ -1052,22 +1059,45 @@ if (-not $OmniHealthy -and $Reconcile) {
 }
 
 $OmniDbPath = Join-Path $env:USERPROFILE ".omniroute\storage.sqlite"
-$OmniConnActive = 0
 $OmniAutostartVbs = Test-Path -LiteralPath (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\OmniRoute.vbs")
 $VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-if ((Test-Path -LiteralPath $OmniDbPath) -and (Test-Path -LiteralPath $VenvPy)) {
-    $cntOut = & $VenvPy -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('SELECT count(*) FROM provider_connections WHERE is_active=1').fetchone()[0])" $OmniDbPath 2>$null
-    if ($LASTEXITCODE -eq 0 -and ([string]$cntOut).Trim() -match '^\d+$') {
-        $OmniConnActive = [int]([string]$cntOut).Trim()
+# The count stays $null until it is measured, and $OmniConnUnknown says why it was not. A count
+# that cannot be read is not a zero: a checkout reached through the WSL share may hold no
+# Windows venv, and then the gate has measured nothing.
+$OmniConnActive = $null
+$OmniConnUnknown = @(
+    if (-not (Test-Path -LiteralPath $VenvPy)) { "venv_python_missing" }
+    if (-not (Test-Path -LiteralPath $OmniDbPath)) { "storage_missing" }
+) -join "+"
+if ($OmniConnUnknown -eq "") {
+    try {
+        $cntOut = & $VenvPy -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('SELECT count(*) FROM provider_connections WHERE is_active=1').fetchone()[0])" $OmniDbPath 2>$null
+        $cntExit = $LASTEXITCODE
+        $cntText = "$cntOut".Trim()
+        if ($cntExit -ne 0) {
+            $OmniConnUnknown = "count_exit_$cntExit"
+        } elseif ($cntText -notmatch '^\d+$') {
+            $OmniConnUnknown = "count_unparsable"
+        } else {
+            $OmniConnActive = [int]$cntText
+        }
+    } catch {
+        $OmniConnUnknown = "count_exception: $($_.Exception.Message)"
     }
 }
+$OmniConnMeasured = ($null -ne $OmniConnActive)
+$OmniConnText = if ($OmniConnMeasured) { "$OmniConnActive" } else { "unknown($OmniConnUnknown)" }
+# PASS needs health ok and a measured count of 1 or more. Health ok with an unread count is a
+# blocking UNKNOWN. Health not ok, or a measured zero, is a FAIL.
 Record-Gate -Name "omniroute_local_router" `
-    -Passed ($OmniHealthy -and $OmniConnActive -ge 1) `
-    -Detail "health=$OmniHealthy active_oauth_connections=$OmniConnActive autostart_vbs=$OmniAutostartVbs" `
+    -Passed ($OmniHealthy -and $OmniConnMeasured -and $OmniConnActive -ge 1) `
+    -Unknown:($OmniHealthy -and -not $OmniConnMeasured) `
+    -Detail "health=$OmniHealthy active_oauth_connections=$OmniConnText autostart_vbs=$OmniAutostartVbs" `
     -Meta @{
         url                       = $OmniUrl
         healthy                   = $OmniHealthy
         active_oauth_connections  = $OmniConnActive
+        count_unknown_reason      = $OmniConnUnknown
         autostart_vbs_present     = $OmniAutostartVbs
     }
 
