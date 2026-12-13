@@ -10032,9 +10032,12 @@ def _available_qty(
 
 
 # The states in which an order holds nothing any more, for the reservation sum (Item 835, review
-# round 1): the final ones, a replaced order (its successor is listed on its own) and an order
-# done for the day.
-_RESERVATION_ENDED_STATUSES = frozenset(TERMINAL | {"replaced", "done_for_day"})
+# round 1): the final ones and a replaced order (its successor is listed on its own). An order
+# ``done_for_day`` is ended only when its time in force is ``day`` (no leaves carry over); one
+# good till cancelled, or of any other time in force, is paused until the next trading day with
+# its leaves intact (FIX EP284, H.1.a), and nothing the broker documents releases what it holds:
+# its reservation is unknown.
+_RESERVATION_ENDED_STATUSES = frozenset(TERMINAL | {"replaced"})
 
 
 def _reserving_exit_side_qty(
@@ -10043,11 +10046,12 @@ def _reserving_exit_side_qty(
     """Shares the open exit-side orders of ``symbol`` still hold (Item 835, review round 1).
 
     Working orders and orders whose cancel is pending (which still hold their shares and can
-    fill) count; a ``held`` leg, which waits for its parent, and an ended order do not; an order
-    in any other state makes the reservation unknown (``None``). ``None`` also when such an
-    order states no remaining share count it can be held to (``_reservation_remaining_qty``: a
-    notional order, a malformed, non-finite or contradictory quantity): the reservation is
-    then unknown, never taken as zero.
+    fill) count; a ``held`` leg, which waits for its parent, and an ended order (also a day
+    order done for the day) do not; an order in any other state, a good-till-cancelled order
+    done for the day among them, makes the reservation unknown (``None``). ``None`` also when
+    such an order states no remaining share count it can be held to
+    (``_reservation_remaining_qty``: a notional order, a malformed, non-finite or contradictory
+    quantity): the reservation is then unknown, never taken as zero.
     """
     held_qty = Decimal("0")
     for order in open_orders:
@@ -10058,12 +10062,15 @@ def _reserving_exit_side_qty(
         status = _enum_text(getattr(order, "status", ""))
         if status == "held" or status in _RESERVATION_ENDED_STATUSES:
             continue
+        if status == "done_for_day" and _enum_text(getattr(order, "time_in_force", "")) == "day":
+            continue
         if status not in _WORKING_ORDER_STATUSES and status != "pending_cancel":
             # Any other state an open page can list (``stopped``: a guaranteed trade not yet
             # executed; ``accepted_for_bidding``, ``pending_review``, ``suspended``,
-            # ``calculated``, or no status at all): whether and how much it holds is not
-            # known, so the reservation is unknown, never a silent zero. The shared working
-            # and cancellation sets are not widened for this.
+            # ``calculated``, ``done_for_day`` other than of a day order, or no status at
+            # all): whether and how much it holds is not known, so the reservation is
+            # unknown, never a silent zero. The shared working and cancellation sets are not
+            # widened for this.
             return None
         remaining = _reservation_remaining_qty(order)
         if remaining is None:

@@ -780,6 +780,10 @@ _UNKNOWN_REMAINDERS: dict[str, dict[str, Any]] = {
     # in that state; the release does not cancel it): whether it holds is not known.
     "stopped": {"status": "stopped"},
     "accepted for bidding": {"status": "accepted_for_bidding"},
+    # Paused until the next trading day with its leaves intact (FIX EP284 H.1.a): a good-till-
+    # cancelled order done for the day holds what it held. (A day order done for the day is
+    # ended: see test_the_reservation_boundaries_controls.)
+    "GTC done for the day": {"status": "done_for_day", "time_in_force": "gtc"},
 }
 _CONTROL_REMAINDERS = (
     "known quantity (control)",
@@ -791,7 +795,11 @@ _REMAINDER_ROWS = [
         pytest.param(case, beside, recovery, id=f"{case}-{beside_id}-{recovery}")
         for case in _UNKNOWN_REMAINDERS
         for beside, beside_id in ((False, "alone"), (True, "beside a known reservation"))
-        for recovery in ("free quantity stated", "order ends")
+        for recovery in (
+            "free quantity stated",
+            "order ends",
+            *(("order works again",) if case == "GTC done for the day" else ()),
+        )
     ),
     *(pytest.param(case, False, "", id=case) for case in _CONTROL_REMAINDERS),
 ]
@@ -844,6 +852,7 @@ def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
     real_position = sim.get_open_position
     real_orders = sim.get_orders
     update = _UNKNOWN_REMAINDERS.get(case)
+    page = {"as read": update}
 
     def get_open_position(symbol: str) -> Any:
         answer = real_position(symbol)
@@ -851,10 +860,10 @@ def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
 
     def get_orders(*args: Any, **kwargs: Any) -> Any:
         answer = real_orders(*args, **kwargs)
-        if update is None or not isinstance(answer, list):
+        if page["as read"] is None or not isinstance(answer, list):
             return answer
         return [
-            type(order).model_validate({**order.model_dump(), **update})
+            type(order).model_validate({**order.model_dump(), **page["as read"]})
             if str(order.id) == str(limit.id)
             else order
             for order in answer
@@ -885,6 +894,11 @@ def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
         assert guard.reverse_flatten is True and not guard.lifecycle_closed
         if recovery == "free quantity stated":
             stated["free"] = True  # the broker states the free shares again
+            expected = 10 - 2 - reserved_known
+        elif recovery == "order works again":
+            # The next trading day the same order is listed again with its two shares (as the
+            # broker holds them): the page is verifiable, and the exit is sized from it.
+            page["as read"] = None
             expected = 10 - 2 - reserved_known
         else:
             sim.complete_cancel(limit.id)  # the ambiguous order ends; the page is verifiable
@@ -1016,8 +1030,61 @@ def test_the_reservation_boundaries_controls(side: str) -> None:
     assert reserve([held], "SYNX", side) == 0
     assert reserve([other_order], "SYNX", side) == 0
     assert reserve([active], "ALT", side) == 0
+    # Ended (these orders are day orders, so done for the day is ended too) ...
     for ended in ("filled", "canceled", "expired", "rejected", "replaced", "done_for_day"):
         assert reserve([_status_order(side, ended)], "SYNX", side) == 0, ended
+    # ... but a good-till-cancelled order done for the day is only paused: unknown, not zero.
+    paused = _status_order(side, "done_for_day", time_in_force="gtc")
+    assert reserve([paused], "SYNX", side) is None
+
+
+@pytest.mark.parametrize("side", ["sell", "buy"])
+@pytest.mark.parametrize("tif", ["gtc", "day"])
+def test_an_order_done_for_the_day_keeps_its_time_in_force_and_remainder(
+    side: str, tif: str
+) -> None:
+    """Characterization: the page keeps the state and the validity; nothing shared changes."""
+    order = _status_order(side, "done_for_day", time_in_force=tif, qty="10", filled_qty="2")
+    assert execution._enum_text(order.time_in_force) == tif
+    assert execution._order_remaining_qty(order) == Decimal("8")
+    assert execution._exit_side_orders([order], "SYNX", side) == []
+    assert execution._enum_text(order.status) not in execution.TERMINAL
+
+
+@pytest.mark.parametrize("side", ["sell", "buy"])
+@pytest.mark.parametrize("neighbor", [False, True], ids=["alone", "beside a known one"])
+def test_a_good_till_cancelled_order_done_for_the_day_is_an_unknown_reservation(
+    side: str, neighbor: bool
+) -> None:
+    """Paused with eight of ten left: unknown, not zero; the known order alone is its own."""
+    paused = _status_order(side, "done_for_day", time_in_force="gtc", qty="10", filled_qty="2")
+    others = [_status_order(side, "pending_cancel", id=UUID(int=2), qty="1")] if neighbor else []
+    reserve = execution._reserving_exit_side_qty
+    assert reserve([paused, *others], "SYNX", side) is None
+    assert reserve(others, "SYNX", side) == Decimal(int(neighbor))
+
+
+@pytest.mark.parametrize("side", ["sell", "buy"])
+def test_a_good_till_cancelled_order_that_works_again_is_its_remainder(side: str) -> None:
+    """The next day the same order is listed partially filled: its eight are known again."""
+    paused = _status_order(side, "done_for_day", time_in_force="gtc", qty="10", filled_qty="2")
+    again = _status_order(
+        side,
+        "partially_filled",
+        time_in_force="gtc",
+        qty="10",
+        filled_qty="2",
+        updated_at=paused.updated_at + timedelta(days=1),
+    )
+    assert again.id == paused.id and again.updated_at > paused.updated_at
+    assert execution._exit_side_orders([again], "SYNX", side) == [again]
+    assert execution._reserving_exit_side_qty([again], "SYNX", side) == Decimal("8")
+
+
+@pytest.mark.parametrize("side", ["sell", "buy"])
+def test_a_day_order_done_for_the_day_is_ended(side: str) -> None:
+    done = _status_order(side, "done_for_day", time_in_force="day", qty="10", filled_qty="2")
+    assert execution._reserving_exit_side_qty([done], "SYNX", side) == 0
 
 
 def test_the_shared_remainder_and_stop_coverage_keep_their_meaning() -> None:
