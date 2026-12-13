@@ -19,6 +19,7 @@ from uuid import UUID
 
 import pytest
 from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.models import Order
 from alpaca.trading.requests import LimitOrderRequest, ReplaceOrderRequest
 from tests import test_item835_exit_ladder_reads as ladder
 from tests import test_live_tiers as tiers
@@ -763,46 +764,82 @@ def test_an_exit_sized_on_the_holding_that_meets_a_hidden_reservation_is_not_sen
     assert ladder._refused_for_quantity(sim, since) == ["submit_order"]
 
 
-# The remainder an open exit-side order states when the page is read, by case. The broker (the
-# simulator) still holds what the order really holds; only what the page says changes.
-_REMAINDERS = {
-    "null quantity": None,  # a notional order: alpaca-py 0.45.0 accepts qty=None
-    "malformed quantity": "NaN",
-    "known quantity (control)": "as sent",
-    "partially filled (control)": "as sent",
-    "verified empty book (control)": "as sent",
+# What the page says the owner's pending-cancel order still holds, by case (the order is read
+# through Order.model_validate, as alpaca-py 0.45.0 accepts it). The broker (the simulator)
+# still holds what the order really holds; only what the page says changes. ``None``: the page
+# is as sent (the controls).
+_UNKNOWN_REMAINDERS: dict[str, dict[str, Any]] = {
+    "null quantity": {"qty": None, "notional": "200"},  # a notional order
+    "malformed quantity": {"qty": "NaN"},
+    # Finite but contradictory: ordered at or below zero, a negative fill, overfilled.
+    "negative quantity": {"qty": "-2", "filled_qty": "0"},
+    "zero quantity": {"qty": "0", "filled_qty": "0"},
+    "overfilled": {"qty": "2", "filled_qty": "3"},
+    "negative filled": {"qty": "2", "filled_qty": "-1"},
 }
+_CONTROL_REMAINDERS = (
+    "known quantity (control)",
+    "partially filled (control)",
+    "verified empty book (control)",
+)
+_REMAINDER_ROWS = [
+    *(
+        pytest.param(case, beside, recovery, id=f"{case}-{beside_id}-{recovery}")
+        for case in _UNKNOWN_REMAINDERS
+        for beside, beside_id in ((False, "alone"), (True, "beside a known reservation"))
+        for recovery in ("free quantity stated", "order ends")
+    ),
+    *(pytest.param(case, False, "", id=case) for case in _CONTROL_REMAINDERS),
+]
 
 
-@pytest.mark.parametrize("long", [True, False], ids=["long", "short"])
-@pytest.mark.parametrize("case", list(_REMAINDERS))
-def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, long: bool
-) -> None:
-    """After a refused exit sized on the holding, an order of unknown remainder is not zero.
-
-    Ten held, no free quantity stated, and the owner's order for two has a cancel pending.
-    The first exit (ten) is refused for quantity. On 1dc981c5 the next run sized from the
-    open orders and counted an order with no share count as holding nothing: it sent ten
-    again into the same refusal. Now an unknown remainder makes the reservation unknown: no
-    exit is sized from the book, the refused size is not sent again, and the run says so.
-    Sizing resumes once the order ends, or once the position states its free quantity.
-    """
-    sim, guard = _plain_flattening(tmp_path, long, 10)
-    limit = sim.submit_order(
+def _owner_pending_cancel(sim: FaultInjectingAlpacaSim, long: bool, qty: int, price: float) -> Any:
+    """An owner's order on the exit side whose cancel is accepted and not applied."""
+    order = sim.submit_order(
         LimitOrderRequest(
             symbol="NVDA",
-            qty=2,
+            qty=qty,
             side=OrderSide.SELL if long else OrderSide.BUY,
-            limit_price=150.0 if long else 50.0,
+            limit_price=price if long else 200.0 - price,
             time_in_force=TimeInForce.DAY,
         )
     )
-    sim.defer_cancels(limit.id, show_pending_cancel=True)
-    sim.cancel_order_by_id(limit.id)  # the owner's own cancel, accepted and not applied
+    sim.defer_cancels(order.id, show_pending_cancel=True)
+    sim.cancel_order_by_id(order.id)  # the owner's own cancel
+    return order
+
+
+@pytest.mark.parametrize("long", [True, False], ids=["long", "short"])
+@pytest.mark.parametrize(("case", "beside", "recovery"), _REMAINDER_ROWS)
+def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    beside: bool,
+    recovery: str,
+    long: bool,
+) -> None:
+    """After a refused exit sized on the holding, an order of unknown remainder is not zero.
+
+    Ten held, no free quantity stated, and the owner's order for two has a cancel pending
+    (beside it, in some rows, another owner's order for one, also pending cancel, whose
+    remainder the page states). The first exit (ten) is refused for quantity. On 1dc981c5 the
+    next run sized from the open orders and counted an order with no share count as holding
+    nothing; on ea88bda2 it still read a finite but contradictory quantity (ordered at or below
+    zero, a negative fill, overfilled) as a known remainder. Either way it sent the refused
+    size again. Now the reservation is unknown and visible (EXIT_RESERVATION_UNKNOWN, counted):
+    nothing is sized from the book, the refused size is not sent again, the guard still owes
+    its exit, and it sends the right size once the position states its free quantity or the
+    ambiguous order ends and the page holds only what it can verify.
+    """
+    sim, guard = _plain_flattening(tmp_path, long, 10)
+    limit = _owner_pending_cancel(sim, long, 2, 150.0)
+    known = _owner_pending_cancel(sim, long, 1, 151.0) if beside else None
+    reserved_known = 1 if beside else 0
     stated = {"free": False}
     real_position = sim.get_open_position
     real_orders = sim.get_orders
+    update = _UNKNOWN_REMAINDERS.get(case)
 
     def get_open_position(symbol: str) -> Any:
         answer = real_position(symbol)
@@ -810,11 +847,10 @@ def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
 
     def get_orders(*args: Any, **kwargs: Any) -> Any:
         answer = real_orders(*args, **kwargs)
-        remainder = _REMAINDERS[case]
-        if remainder == "as sent" or not isinstance(answer, list):
+        if update is None or not isinstance(answer, list):
             return answer
         return [
-            order.model_copy(update={"qty": remainder, "notional": "200"})
+            type(order).model_validate({**order.model_dump(), **update})
             if str(order.id) == str(limit.id)
             else order
             for order in answer
@@ -832,24 +868,26 @@ def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
     if case == "verified empty book (control)":
         sim.complete_cancel(limit.id)  # the page now holds nothing on the symbol
     unknown_before = counters.get("exit_reservation_unknown_total", 0)
-    tiers._tick(guard, "100.00", "RTH")
+    for _ in range(2 if update is not None else 1):
+        tiers._tick(guard, "100.00", "RTH")
     # Never the refused size again, whatever the page says.
     assert ladder._refused_for_quantity(sim, since) == ["submit_order"], case
-    if _REMAINDERS[case] != "as sent":
+    if update is not None:
+        # Visible, nothing sized from the ambiguous book, and the exit still owed.
         assert _exit_qtys(sim) == [], case
         assert guard.protection_fault_code == "EXIT_RESERVATION_UNKNOWN"
-        assert counters.get("exit_reservation_unknown_total", 0) == unknown_before + 1
+        assert counters.get("exit_reservation_unknown_total", 0) == unknown_before + 2
         assert guard.exit_fallback_size_refused is True
-        # Recovery, either way: the position states its free quantity again (8), or the order
-        # ends and the verified page holds nothing.
-        if long:
-            stated["free"] = True
-            tiers._tick(guard, "100.00", "RTH")
-            assert _exit_qtys(sim) == [Decimal(8)], case
+        assert guard.reverse_flatten is True and not guard.lifecycle_closed
+        if recovery == "free quantity stated":
+            stated["free"] = True  # the broker states the free shares again
+            expected = 10 - 2 - reserved_known
         else:
-            sim.complete_cancel(limit.id)
-            tiers._tick(guard, "100.00", "RTH")
-            assert _exit_qtys(sim) == [Decimal(10)], case
+            sim.complete_cancel(limit.id)  # the ambiguous order ends; the page is verifiable
+            expected = 10 - reserved_known
+        tiers._tick(guard, "100.00", "RTH")
+        assert _exit_qtys(sim) == [Decimal(expected)], (case, recovery)
+        assert guard.protection_fault_code != "EXIT_RESERVATION_UNKNOWN"
     else:
         expected = {
             "known quantity (control)": 8,
@@ -859,9 +897,88 @@ def test_an_open_order_with_an_unknown_remainder_never_frees_the_refused_size(
         assert _exit_qtys(sim) == [Decimal(expected)], case
         assert counters.get("exit_reservation_unknown_total", 0) == unknown_before
     assert ladder._refused_for_quantity(sim, since) == ["submit_order"]
+    assert known is None or sim.inspect_order(known.id).status.value == "pending_cancel"
     position = sim.inspect_position("NVDA")
     held = Decimal("0") if position is None else Decimal(str(position.qty))
     assert held == 0 or (held > 0) is long, held
+
+
+def _book_order(side: str, **changes: Any) -> Any:
+    """A pending-cancel order as alpaca-py 0.45.0 validates it, read through the page reader."""
+    at = datetime(2026, 1, 6, 17, tzinfo=UTC)
+    raw: dict[str, Any] = {
+        "id": UUID(int=1),
+        "client_order_id": "synthetic-only",
+        "created_at": at,
+        "updated_at": at,
+        "submitted_at": at,
+        "order_class": "simple",
+        "time_in_force": "day",
+        "status": "pending_cancel",
+        "extended_hours": False,
+        "symbol": "SYNX",
+        "side": side,
+        "qty": "2",
+        "filled_qty": "0",
+        "type": "limit",
+        "asset_class": "us_equity",
+    }
+    raw.update(changes)
+    order = Order.model_validate(raw)
+    book, complete = execution._read_open_order_book(SimpleNamespace(get_orders=lambda _r: [order]))
+    assert complete is True and book == [order]
+    return order
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize(
+    "changes",
+    [{"qty": "-2"}, {"qty": "0"}, {"filled_qty": "3"}, {"filled_qty": "-1"}],
+    ids=["negative quantity", "zero quantity", "overfilled", "negative filled"],
+)
+def test_a_contradictory_order_quantity_is_an_unknown_reservation(
+    side: str, changes: dict[str, Any]
+) -> None:
+    """The four finite pairs the SDK and the page reader accept: unknown, not a remainder."""
+    order = _book_order(side, **changes)
+    assert execution._reserving_exit_side_qty([order], "SYNX", side) is None
+    known = _book_order(side, id=UUID(int=2), qty="1")
+    assert execution._reserving_exit_side_qty([known, order], "SYNX", side) is None
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({}, Decimal("2")),
+        ({"filled_qty": "1"}, Decimal("1")),
+        ({"filled_qty": "0.25"}, Decimal("1.75")),
+        ({"filled_qty": "2"}, Decimal("0")),  # filled equal to ordered is not overfilled
+        ({"qty": None, "notional": "200"}, None),
+        ({"qty": "NaN"}, None),
+        ({"filled_qty": "NaN"}, None),
+    ],
+    ids=["ordinary", "partial", "fractional", "filled whole", "notional", "bad qty", "bad filled"],
+)
+def test_the_reservation_of_well_formed_and_unknown_orders_controls(
+    side: str, changes: dict[str, Any], expected: Decimal | None
+) -> None:
+    order = _book_order(side, **changes)
+    assert execution._reserving_exit_side_qty([order], "SYNX", side) == expected
+
+
+def test_the_shared_remainder_and_stop_coverage_keep_their_meaning() -> None:
+    """The stricter check is the reservation's alone: the shared helper is unchanged.
+
+    An overfilled stop does not cover the position, and a stop of unknown quantity is still
+    taken as covering it (the stop check's own rule), as on main.
+    """
+    overfilled = _book_order("sell", filled_qty="3")
+    unknown = _book_order("sell", qty=None, notional="200")
+    assert execution._order_remaining_qty(overfilled) == Decimal("0")
+    assert execution._order_remaining_qty(_book_order("sell", filled_qty="-1")) == Decimal("3")
+    assert not execution._stop_covers_position(overfilled, Decimal("10"))
+    assert execution._stop_covers_position(unknown, Decimal("10"))
 
 
 # ============================================================================================

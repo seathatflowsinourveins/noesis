@@ -10038,8 +10038,9 @@ def _reserving_exit_side_qty(
 
     Working orders and orders whose cancel is pending (which still hold their shares and can
     fill) count; a ``held`` leg, which waits for its parent, does not. ``None`` when such an
-    order states no remaining share count (a notional order, a malformed or non-finite
-    quantity): the reservation is then unknown, never taken as zero.
+    order states no remaining share count it can be held to (``_reservation_remaining_qty``: a
+    notional order, a malformed, non-finite or contradictory quantity): the reservation is
+    then unknown, never taken as zero.
     """
     held_qty = Decimal("0")
     for order in open_orders:
@@ -10050,11 +10051,40 @@ def _reserving_exit_side_qty(
         status = _enum_text(getattr(order, "status", ""))
         if status not in _WORKING_ORDER_STATUSES and status != "pending_cancel":
             continue
-        remaining = _order_remaining_qty(order)
+        remaining = _reservation_remaining_qty(order)
         if remaining is None:
             return None
         held_qty += remaining
     return held_qty
+
+
+def _reservation_remaining_qty(order: Any) -> Decimal | None:
+    """Shares an open order still holds, for the reservation sum alone (Item 835, round 1).
+
+    Stricter than ``_order_remaining_qty``, whose other callers keep their meaning (a stop
+    whose remainder is unknown covers the position, for one): the ordered quantity must be a
+    finite number above zero, and the filled quantity (absent or empty: none) a finite number
+    from zero up to the ordered quantity. Anything else (no quantity, a notional order, text,
+    a boolean, NaN or infinity, a quantity at or below zero, a negative fill, a fill above
+    the quantity) is ``None``: what the order holds is unknown. A fill equal to the quantity
+    leaves zero, which is known.
+    """
+
+    def parsed(raw: Any) -> Decimal | None:
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            value = Decimal(str(raw).strip())
+        except (InvalidOperation, ValueError):
+            return None
+        return value if value.is_finite() else None
+
+    qty = parsed(getattr(order, "qty", None))
+    raw_filled = getattr(order, "filled_qty", None)
+    filled = Decimal("0") if raw_filled is None or raw_filled == "" else parsed(raw_filled)
+    if qty is None or filled is None or qty <= 0 or filled < 0 or filled > qty:
+        return None
+    return qty - filled
 
 
 def _order_type_text(order: Any) -> str:
