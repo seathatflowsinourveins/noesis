@@ -935,6 +935,7 @@ STREAM_SYNC_RETRYABLE_EXCEPTIONS: tuple[type[Exception], ...] = (
 )
 # Rate (R14): at most one stop replace per guard in this many seconds (LIVE and fallback).
 STOP_REPLACE_MIN_INTERVAL_SECS = 1.0
+PYRAMID_ENTRY_403_BACKOFF_SECS = 60.0
 # Item 785 Wave 2A (PAPER-only PROSPECTIVE_PAPER_UNFITTED_PRIOR bounds; LIVE stays unchanged).
 PAPER_WS_BAR_FRESHNESS_SECS = 15.0
 PAPER_SCANNER_BAR_FRESHNESS_SECS = 90.0
@@ -15016,6 +15017,13 @@ def _pyramid_in_memory_preflight_reason(
         or now_mono - guard.last_stop_replace_mono < STOP_REPLACE_MIN_INTERVAL_SECS
     ):
         return "PYRAMID_COOLDOWN_ACTIVE", {}
+    if now_mono < lane.pyramid_refused_until_mono.get(sym, 0.0):
+        return "PYRAMID_ENTRY_403_BACKOFF", {}
+    if (
+        lane.pyramid_venue_declined
+        and getattr(lane.trading_client, "supports_covered_ioc", False) is not True
+    ):
+        return "PYRAMID_DECLINED_WASH_TRADE", {}
     if quote_price is not None and (not quote_price.is_finite() or quote_price <= Decimal("0")):
         return "INVALID_QUOTE_PRICE", {}
 
@@ -15421,6 +15429,15 @@ def execute_house_money_pyramid_tranche(
         )
         if lane.environment == "LIVE":
             return _blocked("PYRAMID_STOP_UNVERIFIED", plan=plan)
+    # Alpaca's documented table always rejects an opposite limit beside a fixed
+    # stop. A venue must explicitly support keeping cover through the IOC. Cache
+    # the decline so later prints need neither a quote nor a position/order read.
+    if getattr(broker, "supports_covered_ioc", False) is not True:
+        lane.pyramid_venue_declined = True
+        lane.counters["pyramid_wash_trade_declined_total"] = (
+            lane.counters.get("pyramid_wash_trade_declined_total", 0) + 1
+        )
+        return _blocked("PYRAMID_DECLINED_WASH_TRADE", plan=plan)
     if original_px is not None:
         guard.stop = (max if guard.side == "LONG" else min)(guard.stop, original_px)
 
@@ -15466,6 +15483,14 @@ def execute_house_money_pyramid_tranche(
         if isinstance(exc, APIError) and _entry_refusal_http(exc):
             reason = f"PYRAMID_ENTRY_REFUSED_HTTP_{exc.status_code}"
             guard.pyramid_pending_cid = ""
+            # Only the status is documented. Do not depend on a particular 403 body.
+            if exc.status_code == 403:
+                lane.counters["pyramid_entry_http_403_total"] = (
+                    lane.counters.get("pyramid_entry_http_403_total", 0) + 1
+                )
+                lane.pyramid_refused_until_mono[sym] = (
+                    time.monotonic() + PYRAMID_ENTRY_403_BACKOFF_SECS
+                )
         elif lane.broker_mutation_attempts == attempts and isinstance(
             exc, (PermissionError, ValueError)
         ):

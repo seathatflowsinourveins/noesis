@@ -168,6 +168,7 @@ def test_covered_add_preserves_stop_and_verifies_pooled_quantity(
 
 def test_documented_wash_refusal_keeps_old_stop_and_protective_exit(tmp_path: Path) -> None:
     _, guard, sim = _covered(tmp_path, documented=True)
+    sim.advertise_covered_ioc = True  # Unexpected 403 on a supposedly supported venue.
     (old,) = _resting_stops(sim, _SYM)
     result = _add(guard)
     assert not result["ok"] and result["reason"] == "PYRAMID_ENTRY_REFUSED_HTTP_403"
@@ -307,6 +308,33 @@ def test_pending_clears_after_residual_exit(tmp_path: Path, lookup_fail: bool) -
     assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1000
     exits = [c.payload for c in sim.calls("submit_order") if c.payload["type"] == "market"]
     assert len(exits) == 1 and Decimal(str(exits[0]["qty"])) == 7
+
+
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("unexpected_403", [True, False])
+def test_repeated_eligible_prints_do_not_retry_wash_trade(
+    tmp_path: Path, live: bool, unexpected_403: bool
+) -> None:
+    _, guard, sim = _covered(tmp_path, live=live, documented=True)
+    # Model a venue that advertises support but actually enforces the documented 403.
+    sim.advertise_covered_ioc = unexpected_403
+    (stop,) = _resting_stops(sim, _SYM)
+    first = _add(guard)
+    calls = len(sim.calls())
+    reasons = [_add(guard)["reason"] for _ in range(4)]
+    assert len(sim.calls()) == calls
+    assert not first["ok"] and not sim.calls("cancel_order_by_id")
+    assert _resting_stops(sim, _SYM)[0].id == stop.id
+    if unexpected_403:
+        assert first["reason"] == "PYRAMID_ENTRY_REFUSED_HTTP_403"
+        assert reasons == ["PYRAMID_ENTRY_403_BACKOFF"] * 4
+        assert guard.lane.counters["pyramid_entry_http_403_total"] == 1
+        assert len(sim.calls("submit_order")) == 1
+    else:
+        assert first["reason"] == "PYRAMID_DECLINED_WASH_TRADE"
+        assert reasons == [first["reason"]] * 4
+        assert guard.lane.counters["pyramid_wash_trade_declined_total"] == 1
+        assert not sim.calls("submit_order")
 
 
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:

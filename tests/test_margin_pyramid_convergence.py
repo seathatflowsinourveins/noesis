@@ -997,7 +997,7 @@ def test_rth_house_money_pyramid_e2e_wash_safe_and_live_gated(tmp_path: pathlib.
     sim.complete_cancel()
     execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
 
-    # (b) The documented venue refuses a buy beside a stop. The stop must survive.
+    # (b) Decline the known conflict locally. The documented venue cannot fill this IOC.
     sim.reset_call_log()
     guard.last_pyramid_mono = 0.0
     guard.last_stop_replace_mono = 0.0
@@ -1013,7 +1013,8 @@ def test_rth_house_money_pyramid_e2e_wash_safe_and_live_gated(tmp_path: pathlib.
         realized_vol_annual=Decimal("0.15"),
         stress_vix_level=Decimal("16"),
     )
-    assert refused["ok"] is False and refused["reason"] == "PYRAMID_ENTRY_REFUSED_HTTP_403"
+    assert refused["ok"] is False and refused["reason"] == "PYRAMID_DECLINED_WASH_TRADE"
+    assert not sim.calls("submit_order")
     cov_refused = execution.build_lossless_coverage_record(
         farm,
         guards,

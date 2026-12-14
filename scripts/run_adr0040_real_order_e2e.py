@@ -1540,7 +1540,13 @@ def run_sim_lifecycle_proof(*, symbol: str = "NVDA") -> dict[str, Any]:
         # The documented venue must refuse the opposite IOC without losing the stop.
         (prior_stop,) = sim_pa1.inspect_orders(symbol=symbol)
         prior_qty = Decimal(str(sim_pa1.get_open_position(symbol).qty))
-        refused = attempt_tranche()
+        # Fault injection: advertise support while the broker still enforces its
+        # documented table. This exercises the real HTTP 403 handling after preflight.
+        sim_pa1.advertise_covered_ioc = True
+        try:
+            refused = attempt_tranche()
+        finally:
+            sim_pa1.advertise_covered_ioc = False
         if (
             refused.get("reason") != "PYRAMID_ENTRY_REFUSED_HTTP_403"
             or refused.get("protection_pending") is not False
@@ -1550,6 +1556,7 @@ def run_sim_lifecycle_proof(*, symbol: str = "NVDA") -> dict[str, Any]:
             raise RuntimeError(f"Sim documented refusal lost protection: {refused}")
 
         # Separate positive control for a venue permitting an add with a resting stop.
+        lane.pyramid_refused_until_mono.pop(symbol, None)
         sim_pa1.wash_trade_protection = False
         sim_pa1.replace_pending = "never"
         try:

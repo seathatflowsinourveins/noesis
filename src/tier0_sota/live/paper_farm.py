@@ -6169,6 +6169,9 @@ class AlpacaPaperLane:
     _drawdown_tripped: bool = field(default=False, init=False)
     _account_entries_gated: bool = field(default=False, init=False)
     supervised_stops: dict[str, ExtendedHoursStopSupervision] = field(default_factory=dict)
+    # Tranche declines outlive individual guard rebuilds, but never affect exits.
+    pyramid_venue_declined: bool = field(default=False, init=False)
+    pyramid_refused_until_mono: dict[str, float] = field(default_factory=dict, init=False)
     counters: dict[str, int] = field(
         default_factory=lambda: {
             "fills": 0,
