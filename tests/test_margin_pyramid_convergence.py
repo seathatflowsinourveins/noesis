@@ -2005,8 +2005,10 @@ def test_pyramid_defer_cancels_pending_cancel_coverage_and_stop_attach_reject(
     assert g2.child is not None and Decimal(str(g2.child.qty)) == 1000
 
 
+@pytest.mark.parametrize("documented", [True, False])
 def test_pyramid_realized_drawdown_fuse_veto_without_external_breaker(
     tmp_path: pathlib.Path,
+    documented: bool,
 ) -> None:
     """Unspecified calls keep the fuse. PAPER reports it and protects the combined size."""
     plan = conv.evaluate_house_money_pyramid_tranche(
@@ -2045,6 +2047,11 @@ def test_pyramid_realized_drawdown_fuse_veto_without_external_breaker(
     )
     guard.lock_tier = 2
     guard.stop = Decimal("103.50")
+    # Only the positive control models a venue allowing a covered IOC.
+    if not documented:
+        sim.wash_trade_protection = False
+        sim.replace_pending = "never"
+    sim.reset_call_log()
     res = execution.execute_house_money_pyramid_tranche(
         lane,
         guard,
@@ -2058,11 +2065,17 @@ def test_pyramid_realized_drawdown_fuse_veto_without_external_breaker(
         stress_vix_level=Decimal("16"),
         already_realized_pnl_usd=Decimal("-1500.00"),
     )
-    assert res["ok"] is True and res["total_qty_after"] > 1000
     report = res["compounding_feedback_policy_observation"]
     assert "K2_HOUSE_MONEY_ADD" in report["breaches"]
     assert report["breaker"]["would_block"] is True
     assert report["verdict"]["would_block"] is True
+    if documented:
+        assert res["reason"] == "PYRAMID_DECLINED_WASH_TRADE"
+        assert report["effect"]["admitted"] is False
+        assert not sim.calls("submit_order") and not sim.calls("cancel_order_by_id")
+        assert guard.child is not None and int(guard.child.qty) == 1000
+        return
+    assert res["ok"] is True and res["total_qty_after"] > 1000
     assert report["effect"]["admitted"] is True
     assert guard.child is not None and int(guard.child.qty) == res["total_qty_after"]
     assert guard.stop >= Decimal("103.50")
