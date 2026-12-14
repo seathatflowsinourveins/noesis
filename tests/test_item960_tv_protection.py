@@ -62,6 +62,9 @@ def _confirmed(
 
     def accept(req: Any) -> Any:
         order = submit(req)
+        if case == "unreadable":
+            # The acknowledgement itself establishes exposure before the failed read.
+            return sim.inspect_order(order.id)
         if case == "missing" and order.legs:
             sim.external_cancel(order.legs[0].id)
         return order
@@ -121,6 +124,10 @@ def _confirmed(
             result = ex.submit_confirmed_tv_preset_paper(
                 root, target_account="ALPACA_PA1", **kwargs
             )
+    if not preview:
+        methods = [call.name for call in sim.calls()]
+        after = methods[methods.index("submit_order") + 1 :]
+        assert after in (["get_order_by_id"], ["get_order_by_id", "get_order_by_id"])
     return result, sim, farm
 
 
@@ -129,9 +136,17 @@ def test_confirmed_fill_missing_child(tmp_path: Path, live: bool) -> None:
     receipt, sim, farm = _confirmed(tmp_path, "missing", live=live)
     assert receipt["protection_status"] == "PROTECTION_PENDING"
     assert receipt["eligible_qty"] == 0 and receipt["unresolved_qty"] == 3
+    assert len(sim.calls("submit_order")) == 1
+    assert sum(tiers._open_ledger_rows(lane) for lane in farm.lanes.values()) == 1
+    positions = {
+        a: {p.symbol: p for p in lane.trading_client.get_all_positions()}
+        for a, lane in farm.lanes.items()
+    }
+    guards = ex.restore_guards(farm, positions)
+    assert guards["NVDA"].client_id == receipt["client_order_id"]
+    tiers._cover(farm, guards, "RTH")
     assert tiers._stop_cover_qty(sim, "NVDA") == 3
     assert len(sim.calls("submit_order")) == 2
-    assert sum(tiers._open_ledger_rows(lane) for lane in farm.lanes.values()) == 1
 
 
 @pytest.mark.parametrize(
@@ -191,7 +206,7 @@ def test_verified_chain_and_later_execution(tmp_path: Path, live: bool) -> None:
             side="LONG",
             qty=3,
             stop=guard.initial,
-            natr=guard.natr,
+            price=Decimal(100),
             session="RTH",
             now=sim.now,
         )
