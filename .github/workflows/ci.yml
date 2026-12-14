@@ -162,8 +162,10 @@ jobs:
           )
           PYEOF
 
+  # Compare feedback through the last of these four independent jobs. Each
+  # command gets native step timestamps and each runner owns its working cache.
   fast-quality-gate:
-    name: Fast Quality Gate (<60s)
+    name: Fast Quality Gate (Ruff & AST)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -184,36 +186,117 @@ jobs:
         with:
           version: "0.13.11"
           enable-cache: true
+          save-cache: false
           cache-dependency-glob: "uv.lock"
 
       - name: Sync locked environment
         run: uv sync --frozen --no-progress
 
-      - name: Parallel static, formal, and hygiene gates
-        shell: bash
-        run: |
-          set -euo pipefail
-          pids=()
-          gate() {
-            ( "$@" || { echo "::error::Gate failed: $*"; exit 1; } ) &
-            pids+=("$!")
-          }
-          gate uv run --no-sync ruff check .
-          gate uv run --no-sync ruff format --check src tests scripts evals
-          gate uv run --no-sync ty check
-          gate uv run --no-sync deptry .
-          gate uv run --no-sync ast-grep scan --config sgconfig.yml
-          gate uv run --no-sync python evals/formal_risk_z3.py
-          gate uv run --no-sync python scripts/sync_manifest.py --check
-          gate uv run --no-sync python scripts/nautilus_mcp_server.py --smoke
-          gate shellcheck scripts/*.sh
-          gate systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer
-          rc=0
-          for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
-          exit "$rc"
+      - name: Lint
+        run: uv run --no-sync ruff check .
+
+      - name: Formatting
+        run: uv run --no-sync ruff format --check src tests scripts evals
+
+      - name: AST rules
+        run: uv run --no-sync ast-grep scan --config sgconfig.yml
+
+  types-and-dependencies:
+    name: Types & Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: "0.13.11"
+          enable-cache: true
+          save-cache: false
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync locked environment
+        run: uv sync --frozen --no-progress
+
+      - name: Type check
+        run: uv run --no-sync ty check
+
+      - name: Dependency hygiene
+        run: uv run --no-sync deptry .
+
+  formal-and-docs:
+    name: Formal Proofs, Manifest, MCP & Docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: "0.13.11"
+          enable-cache: true
+          save-cache: false
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync locked environment
+        run: uv sync --frozen --no-progress
+
+      - name: Formal risk proofs
+        run: uv run --no-sync python evals/formal_risk_z3.py
+
+      - name: Manifest drift
+        run: uv run --no-sync python scripts/sync_manifest.py --check
+
+      - name: Offline MCP smoke
+        run: uv run --no-sync python scripts/nautilus_mcp_server.py --smoke
 
       - name: Strict docs build
         run: uv run --no-sync zensical build --clean --strict
+
+  shell-and-units:
+    name: Shell & systemd
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ShellCheck
+        run: shellcheck scripts/*.sh
+
+      - name: Verify systemd units
+        run: systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer
 
   pytest-shard-1:
     name: Parallel Pytest (Shard 1/4)
@@ -404,6 +487,9 @@ jobs:
       [
         change-scope,
         fast-quality-gate,
+        types-and-dependencies,
+        formal-and-docs,
+        shell-and-units,
         pytest-shard-1,
         pytest-shard-2,
         pytest-shard-3,
@@ -429,6 +515,9 @@ jobs:
           DOCS_ONLY: ${{ needs.change-scope.outputs.docs_only }}
           CHANGED_COUNT: ${{ needs.change-scope.outputs.changed_count }}
           FAST_RESULT: ${{ needs.fast-quality-gate.result }}
+          TYPES_RESULT: ${{ needs.types-and-dependencies.result }}
+          FORMAL_RESULT: ${{ needs.formal-and-docs.result }}
+          SHELL_RESULT: ${{ needs.shell-and-units.result }}
           PYTEST_SHARD_1_RESULT: ${{ needs.pytest-shard-1.result }}
           PYTEST_SHARD_2_RESULT: ${{ needs.pytest-shard-2.result }}
           PYTEST_SHARD_3_RESULT: ${{ needs.pytest-shard-3.result }}
@@ -444,6 +533,9 @@ jobs:
             echo "| --- | --- |"
             echo "| \`change-scope\` (\`docs_only=${DOCS_ONLY}\`, \`changed=${CHANGED_COUNT}\`) | \`${SCOPE_RESULT}\` |"
             echo "| \`fast-quality-gate\` | \`${FAST_RESULT}\` |"
+            echo "| \`types-and-dependencies\` | \`${TYPES_RESULT}\` |"
+            echo "| \`formal-and-docs\` | \`${FORMAL_RESULT}\` |"
+            echo "| \`shell-and-units\` | \`${SHELL_RESULT}\` |"
             echo "| \`pytest-shard-1\` | \`${PYTEST_SHARD_1_RESULT}\` |"
             echo "| \`pytest-shard-2\` | \`${PYTEST_SHARD_2_RESULT}\` |"
             echo "| \`pytest-shard-3\` | \`${PYTEST_SHARD_3_RESULT}\` |"
@@ -458,6 +550,18 @@ jobs:
           fi
           if [[ "$FAST_RESULT" != "success" ]]; then
             echo "::error::fast-quality-gate did not succeed (result=${FAST_RESULT})"
+            exit 1
+          fi
+          if [[ "$TYPES_RESULT" != "success" ]]; then
+            echo "::error::types-and-dependencies did not succeed (result=${TYPES_RESULT})"
+            exit 1
+          fi
+          if [[ "$FORMAL_RESULT" != "success" ]]; then
+            echo "::error::formal-and-docs did not succeed (result=${FORMAL_RESULT})"
+            exit 1
+          fi
+          if [[ "$SHELL_RESULT" != "success" ]]; then
+            echo "::error::shell-and-units did not succeed (result=${SHELL_RESULT})"
             exit 1
           fi
           if [[ "$DOCS_ONLY" == "true" ]]; then
