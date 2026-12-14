@@ -1,4 +1,4 @@
-"""Item 960. Real alpaca-py requests against offline broker state only."""
+"""Item 960. Synthetic adapter fixtures only, using real alpaca-py request models offline."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from alpaca.trading.enums import (
 from alpaca.trading.requests import (
     GetOrdersRequest,
     LimitOrderRequest,
+    StopLossRequest,
     TakeProfitRequest,
     TrailingStopOrderRequest,
 )
@@ -141,6 +142,22 @@ def _limit(
         limit_price=90 if short else 110,
         time_in_force=tif,
         client_order_id="scale-out",
+    )
+
+
+def _seed_oco(guard: ex.Guard, sim: FaultInjectingAlpacaSim) -> None:
+    """Seed venue evidence independently of the executor's migration and repair logic."""
+    sim.submit_order(
+        LimitOrderRequest(
+            symbol=_SYM,
+            qty=10,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.GTC,
+            order_class=OrderClass.OCO,
+            client_order_id="synthetic-oco",
+            take_profit=TakeProfitRequest(limit_price=110),
+            stop_loss=StopLossRequest(stop_price=float(guard.stop)),
+        )
     )
 
 
@@ -795,8 +812,7 @@ def test_subdollar_oco_distance_is_independent_of_tick_precision(
 )
 def test_oco_leg_evidence_per_reconciliation(tmp_path: Path, case: str) -> None:
     farm, guard, sim = _position(tmp_path)
-    sim.submit_order(_limit(10))
-    _repair(farm, guard)
+    _seed_oco(guard, sim)
     (parent,) = sim.get_orders(GetOrdersRequest(nested=True))
     sim.fill_partial(parent.id, 3)
     (parent,) = sim.get_orders(GetOrdersRequest(nested=True))
@@ -851,8 +867,7 @@ def test_oco_beyond_tied_page_never_prompts_a_second_write(
     tmp_path: Path, later: int, answer: str
 ) -> None:
     farm, guard, sim = _position(tmp_path)
-    sim.submit_order(_limit(10))
-    _repair(farm, guard)
+    _seed_oco(guard, sim)
     (child,) = _resting_stops(sim, _SYM)
     # Same timestamp on both sides of the cut. A timestamp cursor would skip the exit.
     assert isinstance(sim, _ExitSim)
@@ -948,8 +963,7 @@ def test_unreadable_book_on_adoption_cannot_release_a_reservation(tmp_path: Path
 def test_stale_success_cannot_prove_current_stop_coverage(tmp_path: Path, newer: str) -> None:
     farm, guard, sim = _position(tmp_path)
     lane = guard.lane
-    sim.submit_order(_limit(10))
-    _repair(farm, guard)
+    _seed_oco(guard, sim)
     inventory = {_SYM: Decimal("10")}
     parity = compute_inventory_parity(inventory, inventory, checked_at_utc=sim.now)
     prior = lane.write_status(observation=True, reconcile_clean=True, inventory_parity=parity)
@@ -1022,3 +1036,262 @@ def test_stale_success_cannot_prove_current_stop_coverage(tmp_path: Path, newer:
                 == "WORKING_STOP_COVER_SHORTFALL_UNTIL_RESTORATION"
             )
     assert not sim.mutating_call_count
+
+
+@pytest.mark.parametrize("state", ["partially_filled", "accepted", "held", "replaced"])
+def test_repeg_partial_entry_only_when_still_routed(tmp_path: Path, state: str) -> None:
+    _, guard, sim = _position(tmp_path)
+    order = sim.submit_order(_limit(10, short=True))
+    sim.fill_partial(order.id, 3)
+    pending = ex.PendingEntryRepeg(
+        lane=guard.lane,
+        symbol=_SYM,
+        side="LONG",
+        session="RTH",
+        client_order_id=order.client_order_id,
+        broker_order_id=str(order.id),
+        initial_limit_price=Decimal("90"),
+        current_limit_price=Decimal("90"),
+        hard_limit_price=Decimal("91"),
+        max_repegs=1,
+    )
+    current = sim.get_order_by_id(order.id)
+    if state == "replaced":
+        current.replaced_by = uuid4()
+    else:
+        current.status = OrderStatus(state)
+    sim.reset_call_log()
+    with patch.object(sim, "get_order_by_id", return_value=current):
+        result = ex.reconcile_pending_entry_repeg(pending, data=None, feed=DataFeed.SIP)
+    if state == "partially_filled":
+        assert result == "REPEGGED" and len(sim.calls("replace_order_by_id")) == 1
+        updated = sim.get_order_by_id(pending.broker_order_id)
+        assert Decimal(str(updated.qty)) - Decimal(str(updated.filled_qty)) == 7
+    else:
+        assert result == ("ORDER_UNCONFIRMED" if state == "replaced" else "ORDER_NOT_ROUTED")
+        assert not sim.mutating_call_count
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("change", [5, -2])
+def test_canceled_limit_resize_protects_fresh_quantity(
+    tmp_path: Path, short: bool, change: int
+) -> None:
+    farm, guard, sim = _position(tmp_path, short=short)
+    legacy = sim.submit_order(_limit(10, short=short))
+    sim.defer_cancels(legacy.id, show_pending_cancel=True)
+    sim.reset_call_log()
+    _repair(farm, guard)
+    assert sim.inspect_order(legacy.id).status == OrderStatus.PENDING_CANCEL
+    assert not sim.calls("submit_order")
+    sim.complete_cancel()
+    sim.open_position(_SYM, -change if short else change, "100")
+    _repair(farm, guard)
+    assert _stop_cover_qty(sim, _SYM) == 10 + change
+    assert guard.paper_oco_legacy_id is None
+    assert sim.calls("submit_order")[0].payload["type"] == "stop"
+    assert sim.calls("get_orders")[-1].seq > sim.calls("submit_order")[-1].seq
+    for _ in range(3):
+        _repair(farm, guard)
+    assert len(sim.calls("cancel_order_by_id")) == len(sim.calls("submit_order")) == 1
+
+
+def test_ack_without_routed_child_keeps_migration_unverified(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    legacy = sim.submit_order(_limit(10))
+    sim.reset_call_log()
+    read = sim.get_orders
+
+    def without_child(*args: Any, **kwargs: Any) -> list[Any]:
+        return [row for row in read(*args, **kwargs) if row.type != OrderType.STOP]
+
+    with patch.object(sim, "get_orders", without_child):
+        _repair(farm, guard)
+        assert guard.paper_oco_legacy_id == str(legacy.id)
+        assert guard.paper_oco_fault and not guard.lane.counters.get("paper_oco_gap_events")
+        _repair(farm, guard)
+        assert guard.paper_oco_fault
+    _repair(farm, guard)
+    assert guard.paper_oco_legacy_id is None
+    assert guard.lane.counters["paper_oco_gap_events"] == 1
+    assert len(sim.calls("submit_order")) == 1 and _stop_cover_qty(sim, _SYM) == 10
+
+
+def test_ratchet_mismatch_refreshes_once_without_a_modify_slot(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _repair(farm, guard)
+    (old,) = _resting_stops(sim, _SYM)
+    initial = guard.stop
+    sim.reset_call_log()
+    pending = old.model_copy(update={"status": OrderStatus.ACCEPTED})
+    with patch.object(sim, "get_order_by_id", return_value=pending) as read:
+        for price in range(105, 109):
+            sim.set_price(_SYM, str(price))
+            guard.on_price(Decimal(price), "RTH")
+        assert read.call_count == 1
+    assert guard.lane.counters["stop_ratchet_unconfirmed_total"] == 1
+    assert ex._order_status_text(guard.child) == "accepted" and guard.stop == initial
+    assert not sim.mutating_call_count
+    guard.fetch()
+    guard.last_stop_replace_mono = 0
+    guard.on_price(Decimal("109"), "RTH")
+    assert len(sim.calls("replace_order_by_id")) == 1
+
+
+def test_guard_fetch_does_not_tighten_to_accepted_child(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _repair(farm, guard)
+    (old,) = _resting_stops(sim, _SYM)
+    initial = guard.stop
+    tighter = initial + Decimal("0.10")
+    current = old.model_copy(update={"stop_price": str(tighter), "status": OrderStatus.ACCEPTED})
+    with patch.object(sim, "get_order_by_id", return_value=current):
+        guard.fetch()
+        assert ex._order_status_text(guard.child) == "accepted"
+        assert guard.stop == initial
+        current.status = OrderStatus.NEW
+        guard.fetch()
+        assert guard.stop == tighter
+
+
+@pytest.mark.parametrize("source", ["duplicates", "unexpected_container"])
+def test_deduplicated_saturated_snapshot_requires_scoped_read(tmp_path: Path, source: str) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _seed_oco(guard, sim)
+    (parent,) = sim.get_orders(GetOrdersRequest(nested=True))
+    unrelated = parent.model_copy(update={"symbol": "AMD", "legs": None})
+    if source == "duplicates":
+        page = ex._flatten_open_orders([unrelated] * 500)
+    else:
+        with patch.object(sim, "get_orders", return_value=(unrelated,)):
+            page, complete = ex._read_open_order_book(sim)
+            assert page is not None and not complete
+    assert len(page) == 1
+    stale = sim.get_open_position(_SYM).model_copy(update={"qty_available": None})
+    sim.reset_call_log()
+    with patch.object(sim, "get_orders", wraps=sim.get_orders) as read:
+        _repair(farm, guard, snapshot=([stale], page))
+        assert read.call_count == 1
+        assert read.call_args.args[0].symbols == [_SYM]
+    assert not sim.mutating_call_count
+
+
+@pytest.mark.parametrize("path", ["migration", "patch", "scoped"])
+def test_no_unslotted_protective_read_at_lane_ceiling(tmp_path: Path, path: str) -> None:
+    farm, guard, sim = _position(tmp_path)
+    if path == "migration":
+        sim.submit_order(_limit(10))
+    else:
+        _repair(farm, guard)
+    orders = sim.get_orders()
+    if path == "scoped":
+        orders = ex._flatten_open_orders(orders * 500)
+    snapshot = sim.get_all_positions(), orders
+    budget = guard.lane.rate_budget
+    now = ex.time.time()
+    while budget.try_consume(now, is_exit=True):
+        pass
+    sim.reset_call_log()
+    if path == "patch":
+        assert not ex._stop_patch_current(guard, orders[0])
+    else:
+        assert _repair(farm, guard, snapshot=snapshot)
+    assert not sim.calls("get_order_by_id") and not sim.calls("get_orders")
+    assert not sim.calls("get_open_position") and not sim.mutating_call_count
+    assert guard.lane.counters["reads_deferred_total"] >= 1
+
+
+def test_replaced_stop_does_not_invent_fills(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _repair(farm, guard)
+    (old,) = _resting_stops(sim, _SYM)
+    guard._observe_order_provenance(old)
+    guard.record_stop_venue_event(event="replaced", order_id=str(old.id), replaced_by=str(uuid4()))
+    record = guard.corroborated_working_stops[str(old.id)]
+    assert record.terminal and record.remaining_qty == record.filled_qty == 0
+
+
+def test_bracket_refuses_off_tick_target_before_submit(tmp_path: Path) -> None:
+    _, guard, sim = _position(tmp_path)
+    sim.set_price("AMD", "100")
+    with patch.object(sim, "submit_order") as send, pytest.raises(ValueError, match="Bracket"):
+        guard.lane.submit_guarded_entry(
+            symbol="AMD",
+            side="LONG",
+            ref_price=Decimal("100"),
+            session="RTH",
+            take_profit=TakeProfitRequest(limit_price=110.001),
+        )
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("room", [12, 13])
+def test_migration_budgets_the_full_refusal_path_before_cancel(tmp_path: Path, room: int) -> None:
+    farm, guard, sim = _position(tmp_path)
+    legacy = sim.submit_order(_limit(10))
+    snapshot = sim.get_all_positions(), sim.get_orders()
+    budget = ex.risk.ProtectiveExitRateBudget(200)
+    guard.lane.rate_budget = budget
+    now = ex.time.time()
+    for _ in range(200 - room):
+        assert budget.try_consume(now, is_exit=True)
+    sim.reset_call_log()
+    sim.fail_next("submit_order", 422)
+    actions = _repair(farm, guard, snapshot=snapshot)
+    if room == 12:
+        assert actions == [f"{guard.lane.account}:{_SYM}:PAPER_OCO_RATE_DEFERRED"]
+        assert sim.inspect_order(legacy.id).status == OrderStatus.NEW
+        assert not sim.mutating_call_count
+    else:
+        assert len(sim.calls()) == room
+        assert not budget.try_consume(now, is_exit=True)
+        assert _stop_cover_qty(sim, _SYM) == 10
+        assert guard.paper_oco_legacy_id is None
+
+
+def test_oco_refusal_resizes_plain_stop_after_concurrent_add(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    sim.submit_order(_limit(10))
+    sim.reset_call_log()
+    sim.fail_next("submit_order", 422)
+    send = sim.submit_order
+
+    def race(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return send(*args, **kwargs)
+        except ex.APIError:
+            sim.open_position(_SYM, 5, "100")
+            raise
+
+    with patch.object(sim, "submit_order", race):
+        _repair(farm, guard)
+    assert [c.outcome for c in sim.calls("submit_order")] == ["fault:422", "ok"]
+    assert _stop_cover_qty(sim, _SYM) == 15
+    assert guard.paper_oco_legacy_id is None
+
+
+def test_post_cancel_independent_stop_survives_and_only_free_shares_are_stopped(
+    tmp_path: Path,
+) -> None:
+    farm, guard, sim = _position(tmp_path)
+    legacy = sim.submit_order(_limit(10))
+    sim.defer_cancels(legacy.id, show_pending_cancel=True)
+    _repair(farm, guard)
+    sim.complete_cancel()
+    stop = sim.submit_order(
+        ex.StopOrderRequest(
+            symbol=_SYM,
+            qty=6,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.GTC,
+            stop_price=float(guard.stop),
+            client_order_id="independent",
+        )
+    )
+    sim.reset_call_log()
+    _repair(farm, guard)
+    assert sim.inspect_order(stop.id).status == OrderStatus.NEW
+    assert not sim.calls("cancel_order_by_id") and not sim.calls("replace_order_by_id")
+    (sent,) = sim.calls("submit_order")
+    assert int(sent.payload["qty"]) == 4 and _stop_cover_qty(sim, _SYM) == 10
+    assert guard.paper_oco_legacy_id is None

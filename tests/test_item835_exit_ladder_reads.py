@@ -2106,7 +2106,7 @@ def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
         now_utc=datetime.fromtimestamp(clock.time(), UTC),
         snapshots=pairs,
     )
-    assert actions == []
+    assert actions == [f"{_ACCOUNT}:EEE:STOP_ACCEPTED_NOT_ROUTED"]
     assert len(sim.calls("replace_order_by_id")) == replaces
     assert used_now() == used_before
     assert tiers._stop_cover_qty(sim, "EEE") == 10

@@ -7496,6 +7496,7 @@ class AlpacaPaperLane:
                 or is_ext
                 or not target.is_finite()
                 or target <= 0
+                or target != rk.quantize_rule_612(target, side=side, is_stop=False)
                 or (target - stop_d if side == "LONG" else stop_d - target) < Decimal("0.01")
             ):
                 raise ValueError(
