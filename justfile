@@ -257,6 +257,57 @@ mutate-risk *args:
 tv-tickets:
     {{uv_run}} python -m tier0_sota.tv.tickets --venue ALPACA
 
+# Run governed TradingView display & alert publisher into private 0700 ext4 out/state dirs (disjoint from tv_sota_pack)
+[positional-arguments]
+[unix]
+tv-publish *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    umask 0077
+    risk_sha="$(sha256sum "$PWD/src/tier0_sota/risk.py" | awk '{print $1}')"
+    test "$risk_sha" = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+    export TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    default_base="$HOME/.local/state/noesis/tv-publisher"
+    if [[ "$TIER0_DATA_ROOT" != "$HOME/sota-data" ]]; then
+      default_base="$TIER0_DATA_ROOT/tv-publisher"
+    fi
+    out_dir="${TIER0_TV_PUBLISHER_OUT_DIR:-$default_base/out}"
+    state_dir="${TIER0_TV_PUBLISHER_STATE_DIR:-$default_base/state}"
+    rel_dir="${TIER0_TV_PUBLISHER_RELEASE_DIR:-$HOME/tier0-live-releases/current}"
+    for d in "$out_dir" "$state_dir"; do
+      if [[ -L "$d" ]]; then
+        echo "[ERR] symlink publisher dir refused: $d" >&2
+        exit 2
+      fi
+      resolved="$(realpath -m "$d" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$d")"
+      case "$resolved" in
+        *tv_sota_pack*) echo "[ERR] publisher out/state dirs must stay disjoint from tv_sota_pack: $resolved" >&2; exit 2 ;;
+      esac
+      install -d -m 0700 "$resolved"
+      if [[ "$(uname -s)" == "Linux" ]]; then
+        fstype="$(stat -f -c '%T' "$resolved" 2>/dev/null || true)"
+        if [[ -n "$fstype" && "$fstype" != "ext2/ext3" && "$fstype" != "ext4" ]]; then
+          echo "[ERR] Linux publisher dir must reside on ext4, got $fstype: $resolved" >&2
+          exit 2
+        fi
+      fi
+      chmod 0700 "$resolved"
+    done
+    pub_args=(
+      publish
+      --movers "$TIER0_DATA_ROOT/manifests/live_whole_market_movers_manifest.json"
+      --out-dir "$out_dir"
+      --state-dir "$state_dir"
+      --release-dir "$rel_dir"
+    )
+    if [[ -n "${TIER0_TV_CALIBRATION_PIN:-}" && -n "${TIER0_TV_CALIBRATION_SHA256:-}" ]]; then
+      pub_args+=(--calibration-pin "$TIER0_TV_CALIBRATION_PIN" --calibration-sha256 "$TIER0_TV_CALIBRATION_SHA256")
+    fi
+    if [[ -n "${TIER0_DATA_ENTITLEMENT_REF:-}" ]]; then
+      pub_args+=(--entitlement-ref "$TIER0_DATA_ENTITLEMENT_REF")
+    fi
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" {{uv_run}} python -B -m tier0_sota.tv.publisher "${pub_args[@]}" "$@"
+
 # Run one-shot live SIP scan + preset bundle + tv_sota_pack watchlists & order cards (paper-only, zero 60s gap)
 tv-sync: paper-farm
     @echo 'TV_SYNC_OK=1 watchlist={{env("TIER0_DATA_ROOT", if os_family() == "windows" { "Z:/sota-data" } else { home_directory() / "sota-data" }) / "manifests/tv_sota_pack/tier0_sota_tv_movers_first_live.txt"}}'

@@ -121,8 +121,10 @@ i_uv_vel_min    = input.float(1.8, "3-Bar Volume Velocity Min", minval=1.1, maxv
 i_pre_ign_en    = input.bool(true, "Enable Premarket Early Ignition (04:00-09:30 ET)", group=grp_sig)
 i_req_tv_rating = input.bool(true, "Gate Entries on TradingView/TechnicalRating/3 Consensus", group=grp_sig)
 i_req_supertrend = input.bool(true, "Gate Entries on Official ta.supertrend(3.0, 10) + 3/5 HTF Sync", group=grp_sig)
-i_show_diag     = input.bool(true, "Show Institutional SOTA Status HUD (Top-Right)", group=grp_sig)
-i_show_ord_hud  = input.bool(true, "Show Copy-Ready Native TV Order Preset HUD (Bottom-Right)", group=grp_sig)
+i_show_diag     = input.bool(true, "Show Institutional SOTA Status HUD", group=grp_sig)
+i_diag_pos      = input.string("Top-Right", "Status HUD Position", options=["Top-Right", "Bottom-Right", "Bottom-Left", "Bottom-Center", "Top-Left"], group=grp_sig)
+i_show_ord_hud  = input.bool(true, "Show Copy-Ready Native TV Order Preset HUD", group=grp_sig)
+i_ord_pos       = input.string("Bottom-Right", "Order Preset HUD Position", options=["Bottom-Right", "Bottom-Left", "Bottom-Center", "Top-Right", "Top-Left"], group=grp_sig)
 i_compact_hud   = input.bool(true, "Compact HUD (BOATS/SIP Delta & Presets 1-4 Without Clutter)", group=grp_sig)
 i_show_mtf      = input.bool(true, "Show MTF (1m/5m/15m/D) Alignment Row", group=grp_sig)
 i_show_bg       = input.bool(true, "Show Subtle Regime / VCP Background Tint", group=grp_sig)
@@ -786,9 +788,17 @@ float sip_ref_px       = nz(last_rth_close, prev_day_close)
 float boats_vs_sip_usd = not na(sip_ref_px) ? close - sip_ref_px : na
 float boats_vs_sip_pct = not na(sip_ref_px) and sip_ref_px > 0 ? ((close - sip_ref_px) / sip_ref_px) * 100.0 : na
 
-// ── 11. Institutional SOTA Status HUD (Top-Right) & Order Preset HUD (Bottom-Right) ─
-var table hud = table.new(position.top_right, 2, 17, border_width=1, border_color=color.new(color.gray, 55))
-var table ord_hud = table.new(position.bottom_right, 2, 14, border_width=1, border_color=color.new(color.gray, 55))
+// ── 11. Institutional SOTA Status HUD & Order Preset HUD (Bottom-Panel Compatible) ─
+resolve_hud_pos(string p) =>
+    p == "Bottom-Right" ? position.bottom_right : p == "Bottom-Left" ? position.bottom_left : p == "Bottom-Center" ? position.bottom_center : p == "Top-Left" ? position.top_left : position.top_right
+
+string eff_ord_pos = i_ord_pos == i_diag_pos ? (i_diag_pos == "Bottom-Right" ? "Bottom-Left" : "Bottom-Right") : i_ord_pos
+var table hud = table.new(resolve_hud_pos(i_diag_pos), 2, 17, border_width=1, border_color=color.new(color.gray, 55))
+var table ord_hud = table.new(resolve_hud_pos(eff_ord_pos), 2, 14, border_width=1, border_color=color.new(color.gray, 55))
+
+if barstate.islast
+    table.clear(hud, 0, 0, 1, 16)
+    table.clear(ord_hud, 0, 0, 1, 13)
 
 string sess_slot_tag   = not is_24x5_open ? "(0) CLOSED" : is_pre ? "(1) PRE 35bp" : is_rth ? "(2) RTH 0bp" : is_after ? "(3) AH 35bp" : "(4) ON 50bp"
 string sess_slot_strip = (is_pre ? "[(1) PRE]" : "(1) PRE") + " · " + (is_rth ? "[(2) RTH]" : "(2) RTH") + " · " + (is_after ? "[(3) AH]" : "(3) AH") + " · " + (is_24x5_open and not is_rth and not is_ext ? "[(4) ON]" : "(4) ON")
@@ -796,7 +806,6 @@ string delta_sign      = not na(boats_vs_sip_usd) and boats_vs_sip_usd >= 0 ? "+
 string feed_delta_txt  = not is_24x5_open ? ("CLOSED " + str.tostring(close, "0.00") + (not na(sip_ref_px) ? " | SIP " + str.tostring(sip_ref_px, "0.00") : "")) : is_rth ? ("LIVE SIP " + str.tostring(close, "0.00")) : ((is_ext ? "EXT " : "BOATS ") + str.tostring(close, "0.00") + (not na(sip_ref_px) ? " vs SIP " + str.tostring(sip_ref_px, "0.00") + " (" + delta_sign + str.tostring(boats_vs_sip_usd, "0.00") + " / " + delta_sign + str.tostring(boats_vs_sip_pct, "0.00") + "%)" : ""))
 
 if barstate.islast and i_show_diag
-    table.clear(hud, 0, 0, 1, 16)
     pair_mode  = is_inverse_etf ? "INVERSE_HEDGE" : is_soxl ? "SOXL_BULL_3X" : is_semi_sym ? "SEMI_LEADER" : "EQUITY_BROAD"
     pair_badge = pair_sym != "" ? " <-> " + pair_sym : ""
     reg_txt    = raw_regime == 1 ? "RISK-ON (+1)" : raw_regime == -1 ? "CRASH DEF (-1)" : "NEUTRAL (0)"
@@ -867,7 +876,6 @@ if barstate.islast and i_show_diag
         table.cell(hud, 1, 16, str.tostring(decisive_score, "0") + "/100 · Sig=" + str.tostring(decisive_signal) + " " + (dec_gate_ok ? "[DECISIVE]" : i_disarm_low_quality_alerts ? "[DISARMED]" : "[WATCH]"), bgcolor=dec_gate_ok ? color.new(color.green, 60) : color.new(color.gray, 85), text_color=dec_gate_ok ? color.lime : color.silver, text_size=size.small)
 
 if barstate.islast and i_show_ord_hud
-    table.clear(ord_hud, 0, 0, 1, 13)
     OrderPresetCard card = build_order_card()
     string hdr_tag = card.is_live_leg ? "LIVE LEG" : "STANDBY REF"
     string col_hdr = card.side == "BUY" ? "BUY LONG" : "SELL SHORT"
