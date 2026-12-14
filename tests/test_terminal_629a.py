@@ -2748,17 +2748,19 @@ def test_live_momentum_alerts_refuses_loopback_redirects_fail_closed() -> None:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+    fallback = "http://127.0.0.1:19090/alerts"
+    for bad_gen in (
+        "http://user:pass@127.0.0.1:19090/graph?g0.expr=up",
+        "http://127.0.0.1:19090/graph?g0.expr=up&access_token=secret123",
+        "http://127.0.0.1:19090/graph?api_key=secret123",
+        "http://127.0.0.1:19090/graph?password=secret123",
+    ):
+        assert openbb_main._sanitize_loopback_alert_url(bad_gen, fallback) == fallback
     assert (
         openbb_main._sanitize_loopback_alert_url(
-            "http://user:pass@127.0.0.1:19090/graph?g0.expr=up", "http://127.0.0.1:19090/alerts"
+            "http://127.0.0.1:19090/graph?g0.expr=up&g0.tab=1", fallback
         )
-        == "http://127.0.0.1:19090/alerts"
-    )
-    assert (
-        openbb_main._sanitize_loopback_alert_url(
-            "http://127.0.0.1:19090/graph?g0.expr=up", "http://127.0.0.1:19090/alerts"
-        )
-        == "http://127.0.0.1:19090/graph?g0.expr=up"
+        == "http://127.0.0.1:19090/graph?g0.expr=up&g0.tab=1"
     )
 
     server = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)

@@ -3790,8 +3790,21 @@ def _normalize_loopback_service_url(raw: str) -> str | None:
     return urllib.parse.urlunsplit((parsed.scheme, netloc, path, "", ""))
 
 
+_ALLOWED_PROM_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "g0.expr",
+        "g0.tab",
+        "g0.stacked",
+        "g0.range_input",
+        "g0.end_input",
+        "g0.step_input",
+        "search",
+    }
+)
+
+
 def _sanitize_loopback_alert_url(raw: Any, fallback: str) -> str:
-    """Allow only credential-free loopback alert generator URLs; fall back otherwise."""
+    """Allow only credential-free loopback alert generator URLs with safe query keys."""
     if not isinstance(raw, str):
         return fallback
     text = raw.strip()
@@ -3809,10 +3822,16 @@ def _sanitize_loopback_alert_url(raw: Any, fallback: str) -> str:
     host = (parsed.hostname or "").lower()
     if host not in _LOOPBACK_ALERT_HOSTS:
         return fallback
+    safe_query = ""
+    if parsed.query:
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if any(key.lower() not in _ALLOWED_PROM_QUERY_KEYS for key, _ in pairs):
+            return fallback
+        safe_query = urllib.parse.urlencode(pairs)
     netloc = f"[{host}]" if ":" in host else host
     if port is not None:
         netloc = f"{netloc}:{port}"
-    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, ""))
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, safe_query, ""))
 
 
 def _resolve_loopback_service_urls(env_var: str, defaults: tuple[str, ...]) -> tuple[str, ...]:
