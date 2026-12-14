@@ -1433,6 +1433,8 @@ DOCKERFILE_FROM_LINE = re.compile(r"^\s*FROM\s+(?P<rest>.+?)\s*$", re.IGNORECASE
 DOCKERFILE_PINNED_FROM = re.compile(
     r"^(?:--platform=\S+\s+)?(?P<image>(?:[^\s:/@]+/)+[^\s:/@]+):(?P<tag>[^\s@]+)@sha256:(?P<digest>[0-9a-f]{64})(?:\s+(?i:AS)\s+\S+)?$"
 )
+# Explicit allowlist for `package-ecosystem: "docker"` ignores on `/docker` (ADR-0032 §4).
+PERMITTED_DOCKER_IGNORES = frozenset({"python"})
 
 
 def _split_docker_image_ref(image_ref: str) -> tuple[str, str]:
@@ -1443,6 +1445,22 @@ def _split_docker_image_ref(image_ref: str) -> tuple[str, str]:
     if colon > last_slash:
         return without_digest[:colon], without_digest[colon + 1 :]
     return without_digest, ""
+
+
+def _dependabot_docker_dependency_name(image_name: str) -> str:
+    """Strip registry host the same way dependabot-core sets Docker Dependency.name."""
+    if "/" not in image_name:
+        return image_name
+    first, rest = image_name.split("/", 1)
+    if "." in first or ":" in first or first == "localhost":
+        return rest
+    return image_name
+
+
+def _dependabot_wildcard_match(pattern: str, dependency_name: str) -> bool:
+    """Case-insensitive `*` wildcard match mirroring UpdateConfig.wildcard_match?."""
+    regex = "^" + ".*".join(re.escape(part) for part in pattern.split("*")) + "$"
+    return re.match(regex, dependency_name, re.IGNORECASE) is not None
 
 
 def _local_compose_builds_with_pinned_dockerfiles(docker_dir: Path) -> dict[str, dict[str, Any]]:
@@ -1523,7 +1541,6 @@ def _assert_dependabot_docker_compose_local_ignore_policy(
         for image_name, meta in local_builds.items()
         if meta["tag"] and str(meta["tag"]).lower() != "latest"
     }
-    assert "tier0-sota-ibkr-paper" in required_local_ignores
 
     published_images: set[str] = set()
     for compose_path in sorted(docker_dir.glob("compose*.yml")):
@@ -1541,6 +1558,7 @@ def _assert_dependabot_docker_compose_local_ignore_policy(
             elif svc.get("pull_policy") != "never" and "build" not in svc:
                 published_images.add(image_name)
 
+    assert "tier0-sota-ibkr-paper" in required_local_ignores
     assert {
         "valkey/valkey",
         "grafana/grafana",
@@ -1551,6 +1569,20 @@ def _assert_dependabot_docker_compose_local_ignore_policy(
     compose_ignore_names = [str(entry["dependency-name"]) for entry in compose_ignores]
     assert len(compose_ignore_names) == len(set(compose_ignore_names)), compose_ignore_names
     compose_ignore_map = {str(entry["dependency-name"]): entry for entry in compose_ignores}
+
+    published_targets = {
+        candidate
+        for img in published_images
+        for candidate in (img, _dependabot_docker_dependency_name(img))
+    }
+    for pattern in compose_ignore_names:
+        matched_published = sorted(
+            target for target in published_targets if _dependabot_wildcard_match(pattern, target)
+        )
+        assert not matched_published, (
+            f"docker-compose ignore pattern {pattern!r} matches published Compose image(s) "
+            f"{matched_published}; published Compose images must remain tracked"
+        )
 
     for image_name, meta in required_local_ignores.items():
         assert image_name in compose_ignore_map, (
@@ -1570,21 +1602,34 @@ def _assert_dependabot_docker_compose_local_ignore_policy(
                 f"all-versions docker-compose ignore {dep_name!r} is only permitted for local-only "
                 f"pull_policy: never builds with a digest-pinned Dockerfile in /docker"
             )
-
-    ignored_published = published_images & set(compose_ignore_map)
-    assert not ignored_published, (
-        "published Compose images must remain tracked by docker-compose: "
-        f"{sorted(ignored_published)}"
+    assert set(compose_ignore_map) == set(required_local_ignores), (
+        f"unexpected docker-compose ignore entries: {sorted(compose_ignore_map)} "
+        f"(permitted={sorted(required_local_ignores)})"
     )
 
-    docker_ignored_names = {str(entry["dependency-name"]) for entry in docker_upd.get("ignore", [])}
-    for image_name, meta in required_local_ignores.items():
-        blocked_upstream = set(meta["upstream_from_images"]) & docker_ignored_names
-        assert not blocked_upstream, (
-            f"upstream base image(s) {sorted(blocked_upstream)} for local build {image_name!r} "
-            f"must remain tracked by the docker ecosystem on /docker"
+    upstream_targets = {
+        candidate
+        for meta in required_local_ignores.values()
+        for from_img in meta["upstream_from_images"]
+        for candidate in (from_img, _dependabot_docker_dependency_name(from_img))
+    }
+    assert {"ghcr.io/gnzsnz/ib-gateway", "gnzsnz/ib-gateway"} <= upstream_targets
+    for entry in docker_upd.get("ignore", []):
+        pattern = str(entry["dependency-name"])
+        matched_upstream = sorted(
+            target for target in upstream_targets if _dependabot_wildcard_match(pattern, target)
         )
-    assert "ghcr.io/gnzsnz/ib-gateway" not in docker_ignored_names
+        assert not matched_upstream, (
+            f"docker ignore pattern {pattern!r} matches tracked upstream base image(s) "
+            f"{matched_upstream}; upstream Dockerfile bases must remain tracked on /docker"
+        )
+        assert pattern in PERMITTED_DOCKER_IGNORES, (
+            f"unexpected docker ignore pattern {pattern!r}; "
+            f"permitted={sorted(PERMITTED_DOCKER_IGNORES)}"
+        )
+        assert entry.get("versions") or entry.get("update-types"), (
+            f"docker ignore {pattern!r} must specify versions or update-types: {entry!r}"
+        )
 
 
 def _dependabot_ignore_lines(config_text: str) -> list[tuple[int, str]]:
@@ -1604,6 +1649,42 @@ def _dependabot_ignore_lines(config_text: str) -> list[tuple[int, str]]:
         elif block_indent is not None and re.match(r"-\s+dependency-name:", stripped):
             entries.append((idx, line))
     return entries
+
+
+def _assert_dependabot_ignore_comments(config_text: str, updates: list[dict[str, Any]]) -> None:
+    """Verify every ignore entry has a dated comment naming its dependency and re-open trigger."""
+    ignores = [(u["package-ecosystem"], i) for u in updates for i in u.get("ignore", [])]
+    config_lines = config_text.splitlines()
+    ignore_lines = _dependabot_ignore_lines(config_text)
+    assert len(ignore_lines) == len(ignores)
+    for (eco, entry), (idx, line) in zip(ignores, ignore_lines, strict=True):
+        reason = re.fullmatch(r"#\s*(\d{4}-\d{2}-\d{2}): (\S.*)", config_lines[idx - 1].strip())
+        assert reason is not None, f"ignore entry without a dated reason above it: {line.strip()!r}"
+        date.fromisoformat(reason[1])
+        text = reason[2]
+        assert str(entry["dependency-name"]) in text, (eco, text)
+        assert "https://" in text or "pyproject.toml" in text, (eco, text)
+        assert "re-open when" in text, (eco, text)
+
+
+def _insert_dated_dependabot_ignore(
+    config_text: str,
+    ecosystem: str,
+    dep_name: str,
+    extra_lines: tuple[str, ...] = (),
+) -> str:
+    """Insert a syntactically dated ignore entry into a Dependabot ecosystem block."""
+    anchor = f'  - package-ecosystem: "{ecosystem}"'
+    lines = config_text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line == anchor)
+    ignore_idx = next(i for i in range(start + 1, len(lines)) if lines[i] == "    ignore:")
+    injected = [
+        f"      # 2026-12-14: {dep_name} synthetic evasion fixture "
+        "(https://example.invalid/fixture); re-open when fixture ends",
+        f'      - dependency-name: "{dep_name}"',
+        *[f"        {extra}" for extra in extra_lines],
+    ]
+    return "\n".join([*lines[: ignore_idx + 1], *injected, *lines[ignore_idx + 1 :]]) + "\n"
 
 
 def test_dependabot_covers_every_pinned_ecosystem() -> None:
@@ -1647,17 +1728,7 @@ def test_dependabot_covers_every_pinned_ecosystem() -> None:
             )
         else:
             assert has_narrow_scope, (eco, entry)
-    config_lines = config_text.splitlines()
-    ignore_lines = _dependabot_ignore_lines(config_text)
-    assert len(ignore_lines) == len(ignores)
-    for (eco, entry), (idx, line) in zip(ignores, ignore_lines, strict=True):
-        reason = re.fullmatch(r"#\s*(\d{4}-\d{2}-\d{2}): (\S.*)", config_lines[idx - 1].strip())
-        assert reason is not None, f"ignore entry without a dated reason above it: {line.strip()!r}"
-        date.fromisoformat(reason[1])
-        text = reason[2]
-        assert str(entry["dependency-name"]) in text, (eco, text)
-        assert "https://" in text or "pyproject.toml" in text, (eco, text)
-        assert "re-open when" in text, (eco, text)
+    _assert_dependabot_ignore_comments(config_text, updates)
     # Dependabot resolves a SHA-pinned hook through its `# frozen:` comment; without one it moves
     # the hook to the HEAD of the hook repository's default branch.
     hook_config = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
@@ -1700,9 +1771,10 @@ def test_dependabot_covers_every_pinned_ecosystem() -> None:
     )
 
 
-def test_dependabot_docker_compose_excludes_local_versioned_builds_only() -> None:
+def test_dependabot_docker_compose_excludes_local_versioned_builds_only(tmp_path: Path) -> None:
     """Ignore only local-only versioned Compose builds; keep published & base images tracked."""
-    config = yaml.safe_load((REPO_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+    config_text = (REPO_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+    config = yaml.safe_load(config_text)
     docker_dir = REPO_ROOT / "docker"
     _assert_dependabot_docker_compose_local_ignore_policy(config, docker_dir)
 
@@ -1736,23 +1808,52 @@ def test_dependabot_docker_compose_excludes_local_versioned_builds_only() -> Non
     with pytest.raises(AssertionError, match="omit versions/update-types"):
         _assert_dependabot_docker_compose_local_ignore_policy(scoped_versions, docker_dir)
 
-    # Negative control 3: ignoring a published Compose image (e.g. valkey/valkey) must fail.
-    ignored_published = copy.deepcopy(config)
-    (compose_upd,) = [
-        u for u in ignored_published["updates"] if u["package-ecosystem"] == "docker-compose"
-    ]
-    compose_upd["ignore"].append({"dependency-name": "valkey/valkey"})
-    with pytest.raises(AssertionError, match="valkey/valkey"):
-        _assert_dependabot_docker_compose_local_ignore_policy(ignored_published, docker_dir)
+    # Negative control 3: ignoring a published Compose image (exact or wildcard) must fail,
+    # even when accompanied by a validly dated governance comment and versions bound.
+    for dep_name, extra_lines, expected_match in (
+        ("valkey/valkey", (), "valkey/valkey"),
+        ("valkey/*", ('versions: [">= 0"]',), "valkey/valkey"),
+        ("VALKEY/*", ('versions: [">= 0"]',), "valkey/valkey"),
+    ):
+        mutated_text = _insert_dated_dependabot_ignore(
+            config_text, "docker-compose", dep_name, extra_lines
+        )
+        mutated_cfg = yaml.safe_load(mutated_text)
+        _assert_dependabot_ignore_comments(mutated_text, mutated_cfg["updates"])
+        with pytest.raises(AssertionError, match=expected_match):
+            _assert_dependabot_docker_compose_local_ignore_policy(mutated_cfg, docker_dir)
 
-    # Negative control 4: ignoring the digest-pinned upstream base in docker/ must fail.
-    ignored_base = copy.deepcopy(config)
-    (docker_upd,) = [u for u in ignored_base["updates"] if u["package-ecosystem"] == "docker"]
-    docker_upd.setdefault("ignore", []).append(
-        {"dependency-name": "ghcr.io/gnzsnz/ib-gateway", "versions": [">=11"]}
-    )
-    with pytest.raises(AssertionError, match="ghcr.io/gnzsnz/ib-gateway"):
-        _assert_dependabot_docker_compose_local_ignore_policy(ignored_base, docker_dir)
+    # Negative control 4: ignoring the digest-pinned upstream base in docker/ must fail for
+    # full ref, Dependabot registry-stripped Dependency.name (`gnzsnz/ib-gateway`), unscoped,
+    # and case-insensitive `*` wildcard patterns (`gnzsnz/*`, `GNZSNZ/*`), even when dated.
+    for dep_name, extra_lines, expected_match in (
+        ("ghcr.io/gnzsnz/ib-gateway", ('versions: [">=11"]',), "ib-gateway"),
+        ("gnzsnz/ib-gateway", ('versions: [">= 0"]',), "gnzsnz/ib-gateway"),
+        ("gnzsnz/ib-gateway", (), "gnzsnz/ib-gateway"),
+        ("gnzsnz/*", ('versions: [">= 0"]',), "gnzsnz/ib-gateway"),
+        ("GNZSNZ/*", ('versions: [">= 0"]',), "gnzsnz/ib-gateway"),
+    ):
+        mutated_text = _insert_dated_dependabot_ignore(config_text, "docker", dep_name, extra_lines)
+        mutated_cfg = yaml.safe_load(mutated_text)
+        _assert_dependabot_ignore_comments(mutated_text, mutated_cfg["updates"])
+        with pytest.raises(AssertionError, match=expected_match):
+            _assert_dependabot_docker_compose_local_ignore_policy(mutated_cfg, docker_dir)
+
+    # Negative control 5 (57/e7224): an unpinned FROM (missing @sha256 digest) in the backing
+    # Dockerfile must be rejected on an isolated fixture while the pinned copy passes.
+    isolated_docker = tmp_path / "docker"
+    isolated_docker.mkdir()
+    for fname in ("compose.ibkr-paper.yml", "compose.sota.yml", "Dockerfile.ibkr-paper"):
+        shutil.copy2(docker_dir / fname, isolated_docker / fname)
+    _assert_dependabot_docker_compose_local_ignore_policy(config, isolated_docker)
+
+    ibkr_df = isolated_docker / "Dockerfile.ibkr-paper"
+    pinned_text = ibkr_df.read_text(encoding="utf-8")
+    unpinned_text = re.sub(r"@sha256:[0-9a-f]{64}", "", pinned_text)
+    assert unpinned_text != pinned_text
+    ibkr_df.write_text(unpinned_text, encoding="utf-8")
+    with pytest.raises(AssertionError, match="without a digest-pinned Dockerfile in /docker"):
+        _assert_dependabot_docker_compose_local_ignore_policy(config, isolated_docker)
 
 
 def test_dependabot_auto_merge_is_scoped_and_spoof_proof() -> None:
