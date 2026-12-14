@@ -132,7 +132,11 @@ def test_a_deferred_live_scan_does_not_flatten_one_leg_of_a_pair_the_owner_just_
         },
         cadence=3600.0,
         scan_doc=_bullish_scan(),
-        constants={"GUARD_REST_POLL_SECS": 0.0, "_minute_of_day_et": lambda _now: 11 * 60},
+        constants={
+            "GUARD_REST_POLL_SECS": 0.0,
+            "GUARD_PRICE_REST_FALLBACK_SECS": 3600.0,
+            "_minute_of_day_et": lambda _now: 11 * 60,
+        },
     )
     assert seen["pending"] == (2, False)
     assert seen["deferred"] > seen["deferred_before"]
@@ -236,7 +240,11 @@ def test_a_deferred_paper_scan_holds_the_unadopted_pair(tmp_path: Path) -> None:
         script={3: owner_buys_and_the_scan_waits, 4: after_the_deferred_tick, 5: room_is_back},
         cadence=3600.0,
         scan_doc=_bullish_scan(),
-        constants={"GUARD_REST_POLL_SECS": 0.0, "_minute_of_day_et": lambda _now: 11 * 60},
+        constants={
+            "GUARD_REST_POLL_SECS": 0.0,
+            "GUARD_PRICE_REST_FALLBACK_SECS": 3600.0,
+            "_minute_of_day_et": lambda _now: 11 * 60,
+        },
     )
     assert seen == {"armed_while_deferred": False, "soxs_known_while_deferred": False}
     soxs = run.ctx.guards.get(_SOXS)
@@ -1742,15 +1750,20 @@ def test_supervisor_regime_hedge_and_withdrawal(
     }
     if not live:
         del script[2], script[3]
+    # Pin both wall-clock timers above test duration so slow ticks skip coverage and REST fallback.
     run = tiers._run_p3_supervisor(
         tmp_path,
         sim if live else sims,
         session="RTH",
         ticks=7,
         script=script,
-        cadence=2.0,
+        cadence=3600.0,
         scan_doc=_bullish_scan(),
-        constants={"GUARD_REST_POLL_SECS": 0.0, "_minute_of_day_et": lambda _now: 11 * 60},
+        constants={
+            "GUARD_REST_POLL_SECS": 0.0,
+            "GUARD_PRICE_REST_FALLBACK_SECS": 3600.0,
+            "_minute_of_day_et": lambda _now: 11 * 60,
+        },
     )
     if event in ("after adoption", "deferred"):
         assert not sim.calls("cancel_order_by_id")

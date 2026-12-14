@@ -14,7 +14,6 @@ from tier0_sota.tv.bridge import (
 )
 from tier0_sota.tv.tickets import (
     MULTI_SITUATION_SETUP_PLAYBOOK,
-    TV_CLOUD_WATCHLIST_IDS,
     build_finos_tv_cockpit,
     build_half_auto_tickets,
     build_tv_compounding_manifest,
@@ -40,7 +39,6 @@ from tier0_sota.tv.tickets import (
 
 __all__ = [
     "MULTI_SITUATION_SETUP_PLAYBOOK",
-    "TV_CLOUD_WATCHLIST_IDS",
     "TvAlertV1",
     "build_finos_tv_cockpit",
     "build_half_auto_tickets",
