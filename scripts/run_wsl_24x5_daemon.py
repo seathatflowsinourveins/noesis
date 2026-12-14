@@ -27,6 +27,7 @@ import re
 import signal
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -149,6 +150,21 @@ class AlpacaSipBarsError(RuntimeError):
         self.state = state
         self.reason = reason
         self.age = age
+
+
+@dataclass(slots=True)
+class _SipPublication:
+    """Journal fields recorded by one timer invocation as each check passes."""
+
+    feed_class: str | None = None
+    closure_open: bool = False
+    newest_bar_fresh: bool = False
+    fifth_newest_symbol_fresh: bool = False
+    retained_cohort_sufficient: bool = False
+    cross_section_at_newest_minute: bool = False
+    run_once_fresh: bool = False
+    generated_at_utc: str | None = None
+    manifest_published: bool = False
 
 
 class BarDerivedMetrics(NamedTuple):
@@ -419,7 +435,7 @@ def _ts_utc_ns(ts_utc: datetime) -> int:
     return int(utc_dt.timestamp()) * 1_000_000_000 + utc_dt.microsecond * 1_000
 
 
-def _sip_closure(now: datetime) -> str | None:
+def _sip_closure(now: datetime, publication: _SipPublication) -> str | None:
     """Use the instrument and feed schedule even outside the regular clock."""
     et = now.astimezone(NY_TZ)
     day = et.date() + timedelta(days=int(et.hour >= 20))
@@ -436,8 +452,11 @@ def _sip_closure(now: datetime) -> str | None:
         if authority["is_session"]:
             return "early_close"
         return "weekend" if day.weekday() >= 5 else "holiday"
-    if resolve_session_market_feed(session, stamp) != DataFeed.SIP:
+    feed = resolve_session_market_feed(session, stamp)
+    if feed != DataFeed.SIP:
         return "sip_nightly_pause" if et.hour == 20 else "overnight_feed_unavailable"
+    publication.feed_class = feed.name
+    publication.closure_open = True
     return None
 
 
@@ -693,6 +712,7 @@ def fetch_alpaca_sip_bars(
     max_bars: int = ALPACA_MAX_BARS,
     previous_close: datetime | None = None,
     max_bar_age_sec: float = DEFAULT_MAX_BAR_AGE_SEC,
+    publication: _SipPublication | None = None,
 ) -> tuple[pl.DataFrame, list[SipBar]]:
     """Fetch read-only Alpaca SIP 1m bars and shape them for `run_once()` (fail-closed).
 
@@ -812,10 +832,14 @@ def fetch_alpaca_sip_bars(
 
     latest_ts = max(row["bar_ts_utc"] for rows in parsed.values() for row in rows)
     _check_freshness(now, latest_ts, max_bar_age_sec)
+    if publication is not None:
+        publication.newest_bar_fresh = True
     # A single fresh symbol cannot make a stale cross-section current.
     newest = sorted((max(r["bar_ts_utc"] for r in rows) for rows in parsed.values()), reverse=True)
     if len(newest) >= MIN_COHORT_SIZE:
         _check_freshness(now, newest[MIN_COHORT_SIZE - 1], max_bar_age_sec)
+        if publication is not None:
+            publication.fifth_newest_symbol_fresh = True
     segment_start = _session_segment_start(
         [row["bar_ts_utc"] for rows in parsed.values() for row in rows], latest_ts
     )
@@ -838,6 +862,8 @@ def fetch_alpaca_sip_bars(
             f"Only {retained} symbols carry a previous close and current-session bar "
             f"(dropped={dropped}); need {MIN_COHORT_SIZE}."
         )
+    if publication is not None:
+        publication.retained_cohort_sufficient = True
 
     bars_df = pl.DataFrame(
         rows_out,
@@ -879,6 +905,7 @@ def run_once(
     now_utc: datetime | None = None,
     bars_source: BarsSource | None = None,
     max_bar_age_sec: float = DEFAULT_MAX_BAR_AGE_SEC,
+    publication: _SipPublication | None = None,
 ) -> Path:
     """Execute one complete WSL-native 24/5 advisory cycle and publish atomic manifest."""
     resolved_root = resolve_repo_root(repo_root)
@@ -918,7 +945,13 @@ def run_once(
             classify_session_bucket_et(latest_ts)
             _check_freshness(now_utc or datetime.now(UTC), latest_ts, max_bar_age_sec)
             if latest_ts != bars_df["bar_ts_utc"].max():
-                raise AlpacaSipBarsError("Refusing to carry an earlier cohort forward")
+                raise AlpacaSipBarsError(
+                    "Refusing to carry an earlier cohort forward",
+                    state="COHORT_INCOMPLETE",
+                    reason="newest_minute_cohort_incomplete",
+                )
+            if publication is not None:
+                publication.cross_section_at_newest_minute = True
 
     sample_alert_records: list[XsRankedAlertRecord] = []
     sample_alert_sides: list[AlertSide] = []
@@ -1101,6 +1134,9 @@ def run_once(
     generated_at_utc = datetime.now(tz=UTC) if now_utc is None else _normalize_bar_ts_utc(now_utc)
     if bars_source == "alpaca_sip":
         _check_freshness(generated_at_utc, _normalize_bar_ts_utc(latest_ts), max_bar_age_sec)
+        if publication is not None:
+            publication.run_once_fresh = True
+            publication.generated_at_utc = generated_at_utc.isoformat()
     source_freshness_sec = max(0.0, (generated_at_utc - source_latest_bar_utc).total_seconds())
 
     manifest_payload: dict[str, Any] = {
@@ -1147,6 +1183,8 @@ def run_once(
 
     manifest_path = manifest_dir / MANIFEST_FILENAME
     _atomic_write_json(manifest_path, manifest_payload)
+    if publication is not None:
+        publication.manifest_published = True
     return manifest_path
 
 
@@ -1295,7 +1333,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     external_bars_df: pl.DataFrame | None = None
     external_sip_bars: list[SipBar] | None = None
+    publication = None
     if args.bars_source == "alpaca_sip":
+        publication = _SipPublication()
         verify_risk_kernel_sha256(resolve_repo_root(args.repo_root))
         enforce_live_execution_disabled()
         now = datetime.now(UTC)
@@ -1307,7 +1347,7 @@ def main(argv: list[str] | None = None) -> int:
                     reason="missing_credentials",
                 )
             try:
-                closed = _sip_closure(now)
+                closed = _sip_closure(now, publication)
                 cache = os.environ.get("CACHE_DIRECTORY")
                 previous = _regular_clock(now, Path(cache) / "xnys.json") if cache else None
             except AlpacaSipBarsError:
@@ -1341,6 +1381,7 @@ def main(argv: list[str] | None = None) -> int:
                     now_utc=now,
                     previous_close=previous,
                     max_bar_age_sec=args.max_bar_age_sec,
+                    publication=publication,
                 )
             finally:
                 signal.alarm(0)
@@ -1361,6 +1402,7 @@ def main(argv: list[str] | None = None) -> int:
             external_sip_bars=external_sip_bars,
             bars_source=args.bars_source,
             max_bar_age_sec=args.max_bar_age_sec,
+            publication=publication,
         )
     except RuntimeError as exc:
         if args.bars_source == "alpaca_sip":
@@ -1369,6 +1411,19 @@ def main(argv: list[str] | None = None) -> int:
         # refuse to publish; exit 2 with a structured record instead of a traceback.
         return _fail_closed(stage="run_once", bars_source=args.bars_source, mode=args.mode, exc=exc)
     sys.stdout.write(f"Wrote {manifest_path}\n")
+    if publication is not None:
+        print(
+            json.dumps(
+                {
+                    "event": "wsl_24x5_daemon_published",
+                    "state": "OPEN_PUBLISHED",
+                    "bars_source": args.bars_source,
+                    **asdict(publication),
+                    "order_eligible": False,
+                    "invocation_id": os.environ.get("INVOCATION_ID"),
+                }
+            )
+        )
     return 0
 
 
