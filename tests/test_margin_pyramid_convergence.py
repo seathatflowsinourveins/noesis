@@ -1102,6 +1102,34 @@ def test_rth_house_money_pyramid_e2e_wash_safe_and_live_gated(tmp_path: pathlib.
     lguard.lock_tier = 1
     lguard.stop = Decimal("100.20")
     lguard.last_stop_replace_mono = 0.0
+    from tier0_sota.live.compounding_feedback import COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
+
+    invalid = tmp_path / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
+    invalid.write_text("{")
+    writes = live_sim.mutating_call_count
+    live_corrupt = execution.execute_house_money_pyramid_tranche(
+        live_lane,
+        lguard,
+        evidence_dir=tmp_path,
+        session="RTH",
+        now_utc=live_sim.now,
+        quote_price=Decimal("103.00"),
+        spread_bps=Decimal("2.0"),
+        macro_regime=1,
+        conviction_score=Decimal("85"),
+        realized_vol_annual=Decimal("0.15"),
+        stress_vix_level=Decimal("16"),
+    )
+    assert live_corrupt == {
+        "ok": False,
+        "allowed": False,
+        "reason": "COMPOUNDING_BLEED_QUARANTINE",
+        "symbol": "NVDA",
+        "plan": None,
+    }
+    assert live_sim.mutating_call_count == writes
+    invalid.unlink()
+    lguard.last_pyramid_mono = 0.0
     live_res_no_merit = execution.execute_house_money_pyramid_tranche(
         live_lane,
         lguard,
@@ -1955,7 +1983,7 @@ def test_pyramid_defer_cancels_pending_cancel_coverage_and_stop_attach_reject(
 def test_pyramid_realized_drawdown_fuse_veto_without_external_breaker(
     tmp_path: pathlib.Path,
 ) -> None:
-    """already_realized_pnl_usd <= -1.50% fails closed even without external breaker."""
+    """Unspecified calls keep the fuse. PAPER reports it and protects the combined size."""
     plan = conv.evaluate_house_money_pyramid_tranche(
         _make_pyramid_input(already_realized_pnl_usd=Decimal("-1500.00")),
         drawdown_breaker=None,
@@ -1981,7 +2009,11 @@ def test_pyramid_realized_drawdown_fuse_veto_without_external_breaker(
     )
     lane = farm.lanes["ALPACA_PA1"]
     runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
-    assert lane.breaker.allow_entry() is True
+    lane._evaluate_daily_fuse(sim.now, Decimal("98400"), Decimal("100000"), None)
+    assert lane.breaker.tripped
+    from tier0_sota.live.compounding_feedback import COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
+
+    (paper_dir / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).write_text("{")
     guards: dict[str, execution.Guard] = {}
     (guard,) = execution.adopt_unmanaged_broker_positions(
         farm, guards, session="RTH", now_utc=sim.now
@@ -2001,8 +2033,15 @@ def test_pyramid_realized_drawdown_fuse_veto_without_external_breaker(
         stress_vix_level=Decimal("16"),
         already_realized_pnl_usd=Decimal("-1500.00"),
     )
-    assert res["ok"] is False
-    assert res["reason"] == "DAILY_DRAWDOWN_FUSE_TRIPPED"
+    assert res["ok"] is True and res["total_qty_after"] > 1000
+    report = res["compounding_feedback_policy_observation"]
+    assert "K2_HOUSE_MONEY_ADD" in report["breaches"]
+    assert report["breaker"]["would_block"] is True
+    assert report["verdict"]["would_block"] is True
+    assert report["effect"]["admitted"] is True
+    assert guard.child is not None and int(guard.child.qty) == res["total_qty_after"]
+    assert guard.stop >= Decimal("103.50")
+    assert res["plan"].worst_case_account_drawdown_pct >= Decimal("0.015")
 
 
 def test_multi_symbol_eod_1550_regt_trim_account_aggregate_and_concurrent_pyramid(
