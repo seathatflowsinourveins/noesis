@@ -21,6 +21,7 @@ import math
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -789,6 +790,10 @@ _FINOS_POS_COLS: list[dict[str, Any]] = [
     {"field": "protection_status", "headerName": "Protection"},
     {"field": "adverse_unprotected_shares", "headerName": "Reported gap (book)"},
     {"field": "adverse_observed_at_utc", "headerName": "Gap observed UTC"},
+    {"field": "adverse_source", "headerName": "Gap source"},
+    {"field": "adverse_report_status", "headerName": "Gap report"},
+    {"field": "adverse_unverified_count", "headerName": "Unverified reports"},
+    {"field": "adverse_unverified_reasons", "headerName": "Gap report issues"},
     {"field": "protection_reason", "headerName": "Protection issue"},
     {"field": "id", "headerName": "Row ID", "pinned": "left"},
     {"field": "row_kind", "headerName": "Kind"},
@@ -897,6 +902,10 @@ _FINOS_TIER1_COLS: list[dict[str, Any]] = [
     {"field": "protection_status", "headerName": "Protection"},
     {"field": "adverse_unprotected_shares", "headerName": "Reported gap (book)"},
     {"field": "adverse_observed_at_utc", "headerName": "Gap observed UTC"},
+    {"field": "adverse_source", "headerName": "Gap source"},
+    {"field": "adverse_report_status", "headerName": "Gap report"},
+    {"field": "adverse_unverified_count", "headerName": "Unverified reports"},
+    {"field": "adverse_unverified_reasons", "headerName": "Gap report issues"},
     {"field": "protection_reason", "headerName": "Protection issue"},
     {"field": "id", "headerName": "Symbol", "pinned": "left"},
     {"field": "active_session", "headerName": "Session"},
@@ -1714,6 +1723,7 @@ _PERFORMANCE = "paper_farm_live_performance_manifest.json"
 _IBKR = "ibkr_du_4002_live_automation_status.json"
 _OPEN_SESSIONS = ("RTH", "OVERNIGHT", "PRE_MARKET", "AFTER_HOURS")
 _LIVE_FUTURE_SKEW_SECS = 5
+_PAPER_FUTURE_SKEW_SECS = 60
 
 
 class _InvalidEvidence(ValueError):
@@ -1759,7 +1769,7 @@ def _read_evidence(path: Path) -> tuple[dict[str, Any], str | None]:
 def _fresh(doc: dict[str, Any], now: datetime, paper: bool) -> bool:
     age = _parse_utc_age_secs(doc.get("generated_at_utc"), now)
     return age is not None and (
-        -60 <= age <= 180 if paper else -_LIVE_FUTURE_SKEW_SECS <= age <= 60
+        -_PAPER_FUTURE_SKEW_SECS <= age <= 180 if paper else -_LIVE_FUTURE_SKEW_SECS <= age <= 60
     )
 
 
@@ -1862,57 +1872,203 @@ def _gap(doc: dict[str, Any]) -> Decimal:
     )
 
 
-def _observer_gap(observer: dict[str, Any], now: datetime) -> dict[str, Any] | None:
-    """Project only positive reports, independent of the current position payload."""
-    stamp = _parse_utc_iso(observer.get("generated_at_utc"))
-    if stamp is None or (stamp - now).total_seconds() > _LIVE_FUTURE_SKEW_SECS:
-        return None
+def _matches_plane(doc: dict[str, Any], paper: bool) -> bool:
+    environment = "PAPER" if paper else "LIVE"
+    return (
+        doc.get("environment", environment) == environment and doc.get("paper_only", paper) is paper
+    )
 
-    def quantity(value: Any) -> Decimal:
-        if type(value) in (int, float):
-            with contextlib.suppress(_InvalidEvidence):
-                return _quantity(value)
-        return Decimal(0)
+
+def _report_time(
+    doc: dict[str, Any], source: str, now: datetime, paper: bool, issues: list[str]
+) -> datetime | None:
+    if not _matches_plane(doc, paper):
+        issues.append(f"{source}_PLANE_MISMATCH")
+        return None
+    stamp = _parse_utc_iso(doc.get("generated_at_utc"))
+    if stamp is None:
+        issues.append(
+            f"{source}_TIME_INVALID" if "generated_at_utc" in doc else f"{source}_TIME_MISSING"
+        )
+        return None
+    if source == "BROKER":
+        if "native_submitter_wired" in doc and doc.get("native_submitter_wired") is not True:
+            issues.append("BROKER_ORIGINAL_TIME_UNKNOWN")
+            return None
+        # A submitter-less observer tick can re-stamp copied counts (paper_farm.write_status).
+        copied_flag = doc.get("submitter_telemetry_copied")
+        if copied_flag is not None and not isinstance(copied_flag, bool):
+            issues.append("BROKER_ORIGINAL_TIME_UNKNOWN")
+            return None
+        observer_stamp = _parse_utc_iso(doc.get("last_observer_utc"))
+        observed_tick = observer_stamp is not None and stamp == observer_stamp
+        copied = copied_flag if isinstance(copied_flag, bool) else observed_tick
+        original = "unprotected_shares_count_at_utc"
+        if copied or observed_tick or original in doc:
+            count_time = _parse_utc_iso(doc.get(original))
+            if count_time is None or (
+                observed_tick and copied_flag is None and count_time == stamp
+            ):
+                issues.append("BROKER_ORIGINAL_TIME_UNKNOWN")
+                return None
+            stamp = count_time
+    allowance = _PAPER_FUTURE_SKEW_SECS if paper else _LIVE_FUTURE_SKEW_SECS
+    if (stamp - now).total_seconds() > allowance:
+        issues.append(f"{source}_TIME_FUTURE")
+        return None
+    return stamp
+
+
+def _observer_gap(
+    observer: dict[str, Any], now: datetime, issues: list[str]
+) -> dict[str, Any] | None:
+    """Keep valid observer reports independent of current certification."""
+    stamp = _report_time(observer, "OBSERVER", now, False, issues)
+    if stamp is None:
+        return None
 
     # Check identity even when a guard failure prevents certification. A fault
     # on a row must not erase that row's own adverse reading.
     candidates: dict[str, dict[str, Any] | None] = {}
+    if "open_positions" in observer and not isinstance(observer["open_positions"], list):
+        issues.append("OBSERVER_ROWS_INVALID")
     for raw in _as_list(observer.get("open_positions")):
         if not isinstance(raw, dict):
+            issues.append("OBSERVER_ROW_INVALID")
+            continue
+        if not _matches_plane(raw, False):
+            issues.append("OBSERVER_ROW_PLANE_MISMATCH")
             continue
         try:
             symbol = _position_symbol(raw, _LIVE_ACCOUNT, observer=True)
-        except _InvalidEvidence:
+        except _InvalidEvidence as exc:
+            issues.append(f"OBSERVER_ROW_{exc}")
             continue
         if symbol is not None:
-            # No copy of a duplicate is independently identifiable.
-            candidates[symbol] = None if symbol in candidates else raw
+            if symbol in candidates:
+                issues.extend(
+                    ["OBSERVER_ROW_CONFLICT"] * (2 if candidates[symbol] is not None else 1)
+                )
+                candidates[symbol] = None
+            else:
+                candidates[symbol] = raw
 
     positions = []
-    rows_total = Decimal(0)
+    row_gaps = []
     for symbol, row in candidates.items():
         if row is None:
             continue
-        gap = quantity(row.get("unprotected_shares"))
         try:
+            if type(row.get("unprotected_shares")) not in (int, float):
+                raise _InvalidEvidence("INVALID_GAP")
+            gap = _quantity(row["unprotected_shares"])
             qty = _quantity(row.get("qty"))
-        except _InvalidEvidence:
+            if qty < 1 or gap > qty:
+                raise _InvalidEvidence("GAP_OUT_OF_BOUNDS")
+        except _InvalidEvidence as exc:
+            issues.append(f"OBSERVER_ROW_{exc}")
             continue
-        if qty >= 1 and 0 < gap <= qty:
+        row_gaps.append(gap)
+        if gap:
             positions.append(dict(symbol=symbol, unprotected_shares=float(gap)))
-            rows_total += gap
     # The observer and audit repeat the same book. Never add them to the rows.
     audit = _as_dict(observer.get("lossless_coverage_audit"))
-    largest = max(
-        rows_total,
-        quantity(observer.get("live_unprotected_shares_count")),
-        quantity(audit.get("live_unprotected_shares_count")),
-    )
-    if not largest:
+    amounts = [sum(row_gaps)] if row_gaps else []
+    for name, doc in (("OBSERVER", observer), ("OBSERVER_AUDIT", audit)):
+        if "live_unprotected_shares_count" not in doc:
+            continue
+        if not _matches_plane(doc, False):
+            issues.append(f"{name}_PLANE_MISMATCH")
+            continue
+        value = doc["live_unprotected_shares_count"]
+        try:
+            if type(value) not in (int, float):
+                raise _InvalidEvidence("INVALID_QUANTITY")
+            amounts.append(_quantity(value))
+        except _InvalidEvidence:
+            issues.append(f"{name}_INVALID_GAP")
+    if not amounts:
         return None
     return dict(
-        generated_at_utc=stamp.isoformat(), unprotected_shares=float(largest), positions=positions
+        generated_at_utc=stamp.isoformat(),
+        unprotected_shares=float(max(amounts)),
+        positions=positions,
     )
+
+
+def _reported_total(doc: dict[str, Any], source: str, issues: list[str]) -> Decimal | None:
+    """Whole and fractional aggregates are independently reported components."""
+    parts = []
+    for key, reason in (
+        ("unprotected_shares_count", "WHOLE"),
+        ("fractional_unprotected_qty", "FRACTION"),
+    ):
+        if key not in doc:
+            continue
+        try:
+            parts.append(Decimal(_shares(doc[key])) if reason == "WHOLE" else _quantity(doc[key]))
+        except _InvalidEvidence:
+            issues.append(f"{source}_INVALID_{reason}")
+    return sum(parts, Decimal(0)) if parts else None
+
+
+def _reported_row_gap(row: dict[str, Any]) -> Decimal:
+    # We only need the position bound and the reported split. The guard and
+    # supervision mode affect certification, never the existence of a gap.
+    try:
+        gap = _gap(row)
+        fraction = _quantity(row.get("fractional_unprotected_qty", 0))
+        if fraction >= 1:
+            raise _InvalidEvidence("INVALID_FRACTION")
+    except _InvalidEvidence as exc:
+        raise _InvalidEvidence("COVERAGE_ROW_INVALID_AMOUNT") from exc
+    try:
+        bounds = [_quantity(row[key]) for key in ("position_qty", "qty") if key in row]
+        if "whole_shares" in row:
+            bounds.append(_shares(row["whole_shares"]) + fraction)
+    except _InvalidEvidence as exc:
+        raise _InvalidEvidence("COVERAGE_ROW_INVALID_QUANTITY") from exc
+    if not bounds or min(bounds) <= 0 or min(bounds) != max(bounds):
+        raise _InvalidEvidence("COVERAGE_ROW_INVALID_QUANTITY")
+    if gap > bounds[0]:
+        raise _InvalidEvidence("COVERAGE_ROW_GAP_EXCEEDS_QUANTITY")
+    return gap
+
+
+def _reported_rows(rows: Any, paper: bool, issues: list[str]) -> Decimal | None:
+    if not isinstance(rows, list):
+        issues.append("COVERAGE_ROWS_INVALID")
+        return None
+    # The enclosing document fixes the plane. Only identical raw records may
+    # collapse within an account and normalized symbol, regardless of order.
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            issues.append("COVERAGE_ROW_INVALID")
+            continue
+        if not _matches_plane(row, paper):
+            issues.append("COVERAGE_ROW_PLANE_MISMATCH")
+            continue
+        account = row.get("account") if paper else _key(row.get("account"))
+        if account not in (_PAPER_ACCOUNTS if paper else (_LIVE_ACCOUNT,)):
+            issues.append("COVERAGE_ROW_WRONG_ACCOUNT")
+            continue
+        symbol = _key(row.get("symbol"))
+        if not _is_valid_symbol_token(symbol):
+            issues.append("COVERAGE_ROW_INVALID_SYMBOL")
+            continue
+        groups.setdefault((account, symbol), []).append(row)
+    values = []
+    for group in groups.values():
+        # Python object equality alone treats True and 1 as interchangeable.
+        if len(group) > 1 and len({json.dumps(row, sort_keys=True) for row in group}) > 1:
+            issues.extend(["COVERAGE_ROW_IDENTITY_CONFLICT"] * len(group))
+            continue
+        try:
+            values.append(_reported_row_gap(group[0]))
+        except _InvalidEvidence as exc:
+            issues.extend([str(exc)] * len(group))
+    return sum(values, Decimal(0)) if values else None
 
 
 def _adverse_gap(
@@ -1920,39 +2076,87 @@ def _adverse_gap(
     exe: dict[str, Any],
     ibkr: dict[str, Any],
     *,
+    plane: Literal["PAPER", "LIVE"],
+    now: datetime,
+    issues: list[str],
     observer: dict[str, Any] | None = None,
+    broker_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    # Preserve the largest reported gap even if its source cannot certify the book.
-    def reported(doc: dict[str, Any]) -> Decimal:
-        value = Decimal(0)
-        for field in ("unprotected_shares_count", "fractional_unprotected_qty"):
-            with contextlib.suppress(_InvalidEvidence):
-                value += _quantity(doc.get(field, 0))
-        return value
+    """Choose one valid report. Keep exclusions separate from certification."""
+    if plane not in ("PAPER", "LIVE"):
+        raise ValueError(f"Unsupported adverse-gap plane: {plane!r}")
+    is_paper_plane = plane == "PAPER"
+    reports: list[tuple[Decimal, datetime, str]] = []
 
-    # Keep the observation time of the winning source, never the display refresh time.
-    nested = _as_dict(exe.get("lossless_coverage"))
-    rows_total = sum(reported(_as_dict(row)) for row in _as_list(cov.get("share_protection_table")))
-    gaps = [
-        (max(reported(cov), rows_total), cov),
-        (reported(nested), nested),
-        (reported(ibkr), ibkr),
-    ]
+    def add_total(doc: dict[str, Any], source: str, stamp: datetime) -> None:
+        total = _reported_total(doc, source, issues)
+        if total is not None:
+            reports.append((total, stamp, source))
+
+    if cov and (stamp := _report_time(cov, "COVERAGE", now, is_paper_plane, issues)):
+        add_total(cov, "COVERAGE_TOTAL", stamp)
+        if "share_protection_table" in cov:
+            rows_total = _reported_rows(cov["share_protection_table"], is_paper_plane, issues)
+            if rows_total is not None:
+                reports.append((rows_total, stamp, "COVERAGE_ROWS"))
+
+    if "lossless_coverage" in exe:
+        nested = _as_dict(exe["lossless_coverage"])
+        cov_ts = (
+            _parse_utc_iso(cov.get("generated_at_utc"))
+            if cov and _matches_plane(cov, is_paper_plane)
+            else None
+        )
+        nested_ts = _parse_utc_iso(nested.get("generated_at_utc"))
+        if not _matches_plane(exe, is_paper_plane) or exe.get("paper_only") is not is_paper_plane:
+            issues.append("NESTED_EXECUTION_PLANE_MISMATCH")
+        elif nested.get("manifest") != _COVERAGE:
+            issues.append("NESTED_EXECUTION_INVALID_MANIFEST")
+        elif not _key(nested.get("inputs_hash")) or (
+            cov_ts is not None
+            and nested_ts == cov_ts
+            and "inputs_hash" in cov
+            and nested["inputs_hash"] != cov["inputs_hash"]
+        ):
+            issues.append("NESTED_EXECUTION_INVALID_HASH")
+        elif stamp := _report_time(nested, "NESTED_EXECUTION", now, is_paper_plane, issues):
+            add_total(nested, "NESTED_EXECUTION", stamp)
+
+    if ibkr:
+        account_id = ibkr.get("account_id")
+        if not is_paper_plane or not _matches_plane(ibkr, True):
+            issues.append("BROKER_PLANE_MISMATCH")
+        elif "paper_only" not in ibkr and "environment" not in ibkr:
+            issues.append("BROKER_PLANE_MISSING")
+        elif ibkr.get("account_alias") != "IBKR_DU_4002":
+            issues.append("BROKER_WRONG_ACCOUNT")
+        elif "account_id" in ibkr and (
+            not re.fullmatch(r"DU[0-9]{4,}", str(account_id))
+            or (broker_metrics or {}).get("account_id", account_id) != account_id
+        ):
+            issues.append("BROKER_INVALID_IDENTITY")
+        elif stamp := _report_time(ibkr, "BROKER", now, is_paper_plane, issues):
+            add_total(ibkr, "BROKER", stamp)
+
     if observer is not None:
-        gaps.append((Decimal(str(observer["unprotected_shares"])), observer))
-    # Prefer the latest dated observation when multiple sources report the same gap.
-    largest, stamp = max(
-        (
-            (value, _parse_utc_iso(source.get("generated_at_utc")))
-            for value, source in gaps
-            if value
-        ),
-        key=lambda pair: (pair[0], pair[1] or datetime.min.replace(tzinfo=UTC)),
-        default=(None, None),
-    )
+        stamp = _parse_utc_iso(observer["generated_at_utc"])
+        if stamp is not None:
+            reports.append((Decimal(str(observer["unprotected_shares"])), stamp, "OBSERVER"))
+
+    # Stable ties prefer the stated total to its rows. A zero is valid evidence
+    # but the original two fields remain positive-only for existing consumers.
+    amount, stamp, source = max(reports, key=lambda r: (r[0], r[1]), default=(None, None, None))
+    if amount is None:
+        status = "UNVERIFIED" if issues else "UNAVAILABLE"
+    else:
+        status = "REPORTED" if amount else "ZERO"
     return dict(
-        adverse_unprotected_shares=float(largest) if largest else None,
-        adverse_observed_at_utc=stamp.isoformat() if stamp else None,
+        adverse_unprotected_shares=float(amount) if amount else None,
+        adverse_observed_at_utc=stamp.isoformat() if amount and stamp else None,
+        adverse_source=source,
+        adverse_report_status=status,
+        adverse_unverified_count=len(issues),
+        adverse_unverified_reasons=sorted(set(issues)),
     )
 
 
@@ -2281,11 +2485,24 @@ def _paper_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, An
                 gap = sum(row["unprotected_shares_count"] for row in coverage.values())
             except _InvalidEvidence as exc:
                 reason = str(exc)
+        sources = (
+            ("coverage", "execution", "ibkr")
+            if account == "IBKR_DU_4002"
+            else ("coverage", "execution")
+        )
+        issues = [
+            error
+            for key, error in errors.items()
+            if key in sources and not error.endswith("_MISSING")
+        ]
+        metrics = _as_dict(_as_dict(docs["performance"].get("per_lane")).get(account))
         verdicts[account] = dict(
             protection_status="UNAVAILABLE" if reason else "CURRENT",
             protection_reason=reason,
             lossless_unprotected_shares=gap,
-            **_adverse_gap(cov, exe, broker),
+            **_adverse_gap(
+                cov, exe, broker, plane="PAPER", now=now, issues=issues, broker_metrics=metrics
+            ),
             reported_protection_failure=cov.get("all_shares_protected") is False,
         )
     return docs, verdicts
@@ -3525,19 +3742,166 @@ def tv_ecosystem_convergence() -> list[dict[str, Any]]:
     return [_sanitize_tier1_obj(r) for r in rows]
 
 
-def _fetch_loopback_json(url: str, default: Any, timeout: float = 1.5) -> Any:
+_LOOPBACK_ALERT_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_ALERTMANAGER_URLS: tuple[str, ...] = (
+    "http://127.0.0.1:19093",
+    "http://127.0.0.1:9093",
+)
+_DEFAULT_PROMETHEUS_URLS: tuple[str, ...] = (
+    "http://127.0.0.1:19090",
+    "http://127.0.0.1:9090",
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP redirects fail-closed so loopback probes cannot bounce externally."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect refused: {msg}", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _normalize_loopback_service_url(raw: str) -> str | None:
+    """Validate an http/https loopback-only service base URL (fail-closed against SSRF)."""
+    text = raw.strip().rstrip("/")
+    if not text or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
+        return None
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
+        parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_ALERT_HOSTS:
+        return None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    path = parsed.path.rstrip("/")
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, path, "", ""))
+
+
+_ALLOWED_PROM_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "g0.expr",
+        "g0.tab",
+        "g0.stacked",
+        "g0.range_input",
+        "g0.end_input",
+        "g0.step_input",
+        "search",
+    }
+)
+
+
+def _sanitize_loopback_alert_url(raw: Any, fallback: str) -> str:
+    """Allow only credential-free loopback alert generator URLs with safe query keys."""
+    if not isinstance(raw, str):
+        return fallback
+    text = raw.strip()
+    if not text or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
+        return fallback
+    try:
+        parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return fallback
+    if parsed.scheme not in {"http", "https"}:
+        return fallback
+    if parsed.username is not None or parsed.password is not None:
+        return fallback
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_ALERT_HOSTS:
+        return fallback
+    safe_query = ""
+    if parsed.query:
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if any(key.lower() not in _ALLOWED_PROM_QUERY_KEYS for key, _ in pairs):
+            return fallback
+        safe_query = urllib.parse.urlencode(pairs)
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, safe_query, ""))
+
+
+def _resolve_loopback_service_urls(env_var: str, defaults: tuple[str, ...]) -> tuple[str, ...]:
+    raw = os.environ.get(env_var, "").strip()
+    if raw:
+        norm = _normalize_loopback_service_url(raw)
+        return (norm,) if norm is not None else ()
+    return defaults
+
+
+def _service_source_label(service: str, base_url: str | None, fallback_port: int) -> str:
+    if base_url:
+        try:
+            port = urllib.parse.urlsplit(base_url).port
+        except ValueError:
+            port = None
+        if port is not None:
+            return f"{service}:{port}"
+    return f"{service}:{fallback_port}"
+
+
+def _fetch_loopback_json(url: str, default: Any, timeout: float = 1.5) -> Any:
+    if _normalize_loopback_service_url(url) is None:
+        return default
+    try:
+        with _NO_REDIRECT_OPENER.open(url, timeout=timeout) as resp:  # noqa: S310
             return json.loads(resp.read().decode("utf-8", errors="replace"))
     except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
         return default
 
 
+def _fetch_loopback_json_first(
+    base_urls: tuple[str, ...],
+    path: str,
+    default: Any,
+    timeout: float = 1.5,
+) -> tuple[str | None, Any]:
+    sentinel = object()
+    for base in base_urls:
+        data = _fetch_loopback_json(f"{base}{path}", sentinel, timeout=timeout)
+        if data is not sentinel:
+            return base, data
+    return None, default
+
+
 @app.get("/tier0/live-momentum-alerts")
 def live_momentum_alerts() -> list[dict[str, Any]]:
-    """Live Alertmanager (:9093/api/v2/alerts) + Prometheus (:9090/api/v1/rules) SOTA momentum & trailing alerts."""  # noqa: E501
+    """Live Alertmanager (:19093/:9093) + Prometheus (:19090/:9090) SOTA momentum & trailing alerts."""  # noqa: E501
     rows: list[dict[str, Any]] = []
-    am_alerts = _fetch_loopback_json("http://127.0.0.1:9093/api/v2/alerts", [])
+    am_candidates = _resolve_loopback_service_urls(
+        "TIER0_ALERTMANAGER_URL", _DEFAULT_ALERTMANAGER_URLS
+    )
+    prom_candidates = _resolve_loopback_service_urls(
+        "TIER0_PROMETHEUS_URL", _DEFAULT_PROMETHEUS_URLS
+    )
+    am_base, am_alerts = _fetch_loopback_json_first(am_candidates, "/api/v2/alerts", [])
+    prom_base, prom_rules = _fetch_loopback_json_first(prom_candidates, "/api/v1/rules", {})
+    am_source = _service_source_label("alertmanager", am_base, 19093)
+    prom_source = _service_source_label("prometheus", prom_base, 19090)
+    prom_ui_base = prom_base or (
+        prom_candidates[0] if prom_candidates else _DEFAULT_PROMETHEUS_URLS[0]
+    )
+
     seen_active: set[tuple[str, str]] = set()
     if isinstance(am_alerts, list):
         for al in am_alerts:
@@ -3551,7 +3915,7 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
             seen_active.add((alertname, sym))
             rows.append(
                 {
-                    "source": "alertmanager:9093",
+                    "source": am_source,
                     "alertname": alertname,
                     "state": str(st.get("state") or "active").upper(),
                     "category": str(labels.get("category") or "risk_ops"),
@@ -3561,11 +3925,12 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                     "summary": str(ann.get("summary") or alertname),
                     "description": str(ann.get("description") or ""),
                     "starts_at_utc": str(al.get("startsAt") or ""),
-                    "source_url": str(al.get("generatorURL") or "http://127.0.0.1:9090/alerts"),
+                    "source_url": _sanitize_loopback_alert_url(
+                        al.get("generatorURL"), f"{prom_ui_base}/alerts"
+                    ),
                 }
             )
 
-    prom_rules = _fetch_loopback_json("http://127.0.0.1:9090/api/v1/rules", {})
     groups = (prom_rules.get("data") or {}).get("groups") if isinstance(prom_rules, dict) else []
     if isinstance(groups, list):
         for grp in groups:
@@ -3592,7 +3957,7 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                         seen_active.add((rname, sym))
                         rows.append(
                             {
-                                "source": "prometheus:9090",
+                                "source": prom_source,
                                 "alertname": rname,
                                 "state": str(al.get("state") or rstate).upper(),
                                 "category": str(
@@ -3610,13 +3975,13 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                                     al_ann.get("description") or rann.get("description") or ""
                                 ),
                                 "starts_at_utc": str(al.get("activeAt") or ""),
-                                "source_url": f"http://127.0.0.1:9090/alerts?search={rname}",
+                                "source_url": f"{prom_ui_base}/alerts?search={rname}",
                             }
                         )
                 elif (rname, "FARM") not in seen_active:
                     rows.append(
                         {
-                            "source": "prometheus:9090",
+                            "source": prom_source,
                             "alertname": rname,
                             "state": f"{rstate} (health={rhealth})",
                             "category": str(rlabels.get("category") or "risk_ops"),
@@ -3626,7 +3991,7 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                             "summary": str(rann.get("summary") or rname),
                             "description": str(rann.get("description") or ""),
                             "starts_at_utc": str(rule.get("lastEvaluation") or ""),
-                            "source_url": f"http://127.0.0.1:9090/alerts?search={rname}",
+                            "source_url": f"{prom_ui_base}/alerts?search={rname}",
                         }
                     )
     state_rank = {"ACTIVE": 0, "FIRING": 1, "PENDING": 2}
@@ -3657,8 +4022,12 @@ def live_account_tier1_telemetry() -> dict[str, Any]:
     return _observer_snapshot()[0]
 
 
-def _observer_snapshot() -> tuple[dict[str, Any], dict[str, Any] | None]:
+def _observer_snapshot(
+    issues: list[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Read once so current validity and adverse history describe the same file."""
+    if issues is None:
+        issues = []
     path = MANIFEST_DIR / _OBSERVER
     doc, reason = _read_evidence(path)
     now = datetime.now(UTC)
@@ -3721,7 +4090,7 @@ def _observer_snapshot() -> tuple[dict[str, Any], dict[str, Any] | None]:
             out = _sanitize_tier1_obj(doc)
             out.pop("protection_reason", None)
             out.update(read_only=True, orders_placed=0, manifest_source=str(path))
-            return out, _observer_gap(out, now)
+            return out, _observer_gap(out, now, issues)
         except _InvalidEvidence as exc:
             reason = str(exc)
     unavailable = dict(
@@ -3737,17 +4106,23 @@ def _observer_snapshot() -> tuple[dict[str, Any], dict[str, Any] | None]:
         open_positions=None,
         open_orders=None,
     )
-    if reason in ("STALE_TELEMETRY", "GUARD_FAULT", "INVALID_GUARD_AGE"):
-        return unavailable, _observer_gap(doc, now)
+    if doc.get("schema_version") == "tier0.live-account-tier1-telemetry.v1":
+        return unavailable, _observer_gap(doc, now, issues)
+    if reason != "MISSING":
+        issues.append(f"OBSERVER_{reason}")
     return unavailable, None
 
 
 def _live_snapshot() -> tuple[
     dict[str, Any], dict[str, Any], dict[str, Any], dict[str, dict[str, Any]], dict[str, Any]
 ]:
-    doc, observation = _observer_snapshot()
+    issues: list[str] = []
+    doc, observation = _observer_snapshot(issues)
     cov, cov_error = _read_evidence(LIVE_MANIFEST_DIR / _COVERAGE)
     exe, exe_error = _read_evidence(LIVE_MANIFEST_DIR / _EXECUTION)
+    for source, error in (("COVERAGE", cov_error), ("EXECUTION", exe_error)):
+        if error and error != "MISSING":
+            issues.append(f"{source}_{error}")
     reason = doc.get("protection_reason")
     coverage: dict[str, dict[str, Any]] = {}
     if not reason:
@@ -3763,9 +4138,13 @@ def _live_snapshot() -> tuple[
     assessment = dict(
         protection_status="UNAVAILABLE" if reason else "CURRENT",
         protection_reason=reason,
-        **_adverse_gap(cov, exe, {}, observer=observation),
+        **_adverse_gap(
+            cov, exe, {}, plane="LIVE", now=datetime.now(UTC), issues=issues, observer=observation
+        ),
         past_observer_gap=observation
-        if doc.get("protection_reason") or reason == "SESSION_CLOCK_MISMATCH"
+        if observation
+        and observation["unprotected_shares"]
+        and (doc.get("protection_reason") or reason == "SESSION_CLOCK_MISMATCH")
         else None,
         reported_protection_failure=cov.get("all_shares_protected") is False,
     )

@@ -603,10 +603,14 @@ def test_philosophy_and_llm_harness_manifests() -> None:
     )
 
     auth_policy = llm["auth_and_routing_policy"]
-    assert auth_policy["api_key_providers_allowed"] == ["anthropic", "openai"]
+    assert auth_policy["api_key_providers_allowed"] == ["anthropic", "openai", "google"]
     assert auth_policy["local_automation_router"]["name"] == "omniroute"
+    assert auth_policy["local_automation_router"]["banked_api_keys_admitted"] is True
+    assert auth_policy["local_automation_router"]["interactive_oauth_admitted"] is False
+    assert auth_policy["local_automation_router"]["native_login_preserved"] is True
     assert auth_policy["claude_code_interactive_auth"]["available_models_restricted"] is False
     assert auth_policy["claude_code_interactive_auth"]["zero_global_api_key_override"] is True
+    assert auth_policy["anthropic_banked_keys_policy"]["never_override_interactive_cli"] is True
     assert (
         auth_policy["orca_multi_account_failover"]["helper_script"]
         == "scripts/orca_account_failover.py"
