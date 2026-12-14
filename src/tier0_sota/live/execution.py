@@ -3121,6 +3121,8 @@ class Guard:
     pyramid_start_qty: Decimal | None = None
     pyramid_terminal_fill_qty: Decimal | None = None
     pyramid_protective_cid: str | None = None
+    pyramid_exit_from_qty: Decimal | None = None
+    pyramid_exit_fill_qty: Decimal | None = None
     macro_regime: int | None = None
     stress_vix_level: Decimal | None = None
     crash_detected: bool = False
@@ -4087,6 +4089,8 @@ class Guard:
             payload["pyramid_start_qty"] = self.pyramid_start_qty
             payload["pyramid_terminal_fill_qty"] = self.pyramid_terminal_fill_qty
             payload["pyramid_protective_cid"] = self.pyramid_protective_cid
+            payload["pyramid_exit_from_qty"] = self.pyramid_exit_from_qty
+            payload["pyramid_exit_fill_qty"] = self.pyramid_exit_fill_qty
         if self.deferred_residual_exit:
             payload["deferred_residual_exit"] = True
             payload["deferred_residual_allow_nonstop_release"] = bool(
@@ -4115,6 +4119,8 @@ class Guard:
             parsed.get("pyramid_terminal_fill_qty")
         )
         self.pyramid_protective_cid = parsed.get("pyramid_protective_cid")
+        self.pyramid_exit_from_qty = runner._positive_decimal(parsed.get("pyramid_exit_from_qty"))
+        self.pyramid_exit_fill_qty = runner._positive_decimal(parsed.get("pyramid_exit_fill_qty"))
         rev_dec = parsed.get("reconcile_reverse_decision")
         if self.reconcile_reverse_decision is None and isinstance(rev_dec, Mapping):
             self.reconcile_reverse_decision = dict(rev_dec)
@@ -11320,11 +11326,18 @@ def _ensure_guard_stop_coverage(
     guard._observe_open_orders_provenance(open_orders, exit_side=exit_side)
     opposite_side_resting = bool(_exit_side_orders(open_orders, guard.symbol, entry_side))
     working = _exit_side_orders(open_orders, guard.symbol, exit_side)
-    if any(
-        str(getattr(order, "client_order_id", "") or "").startswith(_HARNESS_EXIT_PREFIX)
-        for order in working
-    ):
-        return []  # An exit of this guard is in flight.
+    for order in working:
+        cid = str(getattr(order, "client_order_id", "") or "")
+        if not cid.startswith(_HARNESS_EXIT_PREFIX):
+            continue
+        if cid != guard.pyramid_protective_cid or not cid.startswith("exit-pyr-"):
+            return []  # An exit of this guard is in flight.
+        # A tranche exit reserves only the residual. The original stop may have
+        # disappeared in the meantime. Repair the independently free shares.
+        reserved = _reserving_exit_side_qty(open_orders, guard.symbol, exit_side)
+        if reserved is None or qty_available is None:
+            return [tag + "PYRAMID_RESERVATION_UNCONFIRMED"]
+        qty_available = min(qty_available, max(Decimal(0), position_qty - reserved))
     if whole < 1:
         return [tag + "FRACTIONAL_ONLY"]
     target_whole = whole
@@ -11838,6 +11851,9 @@ def ensure_native_protective_stops(
                 guard.side_flip_detected = True
                 actions.append(f"{acct}:{sym}:SIDE_FLIP")
                 continue
+            repair_orders = open_orders
+            repair_price = runner._positive_decimal(getattr(pos, "current_price", None))
+            repair_available = _available_qty(pos, long=side == "LONG")
             if (
                 session == "RTH"
                 and guard.pyramid_pending_cid is not None
@@ -11845,7 +11861,9 @@ def ensure_native_protective_stops(
                 and not guard.reverse_flatten
             ):
                 before = (guard._reconcile_state_payload(), guard.stop)
-                book, fault = _pyramid_reconcile(guard, now_utc, listed_qty=abs_qty)
+                book, fault = _pyramid_reconcile(
+                    guard, now_utc, listed_qty=abs_qty, listed_orders=open_orders
+                )
                 if before != (guard._reconcile_state_payload(), guard.stop):
                     guard.save()
                 if fault:
@@ -11854,22 +11872,45 @@ def ensure_native_protective_stops(
                     actions.append(f"{acct}:{sym}:PYRAMID_IOC_UNRESOLVED")
                 if (book is not None and book.verified) or (
                     guard.pyramid_protective_cid
-                    and (
-                        book is not None
-                        or fault in {"PYRAMID_PROTECTION_PENDING", "PYRAMID_PROTECTIVE_EXIT"}
-                    )
+                    and fault
+                    in {
+                        "PYRAMID_PROTECTION_PENDING",
+                        "PYRAMID_PROTECTIVE_EXIT",
+                        "PYRAMID_EXIT_UNCONFIRMED",
+                    }
                 ):
                     continue
-                # A failed tranche read does not invalidate the normal reconciler's
-                # independent position and order snapshot. It can repair without qty_available.
+                if fault == "PYRAMID_EXIT_UNRESOLVED":
+                    # Either page can show a late reservation. Keep the original
+                    # pair when only the supervisor saw this exit.
+                    cid = guard.pyramid_protective_cid
+                    if (
+                        book is not None
+                        and book.settled
+                        and (
+                            not any(getattr(o, "client_order_id", None) == cid for o in open_orders)
+                            or any(getattr(o, "client_order_id", None) == cid for o in book.orders)
+                        )
+                    ):
+                        repair_orders = book.orders
+                        repair_price = book.current
+                        repair_available = Decimal(book.free)
+                        abs_qty = book.qty
+                    # Even both inventory reads can lag an already confirmed
+                    # sale. Do not submit a stop for shares that just left.
+                    if guard.pyramid_exit_fill_qty and guard.pyramid_exit_from_qty is not None:
+                        residual = guard.pyramid_exit_from_qty - guard.pyramid_exit_fill_qty
+                        abs_qty = min(abs_qty, max(Decimal(0), residual))
+                # An unreadable tranche book still leaves the supervisor's
+                # independent pair available for ordinary repair.
             actions.extend(
                 _ensure_guard_stop_coverage(
                     lane,
                     guard,
                     position_qty=abs_qty,
-                    qty_available=_available_qty(pos, long=side == "LONG"),
-                    current_price=runner._positive_decimal(getattr(pos, "current_price", None)),
-                    open_orders=open_orders,
+                    qty_available=repair_available,
+                    current_price=repair_price,
+                    open_orders=repair_orders,
                     session=session,
                     now_utc=now_utc,
                 )
@@ -14710,6 +14751,8 @@ class _PyramidBook:
     verified: bool
     stop_absent_and_free: bool
     ioc_absent_at_start: bool
+    orders: list[Any]
+    settled: bool
 
 
 def _pyramid_book(guard: Guard, broker: Any) -> _PyramidBook | None:
@@ -14792,7 +14835,16 @@ def _pyramid_book(guard: Guard, broker: Any) -> _PyramidBook | None:
         )
     )
     return _PyramidBook(
-        qty, avg, current, free, stops, verified, stop_absent_and_free, ioc_absent_at_start
+        qty,
+        avg,
+        current,
+        free,
+        stops,
+        verified,
+        stop_absent_and_free,
+        ioc_absent_at_start,
+        orders,
+        settled,
     )
 
 
@@ -14833,6 +14885,7 @@ def _pyramid_reconcile(
     ioc: Any = None,
     ioc_missing: bool = False,
     listed_qty: Decimal | None = None,
+    listed_orders: list[Any] | None = None,
 ) -> tuple[_PyramidBook | None, str | None]:
     """Verify protection or repair only free shares. Never cancel the prior cover.
 
@@ -14856,10 +14909,17 @@ def _pyramid_reconcile(
             # A later lookup may read 404 even after a witnessed fill. Keep the
             # evidence across unreadable books, supervisor passes and restarts.
             guard.pyramid_terminal_fill_qty = filled
+    retry_exit_cid = None
     for attempt in range(3):
         # Size only from a pair read after the last order lookup (including an exit fill).
         cid = guard.pyramid_protective_cid
         order, missing = _pyramid_order(broker, cid, sym) if cid else (None, False)
+        pending_exit = cid is not None and cid.startswith("exit-pyr-")
+        exit_fill = guard.pyramid_exit_fill_qty
+        if pending_exit and exit_fill is None and _order_type_text(order) == "market":
+            exit_fill = _pyramid_terminal_fill(order, side.value)
+            if exit_fill:
+                guard.pyramid_exit_fill_qty = exit_fill
         book = _pyramid_book(guard, broker)
         if book is None:
             # A failed read immediately after a fill leaves the add at risk. Retry the
@@ -14870,16 +14930,14 @@ def _pyramid_reconcile(
                 # predates our in-flight order, even when we reused a client id.
                 if attempt and cid:
                     return None, "PYRAMID_PROTECTION_PENDING"
-                return None, "PYRAMID_BOOK_UNREADABLE"
+                return (
+                    None,
+                    "PYRAMID_EXIT_UNRESOLVED" if pending_exit else "PYRAMID_BOOK_UNREADABLE",
+                )
         if guard.pyramid_pending_cid and filled is not None:
             # Both position endpoints can lag the IOC together. A return to the
             # starting quantity requires evidence that the residual actually left.
-            offset = (
-                cid is not None
-                and cid.startswith("exit-pyr-")
-                and _order_type_text(order) == "market"
-                and _pyramid_terminal_fill(order, side.value) == filled
-            )
+            offset = exit_fill == filled
             if filled and (
                 (book.qty == guard.pyramid_start_qty and not offset)
                 or (listed_qty is not None and book.qty != listed_qty)
@@ -14895,7 +14953,40 @@ def _pyramid_reconcile(
         if guard.pyramid_pending_cid:
             fault = fault or "PYRAMID_IOC_UNRESOLVED"
         retry_cid = cid if missing and book.stop_absent_and_free else None
-        if cid:
+        if pending_exit:
+            # A 404 alone does not exclude late acceptance. Require both position
+            # reads and the complete book to agree, with no exit-side order at all.
+            prior_qty = guard.pyramid_exit_from_qty
+            if (
+                missing
+                and exit_fill is None
+                and book.settled
+                and book.free > 0
+                and book.qty == listed_qty
+                and listed_orders is not None
+                and not any(
+                    getattr(o, "client_order_id", None) == cid
+                    or (
+                        str(getattr(o, "symbol", "")).strip().upper() == sym
+                        and _enum_text(getattr(o, "side", "")) != ("buy" if long else "sell")
+                    )
+                    for page in (listed_orders, book.orders)
+                    for o in page
+                )
+                and (prior_qty is None or prior_qty == book.qty)
+            ):
+                retry_exit_cid = cid
+            elif (
+                exit_fill is None
+                or listed_qty != book.qty
+                or (exit_fill and prior_qty is not None and book.qty > prior_qty - exit_fill)
+                or (exit_fill and guard.pyramid_pending_cid)
+            ):
+                return book, "PYRAMID_EXIT_UNRESOLVED"
+            guard.pyramid_protective_cid = None
+            guard.pyramid_exit_from_qty = None
+            guard.pyramid_exit_fill_qty = None
+        elif cid:
             if (
                 not retry_cid
                 and _order_status_text(order) not in TERMINAL
@@ -14933,7 +15024,7 @@ def _pyramid_reconcile(
         if exit_now:
             if not lane.rate_budget.try_consume(now.timestamp(), is_exit=True):
                 return book, "PYRAMID_EXIT_RATE_DEFERRED"
-            cid = f"exit-pyr-{uuid4().hex}"
+            cid = retry_exit_cid or f"exit-pyr-{uuid4().hex}"
             req = MarketOrderRequest(
                 symbol=sym,
                 qty=book.free,
@@ -14942,15 +15033,24 @@ def _pyramid_reconcile(
                 client_order_id=cid,
             )
             guard.pyramid_protective_cid = cid
+            guard.pyramid_exit_from_qty = book.qty
             try:
                 exit_order = lane.broker_submit(req, intent="PROTECTIVE")
             except Exception as exc:  # noqa: BLE001
                 if isinstance(exc, APIError) and _entry_refusal_http(exc):
                     guard.pyramid_protective_cid = None
+                    guard.pyramid_exit_from_qty = None
                 LOG.error("Unconfirmed tranche exit %s on %s: %s", cid, sym, exc)
+                if guard.pyramid_protective_cid and listed_qty is not None:
+                    # This pass just sent an exit. Only a post-submit pair can
+                    # authorize same-pass repair. The earlier pair may now be flat.
+                    after = _pyramid_book(guard, broker)
+                    if after is not None and after.settled:
+                        return after, "PYRAMID_EXIT_UNRESOLVED"
                 return book, "PYRAMID_EXIT_UNCONFIRMED"
             if _order_status_text(exit_order) == "rejected":
                 guard.pyramid_protective_cid = None
+                guard.pyramid_exit_from_qty = None
                 return book, "PYRAMID_EXIT_REJECTED"
             guard.last_exit_submit_mono = time.monotonic()
             lane.record_rpm_activity("exits", now.timestamp())

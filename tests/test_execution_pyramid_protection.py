@@ -473,6 +473,188 @@ def test_terminal_ioc_waits_for_both_lagging_positions(
     assert not gaps
 
 
+def _timeout_tranche_exit(
+    guard: ex.Guard, sim: FaultInjectingAlpacaSim, *, lose_stop: bool = False
+) -> Any:
+    add = guard.lane.submit_house_money_pyramid_entry
+    submit = guard.lane.broker_submit
+    exits = []
+
+    def refuse_cover(*args: Any, **kwargs: Any) -> Any:
+        order = add(*args, **kwargs)
+        if not lose_stop:
+            sim.fail_next("replace_order_by_id", 403)
+        sim.fail_next("submit_order", 403, times=2 if lose_stop else 1)
+        return order
+
+    def timeout(req: Any, *args: Any, **kwargs: Any) -> Any:
+        if req.client_order_id.startswith("exit-pyr-"):
+            exits.append(req)
+            raise TimeoutError("unknown whether the venue received the exit")
+        return submit(req, *args, **kwargs)
+
+    with (
+        _partial(sim, lose_stop=lose_stop),
+        patch.object(guard.lane, "submit_house_money_pyramid_entry", refuse_cover),
+        patch.object(guard.lane, "broker_submit", timeout),
+    ):
+        result = _add(guard)
+    assert result["reason"] == "PYRAMID_EXIT_UNCONFIRMED" and result["protection_pending"]
+    (request,) = exits
+    assert guard.pyramid_protective_cid == request.client_order_id
+    return request
+
+
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("lose_stop", [False, True])
+def test_unsent_exit_repairs_cover_and_requires_corroboration(
+    tmp_path: Path, live: bool, lose_stop: bool
+) -> None:
+    farm, guard, sim = _covered(tmp_path, live=live)
+    request = _timeout_tranche_exit(guard, sim, lose_stop=lose_stop)
+    actions = ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1007
+    if not lose_stop:
+        # A resting exit-side stop disallows negative proof, even after repair.
+        assert f"{guard.lane.account}:{_SYM}:PYRAMID_EXIT_UNRESOLVED" in actions
+        assert guard.pyramid_protective_cid == request.client_order_id
+        if live:
+            assert _add(guard)["reason"] == "PYRAMID_PROTECTION_PENDING"
+        for stop in _resting_stops(sim, _SYM):
+            sim.external_cancel(stop.id)
+        ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert guard.pyramid_protective_cid is None and guard.pyramid_pending_cid is None
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1007
+    assert not any(c.payload["type"] == "market" for c in sim.calls("submit_order"))
+
+
+@pytest.mark.parametrize("conflict", ["incomplete", "different_qty", "unsettled", "lookup_503"])
+def test_timed_out_exit_stays_pending_on_conflicting_reads(tmp_path: Path, conflict: str) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    old = sim.get_open_position(_SYM)
+    request = _timeout_tranche_exit(guard, sim, lose_stop=True)
+    if conflict == "lookup_503":
+        sim.fail_next("get_order_by_client_id", 503)
+    current = sim.get_open_position(_SYM)
+    if conflict == "unsettled":
+        current.qty_available = "1000"
+    with (
+        patch.object(
+            sim, "get_open_position", return_value=old if conflict == "different_qty" else current
+        ),
+        patch.object(ex, "_read_open_order_book", return_value=([], conflict != "incomplete")),
+    ):
+        actions = ex.ensure_native_protective_stops(
+            farm, {_SYM: guard}, session="RTH", now_utc=_NOW
+        )
+    assert f"{guard.lane.account}:{_SYM}:PYRAMID_EXIT_UNRESOLVED" in actions
+    assert guard.pyramid_protective_cid == request.client_order_id
+    assert guard.pyramid_pending_cid is not None
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1007
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_late_exit_is_not_repeated_and_only_free_shares_are_repaired(
+    tmp_path: Path, live: bool
+) -> None:
+    farm, guard, sim = _covered(tmp_path, live=live)
+    request = _timeout_tranche_exit(guard, sim)
+    # The original request arrives late, after its caller saw a timeout. The
+    # lookup still reports 404 while the open orders page shows the reservation.
+    with patch.object(sim, "auto_fill", False):
+        late = sim.submit_order(request)
+        (stop,) = _resting_stops(sim, _SYM)
+        sim.external_cancel(stop.id)
+        sim.fail_next("get_order_by_client_id", 404)
+        actions = ex.ensure_native_protective_stops(
+            farm, {_SYM: guard}, session="RTH", now_utc=_NOW
+        )
+        assert guard.pyramid_protective_cid == request.client_order_id
+        assert f"{guard.lane.account}:{_SYM}:PYRAMID_EXIT_UNRESOLVED" in actions
+        assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) - 7 == 1000
+        sim.fill(late.id)
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert guard.pyramid_protective_cid is None and guard.pyramid_pending_cid is None
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1000
+    exits = [c for c in sim.calls("submit_order") if c.payload["type"] == "market"]
+    assert len(exits) == 1 and Decimal(str(exits[0].payload["qty"])) == 7
+
+
+def test_late_exit_fill_precedes_both_position_reads(tmp_path: Path) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    request = _timeout_tranche_exit(guard, sim)
+    old = sim.get_open_position(_SYM)
+    sim.submit_order(request)
+    assert _position_qty(sim, _SYM) == 1000
+    sim.reset_call_log()
+    with (
+        patch.object(sim, "get_all_positions", return_value=[old]),
+        patch.object(sim, "get_open_position", return_value=old),
+    ):
+        actions = ex.ensure_native_protective_stops(
+            farm, {_SYM: guard}, session="RTH", now_utc=_NOW
+        )
+        assert f"{guard.lane.account}:{_SYM}:PYRAMID_EXIT_UNRESOLVED" in actions
+        assert guard.pyramid_protective_cid == request.client_order_id
+        assert not sim.calls("replace_order_by_id") and not sim.calls("submit_order")
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert guard.pyramid_protective_cid is None and guard.pyramid_pending_cid is None
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1000
+
+
+def test_exit_retry_after_corroborated_absence_reuses_id(tmp_path: Path) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    request = _timeout_tranche_exit(guard, sim, lose_stop=True)
+    sim.fail_next("submit_order", 403, times=2)
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    (exit_order,) = [c.payload for c in sim.calls("submit_order") if c.payload["type"] == "market"]
+    assert exit_order["client_order_id"] == request.client_order_id
+    assert Decimal(str(exit_order["qty"])) == 1007
+    assert _position_qty(sim, _SYM) == 0
+
+
+def test_exit_404_cannot_override_visible_supervisor_order(tmp_path: Path) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    request = _timeout_tranche_exit(guard, sim, lose_stop=True)
+    before = sim.get_open_position(_SYM)
+    with patch.object(sim, "auto_fill", False):
+        late = sim.submit_order(request)
+        snapshot = {guard.lane.account: (sim.get_all_positions(), sim.get_orders())}
+        sim.fail_next("get_order_by_client_id", 404)
+        with (
+            patch.object(ex, "_read_open_order_book", return_value=([], True)),
+            patch.object(sim, "get_open_position", return_value=before),
+        ):
+            ex.ensure_native_protective_stops(
+                farm, {_SYM: guard}, session="RTH", now_utc=_NOW, snapshots=snapshot
+            )
+        assert guard.pyramid_protective_cid == request.client_order_id
+        assert not any(
+            c.payload["type"] == "stop" and c.outcome == "ok" for c in sim.calls("submit_order")
+        )
+        sim.fill(late.id)
+    assert _position_qty(sim, _SYM) == 0
+    assert len([c for c in sim.calls("submit_order") if c.payload["type"] == "market"]) == 1
+
+
+@pytest.mark.parametrize("applied", [True, False])
+def test_supervisor_exit_timeout_uses_post_submit_book_for_repair(
+    tmp_path: Path, applied: bool
+) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    guard.pyramid_pending_cid = ""
+    (stop,) = _resting_stops(sim, _SYM)
+    sim.external_cancel(stop.id)
+    sim.fail_next("submit_order", 403, times=2)
+    sim.fail_next("submit_order", "timeout", applied=applied)
+    actions = ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert guard.pyramid_protective_cid
+    assert _position_qty(sim, _SYM) == _stop_cover_qty(sim, _SYM) == (0 if applied else 1000)
+    assert len(sim.calls("submit_order")) == (3 if applied else 4)
+    if not applied:
+        assert f"{guard.lane.account}:{_SYM}:PYRAMID_EXIT_UNRESOLVED" in actions
+
+
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
     _, guard, sim = _covered(tmp_path)
     (old,) = _resting_stops(sim, _SYM)
