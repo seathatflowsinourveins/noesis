@@ -11835,6 +11835,8 @@ def ensure_native_protective_stops(
                     guard.save()
                 if fault:
                     actions.append(f"{acct}:{sym}:{fault}")
+                if guard.pyramid_pending_cid and fault != "PYRAMID_IOC_UNRESOLVED":
+                    actions.append(f"{acct}:{sym}:PYRAMID_IOC_UNRESOLVED")
                 if (book is not None and book.verified) or (
                     guard.pyramid_protective_cid
                     and (book is not None or fault == "PYRAMID_PROTECTIVE_EXIT")
@@ -14689,6 +14691,7 @@ class _PyramidBook:
     stops: list[Any]
     verified: bool
     stop_absent_and_free: bool
+    ioc_absent_at_start: bool
 
 
 def _pyramid_book(guard: Guard, broker: Any) -> _PyramidBook | None:
@@ -14740,20 +14743,34 @@ def _pyramid_book(guard: Guard, broker: Any) -> _PyramidBook | None:
     verified = covered == qty == reserved and available == 0
     # A missing order lookup alone cannot release a reservation. Require the complete
     # page to agree with the broker's free quantity as well, even for an HTTP timeout.
+    settled = available == qty - reserved and not any(
+        _order_status_text(o) in {"pending_cancel", "pending_new", "pending_replace"}
+        for o in orders
+        if getattr(o, "symbol", None) == sym
+    )
     cid = guard.pyramid_protective_cid
     stop_absent_and_free = (
-        cid is not None
+        settled
+        and cid is not None
         and cid.startswith(_HARNESS_STOP_PREFIX)
         and free > 0
-        and available == qty - reserved
         and not any(getattr(o, "client_order_id", None) == cid for o in orders)
+    )
+    ioc_absent_at_start = (
+        settled
+        and qty == guard.pyramid_start_qty
         and not any(
-            _order_status_text(o) in {"pending_cancel", "pending_new", "pending_replace"}
+            getattr(o, "client_order_id", None) == guard.pyramid_pending_cid
+            or (
+                getattr(o, "symbol", None) == sym
+                and _enum_text(getattr(o, "side", "")) != exit_side
+            )
             for o in orders
-            if getattr(o, "symbol", None) == sym
         )
     )
-    return _PyramidBook(qty, avg, current, free, stops, verified, stop_absent_and_free)
+    return _PyramidBook(
+        qty, avg, current, free, stops, verified, stop_absent_and_free, ioc_absent_at_start
+    )
 
 
 def _pyramid_order(broker: Any, cid: str, symbol: str) -> tuple[Any | None, bool]:
@@ -14769,7 +14786,12 @@ def _pyramid_order(broker: Any, cid: str, symbol: str) -> tuple[Any | None, bool
 
 
 def _pyramid_reconcile(
-    guard: Guard, now: datetime, *, pooled_stop: Decimal | None = None, ioc: Any = None
+    guard: Guard,
+    now: datetime,
+    *,
+    pooled_stop: Decimal | None = None,
+    ioc: Any = None,
+    ioc_missing: bool = False,
 ) -> tuple[_PyramidBook | None, str | None]:
     """Verify protection or repair only free shares. Never cancel the prior cover.
 
@@ -14782,8 +14804,8 @@ def _pyramid_reconcile(
     side = OrderSide.SELL if long else OrderSide.BUY
     better = max if long else min
     fault = None
-    if guard.pyramid_pending_cid and ioc is None:
-        ioc, _ = _pyramid_order(broker, guard.pyramid_pending_cid, sym)
+    if guard.pyramid_pending_cid and ioc is None and not ioc_missing:
+        ioc, ioc_missing = _pyramid_order(broker, guard.pyramid_pending_cid, sym)
     for attempt in range(3):
         # Size only from a pair read after the last order lookup (including an exit fill).
         cid = guard.pyramid_protective_cid
@@ -14795,6 +14817,10 @@ def _pyramid_reconcile(
             book = _pyramid_book(guard, broker)
             if book is None:
                 return None, "PYRAMID_BOOK_UNREADABLE"
+        if guard.pyramid_pending_cid and ioc_missing and book.ioc_absent_at_start:
+            # A crash can leave a durable intent before the first submit. Never
+            # infer absence from a timeout or a 404 without the matching book.
+            guard.pyramid_pending_cid = ""
         if guard.pyramid_pending_cid and _order_status_text(ioc) in TERMINAL:
             # A terminal acknowledgement can lead the position by several cycles. Do
             # not release the hold on the unchanged, still fully covered old inventory.
@@ -14811,6 +14837,8 @@ def _pyramid_reconcile(
                 guard.pyramid_pending_cid = ""
             else:
                 fault = "PYRAMID_FILL_UNCONFIRMED"
+        if guard.pyramid_pending_cid:
+            fault = fault or "PYRAMID_IOC_UNRESOLVED"
         retry_cid = cid if missing and book.stop_absent_and_free else None
         if cid:
             if (
@@ -15439,12 +15467,13 @@ def execute_house_money_pyramid_tranche(
             LOG.warning("Tranche IOC %s needs reconciliation: %s", add_cid, exc)
             reason = "PYRAMID_ENTRY_UNCONFIRMED"
 
+    ioc_missing = False
     if guard.pyramid_pending_cid:
-        add_order, _ = _pyramid_order(_LadderReads(guard, protective=True), add_cid, sym)
+        add_order, ioc_missing = _pyramid_order(_LadderReads(guard, protective=True), add_cid, sym)
     guard.last_pyramid_mono = time.monotonic()
     guard.last_heartbeat_mono = guard.last_pyramid_mono
     book, fault = _pyramid_reconcile(
-        guard, now_utc, pooled_stop=plan.pooled_stop_price, ioc=add_order
+        guard, now_utc, pooled_stop=plan.pooled_stop_price, ioc=add_order, ioc_missing=ioc_missing
     )
     if book is None:
         guard.save()

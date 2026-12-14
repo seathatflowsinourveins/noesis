@@ -227,6 +227,63 @@ def test_lost_stop_repair_with_pending(
     assert guard.pyramid_pending_cid == pending
 
 
+def test_unsent_intent_after_crash_clears(tmp_path: Path) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    guard.pyramid_pending_cid = "noesis-pyr-never-sent-00000000"
+    guard.pyramid_start_qty = Decimal(1000)
+    guard.save()
+    positions = {guard.lane.account: {_SYM: sim.get_open_position(_SYM)}}
+    restored = ex.restore_guards(farm, positions)[_SYM]
+
+    def gaps() -> list[str]:
+        return ex._coverage_rows(
+            farm,
+            {_SYM: restored},
+            positions,
+            {guard.lane.account: sim.get_orders()},
+            session="RTH",
+            now_utc=_NOW,
+        )[1]
+
+    assert gaps() == [f"{guard.lane.account}:{_SYM}"]
+    sim.fail_next("get_order_by_client_id", 503)
+    actions = ex.ensure_native_protective_stops(farm, {_SYM: restored}, session="RTH", now_utc=_NOW)
+    assert any(a.endswith(":PYRAMID_IOC_UNRESOLVED") for a in actions)
+    assert restored.pyramid_pending_cid and gaps()
+    ex.ensure_native_protective_stops(farm, {_SYM: restored}, session="RTH", now_utc=_NOW)
+    assert not gaps()
+    assert restored.pyramid_pending_cid is None and restored.pyramid_start_qty is None
+    assert ex.restore_guards(farm, positions)[_SYM].pyramid_pending_cid is None
+    assert not sim.calls("submit_order") and _stop_cover_qty(sim, _SYM) == 1000
+
+
+@pytest.mark.parametrize("conflict", ["inventory", "visible_id", "incomplete"])
+def test_ioc_404_needs_corroboration(tmp_path: Path, conflict: str) -> None:
+    _, guard, sim = _covered(tmp_path)
+    guard.pyramid_pending_cid = "noesis-pyr-uncertain"
+    guard.pyramid_start_qty = Decimal(999 if conflict == "inventory" else 1000)
+    orders = sim.get_orders()
+    if conflict == "visible_id":
+        orders[0].client_order_id = guard.pyramid_pending_cid
+    with patch.object(ex, "_read_open_order_book", return_value=(orders, conflict != "incomplete")):
+        _, reason = ex._pyramid_reconcile(guard, _NOW)
+    assert reason == (
+        "PYRAMID_BOOK_UNREADABLE" if conflict == "incomplete" else "PYRAMID_IOC_UNRESOLVED"
+    )
+    assert guard.pyramid_pending_cid == "noesis-pyr-uncertain"
+    assert not sim.calls("submit_order")
+
+
+def test_unsent_timeout_resolves_on_initial_404_and_unchanged_book(tmp_path: Path) -> None:
+    _, guard, sim = _covered(tmp_path)
+    with patch.object(guard.lane, "submit_house_money_pyramid_entry", side_effect=TimeoutError):
+        result = _add(guard)
+    assert not result["ok"] and not result["protection_pending"]
+    assert guard.pyramid_pending_cid is None
+    assert len(sim.calls("get_order_by_client_id")) == 1
+    assert not sim.calls("submit_order") and _stop_cover_qty(sim, _SYM) == 1000
+
+
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
     _, guard, sim = _covered(tmp_path)
     (old,) = _resting_stops(sim, _SYM)
