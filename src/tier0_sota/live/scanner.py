@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import stat
 import statistics
 import subprocess
 import sys
@@ -68,6 +69,12 @@ from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
 from tier0_sota.live import terminal_feed_store
+from tier0_sota.live.alert_pregate import (
+    H128_DETPREGATE_PROJECTION_SCHEMA,
+    H128DetPreGateRowProjectionV1,
+    H128DetPreGateSummaryV1,
+    evaluate_nms_cross_section_h128_pregate,
+)
 from tier0_sota.live.compounding_feedback import (
     PAPER_POLICY_OBSERVATION,
     CompoundingFeedbackPolicySnapshot,
@@ -204,6 +211,12 @@ DEFAULT_HISTORICAL_CALIBRATION_MANIFEST = (
 DEFAULT_PREWALL_CALIBRATION_MANIFEST = (
     disc.DEFAULT_DATA_ROOT / "manifests" / "prewall_early_mover_calibration_manifest.json"
 )
+CALIBRATION_PIN_PATH_ENV = "TIER0_CALIBRATION_PIN_PATH"
+CALIBRATION_PIN_SHA256_ENV = "TIER0_CALIBRATION_PIN_SHA256"
+CALIBRATION_ALLOW_ROLLING_ENV = "TIER0_CALIBRATION_ALLOW_ROLLING_POSTWALL"
+_PROSPECTIVE_ROLLING_MIN_UTC = datetime(2026, 12, 1, 0, 0, 0, tzinfo=UTC)
+_PREWALL_WALL_END_UTC = datetime(2026, 10, 15, 23, 59, 59, 999999, tzinfo=UTC)
+_PREWALL_FIT_END_EXCLUSIVE_MAX_UTC = datetime(2026, 10, 16, 0, 0, 0, tzinfo=UTC)
 DEFAULT_PERSYMBOL_SUMMARY_PARQUET = (
     disc.DEFAULT_DATA_ROOT / "manifests" / "persymbol_unified_summary.parquet"
 )
@@ -3205,6 +3218,237 @@ def _paper_farm_early_helpers() -> tuple[Any, Any, Any]:
     )
 
 
+def _calibration_gate_unavailable(
+    reason: str,
+    *,
+    evidence_matches_pin: bool | None,
+    observed_sha256: str | None,
+    diagnostic: str,
+) -> dict[str, Any]:
+    return {
+        "status": "UNAVAILABLE",
+        "reason": reason,
+        "evidence_matches_pin": evidence_matches_pin,
+        "observed_sha256": observed_sha256,
+        "diagnostic": diagnostic,
+        "sides": {
+            side: {
+                "status": "UNAVAILABLE",
+                "reason": reason,
+                "evidence_id": None,
+                "evidence_sha256": None,
+                "data_cutoff_date": None,
+                "qualified_count": None,
+                "cohort_count": None,
+            }
+            for side in ("LONG", "SHORT")
+        },
+        "qualified_by_side": {"LONG": False, "SHORT": False},
+        "abstain_by_side": {"LONG": True, "SHORT": True},
+    }
+
+
+def _resolve_calibration_pin_inputs(
+    *,
+    calibration_pin: Mapping[str, Any] | None = None,
+    calibration_raw_bytes: bytes | None = None,
+    calibration_pin_path: Path | None = None,
+    calibration_expected_sha256: str | None = None,
+    allow_env: bool = False,
+) -> tuple[Mapping[str, Any] | None, bytes | None, str | None, str | None]:
+    """Resolve explicit or env-configured calibration pin inputs fail-closed.
+
+    Returns ``(pin_payload, raw_bytes, expected_sha256, file_error_diagnostic)``.
+    Never reads an unpinned file without an explicit SHA-256 pin; unreadable or non-regular
+    files return an explicit error diagnostic so the gate fails closed.
+    """
+    eff_path = calibration_pin_path
+    eff_sha = (
+        calibration_expected_sha256.strip().lower()
+        if isinstance(calibration_expected_sha256, str) and calibration_expected_sha256.strip()
+        else calibration_expected_sha256
+    )
+    if allow_env:
+        if calibration_pin is None and calibration_raw_bytes is None and eff_path is None:
+            raw_env_path = os.environ.get(CALIBRATION_PIN_PATH_ENV, "").strip()
+            if raw_env_path:
+                eff_path = Path(raw_env_path)
+        if eff_sha is None:
+            raw_env_sha = os.environ.get(CALIBRATION_PIN_SHA256_ENV, "").strip().lower()
+            if raw_env_sha:
+                eff_sha = raw_env_sha
+
+    raw_bytes = calibration_raw_bytes
+    if raw_bytes is None and eff_path is not None:
+        if not isinstance(eff_sha, str) or not is_valid_sha256_hex(eff_sha):
+            return calibration_pin, None, eff_sha, "CALIBRATION_PIN_SHA256_MISSING"
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        try:
+            fd = os.open(os.fspath(eff_path), open_flags)
+        except FileNotFoundError:
+            return calibration_pin, None, eff_sha, "CALIBRATION_PIN_FILE_MISSING"
+        except OSError:
+            try:
+                st_probe = eff_path.lstat()
+                if stat.S_ISLNK(st_probe.st_mode):
+                    return calibration_pin, None, eff_sha, "CALIBRATION_PIN_NOT_REGULAR_FILE"
+            except OSError:
+                pass
+            return calibration_pin, None, eff_sha, "CALIBRATION_PIN_FILE_UNREADABLE"
+        try:
+            f_st = os.fstat(fd)
+            if not stat.S_ISREG(f_st.st_mode):
+                return calibration_pin, None, eff_sha, "CALIBRATION_PIN_NOT_REGULAR_FILE"
+            max_bytes = 4 * 1024 * 1024
+            if f_st.st_size > max_bytes:
+                return calibration_pin, None, eff_sha, "CALIBRATION_PIN_FILE_TOO_LARGE"
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                data = fh.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                return calibration_pin, None, eff_sha, "CALIBRATION_PIN_FILE_TOO_LARGE"
+            raw_bytes = data
+        except OSError:
+            return calibration_pin, None, eff_sha, "CALIBRATION_PIN_FILE_UNREADABLE"
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    return calibration_pin, raw_bytes, eff_sha, None
+
+
+def _evaluate_scanner_calibration_gate(
+    *,
+    calibration_pin: Mapping[str, Any] | None = None,
+    calibration_raw_bytes: bytes | None = None,
+    calibration_pin_path: Path | None = None,
+    calibration_expected_sha256: str | None = None,
+    calibration_expected_cohort_ids_by_side: Mapping[str, Sequence[str]] | None = None,
+    as_of_utc: str,
+    allow_rolling_postwall: bool = False,
+    allow_env: bool = False,
+) -> dict[str, Any]:
+    """Verify calibration evidence + SHA-256 pin with strict <= 2026-10-15 pre-wall isolation."""
+    pin_payload, raw_bytes, expected_sha256, file_err = _resolve_calibration_pin_inputs(
+        calibration_pin=calibration_pin,
+        calibration_raw_bytes=calibration_raw_bytes,
+        calibration_pin_path=calibration_pin_path,
+        calibration_expected_sha256=calibration_expected_sha256,
+        allow_env=allow_env,
+    )
+    if file_err is not None:
+        return _calibration_gate_unavailable(
+            "CALIBRATION_EVIDENCE_INVALID",
+            evidence_matches_pin=False if expected_sha256 is not None else None,
+            observed_sha256=None,
+            diagnostic=file_err,
+        )
+
+    gate = evaluate_calibration_pin(
+        pin_payload,
+        raw_bytes=raw_bytes,
+        expected_sha256=expected_sha256,
+        expected_cohort_ids_by_side=calibration_expected_cohort_ids_by_side,
+        as_of_utc=as_of_utc,
+    )
+    if gate.get("status") != "AVAILABLE":
+        return gate
+
+    # Enforce strict <= 2026-10-15 pre-wall isolation on BOTH data_cutoff_date AND actual
+    # fit_end_exclusive_utc/cutoff_utc unless explicitly enabled (strict bool True) in Dec 2026+.
+    as_of_dt = _parse_utc_iso_opt(as_of_utc)
+    raw_sides = gate.get("sides")
+    sides_map: Mapping[str, Any] = raw_sides if isinstance(raw_sides, Mapping) else {}
+    cutoff_dates = [
+        str(side_obj.get("data_cutoff_date") or "").strip()
+        for side_obj in sides_map.values()
+        if isinstance(side_obj, Mapping) and str(side_obj.get("data_cutoff_date") or "").strip()
+    ]
+    max_cutoff_date = max(cutoff_dates) if cutoff_dates else ""
+    parsed_payload: Mapping[str, Any] | None = None
+    if raw_bytes is not None:
+        try:
+            loaded = json.loads(raw_bytes.decode("utf-8"))
+            if isinstance(loaded, Mapping):
+                parsed_payload = loaded
+        except (UnicodeDecodeError, ValueError):
+            parsed_payload = None
+    elif isinstance(pin_payload, Mapping):
+        parsed_payload = pin_payload
+    has_fit_end = isinstance(parsed_payload, Mapping) and "fit_end_exclusive_utc" in parsed_payload
+    has_cutoff_alias = isinstance(parsed_payload, Mapping) and "cutoff_utc" in parsed_payload
+    fit_end_dt = (
+        _parse_utc_iso_opt(parsed_payload.get("fit_end_exclusive_utc"))
+        if has_fit_end and isinstance(parsed_payload, Mapping)
+        else None
+    )
+    cutoff_alias_dt = (
+        _parse_utc_iso_opt(parsed_payload.get("cutoff_utc"))
+        if has_cutoff_alias and isinstance(parsed_payload, Mapping)
+        else None
+    )
+    if (has_fit_end and fit_end_dt is None) or (has_cutoff_alias and cutoff_alias_dt is None):
+        return _calibration_gate_unavailable(
+            "CALIBRATION_EVIDENCE_INVALID",
+            evidence_matches_pin=gate.get("evidence_matches_pin"),
+            observed_sha256=gate.get("observed_sha256"),
+            diagnostic="CALIBRATION_CUTOFF_METADATA_INVALID",
+        )
+    if fit_end_dt is not None and cutoff_alias_dt is not None and fit_end_dt != cutoff_alias_dt:
+        return _calibration_gate_unavailable(
+            "CALIBRATION_EVIDENCE_INVALID",
+            evidence_matches_pin=gate.get("evidence_matches_pin"),
+            observed_sha256=gate.get("observed_sha256"),
+            diagnostic="CALIBRATION_CUTOFF_ALIAS_CONFLICT",
+        )
+    eff_fit_end_dt = fit_end_dt if fit_end_dt is not None else cutoff_alias_dt
+    try:
+        cutoff_day = date.fromisoformat(max_cutoff_date) if max_cutoff_date else None
+    except ValueError:
+        cutoff_day = None
+    if cutoff_day is None or eff_fit_end_dt is None:
+        return _calibration_gate_unavailable(
+            "CALIBRATION_EVIDENCE_INVALID",
+            evidence_matches_pin=gate.get("evidence_matches_pin"),
+            observed_sha256=gate.get("observed_sha256"),
+            diagnostic="CALIBRATION_CUTOFF_METADATA_INVALID",
+        )
+    max_consistent_fit_end = datetime(
+        cutoff_day.year, cutoff_day.month, cutoff_day.day, tzinfo=UTC
+    ) + timedelta(days=1)
+    if eff_fit_end_dt > max_consistent_fit_end:
+        return _calibration_gate_unavailable(
+            "CALIBRATION_EVIDENCE_INVALID",
+            evidence_matches_pin=gate.get("evidence_matches_pin"),
+            observed_sha256=gate.get("observed_sha256"),
+            diagnostic="CALIBRATION_CUTOFF_FIT_END_INCONSISTENT",
+        )
+    in_prewall_replay = as_of_dt is None or as_of_dt < _PREWALL_FIT_END_EXCLUSIVE_MAX_UTC
+    rolling_eligible = (
+        allow_rolling_postwall is True
+        and not in_prewall_replay
+        and as_of_dt is not None
+        and as_of_dt >= _PROSPECTIVE_ROLLING_MIN_UTC
+    )
+    if (
+        max_cutoff_date > PREWALL_PIT_WALL_DATE
+        or eff_fit_end_dt > _PREWALL_FIT_END_EXCLUSIVE_MAX_UTC
+    ) and not rolling_eligible:
+        return _calibration_gate_unavailable(
+            "CALIBRATION_EVIDENCE_INVALID",
+            evidence_matches_pin=gate.get("evidence_matches_pin"),
+            observed_sha256=gate.get("observed_sha256"),
+            diagnostic="POST_PREWALL_CUTOFF_VIOLATION",
+        )
+    return gate
+
+
 def _shared_scan_copy(value: Any) -> Any:
     """Project PAPER-only metadata out of independent files and nested shared pools."""
     if isinstance(value, dict):
@@ -3234,9 +3478,22 @@ def classify_symbol_liquidity_quality(
     raw_policy = meta.get("compounding_feedback_policy")
     policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
     eff_lane = lane_account or (str(meta.get("lane_account") or "").strip() or None)
-    eff_side = side or (str(meta.get("side") or "").strip() or None)
-    if environment == "PAPER" and paper_side(side, meta.get("side")) in {"UNKNOWN", "CONFLICT"}:
-        eff_side = paper_side(side, meta.get("side"))
+    scoped_side = paper_side(side, meta.get("side"))
+    if environment == "PAPER":
+        eff_side: str | None = (
+            scoped_side
+            if scoped_side in {"UNKNOWN", "CONFLICT"}
+            else (side or (str(meta.get("side") or "").strip() or None))
+        )
+    elif scoped_side == "CONFLICT":
+        # Preserve CONFLICT explicitly so directional quarantine fails closed.
+        eff_side = "CONFLICT"
+    else:
+        eff_side = (
+            (side or (str(meta.get("side") or "").strip() or None))
+            if scoped_side in {"LONG", "SHORT"}
+            else None
+        )
     if manifest_dir is not None or policy_override is not None or policy_snapshot is not None:
         gate = evaluate_symbol_feedback_gate(
             manifest_dir,
@@ -3344,21 +3601,45 @@ def evaluate_decisive_moment_and_quality(
         if meta.get("daily_change_pct") is not None
         else meta.get("session_move_pct")
     )
-    raw_side = str(side or meta.get("side") or "").strip().upper()
-    if raw_side not in {"BUY", "SELL", "LONG", "SHORT"}:
-        eff_side = "SELL" if (chg is not None and chg < 0.0) else "BUY"
-    elif raw_side == "LONG":
-        eff_side = "BUY"
-    elif raw_side == "SHORT":
-        eff_side = "SELL"
-    else:
-        eff_side = raw_side
+    explicit_side_inputs: list[Any] = []
+    if side is not None:
+        explicit_side_inputs.append(side)
+    if "side" in meta:
+        explicit_side_inputs.append(meta.get("side"))
+    has_explicit_hint = bool(explicit_side_inputs)
+    any_malformed_side_input = any(
+        (not isinstance(v, str))
+        or (v.strip().upper() not in {"BUY", "LONG", "SELL", "SHORT", "SELL_SHORT"})
+        for v in explicit_side_inputs
+    )
+    side_scope = (
+        paper_side(*explicit_side_inputs)
+        if has_explicit_hint
+        else paper_side(side, meta.get("side"))
+    )
+    explicit_side_invalid = bool(
+        has_explicit_hint and (any_malformed_side_input or side_scope not in {"LONG", "SHORT"})
+    )
+    if explicit_side_invalid and side_scope in {"LONG", "SHORT"}:
+        side_scope = "UNKNOWN"
 
-    feedback_side = eff_side
-    if environment == "PAPER":
-        scope = paper_side(side, meta.get("side"))
-        if scope in {"UNKNOWN", "CONFLICT"}:
-            feedback_side = scope
+    if side_scope == "LONG":
+        eff_side = "BUY"
+        feedback_side: str | None = eff_side
+    elif side_scope == "SHORT":
+        eff_side = "SELL"
+        feedback_side = eff_side
+    elif side_scope == "CONFLICT":
+        eff_side = "CONFLICT"
+        feedback_side = "CONFLICT"
+    elif has_explicit_hint:
+        eff_side = "UNKNOWN"
+        feedback_side = "UNKNOWN" if environment == "PAPER" else "CONFLICT"
+    else:
+        eff_side = "SELL" if (chg is not None and chg < 0.0) else "BUY"
+        feedback_side = (
+            "UNKNOWN" if environment == "PAPER" else ("SHORT" if eff_side == "SELL" else "LONG")
+        )
 
     # The quality tier and the feedback gate below must judge the same policy: without a
     # caller's scan snapshot, read the persisted policy once here instead of once per gate.
@@ -3413,7 +3694,7 @@ def evaluate_decisive_moment_and_quality(
     aligned_n_raw = (
         mtf_map.get("intervals_aligned_long")
         if eff_side == "BUY"
-        else mtf_map.get("intervals_aligned_short")
+        else (mtf_map.get("intervals_aligned_short") if eff_side == "SELL" else None)
     )
     aligned_n = (
         int(aligned_n_raw)
@@ -3425,7 +3706,11 @@ def evaluate_decisive_moment_and_quality(
     # 1. Multi-Interval (1m/5m/15m/1h/1D) Confluence (0..35)
     if has_mtf_votes:
         dir_mtf_score = (
-            (mtf_score_raw if eff_side == "BUY" else (100.0 - mtf_score_raw))
+            (
+                mtf_score_raw
+                if eff_side == "BUY"
+                else ((100.0 - mtf_score_raw) if eff_side == "SELL" else 0.0)
+            )
             if mtf_score_raw is not None
             else 50.0
         )
@@ -3550,11 +3835,13 @@ def evaluate_decisive_moment_and_quality(
             and not is_climax_reverse
         ):
             sync_pts = 2.0
-    else:
+    elif eff_side == "SELL":
         if sync_state in {"STRONG_SHORT", "BOUNCE_SHORT_FADE"} or is_climax_reverse:
             sync_pts = 11.0
         elif sync_state == "STRONG_LONG" and not is_climax_reverse:
             sync_pts = 2.0
+    else:
+        sync_pts = 0.0
     edge_pts = (
         4.0
         if hist_tier == "PROVEN_POSITIVE_EDGE"
@@ -3569,10 +3856,18 @@ def evaluate_decisive_moment_and_quality(
     raw_score = round(max(0.0, min(100.0, mtf_pts + uv_pts + qual_tech_pts + macro_edge_pts)), 2)
 
     _, opening_spike_fn, explosive_runner_fn = _paper_farm_early_helpers()
-    opening_spike = bool(opening_spike_fn(meta, mtf_sync=mtf_sync, side=eff_side))
-    explosive_runner = bool(explosive_runner_fn(meta))
+    opening_spike = (
+        False
+        if explicit_side_invalid
+        else bool(opening_spike_fn(meta, mtf_sync=mtf_sync, side=eff_side))
+    )
+    explosive_runner = False if explicit_side_invalid else bool(explosive_runner_fn(meta))
 
     disarm_reasons: list[str] = []
+    if explicit_side_invalid:
+        disarm_reasons.append(
+            "CONFLICTING_EXPLICIT_SIDE" if side_scope == "CONFLICT" else "INVALID_EXPLICIT_SIDE"
+        )
     if (
         spread_bps is not None
         and spread_bps > 35.0
@@ -4207,8 +4502,34 @@ def _merge_first_hint_rows(
             base.get("is_true_anchored_vwap") is True
             and row.get("is_true_anchored_vwap") is not True
         )
+        _valid_long = {"BUY", "LONG"}
+        _valid_short = {"SELL", "SHORT", "SELL_SHORT"}
         for k, v in row.items():
             if protect_avwap and k in _TRUE_AVWAP_KEYS:
+                continue
+            if k == "side":
+                if "side" not in combined:
+                    combined["side"] = v
+                else:
+                    prev_s = combined["side"]
+                    prev_u = prev_s.strip().upper() if isinstance(prev_s, str) else ""
+                    new_u = v.strip().upper() if isinstance(v, str) else ""
+                    prev_valid = isinstance(prev_s, str) and (
+                        prev_u in _valid_long or prev_u in _valid_short
+                    )
+                    new_valid = isinstance(v, str) and (
+                        new_u in _valid_long or new_u in _valid_short
+                    )
+                    if not new_valid:
+                        # Never discard an explicit malformed/null side for earlier metadata.
+                        combined["side"] = v
+                    elif not prev_valid:
+                        # Never mask an earlier explicit malformed/null side.
+                        continue
+                    else:
+                        prev_dir = "LONG" if prev_u in _valid_long else "SHORT"
+                        new_dir = "LONG" if new_u in _valid_long else "SHORT"
+                        combined["side"] = "CONFLICT" if prev_dir != new_dir else v
                 continue
             if v is not None or k not in combined:
                 combined[k] = v
@@ -6415,6 +6736,12 @@ class ExtremeMoverScanner:
     opra_max_symbols: int = 8
     opra_time_budget_secs: float = 8.0
     calibration_manifest_path: Path | None = None
+    calibration_pin: Mapping[str, Any] | None = None
+    calibration_raw_bytes: bytes | None = None
+    calibration_pin_path: Path | None = None
+    calibration_expected_sha256: str | None = None
+    calibration_expected_cohort_ids_by_side: Mapping[str, Sequence[str]] | None = None
+    calibration_allow_rolling_postwall: bool = False
     tuning_manifest_path: Path | None = None
     enable_sec_pit_catalysts: bool = True
     sec_allow_network: bool = False
@@ -6460,6 +6787,26 @@ class ExtremeMoverScanner:
         news_cli = kw.setdefault("news_client", NewsClient(key, sec))
         ca_cli = kw.setdefault("corp_actions_client", CorporateActionsClient(key, sec))
         kw.setdefault("calibration_manifest_path", None)
+        if (
+            "calibration_pin" not in kw
+            and "calibration_raw_bytes" not in kw
+            and "calibration_pin_path" not in kw
+        ):
+            env_pin_path = os.environ.get(CALIBRATION_PIN_PATH_ENV, "").strip()
+            if env_pin_path:
+                kw["calibration_pin_path"] = Path(env_pin_path)
+        if "calibration_expected_sha256" not in kw:
+            env_pin_sha = os.environ.get(CALIBRATION_PIN_SHA256_ENV, "").strip().lower()
+            if env_pin_sha:
+                kw["calibration_expected_sha256"] = env_pin_sha
+        if "calibration_allow_rolling_postwall" not in kw:
+            env_allow_rolling = os.environ.get(CALIBRATION_ALLOW_ROLLING_ENV, "").strip().lower()
+            kw["calibration_allow_rolling_postwall"] = env_allow_rolling in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
         data_cli = ad.StockHistoricalDataClient(key, sec)
         budgeter.attach_to_client(data_cli)
         budgeter.attach_to_client(ca_cli)
@@ -9350,6 +9697,56 @@ class ExtremeMoverScanner:
             manifest_dir=slot_manifest_dir,
             feed_snapshot={} if slot_manifest_dir is None else None,
         )
+        scan_merged_for_h128 = _merge_first_hint_rows(combined_ranking_candidates, sweep_snap_meta)
+        scan_explicit_syms = {
+            str(r.get("symbol") or "").strip().upper()
+            for r in combined_ranking_candidates
+            if isinstance(r, Mapping) and str(r.get("symbol") or "").strip()
+        }
+        scan_skipped_syms: set[str] = set()
+        for h_sym, h_row in scan_merged_for_h128.items():
+            if h_sym in scan_explicit_syms:
+                continue
+            h_px = _safe_finite(
+                h_row.get("last_price")
+                if h_row.get("last_price") is not None
+                else h_row.get("price")
+            )
+            h_dvol = _safe_finite(h_row.get("dollar_vol"))
+            if h_dvol is None:
+                h_dvol_m = _safe_finite(
+                    h_row.get("cum_dollar_volume_m") or h_row.get("dollar_volume_m")
+                )
+                if h_dvol_m is not None:
+                    h_dvol = h_dvol_m * 1_000_000.0
+            h_spread = _safe_finite(h_row.get("spread_bps"))
+            if (
+                h_px is None
+                or h_px < 2.0
+                or h_dvol is None
+                or h_dvol < 2_000_000.0
+                or (h_spread is not None and h_spread > 35.0)
+            ):
+                scan_skipped_syms.add(h_sym)
+        scan_filtered_snap = (
+            {
+                k: v
+                for k, v in sweep_snap_meta.items()
+                if str(k).strip().upper() not in scan_skipped_syms
+            }
+            if isinstance(sweep_snap_meta, Mapping)
+            else None
+        )
+        h128_pregate_by_sym, h128_pregate_summary = evaluate_nms_cross_section_h128_pregate(
+            candidates=[
+                row for sym, row in scan_merged_for_h128.items() if sym not in scan_skipped_syms
+            ],
+            snap_meta=scan_filtered_snap,
+            bars_map=bars_map,
+            as_of_utc=now,
+            session_bucket=sess,
+            scan_code_digest=scan_code_digest,
+        )
         grand_market_ranking = build_grand_market_ranking(
             combined_ranking_candidates,
             snap_meta=sweep_snap_meta,
@@ -9366,6 +9763,14 @@ class ExtremeMoverScanner:
             top_n=max(15, int(top_k)),
             scan_code_digest=scan_code_digest,
             scan_clock_evidence=scan_clock_evidence,
+            calibration_pin=self.calibration_pin,
+            calibration_raw_bytes=self.calibration_raw_bytes,
+            calibration_pin_path=self.calibration_pin_path,
+            calibration_expected_sha256=self.calibration_expected_sha256,
+            calibration_expected_cohort_ids_by_side=self.calibration_expected_cohort_ids_by_side,
+            calibration_allow_rolling_postwall=self.calibration_allow_rolling_postwall,
+            h128_pregate_by_symbol=h128_pregate_by_sym,
+            h128_pregate_summary=h128_pregate_summary,
             observer=observer,
             environment=self.environment,
             paper_feedback_reporting=report_rows,
@@ -10353,6 +10758,13 @@ def build_grand_market_ranking(
     policy_snapshot: CompoundingFeedbackPolicySnapshot | None = None,
     scan_clock_evidence: Mapping[str, Any] | None = None,
     calibration_pin: Mapping[str, Any] | None = None,
+    calibration_raw_bytes: bytes | None = None,
+    calibration_pin_path: Path | None = None,
+    calibration_expected_sha256: str | None = None,
+    calibration_expected_cohort_ids_by_side: Mapping[str, Sequence[str]] | None = None,
+    calibration_allow_rolling_postwall: bool = False,
+    h128_pregate_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+    h128_pregate_summary: Mapping[str, Any] | None = None,
     observer: ObserverCycle | None = None,
     environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
     paper_feedback_reporting: bool = False,
@@ -10402,6 +10814,52 @@ def build_grand_market_ranking(
         )
     )
     bar_scan_id = build_scan_id(gen_iso, eff_scan_code_digest)
+    pre_skipped_syms: set[str] = set()
+    for sym, row in merged.items():
+        if sym in explicit_candidate_syms:
+            continue
+        p_px = _safe_finite(
+            row.get("last_price") if row.get("last_price") is not None else row.get("price")
+        )
+        p_dvol = _safe_finite(row.get("dollar_vol"))
+        if p_dvol is None:
+            p_dvol_m = _safe_finite(row.get("cum_dollar_volume_m") or row.get("dollar_volume_m"))
+            if p_dvol_m is not None:
+                p_dvol = p_dvol_m * 1_000_000.0
+        p_spread = _safe_finite(row.get("spread_bps"))
+        if (
+            p_px is None
+            or p_px < 2.0
+            or p_dvol is None
+            or p_dvol < 2_000_000.0
+            or (p_spread is not None and p_spread > 35.0)
+        ):
+            pre_skipped_syms.add(sym)
+
+    if h128_pregate_by_symbol is not None and h128_pregate_summary is not None:
+        eff_h128_by_sym: dict[str, dict[str, Any]] = {
+            str(k).strip().upper(): H128DetPreGateRowProjectionV1.model_validate(v).model_dump(
+                mode="json"
+            )
+            for k, v in h128_pregate_by_symbol.items()
+        }
+        eff_h128_summary: dict[str, Any] = H128DetPreGateSummaryV1.model_validate(
+            h128_pregate_summary
+        ).model_dump(mode="json")
+    else:
+        filtered_snap_meta = (
+            {k: v for k, v in snap_meta.items() if str(k).strip().upper() not in pre_skipped_syms}
+            if isinstance(snap_meta, Mapping)
+            else None
+        )
+        eff_h128_by_sym, eff_h128_summary = evaluate_nms_cross_section_h128_pregate(
+            candidates=[row for sym, row in merged.items() if sym not in pre_skipped_syms],
+            snap_meta=filtered_snap_meta,
+            bars_map=bars_map,
+            as_of_utc=gen_iso,
+            session_bucket=sess_u,
+            scan_code_digest=eff_scan_code_digest,
+        )
 
     # Every symbol of this ranking is judged against one read of the feedback policy, taken
     # fresh on each call unless the caller passes the snapshot its own scan already took.
@@ -10490,11 +10948,25 @@ def build_grand_market_ranking(
         if mtf_sum:
             mtf_sum["historical_edge_tier"] = hist_tier
 
-        raw_side = str(row.get("side") or "").strip().upper()
+        has_explicit_row_side = "side" in row
+        raw_side_val = row.get("side") if has_explicit_row_side else None
+        raw_side = raw_side_val.strip().upper() if isinstance(raw_side_val, str) else ""
+        malformed_explicit_side = has_explicit_row_side and (
+            not isinstance(raw_side_val, str)
+            or raw_side not in {"BUY", "LONG", "SELL", "SHORT", "SELL_SHORT"}
+        )
         base_side = (
-            "BUY"
-            if raw_side in {"BUY", "LONG"}
-            else ("SELL" if raw_side in {"SELL", "SHORT"} else ("BUY" if chg >= 0.0 else "SELL"))
+            "UNKNOWN"
+            if malformed_explicit_side
+            else (
+                "BUY"
+                if raw_side in {"BUY", "LONG"}
+                else (
+                    "SELL"
+                    if raw_side in {"SELL", "SHORT", "SELL_SHORT"}
+                    else ("BUY" if chg >= 0.0 else "SELL")
+                )
+            )
         )
         eff_px = px if (px is not None and px > 0.0) else 1.0
         # One conversion and one MTF feature build per symbol, shared by the reversal state
@@ -10518,7 +10990,9 @@ def build_grand_market_ranking(
             side=base_side,
             mtf_feat_cache=sym_feat_cache,
         )
-        if rev_stage == "AT_DECISIVE_REVERSAL" and rev_dir in {"LONG", "SHORT"}:
+        if malformed_explicit_side:
+            eff_side = "UNKNOWN"
+        elif rev_stage == "AT_DECISIVE_REVERSAL" and rev_dir in {"LONG", "SHORT"}:
             eff_side = "BUY" if rev_dir == "LONG" else "SELL"
         elif mtf_mega["aligned"] and mtf_mega["direction"] in {"LONG", "SHORT"}:
             eff_side = "BUY" if mtf_mega["direction"] == "LONG" else "SELL"
@@ -10543,7 +11017,7 @@ def build_grand_market_ranking(
         dec = evaluate_decisive_moment_and_quality(
             dec_row,
             mtf_sync=market_indicator_mtf_sync,
-            side=eff_side,
+            side=None if malformed_explicit_side else eff_side,
             manifest_dir=manifest_dir,
             policy_snapshot=eff_policy_snapshot,
             environment=environment,
@@ -10829,6 +11303,41 @@ def build_grand_market_ranking(
             "reversal_convergence": rev_conv,
             "auto_leverage_plan": auto_lev,
             "lossless_protection": lossless_prot,
+            "h128_detpregate": eff_h128_by_sym.get(sym),
+            **(
+                {"sec_flag": str(eff_h128_by_sym[sym]["sec_flag"])}
+                if (
+                    sym in eff_h128_by_sym
+                    and str(eff_h128_by_sym[sym].get("sec_flag") or "NONE").upper() != "NONE"
+                )
+                else {}
+            ),
+            **(
+                {"dilution_risk_flag": True}
+                if (
+                    row.get("dilution_risk_flag") is True
+                    or (
+                        isinstance(row.get("fundamental_quality"), Mapping)
+                        and row["fundamental_quality"].get("dilution_risk_flag") is True
+                    )
+                )
+                else {}
+            ),
+            **(
+                {"sec_filing_ts_utc": str(raw_sec_ts).strip()}
+                if isinstance(
+                    (
+                        raw_sec_ts := (
+                            row.get("sec_filing_ts_utc")
+                            or row.get("sec_accepted_at_utc")
+                            or row.get("filed_at_utc")
+                        )
+                    ),
+                    str,
+                )
+                and raw_sec_ts.strip()
+                else {}
+            ),
             "disarm_reasons": disarm_reasons,
             "_sort_spread": spread_bps if spread_bps is not None else 999.0,
             "_sort_dvol": dollar_vol or 0.0,
@@ -10923,19 +11432,61 @@ def build_grand_market_ranking(
         ],
     }
 
+    # Ensure h128_detpregate_summary aligns with the exact published symbol universe
+    # (for both direct ranking and precomputed production scan paths).
+    published_rows = [
+        *top_candidates,
+        *landscape_extreme_movers,
+        *lossless_high_liq_mid_large_caps,
+        *disarmed_candidates,
+        *(r for trows in tracks.values() for r in trows),
+    ]
+    published_syms = {str(r["symbol"]).strip().upper() for r in published_rows if r.get("symbol")}
+    if published_syms != set(eff_h128_by_sym) or int(
+        eff_h128_summary.get("evaluated_count", -1)
+    ) != len(published_syms):
+        pub_snap = (
+            {k: v for k, v in snap_meta.items() if str(k).strip().upper() in published_syms}
+            if isinstance(snap_meta, Mapping)
+            else None
+        )
+        eff_h128_by_sym, eff_h128_summary = evaluate_nms_cross_section_h128_pregate(
+            candidates=[merged[s] for s in sorted(published_syms) if s in merged],
+            snap_meta=pub_snap,
+            bars_map=bars_map,
+            as_of_utc=gen_iso,
+            session_bucket=sess_u,
+            scan_code_digest=eff_scan_code_digest,
+        )
+        for pub_r in published_rows:
+            psym = str(pub_r.get("symbol") or "").strip().upper()
+            if psym in eff_h128_by_sym:
+                pub_r["h128_detpregate"] = eff_h128_by_sym[psym]
+
     doc: dict[str, Any] = {
         "schema_version": GRAND_MARKET_RANKING_SCHEMA_VERSION,
         "generated_at_utc": gen_iso,
         SCAN_CODE_DIGEST_FIELD: eff_scan_code_digest,
         "ranking_contract_version": RANKING_CONTRACT_VERSION,
         "scan_clock_evidence": eff_scan_clock_evidence,
-        "calibration_gate": evaluate_calibration_pin(calibration_pin, as_of_utc=gen_iso),
+        "calibration_gate": _evaluate_scanner_calibration_gate(
+            calibration_pin=calibration_pin,
+            calibration_raw_bytes=calibration_raw_bytes,
+            calibration_pin_path=calibration_pin_path,
+            calibration_expected_sha256=calibration_expected_sha256,
+            calibration_expected_cohort_ids_by_side=calibration_expected_cohort_ids_by_side,
+            as_of_utc=gen_iso,
+            allow_rolling_postwall=calibration_allow_rolling_postwall,
+            allow_env=False,
+        ),
         "active_session": sess_u,
         "macro_regime": int(macro_regime),
         "universe_scanned": max(int(universe_scanned), len(merged)),
         "paper_only": True,
         "live_execution_enabled": False,
         "risk_kernel_sha256": RISK_KERNEL_SHA256,
+        "h128_detpregate_schema_version": H128_DETPREGATE_PROJECTION_SCHEMA,
+        "h128_detpregate_summary": eff_h128_summary,
         "summary": {
             "total_candidates": len(merged),
             "top_ranked_count": len(top_candidates),

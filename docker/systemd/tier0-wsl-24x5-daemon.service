@@ -1,0 +1,32 @@
+[Unit]
+Description=Tier-0 SOTA Item 717 WSL-Native 24/5 Advisory Daemon (XS-Ranker, DetPreGate, SIP & Durable Grader)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=sota
+WorkingDirectory=~
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=LIVE_EXECUTION_ENABLED=false
+Environment=TIER0_WSL_24X5_BARS_SOURCE=alpaca_sip
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
+Environment=BLIS_NUM_THREADS=1
+Environment=POLARS_MAX_THREADS=1
+Environment=RAYON_NUM_THREADS=1
+Environment=TIER0_DUCKDB_THREADS=1
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=60
+CacheDirectory=tier0-wsl-24x5-daemon
+RuntimeDirectory=tier0-wsl-24x5-daemon
+ExecStartPre=/usr/bin/python3 -c 'import hashlib, os, pathlib, sys; root = pathlib.Path(os.environ.get("TIER0_REPO_ROOT") or (pathlib.Path.home() / "noesis")); h = hashlib.sha256((root / "src/tier0_sota/risk.py").read_bytes()).hexdigest(); sys.exit(0 if h == "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" else f"RISK_SHA256_MISMATCH:{h}")'
+ExecStartPre=/usr/bin/python3 -c 'import subprocess, sys; out = subprocess.run(["ss", "-H", "-ltn"], check=True, capture_output=True, text=True).stdout; live = {4001, 7496, 8798, 8796, 9223}; found = sorted({int(ln.split()[3].rsplit(":", 1)[1]) for ln in out.splitlines() if len(ln.split()) >= 4 and ":" in ln.split()[3] and ln.split()[3].rsplit(":", 1)[1].isdigit() and int(ln.split()[3].rsplit(":", 1)[1]) in live}); sys.exit(0 if not found else f"LIVE_BROKER_PORTS_OPEN:{found}")'
+ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" TIER0_REPO_ROOT="$${TIER0_REPO_ROOT:-$$HOME/noesis}" TIER0_DATA_ROOT="$${TIER0_DATA_ROOT:-$$HOME/sota-data}" PYTHONPATH="$${TIER0_REPO_ROOT:-$$HOME/noesis}/src" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/age.txt" TIER0_SCANNER_MANIFEST_DIR="$${TIER0_DATA_ROOT:-$$HOME/sota-data}/manifests" && cd "$$TIER0_REPO_ROOT" && exec fnox exec --profile paper -- "$$HOME/noesis/.venv/bin/python" -P -B "$${TIER0_REPO_ROOT}/scripts/run_wsl_24x5_daemon.py" --once --bars-source alpaca_sip --manifest-dir "$${TIER0_DATA_ROOT}/manifests/wsl_24x5_daemon"'
+ExecStopPost=/bin/sh -c 'if [ "$$SERVICE_RESULT" = timeout ]; then echo state=DEPENDENCY_TIMEOUT reason=service_timeout; elif [ "$$SERVICE_RESULT" = exit-code ] && [ ! -f "$$RUNTIME_DIRECTORY/python-started" ]; then echo state=SECRET_INJECTOR_FAILURE reason=fnox_child_not_started; fi'
+
+[Install]
+WantedBy=multi-user.target
