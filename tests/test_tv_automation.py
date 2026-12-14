@@ -6942,6 +6942,56 @@ def test_summarize_early_mover_tuning_supports_prewall_calibration_and_blocks_ex
             **hist_prewall,
             "provenance": {"postwall_columns_included": True},
         },
+        # Top-level cutoffs claim 2026-10-01, but split bounds or embedded metric dates leak.
+        {
+            **hist_prewall,
+            "sessions": {
+                "train_start": "2026-09-08",
+                "train_end": "2026-10-01",
+                "holdout_start": "2026-10-02",
+                "holdout_end": "2026-10-15",
+            },
+        },
+        {
+            **hist_prewall,
+            "holdout_metrics": {
+                "holdout_end": "2026-10-15",
+                "calibrated": {
+                    "recall_at_k": 0.5899,
+                    "median_lead_minutes_to_peak": 475.0,
+                    "median_remaining_move_to_peak_pct": 5.785,
+                },
+            },
+        },
+        {
+            **hist_prewall,
+            "holdout_metrics": {
+                "calibrated": {
+                    "recall_at_k": 0.5899,
+                    "median_lead_minutes_to_peak": 475.0,
+                    "median_remaining_move_to_peak_pct": 5.785,
+                    "latency_table": [{"trade_date": "2026-10-02"}],
+                },
+            },
+        },
+        {
+            **hist_prewall,
+            "holdout_metrics": {
+                "calibrated": {
+                    "recall_at_k": 0.5899,
+                    "holdout_days": ["2026-10-01", "2026-10-02"],
+                },
+            },
+        },
+        {
+            **hist_prewall,
+            "holdout_metrics": {
+                "calibrated": {
+                    "recall_at_k": 0.5899,
+                    "date_range": "2026-09-28..2026-10-15",
+                },
+            },
+        },
     ):
         blocked = _summarize_early_mover_tuning(prewall_cal, historical_audit=contaminated)
         assert blocked["recall_at_top15"] is None

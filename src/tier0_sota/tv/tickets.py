@@ -6114,6 +6114,106 @@ def _collect_paper_farm_coordination(
 _STRICT_PREWALL_FIT_CUTOFF_DATE = datetime(2026, 10, 1, tzinfo=UTC).date()
 
 
+def _embedded_holdout_metric_dates_within_cutoff(obj: Any) -> bool:
+    """Return True iff every embedded date/range inside `holdout_metrics` is <= strict FIT."""
+    from tier0_sota.live.scanner import (
+        STRICT_FIT_CUTOFF_ISO,
+        _extract_range_dates,
+        _parse_strict_iso_date,
+    )
+
+    single_date_keys = frozenset(
+        {
+            "trade_date",
+            "date",
+            "start_date",
+            "end_date",
+            "train_start",
+            "train_end",
+            "val_start",
+            "val_end",
+            "holdout_start",
+            "holdout_end",
+            "test_start",
+            "test_end",
+            "fit_start",
+            "fit_end",
+            "max_date",
+            "max_trade_date",
+            "min_date",
+            "min_trade_date",
+            "fit_cutoff_iso",
+            "prewall_cutoff_iso",
+            "prewall_wall_date",
+            "prewall_cutoff",
+            "cutoff_iso",
+            "wall_date",
+        }
+    )
+    list_date_keys = frozenset(
+        {
+            "train_days",
+            "val_days",
+            "holdout_days",
+            "test_days",
+            "fit_days",
+            "calibration_days",
+            "sessions_used",
+            "dates",
+            "trade_dates",
+        }
+    )
+    range_date_keys = frozenset(
+        {
+            "date_range",
+            "date_span",
+            "fit_window",
+            "holdout_window",
+            "tuning_window",
+            "calibration_window",
+            "prewall_window",
+            "window",
+        }
+    )
+
+    def _walk(node: Any) -> bool:
+        if isinstance(node, Mapping):
+            for k, v in node.items():
+                if v is None:
+                    continue
+                if k in single_date_keys:
+                    parsed = _parse_strict_iso_date(v)
+                    if parsed is None or parsed > STRICT_FIT_CUTOFF_ISO:
+                        return False
+                elif k in list_date_keys:
+                    if isinstance(v, (str, bytes)) or not isinstance(v, Sequence):
+                        return False
+                    for item in v:
+                        parsed = _parse_strict_iso_date(item)
+                        if parsed is None or parsed > STRICT_FIT_CUTOFF_ISO:
+                            return False
+                elif k in range_date_keys:
+                    if isinstance(v, str):
+                        parts = _extract_range_dates(v)
+                        if not parts:
+                            return False
+                        for part in parts:
+                            parsed = _parse_strict_iso_date(part)
+                            if parsed is None or parsed > STRICT_FIT_CUTOFF_ISO:
+                                return False
+                    elif not _walk(v):
+                        return False
+                elif not _walk(v):
+                    return False
+        elif isinstance(node, Sequence) and not isinstance(node, (str, bytes)):
+            for item in node:
+                if not _walk(item):
+                    return False
+        return True
+
+    return _walk(obj)
+
+
 def _is_strict_prewall_fit_calibration(doc: Mapping[str, Any] | None) -> bool:
     """Return True iff `doc` explicitly proves pre-wall FIT <= 2026-10-01 with zero exposed leak."""
     if not isinstance(doc, Mapping) or not doc:
@@ -6143,7 +6243,20 @@ def _is_strict_prewall_fit_calibration(doc: Mapping[str, Any] | None) -> bool:
             return False
         if parsed > _STRICT_PREWALL_FIT_CUTOFF_DATE:
             return False
-    return True
+    from tier0_sota.live.scanner import (
+        _calibration_cutoff_fields,
+        _validate_strict_fit_manifest,
+    )
+
+    ok_strict, _, _ = _validate_strict_fit_manifest(
+        doc,
+        cutoff_fields=_calibration_cutoff_fields(doc),
+        require_split_bounds=False,
+    )
+    if not ok_strict:
+        return False
+    raw_holdout = doc.get("holdout_metrics")
+    return raw_holdout is None or _embedded_holdout_metric_dates_within_cutoff(raw_holdout)
 
 
 def _extract_prewall_calibrated_holdout_metrics(
