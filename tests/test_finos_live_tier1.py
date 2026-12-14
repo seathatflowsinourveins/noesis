@@ -4255,23 +4255,25 @@ class TestAdverseBookIdentity:
         assert got_scrubbed["adverse_report_status"] == "UNVERIFIED"
         assert got_scrubbed["adverse_unverified_reasons"] == ["BROKER_ORIGINAL_TIME_UNKNOWN"]
 
-        # Legacy prior with native_submitter_wired=False must never fabricate BROKER/ZERO.
+        # Legacy prior with native_submitter_wired=False must never fabricate BROKER/ZERO
+        # either directly or after an observer tick.
         unwired_dir = tmp_path / "unwired"
         unwired_dir.mkdir(parents=True, exist_ok=True)
         unwired_lane = IbkrPaperAdapter(manifest_dir=unwired_dir)
-        unwired_lane.status_path.write_text(
-            json.dumps(
-                {
-                    "paper_only": True,
-                    "live_execution_enabled": False,
-                    "account_alias": "IBKR_DU_4002",
-                    "generated_at_utc": t1.isoformat(),
-                    "native_submitter_wired": False,
-                    "unprotected_shares_count": 0,
-                }
-            ),
-            encoding="utf-8",
+        legacy_unwired = {
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "account_alias": "IBKR_DU_4002",
+            "generated_at_utc": t1.isoformat(),
+            "native_submitter_wired": False,
+            "unprotected_shares_count": 0,
+        }
+        got_legacy_unwired = main._adverse_gap(
+            {}, {}, legacy_unwired, plane="PAPER", now=t1, issues=[]
         )
+        assert got_legacy_unwired["adverse_report_status"] == "UNVERIFIED"
+        assert got_legacy_unwired["adverse_unverified_reasons"] == ["BROKER_ORIGINAL_TIME_UNKNOWN"]
+        unwired_lane.status_path.write_text(json.dumps(legacy_unwired), encoding="utf-8")
         unwired_doc = unwired_lane.write_status(
             gateway_ready=False, equity=None, observation=True, now_utc=t2
         )

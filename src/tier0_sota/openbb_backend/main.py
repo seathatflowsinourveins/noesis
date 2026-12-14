@@ -2011,6 +2011,9 @@ def _report_time(
         )
         return None
     if source == "BROKER":
+        if "native_submitter_wired" in doc and doc.get("native_submitter_wired") is not True:
+            issues.append("BROKER_ORIGINAL_TIME_UNKNOWN")
+            return None
         # A submitter-less observer tick can re-stamp copied counts (paper_farm.write_status).
         copied_flag = doc.get("submitter_telemetry_copied")
         if copied_flag is not None and not isinstance(copied_flag, bool):
