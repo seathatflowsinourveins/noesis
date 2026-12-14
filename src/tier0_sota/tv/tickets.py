@@ -261,6 +261,10 @@ TV_CLOUD_WATCHLIST_IDS: dict[str, str] = {
     "active": "357553990",
     "alert_bound": "357055160",
 }
+PROTECTED_TV_WATCHLIST_IDS: dict[str, str] = {
+    "practice": "357055160",
+    "display": "357504680",
+}
 
 ARCHETYPE_TO_POTENTIAL_CATEGORY: dict[str, str] = {
     "EARLY_EP_MOMENTUM_BURST": "EP_MOMENTUM_BURST",
@@ -296,7 +300,17 @@ SESSION_EXECUTION_MECHANISMS: dict[str, tuple[str, str, str]] = {
     "OVERNIGHT": (
         "SYNTHETIC_BOATS_COLLARED_LIMIT",
         "LIMIT_OVERNIGHT_COLLARED",
-        "OVERNIGHT: STOP_LIMIT / LIMIT 50bp Synthetic BOATS",
+        "OVERNIGHT 20:00-21:00 ET BOATS-ONLY: STOP_LIMIT / LIMIT 50bp Synthetic BOATS",
+    ),
+    "OVERNIGHT_BOATS_ONLY": (
+        "SYNTHETIC_BOATS_COLLARED_LIMIT",
+        "LIMIT_OVERNIGHT_COLLARED",
+        "OVERNIGHT 20:00-21:00 ET BOATS-ONLY: STOP_LIMIT / LIMIT 50bp Synthetic BOATS",
+    ),
+    "OVERNIGHT_SIP_23X5": (
+        "SYNTHETIC_SIP_23X5_COLLARED_LIMIT",
+        "LIMIT_OVERNIGHT_COLLARED",
+        "OVERNIGHT 21:00-04:00 ET SIP 23x5: STOP_LIMIT / LIMIT 50bp Synthetic SIP 23x5",
     ),
 }
 
@@ -618,14 +632,18 @@ def resolve_venue_profile(
     if vu == "IBKR":
         return "IBKR_PAPER_4002", "IBKR"
     raw_rpm = os.environ.get("TIER0_ALPACA_RPM", "").strip().upper()
+    if not raw_rpm:
+        return "ALPACA_PAPER_1000", "ALPACA"
     if raw_rpm == "ALPACA_PAPER_1000":
         return "ALPACA_PAPER_1000", "ALPACA"
     if raw_rpm == "ALPACA_PAPER_200":
         return "ALPACA_PAPER_200", "ALPACA"
-    if raw_rpm:
-        with contextlib.suppress(ValueError):
-            if 200 < int(raw_rpm) <= 1000:
-                return "ALPACA_PAPER_1000", "ALPACA"
+    with contextlib.suppress(ValueError):
+        rpm_val = int(raw_rpm)
+        if 200 < rpm_val <= 1000:
+            return "ALPACA_PAPER_1000", "ALPACA"
+        if 1 <= rpm_val <= 200:
+            return "ALPACA_PAPER_200", "ALPACA"
     return "ALPACA_PAPER_200", "ALPACA"
 
 
@@ -671,26 +689,96 @@ def _json_safe_value(val: Any) -> Any:
     return val
 
 
+def _parse_iso_timestamp_optional(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw.astimezone(UTC) if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else None
+    return None
+
+
+def resolve_overnight_execution_mechanism(
+    session: str,
+    *,
+    ts_utc: datetime | None = None,
+    ts_utc_ms: int | None = None,
+) -> tuple[str, str, str, str | None]:
+    """Split post-2026-12-06 OVERNIGHT into 20:00-21:00 BOATS-only vs 21:00-04:00 SIP 23x5.
+
+    Matches `engine.py:879-890` (`SIP_23X5_CUTOVER_DATE`, `is_sip_dark_boats_overnight_window_et`)
+    and `tv/bridge.py:1607-1630`. Without a timestamp, bare `"OVERNIGHT"` stays conservatively
+    on `SYNTHETIC_BOATS_COLLARED_LIMIT` for backward compatibility.
+    """
+    sess_u = str(session or "OVERNIGHT").strip().upper()
+    if sess_u == "OVERNIGHT_BOATS_ONLY":
+        m, ex, lbl = SESSION_EXECUTION_MECHANISMS["OVERNIGHT_BOATS_ONLY"]
+        return m, ex, lbl, "BOATS_ONLY_2000_2100_ET"
+    if sess_u == "OVERNIGHT_SIP_23X5":
+        m, ex, lbl = SESSION_EXECUTION_MECHANISMS["OVERNIGHT_SIP_23X5"]
+        return m, ex, lbl, "SIP_23X5_2100_0400_ET"
+    if sess_u != "OVERNIGHT":
+        m, ex, lbl = SESSION_EXECUTION_MECHANISMS.get(
+            sess_u,
+            (
+                "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT",
+                "LIMIT_EXTENDED_HOURS_COLLARED",
+                "PRE/AH: STOP_LIMIT / LIMIT 35bp Synthetic Tick-Supervised",
+            ),
+        )
+        return m, ex, lbl, None
+
+    ref_ns: int | None = None
+    if isinstance(ts_utc_ms, int) and not isinstance(ts_utc_ms, bool) and ts_utc_ms >= 0:
+        ref_ns = int(ts_utc_ms) * 1_000_000
+    elif ts_utc is not None:
+        dt_u = ts_utc.astimezone(UTC) if ts_utc.tzinfo is not None else ts_utc.replace(tzinfo=UTC)
+        ref_ns = int(dt_u.timestamp() * 1_000_000_000)
+
+    if ref_ns is None:
+        m, ex, lbl = SESSION_EXECUTION_MECHANISMS["OVERNIGHT"]
+        return m, ex, lbl, None
+
+    dt_et = datetime.fromtimestamp(ref_ns / 1_000_000_000, tz=UTC).astimezone(NY_TZ)
+    post_cutover = dt_et.date() >= _eng.SIP_23X5_CUTOVER_DATE
+    if not post_cutover:
+        m, ex, lbl = SESSION_EXECUTION_MECHANISMS["OVERNIGHT_BOATS_ONLY"]
+        return m, ex, lbl, "PRE_CUTOVER_BOATS_ONLY"
+    if _eng.is_sip_dark_boats_overnight_window_et(ref_ns):
+        m, ex, lbl = SESSION_EXECUTION_MECHANISMS["OVERNIGHT_BOATS_ONLY"]
+        return m, ex, lbl, "BOATS_ONLY_2000_2100_ET"
+    m, ex, lbl = SESSION_EXECUTION_MECHANISMS["OVERNIGHT_SIP_23X5"]
+    return m, ex, lbl, "SIP_23X5_2100_0400_ET"
+
+
 def _execution_mechanism_details(
-    session: str, execution_mechanism: str | None = None
+    session: str,
+    execution_mechanism: str | None = None,
+    *,
+    ts_utc: datetime | None = None,
+    ts_utc_ms: int | None = None,
 ) -> tuple[str, str, str]:
     sess_u = str(session or "OVERNIGHT").strip().upper()
-    default_mech, default_exit, default_label = SESSION_EXECUTION_MECHANISMS.get(
-        sess_u,
-        (
-            "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT",
-            "LIMIT_EXTENDED_HOURS_COLLARED",
-            "PRE/AH: STOP_LIMIT / LIMIT 35bp Synthetic Tick-Supervised",
-        ),
+    default_mech, default_exit, default_label, _ = resolve_overnight_execution_mechanism(
+        sess_u, ts_utc=ts_utc, ts_utc_ms=ts_utc_ms
     )
     mech = str(execution_mechanism or default_mech).strip().upper() or default_mech
     if mech == "NATIVE_BROKER_STOP_MARKET_RATCHET":
         return mech, "STOP_MARKET", "RTH: STOP_MARKET 0bp Native Ratchet"
+    if mech == "SYNTHETIC_SIP_23X5_COLLARED_LIMIT":
+        return (
+            mech,
+            "LIMIT_OVERNIGHT_COLLARED",
+            "OVERNIGHT 21:00-04:00 ET SIP 23x5: STOP_LIMIT / LIMIT 50bp Synthetic SIP 23x5",
+        )
     if mech == "SYNTHETIC_BOATS_COLLARED_LIMIT":
         return (
             mech,
             "LIMIT_OVERNIGHT_COLLARED",
-            "OVERNIGHT: STOP_LIMIT / LIMIT 50bp Synthetic BOATS",
+            "OVERNIGHT 20:00-21:00 ET BOATS-ONLY: STOP_LIMIT / LIMIT 50bp Synthetic BOATS",
         )
     if mech == "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT":
         return (
@@ -703,6 +791,88 @@ def _execution_mechanism_details(
     return mech, default_exit, default_label
 
 
+def extract_full_universe_movers_ranking(
+    movers: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Preserve `tier0.full-universe-movers-ranking.v1` separation cleanly in TV tickets/cockpit."""
+    if not isinstance(movers, Mapping):
+        return {}
+    existing = movers.get("full_universe_movers_ranking")
+    if isinstance(existing, Mapping) and isinstance(existing.get("streams"), Mapping):
+        return dict(existing)
+    sweep_summary = movers.get("full_market_sweep_summary")
+    sweep_map = sweep_summary if isinstance(sweep_summary, Mapping) else {}
+    raw_pure = sweep_map.get("pure_signed_pct_movers")
+    pure_map = raw_pure if isinstance(raw_pure, Mapping) else {}
+    raw_halted = sweep_map.get("halted_stale_partition")
+    halted_rows = (
+        [dict(r) for r in raw_halted if isinstance(r, Mapping)]
+        if isinstance(raw_halted, Sequence)
+        else []
+    )
+    raw_counts = sweep_map.get("halted_stale_counts")
+    counts_by_status = (
+        {str(k): int(v) for k, v in raw_counts.items()} if isinstance(raw_counts, Mapping) else {}
+    )
+    raw_gainers = pure_map.get("top_gainers")
+    raw_losers = pure_map.get("top_losers")
+    gainers = (
+        [dict(r) for r in raw_gainers if isinstance(r, Mapping)]
+        if isinstance(raw_gainers, Sequence)
+        else []
+    )
+    losers = (
+        [dict(r) for r in raw_losers if isinstance(r, Mapping)]
+        if isinstance(raw_losers, Sequence)
+        else []
+    )
+    if not gainers and not losers and not halted_rows:
+        return {}
+    return {
+        "schema_version": "tier0.full-universe-movers-ranking.v1",
+        "generated_at_utc": movers.get("generated_at_utc"),
+        "active_session": movers.get("active_session"),
+        "market_data_feed": movers.get("market_data_feed"),
+        "order_eligible": False,
+        "streams": {
+            "A_PURE_SIGNED_PCT_MOVERS": {
+                "universe": "ALL_NMS_ACTIVE_EQUITIES",
+                "composite_filter_applied": False,
+                "universe_scanned": int(sweep_map.get("universe_scanned") or 0),
+                "universe_with_price_count": int(
+                    pure_map.get("universe_with_price_count") or len(gainers) + len(losers)
+                ),
+                "total_gainers_count": int(pure_map.get("total_gainers_count") or len(gainers)),
+                "total_losers_count": int(pure_map.get("total_losers_count") or len(losers)),
+                "top_gainers": gainers,
+                "top_losers": losers,
+            },
+            "B_SECONDS_EXTREME_EARLY_MOVERS": {
+                "timeframes": ["1s", "5s", "15s"],
+                "h128_policy": "xs_pct_rank_sec prospective observational telemetry only",
+                "count": 0,
+                "rows": [],
+            },
+            "C_MINUTE_EXTREME_EARLY_MOVERS": {
+                "timeframes": ["1m", "5m", "15m", "1h", "1D"],
+                "h128_orientation": "ANTI_CHASE_MEAN_REVERSION",
+                "composite_top_movers_count": len(movers.get("full_market_top_movers") or ()),
+                "early_stage_ignition_count": len(movers.get("early_stage_ignition_movers") or ()),
+                "first_hint_unusual_volume_count": len(
+                    movers.get("first_hint_unusual_volume_movers") or ()
+                ),
+                "entries_count": len(movers.get("entries") or ()),
+            },
+            "D_HALTED_LULD_AND_STALE_LEDGER": {
+                "never_silently_dropped": True,
+                "total_count": len(halted_rows),
+                "counts_by_status": counts_by_status,
+                "rows": halted_rows,
+            },
+        },
+    }
+
+
 def resolve_non_noise_min_trail_spec(
     *,
     symbol: str,
@@ -713,11 +883,16 @@ def resolve_non_noise_min_trail_spec(
     spread_bps: Decimal = Decimal("5"),
     archetype: str = "EARLY_EP_MOMENTUM_BURST",
     venue_profile: str = "ALPACA_PAPER_1000",
+    ts_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Compute JSON-safe 24/5 non-noise min-trail spec strictly via engine SSOT."""
     sym = str(symbol).strip().upper()
-    eff_sess = str(session or "RTH").strip().upper()
-    if eff_sess not in SESSION_EXECUTION_MECHANISMS:
+    raw_sess = str(session or "RTH").strip().upper()
+    if raw_sess in {"OVERNIGHT_BOATS_ONLY", "OVERNIGHT_SIP_23X5"}:
+        eff_sess = "OVERNIGHT"
+    elif raw_sess in SESSION_EXECUTION_MECHANISMS:
+        eff_sess = raw_sess
+    else:
         eff_sess = "OVERNIGHT"
     safe_px = max(_risk.TICK_SUB_DOLLAR, entry_price)
     safe_natr = max(Decimal("0.001"), min(Decimal("0.50"), natr_pct))
@@ -741,9 +916,18 @@ def resolve_non_noise_min_trail_spec(
     prof = _eng.get_session_protection_profile(eff_sess, sess_map)
     vh = resolve_venue_order_handle(vp, session=eff_sess, trailing_schedule=sched_name)
 
+    override_mech: str | None = None
+    overnight_subwindow: str | None = None
+    if raw_sess in {"OVERNIGHT_BOATS_ONLY", "OVERNIGHT_SIP_23X5"} or (
+        eff_sess == "OVERNIGHT" and ts_utc is not None
+    ):
+        override_mech, _, _, overnight_subwindow = resolve_overnight_execution_mechanism(
+            raw_sess, ts_utc=ts_utc
+        )
     mech, default_broker_exit, mech_label = _execution_mechanism_details(
         eff_sess,
-        str(raw_spec.get("execution_mechanism") or "") or None,
+        override_mech or str(raw_spec.get("execution_mechanism") or "") or None,
+        ts_utc=ts_utc,
     )
     non_noise_f = _opt_float(raw_spec.get("non_noise_min_trail_pct"), min_val=0.0)
     if non_noise_f is None or non_noise_f <= 0.0:
@@ -785,7 +969,12 @@ def resolve_non_noise_min_trail_spec(
         "order_type": str(raw_spec.get("order_type") or prof.order_mode),
         "broker_exit_order": str(raw_spec.get("broker_exit_order") or default_broker_exit),
         "execution_mechanism": mech,
-        "execution_mechanism_label": str(raw_spec.get("execution_mechanism_label") or mech_label),
+        "execution_mechanism_label": (
+            mech_label
+            if override_mech is not None
+            else str(raw_spec.get("execution_mechanism_label") or mech_label)
+        ),
+        "overnight_subwindow": overnight_subwindow,
         "collar_bps": collar_f,
         "extended_hours": bool(raw_spec.get("extended_hours", prof.outside_rth)),
         "non_noise_min_trail_pct": round(non_noise_f, 6),
@@ -4701,6 +4890,7 @@ def build_tv_order_presets(
     full_market_sweep_summary: Mapping[str, Any] | None = None,
     full_market_top_movers: Sequence[Mapping[str, Any]] = (),
     early_stage_ignition_movers: Sequence[Mapping[str, Any]] = (),
+    full_universe_movers_ranking: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build declarative `tv_order_presets.json` (3x4 NATR matrix, 8 Omni modes, symbol cards)."""
     active_sess = str(doc.get("active_session") or "CLOSED")
@@ -4735,11 +4925,16 @@ def build_tv_order_presets(
             if isinstance(item, Mapping) and item.get("symbol"):
                 symbol_context_by_sym[str(item["symbol"]).strip().upper()] = item
 
+    doc_ts_utc = _parse_iso_timestamp_optional(
+        doc.get("movers_generated_at_utc") or doc.get("generated_at_et")
+    )
     session_matrix: dict[str, dict[str, dict[str, Any]]] = {}
     for sched_name, sess_map in _eng.POOLED_TRAILING_SCHEDULES.items():
         session_matrix[sched_name] = {}
         for sess_name, prof in sess_map.items():
-            mech, broker_exit, mech_label = _execution_mechanism_details(sess_name)
+            mech, broker_exit, mech_label = _execution_mechanism_details(
+                sess_name, ts_utc=doc_ts_utc if sess_name == "OVERNIGHT" else None
+            )
             session_matrix[sched_name][sess_name] = {
                 "order_mode": prof.order_mode,
                 "broker_exit_order": broker_exit,
@@ -4883,6 +5078,11 @@ def build_tv_order_presets(
         ),
         "full_market_top_movers": norm_full_movers,
         "early_stage_ignition_movers": norm_early_movers,
+        "full_universe_movers_ranking": (
+            dict(full_universe_movers_ranking)
+            if isinstance(full_universe_movers_ranking, Mapping)
+            else {}
+        ),
         "active_session_cards_count": active_cards_n,
         "prior_session_cards_count": prior_cards_n,
         "extreme_mover_confirmed_count": int(doc.get("extreme_mover_confirmed_count") or 0),
@@ -5544,6 +5744,7 @@ def build_finos_tv_cockpit(
     manual_staged_presets: Sequence[Mapping[str, Any]] = (),
     paper_coordination: Mapping[str, Any] | None = None,
     catalyst_schedule: Mapping[str, Any] | None = None,
+    full_universe_movers_ranking: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build declarative FINOS / OpenBB / Lightweight-Charts v5 TV cockpit JSON (zero HTML/JS)."""
     tickets = [t for t in doc.get("tickets", []) if isinstance(t, Mapping)]
@@ -5804,6 +6005,11 @@ def build_finos_tv_cockpit(
         "qty": 1,
         "openbb_rows": openbb_rows,
         "venue_order_handles": build_venue_order_handles_matrix(session=active_sess),
+        "full_universe_movers_ranking": (
+            dict(full_universe_movers_ranking)
+            if isinstance(full_universe_movers_ranking, Mapping)
+            else {}
+        ),
         "active_engine_positions": active_positions,
         "engine_coordination": coord_dict,
         "lightweight_charts_v5": {
@@ -6548,7 +6754,12 @@ def build_tv_compounding_manifest(
     cloud_sum = _summarize_tv_cloud_mcp_sync(tv_cloud_sync)
     frontier_sum = _summarize_starred_frontier_landscape(starred_frontier)
     l15_sum = _summarize_l15_formal_audit(l15_formal_audit)
-    mech, broker_exit, mech_label = _execution_mechanism_details(active_sess)
+    comp_ts_utc = _parse_iso_timestamp_optional(
+        doc.get("movers_generated_at_utc") or doc.get("generated_at_et")
+    )
+    mech, broker_exit, mech_label = _execution_mechanism_details(
+        active_sess, ts_utc=comp_ts_utc if active_sess == "OVERNIGHT" else None
+    )
     return {
         "schema_version": "tier0.tv-compounding-manifest.v1",
         "generated_at_et": doc.get("generated_at_et"),
@@ -7741,6 +7952,7 @@ def refresh_tickets_from_paths(
         manifest_dir / "1000rpm_lossless_workflow_manifest.json"
     )
 
+    full_universe_ranking = extract_full_universe_movers_ranking(movers)
     order_presets = build_tv_order_presets(
         doc,
         manual_staged_presets=manual_staged,
@@ -7751,6 +7963,7 @@ def refresh_tickets_from_paths(
         full_market_sweep_summary=movers.get("full_market_sweep_summary"),
         full_market_top_movers=movers.get("full_market_top_movers") or (),
         early_stage_ignition_movers=movers.get("early_stage_ignition_movers") or (),
+        full_universe_movers_ranking=full_universe_ranking,
     )
     tickets_md = render_tickets_markdown(doc)
     order_preset_cards_md = render_order_preset_cards_markdown(order_presets)
@@ -7918,6 +8131,12 @@ def refresh_tickets_from_paths(
         artifacts_map["mcp_sync_receipt_json"] = "tv_mcp_sync_receipt.json"
     if (out_dir / "tv_cloud_mcp_sync_manifest.json").is_file():
         artifacts_map["cloud_mcp_sync_json"] = "tv_cloud_mcp_sync_manifest.json"
+    if (out_dir / "alert_after_performance_manifest.json").is_file():
+        artifacts_map["alert_after_performance_manifest_json"] = (
+            "alert_after_performance_manifest.json"
+        )
+    if (out_dir / "alert_after_performance.parquet").is_file():
+        artifacts_map["alert_after_performance_parquet"] = "alert_after_performance.parquet"
     if (manifest_dir / "starred_frontier_landscape_manifest.json").is_file():
         artifacts_map["starred_frontier_landscape_json"] = (
             "../starred_frontier_landscape_manifest.json"
@@ -7967,6 +8186,7 @@ def refresh_tickets_from_paths(
         compounding=compounding,
         manual_staged_presets=manual_staged,
         paper_coordination=paper_coord,
+        full_universe_movers_ranking=full_universe_ranking,
     )
     _atomic_write_text(
         out_dir / "finos_tv_cockpit.json", json.dumps(finos_cockpit, indent=2) + "\n"

@@ -464,6 +464,13 @@ secondary_upstreams = ["sqlite3"]
 feature = "Durable SQLite WAL crash-recovery idempotent batch alert grader pinned to frozen R5 SHA-256 (0f8160b7...) with $0-token DetPreGate short-circuit, zero duplicate classifier calls on resume, order_eligible=False, and zero LLM SDK imports inside src/tier0_sota/live/"
 why = "Provides crash-recoverable off-hot-path post-alert grading checkpoints on stdlib sqlite3 WAL and Pydantic v2 while obeying the no-llm-on-execution-hot-path AST boundary"
 
+[files."src/tier0_sota/live/alert_after_manifest.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["polars", "decimal"]
+feature = "Unified tier0.alert-after-performance-manifest.v1 JSON and Polars Parquet export builder combining DetPreGate, DurableAlertBatchGrader (Frozen R5), and strict-causal SipOutcomeGrader with MFE/MAE, reversal timing, 10:1 false-positive audit, delay/venue attribution, Oct 2-15 holdout hard-block, order_eligible=False, and zero custom HTTP server"
+why = "Delegates typed manifest contracts, exact Decimal excursion/PF arithmetic, and atomic Parquet serialization for DuckDB UI / Caddy / OpenBB / FINOS consumption directly to pinned Pydantic v2, Polars, and stdlib Decimal"
+
 [files."scripts/run_wsl_24x5_daemon.py"]
 how = "integrate"
 upstream = "polars"

@@ -2247,20 +2247,20 @@ def test_metadata_propagation_carryover_notice_and_venue_order_handles_parity(
     vh = presets_doc["venue_order_handles"]
     assert vh["source"] == "tier0_sota.engine.inspect_venue_capability"
     assert vh["paper_only"] is True and vh["live_execution_enabled"] is False
-    assert vh["combined_paper_farm_max_rpm"] == 3600
-    assert vh["combined_paper_farm_exit_reserve_rpm"] == 360
-    assert vh["combined_paper_farm_active_entry_rpm"] == 3240
+    assert vh["combined_paper_farm_max_rpm"] == 6000
+    assert vh["combined_paper_farm_exit_reserve_rpm"] == 600
+    assert vh["combined_paper_farm_active_entry_rpm"] == 5400
 
-    alp_cap = eng.inspect_venue_capability("ALPACA_PAPER_200")
+    alp_cap = eng.inspect_venue_capability("ALPACA_PAPER_1000")
     ibkr_cap = eng.inspect_venue_capability("IBKR_PAPER_4002")
     pro_cap = eng.inspect_venue_capability("ALPACA_LIVE_PRO_LINE_1000")
 
-    alp_h = vh["active_paper_handles"]["ALPACA_PAPER_200"]
-    assert alp_h["max_rpm"] == alp_cap["max_rpm"] == 200
+    alp_h = vh["active_paper_handles"]["ALPACA_PAPER_1000"]
+    assert alp_h["max_rpm"] == alp_cap["max_rpm"] == 1000
     assert alp_h["lane_count"] == 3
     assert alp_h["lane_accounts"] == ["ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3"]
-    assert alp_h["combined_max_rpm"] == 600
-    assert alp_h["combined_exit_reserve_rpm"] == 60
+    assert alp_h["combined_max_rpm"] == 3000
+    assert alp_h["combined_exit_reserve_rpm"] == 300
     assert alp_h["paper_only"] is True and alp_h["live_execution_enabled"] is False
     assert alp_h["execution_status"] == "PAPER_ACTIVE"
 
@@ -2282,7 +2282,8 @@ def test_metadata_propagation_carryover_notice_and_venue_order_handles_parity(
     assert pro_h["execution_status"] == "LIVE_REFUSED_PAPER_ONLY_SANDBOX_SPEC"
 
     for tok in (
-        "3600 rpm",
+        "6000 rpm",
+        "ALPACA_PAPER_1000",
         "ALPACA_PAPER_200",
         "IBKR_PAPER_4002",
         "ALPACA_LIVE_PRO_LINE_1000",
@@ -2373,17 +2374,24 @@ def test_venue_profile_order_handles_1000rpm_3000rpm_and_stage5_refusal(
     monkeypatch.delenv("TIER0_ALPACA_RPM", raising=False)
 
     assert resolve_venue_profile("IBKR") == ("IBKR_PAPER_4002", "IBKR")
-    assert resolve_venue_profile("ALPACA") == ("ALPACA_PAPER_200", "ALPACA")
+    # GAP-TV-08: Unset TIER0_ALPACA_RPM defaults to ALPACA_PAPER_1000 (1000 rpm / 100 exit reserve).
+    assert resolve_venue_profile("ALPACA") == ("ALPACA_PAPER_1000", "ALPACA")
+    assert resolve_venue_profile("ALPACA", venue_profile="ALPACA_PAPER_200") == (
+        "ALPACA_PAPER_200",
+        "ALPACA",
+    )
     assert resolve_venue_profile("ALPACA", venue_profile="ALPACA_PAPER_1000") == (
         "ALPACA_PAPER_1000",
         "ALPACA",
     )
 
-    # Env opt-in for ALPACA_PAPER_1000; out-of-range RPM and LIVE env vars fail closed to paper.
+    # Env opt-down for ALPACA_PAPER_200; out-of-range RPM and LIVE env vars fail closed to paper.
     monkeypatch.setenv("TIER0_ALPACA_RPM", "1000")
     assert resolve_venue_profile("ALPACA") == ("ALPACA_PAPER_1000", "ALPACA")
     monkeypatch.setenv("TIER0_ALPACA_RPM", "ALPACA_PAPER_1000")
     assert resolve_venue_profile("ALPACA") == ("ALPACA_PAPER_1000", "ALPACA")
+    monkeypatch.setenv("TIER0_ALPACA_RPM", "ALPACA_PAPER_200")
+    assert resolve_venue_profile("ALPACA") == ("ALPACA_PAPER_200", "ALPACA")
     monkeypatch.setenv("TIER0_ALPACA_RPM", "9999")
     assert resolve_venue_profile("ALPACA") == ("ALPACA_PAPER_200", "ALPACA")
     monkeypatch.setenv("TIER0_ALPACA_RPM", "200")

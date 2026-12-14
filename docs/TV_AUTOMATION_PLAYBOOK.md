@@ -24,10 +24,12 @@ Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & p
 
 | Script | Kind / Pane | Role & Alert Emission |
 |---|---|---|
-| `pine/tier0_omni_sota_24x5.pine` | `indicator()` / Pane 0 | 8 Omni presets (`OMNI_ORDER_PRESET_CATALOG`), `OrderPresetCard` UDT HUD, 4-tier R-lock + VWAP bands, `alert(emit_alert_json(...), alert.freq_once_per_bar_close)` (`script_kind: "indicator"`) + 11 `alertcondition()` hooks. |
-| `pine/tier0_sota_strategy_24x5.pine` | `strategy()` / Pane 0 Tester | Strategy Tester execution parity (`default_qty_value=1`, `0.04%` commission, `-1.50%` `strategy.risk.max_intraday_loss`, flatten-first auto-reverse, `60s` cooldown) emitting `TvAlertV1` JSON (`script_kind: "strategy"`) via `//@strategy_alert_message {{strategy.order.alert_message}}`. |
-| `pine/tier0_market_regime.pine` | `indicator()` / Pane 1 | Multi-feed `SPY`/`QQQ`/`SOXX`/`RSP`/`VIX`/`TLT` 0–100 health gauge, discrete `-1/0/+1` causal regime, `DIRECT_SHORT_ETB` vs `SOXS`/`SQQQ` directive + 4 `alertcondition()` hooks. |
-| `pine/tier0_darkpool_uv_buildup.pine` | `indicator()` / Pane 2 | RVOL Z-score histogram, 3-bar volume velocity ramp (`VBR`), Hidden-Volume Ratio (`HVR`), VWAP-pin absorption, session CVD divergence + 6 `alertcondition()` hooks. |
+| `pine/tier0_omni_sota_24x5.pine` | `indicator()` / Pane 0 | 8 Omni presets (`OMNI_ORDER_PRESET_CATALOG`), `OrderPresetCard` UDT HUD, 4-tier R-lock + VWAP bands, post-`2026-12-06` overnight split (`20:00-21:00 ET` BOATS-only vs `21:00-04:00 ET` SIP `23x5`), `alert(emit_alert_json(...), alert.freq_once_per_bar_close)` (`script_kind: "indicator"`) + 26 executable `alertcondition()` display hooks (`27` raw substring matches incl. 1 header comment). |
+| `pine/tier0_sota_strategy_24x5.pine` | `strategy()` / Pane 0 Tester | Strategy Tester execution parity (`default_qty_value=1`, `0.04%` commission, `-1.50%` `strategy.risk.max_intraday_loss`, flatten-first auto-reverse, `60s` cooldown, `20:00-21:00 ET` BOATS-only vs `21:00-04:00 ET` SIP `23x5` split) emitting `TvAlertV1` JSON (`script_kind: "strategy"`) via `//@strategy_alert_message {{strategy.order.alert_message}}` (`0` `alertcondition()` hooks). |
+| `pine/tier0_market_regime.pine` | `indicator()` / Pane 1 | Multi-feed `SPY`/`QQQ`/`SOXX`/`RSP`/`VIX`/`TLT` 0–100 health gauge, discrete `-1/0/+1` causal regime, `DIRECT_SHORT_ETB` vs `SOXS`/`SQQQ` directive + 4 executable `alertcondition()` display hooks. |
+| `pine/tier0_darkpool_uv_buildup.pine` | `indicator()` / Pane 2 | RVOL Z-score histogram, 3-bar volume velocity ramp (`VBR`), Hidden-Volume Ratio (`HVR`), VWAP-pin absorption, session CVD divergence + 18 executable `alertcondition()` display hooks (`19` raw substring matches incl. 1 header comment). |
+
+> **Alert Hook Inventory (`48` Executable `alertcondition()` Hooks / `50` Raw Substring Occurrences):** `26` (`tier0_omni_sota_24x5.pine`) + `0` (`tier0_sota_strategy_24x5.pine`) + `4` (`tier0_market_regime.pine`) + `18` (`tier0_darkpool_uv_buildup.pine`) = **`48` executable display-only `alertcondition()` hooks** (`tier0.tv-display-alert.v1`; `50` total text occurrences including the `2` inline display-only header comments). Inbound `tier0.tv-alert.v1` JSON webhooks/copy payloads are emitted exclusively by confirmed `alert()` / `//@strategy_alert_message` calls (`qty = 1`, `semi_auto_confirmed = false`).
 
 ---
 
@@ -43,7 +45,8 @@ Every 60s via WSL2 systemd `tier0-paper-farm-observe.timer` (or on demand via `j
 6. `finos_tv_cockpit.json` — Zero-import live cockpit export (`@finos-workspace/plotly-charts@2.5.0`, `openbb_rows`, `tradingview/lightweight-charts` v5 markers & rungs) consumed by FINOS (`http://localhost:1420/`) and OpenBB (`http://127.0.0.1:6900/widgets.json`).
 7. `tv_compounding_manifest.json` — Deterministic counts, Paper Farm lane mapping, and 4-script SHA-256 digests feeding `paper_farm_live_performance_manifest.json`, Dagster (`:3000`), Grafana (`:3001`), `nautilus-engine` MCP, and `just reflect` (MLflow/Optuna/DSPy/XERJ).
 8. `tv_half_auto_audit.duckdb` + `tv_staged_presets.parquet` — 30-column DuckDB audit log (incl. `venue_profile` and `status`) + atomic read-only Parquet mirror for DuckDB SQL UI (`http://127.0.0.1:4213/`).
-9. `tier0_omni_sota_24x5.pine`, `tier0_sota_strategy_24x5.pine`, `tier0_market_regime.pine`, `tier0_darkpool_uv_buildup.pine` — SHA-256 synced pack copies.
+9. `alert_after_performance_manifest.json` + `alert_after_performance.parquet` — Unified `tier0.alert-after-performance-manifest.v1` JSON + Parquet mirror (`src/tier0_sota/live/alert_after_manifest.py`, unifying `alert_pregate.py`, `sip_outcome_grader.py`, and `durable_alert_grader.py` with MFE/MAE, reversal timing, 10:1 FP audit, and delay/venue attribution; `order_eligible = false`, zero custom HTTP server).
+10. `tier0_omni_sota_24x5.pine`, `tier0_sota_strategy_24x5.pine`, `tier0_market_regime.pine`, `tier0_darkpool_uv_buildup.pine` — SHA-256 synced pack copies.
 
 ---
 

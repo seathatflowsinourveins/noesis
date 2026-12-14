@@ -35,6 +35,7 @@ from tier0_sota.engine import us_equity_session_bounds_et
 from tier0_sota.live.stage_manifest import (
     GRAND_RANKING_ROW_COLLECTION_KEYS,
 )
+from tier0_sota.live.xs_ranker import classify_h128_advisory_band
 from tier0_sota.tv.bridge import TvAlertV1
 from tier0_sota.tv.tickets import (
     OVERNIGHT_24X5_LEADERS,
@@ -3241,6 +3242,213 @@ def _generation_evaluator(
         )
 
     return evaluate
+
+
+SUBMINUTE_ALERT_RECEIPT_SCHEMA = "tier0.tv-subminute-alert-receipt.v1"
+SUBMINUTE_TIMEFRAME_STEP_MS: dict[str, int] = {
+    "1s": 1_000,
+    "5s": 5_000,
+    "15s": 15_000,
+}
+SubMinuteTimeframe = Literal["1s", "5s", "15s"]
+SubMinuteQuoteBookState = Literal[
+    "TWO_SIDED_VALID",
+    "ONE_SIDED_BID_ONLY",
+    "ONE_SIDED_ASK_ONLY",
+    "CROSSED_OR_LOCKED_QUOTE",
+    "NO_BID_NO_ASK",
+    "STALE_QUOTE_GT_5S",
+    "OVERNIGHT_HALTED",
+    "QUOTE_ABSENT",
+]
+
+
+class SubMinuteAlertReceipt(_WireModel):
+    """Fail-closed sub-minute (`1s`/`5s`/`15s`) delivery receipt (GAP-TV-04).
+
+    Leaves the `1m` `tier0.tv-alert-publication.v1` contract and `SCHEMA_PINS` untouched
+    while attesting first-seconds ignition and one-sided quote fault-delivery receipts.
+    """
+
+    schema_version: Literal["tier0.tv-subminute-alert-receipt.v1"] = SUBMINUTE_ALERT_RECEIPT_SCHEMA
+    event_id: Digest
+    event_disposition: Literal["DIAGNOSTIC", "ENTRY"]
+    alert_type: AlertType
+    symbol: Symbol
+    side: Literal["BUY", "SELL"]
+    bar_timeframe: SubMinuteTimeframe
+    bar_close_utc: SourceStamp
+    bar_close_utc_ms: Annotated[int, Field(ge=0)]
+    t_close_ns: Annotated[int, Field(ge=0)]
+    emitted_at_utc: SourceStamp
+    alert_age_sec: float
+    clock_skew_sec: float
+    trigger_family: str = Field(default="FIRST_SECONDS_DAEMON_5S", min_length=1, max_length=64)
+    session_bucket: str = Field(min_length=1, max_length=32)
+    rvol_at_time: float
+    xs_pct_rank_sec: float | None = None
+    h128_advisory_band: str = Field(min_length=1, max_length=64)
+    quote_book_state: SubMinuteQuoteBookState
+    fault_delivery_quarantined: bool = False
+    order_eligible: Literal[False] = False
+    semi_auto_confirmed: Literal[False] = False
+    live_execution_enabled: Literal[False] = False
+
+    @model_validator(mode="after")
+    def _validate_subminute_contract(self) -> Self:
+        step_ms = SUBMINUTE_TIMEFRAME_STEP_MS[self.bar_timeframe]
+        if self.bar_close_utc_ms % step_ms != 0:
+            raise ValueError(
+                f"bar_close_utc_ms={self.bar_close_utc_ms} not aligned to {self.bar_timeframe} "
+                f"({step_ms} ms)"
+            )
+        if self.t_close_ns != self.bar_close_utc_ms * 1_000_000:
+            raise ValueError("t_close_ns must equal bar_close_utc_ms * 1_000_000")
+        close_delta = _utc_instant(self.bar_close_utc) - datetime(1970, 1, 1, tzinfo=UTC)
+        if close_delta != timedelta(milliseconds=self.bar_close_utc_ms):
+            raise ValueError("bar_close_utc does not match bar_close_utc_ms")
+        expected = _gate_functions().compute_tv_alert_event_id(
+            alert_type=self.alert_type,
+            symbol=self.symbol,
+            side=self.side,
+            bar_timeframe=self.bar_timeframe,
+            bar_close_utc_ms=self.bar_close_utc_ms,
+            event_disposition=self.event_disposition,
+        )
+        if expected != self.event_id:
+            raise ValueError("sub-minute event ID does not recompute")
+        if not math.isfinite(self.alert_age_sec) or not (0.0 <= self.alert_age_sec <= 45.0):
+            raise ValueError(f"alert_age_sec out of bounds [0, 45]: {self.alert_age_sec!r}")
+        if not math.isfinite(self.clock_skew_sec) or abs(self.clock_skew_sec) > 5.0:
+            raise ValueError(f"clock_skew_sec out of bounds [-5, 5]: {self.clock_skew_sec!r}")
+        if not math.isfinite(self.rvol_at_time) or self.rvol_at_time < 0.0:
+            raise ValueError(f"rvol_at_time must be finite and >= 0: {self.rvol_at_time!r}")
+        if self.xs_pct_rank_sec is not None and (
+            not math.isfinite(self.xs_pct_rank_sec) or not (0.0 <= self.xs_pct_rank_sec <= 1.0)
+        ):
+            raise ValueError(f"xs_pct_rank_sec out of [0, 1]: {self.xs_pct_rank_sec!r}")
+        if self.quote_book_state != "TWO_SIDED_VALID":
+            if not self.fault_delivery_quarantined:
+                raise ValueError(
+                    f"non-two-sided quote ({self.quote_book_state}) must set "
+                    "fault_delivery_quarantined=True"
+                )
+            if self.event_disposition != "DIAGNOSTIC":
+                raise ValueError(
+                    f"non-two-sided quote ({self.quote_book_state}) fails closed for ENTRY; "
+                    "only DIAGNOSTIC fault-delivery receipts are permitted"
+                )
+        return self
+
+
+def build_subminute_alert_receipt(
+    *,
+    symbol: str,
+    side: Literal["BUY", "SELL"],
+    alert_type: str,
+    bar_timeframe: SubMinuteTimeframe,
+    bar_close_utc: datetime | str,
+    emitted_at_utc: datetime | str,
+    session_bucket: str,
+    rvol_at_time: float,
+    quote_book_state: SubMinuteQuoteBookState = "TWO_SIDED_VALID",
+    event_disposition: Literal["DIAGNOSTIC", "ENTRY"] = "DIAGNOSTIC",
+    trigger_family: str = "FIRST_SECONDS_DAEMON_5S",
+    xs_pct_rank_1m: float = 0.5,
+    xs_rank_jump_3m: float = 0.0,
+    vwap_dist_atr: float = 0.5,
+    day_event_crowding_count: int = 1,
+    xs_pct_rank_sec: float | None = None,
+    clock_skew_sec: float = 0.0,
+) -> SubMinuteAlertReceipt:
+    """Build a strict fail-closed `1s`/`5s`/`15s` delivery receipt (GAP-TV-04)."""
+    close_dt = (
+        bar_close_utc.astimezone(UTC)
+        if isinstance(bar_close_utc, datetime)
+        else _utc_instant(bar_close_utc)
+    )
+    emit_dt = (
+        emitted_at_utc.astimezone(UTC)
+        if isinstance(emitted_at_utc, datetime)
+        else _utc_instant(emitted_at_utc)
+    )
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    close_delta = close_dt - epoch
+    if close_delta.microseconds % 1000 != 0:
+        raise ValueError("bar_close_utc must have exact millisecond precision")
+    bar_close_utc_ms = close_delta // timedelta(milliseconds=1)
+    t_close_ns = bar_close_utc_ms * 1_000_000
+    alert_age_sec = round((emit_dt - close_dt).total_seconds(), 6)
+    sym_u = symbol.strip().upper()
+    alert_u = alert_type.strip().upper()
+    quarantined = quote_book_state != "TWO_SIDED_VALID"
+    band = classify_h128_advisory_band(
+        trigger_family=trigger_family,
+        session_bucket=session_bucket,
+        xs_pct_rank_1m=xs_pct_rank_1m,
+        xs_rank_jump_3m=xs_rank_jump_3m,
+        vwap_dist_atr=vwap_dist_atr,
+        rvol_at_time=rvol_at_time,
+        day_event_crowding_count=day_event_crowding_count,
+        xs_pct_rank_sec=xs_pct_rank_sec,
+    )
+    event_id = _gate_functions().compute_tv_alert_event_id(
+        alert_type=alert_u,
+        symbol=sym_u,
+        side=side,
+        bar_timeframe=bar_timeframe,
+        bar_close_utc_ms=bar_close_utc_ms,
+        event_disposition=event_disposition,
+    )
+    return SubMinuteAlertReceipt(
+        event_id=event_id,
+        event_disposition=event_disposition,
+        alert_type=alert_u,
+        symbol=sym_u,
+        side=side,
+        bar_timeframe=bar_timeframe,
+        bar_close_utc=close_dt.isoformat(),
+        bar_close_utc_ms=bar_close_utc_ms,
+        t_close_ns=t_close_ns,
+        emitted_at_utc=emit_dt.isoformat(),
+        alert_age_sec=alert_age_sec,
+        clock_skew_sec=clock_skew_sec,
+        trigger_family=trigger_family,
+        session_bucket=session_bucket,
+        rvol_at_time=rvol_at_time,
+        xs_pct_rank_sec=xs_pct_rank_sec,
+        h128_advisory_band=band,
+        quote_book_state=quote_book_state,
+        fault_delivery_quarantined=quarantined,
+        order_eligible=False,
+        semi_auto_confirmed=False,
+        live_execution_enabled=False,
+    )
+
+
+def write_subminute_alert_receipt(
+    receipt: SubMinuteAlertReceipt,
+    output_path: Path,
+) -> dict[str, Any]:
+    """Atomically write a sub-minute receipt and verify SHA-256 readback equality."""
+    doc = receipt.model_dump(mode="json")
+    raw = _json_bytes(doc)
+    expected_sha = _sha(raw)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    _replace_bytes(output_path, raw)
+    actual_sha = _sha(output_path.read_bytes())
+    if actual_sha != expected_sha:
+        raise ReadbackMismatch("sub-minute receipt readback SHA-256 mismatch")
+    return {
+        "schema_version": SUBMINUTE_ALERT_RECEIPT_SCHEMA,
+        "event_id": receipt.event_id,
+        "bar_timeframe": receipt.bar_timeframe,
+        "path": str(output_path),
+        "document_sha256": expected_sha,
+        "readback_sha256": actual_sha,
+        "byte_length": len(raw),
+        "order_eligible": False,
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
