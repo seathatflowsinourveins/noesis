@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import contextlib
 import os
 import re
@@ -37,19 +38,60 @@ def _top_level_imports(root: Path) -> set[str]:
     return names
 
 
+def _production_imports(root: Path) -> set[str]:
+    # Include the whole venv, including packages imported dynamically by production.
+    names = set(sys.stdlib_module_names)
+    for path in {
+        root,
+        root / "src",
+        Path(sysconfig.get_path("purelib")),
+        Path(sysconfig.get_path("platlib")),
+    }:
+        names.update(_top_level_imports(path))
+    return names
+
+
 def test_ty_extra_path_cannot_shadow_production_imports() -> None:
     test_names = _top_level_imports(REPO_ROOT / "tests")
     assert {"conftest", "test_multi_runtime_convergence", "test_grand_reset_kit"} <= test_names
-    # Check the whole venv, including packages imported dynamically by production.
-    roots = {
-        REPO_ROOT,
-        REPO_ROOT / "src",
-        Path(sysconfig.get_path("purelib")),
-        Path(sysconfig.get_path("platlib")),
-    }
-    for root in roots:
-        assert not (test_names & _top_level_imports(root)), root
-    assert not (test_names & sys.stdlib_module_names)
+    assert not test_names & _production_imports(REPO_ROOT)
+
+
+def _assert_no_test_only_imports(root: Path) -> None:
+    test_only = _top_level_imports(root / "tests") - _production_imports(root)
+    for path in (root / "src").rglob("*"):
+        if path.suffix not in {".py", ".pyi"}:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                modules = [node.module]
+            else:
+                continue
+            for module in modules:
+                assert module.partition(".")[0] not in test_only, (
+                    f"{path}:{node.lineno} imports test-only module {module}"
+                )
+
+
+def test_ty_src_does_not_rely_on_tests_search_path() -> None:
+    _assert_no_test_only_imports(REPO_ROOT)
+
+
+@pytest.mark.parametrize(
+    "statement", ["import os, test_only_fixture as helper", "from test_only_fixture import helper"]
+)
+def test_ty_rejects_test_only_imports(tmp_path: Path, statement: str) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_only_fixture.py").write_text("helper = 1\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "consumer.py").write_text(f"def run():\n    {statement}\n")
+    with pytest.raises(
+        AssertionError, match="consumer.py:2 imports test-only module test_only_fixture"
+    ):
+        _assert_no_test_only_imports(tmp_path)
 
 
 def test_ty_release_pythonpath_resolves_sibling_tests() -> None:
