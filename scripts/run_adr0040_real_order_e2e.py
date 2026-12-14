@@ -1520,21 +1520,43 @@ def run_sim_lifecycle_proof(*, symbol: str = "NVDA") -> dict[str, Any]:
                 }
             )
 
-        guard.last_pyramid_mono = 0.0
-        guard.last_stop_replace_mono = 0.0
-        guard.target_vol_annual = Decimal("0.30")
-        pyr = execution.execute_house_money_pyramid_tranche(
-            lane,
-            guard,
-            session="RTH",
-            now_utc=sim_pa1.now,
-            quote_price=Decimal("140.20"),
-            spread_bps=Decimal("3.0"),
-            macro_regime=1,
-            conviction_score=Decimal("90"),
-            realized_vol_annual=Decimal("0.22"),
-            stress_vix_level=Decimal("16.0"),
-        )
+        def attempt_tranche() -> dict[str, Any]:
+            guard.last_pyramid_mono = 0.0
+            guard.last_stop_replace_mono = 0.0
+            guard.target_vol_annual = Decimal("0.30")
+            return execution.execute_house_money_pyramid_tranche(
+                lane,
+                guard,
+                session="RTH",
+                now_utc=sim_pa1.now,
+                quote_price=Decimal("140.20"),
+                spread_bps=Decimal("3.0"),
+                macro_regime=1,
+                conviction_score=Decimal("90"),
+                realized_vol_annual=Decimal("0.22"),
+                stress_vix_level=Decimal("16.0"),
+            )
+
+        # The documented venue must refuse the opposite IOC without losing the stop.
+        (prior_stop,) = sim_pa1.inspect_orders(symbol=symbol)
+        prior_qty = Decimal(str(sim_pa1.get_open_position(symbol).qty))
+        refused = attempt_tranche()
+        if (
+            refused.get("reason") != "PYRAMID_ENTRY_REFUSED_HTTP_403"
+            or refused.get("protection_pending") is not False
+            or guard.child.id != prior_stop.id
+            or refused["total_qty_after"] != prior_qty
+        ):
+            raise RuntimeError(f"Sim documented refusal lost protection: {refused}")
+
+        # Separate positive control for a venue permitting an add with a resting stop.
+        sim_pa1.wash_trade_protection = False
+        sim_pa1.replace_pending = "never"
+        try:
+            pyr = attempt_tranche()
+        finally:
+            sim_pa1.wash_trade_protection = True
+            sim_pa1.replace_pending = "until_time_passes"
         if not pyr.get("ok"):
             raise RuntimeError(f"Sim RTH house-money pyramid failed: {pyr}")
 
@@ -1665,6 +1687,8 @@ def run_sim_lifecycle_proof(*, symbol: str = "NVDA") -> dict[str, Any]:
             "pm_initial_qty": int(pm_entry["qty"]),
             "rth_4_tier_trace": tier_trace,
             "max_lock_tier_reached": max(int(t["lock_tier"]) for t in tier_trace),
+            "rth_pyramid_documented_refusal": refused["reason"],
+            "rth_pyramid_positive_control": "sim_permits_ioc_with_resting_stop",
             "rth_pyramid_ok": bool(pyr["ok"]),
             "rth_pyramid_total_qty_after": int(pyr["total_qty_after"]),
             "rth_house_money_max_mult_allowed": float(conv.DEFAULT_RTH_INTRADAY_MAX_MULT),
