@@ -1970,6 +1970,8 @@ def test_pyramid_defer_cancels_pending_cancel_coverage_and_stop_attach_reject(
         )
     assert rej_res["ok"] is False
     assert rej_res["reason"] == "PYRAMID_PROTECTIVE_EXIT"
+    assert lane2.counters["pyramid_stop_attach_refused_total"] == 2
+    assert g2.protection_fault_code is None  # Record the refusals without a new PAPER gate.
     assert rej_res["protection_pending"] is True
     assert Decimal(str(sim.get_open_position("NVDA").qty)) == 1000
     assert g2.child is not None and Decimal(str(g2.child.qty)) == 1000

@@ -137,6 +137,9 @@ def test_partial_ioc_double_refusal_exits_only_free_inventory(
     assert not result["ok"]
     assert guard.stop <= original if short else guard.stop >= original
     assert not guard.lane.counters.get("house_money_pyramids")
+    if failure != "timeout":
+        assert guard.lane.counters["protection_faults"] == 2
+        assert guard.lane.counters["pyramid_stop_attach_refused_total"] == 2
     exits = [c.payload for c in sim.calls("submit_order") if c.payload["type"] == "market"]
     assert len(exits) == 1 and exits[0]["side"] == ("buy" if short else "sell")
     assert Decimal(str(exits[0]["qty"])) == (1007 if lose_stop else 7)
@@ -335,6 +338,54 @@ def test_repeated_eligible_prints_do_not_retry_wash_trade(
         assert reasons == [first["reason"]] * 4
         assert guard.lane.counters["pyramid_wash_trade_declined_total"] == 1
         assert not sim.calls("submit_order")
+
+
+def test_paper_coverage_expiring_during_pending_save_does_not_hold(tmp_path: Path) -> None:
+    _, guard, sim = _covered(tmp_path, live=False)
+    save = ex.Guard.save
+    monotonic = ex.time.monotonic
+    delay = 0.0
+
+    def delayed_save(current: ex.Guard) -> None:
+        nonlocal delay
+        save(current)
+        if current.pyramid_pending_cid:
+            delay = ex.COVERAGE_MAX_AGE_SECS + 1
+
+    with (
+        patch.object(ex.Guard, "save", delayed_save),
+        patch.object(ex.time, "monotonic", lambda: monotonic() + delay),
+    ):
+        result = _add(guard)
+    assert delay > ex.COVERAGE_MAX_AGE_SECS and result["ok"]
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) > 1000
+    assert not sim.calls("cancel_order_by_id")
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_fractional_inventory_keeps_remainder_visible(tmp_path: Path, live: bool) -> None:
+    farm, guard, sim = _covered(tmp_path, live=live)
+    sim.open_position(_SYM, "0.25", "100")
+    result = _add(guard)
+    if live:
+        assert result["reason"] == "PYRAMID_STOP_UNVERIFIED"
+        assert not sim.calls("submit_order")
+    else:
+        assert sim.calls("submit_order") and not result["protection_pending"]
+        assert result["reason"] == "PYRAMID_PAPER_FRACTIONAL_REMAINDER"
+        assert guard.fractional_remainder == Decimal("0.25")
+        assert guard.pyramid_pending_cid is None
+    held = sim.get_open_position(_SYM)
+    assert Decimal(str(held.qty)) == _stop_cover_qty(sim, _SYM) + Decimal("0.25")
+    rows, _ = ex._coverage_rows(
+        farm,
+        {_SYM: guard},
+        {guard.lane.account: {_SYM: held}},
+        {guard.lane.account: sim.get_orders()},
+        session="RTH",
+        now_utc=_NOW,
+    )
+    assert Decimal(rows[0]["fractional_unprotected_qty"]) == Decimal("0.25")
 
 
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:

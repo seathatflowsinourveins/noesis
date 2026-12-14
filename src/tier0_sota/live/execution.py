@@ -3812,12 +3812,21 @@ class Guard:
         self.next_stop_attach_mono = 0.0
         self.native_stop_crossed_price_backoff = False
 
-    def _note_protection_fault(self, code: str, detail: object = "") -> None:
+    def _note_protection_fault(
+        self, code: str, detail: object = "", *, record_only: bool = False
+    ) -> None:
         """Record a protective failure on this guard; it never touches the entry fault."""
-        self.protection_fault_code = code
-        self.protection_fault_count += 1
         counters = self.lane.counters
         counters["protection_faults"] = counters.get("protection_faults", 0) + 1
+        if record_only:
+            # A tranche has its own pending state. Latching a second fault here would
+            # inhibit PAPER adds and survive even a verified recovery.
+            LOG.warning(
+                "Protection fault %s on %s %s: %s", code, self.lane.account, self.symbol, detail
+            )
+            return
+        self.protection_fault_code = code
+        self.protection_fault_count += 1
         count = self.protection_fault_count
         if count > PROTECTION_FAULT_ALERT_COUNT and count % 60:
             return  # Already alerted; a standing fault is logged again once a minute at most.
@@ -14741,7 +14750,12 @@ def _pyramid_book(guard: Guard, broker: Any) -> _PyramidBook | None:
         terminal_order_ids=guard.terminal_stop_order_ids,
         superseded_order_ids=guard.superseded_stop_order_ids,
     )
-    verified = covered == qty == reserved and available == 0
+    # GTC stops can only cover whole shares. PAPER may finish the whole-share
+    # repair when the only quantity still available is exactly the known fraction.
+    target = (
+        qty.to_integral_value(rounding=ROUND_FLOOR) if guard.lane.environment == "PAPER" else qty
+    )
+    verified = target >= 1 and covered == target == reserved and available == qty - target
     # A missing order lookup alone cannot release a reservation. Require the complete
     # page to agree with the broker's free quantity as well, even for an HTTP timeout.
     settled = available == qty - reserved and not any(
@@ -14866,6 +14880,9 @@ def _pyramid_reconcile(
                 guard.child = book.stops[0]
                 guard._observe_order_provenance(guard.child)
             guard._reset_stop_attach_backoff()
+            guard.fractional_remainder = book.qty - book.qty.to_integral_value(rounding=ROUND_FLOOR)
+            if guard.fractional_remainder:
+                fault = fault or "PYRAMID_PAPER_FRACTIONAL_REMAINDER"
             if not guard.pyramid_pending_cid:
                 guard.pyramid_pending_cid = None
                 guard.pyramid_start_qty = None
@@ -14960,6 +14977,11 @@ def _pyramid_reconcile(
             else:
                 guard.last_stop_replace_mono = time.monotonic()
                 guard.stop = stop_px
+        if guard.pyramid_protective_cid is None and fault:
+            guard._note_protection_fault(fault, cid, record_only=True)
+            lane.counters["pyramid_stop_attach_refused_total"] = (
+                lane.counters.get("pyramid_stop_attach_refused_total", 0) + 1
+            )
     raise AssertionError("Tranche protection must end in verification, deferral or exit")
 
 
