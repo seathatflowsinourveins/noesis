@@ -1549,8 +1549,14 @@ def test_the_accounts_are_refreshed_no_less_often_during_an_exit_than_outside_on
 
             return step
 
+        # Give both runs the same ledger change before measuring scanner refreshes.
+        # Otherwise the first detectable DuckDB write can occur during tick 6's
+        # refresh, adding a legitimate ledger rebuild only to the plain run at 7.
         run = _supervise(
-            root, sims, {3: breach} | {tick: note(tick) for tick in (5, 6, 7, 8)}, ticks=9
+            root,
+            sims,
+            {2: _record_a_fill, 3: breach} | {tick: note(tick) for tick in (5, 6, 7, 8)},
+            ticks=9,
         )
         assert run.ctx.guards["AMD"].triggered is in_exit
         return account_reads, verified
@@ -1558,8 +1564,8 @@ def test_the_accounts_are_refreshed_no_less_often_during_an_exit_than_outside_on
     plain, plain_verified = supervise(tmp_path / "plain", False)
     exiting, exit_verified = supervise(tmp_path / "exit", True)
     # Outside an exit: start-up and the first generation read the account, and where that
-    # generation's rebuild wrote the adopted position's rows to the ledger, one rebuild more
-    # reads what it wrote. Tick 5 reads nothing; the generation written at tick 6 does, once.
+    # generation did not already cover the ledger change, one rebuild more reads it.
+    # Tick 5 reads nothing. The generation written at tick 6 does, once.
     assert plain[5] == plain[6] and plain[6] in (2, 3)
     assert plain[7] == plain[8] == plain[6] + 1
     for tick in (5, 6, 7, 8):
