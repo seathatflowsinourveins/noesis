@@ -1158,3 +1158,28 @@ def test_971_codex_p2_session_boundary_scan_id_replay_null_slot_and_overflow(
     assert hist_resp.status_code == 200
     assert grid_resp.json()["rowData"][0]["drop_reason"].startswith("SCANNER_")
     assert hist_resp.json()[0]["drop_reason"].startswith("SCANNER_")
+
+    # 6. Explicit scan_id matches across grid and history; malformed observer fails closed.
+    source.publish(ah_open + timedelta(seconds=20), session="AFTER_HOURS")
+    source.scan["scan_id"] = "scan-explicit-971"
+    source.write()
+    assert source.rows()[0]["scan_id"] == "scan-explicit-971"
+    assert main.first_hint_unusual_volume()[0]["scan_id"] == "scan-explicit-971"
+
+    for bad_observer in ({"stage_status": ["timeout"]}, None, "invalid"):
+        source.publish(ah_open + timedelta(seconds=25), session="AFTER_HOURS")
+        source.scan["observer"] = bad_observer
+        source.write()
+        assert source.rows()[0]["drop_reason"].startswith("SCANNER_")
+
+
+def test_971_history_only_watermark_blocks_older_replay_without_snapshot(source: Source) -> None:
+    t_new = RTH + timedelta(seconds=30)
+    source.publish(t_new, symbols=("RAYZ",), session="RTH")
+    first_hist = main.first_hint_unusual_volume()
+    assert len(first_hist) == 1 and first_hist[0]["symbol"] == "RAYZ"
+
+    source.publish(RTH, symbols=("GLIM",), session="RTH")
+    second_hist = main.first_hint_unusual_volume()
+    assert len(second_hist) == 1
+    assert all(row["symbol"] != "GLIM" for row in second_hist)

@@ -151,10 +151,14 @@ def validate_scan(scan: Row) -> str:
     """Use the writer's scan identity and require every emitted pool, including empty ones."""
     digest = extract_scan_code_digest(scan)
     sweep = scan["full_market_sweep_summary"]
-    raw_observer = scan.get("observer")
-    observer: Row = raw_observer if isinstance(raw_observer, dict) else {}
-    raw_stages = observer.get("stage_status")
-    stages: Row = raw_stages if isinstance(raw_stages, dict) else {}
+    raw_observer = scan.get("observer", {})
+    if not isinstance(raw_observer, dict):
+        raise ValueError("invalid scanner observer")
+    observer: Row = raw_observer
+    raw_stages = observer.get("stage_status", {})
+    if not isinstance(raw_stages, dict):
+        raise ValueError("invalid scanner stage_status")
+    stages: Row = raw_stages
     if (
         scan["schema_version"] != WHOLE_MARKET_MOVERS_SCHEMA
         or not digest
@@ -615,8 +619,28 @@ def _capture(db: sqlite3.Connection, scan: Row, scan_id: str, emitted: str, sche
     }
 
 
+def _display_scan_id(manifest_dir: Path, read: Reader, scan: Row, scan_id: str) -> str:
+    ranking = scan.get("grand_market_ranking")
+    if ranking is None:
+        try:
+            ranking = read(manifest_dir / RANKING)
+        except (OSError, *_INVALID):
+            ranking = scan
+    if isinstance(ranking, dict):
+        explicit = ranking.get("scan_id")
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
+    return scan_id
+
+
 def _snapshot(
-    manifest_dir: Path, read: Reader, scan: Row, scan_id: str, now: datetime, schedule: Row
+    manifest_dir: Path,
+    read: Reader,
+    scan: Row,
+    scan_id: str,
+    display_scan_id: str,
+    now: datetime,
+    schedule: Row,
 ) -> list[Row]:
     terminal = read(manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME)
     types, listing = store.listings()
@@ -633,11 +657,8 @@ def _snapshot(
         feed_snapshot=terminal,
         evaluated_at_utc=now.isoformat(),
     )
-    resolved_scan_id = (
-        str(ranking["scan_id"]) if isinstance(ranking, dict) and ranking.get("scan_id") else scan_id
-    )
     for row in rows:
-        row.update(generation_hash=manifest.generation_hash, scan_id=resolved_scan_id)
+        row.update(generation_hash=manifest.generation_hash, scan_id=display_scan_id)
     return rows
 
 
@@ -679,11 +700,12 @@ def display(
         return [error, *prior] if history else _uncovered(error, prior, manifest_dir, read)
 
     # A missing terminal clock cannot invalidate an independently emitted scanner alert.
+    display_scan_id = _display_scan_id(manifest_dir, read, scan, scan_id)
     failure = None
     rows: list[Row] = []
     if not history:
         try:
-            rows = _snapshot(manifest_dir, read, scan, scan_id, now, schedule)
+            rows = _snapshot(manifest_dir, read, scan, scan_id, display_scan_id, now, schedule)
         except (OSError, *_INVALID) as exc:
             failure = _unavailable(now, schedule, f"SNAPSHOT_{type(exc).__name__}", emitted)
 
@@ -692,7 +714,15 @@ def display(
             prior = store.previous(db)
             stamp = _safe_parse_utc(emitted)
             previous_stamp = _safe_parse_utc(prior[0]["generated_at_utc"]) if prior else None
-            is_replay = bool(previous_stamp and stamp and stamp < previous_stamp)
+            seen_stamps = [
+                ts
+                for (raw_ts,) in db.execute("SELECT DISTINCT emitted FROM alerts")
+                if (ts := _safe_parse_utc(raw_ts)) is not None
+            ]
+            if previous_stamp is not None:
+                seen_stamps.append(previous_stamp)
+            watermark = max(seen_stamps) if seen_stamps else None
+            is_replay = bool(watermark and stamp and stamp < watermark)
             if is_replay:
                 if history:
                     log = _history(db, before)
@@ -700,7 +730,7 @@ def display(
                         return [_unavailable(now, schedule, "STALE_SCANNER", emitted), *log]
                     return log or [_unavailable(now, schedule, "NO_ALERTS", emitted)]
                 return [_unavailable(now, schedule, "REPLAY", emitted), *_stale(prior, now)]
-            switches = _capture(db, scan, scan_id, emitted, schedule)
+            switches = _capture(db, scan, display_scan_id, emitted, schedule)
             if history:
                 log = _history(db, before)
                 if age >= SOURCE_FRESHNESS_CEILING_SECONDS:
