@@ -132,7 +132,7 @@ def seconds_moves(events: Sequence[Observation], feed: DataFeed, now: datetime) 
 
 
 def exact_minutes(
-    record: Mapping[str, Any], feed: DataFeed, now: datetime
+    record: Mapping[str, Any], feed: DataFeed, now: datetime, window_start: datetime | None
 ) -> dict[str, float | str]:
     """Require a full run of consecutive, provider-closed, non-revising 1m observations."""
     end = now.replace(second=0, microsecond=0)
@@ -155,6 +155,7 @@ def exact_minutes(
         if (
             not stamp
             or not close
+            or (window_start and stamp < window_start)
             or stamp.second
             or stamp.microsecond
             or close != stamp + timedelta(minutes=1)

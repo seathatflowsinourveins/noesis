@@ -155,6 +155,14 @@ def _rank(rows: list[Row], field: str, target: str) -> None:
         row[target] = index
 
 
+def _window_clock(raw: Any, now: datetime, start: datetime | None) -> tuple[str, float | None]:
+    status, age = evaluate_feed_clock_freshness(raw, now)
+    stamp = parse_utc_instant_strict(raw)
+    if status == "CURRENT" and start and stamp and stamp < start:
+        return "STALE", age
+    return status, age
+
+
 def project(
     scan: Row,
     terminal: Row,
@@ -167,8 +175,12 @@ def project(
     """Intersect subscriptions with the scanner pools. Never infer whole-market coverage."""
     feed = DataFeed(scan["market_data_feed"])
     emitted = scan["generated_at_utc"]
+    start = parse_utc_instant_strict(schedule.get(f"{feed.value}_start_utc"))
+    stamp = parse_utc_instant_strict(emitted)
     if (
-        schedule["feed_source"] != f"alpaca_{feed.value}"
+        not stamp
+        or (start and stamp < start)
+        or schedule["feed_source"] != f"alpaca_{feed.value}"
         or terminal["schema_version"] != TERMINAL_FEED_MANIFEST_SCHEMA
         or terminal.get("live_execution_enabled") is not False
         or terminal.get("read_only") is not True
@@ -183,9 +195,12 @@ def project(
     if not watched or any(not isinstance(s, str) or not s.strip() for s in watched):
         raise ValueError("unavailable watched set")
     event = terminal["feed_last_event_utc"].get(feed.value)
-    event_state, event_age = evaluate_feed_clock_freshness(event, now)
-    publish_state, _ = evaluate_feed_clock_freshness(terminal["published_at_utc"], now)
-    if publish_state != "CURRENT" or terminal["status"] != "SUPERVISING":
+    event_state, event_age = _window_clock(event, now, start)
+    published = terminal.get("published_at_utc")
+    publish_state, publish_age = _window_clock(published, now, start)
+    if publish_state != "CURRENT":
+        event_state = publish_state
+    elif terminal["status"] != "SUPERVISING":
         event_state = "STALE" if event_age is not None else NA
     candidates: dict[str, Row] = {}
     alerts: dict[str, set[str]] = {}
@@ -196,7 +211,7 @@ def project(
                 candidates.setdefault(symbol, item)
                 if pool in ALERT_SETS:
                     alerts.setdefault(symbol, set()).add(item["stage"])
-    rows = []
+    rows: list[Row] = []
     for symbol, item in candidates.items():
         rec = terminal["symbols"].get(symbol, {})
         match = (
@@ -207,15 +222,9 @@ def project(
             and not rec.get("delayed")
         )
         trade = rec.get("last_trade_utc") if match else None
-        status, age = evaluate_feed_clock_freshness(trade, now)
+        status, age = _window_clock(trade, now, start)
         if status == "CURRENT" and event_state != "CURRENT":
             status = event_state
-        if (
-            status == "CURRENT"
-            and current_feed(parse_utc_instant_strict(trade) or now)["feed_source"]
-            != schedule["feed_source"]
-        ):
-            status = "STALE"
         kind = types.get(symbol, "type unknown")
         price = number(item.get("last_price"))
         prior = prior_close(item, scan_id, emitted)
@@ -232,7 +241,7 @@ def project(
             reason = kind
         elif price < MIN_PRICE_USD:
             reason = "below display floor"
-        minutes = exact_minutes(rec if match and not halted else {}, feed, now)
+        minutes = exact_minutes(rec if age is not None and not halted else {}, feed, now, start)
         rows.append(
             {
                 **LABELS,
@@ -247,6 +256,8 @@ def project(
                 "feed_status": status,
                 "feed_age_s": age if age is not None else NA,
                 "last_feed_trade_utc": trade or NA,
+                "terminal_published_utc": published if publish_age is not None else NA,
+                "terminal_age_s": publish_age if publish_age is not None else NA,
                 "newest_event_utc": event or NA,
                 "event_age_s": event_age if event_age is not None else NA,
                 "last_price": price if price and price > 0 and age is not None else NA,
@@ -310,6 +321,8 @@ def _unavailable(now: datetime, schedule: Row, reason: str, emitted: Any = None)
         "source": MOVERS,
         "source_age_s": _age(emitted, now),
         "feed_age_s": NA,
+        "terminal_published_utc": NA,
+        "terminal_age_s": NA,
         "newest_event_utc": NA,
         "drop_reason": reason,
         "rank": NA,
@@ -338,6 +351,7 @@ def _stale(rows: list[Row], now: datetime) -> list[Row]:
             "source_age_s": _age(row["generated_at_utc"], now),
             "feed_age_s": _age(row["last_feed_trade_utc"], now),
             "event_age_s": _age(row["newest_event_utc"], now),
+            "terminal_age_s": _age(row.get("terminal_published_utc"), now),
             "rank": NA,
             "rank_1m": NA,
             "rank_5s": NA,

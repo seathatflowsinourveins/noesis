@@ -846,6 +846,8 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "session", "headerName": "Session"},
     {"field": "newest_event_utc", "headerName": "Feed event UTC"},
     {"field": "event_age_s", "headerName": "Event age (s)"},
+    {"field": "terminal_published_utc", "headerName": "Terminal publication UTC"},
+    {"field": "terminal_age_s", "headerName": "Publication age (s)"},
     {"field": "last_feed_trade_utc", "headerName": "Symbol trade UTC"},
     {"field": "boats_start_utc", "headerName": "Scheduled BOATS UTC"},
     {"field": "sip_start_utc", "headerName": "Scheduled SIP UTC"},

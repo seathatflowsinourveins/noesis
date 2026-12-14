@@ -130,6 +130,35 @@ def test_e28891_switch_does_not_restamp_overnight(source: Source) -> None:
     assert row["feed_status"] == "STALE" and row["rank"] == NA
 
 
+def test_e28891_publication_clock_and_feed_window(source: Source) -> None:
+    switch = datetime(2026, 12, 14, 2, tzinfo=UTC)
+    source.publish(switch + timedelta(seconds=1))
+    row = source.rows()[0]
+    assert row["terminal_age_s"] == 0 and row["rank"] == 1
+    source.feed["published_at_utc"] = (switch - timedelta(seconds=20)).isoformat()
+    row = source.rows()[0]
+    assert row["terminal_age_s"] == 21 and row["feed_age_s"] == 0
+    assert row["feed_status"] == "STALE" and row["rank"] == NA
+    source.feed["published_at_utc"] = source.clock.isoformat()
+    source.feed["feed_last_event_utc"]["sip"] = (switch - timedelta(seconds=1)).isoformat()
+    row = source.rows()[0]
+    assert row["event_age_s"] == 2 and row["feed_status"] == "STALE" and row["rank"] == NA
+    source.feed["feed_last_event_utc"]["sip"] = source.clock.isoformat()
+    source.scan["generated_at_utc"] = (switch - timedelta(seconds=1)).isoformat()
+    assert source.rows()[0]["feed_status"] == NA
+
+
+def test_e28891_minutes_cannot_bridge_feed_switch_or_missing_print(source: Source) -> None:
+    rec = source.feed["symbols"]["RAYZ"]
+    rec["closed_bars"] = {"1m": [minute("RAYZ", i, 10) for i in range(16)]}
+    row = source.rows()[0]
+    assert row["move_1m_pct"] == 0
+    assert row["move_5m_pct"] == row["move_15m_pct"] == NA
+    del rec["last_trade_utc"]
+    row = source.rows()[0]
+    assert row["move_1m_pct"] == row["rank_1m"] == NA
+
+
 def test_e28886_openbb_delivery_and_firewall(source: Source) -> None:
     operational = {
         "execution_state": "NOT FOR DISPLAY",
@@ -267,17 +296,18 @@ def test_e28745d_unattested_prior(source: Source, field: str, value: Any) -> Non
 
 
 def test_e28846_signed_vs_exact_minutes(source: Source) -> None:
-    source.publish(NOW, symbols=("RAYZ", "GLIM"))
+    now = NOW + timedelta(minutes=16)
+    source.publish(now, symbols=("RAYZ", "GLIM"))
     source.scan["full_market_top_movers"][0]["last_price"] = 8
     for sym, last in (("RAYZ", 10), ("GLIM", 13)):
-        bars = [minute(sym, i, 10) for i in range(16)]
-        bars[0] = minute(sym, 0, last)
+        bars = [minute(sym, i, 10, now=now) for i in range(16)]
+        bars[0] = minute(sym, 0, last, now=now)
         source.feed["symbols"][sym]["closed_bars"] = {"1m": bars}
     first, second = source.rows()
     assert first["session_move_pct"] == -20 and first["rank"] == 1 and first["rank_1m"] == 2
     assert second["move_1m_pct"] == 30 and second["rank_1m"] == 1
     assert first["move_15m_pct"] == first["move_5m_pct"] == 0 and first["rank_5s"] == NA
-    assert first["minute_end_utc"] == "2026-12-14T02:03:00+00:00"
+    assert first["minute_end_utc"] == "2026-12-14T02:19:00+00:00"
     source.feed["symbols"]["RAYZ"]["closed_bars"]["1m"].pop(1)
     row = source.rows()[0]
     assert row["rank"] == 1 and row["move_1m_pct"] == row["rank_1m"] == row["move_5m_pct"] == NA
