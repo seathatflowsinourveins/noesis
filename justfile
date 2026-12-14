@@ -3831,6 +3831,139 @@ paper-farm *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
     ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
 
+# Keep replay metadata private to these recipes, outside the live launch environment.
+[unix]
+_skill-replay-pin:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    jq -er --arg digest '4a70d4228df4266dae70e0d30f72e10f83760b0948a13c1afeff426a516a47df' '
+      [.skills[] | select(.upstream_repo=="https://github.com/tradermonty/claude-trading-skills") | .commit_sha]
+      | unique | select(length==1) | .[0] | select(test("^[0-9a-f]{40}$")) | [., $digest] | @tsv
+    ' UPSTREAM_SKILLS_LOCK.json
+
+# Cache upstream sources and the Pine reference once, outside the locked skill tree.
+[unix]
+skill-replay-setup:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    pins=$(just _skill-replay-pin)
+    read -r pin digest <<< "$pins"
+    cache={{quote(cache_root)}}/replay
+    mkdir -p "$cache"
+    tmp=$(mktemp "$cache/download.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    curl --disable --fail --silent --show-error --proto '=https' --max-time 120 --retry 2 \
+      "https://codeload.github.com/tradermonty/claude-trading-skills/tar.gz/$pin" -o "$tmp"
+    printf '%s  %s\n' "$digest" "$tmp" | shasum -a 256 -c -
+    mv "$tmp" "$cache/$digest.tar.gz"
+    uvx --from pinescript-mcp==0.7.7 python -c 'import pinescript_mcp'
+
+# Execute the pinned swing workflow on fixtures using the project's actual skill scripts.
+[unix]
+skill-replay: manifest-check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
+    pins=$(just _skill-replay-pin)
+    read -r pin digest <<< "$pins"
+    archive={{quote(cache_root)}}/replay/$digest.tar.gz
+    [[ -f "$archive" ]] || { echo "Run just skill-replay-setup first" >&2; exit 1; }
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    cp "$archive" "$tmp/source.tar.gz"
+    echo "$digest  $tmp/source.tar.gz" | shasum -a 256 -c -
+    prefix="claude-trading-skills-$pin"
+    src="$tmp/$prefix"
+    tar -xzf "$tmp/source.tar.gz" -C "$tmp" \
+      "$prefix"/LICENSE \
+      "$prefix"/scripts/{workflow_replay.py,workflow_replay_pkg,evaluation_coverage.py,validate_provenance.py} \
+      "$prefix"/workflows/swing-opportunity-daily.yaml \
+      "$prefix"/examples/workflows/{swing-opportunity-daily,replay-spec.schema.json} \
+      "$prefix"/examples/workflows/monthly-performance-review/replay-run-full-path/06_rule_changes_for_next_month.yaml \
+      "$prefix"/skills/trader-memory-core/{scripts/{thesis_store.py,thesis_store_parts},schemas/thesis.schema.json}
+    for skill in drawdown-circuit-breaker position-sizer pre-trade-discipline-gate; do
+      mkdir -p "$src/skills/$skill"
+      cp -R ".claude/skills/$skill/scripts" "$src/skills/$skill/"
+      uv run --no-sync python -B -m pytest -q -p no:cacheprovider "$src/skills/$skill/scripts/tests"
+    done
+    cases="$src/examples/workflows/swing-opportunity-daily"
+    for variant in required-only full-path; do
+      expected="$cases/replay-run"
+      if [[ "$variant" == full-path ]]; then expected="$expected-full-path"; fi
+      uv run --no-sync python -B "$src/scripts/workflow_replay.py" run \
+        --spec "$cases/replay.yaml" --variant "$variant" --output-dir "$tmp/$variant" > "$tmp/$variant.json"
+      diff -qr "$expected" "$tmp/$variant"
+      expected_steps=$(uv run --no-sync python -B -c 'import json, sys, yaml; steps = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["variants"][sys.argv[2]]["enabled_steps"]; assert isinstance(steps, list) and steps and all(type(s) is int for s in steps); print(json.dumps(steps))' "$cases/replay.yaml" "$variant")
+      jq -se --arg variant "$variant" --argjson expected_steps "$expected_steps" '
+        select(length == 1) | .[0] | select(
+          type == "object" and
+          .schema_version == 1 and
+          .workflow_id == "swing-opportunity-daily" and
+          .variant == $variant and
+          .status == "completed" and
+          .network_policy == "offline-input-required" and
+          (.steps | type == "array" and all(.[];
+            type == "object" and
+            (.step | type == "number") and
+            (.skill | type == "string" and length > 0) and
+            (.executor | type == "string" and length > 0) and
+            (.gate_policy == "continue") and
+            (.produced | type == "array" and length > 0)
+          ) and ([.[].step] == $expected_steps)) and
+          (.artifact_ids | type == "array" and length > 0)
+        ) | {variant, status, steps: (.steps | length)}
+      ' "$tmp/$variant.json"
+    done
+
+# Offline rehearsal only. No production state, broker credentials, or real tickets.
+[unix]
+e2e-offline:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! "${LIVE_EXECUTION_ENABLED-false}" =~ ^[Ff][Aa][Ll][Ss][Ee]$ ]]; then
+      echo "Refused offline rehearsal: LIVE_EXECUTION_ENABLED must be false or unset" >&2
+      exit 1
+    fi
+    export MAC_BROKER_PORTS=0 UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
+    root=$(cd "$(mktemp -d)" && pwd -P)
+    trap 'rm -rf "$root"' EXIT
+    # Fixtures override the data root. Always derive the two child paths from it.
+    unset TIER0_MANIFEST_DIR TIER0_PACK_DIR TIER0_MARKET_DATA_ROOT
+    unset DUCKDB_TEMP_DIRECTORY TIER0_OPTUNA_STORAGE TIER0_OPTUNA_STORAGE_URL
+    export TIER0_DATA_ROOT="$root" SOTA_DATA_ROOT="$root" TIER0_STATE_ROOT="$root/state"
+    export INSPECT_LOG_DIR="$root/inspect" MLFLOW_TRACKING_URI=http://127.0.0.1:9
+    mkdir -p "$root/manifests"
+    just skill-replay
+    just tv-e2e
+    just pine-ci
+    test ! -e "$root/manifests/adr0040_sim_e2e_manifest.json"
+    just e2e-sim
+    jq -se --arg ledger "$root/manifests/adr0040_e2e_ledger.duckdb" '
+      length == 1 and (.[0] | type == "object" and
+        .schema_version == "tier0.adr0040-real-order-e2e-manifest.v1" and
+        .mode == "sim" and
+        .verdict == "PASS" and
+        .paper_only == true and
+        .live_execution_enabled == false and
+        .risk_kernel_sha256_ok == true and
+        .duckdb_ledger_path == $ledger and
+        .orders_placed_count == 0 and
+        .unprotected_shares_count == 0 and
+        .all_shares_protected == true and
+        .target_symbol_flat_after_cleanup == true and
+        (.errors | type == "array" and length == 0))
+    ' "$root/manifests/adr0040_sim_e2e_manifest.json"
+    just test tests/test_item736_paper_k2_record_only.py tests/test_item785_paper_farm_routing.py \
+      tests/test_paper_lane_strategy_assignment.py tests/test_execution_closed_loop_gates.py \
+      tests/test_tv_8pm_e2e_readiness.py::test_tv_console_sh_symbol_direct_confirm_and_omni_hud_clarity \
+      tests/test_live_automation.py::test_confirmed_tv_preset_paper_multi_situation_24x5_and_fail_closed \
+      tests/test_live_tiers.py::test_tv_confirm_paper_handoff_refuses_a_live_lane \
+      tests/test_adr0040_real_order_e2e.py::test_dagster_mcp_and_compounding_loop_stage4_telemetry_convergence \
+      tests/test_adr0040_real_order_e2e.py::test_sim_e2e_live_branch_fault_injected_lifecycle_and_receipt_determinism \
+      tests/test_adr0040_real_order_e2e.py::test_sim_e2e_live_fails_closed_on_postwall_bars_and_live_flags \
+      tests/test_e2e_1000rpm_ecosystem_resolution.py::test_tier3_f4_f6_persymbol_ingests_synthetic_live_tv_and_paper_duckdb
+    echo "OFFLINE_E2E_OK=1"
+
 # Run deterministic offline ADR-0040 pre-wall playback, auto-leverage & FaultInjectingAlpacaSim E2E proof
 e2e-sim *args:
     {{uv_run}} python scripts/run_adr0040_real_order_e2e.py --mode sim --output-path {{quote(env("TIER0_DATA_ROOT", if os_family() == "windows" { "Z:/sota-data" } else { home_directory() / "sota-data" }) / "manifests/adr0040_sim_e2e_manifest.json")}} {{args}}
