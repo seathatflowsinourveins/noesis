@@ -2733,10 +2733,13 @@ class _LadderReads:
     go through the lane's choke points.
     """
 
-    __slots__ = ("_client", "_guard", "_protective")
+    __slots__ = ("_client", "_guard", "_now_s", "_protective")
 
-    def __init__(self, guard: Guard, *, protective: bool = False) -> None:
+    def __init__(
+        self, guard: Guard, *, protective: bool = False, now_s: float | None = None
+    ) -> None:
         self._protective = protective
+        self._now_s = now_s
         self._guard = guard
         self._client = guard.lane.trading_client
 
@@ -2748,7 +2751,7 @@ class _LadderReads:
 
         def read(*args: Any, **kwargs: Any) -> Any:
             unslotted = (
-                guard._take_ladder_read_slot(name, protective=True)
+                guard._take_ladder_read_slot(name, protective=True, now_s=self._now_s)
                 if self._protective
                 else guard._take_ladder_read_slot(name)
             )
@@ -3637,7 +3640,9 @@ class Guard:
         keeps_working_stops = bool(self.deferred_residual_exit and not self.adverse_below_entry_cut)
         return fetch_reads + 1 + 2 * int(keeps_working_stops)
 
-    def _take_ladder_read_slot(self, what: str, *, protective: bool = False) -> bool:
+    def _take_ladder_read_slot(
+        self, what: str, *, protective: bool = False, now_s: float | None = None
+    ) -> bool:
         """Take the slot for one read of the exit ladder, or end the run (Item 835).
 
         Returns whether the read goes out without a slot.
@@ -3655,7 +3660,7 @@ class Guard:
         (``exit_read_unslotted_cap_refused_total``).
         """
         lane = self.lane
-        now_s = time.time()
+        now_s = time.time() if now_s is None else now_s
         # The class and the acting state of the run, set when it started (and raised since if
         # the run sent an order call or read an order as newly ended): a read of a working
         # order in the middle of an acting run does not turn its later reads into the last
@@ -11298,14 +11303,16 @@ def _find_open_broker_stop(
     return found
 
 
-def _stop_patch_current(guard: Guard, prior: Any, *, ratchet: bool = False) -> bool:
+def _stop_patch_current(
+    guard: Guard, prior: Any, *, ratchet: bool = False, now_s: float | None = None
+) -> bool:
     """Recheck a PAPER stop by ID around PATCH. Only an unchanged routed stop can move."""
     lane = guard.lane
     if lane.environment != "PAPER":
         return True
     if ratchet and not _consume_read_slot(lane, time.time()):
         return False
-    broker = lane.trading_client if ratchet else _LadderReads(guard, protective=True)
+    broker = lane.trading_client if ratchet else _LadderReads(guard, protective=True, now_s=now_s)
     try:
         current = broker.get_order_by_id(prior.id)
     except (_ExitLadderDeferred, APIError, OSError) as exc:
@@ -11959,7 +11966,7 @@ def _ensure_guard_stop_coverage(
                     return [tag + gate]
                 desired_keep_qty = min(target_own, keep_qty + available)
                 keep_filled = Decimal(str(getattr(keep, "filled_qty", None) or "0"))
-                if not _stop_patch_current(guard, keep):
+                if not _stop_patch_current(guard, keep, now_s=now_utc.timestamp()):
                     return [tag + "STOP_REPLACE_UNCONFIRMED"]
                 try:
                     replaced_dup = lane.broker_replace(
@@ -11972,7 +11979,7 @@ def _ensure_guard_stop_coverage(
                     )
                 except APIError as exc:
                     if exc.status_code == 422:
-                        _stop_patch_current(guard, keep)
+                        _stop_patch_current(guard, keep, now_s=now_utc.timestamp())
                     return refused(exc, "resize")
                 guard.last_stop_replace_mono = time.monotonic()
                 if _enum_text(getattr(replaced_dup, "status", "")) == "rejected":
@@ -12148,7 +12155,7 @@ def _ensure_guard_stop_coverage(
     if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
         return [tag + gate]
     filled = Decimal(str(getattr(stop_order, "filled_qty", None) or "0"))
-    if not _stop_patch_current(guard, stop_order):
+    if not _stop_patch_current(guard, stop_order, now_s=now_utc.timestamp()):
         return [tag + "STOP_REPLACE_UNCONFIRMED"]
     try:
         replaced = lane.broker_replace(
@@ -12162,7 +12169,7 @@ def _ensure_guard_stop_coverage(
         )
     except APIError as exc:
         if exc.status_code == 422:
-            _stop_patch_current(guard, stop_order)
+            _stop_patch_current(guard, stop_order, now_s=now_utc.timestamp())
         return refused(exc, "resize")
     guard.last_stop_replace_mono = time.monotonic()
     if _enum_text(getattr(replaced, "status", "")) == "rejected":
@@ -13864,6 +13871,7 @@ def _replace_fixed_stop_for_regt(
     target_stop: Any,
     *,
     desired_stop_qty: int,
+    now_s: float,
     side: risk.Side,
     sym: str,
     exit_side: str,
@@ -13908,7 +13916,7 @@ def _replace_fixed_stop_for_regt(
     }
     if assign_harness_id:
         replace_kwargs["client_order_id"] = guard._next_stop_client_id()
-    if not _stop_patch_current(guard, target_stop):
+    if not _stop_patch_current(guard, target_stop, now_s=now_s):
         _clear_regt_trim_target(guard)
         return "REGT_TRIM_REPLACE_UNCONFIRMED", False
     try:
@@ -13916,7 +13924,7 @@ def _replace_fixed_stop_for_regt(
     except APIError as exc:
         _clear_regt_trim_target(guard)
         if exc.status_code == 422:
-            _stop_patch_current(guard, target_stop)
+            _stop_patch_current(guard, target_stop, now_s=now_s)
             return "REGT_TRIM_REPLACE_DEFERRED_422", False
         return (
             _note_stop_fault(
@@ -14097,6 +14105,7 @@ def _reconcile_regt_split_cover(
             guard,
             single_target,
             desired_stop_qty=single_desired,
+            now_s=now_utc.timestamp(),
             side=side,
             sym=sym,
             exit_side=exit_side,
@@ -14135,7 +14144,7 @@ def _reconcile_regt_split_cover(
 
         trail_gone = False
         if try_replace_trail:
-            if not _stop_patch_current(guard, trail_stop):
+            if not _stop_patch_current(guard, trail_stop, now_s=now_s):
                 _clear_regt_trim_target(guard)
                 return "REGT_TRIM_REPLACE_UNCONFIRMED", False
             try:
@@ -14150,7 +14159,7 @@ def _reconcile_regt_split_cover(
                 pass
             except APIError as exc:
                 if lane.environment == "PAPER" and exc.status_code != 404:
-                    _stop_patch_current(guard, trail_stop)
+                    _stop_patch_current(guard, trail_stop, now_s=now_s)
                     _clear_regt_trim_target(guard)
                     return f"REGT_TRIM_REPLACE_DEFERRED_{exc.status_code}", False
                 if exc.status_code == 404:
@@ -14158,7 +14167,7 @@ def _reconcile_regt_split_cover(
             else:
                 rep_st = _enum_text(getattr(replaced_trail, "status", ""))
                 if lane.environment == "PAPER" and rep_st == "rejected":
-                    _stop_patch_current(guard, trail_stop)
+                    _stop_patch_current(guard, trail_stop, now_s=now_s)
                     _clear_regt_trim_target(guard)
                     return "REGT_TRIM_REPLACE_REJECTED", False
                 if rep_st != "rejected":
@@ -14265,6 +14274,7 @@ def _reconcile_regt_split_cover(
                     guard,
                     own_0,
                     desired_stop_qty=new_own_qty,
+                    now_s=now_s,
                     side=side,
                     sym=sym,
                     exit_side=exit_side,
@@ -14297,6 +14307,7 @@ def _reconcile_regt_split_cover(
                     guard,
                     rem_target,
                     desired_stop_qty=rem_desired,
+                    now_s=now_s,
                     side=side,
                     sym=sym,
                     exit_side=exit_side,
@@ -14400,6 +14411,7 @@ def _reconcile_regt_split_cover(
         guard,
         anchor,
         desired_stop_qty=anchor_desired,
+        now_s=now_s,
         side=side,
         sym=sym,
         exit_side=exit_side,
