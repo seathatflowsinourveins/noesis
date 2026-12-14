@@ -197,6 +197,7 @@ _SEMI_SECTOR_SYMBOLS = frozenset(
     }
 )
 _ADOPTED_EXTERNAL_ORIGIN = "ADOPTED_EXTERNAL_POSITION"
+_UNRESOLVED_ADOPTION_ORIGIN = "ADOPTED_ORIGIN_UNRESOLVED"
 # Ledger authority of a position the owner opened and the harness adopted.
 _OWNER_ADOPTED_AUTHORITY = "OWNER_ADOPTED"
 _FRESH_FILL_SETTLE_SECS = 10.0
@@ -4339,7 +4340,12 @@ class Guard:
                     is_conf_scaled_live_rev=is_confidence_scaled_live_origin(self.entry_origin),
                 ),
             )
-        self.save(reverse_intent=staged)
+        # A restricted restart can still flatten immediately. Do not journal a second leg.
+        self.save(
+            reverse_intent=None
+            if self.lane.environment == "LIVE" and self.entry_origin == _UNRESOLVED_ADOPTION_ORIGIN
+            else staged
+        )
         self.on_price(req.current_price, req.session)
         return True, decision, dict(enriched)
 
@@ -14702,6 +14708,11 @@ def _pyramid_in_memory_preflight_reason(
 ) -> tuple[str | None, dict[str, Any]]:
     """Cheap in-memory pyramid eligibility check run BEFORE any DuckDB or broker REST reads."""
     sym = guard.symbol.strip().upper()
+    if lane.environment == "LIVE":
+        if guard.entry_origin == _UNRESOLVED_ADOPTION_ORIGIN:
+            return "HOLD_LIVE_LINEAGE_UNRESOLVED", {}
+        if is_micro_live_origin(guard.entry_origin):
+            return "HOLD_LIVE_MICRO_STAGE_CAP", {}
     if entry_hold_held:
         return "ENTRY_HOLD_ACTIVE", {}
     if unprotected_shares_count != 0:
@@ -15334,8 +15345,9 @@ def _symbol_has_owner_lineage(lane: AlpacaPaperLane, symbol: str) -> bool:
                 "SELECT 1 FROM paper_entry_decisions WHERE symbol=? "
                 "AND closed_at IS NOT NULL "
                 "AND entry_authority IN ('OWNER_ADOPTED', 'OWNER_LINEAGE') "
+                "AND origin IS DISTINCT FROM ? "
                 "AND (close_cause IS NULL OR NOT starts_with(close_cause, ?)) LIMIT 1",
-                [sym, _ENTRY_REJECT_CAUSE_PREFIX],
+                [sym, _UNRESOLVED_ADOPTION_ORIGIN, _ENTRY_REJECT_CAUSE_PREFIX],
             ).fetchone()
             return row is not None
     except duckdb.Error:
@@ -15512,7 +15524,9 @@ def adopt_unmanaged_broker_positions(
 ) -> list[Guard]:
     """Auto-adopt any unmanaged open position into 24/5 lossless trailing supervision.
 
-    Needs broker truth only: ``movers_by_symbol`` refines the trailing width when the scanner
+    A holding independent of this lane's open decisions is external. A conflicting or
+    ambiguous lifecycle gets supervision without owner authority.
+    ``movers_by_symbol`` refines the trailing width when the scanner
     knows the symbol and is optional. Each adoption starts a new lifecycle (its id ends the
     adoption's client order id). The whole-share part of the quantity is supervised; a
     fractional remainder is recorded on the guard. A position first seen under water anchors
@@ -15677,6 +15691,17 @@ def adopt_unmanaged_broker_positions(
             lane.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
             with open_bounded_duckdb(lane.duckdb_path) as db:
                 _ensure_entry_decisions_table(db)
+                # The lane has its own journal. Restore already took any unambiguous match.
+                # Even a different side here is unresolved until the old lifecycle settles.
+                independent = (
+                    db.execute(
+                        "SELECT 1 FROM paper_entry_decisions "
+                        "WHERE upper(trim(symbol))=? AND closed_at IS NULL LIMIT 1",
+                        [sym],
+                    ).fetchone()
+                    is None
+                )
+                origin = _ADOPTED_EXTERNAL_ORIGIN if independent else _UNRESOLVED_ADOPTION_ORIGIN
                 db.execute(
                     "INSERT INTO paper_entry_decisions "
                     "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
@@ -15690,7 +15715,7 @@ def adopt_unmanaged_broker_positions(
                         entry_px,
                         curr_px,
                         active_session,
-                        _ADOPTED_EXTERNAL_ORIGIN,
+                        origin,
                         Decimal("0"),
                         None,
                         initial_stop,
@@ -15698,7 +15723,7 @@ def adopt_unmanaged_broker_positions(
                         active_stop,
                         False,
                         True,
-                        _OWNER_ADOPTED_AUTHORITY,
+                        _OWNER_ADOPTED_AUTHORITY if independent else "AUTONOMOUS",
                         whole_qty,
                         anchor_px,
                     ),
@@ -15768,7 +15793,8 @@ def adopt_unmanaged_broker_positions(
                 lifecycle_id=lifecycle_id,
                 adoption_anchor_price=anchor_px,
                 fractional_remainder=abs_qty - whole_qty,
-                entry_authority="OWNER_LINEAGE",
+                entry_origin=origin,
+                entry_authority="OWNER_LINEAGE" if independent else "AUTONOMOUS",
             )
             guards[sym] = guard
             adopted.append(guard)
@@ -15802,7 +15828,13 @@ def adopt_unmanaged_broker_positions(
 
 def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     """Preserve monotonic in-memory trailing/reverse state across supervisor refreshes."""
-    if prev is None or prev.client_id != guard.client_id or prev.side != guard.side:
+    if (
+        prev is None
+        or prev.lane.account != guard.lane.account
+        or prev.symbol != guard.symbol
+        or prev.client_id != guard.client_id
+        or prev.side != guard.side
+    ):
         return guard
     better = max if guard.side == "LONG" else min
     guard.stop = better(guard.stop, prev.stop)
@@ -15881,7 +15913,11 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.early_stage_opportunity = bool(
         guard.early_stage_opportunity or prev.early_stage_opportunity
     )
-    if guard.entry_authority == "AUTONOMOUS" and prev.entry_authority != "AUTONOMOUS":
+    if (
+        guard.entry_origin != _UNRESOLVED_ADOPTION_ORIGIN
+        and guard.entry_authority == "AUTONOMOUS"
+        and prev.entry_authority != "AUTONOMOUS"
+    ):
         guard.entry_authority = prev.entry_authority
     if prev._synthetic_parent and not guard._synthetic_parent:
         guard._synthetic_parent = True
@@ -16370,8 +16406,10 @@ def restore_guards(
                 "SELECT client_order_id,symbol,side,initial_stop,"
                 "coalesce(active_stop,initial_stop),"
                 "natr_pct,session,exit_triggered,origin,adoption_anchor_price,"
-                "strategy_assignment,reconcile_reverse_state,entry_authority,macro_regime "
-                "FROM paper_entry_decisions WHERE closed_at IS NULL"
+                "strategy_assignment,reconcile_reverse_state,entry_authority,macro_regime,"
+                "entry_qty,count(*) OVER (PARTITION BY upper(trim(symbol))) "
+                "FROM paper_entry_decisions WHERE closed_at IS NULL "
+                "ORDER BY decided_at,client_order_id"
             ).fetchall()
         lane_open_orders: list[Any] | None = None
         for (
@@ -16389,12 +16427,58 @@ def restore_guards(
             reconcile_state,
             entry_auth,
             row_macro_regime,
+            entry_qty,
+            open_count,
         ) in rows:
-            is_synthetic_adopted = origin == _ADOPTED_EXTERNAL_ORIGIN or str(cid).startswith(
-                "adopted-"
-            )
+            pos = positions.get(acct, {}).get(sym)
+            is_synthetic_adopted = origin in (
+                _ADOPTED_EXTERNAL_ORIGIN,
+                _UNRESOLVED_ADOPTION_ORIGIN,
+            ) or str(cid).startswith("adopted-")
+            parent = None
             if is_synthetic_adopted:
-                pos = positions.get(acct, {}).get(sym)
+                # Never infer authority from an adoption id. Older versions could write
+                # OWNER_ADOPTED beside an unresolved scanner decision, even across restarts.
+                if (
+                    open_count != 1
+                    or origin != _ADOPTED_EXTERNAL_ORIGIN
+                    or entry_auth not in (_OWNER_ADOPTED_AUTHORITY, "OWNER_LINEAGE")
+                ):
+                    if origin != _UNRESOLVED_ADOPTION_ORIGIN or entry_auth != "AUTONOMOUS":
+                        with open_bounded_duckdb(lane.duckdb_path) as db:
+                            db.execute(
+                                "UPDATE paper_entry_decisions SET origin=?, "
+                                "entry_authority='AUTONOMOUS' WHERE client_order_id=?",
+                                [_UNRESOLVED_ADOPTION_ORIGIN, cid],
+                            )
+                    origin = _UNRESOLVED_ADOPTION_ORIGIN
+                    entry_auth = "AUTONOMOUS"
+            else:
+                try:
+                    parent = lane.trading_client.get_order_by_client_id(cid)
+                except APIError as exc:
+                    if exc.status_code != 404:
+                        raise
+                if parent is None:
+                    # A missing parent does not settle a submission. Keep the client id
+                    # and stop only for an unambiguous scanner leg. Otherwise adoption
+                    # protects the net holding under restricted authority.
+                    held = _position_identity(pos)
+                    if (
+                        held is None
+                        or held[:2] != (sym, side)
+                        or open_count != 1
+                        or not cid
+                        or entry_auth != "OPERATOR_CONFIRMED"
+                        or not (
+                            is_micro_live_origin(origin) or is_confidence_scaled_live_origin(origin)
+                        )
+                        or (is_micro_live_origin(origin) and held[2] > MICRO_LIVE_MAX_QTY)
+                        or (entry_qty is not None and held[2] > entry_qty)
+                        or not all(runner._positive_decimal(v) for v in (initial, stop, natr))
+                    ):
+                        continue
+            if parent is None:
                 if pos is None:
                     _close_flat_entry_decision(lane, sym=sym, cid=cid, prev_map=prev_map)
                     continue
@@ -16449,22 +16533,33 @@ def restore_guards(
                     triggered,
                     parent_stub,
                     child=child,
-                    adopted_external=True,
+                    adopted_external=is_synthetic_adopted,
                     peak_favorable_px=peak_px,
                     _synthetic_parent=True,
                     # The adoption id ends in its lifecycle id; the anchor is the one written
                     # when the position was first seen, so the stop stays where it was.
-                    lifecycle_id=str(cid).rsplit("-", 1)[-1],
+                    lifecycle_id=str(cid).rsplit("-", 1)[-1] if is_synthetic_adopted else cid,
                     adoption_anchor_price=anchor_px,
                     fractional_remainder=abs_qty - whole_qty,
-                    entry_authority=_normalize_guard_entry_authority(
-                        entry_auth, default="OWNER_LINEAGE"
-                    ),
+                    entry_origin=origin,
+                    entry_authority=_normalize_guard_entry_authority(entry_auth),
                     macro_regime=(int(row_macro_regime) if row_macro_regime is not None else None),
                 )
                 guard._apply_reconcile_state_payload(reconcile_state)
                 if sym in guards:
-                    raise PermissionError("Overlapping managed paper orders")
+                    existing = guards[sym]
+                    if (
+                        existing.lane.account != acct
+                        or existing.side != side
+                        or existing.entry_origin != _UNRESOLVED_ADOPTION_ORIGIN
+                        or origin != _UNRESOLVED_ADOPTION_ORIGIN
+                    ):
+                        raise PermissionError("Overlapping managed paper orders")
+                    # Duplicate synthetic claims on the same net holding share one exit.
+                    # Keep the oldest identity and the tightest protection.
+                    existing.stop = (max if side == "LONG" else min)(existing.stop, guard.stop)
+                    existing.triggered = existing.triggered or guard.triggered
+                    continue
                 # R9 P1-1: Merge warm runtime pending-fill/unresolved-successor identity BEFORE
                 # deciding whether a stop in the open-order list may tighten the guard's stop.
                 prev_adopted = prev_map.get(sym)
@@ -16497,13 +16592,6 @@ def restore_guards(
                 ):
                     _retain_linked_stop(guard)
                 guards[sym] = guard
-                continue
-            try:
-                parent = lane.trading_client.get_order_by_client_id(cid)
-            except APIError as exc:
-                if exc.status_code != 404:
-                    raise
-                # An ambiguous submission reserves its symbol in the durable entry journal.
                 continue
             is_tv_adopted = origin == "TV_HALF_AUTO_CONFIRMED" or str(cid).startswith("noesis-tv-")
             entry_plan = None
@@ -16713,6 +16801,10 @@ def restore_guards(
                     lane.broker_cancel(guard.parent.id)
                 else:
                     cancel_rest(lane, guard.parent.id)
+            if open_count > 1 and pos is not None:
+                # Preserve parent reconciliation and stale-rest cancellation above. Competing
+                # lifecycles get a single restricted adoption for the actual net holding.
+                continue
             if sym in guards:
                 raise PermissionError("Overlapping managed paper orders")
             prev_managed = prev_map.get(sym)
@@ -16956,7 +17048,9 @@ def _restore_reverse_queue(
             rows = db.execute(
                 "SELECT client_order_id,symbol,side,close_cause,reverse_queue_state "
                 "FROM paper_entry_decisions WHERE closed_at IS NOT NULL "
-                "AND reverse_queue_state IS NOT NULL ORDER BY closed_at"
+                "AND reverse_queue_state IS NOT NULL "
+                "AND (? OR origin IS DISTINCT FROM ?) ORDER BY closed_at",
+                [lane.environment != "LIVE", _UNRESOLVED_ADOPTION_ORIGIN],
             ).fetchall()
         for cid, symbol, side, cause, raw in rows:
             try:
@@ -17166,12 +17260,18 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             continue
         prev_guard.lane.assert_integrity()
         is_live_lane = prev_guard.lane.environment == "LIVE"
+        if is_live_lane and prev_guard.entry_origin == _UNRESOLVED_ADOPTION_ORIGIN:
+            continue
         has_owner_lineage = (
             _symbol_has_owner_lineage(prev_guard.lane, sym) if is_live_lane else False
         )
         is_conf_scaled_guard = is_live_lane and (
             is_confidence_scaled_live_origin(prev_guard.entry_origin)
-            or (not has_owner_lineage and is_live_dynamic_confidence_sizing_enabled())
+            or (
+                not is_micro_live_origin(prev_guard.entry_origin)
+                and not has_owner_lineage
+                and is_live_dynamic_confidence_sizing_enabled()
+            )
         )
         is_micro_guard = (
             is_live_lane
