@@ -15878,6 +15878,28 @@ def test_tier2_confirmed_tv_preset_live_4_session_presets_and_fail_closed(
     assert dry_res["venue_profile"] == LIVE_TIERED_VENUE_ID
     assert dry_sim.mutating_call_count == 0
 
+    # The funded confirmation must still read the strict shared policy before submission.
+    from tier0_sota.live.compounding_feedback import COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
+
+    invalid = shared_dir / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
+    invalid.write_text("{")
+    with (
+        mock.patch.object(execution.runner, "verify_live_environment", lambda: False),
+        pytest.raises(PermissionError, match="COMPOUNDING_BLEED_QUARANTINE"),
+    ):
+        execution.submit_confirmed_tv_preset_live(
+            shared_dir,
+            alert_id="aa00000000000001",
+            live_manifest_dir=live_dir,
+            qty=2,
+            dry_run=True,
+            now_utc=dry_sim.now,
+            farm=dry_farm,
+            data_client=_quotes_at(dry_sim.now),
+        )
+    assert dry_sim.mutating_call_count == 0
+    invalid.unlink()
+
     # 2. All 4 sessions ride their exact lossless preset mode and collar on the live venue.
     session_cases = [
         ("RTH", "STOP_MARKET", False, 0.0, "NVDA", "aa00000000000011"),

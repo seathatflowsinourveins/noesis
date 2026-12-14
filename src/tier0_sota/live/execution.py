@@ -71,7 +71,11 @@ from tier0_sota.live.compounding_feedback import (
     COMPOUNDING_FEEDBACK_MANIFEST_FILENAME,
     TCA_PARITY_MANIFEST_FILENAME,
     evaluate_symbol_feedback_gate,
+    feedback_policy_fields,
     load_compounding_feedback_policy,
+    paper_breaker_observation,
+    paper_feedback_policy_tags,
+    paper_side_kwargs,
     read_json_retry,
     resolve_be_activation_r_multiple,
     resolve_session_be_plus_fee_bps,
@@ -14817,10 +14821,11 @@ def _pyramid_in_memory_preflight_reason(
         eff_realized = min(realized_from_equity, realized_from_breaker)
     prior_loss_usd = max(Decimal("0"), -eff_realized)
     fuse_start_eq = getattr(lane.breaker, "start_equity", None) or lane.start_equity
-    if not lane.breaker.allow_entry() or (
+    fuse_breach = not lane.breaker.allow_entry() or (
         fuse_start_eq > Decimal("0")
         and prior_loss_usd / fuse_start_eq >= risk.DAILY_DRAWDOWN_BREAKER_PCT
-    ):
+    )
+    if fuse_breach and not lane.paper_breaker_record_only:
         return "DAILY_DRAWDOWN_FUSE_TRIPPED", {}
 
     if now_s is not None:
@@ -14838,6 +14843,7 @@ def _pyramid_in_memory_preflight_reason(
         "eff_crash": eff_crash,
         "eff_spread": eff_spread,
         "eff_realized": eff_realized,
+        **({"paper_fuse_breach": fuse_breach} if lane.paper_breaker_record_only else {}),
     }
 
 
@@ -14878,6 +14884,9 @@ def execute_house_money_pyramid_tranche(
     """
     lane.assert_integrity()
     sym = guard.symbol.strip().upper()
+    fb_gate = None
+    breaker = paper_breaker_observation(lane, now_utc) if lane.paper_breaker_record_only else None
+    add_breaches: list[str] = []
 
     def _blocked(
         reason: str,
@@ -14893,6 +14902,18 @@ def execute_house_money_pyramid_tranche(
             "reason": reason,
             "symbol": sym,
             "plan": plan,
+            **paper_feedback_policy_tags(
+                fb_gate,
+                environment=getattr(lane, "environment", None),
+                stage="pyramid",
+                side=guard.side,
+                at=now_utc,
+                breaker=breaker,
+                breaches=add_breaches,
+                lane_account=lane.account,
+                admitted=False,
+                hold_reasons=[reason],
+            ),
         }
 
     minute_et = _minute_of_day_et(now_utc)
@@ -14919,7 +14940,15 @@ def execute_house_money_pyramid_tranche(
         return _blocked(pre_reason, touch_cooldown=pre_reason != "PYRAMID_COOLDOWN_ACTIVE")
 
     mf_dir_fb = evidence_dir or manifest_dir or getattr(lane, "manifest_dir", None)
-    fb_gate = evaluate_symbol_feedback_gate(mf_dir_fb, sym, lane_account=lane.account)
+    if pre_ctx.get("paper_fuse_breach"):
+        add_breaches.append("K2_HOUSE_MONEY_ADD")
+    fb_gate = (
+        evaluate_symbol_feedback_gate(
+            mf_dir_fb, sym, lane_account=lane.account, side=guard.side, environment="PAPER"
+        )
+        if lane.paper_breaker_record_only
+        else evaluate_symbol_feedback_gate(mf_dir_fb, sym, lane_account=lane.account)
+    )
     if fb_gate.get("allowed") is not True:
         return _blocked("COMPOUNDING_BLEED_QUARANTINE")
     if not fb_gate.get("auto_leverage_allowed", True):
@@ -15056,11 +15085,15 @@ def execute_house_money_pyramid_tranche(
         is_leveraged_or_inverse=asset_policy.is_leveraged_or_inverse,
         catalyst_factor=g_cf,
     )
+    pyramid_options: dict[str, Any] = (
+        {"paper_record_only": True} if lane.paper_breaker_record_only else {}
+    )
     plan = conviction.evaluate_house_money_pyramid_tranche(
         pyramid_req,
         margin_snapshot=margin_snapshot,
         asset_policy=asset_policy,
         drawdown_breaker=lane.breaker,
+        **pyramid_options,
         rate_budget=None,
         now_s=now_utc.timestamp(),
     )
@@ -15316,6 +15349,17 @@ def execute_house_money_pyramid_tranche(
         "ok": True,
         "allowed": True,
         "reason": "PYRAMID_EXECUTED",
+        **paper_feedback_policy_tags(
+            fb_gate,
+            environment=lane.environment,
+            stage="pyramid",
+            side=guard.side,
+            at=now_utc,
+            breaker=breaker,
+            breaches=add_breaches,
+            lane_account=lane.account,
+            admitted=True,
+        ),
         "symbol": sym,
         "add_qty": new_whole_qty - existing_qty,
         "total_qty_after": new_whole_qty,
@@ -17901,7 +17945,11 @@ def admit_pending_reverse_on_tick(
     rev_max_qty: int | None = MICRO_LIVE_MAX_QTY if is_micro_live_rev else None
     rev_fb_env: Literal["PAPER", "LIVE"] = "LIVE" if is_live_farm else "PAPER"
     rev_fb_gate = evaluate_symbol_feedback_gate(
-        manifest_dir, eff_sym, lane_account=lane.account, environment=rev_fb_env
+        manifest_dir,
+        eff_sym,
+        lane_account=lane.account,
+        environment=rev_fb_env,
+        **paper_side_kwargs(eff_side if not is_live_farm else None),
     )
     if rev_fb_gate.get("allowed") is not True:
         lane.counters["disarmed_false_alarms"] = lane.counters.get("disarmed_false_alarms", 0) + 1
@@ -19629,6 +19677,7 @@ def run_execution(
     cal_path = evidence_dir / "historical_extreme_mover_calibration_manifest.json"
     tca_path = evidence_dir / "tca_calibration_manifest.json"
     state_path = manifest_dir / "paper_farm_execution_status.json"
+    report_options: dict[str, Any] = {} if is_live else {"paper_feedback_reporting": True}
     owned_valkey_pub = valkey_publisher is None
     valkey_pub = (
         valkey_publisher if valkey_publisher is not None else ValkeyExecutionPublisher.from_env()
@@ -19661,6 +19710,7 @@ def run_execution(
     scan_generation = ""
     cached_scan_sig: tuple[int, int, int] | None = None
     cached_scan_doc: dict[str, Any] | None = None
+    paper_scan_evidence: dict[str, Any] = {}
     cached_scan_ts: datetime | None = None
     cached_cal_sig: tuple[int, int, int] | None = None
     cached_cal_trails: dict[str, float] = {}
@@ -20982,9 +21032,15 @@ def run_execution(
             "mtf_sync_buffer_summary": mtf_sync_buffer.snapshot_summary(),
             **(
                 {
+                    # Last actual decision on this scan, without a policy reload.
+                    **(
+                        feedback_policy_fields(paper_scan_evidence)
+                        or paper_feedback_policy_tags(None, environment="PAPER", stage="scan")
+                    ),
                     "paper_lane_assignments": {
                         "candidates": {
                             s: plan.model_dump(mode="json")
+                            | plan.feedback_policy_tags()
                             | {
                                 "plan_only": (
                                     plan.account == IBKR_PAPER_ACCOUNT
@@ -20997,7 +21053,7 @@ def run_execution(
                         "positions": {
                             p["symbol"]: p["strategy_assignment"] for p in active_positions
                         },
-                    }
+                    },
                 }
                 if not is_live
                 else {}
@@ -21196,6 +21252,7 @@ def run_execution(
             scan_st = scan_path.stat()
         except FileNotFoundError:
             cached_scan_sig = None
+            paper_scan_evidence.clear()
             cached_scan_doc = None
             cached_scan_ts = None
             raise
@@ -21204,6 +21261,7 @@ def run_execution(
             doc = read_json_retry(scan_path)
             scan_ts = datetime.fromisoformat(doc["generated_at_utc"])
             cached_scan_sig = scan_sig
+            paper_scan_evidence.clear()
             cached_scan_doc = doc
             cached_scan_ts = scan_ts
         else:
@@ -21523,6 +21581,17 @@ def run_execution(
                 eff_reason = "ALREADY_OPEN_GUARD"
                 eff_actionable = False
             raw_rvol = _row_rvol(src_row)
+            observation = paper_feedback_policy_tags(
+                rot_fb_gate,
+                environment="LIVE" if is_live else "PAPER",
+                stage="rotation",
+                lane_account=tgt_acct,
+                side=tgt_side,
+                meta=rotation_observation,
+                admitted=eff_actionable,
+                hold_reasons=[] if eff_actionable else [eff_reason],
+                at=now,
+            )
             next_mover_rotation_queue.append(
                 {
                     "symbol": raw_sym,
@@ -21539,6 +21608,7 @@ def run_execution(
                     "target_lane_id": tgt_lane,
                     "actionable_now": eff_actionable,
                     "hold_reason": eff_reason,
+                    **observation,
                     "reentry_eligible": cd_ready,
                     "cooldown_remaining_secs": cd_rem,
                 }
@@ -21563,6 +21633,8 @@ def run_execution(
                 )
 
         for row in sources:
+            rot_fb_gate = None
+            rotation_observation = {} if is_live else feedback_policy_fields(row)
             if not row.get("extreme_mover_eligible"):
                 _append_rotation(
                     row,
@@ -21605,7 +21677,11 @@ def run_execution(
                 mtf_sync=mtf_sync_doc,
                 market_rows=rows,
                 manifest_dir=evidence_dir,
+                **report_options,
             )
+            if not is_live:
+                rotation_observation = feedback_policy_fields(decisive_row)
+                paper_scan_evidence.update(rotation_observation)
             if not decisive_row["admitted"]:
                 disarmed_false_alarms_total += 1
                 _append_rotation(
@@ -21786,7 +21862,11 @@ def run_execution(
                 lane = farm.lanes[plan.account]
                 rot_fb_env: Literal["PAPER", "LIVE"] = "LIVE" if is_live else "PAPER"
                 rot_fb_gate = evaluate_symbol_feedback_gate(
-                    evidence_dir, sym, lane_account=lane.account, environment=rot_fb_env
+                    evidence_dir,
+                    sym,
+                    lane_account=lane.account,
+                    environment=rot_fb_env,
+                    **paper_side_kwargs(side if not is_live else None),
                 )
                 if rot_fb_gate.get("allowed") is not True:
                     disarmed_false_alarms_total += 1
@@ -22546,13 +22626,18 @@ def run_execution(
             side=side,
             manifest_dir=evidence_dir,
             lane_account=lane.account,
+            **report_options,
         )
         if not decisive["admitted"]:
             disarmed_false_alarms_total += 1
             return
         fb_env: Literal["PAPER", "LIVE"] = "LIVE" if is_live else "PAPER"
         fb_gate = evaluate_symbol_feedback_gate(
-            evidence_dir, sym, lane_account=lane.account, environment=fb_env
+            evidence_dir,
+            sym,
+            lane_account=lane.account,
+            environment=fb_env,
+            **paper_side_kwargs(side if not is_live else None),
         )
         if fb_gate.get("allowed") is not True:
             disarmed_false_alarms_total += 1
@@ -24732,7 +24817,10 @@ def submit_confirmed_tv_preset_paper(
         if lane.environment != "PAPER":
             # This handoff is the paper one; a live lane has its own operator-confirmed path.
             raise PermissionError("Live execution disabled; paper_only=True enforced.")
-        tv_fb_gate = evaluate_symbol_feedback_gate(manifest_dir, sym, lane_account=lane.account)
+        tv_fb_gate = evaluate_symbol_feedback_gate(
+            manifest_dir, sym, lane_account=lane.account, side=route_side, environment="PAPER"
+        )
+        confirm_breaker = paper_breaker_observation(lane, now)
         if tv_fb_gate.get("allowed") is not True:
             raise PermissionError(f"COMPOUNDING_BLEED_QUARANTINE: {sym} refused on {lane.account}")
 
@@ -24852,7 +24940,16 @@ def submit_confirmed_tv_preset_paper(
             "ok": True,
             "dry_run": True,
             "would_submit": True,
-            "strategy_assignment": plan.model_dump(mode="json"),
+            **paper_feedback_policy_tags(
+                tv_fb_gate,
+                environment="PAPER",
+                stage="confirm",
+                side=route_side,
+                breaker=confirm_breaker,
+                at=now,
+                lane_account=lane.account,
+            ),
+            "strategy_assignment": plan.model_dump(mode="json") | plan.feedback_policy_tags(),
             "auto_leverage": (
                 plan.opportunity_leverage.model_dump(mode="json")
                 if plan.opportunity_leverage is not None
@@ -25047,6 +25144,16 @@ def submit_confirmed_tv_preset_paper(
             "dry_run": False,
             "would_submit": False,
             "submitted": True,
+            **paper_feedback_policy_tags(
+                tv_fb_gate,
+                environment="PAPER",
+                stage="confirm",
+                side=route_side,
+                breaker=confirm_breaker,
+                at=now,
+                lane_account=lane.account,
+                admitted=True,
+            ),
             "broker_order_id": broker_order_id,
             "client_order_id": cid,
             "broker_status": order_status,
