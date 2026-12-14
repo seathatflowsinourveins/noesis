@@ -3099,12 +3099,28 @@ def build_llm_harness_manifest(
             "by_upstream_source": dict(sorted(skills_by_source.items())),
         },
         "auth_and_routing_policy": {
-            "api_key_providers_allowed": ["anthropic", "openai"],
+            "api_key_providers_allowed": ["anthropic", "openai", "google"],
             "local_automation_router": {
                 "name": "omniroute",
                 "base_url": "http://127.0.0.1:20128",
                 "health_endpoint": "http://127.0.0.1:20128/api/health",
-                "oauth_auto_fallback": True,
+                "oauth_auto_fallback": False,
+                "banked_api_keys_admitted": True,
+                "interactive_oauth_admitted": False,
+                "native_login_preserved": True,
+                "oauth_off_gateway_required": True,
+                "api_key_only": True,
+                "combo_routing_permitted": False,
+                "emergency_fallback_env": "OMNIROUTE_EMERGENCY_FALLBACK=false",
+                "transport_switch_modes": ["direct", "omniroute-direct"],
+                "sota_routing_verdict": (
+                    "Admitted for Lane-2 banked_api workloads over loopback "
+                    "http://127.0.0.1:20128 (binding=omniroute-direct, API-key-only, "
+                    "OMNIROUTE_EMERGENCY_FALLBACK=false, zero combo routing) with seamless "
+                    "direct <-> omniroute-direct switching. Lane-1 interactive consumer OAuth "
+                    "remains 100% native login (interactive_oauth_admitted=false, fail-closed "
+                    "exit=3)."
+                ),
                 "windows_autostart": (
                     "omniroute autostart enable --no-tray (Startup OmniRoute.vbs) + Keep-Up"
                 ),
@@ -3126,6 +3142,63 @@ def build_llm_harness_manifest(
                 "vault_schema": "sota-anthropic-keybank.v1",
                 "ci_dispatch_provider": "anthropic-banked-sota",
                 "never_override_interactive_cli": True,
+            },
+            "three_lane_auth_split": {
+                "lane_1_interactive_first_party_oauth": {
+                    "scope": (
+                        "Interactive human & agent CLI sessions (Antigravity, Claude Code, "
+                        "Codex, Gemini CLI, OpenCode, Pi)"
+                    ),
+                    "auth_mode": "native-first-party-oauth",
+                    "native_login_preserved": True,
+                    "zero_global_api_key_override": True,
+                    "never_override_interactive_cli": True,
+                    "oauth_off_gateway": True,
+                },
+                "lane_2_programmatic_off_hot_path_sota_frameworks": {
+                    "scope": (
+                        "Programmatic off-hot-path SOTA frameworks (Promptfoo, Inspect AI, "
+                        "DSPy/GEPA, Pydantic AI, DBOS, evals/edgar_catalyst_workflow.py)"
+                    ),
+                    "secret_injection": "fnox exec --profile banked_api --no-defaults -- <cmd>",
+                    "fnox_profile": "banked_api",
+                    "allowed_providers": ["anthropic", "openai", "google"],
+                    "direct_official_sdks_only": ["anthropic", "openai", "google-genai"],
+                    "transport_modes": ["direct", "omniroute-direct"],
+                    "seamless_switch_contract": (
+                        "Explicit per-invocation switch between direct official SDK endpoints "
+                        "and loopback OmniRoute (http://127.0.0.1:20128, binding=omniroute-direct, "
+                        "API-key-only, OMNIROUTE_EMERGENCY_FALLBACK=false, zero combo routing)"
+                    ),
+                    "omniroute_loopback_base_url": "http://127.0.0.1:20128",
+                    "omniroute_api_key_only": True,
+                    "omniroute_combo_routing_permitted": False,
+                    "google_key_env": "GEMINI_API_KEY",
+                    "forbidden_google_key_envs": [
+                        "GOOGLE_API_KEY",
+                        "PALM_API_KEY",
+                        "VERTEX_API_KEY",
+                        "GOOGLE_GENAI_USE_VERTEXAI",
+                    ],
+                    "funded_sqlite_ledger": (
+                        "single WSL2 funding.sqlite3 via "
+                        "dispatch_route.py funded init|reserve|reconcile"
+                    ),
+                    "monthly_pool_ledger": (
+                        "evals.banked_api_pool_ledger ($25.00 UTC monthly cap)"
+                    ),
+                    "github_actions_environment": "sota-evals",
+                    "runbook": "docs/API_BANK_RUNBOOK.md",
+                },
+                "lane_3_zero_llm_trading_hot_path": {
+                    "scope": (
+                        "Deterministic market-data scanner, NautilusTrader engine, "
+                        "Paper Farm, and immutable risk kernel"
+                    ),
+                    "llm_calls_permitted": False,
+                    "immutable_risk_kernel": "src/tier0_sota/risk.py",
+                    "live_execution_enabled_default": False,
+                },
             },
             "github_actions_workflow": ".github/workflows/multi-model-sota.yml",
         },

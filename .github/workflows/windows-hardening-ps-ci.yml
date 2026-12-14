@@ -3,12 +3,16 @@ name: Plane 3 Windows PowerShell
 on:
   pull_request:
     paths:
+      - 'scripts/preflight_resume.ps1'
+      - 'tests/test_item736_final_residuals_and_24x5_sip.py'
       - 'scripts/windows_hardening/**'
       - 'tests/windows_hardening/**'
       - '.github/workflows/windows-hardening-ps-ci.yml'
   push:
     branches: [main]
     paths:
+      - 'scripts/preflight_resume.ps1'
+      - 'tests/test_item736_final_residuals_and_24x5_sip.py'
       - 'scripts/windows_hardening/**'
       - 'tests/windows_hardening/**'
       - '.github/workflows/windows-hardening-ps-ci.yml'
@@ -31,7 +35,7 @@ jobs:
         shell: pwsh
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
