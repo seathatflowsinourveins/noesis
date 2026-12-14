@@ -1140,6 +1140,7 @@
     "docker/marimo/scratchpad.py",
     "docker/otel-collector-config.yaml",
     "docker/prometheus.yml",
+    "docker/prometheus_genai.test.yml",
     "docker/prometheus_rules.yml",
     "docker/systemd/ibkr-paper-novnc.service",
     "docker/systemd/orca-serve.service.d/15-noesis-loopback-16768.conf",
