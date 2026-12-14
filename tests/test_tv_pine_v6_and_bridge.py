@@ -1246,6 +1246,12 @@ def test_wave1b_pine_v6_parity_collars_htf_idx_1t_aggressor_hud_and_screener() -
     # 1. Off-hours collared STOP_LIMIT parity (35 bps PM/AH, 50 bps ON) via strategy.order
     #    with calc_on_order_fills=true, pending-entry cancellation, and cancel-before-close DD fuse.
     assert "calc_on_order_fills=true" in strat_src
+    assert "varip int last_fill_events" in strat_src
+    assert "2 * strategy.closedtrades + strategy.opentrades" in strat_src
+    assert "bool fill_recalc" in strat_src
+    assert "if not fill_recalc and sess_dd_pct >= i_max_dd_pct" in strat_src
+    assert "else if barstate.isconfirmed and not fill_recalc and is_24x5_open" in strat_src
+    assert "bool exited_leg =" in strat_src
     assert "collar_bps = is_rth ? 0 : is_ext ? 35 : 50" in strat_src
     assert 'strategy.order("T0_L_SL_LMT", strategy.short' in strat_src
     assert 'strategy.order("T0_S_SL_LMT", strategy.long' in strat_src

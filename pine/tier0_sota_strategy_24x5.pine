@@ -657,6 +657,17 @@ var int   last_exit_ts    = na
 var int   last_exit_dir   = 0
 var bool  did_reverse     = false
 var bool  entry_was_ext_rev = false
+varip int last_fill_events   = 0
+varip int last_entry_dir_ip  = 0
+var int   prev_closed_trades = 0
+
+// Isolate calc_on_order_fills intrabar recalculations from bar-close trading/trailing decisions.
+// On historical bars, barstate.isconfirmed is true even during an extra fill recalculation, so
+// gating close-based signal and ratchet updates on `not fill_recalc` prevents intrabar lookahead
+// while preserving immediate fill-linked protection initialization (AGENTS.md parity).
+int  cur_fill_events = 2 * strategy.closedtrades + strategy.opentrades
+bool fill_recalc     = cur_fill_events != last_fill_events
+last_fill_events    := cur_fill_events
 
 if na(last_sess_day) or sess_day_key != last_sess_day
     last_sess_day := sess_day_key
@@ -664,11 +675,13 @@ if na(last_sess_day) or sess_day_key != last_sess_day
     dd_tripped    := false
 
 float sess_dd_pct = not na(day_start_eq) and day_start_eq > 0 ? math.max(0.0, (day_start_eq - strategy.equity) / day_start_eq * 100.0) : 0.0
-if sess_dd_pct >= i_max_dd_pct
+if not fill_recalc and sess_dd_pct >= i_max_dd_pct
     dd_tripped := true
 
 int cur_pos_dir = strategy.position_size > 0 ? 1 : strategy.position_size < 0 ? -1 : 0
 float cur_entry = cur_pos_dir != 0 ? strategy.position_avg_price : na
+if cur_pos_dir != 0
+    last_entry_dir_ip := cur_pos_dir
 
 // Cancel all active RTH STOP_MARKET and off-hours collared STOP_LIMIT stop orders.
 cancel_active_stops() =>
@@ -690,10 +703,11 @@ if sess_changed and cur_pos_dir == 0
     cancel_active_stops()
 
 // Detect broker-emulator fills & exits cleanly (including immediate calc_on_order_fills fills)
-if prev_pos_dir != 0 and cur_pos_dir == 0
+bool exited_leg = (prev_pos_dir != 0 and cur_pos_dir == 0) or (strategy.closedtrades > prev_closed_trades and cur_pos_dir == 0)
+if exited_leg
     cancel_active_stops()
     cancel_pending_entries()
-    last_exit_dir := prev_pos_dir
+    last_exit_dir := prev_pos_dir != 0 ? prev_pos_dir : last_entry_dir_ip
     last_exit_ts  := time_close
     init_stop_px  := na
     stop_px       := na
@@ -713,24 +727,33 @@ if prev_pos_dir != cur_pos_dir and cur_pos_dir != 0
     lock_tier    := 0
     leg_schedule := sched_id
     entry_was_ext_rev := did_reverse or (not na(vwap_val) and cur_entry > 0 and math.abs(cur_entry - vwap_val) >= cur_entry * 1.5 * natr_out)
-    // Off-hours fill parity (ADR-0007 / engine.py) under calc_on_order_fills=true:
+    // Immediate fill-linked protection parity (ADR-0007 / engine.py) under calc_on_order_fills=true:
     // classify intrabar fill session using bar-open NY time (`time`, not `time_close`) so a
     // 09:29 ET premarket fill on the bar ending 09:30 installs its 35bp collared STOP_LIMIT
-    // immediately before the remainder of the fill bar runs.
+    // immediately before the remainder of the fill bar runs, and RTH fills bind to fill `cur_entry`.
     int fill_ny_mins = hour(time, "America/New_York") * 60 + minute(time, "America/New_York")
     bool fill_is_rth = fill_ny_mins >= 570 and fill_ny_mins < rth_end_mins
     bool fill_is_ext = (fill_ny_mins >= 240 and fill_ny_mins < 570) or (fill_ny_mins >= rth_end_mins and fill_ny_mins < 1200)
     int fill_collar_bps = fill_is_rth ? 0 : fill_is_ext ? 35 : 50
-    if not fill_is_rth and not na(stop_px)
-        float fill_qty = math.abs(strategy.position_size)
-        float fill_lim = collared_stop_limit(stop_px, cur_pos_dir, fill_collar_bps)
-        cancel_active_stops()
-        if cur_pos_dir == 1
-            strategy.order("T0_L_SL_LMT", strategy.short, qty=fill_qty, stop=stop_px, limit=fill_lim, oca_name="T0_L_EXIT", oca_type=strategy.oca.cancel, comment="R612_LMT_" + str.tostring(fill_collar_bps) + "bp_INIT", disable_alert=true)
+    if not na(stop_px)
+        if not fill_is_rth
+            float fill_qty = math.abs(strategy.position_size)
+            float fill_lim = collared_stop_limit(stop_px, cur_pos_dir, fill_collar_bps)
+            cancel_active_stops()
+            if cur_pos_dir == 1
+                strategy.order("T0_L_SL_LMT", strategy.short, qty=fill_qty, stop=stop_px, limit=fill_lim, oca_name="T0_L_EXIT", oca_type=strategy.oca.cancel, comment="R612_LMT_" + str.tostring(fill_collar_bps) + "bp_INIT", disable_alert=true)
+            else
+                strategy.order("T0_S_SL_LMT", strategy.long, qty=fill_qty, stop=stop_px, limit=fill_lim, oca_name="T0_S_EXIT", oca_type=strategy.oca.cancel, comment="R612_LMT_" + str.tostring(fill_collar_bps) + "bp_INIT", disable_alert=true)
         else
-            strategy.order("T0_S_SL_LMT", strategy.long, qty=fill_qty, stop=stop_px, limit=fill_lim, oca_name="T0_S_EXIT", oca_type=strategy.oca.cancel, comment="R612_LMT_" + str.tostring(fill_collar_bps) + "bp_INIT", disable_alert=true)
+            if cur_pos_dir == 1
+                strategy.cancel("T0_L_SL_LMT")
+                strategy.exit("T0_L_SL", from_entry="T0_LONG", stop=stop_px, comment="R612_INIT", disable_alert=true)
+            else
+                strategy.cancel("T0_S_SL_LMT")
+                strategy.exit("T0_S_SL", from_entry="T0_SHORT", stop=stop_px, comment="R612_INIT", disable_alert=true)
 
-prev_pos_dir := cur_pos_dir
+prev_pos_dir       := cur_pos_dir
+prev_closed_trades := strategy.closedtrades
 
 standard_minute  = chart.is_standard and timeframe.isminutes and timeframe.multiplier == 1
 bench_age_ms     = not na(mkt_close_ts) ? time_close - mkt_close_ts : 999999999
@@ -743,8 +766,8 @@ float cur_bar_best  = cur_pos_dir == 1 ? math.max(nz(best_px, cur_entry), high) 
 float cur_leg_risk  = cur_pos_dir != 0 and not na(cur_entry) and not na(init_stop_px) ? math.max(syminfo.mintick, math.abs(cur_entry - init_stop_px)) : na
 float cur_r_mult    = cur_pos_dir != 0 and not na(cur_leg_risk) and not na(cur_bar_best) ? cur_pos_dir * (cur_bar_best - cur_entry) / cur_leg_risk : 0.0
 float cur_peak_pb   = cur_pos_dir == 1 and not na(cur_bar_best) and cur_bar_best > 0 ? math.max(0.0, (cur_bar_best - close) / cur_bar_best) : cur_pos_dir == -1 and not na(cur_bar_best) and cur_bar_best > 0 ? math.max(0.0, (close - cur_bar_best) / cur_bar_best) : 0.0
-peak_hit_exhaustion = barstate.isconfirmed and is_24x5_open and i_fast_sell_rev and cur_pos_dir == 1 and not na(cur_leg_risk) and ((cur_r_mult >= 2.5 and cur_peak_pb >= min_non_noise_trail_pct and close < open) or (parabolic_top and cur_r_mult >= 1.5 and clv <= -0.25 and cur_peak_pb >= min_non_noise_trail_pct))
-fast_sell_nn_trend  = barstate.isconfirmed and is_24x5_open and cur_pos_dir != 0 and be_armed and cur_peak_pb >= fast_sell_rev_pct and ((cur_pos_dir == 1 and close < open and close < ema_fast) or (cur_pos_dir == -1 and close > open and close > ema_fast))
+peak_hit_exhaustion = barstate.isconfirmed and not fill_recalc and is_24x5_open and i_fast_sell_rev and cur_pos_dir == 1 and not na(cur_leg_risk) and ((cur_r_mult >= 2.5 and cur_peak_pb >= min_non_noise_trail_pct and close < open) or (parabolic_top and cur_r_mult >= 1.5 and clv <= -0.25 and cur_peak_pb >= min_non_noise_trail_pct))
+fast_sell_nn_trend  = barstate.isconfirmed and not fill_recalc and is_24x5_open and cur_pos_dir != 0 and be_armed and cur_peak_pb >= fast_sell_rev_pct and ((cur_pos_dir == 1 and close < open and close < ema_fast) or (cur_pos_dir == -1 and close > open and close > ema_fast))
 bool flattened_rev = false
 
 if dd_tripped
@@ -753,7 +776,7 @@ if dd_tripped
     if cur_pos_dir != 0
         strategy.close_all(comment="DD_FUSE_HALT", disable_alert=true)
     pending_rev_dir := 0
-else if barstate.isconfirmed and is_24x5_open
+else if barstate.isconfirmed and not fill_recalc and is_24x5_open
     if cur_pos_dir != 0
         bool climax_exit = cur_pos_dir == 1 and (fast_sell_climax or peak_hit_exhaustion)
         bool climax_flip = climax_exit and can_direct_short

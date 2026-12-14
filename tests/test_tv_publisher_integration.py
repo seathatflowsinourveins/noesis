@@ -1935,3 +1935,240 @@ def test_wave1b_systemd_units_and_just_tv_publish_contract():
     assert "Unit=tier0-tv-publisher.service" in timer
     assert "\ntv-publish *args:\n" in justfile
     assert "tier0_sota.tv.publisher" in justfile
+
+
+def test_wave1b_duplicate_recovery_refuses_expired_and_recovers_interrupted_commit_window(
+    tmp_path, monkeypatch, frozen_release
+):
+    """Expired duplicate recovery refuses staging; interrupted commit window recovers."""
+    import duckdb
+
+    from tier0_sota.tv import bridge as tv_bridge
+
+    release, digest = frozen_release
+    out, state = tmp_path / "pub_out", tmp_path / "pub_state"
+    out.mkdir(mode=0o700)
+    state.mkdir(mode=0o700)
+    movers = tmp_path / "movers.json"
+    cal = tmp_path / "cal.json"
+    _licensed_scan(movers, digest=digest)
+    cal_sha = _licensed_calibration(cal)
+
+    monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer(1))
+    monkeypatch.setattr(rc, "verify_release_code_digest", lambda release_dir=None: (digest, None))
+    _, _, verdict = p.publish_generation(
+        movers=movers,
+        ranking=None,
+        out=out,
+        state=state,
+        release=release,
+        calibration=cal,
+        calibration_sha256=cal_sha,
+        prepare=p._prepare_publication,
+    )
+    assert verdict == "pass"
+
+    fresh_recv = _observer(1)[1]
+    expired_recv = _observer(3600)[1]  # 1 hour later -> well past freshness ceiling
+
+    # A) Interrupted after Decision-11 intake commit (before staging): retrying after expiry MUST
+    #    NOT stage the expired signal even though the historical intake receipt was actionable.
+    exp_dir = tmp_path / "exp_case"
+    exp_dir.mkdir(mode=0o700)
+    exp_staged = exp_dir / "staged_tv_presets.json"
+    exp_db = exp_dir / "intake.duckdb"
+
+    real_stage = tv_bridge._stage_validated_decision11_batch
+
+    def _boom_stage(*args, **kwargs):
+        raise RuntimeError("simulated crash before staging")
+
+    monkeypatch.setattr(tv_bridge, "_stage_validated_decision11_batch", _boom_stage)
+    with pytest.raises(RuntimeError, match="simulated crash before staging"):
+        tv_bridge.ingest_decision11_publisher_manifest(
+            out / p.ALERT_FILE,
+            movers_path=movers,
+            calibration_pin_path=cal,
+            calibration_sha256=cal_sha,
+            release_dir=release,
+            intake_db_path=exp_db,
+            staged_path=exp_staged,
+            source_kind="LICENSED_LOCAL",
+            receiver_clock_evidence=fresh_recv,
+        )
+    monkeypatch.setattr(tv_bridge, "_stage_validated_decision11_batch", real_stage)
+    assert not exp_staged.exists()
+
+    late_retry = tv_bridge.ingest_decision11_publisher_manifest(
+        out / p.ALERT_FILE,
+        movers_path=movers,
+        calibration_pin_path=cal,
+        calibration_sha256=cal_sha,
+        release_dir=release,
+        intake_db_path=exp_db,
+        staged_path=exp_staged,
+        source_kind="LICENSED_LOCAL",
+        receiver_clock_evidence=expired_recv,
+    )
+    assert late_retry["ok"] is True
+    assert late_retry["duplicate_count"] >= 1
+    assert late_retry["staged_count"] == 0
+    assert not exp_staged.exists()
+    assert any(
+        r.get("recovery_eligible") is False
+        and r.get("recovery_refused_outcome")
+        == tv_bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
+        for r in late_retry["results"]
+    )
+
+    # B) Crash AFTER persist_tv_presets_duckdb() commits (simulated _atomic_write_json failure):
+    #    tv_staged_pending_publications preserves recoverability while fresh, and once completed
+    #    the pending table is cleared and archived presets are never resurrected.
+    win_dir = tmp_path / "commit_window"
+    win_dir.mkdir(mode=0o700)
+    win_staged = win_dir / "staged_tv_presets.json"
+    win_db = win_dir / "intake.duckdb"
+    real_atomic_write = tv_bridge._atomic_write_json
+
+    def _fail_json_write(*args, **kwargs):
+        raise OSError("simulated crash after DuckDB audit commit")
+
+    monkeypatch.setattr(tv_bridge, "_atomic_write_json", _fail_json_write)
+    with pytest.raises(OSError, match="simulated crash after DuckDB audit commit"):
+        tv_bridge.ingest_decision11_publisher_manifest(
+            out / p.ALERT_FILE,
+            movers_path=movers,
+            calibration_pin_path=cal,
+            calibration_sha256=cal_sha,
+            release_dir=release,
+            intake_db_path=win_db,
+            staged_path=win_staged,
+            source_kind="LICENSED_LOCAL",
+            receiver_clock_evidence=fresh_recv,
+        )
+    monkeypatch.setattr(tv_bridge, "_atomic_write_json", real_atomic_write)
+    assert not win_staged.exists()
+    audit_db = tv_bridge._resolve_tv_audit_duckdb_path(win_staged)
+    with duckdb.connect(str(audit_db), read_only=True) as conn:
+        staged_row = conn.execute("SELECT COUNT(*) FROM tv_staged_presets").fetchone()
+        pending_row = conn.execute("SELECT COUNT(*) FROM tv_staged_pending_publications").fetchone()
+        assert staged_row is not None and staged_row[0] >= 1
+        assert pending_row is not None and pending_row[0] >= 1
+
+    recovered = tv_bridge.ingest_decision11_publisher_manifest(
+        out / p.ALERT_FILE,
+        movers_path=movers,
+        calibration_pin_path=cal,
+        calibration_sha256=cal_sha,
+        release_dir=release,
+        intake_db_path=win_db,
+        staged_path=win_staged,
+        source_kind="LICENSED_LOCAL",
+        receiver_clock_evidence=fresh_recv,
+    )
+    assert recovered["ok"] is True
+    assert recovered["duplicate_count"] >= 1
+    assert recovered["staged_count"] >= 1
+    assert win_staged.is_file()
+    with duckdb.connect(str(audit_db), read_only=True) as conn:
+        cleared_row = conn.execute("SELECT COUNT(*) FROM tv_staged_pending_publications").fetchone()
+        assert cleared_row is not None and cleared_row[0] == 0
+
+    # Once completed and removed/archived, retry must NOT resurrect.
+    win_staged.unlink()
+    no_resurrect = tv_bridge.ingest_decision11_publisher_manifest(
+        out / p.ALERT_FILE,
+        movers_path=movers,
+        calibration_pin_path=cal,
+        calibration_sha256=cal_sha,
+        release_dir=release,
+        intake_db_path=win_db,
+        staged_path=win_staged,
+        source_kind="LICENSED_LOCAL",
+        receiver_clock_evidence=fresh_recv,
+    )
+    assert no_resurrect["ok"] is True and no_resurrect["staged_count"] == 0
+    assert not win_staged.exists()
+
+    # C) Failure during Parquet export AFTER DuckDB commit also stays recoverable while fresh.
+    pq_dir = tmp_path / "parquet_window"
+    pq_dir.mkdir(mode=0o700)
+    pq_staged = pq_dir / "staged_tv_presets.json"
+    pq_db = pq_dir / "intake.duckdb"
+    real_replace = tv_bridge.os.replace
+
+    def _fail_parquet_replace(src, dst):
+        if str(dst).endswith("tv_staged_presets.parquet"):
+            raise OSError("simulated Parquet export crash after DuckDB commit")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(tv_bridge.os, "replace", _fail_parquet_replace)
+    with pytest.raises(OSError, match="simulated Parquet export crash"):
+        tv_bridge.ingest_decision11_publisher_manifest(
+            out / p.ALERT_FILE,
+            movers_path=movers,
+            calibration_pin_path=cal,
+            calibration_sha256=cal_sha,
+            release_dir=release,
+            intake_db_path=pq_db,
+            staged_path=pq_staged,
+            source_kind="LICENSED_LOCAL",
+            receiver_clock_evidence=fresh_recv,
+        )
+    monkeypatch.setattr(tv_bridge.os, "replace", real_replace)
+    assert not pq_staged.exists()
+
+    pq_recovered = tv_bridge.ingest_decision11_publisher_manifest(
+        out / p.ALERT_FILE,
+        movers_path=movers,
+        calibration_pin_path=cal,
+        calibration_sha256=cal_sha,
+        release_dir=release,
+        intake_db_path=pq_db,
+        staged_path=pq_staged,
+        source_kind="LICENSED_LOCAL",
+        receiver_clock_evidence=fresh_recv,
+    )
+    assert pq_recovered["ok"] is True
+    assert pq_recovered["duplicate_count"] >= 1
+    assert pq_recovered["staged_count"] >= 1
+    assert pq_staged.is_file()
+    assert (pq_dir / "tv_staged_presets.parquet").is_file()
+
+
+def test_wave1b_windows_host_clock_fallback_and_ps1_wsl2_reader_routing(monkeypatch):
+    """_read_host_clock avoids Unix-only AttributeError on Windows; ps1 routes through WSL2."""
+    import time
+    from pathlib import Path
+
+    monkeypatch.delattr(time, "CLOCK_REALTIME", raising=False)
+    monkeypatch.delattr(time, "CLOCK_BOOTTIME", raising=False)
+    monkeypatch.delattr(time, "clock_getres", raising=False)
+    monkeypatch.delattr(time, "clock_gettime_ns", raising=False)
+
+    obs = rc.capture_observer_clock_evidence(observer_id="win-test", read_host_clock=True)
+    assert obs["host_clock_read"] is True
+    assert isinstance(obs["clock_resolution_us"], int) and obs["clock_resolution_us"] >= 1
+    assert obs["boottime_ns"] is None
+    assert obs["timebase_id"] is None
+
+    # Cross-host read without paired offset evidence fails closed with UNAVAILABLE_CLOCK_UNVERIFIED.
+    linux_pub = _observer(1)[1]
+    fresh = rc.evaluate_clock_freshness(linux_pub, obs, ceiling_seconds=60)
+    assert fresh["available"] is False
+    assert fresh["verdict"] == rc.UNAVAILABLE_CLOCK_UNVERIFIED
+
+    ps1_text = (Path(__file__).resolve().parents[1] / "scripts" / "tv_console.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert "function Invoke-Tier0DisplayVerify" in ps1_text
+    assert "wsl.exe -d $distro -- bash -lc" in ps1_text
+    assert "wslpath -w" in ps1_text
+    assert (
+        "Invoke-Tier0DisplayVerify -PublisherOutDir $PublisherOutDir -PrintFlag '--print-payload'"
+        in ps1_text
+    )
+    assert (
+        "Invoke-Tier0DisplayVerify -PublisherOutDir $PublisherOutDir "
+        "-PrintFlag '--print-watchlist-path'" in ps1_text
+    )

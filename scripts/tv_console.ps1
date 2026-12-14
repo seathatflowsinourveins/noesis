@@ -141,16 +141,78 @@ function Resolve-Tier0PublisherOutDir {
     return $dir
 }
 
+function Invoke-Tier0DisplayVerify {
+    [CmdletBinding()]
+    param(
+        [string]$PublisherOutDir = '',
+        [Parameter(Mandatory)][ValidateSet('--print-payload', '--print-watchlist-path')][string]$PrintFlag
+    )
+    $rawDir = if ($PublisherOutDir) { $PublisherOutDir } elseif ($env:TIER0_TV_PUBLISHER_OUT_DIR) { $env:TIER0_TV_PUBLISHER_OUT_DIR } else { '' }
+    if ($rawDir -and ($rawDir -match 'tv_sota_pack')) {
+        throw "Display reads require governed publisher out dir with matching receipts (disjoint from tv_sota_pack): $rawDir"
+    }
+    if ($IsLinux -or $IsMacOS) {
+        $pubDir = Resolve-Tier0PublisherOutDir -PublisherOutDir $PublisherOutDir
+        $out = Invoke-Tier0Python -Arguments @('-B', '-m', 'tier0_sota.tv.publisher', 'verify-display', '--out-dir', $pubDir, '--require-available', $PrintFlag)
+        if ($LASTEXITCODE -ne 0) { throw "verify_display_bytes() validation failed for publisher out dir '$pubDir'" }
+        return $out
+    }
+    # Native Windows host: tier0-tv-publisher runs in WSL2 Linux with linux-boottime:<boot_id> clock
+    # evidence; route display verification through the supported WSL2 Linux reader so two-stage 60s
+    # freshness and companion receipt checks remain active fail-closed.
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+        throw "Native Windows display freshness verification requires the WSL2 Linux reader ('wsl.exe -d Noesis-SOTA'); refusing unverified display read."
+    }
+    $distro = if ($env:TIER0_WSL_DISTRO) { $env:TIER0_WSL_DISTRO } else { 'Noesis-SOTA' }
+    $linuxScript = @'
+set -euo pipefail
+repo_root="$1"
+raw_out="$2"
+print_flag="$3"
+if [[ -z "$repo_root" ]]; then
+  repo_root="$HOME/noesis"
+elif [[ "$repo_root" == [A-Za-z]:* || "$repo_root" == ''* ]]; then
+  repo_root="$(wslpath -u "$repo_root")"
+fi
+if [[ -z "$raw_out" ]]; then
+  pub_dir="$HOME/.local/state/noesis/tv-publisher/out"
+elif [[ "$raw_out" == [A-Za-z]:* || "$raw_out" == ''* ]]; then
+  pub_dir="$(wslpath -u "$raw_out")"
+else
+  pub_dir="$raw_out"
+fi
+case "$pub_dir" in
+  *tv_sota_pack*)
+    printf '[ERR] Display reads require governed publisher out dir disjoint from tv_sota_pack: %s
+' "$pub_dir" >&2
+    exit 1
+    ;;
+esac
+if [[ -x "$repo_root/.venv/bin/python" ]]; then
+  py="$repo_root/.venv/bin/python"
+elif [[ -x "$HOME/noesis/.venv/bin/python" ]]; then
+  py="$HOME/noesis/.venv/bin/python"
+else
+  py="python3"
+fi
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$repo_root/src" "$py" -B -m tier0_sota.tv.publisher verify-display --out-dir "$pub_dir" --require-available "$print_flag"
+'@
+    $linuxCmd = ($linuxScript -replace "`r`n", "`n")
+    $out = & wsl.exe -d $distro -- bash -lc $linuxCmd _ $script:Tier0RepoRoot $rawDir $PrintFlag
+    if ($LASTEXITCODE -ne 0) {
+        $label = if ($rawDir) { $rawDir } else { "WSL2($distro):~/.local/state/noesis/tv-publisher/out" }
+        throw "WSL2 verify_display_bytes() validation failed for publisher out dir '$label'"
+    }
+    return $out
+}
+
 function tv-watchlist-payload {
     [CmdletBinding()]
     param(
         [string]$PublisherOutDir = ''
     )
-    $pubDir = Resolve-Tier0PublisherOutDir -PublisherOutDir $PublisherOutDir
     # Validate all four retained display artifacts, receipts, availability, and 60s freshness fail-closed.
-    $res = Invoke-Tier0Python -Arguments @('-B', '-m', 'tier0_sota.tv.publisher', 'verify-display', '--out-dir', $pubDir, '--require-available', '--print-payload')
-    if ($LASTEXITCODE -ne 0) { throw "verify_display_bytes() validation failed for publisher out dir '$pubDir'" }
-    $res
+    Invoke-Tier0DisplayVerify -PublisherOutDir $PublisherOutDir -PrintFlag '--print-payload'
 }
 
 function tv-sync-pine {
@@ -198,14 +260,22 @@ function tv-copy-watchlist {
     param(
         [string]$PublisherOutDir = ''
     )
-    $pubDir = Resolve-Tier0PublisherOutDir -PublisherOutDir $PublisherOutDir
     # Fail-closed receipt, availability, and 60s freshness check strictly before clipboard copy.
-    $watchPath = (Invoke-Tier0Python -Arguments @('-B', '-m', 'tier0_sota.tv.publisher', 'verify-display', '--out-dir', $pubDir, '--require-available', '--print-watchlist-path') | Select-Object -Last 1)
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($watchPath)) {
-        throw "verify_display_bytes() validation failed for publisher out dir '$pubDir'; clipboard untouched."
+    $watchPath = (Invoke-Tier0DisplayVerify -PublisherOutDir $PublisherOutDir -PrintFlag '--print-watchlist-path' | Select-Object -Last 1)
+    if ([string]::IsNullOrWhiteSpace($watchPath)) {
+        throw "verify_display_bytes() returned an empty watchlist path; clipboard untouched."
     }
-    $watchPath.Trim() | Set-Clipboard
-    Write-Host "[OK] Verified display receipts via verify_display_bytes() and copied watchlist path: $($watchPath.Trim())" -ForegroundColor Green
+    $clipPath = $watchPath.Trim()
+    if (-not ($IsLinux -or $IsMacOS)) {
+        $distro = if ($env:TIER0_WSL_DISTRO) { $env:TIER0_WSL_DISTRO } else { 'Noesis-SOTA' }
+        $winPath = (& wsl.exe -d $distro -- wslpath -w $clipPath | Select-Object -Last 1)
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($winPath)) {
+            throw "Failed to convert verified WSL2 watchlist path '$clipPath' via wslpath -w; clipboard untouched."
+        }
+        $clipPath = $winPath.Trim()
+    }
+    $clipPath | Set-Clipboard
+    Write-Host "[OK] Verified display receipts via verify_display_bytes() and copied watchlist path: $clipPath" -ForegroundColor Green
     Write-Host "[TV] TradingView -> Watchlist menu (...) -> Import list... -> Ctrl+V -> Open" -ForegroundColor Yellow
 }
 
