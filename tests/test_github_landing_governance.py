@@ -7,6 +7,7 @@ Offline only: these tests read committed files (workflows, the ruleset snapshot,
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
@@ -1427,6 +1429,164 @@ def test_pre_commit_hooks_are_sha_pinned_and_match_mise() -> None:
             assert match["tag"].removeprefix("v").startswith(f"{mise_tools[tool]}."), repo["repo"]
 
 
+DOCKERFILE_FROM_LINE = re.compile(r"^\s*FROM\s+(?P<rest>.+?)\s*$", re.IGNORECASE)
+DOCKERFILE_PINNED_FROM = re.compile(
+    r"^(?:--platform=\S+\s+)?(?P<image>(?:[^\s:/@]+/)+[^\s:/@]+):(?P<tag>[^\s@]+)@sha256:(?P<digest>[0-9a-f]{64})(?:\s+(?i:AS)\s+\S+)?$"
+)
+
+
+def _split_docker_image_ref(image_ref: str) -> tuple[str, str]:
+    """Split a Docker image reference into (image_name, tag), stripping any @sha256 digest."""
+    without_digest = image_ref.split("@", 1)[0]
+    last_slash = without_digest.rfind("/")
+    colon = without_digest.rfind(":")
+    if colon > last_slash:
+        return without_digest[:colon], without_digest[colon + 1 :]
+    return without_digest, ""
+
+
+def _local_compose_builds_with_pinned_dockerfiles(docker_dir: Path) -> dict[str, dict[str, Any]]:
+    """Return local-only Compose builds (pull_policy: never + build.dockerfile in /docker).
+
+    Each returned image maps to metadata including its tag, backing Dockerfile path, and
+    digest-pinned upstream FROM images tracked by the Dependabot `docker` ecosystem on `/docker`.
+    """
+    resolved_docker_dir = docker_dir.resolve()
+    local_builds: dict[str, dict[str, Any]] = {}
+    for compose_path in sorted(docker_dir.glob("compose*.yml")):
+        doc = yaml.safe_load(compose_path.read_text(encoding="utf-8")) or {}
+        for svc_name, svc in (doc.get("services") or {}).items():
+            if not isinstance(svc, dict):
+                continue
+            if svc.get("pull_policy") != "never" or "build" not in svc:
+                continue
+            image_ref = svc.get("image")
+            if not isinstance(image_ref, str):
+                continue
+            build = svc["build"]
+            if isinstance(build, str):
+                context = build
+                dockerfile_rel = "Dockerfile"
+            elif isinstance(build, dict) and isinstance(build.get("dockerfile"), str):
+                context = str(build.get("context", "."))
+                dockerfile_rel = build["dockerfile"]
+            else:
+                continue
+            dockerfile_path = (compose_path.parent / context / dockerfile_rel).resolve()
+            if (
+                not dockerfile_path.is_file()
+                or dockerfile_path.parent != resolved_docker_dir
+                or not dockerfile_path.name.startswith("Dockerfile.")
+            ):
+                continue
+            upstream_from_images: set[str] = set()
+            all_from_pinned = True
+            for raw_line in dockerfile_path.read_text(encoding="utf-8").splitlines():
+                from_match = DOCKERFILE_FROM_LINE.match(raw_line)
+                if from_match is None:
+                    continue
+                pinned = DOCKERFILE_PINNED_FROM.fullmatch(from_match["rest"])
+                if pinned is None or pinned["tag"].lower() == "latest":
+                    all_from_pinned = False
+                    break
+                upstream_from_images.add(pinned["image"])
+            if not all_from_pinned or not upstream_from_images:
+                continue
+            image_name, tag = _split_docker_image_ref(image_ref)
+            local_builds[image_name] = {
+                "tag": tag,
+                "compose_file": compose_path.name,
+                "service": svc_name,
+                "dockerfile": dockerfile_path.name,
+                "upstream_from_images": upstream_from_images,
+            }
+    return local_builds
+
+
+def _assert_dependabot_docker_compose_local_ignore_policy(
+    dependabot_config: dict[str, Any], docker_dir: Path
+) -> None:
+    """Enforce exact Dependabot docker-compose ignore semantics for local-only versioned builds."""
+    updates = dependabot_config["updates"]
+    (compose_upd,) = [
+        u
+        for u in updates
+        if u["package-ecosystem"] == "docker-compose" and u["directory"] == "/docker"
+    ]
+    (docker_upd,) = [
+        u for u in updates if u["package-ecosystem"] == "docker" and u["directory"] == "/docker"
+    ]
+
+    local_builds = _local_compose_builds_with_pinned_dockerfiles(docker_dir)
+    required_local_ignores = {
+        image_name: meta
+        for image_name, meta in local_builds.items()
+        if meta["tag"] and str(meta["tag"]).lower() != "latest"
+    }
+    assert "tier0-sota-ibkr-paper" in required_local_ignores
+
+    published_images: set[str] = set()
+    for compose_path in sorted(docker_dir.glob("compose*.yml")):
+        doc = yaml.safe_load(compose_path.read_text(encoding="utf-8")) or {}
+        for svc_name, svc in (doc.get("services") or {}).items():
+            if not isinstance(svc, dict) or not isinstance(svc.get("image"), str):
+                continue
+            image_name, tag = _split_docker_image_ref(svc["image"])
+            if svc.get("pull_policy") == "never" and "build" in svc:
+                if tag and tag.lower() != "latest":
+                    assert image_name in required_local_ignores, (
+                        f"{compose_path.name} service {svc_name!r} uses local-only versioned image "
+                        f"{svc['image']!r} without a digest-pinned Dockerfile in /docker"
+                    )
+            elif svc.get("pull_policy") != "never" and "build" not in svc:
+                published_images.add(image_name)
+
+    assert {
+        "valkey/valkey",
+        "grafana/grafana",
+        "otel/opentelemetry-collector-contrib",
+    } <= published_images
+
+    compose_ignores = compose_upd.get("ignore", [])
+    compose_ignore_names = [str(entry["dependency-name"]) for entry in compose_ignores]
+    assert len(compose_ignore_names) == len(set(compose_ignore_names)), compose_ignore_names
+    compose_ignore_map = {str(entry["dependency-name"]): entry for entry in compose_ignores}
+
+    for image_name, meta in required_local_ignores.items():
+        assert image_name in compose_ignore_map, (
+            f"local-only versioned Compose image {image_name}:{meta['tag']} "
+            f"({meta['compose_file']} service {meta['service']!r}) must be completely ignored "
+            f"in .github/dependabot.yml docker-compose to avoid Docker Hub 401 lookups"
+        )
+        entry = compose_ignore_map[image_name]
+        assert set(entry.keys()) == {"dependency-name"}, (
+            f"local-only Compose ignore for {image_name!r} must omit versions/update-types "
+            f"so dependabot-core evaluates completely_ignored? before registry calls: {entry!r}"
+        )
+
+    for dep_name, entry in compose_ignore_map.items():
+        if not (entry.get("versions") or entry.get("update-types")):
+            assert dep_name in local_builds, (
+                f"all-versions docker-compose ignore {dep_name!r} is only permitted for local-only "
+                f"pull_policy: never builds with a digest-pinned Dockerfile in /docker"
+            )
+
+    ignored_published = published_images & set(compose_ignore_map)
+    assert not ignored_published, (
+        "published Compose images must remain tracked by docker-compose: "
+        f"{sorted(ignored_published)}"
+    )
+
+    docker_ignored_names = {str(entry["dependency-name"]) for entry in docker_upd.get("ignore", [])}
+    for image_name, meta in required_local_ignores.items():
+        blocked_upstream = set(meta["upstream_from_images"]) & docker_ignored_names
+        assert not blocked_upstream, (
+            f"upstream base image(s) {sorted(blocked_upstream)} for local build {image_name!r} "
+            f"must remain tracked by the docker ecosystem on /docker"
+        )
+    assert "ghcr.io/gnzsnz/ib-gateway" not in docker_ignored_names
+
+
 def _dependabot_ignore_lines(config_text: str) -> list[tuple[int, str]]:
     """Return (line index, line) of every `- dependency-name:` entry inside an `ignore:` block."""
     lines = config_text.splitlines()
@@ -1475,8 +1635,18 @@ def test_dependabot_covers_every_pinned_ecosystem() -> None:
     ignores = [(u["package-ecosystem"], i) for u in updates for i in u.get("ignore", [])]
     held = {(eco, str(entry["dependency-name"])) for eco, entry in ignores}
     assert {("uv", "numpy"), ("uv", "mcp"), ("docker", "python")} <= held
+    local_compose_builds = _local_compose_builds_with_pinned_dockerfiles(REPO_ROOT / "docker")
     for eco, entry in ignores:
-        assert entry.get("versions") or entry.get("update-types"), (eco, entry)
+        has_narrow_scope = bool(entry.get("versions") or entry.get("update-types"))
+        if eco == "docker-compose" and not has_narrow_scope:
+            dep_name = str(entry["dependency-name"])
+            assert dep_name in local_compose_builds, (
+                f"all-versions docker-compose ignore {dep_name!r} requires a local-only "
+                f"pull_policy: never build in docker/compose*.yml with a digest-pinned "
+                f"Dockerfile in /docker; eligible={sorted(local_compose_builds)}"
+            )
+        else:
+            assert has_narrow_scope, (eco, entry)
     config_lines = config_text.splitlines()
     ignore_lines = _dependabot_ignore_lines(config_text)
     assert len(ignore_lines) == len(ignores)
@@ -1528,6 +1698,61 @@ def test_dependabot_covers_every_pinned_ecosystem() -> None:
         set(actions["groups"]["actions-in-required-checks"]["patterns"])
         == required_workflow_actions
     )
+
+
+def test_dependabot_docker_compose_excludes_local_versioned_builds_only() -> None:
+    """Ignore only local-only versioned Compose builds; keep published & base images tracked."""
+    config = yaml.safe_load((REPO_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+    docker_dir = REPO_ROOT / "docker"
+    _assert_dependabot_docker_compose_local_ignore_policy(config, docker_dir)
+
+    # Negative control 1: scoping the local-only build ignore with update-types defeats
+    # dependabot-core's completely_ignored? pre-registry short-circuit and must fail.
+    scoped_update_types = copy.deepcopy(config)
+    (compose_upd,) = [
+        u for u in scoped_update_types["updates"] if u["package-ecosystem"] == "docker-compose"
+    ]
+    compose_upd["ignore"] = [
+        {
+            "dependency-name": "tier0-sota-ibkr-paper",
+            "update-types": ["version-update:semver-major", "version-update:semver-minor"],
+        }
+    ]
+    with pytest.raises(AssertionError, match="omit versions/update-types"):
+        _assert_dependabot_docker_compose_local_ignore_policy(scoped_update_types, docker_dir)
+
+    # Negative control 2: scoping with versions: [">=0"] (not ALL_VERSIONS ">= 0") also fails
+    # completely_ignored? in dependabot-core and must be rejected.
+    scoped_versions = copy.deepcopy(config)
+    (compose_upd,) = [
+        u for u in scoped_versions["updates"] if u["package-ecosystem"] == "docker-compose"
+    ]
+    compose_upd["ignore"] = [
+        {
+            "dependency-name": "tier0-sota-ibkr-paper",
+            "versions": [">=0"],
+        }
+    ]
+    with pytest.raises(AssertionError, match="omit versions/update-types"):
+        _assert_dependabot_docker_compose_local_ignore_policy(scoped_versions, docker_dir)
+
+    # Negative control 3: ignoring a published Compose image (e.g. valkey/valkey) must fail.
+    ignored_published = copy.deepcopy(config)
+    (compose_upd,) = [
+        u for u in ignored_published["updates"] if u["package-ecosystem"] == "docker-compose"
+    ]
+    compose_upd["ignore"].append({"dependency-name": "valkey/valkey"})
+    with pytest.raises(AssertionError, match="valkey/valkey"):
+        _assert_dependabot_docker_compose_local_ignore_policy(ignored_published, docker_dir)
+
+    # Negative control 4: ignoring the digest-pinned upstream base in docker/ must fail.
+    ignored_base = copy.deepcopy(config)
+    (docker_upd,) = [u for u in ignored_base["updates"] if u["package-ecosystem"] == "docker"]
+    docker_upd.setdefault("ignore", []).append(
+        {"dependency-name": "ghcr.io/gnzsnz/ib-gateway", "versions": [">=11"]}
+    )
+    with pytest.raises(AssertionError, match="ghcr.io/gnzsnz/ib-gateway"):
+        _assert_dependabot_docker_compose_local_ignore_policy(ignored_base, docker_dir)
 
 
 def test_dependabot_auto_merge_is_scoped_and_spoof_proof() -> None:
