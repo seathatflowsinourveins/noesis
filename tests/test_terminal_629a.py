@@ -34,6 +34,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from tests import movers_support
 
 from tier0_sota.live.ranking_contract import MTF_TIMEFRAME_SLOTS, RISK_KERNEL_SHA256
 from tier0_sota.live.terminal_feed_store import (
@@ -1439,6 +1440,7 @@ def test_sentinel_638_f3_ws_finos_live_movers_heartbeat_and_authoritative_replac
 ) -> None:
     """Sentinel 638 F3: Unrelated execution-status heartbeat keeps 100->110; authoritative scan
     retires/replaces retained quote."""
+    movers_support.isolate(monkeypatch, tmp_path)
     manifest_dir = tmp_path / "manifests"
     live_dir = tmp_path / "live_manifests"
     manifest_dir.mkdir(parents=True)
@@ -1458,12 +1460,7 @@ def test_sentinel_638_f3_ws_finos_live_movers_heartbeat_and_authoritative_replac
     def _write_movers(rows: list[dict[str, Any]], *, ts: str) -> None:
         _atomic_write_json_638(
             manifest_dir / "live_whole_market_movers_manifest.json",
-            {
-                "generated_at_utc": ts,
-                "session": "RTH",
-                "feed_sources": ["alpaca_sip"],
-                "full_market_top_movers": rows,
-            },
+            movers_support.scanner(rows, ts),
         )
 
     def _write_ranking(rows: list[dict[str, Any]], *, ts: str, scan_id: str) -> None:
@@ -1480,22 +1477,7 @@ def test_sentinel_638_f3_ws_finos_live_movers_heartbeat_and_authoritative_replac
     def _write_feed(rows: list[dict[str, Any]], *, ts: str) -> None:
         _atomic_write_json_638(
             manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME,
-            {
-                "as_of_utc": ts,
-                "subscribed_symbols": [r["symbol"] for r in rows],
-                "feed_last_event_utc": {"sip": ts},
-                "symbols": {
-                    r["symbol"]: {
-                        "symbol": r["symbol"],
-                        "subscribed": True,
-                        "feed": "sip",
-                        "last_trade_utc": ts,
-                        "last_quote_utc": ts,
-                        "last_bar_utc": ts,
-                    }
-                    for r in rows
-                },
-            },
+            movers_support.terminal([r["symbol"] for r in rows], ts),
         )
 
     nvda_100 = {
@@ -1759,40 +1741,40 @@ def test_r3_f3_ws_finos_live_movers_preserves_new_gen_valkey_quote_across_watche
     manifest_dir = tmp_path / "manifests"
     manifest_dir.mkdir(parents=True, exist_ok=True)
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
-    base_dt = datetime.now(UTC).replace(microsecond=0)
+    movers_support.isolate(monkeypatch, tmp_path)
+    base_dt = datetime.now(UTC) - timedelta(seconds=1)
 
-    def _write_scan(*, scan_id: str, nvda_price: float, amd_price: float, offset_sec: int) -> str:
-        ts_iso = (base_dt + timedelta(seconds=offset_sec)).isoformat()
-        doc = {
-            "scan_id": scan_id,
-            "generated_at_utc": ts_iso,
-            "as_of_utc": ts_iso,
-            "feed_sources": ["ALPACA_IEX"],
-            "full_market_top_movers": [
-                {
-                    "symbol": "NVDA",
-                    "exchange": "NASDAQ",
-                    "last_price": nvda_price,
-                    "prior_close": 95.0,
-                    "session_move_pct": 5.0,
-                    "session": "RTH",
-                    "stage": "IGNITION",
-                },
-                {
-                    "symbol": "AMD",
-                    "exchange": "NASDAQ",
-                    "last_price": amd_price,
-                    "prior_close": 190.0,
-                    "session_move_pct": 5.0,
-                    "session": "RTH",
-                    "stage": "IGNITION",
-                },
-            ],
-        }
+    def _write_scan(*, scan_id: str, nvda_price: float, amd_price: float, offset_ms: int) -> str:
+        ts_iso = (base_dt + timedelta(milliseconds=offset_ms)).isoformat()
+        rows = [
+            {
+                "symbol": "NVDA",
+                "exchange": "NASDAQ",
+                "last_price": nvda_price,
+                "prior_close": 95.0,
+                "session_move_pct": 5.0,
+                "session": "RTH",
+                "stage": "IGNITION",
+            },
+            {
+                "symbol": "AMD",
+                "exchange": "NASDAQ",
+                "last_price": amd_price,
+                "prior_close": 190.0,
+                "session_move_pct": 5.0,
+                "session": "RTH",
+                "stage": "IGNITION",
+            },
+        ]
+        doc = movers_support.scanner(rows, ts_iso) | {"scan_id": scan_id}
+        _atomic_write_json_638(
+            manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME,
+            movers_support.terminal(["NVDA", "AMD"], ts_iso),
+        )
         movers_path.write_text(_json.dumps(doc, indent=2), encoding="utf-8")
         return build_terminal_generation_manifest(manifest_dir=manifest_dir).generation_hash
 
-    gen1 = _write_scan(scan_id="scan-001", nvda_price=100.0, amd_price=200.0, offset_sec=0)
+    gen1 = _write_scan(scan_id="scan-001", nvda_price=100.0, amd_price=200.0, offset_ms=0)
 
     # Local RESP2 mock server so _valkey_subscribe_loop runs unmodified over 127.0.0.1.
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1871,7 +1853,7 @@ def test_r3_f3_ws_finos_live_movers_preserves_new_gen_valkey_quote_across_watche
 
             # Hold watcher poll so Scan 2 (105) + Valkey quote (110) arrive BEFORE watcher polls.
             watcher_gate.clear()
-            gen2 = _write_scan(scan_id="scan-002", nvda_price=105.0, amd_price=205.0, offset_sec=5)
+            gen2 = _write_scan(scan_id="scan-002", nvda_price=105.0, amd_price=205.0, offset_ms=5)
             assert gen2 != gen1
 
             _publish_valkey(
@@ -1900,7 +1882,7 @@ def test_r3_f3_ws_finos_live_movers_preserves_new_gen_valkey_quote_across_watche
                 assert watcher_by_sym["NVDA"]["last_price"] == 110.0
 
             # Newer authoritative Scan 3 must supersede the Valkey 110 quote.
-            gen3 = _write_scan(scan_id="scan-003", nvda_price=115.0, amd_price=205.0, offset_sec=10)
+            gen3 = _write_scan(scan_id="scan-003", nvda_price=115.0, amd_price=205.0, offset_ms=10)
             assert gen3 != gen2
             scan3_frame = ws.receive_json()
             assert scan3_frame["op"] == "upsert"
@@ -2037,12 +2019,7 @@ def _seed_r4_f3_movers_fixture(
     rows = [nvda_row, aapl_row]
     _atomic_write_json_638(
         manifest_dir / "live_whole_market_movers_manifest.json",
-        {
-            "generated_at_utc": ts,
-            "session": "RTH",
-            "feed_sources": ["alpaca_sip"],
-            "full_market_top_movers": rows,
-        },
+        movers_support.scanner(rows, ts),
     )
     _atomic_write_json_638(
         manifest_dir / "grand_market_ranking_manifest.json",
@@ -2055,22 +2032,7 @@ def _seed_r4_f3_movers_fixture(
     )
     _atomic_write_json_638(
         manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME,
-        {
-            "as_of_utc": ts,
-            "subscribed_symbols": ["NVDA", "AAPL"],
-            "feed_last_event_utc": {"sip": ts},
-            "symbols": {
-                sym: {
-                    "symbol": sym,
-                    "subscribed": True,
-                    "feed": "sip",
-                    "last_trade_utc": ts,
-                    "last_quote_utc": ts,
-                    "last_bar_utc": ts,
-                }
-                for sym in ("NVDA", "AAPL")
-            },
-        },
+        movers_support.terminal(["NVDA", "AAPL"], ts),
     )
     _atomic_write_json_638(
         manifest_dir / "paper_farm_execution_status.json",
@@ -2085,6 +2047,7 @@ def test_r4_f3_ws_finos_live_movers_consecutive_distinct_symbols_persist_across_
     """R4 F3: Two consecutive distinct symbol partial quotes persist with zero rollback across
     the following idle watcher poll while authoritative files stay unchanged, and subsequent
     quotes continue delivering."""
+    movers_support.isolate(monkeypatch, tmp_path)
     manifest_dir = tmp_path / "manifests"
     live_dir = tmp_path / "live_manifests"
     manifest_dir.mkdir(parents=True)
@@ -2190,6 +2153,7 @@ def test_r4_f3_ws_finos_live_movers_movers_only_replacement_converges_both_order
         gen_before = build_terminal_generation_manifest(manifest_dir=manifest_dir).generation_hash
 
         with monkeypatch.context() as mp:
+            movers_support.isolate(mp, run_root)
             mp.setattr(openbb_main, "MANIFEST_DIR", manifest_dir)
             mp.setattr(openbb_main, "LIVE_MANIFEST_DIR", live_dir)
             mp.setattr(openbb_main, "VALKEY_HOST", "127.0.0.1")
@@ -2230,12 +2194,7 @@ def test_r4_f3_ws_finos_live_movers_movers_only_replacement_converges_both_order
                     aapl_205 = {**aapl_200, "last_price": 205.0, "session_move_pct": 5.13}
                     _atomic_write_json_638(
                         manifest_dir / "live_whole_market_movers_manifest.json",
-                        {
-                            "generated_at_utc": t1,
-                            "session": "RTH",
-                            "feed_sources": ["alpaca_sip"],
-                            "full_market_top_movers": [nvda_105, aapl_205],
-                        },
+                        movers_support.scanner([nvda_105, aapl_205], t1),
                     )
                     gen_after = build_terminal_generation_manifest(
                         manifest_dir=manifest_dir
@@ -2316,12 +2275,7 @@ def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_cont
     ) -> None:
         _atomic_write_json_638(
             manifest_dir / "live_whole_market_movers_manifest.json",
-            {
-                "generated_at_utc": ts,
-                "session": "RTH",
-                "feed_sources": ["alpaca_sip"],
-                "full_market_top_movers": rows,
-            },
+            movers_support.scanner(rows, ts),
         )
         _atomic_write_json_638(
             manifest_dir / "grand_market_ranking_manifest.json",
@@ -2334,22 +2288,7 @@ def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_cont
         )
         _atomic_write_json_638(
             manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME,
-            {
-                "as_of_utc": ts,
-                "subscribed_symbols": [r["symbol"] for r in rows],
-                "feed_last_event_utc": {"sip": ts},
-                "symbols": {
-                    r["symbol"]: {
-                        "symbol": r["symbol"],
-                        "subscribed": True,
-                        "feed": "sip",
-                        "last_trade_utc": ts,
-                        "last_quote_utc": ts,
-                        "last_bar_utc": ts,
-                    }
-                    for r in rows
-                },
-            },
+            movers_support.terminal([r["symbol"] for r in rows], ts),
         )
 
     modes = ("delayed_torn_read", "delayed_pre_lock", "matched_control_watcher_first")
@@ -2479,6 +2418,7 @@ def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_cont
                     _cond.wait(timeout=remaining)
 
         with monkeypatch.context() as mp:
+            movers_support.isolate(mp, run_root)
             mp.setattr(openbb_main, "MANIFEST_DIR", manifest_dir)
             mp.setattr(openbb_main, "LIVE_MANIFEST_DIR", live_dir)
             mp.setattr(openbb_main, "VALKEY_HOST", "127.0.0.1")

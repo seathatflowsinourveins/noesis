@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from tests import movers_support
 
 from tier0_sota.openbb_backend import main
 
@@ -1750,9 +1751,7 @@ def test_rpm_and_multifeed_conviction_widget_and_endpoint(
     assert mtf_rows["ALPACA_LIVE1"]["realized_pnl_usd"] == 1.25
 
 
-def test_first_hint_unusual_volume_and_tv_ecosystem_convergence_widgets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_tv_ecosystem_convergence_widget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     manifest_dir, _ = _setup_dirs(tmp_path, monkeypatch)
     tv_pack = manifest_dir / "tv_sota_pack"
     tv_pack.mkdir(parents=True, exist_ok=True)
@@ -1762,59 +1761,6 @@ def test_first_hint_unusual_volume_and_tv_ecosystem_convergence_widgets(
     assert "tier0_tv_ecosystem_convergence" in main.WIDGETS
     client = TestClient(main.app)
 
-    # Graceful empty fallback when movers/blueprints are absent
-    fh_empty = client.get("/tier0/first-hint-unusual-volume")
-    assert fh_empty.status_code == 200
-    assert fh_empty.json() == []
-
-    (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps(
-            {
-                "paper_only": True,
-                "live_execution_enabled": False,
-                "first_hint_summary": {
-                    "mtf_sync_state": "PULLBACK_LONG_DIP",
-                    "disarmed_false_alarms_count": 3,
-                },
-                "first_hint_unusual_volume_movers": [
-                    {
-                        "symbol": "SOXL",
-                        "side": "LONG",
-                        "last_price": 42.5,
-                        "daily_change_pct": 3.4,
-                        "tod_rvol": 3.2,
-                        "vol_buildup_ratio": 2.1,
-                        "hidden_volume_ratio": 1.9,
-                        "darkpool_trf_ratio": 0.48,
-                        "dollar_vol": 25_000_000.0,
-                        "spread_bps": 10.5,
-                        "vwap_dist_pct": 0.45,
-                        "decisive_confidence_score": 82.0,
-                        "confidence_tier": "CONFIDENT_TIER_A",
-                        "decisive_setup_mode": "MTF_CONFIDENT_MOVER_LONG",
-                        "symbol_quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
-                        "recommended_cash_alloc_pct": 0.06,
-                        "disarm_reasons": [],
-                        "mtf_summary": {
-                            "mtf_sync_state": "PULLBACK_LONG_DIP",
-                            "mtf_alignment_score": 0.82,
-                            "historical_edge_tier": "A",
-                        },
-                    }
-                ],
-                "unusual_volume_anomalies": [
-                    {
-                        "symbol": "AMD",
-                        "side": "LONG",
-                        "last_price": 155.0,
-                        "daily_change_pct": 2.1,
-                        "tod_rvol": 2.7,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
     (tv_pack / "tv_upstream_sota_convergence_manifest.json").write_text(
         json.dumps(
             {
@@ -1869,23 +1815,6 @@ def test_first_hint_unusual_volume_and_tv_ecosystem_convergence_widgets(
         json.dumps({"presets": [{"symbol": "SOXL", "semi_auto_confirmed": False}]}),
         encoding="utf-8",
     )
-
-    fh_resp = client.get("/tier0/first-hint-unusual-volume")
-    assert fh_resp.status_code == 200
-    fh_rows = {(r["row_kind"], r["symbol"]): r for r in fh_resp.json()}
-    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["tod_rvol"] == 3.2
-    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["hidden_vol_ratio"] == 1.9
-    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["decisive_confidence_score"] == 82.0
-    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["decisive_setup_mode"] == "MTF_CONFIDENT_MOVER_LONG"
-    assert (
-        fh_rows[("FIRST_HINT_UV", "SOXL")]["symbol_quality_tier"]
-        == "TIER_2_MID_INSTITUTIONAL_LIQUID"
-    )
-    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["recommended_cash_alloc_pct"] == 0.06
-    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["disarmed_false_alarms_count"] == 3
-    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["semi_auto_confirmed"] is False
-    assert fh_rows[("FIRST_HINT_UV", "SOXL")]["paper_only"] is True
-    assert ("UNUSUAL_VOL_ANOMALY", "AMD") in fh_rows
 
     conv_resp = client.get("/tier0/tv-ecosystem-convergence")
     assert conv_resp.status_code == 200
@@ -2152,6 +2081,7 @@ def test_ws_finos_live_movers_rejects_delayed_reordered_valkey_scans_and_preserv
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Item 631 (0f09bc30): Delayed Valkey scans never corrupt membership or stamp old rows."""
+    movers_support.isolate(monkeypatch, tmp_path)
     manifest_dir, _live_dir = _setup_dirs(tmp_path, monkeypatch)
     monkeypatch.setenv("TIER0_VALKEY_ENABLED", "1")
     broker = _LoopbackResp2PubSubServer()
@@ -2166,14 +2096,7 @@ def test_ws_finos_live_movers_rejects_delayed_reordered_valkey_scans_and_preserv
         rows: list[dict[str, Any]], *, scan_ts: str, scan_id: str
     ) -> None:
         (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
-            json.dumps(
-                {
-                    "generated_at_utc": scan_ts,
-                    "session": "RTH",
-                    "feed_sources": ["alpaca_sip"],
-                    "full_market_top_movers": rows,
-                }
-            ),
+            json.dumps(movers_support.scanner(rows, scan_ts)),
             encoding="utf-8",
         )
         (manifest_dir / "grand_market_ranking_manifest.json").write_text(
@@ -2187,26 +2110,8 @@ def test_ws_finos_live_movers_rejects_delayed_reordered_valkey_scans_and_preserv
             ),
             encoding="utf-8",
         )
-        feed_syms = {
-            r["symbol"]: {
-                "symbol": r["symbol"],
-                "subscribed": True,
-                "feed": "sip",
-                "last_trade_utc": scan_ts,
-                "last_quote_utc": scan_ts,
-                "last_bar_utc": scan_ts,
-            }
-            for r in rows
-        }
         (manifest_dir / main.TERMINAL_FEED_MANIFEST_FILENAME).write_text(
-            json.dumps(
-                {
-                    "as_of_utc": scan_ts,
-                    "subscribed_symbols": [r["symbol"] for r in rows],
-                    "feed_last_event_utc": {"sip": scan_ts},
-                    "symbols": feed_syms,
-                }
-            ),
+            json.dumps(movers_support.terminal([row["symbol"] for row in rows], scan_ts)),
             encoding="utf-8",
         )
 
@@ -2339,8 +2244,9 @@ def test_ws_finos_live_movers_rejects_delayed_reordered_valkey_scans_and_preserv
             assert set(stock_state) == set(http_t2) == {"NVDA", "AAPL"}
             assert "TSLA" not in stock_state
             assert stock_state["NVDA"]["last_price"] == 151.25
-            assert stock_state["NVDA"]["session_move_pct"] == 12.04
-            assert stock_state["NVDA"]["prior_close"] == 135.0
+            # A partial quote cannot supply an unattested prior close or session move.
+            assert stock_state["NVDA"]["session_move_pct"] == "UNAVAILABLE"
+            assert stock_state["NVDA"]["prior_close"] == "UNAVAILABLE"
             assert stock_state["NVDA"]["generation_hash"] == gen_t2
             assert stock_state["NVDA"]["ranking_status"] == http_t2["NVDA"]["ranking_status"]
             assert stock_state["NVDA"]["feed_status"] == http_t2["NVDA"]["feed_status"]
@@ -2371,17 +2277,17 @@ def test_ws_finos_live_movers_rejects_delayed_reordered_valkey_scans_and_preserv
             assert stock_state["AAPL"]["last_price"] == 231.5
             assert stock_state["AAPL"]["generation_hash"] == gen_t2
 
-            # 6. Empty file on disk removes all rows and matches HTTP empty set
+            # 6. An unusable generation retires all current prices, preserving stale evidence.
             _write_movers_and_ranking([], scan_ts=t3, scan_id="scan-631-empty")
             http_empty, _ = _http_state()
-            assert http_empty == {}
+            assert set(http_empty) == {"UNAVAILABLE", "AAPL", "NVDA"}
             broker.publish("tier0:live:movers", {"event": "manifest_updated"})
-            f_empty = ws.receive_json()
-            assert f_empty == {"op": "remove", "ids": ["AAPL", "NVDA"]}
-            stock_state = _apply_finos_livegrid_frame(stock_state, f_empty)
-            assert stock_state == {}
+            stock_state = _apply_finos_livegrid_frame(stock_state, ws.receive_json())
+            assert stock_state.keys() == http_empty.keys()
+            assert stock_state["NVDA"]["feed_status"] == "STALE"
+            assert stock_state["NVDA"]["last_price"] == 142.5
 
-            # Delayed scan & partial while empty must stay empty
+            # Delayed scans and partials cannot restore current membership.
             broker.publish(
                 "tier0:live:movers",
                 {"full_market_top_movers": [row_nvda_t1, row_tsla_t1]},
@@ -2391,11 +2297,11 @@ def test_ws_finos_live_movers_rejects_delayed_reordered_valkey_scans_and_preserv
         # 7. Reconnect while empty receives empty snapshot matching HTTP identically
         with client.websocket_connect("/ws/finos_live_movers") as ws_re:
             snap_empty = ws_re.receive_json()
-            assert snap_empty == {"op": "snapshot", "rows": []}
+            assert snap_empty["op"] == "snapshot"
             stock_re = _apply_finos_livegrid_frame({}, snap_empty)
-            assert stock_re == {}
-            http_empty2, _ = _http_state()
-            assert stock_re == http_empty2
+            assert stock_re.keys() == http_empty.keys()
+            assert stock_re["UNAVAILABLE"]["feed_status"] == "UNAVAILABLE"
+            assert stock_re["NVDA"]["feed_status"] == "STALE"
 
         # 8. Direct _normalize_valkey_rows defense-in-depth check on movers channel
         _write_movers_and_ranking([row_nvda_t2, row_aapl_t2], scan_ts=t2, scan_id="scan-631-t2")
@@ -2439,6 +2345,7 @@ def test_p1_3_ws_movers_retains_partial_quote_across_idle_watcher_ticks(
     """Sentinel 638 P1-3: Idle watcher ticks retain accepted partial quotes until replaced."""
     import time
 
+    movers_support.isolate(monkeypatch, tmp_path)
     manifest_dir, _live_dir = _setup_dirs(tmp_path, monkeypatch)
     monkeypatch.setenv("TIER0_VALKEY_ENABLED", "1")
     broker = _LoopbackResp2PubSubServer()
@@ -2478,14 +2385,7 @@ def test_p1_3_ws_movers_retains_partial_quote_across_idle_watcher_ticks(
             },
         ]
         (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
-            json.dumps(
-                {
-                    "generated_at_utc": scan_ts,
-                    "session": "RTH",
-                    "feed_sources": ["alpaca_sip"],
-                    "full_market_top_movers": rows,
-                }
-            ),
+            json.dumps(movers_support.scanner(rows, scan_ts)),
             encoding="utf-8",
         )
         (manifest_dir / "grand_market_ranking_manifest.json").write_text(
@@ -2500,24 +2400,7 @@ def test_p1_3_ws_movers_retains_partial_quote_across_idle_watcher_ticks(
             encoding="utf-8",
         )
         (manifest_dir / main.TERMINAL_FEED_MANIFEST_FILENAME).write_text(
-            json.dumps(
-                {
-                    "as_of_utc": scan_ts,
-                    "subscribed_symbols": ["NVDA", "AAPL"],
-                    "feed_last_event_utc": {"sip": scan_ts},
-                    "symbols": {
-                        sym: {
-                            "symbol": sym,
-                            "subscribed": True,
-                            "feed": "sip",
-                            "last_trade_utc": scan_ts,
-                            "last_quote_utc": scan_ts,
-                            "last_bar_utc": scan_ts,
-                        }
-                        for sym in ("NVDA", "AAPL")
-                    },
-                }
-            ),
+            json.dumps(movers_support.terminal(["NVDA", "AAPL"], scan_ts)),
             encoding="utf-8",
         )
 

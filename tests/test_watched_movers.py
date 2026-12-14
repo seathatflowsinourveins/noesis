@@ -1,0 +1,728 @@
+"""Item 971. All inputs are invented and confined to a fresh pytest directory."""
+
+from __future__ import annotations
+
+import builtins
+import hashlib
+import io
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from tests.movers_support import NOW, Row, candidate, minute, scanner, terminal
+
+from tier0_sota.live.terminal_feed_store import TERMINAL_FEED_MANIFEST_FILENAME
+from tier0_sota.openbb_backend import display_store as store
+from tier0_sota.openbb_backend import main, movers
+from tier0_sota.openbb_backend.observations import NA, denominators
+
+GRID = "/tier0/finos-live-movers"
+HISTORY = "/tier0/first-hint-unusual-volume"
+WS = "/ws/finos_live_movers"
+PIN = "NOESIS_OPENBB_NASDAQTRADED_SHA256"
+LISTING = b"""Nasdaq Traded|Symbol|Security Name|ETF|Test Issue
+Y|RAYZ|Invented Ray Common Stock|N|N
+Y|GLIM|Imaginary Glimmer Common Stock|N|N
+Y|THUD|Example Basket|Y|N
+Y|UNKN|Untyped Corporation|N|N
+File Creation Time: 1211202616:00||||
+"""
+
+
+@dataclass
+class Source:
+    root: Path
+    scan: Row
+    feed: Row
+    clock: datetime
+
+    @property
+    def movers_path(self) -> Path:
+        return self.root / movers.MOVERS
+
+    @property
+    def feed_path(self) -> Path:
+        return self.root / TERMINAL_FEED_MANIFEST_FILENAME
+
+    def write(self) -> None:
+        for path, data in ((self.movers_path, self.scan), (self.feed_path, self.feed)):
+            tmp = path.with_suffix(".stage")
+            tmp.write_text(json.dumps(data))
+            tmp.replace(path)
+
+    def publish(
+        self, now: datetime, feed: str = "sip", symbols: tuple[str, ...] = ("RAYZ",)
+    ) -> None:
+        self.clock = now
+        stamp = now.isoformat()
+        rows = [candidate(sym, stamp) for sym in symbols]
+        self.scan = scanner(rows, stamp, feed)
+        self.scan[movers.ALERT_SETS[0]] = [deepcopy(rows[0])]
+        self.feed = terminal(list(symbols), stamp, feed, "OVERNIGHT")
+        self.write()
+
+    def rows(self) -> list[Row]:
+        self.write()
+        return main.finos_live_movers()["rowData"]
+
+
+@pytest.fixture
+def source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Source:
+    root = tmp_path / "invented"
+    root.mkdir()
+    src = Source(root, {}, {}, NOW)
+    display = tmp_path / "noesis-openbb"
+    display.mkdir(mode=0o700)
+    (display / store.LISTING).write_bytes(LISTING)
+    monkeypatch.setattr(store, "DISPLAY_ROOT", display)
+    monkeypatch.setenv(PIN, hashlib.sha256(LISTING).hexdigest())
+    monkeypatch.setenv("TIER0_VALKEY_ENABLED", "0")
+    monkeypatch.setattr(main, "MANIFEST_DIR", root)
+    monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", tmp_path / "forbidden")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return src.clock.astimezone(tz)
+
+    monkeypatch.setattr(main, "datetime", Clock)
+    src.publish(NOW)
+    return src
+
+
+@pytest.mark.parametrize("minute_et,feed", [(0, "boats"), (59, "boats"), (60, "sip"), (63, "sip")])
+def test_e28891_switch_pair(source: Source, minute_et: int, feed: str) -> None:
+    now = datetime(2026, 12, 14, 1, tzinfo=UTC) + timedelta(minutes=minute_et)
+    source.publish(now, feed)
+    other = "boats" if feed == "sip" else "sip"
+    source.feed["feed_last_event_utc"][other] = (now - timedelta(hours=1)).isoformat()
+    row = source.rows()[0]
+    assert row["feed_source"] == "alpaca_" + feed
+    assert row["newest_event_utc"] == row["last_feed_trade_utc"] == now.isoformat()
+    assert row["boats_start_utc"] == "2026-12-14T01:00:00+00:00"
+    assert row["sip_start_utc"] == "2026-12-14T02:00:00+00:00"
+    assert row["feed_status"] == "CURRENT"
+    del source.feed["feed_last_event_utc"][feed]
+    row = source.rows()[0]
+    assert row["newest_event_utc"] == row["feed_status"] == row["rank"] == NA
+
+
+def test_e28891_switch_does_not_restamp_overnight(source: Source) -> None:
+    before = datetime(2026, 12, 14, 1, 59, 59, tzinfo=UTC)
+    source.publish(before, "boats")
+    assert source.rows()[0]["rank"] == 1
+    source.clock = before + timedelta(seconds=2)
+    error, prior = source.rows()
+    assert error["feed_source"] == "alpaca_sip" and error["feed_status"] == NA
+    assert prior["feed_status"] == "STALE" and prior["feed_source"] == "alpaca_boats"
+    source.publish(source.clock)
+    source.feed["symbols"]["RAYZ"]["last_trade_utc"] = before.isoformat()
+    row = source.rows()[0]
+    assert row["feed_status"] == "STALE" and row["rank"] == NA
+
+
+def test_e28886_openbb_delivery_and_firewall(source: Source) -> None:
+    operational = {
+        "execution_state": "NOT FOR DISPLAY",
+        "protection_reason": "guard",
+        "active_account": "shadow",
+        "reverse_armed": True,
+        "initial_stop_px": 18,
+        "reentry_cooldown_until_utc": NOW.isoformat(),
+        "sector": "invented",
+        "display_only": False,
+        "order_eligible": True,
+    }
+    for pool in ("full_market_top_movers", movers.ALERT_SETS[0]):
+        source.scan[pool][0].update(operational)
+    source.write()
+    client = TestClient(main.app)
+    widgets = client.get("/widgets.json").json()
+    widget = widgets["tier0_finos_live_movers"]
+    assert widget["endpoint"] == GRID[1:] and widget["data"]["streamEndpoint"] == WS
+    assert widget["type"] == "aggrid-livegrid" and "live" not in widget["name"].lower()
+    assert widgets["tier0_first_hint_unusual_volume"]["endpoint"] == HISTORY[1:]
+    snapshot = client.get(GRID).json()
+    fields = {col["field"] for col in snapshot["columnDefs"]}
+    assert {"display_only", "order_eligible", "set", "move_1m_pct", "feed_status"} <= fields
+    with client.websocket_connect(WS) as ws:
+        initial = ws.receive_json()
+        assert initial["op"] == "snapshot"
+        assert initial["rows"][0]["generation_hash"] == snapshot["rowData"][0]["generation_hash"]
+        source.publish(NOW + timedelta(seconds=1))
+        source.scan["full_market_top_movers"][0]["last_price"] = 13
+        source.write()
+        update = ws.receive_json()
+        assert update["op"] == "upsert" and update["rows"][0]["last_price"] == 13
+    rows = snapshot["rowData"] + initial["rows"] + update["rows"] + client.get(HISTORY).json()
+    for row in rows:
+        assert row["display_only"] is True and row["order_eligible"] is False
+        assert not (set(operational) - {"display_only", "order_eligible"}) & (fields | row.keys())
+    assert snapshot["rowData"][0]["set"] == "WATCHED"
+    assert snapshot["rowData"][0]["alert_classes"] == "EARLY_STAGE_WATCH"
+    assert (
+        main._extract_movers_partial_fields(operational | {"feed_status": "LIVE", "rank": 2}) == {}
+    )
+    assert (
+        main._prepare_movers_partial_valkey_update(
+            {"symbol": "RAYZ", "last_price": 20, "feed_source": "alpaca_boats"}
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "symbol,kind",
+    [("RAYZ", "stock"), ("THUD", "ETF"), ("UNKN", "type unknown"), ("ZZZZ", "type unknown")],
+)
+def test_e28745a_pinned_listing(source: Source, symbol: str, kind: str) -> None:
+    source.publish(NOW, symbols=(symbol,))
+    row = source.rows()[0]
+    assert "Nasdaq Trader" in row["listing"] and "2026-12-11" in row["listing"]
+    assert hashlib.sha256(LISTING).hexdigest() in row["listing"]
+    assert row["instrument"] == kind
+    assert row["rank"] == (1 if kind == "stock" else NA)
+    assert row["eligible"] == int(kind == "stock")
+    (store.DISPLAY_ROOT / store.LISTING).write_bytes(LISTING + b"corrupt")
+    assert source.rows()[0]["ranking_status"] == NA
+
+
+def test_e28745a_missing_pin(source: Source, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(PIN)
+    row = source.rows()[0]
+    assert row["instrument"] == "type unknown" and row["rank"] == NA
+    assert row["breadth_pct"] == NA
+
+
+@pytest.mark.parametrize("price,rank", [(1.0, 1), (0.999, NA), (None, NA)])
+def test_e28745b_fixed_floor(source: Source, price: float | None, rank: Any) -> None:
+    source.scan["full_market_sweep_summary"]["min_price_usd"] = 0.01
+    source.scan["full_market_top_movers"][0]["last_price"] = price
+    row = source.rows()[0]
+    assert row["price_floor_usd"] == 1.0 and row["rank"] == rank
+
+
+def test_e28745c_seven_queried_eleven_loaded_assets(source: Source) -> None:
+    symbols = ("GLIM", "RAYZ", "THUD", "UNKN", "QAA", "QBB", "QCC")
+    source.publish(NOW, symbols=symbols)
+    pool = source.scan["full_market_top_movers"]
+    pool.pop()
+    pool.extend(candidate(f"EXTRA{i}", NOW.isoformat()) for i in range(5))
+    pool[0].pop("mtf_bar_slots")
+    assert len(pool) == 11
+    rows = source.rows()
+    assert {r["symbol"] for r in rows} == set(symbols[:-1])
+    row = rows[0]
+    assert [row[key] for key in ("ranked", "eligible", "loaded", "queried")] == [1, 2, 6, 7]
+    for reason in ("absent from scanner", "missing prior close", "type unknown", "ETF"):
+        assert reason in row["drops"]
+    assert row["coverage"] == "PARTIAL"
+    assert not any("universe" in key for key in row)
+
+
+@pytest.mark.parametrize("bad", [(7, 11, 11, 1), (7, 6, 7, 1), (7, 6, 5, 6), (7, 6, 5, -1)])
+def test_e28745c_broken_denominators(bad: tuple[int, ...]) -> None:
+    assert denominators(7, 6, 4, 2)["eligible"] == 4
+    with pytest.raises(ValueError, match="denominators"):
+        denominators(*bad)
+
+
+@pytest.mark.parametrize("price,expected", [(10, 0.0), (9, -10.0), (11, 10.0)])
+def test_e28694_zero_missing_and_split(source: Source, price: float, expected: float) -> None:
+    item = source.scan["full_market_top_movers"][0]
+    proof = item["mtf_bar_slots"]["1D"]["prior_session_evidence"]
+    item.update(last_price=price, prior_close=20, session_move_pct=777)
+    proof.update(split_adjusted=True, split_factor=0.5)
+    row = source.rows()[0]
+    assert row["prior_close"] == 10 and row["adjustment"] == "split x0.5"
+    assert row["prior_close_utc"] == "2026-12-11T21:00:00+00:00"
+    assert row["session_move_pct"] == expected
+    assert row["breadth_pct"] == (100 if expected > 0 else 0)
+    proof["prior_close"] = None
+    row = source.rows()[0]
+    assert row["session_move_pct"] == row["breadth_pct"] == row["rank"] == NA
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("prior_close_fallback_used", True), ("split_factor", 0), ("split_adjusted", True)],
+)
+def test_e28745d_unattested_prior(source: Source, field: str, value: Any) -> None:
+    item = source.scan["full_market_top_movers"][0]
+    assert source.rows()[0]["adjustment"] == "raw"
+    daily = item["mtf_bar_slots"]["1D"]
+    daily["prior_session_evidence"][field] = value
+    assert source.rows()[0]["prior_close"] == NA
+    daily["producer_finality"]["scan_id"] = "other"
+    assert source.rows()[0]["rank"] == NA
+
+
+def test_e28846_signed_vs_exact_minutes(source: Source) -> None:
+    source.publish(NOW, symbols=("RAYZ", "GLIM"))
+    source.scan["full_market_top_movers"][0]["last_price"] = 8
+    for sym, last in (("RAYZ", 10), ("GLIM", 13)):
+        bars = [minute(sym, i, 10) for i in range(16)]
+        bars[0] = minute(sym, 0, last)
+        source.feed["symbols"][sym]["closed_bars"] = {"1m": bars}
+    first, second = source.rows()
+    assert first["session_move_pct"] == -20 and first["rank"] == 1 and first["rank_1m"] == 2
+    assert second["move_1m_pct"] == 30 and second["rank_1m"] == 1
+    assert first["move_15m_pct"] == first["move_5m_pct"] == 0 and first["rank_5s"] == NA
+    assert first["minute_end_utc"] == "2026-12-14T02:03:00+00:00"
+    source.feed["symbols"]["RAYZ"]["closed_bars"]["1m"].pop(1)
+    row = source.rows()[0]
+    assert row["rank"] == 1 and row["move_1m_pct"] == row["rank_1m"] == row["move_5m_pct"] == NA
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"feed": "boats"},
+        {"is_updated": True},
+        {"trade_count": 0},
+        {"volume": 0},
+        {"finality_source": "synthetic"},
+        {"symbol": "UNKN"},
+        {"bar_close_utc": NOW.isoformat()},
+    ],
+)
+def test_e28748_exact_minute_rejection(source: Source, change: Row) -> None:
+    rec = source.feed["symbols"]["RAYZ"]
+    bars = [minute("RAYZ", i, 10) for i in range(2)]
+    rec["closed_bars"] = {"1m": bars}
+    assert source.rows()[0]["move_1m_pct"] == 0.0
+    bars[0].update(change)
+    assert source.rows()[0]["move_1m_pct"] == NA
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "missing",
+        "corrupt",
+        "gzip",
+        "duplicate",
+        "empty",
+        "blocked",
+        "sweep",
+        "schema",
+        "digest",
+        "timestamp",
+        "unversioned",
+    ],
+)
+def test_e28696_last_valid_generation(source: Source, defect: str) -> None:
+    baseline = source.rows()[0]
+    assert baseline["feed_status"] == "CURRENT" and baseline["rank"] == 1
+    path = source.movers_path
+    source.clock += timedelta(seconds=17)
+    if defect == "missing":
+        path.unlink()
+    elif defect in {"corrupt", "gzip", "duplicate"}:
+        path.write_bytes(
+            {"gzip": b"\x1f\x8bbad", "corrupt": b"{", "duplicate": b'{"x":1,"x":2}'}[defect]
+        )
+    elif defect == "blocked":
+        path.chmod(0)
+    else:
+        if defect == "sweep":
+            source.scan["observer"] = {"stage_status": {"sweep": "timeout"}}
+        elif defect == "empty":
+            for pool in movers.POOLS:
+                source.scan[pool] = []
+        elif defect == "schema":
+            source.scan["schema_version"] = "unknown"
+        elif defect == "unversioned":
+            del source.scan["schema_version"]
+        elif defect == "digest":
+            source.scan[movers.ALERT_SETS[0]][0]["scan_code_digest"] = "a" * 64
+        else:
+            source.scan["generated_at_utc"] = "not a time"
+        source.write()
+    error, stale = main.finos_live_movers()["rowData"]
+    assert error["feed_status"] == NA and error["rank"] == NA
+    assert stale["generation_hash"] == baseline["generation_hash"]
+    assert stale["feed_status"] == "STALE" and stale["feed_age_s"] == 17
+    assert stale["rank"] == NA and stale["source_age_s"] == 17
+
+
+@pytest.mark.parametrize("missing", [movers.MOVERS, TERMINAL_FEED_MANIFEST_FILENAME])
+def test_e28846_missing_source(source: Source, missing: str) -> None:
+    (source.root / missing).unlink()
+    rows = main.finos_live_movers()["rowData"]
+    assert len(rows) == 1
+    assert rows[0]["feed_age_s"] == rows[0]["newest_event_utc"] == rows[0]["rank"] == NA
+    if missing == movers.MOVERS:
+        assert not (store.DISPLAY_ROOT / store.DATABASE).exists()
+    else:
+        with store.database(create=False) as db:
+            assert db.execute("SELECT COUNT(*) FROM alerts").fetchone() == (1,)
+            assert store.previous(db) == []
+        assert main.first_hint_unusual_volume()[0]["symbol"] == "RAYZ"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "no_print",
+        "delayed",
+        "synthetic",
+        "halt",
+        "wrong_feed",
+        "unsubscribed",
+        "stale",
+        "future",
+        "no_sweep",
+    ],
+)
+def test_e28846_never_live(source: Source, failure: str) -> None:
+    rec = source.feed["symbols"]["RAYZ"]
+    if failure == "no_print":
+        del rec["last_trade_utc"]
+    elif failure == "halt":
+        rec["halted"] = True
+    elif failure == "wrong_feed":
+        rec["feed"] = "overnight"
+    elif failure == "unsubscribed":
+        rec["subscribed"] = False
+    elif failure == "no_sweep":
+        source.scan["full_market_sweep_summary"]["enabled"] = False
+    elif failure in {"stale", "future"}:
+        rec["last_trade_utc"] = (
+            NOW + timedelta(seconds=-6 if failure == "stale" else 1)
+        ).isoformat()
+    else:
+        source.scan[failure] = True
+    row = source.rows()[0]
+    assert row["ranking_status"] != "CURRENT" and row["rank"] == NA
+    assert "LIVE" not in row.values()
+    if failure == "stale":
+        assert row["feed_status"] == "STALE" and row["feed_age_s"] == 6
+    if failure == "no_print":
+        assert row["last_feed_trade_utc"] == row["session_move_pct"] == NA
+    if failure == "halt":
+        assert row["drop_reason"] == "halted"
+
+
+def test_e28846_history_identity_and_pages(source: Source) -> None:
+    original = source.scan[movers.ALERT_SETS[0]][0]
+    original.update(tod_rvol=0.0, execution_state="invisible")
+    for pool in movers.ALERT_SETS:
+        source.scan[pool] = [original, original]
+    assert source.rows()[0]["alert_classes"] == "EARLY_STAGE_WATCH"
+    history = main.first_hint_unusual_volume()
+    assert len(history) == 3 and {r["set"] for r in history} == set(movers.ALERT_SETS)
+    assert all(r["feed"] == "sip" and r["emitted_utc"] == NOW.isoformat() for r in history)
+    assert all(r["class"] == original["stage"] and r["tod_rvol"] == 0 for r in history)
+    assert all("execution_state" not in r and r["format"] == "SQLite" for r in history)
+    assert main.first_hint_unusual_volume(before=history[0]["seq"]) == history[1:]
+    assert main.first_hint_unusual_volume() == history
+    with store.database(create=False) as db:
+        assert all(json.loads(r[0]) == original for r in db.execute("SELECT payload FROM alerts"))
+    source.publish(NOW + timedelta(seconds=1))
+    source.scan[movers.ALERT_SETS[0]][0]["stage"] = "UPDATED"
+    source.rows()
+    revised = main.first_hint_unusual_volume()
+    assert revised[1:] == history and revised[0]["class"] == "UPDATED"
+    source.publish(NOW)
+    source.scan[movers.ALERT_SETS[0]] = [original]
+    rows = source.rows()
+    assert rows[0]["drop_reason"] == "REPLAY" and rows[1]["feed_status"] == "STALE"
+    assert main.first_hint_unusual_volume() == revised
+    source.movers_path.unlink()
+    assert main.first_hint_unusual_volume()[1:] == revised
+
+
+def test_e28748_conflicting_replay_rolls_back_all_state(source: Source) -> None:
+    original = source.scan[movers.ALERT_SETS[0]][0]
+    source.scan[movers.ALERT_SETS[2]] = [original]
+    source.rows()
+    db_path = store.DISPLAY_ROOT / store.DATABASE
+    before = db_path.read_bytes()
+    source.scan[movers.ALERT_SETS[1]] = [original | {"stage": "NEW"}]
+    source.scan[movers.ALERT_SETS[2]] = [original | {"last_price": 555}]
+    assert source.rows()[0]["drop_reason"].startswith("DISPLAY_STATE_")
+    assert db_path.read_bytes() == before
+    with store.database(create=False) as db:
+        assert db.execute("SELECT COUNT(*) FROM alerts").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_e28748_atomic_failure(
+    source: Source, monkeypatch: pytest.MonkeyPatch, first: bool
+) -> None:
+    path = store.DISPLAY_ROOT / store.DATABASE
+    if not first:
+        source.rows()
+        source.publish(NOW + timedelta(seconds=1))
+    before = {p.name: p.read_bytes() for p in store.DISPLAY_ROOT.iterdir()}
+    append = store.append_alert
+
+    def fail(*args: Any) -> None:
+        append(*args)
+        raise sqlite3.OperationalError("invented interruption")
+
+    monkeypatch.setattr(store, "append_alert", fail)
+    assert source.rows()[0]["ranking_status"] == NA
+    assert path.exists() != first
+    assert {p.name: p.read_bytes() for p in store.DISPLAY_ROOT.iterdir()} == before
+
+
+@pytest.mark.parametrize("failure", ["blocked", "corrupt", "alias", "journal", "empty"])
+def test_e28696_blocked_state_never_overwrites(source: Source, failure: str) -> None:
+    source.rows()
+    db = store.DISPLAY_ROOT / store.DATABASE
+    if failure == "blocked":
+        db.chmod(0o200)
+    if failure in {"corrupt", "empty"}:
+        db.write_bytes(b"corrupt" if failure == "corrupt" else b"")
+    if failure == "alias":
+        target = db.rename(db.with_suffix(".original"))
+        db.symlink_to(target)
+    if failure == "journal":
+        db.with_suffix(".sqlite3-journal").symlink_to(db)
+    before = db.stat()
+    source.publish(NOW + timedelta(seconds=1))
+    assert source.rows()[0]["ranking_status"] == NA
+    after = db.stat()
+    assert (before.st_mode, before.st_size, before.st_mtime_ns) == (
+        after.st_mode,
+        after.st_size,
+        after.st_mtime_ns,
+    )
+
+
+@pytest.mark.parametrize("protected", ["research", "simulation", "paper", "funded", "held", "live"])
+def test_e28748_output_separation(
+    source: Source, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protected: str
+) -> None:
+    forbidden = tmp_path / protected
+    store.validate_root([source.root, forbidden])
+    monkeypatch.setattr(store, "DISPLAY_ROOT", tmp_path / protected.upper() / "noesis-openbb")
+    with pytest.raises(PermissionError):
+        store.validate_root([forbidden])
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(forbidden))
+    assert source.rows()[0]["drop_reason"] == "UNSAFE_DISPLAY_PATH"
+    assert not store.DISPLAY_ROOT.exists()
+
+
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "file",
+        "directory",
+        "double-slash",
+        "hardlink",
+        "parent",
+        "display-directory",
+        "display-slash",
+        "listing",
+    ],
+)
+def test_e28748_aliases(
+    source: Source, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alias: str
+) -> None:
+    if alias == "file":
+        source.movers_path.unlink()
+        source.movers_path.symlink_to(source.feed_path)
+    if alias == "hardlink":
+        (tmp_path / "second").hardlink_to(source.movers_path)
+    if alias == "directory":
+        linked = tmp_path / "linked"
+        linked.symlink_to(source.root, target_is_directory=True)
+        monkeypatch.setattr(main, "MANIFEST_DIR", linked)
+    if alias == "double-slash":
+        monkeypatch.setattr(main, "MANIFEST_DIR", Path("/" + str(source.root)))
+    if alias == "parent":
+        monkeypatch.setattr(main, "MANIFEST_DIR", source.root / ".." / source.root.name)
+    if alias == "display-directory":
+        real = store.DISPLAY_ROOT.rename(tmp_path / "actual")
+        store.DISPLAY_ROOT.symlink_to(real, target_is_directory=True)
+    if alias == "display-slash":
+        monkeypatch.setattr(store, "DISPLAY_ROOT", Path("/" + str(store.DISPLAY_ROOT)))
+    if alias == "listing":
+        path = store.DISPLAY_ROOT / store.LISTING
+        path.symlink_to(path.rename(tmp_path / "alias.txt"))
+    assert main.finos_live_movers()["rowData"][0]["feed_status"] == NA
+    if alias == "listing":
+        # An independent scanner alert is still valid without a listing. No ranking is saved.
+        with store.database(create=False) as db:
+            assert store.previous(db) == []
+    else:
+        assert not (store.DISPLAY_ROOT / store.DATABASE).exists()
+
+
+@pytest.mark.parametrize(
+    "argument", ["fixture", "status", "gzip_cache", "input", "output", "format"]
+)
+def test_e28748_no_alternate_inputs(source: Source, tmp_path: Path, argument: str) -> None:
+    target = tmp_path / "decoy"
+    target.write_bytes(b"corrupt gzip")
+    mode = store.DISPLAY_ROOT.stat().st_mode
+    client = TestClient(main.app)
+    response = client.get(GRID, params={argument: str(target)})
+    assert response.json()["rowData"][0]["symbol"] == "RAYZ"
+    response = client.get(HISTORY, params={argument: str(target)})
+    assert response.json()[0]["format"] == "SQLite"
+    assert target.read_bytes() == b"corrupt gzip" and store.DISPLAY_ROOT.stat().st_mode == mode
+    assert {p.name for p in store.DISPLAY_ROOT.iterdir()} == {store.DATABASE, store.LISTING}
+
+
+def test_e28830_e28832_isolated_offline(source: Source, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deny network, launch, alternate file reads, ledger stats and credential lookups."""
+    # Warm upstream calendar caches before fencing the display's I/O.
+    movers.current_feed(NOW)
+    reads: set[str] = set()
+    read, getenv, stat = store.read_bytes, os.getenv, os.stat
+
+    def guarded(path: Path) -> bytes:
+        assert path.parent in {source.root, store.DISPLAY_ROOT}
+        assert path.name in {
+            movers.MOVERS,
+            movers.RANKING,
+            TERMINAL_FEED_MANIFEST_FILENAME,
+            store.LISTING,
+        }
+        reads.add(path.name)
+        return read(path)
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("unexpected host I/O")
+
+    file_open = io.open
+
+    def descriptors_only(file: Any, *args: Any, **kwargs: Any) -> Any:
+        assert isinstance(file, int)
+        return file_open(file, *args, **kwargs)
+
+    def safe_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if "ledger" in str(path).lower() or "sota-data" in str(path):
+            pytest.fail("operational stat")
+        return stat(path, *args, **kwargs)
+
+    def safe_getenv(key: str, default: Any = None) -> Any:
+        assert not any(word in key.upper() for word in ("KEY", "SECRET", "TOKEN", "AUTH"))
+        return getenv(key, default)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(store, "read_bytes", guarded)
+        mp.setattr(socket.socket, "connect", forbidden)
+        mp.setattr(socket.socket, "connect_ex", forbidden)
+        mp.setattr(socket, "getaddrinfo", forbidden)
+        mp.setattr(subprocess, "Popen", forbidden)
+        mp.setattr(os, "system", forbidden)
+        mp.setattr(os, "stat", safe_stat)
+        mp.setattr(os, "getenv", safe_getenv)
+        mp.setattr(builtins, "open", forbidden)
+        mp.setattr(main, "_load_json", forbidden)
+        mp.setattr(main, "_read_evidence", forbidden)
+        mp.setattr(main, "_fetch_loopback_json", forbidden)
+        mp.setattr(io, "open", descriptors_only)
+        assert main.finos_live_movers()["rowData"][0]["rank"] == 1
+        assert main.first_hint_unusual_volume()[0]["symbol"] == "RAYZ"
+    assert reads == {movers.MOVERS, movers.RANKING, TERMINAL_FEED_MANIFEST_FILENAME, store.LISTING}
+
+
+def test_e28886_existing_scanner_writer(source: Source, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the real scanner file writer against this repository's invented client doubles."""
+    from tests.test_stage400_ranking_contract_and_scanner_clock import _offline_scanner
+
+    from tier0_sota.live import scanner as producer
+
+    now = datetime(2026, 12, 15, 2, 3, tzinfo=UTC)
+    source.clock = now
+    monkeypatch.setattr(producer, "_load_persymbol_mtf_playback_lookup", lambda *a, **kw: {})
+    monkeypatch.setattr(producer, "load_historical_edge_bridge", lambda **kw: ({}, {}))
+    monkeypatch.setattr(producer, "resolve_running_code_digest", lambda: "c" * 64)
+    sc = _offline_scanner(source.root, now)
+    emitted = sc.scan(top_k=10, output_path=source.movers_path, now_utc=now)
+    source.feed_path.write_text(json.dumps(terminal(["CBRS"], now.isoformat(), "sip", "OVERNIGHT")))
+    row = main.finos_live_movers()["rowData"][0]
+    assert row["symbol"] == "CBRS", row
+    assert row["feed_source"] == "alpaca_sip" and row["display_only"]
+    expected = {
+        (pool, alert["symbol"], alert["stage"])
+        for pool in movers.ALERT_SETS
+        for alert in emitted[pool]
+    }
+    assert expected
+    history = main.first_hint_unusual_volume()
+    assert {(r["set"], r["symbol"], r["class"]) for r in history} == expected
+    source.movers_path.unlink()
+    assert main.finos_live_movers()["rowData"][0]["ranking_status"] == NA
+
+
+def test_e28891_observed_switch_times(source: Source) -> None:
+    boats = datetime(2026, 12, 14, 1, 33, tzinfo=UTC)
+    source.publish(boats, "boats")
+    row = source.rows()[0]
+    assert row["boats_first_scan_utc"] == boats.isoformat()
+    assert row["sip_first_scan_utc"] == NA and row["coverage_source"] == "BOATS ATS"
+    source.publish(NOW)
+    assert source.rows()[0]["sip_first_scan_utc"] == NOW.isoformat()
+    source.publish(NOW + timedelta(minutes=1))
+    row = source.rows()[0]
+    assert row["boats_first_scan_utc"] == boats.isoformat()
+    assert (
+        row["sip_first_scan_utc"] == NOW.isoformat()
+        and row["coverage_source"] == "SIP consolidated"
+    )
+    assert [r["feed"] for r in main.first_hint_unusual_volume()] == ["sip", "sip", "boats"]
+
+
+def test_e28694_scan_age_is_not_refresh_age(source: Source) -> None:
+    source.clock = NOW + timedelta(seconds=180)
+    source.feed = terminal(["RAYZ"], source.clock.isoformat(), "sip", "OVERNIGHT")
+    row = source.rows()[0]
+    assert row["feed_age_s"] == 0 and row["source_age_s"] == 180
+    assert row["ranking_status"] == "STALE" and row["rank"] == NA
+    assert main.first_hint_unusual_volume()[0]["drop_reason"] == "STALE_SCANNER"
+
+
+def test_e28886_quote_cannot_reprice_rank_or_alert(source: Source) -> None:
+    before = source.rows()[0]
+    quote = {
+        "symbol": "RAYZ",
+        "last_price": 99,
+        "order_eligible": True,
+        "session_move_pct": 999,
+        "rank_5s": 1,
+        "class": "injected",
+    }
+    update = main._prepare_movers_partial_valkey_update(quote)
+    assert update is not None
+    changed = update[0]
+    assert changed["last_price"] == 99 and changed["scan_price"] == before["last_price"]
+    assert changed["price_source"] == "Valkey quote only"
+    assert changed["session_move_pct"] == before["session_move_pct"]
+    assert changed["rank_5s"] == NA and changed["order_eligible"] is False
+    assert "injected" not in changed.values()
+    assert main._prepare_movers_partial_valkey_update(quote | {"delayed": True}) is None
+    assert main.first_hint_unusual_volume()[0]["last_price"] == before["last_price"]
+    source.clock += timedelta(seconds=10)
+    stale = source.rows()[0]
+    assert main._with_quote(stale, quote) == stale
+    assert main._prepare_movers_partial_valkey_update(quote) is None
+
+
+def test_e28846_unknown_observation_and_outcome(source: Source) -> None:
+    assert source.rows()[0]["rank_1m"] == NA
+    rec = source.feed["symbols"]["RAYZ"]
+    rec["closed_bars"] = {"1m": [minute("RAYZ", 0, 10), minute("RAYZ", 1, 10)]}
+    assert source.rows()[0]["move_1m_pct"] == 0
+    rec["revising_buckets"] = {"1m": [rec["closed_bars"]["1m"][0]]}
+    assert source.rows()[0]["move_1m_pct"] == NA
+    rec["revising_buckets"] = {}
+    source.scan["full_market_top_movers"][0].pop("mtf_bar_slots")
+    row = source.rows()[0]
+    assert row["session_move_pct"] == NA and row["rank_1m"] == 1
+    assert main.first_hint_unusual_volume()[0]["status"] == "HISTORY"

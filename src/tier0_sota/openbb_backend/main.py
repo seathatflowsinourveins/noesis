@@ -37,6 +37,9 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
+from tier0_sota.openbb_backend import display_store, movers
+from tier0_sota.openbb_backend.observations import number
+
 _HTTP_PROBE_ERRORS: tuple[type[BaseException], ...] = (
     urllib.error.URLError,
     OSError,
@@ -280,9 +283,9 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "gridData": {"w": 40, "h": 13},
     },
     "tier0_finos_live_movers": {
-        "name": "FINOS AgGrid Live Extreme Movers Stream (aggrid-livegrid)",
-        "description": "Real-time Valkey (tier0:live:movers) + 1s manifest-mtime upserts via /ws/finos_live_movers.",  # noqa: E501
-        "category": "Tier-0 Live Execution",
+        "name": "Watched movers · display only · orders disabled",
+        "description": "Scanner alerts, signed moves and exact closed minutes by feed.",
+        "category": "Tier-0 Market Data",
         "type": "aggrid-livegrid",
         "endpoint": "tier0/finos-live-movers",
         "data": {"streamEndpoint": "/ws/finos_live_movers"},
@@ -548,12 +551,9 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "gridData": {"w": 40, "h": 13},
     },
     "tier0_first_hint_unusual_volume": {
-        "name": "First-Hint Pre-Parabolic Unusual Volume Ignition",
-        "description": (
-            "Causal First-Hint Unusual Volume pre-parabolic leaders (0.8%-8.0% move, RVOL@Time, "
-            "hidden/buildup ratios, darkpool TRF, VWAP/AVWAP proximity, decisive score & quality tier)."  # noqa: E501
-        ),
-        "category": "Tier-0 Live Execution",
+        "name": "Early scanner alert history · display only · orders disabled",
+        "description": "Latest 250 observed ignition, first-hint and unusual-volume emissions.",
+        "category": "Tier-0 Market Data",
         "type": "aggrid-table",
         "endpoint": "tier0/first-hint-unusual-volume",
         "refetchInterval": 15000,
@@ -805,28 +805,56 @@ _FINOS_POS_COLS: list[dict[str, Any]] = [
 ]
 
 _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
-    {"field": "protection_reason", "headerName": "Protection issue"},
-    {"field": "rank", "headerName": "Rank", "type": "numericColumn"},
-    {"field": "id", "headerName": "Symbol", "pinned": "left"},
+    {"field": "symbol", "headerName": "Symbol", "pinned": "left"},
+    {"field": "feed_status", "headerName": "Print status", "pinned": "left"},
+    {"field": "feed_age_s", "headerName": "Print age (s)"},
+    {"field": "feed_source", "headerName": "Active feed"},
+    {"field": "coverage_source", "headerName": "Feed scope"},
+    {"field": "boats_first_scan_utc", "headerName": "First BOATS scan observed (UTC)"},
+    {"field": "sip_first_scan_utc", "headerName": "First SIP scan observed (UTC)"},
+    {"field": "alert_classes", "headerName": "Scanner alerts"},
+    {"field": "rank", "headerName": "Rank by absolute move"},
+    {"field": "scan_price", "headerName": "Rank price ($)"},
+    {"field": "price_source", "headerName": "Price source"},
+    {"field": "session_move_pct", "headerName": "Session Δ (%)"},
+    {"field": "rank_1m", "headerName": "1m rank by absolute move"},
+    {"field": "move_1m_pct", "headerName": "1m Δ (%)"},
+    {"field": "move_5m_pct", "headerName": "5m Δ (%)"},
+    {"field": "move_15m_pct", "headerName": "15m Δ (%)"},
+    {"field": "minute_end_utc", "headerName": "Minute ending UTC"},
+    {"field": "rank_5s", "headerName": "5s rank"},
+    {"field": "last_price", "headerName": "Price ($)"},
+    {"field": "prior_close", "headerName": "Prior close ($)"},
+    {"field": "prior_close_utc", "headerName": "Prior close UTC"},
+    {"field": "adjustment", "headerName": "Adjustment"},
+    {"field": "prior_source", "headerName": "Prior basis"},
+    {"field": "ranking_status", "headerName": "Scan status"},
+    {"field": "source_age_s", "headerName": "Scan age (s)"},
+    {"field": "drop_reason", "headerName": "Excluded because"},
+    {"field": "set", "headerName": "Set"},
+    {"field": "display_only", "headerName": "Display only"},
+    {"field": "order_eligible", "headerName": "Order eligible"},
+    {"field": "instrument", "headerName": "Instrument"},
+    {"field": "price_floor_usd", "headerName": "Display floor ($)"},
+    {"field": "queried", "headerName": "Queried"},
+    {"field": "loaded", "headerName": "Loaded"},
+    {"field": "eligible", "headerName": "Eligible"},
+    {"field": "ranked", "headerName": "Ranked"},
+    {"field": "drops", "headerName": "Exclusions"},
+    {"field": "breadth_pct", "headerName": "Advancing (%)"},
+    {"field": "coverage", "headerName": "Coverage"},
     {"field": "session", "headerName": "Session"},
-    {"field": "feed_source", "headerName": "Feed"},
-    {"field": "stage", "headerName": "Stage"},
-    {"field": "calibrated_category", "headerName": "Category"},
-    {"field": "side", "headerName": "Side"},
-    {"field": "execution_state", "headerName": "Exec State"},
-    {"field": "last_price", "headerName": "Last ($)", "type": "numericColumn"},
-    {"field": "prior_close", "headerName": "Prior Close ($)", "type": "numericColumn"},
-    {"field": "session_move_pct", "headerName": "Move %", "type": "numericColumn"},
-    {"field": "tod_rvol", "headerName": "Pace RVOL", "type": "numericColumn"},
-    {"field": "darkpool_trf_ratio", "headerName": "TRF Ratio", "type": "numericColumn"},
-    {"field": "spread_bps", "headerName": "Spread bps", "type": "numericColumn"},
-    {"field": "score", "headerName": "Score", "type": "numericColumn"},
-    {"field": "last_feed_trade_utc", "headerName": "Feed Trade UTC"},
-    {"field": "generation_hash", "headerName": "Generation Hash"},
-    {"field": "ranking_status", "headerName": "Ranking Status"},
-    {"field": "feed_status", "headerName": "Feed Status"},
-    {"field": "stream_source", "headerName": "Source"},
-    {"field": "stream_ts_utc", "headerName": "Stream UTC"},
+    {"field": "newest_event_utc", "headerName": "Feed event UTC"},
+    {"field": "event_age_s", "headerName": "Event age (s)"},
+    {"field": "last_feed_trade_utc", "headerName": "Symbol trade UTC"},
+    {"field": "boats_start_utc", "headerName": "Scheduled BOATS UTC"},
+    {"field": "sip_start_utc", "headerName": "Scheduled SIP UTC"},
+    {"field": "generated_at_utc", "headerName": "Scan UTC"},
+    {"field": "listing", "headerName": "Listing pin"},
+    {"field": "source", "headerName": "Source"},
+    {"field": "generation_hash", "headerName": "Generation"},
+    {"field": "stream_source", "headerName": "Delivery"},
+    {"field": "stream_ts_utc", "headerName": "Refresh UTC"},
 ]
 
 _FINOS_TIER1_COLS: list[dict[str, Any]] = [
@@ -1638,190 +1666,6 @@ def _exec_runtime_summary(
         "pending_reverse_count": pending_rev_count,
         "pos_by_sym": pos_by_sym,
     }
-
-
-def live_movers() -> list[dict[str, Any]]:
-    doc, issue = _read_evidence(MANIFEST_DIR / "live_whole_market_movers_manifest.json")
-    fields = ("full_market_top_movers", "early_stage_ignition_movers", "entries", "ranked_movers")
-    if (
-        issue
-        or not any(k in doc for k in fields)
-        or any(
-            not isinstance(doc.get(k, []), list)
-            or any(not isinstance(r, dict) or not _key(r.get("symbol")) for r in doc.get(k, []))
-            for k in fields
-        )
-    ):
-        return [
-            {
-                "symbol": "UNAVAILABLE",
-                "execution_state": "UNAVAILABLE",
-                "protection_reason": f"MOVERS_{issue or 'INVALID_SHAPE'}",
-            }
-        ]
-    exe, exe_error = _read_evidence(MANIFEST_DIR / _EXECUTION)
-    cov, cov_error = _read_evidence(MANIFEST_DIR / _COVERAGE)
-    reason = None
-    if exe_error:
-        reason = f"EXECUTION_{exe_error}"
-    elif cov_error:
-        reason = f"COVERAGE_{cov_error}"
-    else:
-        try:
-            now = datetime.now(UTC)
-            if not _fresh(doc, now, True) or doc.get("session", cov.get("session")) != cov.get(
-                "session"
-            ):
-                raise _InvalidEvidence("MOVERS_STALE_OR_SESSION_MISMATCH")
-            for lane in _PAPER_ACCOUNTS:
-                _verified_positions(cov, exe, lane, now)
-        except _InvalidEvidence as exc:
-            reason = str(exc)
-    for path in (
-        MANIFEST_DIR / "grand_market_ranking_manifest.json",
-        MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME,
-        LIVE_MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME,
-    ):
-        _, read_error = _read_evidence(path)
-        if read_error:
-            reason = reason or f"{path.stem.upper()}_{read_error}"
-    runtime = _exec_runtime_summary(exe, cov)
-    mv_feeds = [str(f) for f in _as_list(doc.get("feed_sources")) if f]
-    full_rows = [r for r in (doc.get("full_market_top_movers") or []) if isinstance(r, dict)]
-    early_rows = [r for r in (doc.get("early_stage_ignition_movers") or []) if isinstance(r, dict)]
-    inst_rows = [
-        r for r in (doc.get("entries") or doc.get("ranked_movers") or []) if isinstance(r, dict)
-    ]
-    inst_by_sym = {str(r.get("symbol") or "").upper(): r for r in inst_rows if r.get("symbol")}
-    merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for r in (*full_rows, *early_rows, *inst_rows):
-        sym = str(r.get("symbol") or "").upper()
-        if not sym or sym in seen:
-            continue
-        seen.add(sym)
-        base = inst_by_sym.get(sym, {})
-        merged.append({**base, **r})
-    out: list[dict[str, Any]] = []
-    for idx, r in enumerate(merged, 1):
-        sym = str(r.get("symbol") or "").upper()
-        sess = str(r.get("session") or runtime["active_session"] or "CLOSED")
-        feed_info = _resolve_feed_telemetry(sess, exe, cov, mv_feeds)
-        active_acct = runtime["pos_by_sym"].get(sym, "")
-        cd = runtime["cooldowns_by_sym"].get(sym)
-        rev = runtime["reverse_by_sym"].get(sym)
-        if active_acct:
-            exec_state = f"ACTIVE_POSITION:{active_acct}"
-        elif cd:
-            exec_state = f"REENTRY_COOLDOWN:{cd['account']}"
-        elif rev:
-            exec_state = f"REVERSE_CANDIDATE:{rev['account']}"
-        elif r.get("extreme_mover_eligible"):
-            exec_state = "ELIGIBLE"
-        else:
-            exec_state = "WATCH"
-        out.append(
-            {
-                "rank": idx,
-                "tv_symbol": str(
-                    r.get("tv_symbol") or f"{r.get('exchange', '')}:{r.get('symbol', '')}"
-                ),
-                "symbol": sym,
-                "exchange": str(r.get("exchange") or ""),
-                "stage": str(r.get("stage") or r.get("watch_tier") or ""),
-                "calibrated_category": str(
-                    r.get("calibrated_category")
-                    or r.get("potential_category")
-                    or r.get("stage")
-                    or ""
-                ),
-                "price_tier": str(
-                    r.get("price_tier")
-                    or (
-                        "INSTITUTIONAL_GE10"
-                        if _num(r.get("last_price"), 2, 0.0) >= 10.0
-                        else "SMALLCAP_EARLY_1_TO_10"
-                    )
-                ),
-                "watch_tier": str(r.get("watch_tier") or r.get("stage") or ""),
-                "potential_category": str(
-                    r.get("potential_category") or r.get("stage") or r.get("setup_archetype") or ""
-                ),
-                "technical_alignment_score": _num(r.get("technical_alignment_score"), 1, 0.0),
-                "premarket_ignition": bool(r.get("premarket_ignition", False)),
-                "early_ignition_detected": bool(r.get("early_ignition_detected", False)),
-                "sudden_volume_surge": bool(r.get("sudden_volume_surge", False)),
-                "setup_archetype": str(r.get("setup_archetype") or r.get("stage") or ""),
-                "side": str(r.get("side") or "BUY"),
-                "session": sess,
-                "feed_source": str(r.get("feed_source") or feed_info["feed_source"]),
-                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
-                "bar_close_utc": str(r.get("bar_close_utc") or ""),
-                "overnight_tradable": bool(r.get("overnight_tradable", sess == "OVERNIGHT")),
-                "execution_state": "UNAVAILABLE" if reason else exec_state,
-                "protection_reason": reason,
-                "active_account": active_acct,
-                "reentry_cooldown_until_utc": str(cd.get("reentry_eligible_after_utc") or "")
-                if cd
-                else "",
-                "reverse_armed": bool(rev),
-                "last_price": _num(r.get("last_price"), 2, 0.0),
-                "prior_close": _num(r.get("prior_close"), 2, 0.0),
-                "session_move_pct": _num(r.get("session_move_pct"), 2, 0.0),
-                "daily_change_pct": _num(
-                    r.get("daily_change_pct")
-                    if r.get("daily_change_pct") is not None
-                    else r.get("session_move_pct"),
-                    2,
-                    0.0,
-                ),
-                "intraday_window_pct": _num(
-                    r.get("intraday_window_pct")
-                    if r.get("intraday_window_pct") is not None
-                    else r.get("intraday_from_open_pct"),
-                    2,
-                    0.0,
-                ),
-                "tod_rvol": _num(
-                    r.get("tod_rvol")
-                    if r.get("tod_rvol") is not None
-                    else r.get("rvol_normalized"),
-                    2,
-                    0.0,
-                ),
-                "spread_bps": _num(r.get("spread_bps"), 1)
-                if r.get("spread_bps") is not None
-                else None,
-                "adv_20": _num(r.get("adv_20"), 0) if r.get("adv_20") is not None else None,
-                "split_adjusted": bool(r.get("split_adjusted", False)),
-                "split_factor": _num(r.get("split_factor"), 4)
-                if r.get("split_factor") is not None
-                else None,
-                "rvol_baseline_source": str(r.get("rvol_baseline_source") or ""),
-                "daily_volume": _num(r.get("daily_volume"), 0, 0.0),
-                "dollar_vol": _num(r.get("dollar_vol"), 0, 0.0),
-                "vwap_dist_pct": _num(r.get("vwap_dist_pct"), 2, 0.0),
-                "ranking_reason": str(r.get("ranking_reason") or ""),
-                "market_feed_reason": str(r.get("market_feed_reason") or ""),
-                "rvol_normalized": _num(r.get("rvol_normalized") or r.get("tod_rvol"), 2, 0.0),
-                "vol_buildup_ratio": _num(r.get("vol_buildup_ratio"), 2, 0.0),
-                "unusual_volume_buildup": bool(r.get("unusual_volume_buildup", False)),
-                "hidden_volume_ratio": _num(r.get("hidden_volume_ratio"), 3, 0.0),
-                "darkpool_trf_ratio": _num(r.get("darkpool_trf_ratio"), 4, 0.0),
-                "trf_block_ratio": _num(r.get("trf_block_ratio"), 4, 0.0),
-                "darkpool_block_count": _safe_int(r.get("darkpool_block_count")),
-                "darkpool_trf_source": str(r.get("darkpool_trf_source") or ""),
-                "natr_pct": _num(r.get("natr_pct"), 5, 0.0),
-                "min_trailing_pct": _num(r.get("min_trailing_pct"), 5, 0.0),
-                "initial_stop_px": _num(r.get("initial_stop_px"), 2, 0.0),
-                "trailing_schedule": str(r.get("trailing_schedule") or "tight_near_lossless"),
-                "extreme_mover_eligible": bool(r.get("extreme_mover_eligible", False)),
-                "score": _num(r.get("score"), 2, 0.0),
-                "annual_borrow_rate": _num(r.get("annual_borrow_rate"), 4, 0.0),
-                "tuning_run_id": str(r.get("tuning_run_id") or ""),
-            }
-        )
-    return out
 
 
 _LIVE_ACCOUNT = "ALPACA_LIVE1"
@@ -3472,98 +3316,9 @@ def multi_interval_sota_decisions() -> list[dict[str, Any]]:
 
 
 @app.get("/tier0/first-hint-unusual-volume")
-def first_hint_unusual_volume() -> list[dict[str, Any]]:
-    """Declarative First-Hint pre-parabolic unusual volume leaders & anomalies."""
-    movers_doc = _load_json(MANIFEST_DIR / "live_whole_market_movers_manifest.json", {})
-    if not isinstance(movers_doc, dict):
-        return []
-    bp_doc = _load_json(TV_PACK_DIR / "tv_alert_and_screener_blueprints.json", {})
-    bp_map = bp_doc if isinstance(bp_doc, dict) else {}
-    fh_rows = movers_doc.get("first_hint_unusual_volume_movers")
-    anom_rows = movers_doc.get("unusual_volume_anomalies")
-    fh_summary = _as_dict(movers_doc.get("first_hint_summary"))
-    fh_list = [r for r in (fh_rows if isinstance(fh_rows, list) else []) if isinstance(r, dict)]
-    anom_list = [
-        r for r in (anom_rows if isinstance(anom_rows, list) else []) if isinstance(r, dict)
-    ]
-    raw_disarmed = (
-        fh_summary.get("disarmed_false_alarms_count")
-        if fh_summary.get("disarmed_false_alarms_count") is not None
-        else (
-            movers_doc.get("disarmed_false_alarms_count")
-            if movers_doc.get("disarmed_false_alarms_count") is not None
-            else bp_map.get("disarmed_false_alarms_count")
-        )
-    )
-    summary_disarmed_count = _safe_int(
-        raw_disarmed, _count_disarmed_entries([*fh_list, *anom_list])
-    )
-    seen: set[tuple[str, str]] = set()
-    out: list[dict[str, Any]] = []
-    for row_kind, raw_list in (
-        ("FIRST_HINT_UV", fh_list),
-        ("UNUSUAL_VOL_ANOMALY", anom_list),
-    ):
-        for item in raw_list:
-            sym = str(item.get("symbol") or "").strip().upper()
-            if not sym or (row_kind, sym) in seen:
-                continue
-            seen.add((row_kind, sym))
-            mtf_sub = _as_dict(item.get("mtf_summary"))
-            hist_sub = _as_dict(item.get("historical_context"))
-            out.append(
-                _sanitize_tier1_obj(
-                    {
-                        "row_kind": row_kind,
-                        "symbol": sym,
-                        "side": str(item.get("side") or "LONG").strip().upper(),
-                        "last_price": _num(item.get("last_price"), 4, 0.0),
-                        "daily_change_pct": _num(item.get("daily_change_pct"), 4, 0.0),
-                        "tod_rvol": _num(item.get("tod_rvol"), 4, 0.0),
-                        "vol_buildup_ratio": _num(item.get("vol_buildup_ratio"), 4, 0.0),
-                        "hidden_vol_ratio": _num(
-                            item.get("hidden_volume_ratio")
-                            if item.get("hidden_volume_ratio") is not None
-                            else item.get("hidden_vol_ratio"),
-                            4,
-                            0.0,
-                        ),
-                        "darkpool_trf_ratio": _num(item.get("darkpool_trf_ratio"), 4, 0.0),
-                        "dollar_vol": _num(item.get("dollar_vol"), 2, 0.0),
-                        "spread_bps": _num(item.get("spread_bps"), 2, 0.0),
-                        "vwap_dist_pct": (
-                            _num(item.get("vwap_dist_pct"), 4)
-                            if item.get("vwap_dist_pct") is not None
-                            else None
-                        ),
-                        "mtf_sync_state": str(
-                            mtf_sub.get("mtf_sync_state")
-                            or item.get("mtf_sync_state")
-                            or fh_summary.get("mtf_sync_state")
-                            or "UNAVAILABLE"
-                        ),
-                        "mtf_alignment_score": (
-                            _num(mtf_sub.get("mtf_alignment_score"), 4)
-                            if mtf_sub.get("mtf_alignment_score") is not None
-                            else None
-                        ),
-                        "historical_edge_tier": str(
-                            mtf_sub.get("historical_edge_tier")
-                            or hist_sub.get("historical_edge_tier")
-                            or ""
-                        ),
-                        **_extract_decisive_fields(
-                            item, disarmed_false_alarms_count=summary_disarmed_count
-                        ),
-                        "semi_auto_confirmed": False,
-                        "paper_only": bool(movers_doc.get("paper_only", True)),
-                        "live_execution_enabled": bool(
-                            movers_doc.get("live_execution_enabled", False)
-                        ),
-                    }
-                )
-            )
-    return out
+def first_hint_unusual_volume(before: int | None = None) -> list[dict[str, Any]]:
+    """Newest scanner alerts first. Pass the last seq as before to read an older page."""
+    return _watched_display(history=True, before=before)
 
 
 @app.get("/tier0/tv-ecosystem-convergence")
@@ -5989,39 +5744,40 @@ def _parse_utc_iso(raw_ts: Any) -> datetime | None:
         return None
 
 
-_MOVERS_PARTIAL_PROTECTED_KEYS: frozenset[str] = frozenset(
-    {
-        "id",
-        "symbol",
-        "generation_hash",
-        "ranking_status",
-        "execution_state",
-        "protection_reason",
-        "feed_status",
-        "stream_channel",
-        "stream_source",
-        "stream_ts_utc",
-        "op",
-        "event",
-        "scan_id",
-        "as_of_utc",
-        "asof_utc",
-        "generated_at_utc",
-        "decision_scan_utc",
-    }
-)
+def _read_display_source(path: Path) -> dict[str, Any]:
+    doc = json.loads(
+        display_store.read_bytes(path),
+        object_pairs_hook=_unique_fields,
+        parse_float=_finite_float,
+        parse_constant=_finite_float,
+    )
+    if not isinstance(doc, dict) or not doc:
+        raise ValueError("invalid display source")
+    return doc
 
 
-def _resolve_movers_provenance() -> tuple[str, str, dict[str, str]]:
-    """Resolve shared (generation_hash, ranking_status, per-symbol feed_status) for movers."""
-    from tier0_sota.terminal.manifest import build_terminal_generation_manifest
-
-    manifest = build_terminal_generation_manifest(manifest_dir=MANIFEST_DIR)
-    ranking_status = str(manifest.ranking_status or "UNAVAILABLE")
-    feed_by_sym = {
-        sym: str(clock.feed_status) for sym, clock in manifest.symbol_feed_clocks.items()
-    }
-    return manifest.generation_hash, ranking_status, feed_by_sym
+def _watched_display(*, history: bool = False, before: int | None = None) -> list[dict[str, Any]]:
+    return movers.display(
+        MANIFEST_DIR,
+        [
+            LIVE_MANIFEST_DIR,
+            Path.home() / "sota-data",
+            *(
+                Path(os.environ[key])
+                for key in (
+                    "TIER0_DATA_ROOT",
+                    "TIER0_STATE_ROOT",
+                    "TIER0_MARKET_DATA_ROOT",
+                    "SOTA_DATA_ROOT",
+                )
+                if os.environ.get(key)
+            ),
+        ],
+        _read_display_source,
+        datetime.now(UTC),
+        history=history,
+        before=before,
+    )
 
 
 def _resolve_movers_disk_context(
@@ -6030,54 +5786,24 @@ def _resolve_movers_disk_context(
     channel: str = "tier0:live:movers",
     limit: int = 60,
 ) -> dict[str, Any]:
-    """Load authoritative disk provenance, scan timestamp, and rows for movers."""
-    from tier0_sota.terminal.manifest import build_terminal_generation_manifest
-
-    manifest = build_terminal_generation_manifest(manifest_dir=MANIFEST_DIR)
-    movers_doc = _load_json(MANIFEST_DIR / "live_whole_market_movers_manifest.json", {})
-    if not isinstance(movers_doc, dict):
-        movers_doc = {}
-    ranking_status = str(manifest.ranking_status or "UNAVAILABLE")
-    feed_by_sym = {
-        sym: str(clock.feed_status) for sym, clock in manifest.symbol_feed_clocks.items()
-    }
-    scan_dts = [
-        dt
-        for dt in (
-            _parse_utc_iso(movers_doc.get("generated_at_utc")),
-            _parse_utc_iso(movers_doc.get("as_of_utc")),
-            _parse_utc_iso(manifest.decision_scan_utc),
-        )
-        if dt is not None
-    ]
-    disk_scan_dt = max(scan_dts) if scan_dts else None
+    fields = {col["field"] for col in _FINOS_MOVERS_COLS} | {"scan_id", "history_status"}
+    rows = _with_finos_id(
+        [
+            {k: v for k, v in row.items() if k in fields}
+            for row in _watched_display()[: max(1, limit)]
+        ],
+        "symbol",
+    )
     ts = _now_iso_utc()
-    raw_rows = live_movers()[:limit]
-    disk_rows: list[dict[str, Any]] = []
-    disk_by_sym: dict[str, dict[str, Any]] = {}
-    for row in raw_rows:
-        item = dict(row)
-        sym = str(item.get("symbol") or "").strip().upper()
-        if not sym:
-            continue
-        item["symbol"] = sym
-        item["id"] = sym
-        item["generation_hash"] = manifest.generation_hash
-        item["ranking_status"] = ranking_status
-        item["feed_status"] = feed_by_sym.get(sym, "UNAVAILABLE")
-        item["stream_channel"] = channel
-        item["stream_source"] = source
-        item["stream_ts_utc"] = ts
-        disk_rows.append(item)
-        disk_by_sym[sym] = item
+    for row in rows:
+        row.update(stream_channel=channel, stream_source=source, stream_ts_utc=ts)
+    first = rows[0]
     return {
-        "generation_hash": manifest.generation_hash,
-        "scan_id": str(manifest.scan_id or "").strip(),
-        "ranking_status": ranking_status,
-        "feed_by_sym": feed_by_sym,
-        "disk_scan_dt": disk_scan_dt,
-        "disk_rows": disk_rows,
-        "disk_by_sym": disk_by_sym,
+        "generation_hash": first.get("generation_hash"),
+        "scan_id": first.get("scan_id"),
+        "disk_scan_dt": _parse_utc_iso(first.get("generated_at_utc")),
+        "disk_rows": rows,
+        "disk_by_sym": {row["symbol"]: row for row in rows},
     }
 
 
@@ -6108,13 +5834,16 @@ def _is_stale_movers_valkey_payload(
 
 
 def _extract_movers_partial_fields(parsed: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: value
-        for key, value in parsed.items()
-        if key not in _MOVERS_PARTIAL_PROTECTED_KEYS
-        and value is not None
-        and key in {column["field"] for column in _FINOS_MOVERS_COLS}
-    }
+    # Valkey is a quote overlay only. It cannot attest a feed, rank or alert.
+    price = number(parsed.get("last_price"))
+    return {"last_price": price} if price is not None and price > 0 else {}
+
+
+def _with_quote(row: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    if row.get("feed_status") != "CURRENT" or row.get("drop_reason") == "halted":
+        return row
+    quote = _extract_movers_partial_fields(fields)
+    return row | quote | {"price_source": "Valkey quote only"} if quote else row
 
 
 def _normalize_auth_sig(sig: tuple[str, ...] | None) -> tuple[str, ...] | None:
@@ -6212,11 +5941,7 @@ def _apply_movers_partial_overlays(
             norm_ov_sig = _normalize_auth_sig(ov_auth_sig)
             if ov_gen != row_gen or ov_auth_sig != norm_ov_sig:
                 partial_overlays[rid] = (row_gen, ov_fields, norm_ov_sig)
-            merged = dict(row)
-            for key, value in ov_fields.items():
-                if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
-                    merged[key] = value
-            out.append(merged)
+            out.append(_with_quote(row, ov_fields))
         else:
             partial_overlays.pop(rid, None)
             out.append(row)
@@ -6409,31 +6134,26 @@ def _prepare_movers_partial_valkey_update(
         return None
     sym = str(parsed.get("symbol") or parsed.get("id") or "").strip().upper()
     disk_by_sym: dict[str, dict[str, Any]] = ctx["disk_by_sym"]
-    if not sym or sym not in disk_by_sym:
+    if (
+        not sym
+        or sym not in disk_by_sym
+        or not _extract_movers_partial_fields(parsed)
+        or disk_by_sym[sym]["feed_status"] != "CURRENT"
+        or disk_by_sym[sym].get("drop_reason") == "halted"
+        or parsed.get("delayed")
+        or parsed.get("synthetic")
+        or ("feed" in parsed and f"alpaca_{parsed['feed']}" != disk_by_sym[sym]["feed_source"])
+        or parsed.get("feed_source", disk_by_sym[sym]["feed_source"])
+        != disk_by_sym[sym]["feed_source"]
+    ):
         return None
 
     cur_gen = str(ctx["generation_hash"] or "").strip()
     norm_cur_sig = _normalize_auth_sig(current_auth_sig)
-    merged = dict(disk_by_sym[sym])
-    if existing_overlays is not None:
-        prev = existing_overlays.get(sym)
-        if prev is not None and _overlay_matches_authoritative(
-            ov_gen=prev[0],
-            ov_auth_sig=prev[2],
-            row_gen=cur_gen,
-            current_auth_sig=norm_cur_sig,
-            preserve_across_liveness=preserve_across_liveness,
-        ):
-            for key, value in prev[1].items():
-                if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
-                    merged[key] = value
-    for key, value in _extract_movers_partial_fields(parsed).items():
-        merged[key] = value
+    merged = _with_quote(disk_by_sym[sym], parsed)
     merged["symbol"] = sym
     merged["id"] = sym
     merged["generation_hash"] = cur_gen
-    merged["ranking_status"] = ctx["ranking_status"]
-    merged["feed_status"] = ctx["feed_by_sym"].get(sym, "UNAVAILABLE")
     merged["stream_channel"] = channel
     merged["stream_source"] = "valkey_pubsub"
     merged["stream_ts_utc"] = _now_iso_utc()
@@ -6452,11 +6172,7 @@ def _prepare_movers_partial_valkey_update(
                 current_auth_sig=norm_cur_sig,
                 preserve_across_liveness=preserve_across_liveness,
             ):
-                other = dict(row)
-                for key, value in ov_fields.items():
-                    if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
-                        other[key] = value
-                disk_rows_with_overlay.append(other)
+                disk_rows_with_overlay.append(_with_quote(row, ov_fields))
             else:
                 disk_rows_with_overlay.append(row)
         else:
@@ -6470,30 +6186,7 @@ def _build_live_movers_stream_rows(
     channel: str = "tier0:live:movers",
     limit: int = 60,
 ) -> list[dict[str, Any]]:
-    ts = _now_iso_utc()
-    rows = live_movers()[:limit]
-    try:
-        gen_hash, ranking_status, feed_by_sym = _resolve_movers_provenance()
-    except (OSError, ValueError, RecursionError, OverflowError, TypeError):
-        return [
-            {
-                "symbol": "UNAVAILABLE",
-                "execution_state": "UNAVAILABLE",
-                "protection_reason": "INVALID_MOVERS_PROVENANCE",
-            }
-        ]
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        item = dict(row)
-        sym = str(item.get("symbol") or "").strip().upper()
-        item["generation_hash"] = gen_hash
-        item["ranking_status"] = ranking_status
-        item["feed_status"] = feed_by_sym.get(sym, "UNAVAILABLE")
-        item["stream_channel"] = channel
-        item["stream_source"] = source
-        item["stream_ts_utc"] = ts
-        out.append(item)
-    return out
+    return _resolve_movers_disk_context(source=source, channel=channel, limit=limit)["disk_rows"]
 
 
 def _parse_utc_age_secs(raw_ts: Any, now_utc: datetime) -> float | None:
@@ -7271,7 +6964,9 @@ def _files_content_signature(paths: tuple[Path, ...]) -> tuple[str, ...]:
     digests: list[str] = []
     for path in paths:
         try:
-            if not path.stat().st_mode & 0o444:
+            if path.name in {movers.MOVERS, movers.RANKING, TERMINAL_FEED_MANIFEST_FILENAME}:
+                digests.append(hashlib.sha256(display_store.read_bytes(path)).hexdigest())
+            elif not path.stat().st_mode & 0o444:
                 digests.append("UNREADABLE")
             else:
                 digests.append(hashlib.sha256(path.read_bytes()).hexdigest())
@@ -7282,7 +6977,9 @@ def _files_content_signature(paths: tuple[Path, ...]) -> tuple[str, ...]:
 
 def _row_diff_fingerprint(row: dict[str, Any]) -> str:
     stable = {
-        k: v
+        k: int(v // 5)
+        if row.get("display_only") and k.endswith("_age_s") and isinstance(v, (int, float))
+        else v
         for k, v in row.items()
         if k not in ("stream_ts_utc", "stream_source", "stream_channel")
     }
@@ -7462,11 +7159,11 @@ async def _stream_finos_aggrid_ws(
         last_fingerprints[str(row["id"])] = _row_diff_fingerprint(row)
     await websocket.send_json({"op": "snapshot", "rows": initial_rows})
 
-    watched_dirs = {p.parent.resolve() for p in watch_paths}
+    watched_dirs = {p.parent.absolute() for p in watch_paths}
 
     def _on_feed_event(changed_path: Path) -> None:
         with contextlib.suppress(Exception):
-            if changed_path.parent.resolve() in watched_dirs:
+            if changed_path.parent.absolute() in watched_dirs:
                 loop.call_soon_threadsafe(wake_event.set)
 
     unsubscribe_feed = subscribe_terminal_feed_events(_on_feed_event)
@@ -7598,15 +7295,7 @@ async def ws_finos_live_movers(websocket: WebSocket) -> None:
         MANIFEST_DIR / "live_whole_market_movers_manifest.json",
         MANIFEST_DIR / "grand_market_ranking_manifest.json",
     )
-    movers_watch: list[Path] = [
-        *authoritative_movers_watch,
-        MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME,
-        MANIFEST_DIR / _EXECUTION,
-        MANIFEST_DIR / _COVERAGE,
-    ]
-    live_feed_path = LIVE_MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME
-    if live_feed_path not in movers_watch:
-        movers_watch.append(live_feed_path)
+    movers_watch = (*authoritative_movers_watch, MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME)
     await _stream_finos_aggrid_ws(
         websocket,
         channel="tier0:live:movers",
