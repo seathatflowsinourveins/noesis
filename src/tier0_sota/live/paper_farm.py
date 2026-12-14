@@ -49,6 +49,7 @@ from alpaca.trading.requests import (
     GetOrdersRequest,
     LimitOrderRequest,
     StopLossRequest,
+    TakeProfitRequest,
     TrailingStopOrderRequest,
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -712,7 +713,9 @@ _BORROW_DAY_COUNT = Decimal("360")
 _ROUND_LOT = 100
 
 BorrowTier = Literal["NONE", "ETB", "HTB", "INVERSE_ETF"]
-ProtectiveStopMode = Literal["NATIVE_OTO_STOP", "COLLARED_STOP_LIMIT_SUPERVISED"]
+ProtectiveStopMode = Literal[
+    "NATIVE_OTO_STOP", "NATIVE_BRACKET_STOP", "COLLARED_STOP_LIMIT_SUPERVISED"
+]
 TcaSide = Literal["BUY", "SELL"]
 
 ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
@@ -7142,6 +7145,7 @@ class AlpacaPaperLane:
         reverse_decision: Mapping[str, Any] | None = None,
         entry_plan: PaperLaneEntryPlan | None = None,
         entry_limit_override: Decimal | None = None,
+        take_profit: TakeProfitRequest | None = None,
         asset_margin_policy: conviction.AssetMarginPolicy | None = None,
         confidence_risk_pct: Decimal | None = None,
         confidence_notional_pct: Decimal | None = None,
@@ -7468,10 +7472,27 @@ class AlpacaPaperLane:
         req_kw["client_order_id"] = client_order_id
         protective_stop_mode: ProtectiveStopMode
         stop_limit_d: Decimal | None = None
+        if take_profit is not None:
+            target = Decimal(str(take_profit.limit_price))
+            if (
+                self.environment != "PAPER"
+                or is_ext
+                or not target.is_finite()
+                or target <= 0
+                or (target - stop_d if side == "LONG" else stop_d - target) < Decimal("0.01")
+            ):
+                raise ValueError(
+                    "Bracket requires PAPER regular hours and a valid take-profit/stop gap"
+                )
+            req_kw["take_profit"] = take_profit
         if not is_ext:
-            req_kw["order_class"] = OrderClass.OTO
+            req_kw["order_class"] = (
+                OrderClass.BRACKET if take_profit is not None else OrderClass.OTO
+            )
             req_kw["stop_loss"] = StopLossRequest(stop_price=float(stop_d))
-            protective_stop_mode = "NATIVE_OTO_STOP"
+            protective_stop_mode = (
+                "NATIVE_BRACKET_STOP" if take_profit is not None else "NATIVE_OTO_STOP"
+            )
         else:
             stop_limit_d = eng.compute_collared_limit_price(stop_d, side, prof.limit_collar_pct)
             protective_stop_mode = "COLLARED_STOP_LIMIT_SUPERVISED"

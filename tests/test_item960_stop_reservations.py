@@ -1,0 +1,649 @@
+"""Item 960. Real alpaca-py requests against offline broker state only."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+from uuid import uuid4
+
+import pytest
+from alpaca.trading.enums import (
+    OrderClass,
+    OrderGroupRole,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    TimeInForce,
+)
+from alpaca.trading.requests import LimitOrderRequest, TakeProfitRequest
+from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.test_live_tiers import (
+    _crossed_native_stop_error,
+    _partially_filled_oto_entry,
+    _resting_stops,
+    _stop_cover_qty,
+)
+
+from tier0_sota.live import execution as ex
+from tier0_sota.live import paper_farm as pf
+
+pytestmark = pytest.mark.usefixtures("no_live_broker_access")
+_NOW = datetime(2026, 10, 12, 15, tzinfo=UTC)
+_SYM = "NVDA"
+
+
+class _ExitSim(FaultInjectingAlpacaSim):
+    """Script the OCO response missing from the generic simulator, one reservation per pair."""
+
+    def _handle_submit_order(self, params: dict[str, Any]) -> dict[str, Any]:
+        if params.get("order_class") != "oco":
+            return super()._handle_submit_order(params)
+        qty = Decimal(str(params["qty"]))
+        held = self._position_qty(_SYM)
+        side = "sell" if held > 0 else "buy"
+        assert params["side"] == side
+        assert qty == abs(held) and self._reserved(_SYM, side) == 0
+        target = self._new_order(
+            symbol=_SYM,
+            side=side,
+            order_type="limit",
+            time_in_force="gtc",
+            qty=qty,
+            client_order_id=params["client_order_id"],
+            status="new",
+            order_class="oco",
+            group_role="take_profit",
+            limit_price=Decimal(str(params["take_profit"]["limit_price"])),
+        )
+        target.group_id = uuid4()
+        self._new_order(
+            symbol=_SYM,
+            side=side,
+            order_type="stop",
+            time_in_force="gtc",
+            qty=qty,
+            client_order_id=str(uuid4()),
+            status="new",
+            order_class="oco",
+            parent=target,
+            group_role="stop_loss",
+            stop_price=Decimal(str(params["stop_loss"]["stop_price"])),
+        )
+        return self._order_json(target, nested=True)
+
+    def _reserved(self, symbol: str, side: str, *, exclude: Any = None) -> Decimal:
+        total = super()._reserved(symbol, side, exclude=exclude)
+        return total - sum(
+            o.remaining
+            for o in self._orders.values()
+            if o.symbol == symbol
+            and o.side == side
+            and o.status in {"new", "partially_filled"}
+            and o.group_role == "take_profit"
+            and o.id != exclude
+        )
+
+    def _fill(self, order: Any, qty: Decimal, price: Decimal) -> None:
+        super()._fill(order, qty, price)
+        if order.group_role == "take_profit":
+            for oid in order.leg_ids:
+                sibling = self._orders[oid]
+                if order.remaining:
+                    sibling.qty = order.remaining
+                else:
+                    self._close(sibling, "canceled")
+
+
+def _position(
+    root: Path, *, live: bool = False, short: bool = False
+) -> tuple[pf.PaperFarmCoordinator, ex.Guard, FaultInjectingAlpacaSim]:
+    sim = _ExitSim(
+        paper=not live, start=_NOW, session="RTH", auto_fill=False, replace_pending="never"
+    )
+    sim.set_price(_SYM, "100")
+    sim.open_position(_SYM, -10 if short else 10, "100")
+    farm: pf.PaperFarmCoordinator
+    if live:
+        farm = pf.AlpacaLiveVenueCoordinator(root, trading_client=sim)
+    else:
+        farm = pf.PaperFarmCoordinator(
+            root,
+            alpaca_clients={
+                name: sim if name == "ALPACA_PA1" else FaultInjectingAlpacaSim(start=_NOW)
+                for name in pf.ALPACA_LANE_PROFILES
+            },
+        )
+    (guard,) = ex.adopt_unmanaged_broker_positions(
+        farm, {}, session="RTH", now_utc=sim.now, attach_stops=False
+    )
+    return farm, guard, sim
+
+
+def _limit(
+    qty: int, *, short: bool = False, tif: TimeInForce = TimeInForce.GTC
+) -> LimitOrderRequest:
+    return LimitOrderRequest(
+        symbol=_SYM,
+        qty=qty,
+        side=OrderSide.BUY if short else OrderSide.SELL,
+        limit_price=90 if short else 110,
+        time_in_force=tif,
+        client_order_id="scale-out",
+    )
+
+
+def _repair(
+    farm: pf.PaperFarmCoordinator,
+    guard: ex.Guard,
+    *,
+    snapshot: tuple[list[Any], list[Any]] | None = None,
+) -> list[str]:
+    return ex.ensure_native_protective_stops(
+        farm,
+        {_SYM: guard},
+        session="RTH",
+        now_utc=_NOW,
+        snapshots=None if snapshot is None else {guard.lane.account: snapshot},
+    )
+
+
+@pytest.mark.parametrize("ending", ["canceled", "rejected", "late_fill"])
+def test_partial_reservation_refresh_never_withdraws_the_limit(tmp_path: Path, ending: str) -> None:
+    farm, guard, sim = _position(tmp_path)
+    stale = sim.get_all_positions(), sim.get_orders()
+    limit = sim.submit_order(_limit(4))
+    sim.reset_call_log()
+    # A new reservation between the supervisor pair and the POST. The simulator
+    # produces the actual Alpaca 403 with held_for_orders, not a scripted timeout.
+    actions = _repair(farm, guard, snapshot=stale)
+    assert sim.calls("submit_order")[0].outcome == "error:403"
+    assert any("FAULT_HTTP_403" in tag for tag in actions)
+    assert _stop_cover_qty(sim, _SYM) == 6
+    assert guard.lane.counters["stop_attach_403_held_for_orders_40310000"] == 1
+    assert sim.inspect_order(limit.id).status is OrderStatus.NEW
+    assert not sim.calls("cancel_order_by_id")
+    if ending == "late_fill":
+        sim.defer_cancels(limit.id, show_pending_cancel=True)
+        sim.cancel_order_by_id(limit.id)
+        _repair(farm, guard)
+        assert not sim.calls("replace_order_by_id")
+        sim.fill_partial(limit.id, 2)
+        sim.complete_cancel()
+    elif ending == "canceled":
+        sim.external_cancel(limit.id)
+    else:
+        sim.reject_order(limit.id)
+    _repair(farm, guard)
+    _repair(farm, guard)
+    expected = 8 if ending == "late_fill" else 10
+    assert _stop_cover_qty(sim, _SYM) == Decimal(str(sim.get_open_position(_SYM).qty)) == expected
+    assert len(sim.calls("replace_order_by_id")) == 1
+
+
+@pytest.mark.parametrize("tif", [TimeInForce.DAY, TimeInForce.GTC])
+@pytest.mark.parametrize("short", [False, True])
+def test_restart_carried_limit_and_expired_exit(
+    tmp_path: Path, tif: TimeInForce, short: bool
+) -> None:
+    farm, guard, sim = _position(tmp_path, short=short)
+    limit = sim.submit_order(_limit(10, short=short, tif=tif))
+    sim.set_session("OVERNIGHT")
+    sim.set_session("RTH")
+    restored = ex.restore_guards(farm, {guard.lane.account: {_SYM: sim.get_open_position(_SYM)}})[
+        _SYM
+    ]
+    sim.reset_call_log()
+    position = sim.get_open_position(_SYM)
+    if tif == TimeInForce.DAY:
+        assert sim.inspect_order(limit.id).status is OrderStatus.EXPIRED
+    _repair(
+        farm,
+        restored,
+        snapshot=([position.model_copy(update={"qty_available": None})], sim.get_orders()),
+    )
+    assert bool(sim.calls("cancel_order_by_id")) == (tif == TimeInForce.GTC)
+    assert _stop_cover_qty(sim, _SYM) == 10
+    # An off-hours stop is dormant even when a fresh print allows supervision.
+    after_hours = sim.now.replace(hour=21, minute=0)
+    restored.last_trade_ts = after_hours
+    restored.last_price_mono = restored.last_heartbeat_mono = ex.time.monotonic()
+    rows, _ = ex._coverage_rows(
+        farm,
+        {_SYM: restored},
+        {guard.lane.account: {_SYM: position}},
+        {guard.lane.account: sim.get_orders()},
+        session="AFTER_HOURS",
+        now_utc=after_hours,
+    )
+    assert rows[0]["executable_stop_cover_shares"] == 0
+    assert rows[0]["stop_supervision"] == "PROCESS_ONLY"
+    assert rows[0]["reserved_exit_shares"] == "10"
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_full_limit_refused_cancel_keeps_watch_gap_visible(tmp_path: Path, short: bool) -> None:
+    farm, guard, sim = _position(tmp_path, short=short)
+    stale = sim.get_all_positions(), sim.get_orders()
+    limit = sim.submit_order(_limit(10, short=short))
+    sim.reset_call_log()
+    sim.fail_next("cancel_order_by_id", 422)
+    _repair(farm, guard, snapshot=stale)
+    assert [c.outcome for c in sim.calls("submit_order")] == ["error:403"]
+    assert [c.outcome for c in sim.calls("cancel_order_by_id")] == ["fault:422"]
+    assert guard.protection_fault_code is None
+    assert sim.inspect_order(limit.id).status is OrderStatus.NEW
+    assert _stop_cover_qty(sim, _SYM) == 0
+    # A watch is an observation. With no breach or flatten request there is no
+    # ladder to advance, and an owner limit is not a confirmed corrective exit.
+    sim.advance(46)
+    guard.last_trade_ts = sim.now
+    guard.last_price_mono = guard.last_heartbeat_mono = ex.time.monotonic()
+    assert not guard.triggered
+    assert not ex.advance_guard_exit(
+        guard, "RTH", price=Decimal("100"), unprotected_shares_count=10
+    )
+    account = guard.lane.account
+    rows, gaps = ex._coverage_rows(
+        farm,
+        {_SYM: guard},
+        {account: {_SYM: sim.get_open_position(_SYM)}},
+        {account: sim.get_orders()},
+        session="RTH",
+        now_utc=sim.now,
+    )
+    assert gaps == [f"{account}:{_SYM}"]
+    assert rows[0]["executable_stop_cover_shares"] == 0 and not rows[0]["exit_in_flight"]
+    assert rows[0]["unprotected_shares_count"] == 10
+    assert rows[0]["paper_oco_fault"] == "PAPER_OCO_CANCEL_REFUSED"
+    assert rows[0]["reserved_exit_shares"] == "10"
+    sim.external_cancel(limit.id)
+    _repair(farm, guard)
+    assert _stop_cover_qty(sim, _SYM) == 10
+    assert sim.calls("submit_order")[-1].payload["type"] == "stop"
+
+
+def test_already_protected_shares_do_not_enter_migration(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _repair(farm, guard)
+    sim.open_position(_SYM, 5, "100")
+    legacy = sim.submit_order(_limit(5))
+    sim.reset_call_log()
+    _repair(farm, guard)
+    assert not sim.mutating_call_count
+    assert _stop_cover_qty(sim, _SYM) == 10
+    assert sim.inspect_order(legacy.id).status == OrderStatus.NEW
+
+
+def test_crossed_price_before_cancel_keeps_legacy_exit(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    sim.submit_order(_limit(10))
+    sim.set_price(_SYM, str(guard.stop))
+    sim.reset_call_log()
+    assert _repair(farm, guard) == [f"{guard.lane.account}:{_SYM}:PAPER_OCO_PRICE_UNCONFIRMED"]
+    assert not sim.mutating_call_count
+
+
+@pytest.mark.parametrize("crossed", [True, False])
+def test_rth_422_only_a_price_refusal_waits_for_a_new_print(tmp_path: Path, crossed: bool) -> None:
+    farm, guard, sim = _position(tmp_path)
+    sim.fail_next("submit_order", _crossed_native_stop_error() if crossed else 422)
+    result = _repair(farm, guard)
+    assert guard.native_stop_waiting_for_price is crossed
+    assert _stop_cover_qty(sim, _SYM) == 0 and not guard.triggered
+    expected = "STOP_AT_OR_THROUGH_BROKER_PRICE" if crossed else "FAULT_HTTP_422"
+    assert result == [f"{guard.lane.account}:{_SYM}:{expected}"]
+    fault = "crossed_price" if crossed else "other"
+    assert guard.lane.counters[f"stop_attach_422_{fault}_42210000"] == 1
+    if crossed:
+        assert guard.crossed_stop_cover_shortfall
+        ex.drive_guard_price(guard, Decimal("100"), "RTH", trade_ts=sim.now, now_utc=sim.now)
+        _repair(farm, guard)
+        assert not guard.native_stop_waiting_for_price and _stop_cover_qty(sim, _SYM) == 10
+
+
+def test_grouped_exit_survives_residual_release(tmp_path: Path) -> None:
+    _, guard, sim = _position(tmp_path)
+    tp = sim.submit_order(_limit(5)).model_copy(
+        update={
+            "order_class": OrderClass.OCO,
+            "group_id": uuid4(),
+            "group_role": OrderGroupRole.TAKE_PROFIT,
+        }
+    )
+    assert not guard._cancel_open_orders_on_side(sim, "sell", preserve_stops=True, open_orders=[tp])
+    assert not sim.calls("cancel_order_by_id")
+
+
+def test_growth_patch_cannot_claim_pending_cancel_or_unrelated_limit(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _repair(farm, guard)
+    sim.open_position(_SYM, 8, "100")
+    stale = sim.get_all_positions()
+    limit = sim.submit_order(_limit(5))
+    sim.defer_cancels(limit.id, show_pending_cancel=True)
+    sim.cancel_order_by_id(limit.id)
+    _repair(farm, guard, snapshot=(stale, sim.get_orders()))
+    assert _stop_cover_qty(sim, _SYM) == 13
+    assert [c.outcome for c in sim.calls("replace_order_by_id")] == ["ok"]
+    sim.fill(limit.id)
+    _repair(farm, guard)
+    assert _stop_cover_qty(sim, _SYM) == Decimal(str(sim.get_open_position(_SYM).qty)) == 13
+
+
+def test_refusal_during_resize_preserves_prior_and_rechecks_free_shares(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _repair(farm, guard)
+    (prior,) = _resting_stops(sim, _SYM)
+    sim.open_position(_SYM, 8, "100")
+    stale = sim.get_all_positions(), sim.get_orders()
+    limit = sim.submit_order(_limit(5))
+    _repair(farm, guard, snapshot=stale)
+    assert sim.inspect_order(limit.id).status is OrderStatus.NEW
+    assert not sim.calls("cancel_order_by_id")
+    assert [c.outcome for c in sim.calls("replace_order_by_id")] == ["error:403", "ok"]
+    (current,) = _resting_stops(sim, _SYM)
+    assert current.replaces == prior.id and Decimal(str(current.qty)) == 13
+
+
+def test_partially_filled_entry_and_exit_size_only_free_leaves(tmp_path: Path) -> None:
+    sim, farm, guards, _ = _partially_filled_oto_entry(tmp_path, "assumed")
+    guard = guards[_SYM]
+    stale = sim.get_all_positions()
+    with patch.object(sim, "wash_trade_protection", False):
+        limit = sim.submit_order(_limit(2))
+        _repair(farm, guard, snapshot=(stale, sim.get_orders()))
+        assert _stop_cover_qty(sim, _SYM) == 2
+        sim.fill_partial(limit.id, 1)
+        sim.fill_partial(guard.parent.id, 3)
+        _repair(farm, guard)
+        sim.complete_replace()
+        assert _stop_cover_qty(sim, _SYM) == 5
+        sim.fill(limit.id)
+        _repair(farm, guard)
+        assert _stop_cover_qty(sim, _SYM) == Decimal(str(sim.get_open_position(_SYM).qty)) == 5
+        assert all(call.outcome == "ok" for call in sim.calls("submit_order"))
+
+
+@pytest.mark.parametrize("old_fills", [False, True])
+def test_accepted_patch_is_not_a_confirmed_ratchet(tmp_path: Path, old_fills: bool) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _repair(farm, guard)
+    (old,) = _resting_stops(sim, _SYM)
+    before = guard.stop
+    sim.set_price(_SYM, "105")
+    sim.replace_pending = "until_completed"
+    replace = sim.replace_order_by_id
+
+    def accepted(*args: Any, **kwargs: Any) -> Any:
+        ack = replace(*args, **kwargs)
+        return ack.model_copy(update={"status": OrderStatus.ACCEPTED})
+
+    with patch.object(sim, "replace_order_by_id", accepted):
+        guard.on_price(Decimal("105"), "RTH")
+    assert len(sim.calls("replace_order_by_id")) == 1
+    assert guard.stop == before
+    successor = next(o for o in sim.get_orders() if o.id != old.id)
+    if old_fills:
+        sim.fill(old.id)
+        assert sim.inspect_order(successor.id).status is OrderStatus.REJECTED
+        assert sim.inspect_position(_SYM) is None
+    else:
+        sim.complete_replace()
+        guard.fetch()
+        assert guard.stop > before and str(guard.child.id) == str(successor.id)
+    _repair(farm, guard)
+    assert _stop_cover_qty(sim, _SYM) == (0 if old_fills else 10)
+    assert len(sim.calls("submit_order")) == 1
+
+
+@pytest.mark.parametrize("filled", [0, 3, 10])
+@pytest.mark.parametrize("short", [False, True])
+def test_collision_migrates_only_confirmed_leaves(
+    tmp_path: Path, filled: int, short: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    farm, guard, sim = _position(tmp_path, short=short)
+    stale = sim.get_all_positions(), sim.get_orders()
+    legacy = sim.submit_order(_limit(10, short=short))
+    sim.reset_call_log()
+    sim.defer_cancels(legacy.id, show_pending_cancel=True)
+    caplog.set_level("INFO", logger=ex.__name__)
+    _repair(farm, guard, snapshot=stale)
+    assert [c.outcome for c in sim.calls("submit_order")] == ["error:403"]
+    assert sim.inspect_order(legacy.id).status == OrderStatus.PENDING_CANCEL
+    _repair(farm, guard)
+    assert len(sim.calls("cancel_order_by_id")) == len(sim.calls("submit_order")) == 1
+    if filled:
+        sim.fill_partial(legacy.id, filled)
+    if filled == 10:
+        _repair(farm, guard)
+        assert sim.inspect_position(_SYM) is None and len(sim.calls("submit_order")) == 1
+        return
+    sim.complete_cancel()
+    restored = ex.restore_guards(farm, {guard.lane.account: {_SYM: sim.get_open_position(_SYM)}})[
+        _SYM
+    ]
+    _repair(farm, restored)
+    _repair(farm, restored)
+    assert len(sim.calls("submit_order")) == 2
+    wire = sim.calls("submit_order")[-1].payload
+    assert wire["order_class"] == "oco" and wire["type"] == "limit"
+    assert wire["time_in_force"] == "gtc" and not wire.get("extended_hours")
+    side = "buy" if short else "sell"
+    assert wire["side"] == side
+    assert wire["take_profit"] == {"limit_price": 90 if short else 110}
+    assert wire["stop_loss"] == {"stop_price": float(guard.stop)}
+    assert Decimal(str(wire["qty"])) == _stop_cover_qty(sim, _SYM) == 10 - filled
+    assert "cancel_to_accept_ms=" in caplog.text
+    assert guard.lane.counters["paper_oco_gap_events"] == 1
+    assert (
+        ex._working_stop_cover_qty(
+            sim.get_orders(), _SYM, side, session="RTH", market_price=Decimal("100")
+        )
+        == 10 - filled
+    )
+
+
+@pytest.mark.parametrize("fault", [403, 422])
+@pytest.mark.parametrize("short", [False, True])
+def test_oco_refusal_immediately_rests_plain_stop(
+    tmp_path: Path, fault: int, short: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    farm, guard, sim = _position(tmp_path, short=short)
+    sim.submit_order(_limit(10, short=short))
+    sim.reset_call_log()
+    sim.fail_next("submit_order", fault)
+    caplog.set_level("INFO", logger=ex.__name__)
+    _repair(farm, guard)
+    assert [c.outcome for c in sim.calls("submit_order")] == [f"fault:{fault}", "ok"]
+    assert sim.calls("submit_order")[0].payload["order_class"] == "oco"
+    assert sim.calls("submit_order")[1].payload["type"] == "stop"
+    assert sim.calls("submit_order")[1].payload["side"] == ("buy" if short else "sell")
+    assert _stop_cover_qty(sim, _SYM) == 10
+    assert guard.lane.counters["paper_oco_refused"] == 1
+    assert "cancel_to_accept_ms=" in caplog.text
+
+
+def test_ambiguous_oco_ack_never_sends_competing_stop(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    sim.submit_order(_limit(10))
+    sim.reset_call_log()
+    sim.fail_next("submit_order", "timeout", applied=True)
+    _repair(farm, guard)
+    restored = ex.restore_guards(farm, {guard.lane.account: {_SYM: sim.get_open_position(_SYM)}})[
+        _SYM
+    ]
+    _repair(farm, restored)
+    assert restored.paper_oco_legacy_id is None
+    assert guard.lane.counters["paper_oco_gap_events"] == 1
+    assert _stop_cover_qty(sim, _SYM) == 10
+    assert len(sim.calls("submit_order")) == 1
+
+
+def test_partial_oco_fill_proves_cover_and_leaves_the_next_tranche_free(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    sim.submit_order(_limit(10))
+    _repair(farm, guard)
+    (tp,) = (o for o in sim.get_orders() if o.group_role == OrderGroupRole.TAKE_PROFIT)
+    sim.fill_partial(tp.id, 4)
+    _repair(farm, guard)
+    book = ex._pyramid_book(guard, sim)
+    assert book and book.verified and book.qty == 6 and book.free == 0
+    sim.open_position(_SYM, 2, "100")
+    book = ex._pyramid_book(guard, sim)
+    assert book and book.free == 2 and not book.verified
+    _repair(farm, guard)
+    assert _stop_cover_qty(sim, _SYM) == 8
+    assert not sim.calls("replace_order_by_id")
+    sim.fill(tp.id)
+    _repair(farm, guard)
+    assert _stop_cover_qty(sim, _SYM) == Decimal(str(sim.get_open_position(_SYM).qty)) == 2
+
+
+def test_duplicate_partial_stop_event_does_not_reopen_sold_quantity(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _repair(farm, guard)
+    (old,) = _resting_stops(sim, _SYM)
+    sim.fill_partial(old.id, 4)
+    sim.reset_call_log()
+    for _ in range(2):
+        guard.record_stop_venue_event(
+            event="partial_fill",
+            order_id=str(old.id),
+            symbol=_SYM,
+            side="sell",
+            order_type="stop",
+            time_in_force="gtc",
+            order_qty=Decimal("10"),
+            order_filled_qty=Decimal("4"),
+            stop_price=guard.stop,
+            execution_id="stop-partial",
+        )
+        _repair(farm, guard)
+    assert list(guard.seen_stop_fill_execution_ids) == ["stop-partial"]
+    assert _stop_cover_qty(sim, _SYM) == Decimal(str(sim.get_open_position(_SYM).qty)) == 6
+    assert not sim.mutating_call_count
+
+
+def test_funded_legacy_order_unchanged(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path, live=True)
+    legacy = sim.submit_order(_limit(10))
+    sim.reset_call_log()
+    _repair(farm, guard)
+    assert not sim.mutating_call_count
+    assert sim.inspect_order(legacy.id).status == OrderStatus.NEW
+
+
+@pytest.mark.parametrize("action", ["attach", "exit"])
+def test_403_never_cancels_another_positions_orders(tmp_path: Path, action: str) -> None:
+    farm, guard, sim = _position(tmp_path)
+    sim.set_price("AMD", "100")
+    sim.open_position("AMD", 7, "100")
+    # Both sides of the unrelated book are present. A 403 on an exit can
+    # release opposite-side orders, but only on the exiting guard's symbol.
+    other = [
+        sim.submit_order(
+            LimitOrderRequest(
+                symbol="AMD", qty=qty, side=side, limit_price=price, time_in_force=TimeInForce.GTC
+            )
+        )
+        for qty, side, price in [(7, OrderSide.SELL, 120), (1, OrderSide.BUY, 80)]
+    ]
+    stale = sim.get_all_positions(), sim.get_orders()
+    sim.reset_call_log()
+    if action == "attach":
+        legacy = sim.submit_order(_limit(10))
+        sim.reset_call_log()
+        _repair(farm, guard, snapshot=stale)
+        assert sim.calls("submit_order")[0].outcome == "error:403"
+        assert all(str(legacy.id) in c.path for c in sim.calls("cancel_order_by_id"))
+    else:
+        sim.fail_next("submit_order", 403)
+        guard.reverse_flatten = True
+        assert ex.advance_guard_exit(guard, "RTH", price=Decimal("100"))
+        assert sim.calls("submit_order")[0].outcome == "fault:403"
+        assert not sim.calls("cancel_order_by_id")
+    assert all(sim.inspect_order(order.id) == order for order in other)
+    assert Decimal(str(sim.get_open_position("AMD").qty)) == 7
+
+
+def test_new_entry_with_explicit_take_profit_is_one_bracket(tmp_path: Path) -> None:
+    _, guard, sim = _position(tmp_path)
+    sim.set_price("AMD", "100")
+    with patch.object(sim, "submit_order") as send:
+        send.return_value.id = uuid4()
+        send.return_value.status = OrderStatus.NEW
+        send.return_value.group_id = uuid4()
+        guard.lane.submit_guarded_entry(
+            symbol="AMD",
+            side="LONG",
+            ref_price=Decimal("100"),
+            session="RTH",
+            take_profit=TakeProfitRequest(limit_price=110),
+        )
+    send.assert_called_once()
+    wire = send.call_args.args[0].to_request_fields()
+    assert wire["order_class"] == OrderClass.BRACKET
+    assert wire["take_profit"] == {"limit_price": 110}
+    assert wire["stop_loss"]["stop_price"] < wire["limit_price"]
+
+
+def test_legacy_limit_inside_one_cent_gap_gets_only_a_stop(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    limit = _limit(10)
+    limit.limit_price = float(guard.stop)
+    sim.submit_order(limit)
+    sim.reset_call_log()
+    _repair(farm, guard)
+    assert [c.payload["type"] for c in sim.calls("submit_order")] == ["stop"]
+    assert _stop_cover_qty(sim, _SYM) == 10
+
+
+@pytest.mark.parametrize("kind", [OrderClass.OCO, OrderClass.BRACKET])
+def test_grouped_reservation_after_partial_take_profit_and_duplicate_page(
+    tmp_path: Path, kind: OrderClass
+) -> None:
+    farm, guard, sim = _position(tmp_path)
+    tp = sim.submit_order(_limit(7))
+    sim.fill_partial(tp.id, 3)
+    group = uuid4()
+    profit = sim.inspect_order(tp.id).model_copy(
+        update={
+            "order_class": kind,
+            "group_id": group,
+            "group_role": OrderGroupRole.TAKE_PROFIT,
+        }
+    )
+    stop = profit.model_copy(
+        update={
+            "id": uuid4(),
+            "type": OrderType.STOP,
+            "stop_price": str(guard.stop),
+            "limit_price": None,
+            "client_order_id": "native-leg",
+            "qty": "4",
+            "filled_qty": "0",
+            "group_role": OrderGroupRole.STOP_LOSS,
+            "status": OrderStatus.NEW,
+        }
+    )
+    orders = ex._flatten_open_orders([profit.model_copy(update={"legs": [stop]}), stop, profit])
+    assert (
+        ex._working_stop_cover_qty(orders, _SYM, "sell", session="RTH", market_price=Decimal("100"))
+        == 4
+    )
+    _repair(farm, guard, snapshot=(sim.get_all_positions(), orders))
+    # Only the three free shares can take a standalone top-up. No group mutation.
+    assert _stop_cover_qty(sim, _SYM) == 3
+    assert not sim.calls("replace_order_by_id") and not sim.calls("cancel_order_by_id")
+    rows, _ = ex._coverage_rows(
+        farm,
+        {_SYM: guard},
+        {guard.lane.account: {_SYM: sim.get_open_position(_SYM)}},
+        {guard.lane.account: orders},
+        session="RTH",
+        now_utc=sim.now,
+    )
+    assert rows[0]["reserved_exit_shares"] == "4"
