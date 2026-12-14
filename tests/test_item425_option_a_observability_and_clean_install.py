@@ -34,6 +34,7 @@ import evals.tier0_inspect_eval as inspect_eval
 import pytest
 import scripts.prune_wsl_tmp as prune_mod
 import scripts.run_promptfoo_live as pf_mod
+import yaml
 from evals.advisory_contract import CatalystTriageBrief
 from evals.prompt_cache_bank import SecFilingDigest
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
@@ -2179,17 +2180,42 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
     for forbidden in ("<script", "<iframe", "javascript:", '"type": "text"', "__inputs"):
         assert forbidden not in text
     exprs: list[str] = []
+    rules = yaml.safe_load((REPO_ROOT / "docker/prometheus_rules.yml").read_text("utf-8"))
+    records = {
+        rule["record"]: rule["expr"]
+        for group in rules["groups"]
+        for rule in group["rules"]
+        if "record" in rule
+    }
+    assert all("vector(0)" not in expr for expr in records.values())
     for panel in panels:
         if panel["type"] == "row":
             continue
         assert panel["datasource"] == {"type": "prometheus", "uid": "tier0-prometheus"}
         assert panel["description"], panel["title"]
+        defaults = panel["fieldConfig"]["defaults"]
+        assert defaults["noValue"] == "unavailable"
+        assert defaults["thresholds"]["steps"][0] == {"color": "gray", "value": None}
+        assert "green" not in json.dumps(panel["fieldConfig"])
+        assert defaults["mappings"][0]["options"] == {
+            "match": "null+nan",
+            "result": {"text": "unavailable", "color": "gray"},
+        }
+        assert defaults["mappings"][1]["options"]["0"]["color"] == "purple"
         for target in panel["targets"]:
             exprs.append(target["expr"])
-            assert re.search(r"\b(gen_ai_client_|tier0_genai_)", target["expr"]), panel["title"]
-            # These series report once per run and expire, so a rate() would read as zero.
-            assert "last_over_time(" in target["expr"], panel["title"]
+            assert "vector(0)" not in target["expr"]
             assert "rate(" not in target["expr"], panel["title"]
+            if panel["id"] in {6, 7} or panel["id"] >= 22:
+                record = target["expr"].split()[0]
+                assert record in records
+                assert target["expr"] == f"{record} and (time() - timestamp({record}) < 60)"
+                assert target["instant"] and target["legendFormat"]
+                assert not target.get("hide")
+                continue
+            assert re.search(r"\b(gen_ai_client_|tier0_genai_)", target["expr"]), panel["title"]
+            # Short-lived series may have just one stored sample or span multiple calls.
+            assert "last_over_time(" in target["expr"], panel["title"]
     joined = "\n".join(exprs)
     for series in (
         "gen_ai_client_token_usage_total",
@@ -2206,14 +2232,79 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
 
     titles = {panel["title"] for panel in panels}
     assert {
-        "Input tokens",
-        "Output tokens",
-        "Estimated cost (USD)",
-        "Cache-read ratio (receipt)",
+        "Observed job/instance groups reporting tokens",
+        "Input tokens · latest per series",
+        "Output tokens · latest per series",
+        "Estimated cost (USD) · latest per series",
+        "Receipt · observed cache reads (5m)",
         "Operation duration (p50 / p95)",
-        "Non-valid receipt share",
+        "Receipt · validation snapshot (5m)",
     } <= titles
     assert {var["name"] for var in dashboard["templating"]["list"]} == {"model", "framework"}
+
+    by_id = {panel["id"]: panel for panel in panels}
+    assert "missing instance" in by_id[2]["description"]
+    assert "Multiple invocations can share an instance" in by_id[2]["description"]
+    for panel_id in (3, 4, 5):
+        assert "Sum of the last reported value per" in by_id[panel_id]["description"]
+    assert "Pricing coverage may be partial" in by_id[5]["description"]
+    (cache_by_job,) = by_id[11]["targets"]
+    assert not cache_by_job.get("hide")
+    assert 'gen_ai_token_type="cache_read"' in cache_by_job["expr"]
+    assert "/" not in cache_by_job["expr"]
+    cache = by_id[6]
+    assert "matched request coverage" in cache["description"]
+    assert "Zero requires a new measured cache sample" in cache["description"]
+    assert cache["targets"][0]["legendFormat"] == "{{gen_ai_request_model}} · cache reads"
+    status = by_id[7]
+    assert "Unchanged or missing series are unavailable" in status["description"]
+    assert "Only verified_empty" in status["description"]
+    assert status["targets"][0]["legendFormat"] == "{{tier0_genai_receipt_status}}"
+    assert len(cache["targets"]) == len(status["targets"]) == 1
+    assert cache["targets"][0]["expr"].startswith("tier0:genai_cache_read_tokens_observed_5m ")
+    assert status["targets"][0]["expr"].startswith("tier0:genai_receipt_status_advanced_5m ")
+    assert " / " not in records["tier0:genai_receipt_status_advanced_5m"]
+    assert " / " not in records["tier0:genai_cache_read_tokens_observed_5m"]
+    states = {
+        override["properties"][0]["value"][0]["options"]["result"]["text"]
+        for override in status["fieldConfig"]["overrides"]
+    }
+    assert states == {"invalid", "unavailable", "verified empty", "valid"}
+    assert all("first token" not in title.lower() for title in titles)
+    assert "time to first message" in by_id[26]["title"]
+    assert "tool-estimated USD" in by_id[23]["title"]
+    assert "neither a bill nor a subscription debit" in by_id[23]["description"]
+    for index in (22, 23, 24, 25):
+        panel = by_id[index]
+        assert "per wall-clock second" in panel["title"]
+        assert "300 wall-clock seconds" in panel["description"]
+        assert "No missing time is extrapolated" in panel["description"]
+        record = records[panel["targets"][0]["expr"].split()[0]]
+        assert " / 300" in record and "exported_instance" in record
+        assert ("cost_usage_USD" in record) == (index == 23)
+        assert ("token_usage" in record) == (index != 23)
+    fixtures = yaml.safe_load((REPO_ROOT / "docker/prometheus_genai.test.yml").read_text("utf-8"))
+    for index, kind in ((26, "ttfm"), (27, "e2e")):
+        assert by_id[index]["fieldConfig"]["defaults"]["unit"] == "ms"
+        assert "one sum series" in by_id[index]["description"]
+        assert "estimate the bucket distribution only" in by_id[index]["description"]
+        assert [t["expr"].split()[0] for t in by_id[index]["targets"]] == [
+            f"tier0:genai_codex_{kind}_p{q}_ms" for q in (50, 95)
+        ]
+        # Bind both recording rules and the actual instant queries to the
+        # extra sum, single tick, missing identity and recovery controls.
+        (timing,) = [
+            case for case in fixtures["tests"] if case["name"].endswith(f"through panel {index}")
+        ]
+        for target in by_id[index]["targets"]:
+            for expr in (target["expr"].split()[0], target["expr"]):
+                results = {
+                    case["eval_time"]: case["exp_samples"]
+                    for case in timing["promql_expr_test"]
+                    if case["expr"] == expr
+                }
+                assert results["35m30s"] == results["41m30s"] == results["47m30s"] == []
+                assert results["53m30s"] == results["5m30s"] != []
 
     # The counters the dashboard reads are the ones the emitters create.
     for emitter in ("evals/edgar_catalyst_workflow.py", "scripts/run_promptfoo_live.py"):
