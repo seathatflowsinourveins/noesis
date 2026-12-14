@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tier-0 SOTA TradingView Operator Console — WSL2/Linux parity (display-only, semi_auto_confirmed=false).
+# Tier-0 SOTA TradingView Operator Console — macOS/WSL2/Linux parity (display-only, semi_auto_confirmed=false).
 # ToU-compliant helpers for Pine v6 sync/clipboard, Order Preset cards, Half-Auto extreme-mover
 # tickets, 6-section watchlist generation, alert staging, and E2E verification (zero CDP, zero live ports).
 
@@ -9,6 +9,13 @@ TIER0_REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-${HOME}/sota-data}"
 TIER0_MANIFEST_DIR="${TIER0_MANIFEST_DIR:-${TIER0_DATA_ROOT}/manifests}"
 TIER0_PACK_DIR="${TIER0_PACK_DIR:-${TIER0_MANIFEST_DIR}/tv_sota_pack}"
+
+# macOS ships Bash 3.2. Normalize ASCII identifiers without Bash 4 case expansion.
+_tier0_upper() {
+  # Command substitution would silently strip a trailing newline from an identifier.
+  [[ "$1" != *$'\n'* ]] || return 2
+  printf '%s' "$1" | LC_ALL=C tr '[:lower:]' '[:upper:]'
+}
 
 _tier0_python() {
   if [[ -n "${UV_PROJECT_ENVIRONMENT:-}" && -x "${UV_PROJECT_ENVIRONMENT}/bin/python" ]]; then
@@ -66,7 +73,7 @@ tv_tickets() {
         shift
         ;;
       IBKR|ALPACA|ibkr|alpaca)
-        venue="${1^^}"
+        venue="$(_tier0_upper "$1")" || return $?
         shift
         ;;
       *)
@@ -326,7 +333,7 @@ tv_ingest_clip() {
         live_flag="--live-intake"
         ;;
       IBKR|ALPACA|ibkr|alpaca)
-        venue="${arg^^}"
+        venue="$(_tier0_upper "$arg")" || return $?
         ;;
       *)
         printf 'Usage: tv_ingest_clip [IBKR|ALPACA] [--live-intake]\n' >&2
@@ -396,19 +403,21 @@ tv_quote() {
     printf 'Usage: tv_quote <SYMBOL> [BUY|SELL] [ALPACA|IBKR] [--venue-profile <PROFILE>]\n' >&2
     return 2
   fi
-  local symbol="${1^^}"
+  local symbol option
+  symbol="$(_tier0_upper "$1")" || return $?
   shift
   local side="BUY"
   local venue="ALPACA"
   local venue_profile=""
   while [[ $# -gt 0 ]]; do
-    case "${1^^}" in
+    option="$(_tier0_upper "$1")" || return $?
+    case "$option" in
       BUY|SELL)
-        side="${1^^}"
+        side="$option"
         shift
         ;;
       IBKR|ALPACA)
-        venue="${1^^}"
+        venue="$option"
         shift
         ;;
       --VENUE-PROFILE)
@@ -447,11 +456,13 @@ tv_stage() {
     printf 'Usage: tv_stage <SYMBOL> [BUY|SELL] [<PRICE> <STOP_PRICE>] [NATR_PCT=0.012] [IBKR|ALPACA] [--venue-profile <PROFILE>] [--live-intake|--live-quote]\n' >&2
     return 2
   fi
-  local symbol="${1^^}"
+  local symbol option
+  symbol="$(_tier0_upper "$1")" || return $?
   shift
   local side="BUY"
-  if [[ $# -gt 0 && ( "${1^^}" == "BUY" || "${1^^}" == "SELL" ) ]]; then
-    side="${1^^}"
+  option="$(_tier0_upper "${1:-}")" || return $?
+  if [[ "$option" == "BUY" || "$option" == "SELL" ]]; then
+    side="$option"
     shift
   fi
   local price=""
@@ -471,9 +482,12 @@ tv_stage() {
   fi
   local venue_profile=""
   local live_flag=""
-  if [[ "$auto_quote" == "0" && $# -gt 0 && "$1" != "--live-intake" && "$1" != "--live-quote" && "$1" != --venue-profile* && "${1^^}" != "IBKR" && "${1^^}" != "ALPACA" ]]; then
-    natr_pct="$1"
-    shift
+  if [[ "$auto_quote" == "0" && $# -gt 0 && "$1" != "--live-intake" && "$1" != "--live-quote" && "$1" != --venue-profile* ]]; then
+    option="$(_tier0_upper "$1")" || return $?
+    if [[ "$option" != "IBKR" && "$option" != "ALPACA" ]]; then
+      natr_pct="$1"
+      shift
+    fi
   fi
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -498,7 +512,7 @@ tv_stage() {
         shift
         ;;
       IBKR|ALPACA|ibkr|alpaca)
-        venue="${1^^}"
+        venue="$(_tier0_upper "$1")" || return $?
         shift
         ;;
       *)
@@ -641,7 +655,7 @@ tv_preset_setup() {
         shift
         ;;
       IBKR|ALPACA|ibkr|alpaca)
-        venue="${1^^}"
+        venue="$(_tier0_upper "$1")" || return $?
         if [[ "$venue" == "IBKR" && "$venue_profile" == "ALPACA_PAPER_1000" ]]; then
           venue_profile="IBKR_PAPER_4002"
         fi
@@ -709,12 +723,11 @@ _tier0_confirm_parse_and_resolve() {
           printf '[ERR] --side requires BUY or SELL\n' >&2
           return 2
         fi
-        side="${2^^}"
+        side="$(_tier0_upper "$2")" || return $?
         shift 2
         ;;
       --side=*)
-        side="${1#*=}"
-        side="${side^^}"
+        side="$(_tier0_upper "${1#*=}")" || return $?
         shift
         ;;
       --qty|--tv-qty)
@@ -737,9 +750,10 @@ _tier0_confirm_parse_and_resolve() {
   done
   _CONF_ALERT_ID="$target"
   if ! _tier0_is_alert_id "$_CONF_ALERT_ID"; then
+    target="$(_tier0_upper "$target")" || return $?
     local resolve_args=(
       python -B -m tier0_sota.tv.bridge
-      --resolve-symbol "${target^^}"
+      --resolve-symbol "$target"
       --side "$side"
       --staged-path "${TIER0_PACK_DIR}/staged_tv_presets.json"
       --watchlist-path "${TIER0_MANIFEST_DIR}/live_whole_market_movers_manifest.json"
@@ -829,7 +843,7 @@ tv_alerts() {
         fi
         ;;
       IBKR|ALPACA|ibkr|alpaca)
-        venue="${1^^}"
+        venue="$(_tier0_upper "$1")" || return $?
         shift
         ;;
       *)
@@ -903,7 +917,7 @@ tv_screener() {
         shift
         ;;
       IBKR|ALPACA|ibkr|alpaca)
-        venue="${1^^}"
+        venue="$(_tier0_upper "$1")" || return $?
         shift
         ;;
       *)
@@ -1047,7 +1061,7 @@ tv_e2e() {
         shift
         ;;
       IBKR|ALPACA|ibkr|alpaca)
-        venue="${1^^}"
+        venue="$(_tier0_upper "$1")" || return $?
         shift
         ;;
       *)
