@@ -57,11 +57,13 @@ MIN_PRICE_USD = 1.0
 LABELS = {"display_only": True, "order_eligible": False, "set": "WATCHED"}
 WATCHED_VIEW = {
     "ranking_scope": "WATCHED ONLY",
+    "seconds_status": "UNAVAILABLE · scanner v2 has no execution tape",
     # Event age is measurable. Neither the provider delay nor a five-second tape is supplied.
     "feed_delay_s": "UNKNOWN",
     "observed_5s": NA,
     "eligible_5s": NA,
 }
+NO_RANKS = {"rank": NA, "rank_signed": NA, "rank_1m": NA, "rank_signed_1m": NA, "rank_5s": NA}
 # Display boundary supplied by the desk. No horizon, grade or account inference.
 DEFINITION_UTC = datetime(2026, 12, 14, 5, 14, 59, tzinfo=UTC)
 type Row = dict[str, Any]
@@ -217,11 +219,14 @@ def prior_close(row: Row, scan_id: str, emitted: str) -> Row:
     }
 
 
-def _rank(rows: list[Row], field: str, target: str) -> None:
+def _rank(rows: list[Row], field: str, target: str, signed: str) -> None:
     eligible = [r for r in rows if not r["drop_reason"] and r[field] != NA]
     eligible.sort(key=lambda r: (-abs(r[field]), r["symbol"]))
     for index, row in enumerate(eligible, 1):
         row[target] = index
+    eligible.sort(key=lambda r: (-r[field], r["symbol"]))
+    for index, row in enumerate(eligible, 1):
+        row[signed] = index
 
 
 def _window_clock(raw: Any, now: datetime, start: datetime | None) -> tuple[str, float | None]:
@@ -364,9 +369,7 @@ def project(
                 "price_floor_usd": MIN_PRICE_USD,
                 "drop_reason": reason,
                 "alert_classes": ", ".join(sorted(alerts.get(symbol, ()))) or "NONE",
-                "rank": NA,
-                "rank_1m": NA,
-                "rank_5s": NA,
+                **NO_RANKS,
                 "ranking_status": "CURRENT" if not reason else NA,
             }
         )
@@ -386,8 +389,8 @@ def project(
                 "event_age_s": event_age if event_age is not None else NA,
             }
         )
-    _rank(rows, "session_move_pct", "rank")
-    _rank(rows, "move_1m_pct", "rank_1m")
+    _rank(rows, "session_move_pct", "rank", "rank_signed")
+    _rank(rows, "move_1m_pct", "rank_1m", "rank_signed_1m")
     eligible = sum(not row["drop_reason"] for row in rows)
     for row in rows:
         if not row["drop_reason"] and row["rank"] == NA:
@@ -447,13 +450,11 @@ def _unavailable(now: datetime, schedule: Row, reason: str, emitted: Any = None)
         "terminal_age_s": NA,
         "newest_event_utc": NA,
         "drop_reason": reason,
-        "rank": NA,
+        **NO_RANKS,
         "queried": NA,
         "loaded": NA,
         "eligible": NA,
         "ranked": NA,
-        "rank_5s": NA,
-        "rank_1m": NA,
         "move_1m_pct": NA,
         "move_5m_pct": NA,
         "move_15m_pct": NA,
@@ -479,9 +480,7 @@ def _stale(rows: list[Row], now: datetime) -> list[Row]:
             "feed_age_s": _age(row["last_feed_trade_utc"], now),
             "event_age_s": _age(row["newest_event_utc"], now),
             "terminal_age_s": _age(row.get("terminal_published_utc"), now),
-            "rank": NA,
-            "rank_1m": NA,
-            "rank_5s": NA,
+            **NO_RANKS,
         }
         for row in rows
     ]

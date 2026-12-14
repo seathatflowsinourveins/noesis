@@ -1045,3 +1045,60 @@ def test_971_signal_receipt_revision_pending_and_missing_are_distinct(source: So
     source.rows()
     newest, older = main.first_hint_unusual_volume()
     assert newest["declared_side"] == "SELL" and older == alert
+
+
+def test_971_signed_gainers_and_absolute_movers_are_distinct(
+    source: Source, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = ("RAYZ", "TWIN", "GLIM", "FLAT", "VOID")
+    source.publish(RTH, symbols=names, session="RTH")
+    additions = "".join(
+        f"Y|{symbol}|Invented Common Stock|N|N\n" for symbol in ("TWIN", "FLAT", "VOID")
+    )
+    listing = LISTING.replace(b"File Creation Time:", additions.encode() + b"File Creation Time:")
+    (store.DISPLAY_ROOT / store.LISTING).write_bytes(listing)
+    monkeypatch.setenv(PIN, hashlib.sha256(listing).hexdigest())
+    for item, price in zip(
+        source.scan["full_market_top_movers"], (6, 11, 11, 10, None), strict=True
+    ):
+        item["last_price"] = price
+        if price is not None:
+            sym = item["symbol"]
+            source.feed["symbols"][sym]["closed_bars"] = {
+                "1m": [minute(sym, 0, price, now=RTH), minute(sym, 1, 10, now=RTH)]
+            }
+    source.write()
+    client = TestClient(main.app)
+    absolute = client.get(GRID).json()
+    signed = client.get(GRID, params={"view": "gainers"}).json()
+    assert client.get(GRID, params={"view": "complete-market"}).status_code == 422
+    assert [r["symbol"] for r in absolute["rowData"]] == ["RAYZ", "GLIM", "TWIN", "FLAT", "VOID"]
+    rows = signed["rowData"]
+    assert [r["symbol"] for r in rows] == ["GLIM", "TWIN", "FLAT", "RAYZ", "VOID"]
+    assert [r["session_move_pct"] for r in rows] == [10, 10, 0, -40, NA]
+    assert [r["rank_signed"] for r in rows] == [1, 2, 3, 4, NA]
+    assert [r["rank_signed_1m"] for r in rows] == [1, 2, 3, 4, NA]
+    assert all(r["ranking_scope"] == "WATCHED ONLY" for r in rows)
+    for view, visible, hidden in (
+        (absolute, "rank", "rank_signed"),
+        (signed, "rank_signed", "rank"),
+    ):
+        columns = {c["field"] for c in view["columnDefs"]}
+        assert visible in columns and hidden not in columns
+    with client.websocket_connect(WS + "?view=gainers") as ws:
+        assert [r["symbol"] for r in ws.receive_json()["rows"]] == [r["symbol"] for r in rows]
+    source.movers_path.unlink()
+    assert all(row["rank_signed"] == NA for row in main.finos_live_movers("gainers")["rowData"])
+
+
+def test_971_five_second_rank_is_unavailable_with_schema_reason(source: Source) -> None:
+    response = main.finos_live_movers()
+    fields = {col["field"] for col in response["columnDefs"]}
+    assert "rank_5s" not in fields and "seconds_status" in fields
+    for row in response["rowData"]:
+        assert row["rank_5s"] == NA
+        assert "UNAVAILABLE" in row["seconds_status"] and "execution tape" in row["seconds_status"]
+    source.movers_path.unlink()
+    assert all(
+        "UNAVAILABLE" in row["seconds_status"] for row in main.finos_live_movers()["rowData"]
+    )

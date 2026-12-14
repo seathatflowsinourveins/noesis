@@ -26,7 +26,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 try:
     import duckdb
@@ -284,7 +284,19 @@ WIDGETS: dict[str, dict[str, Any]] = {
     },
     "tier0_finos_live_movers": {
         "name": f"Watched movers · USD {movers.MIN_PRICE_USD:g} floor · display only · no orders",
-        "description": "Watched subset ranked by absolute move. Signed change and closed minutes.",
+        "description": "Watched subset only. Choose absolute movers or signed gainers.",
+        "params": [
+            {
+                "paramName": "view",
+                "label": "Watched ranking",
+                "type": "text",
+                "value": "absolute",
+                "options": [
+                    {"label": "Absolute movers", "value": "absolute"},
+                    {"label": "Signed gainers", "value": "gainers"},
+                ],
+            }
+        ],
         "category": "Tier-0 Market Data",
         "type": "aggrid-livegrid",
         "endpoint": "tier0/finos-live-movers",
@@ -828,16 +840,18 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "minute_horizons", "headerName": "Post-alert minute horizons"},
     {"field": "minute_reason", "headerName": "Horizon restriction"},
     {"field": "minute_outcome", "headerName": "1m observation"},
-    {"field": "rank", "headerName": "Session rank by absolute move"},
+    {"field": "rank", "headerName": "Session rank by absolute move", "sort": "asc"},
+    {"field": "rank_signed", "headerName": "Session gainers by signed %", "sort": "asc"},
     {"field": "scan_price", "headerName": "Rank price ($)"},
     {"field": "price_source", "headerName": "Price source"},
     {"field": "session_move_pct", "headerName": "Session Δ (%)"},
     {"field": "rank_1m", "headerName": "1m rank by absolute move"},
+    {"field": "rank_signed_1m", "headerName": "1m gainers by signed %"},
     {"field": "move_1m_pct", "headerName": "1m Δ (%)"},
     {"field": "move_5m_pct", "headerName": "5m Δ (%)"},
     {"field": "move_15m_pct", "headerName": "15m Δ (%)"},
     {"field": "minute_end_utc", "headerName": "Minute ending UTC"},
-    {"field": "rank_5s", "headerName": "5s rank"},
+    {"field": "seconds_status", "headerName": "5s availability"},
     {"field": "last_price", "headerName": "Price ($)"},
     {"field": "prior_close", "headerName": "Prior close ($)"},
     {"field": "prior_close_utc", "headerName": "Prior close UTC"},
@@ -5807,7 +5821,7 @@ def _resolve_movers_disk_context(
     source: str = "valkey_pubsub",
     channel: str = "tier0:live:movers",
 ) -> dict[str, Any]:
-    fields = {col["field"] for col in _FINOS_MOVERS_COLS} | {"scan_id", "history_status"}
+    fields = {col["field"] for col in _FINOS_MOVERS_COLS} | {"scan_id", "history_status", "rank_5s"}
     rows = _with_finos_id(
         [{k: v for k, v in row.items() if k in fields} for row in _watched_display()],
         "symbol",
@@ -7099,12 +7113,23 @@ def finos_live_positions() -> dict[str, Any]:
     }
 
 
+type MoversView = Literal["absolute", "gainers"]
+
+
+def _movers_view(view: MoversView, source: str) -> list[dict[str, Any]]:
+    rows = _build_live_movers_stream_rows(source=source, channel="tier0:live:movers")
+    if view == "gainers":
+        rows.sort(key=lambda row: (row["rank_signed"] == movers.NA, row["rank_signed"]))
+    return rows
+
+
 @app.get("/tier0/finos-live-movers")
-def finos_live_movers() -> dict[str, Any]:
-    """FINOS ag-grid@2.3.0 aggrid-livegrid initial snapshot for extreme movers."""
+def finos_live_movers(view: MoversView = "absolute") -> dict[str, Any]:
+    """Use separate sort columns so a quote upsert cannot switch the selected ranking."""
+    hidden = {"rank", "rank_1m"} if view == "gainers" else {"rank_signed", "rank_signed_1m"}
     return {
-        "columnDefs": _FINOS_MOVERS_COLS,
-        "rowData": _with_finos_id(_build_live_movers_stream_rows(), "symbol"),
+        "columnDefs": [col for col in _FINOS_MOVERS_COLS if col["field"] not in hidden],
+        "rowData": _movers_view(view, "rest_snapshot"),
         "gridOptions": {},
     }
 
@@ -7306,7 +7331,7 @@ async def ws_finos_live_positions(websocket: WebSocket) -> None:
 
 
 @app.websocket("/ws/finos_live_movers")
-async def ws_finos_live_movers(websocket: WebSocket) -> None:
+async def ws_finos_live_movers(websocket: WebSocket, view: MoversView = "absolute") -> None:
     """FINOS ag-grid@2.3.0 aggrid-livegrid WebSocket ({op: snapshot|upsert|remove}) for movers."""
     authoritative_movers_watch: tuple[Path, ...] = (
         MANIFEST_DIR / "live_whole_market_movers_manifest.json",
@@ -7319,14 +7344,8 @@ async def ws_finos_live_movers(websocket: WebSocket) -> None:
         row_id_col="symbol",
         watch_paths=tuple(movers_watch),
         authoritative_watch_paths=authoritative_movers_watch,
-        initial_fn=lambda: _build_live_movers_stream_rows(
-            source="initial_snapshot",
-            channel="tier0:live:movers",
-        ),
-        delta_fn=lambda: _build_live_movers_stream_rows(
-            source="manifest_mtime_delta",
-            channel="tier0:live:movers",
-        ),
+        initial_fn=lambda: _movers_view(view, "initial_snapshot"),
+        delta_fn=lambda: _movers_view(view, "manifest_mtime_delta"),
     )
 
 
