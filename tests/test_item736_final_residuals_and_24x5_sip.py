@@ -29,6 +29,7 @@ from scripts.run_wsl_24x5_daemon import (
     ALPACA_MAX_BARS,
     BARS_SOURCE_ENV,
     DEFAULT_MAX_BAR_AGE_SEC,
+    MANIFEST_FILENAME,
     MAX_BAR_AGE_ENV,
     AlpacaSipBarsError,
     _parse_args,
@@ -163,15 +164,18 @@ def test_bars_source_rejects_unknown_env_and_prewall_sip(
 
 
 def test_offline_synthetic_default_never_touches_network(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv(BARS_SOURCE_ENV, raising=False)
 
     def _no_network(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("offline_synthetic must not perform HTTP")
 
     monkeypatch.setattr(StockHistoricalDataClient, "get_stock_bars", _no_network)
-    path = run_once(manifest_dir=tmp_path, mode="prospective_paper", repo_root=REPO_ROOT)
+    assert main(["--once", "--manifest-dir", str(tmp_path)]) == 0
+    path = tmp_path / MANIFEST_FILENAME
+    assert capsys.readouterr().out == f"Wrote {path}\n"
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["data_source"] == "offline_synthetic"
     assert data["bars_source"] == "offline_synthetic"
@@ -432,7 +436,7 @@ def test_main_closed_session_real_bars_exit_2_without_manifest(
 
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
     # An open timer tick with invalid weekend data must still fail.
-    monkeypatch.setattr(daemon, "_sip_closure", lambda _: None)
+    monkeypatch.setattr(daemon, "_sip_closure", lambda *_: None)
     monkeypatch.setattr(daemon, "fetch_alpaca_sip_bars", _fake_fetch)
     rc = main(["--once", "--bars-source", "alpaca_sip", "--manifest-dir", str(tmp_path / "out")])
     assert rc == 2
@@ -1561,10 +1565,18 @@ def test_ps1_exits_non_zero_whenever_the_verdict_is_not_a_pass() -> None:
 def daemon_cycle(monkeypatch, capsys, tmp_path, paper_creds):
     import scripts.run_wsl_24x5_daemon as daemon
 
+    class ClockType(type):
+        def __instancecheck__(cls, obj):
+            # Polars returns native datetimes even when the daemon clock is frozen.
+            return isinstance(obj, datetime)
+
     def invoke(now: datetime, client: _FakeBarsClient, *args: str):
-        class Clock(datetime):
+        class Clock(datetime, metaclass=ClockType):
+            reads = 0
+
             @classmethod
             def now(cls, tz=None):
+                cls.reads += 1
                 return cls.fromtimestamp(now.timestamp(), tz)
 
         monkeypatch.setattr(daemon, "datetime", Clock)
@@ -1580,10 +1592,104 @@ def daemon_cycle(monkeypatch, capsys, tmp_path, paper_creds):
             ]
         )
         captured = capsys.readouterr()
-        raw = captured.err if rc else captured.out
-        return rc, json.loads(raw.strip().splitlines()[-1])
+        if rc:
+            assert not captured.out
+            return rc, json.loads(captured.err.strip().splitlines()[-1])
+        assert not captured.err
+        lines = captured.out.splitlines()
+        if client.requests:
+            assert Clock.reads == 3  # Session, selected cross-section, final freshness.
+            assert lines[:-1] == [f"Wrote {tmp_path / 'out' / MANIFEST_FILENAME}"]
+        else:
+            assert len(lines) == 1 and Clock.reads == 1
+        return rc, json.loads(lines[-1])
 
     return invoke
+
+
+@pytest.mark.parametrize("invocation_id", [None, "0123456789abcdef0123456789abcdef"])
+def test_timer_published_exact_fields(daemon_cycle, monkeypatch, tmp_path, invocation_id):
+    if invocation_id is None:
+        monkeypatch.delenv("INVOCATION_ID", raising=False)
+    else:
+        monkeypatch.setenv("INVOCATION_ID", invocation_id)
+    client = _FakeBarsClient()
+    rc, record = daemon_cycle(NOW_UTC, client)
+    assert rc == 0 and len(client.requests) == 1
+    assert (tmp_path / "out" / MANIFEST_FILENAME).is_file()
+    checks = {
+        "closure_open",
+        "newest_bar_fresh",
+        "fifth_newest_symbol_fresh",
+        "retained_cohort_sufficient",
+        "cross_section_at_newest_minute",
+        "run_once_fresh",
+        "manifest_published",
+    }
+    fields = {
+        "event": "wsl_24x5_daemon_published",
+        "state": "OPEN_PUBLISHED",
+        "bars_source": "alpaca_sip",
+        "feed_class": "SIP",
+        "invocation_id": invocation_id,
+        "generated_at_utc": NOW_UTC.isoformat(),
+        "order_eligible": False,
+    }
+    assert record.keys() == checks | fields.keys()
+    assert all(record[key] is True for key in checks)
+    assert record["order_eligible"] is False
+    assert fields.items() <= record.items()
+
+
+def test_timer_thin_newest_minute(daemon_cycle, tmp_path):
+    slot = tmp_path / "out" / MANIFEST_FILENAME
+    slot.parent.mkdir()
+    slot.touch()
+    client = _FakeBarsClient()
+    for symbol in SYMBOLS[1:]:
+        client.payload[symbol].pop()
+    rc, record = daemon_cycle(NOW_UTC, client)
+    assert rc == 2 and len(client.requests) == 1
+    assert record["stage"] == "run_once"
+    assert record["state"] == "COHORT_INCOMPLETE"
+    assert record["reason"] == "newest_minute_cohort_incomplete"
+    assert record["manifest_published"] is False and not slot.exists()
+
+
+@pytest.mark.parametrize(
+    ("case", "state", "reason"),
+    [
+        ("malformed", "DATA_ERROR", "invalid_bars"),
+        ("stale", "STALE_OPEN", "bar_age_exceeded"),
+        ("closed", "CLOSED", "weekend"),
+    ],
+)
+def test_timer_after_publication(daemon_cycle, tmp_path, case, state, reason):
+    slot = tmp_path / "out" / MANIFEST_FILENAME
+    rc, published = daemon_cycle(NOW_UTC, _FakeBarsClient())
+    assert rc == 0 and published["state"] == "OPEN_PUBLISHED" and slot.is_file()
+    client = _FakeBarsClient()
+    now = NOW_UTC + timedelta(minutes=1)
+    if case == "malformed":
+        client.payload[SYMBOLS[0]][-1]["c"] = None
+    elif case == "stale":
+        now = NOW_UTC + timedelta(seconds=301)
+    else:
+        now = datetime(2026, 12, 12, 16, 30, tzinfo=UTC)
+    rc, record = daemon_cycle(now, client)
+    assert rc == (0 if case == "closed" else 2)
+    assert len(client.requests) == (0 if case == "closed" else 1)
+    assert record["state"] == state and record["reason"] == reason
+    assert record["manifest_published"] is False and not slot.exists()
+    if case == "closed":
+        assert record == {
+            "event": "wsl_24x5_daemon_closed",
+            "state": "CLOSED",
+            "reason": "weekend",
+            "generated_at_utc": now.isoformat(),
+            "manifest_published": False,
+            "order_eligible": False,
+        }
 
 
 @pytest.mark.parametrize(
@@ -1766,8 +1872,6 @@ def test_timer_sdk_blocked_during_request(daemon_cycle):
 
 
 def test_timer_no_stale_previous_manifest(daemon_cycle, tmp_path):
-    from scripts.run_wsl_24x5_daemon import MANIFEST_FILENAME
-
     bars, sip = _fetch(_FakeBarsClient())
     path = run_once(
         manifest_dir=tmp_path / "out",
