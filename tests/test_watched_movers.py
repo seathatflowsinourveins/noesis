@@ -1159,12 +1159,25 @@ def test_971_codex_p2_session_boundary_scan_id_replay_null_slot_and_overflow(
     assert grid_resp.json()["rowData"][0]["drop_reason"].startswith("SCANNER_")
     assert hist_resp.json()[0]["drop_reason"].startswith("SCANNER_")
 
-    # 6. Explicit scan_id matches across grid and history; malformed observer fails closed.
-    source.publish(ah_open + timedelta(seconds=20), session="AFTER_HOURS")
+    # 6. Explicit scan_id takes precedence over ranking and stale ranking never masks a newer scan.
+    t_explicit = ah_open + timedelta(seconds=20)
+    (source.root / movers.RANKING).write_text(
+        json.dumps({"as_of_utc": ah_open.isoformat(), "scan_id": "stale-rank-id"}),
+        encoding="utf-8",
+    )
+    source.publish(t_explicit, session="AFTER_HOURS")
     source.scan["scan_id"] = "scan-explicit-971"
     source.write()
     assert source.rows()[0]["scan_id"] == "scan-explicit-971"
     assert main.first_hint_unusual_volume()[0]["scan_id"] == "scan-explicit-971"
+
+    source.publish(ah_open + timedelta(seconds=22), session="AFTER_HOURS")
+    source.scan.pop("scan_id", None)
+    source.write()
+    fresh_rows = source.rows()
+    assert fresh_rows[0]["scan_id"] != "stale-rank-id"
+    assert fresh_rows[0]["scan_id"] == main.first_hint_unusual_volume()[0]["scan_id"]
+    (source.root / movers.RANKING).unlink()
 
     for bad_observer in ({"stage_status": ["timeout"]}, None, "invalid"):
         source.publish(ah_open + timedelta(seconds=25), session="AFTER_HOURS")

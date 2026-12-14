@@ -620,16 +620,24 @@ def _capture(db: sqlite3.Connection, scan: Row, scan_id: str, emitted: str, sche
 
 
 def _display_scan_id(manifest_dir: Path, read: Reader, scan: Row, scan_id: str) -> str:
+    explicit_scan = scan.get("scan_id")
+    if isinstance(explicit_scan, str) and explicit_scan.strip():
+        return explicit_scan.strip()
     ranking = scan.get("grand_market_ranking")
     if ranking is None:
         try:
             ranking = read(manifest_dir / RANKING)
         except (OSError, *_INVALID):
-            ranking = scan
+            ranking = None
     if isinstance(ranking, dict):
-        explicit = ranking.get("scan_id")
-        if isinstance(explicit, str) and explicit.strip():
-            return explicit.strip()
+        explicit_rank = ranking.get("scan_id")
+        if isinstance(explicit_rank, str) and explicit_rank.strip():
+            scan_stamp = _safe_parse_utc(scan.get("generated_at_utc"))
+            rank_stamp = _safe_parse_utc(
+                ranking.get("generated_at_utc") or ranking.get("as_of_utc")
+            )
+            if scan_stamp is not None and rank_stamp == scan_stamp:
+                return explicit_rank.strip()
     return scan_id
 
 
