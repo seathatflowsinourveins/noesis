@@ -805,8 +805,18 @@ def refresh_markouts(
         ).fetchall()
     updates: list[tuple[Decimal, str, str]] = []
     attempted: list[tuple[str, str, str]] = []
+    cycles = _mounted_observer_cycles(data)
     try:
         for eid, symbol, side, price, filled in pending:
+            # The observer adapter divides the shrinking lane slice between connect and read.
+            # Leave a short tail unused instead of starting a quote with almost no read time.
+            # Unattempted fills remain eligible on the next rotation, without a cooldown.
+            if any(c.remaining() < _RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS for c in cycles):
+                lane.counters["markout_refresh_deferrals"] = (
+                    lane.counters.get("markout_refresh_deferrals", 0) + 1
+                )
+                LOG.info("Lane %s markout refresh deferred (insufficient headroom)", lane.account)
+                break
             mid = midpoint_asof(data, symbol, filled + timedelta(seconds=60))
             attempted.append((lane.account, str(eid), datetime.now(UTC).isoformat()))
             if mid is not None:
@@ -4684,6 +4694,12 @@ def reconcile_fills(
                         last_completed_fill = fill
                         continue
                     if cached_ctx is None:
+                        # Preserve the foreign-order disposition. A clean cursor can coexist
+                        # with an inventory difference, so leave a label for that observation.
+                        if paper_lane:
+                            LOG.warning(
+                                "Lane %s unclaimed_fill outside strategy ledger", lane.account
+                            )
                         last_completed_fill = fill
                         continue
                     context = cached_ctx
@@ -5175,6 +5191,7 @@ def _try_refresh_accounts_from_execution_manifests(
     now_et = now.astimezone(NY)
     shared_data = data_client
     lane_items = list(farm.lanes.items())
+    observation_stamps: dict[str, str] = {}
     if publish and len(lane_items) > 1:
         rot_idx = _consume_reconcile_rotation_index(farm.manifest_dir, len(lane_items))
         lane_items = lane_items[rot_idx:] + lane_items[:rot_idx]
@@ -5263,7 +5280,7 @@ def _try_refresh_accounts_from_execution_manifests(
                     run=lane_pos == total_lanes - 1 and not reconcile_handled_fault,
                 )
             )
-            lane.write_status(
+            status = lane.write_status(
                 equity=float(equity),
                 session=session,
                 open_positions_count=len(active_by_acct[acct]),
@@ -5273,13 +5290,14 @@ def _try_refresh_accounts_from_execution_manifests(
                 reconcile_parked_fills_count=lane_parked_count,
                 reconcile_cycle=last_reconcile_outcome(lane),
             )
+            observation_stamps[acct] = status["last_observer_utc"]
             export_ui_snapshot(lane)
     if publish:
         # This path reads no broker positions (it hydrates from the supervisor's snapshot), so
         # the inventory check reads them itself: in a pass of its own after every lane's fills
         # were ingested and its status written, so that a slow position read never takes from a
         # lane's reconcile time. Until a lane is stamped here its status says "not_checked".
-        for _acct, lane in lane_items:
+        for acct, lane in lane_items:
             if not _lane_has_flat_anchor(lane):
                 continue
             lane_parity = _observe_lane_inventory_parity(
@@ -5288,8 +5306,12 @@ def _try_refresh_accounts_from_execution_manifests(
                 checked_at=datetime.now(UTC),
                 inventory_checks=inventory_checks,
             )
-            if lane_parity is not None:
-                lane.stamp_inventory_parity(lane_parity)
+            if lane_parity is not None and not lane.stamp_inventory_parity(
+                lane_parity, expected_observer_utc=observation_stamps[acct]
+            ):
+                LOG.warning("Lane %s inventory status changed before confirmation", acct)
+                if inventory_checks is not None:
+                    inventory_checks.pop(acct, None)
     farm.symbol_lock.reconcile(owners)
     return active_by_acct
 

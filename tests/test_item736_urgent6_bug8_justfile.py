@@ -280,6 +280,14 @@ def test_item665_bug8b_preflight_paper_reconcile_health_gate_pass_and_degraded(
     # 2. Healthy deployed manifests -> PASS.
     ok_dir = tmp_path / "ok_manifests"
     ok_dir.mkdir()
+    stamp = datetime.now(UTC).isoformat()
+    proof = {
+        "inventory_checked_at_utc": stamp,
+        "inventory_parity_ok": True,
+        "inventory_parity_reason": "ok",
+        "reconcile_faults": 0,
+        "reconcile_parked_fills_count": 0,
+    }
     (ok_dir / "paper_farm_live_performance_manifest.json").write_text(
         json.dumps(
             {
@@ -290,6 +298,7 @@ def test_item665_bug8b_preflight_paper_reconcile_health_gate_pass_and_degraded(
                 "execution_status": "SUPERVISING",
                 "paper_live_deployed": True,
                 "paper_live_deployed_blockers": [],
+                "per_lane": {f"ALPACA_PA{n}": proof for n in (1, 2, 3)},
             }
         ),
         encoding="utf-8",
@@ -299,9 +308,10 @@ def test_item665_bug8b_preflight_paper_reconcile_health_gate_pass_and_degraded(
             json.dumps(
                 {
                     "account_alias": f"ALPACA_PA{n}",
-                    "inventory_parity_ok": True,
+                    **proof,
                     "reconcile_status": "OK",
-                    "reconcile_parked_fills_count": 0,
+                    "reconcile_caught_up": True,
+                    "reconcile_cycle_backlog_remaining": False,
                 }
             ),
             encoding="utf-8",
