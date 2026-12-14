@@ -917,6 +917,75 @@ def test_stop_sdk_transport_outcomes(tmp_path: Path, verb: str, outcome: str) ->
             assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) > 0
 
 
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize(
+    "increase", ["tranche", "external_small", "external_equal", "external_large"]
+)
+def test_prior_exit_never_caps_later_cover(tmp_path: Path, live: bool, increase: str) -> None:
+    farm, guard, sim = _covered(tmp_path, live=live)
+    submit = guard.lane.submit_house_money_pyramid_entry
+
+    def refuse_cover(*args: Any, **kwargs: Any) -> Any:
+        order = submit(*args, **kwargs)
+        sim.fail_next("replace_order_by_id", 403)
+        sim.fail_next("submit_order", 403)
+        return order
+
+    with _partial(sim), patch.object(guard.lane, "submit_house_money_pyramid_entry", refuse_cover):
+        result = _add(guard)
+    assert result["reason"] == "PYRAMID_PROTECTIVE_EXIT"
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1000
+    if increase == "tranche":
+        if live:
+            assert _add(guard)["reason"] == "PYRAMID_PROTECTION_PENDING"
+            ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+        result = _add(guard)
+        assert result["ok"], result["reason"]
+    else:
+        sim.open_position(
+            _SYM, {"external_small": 3, "external_equal": 7, "external_large": 19}[increase], "105"
+        )
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) > 1000
+    assert (
+        guard.pyramid_protective_cid
+        is guard.pyramid_exit_fill_qty
+        is guard.pyramid_exit_from_qty
+        is None
+    )
+    assert guard.pyramid_pending_cid is None
+    rows, _ = ex._coverage_rows(
+        farm,
+        {_SYM: guard},
+        {guard.lane.account: {_SYM: sim.get_open_position(_SYM)}},
+        {guard.lane.account: sim.get_orders()},
+        session="RTH",
+        now_utc=_NOW,
+    )
+    assert rows[0]["unprotected_shares_count"] == 0
+    assert len([c for c in sim.calls("submit_order") if c.payload["type"] == "market"]) == 1
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_delayed_terminal_exit_does_not_limit_new_inventory(tmp_path: Path, live: bool) -> None:
+    farm, guard, sim = _covered(tmp_path, live=live)
+    request = _timeout_tranche_exit(guard, sim)
+    sim.submit_order(request)
+    assert guard.pyramid_protective_cid == request.client_order_id
+    if live:
+        sim.open_position(_SYM, 25, "105")
+        ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    else:
+        assert _add(guard)["ok"]
+    assert (
+        guard.pyramid_protective_cid
+        is guard.pyramid_exit_from_qty
+        is guard.pyramid_exit_fill_qty
+        is None
+    )
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) > 1000
+
+
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
     _, guard, sim = _covered(tmp_path)
     (old,) = _resting_stops(sim, _SYM)

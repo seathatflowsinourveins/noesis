@@ -4068,6 +4068,11 @@ class Guard:
         ).isoformat()
         return cand
 
+    def _clear_pyramid_exit(self) -> None:
+        self.pyramid_protective_cid = None
+        self.pyramid_exit_from_qty = None
+        self.pyramid_exit_fill_qty = None
+
     def _reconcile_state_payload(self) -> str | None:
         if (
             self.reconcile_reverse_decision is None
@@ -11865,6 +11870,7 @@ def ensure_native_protective_stops(
                 and not guard.reverse_flatten
             ):
                 before = (guard._reconcile_state_payload(), guard.stop)
+                previous_exit_fill = guard.pyramid_exit_fill_qty
                 book, fault = _pyramid_reconcile(
                     guard, now_utc, listed_qty=abs_qty, listed_orders=open_orders
                 )
@@ -11900,11 +11906,19 @@ def ensure_native_protective_stops(
                         repair_price = book.current
                         repair_available = Decimal(book.free)
                         abs_qty = book.qty
-                    # Even both inventory reads can lag an already confirmed
-                    # sale. Do not submit a stop for shares that just left.
-                    if guard.pyramid_exit_fill_qty and guard.pyramid_exit_from_qty is not None:
-                        residual = guard.pyramid_exit_from_qty - guard.pyramid_exit_fill_qty
-                        abs_qty = min(abs_qty, max(Decimal(0), residual))
+                    # On the first terminal report, both reads may still show
+                    # the exact pre-sale position. Exclude just the newly sold
+                    # shares from this pass's free quantity. Never cap inventory
+                    # by a past exit on subsequent reads or after a size change.
+                    if (
+                        previous_exit_fill is None
+                        and guard.pyramid_exit_fill_qty
+                        and abs_qty == guard.pyramid_exit_from_qty
+                        and repair_available is not None
+                    ):
+                        repair_available = max(
+                            Decimal(0), repair_available - guard.pyramid_exit_fill_qty
+                        )
                 # An unreadable tranche book still leaves the supervisor's
                 # independent pair available for ordinary repair.
             actions.extend(
@@ -14988,13 +15002,11 @@ def _pyramid_reconcile(
             elif (
                 exit_fill is None
                 or listed_qty != book.qty
-                or (exit_fill and prior_qty is not None and book.qty > prior_qty - exit_fill)
+                or (exit_fill and book.qty == prior_qty and not book.verified)
                 or (exit_fill and guard.pyramid_pending_cid)
             ):
                 return book, "PYRAMID_EXIT_UNRESOLVED"
-            guard.pyramid_protective_cid = None
-            guard.pyramid_exit_from_qty = None
-            guard.pyramid_exit_fill_qty = None
+            guard._clear_pyramid_exit()
         elif cid:
             if (
                 not retry_cid
@@ -15047,8 +15059,7 @@ def _pyramid_reconcile(
                 exit_order = lane.broker_submit(req, intent="PROTECTIVE")
             except Exception as exc:  # noqa: BLE001
                 if isinstance(exc, APIError) and _entry_refusal_http(exc):
-                    guard.pyramid_protective_cid = None
-                    guard.pyramid_exit_from_qty = None
+                    guard._clear_pyramid_exit()
                 LOG.error("Unconfirmed tranche exit %s on %s: %s", cid, sym, exc)
                 if guard.pyramid_protective_cid and listed_qty is not None:
                     # This pass just sent an exit. Only a post-submit pair can
@@ -15058,13 +15069,22 @@ def _pyramid_reconcile(
                         return after, "PYRAMID_EXIT_UNRESOLVED"
                 return book, "PYRAMID_EXIT_UNCONFIRMED"
             if _order_status_text(exit_order) == "rejected":
-                guard.pyramid_protective_cid = None
-                guard.pyramid_exit_from_qty = None
+                guard._clear_pyramid_exit()
                 return book, "PYRAMID_EXIT_REJECTED"
             guard.last_exit_submit_mono = time.monotonic()
             lane.record_rpm_activity("exits", now.timestamp())
             # Do not publish the pre-exit inventory as a successful enlarged position.
-            return _pyramid_book(guard, broker), "PYRAMID_PROTECTIVE_EXIT"
+            after = _pyramid_book(guard, broker)
+            if after is not None and after.qty < book.qty and not guard.pyramid_pending_cid:
+                # The submit acknowledgement can precede the fill. When both
+                # order and inventory confirm the sale, only coverage is pending.
+                terminal, _ = _pyramid_order(broker, cid, sym)
+                if (
+                    _order_type_text(terminal) == "market"
+                    and _pyramid_terminal_fill(terminal, side.value) == book.qty - after.qty
+                ):
+                    guard._clear_pyramid_exit()
+            return after, "PYRAMID_PROTECTIVE_EXIT"
 
         if (gate := _stop_mutation_gate(lane, guard, now)) is not None:
             return book, f"PYRAMID_STOP_{gate}"
@@ -15654,6 +15674,17 @@ def execute_house_money_pyramid_tranche(
     with lane._budget_lock:
         if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=False):
             return _blocked("PROTECTIVE_EXIT_RATE_RESERVE_ONLY", plan=plan)
+    # PAPER can reach a later tranche before the next supervisor pass.
+    # Retire a prior terminal exit independently of the new IOC. An ambiguous
+    # order keeps its identity and reservation until reconciliation.
+    prior_exit = guard.pyramid_protective_cid
+    if prior_exit and prior_exit.startswith("exit-pyr-"):
+        prior_order, _ = _pyramid_order(_LadderReads(guard, protective=True), prior_exit, sym)
+        if guard.pyramid_exit_fill_qty is not None or (
+            _order_type_text(prior_order) == "market"
+            and _pyramid_terminal_fill(prior_order, exit_side) is not None
+        ):
+            guard._clear_pyramid_exit()
     guard.pyramid_pending_cid = add_cid
     guard.pyramid_terminal_fill_qty = None
     guard.pyramid_start_qty = abs_qty
