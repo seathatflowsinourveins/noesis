@@ -1434,7 +1434,9 @@ DOCKERFILE_INDENTED_FROM_LINE = re.compile(r"^\s+FROM\s+", re.IGNORECASE)
 DOCKERFILE_PINNED_FROM = re.compile(
     r"^(?:--platform=\S+\s+)?(?P<image>(?:[^\s:/@$]+/)+[^\s:/@$]+):(?P<tag>[^\s@$]+)@sha256:(?P<digest>[0-9a-f]{64})(?:\s+(?i:AS)\s+\S+)?$"
 )
-COMPOSE_FILENAME_RE = re.compile(r"^(?:docker-)?compose.*\.ya?ml$")
+COMPOSE_FILENAME_RE = re.compile(
+    r"(docker-)?compose(-[\w]+)?(?>\.[\w-]+)?\.ya?ml", re.IGNORECASE | re.ASCII
+)
 # Explicit allowlist for `package-ecosystem: "docker"` ignores on `/docker` (ADR-0032 §4).
 PERMITTED_DOCKER_IGNORES = frozenset({"python"})
 EXPECTED_DOCKER_PYTHON_UPDATE_TYPES = [
@@ -1446,7 +1448,7 @@ EXPECTED_DOCKER_PYTHON_UPDATE_TYPES = [
 def _discover_compose_files(docker_dir: Path) -> list[Path]:
     """Return Compose files in `docker_dir` matched by dependabot-core docker_compose fetcher."""
     return sorted(
-        p for p in docker_dir.iterdir() if p.is_file() and COMPOSE_FILENAME_RE.fullmatch(p.name)
+        p for p in docker_dir.iterdir() if p.is_file() and COMPOSE_FILENAME_RE.search(p.name)
     )
 
 
@@ -1990,9 +1992,18 @@ def test_dependabot_docker_compose_excludes_local_versioned_builds_only(tmp_path
     with pytest.raises(AssertionError, match="no versions/blanket hold"):
         _assert_dependabot_docker_compose_local_ignore_policy(blanket_py_cfg, docker_dir)
 
-    # Negative control 8 (P2-2): alternate Compose filenames (docker-compose.yaml, compose.new.yaml)
-    # and pull-capable build services must not collide with the local-only exemption, whereas a
-    # distinct published service in an alternate Compose filename passes.
+    # Negative control 8 (P2-2): alternate Compose filenames matched by dependabot-core's
+    # docker_compose/file_fetcher.rb FILENAME_REGEX (case-insensitive, unanchored, single dot
+    # qualifier) and pull-capable build services must not collide with the local-only exemption,
+    # whereas non-matching filenames (`compose.extra.other.yml`) are excluded and a distinct
+    # published service in a matched alternate filename passes.
+    matcher_probe_dir = tmp_path / "docker_p2_2_matcher"
+    matcher_probe_dir.mkdir()
+    for fname in ("DOCKER-COMPOSE.YAML", "prod.compose.yaml", "compose.extra.other.yml"):
+        (matcher_probe_dir / fname).write_text("services: {}\n", encoding="utf-8")
+    discovered_names = [p.name for p in _discover_compose_files(matcher_probe_dir)]
+    assert discovered_names == ["DOCKER-COMPOSE.YAML", "prod.compose.yaml"]
+
     distinct_docker = tmp_path / "docker_p2_2_distinct"
     distinct_docker.mkdir()
     for fname in ("compose.ibkr-paper.yml", "compose.sota.yml", "Dockerfile.ibkr-paper"):
@@ -2007,6 +2018,16 @@ def test_dependabot_docker_compose_excludes_local_versioned_builds_only(tmp_path
         (
             (
                 "docker-compose.yaml",
+                "services:\n  extra:\n"
+                "    image: registry.example.org/tier0-sota-ibkr-paper:1.2.3\n",
+            ),
+            (
+                "DOCKER-COMPOSE.YAML",
+                "services:\n  extra:\n"
+                "    image: registry.example.org/tier0-sota-ibkr-paper:1.2.3\n",
+            ),
+            (
+                "prod.compose.yaml",
                 "services:\n  extra:\n"
                 "    image: registry.example.org/tier0-sota-ibkr-paper:1.2.3\n",
             ),
