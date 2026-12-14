@@ -283,7 +283,7 @@ def test_bug9_dii_k2_record_only_parity_paper_vs_live(tmp_path: Path) -> None:
     assert pa2.is_under_paper_breaker_override is True
     assert pa2.daily_breaker_allows_entry() is True
 
-    # With K2 tripped on PAPER: base 1.0x entry admitted, ZERO K2 pyramid arming!
+    # K2 cannot change the clean opportunity, sizing or arming on PAPER.
     sig = conviction.ConvictionSignalInput.model_validate(
         {
             "symbol": "NVDA",
@@ -327,9 +327,24 @@ def test_bug9_dii_k2_record_only_parity_paper_vs_live(tmp_path: Path) -> None:
     )
     assert plan is not None
     assert plan.opportunity_leverage is not None
-    assert plan.opportunity_leverage.arm_house_money_pyramid is False
-    assert plan.opportunity_leverage.arm_rth_pyramid_on_open is False
-    assert plan.opportunity_leverage.max_permitted_leverage <= D("1")
+    clean_farm, _ = _make_farm(tmp_path / "clean")
+    clean = pf.resolve_lane_entry_plan(
+        {"ALPACA_PA2": clean_farm.lanes["ALPACA_PA2"]},
+        symbol="NVDA",
+        side="LONG",
+        session="RTH",
+        market_rows={"NVDA": row},
+        conviction_stage="STAGE2_VOL_MARGIN",
+        signal=sig,
+        opportunity=opp,
+        archetype="LONG_TERM_CONVICTION_LEADER",
+    )
+    assert clean is not None and clean.opportunity_leverage == plan.opportunity_leverage
+    assert clean.qty == plan.qty and clean.stop_price == plan.stop_price
+    assert (
+        "K2_SIZE_CLAMP"
+        in plan.feedback_policy_tags()["compounding_feedback_policy_observation"]["breaches"]
+    )
     receipt = pa2.submit_guarded_entry(
         symbol="NVDA",
         side="LONG",
@@ -1040,7 +1055,7 @@ def _strong_mover(symbol: str) -> dict[str, Any]:
     }
 
 
-def test_r3_p1_1_corrupt_policy_and_zero_notional_hold_on_paper(tmp_path: Path) -> None:
+def test_corrupt_policy_and_zero_notional_are_reported_on_paper(tmp_path: Path) -> None:
     row = _strong_leader_row("NVDA")
     base = pf.evaluate_mtf_decisive_entry(row, lane_account="ALPACA_PA1", environment="PAPER")
     assert base["admitted"] is True
@@ -1055,22 +1070,22 @@ def test_r3_p1_1_corrupt_policy_and_zero_notional_hold_on_paper(tmp_path: Path) 
         dec = pf.evaluate_mtf_decisive_entry(
             row, manifest_dir=corrupt_dir, lane_account="ALPACA_PA1", environment=env
         )
-        assert dec["admitted"] is False
+        assert dec["admitted"] is (env == "PAPER")
         assert dec["compounding_feedback_status"] == "POLICY_CORRUPT_FAIL_CLOSED"
 
-    # Upstream hard feedback reasons / status are never stripped on PAPER.
+    # Preserve the observed reasons outside the PAPER admission fields.
     for hard in ("POLICY_CORRUPT_FAIL_CLOSED", "FEEDBACK_NOTIONAL_ZERO"):
         dec = pf.evaluate_mtf_decisive_entry(
             row | {"disarm_reasons": [hard]}, lane_account="ALPACA_PA1", environment="PAPER"
         )
-        assert dec["admitted"] is False
-        assert hard in dec["disarm_reasons"]
+        assert dec["admitted"] is True
+        assert hard in dec["compounding_feedback_policy_observation"]["breaches"]
     dec_status = pf.evaluate_mtf_decisive_entry(
         row | {"compounding_feedback_status": "POLICY_CORRUPT_FAIL_CLOSED"},
         lane_account="ALPACA_PA1",
         environment="PAPER",
     )
-    assert dec_status["admitted"] is False
+    assert dec_status["admitted"] is True
 
     # Ordinary record-only quarantine stays admitted on PAPER.
     dec_q = pf.evaluate_mtf_decisive_entry(
@@ -1091,20 +1106,26 @@ def test_r3_p1_1_corrupt_policy_and_zero_notional_hold_on_paper(tmp_path: Path) 
         )
 
     corrupt_sz = _size(compounding_feedback_status="POLICY_CORRUPT_FAIL_CLOSED")
-    assert corrupt_sz["admitted"] is False and corrupt_sz["qty_cap"] == 0
-    assert "POLICY_CORRUPT_FAIL_CLOSED" in corrupt_sz["disarm_reasons"]
+    assert corrupt_sz["admitted"] is True
+    assert (
+        "POLICY_CORRUPT_FAIL_CLOSED"
+        in corrupt_sz["compounding_feedback_policy_observation"]["breaches"]
+    )
     zero_status_sz = _size(compounding_feedback_status="FEEDBACK_NOTIONAL_ZERO")
-    assert zero_status_sz["admitted"] is False
+    assert zero_status_sz["admitted"] is True
     zero_mult_sz = _size(compounding_feedback_status="NEUTRAL", compounding_notional_multiplier=0)
-    assert zero_mult_sz["admitted"] is False
-    assert zero_mult_sz["disarm_reasons"] == ["FEEDBACK_NOTIONAL_ZERO"]
+    assert zero_mult_sz["admitted"] is True
+    assert (
+        "FEEDBACK_NOTIONAL_ZERO"
+        in zero_mult_sz["compounding_feedback_policy_observation"]["breaches"]
+    )
     quarantined_sz = _size(
         compounding_feedback_status="QUARANTINED", compounding_notional_multiplier=1
     )
     assert quarantined_sz["admitted"] is True
     assert quarantined_sz["compounding_feedback_status"] == "QUARANTINED"
 
-    # _paper_scanner_rows: hard feedback reasons disarm even strong live movers on PAPER.
+    # The PAPER-only merge keeps rows with feedback-only holds eligible.
     rows = pf._paper_scanner_rows(
         _scanner_doc(
             [_strong_mover(s) for s in ("CORR", "ZERO", "STAT", "QUAR")],
@@ -1126,7 +1147,7 @@ def test_r3_p1_1_corrupt_policy_and_zero_notional_hold_on_paper(tmp_path: Path) 
         {},
     )
     for sym in ("CORR", "ZERO", "STAT"):
-        assert rows[sym]["extreme_mover_eligible"] is False
+        assert rows[sym]["extreme_mover_eligible"] is True
     assert rows["QUAR"]["extreme_mover_eligible"] is True
     assert rows["QUAR"]["compounding_feedback_observational_would_block"] is True
 
