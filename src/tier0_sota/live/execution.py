@@ -3046,6 +3046,7 @@ class Guard:
     exit_repeg_count: int = 0
     last_exit_repeg_reason: str | None = None
     _synthetic_parent: bool = False
+    pending_entry_qty: Decimal | None = None
     # One lifecycle = one position from first fill to flat. Its id is part of every client
     # order id this guard sends, so an id is never reused by a later position in the symbol.
     lifecycle_id: str = ""
@@ -8534,6 +8535,8 @@ class Guard:
         ``restore_guards`` applies (entry order done, stop leg done, fill settled), because the
         position list can lag a fresh fill.
         """
+        if self.pending_entry_qty is not None:
+            return
         self._clear_protection_fault()
         if not self._synthetic_parent:
             if self.parent.status.value not in TERMINAL:
@@ -11848,6 +11851,10 @@ def ensure_native_protective_stops(
         for guard in guards.values():
             if guard.lane is lane:
                 guard.last_heartbeat_mono = heartbeat_mono  # the supervisor looked at it
+                if guard.pending_entry_qty is not None and not guard.lifecycle_closed:
+                    _reconcile_entry_handoff(guard, positions, open_orders, now_utc)
+                    if guard.pending_entry_qty is not None:
+                        actions.append(f"{acct}:{guard.symbol}:ENTRY_HANDOFF_PENDING")
         held_symbols: set[str] = set()
         listed_symbols: set[str] = set()
         for pos in positions:
@@ -15216,6 +15223,8 @@ def _pyramid_in_memory_preflight_reason(
     """Cheap in-memory pyramid eligibility check run BEFORE any DuckDB or broker REST reads."""
     sym = guard.symbol.strip().upper()
     if lane.environment == "LIVE":
+        if guard.pending_entry_qty is not None:
+            return "ENTRY_HANDOFF_PENDING", {}
         if guard.entry_origin == _UNRESOLVED_ADOPTION_ORIGIN:
             return "HOLD_LIVE_LINEAGE_UNRESOLVED", {}
         if is_micro_live_origin(guard.entry_origin):
@@ -16457,7 +16466,8 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.early_stage_opportunity or prev.early_stage_opportunity
     )
     if (
-        guard.entry_origin != _UNRESOLVED_ADOPTION_ORIGIN
+        guard.pending_entry_qty is None
+        and guard.entry_origin != _UNRESOLVED_ADOPTION_ORIGIN
         and guard.entry_authority == "AUTONOMOUS"
         and prev.entry_authority != "AUTONOMOUS"
     ):
@@ -16929,6 +16939,238 @@ def _recover_guard_corrective_exit_state(
         guard.save()
 
 
+def _pending_entry_guard(
+    lane: AlpacaPaperLane,
+    cid: str,
+    symbol: str,
+    side: risk.Side,
+    initial: Decimal,
+    stop: Decimal,
+    natr: Decimal,
+    session: str,
+    triggered: bool,
+    origin: str,
+    authority: Any,
+    qty: Decimal,
+    pos: Any,
+) -> Guard:
+    """Use net inventory for exits while the original parent is unresolved."""
+    lane.symbol_lock.retain_entry(symbol, lane.account, cid)
+    identity = _position_identity(pos)
+    held = identity[2] if identity and identity[:2] == (symbol, side) else Decimal(0)
+    parent = SimpleNamespace(
+        id=cid,
+        client_order_id=cid,
+        symbol=symbol,
+        status=SimpleNamespace(value="pending_new"),
+        filled_qty=str(held),
+        filled_avg_price=getattr(pos, "avg_entry_price", None),
+        legs=[],
+        submitted_at=None,
+    )
+    return Guard(
+        lane,
+        cid,
+        symbol,
+        side,
+        initial,
+        stop,
+        natr,
+        session,
+        triggered,
+        parent,
+        _synthetic_parent=True,
+        pending_entry_qty=qty,
+        entry_origin=origin,
+        entry_authority=_normalize_guard_entry_authority(authority),
+    )
+
+
+def _finish_entry_handoff(guard: Guard) -> None:
+    lane = guard.lane
+    with open_bounded_duckdb(lane.duckdb_path) as db:
+        matched = db.execute(
+            "UPDATE paper_entry_decisions SET handoff_pending=false "
+            "WHERE client_order_id=? AND symbol=? AND side=? AND closed_at IS NULL "
+            "AND handoff_pending RETURNING client_order_id",
+            [guard.client_id, guard.symbol, guard.side],
+        ).fetchone()
+    if matched:
+        guard.pending_entry_qty = None
+        lane.symbol_lock.settle_entry(guard.symbol, lane.account, guard.client_id)
+
+
+def _reconcile_entry_handoff(
+    guard: Guard,
+    positions: list[Any],
+    orders: list[Any],
+    now: datetime,
+) -> None:
+    """Join cumulative parent fills with the current net position, never sum update events."""
+    lane, symbol, cid = guard.lane, guard.symbol, guard.client_id
+    broker = lane.trading_client
+    pos = next((p for p in positions if getattr(p, "symbol", None) == symbol), None)
+    identity = _position_identity(pos)
+    if identity and identity[:2] == (symbol, guard.side):
+        guard.parent.filled_qty = str(identity[2])
+        guard.parent.filled_avg_price = getattr(pos, "avg_entry_price", None)
+    entry_side = "buy" if guard.side == "LONG" else "sell"
+    try:
+        if not _consume_read_slot(lane, now.timestamp()):
+            return
+        try:
+            original = broker.get_order_by_client_id(cid)
+        except APIError as exc:
+            if exc.status_code != 404:
+                raise
+            original = None
+        # A matching working remainder can be canceled even while the client-id
+        # endpoint lags. Its presence alone never establishes terminality.
+        listed = [o for o in orders if getattr(o, "client_order_id", None) == cid]
+        if original is None and len(listed) == 1:
+            original = listed[0]
+        if original is None or not _consume_read_slot(lane, now.timestamp()):
+            return
+        parent = broker.get_order_by_id(original.id, GetOrderByIdRequest(nested=True))
+        if (
+            not parent
+            or parent.id != original.id
+            or any(
+                o.client_order_id != cid
+                or o.symbol != symbol
+                or _enum_text(o.side) != entry_side
+                or Decimal(str(o.qty)) != guard.pending_entry_qty
+                for o in (original, parent)
+            )
+        ):
+            return
+        status = _enum_text(parent.status)
+        if status not in TERMINAL:
+            if status in _WORKING_ORDER_STATUSES and lane.rate_budget.try_consume(
+                now.timestamp(), is_exit=False
+            ):
+                lane.broker_cancel(parent.id)
+            return
+        filled = Decimal(str(parent.filled_qty))
+        if (
+            listed
+            or status != _enum_text(original.status)
+            or filled != Decimal(str(original.filled_qty))
+            or any(o.symbol == symbol and _enum_text(o.side) == entry_side for o in orders)
+        ):
+            return
+        if filled > 0 and identity == (symbol, guard.side, filled):
+            # An opposing entry that previously prevented attachment is now
+            # terminal and absent from the book. Retry under the normal budget.
+            if not guard.native_stop_waiting_for_price:
+                guard._reset_stop_attach_backoff()
+            _finish_entry_handoff(guard)
+        elif (
+            filled == 0
+            and status in {"canceled", "expired", "rejected"}
+            and pos is None
+            and not any(o.symbol == symbol for o in orders)
+            and not Decimal(str(guard.parent.filled_qty))
+            and _consume_read_slot(lane, now.timestamp())
+        ):
+            try:
+                broker.get_open_position(symbol)
+            except APIError as exc:
+                if exc.status_code == 404:
+                    _close_flat_entry_decision(lane, sym=symbol, cid=cid, prev_map={symbol: guard})
+                    guard.lifecycle_closed = True
+                    lane.symbol_lock.settle_entry(symbol, lane.account, cid)
+                    lane.symbol_lock.release(symbol, lane.account)
+    except (APIError, OSError, AttributeError, ArithmeticError, ValueError):
+        LOG.warning("Entry handoff unresolved for %s/%s", lane.account, cid, exc_info=True)
+
+
+def _recover_entry_handoff(
+    lane: AlpacaPaperLane,
+    guards: dict[str, Guard],
+    cid: str,
+    now: datetime,
+) -> None:
+    """Install the journaled guard before any further network read, including a 404."""
+    with open_bounded_duckdb(lane.duckdb_path) as db:
+        row = db.execute(
+            "SELECT symbol,side,initial_stop,coalesce(active_stop,initial_stop),natr_pct,"
+            "session,exit_triggered,origin,entry_authority,entry_qty FROM paper_entry_decisions "
+            "WHERE client_order_id=? AND closed_at IS NULL AND handoff_pending",
+            [cid],
+        ).fetchone()
+    if not row:
+        return
+    guard = _pending_entry_guard(lane, cid, *row, None)
+    guards[guard.symbol] = guard
+    lane.counters["entry_handoff_pending"] = lane.counters.get("entry_handoff_pending", 0) + 1
+    pair, fault = _read_lane_broker_snapshot_pair(
+        lane.account, lane, now.timestamp(), first_class=True
+    )
+    if pair is None or fault:
+        LOG.warning("Entry inventory unresolved for %s/%s: %s", lane.account, cid, fault)
+        return
+    positions, orders = pair
+    _reconcile_entry_handoff(guard, positions, orders, now)
+    for pos in positions:
+        held = _parse_position_for_adoption(pos)
+        if held and held[:2] == (guard.symbol, guard.side):
+            _ensure_guard_stop_coverage(
+                lane,
+                guard,
+                position_qty=held[2],
+                qty_available=_available_qty(pos, long=guard.side == "LONG"),
+                current_price=runner._positive_decimal(getattr(pos, "current_price", None)),
+                open_orders=orders,
+                session=guard.entered_session,
+                now_utc=now,
+            )
+
+
+def _submit_supervised_entry(
+    lane: AlpacaPaperLane,
+    guards: dict[str, Guard],
+    now: datetime,
+    **params: Any,
+) -> tuple[dict[str, Any] | None, Any]:
+    """Exactly one application submit. SDK wire retries retain the request's client id."""
+    before = lane.broker_mutation_attempts
+    try:
+        result = lane.submit_guarded_entry(handoff_pending=True, **params)
+        if not result:
+            return None, None
+        parent = lane.trading_client.get_order_by_id(
+            result["broker_order_id"], GetOrderByIdRequest(nested=True)
+        )
+        if (
+            not parent
+            or parent.client_order_id != params["client_order_id"]
+            or str(parent.id) != str(result["broker_order_id"])
+        ):
+            raise RuntimeError("Unconfirmed entry generation")
+        return result, parent
+    except BaseException:
+        if lane.broker_mutation_attempts != before:
+            _recover_entry_handoff(lane, guards, params["client_order_id"], now)
+        raise
+
+
+def _fetch_submitted_guard(guards: dict[str, Guard], symbol: str, now: datetime) -> None:
+    guard = guards[symbol]
+    try:
+        guard.fetch()
+        if (
+            guard.parent.client_order_id != guard.client_id
+            or guard.parent.symbol != symbol
+            or _enum_text(guard.parent.side) != ("buy" if guard.side == "LONG" else "sell")
+        ):
+            raise RuntimeError("Mismatched entry readback")
+    except BaseException:
+        _recover_entry_handoff(guard.lane, guards, guard.client_id, now)
+        raise
+    _finish_entry_handoff(guard)
+
+
 def restore_guards(
     farm: PaperFarmCoordinator,
     positions: dict[str, dict[str, Any]],
@@ -16950,7 +17192,7 @@ def restore_guards(
                 "coalesce(active_stop,initial_stop),"
                 "natr_pct,session,exit_triggered,origin,adoption_anchor_price,"
                 "strategy_assignment,reconcile_reverse_state,entry_authority,macro_regime,"
-                "entry_qty,count(*) OVER (PARTITION BY upper(trim(symbol))) "
+                "entry_qty,handoff_pending,count(*) OVER (PARTITION BY upper(trim(symbol))) "
                 "FROM paper_entry_decisions WHERE closed_at IS NULL "
                 "ORDER BY decided_at,client_order_id"
             ).fetchall()
@@ -16971,9 +17213,31 @@ def restore_guards(
             entry_auth,
             row_macro_regime,
             entry_qty,
+            handoff_pending,
             open_count,
         ) in rows:
             pos = positions.get(acct, {}).get(sym)
+            if handoff_pending and open_count == 1:
+                if sym in guards:
+                    raise PermissionError("Overlapping pending entries")
+                guard = _pending_entry_guard(
+                    lane,
+                    cid,
+                    sym,
+                    side,
+                    initial,
+                    stop,
+                    natr,
+                    session,
+                    triggered,
+                    origin,
+                    entry_auth,
+                    entry_qty,
+                    pos,
+                )
+                guard._apply_reconcile_state_payload(reconcile_state)
+                guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
+                continue
             is_synthetic_adopted = origin in (
                 _ADOPTED_EXTERNAL_ORIGIN,
                 _UNRESOLVED_ADOPTION_ORIGIN,
@@ -18592,40 +18856,54 @@ def admit_pending_reverse_on_tick(
             if coverage_hold:
                 return False, coverage_hold
 
-    res = lane.submit_guarded_entry(
-        symbol=eff_sym,
-        side=eff_side,
-        ref_price=ask if eff_side == "LONG" else bid,
-        arrival_price=(bid + ask) / Decimal("2"),
-        decision_price=Decimal(str(trade.price)),
-        natr_pct=target_natr,
-        session=session,
-        origin=effective_origin,
-        client_order_id=cid,
-        lineage_parent_id=pending_rev.source_client_id if pending_rev.journal_account else None,
-        reverse_decision=pending_rev.reconcile_reverse_decision,
-        overnight_tradable=overnight,
-        annual_borrow_rate=annual_borrow_rate,
-        prior_close=prior_close,
-        now_s=now.timestamp(),
-        entry_authority=pending_rev.entry_authority,
-        max_qty=rev_max_qty,
-        entry_plan=plan,
-        asset_margin_policy=conviction.extract_asset_margin_policy(
-            asset, side=eff_side, symbol=eff_sym
-        ),
-        confidence_risk_pct=rev_conf_risk_pct,
-        confidence_notional_pct=rev_conf_notional_pct,
-        symbol_quality_tier=rev_quality_tier,
-    )
+    try:
+        res, parent = _submit_supervised_entry(
+            lane,
+            guards,
+            now,
+            symbol=eff_sym,
+            side=eff_side,
+            ref_price=ask if eff_side == "LONG" else bid,
+            arrival_price=(bid + ask) / Decimal("2"),
+            decision_price=Decimal(str(trade.price)),
+            natr_pct=target_natr,
+            session=session,
+            origin=effective_origin,
+            client_order_id=cid,
+            lineage_parent_id=pending_rev.source_client_id if pending_rev.journal_account else None,
+            reverse_decision=pending_rev.reconcile_reverse_decision,
+            overnight_tradable=overnight,
+            annual_borrow_rate=annual_borrow_rate,
+            prior_close=prior_close,
+            now_s=now.timestamp(),
+            entry_authority=pending_rev.entry_authority,
+            max_qty=rev_max_qty,
+            entry_plan=plan,
+            asset_margin_policy=conviction.extract_asset_margin_policy(
+                asset, side=eff_side, symbol=eff_sym
+            ),
+            confidence_risk_pct=rev_conf_risk_pct,
+            confidence_notional_pct=rev_conf_notional_pct,
+            symbol_quality_tier=rev_quality_tier,
+        )
+    except APIError as exc:
+        if (refusal := _entry_refusal_http(exc)) and lane.duckdb_path.is_file():
+            with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+                rejected = db.execute(
+                    "SELECT 1 FROM paper_entry_decisions WHERE client_order_id=? AND symbol=? "
+                    "AND closed_at IS NOT NULL AND close_cause=?",
+                    [cid, eff_sym, f"{_ENTRY_REJECT_CAUSE_PREFIX}{refusal}"],
+                ).fetchone()
+            if rejected:
+                if pending_rev.journal_account:
+                    _write_reverse_queue(
+                        farm.lanes[pending_rev.journal_account], pending_rev, clear=True
+                    )
+                pending_reverses.pop(sym, None)
+        raise
     if not res:
         return False, "SUBMIT_REJECTED"
 
-    if pending_rev.journal_account:
-        _write_reverse_queue(farm.lanes[pending_rev.journal_account], pending_rev, clear=True)
-    pending_reverses.pop(sym, None)
-    lane.counters["auto_reverses_dispatched"] = lane.counters.get("auto_reverses_dispatched", 0) + 1
-    parent = broker.get_order_by_id(res["broker_order_id"], GetOrderByIdRequest(nested=True))
     stop = Decimal(str(res["stop_price"]))
     if is_live_farm and rev_cal_trail is None:
         rev_cal_trail = _parse_calibrated_min_trailing_pct(
@@ -18690,7 +18968,11 @@ def admit_pending_reverse_on_tick(
                 | ({"_mtf_sync_doc": rev_mtf_sync} if rev_mtf_sync is not None else {})
             ),
         )
-    guards[eff_sym].fetch()
+    _fetch_submitted_guard(guards, eff_sym, now)
+    if pending_rev.journal_account:
+        _write_reverse_queue(farm.lanes[pending_rev.journal_account], pending_rev, clear=True)
+    pending_reverses.pop(sym, None)
+    lane.counters["auto_reverses_dispatched"] = lane.counters.get("auto_reverses_dispatched", 0) + 1
     if reconcile_rev_meta is not None:
         guards[eff_sym].save()
     init_px = (
@@ -23434,7 +23716,10 @@ def run_execution(
         # Mark symbol attempted strictly after all pre-submit gates and immediately before submit.
         attempts.add(sym)
         try:
-            res = lane.submit_guarded_entry(
+            res, parent = _submit_supervised_entry(
+                lane,
+                guards,
+                now,
                 symbol=sym,
                 side=side,
                 ref_price=ask if side == "LONG" else bid,
@@ -23475,7 +23760,8 @@ def run_execution(
             )
         except APIError as exc:
             reject_code = _entry_refusal_http(exc)
-            if reject_code is None:
+            if reject_code is None or sym in guards:
+                # An HTTP error reading the parent is not a submit refusal.
                 raise
             # The lane already closed this decision and released the symbol.
             entry_rejections[str(reject_code)] = entry_rejections.get(str(reject_code), 0) + 1
@@ -23497,9 +23783,6 @@ def run_execution(
                         lane.counters.get("fast_sell_reentries", 0) + 1
                     )
                 reentry_cooldowns.pop(sym, None)
-            parent = broker.get_order_by_id(
-                res["broker_order_id"], GetOrderByIdRequest(nested=True)
-            )
             if passive_limit_d is not None and hard_limit_d is not None:
                 p_status = _enum_text(getattr(parent, "status", ""))
                 submitted_lim = Decimal(str(res["limit_price"]))
@@ -23642,7 +23925,7 @@ def run_execution(
                 ),
                 row_meta=row,
             )
-            guards[sym].fetch()
+            _fetch_submitted_guard(guards, sym, now)
             if session == "RTH":
                 guard = guards[sym]
                 if not guard.child or (

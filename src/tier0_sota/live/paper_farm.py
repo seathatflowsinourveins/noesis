@@ -1599,6 +1599,7 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS lineage_depth INTEGER DEFAULT 0",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS strategy_assignment VARCHAR",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS entry_qty DECIMAL(18,6)",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS handoff_pending BOOLEAN",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS close_cause VARCHAR",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS macro_regime INTEGER",
     "ALTER TABLE paper_entry_decisions "
@@ -1822,6 +1823,19 @@ class CrossLaneSymbolLock:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._owners: dict[str, str] = {}
+        self._pending: dict[str, tuple[str, str]] = {}
+
+    def retain_entry(self, symbol: str, account: str, cid: str) -> None:
+        """A temporarily empty broker snapshot cannot release an uncertain submission."""
+        with self._lock:
+            if self._pending.setdefault(symbol, (account, cid)) != (account, cid):
+                raise PermissionError("Conflicting entry generations")
+            self._owners.setdefault(symbol, account)
+
+    def settle_entry(self, symbol: str, account: str, cid: str) -> None:
+        with self._lock:
+            if self._pending.get(symbol) == (account, cid):
+                del self._pending[symbol]
 
     def try_claim(self, symbol: str, account: str) -> bool:
         sym, acct = symbol.strip().upper(), account.strip().upper()
@@ -1834,7 +1848,7 @@ class CrossLaneSymbolLock:
     def release(self, symbol: str, account: str) -> None:
         sym, acct = symbol.strip().upper(), account.strip().upper()
         with self._lock:
-            if self._owners.get(sym) == acct:
+            if self._owners.get(sym) == acct and sym not in self._pending:
                 self._owners.pop(sym, None)
 
     def snapshot(self) -> dict[str, str]:
@@ -1844,6 +1858,8 @@ class CrossLaneSymbolLock:
     def reconcile(self, verified_owners: dict[str, str]) -> None:
         with self._lock:
             self._owners = dict(verified_owners)
+            for symbol, (account, _) in self._pending.items():
+                self._owners.setdefault(symbol, account)
 
 
 _ALLOWED_SHORT_BORROW_STATUSES: frozenset[str] = frozenset({"ETB", "EASY_TO_BORROW"})
@@ -7139,6 +7155,7 @@ class AlpacaPaperLane:
         lineage_depth: int = 0,
         macro_regime: int | None = None,
         reverse_decision: Mapping[str, Any] | None = None,
+        handoff_pending: bool = False,
         entry_plan: PaperLaneEntryPlan | None = None,
         entry_limit_override: Decimal | None = None,
         asset_margin_policy: conviction.AssetMarginPolicy | None = None,
@@ -7587,6 +7604,7 @@ class AlpacaPaperLane:
             eff_excl_fit,
             eff_fb_status,
             eff_fb_would_block,
+            handoff_pending,
         )
         entry_sql = (
             "INSERT INTO paper_entry_decisions "
@@ -7597,9 +7615,9 @@ class AlpacaPaperLane:
             "auto_buy_mode,lane_aggressiveness_profile,mode4_subpattern,buy_vol_source,"
             "consec_buyin_bars,potential_priority_score,parameter_provenance,"
             "observational_postwall_paper,excluded_from_fit,compounding_feedback_status,"
-            "compounding_feedback_observational_would_block) "
+            "compounding_feedback_observational_would_block,handoff_pending) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         if not self.symbol_lock.try_claim(sym, self.account):
             return None

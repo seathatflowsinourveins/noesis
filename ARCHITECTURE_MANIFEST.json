@@ -1639,6 +1639,7 @@
     "tests/test_item835_review_r1.py",
     "tests/test_item913_paper_feedback_reporting.py",
     "tests/test_item960_coverage_admission.py",
+    "tests/test_item960_pending_entry.py",
     "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_alpaca_ws_resilience.py",
     "tests/test_live_automation.py",
