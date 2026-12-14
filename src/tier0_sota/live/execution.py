@@ -11830,7 +11830,7 @@ def ensure_native_protective_stops(
                 and not guard.reverse_flatten
             ):
                 before = (guard.pyramid_pending_cid, guard.pyramid_protective_cid, guard.stop)
-                book, fault = _pyramid_reconcile(guard, now_utc)
+                book, fault = _pyramid_reconcile(guard, now_utc, listed_qty=abs_qty)
                 if before != (guard.pyramid_pending_cid, guard.pyramid_protective_cid, guard.stop):
                     guard.save()
                 if fault:
@@ -14792,6 +14792,7 @@ def _pyramid_reconcile(
     pooled_stop: Decimal | None = None,
     ioc: Any = None,
     ioc_missing: bool = False,
+    listed_qty: Decimal | None = None,
 ) -> tuple[_PyramidBook | None, str | None]:
     """Verify protection or repair only free shares. Never cancel the prior cover.
 
@@ -14822,19 +14823,22 @@ def _pyramid_reconcile(
             # infer absence from a timeout or a 404 without the matching book.
             guard.pyramid_pending_cid = ""
         if guard.pyramid_pending_cid and _order_status_text(ioc) in TERMINAL:
-            # A terminal acknowledgement can lead the position by several cycles. Do
-            # not release the hold on the unchanged, still fully covered old inventory.
+            # Settle the IOC on its own evidence. A separate exit or another fill can
+            # already have changed the inventory that needs protecting.
             filled = _parse_finite_decimal(getattr(ioc, "filled_qty", None))
             requested = runner._positive_decimal(getattr(ioc, "qty", None))
             if (
-                guard.pyramid_start_qty is not None
-                and _enum_text(getattr(ioc, "side", "")) == ("buy" if long else "sell")
+                _enum_text(getattr(ioc, "side", "")) == ("buy" if long else "sell")
                 and filled is not None
                 and requested is not None
                 and 0 <= filled <= requested
-                and book.qty == guard.pyramid_start_qty + filled
+                and (_order_status_text(ioc) != "filled" or filled == requested)
             ):
                 guard.pyramid_pending_cid = ""
+                # A terminal fill can lead the position read. If it still shows the
+                # starting quantity, await the supervisor's independent inventory.
+                if filled and listed_qty is None and book.qty == guard.pyramid_start_qty:
+                    fault = "PYRAMID_POSITION_UNCONFIRMED"
             else:
                 fault = "PYRAMID_FILL_UNCONFIRMED"
         if guard.pyramid_pending_cid:
@@ -14853,6 +14857,10 @@ def _pyramid_reconcile(
                 return book, "PYRAMID_PROTECTION_PENDING"
             guard.pyramid_protective_cid = None
         if book.verified:
+            if fault == "PYRAMID_POSITION_UNCONFIRMED" or (
+                listed_qty is not None and book.qty != listed_qty
+            ):
+                return book, "PYRAMID_POSITION_UNCONFIRMED"
             if len(book.stops) == 1:
                 guard.child = book.stops[0]
                 guard._observe_order_provenance(guard.child)

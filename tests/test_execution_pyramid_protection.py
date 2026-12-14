@@ -284,6 +284,31 @@ def test_unsent_timeout_resolves_on_initial_404_and_unchanged_book(tmp_path: Pat
     assert not sim.calls("submit_order") and _stop_cover_qty(sim, _SYM) == 1000
 
 
+@pytest.mark.parametrize("lookup_fail", [False, True])
+def test_pending_clears_after_residual_exit(tmp_path: Path, lookup_fail: bool) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    submit = guard.lane.submit_house_money_pyramid_entry
+
+    def refuse_cover(*args: Any, **kwargs: Any) -> Any:
+        order = submit(*args, **kwargs)
+        sim.fail_next("replace_order_by_id", 403)
+        sim.fail_next("submit_order", 403)
+        if lookup_fail:
+            sim.fail_next("get_order_by_client_id", 503, times=2)
+        return order
+
+    with _partial(sim), patch.object(guard.lane, "submit_house_money_pyramid_entry", refuse_cover):
+        result = _add(guard)
+    assert result["reason"] == "PYRAMID_PROTECTIVE_EXIT" and result["protection_pending"]
+    assert bool(guard.pyramid_pending_cid) == lookup_fail
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1000
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert guard.pyramid_pending_cid is None and guard.pyramid_protective_cid is None
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1000
+    exits = [c.payload for c in sim.calls("submit_order") if c.payload["type"] == "market"]
+    assert len(exits) == 1 and Decimal(str(exits[0]["qty"])) == 7
+
+
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
     _, guard, sim = _covered(tmp_path)
     (old,) = _resting_stops(sim, _SYM)
