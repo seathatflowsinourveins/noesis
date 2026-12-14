@@ -4092,6 +4092,8 @@ class TestAdverseBookIdentity:
     def test_629_fresh_ibkr_reconciliation_and_wrong_plane_nested_hash(
         self, tmp_path: Path
     ) -> None:
+        from decimal import Decimal
+
         from tier0_sota.live.paper_farm import IbkrPaperAdapter
 
         t1 = _RTH
@@ -4126,7 +4128,13 @@ class TestAdverseBookIdentity:
 
         fake_submitter: Any = _FakeSubmitter()
         lane.submitter = fake_submitter
-        fresh_doc = lane.write_status(gateway_ready=True, equity=None, observation=True, now_utc=t1)
+        fresh_doc = lane.write_status(
+            gateway_ready=True,
+            equity=None,
+            observation=True,
+            now_utc=t1,
+            count_read_available=True,
+        )
         assert fresh_doc["generated_at_utc"] == t1.isoformat()
         assert fresh_doc["last_observer_utc"] == t1.isoformat()
         assert fresh_doc["unprotected_shares_count_at_utc"] == t1.isoformat()
@@ -4246,3 +4254,74 @@ class TestAdverseBookIdentity:
         got_scrubbed = main._adverse_gap({}, {}, scrubbed_doc, plane="PAPER", now=t2, issues=[])
         assert got_scrubbed["adverse_report_status"] == "UNVERIFIED"
         assert got_scrubbed["adverse_unverified_reasons"] == ["BROKER_ORIGINAL_TIME_UNKNOWN"]
+
+        # Legacy prior with native_submitter_wired=False must never fabricate BROKER/ZERO.
+        unwired_dir = tmp_path / "unwired"
+        unwired_dir.mkdir(parents=True, exist_ok=True)
+        unwired_lane = IbkrPaperAdapter(manifest_dir=unwired_dir)
+        unwired_lane.status_path.write_text(
+            json.dumps(
+                {
+                    "paper_only": True,
+                    "live_execution_enabled": False,
+                    "account_alias": "IBKR_DU_4002",
+                    "generated_at_utc": t1.isoformat(),
+                    "native_submitter_wired": False,
+                    "unprotected_shares_count": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        unwired_doc = unwired_lane.write_status(
+            gateway_ready=False, equity=None, observation=True, now_utc=t2
+        )
+        assert unwired_doc["unprotected_shares_count_at_utc"] is None
+        got_unwired = main._adverse_gap({}, {}, unwired_doc, plane="PAPER", now=t2, issues=[])
+        assert got_unwired["adverse_report_status"] == "UNVERIFIED"
+        assert got_unwired["adverse_unverified_reasons"] == ["BROKER_ORIGINAL_TIME_UNKNOWN"]
+
+        # Failed reconciliation on a different broker account must not reuse DU123456's timestamp.
+        class _OtherAccountFailingSubmitter(_FailingSubmitter):
+            def telemetry_snapshot(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+                snap = super().telemetry_snapshot(now_utc=now_utc)
+                snap["account_id"] = "DU999999"
+                return snap
+
+        other_sub: Any = _OtherAccountFailingSubmitter()
+        lane.submitter = other_sub
+        lane.reconcile_broker_state(now_utc=t2)
+        other_doc = json.loads(lane.status_path.read_text(encoding="utf-8"))
+        assert other_doc["account_id"] == "DU999999"
+        assert other_doc["unprotected_shares_count_at_utc"] is None
+        got_other = main._adverse_gap(
+            {},
+            {},
+            other_doc,
+            plane="PAPER",
+            now=t2,
+            issues=[],
+            broker_metrics={"account_id": "DU999999"},
+        )
+        assert got_other["adverse_report_status"] == "UNVERIFIED"
+        assert got_other["adverse_unverified_reasons"] == ["BROKER_ORIGINAL_TIME_UNKNOWN"]
+
+        # Refused synthetic protective exit must not re-stamp cached count at t2.
+        class _RefusedSyntheticSubmitter(_FakeSubmitter):
+            def trigger_synthetic_protective_exit(self, **_: Any) -> dict[str, Any]:
+                return {"triggered": False, "reason": "NO_POSITION"}
+
+        lane.submitter = fake_submitter
+        lane.write_status(
+            gateway_ready=True,
+            equity=None,
+            observation=True,
+            now_utc=t1,
+            count_read_available=True,
+        )
+        refused_sub: Any = _RefusedSyntheticSubmitter()
+        lane.submitter = refused_sub
+        lane.trigger_synthetic_protective_exit(symbol="AAPL", mark_price=Decimal("100"), now_utc=t2)
+        refused_doc = json.loads(lane.status_path.read_text(encoding="utf-8"))
+        assert refused_doc["generated_at_utc"] == t2.isoformat()
+        assert refused_doc["unprotected_shares_count_at_utc"] == t1.isoformat()
+        assert refused_doc["submitter_telemetry_copied"] is True

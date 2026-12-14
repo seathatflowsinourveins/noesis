@@ -9101,7 +9101,6 @@ class IbkrPaperAdapter:
                 equity=None,
                 observation=True,
                 now_utc=now_utc,
-                count_read_available=False,
             )
             return out
         key = f"ibkr_error_{int(error_code)}"
@@ -9182,7 +9181,6 @@ class IbkrPaperAdapter:
                 equity=None,
                 observation=True,
                 now_utc=now_utc,
-                count_read_available=False,
             )
             return {
                 "reconciled": False,
@@ -9208,6 +9206,7 @@ class IbkrPaperAdapter:
             equity=None,
             observation=True,
             now_utc=now_utc,
+            count_read_available=True,
         )
         return {"reconciled": True, "read_available": True, **summary}
 
@@ -9383,7 +9382,7 @@ class IbkrPaperAdapter:
         tcp_reachable: bool | None = None,
         observation: bool = False,
         now_utc: datetime | None = None,
-        count_read_available: bool = True,
+        count_read_available: bool = False,
     ) -> dict[str, Any]:
         with _status_file_lock(self.status_path):
             return self._write_status_locked(
@@ -9403,7 +9402,7 @@ class IbkrPaperAdapter:
         tcp_reachable: bool | None,
         observation: bool,
         now_utc: datetime | None,
-        count_read_available: bool = True,
+        count_read_available: bool = False,
     ) -> dict[str, Any]:
         prior: dict[str, Any] = {}
         if self.status_path.is_file():
@@ -9528,10 +9527,15 @@ class IbkrPaperAdapter:
             ),
             **merged_counters,
         }
-        if sub_snap is not None and sub_snap.get("account_id"):
-            payload["account_id"] = sub_snap["account_id"]
+        if sub_snap is not None:
+            if sub_snap.get("account_id"):
+                payload["account_id"] = sub_snap["account_id"]
+            else:
+                payload.pop("account_id", None)
 
         def _prior_authoritative_count_ts() -> str | None:
+            if prior.get("native_submitter_wired") is not True:
+                return None
             prior_count_ts = prior.get("unprotected_shares_count_at_utc")
             if isinstance(prior_count_ts, str) and prior_count_ts.strip():
                 return prior_count_ts
@@ -9559,6 +9563,7 @@ class IbkrPaperAdapter:
                 prior_ts = _prior_authoritative_count_ts()
                 if (
                     prior_ts is not None
+                    and prior.get("account_id") == payload.get("account_id")
                     and prior.get("unprotected_shares_count") == payload["unprotected_shares_count"]
                 ):
                     payload["unprotected_shares_count_at_utc"] = prior_ts
