@@ -377,12 +377,19 @@ def _read_host_boot_id() -> str | None:
     return text or None
 
 
-def _resolution_us(clock_id: int) -> int:
+def _resolution_us(clock_id: int | None) -> int:
     """A clock's resolution in whole microseconds, rounded outward and never below one."""
-    try:
-        seconds = time.clock_getres(clock_id)
-    except OSError:
-        return 1
+    seconds: float | None = None
+    if clock_id is not None and hasattr(time, "clock_getres"):
+        try:
+            seconds = time.clock_getres(clock_id)
+        except OSError:
+            seconds = None
+    if seconds is None:
+        try:
+            seconds = float(time.get_clock_info("time").resolution)
+        except (OSError, ValueError):
+            return 1
     whole = int(seconds * 1_000_000)
     return max(1, whole + (1 if whole < seconds * 1_000_000 else 0))
 
@@ -396,16 +403,17 @@ def _read_host_clock() -> tuple[int, int | None, int, int]:
     boottime_clock = getattr(time, "CLOCK_BOOTTIME", None)
     first: int | None = None
     bracket_ns = 0
-    if boottime_clock is not None:
+    if boottime_clock is not None and hasattr(time, "clock_gettime_ns"):
         try:
             first = time.clock_gettime_ns(boottime_clock)
         except OSError:
             first = None
     wall_ns = time.time_ns()
-    if boottime_clock is not None and first is not None:
+    if boottime_clock is not None and first is not None and hasattr(time, "clock_gettime_ns"):
         bracket_ns = max(0, time.clock_gettime_ns(boottime_clock) - first)
     monotonic_ns = time.monotonic_ns()
-    resolution_us = _resolution_us(time.CLOCK_REALTIME)
+    realtime_clock = getattr(time, "CLOCK_REALTIME", None)
+    resolution_us = _resolution_us(realtime_clock)
     if boottime_clock is not None and first is not None:
         resolution_us = max(resolution_us, _resolution_us(boottime_clock))
     resolution_us += -(-bracket_ns // 1000)

@@ -2900,9 +2900,11 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
     assert wl_payload["zero_cdp"] is True and wl_payload["paper_only"] is True
     assert wl_payload["semi_auto_confirmed"] is False
     assert wl_payload["live_execution_enabled"] is False and wl_payload["qty"] == 1
-    assert wl_payload["watchlists"]["active"]["watchlist_id"] == "357553990"
+    assert wl_payload["mcp_optional_user_ide_oauth_only"] is True
+    assert wl_payload["mcp_live_runtime_dependency"] is False
+    assert wl_payload["watchlists"]["active"]["watchlist_id"] == "357054653"
     assert wl_payload["watchlists"]["active"]["name"] == "tier0_sota_tv_movers_first_live"
-    assert wl_payload["watchlists"]["alert_bound"]["watchlist_id"] == "357055160"
+    assert wl_payload["watchlists"]["alert_bound"]["watchlist_id"] is None
     assert "NASDAQ:NVDA" in wl_payload["watchlists"]["active"]["symbols"]
     assert "NASDAQ:NVDA" in wl_payload["watchlists"]["alert_bound"]["symbols"]
     assert wl_payload["category_counts"]["PREMARKET_CATALYST_LEADER"] == 1
@@ -6765,3 +6767,74 @@ def test_item400_f4_pack_payloads_have_stable_key_sets_and_pass_schemas(tmp_path
         assert all(v is not None for v in staged_payload.values())
         assert list(staged_validator.iter_errors(staged_payload)) == []
         TvAlertV1.model_validate(staged_payload)
+
+
+def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_parity() -> None:
+    """Wave 1B Delete-to-Add: dead v1 watchlist IDs retired, OAuth optional, 12/11 MCP parity."""
+    import asyncio
+    import copy
+
+    from scripts import nautilus_mcp_server as mcp_srv
+
+    import tier0_sota.tv as tv_pkg
+    import tier0_sota.tv.tickets as tv_tickets
+
+    assert not hasattr(tv_tickets, "TV_CLOUD_WATCHLIST_IDS")
+    assert not hasattr(tv_pkg, "TV_CLOUD_WATCHLIST_IDS")
+
+    wl = build_tv_watchlist_sync_payload(
+        {"tickets": [], "standby_tickets": [], "venue": "IBKR", "venue_profile": "IBKR_PAPER_4002"},
+        movers={"entries": []},
+        sync_receipt=None,
+    )
+    assert wl["mcp_url"] == "https://mcp.tradingview.com/mcp"
+    assert wl["mcp_optional_user_ide_oauth_only"] is True
+    assert wl["mcp_live_runtime_dependency"] is False
+    assert wl["watchlists"]["active"]["watchlist_id"] is None
+    assert wl["watchlists"]["alert_bound"]["watchlist_id"] is None
+
+    conv = tv_tickets.build_tv_upstream_sota_convergence_manifest(
+        {"tickets": [], "venue_profile": "IBKR_PAPER_4002"},
+        watchlist_payload=wl,
+        tv_cloud_sync=None,
+    )
+    tv_mcp = conv["official_tradingview_upstreams"]["tradingview_official_mcp"]
+    assert tv_mcp["endpoint"] == "https://mcp.tradingview.com/mcp"
+    assert tv_mcp["optional_user_ide_oauth_only"] is True
+    assert tv_mcp["live_runtime_dependency"] is False
+    assert tv_mcp["verified_cloud_watchlists"] == {}
+
+    wl_nested = build_tv_watchlist_sync_payload(
+        {"tickets": [], "standby_tickets": [], "venue": "IBKR", "venue_profile": "IBKR_PAPER_4002"},
+        movers={"entries": []},
+        sync_receipt={
+            "watchlists": {
+                "active": {"watchlist_id": "wl-active-opt"},
+                "alert_bound": {"watchlist_id": "wl-alert-opt"},
+            }
+        },
+    )
+    assert wl_nested["watchlists"]["active"]["watchlist_id"] == "wl-active-opt"
+    assert wl_nested["watchlists"]["alert_bound"]["watchlist_id"] == "wl-alert-opt"
+    conv_unauth = tv_tickets.build_tv_upstream_sota_convergence_manifest(
+        {"tickets": [], "venue_profile": "IBKR_PAPER_4002"},
+        watchlist_payload=wl_nested,
+        tv_cloud_sync={"authenticated": False},
+    )
+    assert (
+        conv_unauth["official_tradingview_upstreams"]["tradingview_official_mcp"][
+            "verified_cloud_watchlists"
+        ]
+        == {}
+    )
+
+    # Preserve exact 12-tool stdio / 11-tool --read-only FastMCP parity.
+    all_tools = asyncio.run(mcp_srv.mcp.list_tools())
+    assert len(all_tools) == 12
+    ro_names = [t.name for t in all_tools if t.name != mcp_srv.STAGER_TOOL_NAME]
+    assert len(ro_names) == 11
+    smoke = mcp_srv.run_smoke_check()
+    assert smoke["ok"] is True
+    assert smoke["tools_count"] == 12
+    assert smoke["live_execution_enabled"] is False
+    _ = copy.deepcopy(smoke)
