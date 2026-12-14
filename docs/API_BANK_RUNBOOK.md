@@ -8,15 +8,27 @@
 
 | Lane | Workload | Auth & Transport | Non-Negotiable Guardrails |
 | :--- | :--- | :--- | :--- |
-| **Lane 1 — Interactive First-Party OAuth** | Interactive `Antigravity`, `Claude Code`, `Codex`, `Gemini CLI`, `OpenCode`, `Pi` | Native first-party OAuth subscriptions | `zero_global_api_key_override: true`, `never_override_interactive_cli: true`, **OAuth strictly off any gateway** |
-| **Lane 2 — Programmatic Off-Hot-Path SOTA Frameworks** | `Promptfoo`, `Inspect AI`, `DSPy/GEPA`, `Pydantic AI`, `DBOS`, `evals/edgar_catalyst_workflow.py` | `fnox exec --profile banked_api --no-defaults -- <cmd>` + **direct official provider SDKs** (`anthropic`, `openai`, `google-genai`) | Allowed providers: `["anthropic", "openai", "google"]`; single WSL2 funded SQLite ledger (`funding.sqlite3`) + `$25.00` monthly JSONL pool cap (`evals.banked_api_pool_ledger`) |
+| **Lane 1 — Interactive First-Party OAuth** | Interactive `Antigravity`, `Claude Code`, `Codex`, `Gemini CLI`, `OpenCode`, `Pi` | **Native first-party OAuth login preserved** | `native_login_preserved: true`, `zero_global_api_key_override: true`, `never_override_interactive_cli: true`, **OAuth strictly off any gateway (`interactive_oauth_admitted: false`, fail-closed `exit=3`)** |
+| **Lane 2 — Programmatic Off-Hot-Path SOTA Frameworks** | `Promptfoo`, `Inspect AI`, `DSPy/GEPA`, `Pydantic AI`, `DBOS`, `evals/edgar_catalyst_workflow.py` | `fnox exec --profile banked_api --no-defaults -- <cmd>` + **seamless `direct` ↔ `omniroute-direct` switch** (official SDKs `anthropic`, `openai`, `google-genai` OR loopback `http://127.0.0.1:20128`) | Allowed providers: `["anthropic", "openai", "google"]`; API-key-only on OmniRoute (`OMNIROUTE_EMERGENCY_FALLBACK=false`, zero combo routing); single WSL2 funded SQLite ledger (`funding.sqlite3`) + `$25.00` monthly JSONL pool cap (`evals.banked_api_pool_ledger`) |
 | **Lane 3 — Zero-LLM Trading Hot Path** | Scanner, `NautilusTrader v2` engine, Paper Farm, `risk.py` | **Deterministic code only (`0` LLM API calls)** | `src/tier0_sota/risk.py` SHA-256 `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847` immutable; `LIVE_EXECUTION_ENABLED=false` |
 
-### OmniRoute Ground Truth (`127.0.0.1:20128`)
+### OmniRoute Seamless Banked-API Switch (`127.0.0.1:20128`)
 
-- **Not SOTA-Admitted for Banked API Keys:** Live read-only health/catalog inspection on WSL2 `http://127.0.0.1:20128` confirms OmniRoute is strictly a **legacy local reachability/discovery automation router** (`local_automation_router.banked_api_keys_admitted: false`).
-- **Mac Hard-Ban & OAuth Boundary:** `mac-sota-ecosystem` `ADR-0004` hard-bans `OmniRoute` (`:20128`, `org.omniroute.local.plist`, `LOCAL_OMNIROUTE_URL`). Consumer OAuth subscriptions MUST stay off any local or remote proxy.
-- **Canonical Lane-2 Path:** All banked API calls route directly to official provider endpoints via official SDKs (`anthropic`, `openai`, `google-genai`) with explicit model IDs and per-call spend metering (`evals/decimal_meter.py`).
+- **Admitted for Banked API Keys Only (Owner Policy):** Loopback OmniRoute (`http://127.0.0.1:20128`, `binding=omniroute-direct`) is **admitted for Lane-2 `banked_api` workloads** (`local_automation_router.banked_api_keys_admitted: true`, `api_key_only: true`, `combo_routing_permitted: false`, `OMNIROUTE_EMERGENCY_FALLBACK=false`).
+- **Native Interactive OAuth Preserved (`interactive_oauth_admitted: false`):** Consumer OAuth logins for `Antigravity`, `Claude Code`, `Codex`, `Gemini CLI`, `OpenCode`, and `Pi` remain **100% native first-party login** (`native_login_preserved: true`, `oauth_off_gateway_required: true`). `dispatch_route.py gateway --binding omniroute-direct --candidate interactive-oauth` stays fail-closed (`exit=3` `{"decision": "hold"}`).
+- **Seamless `direct` ↔ `omniroute-direct` Switch:** Banked workloads use official SDKs (`anthropic`, `openai`, `google-genai`) with explicit model IDs and per-call spend metering (`evals/decimal_meter.py`), and can switch seamlessly per invocation between `direct` provider endpoints and loopback `omniroute-direct` (`http://127.0.0.1:20128`) via explicit env/flag with `OMNIROUTE_EMERGENCY_FALLBACK=false`:
+
+```bash
+# Seamless Lane-2 transport selection (never affects Lane-1 native interactive OAuth)
+# Direct official SDKs (default):
+fnox exec --profile banked_api --no-defaults -- env BANKED_API_TRANSPORT=direct uv run --no-sync python evals/edgar_catalyst_workflow.py --help
+
+# Loopback OmniRoute API-key-only binding (explicit opt-in switch; emergency fallback disabled):
+fnox exec --profile banked_api --no-defaults -- env BANKED_API_TRANSPORT=omniroute-direct OMNIROUTE_EMERGENCY_FALLBACK=false uv run --no-sync python evals/dspy_self_reflect.py --help
+
+# Verify fail-closed gateway admission contract via dispatch_route.py
+python3 "$HOME/.gemini/config/plugins/agy-sota-practice/skills/cross-session-handoff/scripts/dispatch_route.py" gateway --binding omniroute-direct --candidate api-key --workload "eval-smoke" --model "anthropic/claude-fable-5-2"
+```
 
 ---
 

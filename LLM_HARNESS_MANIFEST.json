@@ -789,10 +789,19 @@
       "name": "omniroute",
       "base_url": "http://127.0.0.1:20128",
       "health_endpoint": "http://127.0.0.1:20128/api/health",
-      "oauth_auto_fallback": true,
-      "banked_api_keys_admitted": false,
+      "oauth_auto_fallback": false,
+      "banked_api_keys_admitted": true,
+      "interactive_oauth_admitted": false,
+      "native_login_preserved": true,
       "oauth_off_gateway_required": true,
-      "sota_routing_verdict": "Legacy local WSL2 reachability/discovery router only (hard-banned on Mac per ADR-0004); banked API keys route strictly via direct official provider SDKs (anthropic, openai, google-genai).",
+      "api_key_only": true,
+      "combo_routing_permitted": false,
+      "emergency_fallback_env": "OMNIROUTE_EMERGENCY_FALLBACK=false",
+      "transport_switch_modes": [
+        "direct",
+        "omniroute-direct"
+      ],
+      "sota_routing_verdict": "Admitted for Lane-2 banked_api workloads over loopback http://127.0.0.1:20128 (binding=omniroute-direct, API-key-only, OMNIROUTE_EMERGENCY_FALLBACK=false, zero combo routing) with seamless direct <-> omniroute-direct switching. Lane-1 interactive consumer OAuth remains 100% native login (interactive_oauth_admitted=false, fail-closed exit=3).",
       "windows_autostart": "omniroute autostart enable --no-tray (Startup OmniRoute.vbs) + Keep-Up"
     },
     "claude_code_interactive_auth": {
@@ -829,6 +838,7 @@
       "lane_1_interactive_first_party_oauth": {
         "scope": "Interactive human & agent CLI sessions (Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, Pi)",
         "auth_mode": "native-first-party-oauth",
+        "native_login_preserved": true,
         "zero_global_api_key_override": true,
         "never_override_interactive_cli": true,
         "oauth_off_gateway": true
@@ -847,6 +857,14 @@
           "openai",
           "google-genai"
         ],
+        "transport_modes": [
+          "direct",
+          "omniroute-direct"
+        ],
+        "seamless_switch_contract": "Explicit per-invocation switch between direct official SDK endpoints and loopback OmniRoute (http://127.0.0.1:20128, binding=omniroute-direct, API-key-only, OMNIROUTE_EMERGENCY_FALLBACK=false, zero combo routing)",
+        "omniroute_loopback_base_url": "http://127.0.0.1:20128",
+        "omniroute_api_key_only": true,
+        "omniroute_combo_routing_permitted": false,
         "google_key_env": "GEMINI_API_KEY",
         "forbidden_google_key_envs": [
           "GOOGLE_API_KEY",

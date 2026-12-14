@@ -45,6 +45,9 @@ LIVE_EXECUTION_ENABLED = { default = "false", description = "Tier-3 autonomous l
 # Store encrypted keys in user config (`fnox set --global --profile banked_api <KEY> --provider age`)
 # or untracked `fnox.local.toml`, inject per command via
 # `fnox exec --profile banked_api --no-defaults -- <cmd>` (matches WSL2 systemd units),
-# and never set GOOGLE_API_KEY / PALM_API_KEY / VERTEX_API_KEY / GOOGLE_GENAI_USE_VERTEXAI.
+# with seamless Lane-2 switching between direct official provider SDKs and loopback API-key-only
+# OmniRoute (`http://127.0.0.1:20128`, binding=`omniroute-direct`, `OMNIROUTE_EMERGENCY_FALLBACK=false`,
+# zero combo routing) while preserving Lane-1 native interactive OAuth login.
+# Never set GOOGLE_API_KEY / PALM_API_KEY / VERTEX_API_KEY / GOOGLE_GENAI_USE_VERTEXAI.
 # See docs/API_BANK_RUNBOOK.md.
 [profiles.banked_api]

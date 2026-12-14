@@ -3104,13 +3104,22 @@ def build_llm_harness_manifest(
                 "name": "omniroute",
                 "base_url": "http://127.0.0.1:20128",
                 "health_endpoint": "http://127.0.0.1:20128/api/health",
-                "oauth_auto_fallback": True,
-                "banked_api_keys_admitted": False,
+                "oauth_auto_fallback": False,
+                "banked_api_keys_admitted": True,
+                "interactive_oauth_admitted": False,
+                "native_login_preserved": True,
                 "oauth_off_gateway_required": True,
+                "api_key_only": True,
+                "combo_routing_permitted": False,
+                "emergency_fallback_env": "OMNIROUTE_EMERGENCY_FALLBACK=false",
+                "transport_switch_modes": ["direct", "omniroute-direct"],
                 "sota_routing_verdict": (
-                    "Legacy local WSL2 reachability/discovery router only (hard-banned on Mac "
-                    "per ADR-0004); banked API keys route strictly via direct official provider "
-                    "SDKs (anthropic, openai, google-genai)."
+                    "Admitted for Lane-2 banked_api workloads over loopback "
+                    "http://127.0.0.1:20128 (binding=omniroute-direct, API-key-only, "
+                    "OMNIROUTE_EMERGENCY_FALLBACK=false, zero combo routing) with seamless "
+                    "direct <-> omniroute-direct switching. Lane-1 interactive consumer OAuth "
+                    "remains 100% native login (interactive_oauth_admitted=false, fail-closed "
+                    "exit=3)."
                 ),
                 "windows_autostart": (
                     "omniroute autostart enable --no-tray (Startup OmniRoute.vbs) + Keep-Up"
@@ -3141,6 +3150,7 @@ def build_llm_harness_manifest(
                         "Codex, Gemini CLI, OpenCode, Pi)"
                     ),
                     "auth_mode": "native-first-party-oauth",
+                    "native_login_preserved": True,
                     "zero_global_api_key_override": True,
                     "never_override_interactive_cli": True,
                     "oauth_off_gateway": True,
@@ -3154,6 +3164,15 @@ def build_llm_harness_manifest(
                     "fnox_profile": "banked_api",
                     "allowed_providers": ["anthropic", "openai", "google"],
                     "direct_official_sdks_only": ["anthropic", "openai", "google-genai"],
+                    "transport_modes": ["direct", "omniroute-direct"],
+                    "seamless_switch_contract": (
+                        "Explicit per-invocation switch between direct official SDK endpoints "
+                        "and loopback OmniRoute (http://127.0.0.1:20128, binding=omniroute-direct, "
+                        "API-key-only, OMNIROUTE_EMERGENCY_FALLBACK=false, zero combo routing)"
+                    ),
+                    "omniroute_loopback_base_url": "http://127.0.0.1:20128",
+                    "omniroute_api_key_only": True,
+                    "omniroute_combo_routing_permitted": False,
                     "google_key_env": "GEMINI_API_KEY",
                     "forbidden_google_key_envs": [
                         "GOOGLE_API_KEY",

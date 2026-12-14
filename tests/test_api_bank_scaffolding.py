@@ -24,12 +24,20 @@ def test_llm_harness_manifest_allows_google_and_enforces_three_lane_split() -> N
 
     router = auth["local_automation_router"]
     assert router["name"] == "omniroute"
-    assert router["banked_api_keys_admitted"] is False
+    assert router["base_url"] == "http://127.0.0.1:20128"
+    assert router["banked_api_keys_admitted"] is True
+    assert router["interactive_oauth_admitted"] is False
+    assert router["native_login_preserved"] is True
     assert router["oauth_off_gateway_required"] is True
+    assert router["api_key_only"] is True
+    assert router["combo_routing_permitted"] is False
+    assert router["emergency_fallback_env"] == "OMNIROUTE_EMERGENCY_FALLBACK=false"
+    assert router["transport_switch_modes"] == ["direct", "omniroute-direct"]
 
     split = auth["three_lane_auth_split"]
     lane1 = split["lane_1_interactive_first_party_oauth"]
     assert lane1["auth_mode"] == "native-first-party-oauth"
+    assert lane1["native_login_preserved"] is True
     assert lane1["zero_global_api_key_override"] is True
     assert lane1["never_override_interactive_cli"] is True
     assert lane1["oauth_off_gateway"] is True
@@ -40,6 +48,10 @@ def test_llm_harness_manifest_allows_google_and_enforces_three_lane_split() -> N
     assert lane2["secret_injection"] == expected_exec_cmd
     assert lane2["allowed_providers"] == ["anthropic", "openai", "google"]
     assert lane2["direct_official_sdks_only"] == ["anthropic", "openai", "google-genai"]
+    assert lane2["transport_modes"] == ["direct", "omniroute-direct"]
+    assert lane2["omniroute_loopback_base_url"] == "http://127.0.0.1:20128"
+    assert lane2["omniroute_api_key_only"] is True
+    assert lane2["omniroute_combo_routing_permitted"] is False
     assert lane2["google_key_env"] == GOOGLE_API_KEY_ENV
     assert tuple(lane2["forbidden_google_key_envs"]) == FORBIDDEN_GOOGLE_KEY_ENV_VARS
     assert "funding.sqlite3" in lane2["funded_sqlite_ledger"]
@@ -103,7 +115,11 @@ def test_api_bank_runbook_and_immutable_risk_kernel() -> None:
         "funded reconcile",
         "gh secret set --env sota-evals",
         "zero_global_api_key_override",
-        "banked_api_keys_admitted",
+        "banked_api_keys_admitted: true",
+        "interactive_oauth_admitted: false",
+        "native_login_preserved: true",
+        "omniroute-direct",
+        "OMNIROUTE_EMERGENCY_FALLBACK=false",
     ):
         assert required_token in runbook, f"API_BANK_RUNBOOK.md missing {required_token!r}"
     assert "api-bank" not in runbook
