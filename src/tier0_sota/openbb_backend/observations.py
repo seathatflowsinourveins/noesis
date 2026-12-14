@@ -187,7 +187,7 @@ def exact_minutes(
             prices[close] = None
         else:
             prices[close] = number(bar.close)
-    result: dict[str, float | str] = {"minute_end_utc": end.isoformat()}
+    result: dict[str, float | str] = {"minute_end_utc": end.isoformat() if prices.get(end) else NA}
     for minutes in (1, 5, 15):
         window = [prices.get(end - timedelta(minutes=i)) for i in range(minutes + 1)]
         result[f"move_{minutes}m_pct"] = move(window[0], window[-1]) if all(window) else NA

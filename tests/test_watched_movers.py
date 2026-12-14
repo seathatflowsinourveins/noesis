@@ -811,8 +811,8 @@ def test_971_emission_is_not_delivery_or_outcome(source: Source) -> None:
     assert original["emitted_utc"] == NOW.isoformat()
     for record in (row, original):
         assert record["emission_status"] == "EMITTED"
-        assert record["delivery_status"] == "UNKNOWN" and record["delivered_utc"] == NA
-        assert record["outcome_status"] == "MISSING"
+        assert record["delivery_status"] == "UNKNOWN" and record["delivered_utc"] == "UNKNOWN"
+        assert record["outcome_status"] == "UNKNOWN"
         assert record["minute_outcome"] == "MISSING"
     source.publish(NOW + timedelta(seconds=1))
     item = source.scan[movers.ALERT_SETS[0]][0]
@@ -826,7 +826,7 @@ def test_971_emission_is_not_delivery_or_outcome(source: Source) -> None:
     assert revised["minute_outcome"] == "REVISED" and revised["rank_1m"] == NA
     latest, older = main.first_hint_unusual_volume()
     assert latest["minute_outcome"] == "REVISED" and older == original
-    assert latest["outcome_status"] == "MISSING" and latest["delivery_status"] == "UNKNOWN"
+    assert latest["outcome_status"] == "UNKNOWN" and latest["delivery_status"] == "UNKNOWN"
 
 
 def test_971_clock_socket_and_http_are_not_delivery_receipts(source: Source) -> None:
@@ -846,8 +846,8 @@ def test_971_clock_socket_and_http_are_not_delivery_receipts(source: Source) -> 
     for row in [first, refreshed, *sent["rows"], *history.json()]:
         assert row["emission_status"] == "EMITTED"
         assert row["delivery_status"] == "UNKNOWN"
-        assert row["delivered_utc"] == NA
-        assert row["outcome_status"] == "MISSING"
+        assert row["delivered_utc"] == "UNKNOWN"
+        assert row["outcome_status"] == "UNKNOWN"
 
 
 def test_971_missing_scanner_keeps_known_subscriptions(source: Source) -> None:
@@ -865,3 +865,60 @@ def test_971_missing_scanner_keeps_known_subscriptions(source: Source) -> None:
     assert error["feed_status"] == NA
     assert prior["symbol"] == "RAYZ" and prior["feed_status"] == "STALE"
     assert gap["symbol"] == "GLIM" and gap["symbol_coverage"] == "UNCOVERED"
+
+
+def test_971_absent_outcome_is_not_a_due_missing_grade(source: Source) -> None:
+    after = datetime(2026, 12, 14, 5, 15, tzinfo=UTC)
+    source.publish(after)
+    row = source.rows()[0]
+    emission = main.first_hint_unusual_volume()[0]
+    for record in (row, emission):
+        assert record["outcome_status"] == record["grade_status"] == "UNKNOWN"
+        assert record["definition_status"] == "AT_OR_AFTER_DEFINITION"
+    # Invented, already reported labels only. The scanner has no grade or due flag.
+    due = movers.alert_evidence(after.isoformat(), reported_grade="DUE_MISSING")
+    assert due["grade_status"] == "DUE_MISSING" and due["outcome_status"] == "UNKNOWN"
+    assert due["grade_status"] != emission["grade_status"]
+
+
+def test_971_not_due_pre_definition_and_unobservable_are_not_failures(source: Source) -> None:
+    freeze = datetime(2026, 12, 14, 5, 14, 59, tzinfo=UTC)
+    source.publish(freeze - timedelta(microseconds=1))
+    source.rows()
+    source.publish(freeze)
+    source.rows()
+    at_freeze, earlier = main.first_hint_unusual_volume()
+    assert earlier["definition_status"] == "PRE_DEFINITION"
+    assert at_freeze["definition_status"] == "AT_OR_AFTER_DEFINITION"
+    assert earlier["grade_status"] == at_freeze["grade_status"] == "UNKNOWN"
+    not_due = movers.alert_evidence(freeze.isoformat(), reported_grade="NOT_YET_DUE")
+    assert not_due["grade_status"] == "NOT_YET_DUE"
+    for row in (earlier, at_freeze, not_due):
+        assert row["grade_status"] not in ("DUE_MISSING", "FAILED", 0)
+        assert row["delivery_status"] == row["delivered_utc"] == "UNKNOWN"
+        assert row["outcome_status"] == "UNKNOWN"
+        assert not {"grade", "failed", "failure_count", "score"} & row.keys()
+
+
+def test_971_missing_fields_stay_unknown_without_account_inference(source: Source) -> None:
+    injected = {"account": "invented", "active_account": "invented", "grade": 0, "due": True}
+    for pool in (movers.ALERT_SETS[0], "full_market_top_movers"):
+        source.scan[pool][0].update(injected)
+    row = source.rows()[0]
+    for record in (row, main.first_hint_unusual_volume()[0]):
+        assert not set(injected) & record.keys()
+        assert not any("account" in key for key in record)
+        assert record["grade_status"] == record["outcome_status"] == "UNKNOWN"
+        assert record["delivery_status"] == "UNKNOWN"
+    source.movers_path.unlink()
+    missing = main.finos_live_movers()["rowData"][0]
+    assert missing["definition_status"] == missing["grade_status"] == "UNKNOWN"
+
+
+def test_971_idle_minute_without_bars_does_not_publish_a_new_end(source: Source) -> None:
+    source.publish(NOW.replace(second=59, microsecond=900000))
+    before = source.rows()[0]
+    source.clock += timedelta(milliseconds=200)
+    after = source.rows()[0]
+    assert main._row_diff_fingerprint(after) == main._row_diff_fingerprint(before)
+    assert after["minute_end_utc"] == before["minute_end_utc"] == NA

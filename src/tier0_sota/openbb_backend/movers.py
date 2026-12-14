@@ -53,17 +53,33 @@ POOLS = ("full_market_top_movers", *ALERT_SETS, "entries")
 # Display policy fixed before the session. Never optimize against the observed rows.
 MIN_PRICE_USD = 1.0
 LABELS = {"display_only": True, "order_eligible": False, "set": "WATCHED"}
-# A scanner publication attests emission only. Neither widget has a delivery receipt
-# or an alert outcome source. Revised bar observations are independent of both.
-ALERT_EVIDENCE = {
-    "delivery_status": "UNKNOWN",
-    "delivered_utc": NA,
-    "outcome_status": "MISSING",
-}
+# Display boundary supplied by the desk. No horizon, grade or account inference.
+DEFINITION_UTC = datetime(2026, 12, 14, 5, 14, 59, tzinfo=UTC)
 type Row = dict[str, Any]
 type Reader = Callable[[Path], Row]
 _INVALID = (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError)
 _STATE_ERRORS = (OSError, sqlite3.Error, *_INVALID)
+
+
+def alert_evidence(emitted: str | None, *, reported_grade: str | None = None) -> Row:
+    """Render evidence only. The scanner supplies no grade status or destination receipt."""
+    stamp = parse_utc_instant_strict(emitted)
+    definition = "UNKNOWN"
+    grade = "UNKNOWN"
+    if stamp is not None:
+        if stamp < DEFINITION_UTC:
+            definition = "PRE_DEFINITION"
+        else:
+            definition = "AT_OR_AFTER_DEFINITION"
+            if reported_grade in ("NOT_YET_DUE", "DUE_MISSING"):
+                grade = reported_grade
+    return {
+        "definition_status": definition,
+        "delivery_status": "UNKNOWN",
+        "delivered_utc": "UNKNOWN",
+        "outcome_status": "UNKNOWN",
+        "grade_status": grade,
+    }
 
 
 def current_feed(now: datetime) -> Row:
@@ -263,7 +279,7 @@ def project(
                 **schedule,
                 **prior,
                 **minutes,
-                **ALERT_EVIDENCE,
+                **alert_evidence(emitted if symbol in alerts else None),
                 "emission_status": "EMITTED" if symbol in alerts else "NONE",
                 "symbol": symbol,
                 "symbol_coverage": "COVERED"
@@ -350,7 +366,7 @@ def _unavailable(now: datetime, schedule: Row, reason: str, emitted: Any = None)
         "symbol": NA,
         "symbol_coverage": "UNCOVERED",
         "emission_status": NA,
-        **ALERT_EVIDENCE,
+        **alert_evidence(None),
         "minute_outcome": "MISSING",
         "last_price": NA,
         "scan_price": NA,
@@ -385,7 +401,9 @@ def _stale(rows: list[Row], now: datetime) -> list[Row]:
         {
             **row,
             **LABELS,
-            **ALERT_EVIDENCE,
+            **alert_evidence(
+                row["generated_at_utc"] if row.get("emission_status") == "EMITTED" else None
+            ),
             "symbol_coverage": "UNCOVERED",
             "ranking_status": "STALE",
             "feed_status": "STALE",
@@ -437,7 +455,7 @@ def _history(db: sqlite3.Connection, before: int | None) -> list[Row]:
         rows.append(
             {
                 **LABELS,
-                **ALERT_EVIDENCE,
+                **alert_evidence(emitted),
                 "emission_status": "EMITTED",
                 "minute_outcome": minute,
                 "seq": seq,

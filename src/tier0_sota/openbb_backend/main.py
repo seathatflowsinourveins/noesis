@@ -818,6 +818,8 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "delivery_status", "headerName": "Alert delivery"},
     {"field": "delivered_utc", "headerName": "Delivered UTC"},
     {"field": "outcome_status", "headerName": "Alert outcome"},
+    {"field": "definition_status", "headerName": "Emission vs. definition"},
+    {"field": "grade_status", "headerName": "Reported grade status"},
     {"field": "minute_outcome", "headerName": "1m observation"},
     {"field": "rank", "headerName": "Rank by absolute move"},
     {"field": "scan_price", "headerName": "Rank price ($)"},
