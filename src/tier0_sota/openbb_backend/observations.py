@@ -139,6 +139,13 @@ def exact_minutes(
     closed = record.get("closed_bars", {}).get("1m", [])
     revising = record.get("revising_buckets", {}).get("1m", [])
     blocked = {r["bucket_start_ns"] for r in revising}
+    blocked.update(
+        bar["bucket_start_ns"]
+        for bar in closed
+        if bar.get("symbol") == record["symbol"]
+        and bar.get("feed") == feed.value
+        and (bar.get("is_updated") or (number(bar.get("revision_count")) or 0) > 0)
+    )
     prices: dict[datetime, float | None] = {}
     for raw in closed:
         if (
@@ -184,6 +191,10 @@ def exact_minutes(
     for minutes in (1, 5, 15):
         window = [prices.get(end - timedelta(minutes=i)) for i in range(minutes + 1)]
         result[f"move_{minutes}m_pct"] = move(window[0], window[-1]) if all(window) else NA
+    pair = {int((end - timedelta(minutes=i)).timestamp()) * 10**9 for i in (1, 2)}
+    result["minute_outcome"] = (
+        "REVISED" if pair & blocked else "MISSING" if result["move_1m_pct"] == NA else "ORIGINAL"
+    )
     return result
 
 

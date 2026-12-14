@@ -53,6 +53,13 @@ POOLS = ("full_market_top_movers", *ALERT_SETS, "entries")
 # Display policy fixed before the session. Never optimize against the observed rows.
 MIN_PRICE_USD = 1.0
 LABELS = {"display_only": True, "order_eligible": False, "set": "WATCHED"}
+# A scanner publication attests emission only. Neither widget has a delivery receipt
+# or an alert outcome source. Revised bar observations are independent of both.
+ALERT_EVIDENCE = {
+    "delivery_status": "UNKNOWN",
+    "delivered_utc": NA,
+    "outcome_status": "MISSING",
+}
 type Row = dict[str, Any]
 type Reader = Callable[[Path], Row]
 _INVALID = (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError)
@@ -163,6 +170,22 @@ def _window_clock(raw: Any, now: datetime, start: datetime | None) -> tuple[str,
     return status, age
 
 
+def _subscriptions(terminal: Row) -> set[str]:
+    if (
+        terminal["schema_version"] != TERMINAL_FEED_MANIFEST_SCHEMA
+        or terminal.get("live_execution_enabled") is not False
+        or terminal.get("read_only") is not True
+        or terminal.get("delayed")
+        or terminal.get("synthetic")
+        or not isinstance(terminal["subscribed_symbols"], list)
+    ):
+        raise ValueError("invalid terminal source")
+    watched = set(terminal["subscribed_symbols"])
+    if not watched or any(not isinstance(s, str) or not s.strip() for s in watched):
+        raise ValueError("unavailable watched set")
+    return watched
+
+
 def project(
     scan: Row,
     terminal: Row,
@@ -181,19 +204,11 @@ def project(
         not stamp
         or (start and stamp < start)
         or schedule["feed_source"] != f"alpaca_{feed.value}"
-        or terminal["schema_version"] != TERMINAL_FEED_MANIFEST_SCHEMA
-        or terminal.get("live_execution_enabled") is not False
-        or terminal.get("read_only") is not True
         or terminal.get("session") != schedule["session"]
-        or terminal.get("delayed")
-        or terminal.get("synthetic")
-        or not isinstance(terminal["subscribed_symbols"], list)
         or not isinstance(terminal["symbols"], dict)
     ):
         raise ValueError("feed transition or invalid terminal source")
-    watched = set(terminal["subscribed_symbols"])
-    if not watched or any(not isinstance(s, str) or not s.strip() for s in watched):
-        raise ValueError("unavailable watched set")
+    watched = _subscriptions(terminal)
     event = terminal["feed_last_event_utc"].get(feed.value)
     event_state, event_age = _window_clock(event, now, start)
     published = terminal.get("published_at_utc")
@@ -248,7 +263,12 @@ def project(
                 **schedule,
                 **prior,
                 **minutes,
+                **ALERT_EVIDENCE,
+                "emission_status": "EMITTED" if symbol in alerts else "NONE",
                 "symbol": symbol,
+                "symbol_coverage": "COVERED"
+                if status == "CURRENT" and price and price > 0
+                else "UNCOVERED",
                 "instrument": kind,
                 "generated_at_utc": emitted,
                 "source": MOVERS,
@@ -277,8 +297,22 @@ def project(
                 "ranking_status": "CURRENT" if not reason else NA,
             }
         )
-    if not rows:
-        raise ValueError("no watched observations")
+    # The terminal subscriptions define membership. Absence from a capped scanner
+    # pool explains a gap, but cannot remove that name from the watched view.
+    for symbol in watched - candidates.keys():
+        rows.append(
+            _unavailable(now, schedule, "absent from scanner", emitted)
+            | {
+                "symbol": symbol,
+                "instrument": types.get(symbol, "type unknown"),
+                "listing": listing,
+                "generated_at_utc": emitted,
+                "terminal_published_utc": published if publish_age is not None else NA,
+                "terminal_age_s": publish_age if publish_age is not None else NA,
+                "newest_event_utc": event or NA,
+                "event_age_s": event_age if event_age is not None else NA,
+            }
+        )
     _rank(rows, "session_move_pct", "rank")
     _rank(rows, "move_1m_pct", "rank_1m")
     eligible = sum(not row["drop_reason"] for row in rows)
@@ -287,10 +321,8 @@ def project(
             row["drop_reason"] = "missing prior close"
             row["ranking_status"] = NA
     ranked = [row for row in rows if row["rank"] != NA]
-    counts = denominators(len(watched), len(rows), eligible, len(ranked))
+    counts = denominators(len(watched), len(candidates), eligible, len(ranked))
     drops = Counter(row["drop_reason"] for row in rows if row["drop_reason"])
-    if len(watched) > len(rows):
-        drops["absent from scanner"] = len(watched) - len(rows)
     summary = {
         **counts,
         "drops": ", ".join(f"{key} ({n})" for key, n in sorted(drops.items())) or "NONE",
@@ -316,6 +348,13 @@ def _unavailable(now: datetime, schedule: Row, reason: str, emitted: Any = None)
         **LABELS,
         **schedule,
         "symbol": NA,
+        "symbol_coverage": "UNCOVERED",
+        "emission_status": NA,
+        **ALERT_EVIDENCE,
+        "minute_outcome": "MISSING",
+        "last_price": NA,
+        "scan_price": NA,
+        "last_feed_trade_utc": NA,
         "ranking_status": NA,
         "feed_status": NA,
         "source": MOVERS,
@@ -346,6 +385,8 @@ def _stale(rows: list[Row], now: datetime) -> list[Row]:
         {
             **row,
             **LABELS,
+            **ALERT_EVIDENCE,
+            "symbol_coverage": "UNCOVERED",
             "ranking_status": "STALE",
             "feed_status": "STALE",
             "source_age_s": _age(row["generated_at_utc"], now),
@@ -360,6 +401,20 @@ def _stale(rows: list[Row], now: datetime) -> list[Row]:
     ]
 
 
+def _uncovered(error: Row, prior: list[Row], manifest_dir: Path, read: Reader) -> list[Row]:
+    """Retain known names even when no usable scan or cached generation exists."""
+    try:
+        watched = _subscriptions(read(manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME))
+    except (OSError, *_INVALID) as exc:
+        return [
+            error | {"drop_reason": f"{error['drop_reason']}, TERMINAL_{type(exc).__name__}"},
+            *prior,
+        ]
+    unseen = watched - {row["symbol"] for row in prior}
+    gaps = [error | {"symbol": symbol} for symbol in sorted(unseen)]
+    return [error, *prior, *gaps] if prior else gaps
+
+
 def _history(db: sqlite3.Connection, before: int | None) -> list[Row]:
     rows = []
     for seq, emitted, feed, pool, payload in db.execute(
@@ -368,9 +423,23 @@ def _history(db: sqlite3.Connection, before: int | None) -> list[Row]:
         (before if before is not None else 2**63 - 1,),
     ):
         item = json.loads(payload)
+        slot = item.get("mtf_bar_slots", {}).get("1m", {})
+        revisions = number(slot.get("revision_count"))
+        minute = "MISSING"
+        if revisions is not None and revisions > 0:
+            minute = "REVISED"
+        elif (
+            revisions == 0
+            and slot.get("bar_complete") is True
+            and slot.get("bar_state") == "CLOSED"
+        ):
+            minute = "ORIGINAL"
         rows.append(
             {
                 **LABELS,
+                **ALERT_EVIDENCE,
+                "emission_status": "EMITTED",
+                "minute_outcome": minute,
                 "seq": seq,
                 "symbol": item["symbol"],
                 "emitted_utc": emitted,
@@ -468,11 +537,11 @@ def display(
             with store.database(create=False) as db:
                 prior = _history(db, before) if history else _stale(store.previous(db), now)
         except FileNotFoundError:
-            return [error]
+            prior = []
         except _STATE_ERRORS:
             error["history_status"] = NA
             return [error]
-        return [error, *prior]
+        return [error, *prior] if history else _uncovered(error, prior, manifest_dir, read)
 
     # A missing terminal clock cannot invalidate an independently emitted scanner alert.
     failure = None
@@ -493,9 +562,16 @@ def display(
                     return [_unavailable(now, schedule, "STALE_SCANNER", emitted), *log]
                 return log or [_unavailable(now, schedule, "NO_ALERTS", emitted)]
             if failure:
-                return [failure | switches, *_stale(prior, now)]
+                return _uncovered(failure | switches, _stale(prior, now), manifest_dir, read)
             for row in rows:
                 row.update(switches, source_age_s=age)
+            if not any(scan[pool] for pool in POOLS):
+                retained = {row["symbol"] for row in prior}
+                return [
+                    _unavailable(now, schedule, "EMPTY_SCANNER", emitted) | switches,
+                    *_stale(prior, now),
+                    *(row for row in rows if row["symbol"] not in retained),
+                ]
             stamp = parse_utc_instant_strict(emitted)
             previous_stamp = (
                 parse_utc_instant_strict(prior[0]["generated_at_utc"]) if prior else None

@@ -249,7 +249,7 @@ def test_e28745c_seven_queried_eleven_loaded_assets(source: Source) -> None:
     pool[0].pop("mtf_bar_slots")
     assert len(pool) == 11
     rows = source.rows()
-    assert {r["symbol"] for r in rows} == set(symbols[:-1])
+    assert {r["symbol"] for r in rows} == set(symbols)
     row = rows[0]
     assert [row[key] for key in ("ranked", "eligible", "loaded", "queried")] == [1, 2, 6, 7]
     for reason in ("absent from scanner", "missing prior close", "type unknown", "ETF"):
@@ -756,3 +756,112 @@ def test_e28846_unknown_observation_and_outcome(source: Source) -> None:
     row = source.rows()[0]
     assert row["session_move_pct"] == NA and row["rank_1m"] == 1
     assert main.first_hint_unusual_volume()[0]["status"] == "HISTORY"
+
+
+def test_971_watched_subset_is_not_all_symbols(source: Source) -> None:
+    widget = main.WIDGETS["tier0_finos_live_movers"]
+    assert "Watched" in widget["name"] and "USD 1" in widget["name"]
+    assert "absolute" in widget["description"]
+    source.publish(NOW, symbols=("RAYZ", "GLIM"))
+    pool = source.scan["full_market_top_movers"]
+    pool[0]["last_price"] = 7
+    pool[1]["last_price"] = 0.75
+    pool.append(candidate("OUTSIDE", NOW.isoformat(), price=30))
+    winner, excluded = source.rows()
+    assert winner["symbol"] == "RAYZ" and winner["session_move_pct"] == -30
+    assert winner["rank"] == 1 and excluded["rank"] == NA
+    assert excluded["drop_reason"] == "below display floor"
+    for row in (winner, excluded):
+        assert row["set"] == "WATCHED" and row["price_floor_usd"] == 1
+        assert row["coverage"] == "PARTIAL" and row["queried"] == 2
+
+
+def test_971_uncovered_watched_names_remain_visible(source: Source) -> None:
+    names = ["RAYZ", "GLIM", *(f"MISS{i}" for i in range(62))]
+    source.publish(NOW, symbols=("RAYZ", "GLIM"))
+    source.feed = terminal(names, NOW.isoformat(), "sip", "OVERNIGHT")
+    del source.feed["symbols"]["GLIM"]
+    grid = {row["symbol"]: row for row in source.rows()}
+    assert set(grid) == set(names)
+    assert grid["RAYZ"]["symbol_coverage"] == "COVERED"
+    assert grid["GLIM"]["drop_reason"] == "no current print"
+    assert grid["MISS61"]["drop_reason"] == "absent from scanner"
+    for symbol in names[1:]:
+        row = grid[symbol]
+        assert row["symbol_coverage"] == "UNCOVERED"
+        assert row["rank"] == row["last_price"] == NA
+        assert row["queried"] == 64 and row["loaded"] == 2 and row["ranked"] == 1
+        assert row["display_only"] and not row["order_eligible"]
+    assert (
+        main._prepare_movers_partial_valkey_update({"symbol": "MISS61", "last_price": 12}) is None
+    )
+    source.feed = terminal(["MISS0", "MISS1"], NOW.isoformat(), "sip", "OVERNIGHT")
+    rows = source.rows()
+    assert {row["symbol"] for row in rows} == {"MISS0", "MISS1"}
+    assert all(row["symbol_coverage"] == "UNCOVERED" and row["rank"] == NA for row in rows)
+
+
+def test_971_emission_is_not_delivery_or_outcome(source: Source) -> None:
+    alert = source.scan[movers.ALERT_SETS[0]][0]
+    alert.update(
+        delivery_status="DELIVERED", outcome_status="SUCCESS", delivered_utc=NOW.isoformat()
+    )
+    row = source.rows()[0]
+    original = main.first_hint_unusual_volume()[0]
+    assert original["emitted_utc"] == NOW.isoformat()
+    for record in (row, original):
+        assert record["emission_status"] == "EMITTED"
+        assert record["delivery_status"] == "UNKNOWN" and record["delivered_utc"] == NA
+        assert record["outcome_status"] == "MISSING"
+        assert record["minute_outcome"] == "MISSING"
+    source.publish(NOW + timedelta(seconds=1))
+    item = source.scan[movers.ALERT_SETS[0]][0]
+    item["mtf_bar_slots"]["1m"] = {"bar_state": "FORMING", "revision_count": 1}
+    rec = source.feed["symbols"]["RAYZ"]
+    bars = [minute("RAYZ", i, 10) for i in range(2)]
+    rec["closed_bars"] = {"1m": bars}
+    assert source.rows()[0]["minute_outcome"] == "ORIGINAL"
+    rec["revising_buckets"] = {"1m": [bars[0]]}
+    revised = source.rows()[0]
+    assert revised["minute_outcome"] == "REVISED" and revised["rank_1m"] == NA
+    latest, older = main.first_hint_unusual_volume()
+    assert latest["minute_outcome"] == "REVISED" and older == original
+    assert latest["outcome_status"] == "MISSING" and latest["delivery_status"] == "UNKNOWN"
+
+
+def test_971_clock_socket_and_http_are_not_delivery_receipts(source: Source) -> None:
+    client = TestClient(main.app)
+    response = client.get(GRID)
+    assert response.status_code == 200
+    first = response.json()["rowData"][0]
+    source.clock += timedelta(seconds=1)
+    refreshed = client.get(GRID).json()["rowData"][0]
+    assert first["stream_ts_utc"] < refreshed["stream_ts_utc"]
+    assert first["generated_at_utc"] == refreshed["generated_at_utc"]
+    with client.websocket_connect(WS) as ws:
+        sent = ws.receive_json()
+        assert sent["op"] == "snapshot"
+    history = client.get(HISTORY)
+    assert history.status_code == 200 and len(history.json()) == 1
+    for row in [first, refreshed, *sent["rows"], *history.json()]:
+        assert row["emission_status"] == "EMITTED"
+        assert row["delivery_status"] == "UNKNOWN"
+        assert row["delivered_utc"] == NA
+        assert row["outcome_status"] == "MISSING"
+
+
+def test_971_missing_scanner_keeps_known_subscriptions(source: Source) -> None:
+    source.publish(NOW, symbols=("GLIM", "RAYZ"))
+    source.movers_path.unlink()
+    rows = main.finos_live_movers()["rowData"]
+    assert {row["symbol"] for row in rows} == {"GLIM", "RAYZ"}
+    assert all(row["symbol_coverage"] == "UNCOVERED" and row["loaded"] == NA for row in rows)
+    assert not (store.DISPLAY_ROOT / store.DATABASE).exists()
+    source.publish(NOW)
+    assert source.rows()[0]["rank"] == 1
+    source.publish(NOW, symbols=("GLIM", "RAYZ"))
+    source.movers_path.unlink()
+    error, prior, gap = main.finos_live_movers()["rowData"]
+    assert error["feed_status"] == NA
+    assert prior["symbol"] == "RAYZ" and prior["feed_status"] == "STALE"
+    assert gap["symbol"] == "GLIM" and gap["symbol_coverage"] == "UNCOVERED"

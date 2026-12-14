@@ -1826,10 +1826,10 @@ def test_r3_f3_ws_finos_live_movers_preserves_new_gen_valkey_quote_across_watche
     watcher_gate.set()
     orig_build_rows = backend_main._build_live_movers_stream_rows
 
-    def _gated_build_rows(*, source: str, channel: str, limit: int = 60) -> list[dict[str, object]]:
+    def _gated_build_rows(*, source: str, channel: str) -> list[dict[str, object]]:
         if source == "manifest_mtime_delta":
             watcher_gate.wait(timeout=5.0)
-        return orig_build_rows(source=source, channel=channel, limit=limit)
+        return orig_build_rows(source=source, channel=channel)
 
     monkeypatch.setattr(backend_main, "MANIFEST_DIR", manifest_dir)
     monkeypatch.setattr(backend_main, "LIVE_MANIFEST_DIR", manifest_dir)
@@ -2139,13 +2139,12 @@ def test_r4_f3_ws_finos_live_movers_movers_only_replacement_converges_both_order
             *,
             source: str = "rest_snapshot",
             channel: str = "tier0:live:movers",
-            limit: int = 60,
             _gate: threading.Event = watcher_gate,
             _orig: Any = orig_build_rows,
         ) -> list[dict[str, Any]]:
             if source == "manifest_mtime_delta":
                 _gate.wait(timeout=5.0)
-            return _orig(source=source, channel=channel, limit=limit)
+            return _orig(source=source, channel=channel)
 
         t0 = (datetime.now(UTC) - timedelta(seconds=0.3)).isoformat()
         t1 = (datetime.now(UTC) - timedelta(seconds=0.1)).isoformat()
@@ -2344,7 +2343,6 @@ def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_cont
             *,
             source: str = "rest_snapshot",
             channel: str = "tier0:live:movers",
-            limit: int = 60,
             _mode: str = mode,
             _orig: Any = orig_build_rows,
             _held: threading.Event = watcher_held,
@@ -2354,7 +2352,7 @@ def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_cont
             _reads: list[int] = delta_reads,
             _cond: threading.Condition = read_cond,
         ) -> list[dict[str, Any]]:
-            rows = _orig(source=source, channel=channel, limit=limit)
+            rows = _orig(source=source, channel=channel)
             if source == "manifest_mtime_delta":
                 if _mode == "delayed_torn_read" and not _once.is_set():
                     assert [r["symbol"] for r in rows] == ["NVDA"]

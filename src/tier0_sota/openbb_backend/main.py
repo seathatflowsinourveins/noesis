@@ -283,8 +283,8 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "gridData": {"w": 40, "h": 13},
     },
     "tier0_finos_live_movers": {
-        "name": "Watched movers · display only · orders disabled",
-        "description": "Scanner alerts, signed moves and exact closed minutes by feed.",
+        "name": f"Watched movers · USD {movers.MIN_PRICE_USD:g} floor · display only · no orders",
+        "description": "Watched subset ranked by absolute move. Signed change and closed minutes.",
         "category": "Tier-0 Market Data",
         "type": "aggrid-livegrid",
         "endpoint": "tier0/finos-live-movers",
@@ -552,7 +552,7 @@ WIDGETS: dict[str, dict[str, Any]] = {
     },
     "tier0_first_hint_unusual_volume": {
         "name": "Early scanner alert history · display only · orders disabled",
-        "description": "Latest 250 observed ignition, first-hint and unusual-volume emissions.",
+        "description": "Latest 250 scanner emissions. Delivery and alert outcomes unknown.",
         "category": "Tier-0 Market Data",
         "type": "aggrid-table",
         "endpoint": "tier0/first-hint-unusual-volume",
@@ -812,7 +812,13 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "coverage_source", "headerName": "Feed scope"},
     {"field": "boats_first_scan_utc", "headerName": "First BOATS scan observed (UTC)"},
     {"field": "sip_first_scan_utc", "headerName": "First SIP scan observed (UTC)"},
+    {"field": "symbol_coverage", "headerName": "Symbol coverage"},
     {"field": "alert_classes", "headerName": "Scanner alerts"},
+    {"field": "emission_status", "headerName": "Emission"},
+    {"field": "delivery_status", "headerName": "Alert delivery"},
+    {"field": "delivered_utc", "headerName": "Delivered UTC"},
+    {"field": "outcome_status", "headerName": "Alert outcome"},
+    {"field": "minute_outcome", "headerName": "1m observation"},
     {"field": "rank", "headerName": "Rank by absolute move"},
     {"field": "scan_price", "headerName": "Rank price ($)"},
     {"field": "price_source", "headerName": "Price source"},
@@ -855,7 +861,7 @@ _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
     {"field": "listing", "headerName": "Listing pin"},
     {"field": "source", "headerName": "Source"},
     {"field": "generation_hash", "headerName": "Generation"},
-    {"field": "stream_source", "headerName": "Delivery"},
+    {"field": "stream_source", "headerName": "Transport"},
     {"field": "stream_ts_utc", "headerName": "Refresh UTC"},
 ]
 
@@ -5786,14 +5792,10 @@ def _resolve_movers_disk_context(
     *,
     source: str = "valkey_pubsub",
     channel: str = "tier0:live:movers",
-    limit: int = 60,
 ) -> dict[str, Any]:
     fields = {col["field"] for col in _FINOS_MOVERS_COLS} | {"scan_id", "history_status"}
     rows = _with_finos_id(
-        [
-            {k: v for k, v in row.items() if k in fields}
-            for row in _watched_display()[: max(1, limit)]
-        ],
+        [{k: v for k, v in row.items() if k in fields} for row in _watched_display()],
         "symbol",
     )
     ts = _now_iso_utc()
@@ -6186,9 +6188,8 @@ def _build_live_movers_stream_rows(
     *,
     source: str = "rest_snapshot",
     channel: str = "tier0:live:movers",
-    limit: int = 60,
 ) -> list[dict[str, Any]]:
-    return _resolve_movers_disk_context(source=source, channel=channel, limit=limit)["disk_rows"]
+    return _resolve_movers_disk_context(source=source, channel=channel)["disk_rows"]
 
 
 def _parse_utc_age_secs(raw_ts: Any, now_utc: datetime) -> float | None:
