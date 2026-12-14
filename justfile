@@ -3893,21 +3893,23 @@ skill-replay: manifest-check
       uv run --no-sync python -B "$src/scripts/workflow_replay.py" run \
         --spec "$cases/replay.yaml" --variant "$variant" --output-dir "$tmp/$variant" > "$tmp/$variant.json"
       diff -qr "$expected" "$tmp/$variant"
-      jq -se --arg variant "$variant" '
+      expected_steps=$(uv run --no-sync python -B -c 'import json, sys, yaml; steps = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["variants"][sys.argv[2]]["enabled_steps"]; assert isinstance(steps, list) and steps and all(type(s) is int for s in steps); print(json.dumps(steps))' "$cases/replay.yaml" "$variant")
+      jq -se --arg variant "$variant" --argjson expected_steps "$expected_steps" '
         select(length == 1) | .[0] | select(
           type == "object" and
+          .schema_version == 1 and
           .workflow_id == "swing-opportunity-daily" and
           .variant == $variant and
           .status == "completed" and
           .network_policy == "offline-input-required" and
-          (.steps | type == "array" and length > 0 and all(.[];
+          (.steps | type == "array" and all(.[];
             type == "object" and
             (.step | type == "number") and
             (.skill | type == "string" and length > 0) and
             (.executor | type == "string" and length > 0) and
             (.gate_policy == "continue") and
             (.produced | type == "array" and length > 0)
-          )) and
+          ) and ([.[].step] == $expected_steps)) and
           (.artifact_ids | type == "array" and length > 0)
         ) | {variant, status, steps: (.steps | length)}
       ' "$tmp/$variant.json"
