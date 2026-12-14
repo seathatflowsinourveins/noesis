@@ -255,12 +255,22 @@ check_paper_farm_reconcile_health() {
     ulimit -v 131072 || return 1
     # shellcheck disable=SC2016  # jq program variables
     timeout 40s "$jq_bin" -nce --stream '
-    reduce (inputs | select((.[0] | length) <= 1 or .[0][0] == "paper_live_deployed_blockers")) as $event ({};
+    def paper_check:
+      length == 3 and .[0] == "per_lane" and
+      (.[1] == "ALPACA_PA1" or .[1] == "ALPACA_PA2" or .[1] == "ALPACA_PA3") and
+      (.[2] == "inventory_checked_at_utc" or .[2] == "inventory_parity_ok" or
+       .[2] == "inventory_parity_reason" or .[2] == "reconcile_faults" or
+       .[2] == "reconcile_parked_fills_count");
+    reduce (inputs | select((.[0] | length) <= 1 or .[0][0] == "paper_live_deployed_blockers"
+                            or (.[0] | paper_check))) as $event ({};
       ($event[0]) as $p |
       if .done then error("multiple documents")
       elif ($p | length) == 0 or ($p[0] | type) != "string" then error("expected object")
       elif ($event | length) == 1 then
         if ($p | length) == 1 then .done = true else . end
+      elif ($p | paper_check) then
+        if (getpath($p) != null or ($event[1] | tostring | length) > 512) then error("invalid lane field")
+        else setpath($p; $event[1]) end
       elif (["schema_version","paper_only","live_execution_enabled","generated_at_utc",
              "paper_live_deployed","paper_live_deployed_blockers","execution_status"] | index($p[0])) == null then .
       elif ($p | length) == 1 or
@@ -333,6 +343,45 @@ if not closed and reason in {"weekend", "holiday", "early_close"}:
     issues.append(f"session=CLOSED reason={reason} supervisor_inconsistent")
 if faults or (not deployed and not closed) or (deployed and doc.get("execution_status") not in ("SUPERVISING", "ORDER_ACKNOWLEDGED")):
     issues.append(f"paper_live_deployed={str(deployed).lower()} blockers=" + ",".join(faults))
+
+def utc(value):
+    if not isinstance(value, str) or "T" not in value:
+        return None
+    try:
+        result = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return None
+    return result if result.utcoffset() == timedelta(0) else None
+
+# A failed observer can leave both previous successes on disk. Its log is append-only,
+# serialized by the observe lock. Read only the final complete record, never the history.
+last_failure = None
+try:
+    with (Path(directory) / "observer_failed_intervals.jsonl").open("rb") as stream:
+        size = stream.seek(0, 2)
+        stream.seek(max(0, size - 65536))
+        tail = stream.read(65536)
+    if not tail.endswith(b"\n") or (size > len(tail) and b"\n" not in tail[:-1]):
+        unsafe("incomplete observer failure record")
+    failure = json.loads(tail[:-1].rsplit(b"\n", 1)[-1])
+    last_failure = utc(failure.get("failed_at_utc")) if isinstance(failure, dict) else None
+    if last_failure is None:
+        unsafe("invalid observer failure timestamp")
+except FileNotFoundError:
+    pass  # The first failure creates this log.
+except (OSError, ValueError, RecursionError):
+    unsafe("unreadable observer failure record")
+
+def failed(row):
+    return (row.get("inventory_parity_reason") == "share_mismatch"
+            or any(type(row.get(k)) is int and row[k] > 0
+                   for k in ("reconcile_faults", "reconcile_parked_fills_count")))
+
+def confirmed(row):
+    return (row.get("inventory_parity_ok") is True and row.get("inventory_parity_reason") == "ok"
+            and all(type(row.get(k)) is int and row[k] == 0
+                    for k in ("reconcile_faults", "reconcile_parked_fills_count")))
+
 for n in (1, 2, 3):
     alias = f"ALPACA_PA{n}"
     path = Path(directory) / f"alpaca_pa{n}_live_automation_status.json"
@@ -345,19 +394,29 @@ for n in (1, 2, 3):
     except (OSError, ValueError, RecursionError):
         lane = None
     if not isinstance(lane, dict) or lane.get("account_alias") != alias:
-        issues.append(f"{alias}(reconcile_status=UNVERIFIED)")
-        continue
+        lane = {}
     parked = lane.get("reconcile_parked_fills_count")
     status = lane.get("reconcile_status")
-    count = lane.get("reconcile_faults", 0)
-    if (status == "FAILING" or (type(parked) is int and parked > 0)
-        or (type(count) is int and count > 0) or lane.get("inventory_parity_reason") == "share_mismatch"):
+    proof = doc.get("per_lane", {}).get(alias, {})
+    checked = utc(lane.get("inventory_checked_at_utc"))
+    if status == "FAILING" or failed(lane) or failed(proof):
         status = "FAILING"
-    elif (status != "OK" or type(parked) is not int or parked != 0 or type(count) is not int
-          or count != 0 or lane.get("inventory_parity_ok") is not True):
+    elif (status != "OK" or not confirmed(lane) or not confirmed(proof)
+          or lane.get("reconcile_caught_up") is not True
+          or lane.get("reconcile_cycle_backlog_remaining") is not False
+          or checked is None or checked != utc(proof.get("inventory_checked_at_utc"))
+          or checked > generated or (datetime.now(timezone.utc) - checked).total_seconds() > int(max_age)
+          or (last_failure is not None and checked <= last_failure)):
         status = "UNVERIFIED"
     if status != "OK":
-        issues.append(f"{alias}(reconcile_status={status},reconcile_parked_fills_count={str(parked)[:32]})")
+        detail = f"{alias}(reconcile_status={status},reconcile_parked_fills_count={str(parked)[:32]})"
+        if any(r.get("inventory_parity_reason") == "share_mismatch" for r in (lane, proof)):
+            detail += " inventory_parity=share_mismatch"
+        elif last_failure is not None and checked is not None and checked <= last_failure:
+            detail += " observer_failed_after_check"
+        elif checked is None or checked != utc(proof.get("inventory_checked_at_utc")):
+            detail += " inventory_confirmation_missing"
+        issues.append(detail)
 
 if issues:
     print("DEGRADED", *issues)

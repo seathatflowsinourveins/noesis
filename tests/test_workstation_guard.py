@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux workstation guard")
 
 
-def _fresh_paper_farm_manifest(**overrides: object) -> str:
+def _fresh_paper_farm_manifest(checked_at: str | None = None, **overrides: object) -> str:
     doc: dict[str, object] = {
         "schema_version": "tier0.paper-farm-live-performance.v1",
         "generated_at_utc": datetime.now(UTC).isoformat(),
@@ -23,23 +23,40 @@ def _fresh_paper_farm_manifest(**overrides: object) -> str:
         "execution_status": "SUPERVISING",
         "paper_only": True,
         "live_execution_enabled": False,
+        "per_lane": {
+            f"ALPACA_PA{n}": {
+                "inventory_checked_at_utc": checked_at,
+                "inventory_parity_ok": True,
+                "inventory_parity_reason": "ok",
+                "reconcile_faults": 0,
+                "reconcile_parked_fills_count": 0,
+            }
+            for n in (1, 2, 3)
+        },
     }
     doc.update(overrides)
     return json.dumps(doc)
 
 
-def _write_healthy_lanes(directory: Path) -> None:
+def _write_healthy_lanes(directory: Path) -> str:
+    checked_at = datetime.now(UTC).isoformat()
     for number in range(1, 4):
         (directory / f"alpaca_pa{number}_live_automation_status.json").write_text(
             json.dumps(
                 {
                     "account_alias": f"ALPACA_PA{number}",
                     "reconcile_status": "OK",
+                    "reconcile_faults": 0,
+                    "reconcile_caught_up": True,
+                    "reconcile_cycle_backlog_remaining": False,
                     "reconcile_parked_fills_count": 0,
                     "inventory_parity_ok": True,
+                    "inventory_parity_reason": "ok",
+                    "inventory_checked_at_utc": checked_at,
                 }
             )
         )
+    return checked_at
 
 
 GUARD_PATH = (
@@ -59,7 +76,7 @@ def test_guard_unit_path_order() -> None:
 def _run_reconcile(home: Path, path: str, reason: str = "OPEN") -> subprocess.CompletedProcess[str]:
     # ExecStart changes from ~ into the checkout before invoking preflight.
     checkout = home / "noesis"
-    checkout.mkdir()
+    checkout.mkdir(exist_ok=True)
     return subprocess.run(
         [
             "/bin/bash",
@@ -105,10 +122,11 @@ def test_reconcile_bypasses_mise_shims_under_memory_cap(tmp_path: Path, reason: 
         )
         binary.chmod(0o755)
 
-    _write_healthy_lanes(tmp_path)
+    checked_at = _write_healthy_lanes(tmp_path)
     closed = reason == "weekend"
     (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
         _fresh_paper_farm_manifest(
+            checked_at,
             execution_status="CLOSED" if closed else "SUPERVISING",
             paper_live_deployed=not closed,
             paper_live_deployed_blockers=["SUPERVISOR:CLOSED"] if closed else [],
@@ -168,9 +186,9 @@ def test_reconcile_rejects_inactive_mise_shim(
 
 
 def test_reconcile_empty_mise_lookup_uses_real_path_tools(tmp_path: Path) -> None:
-    _write_healthy_lanes(tmp_path)
+    checked_at = _write_healthy_lanes(tmp_path)
     (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
-        _fresh_paper_farm_manifest()
+        _fresh_paper_farm_manifest(checked_at)
     )
     mise = tmp_path / "mise"
     mise.write_text("#!/bin/bash\nexit 0\n")
@@ -178,6 +196,89 @@ def test_reconcile_empty_mise_lookup_uses_real_path_tools(tmp_path: Path) -> Non
     proc = _run_reconcile(tmp_path, f"{tmp_path}:/usr/bin")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "reconcile_health=ok lanes_checked=3" in proc.stdout
+
+
+def test_item1027_timeout_needs_new_matching_inventory_confirmation(tmp_path: Path) -> None:
+    path = tmp_path / "paper_farm_live_performance_manifest.json"
+    old = _write_healthy_lanes(tmp_path)
+    path.write_text(_fresh_paper_farm_manifest(old))
+    assert _run_reconcile(tmp_path, "/usr/bin").returncode == 0
+    failures = tmp_path / "observer_failed_intervals.jsonl"
+    failure = (
+        json.dumps(
+            {
+                "status": "UNAVAILABLE",
+                "error": "Timeout",
+                "failed_at_utc": datetime.now(UTC).isoformat(),
+            }
+        )
+        + "\n"
+    )
+    failures.write_text(failure)
+    stale = _run_reconcile(tmp_path, "/usr/bin")
+    assert stale.returncode == 1 and "UNVERIFIED" in stale.stdout
+
+    new = _write_healthy_lanes(tmp_path)
+    assert _run_reconcile(tmp_path, "/usr/bin").returncode == 1
+    doc = json.loads(_fresh_paper_farm_manifest(new))
+    # An earlier PA3 check copied into an otherwise fresh report is still stale.
+    doc["per_lane"]["ALPACA_PA3"]["inventory_checked_at_utc"] = old
+    path.write_text(json.dumps(doc))
+    mixed = _run_reconcile(tmp_path, "/usr/bin")
+    assert mixed.returncode == 1 and "ALPACA_PA3(reconcile_status=UNVERIFIED" in mixed.stdout
+    assert "ALPACA_PA1(" not in mixed.stdout and "ALPACA_PA2(" not in mixed.stdout
+
+    doc["per_lane"]["ALPACA_PA3"]["inventory_checked_at_utc"] = new
+    doc["per_lane"]["IBKR"] = {"inventory_parity_reason": "share_mismatch"}
+    path.write_text(json.dumps(doc))
+    assert _run_reconcile(tmp_path, "/usr/bin").returncode == 0
+    assert failures.read_text() == failure
+
+
+@pytest.mark.parametrize("tail", [b"{", b"{}\n", b"x" * 65536 + b"\n"])
+def test_item1027_invalid_failure_record_is_unverified(tmp_path: Path, tail: bytes) -> None:
+    stamp = _write_healthy_lanes(tmp_path)
+    (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
+        _fresh_paper_farm_manifest(stamp)
+    )
+    path = tmp_path / "observer_failed_intervals.jsonl"
+    path.write_bytes(tail)
+    result = _run_reconcile(tmp_path, "/usr/bin")
+    assert result.returncode == 1 and "UNVERIFIED" in result.stderr
+    assert path.read_bytes() == tail
+
+
+@pytest.mark.parametrize("source", ["status", "performance"])
+@pytest.mark.parametrize("alias", ["ALPACA_PA1", "ALPACA_PA3"])
+def test_item1027_mismatch_overrides_clean_reconcile_only_on_its_lane(
+    tmp_path: Path, source: str, alias: str
+) -> None:
+    stamp = _write_healthy_lanes(tmp_path)
+    path = tmp_path / "paper_farm_live_performance_manifest.json"
+    path.write_text(_fresh_paper_farm_manifest(stamp))
+    if source == "status":
+        path = tmp_path / f"{alias.lower()}_live_automation_status.json"
+    doc = json.loads(path.read_text())
+    lane = doc if source == "status" else doc["per_lane"][alias]
+    lane.update(inventory_parity_ok=False, inventory_parity_reason="share_mismatch")
+    path.write_text(json.dumps(doc))
+    result = _run_reconcile(tmp_path, "/usr/bin")
+    assert result.returncode == 1 and f"{alias}(reconcile_status=FAILING" in result.stdout
+    assert result.stdout.count("(reconcile_status=") == 1
+
+
+@pytest.mark.parametrize("bad_stamp", [None, "invalid", "2026-12-14T12:00:00"])
+def test_item1027_invalid_generation_never_confirms(tmp_path: Path, bad_stamp: str | None) -> None:
+    stamp = _write_healthy_lanes(tmp_path)
+    doc = json.loads(_fresh_paper_farm_manifest(stamp))
+    doc["per_lane"]["ALPACA_PA2"]["inventory_checked_at_utc"] = bad_stamp
+    (tmp_path / "paper_farm_live_performance_manifest.json").write_text(json.dumps(doc))
+    path = tmp_path / "alpaca_pa2_live_automation_status.json"
+    lane = json.loads(path.read_text())
+    lane["inventory_checked_at_utc"] = bad_stamp
+    path.write_text(json.dumps(lane))
+    result = _run_reconcile(tmp_path, "/usr/bin")
+    assert result.returncode == 1 and "ALPACA_PA2(reconcile_status=UNVERIFIED" in result.stdout
 
 
 # Only these simulated peers are visible inside the private mount/network namespace.
@@ -326,9 +427,9 @@ def workstation(tmp_path):
         (repo / ".venv/bin").mkdir(parents=True)
         executable(repo / ".venv/bin/python", 'echo "PREFLIGHT_OK session=${CLOCK_STATE:-OPEN}"')
         (data / "manifests").mkdir(parents=True)
-        _write_healthy_lanes(data / "manifests")
+        checked_at = _write_healthy_lanes(data / "manifests")
         (data / "manifests/paper_farm_live_performance_manifest.json").write_text(
-            _fresh_paper_farm_manifest(), encoding="utf-8"
+            _fresh_paper_farm_manifest(checked_at), encoding="utf-8"
         )
         (base / "workspaces").mkdir()
         subprocess.run([git, "init", "--template=", "-q", str(repo)], check=True)
@@ -806,9 +907,9 @@ def preflight_entry(tmp_path: Path):
     (repo / ".venv/bin").mkdir(parents=True)
     executable(repo / ".venv/bin/python", 'echo "PREFLIGHT_OK session=${CLOCK_STATE:-OPEN}"')
     (data / "manifests").mkdir(parents=True)
-    _write_healthy_lanes(data / "manifests")
+    checked_at = _write_healthy_lanes(data / "manifests")
     perf_manifest_path = data / "manifests/paper_farm_live_performance_manifest.json"
-    perf_manifest_path.write_text(_fresh_paper_farm_manifest(), encoding="utf-8")
+    perf_manifest_path.write_text(_fresh_paper_farm_manifest(checked_at), encoding="utf-8")
     (home / "workspaces").mkdir()
     subprocess.run([git, "init", "--template=", "-q", str(repo)], check=True)
     subprocess.run(
@@ -848,6 +949,7 @@ def preflight_entry(tmp_path: Path):
     class _PreflightEntry:
         def __init__(self, home_dir: Path) -> None:
             self.home = home_dir
+            self.checked_at = checked_at
 
         def __call__(
             self,
@@ -879,7 +981,7 @@ def preflight_entry(tmp_path: Path):
                 check=True,
             )
             perf_manifest_path.write_text(
-                _fresh_paper_farm_manifest() if perf_manifest is None else perf_manifest,
+                _fresh_paper_farm_manifest(checked_at) if perf_manifest is None else perf_manifest,
                 encoding="utf-8",
             )
             env = {
@@ -1308,7 +1410,7 @@ def test_paper_farm_manifest_passes_with_matching_producer_identity_and_fresh_ut
 ) -> None:
     proc, receipt, _ = preflight_entry(
         reconcile=False,
-        perf_manifest=_fresh_paper_farm_manifest(),
+        perf_manifest=_fresh_paper_farm_manifest(preflight_entry.checked_at),
         PAPER_FARM_MANIFEST_MAX_AGE_SECONDS="600",
     )
     assert proc.returncode == 0, (receipt.get("failures"), proc.stderr)
@@ -1853,6 +1955,7 @@ def test_guard_closed_window(preflight_entry, when: str, reason: str) -> None:
     proc, receipt, calls = preflight_entry(
         CLOCK_STATE=reason,
         perf_manifest=_fresh_paper_farm_manifest(
+            preflight_entry.checked_at,
             execution_status="CLOSED",
             paper_live_deployed=False,
             paper_live_deployed_blockers=["SUPERVISOR:CLOSED", "ALPACA_PA1:worker_fills=5"],
@@ -1878,6 +1981,7 @@ def test_guard_fault_during_closure(preflight_entry, blocker: str) -> None:
         reconcile=True,
         CLOCK_STATE="weekend",
         perf_manifest=_fresh_paper_farm_manifest(
+            preflight_entry.checked_at,
             execution_status="CLOSED",
             paper_live_deployed=False,
             paper_live_deployed_blockers=["SUPERVISOR:CLOSED", blocker],
