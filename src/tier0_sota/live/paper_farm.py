@@ -6836,7 +6836,7 @@ class AlpacaPaperLane:
             self.broker_mutation_attempts += 1
             order = self.trading_client.submit_order(request)
         except APIError as exc:
-            self._count_order_call_rate_refusal("submit", exc)
+            self._count_order_call_refusal("submit", exc)
             if journaled_entry and intent in _ENTRY_INTENTS and (code := _entry_refusal_http(exc)):
                 # All entry paths (scanner, reverse, TV and batch) journal before sending.
                 # Commit the outcome before releasing the symbol. Never infer it from a 404.
@@ -6933,7 +6933,7 @@ class AlpacaPaperLane:
         try:
             return self.trading_client.replace_order_by_id(order_id, request)
         except APIError as exc:
-            self._count_order_call_rate_refusal("replace", exc)
+            self._count_order_call_refusal("replace", exc)
             raise
 
     def broker_cancel(self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE") -> Any:
@@ -6943,15 +6943,32 @@ class AlpacaPaperLane:
         try:
             return self.trading_client.cancel_order_by_id(order_id)
         except APIError as exc:
-            self._count_order_call_rate_refusal("cancel", exc)
+            self._count_order_call_refusal("cancel", exc)
             raise
 
-    def _count_order_call_rate_refusal(self, call: str, exc: APIError) -> None:
-        """Count a submit, cancel or replace the broker refused for rate (HTTP 429).
-
-        Apart from every other refusal of an order call, in total and by call
-        (``order_call_rate_refused_total``, ``order_call_rate_refused_<call>``).
-        """
+    def _count_order_call_refusal(self, call: str, exc: APIError) -> None:
+        """Keep bounded PAPER reason labels separate from the existing rate counters."""
+        if self.environment == "PAPER" and exc.status_code in (403, 422):
+            try:
+                raw = str(exc.code)
+            except (ValueError, KeyError, TypeError):
+                raw = ""
+            code = raw if raw.isascii() and raw.isdigit() and len(raw) == 8 else "unknown"
+            message = str(exc).lower()
+            if "held_for_orders" in message:
+                kind = "held_for_orders"
+            elif "current price" in message or "base_price" in message:
+                kind = "crossed_price"
+            elif "increment" in message or "sub-penny" in message:
+                kind = "price_increment"
+            elif "client_order_id" in message and "unique" in message:
+                kind = "duplicate_id"
+            elif "replace" in message or "cancel" in message:
+                kind = "order_state"
+            else:
+                kind = "other"
+            key = f"broker_reason_{call}_{exc.status_code}_{kind}_{code}"
+            self.counters[key] = self.counters.get(key, 0) + 1
         if exc.status_code != 429:
             return
         for key in ("order_call_rate_refused_total", f"order_call_rate_refused_{call}"):

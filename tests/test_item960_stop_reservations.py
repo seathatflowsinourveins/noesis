@@ -10,6 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
+from alpaca.data.enums import DataFeed
 from alpaca.trading.enums import (
     OrderClass,
     OrderGroupRole,
@@ -18,8 +19,9 @@ from alpaca.trading.enums import (
     OrderType,
     TimeInForce,
 )
-from alpaca.trading.requests import LimitOrderRequest, TakeProfitRequest
+from alpaca.trading.requests import LimitOrderRequest, TakeProfitRequest, TrailingStopOrderRequest
 from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.test_execution_pyramid_protection import _add, _covered
 from tests.test_live_tiers import (
     _crossed_native_stop_error,
     _partially_filled_oto_entry,
@@ -27,6 +29,7 @@ from tests.test_live_tiers import (
     _stop_cover_qty,
 )
 
+from tier0_sota import conviction
 from tier0_sota.live import execution as ex
 from tier0_sota.live import paper_farm as pf
 
@@ -162,7 +165,7 @@ def test_partial_reservation_refresh_never_withdraws_the_limit(tmp_path: Path, e
     assert sim.calls("submit_order")[0].outcome == "error:403"
     assert any("FAULT_HTTP_403" in tag for tag in actions)
     assert _stop_cover_qty(sim, _SYM) == 6
-    assert guard.lane.counters["stop_attach_403_held_for_orders_40310000"] == 1
+    assert guard.lane.counters["broker_reason_submit_403_held_for_orders_40310000"] == 1
     assert sim.inspect_order(limit.id).status is OrderStatus.NEW
     assert not sim.calls("cancel_order_by_id")
     if ending == "late_fill":
@@ -296,7 +299,7 @@ def test_rth_422_only_a_price_refusal_waits_for_a_new_print(tmp_path: Path, cros
     expected = "STOP_AT_OR_THROUGH_BROKER_PRICE" if crossed else "FAULT_HTTP_422"
     assert result == [f"{guard.lane.account}:{_SYM}:{expected}"]
     fault = "crossed_price" if crossed else "other"
-    assert guard.lane.counters[f"stop_attach_422_{fault}_42210000"] == 1
+    assert guard.lane.counters[f"broker_reason_submit_422_{fault}_42210000"] == 1
     if crossed:
         assert guard.crossed_stop_cover_shortfall
         ex.drive_guard_price(guard, Decimal("100"), "RTH", trade_ts=sim.now, now_utc=sim.now)
@@ -647,3 +650,94 @@ def test_grouped_reservation_after_partial_take_profit_and_duplicate_page(
         now_utc=sim.now,
     )
     assert rows[0]["reserved_exit_shares"] == "4"
+
+
+@pytest.mark.parametrize("path", ["repeg", "ratchet", "resize", "regt", "trailing", "pyramid"])
+@pytest.mark.parametrize("race", ["accepted", "422"])
+def test_patch_requires_current_routed_order_and_reads_back_a_refusal(
+    tmp_path: Path, path: str, race: str
+) -> None:
+    if path == "pyramid":
+        farm, guard, sim = _covered(tmp_path, live=False)
+    else:
+        farm, guard, sim = _position(tmp_path)
+    if path == "repeg":
+        old = sim.submit_order(_limit(1, short=True))
+    elif path == "trailing":
+        old = sim.submit_order(
+            TrailingStopOrderRequest(
+                symbol=_SYM,
+                qty=10,
+                side=OrderSide.SELL,
+                trail_percent=2,
+                time_in_force=TimeInForce.GTC,
+            )
+        )
+    else:
+        _repair(farm, guard)
+        (old,) = _resting_stops(sim, _SYM)
+        if path == "resize":
+            sim.open_position(_SYM, 3, "100")
+        if path == "ratchet":
+            sim.set_price(_SYM, "105")
+    read = sim.get_order_by_id
+    sim.reset_call_log()
+
+    def by_id(order_id: Any, *args: Any, **kwargs: Any) -> Any:
+        order = read(order_id, *args, **kwargs)
+        if race == "accepted" and str(order_id) == str(old.id):
+            return order.model_copy(update={"status": OrderStatus.ACCEPTED})
+        return order
+
+    if race == "422":
+        sim.fail_next("replace_order_by_id", 422)
+    with patch.object(sim, "get_order_by_id", by_id):
+        if path == "repeg":
+            repeg = ex.PendingEntryRepeg(
+                lane=guard.lane,
+                symbol=_SYM,
+                side="LONG",
+                session="RTH",
+                client_order_id=old.client_order_id,
+                broker_order_id=str(old.id),
+                initial_limit_price=Decimal("90"),
+                current_limit_price=Decimal("90"),
+                hard_limit_price=Decimal("91"),
+                max_repegs=1,
+            )
+            ex.reconcile_pending_entry_repeg(repeg, data=None, feed=DataFeed.SIP)
+            assert repeg.repeg_count == 0
+        elif path == "resize":
+            _repair(farm, guard)
+        elif path == "ratchet":
+            guard.on_price(Decimal("105"), "RTH")
+        elif path == "pyramid":
+            _add(guard)
+        else:
+            ex._reconcile_regt_split_cover(
+                guard.lane,
+                guard,
+                sym=_SYM,
+                side="LONG",
+                whole=10,
+                exit_side="sell",
+                cover=[old],
+                cover_qty=Decimal("10"),
+                now_utc=_NOW,
+                trim_plan=conviction.RegTCloseTrimPlan.model_construct(remaining_qty=7),
+            )
+    assert not sim.calls("cancel_order_by_id")
+    assert sim.inspect_order(old.id).status == OrderStatus.NEW
+    reads = [c.seq for c in sim.calls("get_order_by_id") if str(old.id) in c.path]
+    assert reads
+    patches = sim.calls("replace_order_by_id")
+    if race == "accepted":
+        assert not patches
+    else:
+        assert [c.outcome for c in patches] == ["fault:422"]
+        assert min(reads) < patches[0].seq < max(reads)
+        assert guard.lane.counters["broker_reason_replace_422_order_state_42210000"] == 1
+    if path == "resize":
+        guard.next_stop_attach_mono = guard.last_stop_replace_mono = 0
+        _repair(farm, guard)
+        assert _stop_cover_qty(sim, _SYM) == 13

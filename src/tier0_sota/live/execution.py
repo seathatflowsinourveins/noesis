@@ -1268,6 +1268,13 @@ def reconcile_pending_entry_repeg(
     if repeg.repeg_count >= repeg.max_repegs:
         repeg.completed = True
         return "MAX_REPEGS_REACHED"
+    if repeg.lane.environment == "PAPER" and (
+        status != "new"
+        or str(getattr(order, "id", "")) != str(repeg.broker_order_id)
+        or getattr(order, "symbol", None) != repeg.symbol
+        or getattr(order, "replaced_by", None)
+    ):
+        return "PENDING_REPLACE"
     if now_m - repeg.last_repeg_mono < repeg.cadence_secs:
         return "CADENCE_WAIT"
     now_epoch = time.time() if now_s is None else now_s
@@ -1318,6 +1325,16 @@ def reconcile_pending_entry_repeg(
             repeg.broker_order_id, ReplaceOrderRequest(limit_price=float(target_limit))
         )
     except APIError as exc:
+        if repeg.lane.environment == "PAPER" and exc.status_code == 422:
+            # A refused PATCH does not retire a resting entry or advance the price ladder.
+            repeg.last_repeg_mono = now_m
+            if _consume_read_slot(repeg.lane, now_epoch):
+                try:
+                    current = broker.get_order_by_id(repeg.broker_order_id)
+                except (APIError, OSError):
+                    return "ORDER_UNCONFIRMED"
+                repeg.completed = _order_status_text(current) in TERMINAL | {"replaced"}
+            return "REPLACE_RACE"
         if exc.status_code in (404, 422):
             repeg.completed = True
             return "REPLACE_RACE"
@@ -8233,6 +8250,8 @@ class Guard:
                         # and the next print tries again; counted and logged.
                         self._note_stop_ratchet_deferred()
                         return
+                    if not _stop_patch_current(self, self.child, ratchet=True):
+                        return
                     self.last_stop_replace_mono = time.monotonic()
                     replacement = ReplaceOrderRequest(stop_price=float(desired))
                     if _is_harness_stop(self.child):
@@ -8244,7 +8263,8 @@ class Guard:
                     except APIError as exc:
                         if exc.status_code not in (404, 422):
                             raise
-                        _paper_stop_refusal(self.lane, exc, "ratchet")
+                        if exc.status_code == 422:
+                            _stop_patch_current(self, self.child, ratchet=True)
                         LOG.warning(
                             "Protective stop replace race for %s (%s): %s; "
                             "reconciling broker state",
@@ -8801,8 +8821,10 @@ class Guard:
         self, held: Decimal, orders: list[Any], exit_side: str
     ) -> Decimal | None:
         """Bound the exit by the free part of the whole holding on a complete page."""
-        reserved = _reserving_exit_side_qty(
-            orders, self.symbol, exit_side, paired=self.lane.environment == "PAPER"
+        reserved = (
+            _reserving_exit_side_qty(orders, self.symbol, exit_side, paired=True)
+            if self.lane.environment == "PAPER" and any(_paired_exit(o) for o in orders)
+            else _reserving_exit_side_qty(orders, self.symbol, exit_side)
         )
         if reserved is None:
             counters = self.lane.counters
@@ -11276,30 +11298,35 @@ def _find_open_broker_stop(
     return found
 
 
-def _paper_stop_refusal(lane: AlpacaPaperLane, exc: APIError, action: str) -> None:
-    """Only bounded classes and numeric Alpaca codes enter counters, never broker text."""
-    if lane.environment != "PAPER" or exc.status_code not in (403, 422):
-        return
+def _stop_patch_current(guard: Guard, prior: Any, *, ratchet: bool = False) -> bool:
+    """Recheck a PAPER stop by ID around PATCH. Only an unchanged routed stop can move."""
+    lane = guard.lane
+    if lane.environment != "PAPER":
+        return True
+    if ratchet and not _consume_read_slot(lane, time.time()):
+        return False
+    broker = lane.trading_client if ratchet else _LadderReads(guard, protective=True)
     try:
-        raw = str(exc.code)
-    except (ValueError, KeyError, TypeError):
-        raw = ""
-    code = raw if raw.isascii() and raw.isdigit() and len(raw) == 8 else "unknown"
-    message = str(exc).lower()
-    if "held_for_orders" in message:
-        kind = "held_for_orders"
-    elif "current price" in message or "base_price" in message:
-        kind = "crossed_price"
-    elif "increment" in message or "sub-penny" in message:
-        kind = "price_increment"
-    elif "client_order_id" in message and "unique" in message:
-        kind = "duplicate_id"
-    elif "replace" in message or "cancel" in message:
-        kind = "order_state"
-    else:
-        kind = "other"
-    key = f"stop_{action}_{exc.status_code}_{kind}_{code}"
-    lane.counters[key] = lane.counters.get(key, 0) + 1
+        current = broker.get_order_by_id(prior.id)
+    except (_ExitLadderDeferred, APIError, OSError) as exc:
+        LOG.warning("PAPER stop read deferred for %s: %s", guard.symbol, type(exc).__name__)
+        return False
+    if (
+        str(getattr(current, "id", "")) != str(prior.id)
+        or getattr(current, "symbol", None) != guard.symbol
+        or _enum_text(getattr(current, "side", None)) != ("sell" if guard.side == "LONG" else "buy")
+        or _order_type_text(current) not in _STOP_ORDER_TYPES | {_TRAILING_STOP_ORDER_TYPE}
+    ):
+        return False
+    guard._observe_order_provenance(current)
+    return (
+        _order_status_text(prior) == _order_status_text(current) == "new"
+        and not getattr(current, "replaced_by", None)
+        and _reservation_remaining_qty(current) is not None
+        and _reservation_remaining_qty(current) == _reservation_remaining_qty(prior)
+        and _parse_finite_decimal(getattr(current, "stop_price", None))
+        == _parse_finite_decimal(getattr(prior, "stop_price", None))
+    )
 
 
 def _note_stop_fault(
@@ -11314,7 +11341,6 @@ def _note_stop_fault(
     """Count a refused stop order, back the guard off and return the action tag."""
     guard.stop_attach_fault_count += 1
     lane.counters[fault_counter] = lane.counters.get(fault_counter, 0) + 1
-    _paper_stop_refusal(lane, exc, action)
     msg = str(exc).lower()
     if exc.status_code == 422 and (
         "stop price must be less than current price" in msg
@@ -11515,7 +11541,6 @@ def _paper_pair_legacy_limit(guard: Guard, legacy_id: str) -> str:
                 lane.broker_cancel(legacy_id)
                 guard._note_exit_cancel_accepted(legacy_id)
             except APIError as exc:
-                _paper_stop_refusal(lane, exc, "cancel")
                 old = reads.get_order_by_id(legacy_id)
                 if _order_status_text(old) not in TERMINAL:
                     if exc.status_code == 422:
@@ -11578,7 +11603,6 @@ def _paper_pair_legacy_limit(guard: Guard, legacy_id: str) -> str:
             try:
                 ack = lane.broker_submit(req, intent="PROTECTIVE")
             except APIError as exc:
-                _paper_stop_refusal(lane, exc, "oco")
                 if not _entry_refusal_http(exc):
                     return gap("PAPER_OCO_SUBMIT_UNCONFIRMED")
             else:
@@ -11609,9 +11633,7 @@ def _paper_pair_legacy_limit(guard: Guard, legacy_id: str) -> str:
         if _order_status_text(plain) not in _WORKING_ORDER_STATUSES | {"filled"}:
             return gap("PAPER_OCO_STOP_UNCONFIRMED")
         return finish("PAPER_OCO_STOP_ACCEPTED")
-    except (_ExitLadderDeferred, APIError, OSError, duckdb.Error) as exc:
-        if isinstance(exc, APIError):
-            _paper_stop_refusal(lane, exc, "recovery")
+    except (_ExitLadderDeferred, APIError, OSError, duckdb.Error):
         return gap("PAPER_OCO_UNCONFIRMED")
 
 
@@ -11937,6 +11959,8 @@ def _ensure_guard_stop_coverage(
                     return [tag + gate]
                 desired_keep_qty = min(target_own, keep_qty + available)
                 keep_filled = Decimal(str(getattr(keep, "filled_qty", None) or "0"))
+                if not _stop_patch_current(guard, keep):
+                    return [tag + "STOP_REPLACE_UNCONFIRMED"]
                 try:
                     replaced_dup = lane.broker_replace(
                         keep.id,
@@ -11947,6 +11971,8 @@ def _ensure_guard_stop_coverage(
                         ),
                     )
                 except APIError as exc:
+                    if exc.status_code == 422:
+                        _stop_patch_current(guard, keep)
                     return refused(exc, "resize")
                 guard.last_stop_replace_mono = time.monotonic()
                 if _enum_text(getattr(replaced_dup, "status", "")) == "rejected":
@@ -12122,6 +12148,8 @@ def _ensure_guard_stop_coverage(
     if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
         return [tag + gate]
     filled = Decimal(str(getattr(stop_order, "filled_qty", None) or "0"))
+    if not _stop_patch_current(guard, stop_order):
+        return [tag + "STOP_REPLACE_UNCONFIRMED"]
     try:
         replaced = lane.broker_replace(
             stop_order.id,
@@ -12133,6 +12161,8 @@ def _ensure_guard_stop_coverage(
             ),
         )
     except APIError as exc:
+        if exc.status_code == 422:
+            _stop_patch_current(guard, stop_order)
         return refused(exc, "resize")
     guard.last_stop_replace_mono = time.monotonic()
     if _enum_text(getattr(replaced, "status", "")) == "rejected":
@@ -13878,12 +13908,15 @@ def _replace_fixed_stop_for_regt(
     }
     if assign_harness_id:
         replace_kwargs["client_order_id"] = guard._next_stop_client_id()
+    if not _stop_patch_current(guard, target_stop):
+        _clear_regt_trim_target(guard)
+        return "REGT_TRIM_REPLACE_UNCONFIRMED", False
     try:
         replaced = lane.broker_replace(target_stop.id, ReplaceOrderRequest(**replace_kwargs))
     except APIError as exc:
         _clear_regt_trim_target(guard)
         if exc.status_code == 422:
-            _paper_stop_refusal(lane, exc, "regt_trim_resize")
+            _stop_patch_current(guard, target_stop)
             return "REGT_TRIM_REPLACE_DEFERRED_422", False
         return (
             _note_stop_fault(
@@ -14102,6 +14135,9 @@ def _reconcile_regt_split_cover(
 
         trail_gone = False
         if try_replace_trail:
+            if not _stop_patch_current(guard, trail_stop):
+                _clear_regt_trim_target(guard)
+                return "REGT_TRIM_REPLACE_UNCONFIRMED", False
             try:
                 replaced_trail = lane.broker_replace(
                     trail_stop.id,
@@ -14113,11 +14149,18 @@ def _reconcile_regt_split_cover(
             except NotImplementedError:
                 pass
             except APIError as exc:
-                _paper_stop_refusal(lane, exc, "regt_trailing_resize")
+                if lane.environment == "PAPER" and exc.status_code != 404:
+                    _stop_patch_current(guard, trail_stop)
+                    _clear_regt_trim_target(guard)
+                    return f"REGT_TRIM_REPLACE_DEFERRED_{exc.status_code}", False
                 if exc.status_code == 404:
                     trail_gone = True
             else:
                 rep_st = _enum_text(getattr(replaced_trail, "status", ""))
+                if lane.environment == "PAPER" and rep_st == "rejected":
+                    _stop_patch_current(guard, trail_stop)
+                    _clear_regt_trim_target(guard)
+                    return "REGT_TRIM_REPLACE_REJECTED", False
                 if rep_st != "rejected":
                     guard._reset_stop_attach_backoff()
                     guard.last_stop_replace_mono = time.monotonic()
@@ -15555,6 +15598,10 @@ def _pyramid_reconcile(
                 and runner._positive_decimal(getattr(prior, "stop_price", None)) is not None
             ):
                 # PATCH leaves the predecessor at the venue until its successor takes over.
+                if not _stop_patch_current(guard, prior):
+                    guard.pyramid_protective_cid = None
+                    guard._save_pyramid_protective_intent()
+                    return book, "PYRAMID_STOP_PATCH_UNCONFIRMED"
                 stop_px = better(stop_px, Decimal(str(prior.stop_price)))
                 response = lane.broker_replace(
                     prior.id,
@@ -15579,9 +15626,16 @@ def _pyramid_reconcile(
         except Exception as exc:  # noqa: BLE001
             fault = "PYRAMID_STOP_ATTACH_UNCONFIRMED"
             if isinstance(exc, APIError) and _entry_refusal_http(exc):
+                if exc.status_code == 422 and prior is not None:
+                    _stop_patch_current(guard, prior)
                 guard.pyramid_protective_cid = None
                 fault = f"PYRAMID_STOP_ATTACH_HTTP_{exc.status_code}"
-            LOG.warning("Tranche stop %s for %s: %s", cid, sym, exc)
+            LOG.warning(
+                "Tranche stop %s for %s: %s",
+                cid,
+                sym,
+                type(exc).__name__ if lane.environment == "PAPER" else exc,
+            )
         else:
             if _order_status_text(response) == "rejected":
                 guard.pyramid_protective_cid = None
