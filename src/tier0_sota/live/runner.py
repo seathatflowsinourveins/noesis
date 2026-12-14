@@ -6000,8 +6000,12 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
         # and Alpaca account refresh while preserving fail-closed PermissionError propagation.
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ibkr-health") as ibkr_pool:
             ibkr_future = ibkr_pool.submit(ibkr_health, farm.ibkr)
+            paper_status: dict[str, Any] = {}
             scanner = ExtremeMoverScanner.from_env(
-                pin_symbols=pins, observer=observer, paper_feedback_reporting=True
+                pin_symbols=pins,
+                observer=observer,
+                paper_feedback_reporting=True,
+                paper_feedback_status=paper_status,
             )
             # These lanes and their sessions are owned by this one read-only invocation.
             for lane in farm.lanes.values():
@@ -6117,7 +6121,7 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             manifest_dir / "paper_farm_live_auto_entry_status.json",
             {
                 **result,
-                **feedback_policy_fields(scan),
+                **feedback_policy_fields(paper_status),
                 "generated_at_utc": perf["generated_at_utc"],
                 "macro_regime": scan.get("macro_regime") or {},
                 "tv_half_auto": tv_meta,
