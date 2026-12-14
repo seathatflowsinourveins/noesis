@@ -9,7 +9,7 @@
 | Lane | Workload | Auth & Transport | Non-Negotiable Guardrails |
 | :--- | :--- | :--- | :--- |
 | **Lane 1 — Interactive First-Party OAuth** | Interactive `Antigravity`, `Claude Code`, `Codex`, `Gemini CLI`, `OpenCode`, `Pi` | Native first-party OAuth subscriptions | `zero_global_api_key_override: true`, `never_override_interactive_cli: true`, **OAuth strictly off any gateway** |
-| **Lane 2 — Programmatic Off-Hot-Path SOTA Frameworks** | `Promptfoo`, `Inspect AI`, `DSPy/GEPA`, `Pydantic AI`, `DBOS`, `evals/edgar_catalyst_workflow.py` | `fnox exec --profile api-bank -- <cmd>` + **direct official provider SDKs** (`anthropic`, `openai`, `google-genai`) | Allowed providers: `["anthropic", "openai", "google"]`; single WSL2 funded SQLite ledger (`funding.sqlite3`) + `$25.00` monthly JSONL pool cap (`evals.banked_api_pool_ledger`) |
+| **Lane 2 — Programmatic Off-Hot-Path SOTA Frameworks** | `Promptfoo`, `Inspect AI`, `DSPy/GEPA`, `Pydantic AI`, `DBOS`, `evals/edgar_catalyst_workflow.py` | `fnox exec --profile banked_api --no-defaults -- <cmd>` + **direct official provider SDKs** (`anthropic`, `openai`, `google-genai`) | Allowed providers: `["anthropic", "openai", "google"]`; single WSL2 funded SQLite ledger (`funding.sqlite3`) + `$25.00` monthly JSONL pool cap (`evals.banked_api_pool_ledger`) |
 | **Lane 3 — Zero-LLM Trading Hot Path** | Scanner, `NautilusTrader v2` engine, Paper Farm, `risk.py` | **Deterministic code only (`0` LLM API calls)** | `src/tier0_sota/risk.py` SHA-256 `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847` immutable; `LIVE_EXECUTION_ENABLED=false` |
 
 ### OmniRoute Ground Truth (`127.0.0.1:20128`)
@@ -20,20 +20,20 @@
 
 ---
 
-## 2. Storing Encrypted Banked Keys (`fnox` `api-bank` Profile)
+## 2. Storing Encrypted Banked Keys (`fnox` `banked_api` Profile)
 
-The tracked project `fnox.toml` declares `[profiles.api-bank]` without declaring key entries inside the tracked file. Under `fnox 1.50+`, declaring a key in project `fnox.toml` shadows user-level `~/.config/fnox/config.toml`; keeping key declarations in user-level config (or untracked `fnox.local.toml`) avoids shadowing and keeps all ciphertexts out of Git history.
+The tracked project `fnox.toml` declares `[profiles.banked_api]` (matching the live WSL2 `~/.config/fnox/config.toml` profile and production `docker/systemd/tier0-sota-*.service` units) without declaring key entries inside the tracked file. Under `fnox 1.50+`, declaring a key in project `fnox.toml` shadows user-level `~/.config/fnox/config.toml`; keeping key declarations in user-level config (or untracked `fnox.local.toml`) avoids shadowing and keeps all ciphertexts out of Git history.
 
 Store each provider key interactively via hidden TTY prompt (never pass raw key values on the command line or in shell dotfiles):
 
 ```bash
 # Recommended: store age-encrypted ciphertexts in user-level ~/.config/fnox/config.toml
-fnox set --global --profile api-bank ANTHROPIC_API_KEY --provider age
-fnox set --global --profile api-bank OPENAI_API_KEY --provider age
-fnox set --global --profile api-bank GEMINI_API_KEY --provider age
+fnox set --global --profile banked_api ANTHROPIC_API_KEY --provider age
+fnox set --global --profile banked_api OPENAI_API_KEY --provider age
+fnox set --global --profile banked_api GEMINI_API_KEY --provider age
 
 # Optional workspace-local override (keep fnox.local.toml untracked; never commit)
-# fnox set --profile api-bank ANTHROPIC_API_KEY --provider age -c fnox.local.toml
+# fnox set --profile banked_api ANTHROPIC_API_KEY --provider age -c fnox.local.toml
 ```
 
 > **Fail-Closed Google Key Rule (`evals/decimal_meter.py`):** Use **`GEMINI_API_KEY`** exclusively for Google banked runs. **Never** set `GOOGLE_API_KEY`, `PALM_API_KEY`, `VERTEX_API_KEY`, or `GOOGLE_GENAI_USE_VERTEXAI` — `resolve_google_api_key()` fails closed if any of those variables is present (even empty) to prevent silent billing against an unintended account.
@@ -41,23 +41,23 @@ fnox set --global --profile api-bank GEMINI_API_KEY --provider age
 Verify profile configuration without echoing secret values:
 
 ```bash
-fnox check --profile api-bank
-fnox --profile api-bank env --json --describe
+fnox check --profile banked_api
+fnox --profile banked_api env --json --describe
 ```
 
 ---
 
-## 3. Per-Command Injection (`fnox exec --profile api-bank -- ...`)
+## 3. Per-Command Injection (`fnox exec --profile banked_api --no-defaults -- ...`)
 
-Never `export ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` globally in `~/.bashrc`, `~/.zshrc`, or systemd user environments (`zero_global_api_key_override: true`). Inject credentials strictly into a single off-hot-path child command:
+Never `export ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` globally in `~/.bashrc`, `~/.zshrc`, or systemd user environments (`zero_global_api_key_override: true`). Inject credentials strictly into a single off-hot-path child command with `--no-defaults` (preventing top-level market-data, FRED, and EDGAR secrets from being layered into LLM eval subprocesses, matching `docker/systemd/tier0-sota-promptfoo-regression.service` and `docker/systemd/tier0-sota-pydantic-dbos-edgar.service`):
 
 ```bash
 # Verify presence inside child process without printing secret values
-fnox exec --profile api-bank -- sh -c 'for v in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY; do eval "[ -n \"\${$v:-}\" ]" && echo "$v=SET" || echo "$v=UNSET"; done'
+fnox exec --profile banked_api --no-defaults -- sh -c 'for v in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY; do eval "[ -n \"\${$v:-}\" ]" && echo "$v=SET" || echo "$v=UNSET"; done'
 
 # Off-hot-path SOTA framework runs (direct official SDKs)
-fnox exec --profile api-bank -- uv run --no-sync python evals/dspy_self_reflect.py --help
-fnox exec --profile api-bank -- uv run --no-sync python evals/edgar_catalyst_workflow.py --help
+fnox exec --profile banked_api --no-defaults -- uv run --no-sync python evals/dspy_self_reflect.py --help
+fnox exec --profile banked_api --no-defaults -- uv run --no-sync python evals/edgar_catalyst_workflow.py --help
 ```
 
 ---
@@ -99,13 +99,13 @@ Enforces the `$25.00` monthly pool ceiling (`BANKED_API_POOL_MONTHLY_CAP_USD`) w
 
 ```bash
 export TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}"
-export TIER0_BANKED_API_POOL_LABEL="api-bank"
+export TIER0_BANKED_API_POOL_LABEL="WSL-G01"
 
 # Open monthly pool ledger with verified month-to-date spend
 uv run --no-sync python -m evals.banked_api_pool_ledger open \
   --pool "$TIER0_BANKED_API_POOL_LABEL" \
   --month-to-date-spend-usd 0.00 \
-  --reason "initial api-bank pool opening"
+  --reason "initial WSL-G01 pool opening"
 
 # Inspect current monthly spend and remaining headroom
 uv run --no-sync python -m evals.banked_api_pool_ledger show

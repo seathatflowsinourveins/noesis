@@ -3150,8 +3150,8 @@ def build_llm_harness_manifest(
                         "Programmatic off-hot-path SOTA frameworks (Promptfoo, Inspect AI, "
                         "DSPy/GEPA, Pydantic AI, DBOS, evals/edgar_catalyst_workflow.py)"
                     ),
-                    "secret_injection": "fnox exec --profile api-bank -- <cmd>",
-                    "fnox_profile": "api-bank",
+                    "secret_injection": "fnox exec --profile banked_api --no-defaults -- <cmd>",
+                    "fnox_profile": "banked_api",
                     "allowed_providers": ["anthropic", "openai", "google"],
                     "direct_official_sdks_only": ["anthropic", "openai", "google-genai"],
                     "google_key_env": "GEMINI_API_KEY",

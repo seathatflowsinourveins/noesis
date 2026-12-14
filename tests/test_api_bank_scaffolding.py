@@ -35,7 +35,9 @@ def test_llm_harness_manifest_allows_google_and_enforces_three_lane_split() -> N
     assert lane1["oauth_off_gateway"] is True
 
     lane2 = split["lane_2_programmatic_off_hot_path_sota_frameworks"]
-    assert lane2["fnox_profile"] == "api-bank"
+    assert lane2["fnox_profile"] == "banked_api"
+    expected_exec_cmd = "fnox exec --profile banked_api --no-defaults -- <cmd>"
+    assert lane2["secret_injection"] == expected_exec_cmd
     assert lane2["allowed_providers"] == ["anthropic", "openai", "google"]
     assert lane2["direct_official_sdks_only"] == ["anthropic", "openai", "google-genai"]
     assert lane2["google_key_env"] == GOOGLE_API_KEY_ENV
@@ -59,17 +61,30 @@ def test_fnox_api_bank_profile_zero_plaintext_and_zero_global_shadowing() -> Non
 
     fnox_doc = tomllib.loads(fnox_raw)
     profiles = fnox_doc.get("profiles", {})
-    assert "api-bank" in profiles, "fnox.toml must declare [profiles.api-bank]"
+    assert "banked_api" in profiles, "fnox.toml must declare [profiles.banked_api]"
+    assert "api-bank" not in profiles, (
+        "Deprecated hyphenated [profiles.api-bank] must not drift from [profiles.banked_api]"
+    )
 
     # Banked provider keys must remain undeclared in tracked fnox.toml so user-level
     # ~/.config/fnox/config.toml ciphertexts are never shadowed.
-    api_bank_secrets = profiles["api-bank"].get("secrets", {})
+    banked_api_secrets = profiles["banked_api"].get("secrets", {})
     top_secrets = fnox_doc.get("secrets", {})
     for key_name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
-        assert key_name not in api_bank_secrets, (
-            f"{key_name} must not be declared in tracked [profiles.api-bank.secrets]"
+        assert key_name not in banked_api_secrets, (
+            f"{key_name} must not be declared in tracked [profiles.banked_api.secrets]"
         )
         assert key_name not in top_secrets, f"{key_name} must not be in top-level [secrets]"
+
+    # Confirm tracked fnox profile matches production WSL2 systemd units.
+    for unit_name in (
+        "tier0-sota-promptfoo-regression.service",
+        "tier0-sota-pydantic-dbos-edgar.service",
+    ):
+        unit_text = (REPO_ROOT / "docker" / "systemd" / unit_name).read_text(encoding="utf-8")
+        assert "fnox exec -P banked_api --no-defaults" in unit_text, (
+            f"{unit_name} must stay aligned with canonical banked_api fnox profile"
+        )
 
 
 def test_api_bank_runbook_and_immutable_risk_kernel() -> None:
@@ -77,10 +92,11 @@ def test_api_bank_runbook_and_immutable_risk_kernel() -> None:
     assert runbook_path.is_file(), "Missing docs/API_BANK_RUNBOOK.md"
     runbook = runbook_path.read_text(encoding="utf-8")
     for required_token in (
-        "fnox set --global --profile api-bank ANTHROPIC_API_KEY --provider age",
-        "fnox set --global --profile api-bank OPENAI_API_KEY --provider age",
-        "fnox set --global --profile api-bank GEMINI_API_KEY --provider age",
-        "fnox exec --profile api-bank --",
+        "fnox set --global --profile banked_api ANTHROPIC_API_KEY --provider age",
+        "fnox set --global --profile banked_api OPENAI_API_KEY --provider age",
+        "fnox set --global --profile banked_api GEMINI_API_KEY --provider age",
+        "fnox exec --profile banked_api --no-defaults --",
+        "WSL-G01",
         "$HOME/.gemini/config/plugins/agy-sota-practice/skills/cross-session-handoff/scripts/dispatch_route.py",
         "funded init",
         "funded reserve",
@@ -90,6 +106,7 @@ def test_api_bank_runbook_and_immutable_risk_kernel() -> None:
         "banked_api_keys_admitted",
     ):
         assert required_token in runbook, f"API_BANK_RUNBOOK.md missing {required_token!r}"
+    assert "api-bank" not in runbook
     assert ".gemini/antigravity/plugins/" not in runbook
 
     zensical_raw = (REPO_ROOT / "zensical.toml").read_text(encoding="utf-8")

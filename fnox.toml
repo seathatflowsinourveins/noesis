@@ -42,8 +42,9 @@ LIVE_EXECUTION_ENABLED = { default = "false", description = "Tier-3 autonomous l
 # Off-hot-path banked API keys profile (Lane 2: Promptfoo, Inspect AI, DSPy/GEPA, Pydantic AI/DBOS).
 # ANTHROPIC_API_KEY, OPENAI_API_KEY, and GEMINI_API_KEY are deliberately NOT declared in tracked
 # fnox.toml: a project-level declaration shadows user-level ~/.config/fnox/config.toml values.
-# Store encrypted keys in user config (`fnox set --global --profile api-bank <KEY> --provider age`)
-# or untracked `fnox.local.toml`, inject per command via `fnox exec --profile api-bank -- <cmd>`,
+# Store encrypted keys in user config (`fnox set --global --profile banked_api <KEY> --provider age`)
+# or untracked `fnox.local.toml`, inject per command via
+# `fnox exec --profile banked_api --no-defaults -- <cmd>` (matches WSL2 systemd units),
 # and never set GOOGLE_API_KEY / PALM_API_KEY / VERTEX_API_KEY / GOOGLE_GENAI_USE_VERTEXAI.
 # See docs/API_BANK_RUNBOOK.md.
-[profiles.api-bank]
+[profiles.banked_api]
