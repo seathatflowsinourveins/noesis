@@ -456,6 +456,23 @@ checksum_source = "mise-versions"
 url = "https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_windows_amd64.exe"
 url_api = "https://api.github.com/repos/open-policy-agent/opa/releases/assets/797118270"
 
+[[tools.powershell]]
+version = "7.5.13"
+backend = "aqua:PowerShell/PowerShell"
+specifiers = ["7.5"]
+
+[tools.powershell."platforms.macos-arm64"]
+checksum = "sha256:0d2f48707d18a388096bee8820967c2ef78156f4eb74700d8a77c50798b99e94"
+checksum_source = "mise-versions"
+url = "https://github.com/PowerShell/PowerShell/releases/download/v7.5.13/powershell-7.5.13-osx-arm64.tar.gz"
+url_api = "https://api.github.com/repos/PowerShell/PowerShell/releases/assets/675612628"
+
+[tools.powershell."platforms.macos-x64"]
+checksum = "sha256:57b18193fb4038b115d2b0bfe284c275e471027cde1ad202e777febf2c7da58f"
+checksum_source = "mise-versions"
+url = "https://github.com/PowerShell/PowerShell/releases/download/v7.5.13/powershell-7.5.13-osx-x64.tar.gz"
+url_api = "https://api.github.com/repos/PowerShell/PowerShell/releases/assets/675612911"
+
 [[tools.prek]]
 version = "0.6.0"
 backend = "aqua:j178/prek"
