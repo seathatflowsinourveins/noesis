@@ -1049,31 +1049,22 @@ def test_paper_record_only_trip_sizes_on_base_path_and_keeps_denials(
     assert _plan(farm, "MRNA") is None
 
 
-def test_paper_record_only_trip_suppresses_proxy_margin_and_pyramid_metadata(
+def test_paper_record_only_trip_preserves_proxy_margin_and_pyramid_metadata(
     tmp_path: Path,
 ) -> None:
     farm = _quality_farm(tmp_path)
+    controls = {symbol: _plan(farm, symbol) for symbol in ("MRNA", "SLGL")}
     _trip_all(farm)
-    for symbol in ("MRNA", "SLGL"):
+    for symbol, clean in controls.items():
         plan = _plan(farm, symbol)
-        assert plan is not None and plan.symbol == symbol  # no ETF proxy substitution
-        if plan.auto_leverage is not None:
-            assert plan.auto_leverage.leverage_stage != "STAGE1_ETF_PROXY"
-            assert plan.auto_leverage.leverage_factor <= Decimal("1.0")
-        opp = plan.opportunity_leverage
-        assert opp is not None
-        assert opp.arm_house_money_pyramid is False
-        assert opp.arm_rth_pyramid_on_open is False
-        assert opp.target_cumulative_notional_mult <= Decimal("1.0")
-        assert opp.rth_pyramid_target_mult <= Decimal("1.0")
-        assert opp.max_permitted_leverage <= Decimal("1.0")
-        lev_plan = plan.auto_leverage_plan
-        target = (
-            lev_plan.get("target_leverage_factor")
-            if isinstance(lev_plan, dict)
-            else getattr(lev_plan, "target_leverage_factor", None)
+        assert clean is not None and plan is not None and plan.symbol == clean.symbol
+        assert plan.auto_leverage == clean.auto_leverage
+        assert plan.opportunity_leverage == clean.opportunity_leverage
+        assert plan.auto_leverage_plan == clean.auto_leverage_plan
+        assert (
+            "DAILY_DRAWDOWN_FUSE_TRIPPED"
+            in plan.feedback_policy_tags()["compounding_feedback_policy_observation"]["breaches"]
         )
-        assert target is None or Decimal(str(target)) <= Decimal("1.0")
 
 
 # ---------------------------------------------------------------------------

@@ -2861,9 +2861,14 @@ def test_confirmed_tv_preset_paper_multi_situation_24x5_and_fail_closed(
     rth_farm, rth_brokers = _setup_env(
         rth_dir, quote_map={"NVDA": (100.00, 100.02)}, now_dt=rth_now
     )
+    (rth_dir / "compounding_feedback_policy_manifest.json").write_text("{", encoding="utf-8")
     rth_receipt = execution.submit_confirmed_tv_preset_paper(
         rth_dir, alert_id=str(nvda_staged["alert_id"]), qty=2, dry_run=False, now_utc=rth_now
     )
+    observation = rth_receipt["compounding_feedback_policy_observation"]
+    assert observation["file_state"] == "CORRUPT"
+    assert observation["verdict"]["would_block"] is True
+    assert observation["effect"]["admitted"] is True
     assert rth_receipt["ok"] is True
     assert rth_receipt["dry_run"] is False
     assert rth_receipt["submitted"] is True

@@ -21,6 +21,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -1402,7 +1403,7 @@ def build_compounding_feedback_policy(
         _write_json_atomic(out_path, payload)
         try:
             st = out_path.stat()
-            _POLICY_MTIME_CACHE[out_path.resolve()] = (_stat_signature(st), payload)
+            _POLICY_MTIME_CACHE[out_path.resolve()] = (_stat_signature(st), deepcopy(payload))
         except OSError:
             pass
     return payload
@@ -1443,7 +1444,7 @@ def load_compounding_feedback_policy(manifest_dir: Path | None) -> dict[str, Any
         except OSError:
             _POLICY_MTIME_CACHE.pop(resolved, None)
             return None
-        return cached[1]
+        return deepcopy(cached[1])
     try:
         raw = read_json_retry(path)
     except (OSError, ValueError):
@@ -1458,7 +1459,7 @@ def load_compounding_feedback_policy(manifest_dir: Path | None) -> dict[str, Any
     if "symbol_rules" in raw and not isinstance(raw.get("symbol_rules"), Mapping):
         _POLICY_MTIME_CACHE.pop(resolved, None)
         return None
-    _POLICY_MTIME_CACHE[resolved] = (sig, raw)
+    _POLICY_MTIME_CACHE[resolved] = (sig, deepcopy(raw))
     return raw
 
 
@@ -1525,6 +1526,14 @@ class CompoundingFeedbackPolicySnapshot:
             )
 
 
+def _freeze_policy(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_policy(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze_policy(v) for v in value)
+    return value
+
+
 def snapshot_compounding_feedback_policy(
     manifest_dir: Path | None,
 ) -> CompoundingFeedbackPolicySnapshot:
@@ -1532,8 +1541,176 @@ def snapshot_compounding_feedback_policy(
     state, policy = _load_compounding_feedback_policy_status(manifest_dir)
     return CompoundingFeedbackPolicySnapshot(
         state=state,
-        policy=MappingProxyType(policy) if policy is not None else None,
+        policy=_freeze_policy(policy),
     )
+
+
+PAPER_POLICY_OBSERVATION = "compounding_feedback_policy_observation"
+_FILE_FAULT = "POLICY_FILE_PRESENT_BUT_UNREADABLE_OR_INVALID_SCHEMA"
+
+
+def feedback_policy_fields(row: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Forward only the report field. The similarly named policy is an execution input."""
+    observation = row.get(PAPER_POLICY_OBSERVATION) if row else None
+    return (
+        {PAPER_POLICY_OBSERVATION: deepcopy(observation)}
+        if isinstance(observation, Mapping)
+        else {}
+    )
+
+
+def paper_side(*values: Any) -> str:
+    """Retain missing and contradictory evidence without guessing a direction."""
+    supplied = {str(v).strip().upper() for v in values if v is not None and str(v).strip()}
+    sides = {_normalize_trade_side(v) for v in supplied}
+    if "CONFLICT" in supplied or {"LONG", "SHORT"} <= sides:
+        return "CONFLICT"
+    return (next(iter(sides)) or "UNKNOWN") if len(sides) == 1 else "UNKNOWN"
+
+
+def paper_side_kwargs(side: str | None) -> dict[str, Any]:
+    """Preserve the omitted side argument on shared funded calls."""
+    return {"side": side} if side else {}
+
+
+def paper_breaker_observation(lane: Any, at: datetime) -> dict[str, Any]:
+    """Snapshot the latch and its actual measurement, never the admission outcome."""
+    breaker = getattr(lane, "breaker", None)
+    measured = getattr(lane, "breaker_measured_at", None)
+    return {
+        "source": "daily_drawdown_breaker" if breaker is not None else "UNKNOWN",
+        "observed_at_utc": at.astimezone(UTC).isoformat(),
+        "measured_at_utc": measured.astimezone(UTC).isoformat() if measured else None,
+        "drawdown_pct": str(breaker.drawdown_pct) if measured and breaker else None,
+        "would_block": breaker.tripped if breaker is not None else "UNKNOWN",
+        "measurement": (
+            "ABSENT"
+            if not measured
+            else "STALE"
+            if measured.date() != at.astimezone(measured.tzinfo).date()
+            else "OBSERVED"
+        ),
+    }
+
+
+def paper_feedback_policy_tags(
+    gate: Mapping[str, Any] | None,
+    *,
+    environment: str | None,
+    stage: str,
+    lane_account: str | None = None,
+    side: str | None = None,
+    meta: Mapping[str, Any] | None = None,
+    snapshot: CompoundingFeedbackPolicySnapshot | None = None,
+    inline: bool = False,
+    admitted: bool | None = None,
+    hold_reasons: Sequence[str] = (),
+    applied: Decimal | None = None,
+    breaker: Mapping[str, Any] | None = None,
+    breaches: Sequence[str] = (),
+    prior: Mapping[str, Any] | None = None,
+    at: datetime | None = None,
+) -> dict[str, Any]:
+    """Describe one observed stage without loading, reevaluating or applying a policy."""
+    if environment != "PAPER":
+        return {}
+    row = meta or {}
+    if (
+        str(lane_account or "").strip().upper().startswith("ALPACA_LIVE")
+        or str(row.get("lane_account") or "").strip().upper().startswith("ALPACA_LIVE")
+        or str(row.get("environment") or "").strip().upper() == "LIVE"
+        or row.get("paper_only") is False
+        or row.get("live_execution_enabled") is True
+    ):
+        return {}
+
+    # A decision projected into sizing can carry an earlier observation. Never infer
+    # a file read from a neutral result or from an inline override.
+    stamp = (at or datetime.now(UTC)).astimezone(UTC).isoformat()
+    state = "UNKNOWN"
+    source = "UNKNOWN"
+    observed_at = None
+    verdict: dict[str, Any] | str = "UNKNOWN"
+    if gate is None:
+        carried = row.get(PAPER_POLICY_OBSERVATION)
+        if isinstance(carried, Mapping):
+            state = carried.get("file_state", state)
+            verdict = deepcopy(carried.get("verdict", verdict))
+            source = "PRIOR_EVIDENCE"
+            observed_at = carried.get("observed_at_utc")
+    elif gate is not None and {
+        "status",
+        "allowed",
+        "notional_multiplier",
+        "auto_leverage_allowed",
+        "policy_present",
+    }.issubset(gate):
+        source = "inline_policy" if inline else "symbol_feedback"
+        observed_at = gate.get("observed_at_utc", stamp)
+        fault = None
+        if gate["status"] == "POLICY_CORRUPT_FAIL_CLOSED":
+            disarm = str(gate.get("disarm_reason") or "").partition(":")[0]
+            reasons = gate.get("reasons")
+            # Zero budget emits only a disarm code. Other faults append their code
+            # after any rule-supplied reasons.
+            fault = disarm if disarm == "FEEDBACK_NOTIONAL_ZERO" or not reasons else reasons[-1]
+        if not inline:
+            state = (
+                "CORRUPT"
+                if fault == _FILE_FAULT
+                else ("VALID" if gate.get("policy_present") else "ABSENT")
+            )
+        verdict = {
+            "status": gate["status"],
+            "lane_account": lane_account,
+            "side": side,
+            "reason": fault or gate.get("disarm_reason"),
+            "would_block": gate.get("would_block", gate.get("allowed") is not True),
+            "multiplier": str(gate.get("observed_multiplier", gate["notional_multiplier"])),
+            "auto_leverage_allowed": gate.get("observed_permission", gate["auto_leverage_allowed"]),
+        }
+    if snapshot is not None:
+        state = snapshot.state
+        if gate is None:
+            source, observed_at = "scan_snapshot", stamp
+    flags = list(breaches)
+    if state in {"ABSENT", "CORRUPT"}:
+        flags.append("POLICY_" + state)
+    if isinstance(verdict, dict):
+        if verdict.get("would_block") is True:
+            flags.append(str(verdict["status"]))
+        if verdict.get("status") == "STEPPED_DOWN":
+            flags.append("FEEDBACK_STEP_DOWN")
+        if verdict.get("auto_leverage_allowed") is False:
+            flags.append("FEEDBACK_AUTO_LEVERAGE_DISABLED")
+    if breaker and breaker.get("would_block") is True:
+        flags.append("DAILY_DRAWDOWN_FUSE_TRIPPED")
+    return {
+        PAPER_POLICY_OBSERVATION: {
+            "source": source,
+            "observed_at_utc": observed_at,
+            "breaker": deepcopy(breaker)
+            if breaker
+            else paper_breaker_observation(None, at or datetime.now(UTC)),
+            "breaches": list(dict.fromkeys(flags)),
+            **({"prior": deepcopy(prior)} if prior else {}),
+            "file_state": state,
+            "file_reason": _FILE_FAULT if state == "CORRUPT" else None,
+            "verdict": verdict,
+            "effect": {
+                "stage": stage,
+                "source": stage,
+                "observed_at_utc": stamp,
+                "feedback_action": "RECORD_ONLY"
+                if gate is not None and gate.get("paper_record_only")
+                else "UNKNOWN",
+                "admitted": admitted if admitted is not None else "UNKNOWN",
+                "hold_reasons": list(hold_reasons),
+                "sizing_multiplier_applied": str(applied) if applied is not None else "UNKNOWN",
+                "leverage_used": "UNKNOWN",
+            },
+        }
+    }
 
 
 def evaluate_symbol_feedback_gate(
@@ -1567,11 +1744,25 @@ def evaluate_symbol_feedback_gate(
         return res
     raw_allowed = res.get("allowed") is True
     env_norm = str(environment).strip().upper()
-    if env_norm in {"PAPER", "SIM"}:
+    if env_norm == "PAPER" and not str(lane_account or "").upper().startswith("ALPACA_LIVE"):
+        # Preserve each strict verdict independently of the executable PAPER values.
+        return {
+            **res,
+            "observational_only": True,
+            "would_block": not raw_allowed,
+            "paper_record_only": True,
+            "observed_at_utc": datetime.now(UTC).isoformat(),
+            "observed_multiplier": res["notional_multiplier"],
+            "observed_permission": res["auto_leverage_allowed"],
+            "allowed": True,
+            "notional_multiplier": Decimal("1"),
+            "auto_leverage_allowed": True,
+        }
+    if env_norm == "SIM":
         out = dict(res)
         out["observational_only"] = True
         out["would_block"] = not raw_allowed
-        # POLICY_CORRUPT_FAIL_CLOSED and explicit multiplier <= 0 hold on every env.
+        # SIM retains its prior strict corruption rule.
         hard_hold = str(out.get("status") or "").strip().upper() == "POLICY_CORRUPT_FAIL_CLOSED"
         if not raw_allowed and not hard_hold:
             out["allowed"] = True
