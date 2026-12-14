@@ -80,6 +80,7 @@ from tier0_sota.live.paper_farm import (
     _ENTRY_REJECT_CAUSE_PREFIX,
     _PAPER_FARM_RUNNER_ID,
     ALPACA_LANE_PROFILES,
+    ALPACA_LIVE_LANE_PROFILES,
     CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
     IBKR_PAPER_ACCOUNT,
     INVERSE_HEDGE_SYMBOLS,
@@ -1756,7 +1757,10 @@ def _session_fee_buffer_pct(manifest_dir: Path | None, session: str) -> Decimal:
 LOSSLESS_COVERAGE_SCHEMA = "tier0.lossless-coverage.v1"
 LOSSLESS_COVERAGE_MANIFEST = "lossless_coverage_manifest.json"
 LOSSLESS_COVERAGE_GENERATOR = "tier0_sota.live.execution.build_lossless_coverage_record"
-LOSSLESS_COVERAGE_REPORT_SECS = 5.0
+COVERAGE_MAX_AGE_SECS = 5.0
+# Publish each normal two-second reconciliation. Throttle only faster repeated reads,
+# leaving room for the supervisor's one-second wait and jitter before the file expires.
+LOSSLESS_COVERAGE_REPORT_SECS = 1.0
 SYNTHETIC_PRICE_AGE_MAX_SECS = 5.0
 SYNTHETIC_HEARTBEAT_MAX_SECS = 10.0
 _SUPERVISION_FAULT_PREFIX = "SUPERVISION_ERROR_"
@@ -12199,14 +12203,19 @@ def _read_lane_broker_snapshot_pair(
         lane.counters["reads_deferred_total"] = lane.counters.get("reads_deferred_total", 0) + 1
         return None, f"{acct}:*:READ_DEFERRED"
     try:
-        positions = list(lane.trading_client.get_all_positions() or ())
+        raw_positions = lane.trading_client.get_all_positions()
+        positions = list(raw_positions or ())
     except (APIError, OSError) as exc:
         LOG.warning("Broker snapshot: positions of %s unreadable: %s", acct, exc)
         return None, f"{acct}:*:READ_FAULT"
-    open_orders = _read_open_orders(lane.trading_client)
+    open_orders, complete = _read_open_order_book(lane.trading_client)
     if open_orders is None:
         LOG.warning("Broker snapshot: open orders of %s unreadable", acct)
         return None, f"{acct}:*:READ_FAULT"
+    # A full raw page may omit orders even when flattening deduplicates it to one row.
+    # Retain the observed pair for stop repair, but never attest complete coverage.
+    if not complete or not isinstance(raw_positions, list):
+        return (positions, open_orders), f"{acct}:*:READ_INCOMPLETE"
     return (positions, open_orders), None
 
 
@@ -12243,11 +12252,10 @@ def _read_broker_snapshots(
             reserve_when_short=reserve_when_short,
             first_class=acct in first_class,
         )
-        if fault is not None or pair is None:
-            if fault is not None:
-                faults.append(fault)
-            continue
-        snapshots[acct] = pair
+        if fault is not None:
+            faults.append(fault)
+        if pair is not None:
+            snapshots[acct] = pair
     return snapshots, faults
 
 
@@ -12275,8 +12283,8 @@ def _read_startup_coverage_snapshots(
             pos, raw_orders = raw_snapshots[acct]
             snapshots[acct] = (pos, _flatten_open_orders(raw_orders))
             continue
-        pair, _fault = _read_lane_broker_snapshot_pair(acct, lane, now_s)
-        if pair is not None:
+        pair, fault = _read_lane_broker_snapshot_pair(acct, lane, now_s)
+        if pair is not None and fault is None:
             snapshots[acct] = pair
     return snapshots
 
@@ -12662,6 +12670,62 @@ def _ledger_broker_delta(
             if ledger_side[sym] != broker_side[sym]
         ),
     }
+
+
+def _coverage_increase_hold(
+    snapshot: Mapping[str, Any] | None,
+    *,
+    environment: str,
+    now_utc: datetime,
+    account: str | None = None,
+    from_file: bool = False,
+) -> str | None:
+    """Only file readers use UTC for age. In-process audits require a local observation."""
+    unknown = "COVERAGE_UNKNOWN"
+    if not isinstance(snapshot, Mapping) or environment not in {"LIVE", "PAPER"}:
+        return unknown
+    expected = ALPACA_LIVE_LANE_PROFILES if environment == "LIVE" else ALPACA_LANE_PROFILES
+    accounts = snapshot.get("rate_budget")
+    stamp = snapshot.get("generated_at_utc")
+    whole = snapshot.get("unprotected_shares_count")
+    fraction = snapshot.get("fractional_unprotected_qty")
+    if (
+        snapshot.get("schema_version") != LOSSLESS_COVERAGE_SCHEMA
+        or snapshot.get("environment") != environment
+        or snapshot.get("paper_only") is not (environment == "PAPER")
+        or not isinstance(accounts, Mapping)
+        or accounts.keys() != expected.keys()
+        or (account is not None and account not in accounts)
+        or snapshot.get("complete") is not True
+        or snapshot.get("accounts_not_read") != []
+        or snapshot.get("orders_unreadable_accounts") != []
+        or not isinstance(stamp, str)
+        or type(whole) is not int
+        or whole < 0
+        or not isinstance(fraction, str)
+        or "_" in fraction
+        or fraction != fraction.strip()
+        or not isinstance(snapshot.get("entry_hold_positions"), list)
+    ):
+        return unknown
+    try:
+        if from_file:
+            age = (now_utc - datetime.fromisoformat(stamp)).total_seconds()
+        else:
+            observed_mono = snapshot.get("observed_mono")
+            if isinstance(observed_mono, bool) or not isinstance(observed_mono, (int, float)):
+                return unknown
+            age = time.monotonic() - observed_mono
+    except (TypeError, ValueError, OverflowError):
+        return unknown
+    fractional = _parse_finite_decimal(fraction)
+    if not 0 <= age <= COVERAGE_MAX_AGE_SECS or fractional is None or fractional < 0:
+        return unknown
+    if whole or fractional or snapshot.get("entry_hold_positions"):
+        return "UNPROTECTED_SHARES_PRESENT"
+    if snapshot.get("all_shares_protected") is not True:
+        return unknown
+    return None
 
 
 def build_lossless_coverage_record(
@@ -14799,6 +14863,7 @@ def execute_house_money_pyramid_tranche(
     entry_authority: EntryAuthority = "AUTONOMOUS",
     unprotected_shares_count: int = 0,
     entry_hold_held: bool = False,
+    coverage_snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute a wash-trade-safe RTH house-money pyramid tranche with pooled monotonic stops.
 
@@ -14920,9 +14985,11 @@ def execute_house_money_pyramid_tranche(
     if existing_qty < 1:
         return _blocked("NO_WHOLE_SHARES")
 
-    open_orders = _read_open_orders(broker)
+    open_orders, book_complete = _read_open_order_book(broker)
     if open_orders is None:
         return _blocked("OPEN_ORDERS_UNREADABLE")
+    if lane.environment == "LIVE" and not book_complete:
+        return _blocked("COVERAGE_UNKNOWN")
     exit_side = "sell" if guard.side == "LONG" else "buy"
     working_exits = _exit_side_orders(open_orders, sym, exit_side)
     if any(
@@ -15033,6 +15100,15 @@ def execute_house_money_pyramid_tranche(
             add_qty = min(add_qty, max(0, capital_step["max_qty"] - existing_qty))
         if add_qty < 1:
             return _blocked("CAPITAL_LADDER_CAPPED", plan=plan)
+
+    # Broker reads may have aged the audit since the print. Recheck before touching
+    # the resting stop or consuming an exit slot.
+    if lane.environment == "LIVE":
+        coverage_hold = _coverage_increase_hold(
+            coverage_snapshot, environment="LIVE", account=lane.account, now_utc=now_utc
+        )
+        if coverage_hold:
+            return _blocked(coverage_hold, plan=plan)
 
     with lane._budget_lock:
         if not _rate_budget_has_capacity(lane.rate_budget, now_utc.timestamp(), is_exit=False):
@@ -17383,6 +17459,7 @@ def admit_pending_reverse_on_tick(
     reentry_cooldowns: Mapping[str, RapidReentryCooldown],
     now_utc: datetime | None = None,
     unprotected_shares_count: int | None = None,
+    coverage_snapshot: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Consume a queued flatten-first reverse on a fresh tick with full Tier-0 safety gates."""
     sym = str(getattr(trade, "symbol", "") or "").strip().upper()
@@ -17916,11 +17993,6 @@ def admit_pending_reverse_on_tick(
                 return False, "HOLD_SPARSE_EVIDENCE"
             return False, "MTF_LOW_CONFIDENCE_DISARMED"
         rev_quality_tier = str(rev_dec["symbol_quality_tier"])
-        eff_unprotected = (
-            int(unprotected_shares_count)
-            if unprotected_shares_count is not None
-            else _read_unprotected_shares_count(manifest_dir)
-        )
         if is_conf_scaled_live_rev:
             open_live_notional = _open_live_notional_usd(guards)
             rev_dyn = resolve_dynamic_confidence_sizing(
@@ -17952,8 +18024,26 @@ def admit_pending_reverse_on_tick(
             or rev_quality_tier == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
         ):
             rev_max_qty = MICRO_LIVE_MAX_QTY
-        if (rev_max_qty is None or rev_max_qty > MICRO_LIVE_MAX_QTY) and eff_unprotected != 0:
-            return False, "UNPROTECTED_SHARES_PRESENT"
+        if rev_max_qty is None or rev_max_qty > MICRO_LIVE_MAX_QTY:
+            # A bare legacy count can veto an increase, never authorize one. An explicit
+            # empty supervisor snapshot must not fall back to an older file.
+            from_file = coverage_snapshot is None and unprotected_shares_count is None
+            if unprotected_shares_count is not None:
+                if type(unprotected_shares_count) is not int or unprotected_shares_count < 0:
+                    return False, "COVERAGE_UNKNOWN"
+                if unprotected_shares_count:
+                    return False, "UNPROTECTED_SHARES_PRESENT"
+            elif from_file:
+                coverage_snapshot = _read_json_mapping(manifest_dir / LOSSLESS_COVERAGE_MANIFEST)
+            coverage_hold = _coverage_increase_hold(
+                coverage_snapshot,
+                environment="LIVE",
+                account=lane.account,
+                now_utc=now_utc or datetime.now(UTC),
+                from_file=from_file,
+            )
+            if coverage_hold:
+                return False, coverage_hold
 
     res = lane.submit_guarded_entry(
         symbol=eff_sym,
@@ -19717,6 +19807,24 @@ def run_execution(
     last_coverage_write = 0.0
     last_coverage_hash = ""
 
+    def invalidate_coverage() -> None:
+        # Keep the last whole-share observation for the existing PAPER and exit paths.
+        # A later success must republish even if the positions have not changed.
+        nonlocal last_coverage_hash
+        last_coverage_hash = ""
+        coverage_summary.update(complete=False, all_shares_protected=False)
+
+    def coverage_status() -> dict[str, Any]:
+        hold = _coverage_increase_hold(
+            coverage_summary, environment=farm.environment, now_utc=datetime.now(UTC)
+        )
+        if hold == "COVERAGE_UNKNOWN":
+            return {"coverage_state": hold, "all_shares_protected": False, "complete": False}
+        status = {**coverage_summary, "coverage_state": hold or "PROTECTED"}
+        status.pop("rate_budget")  # Account membership is used internally for admission.
+        status.pop("observed_mono")  # Only meaningful within this supervisor.
+        return status
+
     def current_session() -> str:
         """The session at the supervisor's clock: host time, or broker time when skewed."""
         return engine.classify_us_equity_session_et(time.time_ns() + clock_offset_ns)
@@ -19964,6 +20072,8 @@ def run_execution(
         lane (``coverage_pass_unread_total``) and logged, so that it is seen outside the
         process: the coverage pass itself, and the stop check that ends a rebuild.
         """
+        if read_tags and coverage_summary.get("complete") is True:
+            invalidate_coverage()
         for read_tag in read_tags:
             unread_acct, _, unread_why = read_tag.partition(":*:")
             unread_lane = farm.lanes.get(unread_acct)
@@ -19984,6 +20094,7 @@ def run_execution(
         undone, so the next try waits for the longer of the hold and the interval.
         """
         nonlocal ledger_rebuild_hold_until
+        invalidate_coverage()
         ledger_rebuild_hold_until = time.monotonic() + LEDGER_REBUILD_FAILURE_HOLD_SECS
         LOG.warning(
             "guard rebuild (ledger change) failed; held for %.0f s before the next try "
@@ -20198,8 +20309,10 @@ def run_execution(
             stop_coverage_actions = fresh_tags + ensure_native_protective_stops(
                 farm, guards, session=sess, now_utc=now_dt, snapshots=fresh_pairs
             )
-            if fresh_pairs.keys() == farm.lanes.keys() and attempts_at_read == (
-                _broker_mutation_attempts(farm)
+            if (
+                not fresh_tags
+                and fresh_pairs.keys() == farm.lanes.keys()
+                and attempts_at_read == _broker_mutation_attempts(farm)
             ):
                 rebuild_share.update(pairs=fresh_pairs, attempts=attempts_at_read)
             reconcile_closed_guards_for_reverse_and_reentry(
@@ -20248,7 +20361,11 @@ def run_execution(
         return True
 
     def audit_coverage(
-        snapshots: Mapping[str, tuple[list[Any], list[Any]]], now_dt: datetime, sess: str
+        snapshots: Mapping[str, tuple[list[Any], list[Any]]],
+        now_dt: datetime,
+        sess: str,
+        *,
+        read_faults: Collection[str] = (),
     ) -> None:
         """Coverage audit of one read cycle: the entry hold (R13) and the manifest (R12).
 
@@ -20260,6 +20377,7 @@ def run_execution(
         """
         nonlocal coverage_summary, last_coverage_hash, last_coverage_write
         try:
+            observed_mono = time.monotonic()
             positions = {
                 acct: {str(getattr(pos, "symbol", "")): pos for pos in lane_positions}
                 for acct, (lane_positions, _orders) in snapshots.items()
@@ -20267,7 +20385,9 @@ def run_execution(
             orders: dict[str, list[Any] | None] = {
                 acct: lane_orders for acct, (_positions, lane_orders) in snapshots.items()
             }
-            complete = set(snapshots) >= set(farm.required_accounts)
+            complete = not read_faults and all(
+                orders.get(acct) is not None for acct in farm.required_accounts
+            )
             rows, gaps = _coverage_rows(
                 farm,
                 guards,
@@ -20308,8 +20428,10 @@ def run_execution(
             digest = hashlib.sha256(
                 json.dumps([stated, gaps, complete], default=str).encode()
             ).hexdigest()
-            due = time.monotonic() - last_coverage_write >= LOSSLESS_COVERAGE_REPORT_SECS
+            due = observed_mono - last_coverage_write >= LOSSLESS_COVERAGE_REPORT_SECS
             if digest == last_coverage_hash and not due and hold_report_status is None:
+                # Confirm the read locally. The UTC stamp identifies the published record.
+                coverage_summary["observed_mono"] = observed_mono
                 return
             record = build_lossless_coverage_record(
                 farm,
@@ -20329,9 +20451,18 @@ def run_execution(
                 record["all_shares_protected"] = False
             record["entry_hold"] = dict(entry_hold)
             _atomic_write_json(coverage_path, record)
-            last_coverage_write, last_coverage_hash = time.monotonic(), digest
+            last_coverage_write, last_coverage_hash = observed_mono, digest
             coverage_summary = {
+                "observed_mono": observed_mono,
                 "manifest": coverage_path.name,
+                "schema_version": record["schema_version"],
+                "environment": record["environment"],
+                "paper_only": record["paper_only"],
+                "rate_budget": record["rate_budget"],
+                "accounts_not_read": record["accounts_not_read"],
+                "orders_unreadable_accounts": record["orders_unreadable_accounts"],
+                "entry_hold_positions": gaps,
+                "fractional_unprotected_qty": record["fractional_unprotected_qty"],
                 "generated_at_utc": record["generated_at_utc"],
                 "complete": complete,
                 "all_shares_protected": record["all_shares_protected"],
@@ -20344,6 +20475,7 @@ def run_execution(
             if hold_report_status is not None:
                 report(hold_report_status, force=True)
         except Exception:
+            invalidate_coverage()
             supervision_faults["coverage_audit"] += 1
             LOG.exception("Coverage audit failed")
 
@@ -20420,7 +20552,7 @@ def run_execution(
         )
         note_stop_check_pairs(snapshots)
         note_unread_lanes(read_tags, "coverage pass")
-        audit_coverage(snapshots, now_dt, sess)
+        audit_coverage(snapshots, now_dt, sess, read_faults=read_tags)
         actions = read_tags + ensure_native_protective_stops(
             farm, guards, session=sess, now_utc=now_dt, snapshots=snapshots
         )
@@ -20472,9 +20604,8 @@ def run_execution(
                             f"EXIT_BROKER_ERROR_{status_code or 'IO'}", exc
                         )
             if reconciled_any:
-                refreshed_snaps, _ = _read_broker_snapshots(farm, now_dt.timestamp())
-                if refreshed_snaps:
-                    audit_coverage(refreshed_snaps, now_dt, sess)
+                refreshed_snaps, faults = _read_broker_snapshots(farm, now_dt.timestamp())
+                audit_coverage(refreshed_snaps, now_dt, sess, read_faults=faults)
         if sess != "CLOSED":
             # Item 736: an exit in progress on a guard that holds no price cannot be driven at
             # a held price. The broker's mark of the position, read for this pass, starts it.
@@ -20988,7 +21119,7 @@ def run_execution(
                 "trade_update_streams": sorted(update_streams),
                 "trade_update_fill_events": trade_update_fills,
             },
-            "lossless_coverage": dict(coverage_summary),
+            "lossless_coverage": coverage_status(),
             "stop_coverage": {
                 "reconcile_secs": STOP_COVERAGE_RECONCILE_SECS,
                 "last_actions": list(stop_coverage_actions),
@@ -21212,9 +21343,14 @@ def run_execution(
         # Serialize ledger reconciliation with the scheduled observation.
         rows = _merge_scanner_candidate_rows(doc, default_session=session)
         flip_positions: dict[str, list[Any]] = {}
-        if not _reconcile_live_guards(
-            now, session, rows, what="new scanner generation", flip_positions=flip_positions
-        ):
+        try:
+            rebuilt = _reconcile_live_guards(
+                now, session, rows, what="new scanner generation", flip_positions=flip_positions
+            )
+        except Exception:
+            invalidate_coverage()
+            raise
+        if not rebuilt:
             # The room found above was gone when the runner database had opened: nothing was
             # read. As for a deferred generation, the next tick tries again.
             if scan_deferred_since is None:
@@ -21878,7 +22014,17 @@ def run_execution(
                 and guard.regt_trim_target_qty is None
                 and guard.lane.margin_snapshot is not None
                 and guard.lock_tier >= 1
-                and coverage_summary.get("unprotected_shares_count", 0) == 0
+                and unprot_cnt == 0
+                and (
+                    not is_live
+                    or _coverage_increase_hold(
+                        coverage_summary,
+                        environment="LIVE",
+                        account=guard.lane.account,
+                        now_utc=datetime.now(UTC),
+                    )
+                    is None
+                )
                 and _minute_of_day_et(now_et_dt) < conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET
                 and time.monotonic() - guard.last_pyramid_mono >= STOP_REPLACE_MIN_INTERVAL_SECS
                 and time.monotonic() - guard.last_stop_replace_mono
@@ -21899,9 +22045,7 @@ def run_execution(
                     session=session,
                     minute_et=minute_et,
                     now_s=now_et_dt.timestamp(),
-                    unprotected_shares_count=int(
-                        coverage_summary.get("unprotected_shares_count", 0)
-                    ),
+                    unprotected_shares_count=unprot_cnt,
                     entry_hold_held=bool(entry_hold["held"]),
                     check_spread=False,
                 )
@@ -21945,9 +22089,8 @@ def run_execution(
                             asset_cache=asset_policy_cache,
                             evidence_dir=evidence_dir,
                             manifest_dir=manifest_dir,
-                            unprotected_shares_count=int(
-                                coverage_summary.get("unprotected_shares_count", 0)
-                            ),
+                            unprotected_shares_count=unprot_cnt,
+                            coverage_snapshot=coverage_summary,
                             entry_hold_held=bool(entry_hold["held"]),
                             entry_authority=guard.entry_authority,
                             macro_regime=guard.macro_regime,
@@ -21993,7 +22136,7 @@ def run_execution(
                 guards=guards,
                 pending_reverses=pending_reverses,
                 reentry_cooldowns=reentry_cooldowns,
-                unprotected_shares_count=int(coverage_summary.get("unprotected_shares_count", 0)),
+                coverage_snapshot=coverage_summary,
             )
             if dispatched:
                 report("ORDER_ACKNOWLEDGED")
@@ -22183,10 +22326,15 @@ def run_execution(
         if not take_admission_refresh_slots(farm, now.timestamp(), f"the entry into {sym}"):
             _record_tick_skip("ADMISSION_REFRESH_DEFERRED")
             return
-        positions = refresh_accounts(farm, now, session, publish=False) or {}
-        if (
-            not is_live and not set(farm.required_accounts).issubset(positions)
-        ) or sym in farm.symbol_lock.snapshot():
+        try:
+            positions = refresh_accounts(farm, now, session, publish=False) or {}
+        except Exception:
+            invalidate_coverage()
+            raise
+        inventory_incomplete = not set(farm.required_accounts).issubset(positions)
+        if inventory_incomplete:
+            invalidate_coverage()
+        if (not is_live and inventory_incomplete) or sym in farm.symbol_lock.snapshot():
             _record_tick_skip("POSITIONS_INCOMPLETE_OR_LOCKED")
             return
         if (
@@ -22418,7 +22566,14 @@ def run_execution(
         submit_conf_notional_pct: Decimal | None = None
         submit_quality_tier = str(decisive.get("symbol_quality_tier") or "") or None
         if dyn_live_active:
-            if int(coverage_summary.get("unprotected_shares_count", 0)) != 0:
+            coverage_hold = _coverage_increase_hold(
+                coverage_summary,
+                environment="LIVE",
+                account=lane.account,
+                now_utc=datetime.now(UTC),
+            )
+            if coverage_hold:
+                entry_holds[sym] = coverage_hold
                 return
             open_live_notional = _open_live_notional_usd(guards)
             dyn_res = resolve_dynamic_confidence_sizing(
@@ -22671,6 +22826,16 @@ def run_execution(
                     if submit_conf_notional_pct <= 0:
                         entry_holds[sym] = "FEEDBACK_NOTIONAL_ZERO"
                         return
+        if dyn_live_active:
+            coverage_hold = _coverage_increase_hold(
+                coverage_summary,
+                environment="LIVE",
+                account=lane.account,
+                now_utc=datetime.now(UTC),
+            )
+            if coverage_hold:
+                entry_holds[sym] = coverage_hold
+                return
         # Mark symbol attempted strictly after all pre-submit gates and immediately before submit.
         attempts.add(sym)
         try:
@@ -24109,6 +24274,7 @@ def run_execution(
                                     same_tick=tick_pairs,
                                 )
                             except Exception:
+                                invalidate_coverage()
                                 stop_coverage_faults += 1
                                 LOG.exception("Stop-coverage reconcile failed")
                         else:
@@ -24299,11 +24465,11 @@ def _load_staged_tv_preset(manifest_dir: Path, alert_id: str) -> tuple[dict[str,
 
 
 def _read_json_mapping(path: Path) -> Mapping[str, Any] | None:
-    if not path.is_file():
-        return None
     try:
+        if not path.is_file():
+            return None
         loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return loaded if isinstance(loaded, Mapping) else None
 
@@ -24359,15 +24525,17 @@ def _lookup_mover_entry(manifest_dir: Path, symbol: str) -> dict[str, Any] | Non
     return row
 
 
-def _read_unprotected_shares_count(manifest_dir: Path) -> int:
-    doc = _read_json_mapping(manifest_dir / "lossless_coverage_manifest.json")
+def _read_unprotected_shares_count(manifest_dir: Path) -> int | None:
+    """A whole-share count cannot attest zero for fractional or unknown exposure."""
+    doc = _read_json_mapping(manifest_dir / LOSSLESS_COVERAGE_MANIFEST)
     if doc is None:
-        return 0
-    raw = doc.get("unprotected_shares_count", 0)
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return 0
+        return None
+    hold = _coverage_increase_hold(
+        doc, environment="LIVE", now_utc=datetime.now(UTC), from_file=True
+    )
+    if hold == "COVERAGE_UNKNOWN" or (hold and not doc["unprotected_shares_count"]):
+        return None
+    return doc["unprotected_shares_count"]
 
 
 def _lookup_mover_prior_close(manifest_dir: Path, symbol: str) -> Decimal | None:
