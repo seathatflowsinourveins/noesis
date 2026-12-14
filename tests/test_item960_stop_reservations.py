@@ -37,6 +37,7 @@ from tests.test_live_tiers import (
 from tier0_sota import conviction
 from tier0_sota.live import execution as ex
 from tier0_sota.live import paper_farm as pf
+from tier0_sota.live.performance import compute_inventory_parity
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 _NOW = datetime(2026, 10, 12, 15, tzinfo=UTC)
@@ -941,3 +942,83 @@ def test_unreadable_book_on_adoption_cannot_release_a_reservation(tmp_path: Path
     assert guard.lane.counters["protection_faults"] >= 1
     assert not sim.mutating_call_count
     assert sim.inspect_order(legacy.id).status == OrderStatus.NEW
+
+
+@pytest.mark.parametrize("newer", ["unknown", "dormant", "partial"])
+def test_stale_success_cannot_prove_current_stop_coverage(tmp_path: Path, newer: str) -> None:
+    farm, guard, sim = _position(tmp_path)
+    lane = guard.lane
+    sim.submit_order(_limit(10))
+    _repair(farm, guard)
+    inventory = {_SYM: Decimal("10")}
+    parity = compute_inventory_parity(inventory, inventory, checked_at_utc=sim.now)
+    prior = lane.write_status(observation=True, reconcile_clean=True, inventory_parity=parity)
+    assert prior["reconcile_status"] == "OK" and prior["inventory_parity_ok"]
+
+    def audit(stamp: datetime, session: str) -> dict[str, Any]:
+        pairs, faults = ex._read_broker_snapshots(farm, stamp.timestamp())
+        doc = ex.build_lossless_coverage_record(
+            farm,
+            {_SYM: guard},
+            {acct: {p.symbol: p for p in positions} for acct, (positions, _) in pairs.items()},
+            session=session,
+            now_utc=stamp,
+            last_feed_trade={},
+            open_orders={acct: book for acct, (_, book) in pairs.items()},
+        )
+        doc["accounts_not_read"] = sorted(set(farm.required_accounts) - set(pairs))
+        doc["complete"] = not faults and not doc["accounts_not_read"]
+        return doc
+
+    clean = audit(sim.now, "RTH")
+    assert clean["share_protection_table"][0]["executable_stop_cover_shares"] == 10
+    assert (
+        ex._coverage_increase_hold(clean, environment="PAPER", now_utc=sim.now, from_file=True)
+        is None
+    )
+    sim.reset_call_log()
+    if newer == "unknown":
+        updated = lane.write_status(observation=True, reconcile_clean=None)
+        assert updated["reconcile_status"] == "UNVERIFIED"
+        assert (
+            not updated["inventory_parity_ok"]
+            and updated["inventory_parity_reason"] == "not_checked"
+        )
+        assert not lane.stamp_inventory_parity(
+            parity, expected_observer_utc=prior["last_observer_utc"]
+        )
+        stamp = sim.now.replace(minute=1)
+        with patch.object(sim, "get_all_positions", side_effect=TimeoutError):
+            current = audit(stamp, "RTH")
+        assert current["accounts_not_read"] == [lane.account]
+        assert not current["all_shares_protected"] and not current["share_protection_table"]
+        assert (
+            ex._coverage_increase_hold(current, environment="PAPER", now_utc=stamp, from_file=True)
+            == "COVERAGE_UNKNOWN"
+        )
+    else:
+        dormant = newer == "dormant"
+        stamp = sim.now.replace(hour=21 if dormant else 15, minute=1)
+        if not dormant:
+            sim.open_position(_SYM, 4, "100")
+        guard.last_trade_ts = stamp
+        guard.last_price_mono = guard.last_heartbeat_mono = ex.time.monotonic()
+        current = audit(stamp, "AFTER_HOURS" if dormant else "RTH")
+        (row,) = current["share_protection_table"]
+        assert row["resting_stop_shares"] == 10
+        assert row["stop_supervision"] == "PROCESS_ONLY"
+        if dormant:
+            assert row["executable_stop_cover_shares"] == 0
+            assert row["synthetically_supervised_shares"] == 10
+            (child,) = row["stop_protection_classifications"]
+            assert not child["counts_as_executable_cover"]
+            assert child["reason"] == "SESSION_AFTER_HOURS_STOPS_DORMANT"
+        else:
+            assert row["mode"] == "NATIVE_PARTIAL"
+            assert row["executable_stop_cover_shares"] == 10
+            assert row["synthetically_supervised_shares"] == 4
+            assert (
+                row["owner_criterion_held_transition"]
+                == "WORKING_STOP_COVER_SHORTFALL_UNTIL_RESTORATION"
+            )
+    assert not sim.mutating_call_count
