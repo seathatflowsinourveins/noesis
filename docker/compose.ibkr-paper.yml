@@ -17,7 +17,7 @@ services:
     # Local Openbox-enabled derivative built from pinned digest in docker/Dockerfile.ibkr-paper.
     # pull_policy: never skips registry pulls on a cold host (building directly from local build:)
     # while reusing the cached local tag on a warm host without unnecessary rebuilds.
-    image: tier0-sota-ibkr-paper:10.53.1b
+    image: tier0-sota-ibkr-paper:10.53.1c
     pull_policy: never
     build:
       context: .
@@ -57,8 +57,8 @@ services:
       GATEWAY_OR_TWS: gateway
       IBC_COMMAND: gateway
       HOME: /home/ibgateway
-      IB_GATEWAY_VERSION: "10.53.1b"
-      TWS_MAJOR_VRSN: "10.53.1b"
+      IB_GATEWAY_VERSION: "10.53.1c"
+      TWS_MAJOR_VRSN: "10.53.1c"
       IBC_PATH: /home/ibgateway/ibc
       IBC_INI: /home/ibgateway/ibc/config.ini
       IBC_INI_TMPL: /home/ibgateway/ibc/config.ini.tmpl
