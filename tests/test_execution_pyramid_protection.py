@@ -10,6 +10,8 @@ from typing import Any
 from unittest.mock import call, patch
 
 import pytest
+from alpaca.common.exceptions import APIError
+from alpaca.common.rest import RESTClient
 from requests import Response
 from requests.exceptions import ReadTimeout
 from tests.alpaca_sim import FaultInjectingAlpacaSim
@@ -701,6 +703,7 @@ def test_adapter_trading_client_retry_defaults(tmp_path: Path, live: bool) -> No
     [
         ("rejected", 1, 0),
         ("accepted_504", 4, 3),
+        ("late_fill_504", 4, 3),
         ("before_send", 0, 0),
         ("lost_response", 1, 0),
         ("throttled", 4, 3),
@@ -721,7 +724,7 @@ def test_exit_sdk_transport_outcomes(tmp_path: Path, outcome: str, wires: int, w
     submit = sim.submit_order
     exit_requests = []
     wire_ids = []
-    accepted = outcome in {"accepted_504", "lost_response"}
+    accepted = outcome in {"accepted_504", "lost_response", "late_fill_504"}
 
     def route(request: Any) -> Any:
         if not request.client_order_id.startswith("exit-pyr-"):
@@ -734,6 +737,8 @@ def test_exit_sdk_transport_outcomes(tmp_path: Path, outcome: str, wires: int, w
         wire_ids.append(json.loads(prepared.body)["client_order_id"])
         if (outcome == "accepted_504" and len(wire_ids) == 3) or outcome == "lost_response":
             submit(exit_requests[0])
+        if outcome == "late_fill_504" and len(wire_ids) == 1:
+            submit(exit_requests[0])
         if outcome == "lost_response":
             raise ReadTimeout("response lost after acceptance")
         response = Response()
@@ -742,6 +747,7 @@ def test_exit_sdk_transport_outcomes(tmp_path: Path, outcome: str, wires: int, w
         return response
 
     with (
+        patch.object(sim, "auto_fill", outcome != "late_fill_504"),
         patch.object(ex.time, "monotonic", return_value=eligible),
         patch.object(sim, "submit_order", route),
         patch.object(client._session, "send", side_effect=wire) as transport,
@@ -760,9 +766,17 @@ def test_exit_sdk_transport_outcomes(tmp_path: Path, outcome: str, wires: int, w
         assert transport.call_count == wires
         assert wire_ids == [request.client_order_id] * wires
         assert sdk_clock.sleep.call_args_list == [call(3)] * waits
-        assert (
-            _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == (1000 if accepted else 1007)
+        assert bool(guard.lane.counters.get("order_call_rate_refused_submit")) == (
+            outcome == "throttled"
         )
+        if outcome == "late_fill_504":
+            assert _position_qty(sim, _SYM) == 1007 and _stop_cover_qty(sim, _SYM) == 1000
+        else:
+            assert (
+                _stop_cover_qty(sim, _SYM)
+                == _position_qty(sim, _SYM)
+                == (1000 if accepted else 1007)
+            )
         if outcome == "rejected":
             assert guard.pyramid_protective_cid is None
         else:
@@ -770,12 +784,137 @@ def test_exit_sdk_transport_outcomes(tmp_path: Path, outcome: str, wires: int, w
             sim.fail_next("get_order_by_client_id", 404)
             ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
             assert guard.pyramid_protective_cid == request.client_order_id
+            assert _add(guard)["reason"] == "PYRAMID_PROTECTION_PENDING"
+            if outcome == "late_fill_504":
+                sim.fill(sim.get_order_by_client_id(request.client_order_id).id)
         ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+        assert (
+            _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == (1000 if accepted else 1007)
+        )
         assert len(exit_requests) == 1 and transport.call_count == wires
         assert (guard.pyramid_pending_cid is None) == (accepted or outcome == "rejected")
         assert len([c for c in sim.calls("submit_order") if c.payload["type"] == "market"]) == int(
             accepted
         )
+
+
+def test_sdk_zero_or_empty_retry_arguments_keep_defaults() -> None:
+    client = RESTClient(
+        "https://fixture.invalid",
+        api_key=_FAKE_PAPER_KEY_ID,
+        secret_key=_FAKE_KEY_VALUE,
+        retry_attempts=0,
+        retry_wait_seconds=0,
+        retry_exception_codes=[],
+    )
+    assert (client._retry, client._retry_wait, client._retry_codes) == (3, 3, [429, 504])
+
+
+@pytest.mark.parametrize("verb", ["PATCH", "DELETE"])
+@pytest.mark.parametrize("outcome", ["accepted_504", "late_fill_504", "throttled", "before_send"])
+def test_stop_sdk_transport_outcomes(tmp_path: Path, verb: str, outcome: str) -> None:
+    """Observe SDK retries below the request loop, including a separate caller's cancel."""
+    farm, guard, sim = _covered(tmp_path)
+    client = pf.build_alpaca_live_clients(_FAKE_LIVE_KEY_ID, _FAKE_KEY_VALUE).trading
+    (prior,) = _resting_stops(sim, _SYM)
+    guard.pyramid_pending_cid = ""
+    patching = verb == "PATCH"
+    accepted = outcome in {"accepted_504", "late_fill_504"}
+    if patching:
+        sim.open_position(_SYM, 7, "105")
+    else:
+        sim.defer_cancels(show_pending_cancel=True)
+    method = "replace_order_by_id" if patching else "cancel_order_by_id"
+    venue = getattr(sim, method)
+    requests = []
+    wire_targets = []
+    wires = 0 if outcome == "before_send" else 4
+
+    def route(*args: Any) -> Any:
+        requests.append(args)
+        return getattr(client, method)(*args)
+
+    def wire(prepared: Any, **kwargs: Any) -> Response:
+        assert prepared.method == verb and prepared.url.endswith(f"/v2/orders/{prior.id}")
+        wire_targets.append((prepared.url, prepared.body))
+        if accepted and len(wire_targets) == 1:
+            venue(*requests[0])
+        response = Response()
+        response.status_code = 429 if outcome == "throttled" else 504
+        response._content = b'{"code": 1, "message": "offline unresolved write"}'
+        return response
+
+    with (
+        patch.object(sim, method, route),
+        patch.object(client._session, "send", side_effect=wire) as transport,
+        patch.object(
+            client._session, "prepare_request", wraps=client._session.prepare_request
+        ) as prepare,
+        patch("alpaca.common.rest.time") as sdk_clock,
+    ):
+        if outcome == "before_send":
+            prepare.side_effect = OSError("failed before delivery")
+        if patching:
+            # The first read can see only the old order. The post-PATCH lookup
+            # and both verification reads fail before the next supervisor pass.
+            get_orders = sim.get_orders
+
+            def read(*args: Any, **kwargs: Any) -> Any:
+                if requests:
+                    raise TimeoutError("order book unavailable")
+                return get_orders(*args, **kwargs)
+
+            sim.fail_next("get_order_by_client_id", 503)
+            with patch.object(sim, "get_orders", read):
+                actions = ex.ensure_native_protective_stops(
+                    farm, {_SYM: guard}, session="RTH", now_utc=_NOW
+                )
+            original_id = guard.pyramid_protective_cid
+            assert original_id and original_id == requests[0][1].client_order_id
+            if wires:
+                assert json.loads(wire_targets[0][1])["client_order_id"] == original_id
+            assert any(a.endswith(":PYRAMID_PROTECTION_PENDING") for a in actions)
+        else:
+            # The tranche never cancels. Exercise the existing lane adapter
+            # while a tranche needs verification, keeping the prior stop id.
+            with pytest.raises(OSError if not wires else APIError) as error:
+                guard.lane.broker_cancel(prior.id)
+            if isinstance(error.value, APIError):
+                assert error.value.status_code == (429 if outcome == "throttled" else 504)
+            original_id = prior.client_order_id
+            with patch.object(ex, "_pyramid_book", return_value=None):
+                actions = ex.ensure_native_protective_stops(
+                    farm, {_SYM: guard}, session="RTH", now_utc=_NOW
+                )
+            assert any(a.endswith(":PYRAMID_BOOK_UNREADABLE") for a in actions)
+            assert sim.get_order_by_client_id(original_id).id == prior.id
+        assert len(requests) == 1 and requests[0][0] == prior.id
+        assert prepare.call_count == max(wires, 1)
+        assert transport.call_count == wires and len(set(wire_targets)) == int(wires > 0)
+        assert sdk_clock.sleep.call_args_list == [call(3)] * (3 if wires else 0)
+        counter = (
+            "order_call_rate_refused_replace" if patching else "order_call_rate_refused_cancel"
+        )
+        assert bool(guard.lane.counters.get(counter)) == (outcome == "throttled")
+        assert _add(guard)["reason"] == "PYRAMID_PROTECTION_PENDING"
+        assert not sim.calls("submit_order")
+        if accepted:
+            order = sim.get_order_by_client_id(original_id)
+            if outcome == "late_fill_504":
+                sim.fill_partial(order.id, 7)
+            if not patching:
+                sim.complete_cancel()
+        elif patching:
+            # A failed lookup gives neither success nor permission to retry.
+            sim.fail_next("get_order_by_client_id", 503)
+        ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+        assert len(requests) == 1 and transport.call_count == wires
+        if patching and not accepted:
+            assert guard.pyramid_protective_cid == original_id
+            assert not sim.calls("submit_order")
+        else:
+            assert guard.pyramid_pending_cid is None
+            assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) > 0
 
 
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
