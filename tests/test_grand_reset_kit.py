@@ -4028,7 +4028,7 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     # Pin pull_policy: never so cold hosts skip registry pull and build locally from Dockerfile,
     # while warm hosts reuse the cached local tag without unnecessary rebuilds; prod-sync builds
     # explicitly on Dockerfile change.
-    assert svc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+    assert svc.get("image") == "tier0-sota-ibkr-paper:10.53.1c"
     assert svc.get("pull_policy") == "never"
     assert svc.get("pull_policy") not in {None, "build", "always", "missing"}
     assert svc.get("build") == {"context": ".", "dockerfile": "Dockerfile.ibkr-paper"}
@@ -4079,8 +4079,8 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
         "GATEWAY_OR_TWS": "gateway",
         "IBC_COMMAND": "gateway",
         "HOME": "/home/ibgateway",
-        "IB_GATEWAY_VERSION": "10.53.1b",
-        "TWS_MAJOR_VRSN": "10.53.1b",
+        "IB_GATEWAY_VERSION": "10.53.1c",
+        "TWS_MAJOR_VRSN": "10.53.1c",
         "IBC_PATH": "/home/ibgateway/ibc",
         "IBC_INI": "/home/ibgateway/ibc/config.ini",
         "IBC_INI_TMPL": "/home/ibgateway/ibc/config.ini.tmpl",
@@ -4244,8 +4244,8 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
     df_text = df_bytes.decode("utf-8")
 
     expected_base = (
-        "ghcr.io/gnzsnz/ib-gateway:10.53.1b"
-        "@sha256:88c0ea5289518544f50b46af5f121f9d438c0af2d62572b9fc79c2a4f489512b"
+        "ghcr.io/gnzsnz/ib-gateway:10.53.1c"
+        "@sha256:d87c79dc1232803d409c65cb74da5c5696928d18bd95bad80598fbe6b86aa323"
     )
     non_comment_lines = [
         line.strip()
@@ -4296,8 +4296,8 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
         "GATEWAY_OR_TWS": "gateway",
         "IBC_COMMAND": "gateway",
         "HOME": "/home/ibgateway",
-        "IB_GATEWAY_VERSION": "10.53.1b",
-        "TWS_MAJOR_VRSN": "10.53.1b",
+        "IB_GATEWAY_VERSION": "10.53.1c",
+        "TWS_MAJOR_VRSN": "10.53.1c",
         "IBC_PATH": "/home/ibgateway/ibc",
         "IBC_INI": "/home/ibgateway/ibc/config.ini",
         "IBC_INI_TMPL": "/home/ibgateway/ibc/config.ini.tmpl",
@@ -4358,7 +4358,7 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
         svc_doc = rendered_doc["services"]["ibkr-paper"]
         assert "env_file" not in svc_doc
         assert svc_doc.get("pull_policy") == "never"
-        assert svc_doc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+        assert svc_doc.get("image") == "tier0-sota-ibkr-paper:10.53.1c"
         assert svc_doc.get("build", {}).get("dockerfile") == "Dockerfile.ibkr-paper"
         rendered_env = svc_doc["environment"]
         assert set(rendered_env.keys()) == allowed_env_keys, (

@@ -2114,7 +2114,7 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert "env_file" not in ibkr_compose_svc
     assert ibkr_compose_svc["environment"].get("TWS_USERID") == "${TWS_USERID:-}"
     assert ibkr_compose_svc["environment"].get("TWS_PASSWORD") == "${TWS_PASSWORD:-}"
-    assert ibkr_compose_svc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+    assert ibkr_compose_svc.get("image") == "tier0-sota-ibkr-paper:10.53.1c"
     assert ibkr_compose_svc.get("pull_policy") == "never"
     assert ibkr_compose_svc.get("build") == {
         "context": ".",
