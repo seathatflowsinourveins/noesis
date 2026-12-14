@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from tests import movers_support
 
+from tier0_sota.live.compounding_feedback import atomic_write_json
 from tier0_sota.live.ranking_contract import (
     GRAND_MARKET_RANKING_SCHEMA,
     RISK_KERNEL_SHA256,
@@ -3243,7 +3244,19 @@ def _publish_session(evidence, instant, session, gap=0):
                 unprotected_shares_count=gap,
                 mode="NATIVE_PARTIAL" if gap else "NATIVE_BROKER_STOP",
             )
-        path.write_text(json.dumps(doc))
+        # Match the observer publisher's replace semantics. Truncating a watched file can
+        # enqueue TELEMETRY_INVALID_JSON before the completed session becomes visible.
+        atomic_write_json(path, doc)
+
+
+def test_629_session_rollover_atomic_publication(evidence):
+    """A reader already holding the observer file must finish the prior generation."""
+    path = evidence["observer"]
+    before = path.read_bytes()
+    with path.open("rb") as reader:
+        _publish_session(evidence, _OVERNIGHT, "OVERNIGHT")
+        assert reader.read() == before
+    assert json.loads(path.read_bytes())["active_session"] == "OVERNIGHT"
 
 
 @pytest.mark.parametrize("day,previous", [(14, "CLOSED"), (15, "AFTER_HOURS")])
@@ -3277,7 +3290,10 @@ def test_629_session_rollover(evidence, monkeypatch, day, previous, gap):
         assert expired["adverse_unprotected_shares"] == (gap or None)
         assert expired["adverse_observed_at_utc"] == (before.isoformat() if gap else None)
 
-        _publish_session(evidence, after, "OVERNIGHT")
+        # Publish this coherent fixture in a single watcher turn. The idle expiry above
+        # still has no writes or notifications, and the next frame must be the recovery.
+        ws.portal.call(_publish_session, evidence, after, "OVERNIGHT")
+        notify_terminal_feed_updated(evidence["observer"])
         assert _display("paper-farm")["ready"]
         for row in (_display("finos-live-tier1"), ws.receive_json()["rows"][0]):
             assert row["active_session"] == "OVERNIGHT"
