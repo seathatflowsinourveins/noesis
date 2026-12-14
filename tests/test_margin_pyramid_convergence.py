@@ -2520,7 +2520,10 @@ def test_eod_regt_trim_partial_keep_tight_rate_budget_preserves_stop_protection(
     now_ts = sim.now.timestamp()
     _leave_exit_tokens_for_the_trim(lane, now_ts, 1)
 
-    res_def = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    pairs: execution._BrokerPairs = {}
+    res_def = execution.reconcile_eod_regt_trims(
+        farm, guards, session="RTH", now_utc=sim.now, coverage_pairs=pairs
+    )
     assert res_def == ["ALPACA_PA1:NVDA:REGT_TRIM_DEFERRED_RATE_BUDGET"]
     assert guard.regt_trim_target_qty is None
     assert lane.counters.get("stop_resizes", 0) == 0
@@ -2533,8 +2536,13 @@ def test_eod_regt_trim_partial_keep_tight_rate_budget_preserves_stop_protection(
     assert len(open_mid) == 1
     assert int(Decimal(str(open_mid[0].qty))) == 3000
 
+    # As in the supervisor, reuse the synthetic pair from the non-mutating trim pass.
+    assert "ALPACA_PA1" in pairs
     assert (
-        execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now) == []
+        execution.ensure_native_protective_stops(
+            farm, guards, session="RTH", now_utc=sim.now, snapshots=pairs
+        )
+        == []
     )
     cov = execution.build_lossless_coverage_record(
         farm,
@@ -2820,7 +2828,7 @@ def test_eod_regt_trim_multi_symbol_pending_replace_reserves_followup_exit_budge
     for g in guards.values():
         g.last_stop_replace_mono = 0.0
 
-    # Leave exactly 3 exit tokens in rate_budget (2 needed per symbol: stop resize + trim).
+    # Three slots cover the fresh by-ID read, stop resize and reserved follow-up trim.
     now_ts = sim.now.timestamp()
     _leave_exit_tokens_for_the_trim(lane, now_ts, 3)
 
@@ -2831,7 +2839,7 @@ def test_eod_regt_trim_multi_symbol_pending_replace_reserves_followup_exit_budge
     }
     assert guards["NVDA"].regt_trim_reserved_exit_ts is not None
     assert guards["SOXX"].regt_trim_target_qty is None
-    assert len(lane.rate_budget._timestamps) == lane.rate_budget.max_rpm - 1
+    assert not lane.rate_budget.try_consume(now_ts, is_exit=True)
 
     cov1 = execution.build_lossless_coverage_record(
         farm,
@@ -2856,7 +2864,11 @@ def test_eod_regt_trim_multi_symbol_pending_replace_reserves_followup_exit_budge
         "ALPACA_PA1:SOXX:REGT_TRIM_DEFERRED_RATE_BUDGET",
     }
     assert guards["NVDA"].regt_trim_reserved_exit_ts is None
-    assert len(lane.rate_budget._timestamps) == lane.rate_budget.max_rpm - 1
+    assert not lane.rate_budget.try_consume(now_ts, is_exit=True)
+    assert execution.ensure_native_protective_stops(
+        farm, guards, session="RTH", now_utc=sim.now
+    ) == ["ALPACA_PA1:*:READ_DEFERRED"]
+    _refill_trim_budget(lane)
     assert (
         execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now) == []
     )
@@ -2880,7 +2892,7 @@ def test_eod_regt_trim_multi_symbol_pending_replace_reserves_followup_exit_budge
 def test_eod_regt_trim_single_symbol_pending_replace_two_token_race_protected(
     tmp_path: pathlib.Path,
 ) -> None:
-    """With 2 tokens under pending_replace, Tick 1 reserves Tick 2's trim token against steals."""
+    """A by-ID check cannot spend the reserved trim token and strand a smaller stop."""
     trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)
     sim = FaultInjectingAlpacaSim(
         start=trim_utc,
@@ -2915,6 +2927,13 @@ def test_eod_regt_trim_single_symbol_pending_replace_two_token_race_protected(
     now_ts = sim.now.timestamp()
     _leave_exit_tokens_for_the_trim(lane, now_ts, 2)
 
+    before = sim.mutating_call_count
+    assert execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now) == [
+        "ALPACA_PA1:NVDA:REGT_TRIM_DEFERRED_RATE_BUDGET"
+    ]
+    assert sim.mutating_call_count == before
+    assert sum(int(Decimal(str(o.qty))) for o in sim.inspect_orders("open", "NVDA")) == 3000
+    _leave_exit_tokens_for_the_trim(lane, now_ts, 3)
     r1 = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
     assert r1 == ["ALPACA_PA1:NVDA:REGT_TRIM_STOP_RESIZE_PENDING"]
     assert guard.regt_trim_reserved_exit_ts is not None
@@ -3537,14 +3556,16 @@ def test_eod_regt_trim_price_dip_after_partial_cancel_never_leaves_uncovered_sha
         sim_zero.external_cancel(o.id)
     now_ts = sim_zero.now.timestamp()
     _leave_exit_tokens_for_the_trim(zero_lane, now_ts, 1)
+    pairs: execution._BrokerPairs = {}
     res_z1 = execution.reconcile_eod_regt_trims(
-        zero_farm, zero_guards, session="RTH", now_utc=sim_zero.now
+        zero_farm, zero_guards, session="RTH", now_utc=sim_zero.now, coverage_pairs=pairs
     )
     assert res_z1 == ["ALPACA_PA1:NVDA:REGT_TRIM_DEFERRED_RATE_BUDGET"]
     assert int(Decimal(str(sim_zero.get_open_position("NVDA").qty))) == 3000
-    # Remaining 1 slot lets ensure_native_protective_stops protect all 3000 shares.
+    # Reuse the non-mutating trim's synthetic reads, leaving one slot for the stop.
+    assert "ALPACA_PA1" in pairs
     execution.ensure_native_protective_stops(
-        zero_farm, zero_guards, session="RTH", now_utc=sim_zero.now
+        zero_farm, zero_guards, session="RTH", now_utc=sim_zero.now, snapshots=pairs
     )
     assert sum(int(Decimal(str(o.qty))) for o in sim_zero.inspect_orders("open", "NVDA")) == 3000
 

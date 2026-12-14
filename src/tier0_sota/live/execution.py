@@ -14241,7 +14241,11 @@ def _reconcile_regt_split_cover(
         own, other_fixed, cover_qty=cover_qty, remaining_qty=trim_plan.remaining_qty
     )
     if single_target is not None:
-        if (gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=2)) is not None:
+        # Never let the PAPER by-ID check spend the follow-up trim's slot.
+        slots = 3 if lane.environment == "PAPER" and single_desired > 0 else 2
+        if (
+            gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=slots)
+        ) is not None:
             _clear_regt_trim_target(guard)
             return gate, False
         tag, is_pending = _replace_fixed_stop_for_regt(
@@ -14280,6 +14284,10 @@ def _reconcile_regt_split_cover(
         elif need_fixed_topup or need_fixed_shrink:
             fixed_op_slots = 1
         needed_slots = (1 if try_replace_trail else 0) + 1 + fixed_op_slots + 1
+        if lane.environment == "PAPER":
+            needed_slots += int(try_replace_trail) + int(
+                need_fixed_shrink or (need_fixed_topup and bool(own))
+            )
         if (
             gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=needed_slots)
         ) is not None:
@@ -14479,6 +14487,8 @@ def _reconcile_regt_split_cover(
     anchor_desired = max(0, trim_plan.remaining_qty - (rem_cover - anchor_qty))
     grow_slots = 1 if anchor_desired > anchor_qty and cancels else 0
     needed_slots = max(1, len(cancels)) + 1 + grow_slots + 1
+    if lane.environment == "PAPER" and anchor_desired not in {0, anchor_qty}:
+        needed_slots += 1  # by-ID PATCH check
     if (
         gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=needed_slots)
     ) is not None:
