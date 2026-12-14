@@ -12,6 +12,7 @@ from unittest.mock import call, patch
 import pytest
 from alpaca.common.exceptions import APIError
 from alpaca.common.rest import RESTClient
+from alpaca.trading.enums import OrderSide, OrderStatus
 from requests import Response
 from requests.exceptions import ReadTimeout
 from tests.alpaca_sim import FaultInjectingAlpacaSim
@@ -1047,6 +1048,44 @@ def test_protective_journal_fault_does_not_block_repair(tmp_path: Path) -> None:
     assert guard.lane.counters["protection_faults"] == 1
     assert guard.pyramid_pending_cid is None
     assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1000
+
+
+@pytest.mark.parametrize("status", [404, 503])
+def test_exit_position_read_failure_retains_identity(tmp_path: Path, status: int) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    request = _timeout_tranche_exit(guard, sim)
+    sim.fail_next("get_open_position", status, times=2)
+    actions = ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    expected = (
+        "PYRAMID_POSITION_NOT_FOUND_404"
+        if status == 404
+        else "PYRAMID_POSITION_UNREADABLE_HTTP_503"
+    )
+    assert f"{guard.lane.account}:{_SYM}:{expected}" in actions
+    assert f"{guard.lane.account}:{_SYM}:PYRAMID_EXIT_UNRESOLVED" in actions
+    assert guard.pyramid_protective_cid == request.client_order_id
+    assert guard.pyramid_pending_cid is not None
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1007
+    assert not any(c.payload["type"] == "market" for c in sim.calls("submit_order"))
+
+
+@pytest.mark.parametrize("conflict", ["pending_cancel", "entry"])
+def test_ioc_absence_normalizes_order_symbols(tmp_path: Path, conflict: str) -> None:
+    _, guard, sim = _covered(tmp_path)
+    guard.pyramid_pending_cid = "noesis-pyr-unresolved"
+    guard.pyramid_start_qty = Decimal(1000)
+    orders = sim.get_orders()
+    orders[0].symbol = " nvDa "
+    if conflict == "pending_cancel":
+        orders[0].status = OrderStatus.PENDING_CANCEL
+    else:
+        entry = orders[0].model_copy(
+            update={"side": OrderSide.BUY, "client_order_id": "different-entry"}
+        )
+        orders.append(entry)
+    with patch.object(ex, "_read_open_order_book", return_value=(orders, True)):
+        book = ex._pyramid_book(guard, sim)
+    assert book is not None and not book.ioc_absent_at_start
 
 
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:

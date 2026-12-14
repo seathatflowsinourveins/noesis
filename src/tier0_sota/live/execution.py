@@ -11894,6 +11894,13 @@ def ensure_native_protective_stops(
                     guard.save()
                 if fault:
                     actions.append(f"{acct}:{sym}:{fault}")
+                if (
+                    guard.pyramid_protective_cid
+                    and guard.pyramid_protective_cid.startswith("exit-pyr-")
+                    and book is None
+                    and fault != "PYRAMID_EXIT_UNRESOLVED"
+                ):
+                    actions.append(f"{acct}:{sym}:PYRAMID_EXIT_UNRESOLVED")
                 if guard.pyramid_pending_cid and fault != "PYRAMID_IOC_UNRESOLVED":
                     actions.append(f"{acct}:{sym}:PYRAMID_IOC_UNRESOLVED")
                 if (book is not None and book.verified) or (
@@ -14791,13 +14798,15 @@ class _PyramidBook:
 
 def _pyramid_book(guard: Guard, broker: Any) -> _PyramidBook | None:
     """Read actual inventory and reservations together after each tranche mutation."""
-    sym, long = guard.symbol, guard.side == "LONG"
+    sym, long = guard.symbol.strip().upper(), guard.side == "LONG"
     exit_side = "sell" if long else "buy"
     orders, complete = _read_open_order_book(broker)
     if orders is None or not complete:
         return None
     try:
         pos = broker.get_open_position(sym)
+    except APIError:
+        raise  # The reconciler distinguishes a missing position from a service fault.
     except Exception as exc:  # noqa: BLE001
         LOG.warning("Tranche position read failed for %s: %s", sym, exc)
         return None
@@ -14846,7 +14855,7 @@ def _pyramid_book(guard: Guard, broker: Any) -> _PyramidBook | None:
     settled = available == qty - reserved and not any(
         _order_status_text(o) in {"pending_cancel", "pending_new", "pending_replace"}
         for o in orders
-        if getattr(o, "symbol", None) == sym
+        if str(getattr(o, "symbol", "")).strip().upper() == sym
     )
     cid = guard.pyramid_protective_cid
     stop_absent_and_free = (
@@ -14862,7 +14871,7 @@ def _pyramid_book(guard: Guard, broker: Any) -> _PyramidBook | None:
         and not any(
             getattr(o, "client_order_id", None) == guard.pyramid_pending_cid
             or (
-                getattr(o, "symbol", None) == sym
+                str(getattr(o, "symbol", "")).strip().upper() == sym
                 and _enum_text(getattr(o, "side", "")) != exit_side
             )
             for o in orders
@@ -14889,7 +14898,10 @@ def _pyramid_order(broker: Any, cid: str, symbol: str) -> tuple[Any | None, bool
     except Exception as exc:  # noqa: BLE001
         LOG.warning("Unresolved tranche order %s for %s: %s", cid, symbol, exc)
         return None, isinstance(exc, APIError) and exc.status_code == 404
-    if getattr(order, "client_order_id", None) != cid or getattr(order, "symbol", None) != symbol:
+    if (
+        getattr(order, "client_order_id", None) != cid
+        or str(getattr(order, "symbol", "")).strip().upper() != symbol.strip().upper()
+    ):
         return None, False
     return order, False
 
@@ -14943,6 +14955,20 @@ def _pyramid_reconcile(
             # A later lookup may read 404 even after a witnessed fill. Keep the
             # evidence across unreadable books, supervisor passes and restarts.
             guard.pyramid_terminal_fill_qty = filled
+
+    def read_book() -> tuple[_PyramidBook | None, str | None]:
+        try:
+            return _pyramid_book(guard, broker), None
+        except APIError as exc:
+            # A 404 is evidence of possible flatness, never a zero position.
+            reason = (
+                "PYRAMID_POSITION_NOT_FOUND_404"
+                if exc.status_code == 404
+                else f"PYRAMID_POSITION_UNREADABLE_HTTP_{exc.status_code}"
+            )
+            LOG.warning("Tranche position read for %s: %s", sym, reason)
+            return None, reason
+
     retry_exit_cid = None
     for attempt in range(3):
         # Size only from a pair read after the last order lookup (including an exit fill).
@@ -14954,19 +14980,18 @@ def _pyramid_reconcile(
             exit_fill = _pyramid_terminal_fill(order, side.value)
             if exit_fill:
                 guard.pyramid_exit_fill_qty = exit_fill
-        book = _pyramid_book(guard, broker)
+        book, read_fault = read_book()
         if book is None:
             # A failed read immediately after a fill leaves the add at risk. Retry the
             # complete pair once, without reusing either half of a failed snapshot.
-            book = _pyramid_book(guard, broker)
+            book, retry_fault = read_book()
             if book is None:
                 # After a submit or replace, the supervisor's earlier snapshot
                 # predates our in-flight order, even when we reused a client id.
                 if attempt and cid:
                     return None, "PYRAMID_PROTECTION_PENDING"
-                return (
-                    None,
-                    "PYRAMID_EXIT_UNRESOLVED" if pending_exit else "PYRAMID_BOOK_UNREADABLE",
+                return None, retry_fault or read_fault or (
+                    "PYRAMID_EXIT_UNRESOLVED" if pending_exit else "PYRAMID_BOOK_UNREADABLE"
                 )
         if guard.pyramid_pending_cid and filled is not None:
             # Both position endpoints can lag the IOC together. A return to the
@@ -15081,7 +15106,7 @@ def _pyramid_reconcile(
                 if guard.pyramid_protective_cid and listed_qty is not None:
                     # This pass just sent an exit. Only a post-submit pair can
                     # authorize same-pass repair. The earlier pair may now be flat.
-                    after = _pyramid_book(guard, broker)
+                    after, _ = read_book()
                     if after is not None and after.settled:
                         return after, "PYRAMID_EXIT_UNRESOLVED"
                 return book, "PYRAMID_EXIT_UNCONFIRMED"
@@ -15091,7 +15116,7 @@ def _pyramid_reconcile(
             guard.last_exit_submit_mono = time.monotonic()
             lane.record_rpm_activity("exits", now.timestamp())
             # Do not publish the pre-exit inventory as a successful enlarged position.
-            after = _pyramid_book(guard, broker)
+            after, _ = read_book()
             if after is not None and after.qty < book.qty and not guard.pyramid_pending_cid:
                 # The submit acknowledgement can precede the fill. When both
                 # order and inventory confirm the sale, only coverage is pending.
