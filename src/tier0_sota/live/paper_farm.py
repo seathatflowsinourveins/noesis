@@ -262,6 +262,7 @@ _IBKR_SUBMITTER_TELEMETRY_KEYS: tuple[str, ...] = (
     "native_covered_shares",
     "enforceable_managed_covered_shares",
     "unprotected_shares_count",
+    "unprotected_shares_count_at_utc",
     "synthetic_supervisor_armed",
     "synthetic_exit_route_verified",
     "synthetic_exit_demonstrated",
@@ -9492,6 +9493,8 @@ class IbkrPaperAdapter:
             "unprotected_shares_count": (
                 int(sub_snap["unprotected_shares_count"]) if sub_snap is not None else 0
             ),
+            "unprotected_shares_count_at_utc": status_ts,
+            "submitter_telemetry_copied": False,
             "synthetic_supervisor_armed": (
                 bool(sub_snap["synthetic_supervisor_armed"]) if sub_snap is not None else False
             ),
@@ -9522,6 +9525,20 @@ class IbkrPaperAdapter:
             for key in _IBKR_SUBMITTER_TELEMETRY_KEYS:
                 if key in prior:
                     payload[key] = prior[key]
+            if "unprotected_shares_count" in prior:
+                payload["submitter_telemetry_copied"] = True
+                if "unprotected_shares_count_at_utc" not in prior:
+                    prior_gen = prior.get("generated_at_utc")
+                    prior_obs = prior.get("last_observer_utc")
+                    if (
+                        prior.get("submitter_telemetry_copied") is not True
+                        and isinstance(prior_gen, str)
+                        and prior_gen
+                        and prior_gen != prior_obs
+                    ):
+                        payload["unprotected_shares_count_at_utc"] = prior_gen
+                    else:
+                        payload.pop("unprotected_shares_count_at_utc", None)
         _atomic_write_json(self.status_path, payload)
         return payload
 

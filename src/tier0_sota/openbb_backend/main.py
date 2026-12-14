@@ -2012,11 +2012,19 @@ def _report_time(
         return None
     if source == "BROKER":
         # A submitter-less observer tick can re-stamp copied counts (paper_farm.write_status).
-        copied = stamp == _parse_utc_iso(doc.get("last_observer_utc"))
+        copied_flag = doc.get("submitter_telemetry_copied")
+        if copied_flag is not None and not isinstance(copied_flag, bool):
+            issues.append("BROKER_ORIGINAL_TIME_UNKNOWN")
+            return None
+        observer_stamp = _parse_utc_iso(doc.get("last_observer_utc"))
+        observed_tick = observer_stamp is not None and stamp == observer_stamp
+        copied = copied_flag if isinstance(copied_flag, bool) else observed_tick
         original = "unprotected_shares_count_at_utc"
-        if copied or original in doc:
+        if copied or observed_tick or original in doc:
             count_time = _parse_utc_iso(doc.get(original))
-            if count_time is None or (copied and count_time == stamp):
+            if count_time is None or (
+                observed_tick and copied_flag is None and count_time == stamp
+            ):
                 issues.append("BROKER_ORIGINAL_TIME_UNKNOWN")
                 return None
             stamp = count_time
@@ -2210,13 +2218,19 @@ def _adverse_gap(
 
     if "lossless_coverage" in exe:
         nested = _as_dict(exe["lossless_coverage"])
+        cov_ts = (
+            _parse_utc_iso(cov.get("generated_at_utc"))
+            if cov and _matches_plane(cov, is_paper_plane)
+            else None
+        )
+        nested_ts = _parse_utc_iso(nested.get("generated_at_utc"))
         if not _matches_plane(exe, is_paper_plane) or exe.get("paper_only") is not is_paper_plane:
             issues.append("NESTED_EXECUTION_PLANE_MISMATCH")
         elif nested.get("manifest") != _COVERAGE:
             issues.append("NESTED_EXECUTION_INVALID_MANIFEST")
         elif not _key(nested.get("inputs_hash")) or (
-            _parse_utc_iso(nested.get("generated_at_utc"))
-            == _parse_utc_iso(cov.get("generated_at_utc"))
+            cov_ts is not None
+            and nested_ts == cov_ts
             and "inputs_hash" in cov
             and nested["inputs_hash"] != cov["inputs_hash"]
         ):

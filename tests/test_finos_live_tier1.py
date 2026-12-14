@@ -4088,3 +4088,93 @@ class TestAdverseBookIdentity:
             invalid_plane: Any = raw_plane
             with pytest.raises(ValueError, match="Unsupported adverse-gap plane"):
                 main._adverse_gap(paper_cov, {}, {}, plane=invalid_plane, now=now, issues=[])
+
+    def test_629_fresh_ibkr_reconciliation_and_wrong_plane_nested_hash(
+        self, tmp_path: Path
+    ) -> None:
+        from tier0_sota.live.paper_farm import IbkrPaperAdapter
+
+        t1 = _RTH
+        t2 = t1 + timedelta(seconds=45)
+        lane = IbkrPaperAdapter(manifest_dir=tmp_path)
+
+        class _FakeSubmitter:
+            counters: dict[str, int] = {}
+
+            def telemetry_snapshot(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+                return {
+                    "worker_active": True,
+                    "worker_client_id": 11,
+                    "worker_heartbeat_utc": (now_utc or t1).isoformat(),
+                    "reconnecting": False,
+                    "entitlement_fault": False,
+                    "entitlement_fault_reason": None,
+                    "last_read_fault": None,
+                    "early_permission_verified": True,
+                    "overnight_permission_verified": True,
+                    "native_covered_shares": 0,
+                    "enforceable_managed_covered_shares": 0,
+                    "unprotected_shares_count": 2,
+                    "synthetic_supervisor_armed": False,
+                    "synthetic_exit_route_verified": False,
+                    "synthetic_exit_demonstrated": False,
+                    "synthetic_supervisor_heartbeat_utc": None,
+                    "first_broker_exercise_qualified": False,
+                    "adapter_capabilities": {},
+                    "account_id": "DU123456",
+                }
+
+        fake_submitter: Any = _FakeSubmitter()
+        lane.submitter = fake_submitter
+        fresh_doc = lane.write_status(gateway_ready=True, equity=None, observation=True, now_utc=t1)
+        assert fresh_doc["generated_at_utc"] == t1.isoformat()
+        assert fresh_doc["last_observer_utc"] == t1.isoformat()
+        assert fresh_doc["unprotected_shares_count_at_utc"] == t1.isoformat()
+        assert fresh_doc["submitter_telemetry_copied"] is False
+
+        paper_cov = {
+            "environment": "PAPER",
+            "paper_only": True,
+            "generated_at_utc": t1.isoformat(),
+            "unprotected_shares_count": 0,
+            "inputs_hash": "paper-book",
+        }
+        got_fresh = main._adverse_gap(paper_cov, {}, fresh_doc, plane="PAPER", now=t1, issues=[])
+        assert got_fresh["adverse_source"] == "BROKER"
+        assert got_fresh["adverse_unprotected_shares"] == 2.0
+        assert got_fresh["adverse_observed_at_utc"] == t1.isoformat()
+        assert got_fresh["adverse_unverified_reasons"] == []
+
+        # Submitter-less observer tick later preserves original t1 count timestamp.
+        observer_lane = IbkrPaperAdapter(manifest_dir=tmp_path)
+        copied_doc = observer_lane.write_status(
+            gateway_ready=True, equity=None, observation=True, now_utc=t2
+        )
+        assert copied_doc["generated_at_utc"] == t2.isoformat()
+        assert copied_doc["last_observer_utc"] == t2.isoformat()
+        assert copied_doc["unprotected_shares_count_at_utc"] == t1.isoformat()
+        assert copied_doc["submitter_telemetry_copied"] is True
+
+        got_copied = main._adverse_gap(paper_cov, {}, copied_doc, plane="PAPER", now=t2, issues=[])
+        assert got_copied["adverse_source"] == "BROKER"
+        assert got_copied["adverse_unprotected_shares"] == 2.0
+        assert got_copied["adverse_observed_at_utc"] == t1.isoformat()
+        assert got_copied["adverse_unverified_reasons"] == []
+
+        # Wrong-plane PAPER coverage at the same timestamp must not reject valid LIVE nested hash.
+        live_exe = {
+            "paper_only": False,
+            "environment": "LIVE",
+            "lossless_coverage": {
+                "manifest": main._COVERAGE,
+                "inputs_hash": "live-book",
+                "generated_at_utc": t1.isoformat(),
+                "unprotected_shares_count": 3,
+            },
+        }
+        got_live = main._adverse_gap(paper_cov, live_exe, {}, plane="LIVE", now=t1, issues=[])
+        assert got_live["adverse_report_status"] == "REPORTED"
+        assert got_live["adverse_source"] == "NESTED_EXECUTION"
+        assert got_live["adverse_unprotected_shares"] == 3.0
+        assert got_live["adverse_observed_at_utc"] == t1.isoformat()
+        assert got_live["adverse_unverified_reasons"] == ["COVERAGE_PLANE_MISMATCH"]
