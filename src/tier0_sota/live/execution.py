@@ -14946,7 +14946,12 @@ def _pyramid_reconcile(
             else:
                 guard.pyramid_pending_cid = ""
                 guard.pyramid_terminal_fill_qty = None
-        elif guard.pyramid_pending_cid and ioc_missing and book.ioc_absent_at_start:
+        elif (
+            guard.pyramid_pending_cid
+            and ioc_missing
+            and book.ioc_absent_at_start
+            and (listed_qty is None or listed_qty == book.qty)
+        ):
             # A crash can leave a durable intent before the first submit. Never
             # infer absence from a timeout or a 404 without the matching book.
             guard.pyramid_pending_cid = ""

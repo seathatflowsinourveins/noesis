@@ -655,6 +655,22 @@ def test_supervisor_exit_timeout_uses_post_submit_book_for_repair(
         assert f"{guard.lane.account}:{_SYM}:PYRAMID_EXIT_UNRESOLVED" in actions
 
 
+def test_ioc_404_retains_id_on_listed_position_disagreement(tmp_path: Path) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    old = sim.get_open_position(_SYM)
+    sim.fail_next("get_order_by_client_id", 503, times=2)
+    with patch.object(sim, "get_open_position", return_value=old):
+        assert _add(guard)["protection_pending"]
+        cid = guard.pyramid_pending_cid
+        assert cid and _position_qty(sim, _SYM) > 1000
+        sim.fail_next("get_order_by_client_id", 404)
+        ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+        assert guard.pyramid_pending_cid == cid
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert guard.pyramid_pending_cid is None
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) > 1000
+
+
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
     _, guard, sim = _covered(tmp_path)
     (old,) = _resting_stops(sim, _SYM)
