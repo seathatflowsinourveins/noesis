@@ -11835,10 +11835,13 @@ def ensure_native_protective_stops(
                     guard.save()
                 if fault:
                     actions.append(f"{acct}:{sym}:{fault}")
-                if book is None or book.verified or book.free or guard.pyramid_protective_cid:
+                if (book is not None and book.verified) or (
+                    guard.pyramid_protective_cid
+                    and (book is not None or fault == "PYRAMID_PROTECTIVE_EXIT")
+                ):
                     continue
-                # No new mutation and no free quantity. Leave existing stop-price repair
-                # to the normal reconciler (an inadequate stop can reserve every share).
+                # A failed tranche read does not invalidate the normal reconciler's
+                # independent position and order snapshot. It can repair without qty_available.
             actions.extend(
                 _ensure_guard_stop_coverage(
                     lane,

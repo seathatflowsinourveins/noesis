@@ -205,6 +205,28 @@ def test_coverage_expiring_during_pending_save_never_sends_ioc(tmp_path: Path) -
     assert ex.restore_guards(farm, positions)[_SYM].pyramid_pending_cid is None
 
 
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("pending", [None, "", "noesis-pyr-stuck-00000000"])
+@pytest.mark.parametrize("unreadable", ["_available_qty", "_pyramid_book"])
+def test_lost_stop_repair_with_pending(
+    tmp_path: Path, live: bool, pending: str | None, unreadable: str
+) -> None:
+    farm, guard, sim = _covered(tmp_path, live=live)
+    guard.pyramid_pending_cid = pending
+    guard.pyramid_start_qty = Decimal(1000) if pending else None
+    (stop,) = _resting_stops(sim, _SYM)
+    sim.external_cancel(stop.id)
+    assert _stop_cover_qty(sim, _SYM) == 0
+    with patch.object(ex, unreadable, return_value=None):
+        actions = ex.ensure_native_protective_stops(
+            farm, {_SYM: guard}, session="RTH", now_utc=_NOW
+        )
+    assert _stop_cover_qty(sim, _SYM) == 1000
+    assert f"{guard.lane.account}:{_SYM}:STOP_ATTACHED" in actions
+    assert len(sim.calls("submit_order")) == 1
+    assert guard.pyramid_pending_cid == pending
+
+
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
     _, guard, sim = _covered(tmp_path)
     (old,) = _resting_stops(sim, _SYM)
