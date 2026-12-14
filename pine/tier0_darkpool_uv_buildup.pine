@@ -1,5 +1,5 @@
 //@version=6
-indicator("Tier-0 Unusual Volume Buildup & Darkpool Proxy", shorttitle="T0_DP_UV", overlay=false, max_bars_back=500)
+indicator("Tier-0 Unusual Volume Buildup & Darkpool Proxy", shorttitle="T0_DP_UV", overlay=false, max_bars_back=500, dynamic_requests=true)
 
 import TradingView/ta/10 as tvta
 
@@ -26,7 +26,9 @@ i_rng_cap   = input.float(0.85, "Absorption Max Bar-Range / ATR", minval=0.25, m
 i_vwap_atr  = input.float(0.35, "VWAP-Pin Max Distance (ATR Mult)", minval=0.10, maxval=1.00, step=0.05, group=grp_dp)
 i_show_hvr  = input.bool(true, "Plot Hidden-Volume Ratio (HVR, Clamped 0-10)", group=grp_dp)
 i_show_z    = input.bool(false, "Plot RVOL Z-Score Line", group=grp_dp)
-i_show_hud  = input.bool(true, "Show Volume & Darkpool Proxy HUD (Top-Right)", group=grp_dp)
+i_show_hud  = input.bool(true, "Show Volume & Darkpool Proxy HUD", group=grp_dp)
+i_hud_pos   = input.string("Top-Right", "Volume & Darkpool HUD Position", options=["Top-Right", "Bottom-Right", "Bottom-Left", "Bottom-Center", "Top-Left"], group=grp_dp)
+i_use_1t_agg = input.bool(false, "Chart-Only: Confirm Darkpool Proxy with 1T aggressor_side (na-safe; Off for Pine Screener)", group=grp_dp)
 i_emit_fh_alert = input.bool(false, "Emit Strict tier0.tv-alert.v1 Webhook JSON on First-Hint/DP Confirm", group=grp_dp)
 i_disarm_low_quality_alerts = input.bool(true, "Disarm Low-Quality False-Alarm Alerts", group=grp_dp)
 i_decisive_min_score = input.int(70, "Decisive-Moment Min Quality Score", minval=40, maxval=95, step=5, group=grp_dp)
@@ -102,9 +104,34 @@ ny_mins = ny_h * 60 + ny_m
 is_pre  = ny_mins >= 240 and ny_mins < 570
 pre_vol_ignition = barstate.isconfirmed and is_pre and (rvol >= i_rvol_hi or vol_buildup_ratio >= i_vel_min) and clv >= 0.35 and close > open
 
+// Late-2026 Pine v6 1T Tick Aggressor-Side Confirmation (na-safe; gated behind i_use_1t_agg
+// via dynamic_requests=true so TradingView's 4,000-symbol Index Pine Screener never executes 1T).
+array<int> agg_1t_arr = i_use_1t_agg ? request.security_lower_tf(
+    syminfo.tickerid,
+    "1T",
+    aggressor_side,
+    ignore_invalid_symbol=true,
+    ignore_invalid_timeframe=true
+) : na
+int agg_buy_n  = 0
+int agg_sell_n = 0
+if not na(agg_1t_arr) and array.size(agg_1t_arr) > 0
+    for k = 0 to array.size(agg_1t_arr) - 1
+        int agg_v = array.get(agg_1t_arr, k)
+        if not na(agg_v)
+            if agg_v == aggressor.buy
+                agg_buy_n += 1
+            else if agg_v == aggressor.sell
+                agg_sell_n += 1
+int   agg_total_n      = agg_buy_n + agg_sell_n
+bool  agg_1t_available = agg_total_n > 0
+float agg_buy_ratio    = agg_1t_available ? float(agg_buy_n) / float(agg_total_n) : na
+bool  agg_1t_bull_ok   = not i_use_1t_agg or not agg_1t_available or agg_buy_ratio >= 0.55
+bool  agg_1t_bear_ok   = not i_use_1t_agg or not agg_1t_available or agg_buy_ratio <= 0.45
+
 uv_ramp          = barstate.isconfirmed and ((rvol >= i_rvol_hi and vol_safe > nz(volume[1], 0.0) and nz(volume[1], 0.0) >= vol_sma) or (vol_zscore >= i_z_thresh and vol_buildup_ratio >= i_vel_min))
-dp_absorb_bull   = barstate.isconfirmed and rvol >= 2.0 and bar_range < atr_14 * i_rng_cap and hidden_vol_ratio >= i_hvr_min and (clv >= 0.55 or (vwap_pin_absorb and clv >= 0.20 and sess_cvd >= cvd_ema))
-dp_distrib_bear  = barstate.isconfirmed and rvol >= 2.0 and bar_range < atr_14 * i_rng_cap and hidden_vol_ratio >= i_hvr_min and (clv <= -0.55 or (vwap_pin_absorb and clv <= -0.20 and sess_cvd < cvd_ema))
+dp_absorb_bull   = barstate.isconfirmed and rvol >= 2.0 and bar_range < atr_14 * i_rng_cap and hidden_vol_ratio >= i_hvr_min and agg_1t_bull_ok and (clv >= 0.55 or (vwap_pin_absorb and clv >= 0.20 and sess_cvd >= cvd_ema))
+dp_distrib_bear  = barstate.isconfirmed and rvol >= 2.0 and bar_range < atr_14 * i_rng_cap and hidden_vol_ratio >= i_hvr_min and agg_1t_bear_ok and (clv <= -0.55 or (vwap_pin_absorb and clv <= -0.20 and sess_cvd < cvd_ema))
 climax_spike     = barstate.isconfirmed and vol_zscore >= 3.0 and rvol >= 3.0
 
 // First-Hint Unusual Volume Pre-Breakout Ignition (squeeze/contraction + RVOL/VBR + DollarVol + VWAP reclaim + non-parabolic)
@@ -181,6 +208,7 @@ plot(float(reconcile_rev_sig),           title="T0_PINE_SCREENER_RECONCILE_REV",
 plot(extreme_vol_ign ? 1.0 : 0.0,        title="T0_PINE_SCREENER_EXTREME_VOL_IGN", color=color.aqua, display=display.data_window)
 plot(half_vwap_px,                       title="T0_DP_HALF_VWAP_RECONCILE",        color=color.yellow, display=display.data_window)
 plot(avwap_reconcile_px,                 title="T0_DP_AVWAP_RECONCILE",            color=color.fuchsia, display=display.data_window)
+plot(agg_1t_available ? agg_buy_ratio : na, title="T0_PINE_SCREENER_1T_AGG_BUY_RATIO", color=color.teal, display=display.data_window)
 
 hline(1.0, "1.0x Baseline",  color=color.new(color.gray, 65),   linestyle=hline.style_dotted)
 hline(1.8, "1.8x UV Ramp",   color=color.new(color.aqua, 55),   linestyle=hline.style_dashed)
@@ -194,10 +222,14 @@ plotshape(cvd_bear_div,           title="CVD Bearish Divergence",    style=shape
 plotshape(pre_vol_ignition,       title="Premarket Volume Ignition", style=shape.labelup,      location=location.bottom, color=color.aqua,   text="PRE", textcolor=color.black, size=size.tiny)
 plotshape(first_hint_uv_ignition, title="First-Hint UV Ignition",    style=shape.labelup,      location=location.bottom, color=color.lime,   text="FH",  textcolor=color.black, size=size.tiny)
 
-// ── Institutional Volume & Darkpool Proxy HUD (Top-Right) ───────────────────
-var table vhud = table.new(position.top_right, 2, 11, border_width=1, border_color=color.new(color.gray, 55))
+// ── Institutional Volume & Darkpool Proxy HUD (Bottom-Panel Compatible) ─────
+resolve_hud_pos(string p) =>
+    p == "Bottom-Right" ? position.bottom_right : p == "Bottom-Left" ? position.bottom_left : p == "Bottom-Center" ? position.bottom_center : p == "Top-Left" ? position.top_left : position.top_right
+
+var table vhud = table.new(resolve_hud_pos(i_hud_pos), 2, 12, border_width=1, border_color=color.new(color.gray, 55))
+if barstate.islast
+    table.clear(vhud, 0, 0, 1, 11)
 if barstate.islast and i_show_hud
-    table.clear(vhud, 0, 0, 1, 10)
     string state_lbl = first_hint_uv_ignition ? "FIRST-HINT UV IGNITION" : dp_absorb_bull ? "DARKPOOL ABSORB (+)" : dp_distrib_bear ? "DARKPOOL DISTRIB (-)" : vwap_pin_absorb ? "VWAP-PIN CROSS" : climax_spike ? "CLIMAX VOL SPIKE" : uv_ramp ? "UV VELOCITY RAMP" : "NORMAL FLOW"
     color state_bg   = first_hint_uv_ignition ? color.new(color.teal, 35) : dp_absorb_bull ? color.new(color.green, 50) : dp_distrib_bear ? color.new(color.maroon, 45) : vwap_pin_absorb ? color.new(color.teal, 45) : climax_spike ? color.new(color.olive, 45) : uv_ramp ? color.new(color.navy, 45) : color.new(color.gray, 80)
     string cvd_txt   = cvd_bull_div ? "BULL DIV (+)" : cvd_bear_div ? "BEAR DIV (-)" : sess_cvd >= cvd_ema ? "ACCUM (+)" : "DISTRIB (-)"
@@ -224,6 +256,8 @@ if barstate.islast and i_show_hud
     table.cell(vhud, 1, 9, first_hint_uv_ignition ? "IGNITION [SCREENER=1]" : squeeze_contraction ? "COIL / SQUEEZE READY" : "SCANNING BASE", bgcolor=first_hint_uv_ignition ? color.new(color.green, 55) : squeeze_contraction ? color.new(color.navy, 60) : color.new(color.gray, 85), text_color=first_hint_uv_ignition ? color.lime : color.white, text_size=size.small)
     table.cell(vhud, 0, 10, "Decisive Gate", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(vhud, 1, 10, str.tostring(decisive_score, "0") + "/100 " + (dp_decisive_gate ? "[ARMED]" : i_disarm_low_quality_alerts ? "[DISARMED]" : "[WATCH]"), bgcolor=dp_decisive_gate ? color.new(color.green, 60) : color.new(color.gray, 85), text_color=dp_decisive_gate ? color.lime : color.silver, text_size=size.small)
+    table.cell(vhud, 0, 11, "1T Aggressor", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+    table.cell(vhud, 1, 11, agg_1t_available ? ("BUY " + str.tostring(agg_buy_ratio * 100.0, "0.0") + "% (" + str.tostring(agg_buy_n) + "B/" + str.tostring(agg_sell_n) + "S)") : "N/A (Degraded Safe)", bgcolor=agg_1t_available ? (agg_buy_ratio >= 0.55 ? color.new(color.green, 65) : agg_buy_ratio <= 0.45 ? color.new(color.maroon, 60) : color.new(color.gray, 85)) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
 
 // ── Strict tier0.tv-alert.v1 Emitter & Non-Repainting Alert Conditions ──────
 dp_is_rth   = ny_mins >= 570 and ny_mins < 960

@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -5745,6 +5746,325 @@ def load_decision11_intake_state(
     }
 
 
+def _evaluate_decision11_entry_eligibility(
+    envelope: Decision11IntakeEnvelope,
+    *,
+    bar_eval: Mapping[str, Any],
+    mtf_inventory: Mapping[str, Any] | None,
+    calibration: Mapping[str, Any],
+    cal_side: str,
+    cached_gate_only: bool,
+    shared_ranking_gate: Mapping[str, Any] | None = None,
+    ranking_doc: Mapping[str, Any] | None = None,
+    movers_doc: Mapping[str, Any] | None = None,
+    standalone_ranking_doc: Mapping[str, Any] | None = None,
+    expected_code_digest: str | None = None,
+    release_dir: Path | None = None,
+    scan_clock_evidence: Mapping[str, Any] | None = None,
+    receiver_clock_evidence: Mapping[str, Any] | None = None,
+    clock_offset_evidence: _rc.ClockOffsetEvidence | Mapping[str, Any] | None = None,
+    explicit_relative_error_bound_us: int | None = None,
+    bound_provenance: str | None = None,
+    calibration_pin: Mapping[str, Any] | None = None,
+    calibration_raw_bytes: bytes | None = None,
+    calibration_expected_sha256: str | None = None,
+    calibration_expected_cohort_ids_by_side: Mapping[str, Sequence[str]] | None = None,
+    candidate: Mapping[str, Any] | None = None,
+    retained_acquisition_evidence: Mapping[str, Any] | None = None,
+) -> tuple[str, bool, str | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Evaluate all Decision-22 ENTRY predicates fail-closed against current receiver evidence."""
+    expected_dir = _DECISION11_SIDE_TO_DIRECTION[envelope.side]
+    side_cal = calibration["sides"][cal_side]
+    governing_row: dict[str, Any] | None = None
+    receipt_freshness: dict[str, Any] | None = None
+    provenance_err = _verify_entry_bar_provenance(envelope, bar_eval, mtf_inventory)
+    if provenance_err is not None:
+        return DECISION11_OUTCOME_UNENTITLED_ENTRY, False, provenance_err, None, None
+    if envelope.alert_type not in DECISION11_RECOGNIZED_ENTRY_ALERT_TYPES:
+        return (
+            DECISION11_OUTCOME_UNRECOGNIZED_ENTRY_TYPE,
+            False,
+            f"UNRECOGNIZED_ENTRY_ALERT_TYPE:{envelope.alert_type}",
+            None,
+            None,
+        )
+    effective_receiver_clock = receiver_clock_evidence
+    if effective_receiver_clock is None:
+        effective_receiver_clock = _rc.capture_observer_clock_evidence(
+            observer_id="tv_decision11_intake_receiver"
+        )
+    (
+        resolved_gate,
+        governing_row,
+        gate_outcome,
+        gate_reason,
+    ) = _resolve_and_verify_governing_ranking_gate(
+        envelope,
+        bar_eval=bar_eval,
+        mtf_inventory=mtf_inventory,
+        shared_ranking_gate=shared_ranking_gate,
+        ranking_doc=ranking_doc,
+        movers_doc=movers_doc,
+        standalone_ranking_doc=standalone_ranking_doc,
+        expected_code_digest=expected_code_digest,
+        release_dir=release_dir,
+        receiver_clock_evidence=effective_receiver_clock,
+        clock_offset_evidence=clock_offset_evidence,
+        explicit_relative_error_bound_us=explicit_relative_error_bound_us,
+        bound_provenance=bound_provenance,
+        calibration_pin=calibration_pin,
+        calibration_raw_bytes=calibration_raw_bytes,
+        calibration_expected_sha256=calibration_expected_sha256,
+        calibration_expected_cohort_ids_by_side=calibration_expected_cohort_ids_by_side,
+    )
+    if gate_outcome is not None or resolved_gate is None or governing_row is None:
+        if isinstance(resolved_gate, Mapping) and isinstance(
+            resolved_gate.get("freshness_result"), Mapping
+        ):
+            receipt_freshness = dict(resolved_gate["freshness_result"])
+        return (
+            gate_outcome or DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE,
+            False,
+            gate_reason or "GOVERNING_ROW_INELIGIBLE",
+            governing_row,
+            receipt_freshness,
+        )
+    held_evidence = _resolve_held_ranked_evidence(
+        envelope,
+        gate=resolved_gate,
+        cached_gate_only=cached_gate_only,
+        ranking_doc=ranking_doc,
+        movers_doc=movers_doc,
+        standalone_ranking_doc=standalone_ranking_doc,
+        candidate=candidate,
+    )
+    if held_evidence[1] is not None:
+        return (
+            held_evidence[1] or DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE,
+            False,
+            held_evidence[2],
+            governing_row,
+            None,
+        )
+    binding_err = _verify_entry_retained_producer_binding(
+        envelope,
+        gate=resolved_gate,
+        mtf_inventory=mtf_inventory,
+        ranking_doc=ranking_doc,
+        movers_doc=movers_doc,
+        candidate=candidate,
+        retained_acquisition_evidence=retained_acquisition_evidence,
+    )
+    if binding_err is not None:
+        return DECISION11_OUTCOME_UNENTITLED_ENTRY, False, binding_err, governing_row, None
+
+    held_ranked_rows = held_evidence[0]
+    receipt_freshness, fresh_err = _resolve_and_verify_receipt_freshness(
+        envelope,
+        bar_eval=bar_eval,
+        mtf_inventory=mtf_inventory,
+        scan_clock_evidence=scan_clock_evidence,
+        ranking_doc=ranking_doc,
+        movers_doc=movers_doc,
+        governing_gate=resolved_gate,
+        receiver_clock_evidence=effective_receiver_clock,
+        cached_gate_only=cached_gate_only,
+        clock_offset_evidence=clock_offset_evidence,
+        explicit_relative_error_bound_us=explicit_relative_error_bound_us,
+        bound_provenance=bound_provenance,
+    )
+    gate_cal = resolved_gate.get("calibration")
+    gate_cal_side = (
+        gate_cal.get("sides", {}).get(cal_side)
+        if isinstance(gate_cal, Mapping) and isinstance(gate_cal.get("sides"), Mapping)
+        else None
+    )
+    gate_cal_conflict = isinstance(gate_cal_side, Mapping) and (
+        gate_cal_side.get("status") == _rc.CALIBRATION_NOT_QUALIFIED
+        or gate_cal_side.get("reason") == _rc.CALIBRATION_EVIDENCE_INVALID
+    )
+    if fresh_err is not None:
+        return (
+            DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED,
+            False,
+            fresh_err,
+            governing_row,
+            receipt_freshness,
+        )
+    if side_cal["status"] != _rc.CALIBRATION_QUALIFIED or gate_cal_conflict:
+        cal_reason = (
+            side_cal["reason"]
+            or calibration["reason"]
+            or (gate_cal_side.get("reason") if isinstance(gate_cal_side, Mapping) else None)
+            or "UNQUALIFIED"
+        )
+        return (
+            DECISION11_OUTCOME_CALIBRATION_ABSTAIN,
+            False,
+            f"CALIBRATION_ABSTAIN:{cal_side}:{cal_reason}",
+            governing_row,
+            receipt_freshness,
+        )
+    if envelope.alert_type in DECISION11_MEGA_TREND_ENTRY_ALERT_TYPES:
+        row_mtf = governing_row.get("mtf_inventory")
+        row_unanimous = (
+            governing_row.get("mega_trend_unanimous") is True
+            and isinstance(row_mtf, Mapping)
+            and row_mtf.get("can_emit_unanimity_entry") is True
+            and row_mtf.get("direction") == expected_dir
+        )
+        gate_side_qualified = (
+            isinstance(gate_cal_side, Mapping)
+            and gate_cal_side.get("status") == _rc.CALIBRATION_QUALIFIED
+        )
+        row_entry_auth = governing_row.get("entry_authorized_by_side")
+        row_entry_auth_ok = not gate_side_qualified or (
+            isinstance(row_entry_auth, Mapping) and row_entry_auth.get(cal_side) is True
+        )
+        if (
+            mtf_inventory is None
+            or mtf_inventory["can_emit_unanimity_entry"] is not True
+            or mtf_inventory["direction"] != expected_dir
+            or not row_unanimous
+            or not row_entry_auth_ok
+        ):
+            if mtf_inventory is None:
+                u_reason = "ENTRY_REQUIRES_5OF5_MTF_UNANIMITY_INVENTORY"
+            elif mtf_inventory["four_of_five_observed"] is True or (
+                isinstance(row_mtf, Mapping) and row_mtf.get("four_of_five_observed") is True
+            ):
+                u_reason = "FOUR_OF_FIVE_NOT_ACTIONABLE"
+            elif not row_unanimous or not row_entry_auth_ok:
+                u_reason = (
+                    f"GOVERNING_ROW_MTF_UNANIMITY_NOT_SATISFIED:"
+                    f"symbol={envelope.symbol},side={cal_side}"
+                )
+            else:
+                u_reason = (
+                    "MTF_UNANIMITY_NOT_SATISFIED:"
+                    f"aligned={mtf_inventory['aligned_intervals_count']},"
+                    f"direction={mtf_inventory['direction']}"
+                )
+            return (
+                DECISION11_OUTCOME_UNANIMITY_NOT_SATISFIED,
+                False,
+                u_reason,
+                governing_row,
+                receipt_freshness,
+            )
+        mega_err = _resolve_retained_entry_candidates(
+            envelope,
+            held_ranked_rows=held_ranked_rows,
+            movers_doc=movers_doc,
+            candidate=candidate,
+            require_candidate=cached_gate_only,
+        )[1]
+        if mega_err is not None:
+            return (
+                DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED,
+                False,
+                mega_err,
+                governing_row,
+                receipt_freshness,
+            )
+        return DECISION11_OUTCOME_ACCEPTED, True, None, governing_row, receipt_freshness
+
+    trigger_ok, trigger_err = _evaluate_non_mega_entry_trigger(
+        envelope,
+        held_ranked_rows=held_ranked_rows,
+        movers_doc=movers_doc,
+        candidate=candidate,
+        require_candidate=cached_gate_only,
+    )
+    if not trigger_ok:
+        return (
+            DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED,
+            False,
+            trigger_err or f"ENTRY_TRIGGER_NOT_SATISFIED:{envelope.alert_type}",
+            governing_row,
+            receipt_freshness,
+        )
+    return DECISION11_OUTCOME_ACCEPTED, True, None, governing_row, receipt_freshness
+
+
+def _recheck_decision11_duplicate_recovery_eligibility(
+    payload: Mapping[str, Any],
+    *,
+    calibration_pin: Mapping[str, Any] | None = None,
+    calibration_raw_bytes: bytes | None = None,
+    calibration_expected_sha256: str | None = None,
+    calibration_expected_cohort_ids_by_side: Mapping[str, Sequence[str]] | None = None,
+    shared_ranking_gate: Mapping[str, Any] | None = None,
+    ranking_doc: Mapping[str, Any] | None = None,
+    movers_doc: Mapping[str, Any] | None = None,
+    standalone_ranking_doc: Mapping[str, Any] | None = None,
+    expected_code_digest: str | None = None,
+    release_dir: Path | None = None,
+    scan_clock_evidence: Mapping[str, Any] | None = None,
+    receiver_clock_evidence: Mapping[str, Any] | None = None,
+    clock_offset_evidence: _rc.ClockOffsetEvidence | Mapping[str, Any] | None = None,
+    explicit_relative_error_bound_us: int | None = None,
+    bound_provenance: str | None = None,
+    candidate: Mapping[str, Any] | None = None,
+    retained_acquisition_evidence: Mapping[str, Any] | None = None,
+) -> tuple[bool, str, str | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Re-evaluate freshness & governing eligibility before staging a recovered duplicate."""
+    try:
+        envelope, bar_eval, mtf_inventory, _ = validate_decision11_intake_envelope(payload)
+    except ValueError as exc:
+        return False, DECISION11_OUTCOME_INVALID_ENVELOPE, str(exc), None, None
+    if envelope.event_disposition != "ENTRY":
+        return False, DECISION11_OUTCOME_INVALID_ENVELOPE, "DUPLICATE_NOT_ENTRY", None, None
+    eff_ranking = ranking_doc
+    if (
+        eff_ranking is None
+        and isinstance(movers_doc, Mapping)
+        and isinstance(movers_doc.get("grand_market_ranking"), Mapping)
+    ):
+        eff_ranking = movers_doc["grand_market_ranking"]
+    cached_gate_only = eff_ranking is None
+    cal_side = _DECISION11_SIDE_TO_CALIBRATION_SIDE[envelope.side]
+    calibration = _rc.evaluate_calibration_pin(
+        calibration_pin,
+        raw_bytes=calibration_raw_bytes,
+        expected_sha256=calibration_expected_sha256,
+        expected_cohort_ids_by_side=calibration_expected_cohort_ids_by_side,
+        as_of_utc=envelope.generated_at_utc,
+    )
+    outcome, actionable, reason, gov_row, fresh = _evaluate_decision11_entry_eligibility(
+        envelope,
+        bar_eval=bar_eval,
+        mtf_inventory=mtf_inventory,
+        calibration=calibration,
+        cal_side=cal_side,
+        cached_gate_only=cached_gate_only,
+        shared_ranking_gate=shared_ranking_gate,
+        ranking_doc=eff_ranking,
+        movers_doc=movers_doc,
+        standalone_ranking_doc=standalone_ranking_doc,
+        expected_code_digest=expected_code_digest,
+        release_dir=release_dir,
+        scan_clock_evidence=scan_clock_evidence,
+        receiver_clock_evidence=receiver_clock_evidence,
+        clock_offset_evidence=clock_offset_evidence,
+        explicit_relative_error_bound_us=explicit_relative_error_bound_us,
+        bound_provenance=bound_provenance,
+        calibration_pin=calibration_pin,
+        calibration_raw_bytes=calibration_raw_bytes,
+        calibration_expected_sha256=calibration_expected_sha256,
+        calibration_expected_cohort_ids_by_side=calibration_expected_cohort_ids_by_side,
+        candidate=candidate,
+        retained_acquisition_evidence=retained_acquisition_evidence,
+    )
+    return (
+        outcome == DECISION11_OUTCOME_ACCEPTED and actionable,
+        outcome,
+        reason,
+        gov_row,
+        fresh,
+    )
+
+
 def ingest_decision11_intake_event(
     payload: Mapping[str, Any],
     *,
@@ -5930,255 +6250,78 @@ def ingest_decision11_intake_event(
                     conn.execute(_DUCKDB_INTAKE_RECEIPT_INSERT_SQL, list(receipt_tuple))
                     receipt_out = _receipt_tuple_to_dict(receipt_tuple)
                 else:
-                    # event_disposition == "ENTRY": fail closed across all Decision-22 predicates:
-                    # P1 #1 entitled acquisition + bar provenance join + use-rights ref;
-                    # P1 #5A recognized ENTRY alert_type;
-                    # P1 #2 governing shared ranking gate row (eligible=True, disarmed=False);
-                    # P1 #3 receipt-time freshness & closed-at-receipt on receiver's timebase;
-                    # Directional calibration pin (BUY->LONG, SELL->SHORT);
-                    # P1 #5B mega-trend 5-of-5 unanimity OR non-mega verified trigger predicate.
-                    expected_dir = _DECISION11_SIDE_TO_DIRECTION[envelope.side]
-                    side_cal = calibration["sides"][cal_side]
-                    provenance_err = _verify_entry_bar_provenance(envelope, bar_eval, mtf_inventory)
-                    if provenance_err is not None:
-                        outcome = DECISION11_OUTCOME_UNENTITLED_ENTRY
-                        reason = provenance_err
-                    elif envelope.alert_type not in DECISION11_RECOGNIZED_ENTRY_ALERT_TYPES:
-                        outcome = DECISION11_OUTCOME_UNRECOGNIZED_ENTRY_TYPE
-                        reason = f"UNRECOGNIZED_ENTRY_ALERT_TYPE:{envelope.alert_type}"
-                    else:
-                        if effective_receiver_clock is None:
-                            effective_receiver_clock = _rc.capture_observer_clock_evidence(
-                                observer_id="tv_decision11_intake_receiver"
-                            )
-                        (
-                            resolved_gate,
-                            governing_row,
-                            gate_outcome,
-                            gate_reason,
-                        ) = _resolve_and_verify_governing_ranking_gate(
-                            envelope,
-                            bar_eval=bar_eval,
-                            mtf_inventory=mtf_inventory,
-                            shared_ranking_gate=shared_ranking_gate,
-                            ranking_doc=ranking_doc,
-                            movers_doc=movers_doc,
-                            standalone_ranking_doc=standalone_ranking_doc,
-                            expected_code_digest=expected_code_digest,
-                            release_dir=release_dir,
-                            receiver_clock_evidence=effective_receiver_clock,
-                            clock_offset_evidence=clock_offset_evidence,
-                            explicit_relative_error_bound_us=explicit_relative_error_bound_us,
-                            bound_provenance=bound_provenance,
-                            calibration_pin=calibration_pin,
-                            calibration_raw_bytes=calibration_raw_bytes,
-                            calibration_expected_sha256=calibration_expected_sha256,
-                            calibration_expected_cohort_ids_by_side=(
-                                calibration_expected_cohort_ids_by_side
-                            ),
+                    (
+                        outcome,
+                        actionable_preset_emitted,
+                        reason,
+                        governing_row,
+                        receipt_freshness,
+                    ) = _evaluate_decision11_entry_eligibility(
+                        envelope,
+                        bar_eval=bar_eval,
+                        mtf_inventory=mtf_inventory,
+                        calibration=calibration,
+                        cal_side=cal_side,
+                        cached_gate_only=cached_gate_only,
+                        shared_ranking_gate=shared_ranking_gate,
+                        ranking_doc=ranking_doc,
+                        movers_doc=movers_doc,
+                        standalone_ranking_doc=standalone_ranking_doc,
+                        expected_code_digest=expected_code_digest,
+                        release_dir=release_dir,
+                        scan_clock_evidence=scan_clock_evidence,
+                        receiver_clock_evidence=effective_receiver_clock,
+                        clock_offset_evidence=clock_offset_evidence,
+                        explicit_relative_error_bound_us=explicit_relative_error_bound_us,
+                        bound_provenance=bound_provenance,
+                        calibration_pin=calibration_pin,
+                        calibration_raw_bytes=calibration_raw_bytes,
+                        calibration_expected_sha256=calibration_expected_sha256,
+                        calibration_expected_cohort_ids_by_side=(
+                            calibration_expected_cohort_ids_by_side
+                        ),
+                        candidate=candidate,
+                        retained_acquisition_evidence=retained_acquisition_evidence,
+                    )
+                    if actionable_preset_emitted:
+                        preset_record: dict[str, Any] = {
+                            "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
+                            "event_id": envelope.event_id,
+                            "scan_id": envelope.scan_id,
+                            "symbol": envelope.symbol,
+                            "side": envelope.side,
+                            "qty": 1,
+                            "alert_type": envelope.alert_type,
+                            "bar_timeframe": envelope.bar_timeframe,
+                            "bar_close_utc_ms": int(envelope.bar_close_utc_ms),
+                            "paper_route": envelope.paper_route,
+                            "lane_profile": envelope.lane_profile,
+                            "paper_only": True,
+                            "semi_auto_confirmed": False,
+                            "live_execution_enabled": False,
+                            "received_at_utc": now_iso,
+                        }
+                        actionable_presets = [preset_record]
+                        receipt_tuple = (
+                            envelope.event_id,
+                            payload_sha256,
+                            envelope.event_disposition,
+                            envelope.source_kind,
+                            envelope.transfer_mode,
+                            envelope.scan_id,
+                            envelope.symbol,
+                            envelope.side,
+                            envelope.alert_type,
+                            envelope.bar_timeframe,
+                            int(envelope.bar_close_utc_ms),
+                            envelope.paper_route,
+                            envelope.lane_profile,
+                            json.dumps(calibration_status_by_side, sort_keys=True),
+                            True,
+                            now_iso,
                         )
-                        if (
-                            gate_outcome is not None
-                            or resolved_gate is None
-                            or governing_row is None
-                        ):
-                            outcome = gate_outcome or DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE
-                            reason = gate_reason or "GOVERNING_ROW_INELIGIBLE"
-                            if isinstance(resolved_gate, Mapping) and isinstance(
-                                resolved_gate.get("freshness_result"), Mapping
-                            ):
-                                receipt_freshness = dict(resolved_gate["freshness_result"])
-                        elif (
-                            held_evidence := _resolve_held_ranked_evidence(
-                                envelope,
-                                gate=resolved_gate,
-                                cached_gate_only=cached_gate_only,
-                                ranking_doc=ranking_doc,
-                                movers_doc=movers_doc,
-                                standalone_ranking_doc=standalone_ranking_doc,
-                                candidate=candidate,
-                            )
-                        )[1] is not None:
-                            outcome = (
-                                held_evidence[1] or DECISION11_OUTCOME_GOVERNING_ROW_INELIGIBLE
-                            )
-                            reason = held_evidence[2]
-                        elif (
-                            binding_err := _verify_entry_retained_producer_binding(
-                                envelope,
-                                gate=resolved_gate,
-                                mtf_inventory=mtf_inventory,
-                                ranking_doc=ranking_doc,
-                                movers_doc=movers_doc,
-                                candidate=candidate,
-                                retained_acquisition_evidence=retained_acquisition_evidence,
-                            )
-                        ) is not None:
-                            outcome = DECISION11_OUTCOME_UNENTITLED_ENTRY
-                            reason = binding_err
-                        else:
-                            held_ranked_rows = held_evidence[0]
-                            receipt_freshness, fresh_err = _resolve_and_verify_receipt_freshness(
-                                envelope,
-                                bar_eval=bar_eval,
-                                mtf_inventory=mtf_inventory,
-                                scan_clock_evidence=scan_clock_evidence,
-                                ranking_doc=ranking_doc,
-                                movers_doc=movers_doc,
-                                governing_gate=resolved_gate,
-                                receiver_clock_evidence=effective_receiver_clock,
-                                cached_gate_only=cached_gate_only,
-                                clock_offset_evidence=clock_offset_evidence,
-                                explicit_relative_error_bound_us=explicit_relative_error_bound_us,
-                                bound_provenance=bound_provenance,
-                            )
-                            gate_cal = resolved_gate.get("calibration")
-                            gate_cal_side = (
-                                gate_cal.get("sides", {}).get(cal_side)
-                                if isinstance(gate_cal, Mapping)
-                                and isinstance(gate_cal.get("sides"), Mapping)
-                                else None
-                            )
-                            gate_cal_conflict = isinstance(gate_cal_side, Mapping) and (
-                                gate_cal_side.get("status") == _rc.CALIBRATION_NOT_QUALIFIED
-                                or gate_cal_side.get("reason") == _rc.CALIBRATION_EVIDENCE_INVALID
-                            )
-                            if fresh_err is not None:
-                                outcome = DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
-                                reason = fresh_err
-                            elif (
-                                side_cal["status"] != _rc.CALIBRATION_QUALIFIED or gate_cal_conflict
-                            ):
-                                outcome = DECISION11_OUTCOME_CALIBRATION_ABSTAIN
-                                cal_reason = (
-                                    side_cal["reason"]
-                                    or calibration["reason"]
-                                    or (
-                                        gate_cal_side.get("reason")
-                                        if isinstance(gate_cal_side, Mapping)
-                                        else None
-                                    )
-                                    or "UNQUALIFIED"
-                                )
-                                reason = f"CALIBRATION_ABSTAIN:{cal_side}:{cal_reason}"
-                            elif envelope.alert_type in DECISION11_MEGA_TREND_ENTRY_ALERT_TYPES:
-                                row_mtf = governing_row.get("mtf_inventory")
-                                row_unanimous = (
-                                    governing_row.get("mega_trend_unanimous") is True
-                                    and isinstance(row_mtf, Mapping)
-                                    and row_mtf.get("can_emit_unanimity_entry") is True
-                                    and row_mtf.get("direction") == expected_dir
-                                )
-                                gate_side_qualified = (
-                                    isinstance(gate_cal_side, Mapping)
-                                    and gate_cal_side.get("status") == _rc.CALIBRATION_QUALIFIED
-                                )
-                                row_entry_auth = governing_row.get("entry_authorized_by_side")
-                                row_entry_auth_ok = not gate_side_qualified or (
-                                    isinstance(row_entry_auth, Mapping)
-                                    and row_entry_auth.get(cal_side) is True
-                                )
-                                if (
-                                    mtf_inventory is None
-                                    or mtf_inventory["can_emit_unanimity_entry"] is not True
-                                    or mtf_inventory["direction"] != expected_dir
-                                    or not row_unanimous
-                                    or not row_entry_auth_ok
-                                ):
-                                    outcome = DECISION11_OUTCOME_UNANIMITY_NOT_SATISFIED
-                                    if mtf_inventory is None:
-                                        reason = "ENTRY_REQUIRES_5OF5_MTF_UNANIMITY_INVENTORY"
-                                    elif mtf_inventory["four_of_five_observed"] is True or (
-                                        isinstance(row_mtf, Mapping)
-                                        and row_mtf.get("four_of_five_observed") is True
-                                    ):
-                                        reason = "FOUR_OF_FIVE_NOT_ACTIONABLE"
-                                    elif not row_unanimous or not row_entry_auth_ok:
-                                        reason = (
-                                            "GOVERNING_ROW_MTF_UNANIMITY_NOT_SATISFIED:"
-                                            f"symbol={envelope.symbol},side={cal_side}"
-                                        )
-                                    else:
-                                        reason = (
-                                            "MTF_UNANIMITY_NOT_SATISFIED:"
-                                            f"aligned={mtf_inventory['aligned_intervals_count']},"
-                                            f"direction={mtf_inventory['direction']}"
-                                        )
-                                elif (
-                                    mega_err := _resolve_retained_entry_candidates(
-                                        envelope,
-                                        held_ranked_rows=held_ranked_rows,
-                                        movers_doc=movers_doc,
-                                        candidate=candidate,
-                                        require_candidate=cached_gate_only,
-                                    )[1]
-                                ) is not None:
-                                    # publisher.py:2263 binds the unanimity direction to the
-                                    # retained candidate's own side.
-                                    outcome = DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED
-                                    reason = mega_err
-                                else:
-                                    outcome = DECISION11_OUTCOME_ACCEPTED
-                                    actionable_preset_emitted = True
-                            else:
-                                # Recognized non-mega ENTRY type: check type-specific trigger
-                                # predicate matching publisher.py:2255-2261 (NOT 5-of-5 unanimity).
-                                trigger_ok, trigger_err = _evaluate_non_mega_entry_trigger(
-                                    envelope,
-                                    held_ranked_rows=held_ranked_rows,
-                                    movers_doc=movers_doc,
-                                    candidate=candidate,
-                                    require_candidate=cached_gate_only,
-                                )
-                                if not trigger_ok:
-                                    outcome = DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED
-                                    reason = (
-                                        trigger_err
-                                        or f"ENTRY_TRIGGER_NOT_SATISFIED:{envelope.alert_type}"
-                                    )
-                                else:
-                                    outcome = DECISION11_OUTCOME_ACCEPTED
-                                    actionable_preset_emitted = True
-
-                            if actionable_preset_emitted:
-                                preset_record: dict[str, Any] = {
-                                    "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
-                                    "event_id": envelope.event_id,
-                                    "scan_id": envelope.scan_id,
-                                    "symbol": envelope.symbol,
-                                    "side": envelope.side,
-                                    "qty": 1,
-                                    "alert_type": envelope.alert_type,
-                                    "bar_timeframe": envelope.bar_timeframe,
-                                    "bar_close_utc_ms": int(envelope.bar_close_utc_ms),
-                                    "paper_route": envelope.paper_route,
-                                    "lane_profile": envelope.lane_profile,
-                                    "paper_only": True,
-                                    "semi_auto_confirmed": False,
-                                    "live_execution_enabled": False,
-                                    "received_at_utc": now_iso,
-                                }
-                                actionable_presets = [preset_record]
-                                receipt_tuple = (
-                                    envelope.event_id,
-                                    payload_sha256,
-                                    envelope.event_disposition,
-                                    envelope.source_kind,
-                                    envelope.transfer_mode,
-                                    envelope.scan_id,
-                                    envelope.symbol,
-                                    envelope.side,
-                                    envelope.alert_type,
-                                    envelope.bar_timeframe,
-                                    int(envelope.bar_close_utc_ms),
-                                    envelope.paper_route,
-                                    envelope.lane_profile,
-                                    json.dumps(calibration_status_by_side, sort_keys=True),
-                                    True,
-                                    now_iso,
-                                )
-                                conn.execute(_DUCKDB_INTAKE_RECEIPT_INSERT_SQL, list(receipt_tuple))
-                                receipt_out = _receipt_tuple_to_dict(receipt_tuple)
+                        conn.execute(_DUCKDB_INTAKE_RECEIPT_INSERT_SQL, list(receipt_tuple))
+                        receipt_out = _receipt_tuple_to_dict(receipt_tuple)
 
             conn.execute(
                 _DUCKDB_INTAKE_ATTEMPT_INSERT_SQL,
@@ -6239,12 +6382,726 @@ def ingest_decision11_intake_event(
     }
 
 
-def main() -> None:
-    """CLI entrypoint for validating, staging, live-quoting, and pruning TradingView alerts."""
+def _resolve_default_lane_profile(paper_route: str) -> str:
+    """Resolve the default authorized paper lane profile for a governed paper_route."""
+    if paper_route == "IBKR_PAPER_4002":
+        return "IBKR_DU_4002"
+    if paper_route in {"ALPACA_PAPER_1000", "ALPACA_PAPER_200"}:
+        return "ALPACA_PA1"
+    raise ValueError(f"Unsupported paper_route for Decision-11 intake: {paper_route!r}")
+
+
+def _read_regular_bytes_nofollow(path: Path) -> bytes:
+    """Read a regular file without following symlinks or Windows reparse points."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        try:
+            lst = os.lstat(os.fspath(path))
+        except OSError as exc:
+            raise ValueError(f"Missing or inaccessible file: {path}") from exc
+        if not stat.S_ISREG(lst.st_mode) or (
+            getattr(lst, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        ):
+            raise ValueError(f"Symlink or reparse file refused: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        raise ValueError(f"Missing or symlinked file: {path}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Non-regular file refused: {path}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _extract_held_acquisition_evidence(
+    *,
+    source_kind: _Decision11SourceKind,
+    movers_doc: Mapping[str, Any] | None,
+    ranking_doc: Mapping[str, Any] | None,
+    retained_acquisition_evidence: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble acquisition_evidence strictly from held producer documents (zero fabrication)."""
+    docs = [d for d in (movers_doc, ranking_doc) if isinstance(d, Mapping)]
+    market_data_feed: str | None = None
+    feed_sources: list[str] | None = None
+    universe_scanned: int | None = None
+    entitlement_ref: str | None = None
+    use_rights_ref: str | None = None
+    if isinstance(retained_acquisition_evidence, Mapping):
+        if isinstance(retained_acquisition_evidence.get("market_data_feed"), str):
+            market_data_feed = retained_acquisition_evidence["market_data_feed"].strip() or None
+        if isinstance(retained_acquisition_evidence.get("feed_sources"), list):
+            cleaned = [
+                str(s).strip()
+                for s in retained_acquisition_evidence["feed_sources"]
+                if str(s).strip()
+            ]
+            if cleaned:
+                feed_sources = cleaned
+        raw_u = retained_acquisition_evidence.get("universe_scanned")
+        if type(raw_u) is int and raw_u >= 0:
+            universe_scanned = raw_u
+        if isinstance(retained_acquisition_evidence.get("entitlement_ref"), str):
+            entitlement_ref = retained_acquisition_evidence["entitlement_ref"].strip() or None
+        if isinstance(retained_acquisition_evidence.get("use_rights_ref"), str):
+            use_rights_ref = retained_acquisition_evidence["use_rights_ref"].strip() or None
+    for d in docs:
+        if market_data_feed is None and isinstance(d.get("market_data_feed"), str):
+            raw_feed = d["market_data_feed"].strip()
+            if raw_feed:
+                market_data_feed = raw_feed
+        if feed_sources is None and isinstance(d.get("feed_sources"), list):
+            cleaned = [str(s).strip() for s in d["feed_sources"] if str(s).strip()]
+            if cleaned:
+                feed_sources = cleaned
+        if universe_scanned is None:
+            raw_u = d.get("universe_scanned")
+            if type(raw_u) is int and raw_u >= 0:
+                universe_scanned = raw_u
+            elif isinstance(d.get("full_market_sweep_summary"), Mapping):
+                u2 = d["full_market_sweep_summary"].get("universe_scanned")
+                if type(u2) is int and u2 >= 0:
+                    universe_scanned = u2
+        if entitlement_ref is None and isinstance(d.get("entitlement_ref"), str):
+            entitlement_ref = d["entitlement_ref"].strip() or None
+        if use_rights_ref is None and isinstance(d.get("use_rights_ref"), str):
+            use_rights_ref = d["use_rights_ref"].strip() or None
+        nested_acq = d.get("acquisition_evidence")
+        if isinstance(nested_acq, Mapping):
+            if market_data_feed is None and isinstance(nested_acq.get("market_data_feed"), str):
+                market_data_feed = nested_acq["market_data_feed"].strip() or None
+            if feed_sources is None and isinstance(nested_acq.get("feed_sources"), list):
+                cleaned = [str(s).strip() for s in nested_acq["feed_sources"] if str(s).strip()]
+                if cleaned:
+                    feed_sources = cleaned
+            if entitlement_ref is None and isinstance(nested_acq.get("entitlement_ref"), str):
+                entitlement_ref = nested_acq["entitlement_ref"].strip() or None
+            if use_rights_ref is None and isinstance(nested_acq.get("use_rights_ref"), str):
+                use_rights_ref = nested_acq["use_rights_ref"].strip() or None
+    if not market_data_feed or not feed_sources:
+        raise ValueError(
+            "Held scan documents must declare non-empty market_data_feed and feed_sources "
+            "for Decision-11 intake"
+        )
+    entitled_present = source_kind == "LICENSED_LOCAL" and (
+        entitlement_ref is not None or use_rights_ref is not None
+    )
+    out: dict[str, Any] = {
+        "market_data_feed": market_data_feed,
+        "feed_sources": feed_sources,
+        "entitled_source_present": entitled_present,
+    }
+    if entitlement_ref is not None:
+        out["entitlement_ref"] = entitlement_ref
+    if use_rights_ref is not None:
+        out["use_rights_ref"] = use_rights_ref
+    if universe_scanned is not None:
+        out["universe_scanned"] = universe_scanned
+    return out
+
+
+def _validate_decision11_staged_preset(
+    envelope: Mapping[str, Any],
+    *,
+    watchlist_manifest: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate a prospective Decision-11 ENTRY wire before committing acceptance or staging."""
+    raw_wire = envelope.get("payload")
+    if not isinstance(raw_wire, Mapping):
+        raise ValueError("Decision-11 ENTRY requires nested governed TvAlertV1 payload")
+    paper_route = str(envelope.get("paper_route") or "")
+    expected_venue = "IBKR" if paper_route == "IBKR_PAPER_4002" else "ALPACA"
+    preset = validate_tv_alert_payload(
+        raw_wire,
+        watchlist_manifest=watchlist_manifest,
+        venue=expected_venue,
+        live_intake=False,
+    )
+    if (
+        type(preset.get("qty")) is not int
+        or preset.get("qty") != 1
+        or preset.get("semi_auto_confirmed") is not False
+    ):
+        raise ValueError(
+            "Decision-11 staged preset must enforce qty=1 and semi_auto_confirmed=False"
+        )
+    if preset.get("live_execution_enabled") is True:
+        raise ValueError("Decision-11 staged preset must never enable live execution")
+    return preset
+
+
+def _assert_regular_if_present(path: Path, *, label: str) -> bool:
+    """Return True if path exists as a regular non-symlink/non-reparse file, False if absent."""
+    try:
+        lst = os.lstat(os.fspath(path))
+    except FileNotFoundError:
+        return False
+    file_attrs = getattr(lst, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or (file_attrs & reparse_flag):
+        raise ValueError(f"Refusing non-regular or symlink {label}: {path}")
+    return True
+
+
+_DUCKDB_PENDING_PUBLICATIONS_SCHEMA_SQL = (
+    "CREATE TABLE IF NOT EXISTS tv_staged_pending_publications ("
+    "alert_id VARCHAR PRIMARY KEY, "
+    "started_at_utc VARCHAR NOT NULL"
+    ")"
+)
+
+
+def _load_audit_staged_state(audit_db: Path) -> tuple[set[str], set[str], set[str]]:
+    """Read active, archived, and incomplete-publication alert_ids from TV DuckDB fail-closed."""
+    if not _assert_regular_if_present(audit_db, label="TV audit DuckDB"):
+        return set(), set(), set()
+    from tier0_sota.live.paper_farm import open_bounded_duckdb
+
+    active_ids: set[str] = set()
+    archived_ids: set[str] = set()
+    pending_ids: set[str] = set()
+    with open_bounded_duckdb(audit_db, read_only=True) as conn:
+        tables = {str(r[0]) for r in conn.execute("SHOW TABLES").fetchall()}
+        if "tv_staged_presets" in tables:
+            cols = {str(r[0]) for r in conn.execute("DESCRIBE tv_staged_presets").fetchall()}
+            if "status" in cols:
+                rows = conn.execute(
+                    "SELECT alert_id, COALESCE(status, 'ACTIVE_STAGED') FROM tv_staged_presets"
+                ).fetchall()
+                for row in rows:
+                    if not row or not row[0]:
+                        continue
+                    aid = str(row[0]).strip()
+                    if str(row[1]) == "ACTIVE_STAGED":
+                        active_ids.add(aid)
+                    else:
+                        archived_ids.add(aid)
+            else:
+                rows = conn.execute("SELECT alert_id FROM tv_staged_presets").fetchall()
+                active_ids = {str(row[0]).strip() for row in rows if row and row[0]}
+        if "tv_staged_pending_publications" in tables:
+            p_rows = conn.execute("SELECT alert_id FROM tv_staged_pending_publications").fetchall()
+            pending_ids = {str(row[0]).strip() for row in p_rows if row and row[0]}
+    return active_ids, archived_ids, pending_ids
+
+
+def _load_audit_staged_alert_ids(audit_db: Path) -> set[str]:
+    """Read completed/archived audited alert_ids from TV DuckDB fail-closed."""
+    active_ids, archived_ids, pending_ids = _load_audit_staged_state(audit_db)
+    return archived_ids | (active_ids - pending_ids)
+
+
+def _mark_staged_publications_pending(audit_db: Path, alert_ids: Sequence[str]) -> None:
+    """Durably record in-flight staged JSON publications before DuckDB/Parquet/JSON commit."""
+    if not alert_ids:
+        return
+    from tier0_sota.live.paper_farm import open_bounded_duckdb
+
+    audit_db.parent.mkdir(parents=True, exist_ok=True)
+    _assert_regular_if_present(audit_db, label="TV audit DuckDB")
+    now_iso = datetime.now(UTC).isoformat()
+    with open_bounded_duckdb(audit_db) as conn:
+        conn.execute(_DUCKDB_PENDING_PUBLICATIONS_SCHEMA_SQL)
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            conn.executemany(
+                "INSERT OR REPLACE INTO tv_staged_pending_publications "
+                "(alert_id, started_at_utc) VALUES (?, ?)",
+                [(aid, now_iso) for aid in alert_ids],
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            with suppress(Exception):
+                conn.execute("ROLLBACK")
+            raise
+
+
+def _clear_staged_publications_pending(audit_db: Path, alert_ids: Sequence[str]) -> None:
+    """Clear durable pending-publication markers strictly after audit, Parquet & JSON commit."""
+    if not alert_ids or not _assert_regular_if_present(audit_db, label="TV audit DuckDB"):
+        return
+    from tier0_sota.live.paper_farm import open_bounded_duckdb
+
+    with open_bounded_duckdb(audit_db) as conn:
+        tables = {str(r[0]) for r in conn.execute("SHOW TABLES").fetchall()}
+        if "tv_staged_pending_publications" not in tables:
+            return
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            conn.executemany(
+                "DELETE FROM tv_staged_pending_publications WHERE alert_id = ?",
+                [(aid,) for aid in alert_ids],
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            with suppress(Exception):
+                conn.execute("ROLLBACK")
+            raise
+
+
+def _stage_validated_decision11_batch(
+    items: Sequence[tuple[dict[str, Any], Mapping[str, Any]]],
+    *,
+    staged_path: Path,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Atomically commit validated Decision-11 ENTRY presets under one staging lock.
+
+    Existing staged JSON and TV audit DuckDB are always checked inside ``_staged_file_lock``
+    fail-closed for every pending item (both newly accepted and duplicate-recovery) so delayed
+    concurrent writers or retries can never resurrect or overwrite archived/pruned presets, while
+    publications interrupted between DuckDB commit, Parquet export, and staged JSON replacement
+    remain recoverable via ``tv_staged_pending_publications``.
+    """
+    if not items:
+        return []
+    prepared_items: list[tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]] = []
+    for res, preset in items:
+        aid = str(preset.get("alert_id") or "").strip()
+        if not aid:
+            raise ValueError("Staged preset must carry a stable non-empty alert_id")
+        contract = extract_active_preset_contract(preset, input_form="tv_decision11_intake")
+        prepared_items.append((res, aid, dict(preset), contract))
+
+    staged_results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    with _staged_file_lock(staged_path):
+        existing: Mapping[str, Any] = {}
+        if _assert_regular_if_present(staged_path, label="staged preset file"):
+            loaded = json.loads(_read_regular_bytes_nofollow(staged_path).decode("utf-8"))
+            if not isinstance(loaded, Mapping):
+                raise ValueError(f"Staged preset file must be a JSON object: {staged_path}")
+            existing = loaded
+        merged_presets: dict[str, Any] = {}
+        legacy_idx = 0
+        raw_existing_presets = existing.get("presets")
+        if raw_existing_presets is not None and not isinstance(raw_existing_presets, list):
+            raise ValueError(f"Staged preset file 'presets' must be a list: {staged_path}")
+        if isinstance(raw_existing_presets, list):
+            for item in raw_existing_presets:
+                if not isinstance(item, Mapping):
+                    continue
+                item_aid = str(item.get("alert_id") or "").strip()
+                key = item_aid if item_aid else f"__legacy_{legacy_idx}"
+                if not item_aid:
+                    legacy_idx += 1
+                merged_presets[key] = dict(item)
+
+        staged_json_ids: set[str] = {k for k in merged_presets if not k.startswith("__legacy_")}
+        audit_db = _resolve_tv_audit_duckdb_path(staged_path)
+        active_audit_ids, archived_audit_ids, pending_pub_ids = _load_audit_staged_state(audit_db)
+        stale_pending = sorted(pending_pub_ids & (staged_json_ids | archived_audit_ids))
+        if stale_pending:
+            _clear_staged_publications_pending(audit_db, stale_pending)
+            pending_pub_ids -= set(stale_pending)
+
+        ever_staged: set[str] = (
+            staged_json_ids | archived_audit_ids | (active_audit_ids - pending_pub_ids)
+        )
+
+        to_stage: list[tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]] = []
+        for res, aid, p_dict, contract in prepared_items:
+            if aid in ever_staged:
+                continue
+            to_stage.append((res, aid, p_dict, contract))
+            ever_staged.add(aid)
+
+        if not to_stage:
+            return []
+
+        raw_contracts = existing.get("preset_contracts_by_alert_id")
+        merged_contracts: dict[str, Any] = (
+            {str(k): v for k, v in raw_contracts.items()}
+            if isinstance(raw_contracts, Mapping)
+            else {}
+        )
+        for _, aid, p_dict, contract in to_stage:
+            merged_presets[aid] = p_dict
+            merged_contracts[aid] = contract
+
+        batch_aids = [aid for _, aid, _, _ in to_stage]
+        # Durable two-phase commit: record pending intent, commit DuckDB audit + Parquet, atomically
+        # replace staged JSON, then clear pending intent strictly after all three succeed.
+        _mark_staged_publications_pending(audit_db, batch_aids)
+        persist_tv_presets_duckdb(
+            audit_db,
+            [p_dict for _, _, p_dict, _ in to_stage],
+            source="tv_decision11_intake",
+            status="ACTIVE_STAGED",
+            input_form="tv_decision11_intake",
+        )
+        _atomic_write_json(
+            staged_path,
+            {
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "updated_at_utc": datetime.now(UTC).isoformat(),
+                "paper_only": True,
+                "semi_auto_confirmed": False,
+                "live_execution_enabled": False,
+                "presets": list(merged_presets.values()),
+                "preset_contracts_by_alert_id": merged_contracts,
+            },
+        )
+        _clear_staged_publications_pending(audit_db, batch_aids)
+        for res, _, p_dict, _ in to_stage:
+            res["staged_alert_id"] = p_dict["alert_id"]
+            staged_results.append((res, p_dict))
+    return staged_results
+
+
+def _verify_alert_manifest_receipt(
+    receipt_path: Path,
+    raw_bytes: bytes,
+    *,
+    expected_companion_published_at_utc: str | None = None,
+    expected_publisher_code_digest: str | None = None,
+) -> dict[str, Any]:
+    """Verify publisher alert manifest bytes via publisher.verify_alert_bytes() fail-closed."""
+    from tier0_sota.tv import publisher as tv_publisher
+
+    receipt_bytes = _read_regular_bytes_nofollow(receipt_path)
+    tv_publisher.verify_alert_bytes(
+        raw_bytes,
+        receipt_bytes,
+        expected_companion_published_at_utc=expected_companion_published_at_utc,
+        expected_publisher_code_digest=expected_publisher_code_digest,
+    )
+    parsed = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("Verified alert manifest must be a JSON object")
+    return parsed
+
+
+def ingest_decision11_publisher_manifest(
+    alert_manifest_path: Path,
+    *,
+    receipt_path: Path | None = None,
+    expected_companion_published_at_utc: str | None = None,
+    expected_publisher_code_digest: str | None = None,
+    movers_path: Path | None = None,
+    movers_doc: Mapping[str, Any] | None = None,
+    movers_sha256: str | None = None,
+    ranking_path: Path | None = None,
+    ranking_doc: Mapping[str, Any] | None = None,
+    standalone_ranking_doc: Mapping[str, Any] | None = None,
+    standalone_ranking_sha256: str | None = None,
+    calibration_pin_path: Path | None = None,
+    calibration_pin: Mapping[str, Any] | None = None,
+    calibration_raw_bytes: bytes | None = None,
+    calibration_sha256: str | None = None,
+    release_dir: Path | None = None,
+    intake_db_path: Path | None = None,
+    data_root: Path | None = None,
+    staged_path: Path | None = None,
+    source_kind: _Decision11SourceKind = "LICENSED_LOCAL",
+    transfer_mode: _Decision11TransferMode = "UNATTENDED",
+    lane_profile: str | None = None,
+    retained_acquisition_evidence: Mapping[str, Any] | None = None,
+    receiver_clock_evidence: Mapping[str, Any] | None = None,
+    clock_offset_evidence: _rc.ClockOffsetEvidence | Mapping[str, Any] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Fail-closed intake from a receipted publisher alert manifest into Decision-11 & staged JSON.
+
+    Verifies the publisher alert manifest against its pinned companion receipt, enforces held
+    artifact hash parity (movers, standalone ranking, per-side calibration evidence_sha256),
+    pre-validates every prospective ENTRY preset before committing DuckDB receipts, reconciles
+    never-staged crash-interrupted duplicates without resurrecting archived/executed presets,
+    and atomically publishes the staged batch only when zero entries fail.
+    """
+    if source_kind not in ("LICENSED_LOCAL", "ORIGINAL_SYNTHETIC"):
+        raise ValueError(
+            f"Decision-11 publisher intake allows only LICENSED_LOCAL or ORIGINAL_SYNTHETIC, "
+            f"got {source_kind!r}"
+        )
+    raw_bytes = _read_regular_bytes_nofollow(alert_manifest_path)
+    eff_receipt_path = receipt_path or alert_manifest_path.with_name(
+        alert_manifest_path.name + ".receipt.json"
+    )
+    manifest = _verify_alert_manifest_receipt(
+        eff_receipt_path,
+        raw_bytes,
+        expected_companion_published_at_utc=expected_companion_published_at_utc,
+        expected_publisher_code_digest=expected_publisher_code_digest,
+    )
+    source_scan = manifest["source_scan"]
+    if source_scan.get("unavailable_reason") is not None:
+        raise ValueError(
+            f"Refusing Decision-11 intake for unavailable publication: "
+            f"{source_scan.get('unavailable_reason')}"
+        )
+
+    db_path = resolve_decision11_intake_db_path(intake_db_path, data_root=data_root)
+    raw_alerts = manifest["alerts"]
+    if not raw_alerts:
+        return {
+            "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
+            "ok": True,
+            "source_kind": source_kind,
+            "ingested_count": 0,
+            "accepted_count": 0,
+            "duplicate_count": 0,
+            "rejected_count": 0,
+            "staged_count": 0,
+            "paper_only": True,
+            "semi_auto_confirmed": False,
+            "live_execution_enabled": False,
+            "qty": 1,
+            "intake_db_path": str(db_path),
+            "staged_path": str(staged_path) if staged_path is not None else None,
+            "results": [],
+        }
+
+    eff_movers = movers_doc
+    eff_movers_sha = movers_sha256
+    if eff_movers is None and movers_path is not None:
+        m_bytes = _read_regular_bytes_nofollow(movers_path)
+        eff_movers_sha = hashlib.sha256(m_bytes).hexdigest()
+        loaded_m = json.loads(m_bytes.decode("utf-8"))
+        if not isinstance(loaded_m, Mapping):
+            raise ValueError("Held movers manifest must be a JSON object")
+        eff_movers = loaded_m
+    expected_movers_sha = source_scan.get("source_file_sha256")
+    if expected_movers_sha is not None and eff_movers_sha != expected_movers_sha:
+        raise ValueError("Held movers SHA-256 missing or mismatched against source_file_sha256")
+
+    # Embedded movers.grand_market_ranking is ALWAYS governing when present so a standalone
+    # ranking file cannot shadow embedded disarms or eligibility.
+    eff_standalone_ranking = standalone_ranking_doc
+    eff_standalone_sha = standalone_ranking_sha256
+    if ranking_path is not None:
+        r_bytes = _read_regular_bytes_nofollow(ranking_path)
+        eff_standalone_sha = hashlib.sha256(r_bytes).hexdigest()
+        loaded_r = json.loads(r_bytes.decode("utf-8"))
+        if not isinstance(loaded_r, Mapping):
+            raise ValueError("Held ranking manifest must be a JSON object")
+        eff_standalone_ranking = loaded_r
+    expected_ranking_sha = source_scan.get("ranking_file_sha256")
+    if expected_ranking_sha is not None and eff_standalone_sha != expected_ranking_sha:
+        raise ValueError(
+            "Held standalone ranking SHA-256 missing or mismatched against ranking_file_sha256"
+        )
+
+    embedded_ranking = (
+        eff_movers["grand_market_ranking"]
+        if isinstance(eff_movers, Mapping)
+        and isinstance(eff_movers.get("grand_market_ranking"), Mapping)
+        else None
+    )
+    eff_ranking = embedded_ranking if embedded_ranking is not None else ranking_doc
+    if eff_ranking is None:
+        eff_ranking = eff_standalone_ranking
+
+    eff_cal_pin = calibration_pin
+    eff_cal_bytes = calibration_raw_bytes
+    if eff_cal_bytes is None and calibration_pin_path is not None:
+        eff_cal_bytes = _read_regular_bytes_nofollow(calibration_pin_path)
+        loaded_cal = json.loads(eff_cal_bytes.decode("utf-8"))
+        if not isinstance(loaded_cal, Mapping):
+            raise ValueError("Calibration pin artifact must be a JSON object")
+        eff_cal_pin = loaded_cal
+    pub_cal = manifest.get("calibration")
+    pub_cal_shas: set[str] = set()
+    if isinstance(pub_cal, Mapping):
+        for side_key in ("LONG", "SHORT"):
+            side_obj = pub_cal.get(side_key)
+            if isinstance(side_obj, Mapping) and isinstance(side_obj.get("evidence_sha256"), str):
+                pub_cal_shas.add(side_obj["evidence_sha256"])
+    if pub_cal_shas:
+        if len(pub_cal_shas) != 1 or eff_cal_bytes is None:
+            raise ValueError("Held calibration pin bytes missing or ambiguous against manifest")
+        expected_cal_sha = next(iter(pub_cal_shas))
+        actual_cal_sha = hashlib.sha256(eff_cal_bytes).hexdigest()
+        if actual_cal_sha != expected_cal_sha:
+            raise ValueError("Held calibration pin SHA-256 does not match published manifest")
+        if calibration_sha256 is not None and calibration_sha256 != expected_cal_sha:
+            raise ValueError("Supplied calibration_sha256 does not match published manifest")
+
+    gen_at = source_scan.get("scan_generated_at_utc")
+    scan_digest = source_scan.get("scan_code_digest")
+    if not isinstance(gen_at, str) or not isinstance(scan_digest, str):
+        raise ValueError(
+            "Publisher alert manifest missing scan_generated_at_utc or scan_code_digest"
+        )
+
+    scan_clock: Mapping[str, Any] | None = None
+    for doc in (eff_ranking, eff_movers):
+        if isinstance(doc, Mapping) and isinstance(doc.get("scan_clock_evidence"), Mapping):
+            scan_clock = doc["scan_clock_evidence"]
+            break
+
+    acq = _extract_held_acquisition_evidence(
+        source_kind=source_kind,
+        movers_doc=eff_movers,
+        ranking_doc=eff_ranking,
+        retained_acquisition_evidence=retained_acquisition_evidence,
+    )
+    eff_retained_acq: Mapping[str, Any] | None = (
+        acq if isinstance(retained_acquisition_evidence, Mapping) else None
+    )
+
+    # Phase 1: Validate every preview & prospective ENTRY preset BEFORE committing any receipt.
+    prepared: list[tuple[dict[str, Any], Mapping[str, Any], dict[str, Any] | None]] = []
+    for preview in raw_alerts:
+        if not isinstance(preview, Mapping):
+            raise ValueError("Alert manifest entry must be a JSON object")
+        sym = str(preview.get("symbol") or "").strip().upper()
+        matched = _collect_symbol_candidates_from_scan(sym, eff_ranking, eff_movers)
+        cand = next((row for row in matched if isinstance(row.get("mtf_bar_slots"), Mapping)), None)
+        if cand is None:
+            raise ValueError(f"Held scan documents missing mtf_bar_slots candidate for {sym}")
+        mtf_slots = cand["mtf_bar_slots"]
+        one_m_slot = mtf_slots.get("1m")
+        if not isinstance(one_m_slot, Mapping):
+            raise ValueError(f"Held candidate for {sym} missing 1m bar slot")
+        wire = preview.get("payload")
+        if not isinstance(wire, Mapping):
+            raise ValueError(f"Preview for {sym} missing governed payload")
+        eff_route = str(wire.get("venue_profile") or "")
+        eff_lane = lane_profile or _resolve_default_lane_profile(eff_route)
+        envelope = build_decision11_intake_envelope_from_publisher_preview(
+            preview,
+            source_kind=source_kind,
+            transfer_mode=transfer_mode,
+            acquisition_evidence=acq,
+            generated_at_utc=gen_at,
+            scan_code_digest=scan_digest,
+            bar_slot=one_m_slot,
+            one_minute_bar_slot=one_m_slot,
+            mtf_bar_slots=mtf_slots,
+            scan_clock_evidence=scan_clock,
+            candidate=cand,
+            paper_route=cast(_Decision11PaperRoute, eff_route),
+            lane_profile=eff_lane,
+        )
+        validated_preset: dict[str, Any] | None = None
+        if envelope.get("event_disposition") == "ENTRY" and staged_path is not None:
+            validated_preset = _validate_decision11_staged_preset(
+                envelope, watchlist_manifest=eff_movers
+            )
+        prepared.append((envelope, cand, validated_preset))
+
+    # Phase 2: Evaluate & commit Decision-11 receipts across the batch, deferring preset staging.
+    pending_stage: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    results: list[dict[str, Any]] = []
+    accepted_count = 0
+    duplicate_count = 0
+    rejected_count = 0
+    staged_count = 0
+
+    for envelope, cand, validated_preset in prepared:
+        res = ingest_decision11_intake_event(
+            envelope,
+            intake_db_path=db_path,
+            calibration_pin=eff_cal_pin,
+            calibration_raw_bytes=eff_cal_bytes,
+            calibration_expected_sha256=calibration_sha256,
+            ranking_doc=eff_ranking,
+            movers_doc=eff_movers,
+            standalone_ranking_doc=eff_standalone_ranking,
+            release_dir=release_dir,
+            scan_clock_evidence=scan_clock,
+            receiver_clock_evidence=receiver_clock_evidence,
+            clock_offset_evidence=clock_offset_evidence,
+            candidate=cand,
+            retained_acquisition_evidence=eff_retained_acq,
+            now_utc=now_utc,
+        )
+        if res["accepted"]:
+            accepted_count += 1
+            if res["actionable_preset_emitted"] and validated_preset is not None:
+                pending_stage.append((res, validated_preset))
+        elif res["is_duplicate"]:
+            duplicate_count += 1
+            # Crash-recovery reconciliation MUST re-verify current receipt freshness and governing
+            # eligibility before staging so an expired signal can never be staged on a late retry;
+            # _staged_file_lock also prevents resurrecting already-staged or archived presets.
+            rec = res.get("receipt")
+            if (
+                isinstance(rec, Mapping)
+                and rec.get("actionable_preset_emitted") is True
+                and validated_preset is not None
+            ):
+                (
+                    rec_ok,
+                    rec_outcome,
+                    rec_reason,
+                    rec_gov,
+                    rec_fresh,
+                ) = _recheck_decision11_duplicate_recovery_eligibility(
+                    envelope,
+                    calibration_pin=eff_cal_pin,
+                    calibration_raw_bytes=eff_cal_bytes,
+                    calibration_expected_sha256=calibration_sha256,
+                    ranking_doc=eff_ranking,
+                    movers_doc=eff_movers,
+                    standalone_ranking_doc=eff_standalone_ranking,
+                    release_dir=release_dir,
+                    scan_clock_evidence=scan_clock,
+                    receiver_clock_evidence=receiver_clock_evidence,
+                    clock_offset_evidence=clock_offset_evidence,
+                    candidate=cand,
+                    retained_acquisition_evidence=eff_retained_acq,
+                )
+                res["recovery_eligible"] = rec_ok
+                if rec_gov is not None:
+                    res["governing_row"] = rec_gov
+                if rec_fresh is not None:
+                    res["receipt_freshness"] = rec_fresh
+                if rec_ok:
+                    pending_stage.append((res, validated_preset))
+                else:
+                    res["recovery_refused_outcome"] = rec_outcome
+                    res["recovery_refused_reason"] = rec_reason
+        else:
+            rejected_count += 1
+        results.append(res)
+
+    # Phase 3: Atomically publish the whole staged batch in one lock & write ONLY if zero failed.
+    if rejected_count == 0 and staged_path is not None and pending_stage:
+        staged_batch = _stage_validated_decision11_batch(
+            pending_stage,
+            staged_path=staged_path,
+        )
+        staged_count = len(staged_batch)
+
+    return {
+        "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
+        "ok": rejected_count == 0,
+        "source_kind": source_kind,
+        "ingested_count": len(results),
+        "accepted_count": accepted_count,
+        "duplicate_count": duplicate_count,
+        "rejected_count": rejected_count,
+        "staged_count": staged_count,
+        "paper_only": True,
+        "semi_auto_confirmed": False,
+        "live_execution_enabled": False,
+        "qty": 1,
+        "intake_db_path": str(db_path),
+        "staged_path": str(staged_path) if staged_path is not None else None,
+        "results": results,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """CLI entrypoint for validating, staging, live-quoting, pruning, and Decision-11 intake."""
     p = argparse.ArgumentParser(description="Tier-0 TradingView semi-auto alert bridge")
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--ingest-file", type=Path)
     src.add_argument("--ingest-stdin", action="store_true")
+    src.add_argument(
+        "--ingest-decision11",
+        metavar="PATH_OR_DASH",
+        help=(
+            "Ingest a Decision-11 envelope JSON, list of envelopes, or receipted publisher "
+            "live_tv_alert_manifest.json (use '-' for stdin) with fail-closed DuckDB receipts."
+        ),
+    )
     src.add_argument(
         "--prune-stale",
         action="store_true",
@@ -6280,13 +7137,198 @@ def main() -> None:
     p.add_argument("--staged-path", type=Path, default=DEFAULT_PACK_STAGED_PATH)
     p.add_argument("--watchlist-path", type=Path, default=DEFAULT_MOVERS_PATH)
     p.add_argument("--manifest-dir", type=Path, default=None)
+    p.add_argument("--intake-db-path", type=Path, default=None)
+    p.add_argument("--movers-path", type=Path, default=None)
+    p.add_argument("--ranking-path", type=Path, default=None)
+    p.add_argument("--calibration-pin", type=Path, default=None)
+    p.add_argument("--calibration-sha256", default=None)
+    p.add_argument("--release-dir", type=Path, default=None)
+    p.add_argument(
+        "--source-kind",
+        default="LICENSED_LOCAL",
+        choices=("LICENSED_LOCAL", "ORIGINAL_SYNTHETIC"),
+    )
+    p.add_argument("--lane-profile", default=None)
+    p.add_argument("--entitlement-ref", default=None)
+    p.add_argument("--no-stage", action="store_true")
     p.add_argument("--venue", default="IBKR")
     p.add_argument("--venue-profile", default=None)
     p.add_argument("--side", default="BUY", choices=("BUY", "SELL", "buy", "sell"))
     p.add_argument("--refresh-quote", action="store_true")
     p.add_argument("--print-alert-id", action="store_true")
     p.add_argument("--live-intake", action="store_true")
-    a = p.parse_args()
+    a = p.parse_args(argv)
+    if a.ingest_decision11 is not None:
+        eff_staged = None if a.no_stage else a.staged_path
+        retained_acq: dict[str, Any] | None = (
+            {"entitlement_ref": str(a.entitlement_ref).strip()} if a.entitlement_ref else None
+        )
+        if a.ingest_decision11 == "-":
+            raw_obj = json.loads(sys.stdin.read())
+            is_manifest = False
+            input_path = None
+        else:
+            input_path = Path(a.ingest_decision11)
+            raw_obj = json.loads(_read_regular_bytes_nofollow(input_path).decode("utf-8"))
+            is_manifest = (
+                isinstance(raw_obj, Mapping)
+                and raw_obj.get("schema_version") == "tier0.tv-alert-publication.v1"
+            )
+        if is_manifest and input_path is not None:
+            summary = ingest_decision11_publisher_manifest(
+                input_path,
+                movers_path=a.movers_path,
+                ranking_path=a.ranking_path,
+                calibration_pin_path=a.calibration_pin,
+                calibration_sha256=a.calibration_sha256,
+                release_dir=a.release_dir,
+                intake_db_path=a.intake_db_path,
+                staged_path=eff_staged,
+                source_kind=cast(_Decision11SourceKind, a.source_kind),
+                lane_profile=a.lane_profile,
+                retained_acquisition_evidence=retained_acq,
+            )
+            print(json.dumps(summary, indent=2))
+            if not summary["ok"]:
+                raise SystemExit(1)
+            return
+
+        envelopes = raw_obj if isinstance(raw_obj, list) else [raw_obj]
+        eff_movers = (
+            json.loads(_read_regular_bytes_nofollow(a.movers_path).decode("utf-8"))
+            if a.movers_path is not None
+            else None
+        )
+        eff_standalone = (
+            json.loads(_read_regular_bytes_nofollow(a.ranking_path).decode("utf-8"))
+            if a.ranking_path is not None
+            else None
+        )
+        embedded_r = (
+            eff_movers["grand_market_ranking"]
+            if isinstance(eff_movers, Mapping)
+            and isinstance(eff_movers.get("grand_market_ranking"), Mapping)
+            else None
+        )
+        eff_ranking = embedded_r if embedded_r is not None else eff_standalone
+        eff_cal_bytes = (
+            _read_regular_bytes_nofollow(a.calibration_pin)
+            if a.calibration_pin is not None
+            else None
+        )
+        eff_cal_pin = (
+            json.loads(eff_cal_bytes.decode("utf-8")) if eff_cal_bytes is not None else None
+        )
+
+        eff_retained_acq: Mapping[str, Any] | None = None
+        if retained_acq is not None:
+            eff_retained_acq = _extract_held_acquisition_evidence(
+                source_kind=cast(_Decision11SourceKind, a.source_kind),
+                movers_doc=eff_movers,
+                ranking_doc=eff_ranking,
+                retained_acquisition_evidence=retained_acq,
+            )
+
+        # Two-phase envelope batch: pre-validate ENTRY presets, evaluate all, stage atomically.
+        prevalidated: list[tuple[Mapping[str, Any], dict[str, Any] | None]] = []
+        for item in envelopes:
+            preset_cand: dict[str, Any] | None = None
+            if (
+                eff_staged is not None
+                and isinstance(item, Mapping)
+                and item.get("event_disposition") == "ENTRY"
+            ):
+                preset_cand = _validate_decision11_staged_preset(
+                    item, watchlist_manifest=eff_movers
+                )
+            prevalidated.append((cast(Mapping[str, Any], item), preset_cand))
+
+        pending_stage: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        results: list[dict[str, Any]] = []
+        accepted_n = 0
+        duplicate_n = 0
+        rejected_n = 0
+        staged_n = 0
+        for item, preset_cand in prevalidated:
+            res = ingest_decision11_intake_event(
+                item,
+                intake_db_path=a.intake_db_path,
+                calibration_pin=eff_cal_pin,
+                calibration_raw_bytes=eff_cal_bytes,
+                calibration_expected_sha256=a.calibration_sha256,
+                movers_doc=eff_movers,
+                ranking_doc=eff_ranking,
+                standalone_ranking_doc=eff_standalone,
+                release_dir=a.release_dir,
+                retained_acquisition_evidence=eff_retained_acq,
+            )
+            if res["accepted"]:
+                accepted_n += 1
+                if res["actionable_preset_emitted"] and preset_cand is not None:
+                    pending_stage.append((res, preset_cand))
+            elif res["is_duplicate"]:
+                duplicate_n += 1
+                rec = res.get("receipt")
+                if (
+                    isinstance(rec, Mapping)
+                    and rec.get("actionable_preset_emitted") is True
+                    and preset_cand is not None
+                ):
+                    (
+                        rec_ok,
+                        rec_outcome,
+                        rec_reason,
+                        rec_gov,
+                        rec_fresh,
+                    ) = _recheck_decision11_duplicate_recovery_eligibility(
+                        item,
+                        calibration_pin=eff_cal_pin,
+                        calibration_raw_bytes=eff_cal_bytes,
+                        calibration_expected_sha256=a.calibration_sha256,
+                        movers_doc=eff_movers,
+                        ranking_doc=eff_ranking,
+                        standalone_ranking_doc=eff_standalone,
+                        release_dir=a.release_dir,
+                        retained_acquisition_evidence=eff_retained_acq,
+                    )
+                    res["recovery_eligible"] = rec_ok
+                    if rec_gov is not None:
+                        res["governing_row"] = rec_gov
+                    if rec_fresh is not None:
+                        res["receipt_freshness"] = rec_fresh
+                    if rec_ok:
+                        pending_stage.append((res, preset_cand))
+                    else:
+                        res["recovery_refused_outcome"] = rec_outcome
+                        res["recovery_refused_reason"] = rec_reason
+            else:
+                rejected_n += 1
+            results.append(res)
+        if rejected_n == 0 and eff_staged is not None and pending_stage:
+            staged_batch = _stage_validated_decision11_batch(
+                pending_stage,
+                staged_path=eff_staged,
+            )
+            staged_n = len(staged_batch)
+        summary = {
+            "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
+            "ok": rejected_n == 0,
+            "ingested_count": len(results),
+            "accepted_count": accepted_n,
+            "duplicate_count": duplicate_n,
+            "rejected_count": rejected_n,
+            "staged_count": staged_n,
+            "paper_only": True,
+            "semi_auto_confirmed": False,
+            "live_execution_enabled": False,
+            "qty": 1,
+            "staged_path": str(eff_staged) if eff_staged is not None else None,
+            "results": results,
+        }
+        print(json.dumps(summary, indent=2))
+        if not summary["ok"]:
+            raise SystemExit(1)
+        return
     if a.stage_first_hint_top is not None:
         res = stage_first_hint_top_candidates(
             top_n=a.stage_first_hint_top,
