@@ -4178,3 +4178,71 @@ class TestAdverseBookIdentity:
         assert got_live["adverse_unprotected_shares"] == 3.0
         assert got_live["adverse_observed_at_utc"] == t1.isoformat()
         assert got_live["adverse_unverified_reasons"] == ["COVERAGE_PLANE_MISMATCH"]
+
+        # Failed broker read must not re-stamp cached unprotected count as fresh at t2.
+        class _FailTransport:
+            def fetch_open_orders(self) -> Any:
+                return None
+
+            def fetch_executions(self) -> Any:
+                return None
+
+            def fetch_positions(self) -> Any:
+                return None
+
+        class _FailingSubmitter(_FakeSubmitter):
+            unprotected_shares_count = 2
+            last_read_fault: str | None = None
+            transport = _FailTransport()
+
+            def telemetry_snapshot(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+                snap = super().telemetry_snapshot(now_utc=now_utc)
+                snap["last_read_fault"] = self.last_read_fault
+                return snap
+
+        failing_sub: Any = _FailingSubmitter()
+        lane.submitter = failing_sub
+        rec = lane.reconcile_broker_state(now_utc=t2)
+        assert rec["read_available"] is False
+        failed_doc = json.loads(lane.status_path.read_text(encoding="utf-8"))
+        assert failed_doc["generated_at_utc"] == t2.isoformat()
+        assert failed_doc["unprotected_shares_count_at_utc"] == t1.isoformat()
+        assert failed_doc["submitter_telemetry_copied"] is True
+        got_failed = main._adverse_gap({}, {}, failed_doc, plane="PAPER", now=t2, issues=[])
+        assert got_failed["adverse_source"] == "BROKER"
+        assert got_failed["adverse_observed_at_utc"] == t1.isoformat()
+
+        # Cold submitter-less observation must not fabricate a timestamped zero.
+        cold_lane = IbkrPaperAdapter(manifest_dir=tmp_path / "cold")
+        cold_lane.manifest_dir.mkdir(parents=True, exist_ok=True)
+        cold_doc = cold_lane.write_status(
+            gateway_ready=False, equity=None, observation=True, now_utc=t1
+        )
+        assert cold_doc["unprotected_shares_count_at_utc"] is None
+        got_cold = main._adverse_gap({}, {}, cold_doc, plane="PAPER", now=t1, issues=[])
+        assert got_cold["adverse_report_status"] == "UNVERIFIED"
+        assert got_cold["adverse_unverified_reasons"] == ["BROKER_ORIGINAL_TIME_UNKNOWN"]
+
+        # Wrong-plane / wrong-account prior status must never be copied into IBKR PAPER telemetry.
+        poison_dir = tmp_path / "poison"
+        poison_dir.mkdir(parents=True, exist_ok=True)
+        poison_lane = IbkrPaperAdapter(manifest_dir=poison_dir)
+        poison_lane.status_path.write_text(
+            json.dumps(
+                {
+                    "paper_only": False,
+                    "account_alias": "ALPACA_PA1",
+                    "generated_at_utc": t1.isoformat(),
+                    "unprotected_shares_count": 9,
+                }
+            ),
+            encoding="utf-8",
+        )
+        scrubbed_doc = poison_lane.write_status(
+            gateway_ready=False, equity=None, observation=True, now_utc=t2
+        )
+        assert scrubbed_doc["unprotected_shares_count"] == 0
+        assert scrubbed_doc["unprotected_shares_count_at_utc"] is None
+        got_scrubbed = main._adverse_gap({}, {}, scrubbed_doc, plane="PAPER", now=t2, issues=[])
+        assert got_scrubbed["adverse_report_status"] == "UNVERIFIED"
+        assert got_scrubbed["adverse_unverified_reasons"] == ["BROKER_ORIGINAL_TIME_UNKNOWN"]
