@@ -3898,11 +3898,28 @@ def _atomic_write_text(path: Path, text: str) -> Path:
     return path
 
 
+def _resolve_repo_pine_dir(repo_pine_dir: Path | None = None) -> Path:
+    """Resolve repo `pine/` even when imported from a sealed `src/`-only live release."""
+    if repo_pine_dir is not None:
+        return repo_pine_dir
+    if _REPO_PINE_DIR.is_dir():
+        return _REPO_PINE_DIR
+    env_root = os.environ.get("TIER0_REPO_ROOT", "").strip()
+    if env_root:
+        env_pine = Path(env_root) / "pine"
+        if env_pine.is_dir():
+            return env_pine
+    cwd_pine = Path.cwd() / "pine"
+    if cwd_pine.is_dir() and any((cwd_pine / name).is_file() for name in CANONICAL_PINE_SCRIPTS):
+        return cwd_pine
+    return _REPO_PINE_DIR
+
+
 def sync_pine_scripts_to_pack(
     out_dir: Path, *, repo_pine_dir: Path | None = None, write: bool = True
 ) -> dict[str, str]:
     """Sync all canonical Pine v6 scripts into out_dir and return filename -> SHA-256 map."""
-    src_dir = repo_pine_dir if repo_pine_dir is not None else _REPO_PINE_DIR
+    src_dir = _resolve_repo_pine_dir(repo_pine_dir)
     if write:
         out_dir.mkdir(parents=True, exist_ok=True)
     shas: dict[str, str] = {}
@@ -6491,10 +6508,11 @@ def build_tv_compounding_manifest(
     active_sess = str(doc.get("active_session") or "CLOSED")
     vp = str(doc.get("venue_profile") or resolve_venue_profile(str(doc.get("venue") or "IBKR"))[0])
 
+    repo_pine_dir = _resolve_repo_pine_dir()
     shas_map: dict[str, str] = dict(pine_shas or {})
-    if not shas_map and _REPO_PINE_DIR.is_dir():
+    if not shas_map and repo_pine_dir.is_dir():
         for name in CANONICAL_PINE_SCRIPTS:
-            cand = _REPO_PINE_DIR / name
+            cand = repo_pine_dir / name
             if cand.is_file():
                 shas_map[name] = hashlib.sha256(cand.read_bytes()).hexdigest()
 
@@ -6503,8 +6521,13 @@ def build_tv_compounding_manifest(
         shas_map.setdefault("tier0_omni_sota_24x5.pine", pine_sha)
     else:
         pine_sha = shas_map.get("tier0_omni_sota_24x5.pine")
-        if pine_sha is None and _REPO_PINE_OMNI_PATH.is_file():
-            pine_sha = hashlib.sha256(_REPO_PINE_OMNI_PATH.read_bytes()).hexdigest()
+        omni_fallback = (
+            _REPO_PINE_OMNI_PATH
+            if _REPO_PINE_OMNI_PATH.is_file()
+            else repo_pine_dir / "tier0_omni_sota_24x5.pine"
+        )
+        if pine_sha is None and omni_fallback.is_file():
+            pine_sha = hashlib.sha256(omni_fallback.read_bytes()).hexdigest()
 
     unusual_n = sum(1 for t in tickets_list if t.get("unusual_volume_buildup") is True)
     darkpool_n = sum(
@@ -7311,7 +7334,7 @@ def _detect_local_mcp_parity(pine_ref: Mapping[str, Any]) -> dict[str, Any]:
         edgar_ver = importlib_metadata.version("edgartools")
     except importlib_metadata.PackageNotFoundError:
         edgar_ver = "not_installed"
-    nautilus_script = _REPO_PINE_DIR.parent / "scripts" / "nautilus_mcp_server.py"
+    nautilus_script = _resolve_repo_pine_dir().parent / "scripts" / "nautilus_mcp_server.py"
     nautilus_tools_n = 12
     if nautilus_script.is_file():
         with contextlib.suppress(OSError):
@@ -7946,7 +7969,7 @@ def refresh_tickets_from_paths(
         pine_path=(
             out_dir / "tier0_omni_sota_24x5.pine"
             if (out_dir / "tier0_omni_sota_24x5.pine").is_file()
-            else _REPO_PINE_OMNI_PATH
+            else _resolve_repo_pine_dir() / "tier0_omni_sota_24x5.pine"
         ),
         pine_shas=pine_shas,
         staged_manual_count=len(manual_staged),
@@ -9593,9 +9616,10 @@ def build_tv_upstream_sota_convergence_manifest(
 
     shas_map = dict(pine_shas or {})
     repo_shas: dict[str, str] = {}
-    if _REPO_PINE_DIR.is_dir():
+    repo_pine_dir = _resolve_repo_pine_dir()
+    if repo_pine_dir.is_dir():
         for name in CANONICAL_PINE_SCRIPTS:
-            cand = _REPO_PINE_DIR / name
+            cand = repo_pine_dir / name
             if cand.is_file():
                 repo_shas[name] = hashlib.sha256(cand.read_bytes()).hexdigest()
     if not shas_map:

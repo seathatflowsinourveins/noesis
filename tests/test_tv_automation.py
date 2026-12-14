@@ -6765,3 +6765,72 @@ def test_item400_f4_pack_payloads_have_stable_key_sets_and_pass_schemas(tmp_path
         assert all(v is not None for v in staged_payload.values())
         assert list(staged_validator.iter_errors(staged_payload)) == []
         TvAlertV1.model_validate(staged_payload)
+
+
+def test_sync_pine_scripts_resolves_repo_root_and_cwd_from_sealed_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sealed src/-only releases lack release/pine; sync must resolve TIER0_REPO_ROOT or cwd."""
+    import tier0_sota.tv.tickets as tickets_mod
+
+    expected = {
+        name: hashlib.sha256((REPO_ROOT / "pine" / name).read_bytes()).hexdigest()
+        for name in tickets_mod.CANONICAL_PINE_SCRIPTS
+    }
+    sealed_missing_pine = tmp_path / "tier0-live-releases" / "current" / "pine"
+    monkeypatch.setattr(tickets_mod, "_REPO_PINE_DIR", sealed_missing_pine)
+    monkeypatch.setattr(
+        tickets_mod, "_REPO_PINE_OMNI_PATH", sealed_missing_pine / "tier0_omni_sota_24x5.pine"
+    )
+
+    # 1. Explicit missing repo_pine_dir stays fail-closed (no unintended fallback).
+    explicit_missing_out = tmp_path / "pack_explicit_missing"
+    assert (
+        tickets_mod.sync_pine_scripts_to_pack(
+            explicit_missing_out, repo_pine_dir=tmp_path / "does_not_exist"
+        )
+        == {}
+    )
+
+    # 2. TIER0_REPO_ROOT fallback (even from an unrelated cwd) syncs all 4 canonical Pine files.
+    unrelated_cwd = tmp_path / "elsewhere"
+    unrelated_cwd.mkdir()
+    monkeypatch.chdir(unrelated_cwd)
+    monkeypatch.setenv("TIER0_REPO_ROOT", str(REPO_ROOT))
+    out_env = tmp_path / "pack_env"
+    shas_env = tickets_mod.sync_pine_scripts_to_pack(out_env)
+    assert shas_env == expected
+    for name, digest in expected.items():
+        assert hashlib.sha256((out_env / name).read_bytes()).hexdigest() == digest
+
+    # 3. WorkingDirectory fallback (matches 90-frozen-release-observe.conf repo cwd).
+    monkeypatch.delenv("TIER0_REPO_ROOT", raising=False)
+    monkeypatch.chdir(REPO_ROOT)
+    out_cwd = tmp_path / "pack_cwd"
+    shas_cwd = tickets_mod.sync_pine_scripts_to_pack(out_cwd)
+    assert shas_cwd == expected
+
+    # 4. Compounding & convergence manifests preserve 4/4 parity under a sealed release.
+    stub_doc: dict[str, Any] = {
+        "generated_at_et": "2026-09-15T10:30:00-04:00",
+        "active_session": "RTH",
+        "venue": "ALPACA",
+        "venue_profile": "ALPACA_PAPER_200",
+        "tickets": [],
+        "standby_presets": [],
+        "staged_count": 0,
+    }
+    comp = tickets_mod.build_tv_compounding_manifest(stub_doc)
+    assert comp["pine_shas"] == expected
+    assert comp["pine_omni_sha256"] == expected["tier0_omni_sota_24x5.pine"]
+
+    conv = tickets_mod.build_tv_upstream_sota_convergence_manifest(
+        stub_doc,
+        pine_shas=shas_cwd,
+        now_utc=datetime(2026, 9, 15, 14, 30, tzinfo=UTC),
+    )
+    pine_std = conv["official_tradingview_upstreams"]["official_pine_v6_libraries_and_standards"][
+        "pinecoders_non_repainting_standards"
+    ]
+    assert pine_std["repo_to_pack_sha256_parity"] == "4/4_EXACT_MATCH"
+    assert pine_std["pine_v6_suite_shas"] == expected
