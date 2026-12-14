@@ -3746,18 +3746,48 @@ _DEFAULT_PROMETHEUS_URLS: tuple[str, ...] = (
 )
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP redirects fail-closed so loopback probes cannot bounce externally."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect refused: {msg}", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def _normalize_loopback_service_url(raw: str) -> str | None:
     """Validate an http/https loopback-only service base URL (fail-closed against SSRF)."""
     text = raw.strip().rstrip("/")
     if not text or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
         return None
-    parsed = urllib.parse.urlsplit(text)
+    try:
+        parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return None
     if parsed.scheme not in {"http", "https"}:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment:
         return None
     host = (parsed.hostname or "").lower()
     if host not in _LOOPBACK_ALERT_HOSTS:
         return None
-    return text
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    path = parsed.path.rstrip("/")
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, path, "", ""))
 
 
 def _resolve_loopback_service_urls(env_var: str, defaults: tuple[str, ...]) -> tuple[str, ...]:
@@ -3770,15 +3800,20 @@ def _resolve_loopback_service_urls(env_var: str, defaults: tuple[str, ...]) -> t
 
 def _service_source_label(service: str, base_url: str | None, fallback_port: int) -> str:
     if base_url:
-        port = urllib.parse.urlsplit(base_url).port
+        try:
+            port = urllib.parse.urlsplit(base_url).port
+        except ValueError:
+            port = None
         if port is not None:
             return f"{service}:{port}"
     return f"{service}:{fallback_port}"
 
 
 def _fetch_loopback_json(url: str, default: Any, timeout: float = 1.5) -> Any:
+    if _normalize_loopback_service_url(url) is None:
+        return default
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
+        with _NO_REDIRECT_OPENER.open(url, timeout=timeout) as resp:  # noqa: S310
             return json.loads(resp.read().decode("utf-8", errors="replace"))
     except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
         return default

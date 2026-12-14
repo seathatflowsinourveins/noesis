@@ -1144,6 +1144,8 @@ def test_finos_tailnet_same_origin_backend_proxy_and_stamp_invalidation(tmp_path
     )
     fe_cmd = " ".join(str(x) for x in finos_doc["services"]["frontend"]["command"])
     assert "VITE_BACKEND_URL" in fe_cmd, "Build stamp must hash VITE_BACKEND_URL to rebuild dist/"
+    assert "parseBackendProxyPrefix" in fe_cmd
+    assert fe_cmd.index("parseBackendProxyPrefix") < fe_cmd.index("npm run build")
 
     node_exe = shutil.which("node")
     assert node_exe is not None, "node must be installed to evaluate Vite Tailnet config"

@@ -6124,22 +6124,26 @@ def _is_strict_prewall_fit_calibration(doc: Mapping[str, Any] | None) -> bool:
         or prov.get("postwall_columns_included") is True
     ):
         return False
-    raw_cutoff = (
-        doc.get("prewall_cutoff_iso")
-        or doc.get("prewall_wall_date")
-        or doc.get("fit_cutoff_iso")
-        or doc.get("prewall_cutoff")
-    )
-    if not isinstance(raw_cutoff, str):
+    cutoff_values = [
+        doc[key]
+        for key in ("prewall_cutoff_iso", "prewall_wall_date", "fit_cutoff_iso", "prewall_cutoff")
+        if key in doc and doc[key] is not None
+    ]
+    if not cutoff_values:
         return False
-    cutoff = raw_cutoff.strip()
-    if len(cutoff) != 10:
-        return False
-    try:
-        parsed = datetime.strptime(cutoff, "%Y-%m-%d").replace(tzinfo=UTC).date()
-    except ValueError:
-        return False
-    return parsed <= _STRICT_PREWALL_FIT_CUTOFF_DATE
+    for raw_cutoff in cutoff_values:
+        if not isinstance(raw_cutoff, str):
+            return False
+        cutoff = raw_cutoff.strip()
+        if len(cutoff) != 10:
+            return False
+        try:
+            parsed = datetime.strptime(cutoff, "%Y-%m-%d").replace(tzinfo=UTC).date()
+        except ValueError:
+            return False
+        if parsed > _STRICT_PREWALL_FIT_CUTOFF_DATE:
+            return False
+    return True
 
 
 def _extract_prewall_calibrated_holdout_metrics(
@@ -6188,6 +6192,11 @@ def _summarize_early_mover_tuning(
         if optuna_blk.get("n_trials") is not None
         else optuna_blk.get("complete_trials")
     )
+    cal_top_k = (
+        cal_fallback.get("top_k")
+        if cal_fallback.get("top_k") is not None
+        else (historical_audit.get("top_k") if isinstance(historical_audit, Mapping) else None)
+    )
     raw_recall = (
         metrics_map.get("recall_at_top15")
         if metrics_map.get("recall_at_top15") is not None
@@ -6196,6 +6205,8 @@ def _summarize_early_mover_tuning(
         else cal_fallback.get("recall_at_top15")
         if cal_fallback.get("recall_at_top15") is not None
         else cal_fallback.get("recall_at_k")
+        if cal_top_k == 15
+        else None
     )
     raw_ttfd = (
         metrics_map.get("median_time_to_first_detect_mins")
@@ -6203,8 +6214,6 @@ def _summarize_early_mover_tuning(
         else doc.get("median_time_to_first_detect_mins")
         if doc.get("median_time_to_first_detect_mins") is not None
         else cal_fallback.get("median_time_to_first_detect_mins")
-        if cal_fallback.get("median_time_to_first_detect_mins") is not None
-        else cal_fallback.get("median_lead_minutes_to_peak")
     )
     raw_mfe = (
         metrics_map.get("mean_post_detect_mfe_capture_pct")
@@ -6212,8 +6221,6 @@ def _summarize_early_mover_tuning(
         else doc.get("mean_post_detect_mfe_capture_pct")
         if doc.get("mean_post_detect_mfe_capture_pct") is not None
         else cal_fallback.get("mean_post_detect_mfe_capture_pct")
-        if cal_fallback.get("mean_post_detect_mfe_capture_pct") is not None
-        else cal_fallback.get("median_remaining_move_to_peak_pct")
     )
     return {
         "present": True,
@@ -6233,6 +6240,13 @@ def _summarize_early_mover_tuning(
         "recall_at_top15": _opt_float(raw_recall),
         "median_time_to_first_detect_mins": _opt_float(raw_ttfd),
         "mean_post_detect_mfe_capture_pct": _opt_float(raw_mfe),
+        "calibrated_recall_at_k": _opt_float(cal_fallback.get("recall_at_k")),
+        "calibrated_median_lead_minutes_to_peak": _opt_float(
+            cal_fallback.get("median_lead_minutes_to_peak")
+        ),
+        "calibrated_median_remaining_move_to_peak_pct": _opt_float(
+            cal_fallback.get("median_remaining_move_to_peak_pct")
+        ),
         "best_weights": dict(weights) if isinstance(weights, Mapping) else {},
         "mlflow_experiment": doc.get("mlflow_experiment"),
         "mlflow_run_id": doc.get("mlflow_run_id"),

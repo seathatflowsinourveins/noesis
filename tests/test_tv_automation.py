@@ -6911,14 +6911,25 @@ def test_summarize_early_mover_tuning_supports_prewall_calibration_and_blocks_ex
     assert em["prewall_cutoff"] == "2026-10-01"
     assert em["trials_count"] == 40
     assert em["best_weights"] == {"move_weight": 4.125, "trf_weight": 12.2314}
-    assert em["recall_at_top15"] == pytest.approx(0.5899)
-    assert em["median_time_to_first_detect_mins"] == pytest.approx(475.0)
-    assert em["mean_post_detect_mfe_capture_pct"] == pytest.approx(5.785)
+    assert em["recall_at_top15"] is None
+    assert em["median_time_to_first_detect_mins"] is None
+    assert em["mean_post_detect_mfe_capture_pct"] is None
+    assert em["calibrated_recall_at_k"] == pytest.approx(0.5899)
+    assert em["calibrated_median_lead_minutes_to_peak"] == pytest.approx(475.0)
+    assert em["calibrated_median_remaining_move_to_peak_pct"] == pytest.approx(5.785)
 
-    # 3. Fail-closed: exposed holdout date (> 2026-10-01) or touched flag NEVER leaks into summary.
+    # 2b. When top_k == 15 is explicitly declared, recall_at_top15 reflects recall_at_k.
+    hist_top15 = {**hist_prewall, "top_k": 15}
+    top15_summary = _summarize_early_mover_tuning(prewall_cal, historical_audit=hist_top15)
+    assert top15_summary["recall_at_top15"] == pytest.approx(0.5899)
+    assert top15_summary["median_time_to_first_detect_mins"] is None
+    assert top15_summary["mean_post_detect_mfe_capture_pct"] is None
+
+    # 3. Fail-closed: exposed holdout date (> 2026-10-01), mixed cutoffs, or touched flag blocked.
     for contaminated in (
         {**hist_prewall, "prewall_cutoff_iso": "2026-10-15", "prewall_wall_date": "2026-10-15"},
         {**hist_prewall, "prewall_cutoff_iso": "2026-10-02", "prewall_wall_date": "2026-10-02"},
+        {**hist_prewall, "prewall_cutoff_iso": "2026-10-01", "fit_cutoff_iso": "2026-10-15"},
         {
             **hist_prewall,
             "provenance": {
@@ -6935,3 +6946,6 @@ def test_summarize_early_mover_tuning_supports_prewall_calibration_and_blocks_ex
         assert blocked["recall_at_top15"] is None
         assert blocked["median_time_to_first_detect_mins"] is None
         assert blocked["mean_post_detect_mfe_capture_pct"] is None
+        assert blocked["calibrated_recall_at_k"] is None
+        assert blocked["calibrated_median_lead_minutes_to_peak"] is None
+        assert blocked["calibrated_median_remaining_move_to_peak_pct"] is None

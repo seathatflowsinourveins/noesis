@@ -2721,9 +2721,41 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
     assert custom_rows[1]["source"] == "prometheus:29090"
     assert custom_rows[1]["source_url"] == "http://localhost:29090/alerts?search=Tier0MomentumRule"
 
-    # Fail-closed SSRF guard: non-loopback env override performs zero requests.
-    seen_urls.clear()
-    monkeypatch.setenv("TIER0_ALERTMANAGER_URL", "https://evil.invalid:19093")
-    monkeypatch.setenv("TIER0_PROMETHEUS_URL", "http://169.254.169.254:19090")
-    assert openbb_main.live_momentum_alerts() == []
-    assert seen_urls == []
+    # Fail-closed SSRF guard: non-loopback, credentialed, or malformed IPv6 overrides do 0 calls.
+    for bad_am, bad_prom in (
+        ("https://evil.invalid:19093", "http://169.254.169.254:19090"),
+        ("http://user:pass@127.0.0.1:19093", "http://admin:secret@127.0.0.1:19090"),
+        ("http://[::1", "http://127.0.0.1:badport"),
+    ):
+        seen_urls.clear()
+        monkeypatch.setenv("TIER0_ALERTMANAGER_URL", bad_am)
+        monkeypatch.setenv("TIER0_PROMETHEUS_URL", bad_prom)
+        assert openbb_main.live_momentum_alerts() == []
+        assert seen_urls == []
+
+
+def test_live_momentum_alerts_refuses_loopback_redirects_fail_closed() -> None:
+    """Real `_fetch_loopback_json` refuses HTTP 302 redirects to external hosts fail-closed."""
+    import http.server
+    import threading
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", "https://evil.invalid/steal")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.handle_request, daemon=True)
+    thread.start()
+    try:
+        sentinel = object()
+        res = openbb_main._fetch_loopback_json(f"http://127.0.0.1:{port}/api/v1/rules", sentinel)
+        assert res is sentinel
+    finally:
+        thread.join(timeout=2)
+        server.server_close()
