@@ -79,6 +79,13 @@ class DestinationReceipt:
     destination: str
 
 
+def _safe_parse_utc(raw: Any) -> datetime | None:
+    try:
+        return parse_utc_instant_strict(raw)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def alert_evidence(
     emitted: str | None,
     *,
@@ -89,7 +96,7 @@ def alert_evidence(
     later_revised: bool | None = None,
 ) -> Row:
     """Render supplied evidence. No scanner field attests delivery, a deadline or a grade."""
-    stamp = parse_utc_instant_strict(emitted)
+    stamp = _safe_parse_utc(emitted)
     fields: Row = {
         "definition_status": "UNKNOWN",
         "delivery_status": "UNKNOWN",
@@ -144,15 +151,18 @@ def validate_scan(scan: Row) -> str:
     """Use the writer's scan identity and require every emitted pool, including empty ones."""
     digest = extract_scan_code_digest(scan)
     sweep = scan["full_market_sweep_summary"]
-    stages = scan.get("observer", {}).get("stage_status", {})
+    raw_observer = scan.get("observer")
+    observer: Row = raw_observer if isinstance(raw_observer, dict) else {}
+    raw_stages = observer.get("stage_status")
+    stages: Row = raw_stages if isinstance(raw_stages, dict) else {}
     if (
         scan["schema_version"] != WHOLE_MARKET_MOVERS_SCHEMA
         or not digest
-        or parse_utc_instant_strict(scan["generated_at_utc"]) is None
+        or _safe_parse_utc(scan["generated_at_utc"]) is None
         or scan["market_data_feed"] not in {"boats", "sip"}
         or not isinstance(scan["feed_sources"], list)
         or f"alpaca_{scan['market_data_feed']}" not in scan["feed_sources"]
-        or scan.get("observer", {}).get("degraded_count", 0) != 0
+        or observer.get("degraded_count", 0) != 0
         or scan.get("live_execution_enabled", False) is not False
         or scan.get("synthetic")
         or scan.get("delayed")
@@ -189,11 +199,14 @@ def validate_scan(scan: Row) -> str:
 
 
 def prior_close(row: Row, scan_id: str, emitted: str) -> Row:
-    slot = row.get("mtf_bar_slots", {}).get("1D", {})
+    raw_slots = row.get("mtf_bar_slots")
+    raw_daily = raw_slots.get("1D") if isinstance(raw_slots, dict) else None
+    slot = raw_daily if isinstance(raw_daily, dict) else {}
     daily = evaluate_daily_bar_finality(
         slot, expected_symbol=row["symbol"], expected_scan_id=scan_id, as_of_utc=emitted
     )
-    proof = slot.get("prior_session_evidence", {})
+    raw_proof = slot.get("prior_session_evidence")
+    proof = raw_proof if isinstance(raw_proof, dict) else {}
     prior = number(proof.get("prior_close"))
     factor = number(proof.get("split_factor"))
     adjusted = proof.get("split_adjusted")
@@ -230,9 +243,11 @@ def _rank(rows: list[Row], field: str, target: str, signed: str) -> None:
 
 
 def _window_clock(raw: Any, now: datetime, start: datetime | None) -> tuple[str, float | None]:
-    status, age = evaluate_feed_clock_freshness(raw, now)
-    stamp = parse_utc_instant_strict(raw)
-    if status == "CURRENT" and start and stamp and stamp < start:
+    stamp = _safe_parse_utc(raw)
+    if stamp is None:
+        return "UNAVAILABLE", None
+    status, age = evaluate_feed_clock_freshness(stamp, now)
+    if status == "CURRENT" and start and stamp < start:
         return "STALE", age
     return status, age
 
@@ -277,10 +292,17 @@ def project(
     ):
         raise ValueError("feed transition or invalid terminal source")
     watched = _subscriptions(terminal)
-    regular = schedule["session"] == "RTH"
-    bounds = us_equity_session_bounds_et(now.astimezone(NY).date()) if regular and start else None
-    if bounds:
-        start = bounds.regular_open.astimezone(UTC)
+    session = schedule["session"]
+    regular = session == "RTH"
+    if session in {"PRE_MARKET", "RTH", "AFTER_HOURS"} and start:
+        bounds = us_equity_session_bounds_et(now.astimezone(NY).date())
+        if bounds:
+            session_open = {
+                "PRE_MARKET": bounds.pre_open,
+                "RTH": bounds.regular_open,
+                "AFTER_HOURS": bounds.regular_close,
+            }[session].astimezone(UTC)
+            start = max(start, session_open)
     event = terminal["feed_last_event_utc"].get(feed.value)
     event_state, event_age = _window_clock(event, now, start)
     published = terminal.get("published_at_utc")
@@ -418,7 +440,7 @@ def project(
 
 
 def _age(raw: Any, now: datetime) -> float | str:
-    stamp = parse_utc_instant_strict(raw)
+    stamp = _safe_parse_utc(raw)
     return (now - stamp).total_seconds() if stamp and stamp <= now else NA
 
 
@@ -520,9 +542,11 @@ def _history(db: sqlite3.Connection, before: int | None) -> list[Row]:
         (before if before is not None else 2**63 - 1,),
     ):
         item = json.loads(payload)
-        stamp = parse_utc_instant_strict(emitted)
+        stamp = _safe_parse_utc(emitted)
         session = current_feed(stamp)["session"] if stamp else NA
-        slot = item.get("mtf_bar_slots", {}).get("1m", {})
+        raw_slots = item.get("mtf_bar_slots")
+        raw_minute = raw_slots.get("1m") if isinstance(raw_slots, dict) else None
+        slot = raw_minute if isinstance(raw_minute, dict) else {}
         revisions = number(slot.get("revision_count"))
         minute = "MISSING"
         if revisions is not None and revisions > 0:
@@ -609,8 +633,11 @@ def _snapshot(
         feed_snapshot=terminal,
         evaluated_at_utc=now.isoformat(),
     )
+    resolved_scan_id = (
+        str(ranking["scan_id"]) if isinstance(ranking, dict) and ranking.get("scan_id") else scan_id
+    )
     for row in rows:
-        row.update(generation_hash=manifest.generation_hash, scan_id=manifest.scan_id)
+        row.update(generation_hash=manifest.generation_hash, scan_id=resolved_scan_id)
     return rows
 
 
@@ -663,6 +690,16 @@ def display(
     try:
         with store.database(create=True) as db:
             prior = store.previous(db)
+            stamp = _safe_parse_utc(emitted)
+            previous_stamp = _safe_parse_utc(prior[0]["generated_at_utc"]) if prior else None
+            is_replay = bool(previous_stamp and stamp and stamp < previous_stamp)
+            if is_replay:
+                if history:
+                    log = _history(db, before)
+                    if age >= SOURCE_FRESHNESS_CEILING_SECONDS:
+                        return [_unavailable(now, schedule, "STALE_SCANNER", emitted), *log]
+                    return log or [_unavailable(now, schedule, "NO_ALERTS", emitted)]
+                return [_unavailable(now, schedule, "REPLAY", emitted), *_stale(prior, now)]
             switches = _capture(db, scan, scan_id, emitted, schedule)
             if history:
                 log = _history(db, before)
@@ -680,12 +717,6 @@ def display(
                     *_stale(prior, now),
                     *(row for row in rows if row["symbol"] not in retained),
                 ]
-            stamp = parse_utc_instant_strict(emitted)
-            previous_stamp = (
-                parse_utc_instant_strict(prior[0]["generated_at_utc"]) if prior else None
-            )
-            if previous_stamp and stamp and stamp < previous_stamp:
-                return [_unavailable(now, schedule, "REPLAY", emitted), *_stale(prior, now)]
             if age >= SOURCE_FRESHNESS_CEILING_SECONDS:
                 return _stale(rows, now)
             if any(row["feed_status"] == "CURRENT" for row in rows) and stamp != previous_stamp:

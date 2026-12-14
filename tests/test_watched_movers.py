@@ -1102,3 +1102,59 @@ def test_971_five_second_rank_is_unavailable_with_schema_reason(source: Source) 
     assert all(
         "UNAVAILABLE" in row["seconds_status"] for row in main.finos_live_movers()["rowData"]
     )
+
+
+def test_971_codex_p2_session_boundary_scan_id_replay_null_slot_and_overflow(
+    source: Source,
+) -> None:
+    # 1. Previous-session prints across OVERNIGHT->PRE_MARKET and RTH->AFTER_HOURS stay STALE.
+    pre_open = RTH.replace(hour=9, minute=0, second=1)  # 04:00:01 ET
+    source.publish(pre_open, session="PRE_MARKET")
+    source.feed["symbols"]["RAYZ"]["last_trade_utc"] = (pre_open - timedelta(seconds=2)).isoformat()
+    source.write()
+    pre_row = source.rows()[0]
+    assert pre_row["feed_status"] == "STALE" and pre_row["rank"] == NA
+
+    ah_open = RTH.replace(hour=21, minute=0, second=1)  # 16:00:01 ET
+    source.publish(ah_open, session="AFTER_HOURS")
+    source.feed["symbols"]["RAYZ"]["last_trade_utc"] = (ah_open - timedelta(seconds=2)).isoformat()
+    source.write()
+    ah_row = source.rows()[0]
+    assert ah_row["feed_status"] == "STALE" and ah_row["rank"] == NA
+
+    # 2. Grid and history expose identical scan_id when ranking has no custom scan_id.
+    source.publish(ah_open + timedelta(seconds=5), session="AFTER_HOURS")
+    grid_rows = source.rows()
+    hist_rows = main.first_hint_unusual_volume()
+    assert grid_rows[0]["feed_status"] == "CURRENT" and grid_rows[0]["rank"] == 1
+    assert grid_rows[0]["scan_id"] == hist_rows[0]["scan_id"]
+    before_replay_count = len(hist_rows)
+
+    # 3. Replay rejection happens before alert capture; older unseen alerts do not enter history.
+    source.publish(ah_open - timedelta(seconds=60), symbols=("GLIM",), session="RTH")
+    replay_rows = source.rows()
+    assert replay_rows[0]["drop_reason"] == "REPLAY"
+    after_replay_hist = main.first_hint_unusual_volume()
+    assert len(after_replay_hist) == before_replay_count
+    assert all(row["symbol"] != "GLIM" for row in after_replay_hist)
+
+    # 4. Persisted alert with {"1m": None} renders minute_outcome=MISSING without hiding history.
+    source.publish(ah_open + timedelta(seconds=10), session="AFTER_HOURS")
+    source.scan[movers.ALERT_SETS[0]][0]["mtf_bar_slots"] = {"1m": None}
+    source.write()
+    assert source.rows()[0]["feed_status"] == "CURRENT"
+    null_slot_hist = main.first_hint_unusual_volume()
+    assert null_slot_hist[0].get("drop_reason") is None
+    assert null_slot_hist[0]["minute_outcome"] == "MISSING"
+    assert len(null_slot_hist) == before_replay_count + 1
+
+    # 5. Overflowing boundary ISO timestamp returns unavailable row instead of HTTP 500.
+    source.scan["generated_at_utc"] = "0001-01-01T00:00:00+01:00"
+    source.write()
+    client = TestClient(main.app, raise_server_exceptions=False)
+    grid_resp = client.get(GRID)
+    hist_resp = client.get("/tier0/first-hint-unusual-volume")
+    assert grid_resp.status_code == 200
+    assert hist_resp.status_code == 200
+    assert grid_resp.json()["rowData"][0]["drop_reason"].startswith("SCANNER_")
+    assert hist_resp.json()[0]["drop_reason"].startswith("SCANNER_")
