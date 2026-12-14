@@ -21,6 +21,7 @@ import math
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -3741,19 +3742,166 @@ def tv_ecosystem_convergence() -> list[dict[str, Any]]:
     return [_sanitize_tier1_obj(r) for r in rows]
 
 
-def _fetch_loopback_json(url: str, default: Any, timeout: float = 1.5) -> Any:
+_LOOPBACK_ALERT_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_ALERTMANAGER_URLS: tuple[str, ...] = (
+    "http://127.0.0.1:19093",
+    "http://127.0.0.1:9093",
+)
+_DEFAULT_PROMETHEUS_URLS: tuple[str, ...] = (
+    "http://127.0.0.1:19090",
+    "http://127.0.0.1:9090",
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP redirects fail-closed so loopback probes cannot bounce externally."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect refused: {msg}", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _normalize_loopback_service_url(raw: str) -> str | None:
+    """Validate an http/https loopback-only service base URL (fail-closed against SSRF)."""
+    text = raw.strip().rstrip("/")
+    if not text or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
+        return None
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
+        parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_ALERT_HOSTS:
+        return None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    path = parsed.path.rstrip("/")
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, path, "", ""))
+
+
+_ALLOWED_PROM_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "g0.expr",
+        "g0.tab",
+        "g0.stacked",
+        "g0.range_input",
+        "g0.end_input",
+        "g0.step_input",
+        "search",
+    }
+)
+
+
+def _sanitize_loopback_alert_url(raw: Any, fallback: str) -> str:
+    """Allow only credential-free loopback alert generator URLs with safe query keys."""
+    if not isinstance(raw, str):
+        return fallback
+    text = raw.strip()
+    if not text or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
+        return fallback
+    try:
+        parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return fallback
+    if parsed.scheme not in {"http", "https"}:
+        return fallback
+    if parsed.username is not None or parsed.password is not None:
+        return fallback
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_ALERT_HOSTS:
+        return fallback
+    safe_query = ""
+    if parsed.query:
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if any(key.lower() not in _ALLOWED_PROM_QUERY_KEYS for key, _ in pairs):
+            return fallback
+        safe_query = urllib.parse.urlencode(pairs)
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, safe_query, ""))
+
+
+def _resolve_loopback_service_urls(env_var: str, defaults: tuple[str, ...]) -> tuple[str, ...]:
+    raw = os.environ.get(env_var, "").strip()
+    if raw:
+        norm = _normalize_loopback_service_url(raw)
+        return (norm,) if norm is not None else ()
+    return defaults
+
+
+def _service_source_label(service: str, base_url: str | None, fallback_port: int) -> str:
+    if base_url:
+        try:
+            port = urllib.parse.urlsplit(base_url).port
+        except ValueError:
+            port = None
+        if port is not None:
+            return f"{service}:{port}"
+    return f"{service}:{fallback_port}"
+
+
+def _fetch_loopback_json(url: str, default: Any, timeout: float = 1.5) -> Any:
+    if _normalize_loopback_service_url(url) is None:
+        return default
+    try:
+        with _NO_REDIRECT_OPENER.open(url, timeout=timeout) as resp:  # noqa: S310
             return json.loads(resp.read().decode("utf-8", errors="replace"))
     except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
         return default
 
 
+def _fetch_loopback_json_first(
+    base_urls: tuple[str, ...],
+    path: str,
+    default: Any,
+    timeout: float = 1.5,
+) -> tuple[str | None, Any]:
+    sentinel = object()
+    for base in base_urls:
+        data = _fetch_loopback_json(f"{base}{path}", sentinel, timeout=timeout)
+        if data is not sentinel:
+            return base, data
+    return None, default
+
+
 @app.get("/tier0/live-momentum-alerts")
 def live_momentum_alerts() -> list[dict[str, Any]]:
-    """Live Alertmanager (:9093/api/v2/alerts) + Prometheus (:9090/api/v1/rules) SOTA momentum & trailing alerts."""  # noqa: E501
+    """Live Alertmanager (:19093/:9093) + Prometheus (:19090/:9090) SOTA momentum & trailing alerts."""  # noqa: E501
     rows: list[dict[str, Any]] = []
-    am_alerts = _fetch_loopback_json("http://127.0.0.1:9093/api/v2/alerts", [])
+    am_candidates = _resolve_loopback_service_urls(
+        "TIER0_ALERTMANAGER_URL", _DEFAULT_ALERTMANAGER_URLS
+    )
+    prom_candidates = _resolve_loopback_service_urls(
+        "TIER0_PROMETHEUS_URL", _DEFAULT_PROMETHEUS_URLS
+    )
+    am_base, am_alerts = _fetch_loopback_json_first(am_candidates, "/api/v2/alerts", [])
+    prom_base, prom_rules = _fetch_loopback_json_first(prom_candidates, "/api/v1/rules", {})
+    am_source = _service_source_label("alertmanager", am_base, 19093)
+    prom_source = _service_source_label("prometheus", prom_base, 19090)
+    prom_ui_base = prom_base or (
+        prom_candidates[0] if prom_candidates else _DEFAULT_PROMETHEUS_URLS[0]
+    )
+
     seen_active: set[tuple[str, str]] = set()
     if isinstance(am_alerts, list):
         for al in am_alerts:
@@ -3767,7 +3915,7 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
             seen_active.add((alertname, sym))
             rows.append(
                 {
-                    "source": "alertmanager:9093",
+                    "source": am_source,
                     "alertname": alertname,
                     "state": str(st.get("state") or "active").upper(),
                     "category": str(labels.get("category") or "risk_ops"),
@@ -3777,11 +3925,12 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                     "summary": str(ann.get("summary") or alertname),
                     "description": str(ann.get("description") or ""),
                     "starts_at_utc": str(al.get("startsAt") or ""),
-                    "source_url": str(al.get("generatorURL") or "http://127.0.0.1:9090/alerts"),
+                    "source_url": _sanitize_loopback_alert_url(
+                        al.get("generatorURL"), f"{prom_ui_base}/alerts"
+                    ),
                 }
             )
 
-    prom_rules = _fetch_loopback_json("http://127.0.0.1:9090/api/v1/rules", {})
     groups = (prom_rules.get("data") or {}).get("groups") if isinstance(prom_rules, dict) else []
     if isinstance(groups, list):
         for grp in groups:
@@ -3808,7 +3957,7 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                         seen_active.add((rname, sym))
                         rows.append(
                             {
-                                "source": "prometheus:9090",
+                                "source": prom_source,
                                 "alertname": rname,
                                 "state": str(al.get("state") or rstate).upper(),
                                 "category": str(
@@ -3826,13 +3975,13 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                                     al_ann.get("description") or rann.get("description") or ""
                                 ),
                                 "starts_at_utc": str(al.get("activeAt") or ""),
-                                "source_url": f"http://127.0.0.1:9090/alerts?search={rname}",
+                                "source_url": f"{prom_ui_base}/alerts?search={rname}",
                             }
                         )
                 elif (rname, "FARM") not in seen_active:
                     rows.append(
                         {
-                            "source": "prometheus:9090",
+                            "source": prom_source,
                             "alertname": rname,
                             "state": f"{rstate} (health={rhealth})",
                             "category": str(rlabels.get("category") or "risk_ops"),
@@ -3842,7 +3991,7 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                             "summary": str(rann.get("summary") or rname),
                             "description": str(rann.get("description") or ""),
                             "starts_at_utc": str(rule.get("lastEvaluation") or ""),
-                            "source_url": f"http://127.0.0.1:9090/alerts?search={rname}",
+                            "source_url": f"{prom_ui_base}/alerts?search={rname}",
                         }
                     )
     state_rank = {"ACTIVE": 0, "FIRING": 1, "PENDING": 2}

@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "a3677a7b389aac546f5cfde811151744858d0411dc4ddd345dcb15f036e9eed7"
+    "corpus_sha256": "fab5f0687599b7abd7e69ff7fe310f773c20eae14b4b38788947768a60e78a7d"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1165,6 +1165,8 @@
     "docker/systemd/tier0-sota-promptfoo-regression.timer",
     "docker/systemd/tier0-sota-pydantic-dbos-edgar.service",
     "docker/systemd/tier0-sota-pydantic-dbos-edgar.timer",
+    "docker/systemd/tier0-tv-publisher.service",
+    "docker/systemd/tier0-tv-publisher.timer",
     "docker/systemd/tier0-workstation-sota-guard.service",
     "docker/systemd/tier0-workstation-sota-guard.timer",
     "docker/systemd/tier0-wsl-cache-reclaim.service",

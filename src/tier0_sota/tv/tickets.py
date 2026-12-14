@@ -257,11 +257,6 @@ _R_LOCK_POLICY_STD = (
     "4-tier monotonic (BE+10bp -> +1R:+0.45R -> +2R:+1.35R -> +3R:+2.35R / Fast-Sell Rev, 60s cd)"
 )
 
-TV_CLOUD_WATCHLIST_IDS: dict[str, str] = {
-    "active": "357553990",
-    "alert_bound": "357055160",
-}
-
 ARCHETYPE_TO_POTENTIAL_CATEGORY: dict[str, str] = {
     "EARLY_EP_MOMENTUM_BURST": "EP_MOMENTUM_BURST",
     "VCP_BREAKOUT": "VCP_STAGE2_BREAKOUT",
@@ -3898,11 +3893,28 @@ def _atomic_write_text(path: Path, text: str) -> Path:
     return path
 
 
+def _resolve_repo_pine_dir(repo_pine_dir: Path | None = None) -> Path:
+    """Resolve repo `pine/` even when imported from a sealed `src/`-only live release."""
+    if repo_pine_dir is not None:
+        return repo_pine_dir
+    if _REPO_PINE_DIR.is_dir():
+        return _REPO_PINE_DIR
+    env_root = os.environ.get("TIER0_REPO_ROOT", "").strip()
+    if env_root:
+        env_pine = Path(env_root) / "pine"
+        if env_pine.is_dir():
+            return env_pine
+    cwd_pine = Path.cwd() / "pine"
+    if cwd_pine.is_dir() and any((cwd_pine / name).is_file() for name in CANONICAL_PINE_SCRIPTS):
+        return cwd_pine
+    return _REPO_PINE_DIR
+
+
 def sync_pine_scripts_to_pack(
     out_dir: Path, *, repo_pine_dir: Path | None = None, write: bool = True
 ) -> dict[str, str]:
     """Sync all canonical Pine v6 scripts into out_dir and return filename -> SHA-256 map."""
-    src_dir = repo_pine_dir if repo_pine_dir is not None else _REPO_PINE_DIR
+    src_dir = _resolve_repo_pine_dir(repo_pine_dir)
     if write:
         out_dir.mkdir(parents=True, exist_ok=True)
     shas: dict[str, str] = {}
@@ -6094,39 +6106,259 @@ def _collect_paper_farm_coordination(
     }
 
 
-def _summarize_early_mover_tuning(doc: Mapping[str, Any] | None) -> dict[str, Any]:
+_STRICT_PREWALL_FIT_CUTOFF_DATE = datetime(2026, 10, 1, tzinfo=UTC).date()
+
+
+def _embedded_holdout_metric_dates_within_cutoff(obj: Any) -> bool:
+    """Return True iff every embedded date/range inside `holdout_metrics` is <= strict FIT."""
+    from tier0_sota.live.scanner import (
+        STRICT_FIT_CUTOFF_ISO,
+        _extract_range_dates,
+        _parse_strict_iso_date,
+    )
+
+    single_date_keys = frozenset(
+        {
+            "trade_date",
+            "date",
+            "start_date",
+            "end_date",
+            "train_start",
+            "train_end",
+            "val_start",
+            "val_end",
+            "holdout_start",
+            "holdout_end",
+            "test_start",
+            "test_end",
+            "fit_start",
+            "fit_end",
+            "max_date",
+            "max_trade_date",
+            "min_date",
+            "min_trade_date",
+            "fit_cutoff_iso",
+            "prewall_cutoff_iso",
+            "prewall_wall_date",
+            "prewall_cutoff",
+            "cutoff_iso",
+            "wall_date",
+        }
+    )
+    list_date_keys = frozenset(
+        {
+            "train_days",
+            "val_days",
+            "holdout_days",
+            "test_days",
+            "fit_days",
+            "calibration_days",
+            "sessions_used",
+            "dates",
+            "trade_dates",
+        }
+    )
+    range_date_keys = frozenset(
+        {
+            "date_range",
+            "date_span",
+            "fit_window",
+            "holdout_window",
+            "tuning_window",
+            "calibration_window",
+            "prewall_window",
+            "window",
+        }
+    )
+
+    def _walk(node: Any) -> bool:
+        if isinstance(node, Mapping):
+            for k, v in node.items():
+                if v is None:
+                    continue
+                if k in single_date_keys:
+                    parsed = _parse_strict_iso_date(v)
+                    if parsed is None or parsed > STRICT_FIT_CUTOFF_ISO:
+                        return False
+                elif k in list_date_keys:
+                    if isinstance(v, (str, bytes)) or not isinstance(v, Sequence):
+                        return False
+                    for item in v:
+                        parsed = _parse_strict_iso_date(item)
+                        if parsed is None or parsed > STRICT_FIT_CUTOFF_ISO:
+                            return False
+                elif k in range_date_keys:
+                    if isinstance(v, str):
+                        parts = _extract_range_dates(v)
+                        if not parts:
+                            return False
+                        for part in parts:
+                            parsed = _parse_strict_iso_date(part)
+                            if parsed is None or parsed > STRICT_FIT_CUTOFF_ISO:
+                                return False
+                    elif not _walk(v):
+                        return False
+                elif not _walk(v):
+                    return False
+        elif isinstance(node, Sequence) and not isinstance(node, (str, bytes)):
+            for item in node:
+                if not _walk(item):
+                    return False
+        return True
+
+    return _walk(obj)
+
+
+def _is_strict_prewall_fit_calibration(doc: Mapping[str, Any] | None) -> bool:
+    """Return True iff `doc` explicitly proves pre-wall FIT <= 2026-10-01 with zero exposed leak."""
+    if not isinstance(doc, Mapping) or not doc:
+        return False
+    prov = doc.get("provenance")
+    if isinstance(prov, Mapping) and (
+        prov.get("sealed_holdout_2026_10_02_to_2026_10_15_touched") is True
+        or prov.get("postwall_columns_included") is True
+    ):
+        return False
+    cutoff_values = [
+        doc[key]
+        for key in ("prewall_cutoff_iso", "prewall_wall_date", "fit_cutoff_iso", "prewall_cutoff")
+        if key in doc
+    ]
+    if not cutoff_values:
+        return False
+    for raw_cutoff in cutoff_values:
+        if not isinstance(raw_cutoff, str):
+            return False
+        cutoff = raw_cutoff.strip()
+        if len(cutoff) != 10:
+            return False
+        try:
+            parsed = datetime.strptime(cutoff, "%Y-%m-%d").replace(tzinfo=UTC).date()
+        except ValueError:
+            return False
+        if parsed > _STRICT_PREWALL_FIT_CUTOFF_DATE:
+            return False
+    from tier0_sota.live.scanner import (
+        _calibration_cutoff_fields,
+        _validate_strict_fit_manifest,
+    )
+
+    ok_strict, _, _ = _validate_strict_fit_manifest(
+        doc,
+        cutoff_fields=_calibration_cutoff_fields(doc),
+        require_split_bounds=False,
+    )
+    if not ok_strict:
+        return False
+    raw_holdout = doc.get("holdout_metrics")
+    return raw_holdout is None or _embedded_holdout_metric_dates_within_cutoff(raw_holdout)
+
+
+def _extract_prewall_calibrated_holdout_metrics(
+    doc: Mapping[str, Any] | None,
+) -> Mapping[str, Any]:
+    """Return `holdout_metrics.calibrated` only for strict pre-wall FIT <= 2026-10-01."""
+    if not isinstance(doc, Mapping) or not _is_strict_prewall_fit_calibration(doc):
+        return {}
+    raw_holdout = doc.get("holdout_metrics")
+    if isinstance(raw_holdout, Mapping) and isinstance(raw_holdout.get("calibrated"), Mapping):
+        return raw_holdout["calibrated"]
+    return {}
+
+
+def _summarize_early_mover_tuning(
+    doc: Mapping[str, Any] | None,
+    *,
+    historical_audit: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     if not isinstance(doc, Mapping) or not doc:
         return {"present": False}
-    weights = doc.get("best_weights") or doc.get("weights") or doc.get("tuned_weights") or {}
+    raw_optuna = doc.get("optuna")
+    optuna_blk: Mapping[str, Any] = raw_optuna if isinstance(raw_optuna, Mapping) else {}
+    weights = (
+        doc.get("best_weights")
+        or doc.get("weights")
+        or doc.get("tuned_weights")
+        or doc.get("calibrated_weights")
+        or doc.get("calibrated_scanner_weights")
+        or {}
+    )
     metrics = (
         doc.get("validation_metrics") or doc.get("metrics") or doc.get("prewall_metrics") or {}
+    )
+    metrics_map: Mapping[str, Any] = metrics if isinstance(metrics, Mapping) else {}
+    doc_cal = _extract_prewall_calibrated_holdout_metrics(doc)
+    if doc_cal:
+        cal_fallback: Mapping[str, Any] = doc_cal
+        cal_source: Mapping[str, Any] = doc
+    else:
+        hist_cal = _extract_prewall_calibrated_holdout_metrics(historical_audit)
+        cal_fallback = hist_cal
+        cal_source = historical_audit if hist_cal and isinstance(historical_audit, Mapping) else {}
+
+    raw_trials = (
+        doc.get("trials_count")
+        if doc.get("trials_count") is not None
+        else doc.get("n_trials")
+        if doc.get("n_trials") is not None
+        else optuna_blk.get("n_trials")
+        if optuna_blk.get("n_trials") is not None
+        else optuna_blk.get("complete_trials")
+    )
+    cal_top_k = (
+        cal_fallback.get("top_k")
+        if cal_fallback.get("top_k") is not None
+        else cal_source.get("top_k")
+    )
+    raw_recall = (
+        metrics_map.get("recall_at_top15")
+        if metrics_map.get("recall_at_top15") is not None
+        else doc.get("recall_at_top15")
+        if doc.get("recall_at_top15") is not None
+        else cal_fallback.get("recall_at_top15")
+        if cal_fallback.get("recall_at_top15") is not None
+        else cal_fallback.get("recall_at_k")
+        if cal_top_k == 15
+        else None
+    )
+    raw_ttfd = (
+        metrics_map.get("median_time_to_first_detect_mins")
+        if metrics_map.get("median_time_to_first_detect_mins") is not None
+        else doc.get("median_time_to_first_detect_mins")
+        if doc.get("median_time_to_first_detect_mins") is not None
+        else cal_fallback.get("median_time_to_first_detect_mins")
+    )
+    raw_mfe = (
+        metrics_map.get("mean_post_detect_mfe_capture_pct")
+        if metrics_map.get("mean_post_detect_mfe_capture_pct") is not None
+        else doc.get("mean_post_detect_mfe_capture_pct")
+        if doc.get("mean_post_detect_mfe_capture_pct") is not None
+        else cal_fallback.get("mean_post_detect_mfe_capture_pct")
     )
     return {
         "present": True,
         "schema_version": doc.get("schema_version"),
         "generated_at_utc": doc.get("generated_at_utc"),
         "tuning_run_id": doc.get("tuning_run_id") or doc.get("mlflow_run_id"),
-        "study_name": doc.get("study_name"),
-        "trials_count": _opt_int(
-            doc.get("trials_count") if doc.get("trials_count") is not None else doc.get("n_trials")
+        "study_name": doc.get("study_name") or optuna_blk.get("study_name"),
+        "trials_count": _opt_int(raw_trials),
+        "prewall_cutoff": (
+            doc.get("prewall_cutoff")
+            or doc.get("prewall_cutoff_iso")
+            or doc.get("prewall_wall_date")
+            or doc.get("fit_cutoff_iso")
+            or doc.get("pit_cutoff")
+            or "2026-10-15"
         ),
-        "prewall_cutoff": doc.get("prewall_cutoff") or doc.get("pit_cutoff") or "2026-10-15",
-        "recall_at_top15": _opt_float(
-            metrics.get("recall_at_top15")
-            if isinstance(metrics, Mapping) and metrics.get("recall_at_top15") is not None
-            else doc.get("recall_at_top15")
+        "recall_at_top15": _opt_float(raw_recall),
+        "median_time_to_first_detect_mins": _opt_float(raw_ttfd),
+        "mean_post_detect_mfe_capture_pct": _opt_float(raw_mfe),
+        "calibrated_recall_at_k": _opt_float(cal_fallback.get("recall_at_k")),
+        "calibrated_median_lead_minutes_to_peak": _opt_float(
+            cal_fallback.get("median_lead_minutes_to_peak")
         ),
-        "median_time_to_first_detect_mins": _opt_float(
-            metrics.get("median_time_to_first_detect_mins")
-            if isinstance(metrics, Mapping)
-            and metrics.get("median_time_to_first_detect_mins") is not None
-            else doc.get("median_time_to_first_detect_mins")
-        ),
-        "mean_post_detect_mfe_capture_pct": _opt_float(
-            metrics.get("mean_post_detect_mfe_capture_pct")
-            if isinstance(metrics, Mapping)
-            and metrics.get("mean_post_detect_mfe_capture_pct") is not None
-            else doc.get("mean_post_detect_mfe_capture_pct")
+        "calibrated_median_remaining_move_to_peak_pct": _opt_float(
+            cal_fallback.get("median_remaining_move_to_peak_pct")
         ),
         "best_weights": dict(weights) if isinstance(weights, Mapping) else {},
         "mlflow_experiment": doc.get("mlflow_experiment"),
@@ -6491,10 +6723,11 @@ def build_tv_compounding_manifest(
     active_sess = str(doc.get("active_session") or "CLOSED")
     vp = str(doc.get("venue_profile") or resolve_venue_profile(str(doc.get("venue") or "IBKR"))[0])
 
+    repo_pine_dir = _resolve_repo_pine_dir()
     shas_map: dict[str, str] = dict(pine_shas or {})
-    if not shas_map and _REPO_PINE_DIR.is_dir():
+    if not shas_map and repo_pine_dir.is_dir():
         for name in CANONICAL_PINE_SCRIPTS:
-            cand = _REPO_PINE_DIR / name
+            cand = repo_pine_dir / name
             if cand.is_file():
                 shas_map[name] = hashlib.sha256(cand.read_bytes()).hexdigest()
 
@@ -6503,8 +6736,13 @@ def build_tv_compounding_manifest(
         shas_map.setdefault("tier0_omni_sota_24x5.pine", pine_sha)
     else:
         pine_sha = shas_map.get("tier0_omni_sota_24x5.pine")
-        if pine_sha is None and _REPO_PINE_OMNI_PATH.is_file():
-            pine_sha = hashlib.sha256(_REPO_PINE_OMNI_PATH.read_bytes()).hexdigest()
+        omni_fallback = (
+            _REPO_PINE_OMNI_PATH
+            if _REPO_PINE_OMNI_PATH.is_file()
+            else repo_pine_dir / "tier0_omni_sota_24x5.pine"
+        )
+        if pine_sha is None and omni_fallback.is_file():
+            pine_sha = hashlib.sha256(omni_fallback.read_bytes()).hexdigest()
 
     unusual_n = sum(1 for t in tickets_list if t.get("unusual_volume_buildup") is True)
     darkpool_n = sum(
@@ -6543,7 +6781,9 @@ def build_tv_compounding_manifest(
         for k, spec in handles_matrix.items()
     }
     lanes_sum = dict(paper_farm_lanes_summary or {})
-    tuning_sum = _summarize_early_mover_tuning(early_mover_tuning)
+    tuning_sum = _summarize_early_mover_tuning(
+        early_mover_tuning, historical_audit=historical_audit
+    )
     audit_sum = _summarize_historical_audit(historical_audit)
     cloud_sum = _summarize_tv_cloud_mcp_sync(tv_cloud_sync)
     frontier_sum = _summarize_starred_frontier_landscape(starred_frontier)
@@ -7165,6 +7405,24 @@ def build_tv_watchlist_sync_payload(
     )
     top10_syms = list(active_syms[:10])
     top10_membership_sha256 = hashlib.sha256(",".join(top10_syms).encode("utf-8")).hexdigest()
+    tv_cloud_sync = _summarize_tv_cloud_mcp_sync(sync_receipt)
+    raw_receipt_wls = sync_receipt.get("watchlists") if isinstance(sync_receipt, Mapping) else None
+    active_cloud_wl_id = tv_cloud_sync.get("cloud_watchlist_id")
+    if (
+        not active_cloud_wl_id
+        and isinstance(raw_receipt_wls, Mapping)
+        and isinstance(raw_receipt_wls.get("active"), Mapping)
+    ):
+        active_cloud_wl_id = raw_receipt_wls["active"].get("watchlist_id")
+    alert_cloud_wl_id = (
+        sync_receipt.get("alert_bound_watchlist_id") if isinstance(sync_receipt, Mapping) else None
+    )
+    if (
+        not alert_cloud_wl_id
+        and isinstance(raw_receipt_wls, Mapping)
+        and isinstance(raw_receipt_wls.get("alert_bound"), Mapping)
+    ):
+        alert_cloud_wl_id = raw_receipt_wls["alert_bound"].get("watchlist_id")
     return {
         "schema_version": "tier0.tv-watchlist-sync-payload.v1",
         "generated_at_et": doc.get("generated_at_et"),
@@ -7216,6 +7474,8 @@ def build_tv_watchlist_sync_payload(
         ],
         "mcp_server": "tradingview-sota-mcp_official",
         "mcp_url": "https://mcp.tradingview.com/mcp",
+        "mcp_optional_user_ide_oauth_only": True,
+        "mcp_live_runtime_dependency": False,
         "top10_membership_symbols": top10_syms,
         "top10_membership_sha256": top10_membership_sha256,
         "min_cloud_sync_interval_secs": 900,
@@ -7227,7 +7487,7 @@ def build_tv_watchlist_sync_payload(
         },
         "watchlists": {
             "active": {
-                "watchlist_id": TV_CLOUD_WATCHLIST_IDS["active"],
+                "watchlist_id": active_cloud_wl_id,
                 "name": "tier0_sota_tv_movers_first_live",
                 "mcp_tool": "mcp-watchlist-update-watchlist",
                 "mcp_symbol_sync_tool": "mcp-watchlist-add-to-watchlist",
@@ -7235,7 +7495,7 @@ def build_tv_watchlist_sync_payload(
                 "symbol_count": len(active_syms),
             },
             "alert_bound": {
-                "watchlist_id": TV_CLOUD_WATCHLIST_IDS["alert_bound"],
+                "watchlist_id": alert_cloud_wl_id,
                 "name": "Tier-0 Alert-Bound Half-Auto Presets",
                 "mcp_tool": "mcp-watchlist-update-watchlist",
                 "mcp_symbol_sync_tool": "mcp-watchlist-add-to-watchlist",
@@ -7296,7 +7556,7 @@ def build_tv_watchlist_sync_payload(
             "early_weights_calibration": dict(raw_cal) if isinstance(raw_cal, Mapping) else {},
             "discovery_summary": dict(raw_disc) if isinstance(raw_disc, Mapping) else {},
         },
-        "tv_cloud_mcp_sync": _summarize_tv_cloud_mcp_sync(sync_receipt),
+        "tv_cloud_mcp_sync": tv_cloud_sync,
         **(
             {"conviction_universe_summary": conviction_overlay}
             if conviction_overlay is not None
@@ -7311,7 +7571,7 @@ def _detect_local_mcp_parity(pine_ref: Mapping[str, Any]) -> dict[str, Any]:
         edgar_ver = importlib_metadata.version("edgartools")
     except importlib_metadata.PackageNotFoundError:
         edgar_ver = "not_installed"
-    nautilus_script = _REPO_PINE_DIR.parent / "scripts" / "nautilus_mcp_server.py"
+    nautilus_script = _resolve_repo_pine_dir().parent / "scripts" / "nautilus_mcp_server.py"
     nautilus_tools_n = 12
     if nautilus_script.is_file():
         with contextlib.suppress(OSError):
@@ -7946,7 +8206,7 @@ def refresh_tickets_from_paths(
         pine_path=(
             out_dir / "tier0_omni_sota_24x5.pine"
             if (out_dir / "tier0_omni_sota_24x5.pine").is_file()
-            else _REPO_PINE_OMNI_PATH
+            else _resolve_repo_pine_dir() / "tier0_omni_sota_24x5.pine"
         ),
         pine_shas=pine_shas,
         staged_manual_count=len(manual_staged),
@@ -8393,7 +8653,9 @@ def build_tv_layout_blueprints(
             }
             for sess_k, vals in SESSION_EXECUTION_MECHANISMS.items()
         },
-        "early_mover_tuning_summary": _summarize_early_mover_tuning(early_mover_tuning),
+        "early_mover_tuning_summary": _summarize_early_mover_tuning(
+            early_mover_tuning, historical_audit=historical_audit
+        ),
         "historical_early_mover_audit_summary": _summarize_historical_audit(historical_audit),
         "tv_cloud_mcp_sync_summary": _summarize_tv_cloud_mcp_sync(tv_cloud_sync),
         "starred_frontier_landscape_summary": _summarize_starred_frontier_landscape(
@@ -9411,9 +9673,7 @@ def build_tv_alert_and_screener_blueprints(
                 )
             ),
             "watchlist_file": "tier0_sota_tv_movers_first_live.txt",
-            "active_cloud_watchlist_id": wl_active.get(
-                "watchlist_id", TV_CLOUD_WATCHLIST_IDS["active"]
-            ),
+            "active_cloud_watchlist_id": wl_active.get("watchlist_id"),
             "filters": {
                 "exchange": ["NASDAQ", "NYSE", "AMEX", "BATS"],
                 "last_price_min_usd": 10.0,
@@ -9456,7 +9716,6 @@ def build_tv_alert_and_screener_blueprints(
                 "pine_scripts": [
                     "pine/tier0_omni_sota_24x5.pine",
                     "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_sota_strategy_24x5.pine",
                     "pine/tier0_market_regime.pine",
                 ],
                 "condition": ">= 70",
@@ -9468,7 +9727,6 @@ def build_tv_alert_and_screener_blueprints(
                 "pine_scripts": [
                     "pine/tier0_omni_sota_24x5.pine",
                     "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_sota_strategy_24x5.pine",
                     "pine/tier0_market_regime.pine",
                 ],
                 "condition": "!= 0 (+2/-2 mover, +1/-1 reverse, 0 disarmed)",
@@ -9480,7 +9738,6 @@ def build_tv_alert_and_screener_blueprints(
                 "pine_scripts": [
                     "pine/tier0_omni_sota_24x5.pine",
                     "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_sota_strategy_24x5.pine",
                 ],
                 "condition": "!= 0 (+1 bull approaching, -1 bear approaching)",
                 "signal_meaning": "Approaching Decisive Reversal Reconcile Point Early Warning",
@@ -9491,7 +9748,6 @@ def build_tv_alert_and_screener_blueprints(
                 "pine_scripts": [
                     "pine/tier0_omni_sota_24x5.pine",
                     "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_sota_strategy_24x5.pine",
                 ],
                 "condition": "!= 0 (+1 bull reconcile, -1 bear reconcile)",
                 "signal_meaning": "Confirmed Decisive Reversal Reconcile / Auto-Reverse Trigger",
@@ -9502,7 +9758,6 @@ def build_tv_alert_and_screener_blueprints(
                 "pine_scripts": [
                     "pine/tier0_omni_sota_24x5.pine",
                     "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_sota_strategy_24x5.pine",
                 ],
                 "condition": "== 1",
                 "signal_meaning": "Early-Stage Extreme Volume Breakpoint Ignition",
@@ -9593,9 +9848,10 @@ def build_tv_upstream_sota_convergence_manifest(
 
     shas_map = dict(pine_shas or {})
     repo_shas: dict[str, str] = {}
-    if _REPO_PINE_DIR.is_dir():
+    repo_pine_dir = _resolve_repo_pine_dir()
+    if repo_pine_dir.is_dir():
         for name in CANONICAL_PINE_SCRIPTS:
-            cand = _REPO_PINE_DIR / name
+            cand = repo_pine_dir / name
             if cand.is_file():
                 repo_shas[name] = hashlib.sha256(cand.read_bytes()).hexdigest()
     if not shas_map:
@@ -9702,12 +9958,25 @@ def build_tv_upstream_sota_convergence_manifest(
                 ),
                 "endpoint": str(official_mcp.get("endpoint") or "https://mcp.tradingview.com/mcp"),
                 "transport": str(official_mcp.get("transport") or "streamable_http_oauth_2_1"),
+                "optional_user_ide_oauth_only": True,
+                "live_runtime_dependency": False,
                 "authenticated": cloud_auth,
                 "status": cloud_status,
                 "checked_at_utc": official_mcp.get("checked_at_utc"),
                 "verbatim_error": official_mcp.get("verbatim_error"),
                 "cloud_compiler_status": official_mcp.get("cloud_compiler_status"),
-                "verified_cloud_watchlists": TV_CLOUD_WATCHLIST_IDS,
+                "verified_cloud_watchlists": (
+                    {
+                        k: str(v)
+                        for k, v in (
+                            ("active", wl_active.get("watchlist_id")),
+                            ("alert_bound", wl_alert.get("watchlist_id")),
+                        )
+                        if v
+                    }
+                    if cloud_auth
+                    else {}
+                ),
                 "cloud_pine_compiles": cloud_compiles,
                 "cloud_pine_sha256_matches_count": cloud_sha_matches,
                 "cloud_pine_sha256_mismatches": cloud_sha_mismatches,

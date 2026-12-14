@@ -4164,7 +4164,7 @@ def test_bootstrap_env_orders_mise_shims_before_local_bin() -> None:
 
 def test_mise_lock_resolves_every_mise_tool() -> None:
     """ADR-0032 §4 (M14): mise.lock pins each mise.toml request to one version, with a checksummed
-    download for the WSL (linux-x64) and Windows (windows-x64) workstations."""
+    download on both desktop architectures for Mac-only tools, or WSL and Windows otherwise."""
     mise = tomllib.loads((REPO_ROOT / "mise.toml").read_text(encoding="utf-8"))
     assert mise["settings"]["lockfile"] is True
     lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
@@ -4173,9 +4173,14 @@ def test_mise_lock_resolves_every_mise_tool() -> None:
         entries = lock["tools"][name]
         assert len(entries) == 1, (name, [entry["version"] for entry in entries])
         (entry,) = entries
+        platforms = ("linux-x64", "windows-x64")
+        if name == "powershell":
+            assert request["os"] == ["macos"]
+            request = request["version"]
+            platforms = ("macos-arm64", "macos-x64")
         assert entry["specifiers"] == [request], (name, entry["specifiers"], request)
         assert entry["version"].startswith(f"{request}."), (name, entry["version"], request)
-        for platform in ("linux-x64", "windows-x64"):
+        for platform in platforms:
             pinned = entry.get(f"platforms.{platform}", {})
             assert str(pinned.get("checksum", "")).startswith(("sha256:", "sha512:")), (
                 name,

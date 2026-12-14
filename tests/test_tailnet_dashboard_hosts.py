@@ -1130,3 +1130,115 @@ def test_caddy_tearsheets_forwarded_host_loopback_allow_deny_invariants() -> Non
         f"{TEST_TAILNET_HOST}:18793",
     ):
         assert denied_host not in tailnet_allowed, denied_host
+
+
+def test_finos_tailnet_same_origin_backend_proxy_and_stamp_invalidation(tmp_path: Path) -> None:
+    """FINOS Tailnet overlay routes API calls same-origin via /_backend -> http://backend:8000."""
+    finos_raw = COMPOSE_FINOS_OVERLAY_PATH.read_text(encoding="utf-8")
+    finos_doc = yaml.safe_load(finos_raw.replace("!override", ""))
+    fe_env = finos_doc["services"]["frontend"]["environment"]
+    assert fe_env["VITE_BACKEND_URL"] == "${TIER0_FINOS_BACKEND_PROXY_PREFIX:-/_backend}"
+    assert (
+        fe_env["TIER0_FINOS_BACKEND_PROXY_TARGET"]
+        == "${TIER0_FINOS_BACKEND_PROXY_TARGET:-http://backend:8000}"
+    )
+    fe_cmd = " ".join(str(x) for x in finos_doc["services"]["frontend"]["command"])
+    assert "VITE_BACKEND_URL" in fe_cmd, "Build stamp must hash VITE_BACKEND_URL to rebuild dist/"
+    assert "parseBackendProxyPrefix" in fe_cmd
+    assert fe_cmd.index("parseBackendProxyPrefix") < fe_cmd.index("npm run build")
+
+    node_exe = shutil.which("node")
+    assert node_exe is not None, "node must be installed to evaluate Vite Tailnet config"
+    probe_js = (
+        f"import({json.dumps(FINOS_VITE_OVERLAY_PATH.as_uri())}).then((m) => {{\n"
+        "  const f = m.buildFinosTailnetViteConfig;\n"
+        f"  const dflt = f({{ TIER0_TAILSCALE_HOST: '{TEST_TAILNET_HOST}' }});\n"
+        "  const p = dflt.preview.proxy['/_backend'];\n"
+        "  const keysOf = (e) => Object.keys(f(e).preview.proxy || {});\n"
+        "  const tgt = (u) => keysOf({ TIER0_FINOS_BACKEND_PROXY_TARGET: u });\n"
+        "  const out = {\n"
+        "    server_keys: Object.keys(dflt.server.proxy || {}),\n"
+        "    preview_keys: Object.keys(dflt.preview.proxy || {}),\n"
+        "    target: p && p.target,\n"
+        "    changeOrigin: p && p.changeOrigin,\n"
+        "    ws: p && p.ws,\n"
+        "    rw_session: p && p.rewrite('/_backend/app/session'),\n"
+        "    rw_query: p && p.rewrite('/_backend/app/login?next=1'),\n"
+        "    rw_root: p && p.rewrite('/_backend'),\n"
+        "    rw_slash: p && p.rewrite('/_backend/'),\n"
+        "    bad_external: tgt('https://evil.invalid:8000'),\n"
+        "    bad_broker_port: tgt('http://127.0.0.1:4001'),\n"
+        "    bad_cdp_port: tgt('http://127.0.0.1:9223'),\n"
+        "    bad_spa_app: keysOf({ VITE_BACKEND_URL: '/app' }),\n"
+        "    bad_spa_login: keysOf({ VITE_BACKEND_URL: '/login' }),\n"
+        "    bad_spa_root: keysOf({ VITE_BACKEND_URL: '/' }),\n"
+        "  };\n"
+        "  console.log(JSON.stringify(out));\n"
+        "});\n"
+    )
+    proc = subprocess.run([node_exe, "-e", probe_js], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+    assert res["server_keys"] == ["/_backend"]
+    assert res["preview_keys"] == ["/_backend"]
+    assert res["target"] == "http://backend:8000"
+    assert res["changeOrigin"] is True
+    assert res["ws"] is True
+    assert res["rw_session"] == "/app/session"
+    assert res["rw_query"] == "/app/login?next=1"
+    assert res["rw_root"] == "/"
+    assert res["rw_slash"] == "/"
+    for bad_key in (
+        "bad_external",
+        "bad_broker_port",
+        "bad_cdp_port",
+        "bad_spa_app",
+        "bad_spa_login",
+        "bad_spa_root",
+    ):
+        assert res[bad_key] == [], (bad_key, res[bad_key])
+
+    docker_exe = shutil.which("docker")
+    if docker_exe is not None:
+        base_file = tmp_path / "compose.base.yaml"
+        base_file.write_text(
+            "services:\n"
+            "  backend:\n"
+            "    image: finos-synthetic-backend:0.0.0\n"
+            "    ports:\n"
+            '      - "127.0.0.1:8000:8000"\n'
+            "  backend-worker:\n"
+            "    image: finos-synthetic-backend:0.0.0\n"
+            "  frontend:\n"
+            "    image: finos-synthetic-frontend:0.0.0\n"
+            "    environment:\n"
+            "      VITE_BACKEND_URL: http://localhost:8000\n"
+            "    ports:\n"
+            '      - "127.0.0.1:1420:1420"\n',
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env["TIER0_REPO_ROOT"] = str(REPO_ROOT)
+        env["TIER0_TAILSCALE_HOST"] = TEST_TAILNET_HOST
+        rendered = subprocess.run(
+            [
+                docker_exe,
+                "compose",
+                "-f",
+                str(base_file),
+                "-f",
+                str(COMPOSE_FINOS_OVERLAY_PATH),
+                "config",
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rendered.returncode == 0, rendered.stderr
+        rendered_doc = yaml.safe_load(rendered.stdout)
+        rendered_fe_env = rendered_doc["services"]["frontend"]["environment"]
+        assert rendered_fe_env["VITE_BACKEND_URL"] == "/_backend"
+        assert rendered_fe_env["TIER0_FINOS_BACKEND_PROXY_TARGET"] == "http://backend:8000"
+        assert "http://localhost:8000" not in rendered_fe_env["VITE_BACKEND_URL"]
