@@ -542,14 +542,75 @@ def _read_darwin_mount_output() -> tuple[str | None, str | None]:
     return (proc.stdout, None)
 
 
+def _canonicalize_darwin_path(resolved_path: str) -> str:
+    """Resolve canonical component capitalization on Darwin via F_GETPATH when available."""
+    norm = _normalize_posix_path(resolved_path)
+    try:
+        import fcntl
+    except ImportError:
+        return norm
+    f_getpath = getattr(fcntl, "F_GETPATH", None)
+    if not isinstance(f_getpath, int):
+        return norm
+    cur = Path(norm)
+    suffix_parts: list[str] = []
+    while not cur.exists() and cur != cur.parent:
+        suffix_parts.append(cur.name)
+        cur = cur.parent
+    if not cur.exists():
+        return norm
+    fd: int | None = None
+    try:
+        fd = os.open(str(cur), os.O_RDONLY)
+        raw_buf = fcntl.fcntl(fd, f_getpath, b"\x00" * 1024)
+        canon_base = os.fsdecode(raw_buf.split(b"\x00", 1)[0])
+        if not canon_base:
+            return norm
+        out = Path(canon_base)
+        for part in reversed(suffix_parts):
+            out = out / part
+        return _normalize_posix_path(str(out))
+    except (OSError, ValueError):
+        return norm
+    finally:
+        if fd is not None:
+            from contextlib import suppress
+
+            with suppress(OSError):
+                os.close(fd)
+
+
 def _parse_darwin_mount_output(
     resolved_path: str,
     mount_output: str,
 ) -> tuple[str | None, str | None, str | None]:
-    """Return (mount_point, fstype, error) for resolved_path from BSD/macOS ``mount`` output."""
+    """Return (mount_point, fstype, error) for resolved_path from BSD/macOS ``mount`` output.
+
+    Canonicalizes existing path components on Darwin (``F_GETPATH``) and performs
+    Unicode-NFC case-insensitive mount matching with ``st_dev`` disambiguation so
+    mixed-case paths on case-insensitive macOS volumes cannot bypass forbidden mounts
+    while distinct mounts on case-sensitive volumes remain accurately separated.
+    """
+    import unicodedata
+
+    canon_target = _canonicalize_darwin_path(resolved_path)
+    norm_target = canon_target.rstrip("/") or "/"
+    norm_target_cf = unicodedata.normalize("NFC", norm_target).casefold()
+
+    ancestor = Path(norm_target)
+    while not ancestor.exists() and ancestor != ancestor.parent:
+        ancestor = ancestor.parent
+    ancestor_str = str(ancestor).rstrip("/") or "/"
+    ancestor_cf = unicodedata.normalize("NFC", ancestor_str).casefold()
+    target_dev: int | None = None
+    try:
+        target_dev = os.stat(ancestor_str).st_dev
+    except OSError:
+        target_dev = None
+
     best_mp: str | None = None
     best_fs: str | None = None
-    norm_target = resolved_path.rstrip("/") or "/"
+    best_rank: tuple[int, int] = (-1, -1)
     for line in mount_output.splitlines():
         if " on /" not in line or " (" not in line or not line.rstrip().endswith(")"):
             continue
@@ -561,8 +622,27 @@ def _parse_darwin_mount_output(
         fstype = opts_part[:-1].split(",", 1)[0].strip().lower()
         if not fstype:
             continue
-        matches = (mp == "/") or (norm_target == mp) or norm_target.startswith(f"{mp}/")
-        if matches and (best_mp is None or len(mp) >= len(best_mp)):
+        mp_cf = unicodedata.normalize("NFC", mp).casefold()
+        exact_match = (mp == "/") or (norm_target == mp) or norm_target.startswith(f"{mp}/")
+        ci_match = (
+            (mp_cf == "/") or (norm_target_cf == mp_cf) or norm_target_cf.startswith(f"{mp_cf}/")
+        )
+        if not exact_match and not ci_match:
+            continue
+        if (
+            ci_match
+            and not exact_match
+            and target_dev is not None
+            and len(ancestor_cf) >= len(mp_cf)
+        ):
+            try:
+                if os.stat(mp).st_dev != target_dev:
+                    continue
+            except OSError:
+                pass
+        rank = (len(mp_cf), 1 if exact_match else 0)
+        if rank >= best_rank:
+            best_rank = rank
             best_mp = mp
             best_fs = fstype
     if best_mp is None or best_fs is None:

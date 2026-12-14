@@ -7124,9 +7124,14 @@ def test_operational_fs_check_darwin_native_apfs_vs_linux_mountinfo_9p_refusal(
 
     for bad_path, bad_fs in (
         ("/Volumes/RemoteSMB/sota-data", "smbfs"),
+        ("/volumes/remotesmb/sota-data", "smbfs"),
+        ("/VOLUMES/RemoteSMB/nested/sota-data", "smbfs"),
         ("/Volumes/RemoteNFS/sota-data", "nfs"),
+        ("/volumes/remotenfs/sota-data", "nfs"),
         ("/Volumes/Wsl9p/sota-data", "9p"),
+        ("/volumes/wsl9p/sota-data", "9p"),
         ("/System/Volumes/Data/home/user", "autofs"),
+        ("/system/volumes/data/HOME/user", "autofs"),
     ):
         refused = wf_mod.validate_operational_data_root_filesystem(bad_path)
         assert refused["ok"] is False
