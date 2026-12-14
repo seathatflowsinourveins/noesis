@@ -756,6 +756,9 @@ def test_t3_05_f4_f5_auto_leverage_integrates_with_lossless_guard_in_alpaca_sim(
     assert guard.lock_tier >= 1 and guard.stop >= Decimal("100.20")
 
     # Stage-2 house-money pyramid tranches inside RTH (<= 4.00x cumulative).
+    # Only the positive control models a venue allowing an IOC beside a working stop.
+    sim.wash_trade_protection = False
+    sim.replace_pending = "never"
     for _ in range(2):
         guard.last_pyramid_mono = 0.0
         guard.last_stop_replace_mono = 0.0
@@ -776,6 +779,8 @@ def test_t3_05_f4_f5_auto_leverage_integrates_with_lossless_guard_in_alpaca_sim(
         )
         assert res_pyr["ok"] is True
         sim.complete_replace()
+    sim.wash_trade_protection = True
+    sim.replace_pending = "until_time_passes"
 
     pos_after_pyr = sim.get_open_position("MRNA")
     assert pos_after_pyr is not None

@@ -924,6 +924,9 @@ def test_nvda_premarket_to_rth_pyramid_climax_reconcile_auto_reverse_lossless_ex
     guard.last_pyramid_mono = 0.0
     guard.last_stop_replace_mono = 0.0
     guard.target_vol_annual = Decimal("0.30")
+    # Only the positive control models a venue allowing an IOC beside a working stop.
+    sim.wash_trade_protection = False
+    sim.replace_pending = "never"
     pyr = execution.execute_house_money_pyramid_tranche(
         lane,
         guard,
@@ -936,6 +939,8 @@ def test_nvda_premarket_to_rth_pyramid_climax_reconcile_auto_reverse_lossless_ex
         realized_vol_annual=Decimal("0.22"),
         stress_vix_level=Decimal("16.0"),
     )
+    sim.wash_trade_protection = True
+    sim.replace_pending = "until_time_passes"
     assert pyr["ok"] is True, f"Expected pyramid ok, got {pyr}"
     assert pyr["total_qty_after"] > initial_qty
     cov_pyr = execution.build_lossless_coverage_record(
@@ -2078,6 +2083,9 @@ def test_nvda_premarket_to_rth_pyramid_and_climax_reconcile_reverse_e2e_alpaca_s
     guard.last_pyramid_mono = 0.0
     guard.last_stop_replace_mono = 0.0
     guard.target_vol_annual = Decimal("0.30")
+    # Only the positive control models a venue allowing an IOC beside a working stop.
+    sim.wash_trade_protection = False
+    sim.replace_pending = "never"
     pyr = execution.execute_house_money_pyramid_tranche(
         lane,
         guard,
@@ -2090,6 +2098,8 @@ def test_nvda_premarket_to_rth_pyramid_and_climax_reconcile_reverse_e2e_alpaca_s
         realized_vol_annual=Decimal("0.22"),
         stress_vix_level=Decimal("16.0"),
     )
+    sim.wash_trade_protection = True
+    sim.replace_pending = "until_time_passes"
     assert pyr["ok"] is True, f"Expected pyramid ok, got {pyr}"
     assert pyr["total_qty_after"] > initial_qty
     cov_pyr = execution.build_lossless_coverage_record(

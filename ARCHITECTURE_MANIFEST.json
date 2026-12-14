@@ -1581,6 +1581,7 @@
     "tests/test_engine_sota_fidelity.py",
     "tests/test_execution_auto_reverse_reentry.py",
     "tests/test_execution_closed_loop_gates.py",
+    "tests/test_execution_pyramid_protection.py",
     "tests/test_execution_restart_authority.py",
     "tests/test_extreme_mover_calibration.py",
     "tests/test_finos_live_tier1.py",
