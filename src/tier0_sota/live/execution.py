@@ -11849,7 +11849,10 @@ def ensure_native_protective_stops(
                     actions.append(f"{acct}:{sym}:PYRAMID_IOC_UNRESOLVED")
                 if (book is not None and book.verified) or (
                     guard.pyramid_protective_cid
-                    and (book is not None or fault == "PYRAMID_PROTECTIVE_EXIT")
+                    and (
+                        book is not None
+                        or fault in {"PYRAMID_PROTECTION_PENDING", "PYRAMID_PROTECTIVE_EXIT"}
+                    )
                 ):
                     continue
                 # A failed tranche read does not invalidate the normal reconciler's
@@ -14832,6 +14835,10 @@ def _pyramid_reconcile(
             # complete pair once, without reusing either half of a failed snapshot.
             book = _pyramid_book(guard, broker)
             if book is None:
+                # After a submit or replace, the supervisor's earlier snapshot
+                # predates our in-flight order, even when we reused a client id.
+                if attempt and cid:
+                    return None, "PYRAMID_PROTECTION_PENDING"
                 return None, "PYRAMID_BOOK_UNREADABLE"
         if guard.pyramid_pending_cid and ioc_missing and book.ioc_absent_at_start:
             # A crash can leave a durable intent before the first submit. Never

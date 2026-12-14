@@ -388,6 +388,37 @@ def test_fractional_inventory_keeps_remainder_visible(tmp_path: Path, live: bool
     assert Decimal(rows[0]["fractional_unprotected_qty"]) == Decimal("0.25")
 
 
+def test_lost_verification_after_tranche_repair_does_not_resubmit(tmp_path: Path) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    guard.pyramid_pending_cid = ""
+    (stop,) = _resting_stops(sim, _SYM)
+    sim.external_cancel(stop.id)
+    submit = guard.lane.broker_submit
+
+    def lose_verification(*args: Any, **kwargs: Any) -> Any:
+        order = submit(*args, **kwargs)
+        sim.fail_next("get_orders", 503, times=2)
+        return order
+
+    with (
+        patch.object(guard.lane, "broker_submit", lose_verification),
+        patch.object(
+            ex, "_ensure_guard_stop_coverage", wraps=ex._ensure_guard_stop_coverage
+        ) as repair,
+    ):
+        actions = ex.ensure_native_protective_stops(
+            farm, {_SYM: guard}, session="RTH", now_utc=_NOW
+        )
+    assert f"{guard.lane.account}:{_SYM}:PYRAMID_PROTECTION_PENDING" in actions
+    repair.assert_not_called()
+    assert len(sim.calls("submit_order")) == 1
+    assert guard.pyramid_protective_cid
+    assert _stop_cover_qty(sim, _SYM) == 1000
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert guard.pyramid_pending_cid is None
+    assert len(sim.calls("submit_order")) == 1
+
+
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
     _, guard, sim = _covered(tmp_path)
     (old,) = _resting_stops(sim, _SYM)
