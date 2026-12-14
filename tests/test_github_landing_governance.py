@@ -1568,6 +1568,10 @@ def _assert_dependabot_docker_compose_local_ignore_policy(
         assert "exclude-paths" not in job, (
             f"{eco} /docker job must not hide files with 'exclude-paths': {job['exclude-paths']!r}"
         )
+        assert "target-branch" not in job, (
+            f"{eco} /docker job must target the default branch (no 'target-branch'): "
+            f"{job['target-branch']!r}"
+        )
 
     resolved_docker_dir = docker_dir.resolve()
     local_builds: dict[str, dict[str, Any]] = {}
@@ -1934,8 +1938,8 @@ def test_dependabot_docker_compose_excludes_local_versioned_builds_only(tmp_path
     with pytest.raises(AssertionError, match="without a digest-pinned Dockerfile in /docker"):
         _assert_dependabot_docker_compose_local_ignore_policy(config, isolated_docker)
 
-    # Negative control 6 (P1-2): restrictive allow, open-pull-requests-limit: 0, and exclude-paths
-    # must each fail on BOTH /docker jobs (`docker` and `docker-compose`).
+    # Negative control 6 (P1-2 + R2 P1): restrictive allow, open-pull-requests-limit: 0,
+    # exclude-paths, and target-branch must each fail on BOTH /docker jobs.
     for eco, key, val, expected_match in (
         ("docker", "allow", [{"dependency-name": "python"}], "restrict coverage with 'allow'"),
         (
@@ -1963,6 +1967,8 @@ def test_dependabot_docker_compose_excludes_local_versioned_builds_only(tmp_path
             ["compose.sota.yml"],
             "hide files with 'exclude-paths'",
         ),
+        ("docker", "target-branch", "maintenance", "no 'target-branch'"),
+        ("docker-compose", "target-branch", "maintenance", "no 'target-branch'"),
     ):
         restricted_cfg = copy.deepcopy(config)
         (job,) = [u for u in restricted_cfg["updates"] if u["package-ecosystem"] == eco]
