@@ -4084,7 +4084,8 @@ class Guard:
 
     def _reconcile_state_payload(self) -> str | None:
         if (
-            self.reconcile_reverse_decision is None
+            self.pending_entry_qty is None
+            and self.reconcile_reverse_decision is None
             and self.reverse_candidate is None
             and self.reconcile_context is None
             and not self.reverse_flatten
@@ -4102,6 +4103,8 @@ class Guard:
             "peak_reverse_armed": bool(self.peak_reverse_armed),
             "reconcile_context": self.reconcile_context,
         }
+        if self.pending_entry_qty is not None:
+            payload["pending_entry_cid"] = self.client_id
         if self.pyramid_pending_cid is not None:
             payload["pyramid_pending_cid"] = self.pyramid_pending_cid
             payload["pyramid_start_qty"] = self.pyramid_start_qty
@@ -16990,10 +16993,13 @@ def _finish_entry_handoff(guard: Guard) -> None:
     lane = guard.lane
     with open_bounded_duckdb(lane.duckdb_path) as db:
         matched = db.execute(
-            "UPDATE paper_entry_decisions SET handoff_pending=false "
+            "UPDATE paper_entry_decisions SET reconcile_reverse_state="
+            "json_merge_patch(reconcile_reverse_state, ?) "
             "WHERE client_order_id=? AND symbol=? AND side=? AND closed_at IS NULL "
-            "AND handoff_pending RETURNING client_order_id",
-            [guard.client_id, guard.symbol, guard.side],
+            "AND json_extract_string(reconcile_reverse_state,'$.pending_entry_cid')"
+            "=client_order_id "
+            "RETURNING client_order_id",
+            [json.dumps({"pending_entry_cid": None}), guard.client_id, guard.symbol, guard.side],
         ).fetchone()
     if matched:
         guard.pending_entry_qty = None
@@ -17031,7 +17037,14 @@ def _reconcile_entry_handoff(
             original = listed[0]
         if original is None or not _consume_read_slot(lane, now.timestamp()):
             return
-        parent = broker.get_order_by_id(original.id, GetOrderByIdRequest(nested=True))
+        try:
+            parent = broker.get_order_by_id(original.id, GetOrderByIdRequest(nested=True))
+        except (APIError, OSError):
+            # Confirmed working inventory can still be reduced on a repeated
+            # nested read failure. Never settle on the flat lookup alone.
+            if _enum_text(original.status) not in _WORKING_ORDER_STATUSES:
+                raise
+            parent = original
         if (
             not parent
             or parent.id != original.id
@@ -17044,10 +17057,15 @@ def _reconcile_entry_handoff(
             )
         ):
             return
+        guard.parent.id = parent.id
         status = _enum_text(parent.status)
         if status not in TERMINAL:
-            if status in _WORKING_ORDER_STATUSES and lane.rate_budget.try_consume(
-                now.timestamp(), is_exit=False
+            created = _order_created_utc(parent)
+            due = created and (now - created).total_seconds() >= ENTRY_UNFILLED_REST_CANCEL_SECS
+            if (
+                status in _WORKING_ORDER_STATUSES
+                and (identity or Decimal(str(parent.filled_qty)) > 0 or due)
+                and lane.rate_budget.try_consume(now.timestamp(), is_exit=False)
             ):
                 lane.broker_cancel(parent.id)
             return
@@ -17095,13 +17113,16 @@ def _recover_entry_handoff(
     with open_bounded_duckdb(lane.duckdb_path) as db:
         row = db.execute(
             "SELECT symbol,side,initial_stop,coalesce(active_stop,initial_stop),natr_pct,"
-            "session,exit_triggered,origin,entry_authority,entry_qty FROM paper_entry_decisions "
-            "WHERE client_order_id=? AND closed_at IS NULL AND handoff_pending",
+            "session,exit_triggered,origin,entry_authority,entry_qty,reconcile_reverse_state "
+            "FROM paper_entry_decisions WHERE client_order_id=? AND closed_at IS NULL "
+            "AND json_extract_string(reconcile_reverse_state,'$.pending_entry_cid')"
+            "=client_order_id",
             [cid],
         ).fetchone()
     if not row:
         return
-    guard = _pending_entry_guard(lane, cid, *row, None)
+    guard = _pending_entry_guard(lane, cid, *row[:-1], None)
+    guard._apply_reconcile_state_payload(row[-1])
     guards[guard.symbol] = guard
     lane.counters["entry_handoff_pending"] = lane.counters.get("entry_handoff_pending", 0) + 1
     pair, fault = _read_lane_broker_snapshot_pair(
@@ -17192,7 +17213,9 @@ def restore_guards(
                 "coalesce(active_stop,initial_stop),"
                 "natr_pct,session,exit_triggered,origin,adoption_anchor_price,"
                 "strategy_assignment,reconcile_reverse_state,entry_authority,macro_regime,"
-                "entry_qty,handoff_pending,count(*) OVER (PARTITION BY upper(trim(symbol))) "
+                "entry_qty,json_extract_string(try_cast(reconcile_reverse_state AS JSON),"
+                "'$.pending_entry_cid')=client_order_id,"
+                "count(*) OVER (PARTITION BY upper(trim(symbol))) "
                 "FROM paper_entry_decisions WHERE closed_at IS NULL "
                 "ORDER BY decided_at,client_order_id"
             ).fetchall()
@@ -17236,6 +17259,18 @@ def restore_guards(
                     pos,
                 )
                 guard._apply_reconcile_state_payload(reconcile_state)
+                try:
+                    working = lane.trading_client.get_order_by_client_id(cid)
+                except (APIError, OSError):
+                    LOG.warning("Entry parent still unresolved for %s/%s", acct, cid)
+                else:
+                    if (
+                        getattr(working, "client_order_id", None) == cid
+                        and working.symbol == sym
+                        and _enum_text(working.side) == ("buy" if side == "LONG" else "sell")
+                        and _parse_finite_decimal(working.qty) == entry_qty
+                    ):
+                        guard.parent.id = working.id
                 guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
                 continue
             is_synthetic_adopted = origin in (

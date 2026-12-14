@@ -1599,7 +1599,6 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS lineage_depth INTEGER DEFAULT 0",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS strategy_assignment VARCHAR",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS entry_qty DECIMAL(18,6)",
-    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS handoff_pending BOOLEAN",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS close_cause VARCHAR",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS macro_regime INTEGER",
     "ALTER TABLE paper_entry_decisions "
@@ -7589,8 +7588,13 @@ class AlpacaPaperLane:
             qty,
             macro_regime,
             entry_plan.model_dump_json() if entry_plan else None,
-            json.dumps({"reconcile_reverse_decision": reverse_decision})
-            if reverse_decision is not None
+            json.dumps(
+                {
+                    "reconcile_reverse_decision": reverse_decision,
+                    **({"pending_entry_cid": client_order_id} if handoff_pending else {}),
+                }
+            )
+            if reverse_decision is not None or handoff_pending
             else None,
             taken_under_override,
             eff_auto_buy_mode,
@@ -7604,7 +7608,6 @@ class AlpacaPaperLane:
             eff_excl_fit,
             eff_fb_status,
             eff_fb_would_block,
-            handoff_pending,
         )
         entry_sql = (
             "INSERT INTO paper_entry_decisions "
@@ -7615,9 +7618,9 @@ class AlpacaPaperLane:
             "auto_buy_mode,lane_aggressiveness_profile,mode4_subpattern,buy_vol_source,"
             "consec_buyin_bars,potential_priority_score,parameter_provenance,"
             "observational_postwall_paper,excluded_from_fit,compounding_feedback_status,"
-            "compounding_feedback_observational_would_block,handoff_pending) "
+            "compounding_feedback_observational_would_block) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         if not self.symbol_lock.try_claim(sym, self.account):
             return None
