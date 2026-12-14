@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from tests import movers_support
 
+from tier0_sota.live.terminal_feed_store import notify_terminal_feed_updated
 from tier0_sota.openbb_backend import main
 
 _FORBIDDEN_SUBSTRINGS = (
@@ -2285,7 +2286,9 @@ def test_ws_finos_live_movers_rejects_delayed_reordered_valkey_scans_and_preserv
             stock_state = _apply_finos_livegrid_frame(stock_state, ws.receive_json())
             assert stock_state.keys() == http_empty.keys()
             assert stock_state["NVDA"]["feed_status"] == "STALE"
-            assert stock_state["NVDA"]["last_price"] == 142.5
+            assert stock_state["NVDA"]["last_price"] == "UNAVAILABLE"
+            assert stock_state["NVDA"]["generation_hash"] == gen_t2
+            assert stock_state["NVDA"]["source_status"] == "UNKNOWN"
 
             # Delayed scans and partials cannot restore current membership.
             broker.publish(
@@ -2294,7 +2297,7 @@ def test_ws_finos_live_movers_rejects_delayed_reordered_valkey_scans_and_preserv
             )
             broker.publish("tier0:live:movers", {"symbol": "NVDA", "last_price": 160.0})
 
-        # 7. Reconnect while empty receives empty snapshot matching HTTP identically
+        # 7. Reconnect retains identities but cannot revive a current price.
         with client.websocket_connect("/ws/finos_live_movers") as ws_re:
             snap_empty = ws_re.receive_json()
             assert snap_empty["op"] == "snapshot"
@@ -2302,6 +2305,7 @@ def test_ws_finos_live_movers_rejects_delayed_reordered_valkey_scans_and_preserv
             assert stock_re.keys() == http_empty.keys()
             assert stock_re["UNAVAILABLE"]["feed_status"] == "UNAVAILABLE"
             assert stock_re["NVDA"]["feed_status"] == "STALE"
+            assert stock_re["NVDA"]["last_price"] == "UNAVAILABLE"
 
         # 8. Direct _normalize_valkey_rows defense-in-depth check on movers channel
         _write_movers_and_ranking([row_nvda_t2, row_aapl_t2], scan_ts=t2, scan_id="scan-631-t2")
@@ -2816,6 +2820,64 @@ def test_629_raw(evidence, mode):
     assert row["telemetry_protection_certified"] is False and row["protection_reason"]
 
 
+def _watch_movers(evidence: dict[str, Path], source: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A watched symbol carries market evidence only, never account protection."""
+    movers_support.isolate(monkeypatch, evidence["movers"].parent.parent)
+    stamp = _fresh_ts()
+    scanner = movers_support.scanner([{"symbol": "TEST", "last_price": 11}], stamp)
+    evidence["movers"].write_text(json.dumps(scanner))
+    evidence["feed"].write_text(json.dumps(movers_support.terminal(["TEST"], stamp)))
+    paths = tuple(evidence[name] for name in ("movers", "ranking", "feed"))
+    stream = main._stream_finos_aggrid_ws
+
+    async def verify_watch(websocket: Any, **kwargs: Any) -> None:
+        assert kwargs["watch_paths"] == paths
+        async with asyncio.timeout(5):
+            await stream(websocket, **kwargs)
+
+    monkeypatch.setattr(main, "_stream_finos_aggrid_ws", verify_watch)
+    path = evidence[source]
+    with TestClient(main.app).websocket_connect("/ws/finos_live_movers") as ws:
+        frame = ws.receive_json()
+        assert frame["op"] == "snapshot"
+        (initial,) = frame["rows"]
+        assert initial["id"] == initial["symbol"] == "TEST"
+        assert initial["source_age_s"] == initial["feed_age_s"] == 3
+        assert initial["feed_status"] == "CURRENT" and initial["last_price"] == 11
+        assert "protection_reason" not in initial
+        signature = main._stat_signature(paths)
+        path.chmod(0)
+        if path not in paths:
+            # An unreadable trading file cannot invalidate the public market projection.
+            assert main._stat_signature(paths) == signature
+            row = main.finos_live_movers()["rowData"][0]
+            assert row["id"] == "TEST" and row["feed_status"] == "CURRENT"
+            assert row["last_price"] == 11 and "protection_reason" not in row
+            path.chmod(0o600)
+            return
+        assert main._stat_signature(paths) != signature
+        notify_terminal_feed_updated(path)
+        change = ws.receive_json()
+        assert change["op"] == "upsert"
+        rows = {row["id"]: row for row in change["rows"]}
+        assert set(rows) == {"UNAVAILABLE", "TEST"}
+        assert rows["TEST"]["generation_hash"] == initial["generation_hash"]
+        assert rows["TEST"]["source_age_s"] == 3 and rows["TEST"]["feed_status"] == "STALE"
+        for row in rows.values():
+            assert row["source_status"] == "UNKNOWN" and "PermissionError" in row["drop_reason"]
+            assert row["rank"] == row["last_price"] == "UNAVAILABLE"
+            assert "protection_reason" not in row and "account" not in row
+            assert row["display_only"] and not row["order_eligible"]
+        path.chmod(0o600)
+        notify_terminal_feed_updated(path)
+        restored = ws.receive_json()
+        assert restored["op"] == "snapshot"
+        (current,) = restored["rows"]
+        assert current["id"] == "TEST" and current["feed_status"] == "CURRENT"
+        assert current["source_status"] == "AVAILABLE" and current["last_price"] == 11
+        assert "protection_reason" not in current
+
+
 @pytest.mark.parametrize(
     "stream,source",
     [
@@ -2835,7 +2897,10 @@ def test_629_raw(evidence, mode):
         ("movers", "live_feed"),
     ],
 )
-def test_629_watch(evidence, stream, source):
+def test_629_watch(evidence, stream, source, monkeypatch):
+    if stream == "movers":
+        _watch_movers(evidence, source, monkeypatch)
+        return
     path = evidence[source]
     key = _IB if source == "ibkr" else _PA
     with TestClient(main.app).websocket_connect("/ws/finos_live_" + stream) as ws:

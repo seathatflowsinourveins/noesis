@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from alpaca.data.enums import DataFeed
-from alpaca.data.models import Bar, Trade, TradeCancel, TradeCorrection, TradingStatus
+from alpaca.data.models import Bar, Quote, Trade, TradeCancel, TradeCorrection, TradingStatus
 
 from tier0_sota.live.terminal_feed_store import ALLOWED_INTRADAY_FINALITY_SOURCES
 from tier0_sota.terminal.manifest import evaluate_feed_clock_freshness, parse_utc_instant_strict
@@ -40,11 +40,12 @@ def move(last: Any, reference: Any) -> float | str:
 class Observation:
     """Preserve independent clocks, feed and original/revised outcomes in receipt order."""
 
-    event: Trade | TradeCancel | TradeCorrection | TradingStatus | Bar
+    event: Trade | TradeCancel | TradeCorrection | TradingStatus | Bar | Quote
     feed: DataFeed
     received: datetime
     executed: datetime | None = None
     revision: int = 0
+    quote_quality: str = "UNKNOWN"
 
     @property
     def source_delay_s(self) -> float | None:
@@ -67,12 +68,54 @@ class Observation:
     def price_eligible(self, *, daily: bool = False) -> bool:
         """Conservative subset of Alpaca's stock bar conditions. U contributes volume only."""
         event = self.event
-        if not isinstance(event, Trade):
+        if (
+            self.feed != DataFeed.SIP
+            or not isinstance(event, Trade)
+            or event.tape not in {"A", "B", "C"}
+        ):
             return False
         conditions = event.conditions
         if not conditions:
             return False
-        return set(conditions) <= ({"@", " "} if daily else {"@", " ", "T"})
+        allowed = {"@", " "} if daily else {"@", " ", "T"}
+        if event.tape == "C":
+            allowed.add("B")
+        return set(conditions) <= allowed
+
+
+def first_observations(events: Sequence[Observation]) -> dict[str, str]:
+    """Label one symbol's supplied receipts. Neither a snapshot nor a bar proves a first."""
+    fields = {
+        f"first_{kind}_{key}": "UNKNOWN"
+        for kind in ("observed_print", "eligible_print", "valid_quote")
+        for key in ("utc", "source")
+    }
+    fields["quote_quality"] = "UNKNOWN"
+
+    def record(kind: str, obs: Observation) -> None:
+        if fields[f"first_{kind}_utc"] == "UNKNOWN":
+            fields[f"first_{kind}_utc"] = obs.received.isoformat()
+            fields[f"first_{kind}_source"] = obs.feed.value
+
+    for obs in sorted(events, key=lambda entry: entry.received):
+        event = obs.event
+        if isinstance(event, Trade):
+            record("observed_print", obs)
+            if obs.price_eligible() and obs.executed is not None and obs.executed <= obs.received:
+                record("eligible_print", obs)
+        elif isinstance(event, Quote):
+            if obs.quote_quality == "INDICATIVE" and fields["quote_quality"] == "UNKNOWN":
+                fields["quote_quality"] = "indicative only"
+            if (
+                obs.quote_quality == "EXECUTION_QUALITY"
+                and obs.feed == DataFeed.SIP
+                and 0 < event.bid_price <= event.ask_price
+                and event.ask_size > 0
+                and event.bid_size > 0
+            ):
+                record("valid_quote", obs)
+                fields["quote_quality"] = "EXECUTION_QUALITY"
+    return fields
 
 
 def outcomes(events: Sequence[Observation]) -> list[Observation]:

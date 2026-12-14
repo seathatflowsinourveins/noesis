@@ -5,11 +5,20 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from alpaca.data.enums import DataFeed
-from alpaca.data.models import Bar, BarSet, Trade, TradeCancel, TradeCorrection, TradingStatus
+from alpaca.data.models import (
+    Bar,
+    BarSet,
+    Quote,
+    Trade,
+    TradeCancel,
+    TradeCorrection,
+    TradingStatus,
+)
 
 from tier0_sota.openbb_backend.observations import (
     Observation,
     coverage,
+    first_observations,
     outcomes,
     seconds_moves,
 )
@@ -161,7 +170,8 @@ def test_e28935_sip_ats_and_delayed_separate(feed: DataFeed) -> None:
     start = replace(trade(1, NOW - timedelta(seconds=5), 10), feed=feed)
     end = replace(trade(2, NOW, 9), feed=feed)
     assert seconds_moves([start, end], SIP, NOW) == ({"GLIM": -10} if feed == SIP else {})
-    assert seconds_moves([start, end], BOATS, NOW) == ({"GLIM": -10} if feed == BOATS else {})
+    assert seconds_moves([start, end], BOATS, NOW) == {}
+    assert start.price_eligible() is (feed == SIP)
     assert seconds_moves([start, end], DataFeed.OVERNIGHT, NOW) == {}
     assert seconds_moves([start, replace(end, feed=DataFeed.OVERNIGHT)], BOATS, NOW) == {}
 
@@ -175,3 +185,32 @@ def test_e28846_halt_and_duplicate() -> None:
     assert seconds_moves([start, end, end], SIP, NOW) == {"GLIM": -10}
     assert seconds_moves([start, end, Observation(status, SIP, NOW)], SIP, NOW) == {}
     assert seconds_moves([start, replace(start, received=NOW)], SIP, NOW) == {}
+
+
+def test_971_distinct_first_print_eligible_price_and_valid_quote() -> None:
+    odd = trade(1, NOW, 10, "I")
+    eligible = trade(2, NOW + timedelta(seconds=1), 11, "T")
+    quote_time = NOW + timedelta(seconds=2)
+    raw = {"t": quote_time, "bp": 10, "ap": 11, "bs": 5, "as": 3}
+    valid = Observation(Quote("GLIM", raw), SIP, quote_time, quote_quality="EXECUTION_QUALITY")
+    indicative = replace(valid, feed=DataFeed.OVERNIGHT, quote_quality="INDICATIVE")
+    crossed = replace(valid, event=Quote("GLIM", raw | {"bp": 12}))
+    one_sided = replace(valid, event=Quote("GLIM", raw | {"as": 0}))
+    partial = first_observations([odd, crossed, one_sided, indicative])
+    assert partial["first_observed_print_utc"] == NOW.isoformat()
+    assert partial["first_eligible_print_utc"] == partial["first_valid_quote_utc"] == "UNKNOWN"
+    assert partial["quote_quality"] == "indicative only"
+    fields = first_observations([valid, eligible, odd])
+    assert fields["first_observed_print_utc"] == odd.received.isoformat()
+    assert fields["first_eligible_print_utc"] == eligible.received.isoformat()
+    assert fields["first_valid_quote_utc"] == quote_time.isoformat()
+    assert fields["first_valid_quote_source"] == "sip" and "delivered_utc" not in fields
+    assert (
+        first_observations([replace(valid, quote_quality="UNKNOWN")])["first_valid_quote_utc"]
+        == "UNKNOWN"
+    )
+    for feed in (BOATS, DataFeed.OVERNIGHT, DataFeed.DELAYED_SIP):
+        assert (
+            first_observations([replace(eligible, feed=feed)])["first_eligible_print_utc"]
+            == "UNKNOWN"
+        )

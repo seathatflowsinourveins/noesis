@@ -6,6 +6,7 @@ import json
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from alpaca.data.enums import DataFeed
 
-from tier0_sota.engine import classify_us_equity_session_et
+from tier0_sota.engine import classify_us_equity_session_et, us_equity_session_bounds_et
 from tier0_sota.live.ranking_contract import (
     SOURCE_FRESHNESS_CEILING_SECONDS,
     WHOLE_MARKET_MOVERS_SCHEMA,
@@ -32,6 +33,7 @@ from tier0_sota.openbb_backend.observations import (
     coverage,
     denominators,
     exact_minutes,
+    first_observations,
     move,
     number,
 )
@@ -53,6 +55,13 @@ POOLS = ("full_market_top_movers", *ALERT_SETS, "entries")
 # Display policy fixed before the session. Never optimize against the observed rows.
 MIN_PRICE_USD = 1.0
 LABELS = {"display_only": True, "order_eligible": False, "set": "WATCHED"}
+WATCHED_VIEW = {
+    "ranking_scope": "WATCHED ONLY",
+    # Event age is measurable. Neither the provider delay nor a five-second tape is supplied.
+    "feed_delay_s": "UNKNOWN",
+    "observed_5s": NA,
+    "eligible_5s": NA,
+}
 # Display boundary supplied by the desk. No horizon, grade or account inference.
 DEFINITION_UTC = datetime(2026, 12, 14, 5, 14, 59, tzinfo=UTC)
 type Row = dict[str, Any]
@@ -61,25 +70,54 @@ _INVALID = (ValueError, KeyError, TypeError, AttributeError, OverflowError, Recu
 _STATE_ERRORS = (OSError, sqlite3.Error, *_INVALID)
 
 
-def alert_evidence(emitted: str | None, *, reported_grade: str | None = None) -> Row:
-    """Render evidence only. The scanner supplies no grade status or destination receipt."""
+@dataclass(frozen=True)
+class DestinationReceipt:
+    identity: str
+    received: datetime
+    destination: str
+
+
+def alert_evidence(
+    emitted: str | None,
+    *,
+    identity: str | None = None,
+    receipt: DestinationReceipt | None = None,
+    reported_grade: str | None = None,
+    missing_reason: str | None = None,
+    later_revised: bool | None = None,
+) -> Row:
+    """Render supplied evidence. No scanner field attests delivery, a deadline or a grade."""
     stamp = parse_utc_instant_strict(emitted)
-    definition = "UNKNOWN"
-    grade = "UNKNOWN"
-    if stamp is not None:
-        if stamp < DEFINITION_UTC:
-            definition = "PRE_DEFINITION"
-        else:
-            definition = "AT_OR_AFTER_DEFINITION"
-            if reported_grade in ("NOT_YET_DUE", "DUE_MISSING"):
-                grade = reported_grade
-    return {
-        "definition_status": definition,
+    fields: Row = {
+        "definition_status": "UNKNOWN",
         "delivery_status": "UNKNOWN",
         "delivered_utc": "UNKNOWN",
+        "receipt_source": "UNKNOWN",
         "outcome_status": "UNKNOWN",
-        "grade_status": grade,
+        "grade_status": "UNKNOWN",
+        "pending_reason": "UNKNOWN",
+        "missing_reason": "UNKNOWN",
+        "decided_on_later_revised_event": "UNKNOWN" if later_revised is None else later_revised,
     }
+    if stamp is None:
+        return fields
+    if stamp < DEFINITION_UTC:
+        fields.update(definition_status="PRE_DEFINITION", pending_reason="before definition")
+    else:
+        fields["definition_status"] = "AT_OR_AFTER_DEFINITION"
+        if reported_grade == "NOT_YET_DUE":
+            fields.update(grade_status=reported_grade, pending_reason="not yet due")
+        elif reported_grade == "DUE_MISSING" and missing_reason and missing_reason.strip():
+            fields.update(grade_status=reported_grade, missing_reason=missing_reason)
+    if receipt and identity and identity == receipt.identity and receipt.destination.strip():
+        received = parse_utc_instant_strict(receipt.received)
+        if received and received >= stamp:
+            fields.update(
+                delivery_status="RECEIVED",
+                delivered_utc=received.isoformat(),
+                receipt_source=receipt.destination,
+            )
+    return fields
 
 
 def current_feed(now: datetime) -> Row:
@@ -125,10 +163,18 @@ def validate_scan(scan: Row) -> str:
         or any(state != "ok" for state in stages.values())
     ):
         raise ValueError("invalid scanner source")
+    emitted = parse_utc_instant_strict(scan["generated_at_utc"])
+    if not emitted:
+        raise ValueError("missing scan clock")
+    publication = current_feed(emitted)
+    if publication["feed_source"] != f"alpaca_{scan['market_data_feed']}":
+        raise ValueError("wrong feed at emission")
     for pool in POOLS:
         if not isinstance(scan[pool], list):
             raise ValueError("invalid pool")
         for row in scan[pool]:
+            if row.get("session") and row["session"] != publication["session"]:
+                raise ValueError("other-session mover")
             if row.get("synthetic") or row.get("delayed"):
                 raise ValueError("unverified observation")
             if not isinstance(row["symbol"], str) or not row["symbol"].strip():
@@ -218,6 +264,7 @@ def project(
     stamp = parse_utc_instant_strict(emitted)
     if (
         not stamp
+        or current_feed(stamp)["session"] != schedule["session"]
         or (start and stamp < start)
         or schedule["feed_source"] != f"alpaca_{feed.value}"
         or terminal.get("session") != schedule["session"]
@@ -225,6 +272,10 @@ def project(
     ):
         raise ValueError("feed transition or invalid terminal source")
     watched = _subscriptions(terminal)
+    regular = schedule["session"] == "RTH"
+    bounds = us_equity_session_bounds_et(now.astimezone(NY).date()) if regular and start else None
+    if bounds:
+        start = bounds.regular_open.astimezone(UTC)
     event = terminal["feed_last_event_utc"].get(feed.value)
     event_state, event_age = _window_clock(event, now, start)
     published = terminal.get("published_at_utc")
@@ -272,13 +323,18 @@ def project(
             reason = kind
         elif price < MIN_PRICE_USD:
             reason = "below display floor"
-        minutes = exact_minutes(rec if age is not None and not halted else {}, feed, now, start)
+        minutes = exact_minutes(
+            rec if regular and age is not None and not halted else {}, feed, now, start
+        )
         rows.append(
             {
                 **LABELS,
+                **WATCHED_VIEW,
                 **schedule,
                 **prior,
                 **minutes,
+                "minute_horizons": NA,
+                "minute_reason": "no outcome source" if regular else "outside RTH",
                 **alert_evidence(emitted if symbol in alerts else None),
                 "emission_status": "EMITTED" if symbol in alerts else "NONE",
                 "symbol": symbol,
@@ -288,6 +344,7 @@ def project(
                 "instrument": kind,
                 "generated_at_utc": emitted,
                 "source": MOVERS,
+                "source_status": "AVAILABLE",
                 "listing": listing,
                 "feed_status": status,
                 "feed_age_s": age if age is not None else NA,
@@ -341,6 +398,9 @@ def project(
     drops = Counter(row["drop_reason"] for row in rows if row["drop_reason"])
     summary = {
         **counts,
+        "observed": sum(row["symbol_coverage"] == "COVERED" for row in rows),
+        "observed_1m": sum(row["move_1m_pct"] != NA for row in rows),
+        "ranked_1m": sum(row["rank_1m"] != NA for row in rows),
         "drops": ", ".join(f"{key} ({n})" for key, n in sorted(drops.items())) or "NONE",
         "breadth_pct": round(
             sum(float(r["session_move_pct"]) > 0 for r in ranked) / len(ranked) * 100, 2
@@ -362,12 +422,19 @@ def _age(raw: Any, now: datetime) -> float | str:
 def _unavailable(now: datetime, schedule: Row, reason: str, emitted: Any = None) -> Row:
     return {
         **LABELS,
+        **WATCHED_VIEW,
         **schedule,
         "symbol": NA,
+        "source_status": "UNKNOWN",
+        "observed": NA,
+        "observed_1m": NA,
+        "ranked_1m": NA,
         "symbol_coverage": "UNCOVERED",
         "emission_status": NA,
         **alert_evidence(None),
         "minute_outcome": "MISSING",
+        "minute_horizons": NA,
+        "minute_reason": "unavailable source",
         "last_price": NA,
         "scan_price": NA,
         "last_feed_trade_utc": NA,
@@ -405,6 +472,7 @@ def _stale(rows: list[Row], now: datetime) -> list[Row]:
                 row["generated_at_utc"] if row.get("emission_status") == "EMITTED" else None
             ),
             "symbol_coverage": "UNCOVERED",
+            "source_status": "STALE",
             "ranking_status": "STALE",
             "feed_status": "STALE",
             "source_age_s": _age(row["generated_at_utc"], now),
@@ -424,23 +492,37 @@ def _uncovered(error: Row, prior: list[Row], manifest_dir: Path, read: Reader) -
     try:
         watched = _subscriptions(read(manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME))
     except (OSError, *_INVALID) as exc:
-        return [
-            error | {"drop_reason": f"{error['drop_reason']}, TERMINAL_{type(exc).__name__}"},
-            *prior,
-        ]
+        error = error | {"drop_reason": f"{error['drop_reason']}, TERMINAL_{type(exc).__name__}"}
+        watched = set()
+    # A retained generation proves identity and age only. Clear prior measurements,
+    # alerts and quote overlays when the current source cannot be read.
+    metadata = {
+        "symbol",
+        "generation_hash",
+        "scan_id",
+        "generated_at_utc",
+        "source_age_s",
+        "feed_age_s",
+        "feed_source",
+        "feed_status",
+        "ranking_status",
+    }
+    retained = [error | {key: row[key] for key in metadata if key in row} for row in prior]
     unseen = watched - {row["symbol"] for row in prior}
     gaps = [error | {"symbol": symbol} for symbol in sorted(unseen)]
-    return [error, *prior, *gaps] if prior else gaps
+    return [error, *retained, *gaps] if prior or not gaps else gaps
 
 
 def _history(db: sqlite3.Connection, before: int | None) -> list[Row]:
     rows = []
-    for seq, emitted, feed, pool, payload in db.execute(
-        """SELECT seq, emitted, feed, pool, payload FROM alerts
+    for seq, identity, emitted, feed, pool, payload in db.execute(
+        """SELECT seq, identity, emitted, feed, pool, payload FROM alerts
            WHERE seq < ? ORDER BY seq DESC LIMIT 250""",
         (before if before is not None else 2**63 - 1,),
     ):
         item = json.loads(payload)
+        stamp = parse_utc_instant_strict(emitted)
+        session = current_feed(stamp)["session"] if stamp else NA
         slot = item.get("mtf_bar_slots", {}).get("1m", {})
         revisions = number(slot.get("revision_count"))
         minute = "MISSING"
@@ -455,7 +537,16 @@ def _history(db: sqlite3.Connection, before: int | None) -> list[Row]:
         rows.append(
             {
                 **LABELS,
-                **alert_evidence(emitted),
+                **alert_evidence(emitted, identity=identity),
+                **first_observations(()),
+                "scan_id": json.loads(identity)[0],
+                "declared_side": item.get("side")
+                if item.get("side") in ("BUY", "SELL", "LONG", "SHORT")
+                else "no side",
+                "emission_session": session,
+                "emission_date_et": stamp.astimezone(NY).date().isoformat() if stamp else NA,
+                "minute_horizons": NA,
+                "minute_reason": "no outcome source" if session == "RTH" else "outside RTH",
                 "emission_status": "EMITTED",
                 "minute_outcome": minute,
                 "seq": seq,

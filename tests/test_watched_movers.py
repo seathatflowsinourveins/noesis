@@ -20,7 +20,10 @@ import pytest
 from fastapi.testclient import TestClient
 from tests.movers_support import NOW, Row, candidate, minute, scanner, terminal
 
-from tier0_sota.live.terminal_feed_store import TERMINAL_FEED_MANIFEST_FILENAME
+from tier0_sota.live.terminal_feed_store import (
+    TERMINAL_FEED_MANIFEST_FILENAME,
+    notify_terminal_feed_updated,
+)
 from tier0_sota.openbb_backend import display_store as store
 from tier0_sota.openbb_backend import main, movers
 from tier0_sota.openbb_backend.observations import NA, denominators
@@ -29,6 +32,7 @@ GRID = "/tier0/finos-live-movers"
 HISTORY = "/tier0/first-hint-unusual-volume"
 WS = "/ws/finos_live_movers"
 PIN = "NOESIS_OPENBB_NASDAQTRADED_SHA256"
+RTH = datetime(2026, 12, 14, 16, 3, 5, tzinfo=UTC)
 LISTING = b"""Nasdaq Traded|Symbol|Security Name|ETF|Test Issue
 Y|RAYZ|Invented Ray Common Stock|N|N
 Y|GLIM|Imaginary Glimmer Common Stock|N|N
@@ -60,14 +64,19 @@ class Source:
             tmp.replace(path)
 
     def publish(
-        self, now: datetime, feed: str = "sip", symbols: tuple[str, ...] = ("RAYZ",)
+        self,
+        now: datetime,
+        feed: str = "sip",
+        symbols: tuple[str, ...] = ("RAYZ",),
+        *,
+        session: str = "OVERNIGHT",
     ) -> None:
         self.clock = now
         stamp = now.isoformat()
         rows = [candidate(sym, stamp) for sym in symbols]
         self.scan = scanner(rows, stamp, feed)
         self.scan[movers.ALERT_SETS[0]] = [deepcopy(rows[0])]
-        self.feed = terminal(list(symbols), stamp, feed, "OVERNIGHT")
+        self.feed = terminal(list(symbols), stamp, feed, session)
         self.write()
 
     def rows(self) -> list[Row]:
@@ -152,8 +161,8 @@ def test_e28891_minutes_cannot_bridge_feed_switch_or_missing_print(source: Sourc
     rec = source.feed["symbols"]["RAYZ"]
     rec["closed_bars"] = {"1m": [minute("RAYZ", i, 10) for i in range(16)]}
     row = source.rows()[0]
-    assert row["move_1m_pct"] == 0
-    assert row["move_5m_pct"] == row["move_15m_pct"] == NA
+    assert row["move_1m_pct"] == row["move_5m_pct"] == row["move_15m_pct"] == NA
+    assert row["minute_horizons"] == NA and row["minute_reason"] == "outside RTH"
     del rec["last_trade_utc"]
     row = source.rows()[0]
     assert row["move_1m_pct"] == row["rank_1m"] == NA
@@ -190,6 +199,7 @@ def test_e28886_openbb_delivery_and_firewall(source: Source) -> None:
         source.publish(NOW + timedelta(seconds=1))
         source.scan["full_market_top_movers"][0]["last_price"] = 13
         source.write()
+        notify_terminal_feed_updated(source.movers_path)
         update = ws.receive_json()
         assert update["op"] == "upsert" and update["rows"][0]["last_price"] == 13
     rows = snapshot["rowData"] + initial["rows"] + update["rows"] + client.get(HISTORY).json()
@@ -296,8 +306,8 @@ def test_e28745d_unattested_prior(source: Source, field: str, value: Any) -> Non
 
 
 def test_e28846_signed_vs_exact_minutes(source: Source) -> None:
-    now = NOW + timedelta(minutes=16)
-    source.publish(now, symbols=("RAYZ", "GLIM"))
+    now = RTH + timedelta(minutes=16)
+    source.publish(now, symbols=("RAYZ", "GLIM"), session="RTH")
     source.scan["full_market_top_movers"][0]["last_price"] = 8
     for sym, last in (("RAYZ", 10), ("GLIM", 13)):
         bars = [minute(sym, i, 10, now=now) for i in range(16)]
@@ -307,7 +317,7 @@ def test_e28846_signed_vs_exact_minutes(source: Source) -> None:
     assert first["session_move_pct"] == -20 and first["rank"] == 1 and first["rank_1m"] == 2
     assert second["move_1m_pct"] == 30 and second["rank_1m"] == 1
     assert first["move_15m_pct"] == first["move_5m_pct"] == 0 and first["rank_5s"] == NA
-    assert first["minute_end_utc"] == "2026-12-14T02:19:00+00:00"
+    assert first["minute_end_utc"] == "2026-12-14T16:19:00+00:00"
     source.feed["symbols"]["RAYZ"]["closed_bars"]["1m"].pop(1)
     row = source.rows()[0]
     assert row["rank"] == 1 and row["move_1m_pct"] == row["rank_1m"] == row["move_5m_pct"] == NA
@@ -326,8 +336,9 @@ def test_e28846_signed_vs_exact_minutes(source: Source) -> None:
     ],
 )
 def test_e28748_exact_minute_rejection(source: Source, change: Row) -> None:
+    source.publish(RTH, session="RTH")
     rec = source.feed["symbols"]["RAYZ"]
-    bars = [minute("RAYZ", i, 10) for i in range(2)]
+    bars = [minute("RAYZ", i, 10, now=source.clock) for i in range(2)]
     rec["closed_bars"] = {"1m": bars}
     assert source.rows()[0]["move_1m_pct"] == 0.0
     bars[0].update(change)
@@ -745,9 +756,10 @@ def test_e28886_quote_cannot_reprice_rank_or_alert(source: Source) -> None:
 
 
 def test_e28846_unknown_observation_and_outcome(source: Source) -> None:
+    source.publish(RTH, session="RTH")
     assert source.rows()[0]["rank_1m"] == NA
     rec = source.feed["symbols"]["RAYZ"]
-    rec["closed_bars"] = {"1m": [minute("RAYZ", 0, 10), minute("RAYZ", 1, 10)]}
+    rec["closed_bars"] = {"1m": [minute("RAYZ", 0, 10, now=RTH), minute("RAYZ", 1, 10, now=RTH)]}
     assert source.rows()[0]["move_1m_pct"] == 0
     rec["revising_buckets"] = {"1m": [rec["closed_bars"]["1m"][0]]}
     assert source.rows()[0]["move_1m_pct"] == NA
@@ -814,11 +826,11 @@ def test_971_emission_is_not_delivery_or_outcome(source: Source) -> None:
         assert record["delivery_status"] == "UNKNOWN" and record["delivered_utc"] == "UNKNOWN"
         assert record["outcome_status"] == "UNKNOWN"
         assert record["minute_outcome"] == "MISSING"
-    source.publish(NOW + timedelta(seconds=1))
+    source.publish(RTH, session="RTH")
     item = source.scan[movers.ALERT_SETS[0]][0]
     item["mtf_bar_slots"]["1m"] = {"bar_state": "FORMING", "revision_count": 1}
     rec = source.feed["symbols"]["RAYZ"]
-    bars = [minute("RAYZ", i, 10) for i in range(2)]
+    bars = [minute("RAYZ", i, 10, now=source.clock) for i in range(2)]
     rec["closed_bars"] = {"1m": bars}
     assert source.rows()[0]["minute_outcome"] == "ORIGINAL"
     rec["revising_buckets"] = {"1m": [bars[0]]}
@@ -876,7 +888,10 @@ def test_971_absent_outcome_is_not_a_due_missing_grade(source: Source) -> None:
         assert record["outcome_status"] == record["grade_status"] == "UNKNOWN"
         assert record["definition_status"] == "AT_OR_AFTER_DEFINITION"
     # Invented, already reported labels only. The scanner has no grade or due flag.
-    due = movers.alert_evidence(after.isoformat(), reported_grade="DUE_MISSING")
+    due = movers.alert_evidence(
+        after.isoformat(), reported_grade="DUE_MISSING", missing_reason="feed gap"
+    )
+    assert due["missing_reason"] == "feed gap"
     assert due["grade_status"] == "DUE_MISSING" and due["outcome_status"] == "UNKNOWN"
     assert due["grade_status"] != emission["grade_status"]
 
@@ -916,9 +931,117 @@ def test_971_missing_fields_stay_unknown_without_account_inference(source: Sourc
 
 
 def test_971_idle_minute_without_bars_does_not_publish_a_new_end(source: Source) -> None:
-    source.publish(NOW.replace(second=59, microsecond=900000))
+    source.publish(RTH.replace(second=59, microsecond=900000), session="RTH")
     before = source.rows()[0]
     source.clock += timedelta(milliseconds=200)
     after = source.rows()[0]
     assert main._row_diff_fingerprint(after) == main._row_diff_fingerprint(before)
     assert after["minute_end_utc"] == before["minute_end_utc"] == NA
+
+
+def test_971_scope_denominators_delay_and_horizons(source: Source) -> None:
+    source.publish(RTH, symbols=("RAYZ", "THUD"), session="RTH")
+    source.feed["subscribed_symbols"].append("MISSING")
+    rec = source.feed["symbols"]["RAYZ"]
+    rec["closed_bars"] = {"1m": [minute("RAYZ", i, 10, now=RTH) for i in range(2)]}
+    row = source.rows()[0]
+    assert row["ranking_scope"] == "WATCHED ONLY" and row["coverage"] == "PARTIAL"
+    assert [row[k] for k in ("queried", "eligible", "observed", "ranked")] == [3, 1, 2, 1]
+    assert row["observed_1m"] == row["ranked_1m"] == row["rank_1m"] == 1
+    assert row["eligible_5s"] == row["observed_5s"] == row["rank_5s"] == NA
+    assert row["feed_source"] == "alpaca_sip" and row["feed_delay_s"] == "UNKNOWN"
+    assert row["event_age_s"] == 0 and row["outcome_status"] == "UNKNOWN"
+    source.clock += timedelta(seconds=10)
+    assert all(r["rank_1m"] == NA and r["rank"] == NA for r in source.rows())
+
+
+def test_971_excludes_tradingview_trading_and_merit_records(
+    source: Source, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed = {
+        source.movers_path,
+        source.feed_path,
+        source.root / movers.RANKING,
+        store.DISPLAY_ROOT / store.LISTING,
+    }
+    read = store.read_bytes
+
+    def only_publications(path: Path) -> bytes:
+        assert path in allowed, path.name
+        return read(path)
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("unexpected TradingView, trading, P&L or merit input")
+
+    for name in ("_read_evidence", "_load_json", "_live_snapshot", "_fetch_loopback_json"):
+        monkeypatch.setattr(main, name, forbidden)
+    monkeypatch.setattr(store, "read_bytes", only_publications)
+    payload = {
+        "tradingview": "excluded",
+        "trading_record": "excluded",
+        "merit": "excluded",
+        "paper_pnl": 999,
+    }
+    source.scan.update(payload)
+    source.scan["full_market_top_movers"][0].update(payload)
+    row = source.rows()[0]
+    assert row["session_move_pct"] == 10 and row["rank"] == 1
+    assert all(
+        not record.keys() & payload.keys() for record in (row, main.first_hint_unusual_volume()[0])
+    )
+
+
+def test_971_previous_session_is_not_current(source: Source) -> None:
+    at_open = RTH.replace(hour=14, minute=30, second=1)
+    source.publish(at_open - timedelta(seconds=2), session="PRE")
+    source.clock = at_open
+    source.feed = terminal(["RAYZ"], at_open.isoformat(), "sip", "RTH")
+    assert source.rows()[0]["feed_status"] == NA
+    source.publish(at_open, session="RTH")
+    source.scan[movers.ALERT_SETS[0]][0]["session"] = "OVERNIGHT"
+    assert source.rows()[0]["rank"] == NA
+    assert not any(
+        row.get("emitted_utc") == at_open.isoformat() for row in main.first_hint_unusual_volume()
+    )
+
+
+def test_971_signal_receipt_revision_pending_and_missing_are_distinct(source: Source) -> None:
+    source.publish(RTH, session="RTH")
+    source.rows()
+    alert = main.first_hint_unusual_volume()[0]
+    assert alert["declared_side"] == "no side"
+    assert alert["decided_on_later_revised_event"] == "UNKNOWN"
+    assert alert["delivery_status"] == alert["grade_status"] == "UNKNOWN"
+    assert alert["first_observed_print_utc"] == alert["first_eligible_print_utc"] == "UNKNOWN"
+    assert alert["first_valid_quote_utc"] == alert["delivered_utc"] == "UNKNOWN"
+    assert not any("borrow" in key for key in alert)
+    stamp = RTH.isoformat()
+    later = RTH + timedelta(seconds=1)
+    receipt = movers.DestinationReceipt("frozen-a", later, "invented destination")
+    assert (
+        movers.alert_evidence(stamp, identity="other", receipt=receipt)["delivery_status"]
+        == "UNKNOWN"
+    )
+    received = movers.alert_evidence(
+        stamp, identity="frozen-a", receipt=receipt, later_revised=True
+    )
+    assert (
+        received["delivery_status"] == "RECEIVED" and received["delivered_utc"] == later.isoformat()
+    )
+    assert received["decided_on_later_revised_event"] is True
+    assert received["grade_status"] == received["outcome_status"] == "UNKNOWN"
+    assert movers.alert_evidence(stamp, reported_grade="DUE_MISSING")["grade_status"] == "UNKNOWN"
+    pending = movers.alert_evidence(stamp, reported_grade="NOT_YET_DUE")
+    before = movers.alert_evidence(
+        NOW.isoformat(), reported_grade="DUE_MISSING", missing_reason="feed gap"
+    )
+    missing = movers.alert_evidence(stamp, reported_grade="DUE_MISSING", missing_reason="feed gap")
+    assert before["pending_reason"] == "before definition"
+    assert pending["pending_reason"] == "not yet due"
+    assert missing["missing_reason"] == "feed gap" and missing["grade_status"] == "DUE_MISSING"
+    assert all(row["outcome_status"] == "UNKNOWN" for row in (before, pending, missing))
+    source.publish(later, session="RTH")
+    source.scan[movers.ALERT_SETS[0]][0]["side"] = "SELL"
+    source.rows()
+    newest, older = main.first_hint_unusual_volume()
+    assert newest["declared_side"] == "SELL" and older == alert
