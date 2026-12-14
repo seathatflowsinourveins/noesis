@@ -257,11 +257,6 @@ _R_LOCK_POLICY_STD = (
     "4-tier monotonic (BE+10bp -> +1R:+0.45R -> +2R:+1.35R -> +3R:+2.35R / Fast-Sell Rev, 60s cd)"
 )
 
-TV_CLOUD_WATCHLIST_IDS: dict[str, str] = {
-    "active": "357553990",
-    "alert_bound": "357055160",
-}
-
 ARCHETYPE_TO_POTENTIAL_CATEGORY: dict[str, str] = {
     "EARLY_EP_MOMENTUM_BURST": "EP_MOMENTUM_BURST",
     "VCP_BREAKOUT": "VCP_STAGE2_BREAKOUT",
@@ -7165,6 +7160,24 @@ def build_tv_watchlist_sync_payload(
     )
     top10_syms = list(active_syms[:10])
     top10_membership_sha256 = hashlib.sha256(",".join(top10_syms).encode("utf-8")).hexdigest()
+    tv_cloud_sync = _summarize_tv_cloud_mcp_sync(sync_receipt)
+    raw_receipt_wls = sync_receipt.get("watchlists") if isinstance(sync_receipt, Mapping) else None
+    active_cloud_wl_id = tv_cloud_sync.get("cloud_watchlist_id")
+    if (
+        not active_cloud_wl_id
+        and isinstance(raw_receipt_wls, Mapping)
+        and isinstance(raw_receipt_wls.get("active"), Mapping)
+    ):
+        active_cloud_wl_id = raw_receipt_wls["active"].get("watchlist_id")
+    alert_cloud_wl_id = (
+        sync_receipt.get("alert_bound_watchlist_id") if isinstance(sync_receipt, Mapping) else None
+    )
+    if (
+        not alert_cloud_wl_id
+        and isinstance(raw_receipt_wls, Mapping)
+        and isinstance(raw_receipt_wls.get("alert_bound"), Mapping)
+    ):
+        alert_cloud_wl_id = raw_receipt_wls["alert_bound"].get("watchlist_id")
     return {
         "schema_version": "tier0.tv-watchlist-sync-payload.v1",
         "generated_at_et": doc.get("generated_at_et"),
@@ -7216,6 +7229,8 @@ def build_tv_watchlist_sync_payload(
         ],
         "mcp_server": "tradingview-sota-mcp_official",
         "mcp_url": "https://mcp.tradingview.com/mcp",
+        "mcp_optional_user_ide_oauth_only": True,
+        "mcp_live_runtime_dependency": False,
         "top10_membership_symbols": top10_syms,
         "top10_membership_sha256": top10_membership_sha256,
         "min_cloud_sync_interval_secs": 900,
@@ -7227,7 +7242,7 @@ def build_tv_watchlist_sync_payload(
         },
         "watchlists": {
             "active": {
-                "watchlist_id": TV_CLOUD_WATCHLIST_IDS["active"],
+                "watchlist_id": active_cloud_wl_id,
                 "name": "tier0_sota_tv_movers_first_live",
                 "mcp_tool": "mcp-watchlist-update-watchlist",
                 "mcp_symbol_sync_tool": "mcp-watchlist-add-to-watchlist",
@@ -7235,7 +7250,7 @@ def build_tv_watchlist_sync_payload(
                 "symbol_count": len(active_syms),
             },
             "alert_bound": {
-                "watchlist_id": TV_CLOUD_WATCHLIST_IDS["alert_bound"],
+                "watchlist_id": alert_cloud_wl_id,
                 "name": "Tier-0 Alert-Bound Half-Auto Presets",
                 "mcp_tool": "mcp-watchlist-update-watchlist",
                 "mcp_symbol_sync_tool": "mcp-watchlist-add-to-watchlist",
@@ -7296,7 +7311,7 @@ def build_tv_watchlist_sync_payload(
             "early_weights_calibration": dict(raw_cal) if isinstance(raw_cal, Mapping) else {},
             "discovery_summary": dict(raw_disc) if isinstance(raw_disc, Mapping) else {},
         },
-        "tv_cloud_mcp_sync": _summarize_tv_cloud_mcp_sync(sync_receipt),
+        "tv_cloud_mcp_sync": tv_cloud_sync,
         **(
             {"conviction_universe_summary": conviction_overlay}
             if conviction_overlay is not None
@@ -9411,9 +9426,7 @@ def build_tv_alert_and_screener_blueprints(
                 )
             ),
             "watchlist_file": "tier0_sota_tv_movers_first_live.txt",
-            "active_cloud_watchlist_id": wl_active.get(
-                "watchlist_id", TV_CLOUD_WATCHLIST_IDS["active"]
-            ),
+            "active_cloud_watchlist_id": wl_active.get("watchlist_id"),
             "filters": {
                 "exchange": ["NASDAQ", "NYSE", "AMEX", "BATS"],
                 "last_price_min_usd": 10.0,
@@ -9456,7 +9469,6 @@ def build_tv_alert_and_screener_blueprints(
                 "pine_scripts": [
                     "pine/tier0_omni_sota_24x5.pine",
                     "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_sota_strategy_24x5.pine",
                     "pine/tier0_market_regime.pine",
                 ],
                 "condition": ">= 70",
@@ -9468,7 +9480,6 @@ def build_tv_alert_and_screener_blueprints(
                 "pine_scripts": [
                     "pine/tier0_omni_sota_24x5.pine",
                     "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_sota_strategy_24x5.pine",
                     "pine/tier0_market_regime.pine",
                 ],
                 "condition": "!= 0 (+2/-2 mover, +1/-1 reverse, 0 disarmed)",
@@ -9480,7 +9491,6 @@ def build_tv_alert_and_screener_blueprints(
                 "pine_scripts": [
                     "pine/tier0_omni_sota_24x5.pine",
                     "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_sota_strategy_24x5.pine",
                 ],
                 "condition": "!= 0 (+1 bull approaching, -1 bear approaching)",
                 "signal_meaning": "Approaching Decisive Reversal Reconcile Point Early Warning",
@@ -9491,7 +9501,6 @@ def build_tv_alert_and_screener_blueprints(
                 "pine_scripts": [
                     "pine/tier0_omni_sota_24x5.pine",
                     "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_sota_strategy_24x5.pine",
                 ],
                 "condition": "!= 0 (+1 bull reconcile, -1 bear reconcile)",
                 "signal_meaning": "Confirmed Decisive Reversal Reconcile / Auto-Reverse Trigger",
@@ -9502,7 +9511,6 @@ def build_tv_alert_and_screener_blueprints(
                 "pine_scripts": [
                     "pine/tier0_omni_sota_24x5.pine",
                     "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_sota_strategy_24x5.pine",
                 ],
                 "condition": "== 1",
                 "signal_meaning": "Early-Stage Extreme Volume Breakpoint Ignition",
@@ -9702,12 +9710,25 @@ def build_tv_upstream_sota_convergence_manifest(
                 ),
                 "endpoint": str(official_mcp.get("endpoint") or "https://mcp.tradingview.com/mcp"),
                 "transport": str(official_mcp.get("transport") or "streamable_http_oauth_2_1"),
+                "optional_user_ide_oauth_only": True,
+                "live_runtime_dependency": False,
                 "authenticated": cloud_auth,
                 "status": cloud_status,
                 "checked_at_utc": official_mcp.get("checked_at_utc"),
                 "verbatim_error": official_mcp.get("verbatim_error"),
                 "cloud_compiler_status": official_mcp.get("cloud_compiler_status"),
-                "verified_cloud_watchlists": TV_CLOUD_WATCHLIST_IDS,
+                "verified_cloud_watchlists": (
+                    {
+                        k: str(v)
+                        for k, v in (
+                            ("active", wl_active.get("watchlist_id")),
+                            ("alert_bound", wl_alert.get("watchlist_id")),
+                        )
+                        if v
+                    }
+                    if cloud_auth
+                    else {}
+                ),
                 "cloud_pine_compiles": cloud_compiles,
                 "cloud_pine_sha256_matches_count": cloud_sha_matches,
                 "cloud_pine_sha256_mismatches": cloud_sha_mismatches,
