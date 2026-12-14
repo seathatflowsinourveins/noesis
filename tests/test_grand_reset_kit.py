@@ -321,7 +321,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     assert loki_svc["restart"] == "unless-stopped"
 
     valkey_svc = services["valkey"]
-    assert re.fullmatch(r"valkey/valkey:9\.2\.0-alpine@sha256:[0-9a-f]{64}", valkey_svc["image"]), (
+    assert re.fullmatch(r"valkey/valkey:9\.2\.1-alpine@sha256:[0-9a-f]{64}", valkey_svc["image"]), (
         valkey_svc["image"]
     )
     assert valkey_svc["profiles"] == ["streaming"]
