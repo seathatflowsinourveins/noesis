@@ -6769,6 +6769,241 @@ def test_item400_f4_pack_payloads_have_stable_key_sets_and_pass_schemas(tmp_path
         TvAlertV1.model_validate(staged_payload)
 
 
+def test_sync_pine_scripts_resolves_repo_root_and_cwd_from_sealed_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sealed src/-only releases lack release/pine; sync must resolve TIER0_REPO_ROOT or cwd."""
+    import tier0_sota.tv.tickets as tickets_mod
+
+    expected = {
+        name: hashlib.sha256((REPO_ROOT / "pine" / name).read_bytes()).hexdigest()
+        for name in tickets_mod.CANONICAL_PINE_SCRIPTS
+    }
+    sealed_missing_pine = tmp_path / "tier0-live-releases" / "current" / "pine"
+    monkeypatch.setattr(tickets_mod, "_REPO_PINE_DIR", sealed_missing_pine)
+    monkeypatch.setattr(
+        tickets_mod, "_REPO_PINE_OMNI_PATH", sealed_missing_pine / "tier0_omni_sota_24x5.pine"
+    )
+
+    # 1. Explicit missing repo_pine_dir stays fail-closed (no unintended fallback).
+    explicit_missing_out = tmp_path / "pack_explicit_missing"
+    assert (
+        tickets_mod.sync_pine_scripts_to_pack(
+            explicit_missing_out, repo_pine_dir=tmp_path / "does_not_exist"
+        )
+        == {}
+    )
+
+    # 2. TIER0_REPO_ROOT fallback (even from an unrelated cwd) syncs all 4 canonical Pine files.
+    unrelated_cwd = tmp_path / "elsewhere"
+    unrelated_cwd.mkdir()
+    monkeypatch.chdir(unrelated_cwd)
+    monkeypatch.setenv("TIER0_REPO_ROOT", str(REPO_ROOT))
+    out_env = tmp_path / "pack_env"
+    shas_env = tickets_mod.sync_pine_scripts_to_pack(out_env)
+    assert shas_env == expected
+    for name, digest in expected.items():
+        assert hashlib.sha256((out_env / name).read_bytes()).hexdigest() == digest
+
+    # 3. WorkingDirectory fallback (matches 90-frozen-release-observe.conf repo cwd).
+    monkeypatch.delenv("TIER0_REPO_ROOT", raising=False)
+    monkeypatch.chdir(REPO_ROOT)
+    out_cwd = tmp_path / "pack_cwd"
+    shas_cwd = tickets_mod.sync_pine_scripts_to_pack(out_cwd)
+    assert shas_cwd == expected
+
+    # 4. Compounding & convergence manifests preserve 4/4 parity under a sealed release.
+    stub_doc: dict[str, Any] = {
+        "generated_at_et": "2026-09-15T10:30:00-04:00",
+        "active_session": "RTH",
+        "venue": "ALPACA",
+        "venue_profile": "ALPACA_PAPER_200",
+        "tickets": [],
+        "standby_presets": [],
+        "staged_count": 0,
+    }
+    comp = tickets_mod.build_tv_compounding_manifest(stub_doc)
+    assert comp["pine_shas"] == expected
+    assert comp["pine_omni_sha256"] == expected["tier0_omni_sota_24x5.pine"]
+
+    conv = tickets_mod.build_tv_upstream_sota_convergence_manifest(
+        stub_doc,
+        pine_shas=shas_cwd,
+        now_utc=datetime(2026, 9, 15, 14, 30, tzinfo=UTC),
+    )
+    pine_std = conv["official_tradingview_upstreams"]["official_pine_v6_libraries_and_standards"][
+        "pinecoders_non_repainting_standards"
+    ]
+    assert pine_std["repo_to_pack_sha256_parity"] == "4/4_EXACT_MATCH"
+    assert pine_std["pine_v6_suite_shas"] == expected
+
+
+def test_summarize_early_mover_tuning_supports_prewall_calibration_and_blocks_exposed_holdout() -> (
+    None
+):
+    """Pre-wall calibration keys populate summary cleanly; exposed 2026-10-02..15 fails closed."""
+    from tier0_sota.tv.tickets import (
+        _summarize_early_mover_tuning,
+        build_finos_tv_cockpit,
+        build_tv_compounding_manifest,
+    )
+
+    prewall_cal = {
+        "schema_version": "tier0.prewall-early-mover-calibration.v1",
+        "generated_at_utc": "2026-12-08T11:48:17.469044+00:00",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
+        "prewall_wall_date": "2026-10-01",
+        "optuna": {"n_trials": 40, "complete_trials": 40, "study_name": "fit_study_40"},
+        "calibrated_weights": {"move_weight": 4.125, "trf_weight": 12.2314},
+        "provenance": {
+            "strict_fit_only": True,
+            "sealed_holdout_2026_10_02_to_2026_10_15_touched": False,
+            "postwall_columns_included": False,
+        },
+    }
+    hist_prewall = {
+        "schema_version": "tier0.historical-extreme-mover-calibration.v1",
+        "generated_at_utc": "2026-12-08T11:48:17.469044+00:00",
+        "prewall_cutoff_iso": "2026-10-01",
+        "prewall_wall_date": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
+        "provenance": {
+            "strict_fit_only": True,
+            "sealed_holdout_2026_10_02_to_2026_10_15_touched": False,
+            "postwall_columns_included": False,
+        },
+        "holdout_metrics": {
+            "calibrated": {
+                "recall_at_k": 0.5899,
+                "median_lead_minutes_to_peak": 475.0,
+                "median_remaining_move_to_peak_pct": 5.785,
+            }
+        },
+    }
+
+    # 1. Pre-wall calibration alone: weights/trials/cutoff populated, missing metrics stay None.
+    alone = _summarize_early_mover_tuning(prewall_cal)
+    assert alone["present"] is True
+    assert alone["prewall_cutoff"] == "2026-10-01"
+    assert alone["trials_count"] == 40
+    assert alone["study_name"] == "fit_study_40"
+    assert alone["best_weights"] == {"move_weight": 4.125, "trf_weight": 12.2314}
+    assert alone["recall_at_top15"] is None
+    assert alone["median_time_to_first_detect_mins"] is None
+    assert alone["mean_post_detect_mfe_capture_pct"] is None
+
+    # 2. Paired with strictly pre-wall (<= 2026-10-01) historical calibration: non-null metrics flow
+    #    through build_tv_compounding_manifest -> build_finos_tv_cockpit.
+    stub_doc: dict[str, Any] = {
+        "generated_at_et": "2026-09-15T10:30:00-04:00",
+        "active_session": "RTH",
+        "venue": "ALPACA",
+        "venue_profile": "ALPACA_PAPER_200",
+        "tickets": [],
+        "standby_presets": [],
+        "staged_count": 0,
+    }
+    comp = build_tv_compounding_manifest(
+        stub_doc, early_mover_tuning=prewall_cal, historical_audit=hist_prewall
+    )
+    cockpit = build_finos_tv_cockpit(stub_doc, compounding=comp)
+    em = cockpit["early_mover_tuning_summary"]
+    assert em["present"] is True
+    assert em["prewall_cutoff"] == "2026-10-01"
+    assert em["trials_count"] == 40
+    assert em["best_weights"] == {"move_weight": 4.125, "trf_weight": 12.2314}
+    assert em["recall_at_top15"] is None
+    assert em["median_time_to_first_detect_mins"] is None
+    assert em["mean_post_detect_mfe_capture_pct"] is None
+    assert em["calibrated_recall_at_k"] == pytest.approx(0.5899)
+    assert em["calibrated_median_lead_minutes_to_peak"] == pytest.approx(475.0)
+    assert em["calibrated_median_remaining_move_to_peak_pct"] == pytest.approx(5.785)
+
+    # 2b. When top_k == 15 is explicitly declared, recall_at_top15 reflects recall_at_k.
+    hist_top15 = {**hist_prewall, "top_k": 15}
+    top15_summary = _summarize_early_mover_tuning(prewall_cal, historical_audit=hist_top15)
+    assert top15_summary["recall_at_top15"] == pytest.approx(0.5899)
+    assert top15_summary["median_time_to_first_detect_mins"] is None
+    assert top15_summary["mean_post_detect_mfe_capture_pct"] is None
+
+    # 3. Fail-closed: exposed holdout date (> 2026-10-01), mixed cutoffs, or touched flag blocked.
+    for contaminated in (
+        {**hist_prewall, "prewall_cutoff_iso": "2026-10-15", "prewall_wall_date": "2026-10-15"},
+        {**hist_prewall, "prewall_cutoff_iso": "2026-10-02", "prewall_wall_date": "2026-10-02"},
+        {**hist_prewall, "prewall_cutoff_iso": "2026-10-01", "fit_cutoff_iso": "2026-10-15"},
+        {**hist_prewall, "prewall_cutoff_iso": "2026-10-01", "fit_cutoff_iso": None},
+        {
+            **hist_prewall,
+            "provenance": {
+                "strict_fit_only": False,
+                "sealed_holdout_2026_10_02_to_2026_10_15_touched": True,
+            },
+        },
+        {
+            **hist_prewall,
+            "provenance": {"postwall_columns_included": True},
+        },
+        # Top-level cutoffs claim 2026-10-01, but split bounds or embedded metric dates leak.
+        {
+            **hist_prewall,
+            "sessions": {
+                "train_start": "2026-09-08",
+                "train_end": "2026-10-01",
+                "holdout_start": "2026-10-02",
+                "holdout_end": "2026-10-15",
+            },
+        },
+        {
+            **hist_prewall,
+            "holdout_metrics": {
+                "holdout_end": "2026-10-15",
+                "calibrated": {
+                    "recall_at_k": 0.5899,
+                    "median_lead_minutes_to_peak": 475.0,
+                    "median_remaining_move_to_peak_pct": 5.785,
+                },
+            },
+        },
+        {
+            **hist_prewall,
+            "holdout_metrics": {
+                "calibrated": {
+                    "recall_at_k": 0.5899,
+                    "median_lead_minutes_to_peak": 475.0,
+                    "median_remaining_move_to_peak_pct": 5.785,
+                    "latency_table": [{"trade_date": "2026-10-02"}],
+                },
+            },
+        },
+        {
+            **hist_prewall,
+            "holdout_metrics": {
+                "calibrated": {
+                    "recall_at_k": 0.5899,
+                    "holdout_days": ["2026-10-01", "2026-10-02"],
+                },
+            },
+        },
+        {
+            **hist_prewall,
+            "holdout_metrics": {
+                "calibrated": {
+                    "recall_at_k": 0.5899,
+                    "date_range": "2026-09-28..2026-10-15",
+                },
+            },
+        },
+    ):
+        blocked = _summarize_early_mover_tuning(prewall_cal, historical_audit=contaminated)
+        assert blocked["recall_at_top15"] is None
+        assert blocked["median_time_to_first_detect_mins"] is None
+        assert blocked["mean_post_detect_mfe_capture_pct"] is None
+        assert blocked["calibrated_recall_at_k"] is None
+        assert blocked["calibrated_median_lead_minutes_to_peak"] is None
+        assert blocked["calibrated_median_remaining_move_to_peak_pct"] is None
+
+
 def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_parity() -> None:
     """Wave 1B Delete-to-Add: dead v1 watchlist IDs retired, OAuth optional, 12/11 MCP parity."""
     import asyncio
