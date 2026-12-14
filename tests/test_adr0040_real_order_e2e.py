@@ -139,7 +139,19 @@ def test_adr0040_sim_e2e_manifest_schema_and_lifecycle_invariants(
     assert manifest.prewall_playback_proof["scarce_eb_shrinkage"]["scarcity_penalized"] is True
     assert manifest.sim_lifecycle_proof["climax_reconcile_reverse_triggered"] is True
     assert manifest.sim_lifecycle_proof["climax_reverse_route"] == "DIRECT_SHORT_ETB"
+    assert (
+        manifest.sim_lifecycle_proof["rth_pyramid_documented_refusal"]
+        == "PYRAMID_ENTRY_REFUSED_HTTP_403"
+    )
+    assert (
+        manifest.sim_lifecycle_proof["rth_pyramid_positive_control"]
+        == "sim_permits_ioc_with_resting_stop"
+    )
     assert manifest.sim_lifecycle_proof["rth_pyramid_ok"] is True
+    assert (
+        manifest.sim_lifecycle_proof["rth_pyramid_total_qty_after"]
+        > manifest.sim_lifecycle_proof["pm_initial_qty"]
+    )
     assert manifest.sim_lifecycle_proof["max_lock_tier_reached"] == 4
     assert output_path.is_file()
     assert ledger_path.is_file()

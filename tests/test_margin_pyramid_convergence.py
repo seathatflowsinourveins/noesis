@@ -974,8 +974,9 @@ def test_rth_house_money_pyramid_e2e_wash_safe_and_live_gated(tmp_path: pathlib.
     assert guard.lock_tier >= 1 and guard.stop >= Decimal("100.20")
     stop_after_t1 = guard.stop
 
-    # (a) defer_cancels leaves stop open -> aborts safely with zero unprotected shares.
+    # (a) A cancellation already in flight stays reserved and blocks an add.
     sim.defer_cancels(show_pending_cancel=True)
+    sim.cancel_order_by_id(guard.child.id)
     guard.last_pyramid_mono = 0.0
     guard.last_stop_replace_mono = 0.0
     deferred = execution.execute_house_money_pyramid_tranche(
@@ -996,8 +997,8 @@ def test_rth_house_money_pyramid_e2e_wash_safe_and_live_gated(tmp_path: pathlib.
     sim.complete_cancel()
     execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
 
-    # (b) BUY refusal restores protective stop immediately -> unprotected_shares_count == 0.
-    sim.fail_next("submit_order", 403)
+    # (b) Decline the known conflict locally. The documented venue cannot fill this IOC.
+    sim.reset_call_log()
     guard.last_pyramid_mono = 0.0
     guard.last_stop_replace_mono = 0.0
     refused = execution.execute_house_money_pyramid_tranche(
@@ -1012,7 +1013,8 @@ def test_rth_house_money_pyramid_e2e_wash_safe_and_live_gated(tmp_path: pathlib.
         realized_vol_annual=Decimal("0.15"),
         stress_vix_level=Decimal("16"),
     )
-    assert refused["ok"] is False and refused["reason"] == "PYRAMID_ENTRY_REFUSED_HTTP_403"
+    assert refused["ok"] is False and refused["reason"] == "PYRAMID_DECLINED_WASH_TRADE"
+    assert not sim.calls("submit_order")
     cov_refused = execution.build_lossless_coverage_record(
         farm,
         guards,
@@ -1024,7 +1026,10 @@ def test_rth_house_money_pyramid_e2e_wash_safe_and_live_gated(tmp_path: pathlib.
     assert cov_refused["unprotected_shares_count"] == 0
     assert cov_refused["natively_protected_shares"] == 1000
 
-    # (c) Tranche 2 & Tranche 3 succeed under documented wash-trade model with monotonic stop!
+    assert not sim.calls("cancel_order_by_id")
+    # Only the positive control models a venue allowing an IOC beside a working stop.
+    sim.wash_trade_protection = False
+    sim.replace_pending = "never"
     guard.last_pyramid_mono = 0.0
     guard.last_stop_replace_mono = 0.0
     t2 = execution.execute_house_money_pyramid_tranche(
@@ -1349,7 +1354,11 @@ def test_run_execution_wires_rth_pyramid_and_1550_regt_trim_e2e(tmp_path: pathli
         g = ctx.guards["NVDA"]
         g.last_stop_replace_mono = 0.0
         g.last_pyramid_mono = 0.0
-        ctx.sip.deliver("NVDA", "105.00", datetime.now(UTC))
+        with (
+            mock.patch.object(sim_pa1, "wash_trade_protection", False),
+            mock.patch.object(sim_pa1, "replace_pending", "never"),
+        ):
+            ctx.sip.deliver("NVDA", "105.00", datetime.now(UTC))
 
     def tick_3_trim_start(ctx: SimpleNamespace) -> None:
         et_minute["val"] = 950
@@ -1446,6 +1455,9 @@ def test_oto_pyramid_restore_guards_reconcile_and_restart_preservation(
     guard.last_pyramid_mono = 0.0
     guard.last_stop_replace_mono = 0.0
 
+    # Only the positive control models a venue allowing an IOC beside a working stop.
+    sim.wash_trade_protection = False
+    sim.replace_pending = "never"
     pyr = execution.execute_house_money_pyramid_tranche(
         lane,
         guard,
@@ -1454,6 +1466,8 @@ def test_oto_pyramid_restore_guards_reconcile_and_restart_preservation(
         quote_price=Decimal("105.00"),
         spread_bps=Decimal("2.0"),
     )
+    sim.wash_trade_protection = True
+    sim.replace_pending = "until_time_passes"
     assert pyr["ok"] is True
     assert guard._synthetic_parent is True
     pooled_qty = int(pyr["total_qty_after"])
@@ -1826,7 +1840,7 @@ def test_eod_regt_trim_price_dip_submit_failure_and_quiet_tape_flatten(
 def test_pyramid_defer_cancels_pending_cancel_coverage_and_stop_attach_reject(
     tmp_path: pathlib.Path,
 ) -> None:
-    """pending_cancel stops protect shares under defer_cancels; rejected pooled stop sets fault."""
+    """Pending cancels hold shares. A rejected repair exits the unreserved residual."""
     from tests.test_live_tiers import _run_p3_supervisor
 
     rth_11am = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
@@ -1885,6 +1899,7 @@ def test_pyramid_defer_cancels_pending_cancel_coverage_and_stop_attach_reject(
         g.last_stop_replace_mono = 0.0
         ctx.sip.deliver("NVDA", "105.00", datetime.now(UTC))
         sim.defer_cancels(show_pending_cancel=True)
+        sim.cancel_order_by_id(g.child.id)
         g.last_pyramid_mono = 0.0
         g.last_stop_replace_mono = 0.0
         ctx.sip.deliver("NVDA", "105.00", datetime.now(UTC))
@@ -1908,7 +1923,8 @@ def test_pyramid_defer_cancels_pending_cancel_coverage_and_stop_attach_reject(
         for act in run_def.status["stop_coverage"]["last_actions"]
     )
 
-    # Also test quiet-tape direct coverage & synchronous pooled stop rejection.
+    # Begin a separate quiet-tape lifecycle with a witnessed working stop before the cancel.
+    sim.complete_cancel()
     rej_dir = tmp_path / "rej_paper"
     rej_dir.mkdir(parents=True, exist_ok=True)
     farm2 = pf.PaperFarmCoordinator(
@@ -1926,6 +1942,8 @@ def test_pyramid_defer_cancels_pending_cancel_coverage_and_stop_attach_reject(
         farm2, guards2, session="RTH", now_utc=sim.now
     )
     assert g2.last_trade_ts is None
+    sim.defer_cancels(show_pending_cancel=True)
+    sim.cancel_order_by_id(g2.child.id)
     # Pending-cancel stop covers 1000 shares even with last_trade_ts is None.
     assert (
         execution.ensure_native_protective_stops(farm2, guards2, session="RTH", now_utc=sim.now)
@@ -1943,7 +1961,7 @@ def test_pyramid_defer_cancels_pending_cancel_coverage_and_stop_attach_reject(
     assert cov_pc["natively_protected_shares"] == 1000
     assert cov_pc["entry_hold_positions"] == []
 
-    # Complete pending cancel, restore stop, then reject ONLY the pooled stop attach after IOC fill.
+    # Reject the resize and the recovery stop after an IOC fill. The old stop stays.
     sim.clear_faults()
     sim.complete_cancel()
     execution.ensure_native_protective_stops(farm2, guards2, session="RTH", now_utc=sim.now)
@@ -1961,7 +1979,11 @@ def test_pyramid_defer_cancels_pending_cancel_coverage_and_stop_attach_reject(
             return sim.inspect_order(res.id)
         return res
 
-    with mock.patch.object(lane2, "broker_submit", reject_pooled_stop):
+    with (
+        mock.patch.object(sim, "wash_trade_protection", False),
+        mock.patch.object(lane2, "broker_replace", return_value=SimpleNamespace(status="rejected")),
+        mock.patch.object(lane2, "broker_submit", reject_pooled_stop),
+    ):
         rej_res = execution.execute_house_money_pyramid_tranche(
             lane2,
             g2,
@@ -1975,13 +1997,18 @@ def test_pyramid_defer_cancels_pending_cancel_coverage_and_stop_attach_reject(
             stress_vix_level=Decimal("16"),
         )
     assert rej_res["ok"] is False
-    assert rej_res["reason"] == "PYRAMID_STOP_ATTACH_REJECTED"
-    assert g2.child is None
-    assert g2.protection_fault_code == "PYRAMID_STOP_ATTACH_REJECTED"
+    assert rej_res["reason"] == "PYRAMID_PROTECTIVE_EXIT"
+    assert lane2.counters["pyramid_stop_attach_refused_total"] == 2
+    assert g2.protection_fault_code is None  # Record the refusals without a new PAPER gate.
+    assert rej_res["protection_pending"] is True
+    assert Decimal(str(sim.get_open_position("NVDA").qty)) == 1000
+    assert g2.child is not None and Decimal(str(g2.child.qty)) == 1000
 
 
+@pytest.mark.parametrize("documented", [True, False])
 def test_pyramid_realized_drawdown_fuse_veto_without_external_breaker(
     tmp_path: pathlib.Path,
+    documented: bool,
 ) -> None:
     """Unspecified calls keep the fuse. PAPER reports it and protects the combined size."""
     plan = conv.evaluate_house_money_pyramid_tranche(
@@ -2020,6 +2047,11 @@ def test_pyramid_realized_drawdown_fuse_veto_without_external_breaker(
     )
     guard.lock_tier = 2
     guard.stop = Decimal("103.50")
+    # Only the positive control models a venue allowing a covered IOC.
+    if not documented:
+        sim.wash_trade_protection = False
+        sim.replace_pending = "never"
+    sim.reset_call_log()
     res = execution.execute_house_money_pyramid_tranche(
         lane,
         guard,
@@ -2033,11 +2065,17 @@ def test_pyramid_realized_drawdown_fuse_veto_without_external_breaker(
         stress_vix_level=Decimal("16"),
         already_realized_pnl_usd=Decimal("-1500.00"),
     )
-    assert res["ok"] is True and res["total_qty_after"] > 1000
     report = res["compounding_feedback_policy_observation"]
     assert "K2_HOUSE_MONEY_ADD" in report["breaches"]
     assert report["breaker"]["would_block"] is True
     assert report["verdict"]["would_block"] is True
+    if documented:
+        assert res["reason"] == "PYRAMID_DECLINED_WASH_TRADE"
+        assert report["effect"]["admitted"] is False
+        assert not sim.calls("submit_order") and not sim.calls("cancel_order_by_id")
+        assert guard.child is not None and int(guard.child.qty) == 1000
+        return
+    assert res["ok"] is True and res["total_qty_after"] > 1000
     assert report["effect"]["admitted"] is True
     assert guard.child is not None and int(guard.child.qty) == res["total_qty_after"]
     assert guard.stop >= Decimal("103.50")
@@ -2266,7 +2304,11 @@ def test_multi_symbol_eod_1550_regt_trim_account_aggregate_and_concurrent_pyrami
             g = ctx.guards[sym_k]
             g.last_stop_replace_mono = 0.0
             g.last_pyramid_mono = 0.0
-            ctx.sip.deliver(sym_k, px_s, datetime.now(UTC))
+            with (
+                mock.patch.object(sim_e2e, "wash_trade_protection", False),
+                mock.patch.object(sim_e2e, "replace_pending", "never"),
+            ):
+                ctx.sip.deliver(sym_k, px_s, datetime.now(UTC))
 
     def m_tick_3_trim(ctx: SimpleNamespace) -> None:
         et_min["val"] = 950

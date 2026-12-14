@@ -846,6 +846,13 @@ class FaultInjectingAlpacaSim(TradingClient):
     # Self-trade model of every simulator built without ``wash_trade_model=``: the published
     # table. A scratch run can assign it on the class and edit no file.
     default_wash_trade_model: ClassVar[WashTradeModel] = "documented"
+    # A fault injection can make advertised capabilities disagree with actual enforcement.
+    # This never changes the broker's wash-trade table or its order handling.
+    advertise_covered_ioc: bool = False
+
+    @property
+    def supports_covered_ioc(self) -> bool:
+        return self.advertise_covered_ioc or not self.wash_trade_protection
 
     @classmethod
     def for_live_branch(cls, **kwargs: Any) -> FaultInjectingAlpacaSim:
