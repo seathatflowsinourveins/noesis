@@ -71,7 +71,7 @@ Every paid off-hot-path workload must reserve worst-case spend before dispatch a
 Hosted on native WSL2 `ext4` inside a private `0700` directory (`funding.sqlite3` created exclusively at mode `0600` using rollback journal; zero WAL/SHM drift):
 
 ```bash
-DISPATCH_ROUTE="$HOME/.gemini/antigravity/plugins/agy-sota-practice/skills/cross-session-handoff/scripts/dispatch_route.py"
+DISPATCH_ROUTE="$HOME/.gemini/config/plugins/agy-sota-practice/skills/cross-session-handoff/scripts/dispatch_route.py"
 LEDGER_DIR="$HOME/.local/state/noesis-funded-ledger"
 mkdir -p -m 0700 "$LEDGER_DIR"
 

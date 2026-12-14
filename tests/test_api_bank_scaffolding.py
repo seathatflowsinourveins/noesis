@@ -81,6 +81,7 @@ def test_api_bank_runbook_and_immutable_risk_kernel() -> None:
         "fnox set --global --profile api-bank OPENAI_API_KEY --provider age",
         "fnox set --global --profile api-bank GEMINI_API_KEY --provider age",
         "fnox exec --profile api-bank --",
+        "$HOME/.gemini/config/plugins/agy-sota-practice/skills/cross-session-handoff/scripts/dispatch_route.py",
         "funded init",
         "funded reserve",
         "funded reconcile",
@@ -89,6 +90,7 @@ def test_api_bank_runbook_and_immutable_risk_kernel() -> None:
         "banked_api_keys_admitted",
     ):
         assert required_token in runbook, f"API_BANK_RUNBOOK.md missing {required_token!r}"
+    assert ".gemini/antigravity/plugins/" not in runbook
 
     zensical_raw = (REPO_ROOT / "zensical.toml").read_text(encoding="utf-8")
     assert "API_BANK_RUNBOOK.md" in zensical_raw
