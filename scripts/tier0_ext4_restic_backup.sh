@@ -4,6 +4,7 @@
 select_system_config() {
   local etc=$1 file wants
   SYSTEM_CONFIG_ROOT=$etc
+  VERIFY_UNIT="$etc/systemd/system/tier0-wsl-cache-reclaim.timer"
   SYSTEM_CONFIG=()
   for file in "$etc"/systemd/system/{tier0,sota}-*.{service,timer,target,socket,path,mount,automount,slice,scope,swap,device}{,.d/*.conf} \
               "$etc/systemd/journald.conf.d/99-tier0-sota-journal.conf" "$etc/wsl.conf"; do
@@ -16,6 +17,43 @@ select_system_config() {
     done
   done
   if [[ -d $etc/noesis ]]; then SYSTEM_CONFIG+=("$etc/noesis"); fi
+}
+
+unit_restore_failed() {
+  # Replace stale success before exiting. No check or copy has run at this point.
+  local reason=$1 tmp
+  echo "RESTIC_RESTORE_VERIFY_FAIL: $reason" >&2
+  mkdir -p -- "$(dirname -- "$RECEIPT_PATH")"
+  tmp=$(mktemp -- "$RECEIPT_PATH.XXXXXX")
+  printf '{
+  "schema_version": "tier0.restic-ext4-backup-receipt.v2",
+  "finished_at_utc": "%s",
+  "exit_code": 1,
+  "live_execution_enabled": false,
+  "verified_restore_ok": false,
+  "verified_restore_files": {"systemd_unit": {"match": false}},
+  "primary_z": {"status": "%s", "verified_restore_ok": false}
+}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason" > "$tmp"
+  chmod 0644 "$tmp"
+  mv -T -- "$tmp" "$RECEIPT_PATH"
+  exit 1
+}
+
+capture_unit_digest() {
+  [[ ! -L $VERIFY_UNIT ]] || unit_restore_failed unit_source_not_regular
+  [[ -f $VERIFY_UNIT ]] || unit_restore_failed unit_source_missing
+  SRC_SHA_UNIT=$(sha256sum < "$VERIFY_UNIT") || unit_restore_failed unit_source_unreadable
+}
+
+verify_unit_restore() {
+  local restored="$RESTORE_DIR$VERIFY_UNIT" digest
+  [[ ! -L $restored ]] || unit_restore_failed unit_restore_not_regular
+  [[ -f $restored ]] || unit_restore_failed unit_restore_missing
+  digest=$(sha256sum < "$restored") || unit_restore_failed unit_restore_unreadable
+  [[ $digest == "$SRC_SHA_UNIT" ]] || unit_restore_failed unit_sha256_mismatch
+  # Also reject a live file replaced or changed since the pre-backup hash.
+  [[ ! -L $VERIFY_UNIT && -f $VERIFY_UNIT ]] || unit_restore_failed unit_source_changed
+  cmp -s -- "$VERIFY_UNIT" "$restored" || unit_restore_failed unit_source_changed
 }
 
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
@@ -81,7 +119,7 @@ for f in "$HOME/sota-data/live/manifests/"*.duckdb "$HOME/sota-data/live/manifes
 done
 shopt -u nullglob
 
-# Pick 3 deterministic source files to verify byte-exact restore against after backup.
+# Capture the three home-directory targets before backup.
 VERIFY_MANIFEST="$HOME/tier0-sota-state/prod_sync_last_applied_sha"
 VERIFY_NOTE="$HOME/.orca/bots/noesis-release-ops/MEMORY.md"
 VERIFY_DUCKDB="$STAGE_DIR/paper/paper_lane_pa1.duckdb"
@@ -144,6 +182,7 @@ EXEOF
 STARTED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 BACKUP_JSON="$WORK_TMP/backup_summary.json"
 select_system_config /etc
+capture_unit_digest
 nice -n 19 restic backup \
   --host "$JOB_HOST" \
   --tag tier0-ext4 \
@@ -170,7 +209,7 @@ for line in reversed(lines):
 raise SystemExit("No restic summary message found")
 ' "$BACKUP_JSON")"
 
-# Empirical byte-exact restore test of 3 artifacts into clean temp dir
+# The system config restore includes the required timer and the private inventory.
 RESTORE_DIR="$WORK_TMP/restore-verify"
 mkdir -p "$RESTORE_DIR"
 nice -n 19 restic restore "$SNAPSHOT_ID" \
@@ -180,6 +219,7 @@ nice -n 19 restic restore "$SNAPSHOT_ID" \
   --include "$VERIFY_NOTE" \
   --include "$VERIFY_DUCKDB" >/dev/null
 
+verify_unit_restore
 RES_SHA_MANIFEST="$(sha256sum "$RESTORE_DIR$VERIFY_MANIFEST" | awk '{print $1}')"
 RES_SHA_NOTE="$(sha256sum "$RESTORE_DIR$VERIFY_NOTE" | awk '{print $1}')"
 RES_SHA_DUCKDB="$(sha256sum "$RESTORE_DIR$VERIFY_DUCKDB" | awk '{print $1}')"
@@ -329,6 +369,8 @@ receipt = {
         "prod_sync_last_applied_sha": {"sha256": sys.argv[8], "match": True},
         "noesis_release_ops_memory_md": {"sha256": sys.argv[9], "match": True},
         "staged_paper_lane_pa1_duckdb": {"sha256": sys.argv[10], "match": True},
+        # The unit path and digest stay in the snapshot-bound private inventory.
+        "systemd_unit": {"match": True},
     },
     "summary": {
         "files_new": summary.get("files_new"),
