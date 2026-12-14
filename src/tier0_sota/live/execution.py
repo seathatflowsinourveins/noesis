@@ -11415,12 +11415,18 @@ def _stop_patch_current(
     lane = guard.lane
     if lane.environment != "PAPER":
         return True
-    broker = _LadderReads(guard, protective=not ratchet, modify=ratchet, now_s=now_s)
+    if ratchet:
+        # Check the modify pool before even resolving the broker method. A
+        # discretionary ratchet cannot spend a slot held for a protective exit.
+        if not _consume_read_slot(lane, time.time()):
+            guard._note_stop_ratchet_deferred()
+            return False
+        broker = lane.trading_client
+    else:
+        broker = _LadderReads(guard, protective=True, now_s=now_s)
     try:
         current = broker.get_order_by_id(prior.id)
     except (_ExitLadderDeferred, APIError, OSError) as exc:
-        if ratchet and isinstance(exc, _ExitLadderDeferred):
-            guard._note_stop_ratchet_deferred()
         LOG.warning("PAPER stop read deferred for %s: %s", guard.symbol, type(exc).__name__)
         return False
     if (
