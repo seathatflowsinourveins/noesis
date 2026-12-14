@@ -4068,6 +4068,14 @@ class Guard:
         ).isoformat()
         return cand
 
+    def _save_pyramid_protective_intent(self) -> None:
+        """Journal the exact id before a protective write, including replacements."""
+        try:
+            self.save()
+        except (duckdb.Error, OSError) as exc:
+            # Storage faults need attention, but may never veto protection.
+            self._note_protection_fault("PYRAMID_INTENT_SAVE_FAILED", exc, record_only=True)
+
     def _clear_pyramid_exit(self) -> None:
         self.pyramid_protective_cid = None
         self.pyramid_exit_from_qty = None
@@ -11869,12 +11877,20 @@ def ensure_native_protective_stops(
                 and not guard.triggered
                 and not guard.reverse_flatten
             ):
-                before = (guard._reconcile_state_payload(), guard.stop)
+                before = (
+                    guard._reconcile_state_payload(),
+                    guard.stop,
+                    lane.broker_mutation_attempts,
+                )
                 previous_exit_fill = guard.pyramid_exit_fill_qty
                 book, fault = _pyramid_reconcile(
                     guard, now_utc, listed_qty=abs_qty, listed_orders=open_orders
                 )
-                if before != (guard._reconcile_state_payload(), guard.stop):
+                if before != (
+                    guard._reconcile_state_payload(),
+                    guard.stop,
+                    lane.broker_mutation_attempts,
+                ):
                     guard.save()
                 if fault:
                     actions.append(f"{acct}:{sym}:{fault}")
@@ -15055,6 +15071,7 @@ def _pyramid_reconcile(
             )
             guard.pyramid_protective_cid = cid
             guard.pyramid_exit_from_qty = book.qty
+            guard._save_pyramid_protective_intent()
             try:
                 exit_order = lane.broker_submit(req, intent="PROTECTIVE")
             except Exception as exc:  # noqa: BLE001
@@ -15092,6 +15109,7 @@ def _pyramid_reconcile(
         # a late arrival cannot create a second working stop under a different id.
         cid = retry_cid or guard._next_stop_client_id()
         guard.pyramid_protective_cid = cid
+        guard._save_pyramid_protective_intent()
         prior = book.stops[0] if len(book.stops) == 1 else None
         try:
             if (

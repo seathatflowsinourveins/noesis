@@ -986,6 +986,69 @@ def test_delayed_terminal_exit_does_not_limit_new_inventory(tmp_path: Path, live
     assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) > 1000
 
 
+@pytest.mark.parametrize("mutation", ["replace", "attach", "exit"])
+def test_protective_intent_survives_crash_before_send(tmp_path: Path, mutation: str) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    guard.pyramid_pending_cid = ""
+    guard.pyramid_start_qty = Decimal(1000)
+    guard.save()
+    sim.open_position(_SYM, 7, "105")
+    if mutation != "replace":
+        (stop,) = _resting_stops(sim, _SYM)
+        sim.external_cancel(stop.id)
+    if mutation == "exit":
+        sim.fail_next("submit_order", 403, times=2)
+
+    class PowerLoss(BaseException):
+        pass
+
+    submit = guard.lane.broker_submit
+    intercepted = []
+
+    def crash(*args: Any, **kwargs: Any) -> Any:
+        request = args[-1]
+        cid = request.client_order_id
+        if mutation == "exit" and not cid.startswith("exit-pyr-"):
+            return submit(*args, **kwargs)
+        intercepted.append(cid)
+        raise PowerLoss
+
+    method = "broker_replace" if mutation == "replace" else "broker_submit"
+    with patch.object(guard.lane, method, crash), pytest.raises(PowerLoss):
+        ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    (cid,) = intercepted
+    assert not any(c.payload.get("client_order_id") == cid for c in sim.calls())
+    positions = {guard.lane.account: {_SYM: sim.get_open_position(_SYM)}}
+    restored = ex.restore_guards(farm, positions)[_SYM]
+    assert restored.pyramid_protective_cid == cid
+    if mutation == "exit":
+        assert restored.pyramid_exit_from_qty == 1007
+    ex.ensure_native_protective_stops(farm, {_SYM: restored}, session="RTH", now_utc=_NOW)
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1007
+    assert restored.pyramid_pending_cid is None
+    if mutation != "exit":
+        assert _resting_stops(sim, _SYM)[0].client_order_id == cid
+    assert not any(c.payload["type"] == "market" for c in sim.calls("submit_order"))
+
+
+def test_protective_journal_fault_does_not_block_repair(tmp_path: Path) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    guard.pyramid_pending_cid = ""
+    sim.external_cancel(_resting_stops(sim, _SYM)[0].id)
+    save = ex.Guard.save
+
+    def fail_intent_save(current: ex.Guard) -> None:
+        if current.pyramid_protective_cid:
+            raise OSError("invented storage failure")
+        save(current)
+
+    with patch.object(ex.Guard, "save", fail_intent_save):
+        ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert guard.lane.counters["protection_faults"] == 1
+    assert guard.pyramid_pending_cid is None
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == 1000
+
+
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
     _, guard, sim = _covered(tmp_path)
     (old,) = _resting_stops(sim, _SYM)
