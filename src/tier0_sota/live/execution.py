@@ -1268,13 +1268,6 @@ def reconcile_pending_entry_repeg(
     if repeg.repeg_count >= repeg.max_repegs:
         repeg.completed = True
         return "MAX_REPEGS_REACHED"
-    if repeg.lane.environment == "PAPER" and (
-        status != "new"
-        or str(getattr(order, "id", "")) != str(repeg.broker_order_id)
-        or getattr(order, "symbol", None) != repeg.symbol
-        or getattr(order, "replaced_by", None)
-    ):
-        return "PENDING_REPLACE"
     if now_m - repeg.last_repeg_mono < repeg.cadence_secs:
         return "CADENCE_WAIT"
     now_epoch = time.time() if now_s is None else now_s
@@ -1282,6 +1275,13 @@ def reconcile_pending_entry_repeg(
         effective_passive_entry_repeg_min_headroom_rpm(repeg.lane)
     ):
         return "LOW_HEADROOM"
+    if repeg.lane.environment == "PAPER" and (
+        status != "new"
+        or str(getattr(order, "id", "")) != str(repeg.broker_order_id)
+        or getattr(order, "symbol", None) != repeg.symbol
+        or getattr(order, "replaced_by", None)
+    ):
+        return "PENDING_REPLACE"
     if not repeg.lane.rate_budget.try_consume(now_epoch, is_exit=False):
         return "RATE_LIMITED"
     next_step = repeg.repeg_count + 1
