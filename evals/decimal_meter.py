@@ -3,6 +3,10 @@
 Fail-closed daily USD budget validation, exact Decimal Anthropic/OpenAI 5-category usage
 costing (uncached input, 1h cache write, 5m cache write, cache read, output), and pure-stdlib
 delegation to `src/tier0_sota/live/genai_model_labels.py` without importing `tier0_sota`.
+
+Google (the Gemini Developer API) is priced here too: uncached input, implicitly cached input
+and output, where output includes thinking tokens. Its model labels are validated in this file,
+because the shared label module under `src/tier0_sota/live/` knows only the other two providers.
 """
 
 from __future__ import annotations
@@ -25,6 +29,11 @@ import tiktoken
 
 ALLOWED_ANTHROPIC_TTLS: frozenset[str] = frozenset({"1h", "5m"})
 ALLOWED_OPENAI_RETENTIONS: frozenset[str] = frozenset({"24h", "in_memory"})
+# Gemini caches a repeated prefix on its own ("implicit caching"): there is nothing to configure,
+# no write fee and no storage fee. Explicit caches, which do carry a storage fee, are not used.
+GOOGLE_IMPLICIT_CACHE: Literal["implicit"] = "implicit"
+ALLOWED_GOOGLE_CACHE_MODES: frozenset[str] = frozenset({GOOGLE_IMPLICIT_CACHE})
+GenAiProvider = Literal["anthropic", "openai", "google"]
 DEFAULT_CACHE_READ_RATIO_ALERT_THRESHOLD: Decimal = Decimal("0.80")
 _ONE_MILLION: Decimal = Decimal("1000000")
 
@@ -312,9 +321,67 @@ DEFAULT_OPENAI_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     }
 )
 
+# Gemini 3.5 Flash-Lite on the Gemini Developer API, Standard paid tier, USD per 1M tokens:
+# 0.30 input (text, image, video and audio alike), 2.50 output "including thinking tokens",
+# 0.03 cached input. One price for every prompt size: the page lists no long-context tier for
+# this model. Read on 2026-12-11 at https://aistudio.google.com/docs/pricing .
+# Implicit caching has no write fee and no storage fee (https://aistudio.google.com/docs/caching ,
+# same date), so both cache-write multipliers are 1.00 and are never applied. The Batch tier is
+# half price (0.15 / 1.25 / 0.015); the Flex and Priority tiers are not priced here, and a
+# response that reports either is settled at the reserved worst case and stops the job.
+_GOOGLE_FLASH_LITE_35 = ModelPricing(
+    input_usd_per_1m=Decimal("0.30"),
+    output_usd_per_1m=Decimal("2.50"),
+    cache_read_multiplier=Decimal("0.10"),
+    cache_write_5m_multiplier=Decimal("1.00"),
+    cache_write_1h_multiplier=Decimal("1.00"),
+    batch_discount_multiplier=Decimal("0.50"),
+    max_input_tokens=1_048_576,
+    batch_cache_read_usd_per_1m=Decimal("0.015"),
+)
+
+DEFAULT_GOOGLE_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
+    {
+        "gemini-3.5-flash-lite": _GOOGLE_FLASH_LITE_35,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class GoogleOutputBound:
+    """What bounds the billed output of one Gemini `generateContent` request.
+
+    `lowest_thinking_level` is the lowest thinking level the model accepts; it cannot be turned
+    off. `output_cap_bounds_thinking` records that `maxOutputTokens` caps thinking tokens and
+    response tokens together, so the cap itself is the bound on billed output and the thinking
+    bound adds nothing to it. `max_output_tokens_limit` is the model's output limit: a cap above
+    it bounds nothing, and is also where a response could be continued in a further request.
+    """
+
+    lowest_thinking_level: str
+    output_cap_bounds_thinking: bool
+    max_output_tokens_limit: int
+
+
+# Read on 2026-12-11. https://aistudio.google.com/docs/thinking?generate-content=true : the row
+# for gemini-3.5-flash-lite gives the levels minimal, low, medium and high with minimal the
+# default, "Flash-Lite also do not support full thinking-off", and `max_output_tokens` "sets the
+# maximum number of tokens a response can generate, including thought tokens" as "a hard cutoff
+# enforced by the infrastructure". https://aistudio.google.com/docs/models/gemini-3.5-flash-lite :
+# output token limit 65,536. This rests on the documentation: no paid call measured it.
+DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL: Mapping[str, GoogleOutputBound] = MappingProxyType(
+    {
+        "gemini-3.5-flash-lite": GoogleOutputBound(
+            lowest_thinking_level="MINIMAL",
+            output_cap_bounds_thinking=True,
+            max_output_tokens_limit=65_536,
+        ),
+    }
+)
+
 
 def resolve_model_pricing(
-    provider: Literal["anthropic", "openai"],
+    provider: GenAiProvider,
     model: str,
     *,
     pricing_override: ModelPricing | None = None,
@@ -338,6 +405,8 @@ def resolve_model_pricing(
         if provider == "anthropic"
         else DEFAULT_OPENAI_PRICING_BY_MODEL
         if provider == "openai"
+        else DEFAULT_GOOGLE_PRICING_BY_MODEL
+        if provider == "google"
         else None
     )
     if table is None:
@@ -373,7 +442,7 @@ def _validate_required_daily_budget_usd(daily_budget_usd: Decimal | None) -> Dec
 
 def _assert_projected_spend_within_budget(
     *,
-    provider: Literal["anthropic", "openai"],
+    provider: GenAiProvider,
     model: str,
     estimated_input_tokens: int,
     max_output_tokens: int,
@@ -416,6 +485,96 @@ def _assert_projected_spend_within_budget(
             f"daily_budget_usd={resolved_budget}"
         )
     return projected_total
+
+
+def resolve_google_output_bound_tokens(model: str, max_output_tokens: int | None) -> int:
+    """Worst-case billed output tokens of one Gemini request: the output cap plus a thinking bound.
+
+    Refused when the cap is missing, when the model has no recorded bound, or when its cap does
+    not bound thinking. Where the cap covers thinking and response tokens together, the thinking
+    bound adds nothing to it and the cap is the result.
+    """
+    if max_output_tokens is None:
+        raise ValueError(
+            "A paid Google call needs an explicit output cap: without one the billed output, "
+            "thinking included, has no bound"
+        )
+    cap = _validate_positive_int(max_output_tokens, name="max_output_tokens")
+    bound = DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL.get(_normalize_model_id(model))
+    if bound is None or not bound.output_cap_bounds_thinking:
+        raise ValueError(
+            f"Thinking tokens of google/{model!r} cannot be bounded: no documented output bound "
+            "is pinned for it"
+        )
+    if cap > bound.max_output_tokens_limit:
+        raise ValueError(
+            f"max_output_tokens={cap} is above the output limit of google/{model!r} "
+            f"({bound.max_output_tokens_limit}), so it bounds nothing"
+        )
+    return cap
+
+
+def resolve_google_lowest_thinking_level(model: str) -> str:
+    """The lowest thinking level the model accepts; refused for a model with no recorded bound."""
+    bound = DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL.get(_normalize_model_id(model))
+    if bound is None:
+        raise ValueError(f"No thinking level is pinned for google/{model!r}")
+    return bound.lowest_thinking_level
+
+
+def project_google_worst_case_usd(
+    *, model: str, input_bound_bytes: int, max_output_tokens: int | None
+) -> Decimal:
+    """Worst-case USD of one Gemini request, priced uncached at the Standard tier.
+
+    `input_bound_bytes` is the UTF-8 byte length of everything sent as prompt. A token is at
+    least one byte, so the byte count bounds the input tokens. The output bound is the output
+    cap plus the thinking bound of `resolve_google_output_bound_tokens`.
+    """
+    input_bound = _validate_positive_int(input_bound_bytes, name="input_bound_bytes")
+    output_bound = resolve_google_output_bound_tokens(model, max_output_tokens)
+    pricing = resolve_model_pricing("google", model, total_input_tokens=input_bound)
+    return (
+        Decimal(input_bound) * pricing.input_usd_per_1m
+        + Decimal(output_bound) * pricing.output_usd_per_1m
+    ) / _ONE_MILLION
+
+
+GOOGLE_API_KEY_ENV: str = "GEMINI_API_KEY"
+# pydantic-ai and promptfoo both prefer GOOGLE_API_KEY over GEMINI_API_KEY, promptfoo also
+# accepts PALM_API_KEY and VERTEX_API_KEY, and GOOGLE_GENAI_USE_VERTEXAI moves the Google SDK to
+# another billing path. With any of them set, the key that would be billed is not the funded
+# pool's, so a paid Google run refuses to start.
+FORBIDDEN_GOOGLE_KEY_ENV_VARS: tuple[str, ...] = (
+    "GOOGLE_API_KEY",
+    "PALM_API_KEY",
+    "VERTEX_API_KEY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+)
+
+
+def resolve_google_api_key(
+    *, explicit_key: str | None = None, env: Mapping[str, str] | None = None
+) -> str:
+    """Return the Gemini key of the funded pool; refuse when another Google key could win.
+
+    The key is `GEMINI_API_KEY` (or the explicit argument). A forbidden variable that is present
+    at all, even empty, is a refusal: only its name is reported, never a value.
+    """
+    source = os.environ if env is None else env
+    present = [name for name in FORBIDDEN_GOOGLE_KEY_ENV_VARS if name in source]
+    if present:
+        raise PermissionError(
+            f"Refusing a paid Google run while {', '.join(present)} is set: only "
+            f"{GOOGLE_API_KEY_ENV} of the funded pool may select the key (fail-closed)"
+        )
+    key = (explicit_key if explicit_key is not None else source.get(GOOGLE_API_KEY_ENV, "")).strip()
+    if not key:
+        raise PermissionError(
+            f"Missing banked-API credential {GOOGLE_API_KEY_ENV} for provider='google' "
+            "(fail-closed; zero paid-card fallback and zero silent fake-green)"
+        )
+    return key
 
 
 BANKED_API_POOL_FLOOR_USD: Decimal = Decimal("25.00")
@@ -601,7 +760,7 @@ def resolve_banked_api_pool_balance(
 class PromptCacheTelemetry:
     """Exact Decimal 5-category token-economics telemetry and drift alert."""
 
-    provider: Literal["anthropic", "openai"]
+    provider: GenAiProvider
     model: str
     is_batch: bool
     cache_ttl: str
@@ -673,7 +832,7 @@ class PromptCacheTelemetry:
 
 def _unmeasured_telemetry(
     *,
-    provider: Literal["anthropic", "openai"],
+    provider: GenAiProvider,
     model: str,
     is_batch: bool,
     cache_ttl: str,
@@ -718,10 +877,10 @@ def _unmeasured_telemetry(
 def compute_prompt_cache_telemetry(
     usage: Mapping[str, Any] | None,
     *,
-    provider: Literal["anthropic", "openai"],
+    provider: GenAiProvider,
     model: str,
     is_batch: bool = False,
-    cache_ttl: Literal["1h", "5m", "24h", "in_memory"] = "1h",
+    cache_ttl: Literal["1h", "5m", "24h", "in_memory", "implicit"] = "1h",
     alert_threshold: Decimal = DEFAULT_CACHE_READ_RATIO_ALERT_THRESHOLD,
     is_warmup: bool = False,
     daily_budget_usd: Decimal | None = None,
@@ -875,6 +1034,47 @@ def compute_prompt_cache_telemetry(
         cache_write_obs = write_1h_obs = write_5m_obs = None
         weighted_writes = Decimal("0")
         pricing = _maybe_pricing(total_input)
+    elif provider == "google":
+        # `input_tokens` is the whole prompt, implicitly cached tokens included, and
+        # `output_tokens` is the billed output, thinking tokens included. Gemini can answer with
+        # usage missing or all zero; a paid call that reports no input or no output is unknown
+        # usage, never free, so it is returned unmeasured and the caller settles at worst case.
+        if cache_ttl not in ALLOWED_GOOGLE_CACHE_MODES:
+            raise ValueError(f"Google cache_ttl must be in {sorted(ALLOWED_GOOGLE_CACHE_MODES)}")
+        raw_in = usage.get("input_tokens") if usage is not None else None
+        raw_out = usage.get("output_tokens") if usage is not None else None
+        details = (usage.get("input_tokens_details") or {}) if usage is not None else {}
+        if not isinstance(details, Mapping):
+            raise ValueError("Google token details must be a mapping")
+        if raw_in is None or raw_out is None or raw_in == 0 or raw_out == 0:
+            return _unmeasured_telemetry(
+                provider=provider,
+                model=model,
+                is_batch=is_batch,
+                cache_ttl=cache_ttl,
+                alert_threshold=alert_threshold,
+                is_warmup=is_warmup,
+                daily_budget_usd=daily_budget_usd,
+                prior_daily_spend_usd=prior_daily_spend_usd,
+            )
+        total_input = _validate_positive_int(raw_in, name="input_tokens")
+        output_tokens = _validate_positive_int(raw_out, name="output_tokens")
+        raw_cached = details.get("cached_tokens")
+        cache_read_obs = (
+            _validate_non_negative_int(raw_cached, name="cached_tokens")
+            if raw_cached is not None
+            else None
+        )
+        if cache_read_obs is not None and cache_read_obs > total_input:
+            raise ValueError(
+                f"Google cached_tokens ({cache_read_obs}) > total input ({total_input})"
+            )
+        cache_read = cache_read_obs or 0
+        uncached_input = total_input - cache_read
+        uncached_obs = total_input - cache_read_obs if cache_read_obs is not None else None
+        cache_write_obs = write_1h_obs = write_5m_obs = None
+        weighted_writes = Decimal("0")
+        pricing = _maybe_pricing(total_input)
     else:
         raise ValueError(f"Unsupported provider: {provider!r}")
 
@@ -970,14 +1170,41 @@ def _load_genai_model_labels_module() -> ModuleType:
     return mod
 
 
+def _canonicalize_google_model_label(mod: ModuleType, model: Any) -> tuple[str, str]:
+    """Google ids are canonical only when a Google price row exists; there is no `other` bucket.
+
+    The shared label module rejects the provider `google` and may not change (it sits under
+    `src/tier0_sota/live/`), so its text rules are applied here: the same low-cardinality
+    pattern and the same refusal of anything that looks like a credential.
+    """
+    if not isinstance(model, str):
+        raise ValueError(f"model must be a non-empty string, got {type(model).__name__}")
+    norm = model.strip().lower()
+    if not norm or not mod.LOW_CARDINALITY_MODEL_RE.match(norm):
+        raise ValueError(
+            f"model {model!r} rejected by low-cardinality GenAI attribute policy "
+            "(expected ^[a-z0-9][a-z0-9._:-]{0,63}$)"
+        )
+    if norm.startswith(mod.FORBIDDEN_MODEL_SECRET_PREFIXES):
+        raise ValueError("model rejected: resembles secret/token material")
+    if norm not in DEFAULT_GOOGLE_PRICING_BY_MODEL:
+        raise ValueError(f"model {norm!r} has no Google price row, so it is not a Google model id")
+    return norm, norm
+
+
 def canonicalize_genai_model_label(
     model: str,
     *,
-    provider: Literal["anthropic", "openai"],
+    provider: GenAiProvider,
     allow_other_fallback: bool = True,
 ) -> tuple[str, str]:
-    """Delegate to pure-stdlib SSOT in `src/tier0_sota/live/genai_model_labels.py`."""
+    """Delegate to pure-stdlib SSOT in `src/tier0_sota/live/genai_model_labels.py`.
+
+    `google` is handled here: only an id with a Google price row is accepted.
+    """
     mod = _load_genai_model_labels_module()
+    if provider == "google":
+        return _canonicalize_google_model_label(mod, model)
     return mod.canonicalize_genai_model_label(
         model, provider=provider, allow_other_fallback=allow_other_fallback
     )
@@ -986,11 +1213,30 @@ def canonicalize_genai_model_label(
 def validate_genai_low_cardinality_model(
     model: str,
     *,
-    provider: Literal["anthropic", "openai"],
+    provider: GenAiProvider,
 ) -> str:
     """Delegate low-cardinality OTel/Prometheus model label validation to pure-stdlib SSOT."""
     mod = _load_genai_model_labels_module()
+    if provider == "google":
+        return _canonicalize_google_model_label(mod, model)[1]
     return str(mod.validate_genai_low_cardinality_model(model, provider=provider))
+
+
+def resolve_otel_genai_provider_name(provider: GenAiProvider) -> str:
+    """The `gen_ai.system` / `gen_ai.provider.name` value for a provider.
+
+    `anthropic` and `openai` are already the convention's own values. The Gemini Developer API
+    is `gcp.gemini`: it is read from the installed OpenTelemetry semantic conventions (0.66b2,
+    the version `evals.genai_meter_receipt` pins), not spelled out here.
+    """
+    if provider != "google":
+        return provider
+    semconv = importlib.import_module(
+        "opentelemetry.semconv._incubating.attributes.gen_ai_attributes"
+    )
+    # Looked up by name: the enum is marked as moved to the separate GenAI conventions package,
+    # and it is still the value set the pinned version ships.
+    return str(getattr(semconv, "GenAiProviderNameValues").GCP_GEMINI.value)  # noqa: B009
 
 
 PREFIX_DIGEST_SCHEMA: str = "tier0.genai-prefix-digest.v1"
@@ -998,7 +1244,7 @@ PREFIX_DIGEST_SCHEMA: str = "tier0.genai-prefix-digest.v1"
 
 def compute_prefix_digest_sha256(
     *,
-    provider: Literal["anthropic", "openai"],
+    provider: GenAiProvider,
     model: str,
     prefix_parts: Any,
 ) -> str:
@@ -1082,13 +1328,21 @@ def count_tokens_o200k(text: str) -> int:
 
 __all__ = [
     "ALLOWED_ANTHROPIC_TTLS",
+    "ALLOWED_GOOGLE_CACHE_MODES",
     "ALLOWED_OPENAI_RETENTIONS",
     "BANKED_API_POOL_FLOOR_USD",
     "BankedPoolBalance",
     "DEFAULT_ANTHROPIC_PRICING_BY_MODEL",
     "DEFAULT_CACHE_READ_RATIO_ALERT_THRESHOLD",
+    "DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL",
+    "DEFAULT_GOOGLE_PRICING_BY_MODEL",
     "DEFAULT_OPENAI_PRICING_BY_MODEL",
     "DailyBudgetExceededError",
+    "FORBIDDEN_GOOGLE_KEY_ENV_VARS",
+    "GOOGLE_API_KEY_ENV",
+    "GOOGLE_IMPLICIT_CACHE",
+    "GenAiProvider",
+    "GoogleOutputBound",
     "ModelPricing",
     "POOL_METERED_BALANCE_MAX_AGE_SECONDS",
     "POOL_METERED_BALANCE_MAX_FUTURE_SKEW_SECONDS",
@@ -1103,8 +1357,13 @@ __all__ = [
     "count_tokens_o200k",
     "flush_mlflow_trace_logging",
     "is_single_shot_cache_exempt",
+    "project_google_worst_case_usd",
     "resolve_banked_api_pool_balance",
+    "resolve_google_api_key",
+    "resolve_google_lowest_thinking_level",
+    "resolve_google_output_bound_tokens",
     "resolve_model_pricing",
+    "resolve_otel_genai_provider_name",
     "resolve_pool_label",
     "validate_genai_low_cardinality_model",
 ]

@@ -14,7 +14,7 @@
       - Optional -CleanLegacyLocked: invokes Z:\workspaces\finish_post_restart_cleanup.ps1 cleanly
       - Probes all 15/15 local portals (including real otelcol_* lines on :9464/metrics and
         Server: Caddy header on :8793)
-      - Verifies Disk-Z persisted env vars, AGY native MCP config, 8/8 Windows+WSL2 Global Charter
+      - Verifies the persisted Windows data directory, AGY native MCP config, 8/8 Windows+WSL2 Global Charter
         SHA-256, immutable risk.py SHA-256, git status & origin, and Paper Farm preflight readiness
       - Atomically writes Z:\sota-data\manifests\workstation_preflight_resume_manifest.json
 #>
@@ -62,12 +62,13 @@ $CandidateLanes = @("sim-backtest", "paper", "half-auto-tv", "live")
 $CleanupScriptPath = "Z:\workspaces\finish_post_restart_cleanup.ps1"
 
 function Get-PersistedEnvValue {
-    param([string]$Name)
+    param([string]$Name, [switch]$PersistedOnly)
     $val = [Environment]::GetEnvironmentVariable($Name, "User")
     if ([string]::IsNullOrWhiteSpace($val)) {
         $val = [Environment]::GetEnvironmentVariable($Name, "Machine")
     }
-    if ([string]::IsNullOrWhiteSpace($val)) {
+    # The session value stands in only where the caller accepts an unpersisted one.
+    if ([string]::IsNullOrWhiteSpace($val) -and -not $PersistedOnly) {
         $val = [Environment]::GetEnvironmentVariable($Name, "Process")
     }
     return $(if ($null -eq $val) { "" } else { $val.Trim() })
@@ -90,27 +91,34 @@ $Failures = [System.Collections.Generic.List[string]]::new()
 $ReconcileActions = [System.Collections.Generic.List[object]]::new()
 $Gates = [ordered]@{}
 
+# -Unknown records a gate that could not measure what it checks. UNKNOWN is never ok, whatever
+# -Passed says, and it blocks like a failure: it is added to $Failures.
 function Record-Gate {
     param(
         [string]$Name,
         [bool]$Passed,
         [string]$Detail,
-        [hashtable]$Meta = @{}
+        [hashtable]$Meta = @{},
+        [switch]$Unknown
     )
+    $ok = ($Passed -and -not $Unknown)
     $entry = [ordered]@{
-        ok     = $Passed
+        ok     = $ok
         detail = $Detail
     }
     foreach ($k in $Meta.Keys) {
         $entry[$k] = $Meta[$k]
     }
+    if ($Unknown) {
+        $entry["status"] = "UNKNOWN"
+    }
     $Gates[$Name] = $entry
-    if (-not $Passed) {
-        $Failures.Add("${Name}: $Detail")
+    if (-not $ok) {
+        $Failures.Add($(if ($Unknown) { "${Name}: UNKNOWN $Detail" } else { "${Name}: $Detail" }))
     }
     if (-not $Json) {
-        $tag = if ($Passed) { "OK" } else { "FAIL" }
-        $color = if ($Passed) { "Green" } else { "Red" }
+        $tag = if ($Unknown) { "UNKNOWN" } elseif ($ok) { "OK" } else { "FAIL" }
+        $color = if ($ok) { "Green" } else { "Red" }
         Write-Host ("[{0}] {1}: {2}" -f $tag, $Name, $Detail) -ForegroundColor $color
     }
 }
@@ -741,42 +749,53 @@ foreach ($ep in $ExtendedPortalResults) {
     Write-InfoLine -Tag "INFO" -Message ("extended_portal.{0}: ok={1} {2}" -f $ep.name, $ep.ok, $ep.note) -Color "DarkCyan"
 }
 
-# 7. Disk Z environment variables (persisted User/Machine env + directories on disk; Orca worktree base path is configured via `orca project setup-update --worktree-base-path`)
-#    These are the legacy Windows-side values: Z:\noesis is the Disk-Z cold archive, never the production tree
-#    (canonical repo: native WSL2 ext4 ~/noesis). The expectation below is unchanged.
+# 7. Windows data directory. A pass states two Windows-side facts and nothing more:
+#    - the User or Machine scope persists TIER0_DATA_ROOT=Z:\sota-data (a value held only by this
+#      session does not count), and
+#    - that path is a real directory, not a file, junction or symlink.
+#    A pass does not certify the WSL view of that root (/mnt/z/sota-data is a 9p mount, not the ext4
+#    operational data root), the WSL fallback of run_live_paper_farm.ps1, or the age or receipt of any
+#    document under it. The repository and the Orca worktree base are no longer Windows paths
+#    (ADR-0022 addendum 2026-12-09: canonical ext4 ~/noesis; ADR-0033 living amendment 2026-12-01:
+#    ext4 ~/workspaces), so neither is expected here.
 $ExpectedEnv = [ordered]@{
-    TIER0_REPO_ROOT = "Z:\noesis"
     TIER0_DATA_ROOT = "Z:\sota-data"
 }
 $EnvReport = [ordered]@{}
 $EnvOk = $true
 foreach ($k in $ExpectedEnv.Keys) {
     $expectedVal = $ExpectedEnv[$k]
-    $persistedVal = Get-PersistedEnvValue -Name $k
+    $persistedVal = Get-PersistedEnvValue -Name $k -PersistedOnly
     $processVal = [Environment]::GetEnvironmentVariable($k, "Process")
-    $dirExists = Test-Path -LiteralPath $expectedVal
+    $dirItem = $null
+    if (Test-Path -LiteralPath $expectedVal -PathType Container) {
+        $dirItem = Get-Item -LiteralPath $expectedVal -Force -ErrorAction SilentlyContinue
+    }
+    $isRedirect = ($null -ne $dirItem -and $dirItem.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint))
+    $isRealDirectory = ($null -ne $dirItem -and -not $isRedirect)
     $matchesPersisted = ($persistedVal -eq $expectedVal)
-    if (-not ($matchesPersisted -and $dirExists)) {
+    if (-not ($matchesPersisted -and $isRealDirectory)) {
         $EnvOk = $false
     }
     $EnvReport[$k] = [ordered]@{
         expected         = $expectedVal
         persisted        = $persistedVal
         process          = $(if ($null -eq $processVal) { "" } else { $processVal })
-        path_exists      = $dirExists
+        real_directory   = $isRealDirectory
+        redirect         = $isRedirect
         persisted_ok     = $matchesPersisted
         session_stale    = ($processVal -ne $expectedVal)
     }
 }
-$WorkspacesDirExists = Test-Path -LiteralPath "Z:\workspaces"
-if (-not $WorkspacesDirExists) {
-    $EnvOk = $false
-}
 $StaleSessionVars = @($EnvReport.Keys | Where-Object { $EnvReport[$_].session_stale })
 Record-Gate -Name "disk_z_env" `
     -Passed $EnvOk `
-    -Detail ("persisted_2x2={0} workspaces_dir={1} session_needs_restart_vars={2}" -f $EnvOk, $WorkspacesDirExists, $(if ($StaleSessionVars.Count -eq 0) { "none" } else { $StaleSessionVars -join "," })) `
-    -Meta @{ variables = $EnvReport; workspaces_dir = "Z:\workspaces"; workspaces_dir_exists = $WorkspacesDirExists }
+    -Detail ("windows_data_dir_ok={0} session_needs_restart_vars={1}" -f $EnvOk, $(if ($StaleSessionVars.Count -eq 0) { "none" } else { $StaleSessionVars -join "," })) `
+    -Meta @{
+        variables     = $EnvReport
+        scope         = "windows_directory_only"
+        not_certified = @("wsl_view_of_this_root", "paper_farm_wsl_fallback", "document_age_or_receipt")
+    }
 
 # 8. AGY native MCP config ($env:USERPROFILE\.gemini\config\mcp_config.json)
 $AgyMcpPath = Join-Path $env:USERPROFILE ".gemini\config\mcp_config.json"
@@ -1040,22 +1059,45 @@ if (-not $OmniHealthy -and $Reconcile) {
 }
 
 $OmniDbPath = Join-Path $env:USERPROFILE ".omniroute\storage.sqlite"
-$OmniConnActive = 0
 $OmniAutostartVbs = Test-Path -LiteralPath (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\OmniRoute.vbs")
 $VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-if ((Test-Path -LiteralPath $OmniDbPath) -and (Test-Path -LiteralPath $VenvPy)) {
-    $cntOut = & $VenvPy -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('SELECT count(*) FROM provider_connections WHERE is_active=1').fetchone()[0])" $OmniDbPath 2>$null
-    if ($LASTEXITCODE -eq 0 -and ([string]$cntOut).Trim() -match '^\d+$') {
-        $OmniConnActive = [int]([string]$cntOut).Trim()
+# The count stays $null until it is measured, and $OmniConnUnknown says why it was not. A count
+# that cannot be read is not a zero: a checkout reached through the WSL share may hold no
+# Windows venv, and then the gate has measured nothing.
+$OmniConnActive = $null
+$OmniConnUnknown = @(
+    if (-not (Test-Path -LiteralPath $VenvPy)) { "venv_python_missing" }
+    if (-not (Test-Path -LiteralPath $OmniDbPath)) { "storage_missing" }
+) -join "+"
+if ($OmniConnUnknown -eq "") {
+    try {
+        $cntOut = & $VenvPy -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('SELECT count(*) FROM provider_connections WHERE is_active=1').fetchone()[0])" $OmniDbPath 2>$null
+        $cntExit = $LASTEXITCODE
+        $cntText = "$cntOut".Trim()
+        if ($cntExit -ne 0) {
+            $OmniConnUnknown = "count_exit_$cntExit"
+        } elseif ($cntText -notmatch '^\d+$') {
+            $OmniConnUnknown = "count_unparsable"
+        } else {
+            $OmniConnActive = [int]$cntText
+        }
+    } catch {
+        $OmniConnUnknown = "count_exception: $($_.Exception.Message)"
     }
 }
+$OmniConnMeasured = ($null -ne $OmniConnActive)
+$OmniConnText = if ($OmniConnMeasured) { "$OmniConnActive" } else { "unknown($OmniConnUnknown)" }
+# PASS needs health ok and a measured count of 1 or more. Health ok with an unread count is a
+# blocking UNKNOWN. Health not ok, or a measured zero, is a FAIL.
 Record-Gate -Name "omniroute_local_router" `
-    -Passed ($OmniHealthy -and $OmniConnActive -ge 1) `
-    -Detail "health=$OmniHealthy active_oauth_connections=$OmniConnActive autostart_vbs=$OmniAutostartVbs" `
+    -Passed ($OmniHealthy -and $OmniConnMeasured -and $OmniConnActive -ge 1) `
+    -Unknown:($OmniHealthy -and -not $OmniConnMeasured) `
+    -Detail "health=$OmniHealthy active_oauth_connections=$OmniConnText autostart_vbs=$OmniAutostartVbs" `
     -Meta @{
         url                       = $OmniUrl
         healthy                   = $OmniHealthy
         active_oauth_connections  = $OmniConnActive
+        count_unknown_reason      = $OmniConnUnknown
         autostart_vbs_present     = $OmniAutostartVbs
     }
 

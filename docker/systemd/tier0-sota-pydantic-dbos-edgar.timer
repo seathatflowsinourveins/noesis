@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekday 17:15 ET Off-Hot-Path Pydantic AI + DBOS SEC Catalyst Triage Timer
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 17:15:00 America/New_York
+Persistent=false
+AccuracySec=30s
+Unit=tier0-sota-pydantic-dbos-edgar.service
+
+[Install]
+WantedBy=timers.target

@@ -11,6 +11,7 @@ import pytest
 from evals.decimal_meter import POOL_STATIC_HEADROOM_ENV, DailyBudgetExceededError
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from scripts.run_promptfoo_live import (
+    DEFAULT_ANTHROPIC_LIVE_CONFIG,
     DEFAULT_LIVE_CONFIG,
     DEFAULT_OFFLINE_CONFIG,
     build_promptfoo_command,
@@ -32,6 +33,7 @@ def _isolated_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_promptfoo_live_assets_present_and_40_cases_well_formed() -> None:
     assert DEFAULT_LIVE_CONFIG.is_file()
+    assert DEFAULT_ANTHROPIC_LIVE_CONFIG.is_file()
     assert DEFAULT_OFFLINE_CONFIG.is_file()
     cases_path = REPO_ROOT / "evals" / "promptfoo_live" / "cases.json"
     cases = json.loads(cases_path.read_text(encoding="utf-8"))
@@ -344,7 +346,7 @@ def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_p
         daily_budget_usd=Decimal("5.00"),
         offline=False,
         dry_run=True,
-        config_path=DEFAULT_LIVE_CONFIG,
+        config_path=DEFAULT_ANTHROPIC_LIVE_CONFIG,
     )
     assert dry["max_tokens_per_case"] == 512
     assert dry["projected_max_output_tokens"] == 40 * 512
@@ -358,7 +360,7 @@ def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_p
             daily_budget_usd=Decimal("1.00"),
             offline=False,
             dry_run=True,
-            config_path=DEFAULT_LIVE_CONFIG,
+            config_path=DEFAULT_ANTHROPIC_LIVE_CONFIG,
         )
 
     cfg = _write_mini_suite(tmp_path / "suite_ok", num_cases=2, max_tokens=512)
@@ -405,7 +407,8 @@ def test_promptfoo_live_config_ephemeral_cache_and_completion_details_parsing() 
     import yaml
     from evals.decimal_meter import count_tokens_o200k
 
-    cfg_doc = yaml.safe_load(DEFAULT_LIVE_CONFIG.read_text(encoding="utf-8"))
+    # The Anthropic live config: since Item 827 the default live config is the Google one.
+    cfg_doc = yaml.safe_load(DEFAULT_ANTHROPIC_LIVE_CONFIG.read_text(encoding="utf-8"))
     provider_cfg = cfg_doc["providers"][0]["config"]
     assert "temperature" not in provider_cfg
     assert provider_cfg["cache_control"] == {"type": "ephemeral"}

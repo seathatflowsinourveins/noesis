@@ -2,18 +2,32 @@
 # Install path: ~/.config/systemd/user/tier0-sota-promptfoo-regression.service
 # Enable:       systemctl --user daemon-reload && systemctl --user enable --now tier0-sota-promptfoo-regression.timer
 #
-# Pool headroom is a site setting and is not pinned here, and this unit refuses to run without
-# it: a funded run with no headroom configured fails closed. Before enabling the timer, set in a
-# drop-in either TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD (a static allowance) or
-# TIER0_BANKED_API_POOL_METERED_BALANCE_USD together with
-# TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC (a metered balance and when it was read; a
-# reading older than 24 hours is refused). With both set the smaller headroom is enforced. The
-# receipt records the source of the enforced number as pool_balance.balance_source; neither is a
-# provider balance readback.
+# Provider: Google's Gemini Developer API (gemini-3.5-flash-lite), through promptfoo's native
+# google provider. The monthly pool ledger is the pool guard and this unit refuses to run without
+# it: $TIER0_DATA_ROOT/manifests/banked_api_pool_ledger.<label>.jsonl has to exist and validate,
+# every case is reserved in it before its one request, and a reserve that would take the UTC
+# month past USD 25.00 is refused. An operator creates the ledger once with
+# `python -m evals.banked_api_pool_ledger open`. The label below names the funded pool; another
+# pool needs a drop-in that overrides it.
+# The cap bounds only this job and the EDGAR catalyst job. Any other use of the same key goes
+# past the ledger and has to be entered with `python -m evals.banked_api_pool_ledger adjust`.
 #
-# Secrets: --no-defaults gives the process only the banked_api profile, so the provider key must
-# be in that profile itself. The repository's top-level secrets (market data, FRED, EDGAR) are
-# not layered in, and the market-data key pair is removed from the environment as well.
+# The floor variables (TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD, or
+# TIER0_BANKED_API_POOL_METERED_BALANCE_USD with its _AS_OF_UTC) are not required for Google and
+# are not pinned here. If a drop-in sets them they still apply.
+#
+# No retry, at any layer. A 402 or a 429 stops the suite at that case and the run exits
+# non-zero, so the unit shows failed and the failure alert fires. No restart policy is set here,
+# and the timer sets Persistent=false: a stopped or missed run is never repeated
+# on its own. A run killed by TimeoutStartSec leaves one unsettled reserve, which counts in full
+# until an operator corrects it with an adjustment.
+# TimeoutStartSec covers 40 cases at the runner's 120 s per-case timeout (4800 s) plus a margin.
+#
+# Secrets: --no-defaults gives the process only the banked_api profile, so GEMINI_API_KEY must be
+# in that profile itself, and GOOGLE_API_KEY, PALM_API_KEY, VERTEX_API_KEY and
+# GOOGLE_GENAI_USE_VERTEXAI must not be: with any of them set the run refuses. The repository's
+# top-level secrets (market data, FRED, EDGAR) are not layered in, and the market-data key pair
+# is removed from the environment as well. promptfoo itself is given an allowlisted environment.
 #
 # The journal line comes from summarize_promptfoo_regression_for_journal, which reads the case
 # counts and telemetry from suite_result["summary"].
@@ -33,6 +47,7 @@ Environment=LIVE_EXECUTION_ENABLED=false
 Environment=PROMPTFOO_DISABLE_TELEMETRY=1
 Environment=PROMPTFOO_DISABLE_UPDATE=1
 Environment=TIER0_PROMPTFOO_DAILY_BUDGET_USD=1.00
+Environment=TIER0_BANKED_API_POOL_LABEL=WSL-G01
 Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 Environment=MLFLOW_TRACKING_URI=http://127.0.0.1:15000
 Environment=PYTHONDONTWRITEBYTECODE=1
@@ -41,4 +56,4 @@ Environment=OPENBLAS_NUM_THREADS=1
 Environment=MKL_NUM_THREADS=1
 Environment=NUMEXPR_NUM_THREADS=1
 ExecStart=/usr/bin/env fnox exec -P banked_api --no-defaults -- /usr/bin/env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY %h/noesis/.venv/bin/python -B -c "import json; from tier0_sota.definitions import PromptfooRegressionScheduleConfig, promptfoo_regression_op, summarize_promptfoo_regression_for_journal; print(json.dumps(summarize_promptfoo_regression_for_journal(promptfoo_regression_op(PromptfooRegressionScheduleConfig(max_concurrency=1)))))"
-TimeoutStartSec=600
+TimeoutStartSec=5400
