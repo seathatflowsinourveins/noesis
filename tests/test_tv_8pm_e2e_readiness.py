@@ -563,6 +563,21 @@ def test_tv_console_sh_symbol_direct_confirm_and_omni_hud_clarity(tmp_path: Path
         "UV_PROJECT_ENVIRONMENT": sys.prefix,
         "TIER0_DATA_ROOT": str(tmp_path / "data"),
     }
+    # An identifier ending in a newline must never become valid via shell substitution.
+    rejected = subprocess.run(
+        [bash, str(_CONSOLE), "quote", "soxl\n"], env=env, capture_output=True, check=False
+    )
+    assert rejected.returncode == 2
+    assert not calls_log.exists()
+    subprocess.run(
+        [bash, str(_CONSOLE), "quote", "sOxL", "seLL", "ibKr", "--venue-profile=MixedCase"],
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    quote = calls_log.read_text(encoding="utf-8")
+    assert "--quote-symbol SOXL --side SELL --venue IBKR" in quote
+    assert "--venue-profile MixedCase" in quote
     subprocess.run(
         [bash, str(_CONSOLE), "confirm-paper", "soxl", "--dry-run", "--qty", "1"],
         env=env,

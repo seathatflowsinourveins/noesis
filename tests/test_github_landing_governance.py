@@ -153,6 +153,9 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
             assert set(job.get("needs", [])) == {
                 "change-scope",
                 "fast-quality-gate",
+                "types-and-dependencies",
+                "formal-and-docs",
+                "shell-and-units",
                 "pytest-shard-1",
                 "pytest-shard-2",
                 "pytest-shard-3",
@@ -507,31 +510,38 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
 
 def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     ci_jobs = _load_workflows()["ci.yml"]["jobs"]
-    fast_steps = ci_jobs["fast-quality-gate"]["steps"]
-    fast_runs = [s.get("run", "") for s in fast_steps]
-    (static,) = [run for run in fast_runs if "ruff check ." in run]
-    commands = [
-        *(
-            f"uv run --no-sync {cmd}"
-            for cmd in (
-                "ruff check .",
-                "ruff format --check src tests scripts evals",
-                "ty check",
-                "deptry .",
-                "ast-grep scan --config sgconfig.yml",
-                "python evals/formal_risk_z3.py",
-                "python scripts/sync_manifest.py --check",
-                "python scripts/nautilus_mcp_server.py --smoke",
-            )
-        ),
-        "shellcheck scripts/*.sh",
-        "systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer",
-    ]
-    assert {line for line in static.splitlines() if line.startswith("gate ")} == {
-        f"gate {cmd}" for cmd in commands
+    # Each command is a native step. Jobs run on independent hosted filesystems.
+    expected = {
+        "fast-quality-gate": [
+            "uv run --no-sync ruff check .",
+            "uv run --no-sync ruff format --check src tests scripts evals",
+            "uv run --no-sync ast-grep scan --config sgconfig.yml",
+        ],
+        "types-and-dependencies": ["uv run --no-sync ty check", "uv run --no-sync deptry ."],
+        "formal-and-docs": [
+            "uv run --no-sync python evals/formal_risk_z3.py",
+            "uv run --no-sync python scripts/sync_manifest.py --check",
+            "uv run --no-sync python scripts/nautilus_mcp_server.py --smoke",
+            "uv run --no-sync zensical build --clean --strict",
+        ],
+        "shell-and-units": [
+            "shellcheck scripts/*.sh",
+            "systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer",
+        ],
     }
-    assert ") &" in static and 'pids+=("$!")' in static and 'wait "$pid"' in static
-    assert "zensical build --clean --strict" in "\n".join(fast_runs[fast_runs.index(static) + 1 :])
+    for job_id, commands in expected.items():
+        job = ci_jobs[job_id]
+        assert not {"needs", "if", "strategy", "continue-on-error"} & job.keys()
+        assert job["runs-on"] == "ubuntu-latest"
+        assert job["permissions"] == {"contents": "read"}
+        steps = job["steps"]
+        if job_id != "shell-and-units":
+            (setup,) = [s for s in steps if s.get("uses", "").startswith("astral-sh/setup-uv@")]
+            assert setup["with"]["save-cache"] is False
+            commands = ["uv sync --frozen --no-progress", *commands]
+        assert [s["run"] for s in steps if "run" in s] == commands
+        assert all(s.get("name") for s in steps)
+        assert all("if" not in s and "continue-on-error" not in s for s in steps)
 
     workflows = _load_workflows()
     ci_jobs = workflows["ci.yml"]["jobs"]
@@ -620,19 +630,6 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     if os.name != "nt":
         bash = shutil.which("bash")
         assert bash is not None
-        # A successful last child must not mask an earlier failed child.
-        stubs = (
-            'uv() { [[ "$*" != "$FAIL_CMD" ]]; }; shellcheck() { :; }; systemd-analyze() { :; }\n'
-        )
-        for failing, expected_rc in (("", 0), ("run --no-sync ruff check .", 1)):
-            proc = subprocess.run(
-                [bash, "-c", stubs + static],
-                env={"PATH": os.environ["PATH"], "FAIL_CMD": failing},
-                capture_output=True,
-                text=True,
-            )
-            assert proc.returncode == expected_rc, proc.stdout + proc.stderr
-
         # Exercise Python change-scope NUL-delimited detector across docs, renames & errors.
         (detect_step,) = [s for s in ci_jobs["change-scope"]["steps"] if s.get("id") == "detect"]
         detect_script = str(detect_step["run"])
@@ -802,6 +799,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             shards: tuple[str, str, str, str],
             evals_r: str,
             docs_pytest_r: str,
+            static_results: dict[str, str] | None = None,
         ) -> subprocess.CompletedProcess[str]:
             summary_file.write_text("", encoding="utf-8")
             return subprocess.run(
@@ -812,6 +810,10 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     "DOCS_ONLY": docs_only,
                     "CHANGED_COUNT": "2",
                     "FAST_RESULT": fast_r,
+                    "TYPES_RESULT": "success",
+                    "FORMAL_RESULT": "success",
+                    "SHELL_RESULT": "success",
+                    **(static_results or {}),
                     "PYTEST_SHARD_1_RESULT": shards[0],
                     "PYTEST_SHARD_2_RESULT": shards[1],
                     "PYTEST_SHARD_3_RESULT": shards[2],
@@ -858,6 +860,28 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 proc.stdout,
                 proc.stderr,
             )
+
+        # An earlier failure cannot be hidden by another job finishing successfully.
+        for variable, job_id in (
+            ("FAST_RESULT", "fast-quality-gate"),
+            ("TYPES_RESULT", "types-and-dependencies"),
+            ("FORMAL_RESULT", "formal-and-docs"),
+            ("SHELL_RESULT", "shell-and-units"),
+        ):
+            assert agg_step["env"][variable] == "${{ needs." + job_id + ".result }}"
+            for docs in (False, True):
+                for result in ("cancelled", "failure", "skipped", ""):
+                    proc = _run_agg(
+                        scope_r="success",
+                        docs_only="true" if docs else "false",
+                        fast_r="success",
+                        shards=all_skip if docs else all_ok,
+                        evals_r="skipped" if docs else "success",
+                        docs_pytest_r="success" if docs else "skipped",
+                        static_results={variable: result},
+                    )
+                    assert proc.returncode == 1, (job_id, result, proc.stdout, proc.stderr)
+                    assert job_id in proc.stdout
 
         # On the code path, ANY single missing/cancelled/failed/skipped shard MUST fail closed
         # and name the exact offending shard index in the gate error summary.
@@ -4164,7 +4188,7 @@ def test_bootstrap_env_orders_mise_shims_before_local_bin() -> None:
 
 def test_mise_lock_resolves_every_mise_tool() -> None:
     """ADR-0032 §4 (M14): mise.lock pins each mise.toml request to one version, with a checksummed
-    download for the WSL (linux-x64) and Windows (windows-x64) workstations."""
+    download on both desktop architectures for Mac-only tools, or WSL and Windows otherwise."""
     mise = tomllib.loads((REPO_ROOT / "mise.toml").read_text(encoding="utf-8"))
     assert mise["settings"]["lockfile"] is True
     lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
@@ -4173,9 +4197,14 @@ def test_mise_lock_resolves_every_mise_tool() -> None:
         entries = lock["tools"][name]
         assert len(entries) == 1, (name, [entry["version"] for entry in entries])
         (entry,) = entries
+        platforms = ("linux-x64", "windows-x64")
+        if name == "powershell":
+            assert request["os"] == ["macos"]
+            request = request["version"]
+            platforms = ("macos-arm64", "macos-x64")
         assert entry["specifiers"] == [request], (name, entry["specifiers"], request)
         assert entry["version"].startswith(f"{request}."), (name, entry["version"], request)
-        for platform in ("linux-x64", "windows-x64"):
+        for platform in platforms:
             pinned = entry.get(f"platforms.{platform}", {})
             assert str(pinned.get("checksum", "")).startswith(("sha256:", "sha512:")), (
                 name,

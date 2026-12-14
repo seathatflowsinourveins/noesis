@@ -29,6 +29,30 @@ just account-status  # Read-only Orca native Claude/Codex OAuth headroom check
 
 One-command CI gates ([`scripts/check.ps1`](scripts/check.ps1), [`scripts/check.sh`](scripts/check.sh)) mirror [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
+## Offline trading rehearsal
+
+On macOS or WSL/Linux, use the locked project tools, Bash, curl, jq, tar and shasum.
+On a clean Mac, install the PowerShell parser with `mise install --locked powershell`.
+
+```bash
+just sync                # Frozen Python environment
+just skill-replay-setup  # Online once per pin, caches TraderMonty and the Pine reference
+just e2e-offline         # Repeat without credentials or broker access
+```
+
+`just skill-replay` runs only the skill checks. It verifies the upstream archive
+and the project skill lock, then uses temporary copies of the project's drawdown,
+position sizing and discipline scripts. It compares both replay variants against
+upstream examples byte for byte. The rest of the steps use fictional inputs.
+When updating the TraderMonty commit, verify and refresh the archive SHA-256 in
+`justfile` alongside `UPSTREAM_SKILLS_LOCK.json`.
+
+The full rehearsal adds Pine and TV checks, a simulated order lifecycle, a staged
+ticket handoff to fake paper clients, and live-lane refusal and recovery tests.
+It keeps replay decisions separate from execution and removes temporary outputs
+on exit. `OFFLINE_E2E_OK=1` confirms this rehearsal only. It grants no trading
+permission. The separate `e2e-paper` recipe places orders with a paper broker.
+
 ## Documentation & Living Evolvable ADRs
 
 - [`docs/AGENT_HARNESS_RUNBOOK.md`](docs/AGENT_HARNESS_RUNBOOK.md) — Canonical detailed operational reference across all 8 supported runtimes, 5 foundation pillars, 4 compounding lanes, and upstream verification commands.
