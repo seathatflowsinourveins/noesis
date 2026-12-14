@@ -1570,14 +1570,15 @@ def daemon_cycle(monkeypatch, capsys, tmp_path, paper_creds):
             # Polars returns native datetimes even when the daemon clock is frozen.
             return isinstance(obj, datetime)
 
-    def invoke(now: datetime, client: _FakeBarsClient, *args: str):
+    def invoke(now: datetime, client: _FakeBarsClient, *args: str, advance_at: int | None = None):
         class Clock(datetime, metaclass=ClockType):
             reads = 0
 
             @classmethod
             def now(cls, tz=None):
                 cls.reads += 1
-                return cls.fromtimestamp(now.timestamp(), tz)
+                elapsed = 1 if advance_at is not None and cls.reads >= advance_at else 0
+                return cls.fromtimestamp(now.timestamp() + elapsed, tz)
 
         monkeypatch.setattr(daemon, "datetime", Clock)
         monkeypatch.setattr(daemon, "_default_bars_client", client.factory)
@@ -1605,6 +1606,162 @@ def daemon_cycle(monkeypatch, capsys, tmp_path, paper_creds):
         return rc, json.loads(lines[-1])
 
     return invoke
+
+
+def _outside_bars(now: datetime) -> _FakeBarsClient:
+    """Move just the current segment. All cases share Monday's 21:00Z XNYS close."""
+    client = _FakeBarsClient()
+    for rows in client.payload.values():
+        for offset, row in enumerate(reversed(rows[-21:])):
+            row["t"] = _iso_z(now - timedelta(minutes=offset))
+    return client
+
+
+@pytest.mark.parametrize("cut", [True, False])
+def test_timer_cut_page(daemon_cycle, monkeypatch, cut):
+    """The SDK follows a token even on a short page, then returns only a mapping."""
+    now = NOW_UTC.replace(hour=6)  # 01:30 ET
+    client = _outside_bars(now)
+    symbols = sorted(SYMBOLS)
+    tokens = []
+
+    def page(*, path, data):
+        assert path == "/stocks/bars" and data["limit"] == 10_000
+        tokens.append(data["page_token"])
+        first = len(tokens) == 1
+        subset = symbols[:4] if first else symbols[4:]
+        return {
+            "bars": {sym: client.payload[sym] for sym in subset},
+            "next_page_token": "more" if first and not cut else None,
+        }
+
+    sdk = StockHistoricalDataClient("fixture", "fixture", raw_data=True)
+    monkeypatch.setattr(sdk, "get", page)
+
+    def request(params):
+        client.requests.append(params)
+        return sdk.get_stock_bars(params)
+
+    monkeypatch.setattr(client, "get_stock_bars", request)
+    rc, record = daemon_cycle(now, client)
+    assert len(client.requests) == 1
+    assert tokens == ([None] if cut else [None, "more"])
+    if cut:
+        assert rc == 2 and record["state"] == "DATA_ERROR"
+        assert record["stage"] == "fetch" and "Only 4 symbols" in record["error"]
+        assert record["gate"] == "unknown"
+    else:
+        assert rc == 0 and record["state"] == "OPEN_PUBLISHED"
+
+
+@pytest.mark.parametrize("minutes", [31, 30])
+def test_timer_previous_close_lookback(daemon_cycle, monkeypatch, minutes):
+    now = NOW_UTC.replace(hour=12)  # 07:30 ET
+    client = _outside_bars(now)
+    for sym in SYMBOLS[:2]:
+        rows = client.payload[sym]
+        # The only pre-close print for these symbols straddles the request boundary.
+        rows[:10] = [{**rows[0], "t": _iso_z(PREV_CLOSE_UTC - timedelta(minutes=minutes))}]
+
+    def request(params):
+        client.requests.append(params)
+        start = params.start.replace(tzinfo=UTC)
+        assert start == PREV_CLOSE_UTC - timedelta(minutes=30)
+        return {
+            sym: [row for row in rows if datetime.fromisoformat(row["t"]) >= start]
+            for sym, rows in client.payload.items()
+        }
+
+    monkeypatch.setattr(client, "get_stock_bars", request)
+    rc, record = daemon_cycle(now, client)
+    assert len(client.requests) == 1
+    if minutes == 31:
+        assert rc == 2 and record["state"] == "DATA_ERROR"
+        assert record["stage"] == "fetch" and "Only 4 symbols" in record["error"]
+        assert record["gate"] == "unknown"
+    else:
+        assert rc == 0 and record["state"] == "OPEN_PUBLISHED"
+
+
+@pytest.mark.parametrize("members", [4, 5])
+def test_timer_latest_eligible_bars(daemon_cycle, members):
+    now = PREV_CLOSE_UTC + timedelta(minutes=90)  # 17:30 ET
+    client = _outside_bars(now)
+    for sym in SYMBOLS[members:]:
+        client.payload[sym].pop()
+    rc, record = daemon_cycle(now, client)
+    assert len(client.requests) == 1
+    if members == 4:
+        assert rc == 2 and record["state"] == "COHORT_INCOMPLETE"
+        assert record["reason"] == "newest_minute_cohort_incomplete"
+        assert record["gate"] == "eligible_bars_missing"
+    else:
+        assert rc == 0 and record["state"] == "OPEN_PUBLISHED"
+
+
+@pytest.mark.parametrize("thin_history", [True, False])
+def test_timer_missing_rank_history(daemon_cycle, thin_history):
+    now = NOW_UTC.replace(hour=12)
+    client = _outside_bars(now)
+    if thin_history:
+        # All six trade at now. Each symbol's third prior row has only three peers
+        # including itself, so none has a populated rank jump at now.
+        for index, sym in enumerate(SYMBOLS):
+            client.payload[sym].pop(-4 if index < 3 else -5)
+    rc, record = daemon_cycle(now, client)
+    assert len(client.requests) == 1
+    if thin_history:
+        assert rc == 2 and record["state"] == "COHORT_INCOMPLETE"
+        assert record["gate"] == "eligible_bars_missing"
+    else:
+        assert rc == 0 and record["state"] == "OPEN_PUBLISHED"
+
+
+@pytest.mark.parametrize("staggered", [True, False])
+def test_timer_stale_selection_precedes_incomplete(daemon_cycle, staggered):
+    now = PREV_CLOSE_UTC + timedelta(minutes=90)
+    client = _outside_bars(now)
+    if staggered:
+        # Each symbol is fresh but the last common minute is six minutes old.
+        for index, sym in enumerate(SYMBOLS):
+            rows = client.payload[sym]
+            rows[-6:] = rows[-6 + index % 2 :: 2]
+    rc, record = daemon_cycle(now, client)
+    assert len(client.requests) == 1
+    if staggered:
+        assert rc == 2 and record["state"] == "STALE_OPEN"
+        assert record["gate"] == "selected_cohort_stale" and record["bar_age_sec"] == 360
+    else:
+        assert rc == 0 and record["state"] == "OPEN_PUBLISHED"
+
+
+@pytest.mark.parametrize(
+    ("gate", "stage", "advance_at"),
+    [
+        ("newest_bar_stale", "fetch", None),
+        ("fifth_symbol_stale", "fetch", None),
+        ("selected_cohort_stale", "run_once", 2),
+        ("publication_stale", "run_once", 3),
+    ],
+)
+@pytest.mark.parametrize("stale", [True, False])
+def test_timer_outside_freshness(daemon_cycle, gate, stage, advance_at, stale):
+    now = NOW_UTC.replace(hour=6)  # 01:30 ET
+    client = _outside_bars(now)
+    tick = now + timedelta(seconds=301 if stale and advance_at is None else 300)
+    if gate == "fifth_symbol_stale":
+        # Leave four or five at age 241s. The rest are at 301s.
+        tick = now + timedelta(seconds=241)
+        for sym in SYMBOLS[4 if stale else 5 :]:
+            client.payload[sym].pop()
+    rc, record = daemon_cycle(tick, client, advance_at=advance_at if stale else None)
+    assert len(client.requests) == 1
+    if stale:
+        assert rc == 2 and record["state"] == "STALE_OPEN"
+        assert record["stage"] == stage and record["reason"] == "bar_age_exceeded"
+        assert record["bar_age_sec"] == 301 and record["gate"] == gate
+    else:
+        assert rc == 0 and record["state"] == "OPEN_PUBLISHED"
 
 
 @pytest.mark.parametrize("invocation_id", [None, "0123456789abcdef0123456789abcdef"])
