@@ -473,6 +473,9 @@ def test_t4_s2_mrna_caliber_max_auto_leverage_rth_pyramid_regt_trim_and_tv_rank(
     guard.fetch()
     assert guard.lock_tier >= 1
 
+    # Only the positive control models a venue allowing an IOC beside a working stop.
+    sim.wash_trade_protection = False
+    sim.replace_pending = "never"
     for _ in range(2):
         guard.last_pyramid_mono = 0.0
         guard.last_stop_replace_mono = 0.0
@@ -493,6 +496,8 @@ def test_t4_s2_mrna_caliber_max_auto_leverage_rth_pyramid_regt_trim_and_tv_rank(
         )
         assert pyr["ok"] is True
         sim.complete_replace()
+    sim.wash_trade_protection = True
+    sim.replace_pending = "until_time_passes"
 
     # 15:50 ET Reg-T trim <= 2.00x.
     trim_t = datetime(2026, 12, 7, 15, 50, tzinfo=_NY_TZ).astimezone(UTC)
