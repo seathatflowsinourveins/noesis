@@ -5334,7 +5334,7 @@ class Guard:
                     terminal=True,
                 )
 
-        if ev in (TERMINAL | {"fill"}):
+        if ev in (TERMINAL | {"fill"}) or (ev == "replaced" and self.lane.environment == "PAPER"):
             # A rejected replacement successor does NOT cancel/supersede its predecessor.
             _mark_terminal(oid, replaced_by_id=rep_by)
             if ev == "replaced" and rep_by:
@@ -10418,31 +10418,49 @@ def _stop_covers_position(child: Any, whole: Decimal) -> bool:
     return remaining is None or remaining >= whole
 
 
+class _IncompleteOrderPage(list[Any]):
+    """Preserve raw-page saturation across flattening and broker-ID deduplication."""
+
+
 def _flatten_open_orders(orders: Iterable[Any]) -> list[Any]:
     pending = list(orders)
-    flat: list[Any] = []
+    flat: list[Any] = _IncompleteOrderPage() if len(pending) >= runner.OPEN_ORDER_READ_LIMIT else []
     seen: set[str] = set()
+    expanded: set[int] = set()
     pending.reverse()
     while pending:
         order = pending.pop()
         key = str(getattr(order, "id", "") or id(order))
-        if key in seen:
-            continue
-        seen.add(key)
-        flat.append(order)
-        pending.extend(getattr(order, "legs", None) or ())
+        if key not in seen:
+            seen.add(key)
+            flat.append(order)
+        # The first occurrence can be flat and a second copy can contain the stop.
+        if getattr(order, "legs", None) and id(order) not in expanded:
+            expanded.add(id(order))
+            pending.extend(order.legs)
     return flat
 
 
-def _read_open_order_book(broker: Any) -> tuple[list[Any] | None, bool]:
+def _read_open_order_book(
+    broker: Any, *, symbol: str | None = None
+) -> tuple[list[Any] | None, bool]:
     """Return flattened orders and whether the raw response attests a complete page."""
     try:
-        orders = broker.get_orders(GetOrdersRequest(limit=runner.OPEN_ORDER_READ_LIMIT))
+        orders = broker.get_orders(
+            GetOrdersRequest(
+                limit=runner.OPEN_ORDER_READ_LIMIT, symbols=[symbol] if symbol else None
+            )
+        )
         pending = list(orders or ())
     except Exception:  # noqa: BLE001
         return None, False
     complete = isinstance(orders, list) and len(pending) < runner.OPEN_ORDER_READ_LIMIT
-    return _flatten_open_orders(pending), complete
+    flat = _flatten_open_orders(pending)
+    if symbol and any(getattr(o, "symbol", None) != symbol for o in flat):
+        return None, False
+    if not complete and not isinstance(flat, _IncompleteOrderPage):
+        flat = _IncompleteOrderPage(flat)
+    return flat, complete
 
 
 def _read_open_orders(broker: Any) -> list[Any] | None:
@@ -10512,6 +10530,20 @@ def _symbol_exit_stop_orders(
             continue
         matched.append(order)
     return matched, page_superseded
+
+
+def _paper_conflicting_stop_ids(orders: Iterable[Any], symbol: str, exit_side: str) -> set[str]:
+    """Two routed successors cannot both prove the same stop's replacement."""
+    successors: dict[str, set[str]] = {}
+    for order in _exit_side_orders(orders, symbol, exit_side):
+        pred = getattr(order, "replaces", None)
+        if (
+            pred
+            and _order_type_text(order) in _STOP_ORDER_TYPES
+            and _order_status_text(order) in _CONFIRMED_WORKING_STOP_STATUSES
+        ):
+            successors.setdefault(str(pred), set()).add(str(order.id))
+    return {oid for ids in successors.values() if len(ids) > 1 for oid in ids}
 
 
 def _pending_cancel_cover_stops(
@@ -11482,7 +11514,7 @@ def _paper_pair_legacy_limit(guard: Guard, legacy_id: str) -> str:
         return reason
 
     def read_free() -> tuple[Decimal, Decimal] | None:
-        orders, complete = _read_open_order_book(reads)
+        orders, complete = _read_open_order_book(reads, symbol=sym)
         if orders is None or not complete or _reserving_exit_side_qty(orders, sym, side.value) != 0:
             return None
         pos = reads.get_open_position(sym)
@@ -11507,7 +11539,7 @@ def _paper_pair_legacy_limit(guard: Guard, legacy_id: str) -> str:
         if _order_status_text(
             old
         ) in _CONFIRMED_WORKING_STOP_STATUSES and not guard._exit_cancel_is_held(old):
-            page, complete = _read_open_order_book(reads)
+            page, complete = _read_open_order_book(reads, symbol=sym)
             if page is None or not complete:
                 return gap("PAPER_OCO_BOOK_UNCONFIRMED")
             pos = reads.get_open_position(sym)
@@ -11569,7 +11601,7 @@ def _paper_pair_legacy_limit(guard: Guard, legacy_id: str) -> str:
             guard.save()
         else:
             # A lost acknowledgement may already have consumed the shares.
-            page, complete = _read_open_order_book(reads)
+            page, complete = _read_open_order_book(reads, symbol=sym)
             if page is None or not complete:
                 return gap("PAPER_OCO_BOOK_UNCONFIRMED")
             for order in page:
@@ -11671,10 +11703,31 @@ def _ensure_guard_stop_coverage(
         return []  # The exit state machine owns these shares.
     exit_side = "sell" if guard.side == "LONG" else "buy"
     entry_side = "buy" if guard.side == "LONG" else "sell"
+    paper = lane.environment == "PAPER"
+    if paper and (
+        isinstance(open_orders, _IncompleteOrderPage)
+        or len(open_orders) >= runner.OPEN_ORDER_READ_LIMIT
+    ):
+        # alpaca-py returns one page. Exclusive timestamp cursors can skip ties.
+        # Resolve this position independently, never releasing shares on omission.
+        reads = _LadderReads(guard, protective=True, now_s=now_utc.timestamp())
+        page, complete = _read_open_order_book(reads, symbol=guard.symbol)
+        try:
+            pos = reads.get_open_position(guard.symbol) if complete else None
+        except (_ExitLadderDeferred, APIError, OSError):
+            pos = None
+        if page is None or _position_identity(pos) != (guard.symbol, guard.side, position_qty):
+            guard._note_protection_fault("STOP_BOOK_UNCONFIRMED", record_only=True)
+            return [tag + "STOP_BOOK_UNCONFIRMED"]
+        open_orders = page
+        qty_available = _available_qty(pos, long=guard.side == "LONG")
+        current_price = runner._positive_decimal(getattr(pos, "current_price", None))
+    if paper and _paper_conflicting_stop_ids(open_orders, guard.symbol, exit_side):
+        guard._note_protection_fault("STOP_CHAIN_UNCONFIRMED", record_only=True)
+        return [tag + "STOP_CHAIN_UNCONFIRMED"]
     guard._observe_open_orders_provenance(open_orders, exit_side=exit_side)
     opposite_side_resting = bool(_exit_side_orders(open_orders, guard.symbol, entry_side))
     working = _exit_side_orders(open_orders, guard.symbol, exit_side)
-    paper = lane.environment == "PAPER"
     reserved = (
         _reserving_exit_side_qty(open_orders, guard.symbol, exit_side, paired=True)
         if paper
@@ -11881,7 +11934,7 @@ def _ensure_guard_stop_coverage(
             return result
         reads = _LadderReads(guard, protective=True)
         try:
-            page, complete = _read_open_order_book(reads)
+            page, complete = _read_open_order_book(reads, symbol=guard.symbol)
             if page is None or not complete:
                 return [*result, tag + "VERIFY_FAULT"]
             pos = reads.get_open_position(guard.symbol)
@@ -12955,6 +13008,10 @@ def _coverage_rows(
             corroborated_stops = guard.corroborated_working_stops if guard is not None else None
             terminal_ids = guard.terminal_stop_order_ids if guard is not None else frozenset()
             superseded_ids = guard.superseded_stop_order_ids if guard is not None else frozenset()
+            if lane.environment == "PAPER":
+                superseded_ids = superseded_ids | _paper_conflicting_stop_ids(
+                    lane_orders or (), sym, exit_side
+                )
             working = _exit_side_orders(lane_orders or (), sym, exit_side)
             resting = Decimal("0")
             limit_blocked_stop_qty = Decimal("0")
@@ -15259,6 +15316,8 @@ def _pyramid_book(guard: Guard, broker: Any) -> _PyramidBook | None:
     orders, complete = _read_open_order_book(broker)
     if orders is None or not complete:
         return None
+    if guard.lane.environment == "PAPER" and _paper_conflicting_stop_ids(orders, sym, exit_side):
+        return None
     try:
         pos = broker.get_open_position(sym)
     except APIError:
@@ -16815,7 +16874,12 @@ def adopt_unmanaged_broker_positions(
                 # Native stop now: an existing resting stop is tracked and topped up, a missing
                 # one attached. A refusal is counted and leaves the guard tick-supervised.
                 if lane_open_orders is None:
-                    lane_open_orders = _read_open_orders(broker) or []
+                    lane_open_orders = _read_open_orders(broker)
+                    if lane_open_orders is None:
+                        if lane.environment == "PAPER":
+                            guard._note_protection_fault("STOP_BOOK_UNCONFIRMED", record_only=True)
+                            continue
+                        lane_open_orders = []
                 guard._observe_open_orders_provenance(lane_open_orders)
                 _ensure_guard_stop_coverage(
                     lane,

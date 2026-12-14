@@ -19,7 +19,12 @@ from alpaca.trading.enums import (
     OrderType,
     TimeInForce,
 )
-from alpaca.trading.requests import LimitOrderRequest, TakeProfitRequest, TrailingStopOrderRequest
+from alpaca.trading.requests import (
+    GetOrdersRequest,
+    LimitOrderRequest,
+    TakeProfitRequest,
+    TrailingStopOrderRequest,
+)
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.test_execution_pyramid_protection import _add, _covered
 from tests.test_live_tiers import (
@@ -741,3 +746,198 @@ def test_patch_requires_current_routed_order_and_reads_back_a_refusal(
         guard.next_stop_attach_mono = guard.last_stop_replace_mono = 0
         _repair(farm, guard)
         assert _stop_cover_qty(sim, _SYM) == 13
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("base", ["target", "market"])
+@pytest.mark.parametrize("distance", ["0.0099", "0.0100", "0.0101"])
+def test_subdollar_oco_distance_is_independent_of_tick_precision(
+    tmp_path: Path, short: bool, base: str, distance: str
+) -> None:
+    farm, guard, sim = _position(tmp_path, short=short)
+    stop = ex.risk.quantize_rule_612(Decimal("0.8712"), side=guard.side, is_stop=True)
+    guard.stop = stop
+    sign = -1 if short else 1
+    mark = stop + sign * Decimal(distance if base == "market" else "0.05")
+    target = stop + sign * Decimal(distance if base == "target" else "0.05")
+    sim.set_price(_SYM, str(mark))
+    limit = _limit(10, short=short)
+    limit.limit_price = float(target)
+    sim.submit_order(limit)
+    sim.reset_call_log()
+    _repair(farm, guard)
+    (call,) = sim.calls("submit_order")
+    wire = call.payload
+    if Decimal(distance) < Decimal("0.01"):
+        assert wire["type"] == "stop" and Decimal(str(wire["stop_price"])) == stop
+    else:
+        assert wire["type"] == "limit" and wire["order_class"] == "oco"
+        assert wire["stop_loss"] == {"stop_price": float(stop)}
+        assert wire["take_profit"] == {"limit_price": float(target)}
+    assert _stop_cover_qty(sim, _SYM) == 10
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "flat",
+        "nested",
+        "both",
+        "flat_parent_then_nested",
+        "accepted_parent",
+        "absent",
+        "held",
+        "accepted",
+        "conflict",
+        "stale",
+    ],
+)
+def test_oco_leg_evidence_per_reconciliation(tmp_path: Path, case: str) -> None:
+    farm, guard, sim = _position(tmp_path)
+    sim.submit_order(_limit(10))
+    _repair(farm, guard)
+    (parent,) = sim.get_orders(GetOrdersRequest(nested=True))
+    sim.fill_partial(parent.id, 3)
+    (parent,) = sim.get_orders(GetOrdersRequest(nested=True))
+    (child,) = parent.legs or []
+    assert parent.type == OrderType.LIMIT and child.type == OrderType.STOP
+    assert child.trail_percent is None and child.trail_price is None
+    flat = sim.get_orders()
+    orders = [parent]
+    if case == "flat":
+        orders = flat
+    elif case == "both":
+        orders = [*flat, parent, child]
+    elif case == "flat_parent_then_nested":
+        orders = [parent.model_copy(update={"legs": None}), parent]
+    elif case in {"absent", "accepted_parent"}:
+        parent.legs = []
+        if case == "accepted_parent":
+            parent.status = OrderStatus.ACCEPTED
+    elif case in {"held", "accepted"}:
+        child.status = OrderStatus(case)
+    elif case == "conflict":
+        # Two routed successors claim the same predecessor inside one exit group.
+        parent.legs = [
+            child.model_copy(update={"id": uuid4(), "replaces": child.id}) for _ in range(2)
+        ]
+    elif case == "stale":
+        guard.record_stop_venue_event(
+            event="replaced", order_id=str(child.id), replaced_by=str(uuid4())
+        )
+    acct = guard.lane.account
+    for session in ("RTH", "AFTER_HOURS"):
+        rows, _ = ex._coverage_rows(
+            farm,
+            {_SYM: guard},
+            {acct: {_SYM: sim.get_open_position(_SYM)}},
+            {acct: ex._flatten_open_orders(orders)},
+            session=session,
+            now_utc=sim.now,
+        )
+        valid = case in {"flat", "nested", "both", "flat_parent_then_nested"}
+        expected = 7 if session == "RTH" and valid else 0
+        assert rows[0]["executable_stop_cover_shares"] == expected
+        if expected:
+            assert rows[0]["native_stop_order_ids"] == [str(child.id)]
+
+
+@pytest.mark.parametrize(
+    "later,answer",
+    [(50, "scoped"), (500, "scoped"), (500, "repeat"), (500, "timeout"), (500, "duplicate")],
+)
+def test_oco_beyond_tied_page_never_prompts_a_second_write(
+    tmp_path: Path, later: int, answer: str
+) -> None:
+    farm, guard, sim = _position(tmp_path)
+    sim.submit_order(_limit(10))
+    _repair(farm, guard)
+    (child,) = _resting_stops(sim, _SYM)
+    # Same timestamp on both sides of the cut. A timestamp cursor would skip the exit.
+    assert isinstance(sim, _ExitSim)
+    sim.set_price("AMD", "100")
+    for i in range(later):
+        order = sim._new_order(
+            symbol="AMD",
+            side="buy",
+            order_type="limit",
+            time_in_force="gtc",
+            qty=Decimal("1"),
+            client_order_id=f"other-{i}",
+            status="new",
+            limit_price=Decimal("10"),
+        )
+        assert order.submitted_at == child.submitted_at
+    assert all(o.symbol != _SYM for o in sim.get_orders())
+    read = sim._handle_get_orders
+    queries: list[dict[str, Any]] = []
+
+    def page(params: dict[str, Any]) -> list[dict[str, Any]]:
+        queries.append(params.copy())
+        if len(queries) == 2 and answer == "timeout":
+            raise TimeoutError
+        if answer in {"repeat", "duplicate"}:
+            rows = read({"limit": 500})
+            return [rows[0]] * 500 if answer == "duplicate" else rows
+        return read(params)
+
+    stale = sim.get_open_position(_SYM).model_copy(update={"qty_available": None})
+    sim.reset_call_log()
+    with (
+        patch.object(sim, "_handle_get_orders", page),
+        patch.object(sim, "get_all_positions", return_value=[stale]),
+    ):
+        actions = _repair(farm, guard)
+    assert not sim.mutating_call_count
+    assert queries[0] == {"limit": 500}
+    if later >= 500:
+        assert queries[1:] == [{"limit": 500, "symbols": _SYM}]
+    if answer != "scoped":
+        assert any("BOOK_UNCONFIRMED" in a for a in actions)
+        assert guard.lane.counters["protection_faults"] >= 1
+    else:
+        assert not actions
+    assert sim.inspect_order(child.id).status == OrderStatus.NEW
+
+
+def test_incomplete_book_still_repairs_independently_verified_position(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    sim.set_price("AMD", "100")
+    sim.open_position("AMD", 7, "100")
+    guards = {_SYM: guard}
+    ex.adopt_unmanaged_broker_positions(
+        farm, guards, session="RTH", now_utc=sim.now, attach_stops=False
+    )
+    legacy = sim.submit_order(_limit(10))
+    read = sim._handle_get_orders
+
+    def page(params: dict[str, Any]) -> list[dict[str, Any]]:
+        if not params.get("symbols"):
+            return read(params) * 500
+        if params["symbols"] == _SYM:
+            raise TimeoutError
+        return read(params)
+
+    sim.reset_call_log()
+    with patch.object(sim, "_handle_get_orders", page):
+        snapshots, faults = ex._read_broker_snapshots(farm, sim.now.timestamp())
+        assert f"{guard.lane.account}:*:READ_INCOMPLETE" in faults
+        actions = ex.ensure_native_protective_stops(
+            farm, guards, session="RTH", now_utc=sim.now, snapshots=snapshots
+        )
+    assert f"{guard.lane.account}:{_SYM}:STOP_BOOK_UNCONFIRMED" in actions
+    assert _stop_cover_qty(sim, "AMD") == 7
+    assert sim.inspect_order(legacy.id).status == OrderStatus.NEW
+    assert not sim.calls("cancel_order_by_id")
+    assert len(sim.calls("submit_order")) == 1
+
+
+def test_unreadable_book_on_adoption_cannot_release_a_reservation(tmp_path: Path) -> None:
+    farm, _, sim = _position(tmp_path)
+    legacy = sim.submit_order(_limit(10))
+    sim.reset_call_log()
+    with patch.object(sim, "get_orders", side_effect=TimeoutError):
+        (guard,) = ex.adopt_unmanaged_broker_positions(farm, {}, session="RTH", now_utc=sim.now)
+    assert guard.lane.counters["protection_faults"] >= 1
+    assert not sim.mutating_call_count
+    assert sim.inspect_order(legacy.id).status == OrderStatus.NEW
