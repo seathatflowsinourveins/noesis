@@ -419,7 +419,7 @@
         "pinned": "1.0.0-rc.105",
         "spdx": "Apache-2.0",
         "dockerfile": "docker/Dockerfile.xerj",
-        "alpine_base": "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
+        "alpine_base": "alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc",
         "amd64_sha256": "52917124e506d9d25eaa0d8386c094f18a599fdd29a17b8c7c0bb2dd9ba21144",
         "arm64_sha256": "691f1bab98cf35ecca1ccc658cec81ffc195e6bb7c363c92c38c11d0bea6c027"
       },
