@@ -1,14 +1,14 @@
 {
   "uid": "tier0-genai-observability",
   "title": "Tier-0 SOTA — GenAI Observability (OTel gen_ai.*)",
-  "description": "Token usage, cache-read ratio, estimated USD cost, operation duration and meter-receipt health of the off-hot-path GenAI emitters, read from the gen_ai_client_* and tier0_genai_* Prometheus series. Layout and query patterns are adapted from the OpenTelemetry Demo 'Agent Services' dashboard (open-telemetry/opentelemetry-demo, src/grafana/provisioning/dashboards/demo/agent-services.json at commit ac0443b205dc184a08b27eed02c633b209d32c2f), Copyright The OpenTelemetry Authors, licensed under Apache-2.0. Changes from upstream: the demo's tool-call and chatbot panels are dropped, and every query is rewritten for this stack's series, which report once per run, so panels read last_over_time over the window instead of rate().",
+  "description": "Native CLI observations use fixed five-minute windows per model. Model and framework filters apply to batch panels only. Unavailable means no supported observation. Receipt validation, token accounting and estimates are independent. Layout and query patterns are adapted from the OpenTelemetry Demo 'Agent Services' dashboard (open-telemetry/opentelemetry-demo, src/grafana/provisioning/dashboards/demo/agent-services.json at commit ac0443b205dc184a08b27eed02c633b209d32c2f), Copyright The OpenTelemetry Authors, licensed under Apache-2.0. The adapted panels separate native telemetry from single-report batch snapshots.",
   "tags": [
     "tier0",
     "genai",
     "opentelemetry"
   ],
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "editable": true,
   "graphTooltip": 1,
   "refresh": "1m",
@@ -83,9 +83,9 @@
   },
   "panels": [
     {
-      "id": 1,
+      "id": 21,
       "type": "row",
-      "title": "Overview",
+      "title": "Native CLI telemetry · trailing 5 minutes · all models",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -96,15 +96,568 @@
       "panels": []
     },
     {
+      "id": 22,
+      "type": "stat",
+      "title": "Claude Code · tokens by type per wall-clock second",
+      "description": "Claude Code 2.1.337 token counter change by model and type divided by 300 wall-clock seconds. No missing time is extrapolated. Input excludes cacheRead and cacheCreation. Output is separate. Subscription usage supplies no price. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 1
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tokens/s",
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "tier0:genai_claude_tokens_per_second and (time() - timestamp(tier0:genai_claude_tokens_per_second) < 60)",
+          "instant": true,
+          "legendFormat": "{{model}} · {{type}}",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 23,
+      "type": "stat",
+      "title": "Claude Code · tool-estimated USD per wall-clock second",
+      "description": "Claude Code 2.1.337 tool estimate change per model divided by 300 wall-clock seconds. No missing time is extrapolated. This is neither a bill nor a subscription debit. No gateway or Orca subtotal enters this figure. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 1
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: USD/s",
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "tier0:genai_claude_estimated_usd_per_second and (time() - timestamp(tier0:genai_claude_estimated_usd_per_second) < 60)",
+          "instant": true,
+          "legendFormat": "{{model}} · estimate",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 24,
+      "type": "stat",
+      "title": "Codex · total tokens per wall-clock second",
+      "description": "Codex 0.177.3 sum change for token_type=total per model divided by 300 wall-clock seconds. No missing time is extrapolated. One sample per model per turn. Concurrent turns share this clock. No summed turn-time or per-turn inference is possible. A zero can mean no usage reported and cannot establish measured zero. Use reported total alone. Input already includes cache subsets. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tokens/s",
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "tier0:genai_codex_total_tokens_per_second and (time() - timestamp(tier0:genai_codex_total_tokens_per_second) < 60)",
+          "instant": true,
+          "legendFormat": "{{model}} · total",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 25,
+      "type": "stat",
+      "title": "Codex · output tokens per wall-clock second",
+      "description": "Codex 0.177.3 sum change for token_type=output per model divided by 300 wall-clock seconds. No missing time is extrapolated. One sample per model per turn. Concurrent turns share this clock. No summed turn-time or per-turn inference is possible. A zero can mean no usage reported and cannot establish measured zero. Reasoning is a subset of output. Requires one versioned writer per series, positive increments and complete reset-free five-minute coverage. Unavailable while exported_instance is missing or collector continuity is unverified.",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tokens/s",
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "tier0:genai_codex_output_tokens_per_second and (time() - timestamp(tier0:genai_codex_output_tokens_per_second) < 60)",
+          "instant": true,
+          "legendFormat": "{{model}} · output",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 26,
+      "type": "stat",
+      "title": "Codex · time to first message (p50 / p95)",
+      "description": "Codex 0.177.3 time to first message in milliseconds. First token is a separate event. Percentiles estimate the bucket distribution only. An increasing sum cannot prove it fits those buckets. Each model requires one count series, one sum series and all 35 ordered bounds with matching endpoints and no overflow. Extra series, missing exported_instance or incomplete reset-free five-minute coverage make the estimate unavailable. Writers sharing identical labels cannot be distinguished.",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 0,
+        "y": 13
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)",
+          "instant": true,
+          "legendFormat": "{{model}} · p50",
+          "refId": "A"
+        },
+        {
+          "expr": "tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)",
+          "instant": true,
+          "legendFormat": "{{model}} · p95",
+          "refId": "B"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 27,
+      "type": "stat",
+      "title": "Codex · end-to-end turn duration (p50 / p95)",
+      "description": "Codex 0.177.3 end-to-end elapsed turn duration in milliseconds. Percentiles estimate the bucket distribution only. An increasing sum cannot prove it fits those buckets. Each model requires one count series, one sum series and all 35 ordered bounds with matching endpoints and no overflow. Extra series, missing exported_instance or incomplete reset-free five-minute coverage make the estimate unavailable. Writers sharing identical labels cannot be distinguished.",
+      "gridPos": {
+        "h": 6,
+        "w": 12,
+        "x": 12,
+        "y": 13
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)",
+          "instant": true,
+          "legendFormat": "{{model}} · p50",
+          "refId": "A"
+        },
+        {
+          "expr": "tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)",
+          "instant": true,
+          "legendFormat": "{{model}} · p95",
+          "refId": "B"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
+    },
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Batch snapshots · selected range and receipt evidence",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 19
+      },
+      "panels": []
+    },
+    {
       "id": 2,
       "type": "stat",
-      "title": "Runs reporting tokens",
-      "description": "Distinct emitter runs with a token series in the selected range. Each run reports once under its own instance id and its series expires from the collector after five minutes, so this panel reads the last value of every series in the window instead of a rate.",
+      "title": "Observed job/instance groups reporting tokens",
+      "description": "Counts distinct exported_job and exported_instance pairs with token data in the selected range. A missing instance forms one group per job. Multiple invocations can share an instance, so this count cannot establish how many ran.",
       "gridPos": {
         "h": 4,
         "w": 4,
         "x": 0,
-        "y": 1
+        "y": 20
       },
       "datasource": {
         "type": "prometheus",
@@ -120,25 +673,59 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
+                "color": "gray",
                 "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
               }
             ]
-          }
+          },
+          "noValue": "unavailable",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
           "calcs": [
-            "lastNotNull"
+            "last"
           ],
           "fields": "",
           "values": false
         },
         "colorMode": "value",
         "graphMode": "none",
-        "textMode": "auto"
+        "textMode": "value"
       },
       "targets": [
         {
@@ -151,13 +738,13 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Input tokens",
-      "description": "Sum of the input-token counters each run reported. Each run reports once under its own instance id and its series expires from the collector after five minutes, so this panel reads the last value of every series in the window instead of a rate.",
+      "title": "Input tokens · latest per series",
+      "description": "Sum of the last reported value per input-token series in the selected range. When invocations share a series, only its latest value contributes.",
       "gridPos": {
         "h": 4,
         "w": 4,
         "x": 4,
-        "y": 1
+        "y": 20
       },
       "datasource": {
         "type": "prometheus",
@@ -173,25 +760,59 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
+                "color": "gray",
                 "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
               }
             ]
-          }
+          },
+          "noValue": "unavailable",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
           "calcs": [
-            "lastNotNull"
+            "last"
           ],
           "fields": "",
           "values": false
         },
         "colorMode": "value",
         "graphMode": "none",
-        "textMode": "auto"
+        "textMode": "value"
       },
       "targets": [
         {
@@ -204,13 +825,13 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "Output tokens",
-      "description": "Sum of the output-token counters each run reported. Each run reports once under its own instance id and its series expires from the collector after five minutes, so this panel reads the last value of every series in the window instead of a rate.",
+      "title": "Output tokens · latest per series",
+      "description": "Sum of the last reported value per output-token series in the selected range. When invocations share a series, only its latest value contributes.",
       "gridPos": {
         "h": 4,
         "w": 4,
         "x": 8,
-        "y": 1
+        "y": 20
       },
       "datasource": {
         "type": "prometheus",
@@ -226,25 +847,59 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
+                "color": "gray",
                 "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
               }
             ]
-          }
+          },
+          "noValue": "unavailable",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
           "calcs": [
-            "lastNotNull"
+            "last"
           ],
           "fields": "",
           "values": false
         },
         "colorMode": "value",
         "graphMode": "none",
-        "textMode": "auto"
+        "textMode": "value"
       },
       "targets": [
         {
@@ -257,13 +912,13 @@
     {
       "id": 5,
       "type": "stat",
-      "title": "Estimated cost (USD)",
-      "description": "Each emitter's own estimate from its meter price table, not a provider invoice. Claude Opus 5.5 is priced at its list price, USD 4.00 input / 20.00 output per million tokens with cache reads at USD 0.20; runs recorded before that row was aligned used USD 5.00 / 25.00.",
+      "title": "Estimated cost (USD) · latest per series",
+      "description": "Sum of the last reported value per cost series in the selected range. When invocations share a series, only its latest estimate contributes. Pricing coverage may be partial. This excludes native subscription usage and cannot establish billing.",
       "gridPos": {
         "h": 4,
         "w": 4,
         "x": 12,
-        "y": 1
+        "y": 20
       },
       "datasource": {
         "type": "prometheus",
@@ -279,26 +934,60 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
+                "color": "gray",
                 "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
               }
             ]
           },
-          "decimals": 2
+          "decimals": 2,
+          "noValue": "unavailable",
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
           "calcs": [
-            "lastNotNull"
+            "last"
           ],
           "fields": "",
           "values": false
         },
         "colorMode": "value",
         "graphMode": "none",
-        "textMode": "auto"
+        "textMode": "value"
       },
       "targets": [
         {
@@ -311,13 +1000,13 @@
     {
       "id": 6,
       "type": "stat",
-      "title": "Cache-read ratio (receipt)",
-      "description": "Cache-read tokens over total input tokens, from the receipt-driven histograms (tier0_genai_client_cache_token_usage and gen_ai_client_token_usage), where input always includes cached tokens. A single-request run cannot read its own cache.",
+      "title": "Receipt · observed cache reads (5m)",
+      "description": "Observed cache-read tokens per model over five minutes. Zero requires a new measured cache sample. A complete ratio is unavailable because counts and timestamps cannot prove matched request coverage or a positive input denominator. Missing splits stay unavailable.",
       "gridPos": {
         "h": 4,
         "w": 4,
         "x": 16,
-        "y": 1
+        "y": 20
       },
       "datasource": {
         "type": "prometheus",
@@ -325,7 +1014,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "short",
+          "noValue": "unavailable",
           "color": {
             "mode": "thresholds"
           },
@@ -333,39 +1023,64 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "red",
+                "color": "gray",
                 "value": null
               },
               {
-                "color": "yellow",
-                "value": 0.5
-              },
-              {
-                "color": "green",
-                "value": 0.8
+                "color": "blue",
+                "value": 0
               }
             ]
           },
-          "decimals": 1
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       },
       "options": {
         "reduceOptions": {
           "calcs": [
-            "lastNotNull"
+            "last"
           ],
           "fields": "",
           "values": false
         },
         "colorMode": "value",
         "graphMode": "none",
-        "textMode": "auto"
+        "textMode": "value_and_name"
       },
       "targets": [
         {
-          "expr": "sum(last_over_time(tier0_genai_client_cache_token_usage_sum{tier0_genai_cache_token_type=\"cache_read\", gen_ai_request_model=~\"$model\"}[$__range])) / sum(last_over_time(gen_ai_client_token_usage_sum{gen_ai_token_type=\"input\", gen_ai_request_model=~\"$model\"}[$__range]))",
+          "expr": "tier0:genai_cache_read_tokens_observed_5m and (time() - timestamp(tier0:genai_cache_read_tokens_observed_5m) < 60)",
           "instant": true,
+          "legendFormat": "{{gen_ai_request_model}} · cache reads",
           "refId": "A"
         }
       ]
@@ -373,13 +1088,13 @@
     {
       "id": 7,
       "type": "stat",
-      "title": "Non-valid receipt share",
-      "description": "Share of GenAI meter receipt checks that were not valid (unavailable, stale, corrupt, digest or identity mismatch). This stack exports no per-request error series, so this is the error rate it can state.",
+      "title": "Receipt · validation snapshot (5m)",
+      "description": "Statuses with a positive counter change over a complete five-minute window. Unchanged or missing series are unavailable. Only verified_empty proves an empty receipt. Invalid statuses identify validation failures. No matched check population exists for a window share. This says nothing about work or billing.",
       "gridPos": {
         "h": 4,
         "w": 4,
         "x": 20,
-        "y": 1
+        "y": 20
       },
       "datasource": {
         "type": "prometheus",
@@ -387,7 +1102,8 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "short",
+          "noValue": "unavailable",
           "color": {
             "mode": "thresholds"
           },
@@ -395,39 +1111,161 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "green",
+                "color": "gray",
                 "value": null
               },
               {
-                "color": "yellow",
-                "value": 0.05
-              },
-              {
-                "color": "red",
-                "value": 0.25
+                "color": "blue",
+                "value": 0
               }
             ]
           },
-          "decimals": 1
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(unavailable)$"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "range",
+                    "options": {
+                      "from": 0,
+                      "to": null,
+                      "result": {
+                        "text": "unavailable",
+                        "color": "gray"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(verified_empty)$"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "range",
+                    "options": {
+                      "from": 0,
+                      "to": null,
+                      "result": {
+                        "text": "verified empty",
+                        "color": "yellow"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(valid)$"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "range",
+                    "options": {
+                      "from": 0,
+                      "to": null,
+                      "result": {
+                        "text": "valid",
+                        "color": "blue"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(invalid_observation|corrupt|stale|legacy|identity_mismatch|digest_mismatch)$"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "range",
+                    "options": {
+                      "from": 0,
+                      "to": null,
+                      "result": {
+                        "text": "invalid",
+                        "color": "red"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "reduceOptions": {
           "calcs": [
-            "lastNotNull"
+            "last"
           ],
           "fields": "",
           "values": false
         },
         "colorMode": "value",
         "graphMode": "none",
-        "textMode": "auto"
+        "textMode": "value_and_name"
       },
       "targets": [
         {
-          "expr": "sum(last_over_time(tier0_genai_receipt_status_total{tier0_genai_receipt_status!~\"valid|verified_empty\"}[$__range])) / sum(last_over_time(tier0_genai_receipt_status_total[$__range]))",
+          "expr": "tier0:genai_receipt_status_advanced_5m and (time() - timestamp(tier0:genai_receipt_status_advanced_5m) < 60)",
           "instant": true,
+          "legendFormat": "{{tier0_genai_receipt_status}}",
           "refId": "A"
         }
       ]
@@ -441,20 +1279,20 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 5
+        "y": 24
       },
       "panels": []
     },
     {
       "id": 9,
-      "type": "timeseries",
+      "type": "stat",
       "title": "Tokens by type",
-      "description": "Token counters by type per window. Each run reports once under its own instance id and its series expires from the collector after five minutes, so this panel reads the last value of every series in the window instead of a rate.",
+      "description": "Each interval sums the last reported value per series by token type. Invocations can share a series. The sparkline shows the selected range and the value shows the latest interval.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 6
+        "y": 25
       },
       "datasource": {
         "type": "prometheus",
@@ -463,33 +1301,66 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "custom": {
-            "drawStyle": "bars",
-            "fillOpacity": 60,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
             }
-          }
+          ]
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
+        "reduceOptions": {
           "calcs": [
-            "max",
-            "lastNotNull"
-          ]
+            "last"
+          ],
+          "fields": "",
+          "values": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value_and_name"
       },
       "interval": "5m",
       "targets": [
@@ -502,14 +1373,14 @@
     },
     {
       "id": 10,
-      "type": "timeseries",
+      "type": "stat",
       "title": "Cache tokens by kind (receipt)",
-      "description": "Uncached, cache-creation and cache-read input tokens from validated meter receipts.",
+      "description": "Uncached, cache-creation and cache-read input tokens from validated meter receipts. Sparkline shows the selected range. The value is the latest interval snapshot.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 6
+        "y": 25
       },
       "datasource": {
         "type": "prometheus",
@@ -518,33 +1389,66 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "custom": {
-            "drawStyle": "bars",
-            "fillOpacity": 60,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
             }
-          }
+          ]
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
+        "reduceOptions": {
           "calcs": [
-            "max",
-            "lastNotNull"
-          ]
+            "last"
+          ],
+          "fields": "",
+          "values": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value_and_name"
       },
       "interval": "5m",
       "targets": [
@@ -557,14 +1461,14 @@
     },
     {
       "id": 11,
-      "type": "timeseries",
-      "title": "Cache-read ratio by job",
-      "description": "Cache-read over input tokens from each emitter's own counters. Emitters that count only uncached tokens as input can exceed 100%; the receipt ratio above is the strict one.",
+      "type": "stat",
+      "title": "Reported cache reads by job",
+      "description": "Reported cache-read counters by job. Input scope varies by emitter, and matched request coverage is unproven. The sparkline shows the selected range and the value shows the latest interval.",
       "gridPos": {
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 14
+        "y": 33
       },
       "datasource": {
         "type": "prometheus",
@@ -572,41 +1476,74 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "showPoints": "auto",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none",
-              "group": "A"
+          "unit": "short",
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
             }
-          }
+          ]
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
+        "reduceOptions": {
           "calcs": [
-            "max",
-            "lastNotNull"
-          ]
+            "last"
+          ],
+          "fields": "",
+          "values": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value_and_name"
       },
       "interval": "5m",
       "targets": [
         {
-          "expr": "sum by (exported_job) (last_over_time(gen_ai_client_token_usage_total{gen_ai_token_type=\"cache_read\", gen_ai_request_model=~\"$model\", noesis_framework=~\"$framework\"}[$__interval])) / sum by (exported_job) (last_over_time(gen_ai_client_token_usage_total{gen_ai_token_type=\"input\", gen_ai_request_model=~\"$model\", noesis_framework=~\"$framework\"}[$__interval]))",
-          "legendFormat": "{{exported_job}}",
-          "refId": "A"
+          "expr": "sum by (exported_job) (last_over_time(gen_ai_client_token_usage_total{gen_ai_token_type=\"cache_read\", gen_ai_request_model=~\"$model\", noesis_framework=~\"$framework\"}[$__interval]))",
+          "legendFormat": "{{exported_job}} · cache reads",
+          "refId": "B"
         }
       ]
     },
@@ -619,20 +1556,20 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 22
+        "y": 41
       },
       "panels": []
     },
     {
       "id": 13,
-      "type": "timeseries",
-      "title": "Estimated cost by framework",
-      "description": "Estimated USD per window by emitting framework. Each run reports once under its own instance id and its series expires from the collector after five minutes, so this panel reads the last value of every series in the window instead of a rate.",
+      "type": "stat",
+      "title": "Estimated cost by framework · reported estimates only",
+      "description": "Each interval sums the last reported USD estimate per series by framework. Invocations can share a series. The sparkline shows the selected range and the value shows the latest interval.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 23
+        "y": 42
       },
       "datasource": {
         "type": "prometheus",
@@ -641,33 +1578,66 @@
       "fieldConfig": {
         "defaults": {
           "unit": "currencyUSD",
-          "custom": {
-            "drawStyle": "bars",
-            "fillOpacity": 60,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
             }
-          }
+          ]
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
+        "reduceOptions": {
           "calcs": [
-            "max",
-            "lastNotNull"
-          ]
+            "last"
+          ],
+          "fields": "",
+          "values": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value_and_name"
       },
       "interval": "5m",
       "targets": [
@@ -681,13 +1651,13 @@
     {
       "id": 14,
       "type": "bargauge",
-      "title": "Estimated cost by job (selected range)",
-      "description": "The fifteen jobs with the highest estimated USD in the selected range.",
+      "title": "Estimated cost by job (selected range) · reported estimates only",
+      "description": "Ranks up to fifteen jobs by the sum of the last reported USD estimate per series in the selected range. Invocations can share a series.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 23
+        "y": 42
       },
       "datasource": {
         "type": "prometheus",
@@ -697,9 +1667,51 @@
         "defaults": {
           "unit": "currencyUSD",
           "color": {
-            "mode": "palette-classic"
+            "mode": "thresholds"
           },
-          "min": 0
+          "noValue": "unavailable",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       },
@@ -727,26 +1739,26 @@
     {
       "id": 15,
       "type": "row",
-      "title": "Request duration",
+      "title": "Batch operation duration",
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 31
+        "y": 50
       },
       "panels": []
     },
     {
       "id": 16,
-      "type": "timeseries",
+      "type": "stat",
       "title": "Operation duration (p50 / p95)",
-      "description": "gen_ai.client.operation.duration from validated receipts. For batch work this is submission to terminal state, not a single request round trip.",
+      "description": "gen_ai.client.operation.duration from validated receipts. For batch work this is submission to terminal state, not a single request round trip. Sparkline shows the selected range. The value is the latest interval snapshot.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 32
+        "y": 51
       },
       "datasource": {
         "type": "prometheus",
@@ -755,33 +1767,66 @@
       "fieldConfig": {
         "defaults": {
           "unit": "s",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "showPoints": "auto",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "none",
-              "group": "A"
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
             }
-          }
+          ]
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
+        "reduceOptions": {
           "calcs": [
-            "max",
-            "lastNotNull"
-          ]
+            "last"
+          ],
+          "fields": "",
+          "values": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value_and_name"
       },
       "interval": "5m",
       "targets": [
@@ -799,14 +1844,14 @@
     },
     {
       "id": 17,
-      "type": "timeseries",
+      "type": "stat",
       "title": "Operations by batch terminal status",
-      "description": "Count of timed operations by how the batch ended (ended, failed, expired, cancelled).",
+      "description": "Count of timed operations by how the batch ended (ended, failed, expired, cancelled). Sparkline shows the selected range. The value is the latest interval snapshot.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 32
+        "y": 51
       },
       "datasource": {
         "type": "prometheus",
@@ -815,33 +1860,66 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "custom": {
-            "drawStyle": "bars",
-            "fillOpacity": 60,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
             }
-          }
+          ]
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
+        "reduceOptions": {
           "calcs": [
-            "max",
-            "lastNotNull"
-          ]
+            "last"
+          ],
+          "fields": "",
+          "values": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value_and_name"
       },
       "interval": "5m",
       "targets": [
@@ -861,20 +1939,20 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 40
+        "y": 59
       },
       "panels": []
     },
     {
       "id": 19,
-      "type": "timeseries",
-      "title": "Meter receipt status",
-      "description": "Result of each GenAI meter receipt check. The paper-farm tick accepts a receipt for at most one hour after the run that wrote it, then reports stale.",
+      "type": "stat",
+      "title": "Receipt status counters · snapshot",
+      "description": "Last reported counter values grouped by validation label. Repeated or unchanged values provide no evidence of a new check. Only verified_empty identifies a verified empty receipt. Sparkline shows the selected range. The value is the latest interval snapshot.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 41
+        "y": 60
       },
       "datasource": {
         "type": "prometheus",
@@ -883,33 +1961,163 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "custom": {
-            "drawStyle": "bars",
-            "fillOpacity": 60,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
             }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
-          "calcs": [
-            "max",
-            "lastNotNull"
           ]
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(unavailable)$"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "range",
+                    "options": {
+                      "from": 0,
+                      "to": null,
+                      "result": {
+                        "text": "unavailable",
+                        "color": "gray"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(verified_empty)$"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "range",
+                    "options": {
+                      "from": 0,
+                      "to": null,
+                      "result": {
+                        "text": "verified empty",
+                        "color": "yellow"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(valid)$"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "range",
+                    "options": {
+                      "from": 0,
+                      "to": null,
+                      "result": {
+                        "text": "valid",
+                        "color": "blue"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(invalid_observation|corrupt|stale|legacy|identity_mismatch|digest_mismatch)$"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "range",
+                    "options": {
+                      "from": 0,
+                      "to": null,
+                      "result": {
+                        "text": "invalid",
+                        "color": "red"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value_and_name"
       },
       "interval": "5m",
       "targets": [
@@ -922,14 +2130,14 @@
     },
     {
       "id": 20,
-      "type": "timeseries",
+      "type": "stat",
       "title": "Absent observations by reason",
-      "description": "Observations that could not be measured, by meter and reason.",
+      "description": "Observations that could not be measured, by meter and reason. Sparkline shows the selected range. The value is the latest interval snapshot.",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 41
+        "y": 60
       },
       "datasource": {
         "type": "prometheus",
@@ -938,33 +2146,66 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "custom": {
-            "drawStyle": "bars",
-            "fillOpacity": 60,
-            "lineWidth": 1,
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
+          "noValue": "unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "gray",
+                "value": null
+              },
+              {
+                "color": "blue",
+                "value": 0
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
+            },
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "purple"
+                },
+                "Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                },
+                "-Infinity": {
+                  "text": "unavailable",
+                  "color": "gray"
+                }
+              }
             }
-          }
+          ]
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "displayMode": "table",
-          "placement": "bottom",
+        "reduceOptions": {
           "calcs": [
-            "max",
-            "lastNotNull"
-          ]
+            "last"
+          ],
+          "fields": "",
+          "values": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "value_and_name"
       },
       "interval": "5m",
       "targets": [

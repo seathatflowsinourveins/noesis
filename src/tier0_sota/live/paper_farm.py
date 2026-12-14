@@ -6278,6 +6278,9 @@ class AlpacaPaperLane:
     _drawdown_tripped: bool = field(default=False, init=False)
     _account_entries_gated: bool = field(default=False, init=False)
     supervised_stops: dict[str, ExtendedHoursStopSupervision] = field(default_factory=dict)
+    # Tranche declines outlive individual guard rebuilds, but never affect exits.
+    pyramid_venue_declined: bool = field(default=False, init=False)
+    pyramid_refused_until_mono: dict[str, float] = field(default_factory=dict, init=False)
     counters: dict[str, int] = field(
         default_factory=lambda: {
             "fills": 0,
@@ -8546,6 +8549,9 @@ class AlpacaPaperLane:
                 reconcile_cycle.get("backlog_remaining")
             )
             payload["reconcile_caught_up"] = bool(reconcile_cycle.get("reconcile_caught_up"))
+        elif observation and is_paper:
+            # A request can fail before producing an outcome. Never reuse a previous poll.
+            payload["reconcile_caught_up"] = False
         payload["markout_refresh_deferrals"] = max(
             int(self.counters.get("markout_refresh_deferrals", 0)),
             int(prior.get("markout_refresh_deferrals") or 0),
@@ -8595,6 +8601,10 @@ class AlpacaPaperLane:
             payload["reconcile_status"] = "FAILING"
             if eff_parked_count > 0 and not payload.get("last_reconcile_error"):
                 payload["last_reconcile_error"] = f"unresolved_parked_fills={eff_parked_count}"
+        elif observation and is_paper and payload.get("reconcile_status") != "FAILING":
+            # A checkpoint with backlog proves progress only. Keep an outstanding fault
+            # until a clean poll clears it, and withdraw any previous success.
+            payload["reconcile_status"] = "UNVERIFIED"
         if is_paper and payload.get("reconcile_status") == "OK":
             # An OK paper lane states no error: the text of a fault that has cleared (also one the
             # observe cycle's parked-fill step cleared) stays in the log only.
@@ -8602,20 +8612,27 @@ class AlpacaPaperLane:
         _atomic_write_json(self.status_path, payload)
         return payload
 
-    def stamp_inventory_parity(self, inventory_parity: Mapping[str, Any]) -> dict[str, Any]:
+    def stamp_inventory_parity(
+        self, inventory_parity: Mapping[str, Any], *, expected_observer_utc: str | None = None
+    ) -> dict[str, Any]:
         """Write a broker-vs-ledger inventory check into the lane status this cycle wrote.
 
         For the observe path that checks the inventory after every lane's reconcile is done, so
         a broker position read never takes from a lane's reconcile time. Only the inventory
-        keys change. A status that is missing or unreadable is left as it is (``{}``): the
-        check is never the thing that creates a lane status.
+        keys change. Leave a missing, unreadable or superseded observation untouched.
         """
         with _status_file_lock(self.status_path):
             try:
                 doc = json.loads(self.status_path.read_text("utf-8"))
             except (OSError, json.JSONDecodeError):
                 return {}
-            if not isinstance(doc, dict):
+            if (
+                not isinstance(doc, dict)
+                or doc.get("account_alias") != self.account
+                or not expected_observer_utc
+                or doc.get("last_observer_utc") != expected_observer_utc
+                or doc.get("inventory_parity_reason") != "not_checked"
+            ):
                 return {}
             _apply_inventory_parity_status(doc, inventory_parity)
             _atomic_write_json(self.status_path, doc)

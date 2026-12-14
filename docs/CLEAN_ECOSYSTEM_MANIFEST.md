@@ -1,6 +1,6 @@
 # Tier-0 Clean Ecosystem Manifest (`noesis`)
 
-- **Last Verified:** 2026-11-30 (programmatic SSOT: `ARCHITECTURE_MANIFEST.json` & `LLM_HARNESS_MANIFEST.json`)
+- **Last Verified:** 2026-12-14 (programmatic SSOT: `ARCHITECTURE_MANIFEST.json` & `LLM_HARNESS_MANIFEST.json`)
 - **Target Standalone Repository:** canonical native WSL2 `ext4` `~/noesis` (`$TIER0_REPO_ROOT`, branch `main`, Python 3.13 via `uv` + `mise` + `just`; `Z:\noesis` is kept only as a Disk-Z cold archive)
 - **Immutable Risk Kernel SHA-256 (`src/tier0_sota/risk.py`):** `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`
 - **Live Execution Guard:** `live_execution_enabled = False`, `paper_only = True`, zero live broker ports (`:4001`, `:7496`, `:8798`, `:8796`)
@@ -17,7 +17,7 @@
 | `fnox.toml` | Encrypted secret profiles (`jdx/fnox` + `age`) | Zero-plaintext `age` ciphertexts (`default`/`data`, `paper`, isolated dormant `live` per [ADR-0023](adr/ADR-0023.md)) with out-of-repo private key (`~/.config/fnox/age.txt`) |
 | `scripts/sync_manifest.py` | Programmatic SSOT manifest & ADR validator | Derives `ARCHITECTURE_MANIFEST.json` (`adr_graph`, `clean_sota_harness`) & `LLM_HARNESS_MANIFEST.json` deterministically from `upstream-map.toml`, living MADR 4.0 ADRs ([`CATALOG.md`](adr/CATALOG.md)), real repo files, and `risk.py` SHA-256 (`--write` / `--check`) |
 | `.pre-commit-config.yaml` | Upstream pre-commit hooks (`prek`) | Installed locally via `prek install` (`check-merge-conflict`, `check-toml`, `check-json`, `ruff-check`, `ruff-format`, `gitleaks`, `shellcheck`, `zizmor`, `ty`, `ast-grep`) |
-| `.github/workflows/*.yml` | Hardened upstream GitHub Actions suite (`8` workflows) | `ci`, `security`, `docs`, `release`, `multi-model-sota`, `compounding-sota-audit`, `dependabot-auto-merge`, `dependency-review` — full 40-char commit SHA pins, least-privilege `permissions`, `persist-credentials: false`, `zizmor --offline --persona=pedantic` (`0` findings), CycloneDX SBOM via `syft` on release, `trivy`, `gitleaks`, native `CodeQL`/`Dependabot` |
+| `.github/workflows/*.yml` | Hardened upstream GitHub Actions suite (`13` workflows) | `_pytest-shard`, `ci`, `compounding-sota-audit`, `dependabot-auto-merge`, `dependency-review`, `docs`, `multi-model-sota`, `policy-gate`, `pr-auto-update`, `release`, `security`, `t4-promptfoo`, `windows-hardening-ps-ci` — full 40-char commit SHA pins (`13/13` workflows, `0` unpinned actions), least-privilege `permissions`, `persist-credentials: false`, `zizmor --offline --persona=pedantic` (`0` findings), CycloneDX SBOM via `syft` on release, `trivy`, `gitleaks`, native `CodeQL`/`Dependabot` |
 | `.github/{dependabot.yml,CODEOWNERS,pull_request_template.md}` | Repo governance & dependency updates | Weekly `uv`, `github-actions`, and `docker` updates with 7-day cooldown; `@seathatflowsinourveins` code ownership on critical safety files |
 | `scripts/setup_clean_ecosystem.ps1` | Idempotent setup & health check | Verifies `.venv`, `risk.py` SHA-256, `6/6` stdio MCP parity, `15/15` hosted portals, Paper Farm readiness, and `0` live broker ports |
 | `scripts/check.ps1` | One-command Windows CI gate | Runs `risk.py` SHA-256, PS1 AST parse, `UV_LOCK_YFINANCE_MATCHES=0`, `LEGACY_MATCHES=0`, `ruff`, `ty`, `deptry`, `ast-grep`, `formal_risk_z3.py`, `nautilus_mcp_server.py --smoke`, `pytest -q`, and `gitleaks` |

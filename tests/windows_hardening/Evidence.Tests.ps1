@@ -88,7 +88,7 @@ Describe '425/e7225 Windows workflow provenance' {
         # policy checks every action. Bind each one to its reviewed publisher and release.
         function Assert-ActionProvenance([string]$Path) {
             $pins=@(
-                'step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0'
+                'step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0'
                 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1'
             )
             try { $source=Get-Content -LiteralPath $Path -ErrorAction Stop }
@@ -119,11 +119,13 @@ Describe '425/e7225 Windows workflow provenance' {
         $needle=switch ($Case) {
             'wrong publisher' { 'actions/checkout' }
             'wrong release' { 'v7.0.1' }
-            'runner branch' { 'aebdcf6156ab6691adf63218240e476564a1ed4c' }
+            'runner branch' { 'a0aec960f8e7f7f2a0335a089fb53d28a4bedeab' }
             default { '3d3c42e5aac5ba805825da76410c181273ba90b1' }
         }
+        $mutated=$script:originalWorkflow.Replace($needle,$Replacement)
+        $mutated | Should -Not -BeExactly $script:originalWorkflow
         $path=Join-Path $TestDrive 'changed.yml'
-        [IO.File]::WriteAllText($path,$script:originalWorkflow.Replace($needle,$Replacement))
+        [IO.File]::WriteAllText($path,$mutated)
         { Assert-ActionProvenance $path } | Should -Throw -ExpectedMessage $Reason
     }
     It 'fails explicitly as UNKNOWN for unavailable or inconclusive evidence' {

@@ -219,7 +219,7 @@ def test_sota_tracking_manifest_fails_closed_on_policy_violation(
 
 
 def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
-    """multi-model-sota.yml uses SHA-pinned v1.0.291/v1.14, gpt-6.2-astra, effort, and safe env."""
+    """multi-model-sota.yml uses SHA-pinned v1.0.296/v1.14, gpt-6.2-astra, effort, and safe env."""
     wf_path = REPO_ROOT / ".github" / "workflows" / "multi-model-sota.yml"
     raw_text = wf_path.read_text(encoding="utf-8")
     assert "GEMINI_API_KEY" not in raw_text
@@ -252,7 +252,7 @@ def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
     assert len(claude_action_steps) == 2
     for step in claude_action_steps:
         assert (
-            step["uses"] == "anthropics/claude-code-action@b316733c35db57a22f891345e735bf74e2ed4ac8"
+            step["uses"] == "anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f"
         )
         assert step["with"]["allow_fork_prs"] == "false"
         assert step["with"]["restrict_untrusted_prs"] == "true"
