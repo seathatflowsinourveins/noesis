@@ -419,6 +419,60 @@ def test_lost_verification_after_tranche_repair_does_not_resubmit(tmp_path: Path
     assert len(sim.calls("submit_order")) == 1
 
 
+@pytest.mark.parametrize("delayed_lookup", [False, True])
+def test_terminal_ioc_waits_for_both_lagging_positions(
+    tmp_path: Path, delayed_lookup: bool
+) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    old = sim.get_open_position(_SYM)
+    account = guard.lane.account
+    if delayed_lookup:
+        sim.fail_next("get_order_by_client_id", 503, times=2)
+    with (
+        patch.object(sim, "get_open_position", return_value=old),
+        patch.object(sim, "get_all_positions", return_value=[old]),
+    ):
+        result = _add(guard)
+        assert result["protection_pending"]
+        actions = ex.ensure_native_protective_stops(
+            farm, {_SYM: guard}, session="RTH", now_utc=_NOW
+        )
+        _, gaps = ex._coverage_rows(
+            farm,
+            {_SYM: guard},
+            {account: {_SYM: old}},
+            {account: sim.get_orders()},
+            session="RTH",
+            now_utc=_NOW,
+        )
+        second = _add(guard)
+        iocs = [c for c in sim.calls("submit_order") if c.payload["time_in_force"] == "ioc"]
+        assert len(iocs) == 1
+        assert second["reason"] == "PYRAMID_PROTECTION_PENDING"
+        assert gaps == [f"{account}:{_SYM}"]
+        assert f"{account}:{_SYM}:PYRAMID_POSITION_UNCONFIRMED" in actions
+        cid = guard.pyramid_pending_cid
+        assert cid == iocs[0].payload["client_order_id"]
+        # A subsequent 404 after a restart cannot turn a witnessed fill into an unsent intent.
+        guard = ex.restore_guards(farm, {account: {_SYM: old}})[_SYM]
+        sim.fail_next("get_order_by_client_id", 404)
+        ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+        assert guard.pyramid_pending_cid == cid
+    assert _position_qty(sim, _SYM) > _stop_cover_qty(sim, _SYM) == 1000
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+    assert guard.pyramid_pending_cid is None
+    assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) > 1000
+    _, gaps = ex._coverage_rows(
+        farm,
+        {_SYM: guard},
+        {account: {_SYM: sim.get_open_position(_SYM)}},
+        {account: sim.get_orders()},
+        session="RTH",
+        now_utc=_NOW,
+    )
+    assert not gaps
+
+
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
     _, guard, sim = _covered(tmp_path)
     (old,) = _resting_stops(sim, _SYM)

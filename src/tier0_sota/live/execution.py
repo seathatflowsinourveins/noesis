@@ -3119,6 +3119,7 @@ class Guard:
     # None is settled. An empty IOC id means only the protective leg remains to verify.
     pyramid_pending_cid: str | None = None
     pyramid_start_qty: Decimal | None = None
+    pyramid_terminal_fill_qty: Decimal | None = None
     pyramid_protective_cid: str | None = None
     macro_regime: int | None = None
     stress_vix_level: Decimal | None = None
@@ -4084,6 +4085,7 @@ class Guard:
         if self.pyramid_pending_cid is not None:
             payload["pyramid_pending_cid"] = self.pyramid_pending_cid
             payload["pyramid_start_qty"] = self.pyramid_start_qty
+            payload["pyramid_terminal_fill_qty"] = self.pyramid_terminal_fill_qty
             payload["pyramid_protective_cid"] = self.pyramid_protective_cid
         if self.deferred_residual_exit:
             payload["deferred_residual_exit"] = True
@@ -4109,6 +4111,9 @@ class Guard:
             return
         self.pyramid_pending_cid = parsed.get("pyramid_pending_cid")
         self.pyramid_start_qty = runner._positive_decimal(parsed.get("pyramid_start_qty"))
+        self.pyramid_terminal_fill_qty = runner._positive_decimal(
+            parsed.get("pyramid_terminal_fill_qty")
+        )
         self.pyramid_protective_cid = parsed.get("pyramid_protective_cid")
         rev_dec = parsed.get("reconcile_reverse_decision")
         if self.reconcile_reverse_decision is None and isinstance(rev_dec, Mapping):
@@ -11839,9 +11844,9 @@ def ensure_native_protective_stops(
                 and not guard.triggered
                 and not guard.reverse_flatten
             ):
-                before = (guard.pyramid_pending_cid, guard.pyramid_protective_cid, guard.stop)
+                before = (guard._reconcile_state_payload(), guard.stop)
                 book, fault = _pyramid_reconcile(guard, now_utc, listed_qty=abs_qty)
-                if before != (guard.pyramid_pending_cid, guard.pyramid_protective_cid, guard.stop):
+                if before != (guard._reconcile_state_payload(), guard.stop):
                     guard.save()
                 if fault:
                     actions.append(f"{acct}:{sym}:{fault}")
@@ -14803,6 +14808,23 @@ def _pyramid_order(broker: Any, cid: str, symbol: str) -> tuple[Any | None, bool
     return order, False
 
 
+def _pyramid_terminal_fill(order: Any, side: str) -> Decimal | None:
+    """Only a terminal order with explicit, consistent quantities proves a fill."""
+    status = _order_status_text(order)
+    filled = _parse_finite_decimal(getattr(order, "filled_qty", None))
+    requested = runner._positive_decimal(getattr(order, "qty", None))
+    if (
+        status in TERMINAL
+        and _enum_text(getattr(order, "side", "")) == side
+        and filled is not None
+        and requested is not None
+        and 0 <= filled <= requested
+        and (status != "filled" or filled == requested)
+    ):
+        return filled
+    return None
+
+
 def _pyramid_reconcile(
     guard: Guard,
     now: datetime,
@@ -14825,6 +14847,15 @@ def _pyramid_reconcile(
     fault = None
     if guard.pyramid_pending_cid and ioc is None and not ioc_missing:
         ioc, ioc_missing = _pyramid_order(broker, guard.pyramid_pending_cid, sym)
+    filled = guard.pyramid_terminal_fill_qty
+    if guard.pyramid_pending_cid and filled is None and _order_status_text(ioc) in TERMINAL:
+        filled = _pyramid_terminal_fill(ioc, "buy" if long else "sell")
+        if filled is None:
+            fault = "PYRAMID_FILL_UNCONFIRMED"
+        elif filled > 0:
+            # A later lookup may read 404 even after a witnessed fill. Keep the
+            # evidence across unreadable books, supervisor passes and restarts.
+            guard.pyramid_terminal_fill_qty = filled
     for attempt in range(3):
         # Size only from a pair read after the last order lookup (including an exit fill).
         cid = guard.pyramid_protective_cid
@@ -14840,29 +14871,27 @@ def _pyramid_reconcile(
                 if attempt and cid:
                     return None, "PYRAMID_PROTECTION_PENDING"
                 return None, "PYRAMID_BOOK_UNREADABLE"
-        if guard.pyramid_pending_cid and ioc_missing and book.ioc_absent_at_start:
+        if guard.pyramid_pending_cid and filled is not None:
+            # Both position endpoints can lag the IOC together. A return to the
+            # starting quantity requires evidence that the residual actually left.
+            offset = (
+                cid is not None
+                and cid.startswith("exit-pyr-")
+                and _order_type_text(order) == "market"
+                and _pyramid_terminal_fill(order, side.value) == filled
+            )
+            if filled and (
+                (book.qty == guard.pyramid_start_qty and not offset)
+                or (listed_qty is not None and book.qty != listed_qty)
+            ):
+                fault = "PYRAMID_POSITION_UNCONFIRMED"
+            else:
+                guard.pyramid_pending_cid = ""
+                guard.pyramid_terminal_fill_qty = None
+        elif guard.pyramid_pending_cid and ioc_missing and book.ioc_absent_at_start:
             # A crash can leave a durable intent before the first submit. Never
             # infer absence from a timeout or a 404 without the matching book.
             guard.pyramid_pending_cid = ""
-        if guard.pyramid_pending_cid and _order_status_text(ioc) in TERMINAL:
-            # Settle the IOC on its own evidence. A separate exit or another fill can
-            # already have changed the inventory that needs protecting.
-            filled = _parse_finite_decimal(getattr(ioc, "filled_qty", None))
-            requested = runner._positive_decimal(getattr(ioc, "qty", None))
-            if (
-                _enum_text(getattr(ioc, "side", "")) == ("buy" if long else "sell")
-                and filled is not None
-                and requested is not None
-                and 0 <= filled <= requested
-                and (_order_status_text(ioc) != "filled" or filled == requested)
-            ):
-                guard.pyramid_pending_cid = ""
-                # A terminal fill can lead the position read. If it still shows the
-                # starting quantity, await the supervisor's independent inventory.
-                if filled and listed_qty is None and book.qty == guard.pyramid_start_qty:
-                    fault = "PYRAMID_POSITION_UNCONFIRMED"
-            else:
-                fault = "PYRAMID_FILL_UNCONFIRMED"
         if guard.pyramid_pending_cid:
             fault = fault or "PYRAMID_IOC_UNRESOLVED"
         retry_cid = cid if missing and book.stop_absent_and_free else None
@@ -15488,6 +15517,7 @@ def execute_house_money_pyramid_tranche(
         if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=False):
             return _blocked("PROTECTIVE_EXIT_RATE_RESERVE_ONLY", plan=plan)
     guard.pyramid_pending_cid = add_cid
+    guard.pyramid_terminal_fill_qty = None
     guard.pyramid_start_qty = abs_qty
     guard.save()
     # Persisting the intent can outlast the audit. No IOC has been sent yet, so
