@@ -11,6 +11,11 @@ import pytest
 from fastapi.testclient import TestClient
 from tests import movers_support
 
+from tier0_sota.live.ranking_contract import (
+    GRAND_MARKET_RANKING_SCHEMA,
+    RISK_KERNEL_SHA256,
+    build_scan_id,
+)
 from tier0_sota.live.terminal_feed_store import notify_terminal_feed_updated
 from tier0_sota.openbb_backend import main
 
@@ -2471,6 +2476,7 @@ _LIVE = "ALPACA_LIVE1"
 @pytest.fixture
 def evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     _set_clock(monkeypatch, _RTH)
+    movers_support.isolate(monkeypatch, tmp_path)
     paper, live = _setup_dirs(tmp_path, monkeypatch)
     monkeypatch.setattr(main, "TV_PACK_DIR", tmp_path / "tv")
     monkeypatch.setenv("TIER0_VALKEY_ENABLED", "0")
@@ -2479,7 +2485,8 @@ def evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
 
     def put(name: str, root: Path, filename: str, **data: Any) -> None:
         paths[name] = root / (filename + ".json")
-        paths[name].write_text(json.dumps(dict(generated_at_utc=stamp, **data)))
+        data.setdefault("generated_at_utc", stamp)
+        paths[name].write_text(json.dumps(data))
 
     pos = dict(symbol="TEST", side="LONG", qty=3)
     put(
@@ -2530,10 +2537,31 @@ def evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
         enforceable_managed_covered_shares=0,
         unprotected_shares_count=0,
     )
-    put("ranking", paper, "grand_market_ranking_manifest", ranked_symbols=[])
-    put("feed", paper, Path(main.TERMINAL_FEED_MANIFEST_FILENAME).stem, symbols={})
+    scan = movers_support.scanner([{"symbol": "TEST", "last_price": 11}], stamp)
+    put("movers", paper, "live_whole_market_movers_manifest", **scan)
+    put(
+        "feed",
+        paper,
+        Path(main.TERMINAL_FEED_MANIFEST_FILENAME).stem,
+        **movers_support.terminal(["TEST"], stamp),
+    )
+    put(
+        "ranking",
+        paper,
+        "grand_market_ranking_manifest",
+        schema_version=GRAND_MARKET_RANKING_SCHEMA,
+        scan_code_digest=movers_support.DIGEST,
+        scan_id=build_scan_id(stamp, movers_support.DIGEST),
+        as_of_utc=stamp,
+        paper_only=True,
+        live_execution_enabled=False,
+        risk_kernel_sha256=RISK_KERNEL_SHA256,
+        universe_scanned=11,
+        top_candidates=scan["full_market_top_movers"],
+        disarmed_symbols=[],
+        disarmed_candidates=[],
+    )
     put("live_feed", live, Path(main.TERMINAL_FEED_MANIFEST_FILENAME).stem, symbols={})
-    put("movers", paper, "live_whole_market_movers_manifest", entries=[dict(symbol="TEST")])
     for plane, root, acct in (("paper", paper, _PA), ("live", live, _LIVE)):
         row = dict(
             **pos,
@@ -2820,22 +2848,41 @@ def test_629_raw(evidence, mode):
     assert row["telemetry_protection_certified"] is False and row["protection_reason"]
 
 
-def _watch_movers(evidence: dict[str, Path], source: str, monkeypatch: pytest.MonkeyPatch) -> None:
+async def _assert_no_movers_frame(
+    paths: tuple[Path, ...], initial: dict[str, Any], signature: tuple[str, ...]
+) -> None:
+    """Drive one real watcher evaluation at the frozen clock, then inspect its output queue."""
+    stop = asyncio.Event()
+    wake = asyncio.Event()
+    wake.set()
+    loop = asyncio.get_running_loop()
+    frames: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    def snapshot() -> list[dict[str, Any]]:
+        rows = main.finos_live_movers()["rowData"]
+        loop.call_soon_threadsafe(stop.set)
+        return rows
+
+    async with asyncio.timeout(5):
+        await main._manifest_mtime_watcher(
+            paths,
+            snapshot,
+            "symbol",
+            {initial["id"]: main._row_diff_fingerprint(initial)},
+            frames,
+            initial_sig=signature,
+            authoritative_watch_paths=paths[:2],
+            wake_event=wake,
+            stop_event=stop,
+        )
+    assert stop.is_set()
+    with pytest.raises(asyncio.QueueEmpty):
+        frames.get_nowait()
+
+
+def _watch_movers(evidence: dict[str, Path], source: str) -> None:
     """A watched symbol carries market evidence only, never account protection."""
-    movers_support.isolate(monkeypatch, evidence["movers"].parent.parent)
-    stamp = _fresh_ts()
-    scanner = movers_support.scanner([{"symbol": "TEST", "last_price": 11}], stamp)
-    evidence["movers"].write_text(json.dumps(scanner))
-    evidence["feed"].write_text(json.dumps(movers_support.terminal(["TEST"], stamp)))
     paths = tuple(evidence[name] for name in ("movers", "ranking", "feed"))
-    stream = main._stream_finos_aggrid_ws
-
-    async def verify_watch(websocket: Any, **kwargs: Any) -> None:
-        assert kwargs["watch_paths"] == paths
-        async with asyncio.timeout(5):
-            await stream(websocket, **kwargs)
-
-    monkeypatch.setattr(main, "_stream_finos_aggrid_ws", verify_watch)
     path = evidence[source]
     with TestClient(main.app).websocket_connect("/ws/finos_live_movers") as ws:
         frame = ws.receive_json()
@@ -2850,6 +2897,7 @@ def _watch_movers(evidence: dict[str, Path], source: str, monkeypatch: pytest.Mo
         if path not in paths:
             # An unreadable trading file cannot invalidate the public market projection.
             assert main._stat_signature(paths) == signature
+            asyncio.run(_assert_no_movers_frame(paths, initial, signature))
             row = main.finos_live_movers()["rowData"][0]
             assert row["id"] == "TEST" and row["feed_status"] == "CURRENT"
             assert row["last_price"] == 11 and "protection_reason" not in row
@@ -2861,6 +2909,8 @@ def _watch_movers(evidence: dict[str, Path], source: str, monkeypatch: pytest.Mo
         assert change["op"] == "upsert"
         rows = {row["id"]: row for row in change["rows"]}
         assert set(rows) == {"UNAVAILABLE", "TEST"}
+        assert rows["UNAVAILABLE"]["feed_status"] == "UNAVAILABLE"
+        assert not any(row["feed_status"] == "CURRENT" for row in rows.values())
         assert rows["TEST"]["generation_hash"] == initial["generation_hash"]
         assert rows["TEST"]["source_age_s"] == 3 and rows["TEST"]["feed_status"] == "STALE"
         for row in rows.values():
@@ -2898,8 +2948,22 @@ def _watch_movers(evidence: dict[str, Path], source: str, monkeypatch: pytest.Mo
     ],
 )
 def test_629_watch(evidence, stream, source, monkeypatch):
+    serve = main._stream_finos_aggrid_ws
+
+    async def bounded_stream(websocket: Any, **kwargs: Any) -> None:
+        if stream == "movers":
+            assert kwargs["watch_paths"] == tuple(
+                evidence[k] for k in ("movers", "ranking", "feed")
+            )
+        async with asyncio.timeout(5) as deadline:
+            await serve(websocket, **kwargs)
+        # The stream handles cancellation during disconnect, so force the test channel closed.
+        if deadline.expired():
+            raise TimeoutError(f"Timed out watching {stream}/{source}")
+
+    monkeypatch.setattr(main, "_stream_finos_aggrid_ws", bounded_stream)
     if stream == "movers":
-        _watch_movers(evidence, source, monkeypatch)
+        _watch_movers(evidence, source)
         return
     path = evidence[source]
     key = _IB if source == "ibkr" else _PA
