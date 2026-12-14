@@ -1715,6 +1715,7 @@
     "tests/windows_hardening/Evidence.Tests.ps1",
     "tests/windows_hardening/Host.Tests.ps1",
     "tests/windows_hardening/Native.Tests.ps1",
+    "tests/windows_hardening/Preflight.Tests.ps1",
     "tests/windows_hardening/Recovery.Tests.ps1",
     "tests/windows_hardening/Transitions.Tests.ps1",
     "upstream-map.toml",
