@@ -1,0 +1,135 @@
+# Banked API Keys & Off-Hot-Path SOTA Framework Runbook (`noesis`)
+
+**Scope:** Zero-plaintext banked API key scaffolding (`jdx/fnox` + `age`) for off-hot-path SOTA frameworks (`Promptfoo`, `Inspect AI`, `DSPy/GEPA`, `Pydantic AI`, `DBOS`, `evals/edgar_catalyst_workflow.py`) while strictly preserving first-party OAuth for interactive CLIs, zero LLM calls on the trading hot path, and immutable `src/tier0_sota/risk.py`.
+
+---
+
+## 1. Three-Lane Auth & Routing Split (`LLM_HARNESS_MANIFEST.json`)
+
+| Lane | Workload | Auth & Transport | Non-Negotiable Guardrails |
+| :--- | :--- | :--- | :--- |
+| **Lane 1 — Interactive First-Party OAuth** | Interactive `Antigravity`, `Claude Code`, `Codex`, `Gemini CLI`, `OpenCode`, `Pi` | Native first-party OAuth subscriptions | `zero_global_api_key_override: true`, `never_override_interactive_cli: true`, **OAuth strictly off any gateway** |
+| **Lane 2 — Programmatic Off-Hot-Path SOTA Frameworks** | `Promptfoo`, `Inspect AI`, `DSPy/GEPA`, `Pydantic AI`, `DBOS`, `evals/edgar_catalyst_workflow.py` | `fnox exec --profile api-bank -- <cmd>` + **direct official provider SDKs** (`anthropic`, `openai`, `google-genai`) | Allowed providers: `["anthropic", "openai", "google"]`; single WSL2 funded SQLite ledger (`funding.sqlite3`) + `$25.00` monthly JSONL pool cap (`evals.banked_api_pool_ledger`) |
+| **Lane 3 — Zero-LLM Trading Hot Path** | Scanner, `NautilusTrader v2` engine, Paper Farm, `risk.py` | **Deterministic code only (`0` LLM API calls)** | `src/tier0_sota/risk.py` SHA-256 `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847` immutable; `LIVE_EXECUTION_ENABLED=false` |
+
+### OmniRoute Ground Truth (`127.0.0.1:20128`)
+
+- **Not SOTA-Admitted for Banked API Keys:** Live read-only health/catalog inspection on WSL2 `http://127.0.0.1:20128` confirms OmniRoute is strictly a **legacy local reachability/discovery automation router** (`local_automation_router.banked_api_keys_admitted: false`).
+- **Mac Hard-Ban & OAuth Boundary:** `mac-sota-ecosystem` `ADR-0004` hard-bans `OmniRoute` (`:20128`, `org.omniroute.local.plist`, `LOCAL_OMNIROUTE_URL`). Consumer OAuth subscriptions MUST stay off any local or remote proxy.
+- **Canonical Lane-2 Path:** All banked API calls route directly to official provider endpoints via official SDKs (`anthropic`, `openai`, `google-genai`) with explicit model IDs and per-call spend metering (`evals/decimal_meter.py`).
+
+---
+
+## 2. Storing Encrypted Banked Keys (`fnox` `api-bank` Profile)
+
+The tracked project `fnox.toml` declares `[profiles.api-bank]` without declaring key entries inside the tracked file. Under `fnox 1.50+`, declaring a key in project `fnox.toml` shadows user-level `~/.config/fnox/config.toml`; keeping key declarations in user-level config (or untracked `fnox.local.toml`) avoids shadowing and keeps all ciphertexts out of Git history.
+
+Store each provider key interactively via hidden TTY prompt (never pass raw key values on the command line or in shell dotfiles):
+
+```bash
+# Recommended: store age-encrypted ciphertexts in user-level ~/.config/fnox/config.toml
+fnox set --global --profile api-bank ANTHROPIC_API_KEY --provider age
+fnox set --global --profile api-bank OPENAI_API_KEY --provider age
+fnox set --global --profile api-bank GEMINI_API_KEY --provider age
+
+# Optional workspace-local override (keep fnox.local.toml untracked; never commit)
+# fnox set --profile api-bank ANTHROPIC_API_KEY --provider age -c fnox.local.toml
+```
+
+> **Fail-Closed Google Key Rule (`evals/decimal_meter.py`):** Use **`GEMINI_API_KEY`** exclusively for Google banked runs. **Never** set `GOOGLE_API_KEY`, `PALM_API_KEY`, `VERTEX_API_KEY`, or `GOOGLE_GENAI_USE_VERTEXAI` — `resolve_google_api_key()` fails closed if any of those variables is present (even empty) to prevent silent billing against an unintended account.
+
+Verify profile configuration without echoing secret values:
+
+```bash
+fnox check --profile api-bank
+fnox --profile api-bank env --json --describe
+```
+
+---
+
+## 3. Per-Command Injection (`fnox exec --profile api-bank -- ...`)
+
+Never `export ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` globally in `~/.bashrc`, `~/.zshrc`, or systemd user environments (`zero_global_api_key_override: true`). Inject credentials strictly into a single off-hot-path child command:
+
+```bash
+# Verify presence inside child process without printing secret values
+fnox exec --profile api-bank -- sh -c 'for v in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY; do eval "[ -n \"\${$v:-}\" ]" && echo "$v=SET" || echo "$v=UNSET"; done'
+
+# Off-hot-path SOTA framework runs (direct official SDKs)
+fnox exec --profile api-bank -- uv run --no-sync python evals/dspy_self_reflect.py --help
+fnox exec --profile api-bank -- uv run --no-sync python evals/edgar_catalyst_workflow.py --help
+```
+
+---
+
+## 4. Single WSL2 Funded Spend Ledgers (Fail-Closed Accounting)
+
+Every paid off-hot-path workload must reserve worst-case spend before dispatch and reconcile against provider-verified usage receipts afterward:
+
+### A. Cross-Plane SQLite Funding Ledger (`dispatch_route.py funded`)
+
+Hosted on native WSL2 `ext4` inside a private `0700` directory (`funding.sqlite3` created exclusively at mode `0600` using rollback journal; zero WAL/SHM drift):
+
+```bash
+DISPATCH_ROUTE="$HOME/.gemini/antigravity/plugins/agy-sota-practice/skills/cross-session-handoff/scripts/dispatch_route.py"
+LEDGER_DIR="$HOME/.local/state/noesis-funded-ledger"
+mkdir -p -m 0700 "$LEDGER_DIR"
+
+# 1. One-time exclusive ledger initialization (prints {"decision": "initialized", "ledgerId": "..."})
+python3 "$DISPATCH_ROUTE" funded init --ledger-dir "$LEDGER_DIR"
+
+# 2. Reserve worst-case bound before a paid workload (signed grant JSON on stdin)
+python3 "$DISPATCH_ROUTE" funded reserve \
+  --ledger-dir "$LEDGER_DIR" \
+  --workload "<workload-id>" \
+  --product "<product>" \
+  --model "<exact-model-id>" < grant.json
+
+# 3. Reconcile terminal provider-verified usage receipt after completion
+python3 "$DISPATCH_ROUTE" funded reconcile \
+  --ledger-dir "$LEDGER_DIR" \
+  --workload "<workload-id>" \
+  --product "<product>" \
+  --model "<exact-model-id>" < receipt_grant.json
+```
+
+### B. Noesis Monthly Pool Cap Ledger (`evals.banked_api_pool_ledger`, `$25.00` UTC Cap)
+
+Enforces the `$25.00` monthly pool ceiling (`BANKED_API_POOL_MONTHLY_CAP_USD`) with `fcntl` serialization in `$TIER0_DATA_ROOT/manifests/banked_api_pool_ledger.<label>.jsonl`:
+
+```bash
+export TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+export TIER0_BANKED_API_POOL_LABEL="api-bank"
+
+# Open monthly pool ledger with verified month-to-date spend
+uv run --no-sync python -m evals.banked_api_pool_ledger open \
+  --pool "$TIER0_BANKED_API_POOL_LABEL" \
+  --month-to-date-spend-usd 0.00 \
+  --reason "initial api-bank pool opening"
+
+# Inspect current monthly spend and remaining headroom
+uv run --no-sync python -m evals.banked_api_pool_ledger show
+
+# Record an out-of-band adjustment if the same key was billed elsewhere
+uv run --no-sync python -m evals.banked_api_pool_ledger adjust \
+  --amount-usd 0.00 \
+  --reason "manual billing reconciliation"
+```
+
+---
+
+## 5. Budget-Capped GitHub Actions Environment (`sota-evals`)
+
+For opt-in CI evaluation runs, scope banked API keys strictly to a dedicated, protected GitHub Actions environment (`sota-evals`) with hard provider-console monthly spend caps (`$25` floor / `$0` unapproved card liability) and required human reviewers:
+
+```bash
+# Interactive hidden-input secret upload (zero plaintext values in shell history)
+gh secret set --env sota-evals ANTHROPIC_API_KEY
+gh secret set --env sota-evals OPENAI_API_KEY
+gh secret set --env sota-evals GEMINI_API_KEY
+
+# Verify secret names only (never prints values)
+gh secret list --env sota-evals
+```
+
+Keep default PR CI (`t4-promptfoo.yml`, `ci.yml`) credential-free and offline; never inject `sota-evals` secrets into untrusted pull request runs.

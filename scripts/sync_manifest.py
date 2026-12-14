@@ -3099,12 +3099,19 @@ def build_llm_harness_manifest(
             "by_upstream_source": dict(sorted(skills_by_source.items())),
         },
         "auth_and_routing_policy": {
-            "api_key_providers_allowed": ["anthropic", "openai"],
+            "api_key_providers_allowed": ["anthropic", "openai", "google"],
             "local_automation_router": {
                 "name": "omniroute",
                 "base_url": "http://127.0.0.1:20128",
                 "health_endpoint": "http://127.0.0.1:20128/api/health",
                 "oauth_auto_fallback": True,
+                "banked_api_keys_admitted": False,
+                "oauth_off_gateway_required": True,
+                "sota_routing_verdict": (
+                    "Legacy local WSL2 reachability/discovery router only (hard-banned on Mac "
+                    "per ADR-0004); banked API keys route strictly via direct official provider "
+                    "SDKs (anthropic, openai, google-genai)."
+                ),
                 "windows_autostart": (
                     "omniroute autostart enable --no-tray (Startup OmniRoute.vbs) + Keep-Up"
                 ),
@@ -3126,6 +3133,53 @@ def build_llm_harness_manifest(
                 "vault_schema": "sota-anthropic-keybank.v1",
                 "ci_dispatch_provider": "anthropic-banked-sota",
                 "never_override_interactive_cli": True,
+            },
+            "three_lane_auth_split": {
+                "lane_1_interactive_first_party_oauth": {
+                    "scope": (
+                        "Interactive human & agent CLI sessions (Antigravity, Claude Code, "
+                        "Codex, Gemini CLI, OpenCode, Pi)"
+                    ),
+                    "auth_mode": "native-first-party-oauth",
+                    "zero_global_api_key_override": True,
+                    "never_override_interactive_cli": True,
+                    "oauth_off_gateway": True,
+                },
+                "lane_2_programmatic_off_hot_path_sota_frameworks": {
+                    "scope": (
+                        "Programmatic off-hot-path SOTA frameworks (Promptfoo, Inspect AI, "
+                        "DSPy/GEPA, Pydantic AI, DBOS, evals/edgar_catalyst_workflow.py)"
+                    ),
+                    "secret_injection": "fnox exec --profile api-bank -- <cmd>",
+                    "fnox_profile": "api-bank",
+                    "allowed_providers": ["anthropic", "openai", "google"],
+                    "direct_official_sdks_only": ["anthropic", "openai", "google-genai"],
+                    "google_key_env": "GEMINI_API_KEY",
+                    "forbidden_google_key_envs": [
+                        "GOOGLE_API_KEY",
+                        "PALM_API_KEY",
+                        "VERTEX_API_KEY",
+                        "GOOGLE_GENAI_USE_VERTEXAI",
+                    ],
+                    "funded_sqlite_ledger": (
+                        "single WSL2 funding.sqlite3 via "
+                        "dispatch_route.py funded init|reserve|reconcile"
+                    ),
+                    "monthly_pool_ledger": (
+                        "evals.banked_api_pool_ledger ($25.00 UTC monthly cap)"
+                    ),
+                    "github_actions_environment": "sota-evals",
+                    "runbook": "docs/API_BANK_RUNBOOK.md",
+                },
+                "lane_3_zero_llm_trading_hot_path": {
+                    "scope": (
+                        "Deterministic market-data scanner, NautilusTrader engine, "
+                        "Paper Farm, and immutable risk kernel"
+                    ),
+                    "llm_calls_permitted": False,
+                    "immutable_risk_kernel": "src/tier0_sota/risk.py",
+                    "live_execution_enabled_default": False,
+                },
             },
             "github_actions_workflow": ".github/workflows/multi-model-sota.yml",
         },

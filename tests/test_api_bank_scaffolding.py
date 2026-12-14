@@ -1,0 +1,103 @@
+"""Focused contract tests for banked API key scaffolding and 3-lane auth isolation."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import pathlib
+import re
+import tomllib
+
+from evals.decimal_meter import FORBIDDEN_GOOGLE_KEY_ENV_VARS, GOOGLE_API_KEY_ENV
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+
+
+def test_llm_harness_manifest_allows_google_and_enforces_three_lane_split() -> None:
+    llm = json.loads((REPO_ROOT / "LLM_HARNESS_MANIFEST.json").read_text(encoding="utf-8"))
+    auth = llm["auth_and_routing_policy"]
+
+    assert auth["api_key_providers_allowed"] == ["anthropic", "openai", "google"]
+    assert auth["claude_code_interactive_auth"]["zero_global_api_key_override"] is True
+    assert auth["anthropic_banked_keys_policy"]["never_override_interactive_cli"] is True
+
+    router = auth["local_automation_router"]
+    assert router["name"] == "omniroute"
+    assert router["banked_api_keys_admitted"] is False
+    assert router["oauth_off_gateway_required"] is True
+
+    split = auth["three_lane_auth_split"]
+    lane1 = split["lane_1_interactive_first_party_oauth"]
+    assert lane1["auth_mode"] == "native-first-party-oauth"
+    assert lane1["zero_global_api_key_override"] is True
+    assert lane1["never_override_interactive_cli"] is True
+    assert lane1["oauth_off_gateway"] is True
+
+    lane2 = split["lane_2_programmatic_off_hot_path_sota_frameworks"]
+    assert lane2["fnox_profile"] == "api-bank"
+    assert lane2["allowed_providers"] == ["anthropic", "openai", "google"]
+    assert lane2["direct_official_sdks_only"] == ["anthropic", "openai", "google-genai"]
+    assert lane2["google_key_env"] == GOOGLE_API_KEY_ENV
+    assert tuple(lane2["forbidden_google_key_envs"]) == FORBIDDEN_GOOGLE_KEY_ENV_VARS
+    assert "funding.sqlite3" in lane2["funded_sqlite_ledger"]
+    assert lane2["github_actions_environment"] == "sota-evals"
+    assert lane2["runbook"] == "docs/API_BANK_RUNBOOK.md"
+
+    lane3 = split["lane_3_zero_llm_trading_hot_path"]
+    assert lane3["llm_calls_permitted"] is False
+    assert lane3["immutable_risk_kernel"] == "src/tier0_sota/risk.py"
+    assert lane3["live_execution_enabled_default"] is False
+
+
+def test_fnox_api_bank_profile_zero_plaintext_and_zero_global_shadowing() -> None:
+    fnox_raw = (REPO_ROOT / "fnox.toml").read_text(encoding="utf-8")
+    assert "AGE-SECRET-KEY-" not in fnox_raw
+    assert not re.search(
+        r"\b(?:sk-(?:ant|proj)-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})\b", fnox_raw
+    ), "Plaintext LLM provider API key must never be committed in fnox.toml"
+
+    fnox_doc = tomllib.loads(fnox_raw)
+    profiles = fnox_doc.get("profiles", {})
+    assert "api-bank" in profiles, "fnox.toml must declare [profiles.api-bank]"
+
+    # Banked provider keys must remain undeclared in tracked fnox.toml so user-level
+    # ~/.config/fnox/config.toml ciphertexts are never shadowed.
+    api_bank_secrets = profiles["api-bank"].get("secrets", {})
+    top_secrets = fnox_doc.get("secrets", {})
+    for key_name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        assert key_name not in api_bank_secrets, (
+            f"{key_name} must not be declared in tracked [profiles.api-bank.secrets]"
+        )
+        assert key_name not in top_secrets, f"{key_name} must not be in top-level [secrets]"
+
+
+def test_api_bank_runbook_and_immutable_risk_kernel() -> None:
+    runbook_path = REPO_ROOT / "docs" / "API_BANK_RUNBOOK.md"
+    assert runbook_path.is_file(), "Missing docs/API_BANK_RUNBOOK.md"
+    runbook = runbook_path.read_text(encoding="utf-8")
+    for required_token in (
+        "fnox set --global --profile api-bank ANTHROPIC_API_KEY --provider age",
+        "fnox set --global --profile api-bank OPENAI_API_KEY --provider age",
+        "fnox set --global --profile api-bank GEMINI_API_KEY --provider age",
+        "fnox exec --profile api-bank --",
+        "funded init",
+        "funded reserve",
+        "funded reconcile",
+        "gh secret set --env sota-evals",
+        "zero_global_api_key_override",
+        "banked_api_keys_admitted",
+    ):
+        assert required_token in runbook, f"API_BANK_RUNBOOK.md missing {required_token!r}"
+
+    zensical_raw = (REPO_ROOT / "zensical.toml").read_text(encoding="utf-8")
+    assert "API_BANK_RUNBOOK.md" in zensical_raw
+
+    actual_risk_sha = hashlib.sha256(
+        (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
+    ).hexdigest()
+    assert actual_risk_sha == EXPECTED_RISK_SHA256
+
+    agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert len(agents_md.splitlines()) <= 45
+    assert len(agents_md) <= 1600
