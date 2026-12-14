@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.test_item960_coverage_admission import _flat
 from tests.test_live_tiers import (
     _position_qty,
     _resting_stops,
@@ -81,6 +82,11 @@ def _add(guard: ex.Guard) -> dict[str, Any]:
         realized_vol_annual=Decimal("0.15"),
         stress_vix_level=Decimal("16"),
         entry_authority=guard.entry_authority,
+        coverage_snapshot=(
+            _flat(_NOW) | {"observed_mono": ex.time.monotonic()}
+            if guard.lane.environment == "LIVE"
+            else None
+        ),
     )
 
 
@@ -171,6 +177,32 @@ def test_documented_wash_refusal_keeps_old_stop_and_protective_exit(tmp_path: Pa
     for _ in range(2):
         _tick(guard, "105", "RTH")
     assert sim.inspect_position(_SYM) is None
+
+
+def test_coverage_expiring_during_pending_save_never_sends_ioc(tmp_path: Path) -> None:
+    farm, guard, sim = _covered(tmp_path)
+    (old,) = _resting_stops(sim, _SYM)
+    save = ex.Guard.save
+    monotonic = ex.time.monotonic
+    delay = 0.0
+
+    def delayed_save(current: ex.Guard) -> None:
+        nonlocal delay
+        save(current)
+        if current.pyramid_pending_cid:
+            delay = ex.COVERAGE_MAX_AGE_SECS + 1
+
+    with (
+        patch.object(ex.Guard, "save", delayed_save),
+        patch.object(ex.time, "monotonic", lambda: monotonic() + delay),
+    ):
+        result = _add(guard)
+    assert result["reason"] == "COVERAGE_UNKNOWN"
+    assert not sim.calls("submit_order") and not sim.calls("cancel_order_by_id")
+    assert _resting_stops(sim, _SYM)[0].id == old.id
+    assert guard.pyramid_pending_cid is None
+    positions = {guard.lane.account: {_SYM: sim.get_open_position(_SYM)}}
+    assert ex.restore_guards(farm, positions)[_SYM].pyramid_pending_cid is None
 
 
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
