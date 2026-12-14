@@ -96,7 +96,7 @@ off-hot-path-llm = [
     "dbos>=2.0.0",
     "httpx2>=2.16.0",
     "openai>=2.0.0",
-    "pydantic-ai-slim[anthropic,openai]>=1.0.0",
+    "pydantic-ai-slim[anthropic,google,openai]>=1.0.0",
 ]
 
 [build-system]
@@ -139,6 +139,9 @@ select = ["E", "F", "UP", "B", "SIM", "I", "S"]
 
 [tool.ruff.format]
 exclude = ["src/tier0_sota/risk.py"]
+
+[tool.ty.environment]
+extra-paths = ["tests"]
 
 [tool.ty.src]
 exclude = [".claude/skills/**", "ops/openbb-odp/**"]

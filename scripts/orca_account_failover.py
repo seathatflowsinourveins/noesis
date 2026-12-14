@@ -2534,6 +2534,27 @@ def _fetch_loopback_response(
                 health_http_status=health_http_status,
             ),
         )
+    except (OSError, ValueError) as exc:
+        # URLError wraps open failures. A later read failure cannot erase a received status.
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        timed_out = isinstance(reason, TimeoutError)
+        if status_code:
+            error = "body_timeout" if timed_out else "body_read_failed"
+        else:
+            error = "request_timeout" if timed_out else "connection_failed"
+        return (
+            status_code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=bool(status_code),
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error=error,
+                http_status=status_code or None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
     except http.client.HTTPException:
         return (
             status_code,
@@ -2544,49 +2565,6 @@ def _fetch_loopback_response(
                 latency_ms=round((time.monotonic() - started) * 1000.0, 2),
                 error="http_protocol_error",
                 http_status=status_code or None,
-                health_endpoint_ok=health_endpoint_ok,
-                health_http_status=health_http_status,
-            ),
-        )
-    except TimeoutError:
-        return (
-            0,
-            b"",
-            _gateway_error_report(
-                base_url=normalized_origin,
-                reachable=False,
-                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
-                error="request_timeout",
-                http_status=None,
-                health_endpoint_ok=health_endpoint_ok,
-                health_http_status=health_http_status,
-            ),
-        )
-    except urllib.error.URLError as exc:
-        is_timeout = isinstance(getattr(exc, "reason", None), TimeoutError)
-        return (
-            0,
-            b"",
-            _gateway_error_report(
-                base_url=normalized_origin,
-                reachable=False,
-                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
-                error="request_timeout" if is_timeout else "connection_failed",
-                http_status=None,
-                health_endpoint_ok=health_endpoint_ok,
-                health_http_status=health_http_status,
-            ),
-        )
-    except (OSError, ValueError):
-        return (
-            0,
-            b"",
-            _gateway_error_report(
-                base_url=normalized_origin,
-                reachable=False,
-                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
-                error="connection_failed",
-                http_status=None,
                 health_endpoint_ok=health_endpoint_ok,
                 health_http_status=health_http_status,
             ),
@@ -4520,6 +4498,7 @@ def main(argv: list[str] | None = None) -> int:
             warnings = _as_list(gw.get("warnings"))
             print(
                 f"[gateway] kind={gw.get('gateway_kind', 'bifrost')} base={gw.get('base_url')} "
+                f"http_status={gw.get('http_status')} "
                 f"reachable={gw.get('reachable')} health_ok={gw.get('health_endpoint_ok')} "
                 f"healthy={gw.get('healthy')} models={gw.get('total_models')} "
                 f"banked_anthropic={gw.get('banked_anthropic_ready')} "

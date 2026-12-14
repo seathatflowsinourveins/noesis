@@ -4,6 +4,7 @@
 select_system_config() {
   local etc=$1 file wants
   SYSTEM_CONFIG_ROOT=$etc
+  VERIFY_UNIT="$etc/systemd/system/tier0-wsl-cache-reclaim.timer"
   SYSTEM_CONFIG=()
   for file in "$etc"/systemd/system/{tier0,sota}-*.{service,timer,target,socket,path,mount,automount,slice,scope,swap,device}{,.d/*.conf} \
               "$etc/systemd/journald.conf.d/99-tier0-sota-journal.conf" "$etc/wsl.conf"; do
@@ -16,6 +17,93 @@ select_system_config() {
     done
   done
   if [[ -d $etc/noesis ]]; then SYSTEM_CONFIG+=("$etc/noesis"); fi
+}
+
+# Before backup emit the source digest. After restore emit only the three
+# verification results for the receipt. Never resolve an enablement link.
+verify_system_restore() {
+  local python=$1
+  shift
+  "$python" -B -c '
+import hashlib, json, os, stat, sys, tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+unit, out = map(Path, sys.argv[1:3])
+files = {"systemd_unit": {"match": False}}
+
+def fail(reason):
+    # Atomically invalidate stale success before retention or replication.
+    doc = {
+        "schema_version": "tier0.restic-ext4-backup-receipt.v2",
+        "finished_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "exit_code": 1, "live_execution_enabled": False,
+        "verified_restore_ok": False, "verified_restore_files": files,
+        "primary_z": {"status": reason, "verified_restore_ok": False},
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=out.parent, delete_on_close=False) as stream:
+        stream.write(json.dumps(doc).encode())
+        stream.flush()
+        os.fchmod(stream.fileno(), 0o644)
+        os.replace(stream.name, out)
+    raise SystemExit("RESTIC_RESTORE_VERIFY_FAIL: " + reason)
+
+def unit_bytes(path, label):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            fail(label + "_not_regular")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            return stream.read()
+    except FileNotFoundError:
+        fail(label + "_missing")
+    except OSError:
+        fail(label + "_unreadable")
+
+live = unit_bytes(unit, "unit_source")
+if len(sys.argv) == 3:
+    print(hashlib.sha256(live).hexdigest())
+    sys.exit(0)
+
+restored = Path(sys.argv[3]) / unit.relative_to("/")
+data = unit_bytes(restored, "unit_restore")
+if hashlib.sha256(data).hexdigest() != sys.argv[4]:
+    fail("unit_sha256_mismatch")
+if data != live:
+    fail("unit_source_changed")
+files["systemd_unit"]["match"] = True
+
+def link_result(path, source):
+    result = {"present": False, "is_link": False, "target_matches": False}
+    try:
+        if not stat.S_ISDIR(path.parent.lstat().st_mode):
+            return result, "missing"
+        result["is_link"] = stat.S_ISLNK(path.lstat().st_mode)
+        result["present"] = True
+        if not result["is_link"]:
+            return result, "not_link"
+        if not stat.S_ISDIR(source.parent.lstat().st_mode):
+            return result, "source_not_directory"
+        result["target_matches"] = os.readlink(path) == os.readlink(source)
+        return result, None if result["target_matches"] else "target_mismatch"
+    except FileNotFoundError:
+        return result, "source_missing" if result["present"] else "missing"
+    except OSError:
+        return result, "readlink_failed"
+
+failure = None
+for key, timer in (
+    ("guard_timer_link", "tier0-workstation-sota-guard.timer"),
+    ("convergence_timer_link", "tier0-multi-runtime-convergence.timer"),
+):
+    relative = Path("timers.target.wants") / timer
+    files[key], reason = link_result(restored.parent / relative, unit.parent / relative)
+    if reason and not failure:
+        failure = key + "_" + reason
+if failure:
+    fail(failure)
+print(json.dumps(files))
+' "$VERIFY_UNIT" "$RECEIPT_PATH" "$@"
 }
 
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
@@ -81,7 +169,7 @@ for f in "$HOME/sota-data/live/manifests/"*.duckdb "$HOME/sota-data/live/manifes
 done
 shopt -u nullglob
 
-# Pick 3 deterministic source files to verify byte-exact restore against after backup.
+# Capture the three home-directory targets before backup.
 VERIFY_MANIFEST="$HOME/tier0-sota-state/prod_sync_last_applied_sha"
 VERIFY_NOTE="$HOME/.orca/bots/noesis-release-ops/MEMORY.md"
 VERIFY_DUCKDB="$STAGE_DIR/paper/paper_lane_pa1.duckdb"
@@ -144,6 +232,7 @@ EXEOF
 STARTED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 BACKUP_JSON="$WORK_TMP/backup_summary.json"
 select_system_config /etc
+SRC_SHA_UNIT=$(verify_system_restore "$REPO_ROOT/.venv/bin/python")
 nice -n 19 restic backup \
   --host "$JOB_HOST" \
   --tag tier0-ext4 \
@@ -170,7 +259,7 @@ for line in reversed(lines):
 raise SystemExit("No restic summary message found")
 ' "$BACKUP_JSON")"
 
-# Empirical byte-exact restore test of 3 artifacts into clean temp dir
+# The system config restore includes the required timer and the private inventory.
 RESTORE_DIR="$WORK_TMP/restore-verify"
 mkdir -p "$RESTORE_DIR"
 nice -n 19 restic restore "$SNAPSHOT_ID" \
@@ -180,6 +269,7 @@ nice -n 19 restic restore "$SNAPSHOT_ID" \
   --include "$VERIFY_NOTE" \
   --include "$VERIFY_DUCKDB" >/dev/null
 
+SYSTEM_RESULTS=$(verify_system_restore "$REPO_ROOT/.venv/bin/python" "$RESTORE_DIR" "$SRC_SHA_UNIT")
 RES_SHA_MANIFEST="$(sha256sum "$RESTORE_DIR$VERIFY_MANIFEST" | awk '{print $1}')"
 RES_SHA_NOTE="$(sha256sum "$RESTORE_DIR$VERIFY_NOTE" | awk '{print $1}')"
 RES_SHA_DUCKDB="$(sha256sum "$RESTORE_DIR$VERIFY_DUCKDB" | awk '{print $1}')"
@@ -316,8 +406,8 @@ receipt = {
     "system_config": {
         "count": inventory["count"],
         "detail_file": detail.name,
-        "description": "Paths and raw bytes only. Link type, target, mtime and enablement "
-                       "are unverified. Require a matching primary snapshot_id in the detail.",
+        "description": "Paths and raw bytes only. See verified_restore_files for the two "
+                       "link checks. Require a matching primary snapshot_id in the detail.",
     },
     "restic_version": sys.argv[6],
     "live_execution_enabled": False,
@@ -329,6 +419,8 @@ receipt = {
         "prod_sync_last_applied_sha": {"sha256": sys.argv[8], "match": True},
         "noesis_release_ops_memory_md": {"sha256": sys.argv[9], "match": True},
         "staged_paper_lane_pa1_duckdb": {"sha256": sys.argv[10], "match": True},
+        # The unit path and digest stay in the snapshot-bound private inventory.
+        **json.loads(sys.argv[19]),
     },
     "summary": {
         "files_new": summary.get("files_new"),
@@ -386,4 +478,5 @@ print(json.dumps({
   "$COPY_STARTED_UTC" \
   "$SECONDARY_FINISHED_UTC" \
   "$SYSTEM_CONFIG_ROOT" \
-  "$RESTORE_DIR"
+  "$RESTORE_DIR" \
+  "$SYSTEM_RESULTS"

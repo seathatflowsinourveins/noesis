@@ -3,7 +3,15 @@
 Strictly off the synchronous NautilusTrader v2 / Decimal risk execution hot path:
 - Zero imports of `tier0_sota.engine`, `tier0_sota.risk`, `alpaca`, or `ib_insync`.
 - Local SQLite DBOS 3.7.0 durable execution (`sqlite:///...`) with `retries_allowed=False`
-  on budget preflight and LLM submission steps (`max_retries=0`, `retries=0`).
+  on budget preflight and LLM submission steps (`max_retries=0`, `retries=0`) and
+  `max_recovery_attempts=0`, so an interrupted workflow is never run a second time.
+- The default provider is Google (the Gemini Developer API through Pydantic AI's native Google
+  model). A funded Google run reserves its worst case in the monthly pool ledger
+  (`evals.banked_api_pool_ledger`) before the one request it may send, and settles it in the
+  same step: at the cost the provider's usage gives, or at the reserved worst case when the
+  usage is unknown, the request failed, or the response names another model or service tier.
+  One request means one: a 402 or 429 is not retried at any layer, and the HTTP client refuses
+  a second request, which is what stops the Google SDK from continuing a response.
 - Deterministic `idempotency_digest_sha256` deduplication register prevents double-submission.
 - Enforces Item #111 PIT/holdout seal (`FIT <= 2026-10-01`, Oct 2-15 unconditionally sealed)
   via `evals.pit_seal` and exact Decimal daily USD budget gating via `evals.decimal_meter`.
@@ -27,9 +35,10 @@ import sqlite3
 import tempfile
 import urllib.parse
 import uuid
+import warnings
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -49,11 +58,22 @@ from evals.advisory_contract import (
     canonical_serialize,
     canonical_sha256,
 )
+from evals.banked_api_pool_ledger import (
+    BANKED_API_POOL_MONTHLY_CAP_USD,
+    USAGE_SOURCE_PROVIDER,
+    USAGE_SOURCE_WORST_CASE,
+    PoolLedger,
+    PoolLedgerCapExceededError,
+    UsageSource,
+)
 from evals.decimal_meter import (
+    GOOGLE_IMPLICIT_CACHE,
     TELEMETRY_FAILED_STATUS,
     DailyBudgetExceededError,
+    GenAiProvider,
     PromptCacheTelemetry,
     _assert_projected_spend_within_budget,
+    _normalize_model_id,
     _validate_required_daily_budget_usd,
     build_failed_telemetry_observability,
     canonicalize_genai_model_label,
@@ -62,7 +82,12 @@ from evals.decimal_meter import (
     count_tokens_o200k,
     flush_mlflow_trace_logging,
     is_single_shot_cache_exempt,
+    project_google_worst_case_usd,
     resolve_banked_api_pool_balance,
+    resolve_google_api_key,
+    resolve_google_lowest_thinking_level,
+    resolve_google_output_bound_tokens,
+    resolve_otel_genai_provider_name,
 )
 from evals.genai_meter_receipt import (
     publish_genai_meter_observation,
@@ -86,12 +111,45 @@ from evals.prompt_cache_bank import (
 )
 
 DEFAULT_MODEL_ID: str = "claude-opus-5-5"
+# What the scheduled job runs on. The library default above is unchanged, so a caller that names
+# no provider still gets the Anthropic path it had; the Dagster op and the host unit name Google.
+DEFAULT_GOOGLE_MODEL_ID: str = "gemini-3.5-flash-lite"
 DEFAULT_MLFLOW_URI: str = "http://127.0.0.1:15000"
 DEFAULT_OTEL_TRACES_URL: str = "http://127.0.0.1:4318/v1/traces"
 DEFAULT_OTEL_METRICS_URL: str = "http://127.0.0.1:4318/v1/metrics"
 DEFAULT_EXPERIMENT_NAME: str = "noesis-edgar-catalyst-workflow"
 FRAMEWORK_LABEL: str = "pydantic_ai_dbos"
 POOL_FLOOR_USD: Decimal = Decimal("25.00")
+POOL_LEDGER_JOB: str = "edgar_catalyst"
+DEFAULT_GOOGLE_API_BASE: str = "https://generativelanguage.googleapis.com"
+# Bytes allowed for everything in the request body that is not prompt text: the JSON structure,
+# the generation settings and the role markers. The HTTP client refuses a body above the bound
+# the reserve was priced on, so this allowance can only cost a refusal, never an unpriced token.
+GOOGLE_REQUEST_ENVELOPE_BYTES: int = 1024
+# Why Google observations are not written to genai_otel_meter_receipt.v1.json: its consumer,
+# `tier0_sota.live.performance`, rejects a receipt that holds a provider it does not know.
+GOOGLE_METER_RECEIPT_SKIPPED_REASON: str = "google_provider_not_accepted_by_live_meter_receipt"
+STOPPED_STATUS_PREFIX: str = "STOPPED_"
+
+
+class PaidRequestLimitError(RuntimeError):
+    """The HTTP client was asked to send a request its single reserve does not cover.
+
+    `reason` says which limit: a second request, or a body larger than the priced bound.
+    """
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+class PaidCallStoppedError(RuntimeError):
+    """A funded call failed. Its reserve is settled at the worst case and nothing is retried."""
+
+    def __init__(self, message: str, *, stop_reason: str, http_status: int | None) -> None:
+        super().__init__(message)
+        self.stop_reason = stop_reason
+        self.http_status = http_status
 
 
 def resolve_live_mlflow_tracking_uri(uri: str | None = None) -> str:
@@ -112,7 +170,7 @@ def resolve_live_mlflow_tracking_uri(uri: str | None = None) -> str:
 def compute_filing_idempotency_digest(
     digest: SecFilingDigest,
     *,
-    provider: Literal["anthropic", "openai"],
+    provider: GenAiProvider,
     model: str,
     allow_postwall_live: bool = False,
 ) -> str:
@@ -179,14 +237,15 @@ class IdempotencyRegister:
 
     def mark_completed(self, digest_sha256: str, receipt: Mapping[str, Any]) -> None:
         now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        terminal = "METER_FAILED" if receipt["status"] == "METER_FAILED" else "COMPLETED"
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """
                 UPDATE edgar_catalyst_idempotency
-                SET status = 'COMPLETED', receipt_json = ?, updated_at_utc = ?
+                SET status = ?, receipt_json = ?, updated_at_utc = ?
                 WHERE idempotency_digest_sha256 = ?
                 """,
-                (canonical_serialize(dict(receipt)), now, digest_sha256),
+                (terminal, canonical_serialize(dict(receipt)), now, digest_sha256),
             )
             conn.commit()
 
@@ -196,7 +255,7 @@ class WorkflowRunConfig:
     """Configuration for a single persistent off-hot-path SEC catalyst triage run."""
 
     daily_budget_usd: Decimal | None
-    provider: Literal["anthropic", "openai"] = "anthropic"
+    provider: GenAiProvider = "anthropic"
     model: str = DEFAULT_MODEL_ID
     prior_daily_spend_usd: Decimal = Decimal("0")
     pool_remaining_above_floor_usd: Decimal | None = None
@@ -234,11 +293,51 @@ def compute_workflow_prefix_digest(config: WorkflowRunConfig) -> str:
     )
 
 
+def build_catalyst_user_prompt(
+    digest: SecFilingDigest, *, issuer_alias: str, pit_date: str, sanitized_text: str
+) -> str:
+    """The user prompt of one triage request; the preflight bounds exactly this text."""
+    return (
+        f"Filing ID: {digest.filing_id}\n"
+        f"Issuer Alias: {issuer_alias}\n"
+        f"Form: {digest.form_type}\n"
+        f"PIT Date: {pit_date}\n"
+        f"Excerpt:\n{sanitized_text}"
+    )
+
+
+def _json_escaped_len(text: str) -> int:
+    """Bytes `text` takes inside a JSON body. ASCII escaping is the longest encoding of it."""
+    return len(json.dumps(text))
+
+
+def compute_google_request_bound_bytes(*, system_prompt: str, user_prompt: str) -> int:
+    """Upper bound on the bytes of the one Gemini request, and so on its input tokens.
+
+    The request carries the system prompt, the JSON-schema instructions the prompted output mode
+    adds, and the user prompt. The schema instructions are bounded by the full JSON schema of
+    `CatalystTriageBrief`, which is never smaller than the schema Pydantic AI sends. A token is
+    at least one byte, so this byte count bounds the input tokens. The bound is also enforced:
+    the HTTP client refuses a request body larger than it.
+    """
+    schema_json = json.dumps(CatalystTriageBrief.model_json_schema())
+    return (
+        _json_escaped_len(system_prompt)
+        + _json_escaped_len(schema_json)
+        + _json_escaped_len(user_prompt)
+        + GOOGLE_REQUEST_ENVELOPE_BYTES
+    )
+
+
 def _preflight_validate(
     digest: SecFilingDigest,
     config: WorkflowRunConfig,
 ) -> dict[str, Any]:
-    """Fail-closed PIT/holdout, daily budget, and pool floor preflight check."""
+    """Fail-closed PIT/holdout, daily budget, and pool floor preflight check.
+
+    This part needs no credential and no ledger, so a duplicate filing can still be answered
+    from the register. What only a funded run needs is checked by `_funded_run_gate`.
+    """
     resolved_budget = _validate_required_daily_budget_usd(config.daily_budget_usd)
     pit_date = assert_pit_holdout_seal(
         digest.filing_date, allow_postwall_live=config.allow_postwall_live
@@ -266,12 +365,41 @@ def _preflight_validate(
             cik=digest.cik,
         )
 
-    est_input_tokens = max(256, count_tokens_o200k(sanitized_text) + 256)
+    google_facts: dict[str, Any] = {}
+    if config.provider == "google":
+        # Bytes, not a tokenizer estimate: the whole request priced uncached, plus the output
+        # cap with its thinking bound. An unpriced model or a missing cap raises here.
+        user_prompt = build_catalyst_user_prompt(
+            digest,
+            issuer_alias=issuer_alias,
+            pit_date=pit_date.isoformat(),
+            sanitized_text=sanitized_text,
+        )
+        est_input_tokens = compute_google_request_bound_bytes(
+            system_prompt=build_catalyst_system_prompt(), user_prompt=user_prompt
+        )
+        projected_output_tokens = resolve_google_output_bound_tokens(
+            config.model, config.max_output_tokens
+        )
+        google_facts = {
+            "google_request_bound_bytes": est_input_tokens,
+            "google_output_bound_tokens": projected_output_tokens,
+            "projected_worst_case_usd": str(
+                project_google_worst_case_usd(
+                    model=config.model,
+                    input_bound_bytes=est_input_tokens,
+                    max_output_tokens=config.max_output_tokens,
+                )
+            ),
+        }
+    else:
+        est_input_tokens = max(256, count_tokens_o200k(sanitized_text) + 256)
+        projected_output_tokens = config.max_output_tokens
     projected_total = _assert_projected_spend_within_budget(
         provider=config.provider,
         model=config.model,
         estimated_input_tokens=est_input_tokens,
-        max_output_tokens=config.max_output_tokens,
+        max_output_tokens=projected_output_tokens,
         is_batch=False,
         daily_budget_usd=resolved_budget,
         prior_daily_spend_usd=config.prior_daily_spend_usd,
@@ -306,11 +434,84 @@ def _preflight_validate(
         "idempotency_digest_sha256": idem_digest,
         "pool_balance": pool_balance.to_dict(),
         "prefix_digest_sha256": compute_workflow_prefix_digest(config),
+        **google_facts,
     }
+
+
+def _funded_run_gate(
+    config: WorkflowRunConfig,
+    preflight: dict[str, Any],
+    *,
+    api_key: str | None,
+    now: datetime,
+) -> WorkflowRunConfig:
+    """What a run that will make a paid call must pass, before DBOS or any state is opened.
+
+    It runs after the exits that make no call (a duplicate filing, a run already active).
+    Google: the key rules, a full validation of the pool ledger, the daily budget against the
+    job's ledger total for the current UTC day, and the monthly cap. The reserve itself is taken
+    in the submit step. Anthropic and OpenAI: pool headroom must be configured, as the Promptfoo
+    run already requires. Returns the config with `prior_daily_spend_usd` taken from the ledger.
+    """
+    pool_balance = preflight.get("pool_balance") or {}
+    if config.provider != "google":
+        if pool_balance.get("remaining_above_floor_usd") is None:
+            raise DailyBudgetExceededError(
+                "A funded SEC catalyst run needs the banked-API pool headroom configured "
+                "(USD 25.00 pool floor; fail-closed): set "
+                "TIER0_BANKED_API_POOL_METERED_BALANCE_USD with "
+                "TIER0_BANKED_API_POOL_METERED_BALANCE_AS_OF_UTC, or "
+                "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD"
+            )
+        return config
+    resolve_google_api_key(explicit_key=api_key)
+    ledger = PoolLedger.from_env()
+    state = ledger.read()
+    worst_case = Decimal(str(preflight["projected_worst_case_usd"]))
+    prior_today = max(config.prior_daily_spend_usd, state.job_day_total_usd(POOL_LEDGER_JOB, now))
+    _assert_projected_spend_within_budget(
+        provider="google",
+        model=config.model,
+        estimated_input_tokens=int(preflight["google_request_bound_bytes"]),
+        max_output_tokens=int(preflight["google_output_bound_tokens"]),
+        is_batch=False,
+        daily_budget_usd=config.daily_budget_usd,
+        prior_daily_spend_usd=prior_today,
+    )
+    month_total = state.month_total_usd(now)
+    if month_total + worst_case > BANKED_API_POOL_MONTHLY_CAP_USD:
+        raise PoolLedgerCapExceededError(
+            f"Pool {ledger.pool}: this month's spend of USD {month_total} plus the worst case of "
+            f"USD {worst_case} would pass the monthly cap of USD "
+            f"{BANKED_API_POOL_MONTHLY_CAP_USD}; the run is refused"
+        )
+    preflight["pool_ledger_preflight"] = {
+        "pool": ledger.pool,
+        "ledger_file": ledger.path.name,
+        "monthly_cap_usd": str(BANKED_API_POOL_MONTHLY_CAP_USD),
+        "month_total_usd": str(month_total),
+        "job_day_total_usd": str(prior_today),
+        "projected_worst_case_usd": str(worst_case),
+    }
+    return replace(config, prior_daily_spend_usd=prior_today)
 
 
 def build_submit_model_settings(config: WorkflowRunConfig) -> Mapping[str, Any]:
     """Build provider-specific Pydantic AI model settings (no temperature on Anthropic)."""
+    if config.provider == "google":
+        # A plain mapping of `GoogleModelSettings` keys, so this needs no Google SDK import.
+        # `max_retries=0` is one attempt by the SDK for this request; the lowest thinking level
+        # is set explicitly, though it is also the model's default.
+        return {
+            "max_tokens": resolve_google_output_bound_tokens(
+                config.model, config.max_output_tokens
+            ),
+            "max_retries": 0,
+            "google_thinking_config": {
+                "thinking_level": resolve_google_lowest_thinking_level(config.model),
+                "include_thoughts": False,
+            },
+        }
     if config.provider == "anthropic":
         anthropic_settings_cls = importlib.import_module(
             "pydantic_ai.models.anthropic"
@@ -322,8 +523,109 @@ def build_submit_model_settings(config: WorkflowRunConfig) -> Mapping[str, Any]:
     return {"max_tokens": config.max_output_tokens}
 
 
+@dataclass(slots=True)
+class SingleRequestGuard:
+    """httpx2 request hook: the client sends one request, no larger than its reserve covers.
+
+    google-genai 2.34.0 continues a non-streamed response in further requests when it ends with
+    the finish reason `CONTINUATION` (`automatic_continuation` defaults to true), and Pydantic AI
+    2.79.0 has no setting that turns this off. Each such request is billed. So the limit sits
+    where every request has to pass, whichever layer asked for it: a second request, or one whose
+    body is larger than the bound the reserve was priced on, raises before it is sent.
+    """
+
+    max_request_bytes: int
+    sent: int = 0
+    # None means no raw observation. An absent, null or empty value triggers the SDK fallback.
+    raw_model_version: str | None = None
+
+    async def __call__(self, request: Any) -> None:
+        if self.sent >= 1:
+            raise PaidRequestLimitError(
+                "A second provider request was attempted on a client that holds one reserve; "
+                "it was not sent (no retry and no continuation of a response)",
+                reason="second_request_refused",
+            )
+        body_bytes = len(request.content)
+        if body_bytes > self.max_request_bytes:
+            raise PaidRequestLimitError(
+                f"The provider request body is {body_bytes} bytes, above the "
+                f"{self.max_request_bytes} bytes its reserve was priced on; it was not sent",
+                reason="request_above_priced_bound",
+            )
+        self.sent += 1
+
+    async def validate_response(self, response: Any) -> None:
+        """Check the raw body before the Google SDK drops unknown fields."""
+        if not response.is_success:
+            # Preserve the SDK's HTTP error and numeric status.
+            return
+        await response.aread()
+        body = response.json()
+        if not isinstance(body, dict) or "error" in body:
+            raise PaidRequestLimitError(
+                "Gemini returned a conflicting or invalid response", reason="provider_error"
+            )
+        version = body.get("modelVersion")
+        self.raw_model_version = version if isinstance(version, str) else ""
+        usage = body.get("usageMetadata")
+        if usage is None:
+            return
+        if not isinstance(usage, dict):
+            raise ValueError("Invalid Gemini usage metadata")
+        prompt, cached, tools, candidates, thoughts = (
+            usage.get(name, 0)
+            for name in (
+                "promptTokenCount",
+                "cachedContentTokenCount",
+                "toolUsePromptTokenCount",
+                "candidatesTokenCount",
+                "thoughtsTokenCount",
+            )
+        )
+        total = prompt + tools + candidates + thoughts
+        reported = usage.get("totalTokenCount", total)
+        if (
+            any(
+                type(n) is not int or n < 0
+                for n in (prompt, cached, tools, candidates, thoughts, reported)
+            )
+            or cached > prompt
+            or reported != total
+        ):
+            raise ValueError("Invalid or contradictory Gemini token counts")
+
+
+def _build_live_google_model(
+    config: WorkflowRunConfig, api_key: str | None, *, max_request_bytes: int
+) -> tuple[Any, SingleRequestGuard]:
+    """Pydantic AI's native Google model on the Gemini Developer API, one attempt at every layer.
+
+    The key is passed explicitly, so neither Pydantic AI nor the Google SDK picks one from the
+    environment, and so is the base URL, which the SDK would otherwise take from
+    `GOOGLE_GEMINI_BASE_URL`. `HttpRetryOptions(attempts=1)` is one attempt by the SDK.
+    """
+    key = resolve_google_api_key(explicit_key=api_key)
+    guard = SingleRequestGuard(max_request_bytes=max_request_bytes)
+    http_client = _build_strict_async_sdk_http_client(config.timeout_seconds)
+    http_client.event_hooks = {"request": [guard], "response": [guard.validate_response]}
+    retry_options = importlib.import_module("google.genai.types").HttpRetryOptions(attempts=1)
+    provider = importlib.import_module("pydantic_ai.providers.google").GoogleProvider(
+        api_key=key,
+        http_client=http_client,
+        base_url=DEFAULT_GOOGLE_API_BASE,
+        retry_options=retry_options,
+    )
+    model = importlib.import_module("pydantic_ai.models.google").GoogleModel(
+        config.model, provider=provider
+    )
+    return model, guard
+
+
 def _build_live_pydantic_ai_model(config: WorkflowRunConfig, api_key: str | None = None) -> Any:
     """Build strict Pydantic AI 2.79.0 model over httpx2 + official SDK with max_retries=0."""
+    if config.provider == "google":
+        raise ValueError("The Google model is built by _build_live_google_model with its guard")
     http_client = _build_strict_async_sdk_http_client(config.timeout_seconds)
     if config.provider == "anthropic":
         anthropic_model_cls = importlib.import_module("pydantic_ai.models.anthropic").AnthropicModel
@@ -360,7 +662,7 @@ def _build_live_pydantic_ai_model(config: WorkflowRunConfig, api_key: str | None
 def extract_usage_for_decimal_meter(
     usage_obj: Any,
     *,
-    provider: Literal["anthropic", "openai"],
+    provider: GenAiProvider,
 ) -> dict[str, Any] | None:
     """Convert Pydantic AI `RunUsage` into `decimal_meter` input with zero double-counting.
 
@@ -371,6 +673,11 @@ def extract_usage_for_decimal_meter(
       (clamped >= 0) and preserve any 1h/5m cache-write breakdown.
     - OpenAI (`evals/decimal_meter.py`): expects `input_tokens` = total input inclusive of
       `input_tokens_details.cached_tokens`, and computes `uncached = total - cached`.
+    - Google (verified against the locked genai-prices 0.3.0 extractor): `input_tokens` is
+      `promptTokenCount` (cached tokens included) plus `toolUsePromptTokenCount`, and
+      `output_tokens` is `candidatesTokenCount`
+      plus `thoughtsTokenCount`, so thinking is already inside the output and is not added again.
+      Zero input or zero output after a response is unknown usage, not free, and returns `None`.
     - Returns `None` (`UNMEASURED`) if usage is missing or `unmeasured_requests > 0`.
     """
     if usage_obj is None:
@@ -386,6 +693,15 @@ def extract_usage_for_decimal_meter(
     out_tok = int(raw_out)
     cache_read = int(getattr(usage_obj, "cache_read_tokens", 0) or 0)
     cache_write = int(getattr(usage_obj, "cache_write_tokens", 0) or 0)
+
+    if provider == "google":
+        if in_tok <= 0 or out_tok <= 0 or cache_read < 0 or cache_read > in_tok:
+            return None
+        return {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "input_tokens_details": {"cached_tokens": cache_read},
+        }
 
     if provider == "anthropic":
         uncached_in = max(0, in_tok - cache_read - cache_write)
@@ -552,6 +868,7 @@ def _emit_otel_and_mlflow(
     _, canonical_model = canonicalize_genai_model_label(
         config.model, provider=config.provider, allow_other_fallback=True
     )
+    otel_provider_name = resolve_otel_genai_provider_name(config.provider)
     resource = Resource.create({"service.name": "noesis-edgar-catalyst-workflow"})
     tp = TracerProvider(resource=resource)
     exporter_to_use = span_exporter
@@ -566,7 +883,7 @@ def _emit_otel_and_mlflow(
 
     tracer = tp.get_tracer("noesis.edgar_catalyst_workflow", "1.0.0")
     with tracer.start_as_current_span("gen_ai.pydantic_ai.dbos.edgar_catalyst") as span:
-        span.set_attribute("gen_ai.system", config.provider)
+        span.set_attribute("gen_ai.system", otel_provider_name)
         span.set_attribute("gen_ai.request.model", canonical_model)
         span.set_attribute("noesis.framework", FRAMEWORK_LABEL)
         span.set_attribute("noesis.usage_status", telemetry.usage_status)
@@ -621,7 +938,7 @@ def _emit_otel_and_mlflow(
             tok_counter.add(
                 int(telemetry.total_input_tokens),
                 {
-                    "gen_ai.system": config.provider,
+                    "gen_ai.system": otel_provider_name,
                     "gen_ai.token.type": "input",
                     "gen_ai.request.model": canonical_model,
                     "noesis.framework": FRAMEWORK_LABEL,
@@ -631,7 +948,7 @@ def _emit_otel_and_mlflow(
             tok_counter.add(
                 int(telemetry.output_tokens),
                 {
-                    "gen_ai.system": config.provider,
+                    "gen_ai.system": otel_provider_name,
                     "gen_ai.token.type": "output",
                     "gen_ai.request.model": canonical_model,
                     "noesis.framework": FRAMEWORK_LABEL,
@@ -641,7 +958,7 @@ def _emit_otel_and_mlflow(
             tok_counter.add(
                 int(telemetry.cache_read_input_tokens),
                 {
-                    "gen_ai.system": config.provider,
+                    "gen_ai.system": otel_provider_name,
                     "gen_ai.token.type": "cache_read",
                     "gen_ai.request.model": canonical_model,
                     "noesis.framework": FRAMEWORK_LABEL,
@@ -654,7 +971,7 @@ def _emit_otel_and_mlflow(
             tok_counter.add(
                 int(telemetry.cache_creation_input_tokens),
                 {
-                    "gen_ai.system": config.provider,
+                    "gen_ai.system": otel_provider_name,
                     "gen_ai.token.type": "cache_creation",
                     "gen_ai.request.model": canonical_model,
                     "noesis.framework": FRAMEWORK_LABEL,
@@ -664,7 +981,7 @@ def _emit_otel_and_mlflow(
             cost_counter.add(
                 float(telemetry.estimated_total_cost_usd),
                 {
-                    "gen_ai.system": config.provider,
+                    "gen_ai.system": otel_provider_name,
                     "gen_ai.token.type": "total",
                     "gen_ai.request.model": canonical_model,
                     "noesis.framework": FRAMEWORK_LABEL,
@@ -716,6 +1033,11 @@ class _WorkflowRuntimeContext:
     metric_reader: MetricReader | None
     mlflow_logger: Callable[[dict[str, Any]], tuple[str, str]] | None
     use_dbos: bool
+    clock: Callable[[], datetime] | None = None
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 _ACTIVE_WORKFLOW_CONTEXTS: dict[str, _WorkflowRuntimeContext] = {}
@@ -736,50 +1058,227 @@ def _run_preflight_step_impl(run_token: str) -> dict[str, Any]:
     return ctx.preflight
 
 
+def extract_google_response_facts(
+    result: Any, *, requested_model: str = "UNKNOWN", raw_model_version: str | None = None
+) -> dict[str, Any]:
+    """Keep the wire evidence separate from the name used for the existing SDK comparison.
+
+    Pydantic AI 2.79.0 uses `response.model_version or self._model_name`. Whitespace
+    survives this fallback but supplies no model evidence. Overrides have no raw hook.
+    """
+    response = getattr(result, "response", None)
+    details = getattr(response, "provider_details", None)
+    details = details if isinstance(details, Mapping) else {}
+    sdk_name = getattr(response, "model_name", None)
+    tier = details.get("service_tier")
+    usage = getattr(result, "usage", None)
+    usage_details = getattr(usage, "details", None)
+    thoughts = usage_details.get("thoughts_tokens") if isinstance(usage_details, Mapping) else None
+    return {
+        "requested_model": requested_model,
+        "served_model": raw_model_version
+        if raw_model_version and raw_model_version.strip()
+        else "UNKNOWN",
+        "sdk_model_name": str(sdk_name) if sdk_name else None,
+        "sdk_fallback_used": "UNKNOWN" if raw_model_version is None else not raw_model_version,
+        "service_tier": str(tier) if tier else None,
+        "finish_reason": str(details["finish_reason"]) if details.get("finish_reason") else None,
+        "thinking_tokens": int(thoughts) if isinstance(thoughts, int) else None,
+    }
+
+
+def classify_paid_call_failure(exc: BaseException) -> tuple[str, int | None]:
+    """Name why a funded call stopped. The branch is on the HTTP status code, never the string.
+
+    Google answers both an exhausted quota (429) and a billing stop (402) with the status string
+    `RESOURCE_EXHAUSTED`, so the string cannot tell them apart.
+    """
+    status = getattr(exc, "status_code", None)
+    code = status if isinstance(status, int) and not isinstance(status, bool) else None
+    if code == 402:
+        return "http_402_payment_required", code
+    if code == 429:
+        return "http_429_quota_or_rate_limit", code
+    if code is not None:
+        return f"http_{code}", code
+    if isinstance(exc, PaidRequestLimitError):
+        return exc.reason, None
+    return f"call_failed_{type(exc).__name__}", None
+
+
+def _assess_google_response(
+    result: Any,
+    *,
+    config: WorkflowRunConfig,
+    guard: SingleRequestGuard,
+    reserved_usd: Decimal,
+) -> tuple[Decimal, UsageSource, list[str], dict[str, Any] | None, dict[str, Any]]:
+    """Decide what a funded Gemini call settles at, and what stops the job after it.
+
+    Returns the settle amount, its usage source, the stop flags, the usage map and the response
+    facts. A stop flag means the reserve is settled at its worst case and the receipt's status is
+    not OK: more or fewer than one request went out, the response names another model, or it
+    reports a service tier other than standard. Unknown usage also settles at the worst case and
+    is recorded in the facts; like an unmeasured call on the other providers, it does not by
+    itself fail the run.
+    """
+    facts = extract_google_response_facts(
+        result, requested_model=config.model, raw_model_version=guard.raw_model_version
+    )
+    usage_obj = getattr(result, "usage", None)
+    flags: list[str] = []
+    if guard.sent != 1 or getattr(usage_obj, "requests", None) != 1:
+        flags.append("request_count_not_one")
+    sdk_name = facts["sdk_model_name"]
+    if sdk_name is None or _normalize_model_id(sdk_name) != _normalize_model_id(config.model):
+        flags.append("served_model_mismatch")
+    if facts["service_tier"] is not None and facts["service_tier"] != "standard":
+        flags.append("service_tier_not_standard")
+    usage_dict = extract_usage_for_decimal_meter(usage_obj, provider="google")
+    telemetry = compute_prompt_cache_telemetry(
+        usage_dict,
+        provider="google",
+        model=config.model,
+        is_batch=False,
+        cache_ttl=GOOGLE_IMPLICIT_CACHE,
+    )
+    cost = telemetry.estimated_total_cost_usd
+    facts["usage_known"] = bool(telemetry.usage_measured and cost is not None)
+    if flags or cost is None or not telemetry.usage_measured:
+        return reserved_usd, USAGE_SOURCE_WORST_CASE, flags, usage_dict, facts
+    return cost, USAGE_SOURCE_PROVIDER, flags, usage_dict, facts
+
+
 def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
     ctx = _ACTIVE_WORKFLOW_CONTEXTS[run_token]
     pydantic_ai_mod = importlib.import_module("pydantic_ai")
     agent_cls = pydantic_ai_mod.Agent
     prompted_output_cls = pydantic_ai_mod.PromptedOutput
-    resolved_model = (
-        ctx.model_override
-        if ctx.model_override is not None
-        else _build_live_pydantic_ai_model(ctx.config, api_key=ctx.api_key)
-    )
+    is_google = ctx.config.provider == "google"
+    guard: SingleRequestGuard | None = None
+    if ctx.model_override is not None:
+        resolved_model = ctx.model_override
+    elif is_google:
+        resolved_model, guard = _build_live_google_model(
+            ctx.config,
+            ctx.api_key,
+            max_request_bytes=int(pf["google_request_bound_bytes"]),
+        )
+    else:
+        resolved_model = _build_live_pydantic_ai_model(ctx.config, api_key=ctx.api_key)
     agent: Any = agent_cls(
         model=resolved_model,
         output_type=prompted_output_cls(CatalystTriageBrief),
         retries=0,
         system_prompt=build_catalyst_system_prompt(),
     )
-    prompt = (
-        f"Filing ID: {ctx.digest.filing_id}\n"
-        f"Issuer Alias: {pf['issuer_alias']}\n"
-        f"Form: {ctx.digest.form_type}\n"
-        f"PIT Date: {pf['pit_date']}\n"
-        f"Excerpt:\n{pf['sanitized_text']}"
+    prompt = build_catalyst_user_prompt(
+        ctx.digest,
+        issuer_alias=str(pf["issuer_alias"]),
+        pit_date=str(pf["pit_date"]),
+        sanitized_text=str(pf["sanitized_text"]),
     )
-    result = agent.run_sync(
-        prompt,
-        model_settings=build_submit_model_settings(ctx.config),
+    model_settings = build_submit_model_settings(ctx.config)
+    if not is_google:
+        result = agent.run_sync(prompt, model_settings=model_settings)
+        brief = result.output
+        if not isinstance(brief, CatalystTriageBrief):
+            brief = CatalystTriageBrief.model_validate(brief)
+        usage_dict = extract_usage_for_decimal_meter(result.usage, provider=ctx.config.provider)
+        return {
+            "brief": brief.model_dump(mode="json"),
+            "usage": usage_dict,
+            **extract_provider_run_facts(result),
+        }
+
+    # Google. One model request per run, whatever the agent would otherwise do.
+    usage_limits = pydantic_ai_mod.UsageLimits(request_limit=1)
+    if guard is None:
+        # A model was supplied by the caller: no provider is called, so nothing is reserved.
+        result = agent.run_sync(prompt, model_settings=model_settings, usage_limits=usage_limits)
+        brief = result.output
+        if not isinstance(brief, CatalystTriageBrief):
+            brief = CatalystTriageBrief.model_validate(brief)
+        return {
+            "brief": brief.model_dump(mode="json"),
+            "usage": extract_usage_for_decimal_meter(result.usage, provider="google"),
+            **extract_provider_run_facts(result),
+            "google_response": extract_google_response_facts(
+                result, requested_model=ctx.config.model
+            ),
+            "stop_flags": [],
+            "pool_ledger": None,
+        }
+
+    # A funded call. Reserve, call and settle all happen in this one step: a recovered workflow
+    # never replays a reserve without its call, and the settle is written before anything after
+    # the call (the daily budget check, telemetry, the receipt) can raise.
+    clock = ctx.clock or _utc_now
+    ledger = PoolLedger.from_env()
+    reservation = ledger.reserve(
+        job=POOL_LEDGER_JOB,
+        provider="google",
+        model=ctx.config.model,
+        worst_case_usd=Decimal(str(pf["projected_worst_case_usd"])),
+        now=clock(),
+        job_daily_budget_usd=ctx.config.daily_budget_usd,
     )
-    brief = result.output
-    if not isinstance(brief, CatalystTriageBrief):
-        brief = CatalystTriageBrief.model_validate(brief)
-    usage_dict = extract_usage_for_decimal_meter(result.usage, provider=ctx.config.provider)
+    settle_usd: Decimal = reservation.amount_usd
+    settle_source: UsageSource = USAGE_SOURCE_WORST_CASE
+    stop_flags: list[str] = []
+    usage_dict = None
+    facts: dict[str, Any] = {}
+    brief = None
+    settlement = None
+    try:
+        try:
+            with warnings.catch_warnings():
+                # Pydantic AI answers a failed usage extraction with zero tokens and a warning.
+                warnings.simplefilter(
+                    "error", category=pydantic_ai_mod.UsageExtractionFailedWarning
+                )
+                result = agent.run_sync(
+                    prompt, model_settings=model_settings, usage_limits=usage_limits
+                )
+            brief = result.output
+            if not isinstance(brief, CatalystTriageBrief):
+                brief = CatalystTriageBrief.model_validate(brief)
+            settle_usd, settle_source, stop_flags, usage_dict, facts = _assess_google_response(
+                result, config=ctx.config, guard=guard, reserved_usd=reservation.amount_usd
+            )
+        except Exception as exc:
+            stop_reason, http_status = classify_paid_call_failure(exc)
+            raise PaidCallStoppedError(
+                f"The funded Gemini call stopped ({stop_reason}); its reserve "
+                f"{reservation.entry_id} is settled at the reserved worst case and nothing is "
+                f"retried: {type(exc).__name__}",
+                stop_reason=stop_reason,
+                http_status=http_status,
+            ) from exc
+    finally:
+        settlement = ledger.settle(
+            reservation, amount_usd=settle_usd, usage_source=settle_source, now=clock()
+        )
+    if settlement.above_reserve:
+        stop_flags.append("settle_above_reserve")
     return {
         "brief": brief.model_dump(mode="json"),
         "usage": usage_dict,
         **extract_provider_run_facts(result),
+        "google_response": facts,
+        "stop_flags": stop_flags,
+        "pool_ledger": {**reservation.to_dict(), **settlement.to_dict()},
     }
 
 
 def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
     ctx = _ACTIVE_WORKFLOW_CONTEXTS[run_token]
     brief = CatalystTriageBrief.model_validate(sub["brief"])
-    resolved_cache_ttl: Literal["5m", "1h", "24h"] = (
+    resolved_cache_ttl: Literal["5m", "1h", "24h", "implicit"] = (
         ("5m" if ctx.config.cache_instructions_ttl == "none" else ctx.config.cache_instructions_ttl)
         if ctx.config.provider == "anthropic"
+        else GOOGLE_IMPLICIT_CACHE
+        if ctx.config.provider == "google"
         else "24h"
     )
     telemetry = compute_prompt_cache_telemetry(
@@ -806,17 +1305,28 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
     # The provider call is done and paid for, so nothing after this point may lose it. The
     # meter receipt goes first: the performance tick reads it. It is written for a live run or
     # when a directory is named explicitly, never for an offline run that names none.
-    meter_receipt = publish_genai_meter_observation(
-        telemetry,
-        workload="sec_catalyst",
-        observation_id=f"edgar-catalyst-{ctx.idem_digest[:40]}",
-        receipt_dir=(
-            resolve_genai_meter_receipt_dir(ctx.config.genai_meter_receipt_dir)
-            if ctx.config.emit_live_telemetry or ctx.config.genai_meter_receipt_dir is not None
-            else None
-        ),
-        provider_event_at_utc=sub.get("provider_event_at_utc"),
-    )
+    if ctx.config.provider == "google":
+        # Not published: the consumer of genai_otel_meter_receipt.v1.json rejects a receipt
+        # that holds a provider it does not know. The skip is stated, not left as an absence.
+        meter_receipt: dict[str, Any] = {
+            "written": False,
+            "status": "skipped",
+            "skipped_reason": GOOGLE_METER_RECEIPT_SKIPPED_REASON,
+            "observation_count": 0,
+            "error": None,
+        }
+    else:
+        meter_receipt = publish_genai_meter_observation(
+            telemetry,
+            workload="sec_catalyst",
+            observation_id=f"edgar-catalyst-{ctx.idem_digest[:40]}",
+            receipt_dir=(
+                resolve_genai_meter_receipt_dir(ctx.config.genai_meter_receipt_dir)
+                if ctx.config.emit_live_telemetry or ctx.config.genai_meter_receipt_dir is not None
+                else None
+            ),
+            provider_event_at_utc=sub.get("provider_event_at_utc"),
+        )
     # MLflow and OTel logging can fail for reasons that have nothing to do with the call (the
     # tracking server is down). That is recorded and gives a status that is not OK; it is not
     # raised, because raising here would leave the paid call RESERVED with no receipt.
@@ -836,8 +1346,19 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         obs = build_failed_telemetry_observability(exc, mlflow_tracking_uri=mlflow_uri)
         status = TELEMETRY_FAILED_STATUS
+    # A stop flag from the paid call outranks a telemetry failure. The status is not OK, so the
+    # unit and the Dagster op both exit non-zero, and the call is recorded, never repeated.
+    stop_flags = [str(flag) for flag in (sub.get("stop_flags") or [])]
+    if stop_flags:
+        status = f"{STOPPED_STATUS_PREFIX}{stop_flags[0].upper()}"
+    elif meter_receipt.get("error"):
+        status = "METER_FAILED"
     receipt = {
-        "schema_version": "tier0.edgar-catalyst-workflow.v1",
+        "schema_version": (
+            "tier0.edgar-catalyst-workflow.v2"
+            if ctx.config.provider == "google"
+            else "tier0.edgar-catalyst-workflow.v1"
+        ),
         "status": status,
         "deduplicated": False,
         "idempotency_digest_sha256": ctx.idem_digest,
@@ -851,6 +1372,12 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         "pool_balance": pool_balance,
         "genai_meter_receipt": meter_receipt,
     }
+    if ctx.config.provider == "google":
+        receipt["stop_flags"] = stop_flags
+        receipt["pool_ledger"] = sub.get("pool_ledger")
+        receipt["pool_ledger_preflight"] = ctx.preflight.get("pool_ledger_preflight")
+        receipt["google_response"] = sub.get("google_response")
+        receipt["projected_worst_case_usd"] = ctx.preflight.get("projected_worst_case_usd")
     ctx.register.mark_completed(ctx.idem_digest, receipt)
     if ctx.config.out_receipt_path is not None:
         _write_atomic_readonly_json(ctx.config.out_receipt_path, receipt)
@@ -868,7 +1395,10 @@ def _get_or_register_dbos_workflow() -> tuple[Any, Any, Callable[[str], dict[str
         submit_step = dbos_cls.step(retries_allowed=False)(_run_submit_step_impl)
         emit_step = dbos_cls.step(retries_allowed=False)(_run_emit_step_impl)
 
-        @dbos_cls.workflow()
+        # max_recovery_attempts=0 is the lowest DBOS 3.7.0 takes: the first run counts as
+        # attempt 1 and a recovery dispatch is dead-lettered once attempts pass 0 + 1, so an
+        # interrupted workflow is never executed again (and its paid step with it).
+        @dbos_cls.workflow(max_recovery_attempts=0)
         def _edgar_catalyst_dbos_workflow(run_token: str) -> dict[str, Any]:
             pf_out = preflight_step(run_token)
             sub_out = submit_step(run_token, pf_out)
@@ -888,12 +1418,18 @@ def run_edgar_catalyst_workflow(
     metric_reader: MetricReader | None = None,
     mlflow_logger: Callable[[dict[str, Any]], tuple[str, str]] | None = None,
     use_dbos: bool = True,
+    clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
-    """Execute durable Pydantic AI 2.79.0 + DBOS 3.7.0 SEC catalyst triage workflow."""
+    """Execute durable Pydantic AI 2.79.0 + DBOS 3.7.0 SEC catalyst triage workflow.
+
+    A run with no `model_override` is funded: it will call the provider. `clock` supplies the
+    UTC time the ledger's month and day are read from; it defaults to the system clock.
+    """
     # Fail-closed validation BEFORE opening DBOS or touching any state.
     resolve_live_mlflow_tracking_uri(config.mlflow_tracking_uri)
     preflight = _preflight_validate(digest, config)
     idem_digest = str(preflight["idempotency_digest_sha256"])
+    funded = model_override is None
 
     if config.state_dir is None:
         temp_dir_ctx: tempfile.TemporaryDirectory[str] | None = tempfile.TemporaryDirectory(
@@ -909,7 +1445,7 @@ def run_edgar_catalyst_workflow(
     try:
         existing = register.get(idem_digest)
         if existing is not None:
-            if existing["status"] == "COMPLETED":
+            if existing["status"] in {"COMPLETED", "METER_FAILED"}:
                 cached = dict(existing["receipt"])
                 cached["deduplicated"] = True
                 return cached
@@ -917,6 +1453,10 @@ def run_edgar_catalyst_workflow(
                 f"Idempotency reservation already active for {idem_digest}; "
                 "reconcile provider history before retrying (zero double-submit policy)"
             )
+
+        if funded:
+            # After the two exits above, which make no call, and before DBOS opens.
+            config = _funded_run_gate(config, preflight, api_key=api_key, now=(clock or _utc_now)())
 
         run_token = uuid.uuid4().hex
         _ACTIVE_WORKFLOW_CONTEXTS[run_token] = _WorkflowRuntimeContext(
@@ -931,6 +1471,7 @@ def run_edgar_catalyst_workflow(
             metric_reader=metric_reader,
             mlflow_logger=mlflow_logger,
             use_dbos=use_dbos,
+            clock=clock,
         )
         try:
             if not use_dbos:
@@ -967,6 +1508,7 @@ __all__ = [
     "AdvisoryDirective",
     "CatalystTriageBrief",
     "DEFAULT_EXPERIMENT_NAME",
+    "DEFAULT_GOOGLE_MODEL_ID",
     "DEFAULT_MLFLOW_URI",
     "DEFAULT_MODEL_ID",
     "DEFAULT_OTEL_METRICS_URL",
@@ -975,12 +1517,20 @@ __all__ = [
     "FRAMEWORK_LABEL",
     "IdempotencyRegister",
     "POOL_FLOOR_USD",
+    "POOL_LEDGER_JOB",
+    "PaidCallStoppedError",
+    "PaidRequestLimitError",
     "PreWallViolationError",
+    "SingleRequestGuard",
     "WorkflowRunConfig",
     "build_catalyst_system_prompt",
+    "build_catalyst_user_prompt",
     "build_submit_model_settings",
+    "classify_paid_call_failure",
     "compute_filing_idempotency_digest",
+    "compute_google_request_bound_bytes",
     "compute_workflow_prefix_digest",
+    "extract_google_response_facts",
     "extract_provider_run_facts",
     "extract_usage_for_decimal_meter",
     "resolve_live_mlflow_tracking_uri",

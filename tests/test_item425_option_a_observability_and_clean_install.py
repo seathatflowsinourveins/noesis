@@ -34,6 +34,7 @@ import evals.tier0_inspect_eval as inspect_eval
 import pytest
 import scripts.prune_wsl_tmp as prune_mod
 import scripts.run_promptfoo_live as pf_mod
+import yaml
 from evals.advisory_contract import CatalystTriageBrief
 from evals.prompt_cache_bank import SecFilingDigest
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
@@ -48,6 +49,20 @@ SYSTEMD_DIR = REPO_ROOT / "docker" / "systemd"
 DASHBOARD = REPO_ROOT / "docker" / "grafana" / "dashboards" / "tier0-genai-observability.json"
 RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 LOOPBACK_MLFLOW = "http://127.0.0.1:15000"
+# Since Item 827 both scheduled jobs and the runner's command line default to Google. The tests
+# below are about the Anthropic path, so they select it where they used to rely on the default.
+ANTHROPIC_EDGAR_JOB_CONFIG = {
+    "ops": {
+        "pydantic_dbos_edgar_catalyst_op": {
+            "config": {"provider": "anthropic", "model": "claude-opus-5-5"}
+        }
+    }
+}
+ANTHROPIC_PROMPTFOO_JOB_CONFIG = {
+    "ops": {
+        "promptfoo_regression_op": {"config": {"provider": "anthropic", "model": "claude-opus-5-5"}}
+    }
+}
 T0 = datetime(2026, 12, 9, 21, 30, tzinfo=UTC)
 # The pool resolver takes its clock as an argument, so these tests never depend on today's date.
 POOL_NOW = datetime(2026, 12, 9, 21, 30, tzinfo=UTC)
@@ -1119,7 +1134,9 @@ def test_edgar_mlflow_failure_after_the_paid_call_keeps_the_receipts_and_is_not_
     monkeypatch.delenv("TIER0_EDGAR_CATALYST_DIGEST_JSON", raising=False)
     monkeypatch.setattr(wf_mod, "run_edgar_catalyst_workflow", lambda *_a, **_k: dict(res))
     with pytest.raises(RuntimeError, match="status='TELEMETRY_FAILED'"):
-        defs.pydantic_dbos_edgar_catalyst_job.execute_in_process()
+        defs.pydantic_dbos_edgar_catalyst_job.execute_in_process(
+            run_config=ANTHROPIC_EDGAR_JOB_CONFIG
+        )
 
 
 def test_provider_run_facts_come_from_the_sdk_result_and_are_never_invented() -> None:
@@ -1184,6 +1201,30 @@ def test_edgar_workflow_with_the_model_sdk_counts_one_request_and_writes_the_rec
     assert _validate(receipt_dir, now=published + timedelta(seconds=5))["status"] == "valid"
 
 
+def test_edgar_meter_failure_is_terminal_and_never_resubmitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = pytest.importorskip("pydantic_ai.models.test").TestModel
+    cfg = wf_mod.WorkflowRunConfig(daily_budget_usd=Decimal("0.50"), state_dir=tmp_path)
+    monkeypatch.setattr(
+        wf_mod,
+        "publish_genai_meter_observation",
+        lambda *_a, **_k: {"written": False, "error": "simulated"},
+    )
+    result = wf_mod.run_edgar_catalyst_workflow(
+        _sample_filing(),
+        cfg,
+        model_override=model(custom_output_text=json.dumps(_brief_args())),
+        use_dbos=False,
+    )
+    assert result["status"] == "METER_FAILED"
+    register = wf_mod.IdempotencyRegister(tmp_path / "idempotency_register.sqlite")
+    stored = register.get(result["idempotency_digest_sha256"])
+    assert stored and stored["status"] == "METER_FAILED"
+    replay = wf_mod.run_edgar_catalyst_workflow(_sample_filing(), cfg, use_dbos=False)
+    assert replay["deduplicated"] and replay["status"] == "METER_FAILED"
+
+
 def _fake_promptfoo_bin(script_path: Path, payload: Mapping[str, object]) -> Path:
     script_path.write_text(
         "\n".join(
@@ -1219,6 +1260,35 @@ def _mini_suite(suite_dir: Path, *, num_cases: int) -> Path:
         encoding="utf-8",
     )
     return cfg
+
+
+def test_promptfoo_meter_failure_keeps_quality_and_uses_the_gate_cache_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(dm.POOL_STATIC_HEADROOM_ENV, "10.00")
+    monkeypatch.setattr(pf_mod, "LIVE_LOCK_PATH", tmp_path / "promptfoo.lock")
+    monkeypatch.setattr(
+        pf_mod,
+        "publish_genai_meter_observations",
+        lambda *_a, **_k: {"written": False, "error": "simulated"},
+    )
+    ttls = []
+
+    def record_ttl(*args: Any, **kwargs: Any) -> Any:
+        ttls.append(kwargs["cache_ttl"])
+        return dm.compute_prompt_cache_telemetry(*args, **kwargs)
+
+    monkeypatch.setattr(pf_mod, "compute_prompt_cache_telemetry", record_ttl)
+    result = pf_mod.run_promptfoo_suite(
+        daily_budget_usd=Decimal("1.00"),
+        offline=False,
+        config_path=_mini_suite(tmp_path / "suite", num_cases=2),
+        output_json_path=tmp_path / "out.json",
+        promptfoo_bin=str(_fake_promptfoo_bin(tmp_path / "fake.py", _passing_rows(2))),
+    )
+    assert result["status"] == "METER_FAILED"
+    assert result["summary"]["passed_cases"] == 2
+    assert len(ttls) >= 4 and set(ttls) == {pf_mod.ANTHROPIC_CACHE_TTL} == {"5m"}
 
 
 def test_promptfoo_suite_receipt_carries_run_facts_and_refreshes_the_meter_receipt(
@@ -1403,7 +1473,15 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
                 output_json_path=out_file,
                 pool_balance=pool_balance,
             )
-    live_args = ["--daily-budget-usd", "1.00", "--live", "--config", str(cfg)]
+    live_args = [
+        "--daily-budget-usd",
+        "1.00",
+        "--live",
+        "--provider",
+        "anthropic",
+        "--config",
+        str(cfg),
+    ]
     capsys.readouterr()
     assert pf_mod.main([*live_args, "--output-json", str(out_file)]) == 2
     assert "funded Promptfoo run needs" in capsys.readouterr().err
@@ -1443,7 +1521,7 @@ def test_funded_promptfoo_run_refuses_an_unconfigured_pool(
 
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", _recording_suite)
     with pytest.raises(dm.DailyBudgetExceededError, match="no banked-API pool headroom"):
-        defs.promptfoo_regression_job.execute_in_process()
+        defs.promptfoo_regression_job.execute_in_process(run_config=ANTHROPIC_PROMPTFOO_JOB_CONFIG)
     assert started == []
     assert not (tmp_path / "op-root" / "manifests").exists()
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", real_suite)
@@ -1545,6 +1623,8 @@ def test_promptfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is
             "--daily-budget-usd",
             "1.00",
             "--live",
+            "--provider",
+            "anthropic",
             "--emit-live-telemetry",
             "--config",
             str(cfg),
@@ -1568,7 +1648,7 @@ def test_promptfoo_mlflow_failure_after_the_suite_keeps_the_meter_receipt_and_is
     _promptfoo_on_path(tmp_path / "bin-op", _passing_rows(40), monkeypatch)
     attempts.clear()
     with pytest.raises(RuntimeError, match="status='TELEMETRY_FAILED'"):
-        defs.promptfoo_regression_job.execute_in_process()
+        defs.promptfoo_regression_job.execute_in_process(run_config=ANTHROPIC_PROMPTFOO_JOB_CONFIG)
     assert attempts == ["set_experiment"]
     schedule = json.loads(
         (op_root / "manifests" / "weekday_promptfoo_regression_receipt.json").read_text(
@@ -1644,7 +1724,8 @@ def test_promptfoo_case_without_usage_is_published_unmeasured_and_bad_usage_is_r
         ),
         genai_meter_receipt_dir=bad_dir,
     )
-    assert bad["status"] == "OK"
+    assert bad["status"] == "METER_FAILED"
+    assert bad["summary"]["passed_cases"] == 2
     assert bad["genai_meter_receipt"]["written"] is False
     assert bad["genai_meter_receipt"]["error"].startswith("ValueError")
     assert not (bad_dir / gmr.GENAI_METER_RECEIPT_FILENAME).exists()
@@ -2099,17 +2180,42 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
     for forbidden in ("<script", "<iframe", "javascript:", '"type": "text"', "__inputs"):
         assert forbidden not in text
     exprs: list[str] = []
+    rules = yaml.safe_load((REPO_ROOT / "docker/prometheus_rules.yml").read_text("utf-8"))
+    records = {
+        rule["record"]: rule["expr"]
+        for group in rules["groups"]
+        for rule in group["rules"]
+        if "record" in rule
+    }
+    assert all("vector(0)" not in expr for expr in records.values())
     for panel in panels:
         if panel["type"] == "row":
             continue
         assert panel["datasource"] == {"type": "prometheus", "uid": "tier0-prometheus"}
         assert panel["description"], panel["title"]
+        defaults = panel["fieldConfig"]["defaults"]
+        assert defaults["noValue"] == "unavailable"
+        assert defaults["thresholds"]["steps"][0] == {"color": "gray", "value": None}
+        assert "green" not in json.dumps(panel["fieldConfig"])
+        assert defaults["mappings"][0]["options"] == {
+            "match": "null+nan",
+            "result": {"text": "unavailable", "color": "gray"},
+        }
+        assert defaults["mappings"][1]["options"]["0"]["color"] == "purple"
         for target in panel["targets"]:
             exprs.append(target["expr"])
-            assert re.search(r"\b(gen_ai_client_|tier0_genai_)", target["expr"]), panel["title"]
-            # These series report once per run and expire, so a rate() would read as zero.
-            assert "last_over_time(" in target["expr"], panel["title"]
+            assert "vector(0)" not in target["expr"]
             assert "rate(" not in target["expr"], panel["title"]
+            if panel["id"] in {6, 7} or panel["id"] >= 22:
+                record = target["expr"].split()[0]
+                assert record in records
+                assert target["expr"] == f"{record} and (time() - timestamp({record}) < 60)"
+                assert target["instant"] and target["legendFormat"]
+                assert not target.get("hide")
+                continue
+            assert re.search(r"\b(gen_ai_client_|tier0_genai_)", target["expr"]), panel["title"]
+            # Short-lived series may have just one stored sample or span multiple calls.
+            assert "last_over_time(" in target["expr"], panel["title"]
     joined = "\n".join(exprs)
     for series in (
         "gen_ai_client_token_usage_total",
@@ -2126,14 +2232,79 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
 
     titles = {panel["title"] for panel in panels}
     assert {
-        "Input tokens",
-        "Output tokens",
-        "Estimated cost (USD)",
-        "Cache-read ratio (receipt)",
+        "Observed job/instance groups reporting tokens",
+        "Input tokens · latest per series",
+        "Output tokens · latest per series",
+        "Estimated cost (USD) · latest per series",
+        "Receipt · observed cache reads (5m)",
         "Operation duration (p50 / p95)",
-        "Non-valid receipt share",
+        "Receipt · validation snapshot (5m)",
     } <= titles
     assert {var["name"] for var in dashboard["templating"]["list"]} == {"model", "framework"}
+
+    by_id = {panel["id"]: panel for panel in panels}
+    assert "missing instance" in by_id[2]["description"]
+    assert "Multiple invocations can share an instance" in by_id[2]["description"]
+    for panel_id in (3, 4, 5):
+        assert "Sum of the last reported value per" in by_id[panel_id]["description"]
+    assert "Pricing coverage may be partial" in by_id[5]["description"]
+    (cache_by_job,) = by_id[11]["targets"]
+    assert not cache_by_job.get("hide")
+    assert 'gen_ai_token_type="cache_read"' in cache_by_job["expr"]
+    assert "/" not in cache_by_job["expr"]
+    cache = by_id[6]
+    assert "matched request coverage" in cache["description"]
+    assert "Zero requires a new measured cache sample" in cache["description"]
+    assert cache["targets"][0]["legendFormat"] == "{{gen_ai_request_model}} · cache reads"
+    status = by_id[7]
+    assert "Unchanged or missing series are unavailable" in status["description"]
+    assert "Only verified_empty" in status["description"]
+    assert status["targets"][0]["legendFormat"] == "{{tier0_genai_receipt_status}}"
+    assert len(cache["targets"]) == len(status["targets"]) == 1
+    assert cache["targets"][0]["expr"].startswith("tier0:genai_cache_read_tokens_observed_5m ")
+    assert status["targets"][0]["expr"].startswith("tier0:genai_receipt_status_advanced_5m ")
+    assert " / " not in records["tier0:genai_receipt_status_advanced_5m"]
+    assert " / " not in records["tier0:genai_cache_read_tokens_observed_5m"]
+    states = {
+        override["properties"][0]["value"][0]["options"]["result"]["text"]
+        for override in status["fieldConfig"]["overrides"]
+    }
+    assert states == {"invalid", "unavailable", "verified empty", "valid"}
+    assert all("first token" not in title.lower() for title in titles)
+    assert "time to first message" in by_id[26]["title"]
+    assert "tool-estimated USD" in by_id[23]["title"]
+    assert "neither a bill nor a subscription debit" in by_id[23]["description"]
+    for index in (22, 23, 24, 25):
+        panel = by_id[index]
+        assert "per wall-clock second" in panel["title"]
+        assert "300 wall-clock seconds" in panel["description"]
+        assert "No missing time is extrapolated" in panel["description"]
+        record = records[panel["targets"][0]["expr"].split()[0]]
+        assert " / 300" in record and "exported_instance" in record
+        assert ("cost_usage_USD" in record) == (index == 23)
+        assert ("token_usage" in record) == (index != 23)
+    fixtures = yaml.safe_load((REPO_ROOT / "docker/prometheus_genai.test.yml").read_text("utf-8"))
+    for index, kind in ((26, "ttfm"), (27, "e2e")):
+        assert by_id[index]["fieldConfig"]["defaults"]["unit"] == "ms"
+        assert "one sum series" in by_id[index]["description"]
+        assert "estimate the bucket distribution only" in by_id[index]["description"]
+        assert [t["expr"].split()[0] for t in by_id[index]["targets"]] == [
+            f"tier0:genai_codex_{kind}_p{q}_ms" for q in (50, 95)
+        ]
+        # Bind both recording rules and the actual instant queries to the
+        # extra sum, single tick, missing identity and recovery controls.
+        (timing,) = [
+            case for case in fixtures["tests"] if case["name"].endswith(f"through panel {index}")
+        ]
+        for target in by_id[index]["targets"]:
+            for expr in (target["expr"].split()[0], target["expr"]):
+                results = {
+                    case["eval_time"]: case["exp_samples"]
+                    for case in timing["promql_expr_test"]
+                    if case["expr"] == expr
+                }
+                assert results["35m30s"] == results["41m30s"] == results["47m30s"] == []
+                assert results["53m30s"] == results["5m30s"] != []
 
     # The counters the dashboard reads are the ones the emitters create.
     for emitter in ("evals/edgar_catalyst_workflow.py", "scripts/run_promptfoo_live.py"):
@@ -2182,6 +2353,9 @@ def test_promptfoo_unit_journal_line_reads_counts_from_the_suite_summary(
         "observability": {"otel_flush_ok": True, "mlflow_trace_flush": "flushed"},
         "pool_balance": {"balance_source": "static_fallback", "pool_label": "banked-test-pool"},
         "genai_meter_receipt": {"written": True, "observation_count": 40},
+        # A run that neither stopped early nor went through the pool ledger reports None for both.
+        "stop": None,
+        "pool_ledger": None,
     }
     # An older result shape with top-level counts still reports them; an empty one reports None.
     legacy = defs.summarize_promptfoo_regression_for_journal(
@@ -2238,7 +2412,9 @@ def test_promptfoo_regression_op_names_the_receipt_dir_and_records_the_pool_sour
         }
 
     monkeypatch.setattr(pf_mod, "run_promptfoo_suite", _fake_suite)
-    result = defs.promptfoo_regression_job.execute_in_process()
+    result = defs.promptfoo_regression_job.execute_in_process(
+        run_config=ANTHROPIC_PROMPTFOO_JOB_CONFIG
+    )
     assert result.success is True
     assert captured["genai_meter_receipt_dir"] == tmp_path / "manifests"
     assert captured["mlflow_uri"] == LOOPBACK_MLFLOW
@@ -2275,9 +2451,11 @@ def test_tracked_promptfoo_and_tmp_prune_units_are_wired_and_verify() -> None:
         "%h/noesis/.venv/bin/python -B -c "
     )
     assert promptfoo_exec.count("fnox exec") == 1
-    # The pool allowance is a site setting, so the template does not pin a number. The header
-    # says the run refuses without one.
-    assert not re.search(r"^Environment=TIER0_BANKED_API_POOL", promptfoo_unit, re.MULTILINE)
+    # The pool allowance is a site setting, so the template does not pin a number. Since Item 827
+    # it names the pool (a label, not a number) whose ledger the run refuses to start without.
+    assert not re.search(
+        r"^Environment=TIER0_BANKED_API_POOL_(REMAINING|METERED)", promptfoo_unit, re.MULTILINE
+    )
     assert "refuses to run without" in promptfoo_unit
     promptfoo_timer = (SYSTEMD_DIR / "tier0-sota-promptfoo-regression.timer").read_text(
         encoding="utf-8"

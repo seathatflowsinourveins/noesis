@@ -1,0 +1,83 @@
+name: Plane 3 Windows PowerShell
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/windows_hardening/**'
+      - 'tests/windows_hardening/**'
+      - '.github/workflows/windows-hardening-ps-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/windows_hardening/**'
+      - 'tests/windows_hardening/**'
+      - '.github/workflows/windows-hardening-ps-ci.yml'
+
+concurrency:
+  group: plane3-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  windows:
+    name: Windows hardening
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Parse PowerShell
+        run: |
+          if ($PSVersionTable.PSVersion -lt [version]'7.4') { throw 'PowerShell 7.4+ required' }
+          $files = @(Get-ChildItem scripts/windows_hardening,tests/windows_hardening -Recurse -File -Include *.ps1,*.psm1)
+          if (!$files.Count) { throw 'Missing PowerShell sources' }
+          foreach ($file in $files) {
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($file.FullName),[ref]$null,[ref]$errors)
+            if ($errors.Count) { $errors; throw "Parse failure in $file" }
+          }
+          "Parser::ParseInput $($files.Count) files, 0 errors"
+
+      - name: Scan scoped changes with gitleaks
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'gitleaks.zip'
+          Invoke-WebRequest -Uri 'https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_windows_x64.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne 'da6458e8864af553807de1c46a7a8eac0880bd6b99ba56288e87e86a45af884f') { throw 'Digest mismatch' }
+          $bin = Join-Path $env:RUNNER_TEMP 'scanner'
+          Expand-Archive -LiteralPath $zip -DestinationPath $bin
+          foreach ($path in 'scripts/windows_hardening','tests/windows_hardening','.github/workflows/windows-hardening-ps-ci.yml') {
+            & "$bin\gitleaks.exe" dir --config .gitleaks.toml --redact --no-banner $path
+            if ($LASTEXITCODE -ne 0) { throw 'gitleaks failed' }
+          }
+          'gitleaks=0'
+
+      - name: PSScriptAnalyzer
+        run: |
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Scope CurrentUser -Repository PSGallery -Force
+          Import-Module PSScriptAnalyzer -RequiredVersion 1.24.0
+          $issues = @(foreach ($path in 'scripts/windows_hardening','tests/windows_hardening') {
+            Invoke-ScriptAnalyzer -Path $path -Recurse -Severity Error,Warning
+          })
+          if ($issues.Count) { $issues | Format-List; throw 'Analyzer findings' }
+          'PSScriptAnalyzer 0 errors, 0 warnings'
+
+      - name: Pester v5
+        run: |
+          Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Repository PSGallery -Force -SkipPublisherCheck
+          Import-Module Pester -RequiredVersion 5.7.1
+          $run = Invoke-Pester -Path tests/windows_hardening -PassThru -Output Detailed
+          if ($run.Result -ne 'Passed' -or !$run.TotalCount -or $run.PassedCount -ne $run.TotalCount) { throw 'Incomplete suite' }

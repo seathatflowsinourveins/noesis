@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +29,7 @@ from scripts.run_wsl_24x5_daemon import (
     ALPACA_MAX_BARS,
     BARS_SOURCE_ENV,
     DEFAULT_MAX_BAR_AGE_SEC,
+    MANIFEST_FILENAME,
     MAX_BAR_AGE_ENV,
     AlpacaSipBarsError,
     _parse_args,
@@ -161,15 +164,18 @@ def test_bars_source_rejects_unknown_env_and_prewall_sip(
 
 
 def test_offline_synthetic_default_never_touches_network(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv(BARS_SOURCE_ENV, raising=False)
 
     def _no_network(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("offline_synthetic must not perform HTTP")
 
     monkeypatch.setattr(StockHistoricalDataClient, "get_stock_bars", _no_network)
-    path = run_once(manifest_dir=tmp_path, mode="prospective_paper", repo_root=REPO_ROOT)
+    assert main(["--once", "--manifest-dir", str(tmp_path)]) == 0
+    path = tmp_path / MANIFEST_FILENAME
+    assert capsys.readouterr().out == f"Wrote {path}\n"
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["data_source"] == "offline_synthetic"
     assert data["bars_source"] == "offline_synthetic"
@@ -430,7 +436,7 @@ def test_main_closed_session_real_bars_exit_2_without_manifest(
 
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
     # An open timer tick with invalid weekend data must still fail.
-    monkeypatch.setattr(daemon, "_sip_closure", lambda _: None)
+    monkeypatch.setattr(daemon, "_sip_closure", lambda *_: None)
     monkeypatch.setattr(daemon, "fetch_alpaca_sip_bars", _fake_fetch)
     rc = main(["--once", "--bars-source", "alpaca_sip", "--manifest-dir", str(tmp_path / "out")])
     assert rc == 2
@@ -571,16 +577,14 @@ _RESTIC_ENV = (
 _PS1_MARK = "@@PS1_JSON@@"
 
 
-def _run_pwsh(body: str, **env: str) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
-    """Dot-source preflight_resume.ps1 (helpers only, no probes) and run `body` under pwsh."""
+def _pwsh_json(
+    script: str, scrubbed: tuple[str, ...], **env: str
+) -> tuple[subprocess.CompletedProcess[str], Any]:
+    """Run `script` under pwsh (TIER0_TEST_PS1 names the script) and parse its marked JSON line."""
     pwsh = shutil.which("pwsh")
     assert pwsh is not None, "installed pwsh is required for the preflight_resume.ps1 parity gate"
-    run_env = {k: v for k, v in os.environ.items() if k not in _RESTIC_ENV}
+    run_env = {k: v for k, v in os.environ.items() if k not in scrubbed}
     run_env.update(env, TIER0_TEST_PS1=str(PREFLIGHT_PS1))
-    script = (
-        "$ErrorActionPreference='Stop'; . $env:TIER0_TEST_PS1; $Json = $true; "
-        f"$out = & {{ {body} }}; '{_PS1_MARK}' + ($out | ConvertTo-Json -Depth 6 -Compress)"
-    )
     proc = subprocess.run(
         [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
         env=run_env,
@@ -592,6 +596,15 @@ def _run_pwsh(body: str, **env: str) -> tuple[subprocess.CompletedProcess[str], 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     line = next(ln for ln in proc.stdout.splitlines() if ln.startswith(_PS1_MARK))
     return proc, json.loads(line.removeprefix(_PS1_MARK))
+
+
+def _run_pwsh(body: str, **env: str) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
+    """Dot-source preflight_resume.ps1 (helpers only, no probes) and run `body` under pwsh."""
+    script = (
+        "$ErrorActionPreference='Stop'; . $env:TIER0_TEST_PS1; $Json = $true; "
+        f"$out = & {{ {body} }}; '{_PS1_MARK}' + ($out | ConvertTo-Json -Depth 6 -Compress)"
+    )
+    return _pwsh_json(script, _RESTIC_ENV, **env)
 
 
 def _ps1_restic_gate(receipt: Path, **env: str) -> tuple[str, dict[str, Any] | None]:
@@ -730,16 +743,842 @@ def test_ps1_manifest_wires_verdict_and_restic_gate_source_contract() -> None:
     assert "switch -CaseSensitive ($mode)" in text
 
 
+# --- Item 899: preflight_resume.ps1 gate 7 (disk_z_env) after the native ext4 cutover --------
+# Gate 7 no longer expects the retired Z:\noesis checkout or Z:\workspaces. It keeps the one
+# Windows-side fact left, the Z:\sota-data directory, and says so in its own output.
+#
+# The harness lifts the script's own code from its AST: Get-PersistedEnvValue, Record-Gate, the
+# statement that resolves $DataRoot and the gate statements. They run unmodified against a
+# double for the environment scopes (a class that answers [Environment]::GetEnvironmentVariable)
+# and a double for the filesystem (Test-Path and Get-Item over a synthetic path map). Nothing
+# reads a real variable, drive or WSL distribution, and the script itself is never run.
+
+_GATE7_VAR = "TIER0_DATA_ROOT"
+_GATE7_ROOT = "Z:\\sota-data"
+_GATE7_STALE_ROOT = "D:\\stale-data"
+_GATE7_NOT_CERTIFIED = [
+    "wsl_view_of_this_root",
+    "paper_farm_wsl_fallback",
+    "document_age_or_receipt",
+]
+# What the gate on main also required. Scenarios that carry it reproduce a defect on main too.
+_LEGACY_VARS = {"TIER0_REPO_ROOT": "Z:\\noesis"}
+_LEGACY_DIRS = {"Z:\\noesis": "directory", "Z:\\workspaces": "directory"}
+_LAYOUT_ENV = ("TIER0_REPO_ROOT", "TIER0_DATA_ROOT")
+_GATE7_HARNESS = (
+    r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+class Environment {
+    static [object] GetEnvironmentVariable([string]$Name, [object]$Scope) {
+        $values = $global:Tier0TestScopes[[string]$Scope]
+        if ($null -ne $values -and $values.ContainsKey($Name)) { return $values[$Name] }
+        return $null
+    }
+}
+function Test-Path {
+    [CmdletBinding()]
+    param([string]$LiteralPath, [string]$PathType = 'Any')
+    $global:Tier0TestProbes.Add($LiteralPath)
+    $kind = $global:Tier0TestFs[$LiteralPath]
+    if ($null -eq $kind) { return $false }
+    if ($PathType -eq 'Container') { return ($kind -ne 'file') }
+    if ($PathType -eq 'Leaf') { return ($kind -eq 'file') }
+    return $true
+}
+function Get-Item {
+    [CmdletBinding()]
+    param([string]$LiteralPath, [switch]$Force)
+    $kind = $global:Tier0TestFs[$LiteralPath]
+    if ($null -eq $kind) { return $null }
+    $attributes = [System.IO.FileAttributes]::Directory
+    if ($kind -eq 'file') { $attributes = [System.IO.FileAttributes]::Archive }
+    if ($kind -in @('junction', 'symlink')) {
+        $attributes = $attributes -bor [System.IO.FileAttributes]::ReparsePoint
+    }
+    return [pscustomobject]@{ PSIsContainer = ($kind -ne 'file'); Attributes = $attributes }
+}
+
+$tokens = $null
+$errors = $null
+$parser = [System.Management.Automation.Language.Parser]
+$ast = $parser::ParseFile($env:TIER0_TEST_PS1, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { throw ($errors | Out-String) }
+$statements = @($ast.EndBlock.Statements)
+function Find-Statement {
+    param([string]$Prefix)
+    for ($i = 0; $i -lt $statements.Count; $i++) {
+        if ($statements[$i].Extent.Text.StartsWith($Prefix)) { return $i }
+    }
+    throw "statement not found: $Prefix"
+}
+foreach ($name in @('Get-PersistedEnvValue', 'Record-Gate')) {
+    . ([scriptblock]::Create($statements[(Find-Statement "function $name ")].Extent.Text))
+}
+$resolveIndex = Find-Statement 'if ([string]::IsNullOrWhiteSpace($DataRoot))'
+$resolveDataRoot = [scriptblock]::Create($statements[$resolveIndex].Extent.Text)
+$gateFirst = (Find-Statement 'foreach ($ep in $ExtendedPortalResults)') + 1
+$gateLast = Find-Statement 'Record-Gate -Name "disk_z_env"'
+if ($gateLast -lt $gateFirst) { throw 'gate 7 statements not found' }
+$gateSource = ($statements[$gateFirst..$gateLast] | ForEach-Object { $_.Extent.Text }) -join "`n"
+$gate7 = [scriptblock]::Create($gateSource)
+
+$global:Tier0TestScopes = @{ User = @{ TIER0_TEST_PROBE = 'double' } }
+$probe = [scriptblock]::Create("[Environment]::GetEnvironmentVariable('TIER0_TEST_PROBE', 'User')")
+if ((& $probe) -ne 'double') { throw 'the environment double is not in effect for lifted code' }
+
+function Invoke-Gate7Scenario {
+    param($Scenario)
+    $global:Tier0TestScopes = $Scenario['scopes']
+    $global:Tier0TestFs = $Scenario['fs']
+    $global:Tier0TestProbes = [System.Collections.Generic.List[string]]::new()
+    $Json = $true
+    $Gates = [ordered]@{}
+    $Failures = [System.Collections.Generic.List[string]]::new()
+    $DataRoot = ''
+    . $resolveDataRoot
+    . $gate7
+    return [ordered]@{
+        gate      = $Gates['disk_z_env']
+        gates     = @($Gates.Keys)
+        failures  = @($Failures)
+        data_root = $DataRoot
+        probes    = @($global:Tier0TestProbes)
+    }
+}
+$scenarios = @($env:TIER0_TEST_SCENARIOS | ConvertFrom-Json -AsHashtable)
+$results = @($scenarios | ForEach-Object { Invoke-Gate7Scenario $_ })
+"""
+    + f"'{_PS1_MARK}' + (ConvertTo-Json -InputObject $results -Depth 8 -Compress)\n"
+)
+
+
+def _gate7_scenario(
+    *,
+    user: str | None = None,
+    machine: str | None = None,
+    process: str | None = None,
+    fs: dict[str, str] | None = None,
+    legacy: bool = False,
+) -> dict[str, Any]:
+    """One synthetic Windows host: the data root variable per scope, and what the paths are.
+
+    `legacy` adds what the gate on main also wanted (a TIER0_REPO_ROOT value in every scope that
+    holds a data root, plus the two retired directories), so the scenario's result does not turn
+    on the retired half.
+    """
+    scopes: dict[str, dict[str, str]] = {}
+    for name, value in (("User", user), ("Machine", machine), ("Process", process)):
+        scopes[name] = {} if value is None else {_GATE7_VAR: value}
+        if legacy and value is not None:
+            scopes[name].update(_LEGACY_VARS)
+    paths = {_GATE7_ROOT: "directory"} if fs is None else dict(fs)
+    if legacy:
+        paths.update(_LEGACY_DIRS)
+    return {"scopes": scopes, "fs": paths}
+
+
+def _gate7(*scenarios: dict[str, Any]) -> list[dict[str, Any]]:
+    """Run the script's own lookup and gate 7 statements once per scenario, in one pwsh process."""
+    _, out = _pwsh_json(_GATE7_HARNESS, _LAYOUT_ENV, TIER0_TEST_SCENARIOS=json.dumps(scenarios))
+    assert len(out) == len(scenarios), out
+    return out
+
+
+# Pass controls: green on main, on the first head of this change and now.
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _gate7_scenario(user=_GATE7_ROOT, process=_GATE7_ROOT, legacy=True),
+        _gate7_scenario(machine=_GATE7_ROOT, process=_GATE7_ROOT, legacy=True),
+        # A session opened before the variable was persisted is reported, never failed.
+        _gate7_scenario(user=_GATE7_ROOT, legacy=True),
+    ],
+    ids=["user_scope", "machine_scope", "session_not_restarted"],
+)
+def test_ps1_gate7_pass_controls(scenario: dict[str, Any]) -> None:
+    (out,) = _gate7(scenario)
+    assert out["gates"] == ["disk_z_env"]
+    assert out["gate"]["ok"] is True, out
+    assert out["failures"] == []
+    assert out["data_root"] == _GATE7_ROOT
+
+
+# The defect this change is for: main fails these although the host is laid out correctly.
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _gate7_scenario(user=_GATE7_ROOT, process=_GATE7_ROOT),
+        # A leftover Windows TIER0_REPO_ROOT is inert once Z:\noesis is gone (its readers test
+        # the path before using it), so the gate does not judge it.
+        {
+            "scopes": {
+                "User": {_GATE7_VAR: _GATE7_ROOT, **_LEGACY_VARS},
+                "Machine": {},
+                "Process": {_GATE7_VAR: _GATE7_ROOT, **_LEGACY_VARS},
+            },
+            "fs": {_GATE7_ROOT: "directory"},
+        },
+    ],
+    ids=["data_root_only", "leftover_repo_root_variable"],
+)
+def test_ps1_gate7_passes_on_the_post_cutover_layout(scenario: dict[str, Any]) -> None:
+    (out,) = _gate7(scenario)
+    assert out["gate"]["ok"] is True, out
+    assert out["failures"] == []
+    assert out["probes"] == [_GATE7_ROOT]
+
+
+# Wrong successes closed here: main and the first head of this change report these green.
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        # (a) Only this session holds the value; neither persisted scope does.
+        _gate7_scenario(process=_GATE7_ROOT, legacy=True),
+        # (c) The path exists but is not a directory.
+        _gate7_scenario(
+            user=_GATE7_ROOT, process=_GATE7_ROOT, fs={_GATE7_ROOT: "file"}, legacy=True
+        ),
+        # A redirect: the name resolves, but to somewhere else.
+        _gate7_scenario(
+            user=_GATE7_ROOT, process=_GATE7_ROOT, fs={_GATE7_ROOT: "junction"}, legacy=True
+        ),
+        _gate7_scenario(
+            user=_GATE7_ROOT, process=_GATE7_ROOT, fs={_GATE7_ROOT: "symlink"}, legacy=True
+        ),
+    ],
+    ids=["session_only_value", "path_is_a_file", "path_is_a_junction", "path_is_a_symlink"],
+)
+def test_ps1_gate7_fails_closed_where_it_used_to_pass(scenario: dict[str, Any]) -> None:
+    (out,) = _gate7(scenario)
+    assert out["gate"]["ok"] is False, out
+    assert [failure.split(":", 1)[0] for failure in out["failures"]] == ["disk_z_env"]
+
+
+# Negative controls: refused on main, on the first head of this change and now.
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _gate7_scenario(user=_GATE7_ROOT, process=_GATE7_ROOT, fs={}, legacy=True),
+        {
+            "scopes": {"User": dict(_LEGACY_VARS), "Machine": {}, "Process": {}},
+            "fs": dict(_LEGACY_DIRS),
+        },
+        _gate7_scenario(
+            user="C:\\sota-data",
+            fs={_GATE7_ROOT: "directory", "C:\\sota-data": "directory"},
+            legacy=True,
+        ),
+        # A mounted root: the WSL share of the same folder, persisted in place of the drive path.
+        _gate7_scenario(
+            user="\\\\wsl.localhost\\Noesis-SOTA\\mnt\\z\\sota-data",
+            fs={
+                _GATE7_ROOT: "directory",
+                "\\\\wsl.localhost\\Noesis-SOTA\\mnt\\z\\sota-data": "directory",
+            },
+            legacy=True,
+        ),
+        # (b) Nothing is persisted and the session carries a stale root.
+        _gate7_scenario(
+            process=_GATE7_STALE_ROOT,
+            fs={_GATE7_ROOT: "directory", _GATE7_STALE_ROOT: "directory"},
+            legacy=True,
+        ),
+    ],
+    ids=[
+        "data_root_dir_missing",
+        "data_root_variable_unset",
+        "persisted_elsewhere",
+        "mounted_wsl_share_persisted",
+        "stale_session_value_only",
+    ],
+)
+def test_ps1_gate7_negative_controls(scenario: dict[str, Any]) -> None:
+    (out,) = _gate7(scenario)
+    assert out["gate"]["ok"] is False, out
+    assert [failure.split(":", 1)[0] for failure in out["failures"]] == ["disk_z_env"]
+
+
+def _gate7_scope_matrix() -> list[tuple[str | None, str | None, str | None]]:
+    persisted = (None, "   ", _GATE7_ROOT, _GATE7_STALE_ROOT)
+    session = (None, _GATE7_ROOT, _GATE7_STALE_ROOT)
+    return [(u, m, p) for u in persisted for m in persisted for p in session]
+
+
+def _gate7_run_scope_matrix() -> list[tuple[tuple[str | None, ...], dict[str, Any]]]:
+    combos = _gate7_scope_matrix()
+    fs = {_GATE7_ROOT: "directory", _GATE7_STALE_ROOT: "directory"}
+    scenarios = [_gate7_scenario(user=u, machine=m, process=p, fs=fs) for u, m, p in combos]
+    for scenario in scenarios:  # keep the retired half of main's gate satisfied in every combo
+        scenario["fs"].update(_LEGACY_DIRS)
+        for values in scenario["scopes"].values():
+            values.update(_LEGACY_VARS)
+    return list(zip(combos, _gate7(*scenarios), strict=True))
+
+
+def test_ps1_gate7_is_never_green_when_a_session_value_redirects_the_manifest_root() -> None:
+    """(b) A control over all 48 scope combinations: green implies the run's own data root.
+
+    The manifest is written under $DataRoot, which falls back to the session value when nothing
+    is persisted. That fallback may redirect the manifest, but never together with a green gate.
+    """
+    redirected = 0
+    for combo, out in _gate7_run_scope_matrix():
+        user, machine, process = combo
+        persisted_blank = all(value is None or not value.strip() for value in (user, machine))
+        if persisted_blank and process == _GATE7_STALE_ROOT:
+            redirected += 1
+            assert out["data_root"] == _GATE7_STALE_ROOT, (combo, out)
+            assert out["gate"]["ok"] is False, (combo, out)
+        if out["gate"]["ok"]:
+            assert out["data_root"] == _GATE7_ROOT, (combo, out)
+    assert redirected == 4
+
+
+def test_ps1_gate7_is_green_exactly_when_a_persisted_scope_holds_the_root() -> None:
+    """(a) over all 48 scope combinations: the session value never decides the gate."""
+    for combo, out in _gate7_run_scope_matrix():
+        user, machine, _process = combo
+        persisted = next((v.strip() for v in (user, machine) if v is not None and v.strip()), "")
+        assert out["gate"]["ok"] is (persisted == _GATE7_ROOT), (combo, out)
+        assert out["gate"]["variables"][_GATE7_VAR]["persisted"] == persisted, (combo, out)
+
+
+def test_ps1_gate7_green_states_its_scope_and_nothing_more() -> None:
+    (out,) = _gate7(_gate7_scenario(user=_GATE7_ROOT, process=_GATE7_ROOT))
+    assert out["gate"] == {
+        "ok": True,
+        "detail": "windows_data_dir_ok=True session_needs_restart_vars=none",
+        "variables": {
+            _GATE7_VAR: {
+                "expected": _GATE7_ROOT,
+                "persisted": _GATE7_ROOT,
+                "process": _GATE7_ROOT,
+                "real_directory": True,
+                "redirect": False,
+                "persisted_ok": True,
+                "session_stale": False,
+            }
+        },
+        "scope": "windows_directory_only",
+        "not_certified": _GATE7_NOT_CERTIFIED,
+    }
+
+
+def test_ps1_names_no_retired_disk_z_checkout_or_workspaces_gate_path() -> None:
+    text = PREFLIGHT_PS1.read_text(encoding="utf-8")
+    assert "Z:\\noesis" not in text
+    # The opt-in -CleanLegacyLocked switch is the one remaining Z:\workspaces reference.
+    workspaces_lines = [ln for ln in text.splitlines() if "Z:\\workspaces" in ln]
+    assert all("finish_post_restart_cleanup.ps1" in ln for ln in workspaces_lines), workspaces_lines
+
+
+# What a green gate 7 does not certify, shown with the checks the repository already has and
+# synthetic data. Gate 7 names Z:\sota-data; WSL sees that folder as /mnt/z/sota-data.
+_GATE7_ROOT_IN_WSL = "/mnt/z/sota-data"
+_SYNTHETIC_MOUNTINFO = (
+    "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n45 22 0:39 / /mnt/z rw,noatime - 9p drvfs rw\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "accepted"),
+    [("mounted_9p_root", False), ("symlink_into_the_mount", False), ("native_ext4_root", True)],
+)
+def test_operational_root_check_refuses_the_wsl_view_of_the_gate7_root(
+    tmp_path: Path, kind: str, accepted: bool
+) -> None:
+    from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
+
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(_SYNTHETIC_MOUNTINFO, encoding="utf-8")
+    target = Path(_GATE7_ROOT_IN_WSL)
+    if kind == "symlink_into_the_mount":
+        target = tmp_path / "sota-data"
+        target.symlink_to(_GATE7_ROOT_IN_WSL)
+    elif kind == "native_ext4_root":
+        target = tmp_path / "sota-data"
+        target.mkdir()
+    result = validate_operational_data_root_filesystem(target, mountinfo_path=mountinfo)
+    assert result["ok"] is accepted, result
+    assert result["fstype"] == ("ext4" if accepted else "9p")
+    if not accepted:
+        assert result["resolved_path"].startswith("/mnt/z")
+        assert result["reason"] == "non_native_operational_filesystem:9p"
+
+
+@pytest.mark.parametrize(
+    ("kind", "status"),
+    [
+        ("two_flag_legacy_document", "legacy"),
+        ("stale_document", "stale"),
+        ("missing_receipt", "missing_witness"),
+        ("mismatched_receipt", "digest_mismatch"),
+        ("receipted_document", "valid"),
+    ],
+)
+def test_performance_snapshot_check_needs_a_current_receipted_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, status: str
+) -> None:
+    import hashlib
+
+    from tier0_sota.definitions import paper_farm_performance_snapshot
+    from tier0_sota.live.performance import (
+        PAPER_FARM_PERFORMANCE_SCHEMA_VERSION,
+        compute_paper_farm_performance_payload_sha256,
+    )
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.delenv("TIER0_PAPER_PERF_EXPECTED_SHA256", raising=False)
+    monkeypatch.delenv("TIER0_PAPER_PERF_MAX_AGE_SECONDS", raising=False)
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    path = manifests / "paper_farm_live_performance_manifest.json"
+    # The two flags are all that gate 12 of the Windows preflight reads from this file.
+    document: dict[str, Any] = {"paper_only": True, "live_execution_enabled": False}
+    if kind != "two_flag_legacy_document":
+        age = timedelta(days=30) if kind == "stale_document" else timedelta(seconds=5)
+        document.update(
+            schema_version=PAPER_FARM_PERFORMANCE_SCHEMA_VERSION,
+            generated_at_utc=(datetime.now(tz=UTC) - age).isoformat(),
+            summary={"combined_equity_usd": 400000.0},
+            per_lane={"ALPACA_PA1": {}},
+        )
+        document["payload_sha256"] = compute_paper_farm_performance_payload_sha256(document)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    receipt = hashlib.sha256(path.read_bytes()).hexdigest()
+    if kind == "mismatched_receipt":
+        receipt = "0" * 64
+    if kind != "missing_receipt":
+        path.with_name(f"{path.name}.sha256").write_text(f"{receipt}  {path.name}\n", "utf-8")
+
+    snapshot = paper_farm_performance_snapshot()
+    assert isinstance(snapshot, dict)
+    assert snapshot["status"] == status, snapshot
+    assert snapshot["valid"] is (status == "valid")
+    assert snapshot["present"] is (status == "valid")
+
+
+# --- Item 479: preflight_resume.ps1 gate 13 (omniroute_local_router) and the unread count ----
+# Gate 13 passes on a healthy router with at least one active connection. It reads that count
+# with the checkout's Windows venv Python from OmniRoute's storage file. A count it cannot read
+# (no Python, no storage file, a query that fails) is not a zero: the gate reports UNKNOWN,
+# which is never a pass and blocks the preflight like a failure.
+#
+# The harness lifts the script's own code from its AST: Record-Gate, Resolve-PreflightVerdict,
+# the gate 13 statements and the statements that settle the verdict. They run unmodified on a
+# fixture host. The health request and Join-Path are doubles, so no request is made and each
+# path the gate asks for is a fixture file under tmp_path. The count query itself is real: the
+# interpreter running this test reads a fixture SQLite file. Where the interpreter has to
+# misbehave, a small PowerShell script stands in for it. Start-Process and Start-Sleep throw, so
+# the -Reconcile start path cannot run, and the script itself is never run.
+
+_GATE13 = "omniroute_local_router"
+_GATE13_PYTHON = ".venv\\Scripts\\python.exe"
+_GATE13_STORAGE = ".omniroute\\storage.sqlite"
+_GATE13_AUTOSTART = "Microsoft\\Windows\\Start Menu\\Programs\\Startup\\OmniRoute.vbs"
+_GATE13_REPO_ROOT = "fixture-repo-root"
+# The fixture host's variables. The harness sets them around the gate statements only.
+_GATE13_HOST_ENV = {
+    "USERPROFILE": "fixture-userprofile",
+    "APPDATA": "fixture-appdata",
+    "LOCALAPPDATA": "fixture-localappdata",
+}
+_GATE13_LANES = ["sim-backtest", "paper", "half-auto-tv", "live"]
+_GATE13_HEALTH: dict[str, dict[str, Any] | None] = {
+    "ok": {"status_code": 200, "body": '{"status":"ok"}'},
+    "down": None,
+    "degraded": {"status_code": 200, "body": '{"status":"degraded"}'},
+    "http_503": {"status_code": 503, "body": '{"status":"ok"}'},
+    "no_status_field": {"status_code": 200, "body": "{}"},
+}
+# Stand-ins for an interpreter that runs but does not answer with a count.
+_GATE13_STAND_INS = {
+    "noisy": "'Traceback: not a count'\nexit 0\n",
+    "silent": "exit 0\n",
+    "exits_3": "'4'\nexit 3\n",
+    "throws": "throw 'fixture: this interpreter cannot be run'\n",
+    "overflows": "'99999999999999999999'\nexit 0\n",
+}
+_GATE13_HARNESS = (
+    r"""
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+function Invoke-WebRequest {
+    [CmdletBinding()]
+    param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing)
+    $global:Tier0TestRequests.Add($Uri)
+    $health = $global:Tier0TestScenario['health']
+    if ($null -eq $health) { throw 'fixture: connection refused' }
+    return [pscustomobject]@{ StatusCode = $health['status_code']; Content = $health['body'] }
+}
+function Join-Path {
+    [CmdletBinding()]
+    param(
+        [Parameter(Position = 0)][AllowNull()][AllowEmptyString()][string]$Path,
+        [Parameter(Position = 1)][string]$ChildPath
+    )
+    $global:Tier0TestJoins.Add("$Path|$ChildPath")
+    $mapped = $global:Tier0TestScenario['paths'][$ChildPath]
+    if ($null -eq $mapped) { throw "fixture: gate 13 asked for an unexpected path: $ChildPath" }
+    return $mapped
+}
+function Start-Process { throw 'fixture: gate 13 must not start a process here' }
+function Start-Sleep { throw 'fixture: gate 13 must not wait here' }
+function Write-Host {
+    param([Parameter(Position = 0)][object]$Object, [string]$ForegroundColor)
+    $global:Tier0TestConsole.Add("$ForegroundColor $Object")
+}
+$doubles = @('Invoke-WebRequest', 'Join-Path', 'Start-Process', 'Start-Sleep', 'Write-Host')
+foreach ($name in $doubles) {
+    if ((Get-Command $name).CommandType -ne 'Function') { throw "$name is not a double here" }
+}
+
+$tokens = $null
+$errors = $null
+$parser = [System.Management.Automation.Language.Parser]
+$ast = $parser::ParseFile($env:TIER0_TEST_PS1, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { throw ($errors | Out-String) }
+$statements = @($ast.EndBlock.Statements)
+function Find-Statement {
+    param([string]$Prefix)
+    for ($i = 0; $i -lt $statements.Count; $i++) {
+        if ($statements[$i].Extent.Text.StartsWith($Prefix)) { return $i }
+    }
+    throw "statement not found: $Prefix"
+}
+function Get-Statements {
+    param([string]$First, [string]$Last)
+    $from = Find-Statement $First
+    $to = Find-Statement $Last
+    if ($to -lt $from) { throw "statements out of order: $First .. $Last" }
+    $source = ($statements[$from..$to] | ForEach-Object { $_.Extent.Text }) -join "`n"
+    return [scriptblock]::Create($source)
+}
+foreach ($name in @('Record-Gate', 'Resolve-PreflightVerdict')) {
+    . ([scriptblock]::Create($statements[(Find-Statement "function $name ")].Extent.Text))
+}
+$candidateLanes = Get-Statements '$CandidateLanes = ' '$CandidateLanes = '
+$gate13 = Get-Statements '$OmniUrl = ' 'Record-Gate -Name "omniroute_local_router"'
+$settleVerdict = Get-Statements '$GatesPassed = ' '$ReadyLanes = '
+
+function Invoke-Gate13Scenario {
+    param($Scenario)
+    $global:Tier0TestScenario = $Scenario
+    $global:Tier0TestRequests = [System.Collections.Generic.List[string]]::new()
+    $global:Tier0TestJoins = [System.Collections.Generic.List[string]]::new()
+    $global:Tier0TestConsole = [System.Collections.Generic.List[string]]::new()
+    $Json = $false
+    $Reconcile = $false
+    $RepoRoot = $Scenario['repo_root']
+    $Gates = [ordered]@{}
+    $Failures = [System.Collections.Generic.List[string]]::new()
+    $ReconcileActions = [System.Collections.Generic.List[object]]::new()
+    $hostEnv = $Scenario['env']
+    $savedEnv = @{}
+    foreach ($name in $hostEnv.Keys) {
+        $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+    . $candidateLanes
+    try {
+        foreach ($name in $hostEnv.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $hostEnv[$name], 'Process')
+        }
+        . $gate13
+    } finally {
+        foreach ($name in $savedEnv.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process')
+        }
+    }
+    . $settleVerdict
+    return [ordered]@{
+        gate              = $Gates['omniroute_local_router']
+        gates             = @($Gates.Keys)
+        failures          = @($Failures)
+        console           = @($global:Tier0TestConsole)
+        requests          = @($global:Tier0TestRequests)
+        joins             = @($global:Tier0TestJoins)
+        reconcile_actions = $ReconcileActions.Count
+        verdict           = $Verdict
+        passed            = $AllPassed
+        gates_passed      = $GatesPassed
+        ready_lanes       = @($ReadyLanes)
+    }
+}
+$scenarios = @($env:TIER0_TEST_SCENARIOS | ConvertFrom-Json -AsHashtable)
+$results = @($scenarios | ForEach-Object { Invoke-Gate13Scenario $_ })
+"""
+    + f"'{_PS1_MARK}' + (ConvertTo-Json -InputObject $results -Depth 8 -Compress)\n"
+)
+
+
+def _gate13_storage(path: Path, active: int) -> None:
+    """A fixture OmniRoute storage file: `active` active connections and one inactive one."""
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "CREATE TABLE provider_connections (id INTEGER PRIMARY KEY, is_active INTEGER)"
+        )
+        rows = [(1,)] * active + [(0,)]
+        conn.executemany("INSERT INTO provider_connections (is_active) VALUES (?)", rows)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _gate13_scenario(
+    tmp_path: Path,
+    *,
+    health: str = "ok",
+    python: str = "real",
+    storage: int | str = 2,
+) -> dict[str, Any]:
+    """One fixture Windows host: the health answer, the venv Python and the storage file.
+
+    `python` is "real" (the interpreter running this test), "missing", or a stand-in from
+    _GATE13_STAND_INS. `storage` is a number of active connections, "missing", "not_sqlite"
+    or "no_table".
+    """
+    host = tmp_path / f"host-{len(list(tmp_path.iterdir()))}"
+    host.mkdir()
+    python_path = host / "absent-venv" / "python.exe"
+    if python == "real":
+        python_path = Path(sys.executable)
+    elif python != "missing":
+        python_path = host / f"{python}.ps1"
+        python_path.write_text(_GATE13_STAND_INS[python], encoding="utf-8")
+    storage_path = host / "storage.sqlite"
+    if isinstance(storage, int):
+        _gate13_storage(storage_path, storage)
+    elif storage == "not_sqlite":
+        storage_path.write_bytes(b"this is not an SQLite file\n" * 8)
+    elif storage == "no_table":
+        storage_path.write_bytes(b"")  # an empty file is an SQLite database with no tables
+    else:
+        assert storage == "missing", storage
+    return {
+        "health": _GATE13_HEALTH[health],
+        "env": _GATE13_HOST_ENV,
+        "repo_root": _GATE13_REPO_ROOT,
+        "paths": {
+            _GATE13_PYTHON: str(python_path),
+            _GATE13_STORAGE: str(storage_path),
+            _GATE13_AUTOSTART: str(host / "OmniRoute.vbs"),
+        },
+    }
+
+
+def _gate13(*scenarios: dict[str, Any]) -> list[dict[str, Any]]:
+    """Run the script's own gate 13 and verdict statements once per scenario, in one pwsh."""
+    _, out = _pwsh_json(_GATE13_HARNESS, (), TIER0_TEST_SCENARIOS=json.dumps(scenarios))
+    assert len(out) == len(scenarios), out
+    for result in out:
+        # The gate asked the loopback router once, started nothing, and looked for the Python
+        # under the checkout and for the storage file under the user profile.
+        assert result["requests"] == ["http://127.0.0.1:20128/api/health"], result
+        assert result["reconcile_actions"] == 0, result
+        assert sorted(result["joins"]) == sorted(
+            [
+                f"{_GATE13_HOST_ENV['USERPROFILE']}|{_GATE13_STORAGE}",
+                f"{_GATE13_HOST_ENV['APPDATA']}|{_GATE13_AUTOSTART}",
+                f"{_GATE13_REPO_ROOT}|{_GATE13_PYTHON}",
+            ]
+        ), result
+        assert result["gates"] == [_GATE13], result
+    return out
+
+
+# Pass control: green on main and now. The pass condition is unchanged.
+def test_ps1_gate13_passes_on_a_healthy_router_with_a_measured_positive_count(
+    tmp_path: Path,
+) -> None:
+    counts = (1, 2)
+    outs = _gate13(*(_gate13_scenario(tmp_path, storage=active) for active in counts))
+    for active, out in zip(counts, outs, strict=True):
+        gate = out["gate"]
+        assert gate["ok"] is True, out
+        assert "status" not in gate
+        assert gate["healthy"] is True
+        assert gate["active_oauth_connections"] == active
+        assert f"health=True active_oauth_connections={active} " in gate["detail"]
+        assert out["failures"] == []
+        assert out["console"] == [f"Green [OK] {_GATE13}: {gate['detail']}"]
+        assert (out["verdict"], out["passed"], out["gates_passed"]) == ("PASS", True, 1)
+        assert out["ready_lanes"] == _GATE13_LANES
+
+
+# Fail control: red on main and now. A measured zero is a failure, not an unknown.
+def test_ps1_gate13_fails_on_a_measured_zero(tmp_path: Path) -> None:
+    (out,) = _gate13(_gate13_scenario(tmp_path, storage=0))
+    gate = out["gate"]
+    assert gate["ok"] is False, out
+    assert "status" not in gate
+    assert gate["healthy"] is True
+    assert gate["active_oauth_connections"] == 0
+    assert "health=True active_oauth_connections=0 " in gate["detail"]
+    assert out["failures"] == [f"{_GATE13}: {gate['detail']}"]
+    assert out["console"] == [f"Red [FAIL] {_GATE13}: {gate['detail']}"]
+    assert (out["verdict"], out["passed"], out["gates_passed"]) == ("FAIL", False, 0)
+    assert out["ready_lanes"] == []
+
+
+# The defect this change is for: main reports each of these as a count of zero.
+@pytest.mark.parametrize(
+    ("python", "storage", "reason"),
+    [
+        ("missing", 2, "venv_python_missing"),
+        ("real", "missing", "storage_missing"),
+        ("missing", "missing", "venv_python_missing+storage_missing"),
+        ("real", "not_sqlite", "count_exit_1"),
+        ("real", "no_table", "count_exit_1"),
+        ("exits_3", 2, "count_exit_3"),
+        ("noisy", 2, "count_unparsable"),
+        ("silent", 2, "count_unparsable"),
+        ("throws", 2, "count_exception: fixture: this interpreter cannot be run"),
+        ("overflows", 2, "count_exception: "),
+    ],
+    ids=[
+        "python_missing",
+        "storage_missing",
+        "python_and_storage_missing",
+        "storage_is_not_sqlite",
+        "storage_has_no_connection_table",
+        "query_exits_non_zero",
+        "query_output_is_not_a_count",
+        "query_prints_nothing",
+        "interpreter_cannot_be_run",
+        "count_does_not_fit_an_integer",
+    ],
+)
+def test_ps1_gate13_reports_a_blocking_unknown_when_the_count_is_not_measured(
+    tmp_path: Path, python: str, storage: int | str, reason: str
+) -> None:
+    scenario = _gate13_scenario(tmp_path, python=python, storage=storage)
+    (out,) = _gate13(scenario)
+    gate = out["gate"]
+    # UNKNOWN is never a pass, and it does not claim a count.
+    assert gate["ok"] is False, out
+    assert gate["status"] == "UNKNOWN"
+    assert gate["healthy"] is True
+    assert gate["active_oauth_connections"] is None
+    assert gate["count_unknown_reason"].startswith(reason), gate
+    assert (
+        f"health=True active_oauth_connections=unknown({gate['count_unknown_reason']}) "
+        in gate["detail"]
+    )
+    # It blocks like a failure: it is on the failures list and the verdict is FAIL.
+    assert out["failures"] == [f"{_GATE13}: UNKNOWN {gate['detail']}"]
+    assert out["console"] == [f"Red [UNKNOWN] {_GATE13}: {gate['detail']}"]
+    assert (out["verdict"], out["passed"], out["gates_passed"]) == ("FAIL", False, 0)
+    assert out["ready_lanes"] == []
+    if storage == "missing":
+        # Opening a missing SQLite file would create it, so the query must not have run.
+        assert not Path(scenario["paths"][_GATE13_STORAGE]).exists()
+
+
+# Health that is not ok is a failure whatever the count, as on main. With the count measured
+# these are red on main too; with it unread, main reported a zero and now names the reason.
+@pytest.mark.parametrize(
+    ("python", "count_text"),
+    [("real", "2"), ("missing", "unknown(venv_python_missing)")],
+    ids=["count_measured", "count_not_measured"],
+)
+def test_ps1_gate13_fails_when_health_is_not_ok(
+    tmp_path: Path, python: str, count_text: str
+) -> None:
+    answers = [name for name in _GATE13_HEALTH if name != "ok"]
+    outs = _gate13(*(_gate13_scenario(tmp_path, health=h, python=python) for h in answers))
+    for health, out in zip(answers, outs, strict=True):
+        gate = out["gate"]
+        assert gate["ok"] is False, (health, out)
+        assert "status" not in gate, (health, out)
+        assert gate["healthy"] is False, (health, out)
+        assert f"health=False active_oauth_connections={count_text} " in gate["detail"], health
+        assert out["failures"] == [f"{_GATE13}: {gate['detail']}"], (health, out)
+        assert out["console"] == [f"Red [FAIL] {_GATE13}: {gate['detail']}"], (health, out)
+        assert (out["verdict"], out["passed"], out["gates_passed"]) == ("FAIL", False, 0)
+
+
+def test_ps1_gate13_entries_state_the_count_or_why_it_is_unknown(tmp_path: Path) -> None:
+    measured, unknown = _gate13(
+        _gate13_scenario(tmp_path, storage=3),
+        _gate13_scenario(tmp_path, python="missing"),
+    )
+    shared = {"url": "http://127.0.0.1:20128/api/health", "healthy": True}
+    assert measured["gate"] == {
+        "ok": True,
+        "detail": "health=True active_oauth_connections=3 autostart_vbs=False",
+        **shared,
+        "active_oauth_connections": 3,
+        "count_unknown_reason": "",
+        "autostart_vbs_present": False,
+    }
+    assert unknown["gate"] == {
+        "ok": False,
+        "detail": (
+            "health=True active_oauth_connections=unknown(venv_python_missing) autostart_vbs=False"
+        ),
+        **shared,
+        "active_oauth_connections": None,
+        "count_unknown_reason": "venv_python_missing",
+        "autostart_vbs_present": False,
+        "status": "UNKNOWN",
+    }
+
+
+def test_ps1_record_gate_unknown_is_never_ok_and_other_gates_keep_their_shape() -> None:
+    _, out = _run_pwsh(
+        "Record-Gate -Name 'unknown_even_if_passed' -Passed $true -Unknown -Detail 'd1'; "
+        "Record-Gate -Name 'unknown' -Passed $false -Unknown -Detail 'd2' "
+        "-Meta @{ status = 'OK' }; "
+        "Record-Gate -Name 'pass' -Passed $true -Detail 'd3'; "
+        "Record-Gate -Name 'fail' -Passed $false -Detail 'd4'; "
+        "$v = Resolve-PreflightVerdict -FailureCount $Failures.Count -GatesTotal $Gates.Count "
+        "-CandidateLanes $CandidateLanes; "
+        "[ordered]@{ gates = $Gates; failures = @($Failures); verdict = $v.Verdict }"
+    )
+    assert out["gates"] == {
+        "unknown_even_if_passed": {"ok": False, "detail": "d1", "status": "UNKNOWN"},
+        "unknown": {"ok": False, "detail": "d2", "status": "UNKNOWN"},
+        "pass": {"ok": True, "detail": "d3"},
+        "fail": {"ok": False, "detail": "d4"},
+    }
+    assert out["failures"] == [
+        "unknown_even_if_passed: UNKNOWN d1",
+        "unknown: UNKNOWN d2",
+        "fail: d4",
+    ]
+    assert out["verdict"] == "FAIL"
+
+
+def test_ps1_exits_non_zero_whenever_the_verdict_is_not_a_pass() -> None:
+    text = PREFLIGHT_PS1.read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert text.endswith("if (-not $AllPassed) {\n    exit 1\n}\nexit 0\n")
+    assert "$AllPassed = $VerdictInfo.Passed" in text
+    assert "-FailureCount $Failures.Count" in text
+
+
 # Advisory timer state transitions, with no external transport.
 @pytest.fixture
 def daemon_cycle(monkeypatch, capsys, tmp_path, paper_creds):
     import scripts.run_wsl_24x5_daemon as daemon
 
-    def invoke(now: datetime, client: _FakeBarsClient, *args: str):
-        class Clock(datetime):
+    class ClockType(type):
+        def __instancecheck__(cls, obj):
+            # Polars returns native datetimes even when the daemon clock is frozen.
+            return isinstance(obj, datetime)
+
+    def invoke(now: datetime, client: _FakeBarsClient, *args: str, advance_at: int | None = None):
+        class Clock(datetime, metaclass=ClockType):
+            reads = 0
+
             @classmethod
             def now(cls, tz=None):
-                return cls.fromtimestamp(now.timestamp(), tz)
+                cls.reads += 1
+                elapsed = 1 if advance_at is not None and cls.reads >= advance_at else 0
+                return cls.fromtimestamp(now.timestamp() + elapsed, tz)
 
         monkeypatch.setattr(daemon, "datetime", Clock)
         monkeypatch.setattr(daemon, "_default_bars_client", client.factory)
@@ -754,10 +1593,260 @@ def daemon_cycle(monkeypatch, capsys, tmp_path, paper_creds):
             ]
         )
         captured = capsys.readouterr()
-        raw = captured.err if rc else captured.out
-        return rc, json.loads(raw.strip().splitlines()[-1])
+        if rc:
+            assert not captured.out
+            return rc, json.loads(captured.err.strip().splitlines()[-1])
+        assert not captured.err
+        lines = captured.out.splitlines()
+        if client.requests:
+            assert Clock.reads == 3  # Session, selected cross-section, final freshness.
+            assert lines[:-1] == [f"Wrote {tmp_path / 'out' / MANIFEST_FILENAME}"]
+        else:
+            assert len(lines) == 1 and Clock.reads == 1
+        return rc, json.loads(lines[-1])
 
     return invoke
+
+
+def _outside_bars(now: datetime) -> _FakeBarsClient:
+    """Move just the current segment. All cases share Monday's 21:00Z XNYS close."""
+    client = _FakeBarsClient()
+    for rows in client.payload.values():
+        for offset, row in enumerate(reversed(rows[-21:])):
+            row["t"] = _iso_z(now - timedelta(minutes=offset))
+    return client
+
+
+@pytest.mark.parametrize("cut", [True, False])
+def test_timer_cut_page(daemon_cycle, monkeypatch, cut):
+    """The SDK follows a token even on a short page, then returns only a mapping."""
+    now = NOW_UTC.replace(hour=6)  # 01:30 ET
+    client = _outside_bars(now)
+    symbols = sorted(SYMBOLS)
+    tokens = []
+
+    def page(*, path, data):
+        assert path == "/stocks/bars" and data["limit"] == 10_000
+        tokens.append(data["page_token"])
+        first = len(tokens) == 1
+        subset = symbols[:4] if first else symbols[4:]
+        return {
+            "bars": {sym: client.payload[sym] for sym in subset},
+            "next_page_token": "more" if first and not cut else None,
+        }
+
+    sdk = StockHistoricalDataClient("fixture", "fixture", raw_data=True)
+    monkeypatch.setattr(sdk, "get", page)
+
+    def request(params):
+        client.requests.append(params)
+        return sdk.get_stock_bars(params)
+
+    monkeypatch.setattr(client, "get_stock_bars", request)
+    rc, record = daemon_cycle(now, client)
+    assert len(client.requests) == 1
+    assert tokens == ([None] if cut else [None, "more"])
+    if cut:
+        assert rc == 2 and record["state"] == "DATA_ERROR"
+        assert record["stage"] == "fetch" and "Only 4 symbols" in record["error"]
+        assert record["gate"] == "unknown"
+    else:
+        assert rc == 0 and record["state"] == "OPEN_PUBLISHED"
+
+
+@pytest.mark.parametrize("minutes", [31, 30])
+def test_timer_previous_close_lookback(daemon_cycle, monkeypatch, minutes):
+    now = NOW_UTC.replace(hour=12)  # 07:30 ET
+    client = _outside_bars(now)
+    for sym in SYMBOLS[:2]:
+        rows = client.payload[sym]
+        # The only pre-close print for these symbols straddles the request boundary.
+        rows[:10] = [{**rows[0], "t": _iso_z(PREV_CLOSE_UTC - timedelta(minutes=minutes))}]
+
+    def request(params):
+        client.requests.append(params)
+        start = params.start.replace(tzinfo=UTC)
+        assert start == PREV_CLOSE_UTC - timedelta(minutes=30)
+        return {
+            sym: [row for row in rows if datetime.fromisoformat(row["t"]) >= start]
+            for sym, rows in client.payload.items()
+        }
+
+    monkeypatch.setattr(client, "get_stock_bars", request)
+    rc, record = daemon_cycle(now, client)
+    assert len(client.requests) == 1
+    if minutes == 31:
+        assert rc == 2 and record["state"] == "DATA_ERROR"
+        assert record["stage"] == "fetch" and "Only 4 symbols" in record["error"]
+        assert record["gate"] == "unknown"
+    else:
+        assert rc == 0 and record["state"] == "OPEN_PUBLISHED"
+
+
+@pytest.mark.parametrize("members", [4, 5])
+def test_timer_latest_eligible_bars(daemon_cycle, members):
+    now = PREV_CLOSE_UTC + timedelta(minutes=90)  # 17:30 ET
+    client = _outside_bars(now)
+    for sym in SYMBOLS[members:]:
+        client.payload[sym].pop()
+    rc, record = daemon_cycle(now, client)
+    assert len(client.requests) == 1
+    if members == 4:
+        assert rc == 2 and record["state"] == "COHORT_INCOMPLETE"
+        assert record["reason"] == "newest_minute_cohort_incomplete"
+        assert record["gate"] == "eligible_bars_missing"
+    else:
+        assert rc == 0 and record["state"] == "OPEN_PUBLISHED"
+
+
+@pytest.mark.parametrize("thin_history", [True, False])
+def test_timer_missing_rank_history(daemon_cycle, thin_history):
+    now = NOW_UTC.replace(hour=12)
+    client = _outside_bars(now)
+    if thin_history:
+        # All six trade at now. Each symbol's third prior row has only three peers
+        # including itself, so none has a populated rank jump at now.
+        for index, sym in enumerate(SYMBOLS):
+            client.payload[sym].pop(-4 if index < 3 else -5)
+    rc, record = daemon_cycle(now, client)
+    assert len(client.requests) == 1
+    if thin_history:
+        assert rc == 2 and record["state"] == "COHORT_INCOMPLETE"
+        assert record["gate"] == "eligible_bars_missing"
+    else:
+        assert rc == 0 and record["state"] == "OPEN_PUBLISHED"
+
+
+@pytest.mark.parametrize("staggered", [True, False])
+def test_timer_stale_selection_precedes_incomplete(daemon_cycle, staggered):
+    now = PREV_CLOSE_UTC + timedelta(minutes=90)
+    client = _outside_bars(now)
+    if staggered:
+        # Each symbol is fresh but the last common minute is six minutes old.
+        for index, sym in enumerate(SYMBOLS):
+            rows = client.payload[sym]
+            rows[-6:] = rows[-6 + index % 2 :: 2]
+    rc, record = daemon_cycle(now, client)
+    assert len(client.requests) == 1
+    if staggered:
+        assert rc == 2 and record["state"] == "STALE_OPEN"
+        assert record["gate"] == "selected_cohort_stale" and record["bar_age_sec"] == 360
+    else:
+        assert rc == 0 and record["state"] == "OPEN_PUBLISHED"
+
+
+@pytest.mark.parametrize(
+    ("gate", "stage", "advance_at"),
+    [
+        ("newest_bar_stale", "fetch", None),
+        ("fifth_symbol_stale", "fetch", None),
+        ("selected_cohort_stale", "run_once", 2),
+        ("publication_stale", "run_once", 3),
+    ],
+)
+@pytest.mark.parametrize("stale", [True, False])
+def test_timer_outside_freshness(daemon_cycle, gate, stage, advance_at, stale):
+    now = NOW_UTC.replace(hour=6)  # 01:30 ET
+    client = _outside_bars(now)
+    tick = now + timedelta(seconds=301 if stale and advance_at is None else 300)
+    if gate == "fifth_symbol_stale":
+        # Leave four or five at age 241s. The rest are at 301s.
+        tick = now + timedelta(seconds=241)
+        for sym in SYMBOLS[4 if stale else 5 :]:
+            client.payload[sym].pop()
+    rc, record = daemon_cycle(tick, client, advance_at=advance_at if stale else None)
+    assert len(client.requests) == 1
+    if stale:
+        assert rc == 2 and record["state"] == "STALE_OPEN"
+        assert record["stage"] == stage and record["reason"] == "bar_age_exceeded"
+        assert record["bar_age_sec"] == 301 and record["gate"] == gate
+    else:
+        assert rc == 0 and record["state"] == "OPEN_PUBLISHED"
+
+
+@pytest.mark.parametrize("invocation_id", [None, "0123456789abcdef0123456789abcdef"])
+def test_timer_published_exact_fields(daemon_cycle, monkeypatch, tmp_path, invocation_id):
+    if invocation_id is None:
+        monkeypatch.delenv("INVOCATION_ID", raising=False)
+    else:
+        monkeypatch.setenv("INVOCATION_ID", invocation_id)
+    client = _FakeBarsClient()
+    rc, record = daemon_cycle(NOW_UTC, client)
+    assert rc == 0 and len(client.requests) == 1
+    assert (tmp_path / "out" / MANIFEST_FILENAME).is_file()
+    checks = {
+        "closure_open",
+        "newest_bar_fresh",
+        "fifth_newest_symbol_fresh",
+        "retained_cohort_sufficient",
+        "cross_section_at_newest_minute",
+        "run_once_fresh",
+        "manifest_published",
+    }
+    fields = {
+        "event": "wsl_24x5_daemon_published",
+        "state": "OPEN_PUBLISHED",
+        "bars_source": "alpaca_sip",
+        "feed_class": "SIP",
+        "invocation_id": invocation_id,
+        "generated_at_utc": NOW_UTC.isoformat(),
+        "order_eligible": False,
+    }
+    assert record.keys() == checks | fields.keys()
+    assert all(record[key] is True for key in checks)
+    assert record["order_eligible"] is False
+    assert fields.items() <= record.items()
+
+
+def test_timer_thin_newest_minute(daemon_cycle, tmp_path):
+    slot = tmp_path / "out" / MANIFEST_FILENAME
+    slot.parent.mkdir()
+    slot.touch()
+    client = _FakeBarsClient()
+    for symbol in SYMBOLS[1:]:
+        client.payload[symbol].pop()
+    rc, record = daemon_cycle(NOW_UTC, client)
+    assert rc == 2 and len(client.requests) == 1
+    assert record["stage"] == "run_once"
+    assert record["state"] == "COHORT_INCOMPLETE"
+    assert record["reason"] == "newest_minute_cohort_incomplete"
+    assert record["manifest_published"] is False and not slot.exists()
+
+
+@pytest.mark.parametrize(
+    ("case", "state", "reason"),
+    [
+        ("malformed", "DATA_ERROR", "invalid_bars"),
+        ("stale", "STALE_OPEN", "bar_age_exceeded"),
+        ("closed", "CLOSED", "weekend"),
+    ],
+)
+def test_timer_after_publication(daemon_cycle, tmp_path, case, state, reason):
+    slot = tmp_path / "out" / MANIFEST_FILENAME
+    rc, published = daemon_cycle(NOW_UTC, _FakeBarsClient())
+    assert rc == 0 and published["state"] == "OPEN_PUBLISHED" and slot.is_file()
+    client = _FakeBarsClient()
+    now = NOW_UTC + timedelta(minutes=1)
+    if case == "malformed":
+        client.payload[SYMBOLS[0]][-1]["c"] = None
+    elif case == "stale":
+        now = NOW_UTC + timedelta(seconds=301)
+    else:
+        now = datetime(2026, 12, 12, 16, 30, tzinfo=UTC)
+    rc, record = daemon_cycle(now, client)
+    assert rc == (0 if case == "closed" else 2)
+    assert len(client.requests) == (0 if case == "closed" else 1)
+    assert record["state"] == state and record["reason"] == reason
+    assert record["manifest_published"] is False and not slot.exists()
+    if case == "closed":
+        assert record == {
+            "event": "wsl_24x5_daemon_closed",
+            "state": "CLOSED",
+            "reason": "weekend",
+            "generated_at_utc": now.isoformat(),
+            "manifest_published": False,
+            "order_eligible": False,
+        }
 
 
 @pytest.mark.parametrize(
@@ -940,8 +2029,6 @@ def test_timer_sdk_blocked_during_request(daemon_cycle):
 
 
 def test_timer_no_stale_previous_manifest(daemon_cycle, tmp_path):
-    from scripts.run_wsl_24x5_daemon import MANIFEST_FILENAME
-
     bars, sip = _fetch(_FakeBarsClient())
     path = run_once(
         manifest_dir=tmp_path / "out",

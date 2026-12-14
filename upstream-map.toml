@@ -674,8 +674,8 @@ why = "Uses native OS systemd timers instead of custom background polling script
 how = "integrate"
 upstream = "orca"
 secondary_upstreams = ["omniroute", "systemd", "mcp", "pi", "oh-my-pi"]
-feature = "Tracked deterministic multi-runtime parity, egress, generated-agent drift & OmniRoute combo audit CLI retiring the 86.9 KB untracked off-repo Bash convergence scripts"
-why = "Delegates runtime verification, Orca status, and OmniRoute combo probes to official CLIs and sync_manifest SSOT under Git/ruff/ty/pytest governance"
+feature = "Tracked multi-runtime parity, egress, generated-agent drift and loopback OmniRoute liveness audit CLI"
+why = "Uses official CLIs and sync_manifest for runtime checks and the OmniRoute v3.8.54 liveness contract (https://github.com/cheaper-inference/OmniRoute/blob/1c880c5c95b3f0240d5e4c6c8f0947ec46b5d25e/src/app/api/health/route.ts) for informational router status"
 
 [files."docker/systemd/tier0-multi-runtime-convergence.service"]
 how = "integrate"
@@ -801,6 +801,27 @@ upstream = "fastapi"
 secondary_upstreams = ["duckdb", "openbb-workspace", "uvicorn"]
 feature = "Portable FINOS / OpenBB Workspace backend preserving all 34 original GET routes, 5 terminal data GETs (39 total), 29 widgets, 1 app / 5 tabs, stock aggrid-livegrid 2.3.0 snapshot/upsert/remove WS delta protocol, shared provenance fields, and :1420 CORS compatibility"
 why = "Serves FINOS Workspace declarative widgets, aggrid-livegrid streams, and read-only /api/terminal/* data under native ext4 TIER0_DATA_ROOT custody"
+
+[files."src/tier0_sota/openbb_backend/movers.py"]
+how = "integrate"
+upstream = "openbb-workspace"
+secondary_upstreams = ["alpaca-py"]
+feature = "Watched display-only scanner ranks and alert history for the existing FINOS widgets"
+why = "Uses the scanner's v2 publication and terminal clocks without opening an execution or account surface"
+
+[files."src/tier0_sota/openbb_backend/observations.py"]
+how = "integrate"
+upstream = "alpaca-py"
+secondary_upstreams = ["openbb-workspace"]
+feature = "Attributed trades, revisions, coverage and exact provider-closed minutes"
+why = "Preserves pinned model identities and keeps report clocks separate from price observations"
+
+[files."src/tier0_sota/openbb_backend/display_store.py"]
+how = "integrate"
+upstream = "openbb-workspace"
+secondary_upstreams = ["sqlite3"]
+feature = "Display-owned scanner emission history, feed windows and last usable snapshot"
+why = "SQLite transactions isolate replay-safe alert capture from all trading state"
 
 [files."src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py"]
 how = "integrate"

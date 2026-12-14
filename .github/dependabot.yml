@@ -114,6 +114,9 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    ignore:
+      # 2026-12-14: tier0-sota-ibkr-paper is a local-only pull_policy: never build in docker/compose.ibkr-paper.yml whose digest-pinned upstream base ghcr.io/gnzsnz/ib-gateway is tracked by the docker ecosystem on /docker (https://github.com/gnzsnz/ib-gateway-docker); re-open when tier0-sota-ibkr-paper is published to a container registry
+      - dependency-name: "tier0-sota-ibkr-paper"
     groups:
       docker-compose-minor-and-patch:
         applies-to: version-updates

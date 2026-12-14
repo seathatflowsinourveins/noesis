@@ -17,11 +17,13 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
+from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -57,8 +59,13 @@ from tier0_sota import risk as rk
 from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit_safe
 from tier0_sota.live import ibkr_submitter as _ibkr_submitter
 from tier0_sota.live.compounding_feedback import (
+    PAPER_POLICY_OBSERVATION,
     atomic_write_json,
     evaluate_symbol_feedback_gate,
+    paper_breaker_observation,
+    paper_feedback_policy_tags,
+    paper_side,
+    paper_side_kwargs,
     read_json_retry,
 )
 from tier0_sota.live.ibkr_submitter import (
@@ -240,7 +247,7 @@ _PAPER_FEEDBACK_ONLY_DISARM_REASONS: frozenset[str] = frozenset(
         "COMPOUNDING_BLEED_QUARANTINE",
     }
 )
-# Corrupt policy and explicit zero multiplier are hard holds on every env (PAPER/SIM too).
+# LIVE and SIM preserve these holds. PAPER records them alongside the ordinary quarantine.
 _FEEDBACK_HARD_HOLD_REASONS: frozenset[str] = frozenset(
     {
         "FEEDBACK_NOTIONAL_ZERO",
@@ -489,14 +496,24 @@ def resolve_alpaca_paper_venue_profile(
 
 
 def _paper_observational_feedback_enabled(env: Mapping[str, str] | None = None) -> bool:
-    """Return True only when PAPER observational compounding feedback is explicitly opted in."""
+    """Report the requested setting. The mandatory PAPER behavior has no strict fallback."""
     source = os.environ if env is None else env
-    return str(source.get("TIER0_PAPER_OBSERVATIONAL_FEEDBACK", "")).strip().lower() in {
+    return str(source.get("TIER0_PAPER_OBSERVATIONAL_FEEDBACK", "true")).strip().lower() in {
         "1",
         "true",
         "yes",
         "on",
     }
+
+
+def _paper_feedback_reasons(reasons: Sequence[str]) -> list[str]:
+    """Identify only policy holds and the scanner's derivative capped-score reason."""
+    found = [
+        r for r in reasons if r in _PAPER_FEEDBACK_ONLY_DISARM_REASONS | _FEEDBACK_HARD_HOLD_REASONS
+    ]
+    if found:
+        found += [r for r in reasons if r == "LOW_DECISIVE_SCORE(62.0<65)"]
+    return found
 
 
 def _resolve_alpaca_live_pacer_rpm(
@@ -2287,6 +2304,7 @@ def classify_symbol_liquidity_quality(
     manifest_dir: Path | None = None,
     lane_account: str | None = None,
     environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
+    side: str | None = None,
 ) -> dict[str, Any]:
     """Classify liquidity & fundamental quality into TIER_1/2/3 using exact Decimal bounds."""
     row: Mapping[str, Any] = meta or {}
@@ -2389,14 +2407,17 @@ def classify_symbol_liquidity_quality(
     policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
     eff_lane = lane_account or (str(row.get("lane_account") or "").strip() or None)
     eff_env = _resolve_feedback_env(environment=environment, lane_account=eff_lane, meta=row)
+    scoped_side = paper_side(side, row.get("side")) if eff_env == "PAPER" else None
     quarantined = False
     fb_status_qual = "NEUTRAL"
     fb_would_block_qual = False
+    gate = None
     if manifest_dir is not None or policy_override is not None:
         gate = evaluate_symbol_feedback_gate(
             manifest_dir,
             sym,
             lane_account=eff_lane,
+            **paper_side_kwargs(scoped_side),
             policy_override=policy_override,
             environment=eff_env,
         )
@@ -2446,7 +2467,12 @@ def classify_symbol_liquidity_quality(
         cap_one = True
 
     upstream_tier = str(row.get("symbol_quality_tier") or "").strip().upper()
-    if upstream_tier == _QUALITY_TIER_3:
+    # Strict scanner quarantine also demotes quality. Recompute from the original
+    # liquidity inputs on PAPER while retaining unrelated structural demotions.
+    strict_demote = eff_env == "PAPER" and "COMPOUNDING_BLEED_QUARANTINE" in (
+        row.get("disarm_reasons") or ()
+    )
+    if upstream_tier == _QUALITY_TIER_3 and not strict_demote:
         tier = _QUALITY_TIER_3
         scale = Decimal("0.15")
         cap_one = True
@@ -2478,6 +2504,15 @@ def classify_symbol_liquidity_quality(
         "max_leverage_cap": max_leverage_cap,
         "compounding_feedback_status": fb_status_qual,
         "compounding_feedback_observational_would_block": fb_would_block_qual,
+        **paper_feedback_policy_tags(
+            gate,
+            environment=environment,
+            lane_account=eff_lane,
+            meta=row,
+            stage="quality",
+            side=scoped_side,
+            inline=policy_override is not None,
+        ),
         "reasons": reasons,
     }
 
@@ -2818,6 +2853,7 @@ def evaluate_mtf_decisive_entry(
     manifest_dir: Path | None = None,
     lane_account: str | None = None,
     environment: Literal["PAPER", "LIVE", "SIM"] | None = None,
+    paper_feedback_reporting: bool = False,
 ) -> dict[str, Any]:
     """Score 1m/5m/15m/1h/1D decisive-moment quality (0..100) and disarm weak false alarms."""
     row: Mapping[str, Any] = meta or {}
@@ -2826,9 +2862,11 @@ def evaluate_mtf_decisive_entry(
     policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
     eff_lane = lane_account or (str(row.get("lane_account") or "").strip() or None)
     eff_env = _resolve_feedback_env(environment=environment, lane_account=eff_lane, meta=row)
+    scoped_side = paper_side(side, row.get("side")) if eff_env == "PAPER" else None
     fb_gate = evaluate_symbol_feedback_gate(
         manifest_dir,
         sym,
+        **paper_side_kwargs(scoped_side),
         lane_account=eff_lane,
         policy_override=policy_override,
         environment=eff_env,
@@ -2844,12 +2882,14 @@ def evaluate_mtf_decisive_entry(
         "compounding_feedback_reasons": list(fb_gate.get("reasons") or ()),
     }
     raw_side = str(side or row.get("side") or "BUY").strip().upper()
+    report_env = eff_env if environment is not None or paper_feedback_reporting else None
     eff_side: rk.Side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
     qual = classify_symbol_liquidity_quality(
         row,
         manifest_dir=manifest_dir,
         lane_account=eff_lane,
         environment=eff_env,
+        **paper_side_kwargs(scoped_side),
     )
     quality_tier = str(qual["symbol_quality_tier"])
 
@@ -2862,12 +2902,15 @@ def evaluate_mtf_decisive_entry(
     row_fb_status = str(row.get("compounding_feedback_status") or "").strip().upper()
     if row_fb_status in _FEEDBACK_HARD_HOLD_REASONS and row_fb_status not in upstream_disarm_all:
         upstream_disarm_all.append(row_fb_status)
+    ignored = _paper_feedback_reasons(upstream_disarm_all) if eff_env == "PAPER" else []
     if eff_env in {"PAPER", "SIM"}:
         if any(r in _PAPER_FEEDBACK_ONLY_DISARM_REASONS for r in upstream_disarm_all):
             fb_would_block = True
             fb_meta["compounding_feedback_observational_would_block"] = True
         upstream_disarm = [
-            r for r in upstream_disarm_all if r not in _PAPER_FEEDBACK_ONLY_DISARM_REASONS
+            r
+            for r in upstream_disarm_all
+            if r not in _PAPER_FEEDBACK_ONLY_DISARM_REASONS and r not in ignored
         ]
         had_only_feedback_upstream_disarm = bool(upstream_disarm_all) and not upstream_disarm
     else:
@@ -2922,6 +2965,18 @@ def evaluate_mtf_decisive_entry(
             "disarm_reasons": fail_reasons,
             "side": eff_side,
             **fb_meta,
+            **paper_feedback_policy_tags(
+                fb_gate,
+                environment=report_env,
+                stage="decisive",
+                side=scoped_side,
+                breaches=ignored,
+                lane_account=eff_lane,
+                meta=row,
+                inline=policy_override is not None,
+                admitted=False,
+                hold_reasons=fail_reasons,
+            ),
         }
 
     disarm_reasons: list[str] = list(dict.fromkeys(upstream_disarm))
@@ -3111,7 +3166,11 @@ def evaluate_mtf_decisive_entry(
     total_score = min(Decimal("100"), max(_DEC_ZERO, mtf_pts + vol_pts + tech_pts + macro_pts))
     explicit_score = _opt_dec(row.get("decisive_confidence_score"))
     # Allow explicit test score when minimal rich field set omits MTF intervals.
-    if not explicit_iv_seen and explicit_score is not None:
+    if (
+        not explicit_iv_seen
+        and explicit_score is not None
+        and "LOW_DECISIVE_SCORE(62.0<65)" not in ignored
+    ):
         total_score = min(Decimal("100"), max(_DEC_ZERO, explicit_score))
     if upstream_score is not None and upstream_disarmed:
         total_score = min(total_score, max(_DEC_ZERO, upstream_score))
@@ -3172,6 +3231,18 @@ def evaluate_mtf_decisive_entry(
         "disarm_reasons": disarm_reasons,
         "side": eff_side,
         **fb_meta,
+        **paper_feedback_policy_tags(
+            fb_gate,
+            environment=report_env,
+            stage="decisive",
+            side=scoped_side,
+            breaches=ignored,
+            lane_account=eff_lane,
+            meta=row,
+            inline=policy_override is not None,
+            admitted=admitted,
+            hold_reasons=disarm_reasons,
+        ),
         "breakdown": {
             "mtf_confluence_pts": mtf_pts,
             "volume_dp_pts": vol_pts,
@@ -3199,6 +3270,8 @@ def resolve_dynamic_confidence_sizing(
     symbol: str | None = None,
     lane_account: str | None = None,
     policy_override: Mapping[str, Any] | None = None,
+    breaker_evidence: Mapping[str, Any] | None = None,
+    side: str | None = None,
 ) -> dict[str, Any]:
     """Compute exact-Decimal dynamic cash utilization and risk bounds per tier x quality."""
     env_u = str(environment).strip().upper()
@@ -3218,13 +3291,21 @@ def resolve_dynamic_confidence_sizing(
         if isinstance(decision.get("compounding_feedback_policy"), Mapping)
         else None
     )
+    paper = (
+        env_u == "PAPER"
+        and _resolve_feedback_env(environment="PAPER", lane_account=eff_lane, meta=decision)
+        == "PAPER"
+    )
+    scoped_side = paper_side(side, decision.get("side")) if paper else None
+    fb_gate = None
     if (manifest_dir is not None or eff_policy is not None) and eff_sym:
         fb_gate = evaluate_symbol_feedback_gate(
             manifest_dir,
             eff_sym,
             lane_account=eff_lane,
+            **paper_side_kwargs(scoped_side),
             policy_override=eff_policy,
-            environment=("PAPER" if env_u == "PAPER" else "LIVE"),
+            environment=("PAPER" if paper else "LIVE"),
         )
         fb_present = bool(fb_gate.get("policy_present"))
         fb_status = str(fb_gate["status"])
@@ -3247,8 +3328,7 @@ def resolve_dynamic_confidence_sizing(
         fb_would_block = bool(
             decision.get("compounding_feedback_observational_would_block", raw_quarantined)
         )
-        # Record-only quarantine never gates PAPER; corrupt policy / explicit zero multiplier
-        # hold fail-closed on every env (FEEDBACK_NOTIONAL_ZERO), never rewritten to 1.
+        # Preserve strict defaults unless the resolved venue is verified PAPER.
         fb_allowed = (
             fb_status not in _FEEDBACK_HARD_HOLD_REASONS
             if env_u == "PAPER"
@@ -3256,6 +3336,15 @@ def resolve_dynamic_confidence_sizing(
         )
         fb_reasons = list(decision.get("compounding_feedback_reasons") or ())
 
+    sizing_breaches: list[str] = []
+    if paper:
+        if fb_status in _FEEDBACK_HARD_HOLD_REASONS or fb_mult <= _DEC_ZERO:
+            sizing_breaches.append(
+                fb_status if fb_status in _FEEDBACK_HARD_HOLD_REASONS else "FEEDBACK_NOTIONAL_ZERO"
+            )
+        if fb_status == "STEPPED_DOWN" or fb_mult < _DEC_ONE:
+            sizing_breaches.append("FEEDBACK_STEP_DOWN")
+        fb_allowed, fb_mult, fb_auto_lev = True, _DEC_ONE, True
     conf_tier = str(decision.get("confidence_tier") or "DISARMED_FALSE_ALARM").strip().upper()
     qual_tier = str(decision.get("symbol_quality_tier") or _QUALITY_TIER_3).strip().upper()
     score_d = _to_finite_decimal(
@@ -3283,6 +3372,19 @@ def resolve_dynamic_confidence_sizing(
             "compounding_feedback_observational_would_block": fb_would_block,
             "compounding_notional_multiplier": fb_mult,
             "compounding_feedback_reasons": fb_reasons,
+            **paper_feedback_policy_tags(
+                fb_gate,
+                environment=environment,
+                lane_account=eff_lane,
+                meta=decision,
+                stage="sizing",
+                side=scoped_side,
+                breaker=breaker_evidence,
+                breaches=sizing_breaches,
+                inline=eff_policy is not None,
+                admitted=False,
+                hold_reasons=disarm_list,
+            ),
         }
 
     if not admitted:
@@ -3319,9 +3421,12 @@ def resolve_dynamic_confidence_sizing(
             and (eff_lane == "ALPACA_PA1" or lane_id == "L1_ORB_BURST")
             and fb_status != "PROMOTED_WINNER"
         ):
-            notional_pct = min(notional_pct, Decimal("0.40"))
-            risk_pct = min(risk_pct, Decimal("0.0060"))
-        if fb_status == "STEPPED_DOWN" or fb_mult < _DEC_ONE:
+            if paper:
+                sizing_breaches.append("PA1_POLICY_CAP_0.40_0.0060")
+            else:
+                notional_pct = min(notional_pct, Decimal("0.40"))
+                risk_pct = min(risk_pct, Decimal("0.0060"))
+        if not paper and (fb_status == "STEPPED_DOWN" or fb_mult < _DEC_ONE):
             notional_pct = _feedback_notional(notional_pct, fb_mult)
             if notional_pct <= _DEC_ZERO:
                 return hold(["FEEDBACK_NOTIONAL_ZERO"])
@@ -3340,6 +3445,19 @@ def resolve_dynamic_confidence_sizing(
             "compounding_feedback_observational_would_block": fb_would_block,
             "compounding_notional_multiplier": fb_mult,
             "compounding_feedback_reasons": fb_reasons,
+            **paper_feedback_policy_tags(
+                fb_gate,
+                environment=environment,
+                lane_account=eff_lane,
+                meta=decision,
+                stage="sizing",
+                side=scoped_side,
+                breaker=breaker_evidence,
+                breaches=sizing_breaches,
+                inline=eff_policy is not None,
+                admitted=True,
+                applied=fb_mult,
+            ),
         }
 
     # LIVE environment: strictly fail-closed opt-in + hard equity & portfolio bounds
@@ -4105,6 +4223,14 @@ class PaperLaneEntryPlan(BaseModel):
     paper_only: Literal[True] = True
     live_execution_enabled: Literal[False] = False
 
+    @cached_property
+    def _feedback_policy_tags(self) -> dict[str, Any]:
+        """Non-field metadata stays out of plan equality, schema and journal JSON."""
+        return {}
+
+    def feedback_policy_tags(self) -> dict[str, Any]:
+        return deepcopy(self._feedback_policy_tags)
+
     def capped_notional_pct(self, base: Decimal) -> Decimal:
         """Only Stage 2 can scale margin; never multiply ETF share count by its beta."""
         eff_base = (
@@ -4261,7 +4387,7 @@ def _paper_scanner_rows(
                 continue
             existing = rows.get(sym)
             if existing is None:
-                row = dict(raw_entry)
+                row = deepcopy(dict(raw_entry))
                 row["symbol"] = sym
                 # Never accept unverified leverage signals directly from raw mover entries.
                 row.pop("conviction_signal", None)
@@ -4351,14 +4477,8 @@ def _paper_scanner_rows(
                 == "QUARANTINED"
             ):
                 target_row["compounding_feedback_observational_would_block"] = True
-            non_feedback_reasons = dis_reasons - _PAPER_FEEDBACK_ONLY_DISARM_REASONS
-            has_hard_structural = bool(
-                non_feedback_reasons
-                & (_HARD_STRUCTURAL_DISARM_REASONS | _FEEDBACK_HARD_HOLD_REASONS)
-            ) or (
-                str(dis_item.get("compounding_feedback_status") or "").strip().upper()
-                in _FEEDBACK_HARD_HOLD_REASONS
-            )
+            non_feedback_reasons = dis_reasons - set(_paper_feedback_reasons(list(dis_reasons)))
+            has_hard_structural = bool(non_feedback_reasons & _HARD_STRUCTURAL_DISARM_REASONS)
             if has_hard_structural:
                 target_row["extreme_mover_eligible"] = False
                 continue
@@ -5643,6 +5763,9 @@ def resolve_lane_entry_plan(
         manifest_dir,
         target,
         lane_account=account,
+        **paper_side_kwargs(
+            paper_side(effective_side, row.get("side")) if eff_env == "PAPER" else None
+        ),
         policy_override=fb_policy_ovr,
         environment=eff_env,
     )
@@ -5668,6 +5791,9 @@ def resolve_lane_entry_plan(
     dec_alloc_pct: Decimal | None = None
     dec_risk_pct: Decimal | None = None
     dec_notional_pct: Decimal | None = None
+    breaker_owner: Any = ibkr if use_ibkr and ibkr is not None else selected_lane
+    plan_time = datetime.fromtimestamp(now, UTC)
+    breaker_evidence = paper_breaker_observation(breaker_owner, plan_time)
     dyn_applied = False
     if decisive_decision is not None and not use_ibkr and selected_lane is not None:
         dec_score = _opt_dec(decisive_decision.get("decisive_confidence_score"))
@@ -5683,6 +5809,8 @@ def resolve_lane_entry_plan(
             symbol=target,
             lane_account=account,
             policy_override=fb_policy_ovr,
+            breaker_evidence=breaker_evidence,
+            side=effective_side,
         )
         if not dyn["admitted"]:
             return None
@@ -5731,31 +5859,20 @@ def resolve_lane_entry_plan(
             )
         elif eff_cf.auto_leverage_multiplier_cap < _DEC_ONE:
             notional = notional * eff_cf.auto_leverage_multiplier_cap
-    # Item 665 Bug 9 D(ii): a PAPER lane whose K2 daily breaker tripped admits entries
-    # record-only. Its opportunity resolver then runs without the breaker (which would deny
-    # every entry) but with the boost bounds pinned to the base risk/notional, so the scarcity
-    # 0.5x derate, CLOSED / identity denials, the session stop cap and the reanchored-stop
-    # resize all still apply, and the final size is clamped to the base 1.0x path below: a
-    # tripped PAPER breaker never sizes larger or more leveraged than an untripped one. LIVE
-    # lanes never report the override, so a tripped LIVE breaker still returns None. It is
-    # evaluated before both resolvers so the two-stage resolver never picks an ETF proxy or
-    # >1.0x margin and the plan metadata never arms a pyramid while tripped.
-    breaker_owner: Any = ibkr if use_ibkr and ibkr is not None else selected_lane
+    # Verified PAPER K2 breaches are reported without changing leverage or arming.
     paper_record_only_trip = (
-        breaker_owner is not None
-        and getattr(breaker_owner, "environment", "PAPER") == "PAPER"
+        eff_env == "PAPER"
+        and breaker_owner is not None
         and getattr(breaker_owner, "is_under_paper_breaker_override", False) is True
     )
-    two_stage_prefer_proxy = prefer_proxy and not paper_record_only_trip
-    two_stage_max_margin = min(max_margin, _DEC_ONE) if paper_record_only_trip else max_margin
     noise_floor = max(spec["fee_and_spread_noise_floor"], spec["two_tick_pct"])
     if eff_signal is not None and fb_auto_lev_ok:
         leverage = conviction.resolve_two_stage_auto_leverage(
             eff_signal.model_copy(
                 update={"entry_price": limit, "equity_usd": equity, "desired_stop_price": None}
             ),
-            prefer_etf_proxy=two_stage_prefer_proxy,
-            max_margin_leverage=two_stage_max_margin,
+            prefer_etf_proxy=prefer_proxy,
+            max_margin_leverage=max_margin,
             base_trail_pct=trail,
             min_trail_floor_pct=(
                 noise_floor
@@ -5786,8 +5903,6 @@ def resolve_lane_entry_plan(
         )
         if paper_record_only_trip:
             opp_breaker = None
-            max_opp_risk = min(max_opp_risk, risk_pct)
-            max_opp_notional = min(max_opp_notional, base_notional_cap)
         opp_leverage = conviction.resolve_quality_confidence_auto_leverage(
             eff_signal.model_copy(
                 update={"entry_price": limit, "equity_usd": equity, "desired_stop_price": None}
@@ -5798,7 +5913,7 @@ def resolve_lane_entry_plan(
             drawdown_breaker=opp_breaker,
             rate_budget=None,
             now_s=now,
-            prefer_etf_proxy=prefer_proxy and not paper_record_only_trip,
+            prefer_etf_proxy=prefer_proxy,
             base_risk_per_trade_pct=risk_pct,
             max_risk_per_trade_pct=max_opp_risk,
             base_max_notional_pct=base_notional_cap,
@@ -5808,9 +5923,7 @@ def resolve_lane_entry_plan(
             return None
         if leverage_ceiling is not None and opp_leverage.leverage_factor > leverage_ceiling:
             return None
-        if paper_record_only_trip or mode2_four_of_five_cap:
-            # Base 1.0x plan metadata (and zero pyramid arming on tripped PAPER K2 or Mode 2 4/5):
-            # no pyramid arming and no cumulative/permitted leverage above 1.0x.
+        if mode2_four_of_five_cap:
             opp_leverage = opp_leverage.model_copy(
                 update={
                     "arm_house_money_pyramid": False,
@@ -5878,20 +5991,6 @@ def resolve_lane_entry_plan(
                 max_notional_pct=notional,
             )
         )
-    if paper_record_only_trip:
-        # Base 1.0x clamp under a tripped PAPER breaker: base risk and at most 1.0x notional, so
-        # no margin, confidence or proxy boost can size above the untripped base path.
-        qty = min(
-            qty,
-            rk.size_position_by_risk(
-                equity=equity,
-                entry_price=limit,
-                stop_price=stop,
-                risk_per_trade_pct=risk_pct,
-                max_notional_pct=base_notional_cap,
-            ),
-        )
-
     qual_row = dict(row)
     if early_second_signal is not None:
         if (
@@ -5965,15 +6064,7 @@ def resolve_lane_entry_plan(
         non_noise_min_trail_pct=trail,
         resolved_symbol=target,
         leverage_stage=conviction_stage,
-        leverage_factor=(
-            (
-                min(leverage.leverage_factor, _DEC_ONE)
-                if paper_record_only_trip
-                else leverage.leverage_factor
-            )
-            if leverage is not None
-            else _DEC_ONE
-        ),
+        leverage_factor=leverage.leverage_factor if leverage is not None else _DEC_ONE,
         ratchet_cadence_secs=wave3_ctx["ratchet_cadence_secs"],
         symbol_quality_tier=dec_qual_tier or eff_qual_tier,
         early_momentum_rocket=bool(wave3_ctx["early_momentum_rocket"]),
@@ -5991,7 +6082,7 @@ def resolve_lane_entry_plan(
     )
     prio_score_dec = Decimal(str(compute_potential_priority_score(combined_row)))
     lane_aggr_profile = LANE_AGGRESSIVENESS_PROFILES.get(account)
-    return PaperLaneEntryPlan(
+    plan = PaperLaneEntryPlan(
         account=account,
         lane_id=lane_id,
         source_symbol=source,
@@ -6037,6 +6128,24 @@ def resolve_lane_entry_plan(
         observational_postwall_paper=True,
         excluded_from_fit=True,
     )
+    plan._feedback_policy_tags.update(
+        paper_feedback_policy_tags(
+            fb_gate,
+            environment=eff_env,
+            lane_account=account,
+            meta=row,
+            stage="plan",
+            inline=fb_policy_ovr is not None,
+            admitted=True,
+            side=paper_side(effective_side, row.get("side")),
+            applied=None if dyn_applied else fb_mult,
+            breaker=breaker_evidence,
+            at=plan_time,
+            breaches=["K2_SIZE_CLAMP", "K2_PYRAMID_ARMING"] if paper_record_only_trip else (),
+            prior={"sizing": dyn.get(PAPER_POLICY_OBSERVATION, "UNKNOWN")} if dyn_applied else None,
+        )
+    )
+    return plan
 
 
 LIVE_ORDER_LIMIT_OF_RECORD = 200
@@ -6170,6 +6279,9 @@ class AlpacaPaperLane:
     _drawdown_tripped: bool = field(default=False, init=False)
     _account_entries_gated: bool = field(default=False, init=False)
     supervised_stops: dict[str, ExtendedHoursStopSupervision] = field(default_factory=dict)
+    # Tranche declines outlive individual guard rebuilds, but never affect exits.
+    pyramid_venue_declined: bool = field(default=False, init=False)
+    pyramid_refused_until_mono: dict[str, float] = field(default_factory=dict, init=False)
     counters: dict[str, int] = field(
         default_factory=lambda: {
             "fills": 0,
@@ -6205,6 +6317,9 @@ class AlpacaPaperLane:
     # Epoch seconds at which ``start_equity`` was last read from the broker account. A live lane
     # holds every entry while this is None: the dataclass default equity is a placeholder.
     equity_verified_at: float | None = None
+    breaker_measured_at: datetime | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     broker_last_equity: Decimal | None = None
     broker_equity_synced_at_utc: str | None = None
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
@@ -7144,6 +7259,7 @@ class AlpacaPaperLane:
             self.manifest_dir,
             sym,
             lane_account=self.account,
+            **paper_side_kwargs(side if self.environment == "PAPER" else None),
             environment=("PAPER" if self.environment == "PAPER" else "LIVE"),
         )
         fb_status_str = str(fb_gate.get("status") or "NEUTRAL")
@@ -7258,10 +7374,6 @@ class AlpacaPaperLane:
                 else live_risk_bound,
             )
         if fb_gate.get("policy_present") and entry_plan is None and confidence_notional_pct is None:
-            fb_status_entry = str(fb_gate.get("status") or "NEUTRAL").strip().upper()
-            if self.account == "ALPACA_PA1" and fb_status_entry != "PROMOTED_WINNER":
-                notional = min(notional, Decimal("0.40"))
-                risk_per_trade_pct = min(risk_per_trade_pct, Decimal("0.0060"))
             fb_mult = _to_finite_decimal(
                 fb_gate.get("notional_multiplier", _DEC_ONE), "notional_multiplier"
             )
@@ -7323,6 +7435,12 @@ class AlpacaPaperLane:
         if not math.isfinite(ts_s):
             raise ValueError(f"now_s must be finite, got {now_s!r}")
 
+        entry_time = (
+            datetime.fromtimestamp(ts_s, UTC)
+            if self.environment == "PAPER" and 0 <= ts_s < 253402300799
+            else None
+        )
+        entry_breaker = paper_breaker_observation(self, entry_time) if entry_time else None
         req_kw: dict[str, Any] = {
             "symbol": sym,
             "qty": qty,
@@ -7618,6 +7736,33 @@ class AlpacaPaperLane:
             "excluded_from_fit": eff_excl_fit,
             "compounding_feedback_status": eff_fb_status,
             "compounding_feedback_observational_would_block": eff_fb_would_block,
+            **paper_feedback_policy_tags(
+                fb_gate,
+                environment=self.environment,
+                stage="entry",
+                lane_account=self.account,
+                admitted=True,
+                side=side,
+                breaker=entry_breaker,
+                at=entry_time,
+                prior={
+                    "plan": entry_plan.feedback_policy_tags().get(
+                        PAPER_POLICY_OBSERVATION, "UNKNOWN"
+                    )
+                }
+                if entry_plan
+                else None,
+                breaches=["PA1_POLICY_CAP_0.40_0.0060"]
+                if self.account == "ALPACA_PA1"
+                and fb_gate.get("policy_present")
+                and fb_status_str != "PROMOTED_WINNER"
+                and entry_plan is None
+                and confidence_notional_pct is None
+                else (),
+                applied=_DEC_ONE
+                if entry_plan is None and confidence_notional_pct is None
+                else None,
+            ),
         }
 
     def trigger_supervised_stop(
@@ -7920,6 +8065,9 @@ class AlpacaPaperLane:
         self.breaker = rk.DailyDrawdownBreaker(start_equity=baseline, tripped=tripped)
         if equity is not None and last_equity is not None:
             self.breaker.update(realized_pnl=equity - baseline)
+        self.breaker_measured_at = (
+            now_et if equity is not None and last_equity is not None else None
+        )
         self._drawdown_tripped = self.breaker.tripped
 
     def _record_daily_fuse(
@@ -8349,6 +8497,16 @@ class AlpacaPaperLane:
             "open_positions_count": pos_count,
             "daily_drawdown_pct": float(self.breaker.drawdown_pct),
             "breaker_tripped": not self.breaker.allow_entry(),
+            **(
+                {
+                    "paper_observational_feedback_requested": (
+                        _paper_observational_feedback_enabled()
+                    ),
+                    "paper_feedback_record_only": True,
+                }
+                if self.environment == "PAPER"
+                else {}
+            ),
             "paper_breaker_record_only": self.paper_breaker_record_only,
             "writer_pid": eff_writer_pid,
             "runner_id": eff_runner_id,
@@ -8392,6 +8550,9 @@ class AlpacaPaperLane:
                 reconcile_cycle.get("backlog_remaining")
             )
             payload["reconcile_caught_up"] = bool(reconcile_cycle.get("reconcile_caught_up"))
+        elif observation and is_paper:
+            # A request can fail before producing an outcome. Never reuse a previous poll.
+            payload["reconcile_caught_up"] = False
         payload["markout_refresh_deferrals"] = max(
             int(self.counters.get("markout_refresh_deferrals", 0)),
             int(prior.get("markout_refresh_deferrals") or 0),
@@ -8441,6 +8602,10 @@ class AlpacaPaperLane:
             payload["reconcile_status"] = "FAILING"
             if eff_parked_count > 0 and not payload.get("last_reconcile_error"):
                 payload["last_reconcile_error"] = f"unresolved_parked_fills={eff_parked_count}"
+        elif observation and is_paper and payload.get("reconcile_status") != "FAILING":
+            # A checkpoint with backlog proves progress only. Keep an outstanding fault
+            # until a clean poll clears it, and withdraw any previous success.
+            payload["reconcile_status"] = "UNVERIFIED"
         if is_paper and payload.get("reconcile_status") == "OK":
             # An OK paper lane states no error: the text of a fault that has cleared (also one the
             # observe cycle's parked-fill step cleared) stays in the log only.
@@ -8448,24 +8613,45 @@ class AlpacaPaperLane:
         _atomic_write_json(self.status_path, payload)
         return payload
 
-    def stamp_inventory_parity(self, inventory_parity: Mapping[str, Any]) -> dict[str, Any]:
+    def stamp_inventory_parity(
+        self, inventory_parity: Mapping[str, Any], *, expected_observer_utc: str | None = None
+    ) -> dict[str, Any]:
         """Write a broker-vs-ledger inventory check into the lane status this cycle wrote.
 
         For the observe path that checks the inventory after every lane's reconcile is done, so
         a broker position read never takes from a lane's reconcile time. Only the inventory
-        keys change. A status that is missing or unreadable is left as it is (``{}``): the
-        check is never the thing that creates a lane status.
+        keys change. Leave a missing, unreadable or superseded observation untouched.
         """
         with _status_file_lock(self.status_path):
             try:
                 doc = json.loads(self.status_path.read_text("utf-8"))
             except (OSError, json.JSONDecodeError):
                 return {}
-            if not isinstance(doc, dict):
+            if (
+                not isinstance(doc, dict)
+                or doc.get("account_alias") != self.account
+                or not expected_observer_utc
+                or doc.get("last_observer_utc") != expected_observer_utc
+                or doc.get("inventory_parity_reason") != "not_checked"
+            ):
                 return {}
             _apply_inventory_parity_status(doc, inventory_parity)
             _atomic_write_json(self.status_path, doc)
             return doc
+
+
+def _ibkr_policy_tags(
+    plan: PaperLaneEntryPlan | None, reason: str | None = None, *, admitted: bool | None = None
+) -> dict[str, Any]:
+    """Only the upstream plan has a feedback verdict. IBKR does not load a policy."""
+    return paper_feedback_policy_tags(
+        None,
+        environment="PAPER",
+        stage="ibkr_entry",
+        meta=plan.feedback_policy_tags() if plan is not None else None,
+        admitted=False if reason else admitted,
+        hold_reasons=[reason] if reason else (),
+    )
 
 
 @dataclass
@@ -8913,6 +9099,7 @@ class IbkrPaperAdapter:
             "tif": contract.tif,
             "origin": origin,
             "is_exit": is_exit,
+            **({} if is_exit else _ibkr_policy_tags(entry_plan)),
             **({"plan_only": True} if entry_plan is not None else {}),
             "trailing_schedule": sched,
             "entry_order_type": "LIMIT" if (is_ext or not is_exit) else "MARKET",
@@ -8954,6 +9141,7 @@ class IbkrPaperAdapter:
                 "admitted": False,
                 "status": "REFUSED",
                 "reason": "IBKR_SUBMITTER_UNARMED",
+                **_ibkr_policy_tags(entry_plan, "IBKR_SUBMITTER_UNARMED"),
                 "account": IBKR_PAPER_ACCOUNT,
                 "symbol": symbol.strip().upper(),
                 "side": side,
@@ -8974,6 +9162,9 @@ class IbkrPaperAdapter:
                 "admitted": False,
                 "status": "REFUSED",
                 "reason": contract.refusal_reason or "SESSION_CLOSED_NO_IBKR_ROUTE",
+                **_ibkr_policy_tags(
+                    entry_plan, contract.refusal_reason or "SESSION_CLOSED_NO_IBKR_ROUTE"
+                ),
                 "account": IBKR_PAPER_ACCOUNT,
                 "symbol": sym,
                 "side": side,
@@ -9012,6 +9203,7 @@ class IbkrPaperAdapter:
                 "admitted": False,
                 "status": "REFUSED",
                 "reason": "RISK_QTY_ZERO",
+                **_ibkr_policy_tags(entry_plan, "RISK_QTY_ZERO"),
                 "account": IBKR_PAPER_ACCOUNT,
                 "symbol": sym,
                 "side": side,
@@ -9054,7 +9246,11 @@ class IbkrPaperAdapter:
                 observation=True,
                 now_utc=ref_now,
             )
-        return res
+        return res | _ibkr_policy_tags(
+            entry_plan,
+            res.get("reason") if res.get("admitted") is False else None,
+            admitted=res.get("admitted"),
+        )
 
     def submit_guarded_exit(
         self,
@@ -10180,7 +10376,8 @@ class PaperFarmCoordinator:
                     | {
                         "account": plan.account,
                         "lane_id": plan.lane_id,
-                        "strategy_assignment": plan.model_dump(mode="json"),
+                        "strategy_assignment": plan.model_dump(mode="json")
+                        | plan.feedback_policy_tags(),
                     }
                 )
         return routed

@@ -1,0 +1,1935 @@
+# Offline projections of the provisioned exporter. No live samples.
+rule_files:
+  - prometheus_rules.yml
+evaluation_interval: 30s
+tests:
+
+  - name: absent window
+    interval: 30s
+    promql_expr_test:
+      - expr: 'tier0:genai_receipt_status_advanced_5m'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_estimated_usd_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_total_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_cache_read_tokens_observed_5m'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: unchanged unavailable status cannot prove any new check
+    interval: 30s
+    input_series:
+      - series: 'tier0_genai_receipt_status_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",tier0_genai_receipt_status="unavailable"}'
+        values: '1+0x10'
+    promql_expr_test:
+      - expr: 'tier0:genai_receipt_status_advanced_5m'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: known name without a sample in 24 hours
+    interval: 24h1m
+    input_series:
+      - series: 'gen_ai_client_token_usage_total'
+        values: '1 _'
+    promql_expr_test:
+      - expr: 'tier0:gen_ai_eval_series_present_24h'
+        eval_time: 24h1m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_client_token_usage_last_24h'
+        eval_time: 24h1m
+        exp_samples: []
+
+  - name: invalid_observation
+    interval: 30s
+    input_series:
+      - series: 'tier0_genai_receipt_status_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",tier0_genai_receipt_status="invalid_observation"}'
+        values: '1+0x9 2'
+    promql_expr_test:
+      - expr: 'tier0:genai_receipt_status_advanced_5m'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_receipt_status_advanced_5m{tier0_genai_receipt_status="invalid_observation"}'
+            value: 1
+      - expr: 'tier0:genai_cache_read_tokens_observed_5m'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: verified_empty
+    interval: 30s
+    input_series:
+      - series: 'tier0_genai_receipt_status_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",tier0_genai_receipt_status="verified_empty"}'
+        values: '1+0x9 2'
+    promql_expr_test:
+      - expr: 'tier0:genai_receipt_status_advanced_5m'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_receipt_status_advanced_5m{tier0_genai_receipt_status="verified_empty"}'
+            value: 1
+      - expr: 'tier0:genai_cache_read_tokens_observed_5m'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: measured zero cache reads
+    interval: 30s
+    input_series:
+      - series: 'tier0_genai_client_cache_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="m",tier0_genai_cache_token_type="cache_read"}'
+        values: '1+0x9 2'
+      - series: 'tier0_genai_client_cache_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="m",tier0_genai_cache_token_type="cache_read"}'
+        values: '30+0x9 30'
+    promql_expr_test:
+      - expr: 'tier0:genai_cache_read_tokens_observed_5m'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_cache_read_tokens_observed_5m{gen_ai_request_model="m"}'
+            value: 0
+
+  - name: positive cache measurement
+    interval: 30s
+    input_series:
+      - series: 'tier0_genai_client_cache_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="m",tier0_genai_cache_token_type="cache_read"}'
+        values: '1+0x9 2'
+      - series: 'tier0_genai_client_cache_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="m",tier0_genai_cache_token_type="cache_read"}'
+        values: '30+0x9 70'
+    promql_expr_test:
+      - expr: 'tier0:genai_cache_read_tokens_observed_5m'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_cache_read_tokens_observed_5m{gen_ai_request_model="m"}'
+            value: 40
+
+  - name: stale cache point against newer input
+    interval: 30s
+    input_series:
+      - series: 'tier0_genai_client_cache_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="m",tier0_genai_cache_token_type="cache_read"}'
+        values: '1+0x9 2'
+      - series: 'tier0_genai_client_cache_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="m",tier0_genai_cache_token_type="cache_read"}'
+        values: '40+0x9 _'
+      - series: 'gen_ai_client_token_usage_sum{gen_ai_token_type="input"}'
+        values: '100+0x9 110'
+    promql_expr_test:
+      - expr: 'tier0:genai_cache_read_tokens_observed_5m'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: Claude separate types and estimate
+    interval: 30s
+    input_series:
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m",type="output"}'
+        values: '10+30x10'
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m",type="input"}'
+        values: '8+60x10'
+      - series: 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m"}'
+        values: '0+3x10'
+    promql_expr_test:
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_claude_tokens_per_second{model="m",type="output"}'
+            value: 1
+          - labels: 'tier0:genai_claude_tokens_per_second{model="m",type="input"}'
+            value: 2
+      - expr: 'tier0:genai_claude_estimated_usd_per_second'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_claude_estimated_usd_per_second{model="m"}'
+            value: 0.1
+
+  - name: one sample
+    interval: 30s
+    input_series:
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m",type="output"}'
+        values: '_ _ _ _ _ _ _ _ _ _ 5'
+      - series: 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m"}'
+        values: '_ _ _ _ _ _ _ _ _ _ 5'
+    promql_expr_test:
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_estimated_usd_per_second'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: reset
+    interval: 30s
+    input_series:
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m",type="output"}'
+        values: '0+1x5 0+1x4'
+      - series: 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m"}'
+        values: '0+1x5 0+1x4'
+    promql_expr_test:
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_estimated_usd_per_second'
+        eval_time: 5m
+        exp_samples: []
+      # Prometheus corrects this synthetic reset to
+      # 9. Native spend still requires uninterrupted writer evidence.
+      - expr: 'sum(increase(claude_code_cost_usage_USD_total[5m30s]))'
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 9
+
+  - name: missing interior point
+    interval: 30s
+    input_series:
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m",type="output"}'
+        values: '0+1x4 _ 6+1x4'
+      - series: 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m"}'
+        values: '0+1x4 _ 6+1x4'
+    promql_expr_test:
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_estimated_usd_per_second'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: stale
+    interval: 30s
+    input_series:
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m",type="output"}'
+        values: '0+1x9 stale'
+      - series: 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m"}'
+        values: '0+1x9 stale'
+    promql_expr_test:
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_estimated_usd_per_second'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: unchanged
+    interval: 30s
+    input_series:
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m",type="output"}'
+        values: '1+0x10'
+      - series: 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m"}'
+        values: '1+0x10'
+    promql_expr_test:
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_estimated_usd_per_second'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: infinite
+    interval: 30s
+    input_series:
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m",type="output"}'
+        values: '0+1x9 +Inf'
+      - series: 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m"}'
+        values: '0+1x9 +Inf'
+    promql_expr_test:
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_estimated_usd_per_second'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: NaN
+    interval: 30s
+    input_series:
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m",type="output"}'
+        values: '0+1x5 NaN 7+1x3'
+      - series: 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="m"}'
+        values: '0+1x5 NaN 7+1x3'
+    promql_expr_test:
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_estimated_usd_per_second'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: no writer or version and partial writer group
+    interval: 30s
+    input_series:
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="missing",type="output"}'
+        values: '0+1x10'
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="other",session_id="s",model="unknown",type="input"}'
+        values: '0+1x10'
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="partial",type="output"}'
+        values: '0+1x10'
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="two",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="partial",type="output"}'
+        values: '_ _ _ _ _ _ _ _ _ _ 3'
+    promql_expr_test:
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: one turn two models and six overlapping token types
+    interval: 30s
+    input_series:
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",token_type="total"}'
+        values: '0+0x9 9'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",token_type="total"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",token_type="input"}'
+        values: '0+0x9 3'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",token_type="input"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",token_type="cached_input"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",token_type="cached_input"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",token_type="cache_write_input"}'
+        values: '0+0x9 2'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",token_type="cache_write_input"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",token_type="output"}'
+        values: '0+0x9 5'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",token_type="output"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",token_type="reasoning_output"}'
+        values: '0+0x9 2'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",token_type="reasoning_output"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="b",token_type="total"}'
+        values: '0+0x9 4'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="b",token_type="total"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="b",token_type="input"}'
+        values: '0+0x9 3'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="b",token_type="input"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="b",token_type="cached_input"}'
+        values: '0+0x9 0'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="b",token_type="cached_input"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="b",token_type="cache_write_input"}'
+        values: '0+0x9 0'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="b",token_type="cache_write_input"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="b",token_type="output"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="b",token_type="output"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="b",token_type="reasoning_output"}'
+        values: '0+0x9 0'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="b",token_type="reasoning_output"}'
+        values: '0+0x9 1'
+    promql_expr_test:
+      - expr: 'tier0:genai_codex_total_tokens_per_second'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_codex_total_tokens_per_second{model="a"}'
+            value: 0.03
+          - labels: 'tier0:genai_codex_total_tokens_per_second{model="b"}'
+            value: 0.013333333333333334
+      - expr: 'tier0:genai_codex_output_tokens_per_second'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_codex_output_tokens_per_second{model="a"}'
+            value: 0.016666666666666666
+          - labels: 'tier0:genai_codex_output_tokens_per_second{model="b"}'
+            value: 0.0033333333333333335
+
+  - name: no reported usage is not measured zero
+    interval: 30s
+    input_series:
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="fallback",token_type="total"}'
+        values: '0+0x9 0'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="fallback",token_type="total"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="fallback",token_type="input"}'
+        values: '0+0x9 0'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="fallback",token_type="input"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="fallback",token_type="cached_input"}'
+        values: '0+0x9 0'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="fallback",token_type="cached_input"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="fallback",token_type="cache_write_input"}'
+        values: '0+0x9 0'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="fallback",token_type="cache_write_input"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="fallback",token_type="output"}'
+        values: '0+0x9 0'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="fallback",token_type="output"}'
+        values: '0+0x9 1'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="fallback",token_type="reasoning_output"}'
+        values: '0+0x9 0'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="fallback",token_type="reasoning_output"}'
+        values: '0+0x9 1'
+    promql_expr_test:
+      - expr: 'tier0:genai_codex_total_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_output_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: unchanged count makes the quotient infinite or undefined
+    interval: 30s
+    input_series:
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="falls",token_type="total"}'
+        values: '10 20 5 4 8 6 7 9 8 7 2'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="falls",token_type="total"}'
+        values: '1+0x10'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="inf",token_type="total"}'
+        values: '1+1x10'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="inf",token_type="total"}'
+        values: '1+0x10'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="nan",token_type="total"}'
+        values: '1+0x10'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="nan",token_type="total"}'
+        values: '1+0x10'
+      - series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="reset",token_type="total"}'
+        values: '1+1x4 0+2x5'
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="reset",token_type="total"}'
+        values: '1+1x10'
+    promql_expr_test:
+      - expr: 'tier0:genai_codex_total_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: ttfm milliseconds by model then non-monotonic buckets then missing +Inf
+    interval: 30s
+    input_series:
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="0.0"}'
+        values: '0+0x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5.0"}'
+        values: '0+0x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="10.0"}'
+        values: '0+1x10 12 12+1x12'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="25.0"}'
+        values: '0+1x23 _'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="50.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="75.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="100.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="250.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="500.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="750.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1250.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1500.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1750.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2250.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2500.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="3000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="3500.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="4000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="4500.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="6000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="7000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="7500.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="8000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="9000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="10000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="12000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="15000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="20000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="30000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="60000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="120000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="+Inf"}'
+        values: '0+1x11 _ 13+1x11'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '0+1x24'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '0+8x24'
+    promql_expr_test:
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p95_ms{model="a"}'
+            value: 9.75
+      # At 5m30s the 10 ms bucket exceeds 25 ms even though no series
+      # reset. At 6m those deltas agree but +Inf is missing.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 5m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 5m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 6m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 6m
+        exp_samples: []
+      # A full window recovers before an interior bound disappears.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 12m
+        exp_samples: []
+
+  - name: ttfm stuck count and moving sum
+    interval: 30s
+    input_series:
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '1+0x10'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '9 4 3 5 6 4 3 5 6 3 1'
+    promql_expr_test:
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: e2e milliseconds by model then non-monotonic buckets then missing +Inf
+    interval: 30s
+    input_series:
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="0.0"}'
+        values: '0+0x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5.0"}'
+        values: '0+0x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="10.0"}'
+        values: '0+1x10 12 12+1x12'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="25.0"}'
+        values: '0+1x23 _'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="50.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="75.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="100.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="250.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="500.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="750.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1250.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1500.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1750.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2250.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2500.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="3000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="3500.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="4000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="4500.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="6000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="7000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="7500.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="8000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="9000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="10000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="12000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="15000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="20000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="30000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="60000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="120000.0"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="+Inf"}'
+        values: '0+1x11 _ 13+1x11'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '0+1x24'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '0+8x24'
+    promql_expr_test:
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p95_ms{model="a"}'
+            value: 9.75
+      # At 5m30s the 10 ms bucket exceeds 25 ms even though no series
+      # reset. At 6m those deltas agree but +Inf is missing.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 5m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 5m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 6m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 6m
+        exp_samples: []
+      # A full window recovers before an interior bound disappears.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 12m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 12m
+        exp_samples: []
+
+  - name: e2e stuck count and moving sum
+    interval: 30s
+    input_series:
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '1+0x10'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '9 4 3 5 6 4 3 5 6 3 1'
+    promql_expr_test:
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: overlapping turns have distinct clocks
+    interval: 30s
+    input_series:
+      - series: 'output_tokens{model="a"}'
+        values: '16'
+      - series: 'wall_seconds{model="a"}'
+        values: '10'
+      - series: 'summed_turn_ms{model="a"}'
+        values: '19000'
+    promql_expr_test:
+      - expr: 'output_tokens / wall_seconds'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{model="a"}'
+            value: 1.6
+      - expr: 'output_tokens / (summed_turn_ms / 1000)'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{model="a"}'
+            value: 0.8421052631578947
+
+  - name: input scopes and missing or mismatched components
+    interval: 30s
+    input_series:
+      - series: 'fresh{model="a"}'
+        values: '10'
+      - series: 'read_tokens{model="a"}'
+        values: '7'
+      - series: 'writes{model="a"}'
+        values: '3'
+      - series: 'inclusive{model="a"}'
+        values: '20'
+      - series: 'fresh{model="b"}'
+        values: '10'
+      - series: 'read_tokens{model="b"}'
+        values: '7'
+      - series: 'writes{model="c"}'
+        values: '3'
+    promql_expr_test:
+      - expr: 'fresh + read_tokens + writes'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{model="a"}'
+            value: 20
+      - expr: 'inclusive and read_tokens and writes'
+        eval_time: 0s
+        exp_samples:
+          - labels: 'inclusive{model="a"}'
+            value: 20
+
+  # The same 37 output points fit one writer with idle exports, two
+  # alternating writers or a new process each time. Starts are lost.
+  - name: indistinguishable reset histories
+    interval: 2m
+    input_series:
+      - series: 'observed_count'
+        values: '1+0x36'
+      - series: 'observed_sum'
+        values: '90 80 70 60 50 40 47 54 61 90 80 70 60 50 40 47 54 61 90 80 70 60 50 40 47 54 61 90 80 70 60 50 40 47 54 61 90'
+      - series: 'observed_bucket{le="+Inf"}'
+        values: '1+0x36'
+    promql_expr_test:
+      - expr: 'changes(observed_sum[73m])'
+        eval_time: 72m
+        exp_samples:
+          - labels: '{}'
+            value: 36
+      - expr: 'resets(observed_sum[73m])'
+        eval_time: 72m
+        exp_samples:
+          - labels: '{}'
+            value: 20
+      - expr: 'changes(observed_count[73m])'
+        eval_time: 72m
+        exp_samples:
+          - labels: '{}'
+            value: 0
+      - expr: 'count_over_time(observed_bucket[73m])'
+        eval_time: 72m
+        exp_samples:
+          - labels: '{le="+Inf"}'
+            value: 37
+
+  - name: zero denominators cannot supply a throughput figure
+    input_series:
+      - series: 'reported_tokens{model="inf"}'
+        values: '16'
+      - series: 'reported_tokens{model="nan"}'
+        values: '0'
+      - series: 'elapsed_seconds{model="inf"}'
+        values: '0'
+      - series: 'elapsed_seconds{model="nan"}'
+        values: '0'
+    promql_expr_test:
+      - expr: '(reported_tokens / elapsed_seconds >= 0) < +Inf'
+        eval_time: 0s
+        exp_samples: []
+
+# Synthetic transitions at collector-contrib 706ba19f, accumulator.go.
+# Each case starts with run A [0,60], one observation of 90 with bound
+# 50. Next observation is 40. Project count, sum and cumulative buckets
+# separately using the upstream branches. No live exporter or OTLP send.
+# The run label lives only on fixture inputs. A shared export key hides it.
+  - name: delta histogram export against distinct native runs
+    input_series:
+      - series: 'next_start{scenario="aligned",run="A"}'
+        values: '60'
+      - series: 'next_start{scenario="later",run="A"}'
+        values: '65'
+      - series: 'next_start{scenario="overlap",run="A"}'
+        values: '45'
+      - series: 'next_start{scenario="idle",run="A"}'
+        values: '120'
+      - series: 'next_start{scenario="second-aligned",run="B"}'
+        values: '60'
+      - series: 'next_start{scenario="second-later",run="B"}'
+        values: '65'
+      - series: 'next_start{scenario="second-overlap",run="B"}'
+        values: '45'
+      - series: 'next_start{scenario="fresh-process",run="C"}'
+        values: '90'
+      - series: 'next_start{scenario="bucket-change",run="A"}'
+        values: '60'
+      - series: 'next_start{scenario="duplicate",run="A"}'
+        values: '0'
+      - series: 'next_start{scenario="expiry",run="A"}'
+        values: '60'
+      - series: 'prior_end'
+        values: '60'
+      - series: 'collector_age_seconds{scenario="expiry"}'
+        values: '301'
+      - series: 'new_bound{scenario="bucket-change"}'
+        values: '30'
+      - series: 'previous_count'
+        values: '1'
+      - series: 'incoming_count'
+        values: '1'
+      - series: 'previous_sum'
+        values: '90'
+      - series: 'incoming_sum'
+        values: '40'
+      - series: 'previous_bucket_50'
+        values: '0'
+      - series: 'incoming_bucket_50'
+        values: '1'
+      - series: 'previous_bucket_inf'
+        values: '1'
+      - series: 'incoming_bucket_inf'
+        values: '1'
+      - series: 'incoming_bucket_30{scenario="bucket-change"}'
+        values: '0'
+    promql_expr_test:
+      - expr: '((group by (scenario) (next_start == scalar(prior_end)) * (scalar(previous_count) + scalar(incoming_count)) unless new_bound) or (group by (scenario) (next_start < scalar(prior_end)) * scalar(previous_count)) or (group by (scenario) (next_start > scalar(prior_end)) or group(new_bound) by (scenario)) * scalar(incoming_count)) unless (collector_age_seconds > 300)'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{scenario="aligned"}'
+            value: 2
+          - labels: '{scenario="later"}'
+            value: 1
+          - labels: '{scenario="overlap"}'
+            value: 1
+          - labels: '{scenario="idle"}'
+            value: 1
+          - labels: '{scenario="second-aligned"}'
+            value: 2
+          - labels: '{scenario="second-later"}'
+            value: 1
+          - labels: '{scenario="second-overlap"}'
+            value: 1
+          - labels: '{scenario="fresh-process"}'
+            value: 1
+          - labels: '{scenario="bucket-change"}'
+            value: 1
+          - labels: '{scenario="duplicate"}'
+            value: 1
+      - expr: '((group by (scenario) (next_start == scalar(prior_end)) * (scalar(previous_sum) + scalar(incoming_sum)) unless new_bound) or (group by (scenario) (next_start < scalar(prior_end)) * scalar(previous_sum)) or (group by (scenario) (next_start > scalar(prior_end)) or group(new_bound) by (scenario)) * scalar(incoming_sum)) unless (collector_age_seconds > 300)'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{scenario="aligned"}'
+            value: 130
+          - labels: '{scenario="later"}'
+            value: 40
+          - labels: '{scenario="overlap"}'
+            value: 90
+          - labels: '{scenario="idle"}'
+            value: 40
+          - labels: '{scenario="second-aligned"}'
+            value: 130
+          - labels: '{scenario="second-later"}'
+            value: 40
+          - labels: '{scenario="second-overlap"}'
+            value: 90
+          - labels: '{scenario="fresh-process"}'
+            value: 40
+          - labels: '{scenario="bucket-change"}'
+            value: 40
+          - labels: '{scenario="duplicate"}'
+            value: 90
+      - expr: '((group by (scenario) (next_start == scalar(prior_end)) * (scalar(previous_bucket_50) + scalar(incoming_bucket_50)) unless new_bound) or (group by (scenario) (next_start < scalar(prior_end)) * scalar(previous_bucket_50)) or (group by (scenario) (next_start > scalar(prior_end))) * scalar(incoming_bucket_50)) unless (collector_age_seconds > 300)'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{scenario="aligned"}'
+            value: 1
+          - labels: '{scenario="later"}'
+            value: 1
+          - labels: '{scenario="overlap"}'
+            value: 0
+          - labels: '{scenario="idle"}'
+            value: 1
+          - labels: '{scenario="second-aligned"}'
+            value: 1
+          - labels: '{scenario="second-later"}'
+            value: 1
+          - labels: '{scenario="second-overlap"}'
+            value: 0
+          - labels: '{scenario="fresh-process"}'
+            value: 1
+          - labels: '{scenario="duplicate"}'
+            value: 0
+      - expr: '((group by (scenario) (next_start == scalar(prior_end)) * (scalar(previous_bucket_inf) + scalar(incoming_bucket_inf)) unless new_bound) or (group by (scenario) (next_start < scalar(prior_end)) * scalar(previous_bucket_inf)) or (group by (scenario) (next_start > scalar(prior_end)) or group(new_bound) by (scenario)) * scalar(incoming_bucket_inf)) unless (collector_age_seconds > 300)'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{scenario="aligned"}'
+            value: 2
+          - labels: '{scenario="later"}'
+            value: 1
+          - labels: '{scenario="overlap"}'
+            value: 1
+          - labels: '{scenario="idle"}'
+            value: 1
+          - labels: '{scenario="second-aligned"}'
+            value: 2
+          - labels: '{scenario="second-later"}'
+            value: 1
+          - labels: '{scenario="second-overlap"}'
+            value: 1
+          - labels: '{scenario="fresh-process"}'
+            value: 1
+          - labels: '{scenario="bucket-change"}'
+            value: 1
+          - labels: '{scenario="duplicate"}'
+            value: 1
+      - expr: 'incoming_bucket_30 and new_bound'
+        eval_time: 0s
+        exp_samples:
+          - labels: 'incoming_bucket_30{scenario="bucket-change"}'
+            value: 0
+      - expr: 'scalar(previous_sum) + scalar(incoming_sum)'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{}'
+            value: 130
+      - expr: 'scalar(previous_count) + scalar(incoming_count)'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{}'
+            value: 2
+
+  # Monotonic delta sums differ from histograms. A newer noncontiguous
+  # sum replaces the old value, even when the start overlaps.
+  - name: Claude writers with a shared key and later end
+    input_series:
+      - series: 'previous_tokens{session="shared"}'
+        values: '90'
+      - series: 'incoming_tokens{session="shared"}'
+        values: '40'
+      - series: 'start_seconds{session="shared"}'
+        values: '45'
+    promql_expr_test:
+      - expr: '((previous_tokens + incoming_tokens) and (start_seconds == 60)) or (incoming_tokens and (start_seconds != 60))'
+        eval_time: 0s
+        exp_samples:
+          - labels: 'incoming_tokens{session="shared"}'
+            value: 40
+
+  - name: absent model and missing model label
+    interval: 30s
+    input_series:
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="known",type="output"}'
+        values: '0+30x10'
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="two",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",type="output"}'
+        values: '0+30x10'
+    promql_expr_test:
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_claude_tokens_per_second{model="known",type="output"}'
+            value: 1
+      - expr: 'tier0:genai_claude_tokens_per_second{model="absent"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 11m
+        exp_samples: []
+
+  # Histogram endpoint controls. Each block starts six minutes after
+  # the previous block. Ten synthetic 8 ms events occur at 46, 76, ...,
+  # 316 seconds, except in the fifth block where all occur 15s earlier.
+  # Rows share the four clocks below. The raw bucket named 10.0 is the
+  # only one whose clock can differ from the count and sum.
+  - name: ttfm raw endpoint alignment and interior timing through panel 26
+    interval: 15s
+    input_series:
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="0.0"}'
+        values: &empty_bounds >-
+          _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
+          _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ _
+          _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
+          _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
+          _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
+          _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
+          _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
+          _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _
+          _ _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5.0"}'
+        values: *empty_bounds
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="10.0"}'
+        values: &ten_ms >-
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ 0 _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ _
+          _ 0 _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 4 _ _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _ _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="25.0"}'
+        values: &events >-
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ 0 _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10 _
+          _ _ 0 _ 1 _ 2 _ 3 _ 4 _ 5 _ 6 _ 7 _ 8 _ 9 _ 10
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="50.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="75.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="100.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="250.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="500.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="750.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1250.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1500.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1750.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2250.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2500.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="3000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="3500.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="4000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="4500.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="6000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="7000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="7500.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="8000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="9000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="10000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="12000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="15000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="20000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="30000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="60000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="120000.0"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="+Inf"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: *events
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: &duration_sum >-
+          _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
+          _ 0 _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ _
+          _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
+          _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
+          _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
+          _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
+          _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
+          _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _
+          _ _ 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80
+      # The complete stream repeats the aligned control in four more
+      # windows. Only a sum fragment competes, then the stream recovers.
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="two",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '_x122 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _x13 48'
+      - series: 'codex_turn_ttfm_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '_x170 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80'
+    promql_expr_test:
+      # Aligned samples from 30s through 330s.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 5m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 5m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 5m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p95_ms{model="a"}'
+            value: 9.75
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 5m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p95_ms{model="a"}'
+            value: 9.75
+      # All samples 15s earlier. Nine events remain in the common interval.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p95_ms{model="a"}'
+            value: 9.75
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p95_ms{model="a"}'
+            value: 9.75
+      # Only the 10 ms bucket ends early and misses one event. Withhold.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 17m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 17m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 17m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 17m30s
+        exp_samples: []
+      # Only one interior 10 ms sample is early. Endpoints and coverage agree.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 23m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 23m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 23m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p95_ms{model="a"}'
+            value: 9.75
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 23m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p95_ms{model="a"}'
+            value: 9.75
+      # Different endpoints, even with equal observed counts. Withhold.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 29m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 29m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 29m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 29m30s
+        exp_samples: []
+      # Second sum without a second count or bucket.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 35m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 35m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 35m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 35m30s
+        exp_samples: []
+      # One interior tick of the second sum.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 41m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 41m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 41m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 41m30s
+        exp_samples: []
+      # Extra sum with no exported_instance.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 47m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 47m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 47m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 47m30s
+        exp_samples: []
+      # One complete stream again after the competing sums expire.
+      - expr: 'tier0:genai_codex_ttfm_p50_ms'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p50_ms and (time() - timestamp(tier0:genai_codex_ttfm_p50_ms) < 60)'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_ttfm_p95_ms'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p95_ms{model="a"}'
+            value: 9.75
+      - expr: 'tier0:genai_codex_ttfm_p95_ms and (time() - timestamp(tier0:genai_codex_ttfm_p95_ms) < 60)'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_ttfm_p95_ms{model="a"}'
+            value: 9.75
+
+  - name: e2e raw endpoint alignment and interior timing through panel 27
+    interval: 15s
+    input_series:
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="0.0"}'
+        values: *empty_bounds
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5.0"}'
+        values: *empty_bounds
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="10.0"}'
+        values: *ten_ms
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="25.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="50.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="75.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="100.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="250.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="500.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="750.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1250.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1500.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="1750.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2250.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="2500.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="3000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="3500.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="4000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="4500.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="5000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="6000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="7000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="7500.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="8000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="9000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="10000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="12000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="15000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="20000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="30000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="60000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="120000.0"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_bucket{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a",le="+Inf"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: *events
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: *duration_sum
+      # The complete stream repeats the aligned control in four more
+      # windows. Only a sum fragment competes, then the stream recovers.
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_instance="two",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '_x122 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80 _x13 48'
+      - series: 'codex_turn_e2e_duration_ms_milliseconds_sum{job="tier0_sota_telemetry",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="a"}'
+        values: '_x170 0 _ 8 _ 16 _ 24 _ 32 _ 40 _ 48 _ 56 _ 64 _ 72 _ 80'
+    promql_expr_test:
+      # Aligned samples from 30s through 330s.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 5m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 5m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 5m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p95_ms{model="a"}'
+            value: 9.75
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 5m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p95_ms{model="a"}'
+            value: 9.75
+      # All samples 15s earlier. Nine events remain in the common interval.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p95_ms{model="a"}'
+            value: 9.75
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 11m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p95_ms{model="a"}'
+            value: 9.75
+      # Only the 10 ms bucket ends early and misses one event. Withhold.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 17m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 17m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 17m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 17m30s
+        exp_samples: []
+      # Only one interior 10 ms sample is early. Endpoints and coverage agree.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 23m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 23m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 23m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p95_ms{model="a"}'
+            value: 9.75
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 23m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p95_ms{model="a"}'
+            value: 9.75
+      # Different endpoints, even with equal observed counts. Withhold.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 29m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 29m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 29m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 29m30s
+        exp_samples: []
+      # Second sum without a second count or bucket.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 35m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 35m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 35m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 35m30s
+        exp_samples: []
+      # One interior tick of the second sum.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 41m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 41m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 41m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 41m30s
+        exp_samples: []
+      # Extra sum with no exported_instance.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 47m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 47m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 47m30s
+        exp_samples: []
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 47m30s
+        exp_samples: []
+      # One complete stream again after the competing sums expire.
+      - expr: 'tier0:genai_codex_e2e_p50_ms'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p50_ms and (time() - timestamp(tier0:genai_codex_e2e_p50_ms) < 60)'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p50_ms{model="a"}'
+            value: 7.5
+      - expr: 'tier0:genai_codex_e2e_p95_ms'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p95_ms{model="a"}'
+            value: 9.75
+      - expr: 'tier0:genai_codex_e2e_p95_ms and (time() - timestamp(tier0:genai_codex_e2e_p95_ms) < 60)'
+        eval_time: 53m30s
+        exp_samples:
+          - labels: 'tier0:genai_codex_e2e_p95_ms{model="a"}'
+            value: 9.75
+
+  # The same complete streams are present throughout the writer matrix.
+  # A measured cache zero is valid here. Any competitor on a displayed
+  # key must suppress the entire result, including that measured zero.
+  - name: writer matrix single stream controls
+    interval: 30s
+    input_series:
+      - &busy_status
+        series: 'tier0_genai_receipt_status_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",tier0_genai_receipt_status="valid"}'
+        values: '1+0x9 2'
+      - &busy_tokens
+        series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s1",model="m",type="output"}'
+        values: '0+30x10'
+      - &busy_cost
+        series: 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s1",model="m"}'
+        values: '0+3x10'
+      - &busy_total_sum
+        series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="m",token_type="total"}'
+        values: '0+30x10'
+      - &busy_total_count
+        series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="m",token_type="total"}'
+        values: '0+1x10'
+      - &busy_output_sum
+        series: 'codex_turn_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="m",token_type="output"}'
+        values: '0+30x10'
+      - &busy_output_count
+        series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="m",token_type="output"}'
+        values: '0+1x10'
+      - &busy_cache_sum
+        series: 'tier0_genai_client_cache_token_usage_sum{job="tier0_sota_telemetry",exported_instance="one",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="m",tier0_genai_cache_token_type="cache_read"}'
+        values: '30+0x9 30'
+      - &busy_cache_count
+        series: 'tier0_genai_client_cache_token_usage_count{job="tier0_sota_telemetry",exported_instance="one",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="m",tier0_genai_cache_token_type="cache_read"}'
+        values: '1+0x9 2'
+    promql_expr_test:
+      - expr: 'tier0:genai_receipt_status_advanced_5m'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_receipt_status_advanced_5m{tier0_genai_receipt_status="valid"}'
+            value: 1
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_claude_tokens_per_second{model="m",type="output"}'
+            value: 1
+      - expr: 'tier0:genai_claude_estimated_usd_per_second'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_claude_estimated_usd_per_second{model="m"}'
+            value: 0.1
+      - expr: 'tier0:genai_codex_total_tokens_per_second'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_codex_total_tokens_per_second{model="m"}'
+            value: 1
+      - expr: 'tier0:genai_codex_output_tokens_per_second'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_codex_output_tokens_per_second{model="m"}'
+            value: 1
+      - expr: 'tier0:genai_cache_read_tokens_observed_5m'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'tier0:genai_cache_read_tokens_observed_5m{gen_ai_request_model="m"}'
+            value: 0
+
+  # The reviewer's combined receipt case also exercises a reset and
+  # an unidentified single sample together on the same status.
+  - name: writer matrix busy valid receipt with reset and unattributed tick
+    interval: 30s
+    input_series:
+      - *busy_status
+      - series: 'tier0_genai_receipt_status_total{job="tier0_sota_telemetry",exported_instance="two",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",tier0_genai_receipt_status="valid"}'
+        values: '0+1x5 0+1x4'
+      - series: 'tier0_genai_receipt_status_total{job="tier0_sota_telemetry",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",tier0_genai_receipt_status="valid"}'
+        values: '_ _ _ _ _ _ _ _ _ _ 1'
+    promql_expr_test:
+      - expr: 'tier0:genai_receipt_status_advanced_5m'
+        eval_time: 5m
+        exp_samples: []
+
+  # Claude competitors use the same instance but another session.
+  # Receipt competitors use another instance. For Codex and cache reads
+  # only the count has a second writer. All six queries must be empty.
+  - name: writer matrix start
+    interval: 30s
+    input_series:
+      - *busy_status
+      - *busy_tokens
+      - *busy_cost
+      - *busy_total_sum
+      - *busy_total_count
+      - *busy_output_sum
+      - *busy_output_count
+      - *busy_cache_sum
+      - *busy_cache_count
+      - series: &second_status 'tier0_genai_receipt_status_total{job="tier0_sota_telemetry",exported_instance="two",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",tier0_genai_receipt_status="valid"}'
+        values: &competing_0 '1 _x10'
+      - series: &second_tokens 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s2",model="m",type="output"}'
+        values: *competing_0
+      - series: &second_cost 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s2",model="m"}'
+        values: *competing_0
+      - series: &second_total_count 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="two",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="m",token_type="total"}'
+        values: *competing_0
+      - series: &second_output_count 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_instance="two",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="m",token_type="output"}'
+        values: *competing_0
+      - series: &second_cache_count 'tier0_genai_client_cache_token_usage_count{job="tier0_sota_telemetry",exported_instance="two",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="m",tier0_genai_cache_token_type="cache_read"}'
+        values: *competing_0
+    promql_expr_test: &withhold_all
+      - expr: 'tier0:genai_receipt_status_advanced_5m'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_claude_estimated_usd_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_total_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_codex_output_tokens_per_second'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'tier0:genai_cache_read_tokens_observed_5m'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: writer matrix middle
+    interval: 30s
+    input_series:
+      - *busy_status
+      - *busy_tokens
+      - *busy_cost
+      - *busy_total_sum
+      - *busy_total_count
+      - *busy_output_sum
+      - *busy_output_count
+      - *busy_cache_sum
+      - *busy_cache_count
+      - series: *second_status
+        values: &competing_1 '_x5 1 _x5'
+      - series: *second_tokens
+        values: *competing_1
+      - series: *second_cost
+        values: *competing_1
+      - series: *second_total_count
+        values: *competing_1
+      - series: *second_output_count
+        values: *competing_1
+      - series: *second_cache_count
+        values: *competing_1
+    promql_expr_test: *withhold_all
+
+  - name: writer matrix end
+    interval: 30s
+    input_series:
+      - *busy_status
+      - *busy_tokens
+      - *busy_cost
+      - *busy_total_sum
+      - *busy_total_count
+      - *busy_output_sum
+      - *busy_output_count
+      - *busy_cache_sum
+      - *busy_cache_count
+      - series: *second_status
+        values: &competing_2 '_ _ _ _ _ _ _ _ _ _ 1'
+      - series: *second_tokens
+        values: *competing_2
+      - series: *second_cost
+        values: *competing_2
+      - series: *second_total_count
+        values: *competing_2
+      - series: *second_output_count
+        values: *competing_2
+      - series: *second_cache_count
+        values: *competing_2
+    promql_expr_test: *withhold_all
+
+  - name: writer matrix missing interval
+    interval: 30s
+    input_series:
+      - *busy_status
+      - *busy_tokens
+      - *busy_cost
+      - *busy_total_sum
+      - *busy_total_count
+      - *busy_output_sum
+      - *busy_output_count
+      - *busy_cache_sum
+      - *busy_cache_count
+      - series: *second_status
+        values: &competing_3 '0+1x4 _ 6+1x4'
+      - series: *second_tokens
+        values: *competing_3
+      - series: *second_cost
+        values: *competing_3
+      - series: *second_total_count
+        values: *competing_3
+      - series: *second_output_count
+        values: *competing_3
+      - series: *second_cache_count
+        values: *competing_3
+    promql_expr_test: *withhold_all
+
+  - name: writer matrix stale interval
+    interval: 30s
+    input_series:
+      - *busy_status
+      - *busy_tokens
+      - *busy_cost
+      - *busy_total_sum
+      - *busy_total_count
+      - *busy_output_sum
+      - *busy_output_count
+      - *busy_cache_sum
+      - *busy_cache_count
+      - series: *second_status
+        values: &competing_4 '0+1x4 stale 6+1x4'
+      - series: *second_tokens
+        values: *competing_4
+      - series: *second_cost
+        values: *competing_4
+      - series: *second_total_count
+        values: *competing_4
+      - series: *second_output_count
+        values: *competing_4
+      - series: *second_cache_count
+        values: *competing_4
+    promql_expr_test: *withhold_all
+
+  - name: writer matrix reset
+    interval: 30s
+    input_series:
+      - *busy_status
+      - *busy_tokens
+      - *busy_cost
+      - *busy_total_sum
+      - *busy_total_count
+      - *busy_output_sum
+      - *busy_output_count
+      - *busy_cache_sum
+      - *busy_cache_count
+      - series: *second_status
+        values: &competing_5 '0+1x5 0+1x4'
+      - series: *second_tokens
+        values: *competing_5
+      - series: *second_cost
+        values: *competing_5
+      - series: *second_total_count
+        values: *competing_5
+      - series: *second_output_count
+        values: *competing_5
+      - series: *second_cache_count
+        values: *competing_5
+    promql_expr_test: *withhold_all
+
+  - name: writer matrix missing instance
+    interval: 30s
+    input_series:
+      - *busy_status
+      - *busy_tokens
+      - *busy_cost
+      - *busy_total_sum
+      - *busy_total_count
+      - *busy_output_sum
+      - *busy_output_count
+      - *busy_cache_sum
+      - *busy_cache_count
+      - series: 'tier0_genai_receipt_status_total{job="tier0_sota_telemetry",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",tier0_genai_receipt_status="valid"}'
+        values: &competing_6 '_ _ _ _ _ _ _ _ _ _ 1'
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s2",model="m",type="output"}'
+        values: *competing_6
+      - series: 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s2",model="m"}'
+        values: *competing_6
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="m",token_type="total"}'
+        values: *competing_6
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="m",token_type="output"}'
+        values: *competing_6
+      - series: 'tier0_genai_client_cache_token_usage_count{job="tier0_sota_telemetry",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="m",tier0_genai_cache_token_type="cache_read"}'
+        values: *competing_6
+    promql_expr_test: *withhold_all
+
+  - name: writer matrix missing session or unidentified writer
+    interval: 30s
+    input_series:
+      - *busy_status
+      - *busy_tokens
+      - *busy_cost
+      - *busy_total_sum
+      - *busy_total_count
+      - *busy_output_sum
+      - *busy_output_count
+      - *busy_cache_sum
+      - *busy_cache_count
+      - series: 'tier0_genai_receipt_status_total{job="tier0_sota_telemetry",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",tier0_genai_receipt_status="valid"}'
+        values: &competing_7 '0+1x10'
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",model="m",type="output"}'
+        values: *competing_7
+      - series: 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",model="m"}'
+        values: *competing_7
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="m",token_type="total"}'
+        values: *competing_7
+      - series: 'codex_turn_token_usage_count{job="tier0_sota_telemetry",exported_job="codex-app-server",otel_scope_name="codex",app_version="0.177.3",model="m",token_type="output"}'
+        values: *competing_7
+      - series: 'tier0_genai_client_cache_token_usage_count{job="tier0_sota_telemetry",exported_job="tier0-paper-farm",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="m",tier0_genai_cache_token_type="cache_read"}'
+        values: *competing_7
+    promql_expr_test: *withhold_all
+
+  - name: writer matrix partial window extrapolation cannot price a full window
+    interval: 30s
+    input_series:
+      - series: 'claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s1",model="m"}'
+        values: '_ _ 10 20 30 _x6'
+    promql_expr_test:
+      - expr: 'sum(increase(claude_code_cost_usage_USD_total[5m]))'
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 30
+      - expr: 'tier0:genai_claude_estimated_usd_per_second'
+        eval_time: 5m
+        exp_samples: []
+
+  - name: historical batch snapshots survive collector expiry
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_token_usage_total{exported_instance="run",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="input"}'
+        values: '1 4 stale'
+      - series: 'gen_ai_client_cost_usd_total{exported_instance="run",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
+        values: '1 2 stale'
+    promql_expr_test:
+      - expr: 'tier0:gen_ai_client_token_usage_last_24h'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'tier0:gen_ai_client_token_usage_last_24h{gen_ai_token_type="input"}'
+            value: 4
+      - expr: 'tier0:gen_ai_client_cost_usd_last_24h'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'tier0:gen_ai_client_cost_usd_last_24h{}'
+            value: 2
+      - expr: 'tier0:gen_ai_eval_series_present_24h'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'tier0:gen_ai_eval_series_present_24h{}'
+            value: 1
+
+  # Panels 2, 3 and 5 with both filters set to All and a 24h range.
+  # An export with one timestamp supplies only one stored sample.
+  - name: batch scope one timestamped export supplies snapshots only
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_token_usage_total{exported_job="batch",exported_instance="worker",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="input"}'
+        values: '17 stale'
+      - series: 'gen_ai_client_cost_usd_total{exported_job="batch",exported_instance="worker",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
+        values: '3 stale'
+    promql_expr_test: &batch_latest_only
+      - expr: &batch_groups 'count(count by (exported_job, exported_instance) (last_over_time(gen_ai_client_token_usage_total{gen_ai_request_model=~".*", noesis_framework=~".*"}[24h])))'
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+      - expr: &batch_input 'sum(last_over_time(gen_ai_client_token_usage_total{gen_ai_token_type="input", gen_ai_request_model=~".*", noesis_framework=~".*"}[24h]))'
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 17
+      - expr: &batch_estimate 'sum(last_over_time(gen_ai_client_cost_usd_total{gen_ai_request_model=~".*", noesis_framework=~".*"}[24h]))'
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 3
+      - expr: 'tier0:gen_ai_client_token_usage_last_24h'
+        eval_time: 7m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_client_cost_usd_last_24h'
+        eval_time: 7m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_eval_series_present_24h'
+        eval_time: 7m
+        exp_samples: []
+
+  - name: batch scope two calls share an instance and only the last contributes
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_token_usage_total{exported_job="batch",exported_instance="worker",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="input"}'
+        values: '17 29 stale'
+      - series: 'gen_ai_client_cost_usd_total{exported_job="batch",exported_instance="worker",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
+        values: '3 7 stale'
+    promql_expr_test:
+      - expr: *batch_groups
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+      - expr: *batch_input
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 29
+      - expr: *batch_estimate
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 7
+      - expr: 'tier0:gen_ai_client_token_usage_last_24h'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'tier0:gen_ai_client_token_usage_last_24h{exported_job="batch",gen_ai_token_type="input"}'
+            value: 29
+      - expr: 'tier0:gen_ai_client_cost_usd_last_24h'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'tier0:gen_ai_client_cost_usd_last_24h{exported_job="batch"}'
+            value: 7
+      - expr: 'tier0:gen_ai_eval_series_present_24h'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'tier0:gen_ai_eval_series_present_24h{}'
+            value: 1
+
+  - name: batch scope reversed calls share an instance and historical rules exclude resets
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_token_usage_total{exported_job="batch",exported_instance="worker",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="input"}'
+        values: '29 17 stale'
+      - series: 'gen_ai_client_cost_usd_total{exported_job="batch",exported_instance="worker",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
+        values: '7 3 stale'
+    promql_expr_test: *batch_latest_only
+
+  - name: batch scope missing instance still forms a group and contributes to presence
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_token_usage_total{exported_job="batch",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="input"}'
+        values: '17 17 stale'
+      - series: 'gen_ai_client_cost_usd_total{exported_job="batch",otel_scope_name="noesis.promptfoo_live",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
+        values: '3 3 stale'
+    promql_expr_test: &batch_broad_presence
+      - expr: *batch_groups
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 1
+      - expr: *batch_input
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 17
+      - expr: *batch_estimate
+        eval_time: 7m
+        exp_samples:
+          - labels: '{}'
+            value: 3
+      - expr: 'tier0:gen_ai_client_token_usage_last_24h'
+        eval_time: 7m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_client_cost_usd_last_24h'
+        eval_time: 7m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_eval_series_present_24h'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'tier0:gen_ai_eval_series_present_24h{}'
+            value: 1
+
+  - name: batch scope another scope contributes to presence but neither maximum
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_token_usage_total{exported_job="batch",exported_instance="worker",otel_scope_name="other",otel_scope_version="1.0.0",gen_ai_token_type="input"}'
+        values: '17 17 stale'
+      - series: 'gen_ai_client_cost_usd_total{exported_job="batch",exported_instance="worker",otel_scope_name="other",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
+        values: '3 3 stale'
+    promql_expr_test: *batch_broad_presence
