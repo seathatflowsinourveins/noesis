@@ -457,21 +457,21 @@ url = "https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_wi
 url_api = "https://api.github.com/repos/open-policy-agent/opa/releases/assets/797118270"
 
 [[tools.powershell]]
-version = "7.5.13"
+version = "7.6.11"
 backend = "aqua:PowerShell/PowerShell"
-specifiers = ["7.5"]
+specifiers = ["7.6"]
 
 [tools.powershell."platforms.macos-arm64"]
-checksum = "sha256:0d2f48707d18a388096bee8820967c2ef78156f4eb74700d8a77c50798b99e94"
+checksum = "sha256:6af1cfb0751ba648e58a200c25dd90aed7407b4ea07c6b22cb7791fe6ddb5b69"
 checksum_source = "mise-versions"
-url = "https://github.com/PowerShell/PowerShell/releases/download/v7.5.13/powershell-7.5.13-osx-arm64.tar.gz"
-url_api = "https://api.github.com/repos/PowerShell/PowerShell/releases/assets/675612628"
+url = "https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/powershell-7.6.11-osx-arm64.tar.gz"
+url_api = "https://api.github.com/repos/PowerShell/PowerShell/releases/assets/851902925"
 
 [tools.powershell."platforms.macos-x64"]
-checksum = "sha256:57b18193fb4038b115d2b0bfe284c275e471027cde1ad202e777febf2c7da58f"
+checksum = "sha256:8d6eece785c833d39c28460c782dbf144b32036d408da5d9c763dca3b85d2a6c"
 checksum_source = "mise-versions"
-url = "https://github.com/PowerShell/PowerShell/releases/download/v7.5.13/powershell-7.5.13-osx-x64.tar.gz"
-url_api = "https://api.github.com/repos/PowerShell/PowerShell/releases/assets/675612911"
+url = "https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/powershell-7.6.11-osx-x64.tar.gz"
+url_api = "https://api.github.com/repos/PowerShell/PowerShell/releases/assets/851903406"
 
 [[tools.prek]]
 version = "0.6.0"

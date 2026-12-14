@@ -3893,7 +3893,24 @@ skill-replay: manifest-check
       uv run --no-sync python -B "$src/scripts/workflow_replay.py" run \
         --spec "$cases/replay.yaml" --variant "$variant" --output-dir "$tmp/$variant" > "$tmp/$variant.json"
       diff -qr "$expected" "$tmp/$variant"
-      jq -e 'select(.status=="completed" and .network_policy=="offline-input-required") | {variant,status,steps:(.steps|length)}' "$tmp/$variant.json"
+      jq -se --arg variant "$variant" '
+        select(length == 1) | .[0] | select(
+          type == "object" and
+          .workflow_id == "swing-opportunity-daily" and
+          .variant == $variant and
+          .status == "completed" and
+          .network_policy == "offline-input-required" and
+          (.steps | type == "array" and length > 0 and all(.[];
+            type == "object" and
+            (.step | type == "number") and
+            (.skill | type == "string" and length > 0) and
+            (.executor | type == "string" and length > 0) and
+            (.gate_policy == "continue") and
+            (.produced | type == "array" and length > 0)
+          )) and
+          (.artifact_ids | type == "array" and length > 0)
+        ) | {variant, status, steps: (.steps | length)}
+      ' "$tmp/$variant.json"
     done
 
 # Offline rehearsal only. No production state, broker credentials, or real tickets.
@@ -3906,7 +3923,7 @@ e2e-offline:
       exit 1
     fi
     export MAC_BROKER_PORTS=0 UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
-    root=$(mktemp -d)
+    root=$(cd "$(mktemp -d)" && pwd -P)
     trap 'rm -rf "$root"' EXIT
     # Fixtures override the data root. Always derive the two child paths from it.
     unset TIER0_MANIFEST_DIR TIER0_PACK_DIR TIER0_MARKET_DATA_ROOT
@@ -3917,10 +3934,23 @@ e2e-offline:
     just skill-replay
     just tv-e2e
     just pine-ci
+    test ! -e "$root/manifests/adr0040_sim_e2e_manifest.json"
     just e2e-sim
-    jq -e '.mode=="sim" and .verdict=="PASS" and .live_execution_enabled==false and
-      .orders_placed_count==0 and .unprotected_shares_count==0 and
-      .target_symbol_flat_after_cleanup==true' "$root/manifests/adr0040_sim_e2e_manifest.json"
+    jq -se --arg ledger "$root/manifests/adr0040_e2e_ledger.duckdb" '
+      length == 1 and (.[0] | type == "object" and
+        .schema_version == "tier0.adr0040-real-order-e2e-manifest.v1" and
+        .mode == "sim" and
+        .verdict == "PASS" and
+        .paper_only == true and
+        .live_execution_enabled == false and
+        .risk_kernel_sha256_ok == true and
+        .duckdb_ledger_path == $ledger and
+        .orders_placed_count == 0 and
+        .unprotected_shares_count == 0 and
+        .all_shares_protected == true and
+        .target_symbol_flat_after_cleanup == true and
+        (.errors | type == "array" and length == 0))
+    ' "$root/manifests/adr0040_sim_e2e_manifest.json"
     just test tests/test_item736_paper_k2_record_only.py tests/test_item785_paper_farm_routing.py \
       tests/test_paper_lane_strategy_assignment.py tests/test_execution_closed_loop_gates.py \
       tests/test_tv_8pm_e2e_readiness.py::test_tv_console_sh_symbol_direct_confirm_and_omni_hud_clarity \

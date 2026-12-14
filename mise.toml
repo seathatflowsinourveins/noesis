@@ -10,7 +10,7 @@ node = "24"
 uv = "0.13"
 just = "1.59"
 # The TradingView suite parses the Windows console on macOS too.
-powershell = { version = "7.5", os = ["macos"] }
+powershell = { version = "7.6", os = ["macos"] }
 duckdb = "2.0"
 ruff = "0.17"
 gitleaks = "8.30"
