@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import ast
 import contextlib
 import os
 import re
 import shutil
 import stat
 import subprocess
+import sys
+import sysconfig
 from collections.abc import Iterator
+from importlib.machinery import all_suffixes
 from pathlib import Path
 
 import pytest
@@ -15,6 +19,111 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 LIVE_RELEASE_SCRIPT = REPO_ROOT / "scripts" / "live_release.sh"
 RISK_PY = REPO_ROOT / "src" / "tier0_sota" / "risk.py"
 PREVIOUS_RELEASE_NAME = "20260101T000000Z-000000000000"
+
+
+def _top_level_imports(root: Path) -> set[str]:
+    """Include namespace packages, stubs and compiled extensions."""
+    names = set()
+    for entry in root.iterdir():
+        if entry.is_dir():
+            if entry.name.isidentifier() and entry.name != "__pycache__":
+                names.add(entry.name)
+        else:
+            for suffix in [*all_suffixes(), ".pyi"]:
+                if (
+                    entry.name.endswith(suffix)
+                    and (name := entry.name.removesuffix(suffix)).isidentifier()
+                ):
+                    names.add(name)
+    return names
+
+
+def _production_imports(root: Path) -> set[str]:
+    # Include the whole venv, including packages imported dynamically by production.
+    names = set(sys.stdlib_module_names)
+    for path in {
+        root,
+        root / "src",
+        Path(sysconfig.get_path("purelib")),
+        Path(sysconfig.get_path("platlib")),
+    }:
+        names.update(_top_level_imports(path))
+    return names
+
+
+def test_ty_extra_path_cannot_shadow_production_imports() -> None:
+    test_names = _top_level_imports(REPO_ROOT / "tests")
+    assert {"conftest", "test_multi_runtime_convergence", "test_grand_reset_kit"} <= test_names
+    assert not test_names & _production_imports(REPO_ROOT)
+
+
+def _assert_no_test_only_imports(root: Path) -> None:
+    test_only = _top_level_imports(root / "tests") - _production_imports(root)
+    for path in (root / "src").rglob("*"):
+        if path.suffix not in {".py", ".pyi"}:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                modules = [node.module]
+            else:
+                continue
+            for module in modules:
+                assert module.partition(".")[0] not in test_only, (
+                    f"{path}:{node.lineno} imports test-only module {module}"
+                )
+
+
+def test_ty_src_does_not_rely_on_tests_search_path() -> None:
+    _assert_no_test_only_imports(REPO_ROOT)
+
+
+@pytest.mark.parametrize(
+    "statement", ["import os, test_only_fixture as helper", "from test_only_fixture import helper"]
+)
+def test_ty_rejects_test_only_imports(tmp_path: Path, statement: str) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_only_fixture.py").write_text("helper = 1\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "consumer.py").write_text(f"def run():\n    {statement}\n")
+    with pytest.raises(
+        AssertionError, match="consumer.py:2 imports test-only module test_only_fixture"
+    ):
+        _assert_no_test_only_imports(tmp_path)
+
+
+def test_ty_release_pythonpath_resolves_sibling_tests() -> None:
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required for the offline release type check")
+    if not shutil.which("ty") and not shutil.which("ty", path=sysconfig.get_path("scripts")):
+        pytest.skip("ty is missing from the release environment")
+    result = subprocess.run(
+        [
+            uv,
+            "run",
+            "--no-sync",
+            "ty",
+            "check",
+            "tests/test_gateway_projection.py",
+            "tests/test_gateway_response_stage.py",
+            "tests/test_multi_runtime_convergence.py",
+            "tests/test_grand_reset_kit.py",
+        ],
+        cwd=REPO_ROOT,
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join((str(REPO_ROOT / "src"), str(REPO_ROOT))),
+            "TIER0_REPO_ROOT": str(REPO_ROOT),
+            "UV_OFFLINE": "1",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def _make_writable_tree(root: Path) -> None:
