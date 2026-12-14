@@ -269,6 +269,7 @@ _IBKR_SUBMITTER_TELEMETRY_KEYS: tuple[str, ...] = (
     "native_covered_shares",
     "enforceable_managed_covered_shares",
     "unprotected_shares_count",
+    "unprotected_shares_count_at_utc",
     "synthetic_supervisor_armed",
     "synthetic_exit_route_verified",
     "synthetic_exit_demonstrated",
@@ -9401,6 +9402,7 @@ class IbkrPaperAdapter:
             equity=None,
             observation=True,
             now_utc=now_utc,
+            count_read_available=True,
         )
         return {"reconciled": True, "read_available": True, **summary}
 
@@ -9576,6 +9578,7 @@ class IbkrPaperAdapter:
         tcp_reachable: bool | None = None,
         observation: bool = False,
         now_utc: datetime | None = None,
+        count_read_available: bool = False,
     ) -> dict[str, Any]:
         with _status_file_lock(self.status_path):
             return self._write_status_locked(
@@ -9584,6 +9587,7 @@ class IbkrPaperAdapter:
                 tcp_reachable=tcp_reachable,
                 observation=observation,
                 now_utc=now_utc,
+                count_read_available=count_read_available,
             )
 
     def _write_status_locked(
@@ -9594,12 +9598,19 @@ class IbkrPaperAdapter:
         tcp_reachable: bool | None,
         observation: bool,
         now_utc: datetime | None,
+        count_read_available: bool = False,
     ) -> dict[str, Any]:
         prior: dict[str, Any] = {}
         if self.status_path.is_file():
             try:
                 raw_prior = json.loads(self.status_path.read_text("utf-8"))
-                if isinstance(raw_prior, dict):
+                if (
+                    isinstance(raw_prior, dict)
+                    and raw_prior.get("paper_only") is True
+                    and raw_prior.get("environment", "PAPER") == "PAPER"
+                    and raw_prior.get("live_execution_enabled", False) is False
+                    and raw_prior.get("account_alias") == IBKR_PAPER_ACCOUNT
+                ):
                     prior = raw_prior
             except (OSError, json.JSONDecodeError):
                 prior = {}
@@ -9688,6 +9699,8 @@ class IbkrPaperAdapter:
             "unprotected_shares_count": (
                 int(sub_snap["unprotected_shares_count"]) if sub_snap is not None else 0
             ),
+            "unprotected_shares_count_at_utc": None,
+            "submitter_telemetry_copied": False,
             "synthetic_supervisor_armed": (
                 bool(sub_snap["synthetic_supervisor_armed"]) if sub_snap is not None else False
             ),
@@ -9710,14 +9723,60 @@ class IbkrPaperAdapter:
             ),
             **merged_counters,
         }
-        if sub_snap is not None and sub_snap.get("account_id"):
-            payload["account_id"] = sub_snap["account_id"]
-        if observation and sub_snap is None:
+        if sub_snap is not None:
+            if sub_snap.get("account_id"):
+                payload["account_id"] = sub_snap["account_id"]
+            else:
+                payload.pop("account_id", None)
+
+        def _prior_authoritative_count_ts() -> str | None:
+            if prior.get("native_submitter_wired") is not True:
+                return None
+            prior_count_ts = prior.get("unprotected_shares_count_at_utc")
+            if isinstance(prior_count_ts, str) and prior_count_ts.strip():
+                return prior_count_ts
+            if (
+                "unprotected_shares_count_at_utc" not in prior
+                and "unprotected_shares_count" in prior
+            ):
+                prior_gen = prior.get("generated_at_utc")
+                prior_obs = prior.get("last_observer_utc")
+                if (
+                    prior.get("submitter_telemetry_copied") is not True
+                    and isinstance(prior_gen, str)
+                    and prior_gen.strip()
+                    and prior_gen != prior_obs
+                ):
+                    return prior_gen
+            return None
+
+        if sub_snap is not None:
+            if count_read_available and not sub_snap.get("last_read_fault"):
+                payload["unprotected_shares_count_at_utc"] = status_ts
+                payload["submitter_telemetry_copied"] = False
+            else:
+                payload["submitter_telemetry_copied"] = True
+                prior_ts = _prior_authoritative_count_ts()
+                if (
+                    prior_ts is not None
+                    and prior.get("account_id") == payload.get("account_id")
+                    and prior.get("unprotected_shares_count") == payload["unprotected_shares_count"]
+                ):
+                    payload["unprotected_shares_count_at_utc"] = prior_ts
+                else:
+                    payload["unprotected_shares_count_at_utc"] = None
+        elif observation:
             # A submitter-less observer tick must never disarm telemetry persisted by the
             # daemon that owns the native submitter (e.g. native_submitter_wired=True).
             for key in _IBKR_SUBMITTER_TELEMETRY_KEYS:
                 if key in prior:
                     payload[key] = prior[key]
+            if "unprotected_shares_count" in prior:
+                payload["submitter_telemetry_copied"] = True
+                payload["unprotected_shares_count_at_utc"] = _prior_authoritative_count_ts()
+            else:
+                payload["submitter_telemetry_copied"] = False
+                payload["unprotected_shares_count_at_utc"] = None
         _atomic_write_json(self.status_path, payload)
         return payload
 
