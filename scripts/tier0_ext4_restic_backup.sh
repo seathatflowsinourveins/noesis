@@ -19,41 +19,91 @@ select_system_config() {
   if [[ -d $etc/noesis ]]; then SYSTEM_CONFIG+=("$etc/noesis"); fi
 }
 
-unit_restore_failed() {
-  # Replace stale success before exiting. No check or copy has run at this point.
-  local reason=$1 tmp
-  echo "RESTIC_RESTORE_VERIFY_FAIL: $reason" >&2
-  mkdir -p -- "$(dirname -- "$RECEIPT_PATH")"
-  tmp=$(mktemp -- "$RECEIPT_PATH.XXXXXX")
-  printf '{
-  "schema_version": "tier0.restic-ext4-backup-receipt.v2",
-  "finished_at_utc": "%s",
-  "exit_code": 1,
-  "live_execution_enabled": false,
-  "verified_restore_ok": false,
-  "verified_restore_files": {"systemd_unit": {"match": false}},
-  "primary_z": {"status": "%s", "verified_restore_ok": false}
-}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason" > "$tmp"
-  chmod 0644 "$tmp"
-  mv -T -- "$tmp" "$RECEIPT_PATH"
-  exit 1
-}
+# Before backup emit the source digest. After restore emit only the three
+# verification results for the receipt. Never resolve an enablement link.
+verify_system_restore() {
+  local python=$1
+  shift
+  "$python" -B -c '
+import hashlib, json, os, stat, sys, tempfile
+from datetime import datetime, timezone
+from pathlib import Path
 
-capture_unit_digest() {
-  [[ ! -L $VERIFY_UNIT ]] || unit_restore_failed unit_source_not_regular
-  [[ -f $VERIFY_UNIT ]] || unit_restore_failed unit_source_missing
-  SRC_SHA_UNIT=$(sha256sum < "$VERIFY_UNIT") || unit_restore_failed unit_source_unreadable
-}
+unit, out = map(Path, sys.argv[1:3])
+files = {"systemd_unit": {"match": False}}
 
-verify_unit_restore() {
-  local restored="$RESTORE_DIR$VERIFY_UNIT" digest
-  [[ ! -L $restored ]] || unit_restore_failed unit_restore_not_regular
-  [[ -f $restored ]] || unit_restore_failed unit_restore_missing
-  digest=$(sha256sum < "$restored") || unit_restore_failed unit_restore_unreadable
-  [[ $digest == "$SRC_SHA_UNIT" ]] || unit_restore_failed unit_sha256_mismatch
-  # Also reject a live file replaced or changed since the pre-backup hash.
-  [[ ! -L $VERIFY_UNIT && -f $VERIFY_UNIT ]] || unit_restore_failed unit_source_changed
-  cmp -s -- "$VERIFY_UNIT" "$restored" || unit_restore_failed unit_source_changed
+def fail(reason):
+    # Atomically invalidate stale success before retention or replication.
+    doc = {
+        "schema_version": "tier0.restic-ext4-backup-receipt.v2",
+        "finished_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "exit_code": 1, "live_execution_enabled": False,
+        "verified_restore_ok": False, "verified_restore_files": files,
+        "primary_z": {"status": reason, "verified_restore_ok": False},
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=out.parent, delete_on_close=False) as stream:
+        stream.write(json.dumps(doc).encode())
+        stream.flush()
+        os.fchmod(stream.fileno(), 0o644)
+        os.replace(stream.name, out)
+    raise SystemExit("RESTIC_RESTORE_VERIFY_FAIL: " + reason)
+
+def unit_bytes(path, label):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            fail(label + "_not_regular")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            return stream.read()
+    except FileNotFoundError:
+        fail(label + "_missing")
+    except OSError:
+        fail(label + "_unreadable")
+
+live = unit_bytes(unit, "unit_source")
+if len(sys.argv) == 3:
+    print(hashlib.sha256(live).hexdigest())
+    sys.exit(0)
+
+restored = Path(sys.argv[3]) / unit.relative_to("/")
+data = unit_bytes(restored, "unit_restore")
+if hashlib.sha256(data).hexdigest() != sys.argv[4]:
+    fail("unit_sha256_mismatch")
+if data != live:
+    fail("unit_source_changed")
+files["systemd_unit"]["match"] = True
+
+def link_result(path, source):
+    result = {"present": False, "is_link": False, "target_matches": False}
+    try:
+        if not stat.S_ISDIR(path.parent.lstat().st_mode):
+            return result, "missing"
+        result["is_link"] = stat.S_ISLNK(path.lstat().st_mode)
+        result["present"] = True
+        if not result["is_link"]:
+            return result, "not_link"
+        if not stat.S_ISDIR(source.parent.lstat().st_mode):
+            return result, "source_not_directory"
+        result["target_matches"] = os.readlink(path) == os.readlink(source)
+        return result, None if result["target_matches"] else "target_mismatch"
+    except FileNotFoundError:
+        return result, "source_missing" if result["present"] else "missing"
+    except OSError:
+        return result, "readlink_failed"
+
+failure = None
+for key, timer in (
+    ("guard_timer_link", "tier0-workstation-sota-guard.timer"),
+    ("convergence_timer_link", "tier0-multi-runtime-convergence.timer"),
+):
+    relative = Path("timers.target.wants") / timer
+    files[key], reason = link_result(restored.parent / relative, unit.parent / relative)
+    if reason and not failure:
+        failure = key + "_" + reason
+if failure:
+    fail(failure)
+print(json.dumps(files))
+' "$VERIFY_UNIT" "$RECEIPT_PATH" "$@"
 }
 
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
@@ -182,7 +232,7 @@ EXEOF
 STARTED_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 BACKUP_JSON="$WORK_TMP/backup_summary.json"
 select_system_config /etc
-capture_unit_digest
+SRC_SHA_UNIT=$(verify_system_restore "$REPO_ROOT/.venv/bin/python")
 nice -n 19 restic backup \
   --host "$JOB_HOST" \
   --tag tier0-ext4 \
@@ -219,7 +269,7 @@ nice -n 19 restic restore "$SNAPSHOT_ID" \
   --include "$VERIFY_NOTE" \
   --include "$VERIFY_DUCKDB" >/dev/null
 
-verify_unit_restore
+SYSTEM_RESULTS=$(verify_system_restore "$REPO_ROOT/.venv/bin/python" "$RESTORE_DIR" "$SRC_SHA_UNIT")
 RES_SHA_MANIFEST="$(sha256sum "$RESTORE_DIR$VERIFY_MANIFEST" | awk '{print $1}')"
 RES_SHA_NOTE="$(sha256sum "$RESTORE_DIR$VERIFY_NOTE" | awk '{print $1}')"
 RES_SHA_DUCKDB="$(sha256sum "$RESTORE_DIR$VERIFY_DUCKDB" | awk '{print $1}')"
@@ -356,8 +406,8 @@ receipt = {
     "system_config": {
         "count": inventory["count"],
         "detail_file": detail.name,
-        "description": "Paths and raw bytes only. Link type, target, mtime and enablement "
-                       "are unverified. Require a matching primary snapshot_id in the detail.",
+        "description": "Paths and raw bytes only. See verified_restore_files for the two "
+                       "link checks. Require a matching primary snapshot_id in the detail.",
     },
     "restic_version": sys.argv[6],
     "live_execution_enabled": False,
@@ -370,7 +420,7 @@ receipt = {
         "noesis_release_ops_memory_md": {"sha256": sys.argv[9], "match": True},
         "staged_paper_lane_pa1_duckdb": {"sha256": sys.argv[10], "match": True},
         # The unit path and digest stay in the snapshot-bound private inventory.
-        "systemd_unit": {"match": True},
+        **json.loads(sys.argv[19]),
     },
     "summary": {
         "files_new": summary.get("files_new"),
@@ -428,4 +478,5 @@ print(json.dumps({
   "$COPY_STARTED_UTC" \
   "$SECONDARY_FINISHED_UTC" \
   "$SYSTEM_CONFIG_ROOT" \
-  "$RESTORE_DIR"
+  "$RESTORE_DIR" \
+  "$SYSTEM_RESULTS"

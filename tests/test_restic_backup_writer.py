@@ -16,6 +16,56 @@ ROOT = Path(__file__).resolve().parents[1]
 WRITER = (ROOT / "scripts/tier0_ext4_restic_backup.sh").read_text()
 RESTIC = shutil.which("restic")
 UNIT = "systemd/system/tier0-wsl-cache-reclaim.timer"
+WANTS = "systemd/system/timers.target.wants"
+LINKS = {
+    "guard_timer_link": "tier0-workstation-sota-guard.timer",
+    "convergence_timer_link": "tier0-multi-runtime-convergence.timer",
+}
+LINK_OK = {"present": True, "is_link": True, "target_matches": True}
+
+
+def make_timer_links(etc):
+    wants = etc / WANTS
+    wants.mkdir(parents=True)
+    for name in LINKS.values():
+        # Dangling targets exercise readlink without following either timer.
+        (wants / name).symlink_to(f"../{name}")
+
+
+def check_restore(tmp_path, case):
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text('{"verified_restore_ok": true}')
+    result = subprocess.run(
+        [
+            "/bin/bash",
+            "-euc",
+            'source "$1"; select_system_config "$2"; RECEIPT_PATH="$3"; '
+            'digest=$(verify_system_restore "$4"); '
+            '[[ "${SYSTEM_CONFIG[0]}" == "$VERIFY_UNIT" && ${#SYSTEM_CONFIG[@]} == 3 ]]; '
+            'if [[ $5 == source-drift ]]; then echo changed >> "$VERIFY_UNIT"; fi; '
+            'verify_system_restore "$4" "$6" "$digest"',
+            "_",
+            str(ROOT / "scripts/tier0_ext4_restic_backup.sh"),
+            str(tmp_path / "etc"),
+            str(receipt),
+            sys.executable,
+            case,
+            str(tmp_path / "restore"),
+        ],
+        env={"PATH": os.defpath},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode == 0:
+        return json.loads(result.stdout), None
+    doc = json.loads(receipt.read_bytes())
+    assert result.returncode == 1, result.stderr
+    assert doc["verified_restore_ok"] is doc["primary_z"]["verified_restore_ok"] is False
+    reason = doc["primary_z"]["status"]
+    assert doc["exit_code"] == 1 and reason in result.stderr
+    assert "tier0-" not in result.stderr + receipt.read_text()
+    return doc["verified_restore_files"], reason
 
 
 @pytest.mark.parametrize(
@@ -37,6 +87,8 @@ def test_unit_restore(tmp_path, case, reason):
     source.parent.mkdir(parents=True)
     restored = tmp_path / "restore" / source.relative_to("/")
     restored.parent.mkdir(parents=True)
+    make_timer_links(etc)
+    make_timer_links(tmp_path / "restore" / etc.relative_to("/"))
     data = b"[Timer]\nOnBootSec=10m\n"
     source.write_bytes(data)
     if case == "linked":
@@ -47,36 +99,36 @@ def test_unit_restore(tmp_path, case, reason):
         source.unlink()
     if case == "source-link":
         source.symlink_to(restored)
-    receipt = tmp_path / "receipt.json"
-    receipt.write_text('{"verified_restore_ok": true}')
-    result = subprocess.run(
-        [
-            "/bin/bash",
-            "-euc",
-            'source "$1"; select_system_config "$2"; RECEIPT_PATH="$3"; RESTORE_DIR="$4"; '
-            'capture_unit_digest; [[ "${SYSTEM_CONFIG[0]}" == "$VERIFY_UNIT" ]]; '
-            'if [[ $5 == source-drift ]]; then echo changed >> "$VERIFY_UNIT"; fi; '
-            "verify_unit_restore",
-            "_",
-            str(ROOT / "scripts/tier0_ext4_restic_backup.sh"),
-            str(etc),
-            str(receipt),
-            str(tmp_path / "restore"),
-            case,
-        ],
-        env={"PATH": os.defpath},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if reason is None:
-        assert result.returncode == 0, result.stderr
-    else:
-        assert result.returncode == 1 and reason in result.stderr
-        doc = json.loads(receipt.read_bytes())
-        assert doc["verified_restore_ok"] is doc["primary_z"]["verified_restore_ok"] is False
-        assert doc["exit_code"] == 1 and doc["primary_z"]["status"] == reason
-        assert doc["verified_restore_files"]["systemd_unit"]["match"] is False
+    files, failure = check_restore(tmp_path, case)
+    assert failure == reason
+    assert files["systemd_unit"]["match"] is (reason is None)
+    if not reason:
+        assert files == {"systemd_unit": {"match": True}, **dict.fromkeys(LINKS, LINK_OK)}
+
+
+@pytest.mark.parametrize("key", LINKS)
+@pytest.mark.parametrize("case", ["missing", "target_mismatch", "not_link"])
+def test_timer_link_restore_rejects(tmp_path, key, case):
+    etc = tmp_path / "etc"
+    restored = tmp_path / "restore" / etc.relative_to("/")
+    for root in (etc, restored):
+        make_timer_links(root)
+        (root / UNIT).write_bytes(b"[Timer]\n")
+    link = restored / WANTS / LINKS[key]
+    link.unlink()
+    if case == "target_mismatch":
+        link.symlink_to(f"../{link.name}\n")
+    elif case == "not_link":
+        link.write_text(f"../{link.name}")
+    files, failure = check_restore(tmp_path, case)
+    assert failure == f"{key}_{case}"
+    assert files.pop(key) == {
+        "present": case != "missing",
+        "is_link": case == "target_mismatch",
+        "target_matches": False,
+    }
+    assert files.pop("systemd_unit") == {"match": True}
+    assert list(files.values()) == [LINK_OK]
 
 
 class Job:
@@ -116,6 +168,7 @@ class Job:
             path = self.home / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
+        make_timer_links(self.etc)
         for name, target in ((".venv/bin/python", sys.executable), ("src", ROOT / "src")):
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -207,8 +260,10 @@ def test_first_copy_and_checks(captured):
     (row,) = job.rows(job.secondary)
     assert row["original"] == receipt["snapshot_id"] == receipt["primary_z"]["snapshot_id"]
     assert receipt["secondary_c"]["snapshot_id"] == row["id"]
-    assert receipt["verified_restore_ok"] and len(receipt["verified_restore_files"]) == 4
+    assert receipt["verified_restore_ok"] and len(receipt["verified_restore_files"]) == 6
     assert receipt["verified_restore_files"]["systemd_unit"]["match"] is True
+    for key in LINKS:
+        assert receipt["verified_restore_files"][key] == LINK_OK
     assert receipt["secondary_c"]["restic_copy_ok"] and receipt["secondary_c"]["restic_check_ok"]
 
 
@@ -229,6 +284,7 @@ def test_system_config_digests(captured):
     files = {}
     for name in (
         UNIT,
+        *(f"{WANTS}/{name}" for name in LINKS.values()),
         "systemd/system/tier0-unit.service",
         "systemd/system/tier0-unit.service.d/override.conf",
         "systemd/system/multi-user.target.wants/tier0-unit.service",
@@ -278,7 +334,7 @@ def test_primary_summary(captured):
         assert doc["verified_restore_ok"] is True and doc["exit_code"] == 0
         assert doc["live_execution_enabled"] is False
         assert doc["restic_version"] == receipt["restic_version"]
-        assert doc["system_config"]["count"] == 6
+        assert doc["system_config"]["count"] == 8
 
 
 def test_private_detail_permissions(captured):
@@ -315,15 +371,15 @@ def test_changed_target_preserves_neighbor(tmp_path):
     assert first == second
 
 
-def test_only_required_unit(tmp_path):
+def test_only_required_system_files(tmp_path):
     job = Job(tmp_path)
     unit = job.etc / UNIT
     (job.etc / "systemd/system/tier0-unit.service").unlink()
     shutil.rmtree(job.etc / "systemd/system/tier0-unit.service.d")
     shutil.rmtree(job.etc / "noesis")
     doc = job.receipt()
-    assert inventory(job, doc) == {str(unit): hashlib.sha256(unit.read_bytes()).hexdigest()}
-    assert json.loads(job.output)["system_config"]["count"] == 1
+    assert inventory(job, doc)[str(unit)] == hashlib.sha256(unit.read_bytes()).hexdigest()
+    assert json.loads(job.output)["system_config"]["count"] == 3
 
 
 @pytest.mark.parametrize("kind", ["present", "missing", "legacy"])
