@@ -3831,24 +3831,31 @@ paper-farm *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
     ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
 
-# The archive is verified before use. The commit must also match the skills lock.
-trading_replay_pin_query := "[.skills[] | select(.upstream_repo==\"https://github.com/tradermonty/claude-trading-skills\") | .commit_sha] | unique | select(length==1) | .[0] | select(test(\"^[0-9a-f]{40}$\"))"
-trading_replay_sha := "4a70d4228df4266dae70e0d30f72e10f83760b0948a13c1afeff426a516a47df"
+# Keep replay metadata private to these recipes, outside the live launch environment.
+[unix]
+_skill-replay-pin:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    jq -er --arg digest '4a70d4228df4266dae70e0d30f72e10f83760b0948a13c1afeff426a516a47df' '
+      [.skills[] | select(.upstream_repo=="https://github.com/tradermonty/claude-trading-skills") | .commit_sha]
+      | unique | select(length==1) | .[0] | select(test("^[0-9a-f]{40}$")) | [., $digest] | @tsv
+    ' UPSTREAM_SKILLS_LOCK.json
 
 # Cache upstream sources and the Pine reference once, outside the locked skill tree.
 [unix]
 skill-replay-setup:
     #!/usr/bin/env bash
     set -euo pipefail
-    pin=$(jq -er {{quote(trading_replay_pin_query)}} UPSTREAM_SKILLS_LOCK.json)
+    pins=$(just _skill-replay-pin)
+    read -r pin digest <<< "$pins"
     cache={{quote(cache_root)}}/replay
     mkdir -p "$cache"
     tmp=$(mktemp "$cache/download.XXXXXXXX")
     trap 'rm -f "$tmp"' EXIT
     curl --disable --fail --silent --show-error --proto '=https' --max-time 120 --retry 2 \
       "https://codeload.github.com/tradermonty/claude-trading-skills/tar.gz/$pin" -o "$tmp"
-    printf '%s  %s\n' "{{trading_replay_sha}}" "$tmp" | shasum -a 256 -c -
-    mv "$tmp" "$cache/{{trading_replay_sha}}.tar.gz"
+    printf '%s  %s\n' "$digest" "$tmp" | shasum -a 256 -c -
+    mv "$tmp" "$cache/$digest.tar.gz"
     uvx --from pinescript-mcp==0.7.7 python -c 'import pinescript_mcp'
 
 # Execute the pinned swing workflow on fixtures using the project's actual skill scripts.
@@ -3857,13 +3864,14 @@ skill-replay: manifest-check
     #!/usr/bin/env bash
     set -euo pipefail
     export UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
-    archive={{quote(cache_root)}}/replay/{{trading_replay_sha}}.tar.gz
+    pins=$(just _skill-replay-pin)
+    read -r pin digest <<< "$pins"
+    archive={{quote(cache_root)}}/replay/$digest.tar.gz
     [[ -f "$archive" ]] || { echo "Run just skill-replay-setup first" >&2; exit 1; }
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     cp "$archive" "$tmp/source.tar.gz"
-    echo "{{trading_replay_sha}}  $tmp/source.tar.gz" | shasum -a 256 -c -
-    pin=$(jq -er {{quote(trading_replay_pin_query)}} UPSTREAM_SKILLS_LOCK.json)
+    echo "$digest  $tmp/source.tar.gz" | shasum -a 256 -c -
     prefix="claude-trading-skills-$pin"
     src="$tmp/$prefix"
     tar -xzf "$tmp/source.tar.gz" -C "$tmp" \
