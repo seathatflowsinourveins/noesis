@@ -6930,6 +6930,7 @@ def test_summarize_early_mover_tuning_supports_prewall_calibration_and_blocks_ex
         {**hist_prewall, "prewall_cutoff_iso": "2026-10-15", "prewall_wall_date": "2026-10-15"},
         {**hist_prewall, "prewall_cutoff_iso": "2026-10-02", "prewall_wall_date": "2026-10-02"},
         {**hist_prewall, "prewall_cutoff_iso": "2026-10-01", "fit_cutoff_iso": "2026-10-15"},
+        {**hist_prewall, "prewall_cutoff_iso": "2026-10-01", "fit_cutoff_iso": None},
         {
             **hist_prewall,
             "provenance": {

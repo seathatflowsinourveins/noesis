@@ -2748,6 +2748,19 @@ def test_live_momentum_alerts_refuses_loopback_redirects_fail_closed() -> None:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+    assert (
+        openbb_main._sanitize_loopback_alert_url(
+            "http://user:pass@127.0.0.1:19090/graph?g0.expr=up", "http://127.0.0.1:19090/alerts"
+        )
+        == "http://127.0.0.1:19090/alerts"
+    )
+    assert (
+        openbb_main._sanitize_loopback_alert_url(
+            "http://127.0.0.1:19090/graph?g0.expr=up", "http://127.0.0.1:19090/alerts"
+        )
+        == "http://127.0.0.1:19090/graph?g0.expr=up"
+    )
+
     server = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.handle_request, daemon=True)

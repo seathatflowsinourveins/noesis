@@ -6127,7 +6127,7 @@ def _is_strict_prewall_fit_calibration(doc: Mapping[str, Any] | None) -> bool:
     cutoff_values = [
         doc[key]
         for key in ("prewall_cutoff_iso", "prewall_wall_date", "fit_cutoff_iso", "prewall_cutoff")
-        if key in doc and doc[key] is not None
+        if key in doc
     ]
     if not cutoff_values:
         return False
@@ -6179,9 +6179,14 @@ def _summarize_early_mover_tuning(
         doc.get("validation_metrics") or doc.get("metrics") or doc.get("prewall_metrics") or {}
     )
     metrics_map: Mapping[str, Any] = metrics if isinstance(metrics, Mapping) else {}
-    cal_fallback = _extract_prewall_calibrated_holdout_metrics(
-        doc
-    ) or _extract_prewall_calibrated_holdout_metrics(historical_audit)
+    doc_cal = _extract_prewall_calibrated_holdout_metrics(doc)
+    if doc_cal:
+        cal_fallback: Mapping[str, Any] = doc_cal
+        cal_source: Mapping[str, Any] = doc
+    else:
+        hist_cal = _extract_prewall_calibrated_holdout_metrics(historical_audit)
+        cal_fallback = hist_cal
+        cal_source = historical_audit if hist_cal and isinstance(historical_audit, Mapping) else {}
 
     raw_trials = (
         doc.get("trials_count")
@@ -6195,7 +6200,7 @@ def _summarize_early_mover_tuning(
     cal_top_k = (
         cal_fallback.get("top_k")
         if cal_fallback.get("top_k") is not None
-        else (historical_audit.get("top_k") if isinstance(historical_audit, Mapping) else None)
+        else cal_source.get("top_k")
     )
     raw_recall = (
         metrics_map.get("recall_at_top15")

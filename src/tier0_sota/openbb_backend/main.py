@@ -3790,6 +3790,31 @@ def _normalize_loopback_service_url(raw: str) -> str | None:
     return urllib.parse.urlunsplit((parsed.scheme, netloc, path, "", ""))
 
 
+def _sanitize_loopback_alert_url(raw: Any, fallback: str) -> str:
+    """Allow only credential-free loopback alert generator URLs; fall back otherwise."""
+    if not isinstance(raw, str):
+        return fallback
+    text = raw.strip()
+    if not text or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
+        return fallback
+    try:
+        parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return fallback
+    if parsed.scheme not in {"http", "https"}:
+        return fallback
+    if parsed.username is not None or parsed.password is not None:
+        return fallback
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_ALERT_HOSTS:
+        return fallback
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, ""))
+
+
 def _resolve_loopback_service_urls(env_var: str, defaults: tuple[str, ...]) -> tuple[str, ...]:
     raw = os.environ.get(env_var, "").strip()
     if raw:
@@ -3874,7 +3899,9 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                     "summary": str(ann.get("summary") or alertname),
                     "description": str(ann.get("description") or ""),
                     "starts_at_utc": str(al.get("startsAt") or ""),
-                    "source_url": str(al.get("generatorURL") or f"{prom_ui_base}/alerts"),
+                    "source_url": _sanitize_loopback_alert_url(
+                        al.get("generatorURL"), f"{prom_ui_base}/alerts"
+                    ),
                 }
             )
 
