@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
+from requests import Response
+from requests.exceptions import ReadTimeout
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.test_item960_coverage_admission import _flat
 from tests.test_live_tiers import (
+    _FAKE_KEY_VALUE,
+    _FAKE_LIVE_KEY_ID,
+    _FAKE_PAPER_KEY_ID,
     _position_qty,
     _resting_stops,
     _run_p3_supervisor,
@@ -669,6 +675,107 @@ def test_ioc_404_retains_id_on_listed_position_disagreement(tmp_path: Path) -> N
     ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
     assert guard.pyramid_pending_cid is None
     assert _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) > 1000
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_adapter_trading_client_retry_defaults(tmp_path: Path, live: bool) -> None:
+    with patch.object(pf.at, "TradingClient", wraps=pf.at.TradingClient) as constructor:
+        if live:
+            client = pf.build_alpaca_live_clients(_FAKE_LIVE_KEY_ID, _FAKE_KEY_VALUE).trading
+            constructor.assert_called_once_with(_FAKE_LIVE_KEY_ID, _FAKE_KEY_VALUE, paper=False)
+        else:
+            with patch(
+                "tier0_sota.live.scanner.resolve_alpaca_env_creds",
+                return_value=(_FAKE_PAPER_KEY_ID, _FAKE_KEY_VALUE),
+            ):
+                paper = pf.PaperFarmCoordinator(tmp_path)
+            client = paper.lanes["ALPACA_PA1"].trading_client
+            assert constructor.call_args_list == [
+                call(_FAKE_PAPER_KEY_ID, _FAKE_KEY_VALUE, paper=True)
+            ] * len(pf.ALPACA_LANE_PROFILES)
+    assert (client._retry, client._retry_wait, client._retry_codes) == (3, 3, [429, 504])
+
+
+@pytest.mark.parametrize(
+    ("outcome", "wires", "waits"),
+    [
+        ("rejected", 1, 0),
+        ("accepted_504", 4, 3),
+        ("before_send", 0, 0),
+        ("lost_response", 1, 0),
+        ("throttled", 4, 3),
+    ],
+)
+def test_exit_sdk_transport_outcomes(tmp_path: Path, outcome: str, wires: int, waits: int) -> None:
+    """One application submit, with the real SDK retry loop above an offline transport."""
+    farm, guard, sim = _covered(tmp_path)
+    client = pf.build_alpaca_live_clients(_FAKE_LIVE_KEY_ID, _FAKE_KEY_VALUE).trading
+    guard.pyramid_pending_cid = ""
+    guard.pyramid_start_qty = Decimal(1000)
+    # The setup just ratcheted the original stop. Allow its existing cadence
+    # to elapse before the independent residual arrives, as on an eligible print.
+    sim.open_position(_SYM, 7, "105")
+    eligible = ex.time.monotonic() + 5
+    sim.fail_next("replace_order_by_id", 403)
+    sim.fail_next("submit_order", 403)
+    submit = sim.submit_order
+    exit_requests = []
+    wire_ids = []
+    accepted = outcome in {"accepted_504", "lost_response"}
+
+    def route(request: Any) -> Any:
+        if not request.client_order_id.startswith("exit-pyr-"):
+            return submit(request)
+        exit_requests.append(request)
+        return client.submit_order(request)
+
+    def wire(prepared: Any, **kwargs: Any) -> Response:
+        assert prepared.method == "POST" and prepared.url.endswith("/v2/orders")
+        wire_ids.append(json.loads(prepared.body)["client_order_id"])
+        if (outcome == "accepted_504" and len(wire_ids) == 3) or outcome == "lost_response":
+            submit(exit_requests[0])
+        if outcome == "lost_response":
+            raise ReadTimeout("response lost after acceptance")
+        response = Response()
+        response.status_code = {"rejected": 403, "throttled": 429}.get(outcome, 504)
+        response._content = b'{"code": 1, "message": "offline refusal"}'
+        return response
+
+    with (
+        patch.object(ex.time, "monotonic", return_value=eligible),
+        patch.object(sim, "submit_order", route),
+        patch.object(client._session, "send", side_effect=wire) as transport,
+        patch.object(
+            client._session, "prepare_request", wraps=client._session.prepare_request
+        ) as prepare,
+        patch("alpaca.common.rest.time") as sdk_clock,
+    ):
+        if outcome == "before_send":
+            prepare.side_effect = OSError("could not prepare the request")
+        actions = ex.ensure_native_protective_stops(
+            farm, {_SYM: guard}, session="RTH", now_utc=_NOW
+        )
+        (request,) = exit_requests
+        assert prepare.call_count == max(wires, 1)
+        assert transport.call_count == wires
+        assert wire_ids == [request.client_order_id] * wires
+        assert sdk_clock.sleep.call_args_list == [call(3)] * waits
+        assert (
+            _stop_cover_qty(sim, _SYM) == _position_qty(sim, _SYM) == (1000 if accepted else 1007)
+        )
+        if outcome == "rejected":
+            assert guard.pyramid_protective_cid is None
+        else:
+            assert f"{guard.lane.account}:{_SYM}:PYRAMID_EXIT_UNRESOLVED" in actions
+            sim.fail_next("get_order_by_client_id", 404)
+            ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+            assert guard.pyramid_protective_cid == request.client_order_id
+        ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=_NOW)
+        assert len(exit_requests) == 1 and transport.call_count == wires
+        assert (guard.pyramid_pending_cid is None) == (accepted or outcome == "rejected")
+        assert len([c for c in sim.calls("submit_order") if c.payload["type"] == "market"]) == int(
+            accepted
+        )
 
 
 def test_zero_fill_never_releases_cover(tmp_path: Path) -> None:
