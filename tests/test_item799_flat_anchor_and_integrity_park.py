@@ -1393,6 +1393,136 @@ def _observe_farm(tmp_path: Path, positions: dict[str, Any]) -> paper_farm.Paper
     return paper_farm.PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
 
 
+def test_item1027_unclaimed_fill_advances_cursor_but_fails_inventory(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    order = _order("external", "unclaimed", symbol="SYN", side="buy", at=T0)
+    fill = _fill("event", order.id, symbol="SYN", side="buy", at=T0)
+    lane = _lane(tmp_path, _Broker({order.id: order}, [fill]), PA3)
+    _seed_decisions(lane.duckdb_path, [("unrelated", "OTHER", "LONG")])
+    assert runner.reconcile_fills(lane, _Quotes()) == 0
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome and outcome["reconcile_clean"] and outcome["reconcile_caught_up"]
+    cursor = _cursor(lane.duckdb_path, PA3)
+    assert cursor and cursor[0] == fill["id"]
+    assert not _parked(lane.duckdb_path) and not _tca_ids(lane.duckdb_path)
+    parity = runner._observe_lane_inventory_parity(
+        lane, {"SYN": Decimal(1)}, checked_at=T0, inventory_checks={}
+    )
+    status = lane.write_status(
+        observation=True,
+        reconcile_clean=outcome["reconcile_clean"],
+        reconcile_cycle=outcome,
+        inventory_parity=parity,
+    )
+    assert status["reconcile_status"] == "OK" and status["reconcile_faults"] == 0
+    assert (
+        not status["inventory_parity_ok"] and status["inventory_parity_reason"] == "share_mismatch"
+    )
+    assert "ALPACA_PA3 unclaimed_fill" in caplog.text
+
+
+def test_item1027_partial_progress_cannot_inherit_clean_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orders, fills = _three_entry_fills()
+    broker = _Broker(orders, fills)
+    lane = _lane(tmp_path, broker, PA3)
+    _seed_decisions(
+        lane.duckdb_path, [(o.client_order_id, o.symbol, "LONG") for o in orders.values()]
+    )
+    clean = lane.write_status(
+        observation=True, reconcile_clean=True, reconcile_cycle={"reconcile_caught_up": True}
+    )
+    assert clean["reconcile_status"] == "OK"
+
+    def timeout_on_last(order_id: str) -> SimpleNamespace:
+        if order_id == fills[-1]["order_id"]:
+            raise requests.exceptions.Timeout("Observer response body timed out")
+        return orders[order_id]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(broker, "get_order_by_id", timeout_on_last)
+        assert runner.reconcile_fills(lane, _Quotes()) == 2
+    outcome = runner.last_reconcile_outcome(lane)
+    assert outcome and outcome["backlog_remaining"] and outcome["reconcile_deferred_by_deadline"]
+    assert not outcome["reconcile_parked_fills_count"]
+    positions = {"NVDA": Decimal(2), "AMD": Decimal(1)}
+    partial = lane.write_status(
+        observation=True,
+        reconcile_clean=None,
+        reconcile_cycle=outcome,
+        inventory_parity=runner._observe_lane_inventory_parity(
+            lane, positions, checked_at=T0 + _m(3), inventory_checks={}
+        ),
+    )
+    assert partial["inventory_parity_reason"] == "share_mismatch"
+    assert partial["reconcile_status"] == "UNVERIFIED"
+    assert partial["reconcile_caught_up"] is False
+
+    assert runner.reconcile_fills(lane, _Quotes()) == 1
+    caught_up = runner.last_reconcile_outcome(lane)
+    assert caught_up and caught_up["reconcile_clean"] and caught_up["reconcile_caught_up"]
+    recovered = lane.write_status(
+        observation=True,
+        reconcile_clean=True,
+        reconcile_cycle=caught_up,
+        inventory_parity=runner._observe_lane_inventory_parity(
+            lane, positions, checked_at=T0 + _m(4), inventory_checks={}
+        ),
+    )
+    assert recovered["reconcile_status"] == "OK" and recovered["inventory_parity_ok"]
+    failed = lane.write_status(observation=True, reconcile_clean=False)
+    assert failed["reconcile_status"] == "FAILING"
+    assert failed["reconcile_caught_up"] is False
+    assert (
+        lane.write_status(observation=True, reconcile_clean=None)["reconcile_status"] == "FAILING"
+    )
+
+
+def test_item1027_delayed_parity_stamp_cannot_replace_another_observation(tmp_path: Path) -> None:
+    lane = _lane(tmp_path, _Broker({}, []), PA3)
+    first = lane.write_status(observation=True, reconcile_clean=True)
+    mismatch = performance.compute_inventory_parity({"SYN": Decimal(1)}, {}, checked_at_utc=T0)
+    second = lane.write_status(observation=True, reconcile_clean=True, inventory_parity=mismatch)
+    assert second["last_observer_utc"] != first["last_observer_utc"]
+    before = lane.status_path.read_bytes()
+    late = performance.compute_inventory_parity({}, {}, checked_at_utc=T0)
+    assert lane.stamp_inventory_parity(late, expected_observer_utc=first["last_observer_utc"]) == {}
+    assert (
+        lane.stamp_inventory_parity(late, expected_observer_utc=second["last_observer_utc"]) == {}
+    )
+    assert lane.status_path.read_bytes() == before
+
+
+def test_item1027_markout_slice_stops_before_tiny_read_and_keeps_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane = _lane(tmp_path, _Broker({}, []), PA2)
+    eligible = datetime.now(UTC) - timedelta(minutes=2)
+    for event in ("first", "second"):
+        _record(lane.duckdb_path, PA2, event, event, "SYN", "BUY", 1, "100", eligible)
+    cycle = ObserverCycle(T0, time.monotonic(), [])
+    data = SimpleNamespace(_session=requests.Session())
+    cycle.mount(data)
+    calls = []
+
+    def quote(*_args: Any) -> Decimal:
+        calls.append(True)
+        cycle.deadline = time.monotonic() + 0.01
+        return Decimal(100)
+
+    monkeypatch.setattr(runner, "midpoint_asof", quote)
+    runner._refresh_markouts_best_effort(lane, data, time.monotonic() + 1)
+    assert len(calls) == 1
+    assert _sql(lane.duckdb_path, "SELECT COUNT(*) FROM paper_markout_attempts") == [(1,)]
+    assert lane.counters["markout_refresh_deferrals"] == 1
+    assert cycle.failure is None
+    runner._refresh_markouts_best_effort(lane, data, time.monotonic() + 1)
+    assert len(calls) == 2
+    assert _sql(lane.duckdb_path, "SELECT COUNT(*) FROM paper_markout_attempts") == [(2,)]
+
+
 def test_refresh_accounts_checks_each_lane_and_hands_the_positions_to_the_aggregator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
