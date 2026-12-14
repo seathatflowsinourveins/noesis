@@ -6111,40 +6111,128 @@ def _collect_paper_farm_coordination(
     }
 
 
-def _summarize_early_mover_tuning(doc: Mapping[str, Any] | None) -> dict[str, Any]:
+_STRICT_PREWALL_FIT_CUTOFF_DATE = datetime(2026, 10, 1, tzinfo=UTC).date()
+
+
+def _is_strict_prewall_fit_calibration(doc: Mapping[str, Any] | None) -> bool:
+    """Return True iff `doc` explicitly proves pre-wall FIT <= 2026-10-01 with zero exposed leak."""
+    if not isinstance(doc, Mapping) or not doc:
+        return False
+    prov = doc.get("provenance")
+    if isinstance(prov, Mapping) and (
+        prov.get("sealed_holdout_2026_10_02_to_2026_10_15_touched") is True
+        or prov.get("postwall_columns_included") is True
+    ):
+        return False
+    raw_cutoff = (
+        doc.get("prewall_cutoff_iso")
+        or doc.get("prewall_wall_date")
+        or doc.get("fit_cutoff_iso")
+        or doc.get("prewall_cutoff")
+    )
+    if not isinstance(raw_cutoff, str):
+        return False
+    cutoff = raw_cutoff.strip()
+    if len(cutoff) != 10:
+        return False
+    try:
+        parsed = datetime.strptime(cutoff, "%Y-%m-%d").replace(tzinfo=UTC).date()
+    except ValueError:
+        return False
+    return parsed <= _STRICT_PREWALL_FIT_CUTOFF_DATE
+
+
+def _extract_prewall_calibrated_holdout_metrics(
+    doc: Mapping[str, Any] | None,
+) -> Mapping[str, Any]:
+    """Return `holdout_metrics.calibrated` only for strict pre-wall FIT <= 2026-10-01."""
+    if not isinstance(doc, Mapping) or not _is_strict_prewall_fit_calibration(doc):
+        return {}
+    raw_holdout = doc.get("holdout_metrics")
+    if isinstance(raw_holdout, Mapping) and isinstance(raw_holdout.get("calibrated"), Mapping):
+        return raw_holdout["calibrated"]
+    return {}
+
+
+def _summarize_early_mover_tuning(
+    doc: Mapping[str, Any] | None,
+    *,
+    historical_audit: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     if not isinstance(doc, Mapping) or not doc:
         return {"present": False}
-    weights = doc.get("best_weights") or doc.get("weights") or doc.get("tuned_weights") or {}
+    raw_optuna = doc.get("optuna")
+    optuna_blk: Mapping[str, Any] = raw_optuna if isinstance(raw_optuna, Mapping) else {}
+    weights = (
+        doc.get("best_weights")
+        or doc.get("weights")
+        or doc.get("tuned_weights")
+        or doc.get("calibrated_weights")
+        or doc.get("calibrated_scanner_weights")
+        or {}
+    )
     metrics = (
         doc.get("validation_metrics") or doc.get("metrics") or doc.get("prewall_metrics") or {}
+    )
+    metrics_map: Mapping[str, Any] = metrics if isinstance(metrics, Mapping) else {}
+    cal_fallback = _extract_prewall_calibrated_holdout_metrics(
+        doc
+    ) or _extract_prewall_calibrated_holdout_metrics(historical_audit)
+
+    raw_trials = (
+        doc.get("trials_count")
+        if doc.get("trials_count") is not None
+        else doc.get("n_trials")
+        if doc.get("n_trials") is not None
+        else optuna_blk.get("n_trials")
+        if optuna_blk.get("n_trials") is not None
+        else optuna_blk.get("complete_trials")
+    )
+    raw_recall = (
+        metrics_map.get("recall_at_top15")
+        if metrics_map.get("recall_at_top15") is not None
+        else doc.get("recall_at_top15")
+        if doc.get("recall_at_top15") is not None
+        else cal_fallback.get("recall_at_top15")
+        if cal_fallback.get("recall_at_top15") is not None
+        else cal_fallback.get("recall_at_k")
+    )
+    raw_ttfd = (
+        metrics_map.get("median_time_to_first_detect_mins")
+        if metrics_map.get("median_time_to_first_detect_mins") is not None
+        else doc.get("median_time_to_first_detect_mins")
+        if doc.get("median_time_to_first_detect_mins") is not None
+        else cal_fallback.get("median_time_to_first_detect_mins")
+        if cal_fallback.get("median_time_to_first_detect_mins") is not None
+        else cal_fallback.get("median_lead_minutes_to_peak")
+    )
+    raw_mfe = (
+        metrics_map.get("mean_post_detect_mfe_capture_pct")
+        if metrics_map.get("mean_post_detect_mfe_capture_pct") is not None
+        else doc.get("mean_post_detect_mfe_capture_pct")
+        if doc.get("mean_post_detect_mfe_capture_pct") is not None
+        else cal_fallback.get("mean_post_detect_mfe_capture_pct")
+        if cal_fallback.get("mean_post_detect_mfe_capture_pct") is not None
+        else cal_fallback.get("median_remaining_move_to_peak_pct")
     )
     return {
         "present": True,
         "schema_version": doc.get("schema_version"),
         "generated_at_utc": doc.get("generated_at_utc"),
         "tuning_run_id": doc.get("tuning_run_id") or doc.get("mlflow_run_id"),
-        "study_name": doc.get("study_name"),
-        "trials_count": _opt_int(
-            doc.get("trials_count") if doc.get("trials_count") is not None else doc.get("n_trials")
+        "study_name": doc.get("study_name") or optuna_blk.get("study_name"),
+        "trials_count": _opt_int(raw_trials),
+        "prewall_cutoff": (
+            doc.get("prewall_cutoff")
+            or doc.get("prewall_cutoff_iso")
+            or doc.get("prewall_wall_date")
+            or doc.get("fit_cutoff_iso")
+            or doc.get("pit_cutoff")
+            or "2026-10-15"
         ),
-        "prewall_cutoff": doc.get("prewall_cutoff") or doc.get("pit_cutoff") or "2026-10-15",
-        "recall_at_top15": _opt_float(
-            metrics.get("recall_at_top15")
-            if isinstance(metrics, Mapping) and metrics.get("recall_at_top15") is not None
-            else doc.get("recall_at_top15")
-        ),
-        "median_time_to_first_detect_mins": _opt_float(
-            metrics.get("median_time_to_first_detect_mins")
-            if isinstance(metrics, Mapping)
-            and metrics.get("median_time_to_first_detect_mins") is not None
-            else doc.get("median_time_to_first_detect_mins")
-        ),
-        "mean_post_detect_mfe_capture_pct": _opt_float(
-            metrics.get("mean_post_detect_mfe_capture_pct")
-            if isinstance(metrics, Mapping)
-            and metrics.get("mean_post_detect_mfe_capture_pct") is not None
-            else doc.get("mean_post_detect_mfe_capture_pct")
-        ),
+        "recall_at_top15": _opt_float(raw_recall),
+        "median_time_to_first_detect_mins": _opt_float(raw_ttfd),
+        "mean_post_detect_mfe_capture_pct": _opt_float(raw_mfe),
         "best_weights": dict(weights) if isinstance(weights, Mapping) else {},
         "mlflow_experiment": doc.get("mlflow_experiment"),
         "mlflow_run_id": doc.get("mlflow_run_id"),
@@ -6566,7 +6654,9 @@ def build_tv_compounding_manifest(
         for k, spec in handles_matrix.items()
     }
     lanes_sum = dict(paper_farm_lanes_summary or {})
-    tuning_sum = _summarize_early_mover_tuning(early_mover_tuning)
+    tuning_sum = _summarize_early_mover_tuning(
+        early_mover_tuning, historical_audit=historical_audit
+    )
     audit_sum = _summarize_historical_audit(historical_audit)
     cloud_sum = _summarize_tv_cloud_mcp_sync(tv_cloud_sync)
     frontier_sum = _summarize_starred_frontier_landscape(starred_frontier)
@@ -8416,7 +8506,9 @@ def build_tv_layout_blueprints(
             }
             for sess_k, vals in SESSION_EXECUTION_MECHANISMS.items()
         },
-        "early_mover_tuning_summary": _summarize_early_mover_tuning(early_mover_tuning),
+        "early_mover_tuning_summary": _summarize_early_mover_tuning(
+            early_mover_tuning, historical_audit=historical_audit
+        ),
         "historical_early_mover_audit_summary": _summarize_historical_audit(historical_audit),
         "tv_cloud_mcp_sync_summary": _summarize_tv_cloud_mcp_sync(tv_cloud_sync),
         "starred_frontier_landscape_summary": _summarize_starred_frontier_landscape(

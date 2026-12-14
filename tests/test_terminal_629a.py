@@ -2607,3 +2607,123 @@ def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_cont
             finally:
                 release_watcher.set()
                 broker.close()
+
+
+def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/tier0/live-momentum-alerts` defaults to Item-701 :19093/:19090 with loopback env guard."""
+    monkeypatch.delenv("TIER0_ALERTMANAGER_URL", raising=False)
+    monkeypatch.delenv("TIER0_PROMETHEUS_URL", raising=False)
+
+    seen_urls: list[str] = []
+    am_payload = [
+        {
+            "labels": {
+                "alertname": "Tier0CatalystPreBinaryCap",
+                "symbol": "VIP",
+                "category": "catalyst",
+                "severity": "warning",
+            },
+            "annotations": {"summary": "Pre-binary cap active"},
+            "status": {"state": "active"},
+            "startsAt": "2026-12-14T17:00:00Z",
+        }
+    ]
+    prom_payload = {
+        "data": {
+            "groups": [
+                {
+                    "rules": [
+                        {
+                            "name": "Tier0MomentumRule",
+                            "state": "firing",
+                            "health": "ok",
+                            "labels": {"category": "momentum", "severity": "info"},
+                            "annotations": {"summary": "Momentum rule firing"},
+                            "alerts": [
+                                {
+                                    "state": "firing",
+                                    "labels": {"symbol": "NVDA"},
+                                    "annotations": {"summary": "NVDA firing"},
+                                    "activeAt": "2026-12-14T17:05:00Z",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+
+    def _fake_item701(url: str, default: Any, timeout: float = 1.5) -> Any:
+        seen_urls.append(url)
+        if url == "http://127.0.0.1:19093/api/v2/alerts":
+            return am_payload
+        if url == "http://127.0.0.1:19090/api/v1/rules":
+            return prom_payload
+        return default
+
+    monkeypatch.setattr(openbb_main, "_fetch_loopback_json", _fake_item701)
+    rows = openbb_main.live_momentum_alerts()
+    assert seen_urls == [
+        "http://127.0.0.1:19093/api/v2/alerts",
+        "http://127.0.0.1:19090/api/v1/rules",
+    ]
+    assert len(rows) == 2
+    assert rows[0]["source"] == "alertmanager:19093"
+    assert rows[0]["source_url"] == "http://127.0.0.1:19090/alerts"
+    assert rows[1]["source"] == "prometheus:19090"
+    assert rows[1]["source_url"] == "http://127.0.0.1:19090/alerts?search=Tier0MomentumRule"
+
+    # Legacy :9093/:9090 fallback activates only when :19093/:19090 fail to respond.
+    seen_urls.clear()
+
+    def _fake_legacy_only(url: str, default: Any, timeout: float = 1.5) -> Any:
+        seen_urls.append(url)
+        if url == "http://127.0.0.1:9093/api/v2/alerts":
+            return am_payload
+        if url == "http://127.0.0.1:9090/api/v1/rules":
+            return prom_payload
+        return default
+
+    monkeypatch.setattr(openbb_main, "_fetch_loopback_json", _fake_legacy_only)
+    legacy_rows = openbb_main.live_momentum_alerts()
+    assert seen_urls == [
+        "http://127.0.0.1:19093/api/v2/alerts",
+        "http://127.0.0.1:9093/api/v2/alerts",
+        "http://127.0.0.1:19090/api/v1/rules",
+        "http://127.0.0.1:9090/api/v1/rules",
+    ]
+    assert legacy_rows[0]["source"] == "alertmanager:9093"
+    assert legacy_rows[1]["source"] == "prometheus:9090"
+
+    # Explicit loopback env overrides take precedence without probing defaults.
+    seen_urls.clear()
+    monkeypatch.setenv("TIER0_ALERTMANAGER_URL", "http://127.0.0.1:29093/")
+    monkeypatch.setenv("TIER0_PROMETHEUS_URL", "http://localhost:29090/")
+
+    def _fake_custom(url: str, default: Any, timeout: float = 1.5) -> Any:
+        seen_urls.append(url)
+        if url == "http://127.0.0.1:29093/api/v2/alerts":
+            return am_payload
+        if url == "http://localhost:29090/api/v1/rules":
+            return prom_payload
+        return default
+
+    monkeypatch.setattr(openbb_main, "_fetch_loopback_json", _fake_custom)
+    custom_rows = openbb_main.live_momentum_alerts()
+    assert seen_urls == [
+        "http://127.0.0.1:29093/api/v2/alerts",
+        "http://localhost:29090/api/v1/rules",
+    ]
+    assert custom_rows[0]["source"] == "alertmanager:29093"
+    assert custom_rows[1]["source"] == "prometheus:29090"
+    assert custom_rows[1]["source_url"] == "http://localhost:29090/alerts?search=Tier0MomentumRule"
+
+    # Fail-closed SSRF guard: non-loopback env override performs zero requests.
+    seen_urls.clear()
+    monkeypatch.setenv("TIER0_ALERTMANAGER_URL", "https://evil.invalid:19093")
+    monkeypatch.setenv("TIER0_PROMETHEUS_URL", "http://169.254.169.254:19090")
+    assert openbb_main.live_momentum_alerts() == []
+    assert seen_urls == []

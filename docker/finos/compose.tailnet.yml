@@ -17,9 +17,11 @@ services:
     command:
       - sh
       - -c
-      - "set -eu; npm install --ignore-scripts --no-audit --no-fund; stamp=$$( (sha256sum package-lock.json 2>/dev/null || true; find src -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) | sha256sum | cut -d' ' -f1 ); if [ ! -f dist/index.html ] || [ ! -f dist/.build-src.sha256 ] || [ \"$$(cat dist/.build-src.sha256)\" != \"$$stamp\" ]; then npm run build && printf '%s\\n' \"$$stamp\" > dist/.build-src.sha256; fi; exec npx vite preview --config /etc/tier0-finos/vite.tailnet.config.mjs --host 0.0.0.0 --port 1420 --strictPort"
+      - "set -eu; npm install --ignore-scripts --no-audit --no-fund; stamp=$$( (printf 'VITE_BACKEND_URL=%s\\n' \"$${VITE_BACKEND_URL:-}\"; sha256sum package-lock.json 2>/dev/null || true; find src -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) | sha256sum | cut -d' ' -f1 ); if [ ! -f dist/index.html ] || [ ! -f dist/.build-src.sha256 ] || [ \"$$(cat dist/.build-src.sha256)\" != \"$$stamp\" ]; then npm run build && printf '%s\\n' \"$$stamp\" > dist/.build-src.sha256; fi; exec npx vite preview --config /etc/tier0-finos/vite.tailnet.config.mjs --host 0.0.0.0 --port 1420 --strictPort"
     environment:
       TIER0_TAILSCALE_HOST: "${TIER0_TAILSCALE_HOST:-localhost}"
+      VITE_BACKEND_URL: "${TIER0_FINOS_BACKEND_PROXY_PREFIX:-/_backend}"
+      TIER0_FINOS_BACKEND_PROXY_TARGET: "${TIER0_FINOS_BACKEND_PROXY_TARGET:-http://backend:8000}"
     volumes:
       - ${TIER0_REPO_ROOT:-../..}/docker/finos/vite.tailnet.config.mjs:/etc/tier0-finos/vite.tailnet.config.mjs:ro
     ports: !override

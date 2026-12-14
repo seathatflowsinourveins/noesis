@@ -6834,3 +6834,104 @@ def test_sync_pine_scripts_resolves_repo_root_and_cwd_from_sealed_release(
     ]
     assert pine_std["repo_to_pack_sha256_parity"] == "4/4_EXACT_MATCH"
     assert pine_std["pine_v6_suite_shas"] == expected
+
+
+def test_summarize_early_mover_tuning_supports_prewall_calibration_and_blocks_exposed_holdout() -> (
+    None
+):
+    """Pre-wall calibration keys populate summary cleanly; exposed 2026-10-02..15 fails closed."""
+    from tier0_sota.tv.tickets import (
+        _summarize_early_mover_tuning,
+        build_finos_tv_cockpit,
+        build_tv_compounding_manifest,
+    )
+
+    prewall_cal = {
+        "schema_version": "tier0.prewall-early-mover-calibration.v1",
+        "generated_at_utc": "2026-12-08T11:48:17.469044+00:00",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
+        "prewall_wall_date": "2026-10-01",
+        "optuna": {"n_trials": 40, "complete_trials": 40, "study_name": "fit_study_40"},
+        "calibrated_weights": {"move_weight": 4.125, "trf_weight": 12.2314},
+        "provenance": {
+            "strict_fit_only": True,
+            "sealed_holdout_2026_10_02_to_2026_10_15_touched": False,
+            "postwall_columns_included": False,
+        },
+    }
+    hist_prewall = {
+        "schema_version": "tier0.historical-extreme-mover-calibration.v1",
+        "generated_at_utc": "2026-12-08T11:48:17.469044+00:00",
+        "prewall_cutoff_iso": "2026-10-01",
+        "prewall_wall_date": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
+        "provenance": {
+            "strict_fit_only": True,
+            "sealed_holdout_2026_10_02_to_2026_10_15_touched": False,
+            "postwall_columns_included": False,
+        },
+        "holdout_metrics": {
+            "calibrated": {
+                "recall_at_k": 0.5899,
+                "median_lead_minutes_to_peak": 475.0,
+                "median_remaining_move_to_peak_pct": 5.785,
+            }
+        },
+    }
+
+    # 1. Pre-wall calibration alone: weights/trials/cutoff populated, missing metrics stay None.
+    alone = _summarize_early_mover_tuning(prewall_cal)
+    assert alone["present"] is True
+    assert alone["prewall_cutoff"] == "2026-10-01"
+    assert alone["trials_count"] == 40
+    assert alone["study_name"] == "fit_study_40"
+    assert alone["best_weights"] == {"move_weight": 4.125, "trf_weight": 12.2314}
+    assert alone["recall_at_top15"] is None
+    assert alone["median_time_to_first_detect_mins"] is None
+    assert alone["mean_post_detect_mfe_capture_pct"] is None
+
+    # 2. Paired with strictly pre-wall (<= 2026-10-01) historical calibration: non-null metrics flow
+    #    through build_tv_compounding_manifest -> build_finos_tv_cockpit.
+    stub_doc: dict[str, Any] = {
+        "generated_at_et": "2026-09-15T10:30:00-04:00",
+        "active_session": "RTH",
+        "venue": "ALPACA",
+        "venue_profile": "ALPACA_PAPER_200",
+        "tickets": [],
+        "standby_presets": [],
+        "staged_count": 0,
+    }
+    comp = build_tv_compounding_manifest(
+        stub_doc, early_mover_tuning=prewall_cal, historical_audit=hist_prewall
+    )
+    cockpit = build_finos_tv_cockpit(stub_doc, compounding=comp)
+    em = cockpit["early_mover_tuning_summary"]
+    assert em["present"] is True
+    assert em["prewall_cutoff"] == "2026-10-01"
+    assert em["trials_count"] == 40
+    assert em["best_weights"] == {"move_weight": 4.125, "trf_weight": 12.2314}
+    assert em["recall_at_top15"] == pytest.approx(0.5899)
+    assert em["median_time_to_first_detect_mins"] == pytest.approx(475.0)
+    assert em["mean_post_detect_mfe_capture_pct"] == pytest.approx(5.785)
+
+    # 3. Fail-closed: exposed holdout date (> 2026-10-01) or touched flag NEVER leaks into summary.
+    for contaminated in (
+        {**hist_prewall, "prewall_cutoff_iso": "2026-10-15", "prewall_wall_date": "2026-10-15"},
+        {**hist_prewall, "prewall_cutoff_iso": "2026-10-02", "prewall_wall_date": "2026-10-02"},
+        {
+            **hist_prewall,
+            "provenance": {
+                "strict_fit_only": False,
+                "sealed_holdout_2026_10_02_to_2026_10_15_touched": True,
+            },
+        },
+        {
+            **hist_prewall,
+            "provenance": {"postwall_columns_included": True},
+        },
+    ):
+        blocked = _summarize_early_mover_tuning(prewall_cal, historical_audit=contaminated)
+        assert blocked["recall_at_top15"] is None
+        assert blocked["median_time_to_first_detect_mins"] is None
+        assert blocked["mean_post_detect_mfe_capture_pct"] is None
