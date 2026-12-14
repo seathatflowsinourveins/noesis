@@ -12,6 +12,7 @@ strategy(
     commission_value=0.04,
     slippage=1,
     pyramiding=0,
+    calc_on_order_fills=true,
     calc_on_every_tick=false,
     process_orders_on_close=false,
     margin_long=50,
@@ -145,8 +146,10 @@ i_pre_ign_en    = input.bool(true, "Enable Premarket Early Ignition (04:00-09:30
 i_req_tv_rating = input.bool(true, "Gate Entries on TradingView/TechnicalRating/3 Consensus", group=grp_sig)
 i_req_supertrend = input.bool(true, "Gate Entries on Official ta.supertrend(3.0, 10) + 3/5 HTF Sync", group=grp_sig)
 i_show_rungs    = input.bool(true, "Plot Lossless BE + 1R/2R/3R Profit Rungs", group=grp_sig)
-i_show_diag     = input.bool(true, "Show Strategy Telemetry HUD (Top-Right)", group=grp_sig)
-i_show_ord_hud  = input.bool(true, "Show Copy-Ready TV Order Preset HUD (Bottom-Right)", group=grp_sig)
+i_show_diag     = input.bool(true, "Show Strategy Telemetry HUD", group=grp_sig)
+i_diag_pos      = input.string("Top-Right", "Strategy Telemetry HUD Position", options=["Top-Right", "Bottom-Right", "Bottom-Left", "Bottom-Center", "Top-Left"], group=grp_sig)
+i_show_ord_hud  = input.bool(true, "Show Copy-Ready TV Order Preset HUD", group=grp_sig)
+i_ord_pos       = input.string("Bottom-Right", "Order Preset HUD Position", options=["Bottom-Right", "Bottom-Left", "Bottom-Center", "Top-Right", "Top-Left"], group=grp_sig)
 i_show_bg       = input.bool(true, "Show Subtle Regime / VCP Background Tint", group=grp_sig)
 i_disarm_low_quality_alerts = input.bool(true, "Disarm Low-Quality False-Alarm Alerts", group=grp_sig)
 i_decisive_min_score = input.int(70, "Decisive-Moment Min Quality Score", minval=40, maxval=95, step=5, group=grp_sig)
@@ -667,8 +670,29 @@ if sess_dd_pct >= i_max_dd_pct
 int cur_pos_dir = strategy.position_size > 0 ? 1 : strategy.position_size < 0 ? -1 : 0
 float cur_entry = cur_pos_dir != 0 ? strategy.position_avg_price : na
 
-// Detect broker-emulator fills & exits cleanly
+// Cancel all active RTH STOP_MARKET and off-hours collared STOP_LIMIT stop orders.
+cancel_active_stops() =>
+    strategy.cancel("T0_L_SL")
+    strategy.cancel("T0_S_SL")
+    strategy.cancel("T0_L_SL_LMT")
+    strategy.cancel("T0_S_SL_LMT")
+
+// Cancel any resting unfilled entry limit orders so none survive signal expiry, flatten, or session flip.
+cancel_pending_entries() =>
+    strategy.cancel("T0_LONG")
+    strategy.cancel("T0_SHORT")
+
+var string prev_sess_label = ""
+bool sess_changed = prev_sess_label != "" and sess_label != prev_sess_label
+prev_sess_label := sess_label
+if sess_changed and cur_pos_dir == 0
+    cancel_pending_entries()
+    cancel_active_stops()
+
+// Detect broker-emulator fills & exits cleanly (including immediate calc_on_order_fills fills)
 if prev_pos_dir != 0 and cur_pos_dir == 0
+    cancel_active_stops()
+    cancel_pending_entries()
     last_exit_dir := prev_pos_dir
     last_exit_ts  := time_close
     init_stop_px  := na
@@ -679,7 +703,8 @@ if prev_pos_dir != 0 and cur_pos_dir == 0
     leg_schedule  := ""
     entry_was_ext_rev := false
 
-if prev_pos_dir == 0 and cur_pos_dir != 0
+if prev_pos_dir != cur_pos_dir and cur_pos_dir != 0
+    cancel_pending_entries()
     float init_s = hard_stop(cur_entry, cur_pos_dir, sess_init_cap)
     init_stop_px := nz(init_s, inward_stop(cur_entry * (1.0 - cur_pos_dir * sess_init_cap), cur_pos_dir))
     stop_px      := init_stop_px
@@ -688,6 +713,22 @@ if prev_pos_dir == 0 and cur_pos_dir != 0
     lock_tier    := 0
     leg_schedule := sched_id
     entry_was_ext_rev := did_reverse or (not na(vwap_val) and cur_entry > 0 and math.abs(cur_entry - vwap_val) >= cur_entry * 1.5 * natr_out)
+    // Off-hours fill parity (ADR-0007 / engine.py) under calc_on_order_fills=true:
+    // classify intrabar fill session using bar-open NY time (`time`, not `time_close`) so a
+    // 09:29 ET premarket fill on the bar ending 09:30 installs its 35bp collared STOP_LIMIT
+    // immediately before the remainder of the fill bar runs.
+    int fill_ny_mins = hour(time, "America/New_York") * 60 + minute(time, "America/New_York")
+    bool fill_is_rth = fill_ny_mins >= 570 and fill_ny_mins < rth_end_mins
+    bool fill_is_ext = (fill_ny_mins >= 240 and fill_ny_mins < 570) or (fill_ny_mins >= rth_end_mins and fill_ny_mins < 1200)
+    int fill_collar_bps = fill_is_rth ? 0 : fill_is_ext ? 35 : 50
+    if not fill_is_rth and not na(stop_px)
+        float fill_qty = math.abs(strategy.position_size)
+        float fill_lim = collared_stop_limit(stop_px, cur_pos_dir, fill_collar_bps)
+        cancel_active_stops()
+        if cur_pos_dir == 1
+            strategy.order("T0_L_SL_LMT", strategy.short, qty=fill_qty, stop=stop_px, limit=fill_lim, oca_name="T0_L_EXIT", oca_type=strategy.oca.cancel, comment="R612_LMT_" + str.tostring(fill_collar_bps) + "bp_INIT", disable_alert=true)
+        else
+            strategy.order("T0_S_SL_LMT", strategy.long, qty=fill_qty, stop=stop_px, limit=fill_lim, oca_name="T0_S_EXIT", oca_type=strategy.oca.cancel, comment="R612_LMT_" + str.tostring(fill_collar_bps) + "bp_INIT", disable_alert=true)
 
 prev_pos_dir := cur_pos_dir
 
@@ -707,9 +748,10 @@ fast_sell_nn_trend  = barstate.isconfirmed and is_24x5_open and cur_pos_dir != 0
 bool flattened_rev = false
 
 if dd_tripped
+    // Cancel pending orders BEFORE issuing market close_all so cancel_all cannot drop the flatten.
+    strategy.cancel_all()
     if cur_pos_dir != 0
         strategy.close_all(comment="DD_FUSE_HALT", disable_alert=true)
-    strategy.cancel_all()
     pending_rev_dir := 0
 else if barstate.isconfirmed and is_24x5_open
     if cur_pos_dir != 0
@@ -721,20 +763,30 @@ else if barstate.isconfirmed and is_24x5_open
         bool rth_eod_reconcile = i_eod_rth_flat and is_rth and ny_mins >= rth_end_mins - 5 and cur_r_mult < 1.5
         if opp_sig
             // Flatten-first auto-reverse (never flips directly without closing first)
+            cancel_pending_entries()
+            cancel_active_stops()
             strategy.close(cur_pos_dir == 1 ? "T0_LONG" : "T0_SHORT", comment=peak_hit_exhaustion ? "PEAK_CLIMAX_FLATTEN" : "AUTO_REV_FLATTEN", disable_alert=true)
             pending_rev_dir := climax_flip ? -1 : signal_dir
             flattened_rev   := true
         else if climax_exit
+            cancel_pending_entries()
+            cancel_active_stops()
             strategy.close("T0_LONG", comment="PEAK_CLIMAX_FLATTEN_HEDGE", disable_alert=true)
             flattened_rev   := true
         else if vwap_reconcile_tp
+            cancel_pending_entries()
+            cancel_active_stops()
             strategy.close(cur_pos_dir == 1 ? "T0_LONG" : "T0_SHORT", comment="VWAP_RECONCILE_TP", disable_alert=true)
         else if rth_eod_reconcile
+            cancel_pending_entries()
+            cancel_active_stops()
             strategy.close(cur_pos_dir == 1 ? "T0_LONG" : "T0_SHORT", comment="RTH_EOD_RECONCILE_FLAT", disable_alert=true)
         else
             best_px := cur_pos_dir == 1 ? math.max(nz(best_px, cur_entry), high) : math.min(nz(best_px, cur_entry), low)
             float hard = hard_stop(cur_entry, cur_pos_dir, sess_init_cap)
             if na(hard)
+                cancel_pending_entries()
+                cancel_active_stops()
                 strategy.close(cur_pos_dir == 1 ? "T0_LONG" : "T0_SHORT", comment="HARD_STOP_NA", disable_alert=true)
             else
                 float next_stop = cur_pos_dir == 1 ? math.max(nz(stop_px, hard), hard) : math.min(nz(stop_px, hard), hard)
@@ -797,11 +849,32 @@ else if barstate.isconfirmed and is_24x5_open
                     if cur_pos_dir * (best_px - trail_stop) > 0
                         next_stop := cur_pos_dir == 1 ? math.max(next_stop, trail_stop) : math.min(next_stop, trail_stop)
                 stop_px := next_stop
+                // Execution parity (ADR-0007 / engine.py):
+                // - RTH (0 bps): native STOP_MARKET via strategy.exit.
+                // - Off-hours (35 bps PM/AH, 50 bps ON): true collared STOP_LIMIT via
+                //   strategy.order(stop=stop_px, limit=collared_stop_limit(...), oca_type=cancel)
+                //   because strategy.exit(limit=...) in Pine v6 is an independent take-profit.
+                float pos_qty = math.abs(strategy.position_size)
                 if cur_pos_dir == 1
-                    strategy.exit("T0_L_SL", from_entry="T0_LONG", stop=stop_px, comment="R612_T" + str.tostring(lock_tier), disable_alert=true)
+                    if is_rth
+                        strategy.cancel("T0_L_SL_LMT")
+                        strategy.exit("T0_L_SL", from_entry="T0_LONG", stop=stop_px, comment="R612_T" + str.tostring(lock_tier), disable_alert=true)
+                    else
+                        float stop_lim_l = collared_stop_limit(stop_px, 1, collar_bps)
+                        strategy.cancel("T0_L_SL")
+                        strategy.order("T0_L_SL_LMT", strategy.short, qty=pos_qty, stop=stop_px, limit=stop_lim_l, oca_name="T0_L_EXIT", oca_type=strategy.oca.cancel, comment="R612_LMT_" + str.tostring(collar_bps) + "bp_T" + str.tostring(lock_tier), disable_alert=true)
                 else
-                    strategy.exit("T0_S_SL", from_entry="T0_SHORT", stop=stop_px, comment="R612_T" + str.tostring(lock_tier), disable_alert=true)
+                    if is_rth
+                        strategy.cancel("T0_S_SL_LMT")
+                        strategy.exit("T0_S_SL", from_entry="T0_SHORT", stop=stop_px, comment="R612_T" + str.tostring(lock_tier), disable_alert=true)
+                    else
+                        float stop_lim_s = collared_stop_limit(stop_px, -1, collar_bps)
+                        strategy.cancel("T0_S_SL")
+                        strategy.order("T0_S_SL_LMT", strategy.long, qty=pos_qty, stop=stop_px, limit=stop_lim_s, oca_name="T0_S_EXIT", oca_type=strategy.oca.cancel, comment="R612_LMT_" + str.tostring(collar_bps) + "bp_T" + str.tostring(lock_tier), disable_alert=true)
     else
+        // Cancel any unfilled prior-bar entry limits before evaluating a fresh confirmed bar.
+        cancel_pending_entries()
+        cancel_active_stops()
         bool later_bar   = na(last_exit_ts) or time_close > last_exit_ts
         bool cooldown_ok = na(last_exit_ts) or time_close - last_exit_ts >= i_cooldown_sec * 1000
         int  eff_signal  = pending_rev_dir != 0 ? pending_rev_dir : signal_dir
@@ -820,6 +893,8 @@ else if barstate.isconfirmed and is_24x5_open
                     float ent_lim = is_rth ? na : collared_entry_limit(trig, 1, collar_bps)
                     string msg_l = emit_alert_json("BUY", trig, init_s)
                     strategy.entry("T0_LONG", strategy.long, qty=1, limit=ent_lim, comment=setup_archetype, alert_message=msg_l)
+                    // Entry-bar fill-linked stop guard (upgraded on fill to 35bp/50bp collared
+                    // strategy.order STOP_LIMIT off-hours so unfilled entries never open naked legs).
                     strategy.exit("T0_L_SL", from_entry="T0_LONG", stop=init_s, comment="R612_INIT", disable_alert=true)
                     if i_emit_alert_fn and standard_minute and dec_gate_ok
                         alert(msg_l, alert.freq_once_per_bar_close)
@@ -828,6 +903,8 @@ else if barstate.isconfirmed and is_24x5_open
                     float ent_lim = is_rth ? na : collared_entry_limit(trig, -1, collar_bps)
                     string msg_s = emit_alert_json("SELL", trig, init_s)
                     strategy.entry("T0_SHORT", strategy.short, qty=1, limit=ent_lim, comment=setup_archetype, alert_message=msg_s)
+                    // Entry-bar fill-linked stop guard (upgraded on fill to 35bp/50bp collared
+                    // strategy.order STOP_LIMIT off-hours so unfilled entries never open naked legs).
                     strategy.exit("T0_S_SL", from_entry="T0_SHORT", stop=init_s, comment="R612_INIT", disable_alert=true)
                     if i_emit_alert_fn and standard_minute and dec_gate_ok
                         alert(msg_s, alert.freq_once_per_bar_close)
@@ -941,8 +1018,16 @@ build_order_card() =>
         s100
     )
 
-var table shud = table.new(position.top_right, 2, 13, border_width=1, border_color=color.new(color.gray, 55))
-var table ohud = table.new(position.bottom_right, 2, 13, border_width=1, border_color=color.new(color.gray, 55))
+resolve_hud_pos(string p) =>
+    p == "Bottom-Right" ? position.bottom_right : p == "Bottom-Left" ? position.bottom_left : p == "Bottom-Center" ? position.bottom_center : p == "Top-Left" ? position.top_left : position.top_right
+
+string eff_ord_pos = i_ord_pos == i_diag_pos ? (i_diag_pos == "Bottom-Right" ? "Bottom-Left" : "Bottom-Right") : i_ord_pos
+var table shud = table.new(resolve_hud_pos(i_diag_pos), 2, 13, border_width=1, border_color=color.new(color.gray, 55))
+var table ohud = table.new(resolve_hud_pos(eff_ord_pos), 2, 13, border_width=1, border_color=color.new(color.gray, 55))
+
+if barstate.islast
+    table.clear(shud, 0, 0, 1, 12)
+    table.clear(ohud, 0, 0, 1, 12)
 
 if barstate.islast and i_show_diag
     float win_rate = strategy.closedtrades > 0 ? (strategy.wintrades / strategy.closedtrades) * 100.0 : 0.0

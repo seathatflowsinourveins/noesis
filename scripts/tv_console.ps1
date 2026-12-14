@@ -130,13 +130,27 @@ function tv-mcp-status {
     Write-Host "[MCP-PINE-LOCAL]  Zero-CDP MIT Pine v6 docs/validator: uvx --from pinescript-mcp==0.7.7 pinescript-mcp" -ForegroundColor Cyan
 }
 
+function Resolve-Tier0PublisherOutDir {
+    param([string]$PublisherOutDir)
+    $dir = $PublisherOutDir
+    if (-not $dir -and $env:TIER0_TV_PUBLISHER_OUT_DIR) { $dir = $env:TIER0_TV_PUBLISHER_OUT_DIR }
+    if (-not $dir) { $dir = Join-Path $HOME '.local\state\noesis\tv-publisher\out' }
+    if ($dir -match 'tv_sota_pack') {
+        throw "Display reads require governed publisher out dir with matching receipts (disjoint from tv_sota_pack): $dir"
+    }
+    return $dir
+}
+
 function tv-watchlist-payload {
     [CmdletBinding()]
     param(
-        [string]$OutDir = $script:Tier0PackDir,
-        [ValidateSet('ALPACA', 'IBKR')][string]$Venue = 'ALPACA'
+        [string]$PublisherOutDir = ''
     )
-    throw "Use the display publisher's private watchlist and sync payload with their matching receipts."
+    $pubDir = Resolve-Tier0PublisherOutDir -PublisherOutDir $PublisherOutDir
+    # Validate all four retained display artifacts, receipts, availability, and 60s freshness fail-closed.
+    $res = Invoke-Tier0Python -Arguments @('-B', '-m', 'tier0_sota.tv.publisher', 'verify-display', '--out-dir', $pubDir, '--require-available', '--print-payload')
+    if ($LASTEXITCODE -ne 0) { throw "verify_display_bytes() validation failed for publisher out dir '$pubDir'" }
+    $res
 }
 
 function tv-sync-pine {
@@ -180,13 +194,19 @@ function tv-copy-darkpool {
 }
 
 function tv-copy-watchlist {
+    [CmdletBinding()]
     param(
-        [string]$ManifestDir = $script:Tier0Manifest,
-        [string]$OutDir      = $script:Tier0PackDir,
-        [ValidateSet('ALPACA', 'IBKR')][string]$Venue = 'ALPACA',
-        [ValidateSet('', 'IBKR_PAPER_4002', 'ALPACA_PAPER_200', 'ALPACA_PAPER_1000', 'IBKR_LIVE_3000', 'ALPACA_LIVE_PRO_LINE_1000', 'ALPACA_LIVE_ELITE_SMART_ROUTER')][string]$VenueProfile = ''
+        [string]$PublisherOutDir = ''
     )
-    throw "Use the display publisher's private watchlist and sync payload with their matching receipts."
+    $pubDir = Resolve-Tier0PublisherOutDir -PublisherOutDir $PublisherOutDir
+    # Fail-closed receipt, availability, and 60s freshness check strictly before clipboard copy.
+    $watchPath = (Invoke-Tier0Python -Arguments @('-B', '-m', 'tier0_sota.tv.publisher', 'verify-display', '--out-dir', $pubDir, '--require-available', '--print-watchlist-path') | Select-Object -Last 1)
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($watchPath)) {
+        throw "verify_display_bytes() validation failed for publisher out dir '$pubDir'; clipboard untouched."
+    }
+    $watchPath.Trim() | Set-Clipboard
+    Write-Host "[OK] Verified display receipts via verify_display_bytes() and copied watchlist path: $($watchPath.Trim())" -ForegroundColor Green
+    Write-Host "[TV] TradingView -> Watchlist menu (...) -> Import list... -> Ctrl+V -> Open" -ForegroundColor Yellow
 }
 
 function tv-ingest {

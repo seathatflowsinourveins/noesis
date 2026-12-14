@@ -1165,6 +1165,8 @@
     "docker/systemd/tier0-sota-promptfoo-regression.timer",
     "docker/systemd/tier0-sota-pydantic-dbos-edgar.service",
     "docker/systemd/tier0-sota-pydantic-dbos-edgar.timer",
+    "docker/systemd/tier0-tv-publisher.service",
+    "docker/systemd/tier0-tv-publisher.timer",
     "docker/systemd/tier0-workstation-sota-guard.service",
     "docker/systemd/tier0-workstation-sota-guard.timer",
     "docker/systemd/tier0-wsl-cache-reclaim.service",

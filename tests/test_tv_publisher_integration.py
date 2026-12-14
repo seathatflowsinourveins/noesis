@@ -187,7 +187,13 @@ def test_bound_fixture_intent_uses_real_gate(
             p._generation_evaluator(gen, DIGEST, frozen_release[0], gates=rc)()
         return
     evaluation = p._generation_evaluator(gen, DIGEST, frozen_release[0], gates=rc)()
-    assert evaluation.previews == () and not evaluation.authorized_entries
+    assert evaluation.candidate_provider_bound is True
+    matched_previews = [pr for pr in evaluation.previews if pr["alert_type"] == event_type]
+    assert bool(matched_previews) is expected
+    if expected:
+        assert matched_previews[0]["event_id"] in evaluation.authorized_entries
+    else:
+        assert all(pr["event_id"] not in evaluation.authorized_entries for pr in matched_previews)
     row = evaluation.rows[0]
     assert row.meta_trend.aligned_intervals_count == (4 if four else 5)
     assert evaluation.calibration.LONG.status == "QUALIFIED"
@@ -1238,3 +1244,694 @@ def test_signed_validity_on_declared_clock_before_publication(
                 p.PublicationReceipt.model_validate(receipt).verify_source_evidence(record)
         else:
             assert fresh["verdict"] == "UNAVAILABLE_CLOCK_UNVERIFIED"
+
+
+def _licensed_scan(
+    path,
+    *,
+    digest: str,
+    entitlement_ref: str | None = "alpaca-sip-entitled-acct-01",
+    entitled: bool = True,
+) -> dict[str, Any]:
+    scan_id = rc.build_scan_id(CLOSE, digest)
+    slots: dict[str, Any] = {}
+    for interval in rc.INTRADAY_TIMEFRAME_SLOTS:
+        ref = f"alpaca_sip:wave1b:{SYMBOL}:{interval}"
+        slots[interval] = {
+            "interval": interval,
+            "bar_state": "CLOSED",
+            "bar_complete": True,
+            "bar_close_utc": CLOSE,
+            "vote": 1,
+            "source_ref": ref,
+            "producer_finality": {
+                "attested": True,
+                "finality_source": "alpaca_sip_bar_close",
+                "symbol": SYMBOL,
+                "interval": interval,
+                "bar_close_utc": CLOSE,
+                "scan_id": scan_id,
+                "source_ref": ref,
+            },
+        }
+    prior = "2026-02-04T01:00:00+00:00"
+    daily_ref = f"alpaca_sip:wave1b:{SYMBOL}:1D:2026-02-03"
+    slots["1D"] = {
+        "interval": "1D",
+        "vote": 1,
+        "prior_bar_state": "CLOSED",
+        "prior_close_utc": prior,
+        "prior_session_date": "2026-02-03",
+        "current_session_date": "2026-02-04",
+        "current_bar_state": "PENDING",
+        "current_session_1m_bar_close_utc": CLOSE,
+        "source_ref": daily_ref,
+        "producer_finality": {
+            "attested": True,
+            "finality_source": "alpaca_sip_daily_close",
+            "symbol": SYMBOL,
+            "interval": "1D",
+            "prior_close_utc": prior,
+            "scan_id": scan_id,
+            "source_ref": daily_ref,
+        },
+    }
+    candidate: dict[str, Any] = {
+        "symbol": SYMBOL,
+        "exchange": "NYSE",
+        "grand_rank": 1,
+        "side": "BUY",
+        "last_price": 17.0,
+        "natr_pct": 0.01,
+        "extreme_mover_eligible": True,
+        "mtf_bar_slots": slots,
+        "volume_breakpoint": {"extreme_early_vol_breakpoint": True},
+        "unusual_volume_buildup": True,
+        "scan_code_digest": digest,
+    }
+    shared = {
+        "generated_at_utc": CLOSE,
+        "scan_code_digest": digest,
+        "scan_clock_evidence": rc.capture_scan_clock_evidence(
+            generated_at_utc=CLOSE, scan_code_digest=digest, **_sample(0)
+        ),
+    }
+    ranking: dict[str, Any] = {
+        **shared,
+        "schema_version": rc.GRAND_MARKET_RANKING_SCHEMA,
+        "active_session": "RTH",
+        "universe_scanned": 1,
+        "risk_kernel_sha256": rc.RISK_KERNEL_SHA256,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "disarmed_candidates": [],
+        "disarmed_symbols": [],
+        "top_candidates": [candidate],
+        "macro_regime": 0,
+    }
+    movers: dict[str, Any] = {
+        **shared,
+        "schema_version": rc.WHOLE_MARKET_MOVERS_SCHEMA,
+        "grand_market_ranking": ranking,
+        "market_data_feed": "sip",
+        "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"] if entitled else [],
+        "market_data_budgeter": {"max_rpm": 1000},
+        "full_market_sweep_summary": {"universe_scanned": 1},
+        "entries": [
+            {
+                "symbol": SYMBOL,
+                "exchange": "NYSE",
+                "unusual_volume_buildup": True,
+                "extreme_mover_eligible": True,
+            }
+        ],
+    }
+    if entitlement_ref is not None:
+        ranking["entitlement_ref"] = entitlement_ref
+        movers["entitlement_ref"] = entitlement_ref
+    path.write_text(json.dumps(movers), encoding="utf-8")
+    return movers
+
+
+def _licensed_calibration(path) -> str:
+    cohorts: list[dict[str, Any]] = []
+    for direction in ("LONG", "SHORT"):
+        idx = 0
+        for sess in ("PRE_MARKET", "RTH", "AFTER_HOURS"):
+            for tier in ("A", "B", "C", "D", "E"):
+                cohorts.append(
+                    {
+                        "cohort_id": f"{direction}|CORE|{sess}|{tier}",
+                        "direction": direction,
+                        "kind": "CORE",
+                        "session": sess,
+                        "quality_tier": tier,
+                        "qualified": direction == "LONG" and idx == 0,
+                    }
+                )
+                idx += 1
+    pin = {
+        "schema_version": "tier0.calibration-pin.v1",
+        "evidence_id": "cal-wave1b-2026-02-04",
+        "data_cutoff_date": "2025-12-29",
+        "fit_end_exclusive_utc": "2025-12-30T00:00:00+00:00",
+        "cohorts": cohorts,
+    }
+    raw = json.dumps(pin, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    path.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def test_wave1b_publisher_decision11_post_hook_stages_and_is_idempotent(
+    tmp_path, monkeypatch, frozen_release
+):
+    from tier0_sota.tv import bridge as tv_bridge
+
+    release, digest = frozen_release
+    out, state = tmp_path / "out", tmp_path / "state"
+    out.mkdir(mode=0o700)
+    state.mkdir(mode=0o700)
+    movers = tmp_path / "movers.json"
+    cal = tmp_path / "calibration.json"
+    _licensed_scan(movers, digest=digest)
+    cal_sha = _licensed_calibration(cal)
+    primary_stage = tmp_path / "primary_stage"
+    primary_stage.mkdir(mode=0o700)
+    staged_path = primary_stage / "staged_tv_presets.json"
+    intake_db = primary_stage / "tv_decision11_intake.duckdb"
+    _, recv_clock = _observer(2)
+    monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer(1))
+    monkeypatch.setattr(rc, "verify_release_code_digest", lambda release_dir=None: (digest, None))
+
+    _, _, verdict = p.publish_generation(
+        movers=movers,
+        ranking=None,
+        out=out,
+        state=state,
+        release=release,
+        calibration=cal,
+        calibration_sha256=cal_sha,
+        prepare=p._prepare_publication,
+        decision11_post_hook={
+            "staged_path": staged_path,
+            "intake_db_path": intake_db,
+            "source_kind": "LICENSED_LOCAL",
+            "receiver_clock_evidence": recv_clock,
+        },
+    )
+    assert verdict == "pass"
+    alert_doc = json.loads((out / p.ALERT_FILE).read_text(encoding="utf-8"))
+    assert len(alert_doc["alerts"]) >= 1
+
+    intake_state = tv_bridge.load_decision11_intake_state(intake_db)
+    assert len(intake_state["tv_intake_receipts"]) == len(alert_doc["alerts"])
+    assert all(r["actionable_preset_emitted"] is True for r in intake_state["tv_intake_receipts"])
+    staged_doc = json.loads(staged_path.read_text(encoding="utf-8"))
+    assert staged_doc["paper_only"] is True
+    assert staged_doc["semi_auto_confirmed"] is False
+    assert staged_doc["live_execution_enabled"] is False
+    assert len(staged_doc["presets"]) == 1
+    assert len(intake_state["tv_intake_receipts"]) == len(alert_doc["alerts"])
+    for preset in staged_doc["presets"]:
+        assert preset["symbol"] == SYMBOL
+        assert preset["qty"] == 1
+        assert preset["semi_auto_confirmed"] is False
+        contract = staged_doc["preset_contracts_by_alert_id"][preset["alert_id"]]
+        assert contract["input_form"] == "tv_decision11_intake"
+
+    # Re-ingesting the identical receipted manifest is strictly idempotent (zero duplicate presets).
+    retry = tv_bridge.ingest_decision11_publisher_manifest(
+        out / p.ALERT_FILE,
+        movers_path=movers,
+        calibration_pin_path=cal,
+        calibration_sha256=cal_sha,
+        release_dir=release,
+        intake_db_path=intake_db,
+        staged_path=staged_path,
+        source_kind="LICENSED_LOCAL",
+        receiver_clock_evidence=recv_clock,
+    )
+    assert retry["ok"] is True
+    assert retry["accepted_count"] == 0
+    assert retry["duplicate_count"] == len(alert_doc["alerts"])
+    assert retry["staged_count"] == 0
+    assert len(tv_bridge.load_decision11_intake_state(intake_db)["tv_intake_receipts"]) == len(
+        alert_doc["alerts"]
+    )
+    assert len(json.loads(staged_path.read_text(encoding="utf-8"))["presets"]) == 1
+
+    # Disallowed origin fails closed before writing any publication output or staging any preset.
+    bad_out, bad_state = tmp_path / "bad_out", tmp_path / "bad_state"
+    bad_out.mkdir(mode=0o700)
+    bad_state.mkdir(mode=0o700)
+    bad_stage = tmp_path / "bad_stage"
+    bad_stage.mkdir(mode=0o700)
+    with pytest.raises(p.PublicationFailure, match="decision11-intake"):
+        p.publish_generation(
+            movers=movers,
+            ranking=None,
+            out=bad_out,
+            state=bad_state,
+            release=release,
+            calibration=cal,
+            calibration_sha256=cal_sha,
+            prepare=p._prepare_publication,
+            decision11_post_hook={
+                "staged_path": bad_stage / "bad_staged.json",
+                "intake_db_path": bad_stage / "bad_intake.duckdb",
+                "source_kind": "TV_SCRAPED_UNVERIFIED",
+                "receiver_clock_evidence": recv_clock,
+            },
+        )
+    assert not (bad_stage / "bad_staged.json").exists()
+
+    # Missing entitlement_ref fails closed in Decision-11 intake with zero staged presets.
+    no_ref_movers = tmp_path / "no_ref_movers.json"
+    _licensed_scan(no_ref_movers, digest=digest, entitlement_ref=None)
+    no_ref_out, no_ref_state = tmp_path / "noref_out", tmp_path / "noref_state"
+    no_ref_out.mkdir(mode=0o700)
+    no_ref_state.mkdir(mode=0o700)
+    noref_stage = tmp_path / "noref_stage"
+    noref_stage.mkdir(mode=0o700)
+    with pytest.raises(p.PublicationFailure, match="decision11-intake"):
+        p.publish_generation(
+            movers=no_ref_movers,
+            ranking=None,
+            out=no_ref_out,
+            state=no_ref_state,
+            release=release,
+            calibration=cal,
+            calibration_sha256=cal_sha,
+            prepare=p._prepare_publication,
+            decision11_post_hook={
+                "staged_path": noref_stage / "noref_staged.json",
+                "intake_db_path": noref_stage / "noref_intake.duckdb",
+                "source_kind": "LICENSED_LOCAL",
+                "receiver_clock_evidence": recv_clock,
+            },
+        )
+    assert not (noref_stage / "noref_staged.json").exists()
+
+    # Tampered alert manifest fails closed against its receipt (and bool qty=True refused).
+    (out / p.ALERT_FILE).write_bytes((out / p.ALERT_FILE).read_bytes() + b" ")
+    with pytest.raises(ValueError, match="receipt mismatch"):
+        tv_bridge.ingest_decision11_publisher_manifest(
+            out / p.ALERT_FILE,
+            movers_path=movers,
+            calibration_pin_path=cal,
+            calibration_sha256=cal_sha,
+            release_dir=release,
+            intake_db_path=intake_db,
+            staged_path=staged_path,
+            source_kind="LICENSED_LOCAL",
+            receiver_clock_evidence=recv_clock,
+        )
+    bad_bool_doc = json.loads((out / p.ALERT_FILE).read_text(encoding="utf-8"))
+    bad_bool_doc["safety"]["qty"] = True
+    with pytest.raises(ValueError, match="safety invariants"):
+        p.verify_alert_bytes(
+            json.dumps(bad_bool_doc).encode("utf-8"),
+            (out / (p.ALERT_FILE + ".receipt.json")).read_bytes(),
+        )
+
+    # Crash-recovery vs archive protection:
+    # 1) Removing staged JSON while TV audit DuckDB still records the preset must NOT resurrect it.
+    # 2) Simulating pre-stage crash (neither JSON nor audit DuckDB written) recovers on retry.
+    # 3) Advancing publication clock between meta & alert writes passes via companion timestamp.
+    rec_out, rec_state = tmp_path / "rec_out", tmp_path / "rec_state"
+    rec_out.mkdir(mode=0o700)
+    rec_state.mkdir(mode=0o700)
+    rec_stage = tmp_path / "rec_stage"
+    rec_stage.mkdir(mode=0o700)
+    rec_staged = rec_stage / "rec_staged.json"
+    rec_db = rec_stage / "rec_intake.duckdb"
+    clock_step = iter((1, 2))
+    monkeypatch.setattr(
+        p, "_capture_publication_clock", lambda gates: _observer(next(clock_step, 2))
+    )
+    _, _, rec_verdict = p.publish_generation(
+        movers=movers,
+        ranking=None,
+        out=rec_out,
+        state=rec_state,
+        release=release,
+        calibration=cal,
+        calibration_sha256=cal_sha,
+        prepare=p._prepare_publication,
+        decision11_post_hook={
+            "staged_path": rec_staged,
+            "intake_db_path": rec_db,
+            "source_kind": "LICENSED_LOCAL",
+            "receiver_clock_evidence": recv_clock,
+        },
+    )
+    assert rec_verdict == "pass" and rec_staged.is_file()
+    monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer(1))
+
+    # Mismatched calibration bytes fail closed against manifest per-side evidence_sha256.
+    wrong_cal = tmp_path / "wrong_cal.json"
+    wrong_cal.write_text(json.dumps({"schema_version": "tier0.calibration-pin.v1", "cohorts": []}))
+    with pytest.raises(ValueError, match="calibration pin SHA-256"):
+        tv_bridge.ingest_decision11_publisher_manifest(
+            rec_out / p.ALERT_FILE,
+            movers_path=movers,
+            calibration_pin_path=wrong_cal,
+            calibration_sha256=cal_sha,
+            release_dir=release,
+            intake_db_path=rec_db,
+            staged_path=rec_staged,
+            source_kind="LICENSED_LOCAL",
+            receiver_clock_evidence=recv_clock,
+        )
+
+    # Archived preset (in TV DuckDB audit, removed from active JSON) is NOT resurrected on retry.
+    rec_staged.unlink()
+    no_resurrect = tv_bridge.ingest_decision11_publisher_manifest(
+        rec_out / p.ALERT_FILE,
+        movers_path=movers,
+        calibration_pin_path=cal,
+        calibration_sha256=cal_sha,
+        release_dir=release,
+        intake_db_path=rec_db,
+        staged_path=rec_staged,
+        source_kind="LICENSED_LOCAL",
+        receiver_clock_evidence=recv_clock,
+    )
+    assert no_resurrect["ok"] is True and no_resurrect["staged_count"] == 0
+    assert not rec_staged.exists()
+
+    # Corrupt or symlinked TV audit DuckDB MUST fail closed on duplicate retry (never resurrect).
+    import duckdb
+
+    audit_db = tv_bridge._resolve_tv_audit_duckdb_path(rec_staged)
+    audit_db.write_bytes(b"corrupt-duckdb-header-bytes")
+    with pytest.raises((duckdb.Error, ValueError, OSError)):
+        tv_bridge.ingest_decision11_publisher_manifest(
+            rec_out / p.ALERT_FILE,
+            movers_path=movers,
+            calibration_pin_path=cal,
+            calibration_sha256=cal_sha,
+            release_dir=release,
+            intake_db_path=rec_db,
+            staged_path=rec_staged,
+            source_kind="LICENSED_LOCAL",
+            receiver_clock_evidence=recv_clock,
+        )
+    assert not rec_staged.exists()
+
+    symlink_target = tmp_path / "dummy_target.duckdb"
+    symlink_target.write_bytes(b"")
+    audit_db.unlink()
+    audit_db.symlink_to(symlink_target)
+    with pytest.raises(ValueError, match="symlink"):
+        tv_bridge.ingest_decision11_publisher_manifest(
+            rec_out / p.ALERT_FILE,
+            movers_path=movers,
+            calibration_pin_path=cal,
+            calibration_sha256=cal_sha,
+            release_dir=release,
+            intake_db_path=rec_db,
+            staged_path=rec_staged,
+            source_kind="LICENSED_LOCAL",
+            receiver_clock_evidence=recv_clock,
+        )
+    assert not rec_staged.exists()
+
+    # True pre-stage crash (neither active JSON nor TV DuckDB audit written) recovers on retry.
+    audit_db.unlink()
+    recovered = tv_bridge.ingest_decision11_publisher_manifest(
+        rec_out / p.ALERT_FILE,
+        movers_path=movers,
+        calibration_pin_path=cal,
+        calibration_sha256=cal_sha,
+        release_dir=release,
+        intake_db_path=rec_db,
+        staged_path=rec_staged,
+        source_kind="LICENSED_LOCAL",
+        receiver_clock_evidence=recv_clock,
+    )
+    assert recovered["ok"] is True and recovered["duplicate_count"] >= 1
+    assert recovered["staged_count"] >= 1 and rec_staged.is_file()
+
+    # Delayed original writer interleaving: after duplicate recovery + archival (status archived in
+    # DuckDB and removed from active JSON), a delayed newly-accepted writer MUST NOT resurrect or
+    # overwrite the archived audit row as ACTIVE_STAGED.
+    recovered_presets = json.loads(rec_staged.read_text(encoding="utf-8"))["presets"]
+    delayed_preset = dict(recovered_presets[0])
+    delayed_aid = str(delayed_preset["alert_id"])
+    with duckdb.connect(str(audit_db)) as conn:
+        conn.execute(
+            "UPDATE tv_staged_presets SET status = 'EXECUTED_ARCHIVED' WHERE alert_id = ?",
+            [delayed_aid],
+        )
+    rec_staged.unlink()
+    delayed_res: dict[str, Any] = {"accepted": True, "actionable_preset_emitted": True}
+    delayed_staged = tv_bridge._stage_validated_decision11_batch(
+        [(delayed_res, delayed_preset)],
+        staged_path=rec_staged,
+    )
+    assert delayed_staged == []
+    assert "staged_alert_id" not in delayed_res
+    assert not rec_staged.exists()
+    with duckdb.connect(str(audit_db), read_only=True) as conn:
+        row = conn.execute(
+            "SELECT status FROM tv_staged_presets WHERE alert_id = ?", [delayed_aid]
+        ).fetchone()
+    assert row == ("EXECUTED_ARCHIVED",)
+
+    # Scanner-shaped movers without entitlement_ref fail closed by default, and succeed only
+    # when an attributable non-synthetic retained entitlement_ref is supplied explicitly.
+    ext_out, ext_state = tmp_path / "ext_out", tmp_path / "ext_state"
+    ext_out.mkdir(mode=0o700)
+    ext_state.mkdir(mode=0o700)
+    ext_stage = tmp_path / "ext_stage"
+    ext_stage.mkdir(mode=0o700)
+    ext_staged = ext_stage / "ext_staged.json"
+    ext_db = ext_stage / "ext_intake.duckdb"
+    _, _, ext_verdict = p.publish_generation(
+        movers=no_ref_movers,
+        ranking=None,
+        out=ext_out,
+        state=ext_state,
+        release=release,
+        calibration=cal,
+        calibration_sha256=cal_sha,
+        prepare=p._prepare_publication,
+        decision11_post_hook={
+            "staged_path": ext_staged,
+            "intake_db_path": ext_db,
+            "source_kind": "LICENSED_LOCAL",
+            "retained_acquisition_evidence": {"entitlement_ref": "alpaca-sip-entitled-acct-01"},
+            "receiver_clock_evidence": recv_clock,
+        },
+    )
+    assert ext_verdict == "pass" and ext_staged.is_file()
+
+
+def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
+    tmp_path, monkeypatch, capsys, frozen_release
+):
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    release, digest = frozen_release
+    out, state = tmp_path / "pub_out", tmp_path / "pub_state"
+    out.mkdir(mode=0o700)
+    state.mkdir(mode=0o700)
+    movers = tmp_path / "movers.json"
+    cal = tmp_path / "cal.json"
+
+    # Publish with a live host clock so real two-stage 60s freshness passes in subprocess checks.
+    from zoneinfo import ZoneInfo
+
+    live_scan_clock = rc.capture_observer_clock_evidence(read_host_clock=True)
+    live_dt = datetime.fromisoformat(live_scan_clock["wall_utc"])
+    live_close = live_scan_clock["wall_utc"]
+    live_et = live_dt.astimezone(ZoneInfo("America/New_York"))
+    cur_sess_dt = (live_et + timedelta(days=1)).date() if live_et.hour >= 20 else live_et.date()
+    prior_sess_dt = cur_sess_dt - timedelta(days=1)
+    while prior_sess_dt.weekday() >= 5:
+        prior_sess_dt -= timedelta(days=1)
+    prior_close_iso = datetime(
+        prior_sess_dt.year, prior_sess_dt.month, prior_sess_dt.day, 21, 0, tzinfo=UTC
+    ).isoformat()
+    live_doc = _licensed_scan(movers, digest=digest)
+    live_scan_id = rc.build_scan_id(live_close, digest)
+    live_doc["generated_at_utc"] = live_close
+    live_doc["scan_clock_evidence"] = rc.capture_scan_clock_evidence(
+        generated_at_utc=live_close,
+        scan_code_digest=digest,
+        wall_utc=live_close,
+        boot_id=live_scan_clock["boot_id"],
+        boottime_ns=live_scan_clock["boottime_ns"],
+        monotonic_ns=live_scan_clock["monotonic_ns"],
+        clock_resolution_us=live_scan_clock["clock_resolution_us"],
+        read_host_clock=False,
+    )
+    live_doc["grand_market_ranking"]["generated_at_utc"] = live_close
+    live_doc["grand_market_ranking"]["scan_clock_evidence"] = live_doc["scan_clock_evidence"]
+    cand = live_doc["grand_market_ranking"]["top_candidates"][0]
+    for iv in rc.INTRADAY_TIMEFRAME_SLOTS:
+        cand["mtf_bar_slots"][iv]["bar_close_utc"] = live_close
+        cand["mtf_bar_slots"][iv]["producer_finality"]["bar_close_utc"] = live_close
+        cand["mtf_bar_slots"][iv]["producer_finality"]["scan_id"] = live_scan_id
+    d1 = cand["mtf_bar_slots"]["1D"]
+    d1["prior_session_date"] = prior_sess_dt.isoformat()
+    d1["current_session_date"] = cur_sess_dt.isoformat()
+    d1["prior_close_utc"] = prior_close_iso
+    d1["current_session_1m_bar_close_utc"] = live_close
+    d1["producer_finality"]["prior_close_utc"] = prior_close_iso
+    d1["producer_finality"]["scan_id"] = live_scan_id
+    movers.write_text(json.dumps(live_doc), encoding="utf-8")
+    cal_sha = _licensed_calibration(cal)
+
+    def _live_capture(gates):
+        obs = gates.capture_observer_clock_evidence(read_host_clock=True)
+        bt = obs["boottime_ns"]
+        return p.ClockBracket(boottime_before_ns=bt - 10, boottime_after_ns=bt + 10), obs
+
+    monkeypatch.setattr(p, "_capture_publication_clock", _live_capture)
+    monkeypatch.setattr(p, "_wall_now", lambda: datetime.now(UTC))
+    monkeypatch.setattr(rc, "verify_release_code_digest", lambda release_dir=None: (digest, None))
+    _, _, verdict = p.publish_generation(
+        movers=movers,
+        ranking=None,
+        out=out,
+        state=state,
+        release=release,
+        calibration=cal,
+        calibration_sha256=cal_sha,
+        prepare=p._prepare_publication,
+    )
+    assert verdict == "pass"
+
+    assert (
+        p.main(
+            [
+                "verify-display",
+                "--out-dir",
+                str(out),
+                "--require-available",
+                "--print-watchlist-path",
+            ]
+        )
+        == 0
+    )
+    printed_path = capsys.readouterr().out.strip()
+    assert Path(printed_path) == out / p.WATCH_FILE
+
+    # Incompatible venue/venue-profile pair fails closed.
+    assert (
+        p.main(
+            [
+                "publish",
+                "--movers",
+                str(movers),
+                "--out-dir",
+                str(out),
+                "--state-dir",
+                str(state),
+                "--release-dir",
+                str(release),
+                "--venue",
+                "ALPACA",
+                "--venue-profile",
+                "IBKR_PAPER_4002",
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+
+    # Exercise scripts/tv_console.sh receipt + 60s freshness verified display & clipboard gating.
+    bash_bin = shutil.which("bash")
+    if bash_bin is None:
+        return
+    repo_root = Path(__file__).resolve().parents[1]
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    clip_out = tmp_path / "clipboard.txt"
+    for tool_name in ("clip.exe", "wl-copy", "xclip", "pbcopy"):
+        fake_clip = fake_bin / tool_name
+        fake_clip.write_text(f"#!/usr/bin/env bash\ncat > {clip_out}\n", encoding="utf-8")
+        fake_clip.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["TIER0_TV_PUBLISHER_OUT_DIR"] = str(out)
+    env["PYTHONPATH"] = str(repo_root / "src")
+
+    payload_proc = subprocess.run(
+        [bash_bin, str(repo_root / "scripts" / "tv_console.sh"), "watchlist-payload"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert payload_proc.returncode == 0, payload_proc.stderr
+    payload_json = json.loads(payload_proc.stdout)
+    assert payload_json["schema_version"] == "tier0.tv-watchlist-sync-payload.v2"
+
+    copy_proc = subprocess.run(
+        [bash_bin, str(repo_root / "scripts" / "tv_console.sh"), "copy-watchlist"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert copy_proc.returncode == 0, copy_proc.stderr
+    copied_text = clip_out.read_text(encoding="utf-8").strip()
+    assert copied_text.endswith(p.WATCH_FILE)
+
+    # Stale (>60s old) publication fails closed BEFORE touching clipboard.
+    stale_out, stale_state = tmp_path / "stale_out", tmp_path / "stale_state"
+    stale_out.mkdir(mode=0o700)
+    stale_state.mkdir(mode=0o700)
+    stale_movers = tmp_path / "stale_movers.json"
+    _licensed_scan(stale_movers, digest=digest)
+    monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer(1))
+    _, _, stale_verdict = p.publish_generation(
+        movers=stale_movers,
+        ranking=None,
+        out=stale_out,
+        state=stale_state,
+        release=release,
+        calibration=cal,
+        calibration_sha256=cal_sha,
+        prepare=p._prepare_publication,
+    )
+    assert stale_verdict == "pass"
+    clip_out.unlink()
+    stale_env = {**env, "TIER0_TV_PUBLISHER_OUT_DIR": str(stale_out)}
+    stale_copy = subprocess.run(
+        [bash_bin, str(repo_root / "scripts" / "tv_console.sh"), "copy-watchlist"],
+        cwd=repo_root,
+        env=stale_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert stale_copy.returncode != 0
+    assert not clip_out.exists()
+
+    # Tampering watchlist bytes must fail closed BEFORE touching the clipboard.
+    (out / p.WATCH_FILE).write_bytes((out / p.WATCH_FILE).read_bytes() + b"\nNYSE:TAMPER\n")
+    assert p.main(["verify-display", "--out-dir", str(out), "--require-available"]) == 1
+    capsys.readouterr()
+    bad_copy = subprocess.run(
+        [bash_bin, str(repo_root / "scripts" / "tv_console.sh"), "copy-watchlist"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_copy.returncode != 0
+    assert not clip_out.exists()
+
+
+def test_wave1b_systemd_units_and_just_tv_publish_contract():
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    service = (repo_root / "docker" / "systemd" / "tier0-tv-publisher.service").read_text(
+        encoding="utf-8"
+    )
+    timer = (repo_root / "docker" / "systemd" / "tier0-tv-publisher.timer").read_text(
+        encoding="utf-8"
+    )
+    justfile = (repo_root / "justfile").read_text(encoding="utf-8")
+
+    assert "UMask=0077" in service
+    assert "PrivateNetwork=yes" in service
+    assert rc.RISK_KERNEL_SHA256 in service
+    assert "tv_sota_pack" in service and "disjoint" in service
+    assert "chmod 0700" in service
+    assert "%%T" in service and '"%T"' not in service
+    assert ":9223" not in service
+    assert "Unit=tier0-tv-publisher.service" in timer
+    assert "\ntv-publish *args:\n" in justfile
+    assert "tier0_sota.tv.publisher" in justfile

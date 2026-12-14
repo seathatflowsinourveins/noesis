@@ -1238,3 +1238,79 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
     assert "display-only" in playbook
     assert "alertcondition()" in playbook
     assert "alert()" in playbook
+
+
+def test_wave1b_pine_v6_parity_collars_htf_idx_1t_aggressor_hud_and_screener() -> None:
+    """Wave 1B Pine v6 parity: stop-limit collars, 5m [htf_idx], 1T aggressor, HUDs & screener."""
+    strat_src = (PINE_DIR / "tier0_sota_strategy_24x5.pine").read_text(encoding="utf-8")
+    # 1. Off-hours collared STOP_LIMIT parity (35 bps PM/AH, 50 bps ON) via strategy.order
+    #    with calc_on_order_fills=true, pending-entry cancellation, and cancel-before-close DD fuse.
+    assert "calc_on_order_fills=true" in strat_src
+    assert "collar_bps = is_rth ? 0 : is_ext ? 35 : 50" in strat_src
+    assert 'strategy.order("T0_L_SL_LMT", strategy.short' in strat_src
+    assert 'strategy.order("T0_S_SL_LMT", strategy.long' in strat_src
+    assert "collared_stop_limit(stop_px, 1, collar_bps)" in strat_src
+    assert "collared_stop_limit(stop_px, -1, collar_bps)" in strat_src
+    assert "oca_type=strategy.oca.cancel" in strat_src
+    assert "cancel_active_stops()" in strat_src
+    assert "cancel_pending_entries()" in strat_src
+    assert "bool sess_changed =" in strat_src
+    assert "eff_ord_pos" in strat_src
+    dd_block = re.search(r"if dd_tripped\b[\s\S]{1,260}", strat_src)
+    assert dd_block is not None
+    assert dd_block.group(0).index("strategy.cancel_all()") < dd_block.group(0).index(
+        "strategy.close_all("
+    )
+    strat_code = "\n".join(line.split("//", 1)[0] for line in strat_src.splitlines())
+    for exit_line in re.findall(r"strategy\.exit\([^\n]+\)", strat_code):
+        assert "limit=" not in exit_line, (
+            f"strategy.exit(limit=...) is take-profit, not stop-limit collar: {exit_line}"
+        )
+
+    # 2. tier0_market_regime.pine applies [htf_idx] offset on 5m tvtr.calcRatingAll().
+    regime_src = (PINE_DIR / "tier0_market_regime.pine").read_text(encoding="utf-8")
+    assert "f_rating_all_nr() =>" in regime_src
+    assert "[r_tot[htf_idx], r_osc[htf_idx], r_ma[htf_idx]]" in regime_src
+    assert (
+        re.search(
+            r'request\.security\([^,\n]+,\s*"5",\s*tvtr\.calcRatingAll\(\)',
+            regime_src,
+        )
+        is None
+    ), "Bare non-offset tvtr.calcRatingAll() inside 5m request.security repaints!"
+    assert regime_src.count("f_rating_all_nr()") >= 4  # def + 3x 5m request.security calls
+
+    # 3. tier0_darkpool_uv_buildup.pine gates 1T aggressor_side behind i_use_1t_agg (default false
+    #    for Pine Screener compatibility via dynamic_requests=true) with full na-safety.
+    dp_src = (PINE_DIR / "tier0_darkpool_uv_buildup.pine").read_text(encoding="utf-8")
+    assert "dynamic_requests=true" in dp_src
+    assert "i_use_1t_agg = input.bool(false," in dp_src
+    assert "i_use_1t_agg ? request.security_lower_tf(" in dp_src
+    assert '"1T"' in dp_src
+    assert "aggressor_side" in dp_src
+    assert "aggressor.buy" in dp_src and "aggressor.sell" in dp_src
+    assert "ignore_invalid_symbol=true" in dp_src and "ignore_invalid_timeframe=true" in dp_src
+    assert "not na(agg_1t_arr)" in dp_src and "not na(agg_v)" in dp_src
+    assert 'title="T0_PINE_SCREENER_1T_AGG_BUY_RATIO"' in dp_src
+
+    # 4. All 4 Pine scripts cleanly support bottom-panel HUD placement + barstate.islast clear.
+    # 5. All 4 scripts stay within TradingView's 4,000-symbol Index Pine Screener limits
+    #    (<= 64 plot slots and <= 40 request.* calls) and export T0_PINE_SCREENER_* plots.
+    for name in (
+        "tier0_darkpool_uv_buildup.pine",
+        "tier0_market_regime.pine",
+        "tier0_omni_sota_24x5.pine",
+        "tier0_sota_strategy_24x5.pine",
+    ):
+        src = (PINE_DIR / name).read_text(encoding="utf-8")
+        assert "resolve_hud_pos(" in src, f"{name} missing configurable HUD position helper"
+        assert "position.bottom_right" in src and "position.bottom_center" in src, name
+        assert "table.clear(" in src, f"{name} missing table.clear() for bottom-panel refresh"
+        assert _estimate_pine_plot_slots(src) <= 64, name
+        req_calls = len(re.findall(r"\brequest\.[a-z_]+\s*\(", src))
+        assert req_calls <= 40, f"{name} exceeds 40 request.* limit ({req_calls})"
+        screener_plots = re.findall(
+            r'plot\([^\n]*title="(T0_PINE_SCREENER_[A-Z0-9_]+)"[^\n]*display=display\.data_window',
+            src,
+        )
+        assert len(screener_plots) >= 2, f"{name} missing T0_PINE_SCREENER_* data_window exports"

@@ -157,9 +157,60 @@ tv_pine_ci() {
   )
 }
 
+_tier0_publisher_out_dir() {
+  if [[ -n "${TIER0_TV_PUBLISHER_OUT_DIR:-}" ]]; then
+    printf '%s\n' "${TIER0_TV_PUBLISHER_OUT_DIR}"
+  elif [[ -n "${TIER0_DATA_ROOT:-}" && "${TIER0_DATA_ROOT}" != "${HOME}/sota-data" ]]; then
+    printf '%s\n' "${TIER0_DATA_ROOT}/tv-publisher/out"
+  else
+    printf '%s\n' "${HOME}/.local/state/noesis/tv-publisher/out"
+  fi
+}
+
+_tier0_parse_publisher_out_dir() {
+  local out_dir
+  out_dir="$(_tier0_publisher_out_dir)"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --publisher-out-dir|--out-dir)
+        if [[ $# -lt 2 ]]; then
+          printf '[ERR] %s requires a directory path\n' "$1" >&2
+          return 2
+        fi
+        out_dir="$2"
+        shift 2
+        ;;
+      --publisher-out-dir=*|--out-dir=*)
+        out_dir="${1#*=}"
+        shift
+        ;;
+      *)
+        if [[ -d "$1" ]]; then
+          out_dir="$1"
+          shift
+        else
+          printf 'Usage: tv_watchlist_payload|tv_copy_watchlist [--publisher-out-dir <DIR>]\n' >&2
+          return 2
+        fi
+        ;;
+    esac
+  done
+  case "$out_dir" in
+    *tv_sota_pack*)
+      printf '[ERR] Display reads require governed publisher out dir with matching receipts (disjoint from tv_sota_pack): %s\n' "$out_dir" >&2
+      return 1
+      ;;
+  esac
+  printf '%s\n' "$out_dir"
+}
+
 tv_watchlist_payload() {
-  printf "%s\n" "Use the display publisher's private watchlist and sync payload with their matching receipts." >&2
-  return 1
+  local pub_dir py
+  pub_dir="$(_tier0_parse_publisher_out_dir "$@")" || return $?
+  py="$(_tier0_python)"
+  # Validate all four retained display artifacts, receipts, availability & 60s freshness fail-closed.
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" \
+    "$py" -B -m tier0_sota.tv.publisher verify-display --out-dir "$pub_dir" --require-available --print-payload
 }
 
 tv_sync_pine() {
@@ -210,7 +261,24 @@ _tv_copy_named_watchlist() {
 }
 
 tv_copy_watchlist() {
-  tv_watchlist_payload "$@"
+  local pub_dir py wl clip_path
+  pub_dir="$(_tier0_parse_publisher_out_dir "$@")" || return $?
+  py="$(_tier0_python)"
+  # Fail-closed receipt, availability & 60s freshness check strictly BEFORE touching clipboard.
+  wl="$(
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" \
+      "$py" -B -m tier0_sota.tv.publisher verify-display --out-dir "$pub_dir" --require-available --print-watchlist-path
+  )" || return $?
+  clip_path="$wl"
+  if command -v clip.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1; then
+    clip_path="$(wslpath -w "$wl")"
+  fi
+  printf '%s' "$clip_path" | _tier0_copy_clipboard
+  printf '[OK] Verified display receipts via verify_display_bytes() (POSIX): %s\n' "$wl"
+  if [[ "$clip_path" != "$wl" ]]; then
+    printf '[OK] Copied Windows clipboard path: %s\n' "$clip_path"
+  fi
+  printf '[TV] TradingView -> Watchlist menu (...) -> Import list... -> Ctrl+V -> Open\n'
 }
 
 tv_copy_landscape_watchlist() {

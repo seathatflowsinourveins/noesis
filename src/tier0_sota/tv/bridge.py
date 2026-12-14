@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -6239,12 +6240,599 @@ def ingest_decision11_intake_event(
     }
 
 
-def main() -> None:
-    """CLI entrypoint for validating, staging, live-quoting, and pruning TradingView alerts."""
+def _resolve_default_lane_profile(paper_route: str) -> str:
+    """Resolve the default authorized paper lane profile for a governed paper_route."""
+    if paper_route == "IBKR_PAPER_4002":
+        return "IBKR_DU_4002"
+    if paper_route in {"ALPACA_PAPER_1000", "ALPACA_PAPER_200"}:
+        return "ALPACA_PA1"
+    raise ValueError(f"Unsupported paper_route for Decision-11 intake: {paper_route!r}")
+
+
+def _read_regular_bytes_nofollow(path: Path) -> bytes:
+    """Read a regular file without following symlinks or Windows reparse points."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        try:
+            lst = os.lstat(os.fspath(path))
+        except OSError as exc:
+            raise ValueError(f"Missing or inaccessible file: {path}") from exc
+        if not stat.S_ISREG(lst.st_mode) or (
+            getattr(lst, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        ):
+            raise ValueError(f"Symlink or reparse file refused: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        raise ValueError(f"Missing or symlinked file: {path}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Non-regular file refused: {path}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _extract_held_acquisition_evidence(
+    *,
+    source_kind: _Decision11SourceKind,
+    movers_doc: Mapping[str, Any] | None,
+    ranking_doc: Mapping[str, Any] | None,
+    retained_acquisition_evidence: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble acquisition_evidence strictly from held producer documents (zero fabrication)."""
+    docs = [d for d in (movers_doc, ranking_doc) if isinstance(d, Mapping)]
+    market_data_feed: str | None = None
+    feed_sources: list[str] | None = None
+    universe_scanned: int | None = None
+    entitlement_ref: str | None = None
+    use_rights_ref: str | None = None
+    if isinstance(retained_acquisition_evidence, Mapping):
+        if isinstance(retained_acquisition_evidence.get("market_data_feed"), str):
+            market_data_feed = retained_acquisition_evidence["market_data_feed"].strip() or None
+        if isinstance(retained_acquisition_evidence.get("feed_sources"), list):
+            cleaned = [
+                str(s).strip()
+                for s in retained_acquisition_evidence["feed_sources"]
+                if str(s).strip()
+            ]
+            if cleaned:
+                feed_sources = cleaned
+        raw_u = retained_acquisition_evidence.get("universe_scanned")
+        if type(raw_u) is int and raw_u >= 0:
+            universe_scanned = raw_u
+        if isinstance(retained_acquisition_evidence.get("entitlement_ref"), str):
+            entitlement_ref = retained_acquisition_evidence["entitlement_ref"].strip() or None
+        if isinstance(retained_acquisition_evidence.get("use_rights_ref"), str):
+            use_rights_ref = retained_acquisition_evidence["use_rights_ref"].strip() or None
+    for d in docs:
+        if market_data_feed is None and isinstance(d.get("market_data_feed"), str):
+            raw_feed = d["market_data_feed"].strip()
+            if raw_feed:
+                market_data_feed = raw_feed
+        if feed_sources is None and isinstance(d.get("feed_sources"), list):
+            cleaned = [str(s).strip() for s in d["feed_sources"] if str(s).strip()]
+            if cleaned:
+                feed_sources = cleaned
+        if universe_scanned is None:
+            raw_u = d.get("universe_scanned")
+            if type(raw_u) is int and raw_u >= 0:
+                universe_scanned = raw_u
+            elif isinstance(d.get("full_market_sweep_summary"), Mapping):
+                u2 = d["full_market_sweep_summary"].get("universe_scanned")
+                if type(u2) is int and u2 >= 0:
+                    universe_scanned = u2
+        if entitlement_ref is None and isinstance(d.get("entitlement_ref"), str):
+            entitlement_ref = d["entitlement_ref"].strip() or None
+        if use_rights_ref is None and isinstance(d.get("use_rights_ref"), str):
+            use_rights_ref = d["use_rights_ref"].strip() or None
+        nested_acq = d.get("acquisition_evidence")
+        if isinstance(nested_acq, Mapping):
+            if market_data_feed is None and isinstance(nested_acq.get("market_data_feed"), str):
+                market_data_feed = nested_acq["market_data_feed"].strip() or None
+            if feed_sources is None and isinstance(nested_acq.get("feed_sources"), list):
+                cleaned = [str(s).strip() for s in nested_acq["feed_sources"] if str(s).strip()]
+                if cleaned:
+                    feed_sources = cleaned
+            if entitlement_ref is None and isinstance(nested_acq.get("entitlement_ref"), str):
+                entitlement_ref = nested_acq["entitlement_ref"].strip() or None
+            if use_rights_ref is None and isinstance(nested_acq.get("use_rights_ref"), str):
+                use_rights_ref = nested_acq["use_rights_ref"].strip() or None
+    if not market_data_feed or not feed_sources:
+        raise ValueError(
+            "Held scan documents must declare non-empty market_data_feed and feed_sources "
+            "for Decision-11 intake"
+        )
+    entitled_present = source_kind == "LICENSED_LOCAL" and (
+        entitlement_ref is not None or use_rights_ref is not None
+    )
+    out: dict[str, Any] = {
+        "market_data_feed": market_data_feed,
+        "feed_sources": feed_sources,
+        "entitled_source_present": entitled_present,
+    }
+    if entitlement_ref is not None:
+        out["entitlement_ref"] = entitlement_ref
+    if use_rights_ref is not None:
+        out["use_rights_ref"] = use_rights_ref
+    if universe_scanned is not None:
+        out["universe_scanned"] = universe_scanned
+    return out
+
+
+def _validate_decision11_staged_preset(
+    envelope: Mapping[str, Any],
+    *,
+    watchlist_manifest: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate a prospective Decision-11 ENTRY wire before committing acceptance or staging."""
+    raw_wire = envelope.get("payload")
+    if not isinstance(raw_wire, Mapping):
+        raise ValueError("Decision-11 ENTRY requires nested governed TvAlertV1 payload")
+    paper_route = str(envelope.get("paper_route") or "")
+    expected_venue = "IBKR" if paper_route == "IBKR_PAPER_4002" else "ALPACA"
+    preset = validate_tv_alert_payload(
+        raw_wire,
+        watchlist_manifest=watchlist_manifest,
+        venue=expected_venue,
+        live_intake=False,
+    )
+    if (
+        type(preset.get("qty")) is not int
+        or preset.get("qty") != 1
+        or preset.get("semi_auto_confirmed") is not False
+    ):
+        raise ValueError(
+            "Decision-11 staged preset must enforce qty=1 and semi_auto_confirmed=False"
+        )
+    if preset.get("live_execution_enabled") is True:
+        raise ValueError("Decision-11 staged preset must never enable live execution")
+    return preset
+
+
+def _assert_regular_if_present(path: Path, *, label: str) -> bool:
+    """Return True if path exists as a regular non-symlink/non-reparse file, False if absent."""
+    try:
+        lst = os.lstat(os.fspath(path))
+    except FileNotFoundError:
+        return False
+    file_attrs = getattr(lst, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode) or (file_attrs & reparse_flag):
+        raise ValueError(f"Refusing non-regular or symlink {label}: {path}")
+    return True
+
+
+def _load_audit_staged_alert_ids(audit_db: Path) -> set[str]:
+    """Read audited alert_ids from TV DuckDB fail-closed (never swallow read/lock errors)."""
+    if not _assert_regular_if_present(audit_db, label="TV audit DuckDB"):
+        return set()
+    from tier0_sota.live.paper_farm import open_bounded_duckdb
+
+    with open_bounded_duckdb(audit_db, read_only=True) as conn:
+        tables = {str(r[0]) for r in conn.execute("SHOW TABLES").fetchall()}
+        if "tv_staged_presets" not in tables:
+            return set()
+        rows = conn.execute("SELECT alert_id FROM tv_staged_presets").fetchall()
+    return {str(row[0]).strip() for row in rows if row and row[0]}
+
+
+def _stage_validated_decision11_batch(
+    items: Sequence[tuple[dict[str, Any], Mapping[str, Any]]],
+    *,
+    staged_path: Path,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Atomically commit validated Decision-11 ENTRY presets under one staging lock.
+
+    Existing staged JSON and TV audit DuckDB are always checked inside ``_staged_file_lock``
+    fail-closed for every pending item (both newly accepted and duplicate-recovery) so delayed
+    concurrent writers or retries can never resurrect or overwrite archived/pruned presets.
+    """
+    if not items:
+        return []
+    prepared_items: list[tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]] = []
+    for res, preset in items:
+        aid = str(preset.get("alert_id") or "").strip()
+        if not aid:
+            raise ValueError("Staged preset must carry a stable non-empty alert_id")
+        contract = extract_active_preset_contract(preset, input_form="tv_decision11_intake")
+        prepared_items.append((res, aid, dict(preset), contract))
+
+    staged_results: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    with _staged_file_lock(staged_path):
+        existing: Mapping[str, Any] = {}
+        if _assert_regular_if_present(staged_path, label="staged preset file"):
+            loaded = json.loads(_read_regular_bytes_nofollow(staged_path).decode("utf-8"))
+            if not isinstance(loaded, Mapping):
+                raise ValueError(f"Staged preset file must be a JSON object: {staged_path}")
+            existing = loaded
+        merged_presets: dict[str, Any] = {}
+        legacy_idx = 0
+        raw_existing_presets = existing.get("presets")
+        if raw_existing_presets is not None and not isinstance(raw_existing_presets, list):
+            raise ValueError(f"Staged preset file 'presets' must be a list: {staged_path}")
+        if isinstance(raw_existing_presets, list):
+            for item in raw_existing_presets:
+                if not isinstance(item, Mapping):
+                    continue
+                item_aid = str(item.get("alert_id") or "").strip()
+                key = item_aid if item_aid else f"__legacy_{legacy_idx}"
+                if not item_aid:
+                    legacy_idx += 1
+                merged_presets[key] = dict(item)
+
+        ever_staged: set[str] = {k for k in merged_presets if not k.startswith("__legacy_")}
+        audit_db = _resolve_tv_audit_duckdb_path(staged_path)
+        ever_staged |= _load_audit_staged_alert_ids(audit_db)
+
+        to_stage: list[tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]] = []
+        for res, aid, p_dict, contract in prepared_items:
+            if aid in ever_staged:
+                continue
+            to_stage.append((res, aid, p_dict, contract))
+            ever_staged.add(aid)
+
+        if not to_stage:
+            return []
+
+        raw_contracts = existing.get("preset_contracts_by_alert_id")
+        merged_contracts: dict[str, Any] = (
+            {str(k): v for k, v in raw_contracts.items()}
+            if isinstance(raw_contracts, Mapping)
+            else {}
+        )
+        for _, aid, p_dict, contract in to_stage:
+            merged_presets[aid] = p_dict
+            merged_contracts[aid] = contract
+
+        # Commit durable DuckDB audit batch first, then atomically replace staged JSON once.
+        persist_tv_presets_duckdb(
+            audit_db,
+            [p_dict for _, _, p_dict, _ in to_stage],
+            source="tv_decision11_intake",
+            status="ACTIVE_STAGED",
+            input_form="tv_decision11_intake",
+        )
+        _atomic_write_json(
+            staged_path,
+            {
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "updated_at_utc": datetime.now(UTC).isoformat(),
+                "paper_only": True,
+                "semi_auto_confirmed": False,
+                "live_execution_enabled": False,
+                "presets": list(merged_presets.values()),
+                "preset_contracts_by_alert_id": merged_contracts,
+            },
+        )
+        for res, _, p_dict, _ in to_stage:
+            res["staged_alert_id"] = p_dict["alert_id"]
+            staged_results.append((res, p_dict))
+    return staged_results
+
+
+def _verify_alert_manifest_receipt(
+    receipt_path: Path,
+    raw_bytes: bytes,
+    *,
+    expected_companion_published_at_utc: str | None = None,
+    expected_publisher_code_digest: str | None = None,
+) -> dict[str, Any]:
+    """Verify publisher alert manifest bytes via publisher.verify_alert_bytes() fail-closed."""
+    from tier0_sota.tv import publisher as tv_publisher
+
+    receipt_bytes = _read_regular_bytes_nofollow(receipt_path)
+    tv_publisher.verify_alert_bytes(
+        raw_bytes,
+        receipt_bytes,
+        expected_companion_published_at_utc=expected_companion_published_at_utc,
+        expected_publisher_code_digest=expected_publisher_code_digest,
+    )
+    parsed = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("Verified alert manifest must be a JSON object")
+    return parsed
+
+
+def ingest_decision11_publisher_manifest(
+    alert_manifest_path: Path,
+    *,
+    receipt_path: Path | None = None,
+    expected_companion_published_at_utc: str | None = None,
+    expected_publisher_code_digest: str | None = None,
+    movers_path: Path | None = None,
+    movers_doc: Mapping[str, Any] | None = None,
+    movers_sha256: str | None = None,
+    ranking_path: Path | None = None,
+    ranking_doc: Mapping[str, Any] | None = None,
+    standalone_ranking_doc: Mapping[str, Any] | None = None,
+    standalone_ranking_sha256: str | None = None,
+    calibration_pin_path: Path | None = None,
+    calibration_pin: Mapping[str, Any] | None = None,
+    calibration_raw_bytes: bytes | None = None,
+    calibration_sha256: str | None = None,
+    release_dir: Path | None = None,
+    intake_db_path: Path | None = None,
+    data_root: Path | None = None,
+    staged_path: Path | None = None,
+    source_kind: _Decision11SourceKind = "LICENSED_LOCAL",
+    transfer_mode: _Decision11TransferMode = "UNATTENDED",
+    lane_profile: str | None = None,
+    retained_acquisition_evidence: Mapping[str, Any] | None = None,
+    receiver_clock_evidence: Mapping[str, Any] | None = None,
+    clock_offset_evidence: _rc.ClockOffsetEvidence | Mapping[str, Any] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Fail-closed intake from a receipted publisher alert manifest into Decision-11 & staged JSON.
+
+    Verifies the publisher alert manifest against its pinned companion receipt, enforces held
+    artifact hash parity (movers, standalone ranking, per-side calibration evidence_sha256),
+    pre-validates every prospective ENTRY preset before committing DuckDB receipts, reconciles
+    never-staged crash-interrupted duplicates without resurrecting archived/executed presets,
+    and atomically publishes the staged batch only when zero entries fail.
+    """
+    if source_kind not in ("LICENSED_LOCAL", "ORIGINAL_SYNTHETIC"):
+        raise ValueError(
+            f"Decision-11 publisher intake allows only LICENSED_LOCAL or ORIGINAL_SYNTHETIC, "
+            f"got {source_kind!r}"
+        )
+    raw_bytes = _read_regular_bytes_nofollow(alert_manifest_path)
+    eff_receipt_path = receipt_path or alert_manifest_path.with_name(
+        alert_manifest_path.name + ".receipt.json"
+    )
+    manifest = _verify_alert_manifest_receipt(
+        eff_receipt_path,
+        raw_bytes,
+        expected_companion_published_at_utc=expected_companion_published_at_utc,
+        expected_publisher_code_digest=expected_publisher_code_digest,
+    )
+    source_scan = manifest["source_scan"]
+    if source_scan.get("unavailable_reason") is not None:
+        raise ValueError(
+            f"Refusing Decision-11 intake for unavailable publication: "
+            f"{source_scan.get('unavailable_reason')}"
+        )
+
+    db_path = resolve_decision11_intake_db_path(intake_db_path, data_root=data_root)
+    raw_alerts = manifest["alerts"]
+    if not raw_alerts:
+        return {
+            "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
+            "ok": True,
+            "source_kind": source_kind,
+            "ingested_count": 0,
+            "accepted_count": 0,
+            "duplicate_count": 0,
+            "rejected_count": 0,
+            "staged_count": 0,
+            "paper_only": True,
+            "semi_auto_confirmed": False,
+            "live_execution_enabled": False,
+            "qty": 1,
+            "intake_db_path": str(db_path),
+            "staged_path": str(staged_path) if staged_path is not None else None,
+            "results": [],
+        }
+
+    eff_movers = movers_doc
+    eff_movers_sha = movers_sha256
+    if eff_movers is None and movers_path is not None:
+        m_bytes = _read_regular_bytes_nofollow(movers_path)
+        eff_movers_sha = hashlib.sha256(m_bytes).hexdigest()
+        loaded_m = json.loads(m_bytes.decode("utf-8"))
+        if not isinstance(loaded_m, Mapping):
+            raise ValueError("Held movers manifest must be a JSON object")
+        eff_movers = loaded_m
+    expected_movers_sha = source_scan.get("source_file_sha256")
+    if expected_movers_sha is not None and eff_movers_sha != expected_movers_sha:
+        raise ValueError("Held movers SHA-256 missing or mismatched against source_file_sha256")
+
+    # Embedded movers.grand_market_ranking is ALWAYS governing when present so a standalone
+    # ranking file cannot shadow embedded disarms or eligibility.
+    eff_standalone_ranking = standalone_ranking_doc
+    eff_standalone_sha = standalone_ranking_sha256
+    if ranking_path is not None:
+        r_bytes = _read_regular_bytes_nofollow(ranking_path)
+        eff_standalone_sha = hashlib.sha256(r_bytes).hexdigest()
+        loaded_r = json.loads(r_bytes.decode("utf-8"))
+        if not isinstance(loaded_r, Mapping):
+            raise ValueError("Held ranking manifest must be a JSON object")
+        eff_standalone_ranking = loaded_r
+    expected_ranking_sha = source_scan.get("ranking_file_sha256")
+    if expected_ranking_sha is not None and eff_standalone_sha != expected_ranking_sha:
+        raise ValueError(
+            "Held standalone ranking SHA-256 missing or mismatched against ranking_file_sha256"
+        )
+
+    embedded_ranking = (
+        eff_movers["grand_market_ranking"]
+        if isinstance(eff_movers, Mapping)
+        and isinstance(eff_movers.get("grand_market_ranking"), Mapping)
+        else None
+    )
+    eff_ranking = embedded_ranking if embedded_ranking is not None else ranking_doc
+    if eff_ranking is None:
+        eff_ranking = eff_standalone_ranking
+
+    eff_cal_pin = calibration_pin
+    eff_cal_bytes = calibration_raw_bytes
+    if eff_cal_bytes is None and calibration_pin_path is not None:
+        eff_cal_bytes = _read_regular_bytes_nofollow(calibration_pin_path)
+        loaded_cal = json.loads(eff_cal_bytes.decode("utf-8"))
+        if not isinstance(loaded_cal, Mapping):
+            raise ValueError("Calibration pin artifact must be a JSON object")
+        eff_cal_pin = loaded_cal
+    pub_cal = manifest.get("calibration")
+    pub_cal_shas: set[str] = set()
+    if isinstance(pub_cal, Mapping):
+        for side_key in ("LONG", "SHORT"):
+            side_obj = pub_cal.get(side_key)
+            if isinstance(side_obj, Mapping) and isinstance(side_obj.get("evidence_sha256"), str):
+                pub_cal_shas.add(side_obj["evidence_sha256"])
+    if pub_cal_shas:
+        if len(pub_cal_shas) != 1 or eff_cal_bytes is None:
+            raise ValueError("Held calibration pin bytes missing or ambiguous against manifest")
+        expected_cal_sha = next(iter(pub_cal_shas))
+        actual_cal_sha = hashlib.sha256(eff_cal_bytes).hexdigest()
+        if actual_cal_sha != expected_cal_sha:
+            raise ValueError("Held calibration pin SHA-256 does not match published manifest")
+        if calibration_sha256 is not None and calibration_sha256 != expected_cal_sha:
+            raise ValueError("Supplied calibration_sha256 does not match published manifest")
+
+    gen_at = source_scan.get("scan_generated_at_utc")
+    scan_digest = source_scan.get("scan_code_digest")
+    if not isinstance(gen_at, str) or not isinstance(scan_digest, str):
+        raise ValueError(
+            "Publisher alert manifest missing scan_generated_at_utc or scan_code_digest"
+        )
+
+    scan_clock: Mapping[str, Any] | None = None
+    for doc in (eff_ranking, eff_movers):
+        if isinstance(doc, Mapping) and isinstance(doc.get("scan_clock_evidence"), Mapping):
+            scan_clock = doc["scan_clock_evidence"]
+            break
+
+    acq = _extract_held_acquisition_evidence(
+        source_kind=source_kind,
+        movers_doc=eff_movers,
+        ranking_doc=eff_ranking,
+        retained_acquisition_evidence=retained_acquisition_evidence,
+    )
+    eff_retained_acq: Mapping[str, Any] | None = (
+        acq if isinstance(retained_acquisition_evidence, Mapping) else None
+    )
+
+    # Phase 1: Validate every preview & prospective ENTRY preset BEFORE committing any receipt.
+    prepared: list[tuple[dict[str, Any], Mapping[str, Any], dict[str, Any] | None]] = []
+    for preview in raw_alerts:
+        if not isinstance(preview, Mapping):
+            raise ValueError("Alert manifest entry must be a JSON object")
+        sym = str(preview.get("symbol") or "").strip().upper()
+        matched = _collect_symbol_candidates_from_scan(sym, eff_ranking, eff_movers)
+        cand = next((row for row in matched if isinstance(row.get("mtf_bar_slots"), Mapping)), None)
+        if cand is None:
+            raise ValueError(f"Held scan documents missing mtf_bar_slots candidate for {sym}")
+        mtf_slots = cand["mtf_bar_slots"]
+        one_m_slot = mtf_slots.get("1m")
+        if not isinstance(one_m_slot, Mapping):
+            raise ValueError(f"Held candidate for {sym} missing 1m bar slot")
+        wire = preview.get("payload")
+        if not isinstance(wire, Mapping):
+            raise ValueError(f"Preview for {sym} missing governed payload")
+        eff_route = str(wire.get("venue_profile") or "")
+        eff_lane = lane_profile or _resolve_default_lane_profile(eff_route)
+        envelope = build_decision11_intake_envelope_from_publisher_preview(
+            preview,
+            source_kind=source_kind,
+            transfer_mode=transfer_mode,
+            acquisition_evidence=acq,
+            generated_at_utc=gen_at,
+            scan_code_digest=scan_digest,
+            bar_slot=one_m_slot,
+            one_minute_bar_slot=one_m_slot,
+            mtf_bar_slots=mtf_slots,
+            scan_clock_evidence=scan_clock,
+            candidate=cand,
+            paper_route=cast(_Decision11PaperRoute, eff_route),
+            lane_profile=eff_lane,
+        )
+        validated_preset: dict[str, Any] | None = None
+        if envelope.get("event_disposition") == "ENTRY" and staged_path is not None:
+            validated_preset = _validate_decision11_staged_preset(
+                envelope, watchlist_manifest=eff_movers
+            )
+        prepared.append((envelope, cand, validated_preset))
+
+    # Phase 2: Evaluate & commit Decision-11 receipts across the batch, deferring preset staging.
+    pending_stage: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    results: list[dict[str, Any]] = []
+    accepted_count = 0
+    duplicate_count = 0
+    rejected_count = 0
+    staged_count = 0
+
+    for envelope, cand, validated_preset in prepared:
+        res = ingest_decision11_intake_event(
+            envelope,
+            intake_db_path=db_path,
+            calibration_pin=eff_cal_pin,
+            calibration_raw_bytes=eff_cal_bytes,
+            calibration_expected_sha256=calibration_sha256,
+            ranking_doc=eff_ranking,
+            movers_doc=eff_movers,
+            standalone_ranking_doc=eff_standalone_ranking,
+            release_dir=release_dir,
+            scan_clock_evidence=scan_clock,
+            receiver_clock_evidence=receiver_clock_evidence,
+            clock_offset_evidence=clock_offset_evidence,
+            candidate=cand,
+            retained_acquisition_evidence=eff_retained_acq,
+            now_utc=now_utc,
+        )
+        if res["accepted"]:
+            accepted_count += 1
+            if res["actionable_preset_emitted"] and validated_preset is not None:
+                pending_stage.append((res, validated_preset))
+        elif res["is_duplicate"]:
+            duplicate_count += 1
+            # Crash-recovery reconciliation is checked inside _staged_file_lock fail-closed so
+            # presets already staged or archived in TV DuckDB audit can never be resurrected.
+            rec = res.get("receipt")
+            if (
+                isinstance(rec, Mapping)
+                and rec.get("actionable_preset_emitted") is True
+                and validated_preset is not None
+            ):
+                pending_stage.append((res, validated_preset))
+        else:
+            rejected_count += 1
+        results.append(res)
+
+    # Phase 3: Atomically publish the whole staged batch in one lock & write ONLY if zero failed.
+    if rejected_count == 0 and staged_path is not None and pending_stage:
+        staged_batch = _stage_validated_decision11_batch(
+            pending_stage,
+            staged_path=staged_path,
+        )
+        staged_count = len(staged_batch)
+
+    return {
+        "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
+        "ok": rejected_count == 0,
+        "source_kind": source_kind,
+        "ingested_count": len(results),
+        "accepted_count": accepted_count,
+        "duplicate_count": duplicate_count,
+        "rejected_count": rejected_count,
+        "staged_count": staged_count,
+        "paper_only": True,
+        "semi_auto_confirmed": False,
+        "live_execution_enabled": False,
+        "qty": 1,
+        "intake_db_path": str(db_path),
+        "staged_path": str(staged_path) if staged_path is not None else None,
+        "results": results,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """CLI entrypoint for validating, staging, live-quoting, pruning, and Decision-11 intake."""
     p = argparse.ArgumentParser(description="Tier-0 TradingView semi-auto alert bridge")
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--ingest-file", type=Path)
     src.add_argument("--ingest-stdin", action="store_true")
+    src.add_argument(
+        "--ingest-decision11",
+        metavar="PATH_OR_DASH",
+        help=(
+            "Ingest a Decision-11 envelope JSON, list of envelopes, or receipted publisher "
+            "live_tv_alert_manifest.json (use '-' for stdin) with fail-closed DuckDB receipts."
+        ),
+    )
     src.add_argument(
         "--prune-stale",
         action="store_true",
@@ -6280,13 +6868,172 @@ def main() -> None:
     p.add_argument("--staged-path", type=Path, default=DEFAULT_PACK_STAGED_PATH)
     p.add_argument("--watchlist-path", type=Path, default=DEFAULT_MOVERS_PATH)
     p.add_argument("--manifest-dir", type=Path, default=None)
+    p.add_argument("--intake-db-path", type=Path, default=None)
+    p.add_argument("--movers-path", type=Path, default=None)
+    p.add_argument("--ranking-path", type=Path, default=None)
+    p.add_argument("--calibration-pin", type=Path, default=None)
+    p.add_argument("--calibration-sha256", default=None)
+    p.add_argument("--release-dir", type=Path, default=None)
+    p.add_argument(
+        "--source-kind",
+        default="LICENSED_LOCAL",
+        choices=("LICENSED_LOCAL", "ORIGINAL_SYNTHETIC"),
+    )
+    p.add_argument("--lane-profile", default=None)
+    p.add_argument("--entitlement-ref", default=None)
+    p.add_argument("--no-stage", action="store_true")
     p.add_argument("--venue", default="IBKR")
     p.add_argument("--venue-profile", default=None)
     p.add_argument("--side", default="BUY", choices=("BUY", "SELL", "buy", "sell"))
     p.add_argument("--refresh-quote", action="store_true")
     p.add_argument("--print-alert-id", action="store_true")
     p.add_argument("--live-intake", action="store_true")
-    a = p.parse_args()
+    a = p.parse_args(argv)
+    if a.ingest_decision11 is not None:
+        eff_staged = None if a.no_stage else a.staged_path
+        retained_acq: dict[str, Any] | None = (
+            {"entitlement_ref": str(a.entitlement_ref).strip()} if a.entitlement_ref else None
+        )
+        if a.ingest_decision11 == "-":
+            raw_obj = json.loads(sys.stdin.read())
+            is_manifest = False
+            input_path = None
+        else:
+            input_path = Path(a.ingest_decision11)
+            raw_obj = json.loads(_read_regular_bytes_nofollow(input_path).decode("utf-8"))
+            is_manifest = (
+                isinstance(raw_obj, Mapping)
+                and raw_obj.get("schema_version") == "tier0.tv-alert-publication.v1"
+            )
+        if is_manifest and input_path is not None:
+            summary = ingest_decision11_publisher_manifest(
+                input_path,
+                movers_path=a.movers_path,
+                ranking_path=a.ranking_path,
+                calibration_pin_path=a.calibration_pin,
+                calibration_sha256=a.calibration_sha256,
+                release_dir=a.release_dir,
+                intake_db_path=a.intake_db_path,
+                staged_path=eff_staged,
+                source_kind=cast(_Decision11SourceKind, a.source_kind),
+                lane_profile=a.lane_profile,
+                retained_acquisition_evidence=retained_acq,
+            )
+            print(json.dumps(summary, indent=2))
+            if not summary["ok"]:
+                raise SystemExit(1)
+            return
+
+        envelopes = raw_obj if isinstance(raw_obj, list) else [raw_obj]
+        eff_movers = (
+            json.loads(_read_regular_bytes_nofollow(a.movers_path).decode("utf-8"))
+            if a.movers_path is not None
+            else None
+        )
+        eff_standalone = (
+            json.loads(_read_regular_bytes_nofollow(a.ranking_path).decode("utf-8"))
+            if a.ranking_path is not None
+            else None
+        )
+        embedded_r = (
+            eff_movers["grand_market_ranking"]
+            if isinstance(eff_movers, Mapping)
+            and isinstance(eff_movers.get("grand_market_ranking"), Mapping)
+            else None
+        )
+        eff_ranking = embedded_r if embedded_r is not None else eff_standalone
+        eff_cal_bytes = (
+            _read_regular_bytes_nofollow(a.calibration_pin)
+            if a.calibration_pin is not None
+            else None
+        )
+        eff_cal_pin = (
+            json.loads(eff_cal_bytes.decode("utf-8")) if eff_cal_bytes is not None else None
+        )
+
+        eff_retained_acq: Mapping[str, Any] | None = None
+        if retained_acq is not None:
+            eff_retained_acq = _extract_held_acquisition_evidence(
+                source_kind=cast(_Decision11SourceKind, a.source_kind),
+                movers_doc=eff_movers,
+                ranking_doc=eff_ranking,
+                retained_acquisition_evidence=retained_acq,
+            )
+
+        # Two-phase envelope batch: pre-validate ENTRY presets, evaluate all, stage atomically.
+        prevalidated: list[tuple[Mapping[str, Any], dict[str, Any] | None]] = []
+        for item in envelopes:
+            preset_cand: dict[str, Any] | None = None
+            if (
+                eff_staged is not None
+                and isinstance(item, Mapping)
+                and item.get("event_disposition") == "ENTRY"
+            ):
+                preset_cand = _validate_decision11_staged_preset(
+                    item, watchlist_manifest=eff_movers
+                )
+            prevalidated.append((cast(Mapping[str, Any], item), preset_cand))
+
+        pending_stage: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        results: list[dict[str, Any]] = []
+        accepted_n = 0
+        duplicate_n = 0
+        rejected_n = 0
+        staged_n = 0
+        for item, preset_cand in prevalidated:
+            res = ingest_decision11_intake_event(
+                item,
+                intake_db_path=a.intake_db_path,
+                calibration_pin=eff_cal_pin,
+                calibration_raw_bytes=eff_cal_bytes,
+                calibration_expected_sha256=a.calibration_sha256,
+                movers_doc=eff_movers,
+                ranking_doc=eff_ranking,
+                standalone_ranking_doc=eff_standalone,
+                release_dir=a.release_dir,
+                retained_acquisition_evidence=eff_retained_acq,
+            )
+            if res["accepted"]:
+                accepted_n += 1
+                if res["actionable_preset_emitted"] and preset_cand is not None:
+                    pending_stage.append((res, preset_cand))
+            elif res["is_duplicate"]:
+                duplicate_n += 1
+                rec = res.get("receipt")
+                if (
+                    isinstance(rec, Mapping)
+                    and rec.get("actionable_preset_emitted") is True
+                    and preset_cand is not None
+                ):
+                    pending_stage.append((res, preset_cand))
+            else:
+                rejected_n += 1
+            results.append(res)
+        if rejected_n == 0 and eff_staged is not None and pending_stage:
+            staged_batch = _stage_validated_decision11_batch(
+                pending_stage,
+                staged_path=eff_staged,
+            )
+            staged_n = len(staged_batch)
+        summary = {
+            "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
+            "ok": rejected_n == 0,
+            "ingested_count": len(results),
+            "accepted_count": accepted_n,
+            "duplicate_count": duplicate_n,
+            "rejected_count": rejected_n,
+            "staged_count": staged_n,
+            "paper_only": True,
+            "semi_auto_confirmed": False,
+            "live_execution_enabled": False,
+            "qty": 1,
+            "staged_path": str(eff_staged) if eff_staged is not None else None,
+            "results": results,
+        }
+        print(json.dumps(summary, indent=2))
+        if not summary["ok"]:
+            raise SystemExit(1)
+        return
     if a.stage_first_hint_top is not None:
         res = stage_first_hint_top_candidates(
             top_n=a.stage_first_hint_top,
