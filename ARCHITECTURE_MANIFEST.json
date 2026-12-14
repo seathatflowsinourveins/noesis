@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "a3677a7b389aac546f5cfde811151744858d0411dc4ddd345dcb15f036e9eed7"
+    "corpus_sha256": "fab5f0687599b7abd7e69ff7fe310f773c20eae14b4b38788947768a60e78a7d"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -466,7 +466,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "53/53",
+    "src_files_mapped_ratio": "56/56",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 58,
@@ -1437,7 +1437,10 @@
     "src/tier0_sota/openbb_backend/__init__.py",
     "src/tier0_sota/openbb_backend/apps.json",
     "src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py",
+    "src/tier0_sota/openbb_backend/display_store.py",
     "src/tier0_sota/openbb_backend/main.py",
+    "src/tier0_sota/openbb_backend/movers.py",
+    "src/tier0_sota/openbb_backend/observations.py",
     "src/tier0_sota/provenance.py",
     "src/tier0_sota/release_digest.py",
     "src/tier0_sota/research.py",
@@ -1549,6 +1552,7 @@
     "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P19.json",
     "tests/item827_support.py",
     "tests/live_launch_flags.py",
+    "tests/movers_support.py",
     "tests/test_1000rpm_lossless_workflow_manifest.py",
     "tests/test_adr0040_real_order_e2e.py",
     "tests/test_agent_runtime.py",
@@ -1652,6 +1656,7 @@
     "tests/test_marimo_live_movers_panel.py",
     "tests/test_mcp_server.py",
     "tests/test_ml4t_shap_tearsheets.py",
+    "tests/test_mover_observations.py",
     "tests/test_mtf_volume_auto_leverage.py",
     "tests/test_multi_runtime_convergence.py",
     "tests/test_node_pilot_offline.py",
@@ -1709,6 +1714,7 @@
     "tests/test_tv_publisher_previews.py",
     "tests/test_tv_publisher_step2.py",
     "tests/test_tv_publisher_tick.py",
+    "tests/test_watched_movers.py",
     "tests/test_workstation_guard.py",
     "tests/test_xerj_ollama_config.py",
     "tests/test_zero_self_invention_strategies.py",
