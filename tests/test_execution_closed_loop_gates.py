@@ -242,7 +242,7 @@ def test_paper_farm_pa1_sizing_and_feedback_gates(tmp_path: Path) -> None:
     _write_policy_manifest(tmp_path, _sample_policy_payload())
 
     # 1. ALPACA_PA1 static profile preserves 0.75/0.0090 when no feedback policy is active,
-    #    while active compounding policy dynamically caps non-promoted PA1 to 0.40/0.0060.
+    #    while the former policy cap is reported separately from confidence sizing.
     pa1_prof = paper_farm.ALPACA_LANE_PROFILES["ALPACA_PA1"]
     assert pa1_prof["max_notional_pct"] == Decimal("0.75")
     assert pa1_prof["risk_per_trade_pct"] == Decimal("0.0090")
@@ -262,8 +262,12 @@ def test_paper_farm_pa1_sizing_and_feedback_gates(tmp_path: Path) -> None:
         lane_account="ALPACA_PA1",
     )
     assert pa1_capped["admitted"] is True
-    assert pa1_capped["max_notional_pct"] <= Decimal("0.40")
-    assert pa1_capped["risk_per_trade_pct"] <= Decimal("0.0060")
+    assert pa1_capped["max_notional_pct"] == Decimal("0.90")
+    assert pa1_capped["risk_per_trade_pct"] == Decimal("0.0100")
+    assert (
+        "PA1_POLICY_CAP_0.40_0.0060"
+        in pa1_capped["compounding_feedback_policy_observation"]["breaches"]
+    )
 
     # 2. Lane-scoped feedback: SOXL quarantined on ALPACA_PA1, allowed on ALPACA_PA2.
     soxl_pa1_dec = paper_farm.evaluate_mtf_decisive_entry(
@@ -286,7 +290,7 @@ def test_paper_farm_pa1_sizing_and_feedback_gates(tmp_path: Path) -> None:
     assert soxl_pa2_dec["admitted"] is True
     assert soxl_pa2_dec["compounding_feedback_status"] == "PROMOTED_WINNER"
 
-    # 3. STEPPED_DOWN multiplies notional cap by 0.35x and disables auto_leverage_allowed.
+    # 3. PAPER observes step-down and retains the underlying confidence size.
     crwv_dec = paper_farm.evaluate_mtf_decisive_entry(
         _strong_row("CRWV", price=80.0),
         side="LONG",
@@ -323,11 +327,11 @@ def test_paper_farm_pa1_sizing_and_feedback_gates(tmp_path: Path) -> None:
     assert base_sz["admitted"] is True
     assert base_sz["auto_leverage_allowed"] is True
     assert step_sz["admitted"] is True
-    assert step_sz["auto_leverage_allowed"] is False
-    assert step_sz["max_notional_pct"] < base_sz["max_notional_pct"]
-    assert step_sz["max_notional_pct"] == (base_sz["max_notional_pct"] * Decimal("0.35")).quantize(
-        Decimal("0.0001")
-    )
+    assert step_sz["auto_leverage_allowed"] is True
+    assert step_sz["max_notional_pct"] == base_sz["max_notional_pct"]
+    verdict = step_sz["compounding_feedback_policy_observation"]["verdict"]
+    assert Decimal(verdict["multiplier"]) == Decimal("0.35")
+    assert verdict["auto_leverage_allowed"] is False
 
     # 4. build_symbol_24x5_session_presets preserves default when None and honors session bps.
     presets_default = paper_farm.build_symbol_24x5_session_presets(
@@ -570,7 +574,7 @@ def test_live_and_paper_entry_admission_pyramid_and_guard_on_price(tmp_path: Pat
     assert guard.lock_tier >= 1
     assert guard.stop >= Decimal("100.30")
 
-    # 4. execute_house_money_pyramid_tranche blocks QUARANTINED and STEPPED_DOWN.
+    # 4. Feedback is observed. The independent position refusal remains authoritative.
     lane.margin_snapshot = SimpleNamespace(buying_power_usd=Decimal("100000"))
     q_guard = execution.Guard(
         lane=lane,
@@ -605,7 +609,8 @@ def test_live_and_paper_entry_admission_pyramid_and_guard_on_price(tmp_path: Pat
         manifest_dir=tmp_path,
     )
     assert q_pyr["allowed"] is False
-    assert q_pyr["reason"] == "COMPOUNDING_BLEED_QUARANTINE"
+    assert q_pyr["reason"] == "POSITION_UNREADABLE_HTTP_404"
+    assert q_pyr["compounding_feedback_policy_observation"]["verdict"]["would_block"]
 
     s_guard = execution.Guard(
         lane=lane,
@@ -640,7 +645,8 @@ def test_live_and_paper_entry_admission_pyramid_and_guard_on_price(tmp_path: Pat
         manifest_dir=tmp_path,
     )
     assert s_pyr["allowed"] is False
-    assert s_pyr["reason"] == "COMPOUNDING_FEEDBACK_AUTO_LEVERAGE_DISABLED"
+    assert s_pyr["reason"] == "POSITION_UNREADABLE_HTTP_404"
+    assert "FEEDBACK_STEP_DOWN" in s_pyr["compounding_feedback_policy_observation"]["breaches"]
 
 
 def test_paper_lane_order_stream(tmp_path: Path) -> None:
@@ -729,6 +735,10 @@ def _sizing(environment="LIVE", open_notional="0", dynamic=True, **fields):
 @pytest.mark.parametrize("multiplier", ["0", "-0.1", "0.000001"])
 def test_zero_multiplier_holds(environment, multiplier):
     result = _sizing(environment, compounding_notional_multiplier=multiplier)
+    if environment == "PAPER":
+        assert result["admitted"] and result["max_notional_pct"] > 0
+        assert result["compounding_feedback_policy_observation"]["breaches"]
+        return
     assert not result["admitted"] and result["qty_cap"] == 0 and not result["force_qty_one"]
     assert result["max_notional_pct"] == 0 and result["disarm_reasons"] == [
         "FEEDBACK_NOTIONAL_ZERO"
@@ -739,7 +749,13 @@ def test_zero_multiplier_holds(environment, multiplier):
 def test_explicit_null_multiplier_is_neutral(environment):
     result = _sizing(environment, compounding_notional_multiplier=None)
     assert result["admitted"] and result["compounding_notional_multiplier"] == Decimal("1")
-    assert result == _sizing(environment)
+    baseline = _sizing(environment)
+    if environment == "PAPER":
+        for sample in (result, baseline):
+            assert (
+                sample.pop("compounding_feedback_policy_observation")["effect"]["admitted"] is True
+            )
+    assert result == baseline
 
 
 @pytest.mark.parametrize("multiplier", ["NaN", "inf", "-inf"])
@@ -796,7 +812,7 @@ def test_corrupt_policy_holds_micro_entry(tmp_path: Path, monkeypatch: pytest.Mo
 @pytest.mark.parametrize(
     "shared_quarantine", [False, True], ids=["unusable-policy", "shared-policy"]
 )
-def test_corrupt_policy_holds_pyramid(
+def test_pyramid_keeps_independent_holds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_quarantine: bool
 ):
     farm, sims = _paper_farm(tmp_path)
@@ -847,7 +863,12 @@ def test_corrupt_policy_holds_pyramid(
         manifest_dir=tmp_path,
         evidence_dir=shared if shared_quarantine else None,
     )
-    assert not result["allowed"] and result["reason"] == "COMPOUNDING_BLEED_QUARANTINE"
+    assert not result["allowed"]
+    if shared_quarantine:
+        assert result["reason"] == "POSITION_UNREADABLE_HTTP_404"
+        assert result["compounding_feedback_policy_observation"]["verdict"]["would_block"]
+    else:
+        assert result["reason"] == "COMPOUNDING_BLEED_QUARANTINE"
     assert sims[lane.account].mutating_call_count == 0
 
 
@@ -946,12 +967,14 @@ def test_unusable_rule_multiplier_denies_entry_and_leverage(tmp_path: Path, raw,
         assert gate["disarm_reason"] == f"FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:{symbol}"
 
 
-def test_zero_policy_multiplier_never_submits(tmp_path: Path):
+def test_zero_policy_multiplier_only_observed_on_verified_paper(tmp_path: Path):
     policy = _sample_policy_payload()
     policy["symbol_rules"]["CRWV"]["notional_multiplier"] = 0
     _write_policy_manifest(tmp_path, policy)
     farm, sims = _paper_farm(tmp_path)
     row = _strong_row("CRWV")
     assert not paper_farm.evaluate_mtf_decisive_entry(row, manifest_dir=tmp_path)["admitted"]
-    assert not farm.dispatch_movers([row], macro_regime=1, session="RTH")
-    assert all(sim.mutating_call_count == 0 for sim in sims.values())
+    submitted = farm.dispatch_movers([row], macro_regime=1, session="RTH")
+    assert len(submitted) == 1
+    assert submitted[0]["compounding_feedback_policy_observation"]["verdict"]["would_block"]
+    assert sum(sim.mutating_call_count for sim in sims.values()) == 1

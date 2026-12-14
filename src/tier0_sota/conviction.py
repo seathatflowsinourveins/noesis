@@ -1705,6 +1705,7 @@ def evaluate_house_money_pyramid_tranche(
     rate_budget: _risk.ProtectiveExitRateBudget | None = None,
     now_s: float = 0.0,
     proxy_registry: Mapping[str, LeveragedProxySpec] | None = None,
+    paper_record_only: bool = False,
 ) -> HouseMoneyPyramidPlan:
     """Evaluate RTH house-money pyramiding with exact pooled-netting drawdown fuse proof."""
     # 1. Zero unprotected shares invariant
@@ -1756,8 +1757,9 @@ def evaluate_house_money_pyramid_tranche(
 
     # 8. Risk gate (latched drawdown fuse: breaker OR already-realized loss >= 1.50%)
     prior_loss_usd = max(_ZERO, -req.already_realized_pnl_usd)
-    if (drawdown_breaker is not None and not drawdown_breaker.allow_entry()) or (
-        prior_loss_usd / req.start_equity_usd >= _risk.DAILY_DRAWDOWN_BREAKER_PCT
+    if not paper_record_only and (
+        (drawdown_breaker is not None and not drawdown_breaker.allow_entry())
+        or prior_loss_usd / req.start_equity_usd >= _risk.DAILY_DRAWDOWN_BREAKER_PCT
     ):
         return _blocked_pyramid_plan(req, "DAILY_DRAWDOWN_FUSE_TRIPPED")
 
@@ -1841,7 +1843,11 @@ def evaluate_house_money_pyramid_tranche(
         (worst_exit - req.current_price) if req.side == "LONG" else (req.current_price - worst_exit)
     )
     max_allowed_total_loss_usd = req.start_equity_usd * _risk.DAILY_DRAWDOWN_BREAKER_PCT
-    max_allowed_pooled_loss_usd = max_allowed_total_loss_usd - prior_loss_usd
+    # PAPER keeps the position's own risk bound and reports the full cumulative
+    # drawdown below. Prior realized losses do not reduce a new tranche.
+    max_allowed_pooled_loss_usd = max_allowed_total_loss_usd - (
+        _ZERO if paper_record_only else prior_loss_usd
+    )
 
     if max_allowed_pooled_loss_usd < _ZERO:
         max_qty_by_fuse = 0
@@ -1859,9 +1865,11 @@ def evaluate_house_money_pyramid_tranche(
 
     add_qty = max(0, min(candidate_qty, max_qty_by_fuse))
     while add_qty > 0:
-        _, _, check_dd = _compute_pooled_loss_and_dd(
+        _, check_loss, check_dd = _compute_pooled_loss_and_dd(
             req=req, pooled_stop=pooled_stop, add_qty=add_qty
         )
+        if paper_record_only:
+            check_dd = check_loss / req.start_equity_usd
         if check_dd <= _risk.DAILY_DRAWDOWN_BREAKER_PCT:
             break
         add_qty -= 1
