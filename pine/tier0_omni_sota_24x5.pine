@@ -183,6 +183,9 @@ sess_label = not is_24x5_open ? "CLOSED" : is_rth ? "RTH" : is_pre ? "PRE_MARKET
 order_type = is_rth ? "STOP_MARKET" : "STOP_LIMIT"
 collar_bps = is_rth ? 0 : is_ext ? 35 : 50
 sess_exec_mech   = not is_24x5_open ? "SESSION_CLOSED_HOLD_GTC_STOP" : is_rth ? "NATIVE_BROKER_STOP_MARKET_RATCHET" : is_ext ? "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT" : is_overnight_sip_23x5 ? "SYNTHETIC_SIP_23X5_COLLARED_LIMIT" : "SYNTHETIC_BOATS_COLLARED_LIMIT"
+// Display bar period separately from the alert event. Pine has no XNYS holiday calendar.
+ny_period = str.format_time(time, "HH:mm", "America/New_York") + "–" + str.format_time(time_close, "HH:mm", "America/New_York") + " ET"
+display_clock = "Bar " + ny_period + " · close schedule (calendar unverified)\\n"
 sess_order_badge = not is_24x5_open ? "CLOSED · HOLD_GTC_STOP" : is_rth ? "RTH STOP_MARKET 0bp (Native Ratchet)" : is_ext ? (is_pre ? "PRE " : "AH ") + "35bp SYNTHETIC_COLLARED_LIMIT" : "OVERNIGHT " + overnight_badge + " ET 50bp COLLARED_LIMIT"
 sess_noise_bps   = is_rth ? 0.0 : is_ext ? 5.0 : 10.0
 
@@ -811,7 +814,7 @@ if barstate.islast
 string sess_slot_tag   = not is_24x5_open ? "(0) CLOSED" : is_pre ? "(1) PRE 35bp" : is_rth ? "(2) RTH 0bp" : is_after ? "(3) AH 35bp" : "(4) ON 50bp"
 string sess_slot_strip = (is_pre ? "[(1) PRE]" : "(1) PRE") + " · " + (is_rth ? "[(2) RTH]" : "(2) RTH") + " · " + (is_after ? "[(3) AH]" : "(3) AH") + " · " + (is_24x5_open and not is_rth and not is_ext ? "[(4) ON]" : "(4) ON")
 string delta_sign      = not na(boats_vs_sip_usd) and boats_vs_sip_usd >= 0 ? "+" : ""
-string feed_delta_txt  = not is_24x5_open ? ("CLOSED " + str.tostring(close, "0.00") + (not na(sip_ref_px) ? " | SIP " + str.tostring(sip_ref_px, "0.00") : "")) : is_rth ? ("LIVE SIP " + str.tostring(close, "0.00")) : ((is_ext ? "EXT " : overnight_badge + " ") + str.tostring(close, "0.00") + (not na(sip_ref_px) ? " vs SIP " + str.tostring(sip_ref_px, "0.00") + " (" + delta_sign + str.tostring(boats_vs_sip_usd, "0.00") + " / " + delta_sign + str.tostring(boats_vs_sip_pct, "0.00") + "%)" : ""))
+string feed_delta_txt  = display_clock + (not is_24x5_open ? ("CLOSED " + str.tostring(close, "0.00") + (not na(sip_ref_px) ? " | SIP " + str.tostring(sip_ref_px, "0.00") : "")) : is_rth ? ("RTH " + str.tostring(close, "0.00")) : ((is_ext ? "EXT " : overnight_badge + " ") + str.tostring(close, "0.00") + (not na(sip_ref_px) ? " vs SIP " + str.tostring(sip_ref_px, "0.00") + " (" + delta_sign + str.tostring(boats_vs_sip_usd, "0.00") + " / " + delta_sign + str.tostring(boats_vs_sip_pct, "0.00") + "%)" : "")))
 
 if barstate.islast and i_show_diag
     pair_mode  = is_inverse_etf ? "INVERSE_HEDGE" : is_soxl ? "SOXL_BULL_3X" : is_semi_sym ? "SEMI_LEADER" : "EQUITY_BROAD"
@@ -855,7 +858,7 @@ if barstate.islast and i_show_diag
         table.cell(hud, 0, 4,  "Breadth/Bench", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
         table.cell(hud, 1, 4,  br_txt + " [" + bench_sym + " · " + bfresh_txt + "]", bgcolor=not benchmark_ready ? color.new(color.maroon, 55) : breadth_weak ? color.new(color.orange, 65) : color.new(color.green, 75), text_color=color.white, text_size=size.small)
         table.cell(hud, 0, 5,  "24/5 Session",  bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-        table.cell(hud, 1, 5,  sess_order_badge, bgcolor=is_rth ? color.new(color.gray, 85) : color.new(color.navy, 55), text_color=is_rth ? color.white : color.aqua, text_size=size.small)
+        table.cell(hud, 1, 5,  display_clock + sess_order_badge, bgcolor=is_rth ? color.new(color.gray, 85) : color.new(color.navy, 55), text_color=is_rth ? color.white : color.aqua, text_size=size.small)
         table.cell(hud, 0, 6,  "Lossless Sched",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
         table.cell(hud, 1, 6,  active_schedule + " (NATR " + str.tostring(natr_out * 100.0, "0.00") + "%)" + sched_note, bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
         table.cell(hud, 0, 7,  "Trail / NN-Min",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
@@ -917,7 +920,7 @@ if barstate.islast and i_show_ord_hud
         table.cell(ord_hud, 0, 4,  "Route / Setup",    bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
         table.cell(ord_hud, 1, 4,  card.route_mode + (pair_sym != "" ? " [" + pair_sym + "]" : "") + " · " + setup_archetype, bgcolor=color.new(color.gray, 85), text_color=color.aqua, text_size=size.small)
         table.cell(ord_hud, 0, 5,  "Order / 24x5",     bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-        table.cell(ord_hud, 1, 5,  card.order_type + " (" + str.tostring(card.collar_bps, "0") + "bp) · " + (is_overnight ? overnight_badge : sess_exec_mech), bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 5,  display_clock + card.order_type + " (" + str.tostring(card.collar_bps, "0") + "bp) · " + (is_overnight ? overnight_badge : sess_exec_mech), bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
         table.cell(ord_hud, 0, 6,  "Entry / Collar",   bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
         table.cell(ord_hud, 1, 6,  ent_str,            bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
         table.cell(ord_hud, 0, 7,  "Initial SL (R612)",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
