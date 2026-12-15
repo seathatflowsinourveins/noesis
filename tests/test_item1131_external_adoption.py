@@ -1,0 +1,150 @@
+"""External fills on the funded timer, with no scanner, real broker or live opt-in."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+from alpaca.trading.enums import OrderStatus
+from tests import test_live_tiers as tiers
+from tests.alpaca_sim import FaultInjectingAlpacaSim
+
+from tier0_sota.live import execution
+from tier0_sota.live import paper_farm as pf
+
+pytestmark = pytest.mark.usefixtures("no_live_broker_access")
+
+_SYMBOL = "ZZEXT"
+
+
+@pytest.mark.parametrize("session", ["RTH", "AFTER_HOURS"])
+def test_stop_in_adoption_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session: str
+) -> None:
+    """Measure against the actual timer loop, including its post-adoption broker reads."""
+    sim = tiers._live_sim(session=session)
+    adopted: list[tuple[datetime, execution.Guard]] = []
+    observed: list[tuple[datetime, bool, bool]] = []
+    adopt = execution.adopt_unmanaged_broker_positions
+
+    def owner_fill() -> None:
+        sim.open_position(_SYMBOL, 3, "100")
+
+    def record_adoption(*args: Any, **kwargs: Any) -> list[execution.Guard]:
+        guards = adopt(*args, **kwargs)
+        adopted.extend((sim.virtual_clock.now, g) for g in guards)
+        return guards
+
+    def next_cycle() -> None:
+        if adopted:
+            guard = adopted[0][1]
+            process = guard.lane.supervised_stops.get(guard.client_id)
+            observed.append(
+                (
+                    sim.virtual_clock.now,
+                    tiers._stop_cover_qty(sim, _SYMBOL) == 3,
+                    process is not None and process.status == "ARMED",
+                )
+            )
+        sim.advance(1)
+
+    monkeypatch.setattr(execution, "adopt_unmanaged_broker_positions", record_adoption)
+    run = tiers._run_live_supervisor_on_timer(
+        tmp_path,
+        sim,
+        session=session,
+        script={
+            2: owner_fill,
+            3: next_cycle,
+            4: next_cycle,
+            5: next_cycle,
+        },
+        ticks=4,
+    )
+    assert run.lane.live_execution_enabled is False
+    assert run.status["stop_coverage"]["reconcile_faults"] == 0
+    ((start, guard),) = adopted
+    assert guard.adopted_external and guard.entered_session == session
+    assert run.lane.counters["stop_attaches"] == 1
+    (stop,) = tiers._resting_stops(sim, _SYMBOL)
+    assert stop.status is (OrderStatus.NEW if session == "RTH" else OrderStatus.ACCEPTED)
+    # A resting GTC is dormant outside RTH. Require process supervision then as well.
+    windows = [
+        (cycle, (stamp - start).total_seconds())
+        for cycle, (stamp, resting, armed) in enumerate(observed)
+        if resting and (session == "RTH" or armed)
+    ]
+    assert windows and windows[0] == (0, 0.0), observed
+
+
+def test_uncovered_adoption_keeps_entries_held(tmp_path: Path) -> None:
+    sim = tiers._live_sim(session="RTH")
+    sim.reject_next_order(times=10)
+
+    def owner_fill() -> None:
+        sim.open_position(_SYMBOL, 3, "100")
+
+    run = tiers._run_live_supervisor_on_timer(
+        tmp_path,
+        sim,
+        session="RTH",
+        script={2: owner_fill},
+        ticks=4,
+    )
+    assert run.lane.live_execution_enabled is False
+    assert run.lane.counters["adopted_external"] == 1
+    assert sim.calls("submit_order") and not tiers._resting_stops(sim, _SYMBOL)
+    assert tiers._position_qty(sim, _SYMBOL) == 3
+    assert run.status["entry_hold"]["held"] is True
+    assert run.status["entry_hold"]["positions"] == [f"{run.lane.account}:{_SYMBOL}"]
+
+
+def test_adoption_across_close_distinguishes_native_and_process_stops(tmp_path: Path) -> None:
+    sim = tiers._live_sim(session="RTH")
+    close = sim.virtual_clock.next_instant_in("AFTER_HOURS")
+    sim.set_time(close - timedelta(seconds=2))
+    sim.open_position(_SYMBOL, 3, "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    start = sim.virtual_clock.now
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH", now_utc=start)
+    assert guard.adopted_external and lane.live_execution_enabled is False
+    (stop,) = tiers._resting_stops(sim, _SYMBOL)
+    assert stop.status is OrderStatus.NEW and stop.submitted_at == start
+    assert guard.client_id not in lane.supervised_stops
+    sim.advance(2)
+    assert sim.virtual_clock.session == "AFTER_HOURS"
+    guard.on_price(Decimal("100"), "AFTER_HOURS")
+    assert lane.supervised_stops[guard.client_id].status == "ARMED"
+    assert sim.mutating_call_count == 1
+
+
+def test_working_owner_stop_survives_adoption(tmp_path: Path) -> None:
+    sim = tiers._live_sim(session="RTH")
+    sim.open_position(_SYMBOL, 3, "100")
+    owner = sim.submit_order(tiers._sell_stop(_SYMBOL, 3, 99.9))
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    execution.ensure_native_protective_stops(
+        farm, guards, session="RTH", now_utc=sim.virtual_clock.now
+    )
+    assert lane.live_execution_enabled is False
+    assert guard.adopted_external and guard.child.id == str(owner.id)
+    assert sim.mutating_call_count == 1  # Only the owner's original stop.
+    (resting,) = tiers._resting_stops(sim, _SYMBOL)
+    assert resting.id == owner.id and resting.status is OrderStatus.NEW
+
+
+def test_paper_adoption_preserves_entry_permission(tmp_path: Path) -> None:
+    clients = {acct: FaultInjectingAlpacaSim(session="RTH") for acct in pf.ALPACA_LANE_PROFILES}
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
+    lane = next(iter(farm.lanes.values()))
+    assert lane.entry_hold_reason("AUTONOMOUS_ENTRY") is None
+    sim = clients[lane.account]
+    sim.open_position(_SYMBOL, 3, "100")
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    assert guard.adopted_external and tiers._stop_cover_qty(sim, _SYMBOL) == Decimal(3)
+    assert lane.entry_hold_reason("AUTONOMOUS_ENTRY") is None
