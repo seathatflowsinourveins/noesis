@@ -355,7 +355,7 @@ why = "Compare BacktestEngine with LiveNode using native sandbox execution and t
 how = "integrate"
 upstream = "alpaca-py"
 secondary_upstreams = ["polars", "edgartools"]
-feature = "Whole-market 24/5 extreme-mover scanner (Alpaca SIP/BOATS + FINRA TRF Exchange.D block/carryover + OPRA UOA/GEX + news/corp-actions + offline-first edgartools PIT SEC catalysts + UV buildup), PIT-calibrated 5-tier taxonomy/min_trailing_pct & post-selection exchange/ETB lookup"
+feature = "Whole-market 24/5 extreme-mover scanner with nine-state quote admission and signed diagnostic rankings (ADR-0051) (Alpaca SIP/BOATS + FINRA TRF Exchange.D block/carryover + OPRA UOA/GEX + news/corp-actions + offline-first edgartools PIT SEC catalysts + UV buildup), PIT-calibrated 5-tier taxonomy/min_trailing_pct & post-selection exchange/ETB lookup"
 why = "Uses official alpaca-py data/trading/option/news clients and offline-first causal edgartools SEC catalyst enrichment with zero banned libraries"
 
 [files."src/tier0_sota/live/ibkr_submitter.py"]
@@ -467,7 +467,7 @@ why = "Delegates cross-sectional window ranking and strict schema validation to 
 how = "integrate"
 upstream = "polars"
 secondary_upstreams = ["duckdb", "pyarrow", "pydantic"]
-feature = "All-Market 5-Pillar Quant & 11-GICS Sector Rotation Ranker (tier0.all-market-sector-rank.v1) with deterministic SEC 4-digit SIC -> 11 GICS sector mapping, direct ETF recognition, Polars/DuckDB SQL exact parity (<1e-9), locked H128 anti-chase ceiling, zero-truncation unified live snapshot loader, atomic Parquet persistence, and advisory-only order_eligible=False"
+feature = "All-Market 5-Pillar Quant & 11-GICS Sector Rotation Ranker (tier0.all-market-sector-rank.v1) with deterministic SEC 4-digit SIC -> 11 GICS sector mapping, direct ETF recognition, Polars/DuckDB SQL exact parity (<1e-9), locked H128 anti-chase ceiling, observed versus proxy AVWAP and offline scenario cohorts (ADR-0050 and ADR-0051), zero-truncation unified live snapshot loader, atomic Parquet persistence, and advisory-only order_eligible=False"
 why = "Delegates vectorized cross-sector window ranking, SQL parity verification, atomic Parquet persistence, and Pydantic v2 schema validation to pinned OSI upstreams strictly off the execution order path"
 
 [files."src/tier0_sota/live/alert_pregate.py"]
@@ -549,7 +549,7 @@ why = "Pydantic validates the display and preview contracts. DuckDB transactions
 how = "integrate"
 upstream = "pydantic"
 secondary_upstreams = ["nautilus_trader", "pinescript-mcp", "finos-workspace-plugins"]
-feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack (engine SSOT), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
+feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack with bridge BOATS/SIP 23x5 timing and Paper Farm RPM resolution (ADR-0051), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
 why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
 
 [files."src/tier0_sota/conviction.py"]
@@ -570,7 +570,7 @@ why = "Delegates RVOL@Time, intrabar CVD, Supertrend, VWAP stdev bands, VWAP-rec
 how = "build-on"
 upstream = "TradingView/ta/10"
 secondary_upstreams = ["TradingView/TechnicalRating/3", "STD;VWAP", "STD;Supertrend", "STD;Technical%1Ratings%1Strategy"]
-feature = "Pane-0 Strategy Tester & Deep Backtesting script mechanically gating strategy.entry() on official TradingView/TechnicalRating/3 tv_rating_all consensus, ta.supertrend(3.0, 10) + 3/5 MTF alignment, Decisive-Moment dec_gate_ok, TradingView/ta/10 RVOL@Time/CVD, STD;VWAP reconcile + RTH EOD-flat exits, and native strategy.risk.max_intraday_loss() with Rule-612 4-tier progressive trailing"
+feature = "Pane-0 Strategy Tester & Deep Backtesting script with Dec-6 BOATS/SIP 23x5 badges and fill-linked protection (ADR-0051), mechanically gating strategy.entry() on official TradingView/TechnicalRating/3 tv_rating_all consensus, ta.supertrend(3.0, 10) + 3/5 MTF alignment, Decisive-Moment dec_gate_ok, TradingView/ta/10 RVOL@Time/CVD, STD;VWAP reconcile + RTH EOD-flat exits, and native strategy.risk.max_intraday_loss() with Rule-612 4-tier progressive trailing"
 why = "Enforces zero-self-invention entry gating and calibrated VWAP-reconcile / EOD-flat exit parity directly inside TradingView's official Pine v6 strategy engine and MCP compiler"
 
 [files."pine/tier0_market_regime.pine"]
