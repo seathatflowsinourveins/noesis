@@ -148,3 +148,46 @@ def test_paper_adoption_preserves_entry_permission(tmp_path: Path) -> None:
     (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
     assert guard.adopted_external and tiers._stop_cover_qty(sim, _SYMBOL) == Decimal(3)
     assert lane.entry_hold_reason("AUTONOMOUS_ENTRY") is None
+
+
+def test_process_arming_alone_never_grants_coverage(tmp_path: Path) -> None:
+    sim = tiers._live_sim(session="AFTER_HOURS")
+    sim.open_position(_SYMBOL, 3, "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    guards: dict[str, execution.Guard] = {}
+    now = sim.virtual_clock.now
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, guards, session="AFTER_HOURS", now_utc=now
+    )
+
+    def check(expected: int) -> None:
+        record = execution.build_lossless_coverage_record(
+            farm,
+            guards,
+            tiers._broker_positions(sim),
+            session="AFTER_HOURS",
+            now_utc=now,
+            last_feed_trade={},
+        )
+        (row,) = record["share_protection_table"]
+        assert row["process_only_armed_shares"] == record["process_only_armed_shares"] == expected
+        assert record["synthetically_supervised_shares"] == 0  # No eligible print yet.
+        assert record["unprotected_shares_count"] == 3
+        assert record["all_shares_protected"] is False
+        assert record["entry_hold_positions"] == [f"{lane.account}:{_SYMBOL}"]
+
+    check(3)
+    armed = lane.supervised_stops[guard.client_id]
+    lane.supervised_stops[guard.client_id] = armed.model_copy(update={"qty": 1})
+    check(1)
+    lane.supervised_stops[guard.client_id] = armed.model_copy(update={"status": "TRIGGERED"})
+    check(0)
+    lane.supervised_stops[guard.client_id] = armed.model_copy(update={"session": "PRE_MARKET"})
+    check(0)
+    lane.supervised_stops[guard.client_id] = armed.model_copy(update={"broker_order_id": "prior"})
+    check(0)
+    assert sim.mutating_call_count == 0
+    lane.supervised_stops[guard.client_id] = armed
+    execution.ensure_native_protective_stops(farm, guards, session="AFTER_HOURS", now_utc=now)
+    assert tiers._stop_cover_qty(sim, _SYMBOL) == 3
+    check(3)  # The resting GTC cannot execute in this session.
