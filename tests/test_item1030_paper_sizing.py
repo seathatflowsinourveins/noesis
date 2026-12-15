@@ -132,8 +132,6 @@ def test_unverified_submission_is_tagged_and_still_permitted(tmp_path: Path) -> 
 
 
 def test_desk_steps_rounding_and_binding() -> None:
-    from tier0_sota.live.paper_equity import PaperEquity
-
     for stop, binding, cases in (
         (95, "RISK_BOUND", [(85000, 85), (100000, 100), (115000, 115), (100999, 100)]),
         (98, "NOTIONAL_BOUND", [(85000, 170), (100000, 200), (115000, 230), (100499, 200)]),
@@ -143,7 +141,7 @@ def test_desk_steps_rounding_and_binding() -> None:
             qty = pf.rk.size_position_by_risk(
                 equity=D(amount), entry_price=D(100), stop_price=D(stop)
             )
-            row = PaperEquity("SYN", "PAPER", D(amount)).sizing(
+            row = pf.PaperEquity("SYN", "PAPER", D(amount)).sizing(
                 NOW, D(100), D(stop), D("0.0050"), D("0.20"), qty
             )
             assert qty == row["pre_cap_qty"] == row["post_cap_final_qty"] == expected
