@@ -2524,6 +2524,13 @@ def load_live_all_market_5pillar_snapshot(
         )
         if not freshness["available"] and freshness["reason"] != rc.UNAVAILABLE_STALE:
             return result
+        # 977/e34125. Distinct published symbols and sweep inputs describe
+        # different pools. Preserve their verified sizes even after expiry.
+        result.update(
+            observed_symbol_count=ranked.height,
+            universe_scanned=identity["universe_scanned"],
+            observed_snapshot_count=observed,
+        )
         if not freshness["available"] or not _current(
             identity, now_utc or datetime.now(UTC), max_parquet_age_seconds
         ):
@@ -2539,12 +2546,13 @@ def load_live_all_market_5pillar_snapshot(
         # advance the price clock, including across a BOATS/SIP handoff.
         read_at = now_utc or datetime.now(UTC)
         price_status: dict[str, str] = {}
+        price_ages: dict[str, float | None] = {}
         for symbol, row_time in ranked.select("symbol", "as_of_utc").iter_rows():
             raw_time = price_times[symbol]
             stamp = rc._parse_utc_instant(raw_time)
             if raw_time is not None and stamp is None:
                 return result
-            state, _ = evaluate_feed_clock_freshness(stamp, read_at)
+            state, age = evaluate_feed_clock_freshness(stamp, read_at)
             row_stamp = rc._parse_utc_instant(row_time)
             if row_stamp is None or row_stamp > instant or (stamp is not None and stamp > instant):
                 state = "UNAVAILABLE"
@@ -2561,10 +2569,12 @@ def load_live_all_market_5pillar_snapshot(
             ):
                 state = "STALE"
             price_status[symbol] = state
+            price_ages[symbol] = None if state == "UNAVAILABLE" else age
         exceptions = doc["full_market_sweep_summary"]["quote_exception_counts"]
         result.update(
             source_path="PARQUET_LIVE_EMPTY" if ranked.is_empty() else "PARQUET_LIVE",
             price_observed_at_utc=price_times,
+            price_age_seconds=price_ages,
             price_status=price_status,
             measurements=measurements,
             stale_trade_count=rc._nonneg_int(exceptions.get("STALE_TRADE")),

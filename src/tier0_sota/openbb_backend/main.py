@@ -9026,6 +9026,11 @@ def get_finos_all_market_5pillar(
     }
     status.update(
         scan_generated_at_utc=snap["as_of_utc"],
+        price_observed_at_utc=None,
+        price_age_seconds=None,
+        observed_symbol_count=snap.get("observed_symbol_count"),
+        universe_scanned=snap.get("universe_scanned"),
+        observed_snapshot_count=snap.get("observed_snapshot_count"),
         order_eligible=False,
         below_sweep_floor_count=snap.get("below_sweep_floor_count"),
         sweep_floor_usd=snap.get("sweep_floor_usd"),
@@ -9085,6 +9090,7 @@ def get_finos_all_market_5pillar(
                 "as_of_utc": row["as_of_utc"] or None,
                 "source_path": status["source_path"] if clocks[sym] == "CURRENT" else clocks[sym],
                 "price_observed_at_utc": snap["price_observed_at_utc"][sym],
+                "price_age_seconds": snap["price_age_seconds"][sym],
             }
         )
     return rows or [status]

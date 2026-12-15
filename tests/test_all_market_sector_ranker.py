@@ -944,6 +944,7 @@ def test_finos_wave21_three_endpoints_filters_sorting_and_advisory_invariants(
             "session": "OVERNIGHT",
             "total_symbols_ranked": df.height,
             "price_status": dict.fromkeys(df["symbol"], "CURRENT"),
+            "price_age_seconds": dict.fromkeys(df["symbol"], 1.0),
             "measurements": ranker._observed_measurements(sample_rows, df),
             "price_observed_at_utc": dict.fromkeys(df["symbol"], "2026-12-08T01:01:00+00:00"),
             "ranked_df": df,

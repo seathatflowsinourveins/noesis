@@ -114,7 +114,9 @@ def test_post_visibility_publication(directory, monkeypatch, hour):
 
 def test_unavailable_and_cli_preservation(directory, capsys):
     client = TestClient(backend.app)
-    assert client.get(GET).json()[0]["source_path"] == "UNAVAILABLE"
+    (missing,) = client.get(GET).json()
+    assert missing["source_path"] == "UNAVAILABLE"
+    assert missing["observed_symbol_count"] is missing["universe_scanned"] is None
     _scan(directory)
     paths = [directory / name for name in (RANKED, BOARD)]
     prior = [p.read_bytes() for p in paths]
@@ -202,6 +204,7 @@ def test_handoff_does_not_republish_prior_feed(directory, monkeypatch, hour):
     (status,) = TestClient(backend.app).get(GET).json()
     assert status["source_path"] == "STALE" and "symbol" not in status
     assert status["stale_count"] > 0 and status["parquet_age_seconds"] == 60
+    assert status["observed_symbol_count"] == pl.read_parquet(directory / RANKED).height
     next_minute = boundary + timedelta(minutes=1)
     _scan(directory, next_minute)
     assert all(p.read_bytes() != data for p, data in zip(files, before, strict=True))
@@ -376,6 +379,7 @@ def test_full_pre_slice_publication(directory, monkeypatch):
     scan = _offline_scanner(directory, NOW)
     universe = {f"QUAL{i:02d}": "NASDAQ" for i in range(40)}
     universe["REJECT"] = "NASDAQ"
+    universe["CROSSED"] = "NASDAQ"
     monkeypatch.setattr(scanner.ExtremeMoverScanner, "_load_nms_universe", lambda *a: universe)
     assert scan.data_client is not None
     original = scan.data_client.get_stock_snapshot
@@ -404,17 +408,28 @@ def test_full_pre_slice_publication(directory, monkeypatch):
                     ),
                     previous_daily_bar=SimpleNamespace(close=100, volume=3e5),
                 )
+                if sym == "CROSSED":
+                    snaps[sym].latest_trade.price = 120.0
+                    snaps[sym].latest_quote.bid_price = 121.0
+                if sym == "QUAL05":
+                    # Daily-bar price fallback with an unsupported observation time.
+                    snaps[sym].latest_trade = None
+                    snaps[sym].daily_bar.timestamp = "unsupported"
         return snaps
 
     monkeypatch.setattr(scan.data_client, "get_stock_snapshot", expanded)
     manifest = scan.scan(now_utc=NOW, output_path=directory / MOVERS)
     assert manifest["full_market_sweep_summary"]["qualifying_movers_count"] == 40
     assert manifest["full_market_sweep_summary"]["quote_exception_counts"]["STALE_TRADE"] == 1
+    summary = manifest["full_market_sweep_summary"]
+    first = summary["pure_signed_pct_movers"]["top_gainers"][0]
+    assert first["symbol"] == "CROSSED" and first["quote_reject_reason"] == "CROSSED"
+    assert first["order_eligible"] is False
     assert len(manifest["full_market_top_movers"]) == 25
     for filename in (MOVERS, scanner.DEFAULT_GRAND_MARKET_RANKING_FILENAME):
         assert b"price_observed_at_utc" not in (directory / filename).read_bytes()
     frame = pl.read_parquet(directory / RANKED)
-    assert set(universe) - {"REJECT"} <= set(frame["symbol"])
+    assert set(universe) - {"REJECT", "CROSSED"} <= set(frame["symbol"])
     assert not frame["order_eligible"].any()
     rows = TestClient(backend.app).get(GET, params={"limit": 0}).json()
     assert {r["symbol"] for r in rows} == set(frame["symbol"])
@@ -427,6 +442,16 @@ def test_full_pre_slice_publication(directory, monkeypatch):
     assert live["avwap_dist_pct"] is None
     assert live["spread_bps"] == live["intraday_from_open_pct"] == 0
     assert live["stale_trade_count"] == 1
+    assert live["observed_symbol_count"] == frame.height
+    assert live["universe_scanned"] == summary["universe_scanned"] == len(universe)
+    assert live["observed_snapshot_count"] == len(universe)
+    assert live["price_age_seconds"] == 1 and live["parquet_age_seconds"] == 0
+    assert by_symbol["QUAL00"]["price_age_seconds"] == MAX_ALLOWED_STALENESS_SEC + 1
+    for sym in ("QUAL01", "QUAL03", "QUAL05"):
+        assert by_symbol[sym]["source_path"] == "UNAVAILABLE"
+        assert by_symbol[sym]["price_age_seconds"] is by_symbol[sym]["last_price"] is None
+        assert by_symbol[sym]["daily_chg_pct"] is None
+    assert by_symbol["QUAL05"]["price_observed_at_utc"] is None
     assert by_symbol["QUAL04"]["vwap_dist_pct"] is by_symbol["QUAL04"]["avwap_dist_pct"] is None
     assert "REJECT" not in by_symbol or by_symbol["REJECT"]["last_price"] is None
     for field in (
@@ -518,6 +543,11 @@ def test_signed_change_at_display_limit(directory, monkeypatch, a_price, z_price
     client = TestClient(backend.app)
     rows = client.get(GET).json()
     assert len(rows) == 250 and rows[-1]["capped_count"] == 1
+    assert all(r["observed_symbol_count"] == r["universe_scanned"] == 251 for r in rows)
+    assert all(r["order_eligible"] is False for r in rows)
+    filtered = client.get(GET, params={"min_price": 1090, "limit": 3}).json()
+    assert len(filtered) == 3 and filtered[0]["capped_count"] == 246
+    assert filtered[0]["observed_symbol_count"] == filtered[0]["universe_scanned"] == 251
     assert rows[-1]["symbol"] == last
     assert rows[-1]["daily_chg_pct"] == rounded and not rows[-1]["order_eligible"]
     assert ranker.main(["--data-root", str(directory.parent), "--write-parquets"]) == 0
@@ -545,6 +575,8 @@ def test_observed_zero_then_expiry(directory, monkeypatch, capsys):
     assert pl.read_parquet(directory / RANKED).height == 0
     (status,) = TestClient(backend.app).get(GET).json()
     assert status["below_sweep_floor_count"] == 1
+    assert status["observed_symbol_count"] == 0
+    assert status["universe_scanned"] == status["observed_snapshot_count"] == 1
     assert status["missing_snapshot_count"] == 0
     assert status["halted_count"] is status["missing_prior_close_count"] is None
     capsys.readouterr()
