@@ -1206,13 +1206,30 @@ _GATE13_HARNESS = (
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+function Get-FixtureHealth([string]$Uri) {
+    $index = $global:Tier0TestRequests.Count
+    $global:Tier0TestRequests.Add($Uri)
+    $bodies = $global:Tier0TestScenario['bodies']
+    if ($Uri -cne 'http://127.0.0.1:20128/api/health' -or $index -ge $bodies.Count) {
+        throw 'fixture: unexpected health request'
+    }
+    if ($null -eq $bodies[$index]) { throw 'fixture: connection refused' }
+    return $bodies[$index]
+}
 function Invoke-WebRequest {
     [CmdletBinding()]
     param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing)
-    $global:Tier0TestRequests.Add($Uri)
-    $health = $global:Tier0TestScenario['health']
-    if ($null -eq $health) { throw 'fixture: connection refused' }
-    return [pscustomobject]@{ StatusCode = $health['status_code']; Content = $health['body'] }
+    $raw = Get-FixtureHealth $Uri
+    return [pscustomobject]@{
+        StatusCode = $global:Tier0TestScenario['status_code']
+        Content = $raw
+    }
+}
+function Invoke-RestMethod {
+    [CmdletBinding()]
+    param([string]$Uri, [int]$TimeoutSec, [switch]$UseBasicParsing)
+    $raw = Get-FixtureHealth $Uri
+    $raw | ConvertFrom-Json
 }
 function Join-Path {
     [CmdletBinding()]
@@ -1232,6 +1249,7 @@ function Write-Host {
     $global:Tier0TestConsole.Add("$ForegroundColor $Object")
 }
 $doubles = @('Invoke-WebRequest', 'Join-Path', 'Start-Process', 'Start-Sleep', 'Write-Host')
+$doubles += 'Invoke-RestMethod'
 foreach ($name in $doubles) {
     if ((Get-Command $name).CommandType -ne 'Function') { throw "$name is not a double here" }
 }
@@ -1257,12 +1275,19 @@ function Get-Statements {
     $source = ($statements[$from..$to] | ForEach-Object { $_.Extent.Text }) -join "`n"
     return [scriptblock]::Create($source)
 }
-foreach ($name in @('Record-Gate', 'Resolve-PreflightVerdict')) {
+foreach ($name in @('Record-Gate', 'Resolve-PreflightVerdict', 'Write-InfoLine')) {
     . ([scriptblock]::Create($statements[(Find-Statement "function $name ")].Extent.Text))
+}
+# The base predates the helper. Load its definition when present.
+foreach ($statement in $statements) {
+    if ($statement.Extent.Text.StartsWith('function Test-OmniHealthReply ')) {
+        . ([scriptblock]::Create($statement.Extent.Text))
+    }
 }
 $candidateLanes = Get-Statements '$CandidateLanes = ' '$CandidateLanes = '
 $gate13 = Get-Statements '$OmniUrl = ' 'Record-Gate -Name "omniroute_local_router"'
 $settleVerdict = Get-Statements '$GatesPassed = ' '$ReadyLanes = '
+$decision = Get-Statements 'if (-not $AllPassed)' 'exit 0'
 
 function Invoke-Gate13Scenario {
     param($Scenario)
@@ -1271,7 +1296,18 @@ function Invoke-Gate13Scenario {
     $global:Tier0TestJoins = [System.Collections.Generic.List[string]]::new()
     $global:Tier0TestConsole = [System.Collections.Generic.List[string]]::new()
     $Json = $false
-    $Reconcile = $false
+    $Reconcile = $Scenario['bodies'].Count -gt 1
+    if ($Reconcile) {
+        function omniroute { throw 'fixture: unexpected direct launch' }
+        function Start-Process {
+            param($FilePath, $ArgumentList, $WindowStyle)
+            if ($FilePath -ne 'omniroute') { throw 'fixture: unexpected process' }
+        }
+        function Start-Sleep {
+            param($Seconds)
+            if ($Seconds -ne 1) { throw 'fixture: unexpected delay' }
+        }
+    }
     $RepoRoot = $Scenario['repo_root']
     $Gates = [ordered]@{}
     $Failures = [System.Collections.Generic.List[string]]::new()
@@ -1293,7 +1329,11 @@ function Invoke-Gate13Scenario {
         }
     }
     . $settleVerdict
+    $exitScript = $Scenario['exit_script']
+    Set-Content -LiteralPath $exitScript -Value $decision.ToString()
+    & $exitScript
     return [ordered]@{
+        exit_code         = $LASTEXITCODE
         gate              = $Gates['omniroute_local_router']
         gates             = @($Gates.Keys)
         failures          = @($Failures)
@@ -1358,14 +1398,19 @@ def _gate13_scenario(
         storage_path.write_bytes(b"")  # an empty file is an SQLite database with no tables
     else:
         assert storage == "missing", storage
+    answer = _GATE13_HEALTH[health]
     return {
-        "health": _GATE13_HEALTH[health],
+        "bodies": [answer["body"] if answer else None],
+        "status_code": answer["status_code"] if answer else None,
+        "exit_script": str(host / "decision.ps1"),
         "env": _GATE13_HOST_ENV,
         "repo_root": _GATE13_REPO_ROOT,
         "paths": {
             _GATE13_PYTHON: str(python_path),
             _GATE13_STORAGE: str(storage_path),
             _GATE13_AUTOSTART: str(host / "OmniRoute.vbs"),
+            r"mise\installs\node": str(host),
+            r"mise\installs\node\global\node.exe": str(host / "absent-node.exe"),
         },
     }
 
@@ -1499,6 +1544,69 @@ def test_ps1_gate13_fails_when_health_is_not_ok(
         assert out["failures"] == [f"{_GATE13}: {gate['detail']}"], (health, out)
         assert out["console"] == [f"Red [FAIL] {_GATE13}: {gate['detail']}"], (health, out)
         assert (out["verdict"], out["passed"], out["gates_passed"]) == ("FAIL", False, 0)
+
+
+def _gate13_reply(tmp_path: Path, raw: str, *, retry: bool) -> dict[str, Any]:
+    scenario = _gate13_scenario(tmp_path, storage=2)
+    if not retry:
+        scenario["bodies"] = [raw]
+        (out,) = _gate13(scenario)
+        return out
+
+    # A degraded first response triggers the simulated start. Supply every possible retry.
+    scenario["bodies"] = ['{"status":"degraded"}'] + [raw] * 10
+    _, (out,) = _pwsh_json(_GATE13_HARNESS, (), TIER0_TEST_SCENARIOS=json.dumps([scenario]))
+    assert out["reconcile_actions"] == 1, out
+    assert out["gates"] == [_GATE13], out
+    return out
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["normal", "retry"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param('{"status":"degraded"}', id="unhealthy"),
+        pytest.param('{"status":true}', id="shape1"),
+        pytest.param('{"status":["ok"]}', id="shape2"),
+        pytest.param('{"status":["degraded","ok"]}', id="shape3"),
+        pytest.param('{"status":["ok","degraded"]}', id="shape4"),
+        pytest.param('[{"status":"ok"}]', id="shape5"),
+        pytest.param('[{"status":"degraded"},{"status":"ok"}]', id="shape6"),
+        pytest.param('[{"status":"ok"},{"status":"degraded"}]', id="shape7"),
+        pytest.param('{"status":', id="invalid-json"),
+    ],
+)
+def test_ps1_gate13_rejects_unhealthy_reply(tmp_path: Path, raw: str, retry: bool) -> None:
+    out = _gate13_reply(tmp_path, raw, retry=retry)
+    gate = out["gate"]
+    assert gate["ok"] is False, out
+    assert "status" not in gate
+    assert gate["healthy"] is False
+    assert gate["active_oauth_connections"] == 2
+    assert gate["detail"] == "health=False active_oauth_connections=2 autostart_vbs=False"
+    assert out["failures"] == [f"{_GATE13}: {gate['detail']}"]
+    assert out["console"][-1] == f"Red [FAIL] {_GATE13}: {gate['detail']}"
+    assert (out["verdict"], out["passed"], out["gates_passed"]) == ("FAIL", False, 0)
+    assert out["exit_code"] == 1
+    assert out["ready_lanes"] == []
+    assert out["requests"] == ["http://127.0.0.1:20128/api/health"] * (11 if retry else 1)
+
+
+@pytest.mark.parametrize(
+    ("raw", "retry"),
+    [
+        pytest.param('{"status":"ok","version":"fixture"}', False, id="extra-property"),
+        pytest.param('{"status":"OK"}', False, id="case-variant"),
+        pytest.param('{"status":"ok"}', True, id="healthy-retry"),
+    ],
+)
+def test_ps1_gate13_accepts_healthy_object(tmp_path: Path, raw: str, retry: bool) -> None:
+    out = _gate13_reply(tmp_path, raw, retry=retry)
+    assert out["gate"]["ok"] is True, out
+    assert out["gate"]["detail"] == "health=True active_oauth_connections=2 autostart_vbs=False"
+    assert (out["verdict"], out["passed"], out["gates_passed"]) == ("PASS", True, 1)
+    assert out["exit_code"] == 0
+    assert out["requests"] == ["http://127.0.0.1:20128/api/health"] * (2 if retry else 1)
 
 
 def test_ps1_gate13_entries_state_the_count_or_why_it_is_unknown(tmp_path: Path) -> None:
