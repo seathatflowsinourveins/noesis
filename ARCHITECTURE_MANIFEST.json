@@ -456,7 +456,7 @@
     },
     "fitness_bound_accepted_ratio": "42/42",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "fab5f0687599b7abd7e69ff7fe310f773c20eae14b4b38788947768a60e78a7d"
+    "corpus_sha256": "7563800c30dbd062b5a84152ab44d0917ed7b260711702c9592dedc56c8cdb8e"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1176,6 +1176,7 @@
     "docker/workspace.yaml",
     "docker/xerj.toml",
     "docs/AGENT_HARNESS_RUNBOOK.md",
+    "docs/API_BANK_RUNBOOK.md",
     "docs/ARCHITECTURE_LAYER_MANIFEST.md",
     "docs/CLEAN_ECOSYSTEM_MANIFEST.md",
     "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md",
@@ -1267,6 +1268,8 @@
     "evals/promptfoo_live/grade_live_harness.cjs",
     "evals/promptfoo_live/offline_provider.cjs",
     "evals/promptfoo_live/promptfooconfig.live.anthropic.yaml",
+    "evals/promptfoo_live/promptfooconfig.live.flash38.yaml",
+    "evals/promptfoo_live/promptfooconfig.live.neon.yaml",
     "evals/promptfoo_live/promptfooconfig.live.yaml",
     "evals/promptfoo_live/promptfooconfig.offline.yaml",
     "evals/symbolic_risk_crosshair.py",
@@ -1559,6 +1562,7 @@
     "tests/test_agent_runtime.py",
     "tests/test_algo_trader_plus_sync.py",
     "tests/test_alpaca_sim.py",
+    "tests/test_api_bank_scaffolding.py",
     "tests/test_architecture_manifest.py",
     "tests/test_ast_grep_no_handbuilt_plotly_chart.py",
     "tests/test_backtest_node_and_h110.py",
@@ -1726,6 +1730,7 @@
     "tests/windows_hardening/Evidence.Tests.ps1",
     "tests/windows_hardening/Host.Tests.ps1",
     "tests/windows_hardening/Native.Tests.ps1",
+    "tests/windows_hardening/Preflight.Tests.ps1",
     "tests/windows_hardening/Recovery.Tests.ps1",
     "tests/windows_hardening/Transitions.Tests.ps1",
     "upstream-map.toml",

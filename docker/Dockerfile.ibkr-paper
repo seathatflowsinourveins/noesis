@@ -1,6 +1,6 @@
 # Dedicated paper-only IBKR Gateway + IBC image with Openbox window manager
 # so IB Gateway Java dialogs receive reliable focus and keyboard input over VNC/noVNC.
-FROM ghcr.io/gnzsnz/ib-gateway:10.53.1b@sha256:88c0ea5289518544f50b46af5f121f9d438c0af2d62572b9fc79c2a4f489512b
+FROM ghcr.io/gnzsnz/ib-gateway:10.53.1c@sha256:d87c79dc1232803d409c65cb74da5c5696928d18bd95bad80598fbe6b86aa323
 
 LABEL org.opencontainers.image.title="tier0-sota-ibkr-paper" \
       org.opencontainers.image.description="Paper-only IBKR Gateway + IBC with Openbox WM for VNC/noVNC focus and keyboard reliability" \
