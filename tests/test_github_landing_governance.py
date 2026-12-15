@@ -4850,7 +4850,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ".github/test-durations-delta.xml"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T21:33:40Z",
+        "measured_at": "2026-12-15T21:39:32Z",
         "base_pair_count": 9766,
         "base_pairs_sha256": "4ea8bafa59e48918ad80468c2f67173c529ffb42480fc2de32ccffcffc60a52a",
         "unchanged_pair_count": 9766,
@@ -4867,12 +4867,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "7c544ffc769d5c168c0a03a35e0cdc0a86460d955753951b4423d6ebe43a4692",
-        "delta_pairs_sha256": "6cbe5093c7fad2553bf65ace9349caccedcda3ba65237b27f72516ee2ff8a5b0",
+        "junit_xml_sha256": "0acc27f032df3bc8ddf35182cba19a7e552037aca57d5a746183150ef859d11d",
+        "delta_pairs_sha256": "87181d3a4a151049838095c49a14b01ed50a9f6e3e14001dd929f4aeb02b4425",
     },
     "pair_count": 9775,
-    "pairs_sha256": "ecd865f6f1a7e21fc55bd8d6a6fbc709b0844ff00f7e769e0d016a1ffc456468",
-    "provenance_sha256": "459d643ee89a1c707c39add8a836eb15d20dfad0fe9b89ab748f430866e95559",
+    "pairs_sha256": "0edf34864150808840a09c756f6d62d7feca3a20e905d5250f67e20d203640ed",
+    "provenance_sha256": "859bd09a372ad243f1b176ad544e16dfa5e6580c69797936fb2ec39407031547",
 }
 
 

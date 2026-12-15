@@ -39,7 +39,50 @@ def snapshot(at: datetime, condition: str = "R", symbol: str = "NVDA") -> Snapsh
     )
 
 
+def _scan_clock_evidence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, quote: int | None, trade: int | None
+) -> tuple[str | None, bool]:
+    # Independent scanners keep the rejection watermark from conflating these cases.
+    sc, now = _make_stub_scanner()
+    assert sc.data_client
+    sdk = snapshot(now)
+    assert sdk.latest_quote and sdk.latest_trade
+    sdk.latest_quote = sdk.latest_quote.model_copy(
+        update={"timestamp": None if quote is None else now + timedelta(seconds=quote)}
+    )
+    sdk.latest_trade = sdk.latest_trade.model_copy(
+        update={"timestamp": None if trade is None else now + timedelta(seconds=trade)}
+    )
+    original = sc.data_client.get_stock_snapshot
+
+    def response(req: Any) -> dict[str, Any]:
+        return {sym: sdk if sym == "NVDA" else row for sym, row in original(req).items()}
+
+    monkeypatch.setattr(sc.data_client, "get_stock_snapshot", response)
+    result = sc.scan(now_utc=now, output_path=tmp_path / f"clock-{quote}-{trade}.json")
+    summary = result["full_market_sweep_summary"]
+    signed = summary["pure_signed_pct_movers"]["top_gainers"]
+    leader = next(r for r in signed if r["symbol"] == "NVDA")
+    assert leader["order_eligible"] is False
+    candidates = _paper_scanner_rows(result, {})
+    assert "TQQQ" in candidates
+    return leader["quote_reject_reason"], "NVDA" in candidates
+
+
 def test_scanner_to_paper(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # When both ticks are invalid the book reports the quote fault first.
+    for quote, trade, reason in (
+        (3600, 3600, "FUTURE_QUOTE"),
+        (3600, 0, "FUTURE_QUOTE"),
+        (0, 3600, "FUTURE_TRADE"),
+        (None, None, "UNDATED_QUOTE"),
+        (None, 0, "UNDATED_QUOTE"),
+        (0, None, "UNDATED_TRADE"),
+        (0, 0, None),
+        (-1, -2, None),
+    ):
+        assert _scan_clock_evidence(monkeypatch, tmp_path, quote, trade) == (reason, reason is None)
+
     sc, now = _make_stub_scanner()
     assert sc.data_client
     invalid = snapshot(now, "N")
