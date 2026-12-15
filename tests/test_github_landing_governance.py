@@ -4740,325 +4740,139 @@ TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION = "tier0.test-durations-provenance.v2"
 TEST_DURATIONS_MAX_AGE_DAYS = 90
 TEST_DURATIONS_MAX_FUTURE_SKEW_SECONDS = 300
 TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
-    "schema_version": TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+    "schema_version": "tier0.test-durations-provenance.v2",
     "source_mode": "main_push_green_plus_local_delta",
     "base_anchor": {
-        "schema_version": TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+        "schema_version": "tier0.test-durations-provenance.v2",
         "source_mode": "main_push_green",
         "workflow_file": ".github/workflows/ci.yml",
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49614504428,
+        "run_id": 49648939598,
         "run_attempt": 1,
-        "head_sha": "f8008b048d957e32597540cc248adae9391e94a1",
-        "checkout_sha": "f8008b048d957e32597540cc248adae9391e94a1",
-        "tree_sha": "762810a51155aaa3afaebb3e04265480652a1980",
-        "completed_at": "2026-12-15T18:38:30Z",
+        "head_sha": "a7002c3fbcd15e96f64667538a401d9f8bb04dc3",
+        "checkout_sha": "a7002c3fbcd15e96f64667538a401d9f8bb04dc3",
+        "tree_sha": "5813a022d2d7152f67f04e79db80150ec16edd7f",
+        "completed_at": "2026-12-15T21:28:07Z",
         "expected_shard_count": 5,
-        "pair_count": 9705,
-        "pairs_sha256": "1e3f7f14acedcf4540d539598ffaf800aa4db17541dd683f67ac9f23d4064621",
+        "pair_count": 9766,
+        "pairs_sha256": "4ea8bafa59e48918ad80468c2f67173c529ffb42480fc2de32ccffcffc60a52a",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49614504428,
+                "source_run_id": 49648939598,
                 "shard_index": 1,
-                "job_id": 152792812658,
+                "job_id": 152916327156,
                 "job_conclusion": "success",
-                "artifact_id": 16914439838,
-                "zip_sha256": "d3b03500c35dfdeed6e8a5b05f1d8639f979c7c93b98736be747b03f10504c82",
-                "xml_sha256": "e5108fd0f98496ce0d7004b0d27508c2a5354452733cb19eea0c7a9263058577",
-                "classed_node_count": 1937,
+                "artifact_id": 16931554386,
+                "zip_sha256": "864d2b734cf8c10fc16d358a11f7a188212be91afcd920660df739121adaa1bd",
+                "xml_sha256": "5b7a1939942ab9a216fee0294c76fe2c37fba3783d9dfdddb49b6f496ef18903",
+                "classed_node_count": 1949,
                 "shard_pairs_sha256": (
-                    "91c5fdc28a461e5f1f7c906992d44824965ae4e2a66ee39b3e4da0d2fb39e5cf"
+                    "5df68c81d2c17b2043b38714fec433faeca19e92a0adf0757080e43cfad32f15"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49614504428,
+                "source_run_id": 49648939598,
                 "shard_index": 2,
-                "job_id": 152792812657,
+                "job_id": 152916326805,
                 "job_conclusion": "success",
-                "artifact_id": 16917016079,
-                "zip_sha256": "a3f0163fd4bb828d81a9fa3bc9984140b86b4cf2d0bd6bdd5bf158c1c2a3b613",
-                "xml_sha256": "7667fa373998386c1e9f55a280decc230467188566e8500ad7eb4e6de15e446d",
-                "classed_node_count": 1954,
+                "artifact_id": 16932506473,
+                "zip_sha256": "49da26ca63be6239fff7509553b5d6ec110323fbfc5d0c011df21c8856d3faaf",
+                "xml_sha256": "f39d7f6ccb5a62a5185387646c96c88a17bcebaa0e3c156c9d1d3c6428497c8c",
+                "classed_node_count": 1964,
                 "shard_pairs_sha256": (
-                    "d52133cdc27415ee8ef2b12e96cf0fe0a22df01ad65c76622a02f1203687a303"
+                    "c33466741f5950750449b3efcc0607fcbf4be15561439001bc583a1342097f8f"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49614504428,
+                "source_run_id": 49648939598,
                 "shard_index": 3,
-                "job_id": 152792812583,
+                "job_id": 152916326904,
                 "job_conclusion": "success",
-                "artifact_id": 16915613971,
-                "zip_sha256": "1702318870851b565ca025f9599cd981b53b4d301fe4013ae5c394f0f84027fb",
-                "xml_sha256": "e0c4f625b4fbeabfe511243e7fb3db29bf3707aae14ad4d2f0cbc17f4b765a24",
-                "classed_node_count": 1938,
+                "artifact_id": 16932710905,
+                "zip_sha256": "939a5c9b57f4b117b89069f8ca247236fbd7a4269220b4e3ab767af78a2233c8",
+                "xml_sha256": "d815b10b05af84b1663c93951b41efc35b3b681f1cc62605df7c6ce4082fb638",
+                "classed_node_count": 1951,
                 "shard_pairs_sha256": (
-                    "bc17f1716d674aec8e82d953142b4cca3c1eef1f26741d70964e1d1ec3c20c7c"
+                    "c3f31007c1fc2d42e3742d6583c361d4583af037980e57d9b023b9b6979621f1"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49614504428,
+                "source_run_id": 49648939598,
                 "shard_index": 4,
-                "job_id": 152792813009,
+                "job_id": 152916326835,
                 "job_conclusion": "success",
-                "artifact_id": 16915373127,
-                "zip_sha256": "4ca026f702c377256ab76b46bc53b583eeeef0edf075d3ca832bec86afa2a654",
-                "xml_sha256": "202a3008a39a2d5880c12b080dc74b0e0978e69f74b82ddd833b1ab3878c4cb0",
-                "classed_node_count": 1938,
+                "artifact_id": 16932051314,
+                "zip_sha256": "d7ab0540bda6f6c8bd0d51f6eafbff9a6c5064935349eed3fb53e1765cd47020",
+                "xml_sha256": "7aa6bf36000cda63f4416449d2feba0a6fa64bfe2de2dbdee8a6adc33cef888b",
+                "classed_node_count": 1951,
                 "shard_pairs_sha256": (
-                    "4ae791458c712115a5985a5911918683edaaa9c22959c71952aea55619c81cfb"
+                    "11a997cbc29e67de5c9ec6813263535775d2e1a28b9113e842a43763b787f07c"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49614504428,
+                "source_run_id": 49648939598,
                 "shard_index": 5,
-                "job_id": 152792813418,
+                "job_id": 152916326745,
                 "job_conclusion": "success",
-                "artifact_id": 16915778775,
-                "zip_sha256": "ec45cfdfe92d5b79a5b1e1ded1e1cba77559e599cd0a05a30aa9ef0f164ac26d",
-                "xml_sha256": "43b466f754b968f21b32314a5031acfa0f30ca21dc9be36e1470acd908f2b8a6",
-                "classed_node_count": 1938,
+                "artifact_id": 16930614825,
+                "zip_sha256": "2a511cad8e2ff319769878102d7a7861c5e5f6b12f1b616fdb13d6cc11f6b456",
+                "xml_sha256": "27c8669e539980d35f9de72add042068586da3eeceb088742878be99374091c9",
+                "classed_node_count": 1951,
                 "shard_pairs_sha256": (
-                    "803270048a277e13f9f6dff9ec22bf8e3c5ef2b66b10b11ca823ae561494bf1c"
+                    "4f81ab25e9ad928d1410e0e5f64b089b0371f0e535779d7ec76c80ca95399806"
                 ),
             },
         },
-        "provenance_sha256": "9cd950b71d99768d14fff72c7b7e76a1296a205379631fb834138a8e0587e26f",
+        "provenance_sha256": "d29535e58d6de20dbc7a03c0b78492af43058b11f99f5abcf071e4f2400ce7f4",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            "export TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 "
-            "OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
-            "RAYON_NUM_THREADS=1; base=$TMPDIR/w22-p2fix-delta; env -u INSPECT_LOG_DIR "
-            "-u TIER0_MARKET_DATA_ROOT TIER0_DATA_ROOT=$base/data "
-            "SOTA_DATA_ROOT=$base/data TIER0_STATE_ROOT=$base/state nice -n 19 "
-            "$HOME/noesis/.venv/bin/python -m pytest -p no:xdist --basetemp=$base -p "
-            "no:cacheprovider --junitxml=.github/test-durations-delta.xml "
-            "tests/test_item1027_observer_feed_boundary.py "
-            "tests/test_wave22_tv_quote_integrity_and_scenarios.py "
-            "-q --tb=short && sed -i '' -E 's/ hostname=\"[^\"]*\"//' "
+            "export TMPDIR=$HOME/.cache/pytest-tmp "
+            "UV_PROJECT_ENVIRONMENT=$HOME/noesis/.venv OMP_NUM_THREADS=1 "
+            "MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
+            "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1; S=$(mktemp -d "
+            '"$TMPDIR/1150.XXXXXXXX"); export TIER0_DATA_ROOT=$S/data '
+            "SOTA_DATA_ROOT=$S/data TIER0_STATE_ROOT=$S/state "
+            "XDG_CACHE_HOME=$S/cache PYTHONPYCACHEPREFIX=$S/pyc HOME=$S/home "
+            "XDG_CONFIG_HOME=$S/config NUMBA_CACHE_DIR=$S/numba "
+            "PYTHONPATH=$PWD/src; env -u INSPECT_LOG_DIR -u "
+            "TIER0_MARKET_DATA_ROOT nice -n 19 $UV_PROJECT_ENVIRONMENT/bin/python"
+            " -m pytest -p no:xdist -p no:cacheprovider --basetemp=$S/delta "
+            "--junitxml=.github/test-durations-delta.xml tests/test_master1150.py"
+            " tests/test_tv_automation.py::test_overnight_display_evidence_and_sc"
+            "hedule tests/test_tv_automation.py::test_console_verifies_four_curre"
+            "nt_scripts_before_sync "
+            "tests/test_tv_automation.py::test_console_paper_rpm_and_scan_failure"
+            ' -q --tb=short && sed -i -E \'s/ hostname="[^"]*"//\' '
             ".github/test-durations-delta.xml"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T20:23:01Z",
-        "base_pair_count": 9705,
-        "base_pairs_sha256": "1e3f7f14acedcf4540d539598ffaf800aa4db17541dd683f67ac9f23d4064621",
-        "unchanged_pair_count": 9705,
+        "measured_at": "2026-12-15T21:33:40Z",
+        "base_pair_count": 9766,
+        "base_pairs_sha256": "4ea8bafa59e48918ad80468c2f67173c529ffb42480fc2de32ccffcffc60a52a",
+        "unchanged_pair_count": 9766,
         "added_node_ids": [
-            "tests/test_item1027_observer_feed_boundary.py::test_boundary_preserves_preset_bundle",
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_boundary_requires_a_completed_bars_request"
-                "[client]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_boundary_requires_a_completed_bars_request"
-                "[request]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_boundary_requires_a_completed_bars_request"
-                "[symbols]"
-            ),
-            "tests/test_item1027_observer_feed_boundary.py::test_boundary_with_bars_continues",
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_boundary_writes_nothing_until_first_closed_bar"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_empty_boundary_records_reason_without_publication"
-                "[2026-07-06 20:00:30-BOATS]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_empty_boundary_records_reason_without_publication"
-                "[2026-12-03 20:00:00-BOATS]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_empty_boundary_records_reason_without_publication"
-                "[2026-12-06 20:00:00-BOATS]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_empty_boundary_records_reason_without_publication"
-                "[2026-12-06 21:00:00-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_empty_boundary_records_reason_without_publication"
-                "[2026-12-07 20:00:00-BOATS]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_empty_boundary_records_reason_without_publication"
-                "[2026-12-07 20:00:59.999999-BOATS]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_empty_boundary_records_reason_without_publication"
-                "[2026-12-07 21:00:00-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_empty_boundary_records_reason_without_publication"
-                "[2026-12-07 21:00:59.999999-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_missing_snapshots_still_raise"
-                "[2026-12-07 20:00-BOATS]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_missing_snapshots_still_raise"
-                "[2026-12-07 21:00-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_missing_snapshots_still_raise"
-                "[2026-12-11 20:00-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_no_observer_keeps_existing_enrichment_path"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_observer_boundary_is_missing_data_to_execution"
-                "[funded-off]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_observer_boundary_is_missing_data_to_execution"
-                "[paper]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_other_empty_bars_raise_for_selected_feed"
-                "[2026-12-03 21:00-OVERNIGHT-BOATS]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_other_empty_bars_raise_for_selected_feed"
-                "[2026-12-07 06:30-PRE_MARKET-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_other_empty_bars_raise_for_selected_feed"
-                "[2026-12-07 12:00-RTH-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_other_empty_bars_raise_for_selected_feed"
-                "[2026-12-07 19:59-AFTER_HOURS-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_other_empty_bars_raise_for_selected_feed"
-                "[2026-12-07 20:01-OVERNIGHT-BOATS]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_other_empty_bars_raise_for_selected_feed"
-                "[2026-12-07 20:59-OVERNIGHT-BOATS]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_other_empty_bars_raise_for_selected_feed"
-                "[2026-12-07 21:01-OVERNIGHT-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_other_empty_bars_raise_for_selected_feed"
-                "[2026-12-07 23:00-OVERNIGHT-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_other_empty_bars_raise_for_selected_feed"
-                "[2026-12-08 00:00-OVERNIGHT-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_other_empty_bars_raise_for_selected_feed"
-                "[2026-12-11 20:00-CLOSED-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_other_empty_bars_raise_for_selected_feed"
-                "[2026-12-24 17:00-CLOSED-SIP]"
-            ),
-            (
-                "tests/test_item1027_observer_feed_boundary.py::"
-                "test_other_empty_bars_raise_for_selected_feed"
-                "[2026-12-24 21:00-CLOSED-SIP]"
-            ),
-            (
-                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
-                "test_causal_scenario_cohorts_and_avwap_parity"
-            ),
-            (
-                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
-                "test_enriched_session_vwap_fallback_preserves_proxy_provenance"
-            ),
-            (
-                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
-                "test_overnight_display_matches_bridge"
-                "[boats]"
-            ),
-            (
-                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
-                "test_overnight_display_matches_bridge"
-                "[legacy]"
-            ),
-            (
-                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
-                "test_overnight_display_matches_bridge"
-                "[post-midnight]"
-            ),
-            (
-                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
-                "test_overnight_display_matches_bridge"
-                "[sip]"
-            ),
-            (
-                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
-                "test_paper_farm_rpm_resolution_and_tv_fallback"
-            ),
-            (
-                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
-                "test_pine_bar_close_overnight_badge_and_alert_share_mechanism"
-            ),
-            (
-                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
-                "test_quote_integrity_preserves_signed_diagnostics"
-            ),
-            (
-                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
-                "test_same_scan_clock_skew_merges_enrichment_while_cross_scan_replaces"
-            ),
-            (
-                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
-                "test_scenario_evidence_cannot_cross_observation_times"
-            ),
-            (
-                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
-                "test_wave22_accepted_adrs_pins_and_risk_digest"
-            ),
+            ("tests/test_master1150.py::test_all_rejected_keeps_observations"),
+            ("tests/test_master1150.py::test_delayed_chunks_and_measured_zeros"),
+            ("tests/test_master1150.py::test_no_false_cohort"),
+            ("tests/test_master1150.py::test_scanner_to_paper"),
+            ("tests/test_master1150.py::test_sdk_status_latch"),
+            ("tests/test_master1150.py::test_source_clocks_and_duplicate_rejection"),
+            ("tests/test_tv_automation.py::test_console_paper_rpm_and_scan_failure"),
+            ("tests/test_tv_automation.py::test_console_verifies_four_current_scripts_before_sync"),
+            ("tests/test_tv_automation.py::test_overnight_display_evidence_and_schedule"),
         ],
         "removed_node_ids": [],
-        "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "2fa476a1effceeea153a37a345fce6cfe5fa449b3b8628ac3b2ac8e70c35b5b7",
-        "delta_pairs_sha256": "197721e4d5ab5f812e5da00c88550b68c86eab5dc49dc32b551c9c7d2304a6a0",
+        "junit_xml_path": ".github/test-durations-delta.xml",
+        "junit_xml_sha256": "7c544ffc769d5c168c0a03a35e0cdc0a86460d955753951b4423d6ebe43a4692",
+        "delta_pairs_sha256": "6cbe5093c7fad2553bf65ace9349caccedcda3ba65237b27f72516ee2ff8a5b0",
     },
-    "pair_count": 9749,
-    "pairs_sha256": "b6cbac3d1dcd221a9f3b5f7b38a4d512ceecdd1f9b0341b01fb0099f1b2e62d1",
-    "provenance_sha256": "40bc244ab1a6b9a1ab985905134aec26a418aac6899d6900dc9db807f0eec0b4",
+    "pair_count": 9775,
+    "pairs_sha256": "ecd865f6f1a7e21fc55bd8d6a6fbc709b0844ff00f7e769e0d016a1ffc456468",
+    "provenance_sha256": "459d643ee89a1c707c39add8a836eb15d20dfad0fe9b89ab748f430866e95559",
 }
 
 
