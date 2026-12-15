@@ -956,6 +956,39 @@
         "wsl_serve_profile": "~/.config/orca",
         "wsl_gui_retired": true
       }
+    },
+    "multi_model_workhorse_routing": {
+      "owner_rule": "Owner Rule #4 Multi-Model Workhorse & Watermark Policy (2026-12-14)",
+      "primary_dual_workhorses": [
+        {
+          "runtime": "antigravity",
+          "family": "google",
+          "model": "gemini-4-neon",
+          "effort": "xhigh",
+          "usage_posture": "aggressive_primary"
+        },
+        {
+          "runtime": "codex",
+          "family": "openai",
+          "framework": "codex@0.177.3",
+          "model": "gpt-6.3-astra",
+          "effort": "xhigh",
+          "usage_posture": "aggressive_execution_and_opposite_family_adversarial_verification"
+        }
+      ],
+      "targeted_selective_usage": {
+        "runtime": "claude_code",
+        "family": "anthropic",
+        "model": "claude-opus-5-5",
+        "auth_mode": "native-oauth-only",
+        "native_plugins": [
+          "code-review",
+          "pr-review-toolkit"
+        ],
+        "usage_posture": "selective_targeted_only",
+        "claude_fable_max_utilization_pct": 50,
+        "headroom_policy": "Strictly cap Claude Fable/Max subscription utilization at <= 50% to preserve headroom rather than draining to 82-100%; does not alter orca_account_failover.py DEFAULT_THRESHOLD_PCT=82.0 mechanical fallback."
+      }
     }
   },
   "live_hosted_portals": [
