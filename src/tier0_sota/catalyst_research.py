@@ -34,10 +34,7 @@ DEFAULT_CATALYST_RAG_INDEX: Final[str] = "tier0-catalyst-intelligence"
 DEFAULT_XERJ_EMBEDDING_DIM: Final[int] = 768
 DEFAULT_XERJ_EMBEDDING_MODEL: Final[str] = "embeddinggemma-2:740m-q8_0"
 DEFAULT_OMNIROUTE_API_BASE: Final[str] = "http://127.0.0.1:20128/v1"
-DEFAULT_OMNIROUTE_MODELS: Final[tuple[str, ...]] = (
-    "openai/auto/best-reasoning",
-    "openai/auto/best-coding",
-)
+DEFAULT_OMNIROUTE_MODELS: Final[tuple[str, ...]] = ("openai/gpt-6.3-astra",)
 DEFAULT_XERJ_URL: Final[str] = "http://127.0.0.1:19200"
 
 ALLOWED_CATALYST_ARCHETYPES: Final[frozenset[str]] = frozenset(
@@ -927,18 +924,16 @@ def recall_catalyst_memory_docs(
             context="recall_catalyst_memory_docs",
         )
 
+    def known_by_cutoff(doc: Mapping[str, Any]) -> bool:
+        known = doc.get("known_at_ns")
+        return as_of_ns is None or (type(known) is int and 0 < known <= as_of_ns)
+
     if offline:
         src_store = store if store is not None else _OFFLINE_MEMORY_STORE.get(clean_index, {})
         query_tokens = {tok for tok in re.split(r"\W+", clean_query.lower()) if tok}
         scored: list[tuple[int, str, dict[str, Any]]] = []
         for doc_id, doc in src_store.items():
-            doc_known = doc.get("known_at_ns")
-            if (
-                as_of_ns is not None
-                and isinstance(doc_known, int)
-                and not isinstance(doc_known, bool)
-                and doc_known > as_of_ns
-            ):
+            if not known_by_cutoff(doc):
                 continue
             haystack = f"{doc_id} {doc.get('title', '')} {doc.get('body', '')}".lower()
             overlap = sum(1 for tok in query_tokens if tok in haystack)
@@ -960,6 +955,15 @@ def recall_catalyst_memory_docs(
             }
         },
     }
+    if as_of_ns is not None:
+        # Filter before XERJ selects its top hits. Recheck the raw source below because a
+        # numeric mapping can coerce strings and floats that are invalid evidence clocks.
+        search_payload["query"] = {
+            "bool": {
+                "must": [search_payload["query"]],
+                "filter": [{"range": {"known_at_ns": {"gt": 0, "lte": as_of_ns}}}],
+            }
+        }
     resp = xerj_http_request(
         "POST",
         f"{base}/{clean_index}/_search",
@@ -972,15 +976,7 @@ def recall_catalyst_memory_docs(
         if not isinstance(hit, Mapping):
             continue
         src = hit.get("_source")
-        if not isinstance(src, Mapping):
-            continue
-        doc_known = src.get("known_at_ns")
-        if (
-            as_of_ns is not None
-            and isinstance(doc_known, int)
-            and not isinstance(doc_known, bool)
-            and doc_known > as_of_ns
-        ):
+        if not isinstance(src, Mapping) or not known_by_cutoff(src):
             continue
         results.append(dict(src) | {"_score": hit.get("_score")})
     return results[:lim]

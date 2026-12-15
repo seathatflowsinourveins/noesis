@@ -226,6 +226,15 @@ _ANTH_OPUS_55 = _anth_pricing(
     batch_cache_read_1m="0.10",
     cache_read_multiplier="0.05",
 )
+# https://platform.claude.com/docs/en/about-claude/pricing (2026-12-15).
+# Fable reads cost 2.5% of input. Opus and Sonnet 5.5 retain the rates above/below.
+_ANTH_FABLE_52 = _anth_pricing(
+    "8.00",
+    "40.00",
+    max_input_tokens=1_000_000,
+    batch_cache_read_1m="0.10",
+    cache_read_multiplier="0.025",
+)
 _ANTH_SONNET_45 = _anth_pricing(
     "3.00", "15.00", max_input_tokens=200_000, batch_cache_read_1m="0.15"
 )
@@ -250,6 +259,7 @@ _ANTH_HAIKU_45 = _anth_pricing("1.00", "5.00", max_input_tokens=200_000, batch_c
 
 DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
+        "claude-fable-5-2": _ANTH_FABLE_52,
         "claude-opus-4-5": _ANTH_OPUS_45,
         "claude-opus-4-5-20251101": _ANTH_OPUS_45,
         "claude-opus-4-6": _ANTH_OPUS_1M,
@@ -300,8 +310,27 @@ _OAI_GPT5_5 = _oai_pricing(
     long_batch_cache_read_1m="0.50",
 )
 
+# Standard text rates and whole-request long tier, verified 2026-12-15:
+# https://developers.openai.com/api/docs/models/gpt-6.3-astra
+# https://developers.openai.com/api/docs/guides/prompt-caching
+OPENAI_ASTRA_MODEL = "gpt-6.3-astra"
+_ASTRA_WRITE_30M = Decimal("1.25")
+_ASTRA_WRITE_12H = Decimal("2.50")
+_OAI_ASTRA_63 = _oai_pricing(
+    "8.00",
+    "40.00",
+    "0.05",
+    max_input_tokens=922_000,
+    batch_cache_read_1m="0.20",
+    long_threshold=272_000,
+    long_in_1m="16.00",
+    long_out_1m="60.00",
+    long_batch_cache_read_1m="0.40",
+)
+
 DEFAULT_OPENAI_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
+        OPENAI_ASTRA_MODEL: _OAI_ASTRA_63,
         "gpt-5": _OAI_GPT5,
         "gpt-5-2025-08-07": _OAI_GPT5,
         "gpt-5-mini": _OAI_GPT5_MINI,
@@ -371,11 +400,37 @@ _GOOGLE_FLASH_38 = ModelPricing(
     batch_cache_read_usd_per_1m=Decimal("0.075"),
 )
 
+# Standard and Batch text rates, verified 2026-12-15 at
+# https://aistudio.google.com/docs/pricing . Carbon and Hydrogen share Neon's implicit
+# caching and 50% batch discount. Embedding 2 is text input only here, never generateContent.
+_GOOGLE_EMBEDDING_MODEL = "gemini-embedding-2"
+_GOOGLE_EMBEDDING_2 = ModelPricing(
+    input_usd_per_1m=Decimal("0.20"),
+    output_usd_per_1m=Decimal("0"),
+    cache_read_multiplier=Decimal("1"),
+    cache_write_5m_multiplier=Decimal("1"),
+    cache_write_1h_multiplier=Decimal("1"),
+    max_input_tokens=8192,
+)
+
 DEFAULT_GOOGLE_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
         "gemini-3.5-flash-lite": _GOOGLE_FLASH_LITE_35,
         "gemini-3.8-flash": _GOOGLE_FLASH_38,
         "gemini-4-neon": _GOOGLE_NEON_4,
+        "gemini-4-carbon": replace(
+            _GOOGLE_NEON_4,
+            input_usd_per_1m=Decimal("4.00"),
+            output_usd_per_1m=Decimal("20.00"),
+            batch_cache_read_usd_per_1m=Decimal("0.10"),
+        ),
+        "gemini-4-hydrogen": replace(
+            _GOOGLE_NEON_4,
+            input_usd_per_1m=Decimal("1.50"),
+            output_usd_per_1m=Decimal("7.50"),
+            batch_cache_read_usd_per_1m=Decimal("0.0375"),
+        ),
+        _GOOGLE_EMBEDDING_MODEL: _GOOGLE_EMBEDDING_2,
     }
 )
 
@@ -402,7 +457,9 @@ class GoogleOutputBound:
 # - gemini-3.5-flash-lite: minimal/low/medium/high (lowest: MINIMAL), 65,536 output limit.
 # - gemini-4-neon: low/medium/high (lowest: LOW; minimal unsupported), 65,536 output limit.
 # - gemini-3.8-flash: low/medium/high (lowest: LOW; minimal unsupported), 65,536 output limit.
-# For all three, `max_output_tokens` bounds thought tokens and response tokens together.
+# Carbon and Hydrogen use the same 65,536 synchronous limit, with long decode disabled.
+# https://aistudio.google.com/docs/thinking and /docs/models/gemini-4-{carbon,hydrogen}
+# (2026-12-15). The output cap includes both thoughts and response tokens.
 DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL: Mapping[str, GoogleOutputBound] = MappingProxyType(
     {
         "gemini-3.5-flash-lite": GoogleOutputBound(
@@ -420,6 +477,8 @@ DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL: Mapping[str, GoogleOutputBound] = MappingP
             output_cap_bounds_thinking=True,
             max_output_tokens_limit=65_536,
         ),
+        "gemini-4-carbon": GoogleOutputBound("LOW", True, 65_536),
+        "gemini-4-hydrogen": GoogleOutputBound("LOW", True, 65_536),
     }
 )
 
@@ -518,6 +577,15 @@ def _assert_projected_spend_within_budget(
         + Decimal(write_1h) * pricing.cache_write_1h_multiplier
         + Decimal(write_5m) * pricing.cache_write_5m_multiplier
     )
+    if provider == "openai" and _normalize_model_id(model) == OPENAI_ASTRA_MODEL:
+        # The SDK may write the entire prefix. Reserve the longest billable retention.
+        weighted_input = Decimal(total_projected_input) * _ASTRA_WRITE_12H
+    if (
+        provider == "google"
+        and _normalize_model_id(model) == _GOOGLE_EMBEDDING_MODEL
+        and (max_output_tokens != 0 or write_1h or write_5m)
+    ):
+        raise ValueError("Gemini Embedding 2 accepts only text input for this meter")
     projected_input = weighted_input * batch_mult * pricing.input_usd_per_1m / _ONE_MILLION
     projected_output = (
         Decimal(max(0, max_output_tokens)) * batch_mult * pricing.output_usd_per_1m / _ONE_MILLION
@@ -1068,6 +1136,23 @@ def _unmeasured_telemetry(
     )
 
 
+def _astra_cache_writes(details: Mapping[str, Any]) -> tuple[int, Decimal]:
+    """OpenAI writes are included in input. An unsplit write costs the higher rate."""
+    writes = _validate_non_negative_int(
+        details.get("cache_write_tokens", 0), name="cache_write_tokens"
+    )
+    split = details.get("cache_write_tokens_details")
+    if split is None:
+        return writes, Decimal(writes) * _ASTRA_WRITE_12H
+    if not isinstance(split, Mapping):
+        raise ValueError("cache_write_tokens_details must be a mapping")
+    short = _validate_non_negative_int(split.get("ttl_30m_tokens", 0), name="ttl_30m_tokens")
+    long = _validate_non_negative_int(split.get("ttl_12h_tokens", 0), name="ttl_12h_tokens")
+    if short + long != writes:
+        raise ValueError("cache_write_tokens disagrees with the retention breakdown")
+    return writes, Decimal(short) * _ASTRA_WRITE_30M + Decimal(long) * _ASTRA_WRITE_12H
+
+
 def compute_prompt_cache_telemetry(
     usage: Mapping[str, Any] | None,
     *,
@@ -1227,6 +1312,12 @@ def compute_prompt_cache_telemetry(
         uncached_obs = total_input - cache_read_obs if cache_read_obs is not None else None
         cache_write_obs = write_1h_obs = write_5m_obs = None
         weighted_writes = Decimal("0")
+        if _normalize_model_id(model) == OPENAI_ASTRA_MODEL:
+            cache_write_obs, weighted_writes = _astra_cache_writes(details)
+            if cache_write_obs > uncached_input:
+                raise ValueError("OpenAI cached_tokens + cache_write_tokens exceeds total input")
+            uncached_input -= cache_write_obs
+            uncached_obs = uncached_input if cache_read_obs is not None else None
         pricing = _maybe_pricing(total_input)
     elif provider == "google":
         # `input_tokens` is the whole prompt, implicitly cached tokens included, and
@@ -1240,7 +1331,13 @@ def compute_prompt_cache_telemetry(
         details = (usage.get("input_tokens_details") or {}) if usage is not None else {}
         if not isinstance(details, Mapping):
             raise ValueError("Google token details must be a mapping")
-        if raw_in is None or raw_out is None or raw_in == 0 or raw_out == 0:
+        embedding = _normalize_model_id(model) == _GOOGLE_EMBEDDING_MODEL
+        if embedding:
+            if raw_out is not None and _validate_non_negative_int(raw_out, name="output_tokens"):
+                raise ValueError("Gemini Embedding 2 cannot report generation output")
+            if details.get("cached_tokens") or details.get("modality", "text") != "text":
+                raise ValueError("Gemini Embedding 2 is priced for uncached text only")
+        if raw_in is None or raw_in == 0 or (not embedding and (raw_out is None or raw_out == 0)):
             return _unmeasured_telemetry(
                 provider=provider,
                 model=model,
@@ -1252,7 +1349,7 @@ def compute_prompt_cache_telemetry(
                 prior_daily_spend_usd=prior_daily_spend_usd,
             )
         total_input = _validate_positive_int(raw_in, name="input_tokens")
-        output_tokens = _validate_positive_int(raw_out, name="output_tokens")
+        output_tokens = 0 if embedding else _validate_positive_int(raw_out, name="output_tokens")
         raw_cached = details.get("cached_tokens")
         cache_read_obs = (
             _validate_non_negative_int(raw_cached, name="cached_tokens")
@@ -1542,6 +1639,7 @@ __all__ = [
     "FORBIDDEN_GOOGLE_KEY_ENV_VARS",
     "GOOGLE_API_KEY_ENV",
     "GOOGLE_IMPLICIT_CACHE",
+    "OPENAI_ASTRA_MODEL",
     "GenAiProvider",
     "GoogleOutputBound",
     "ModelPricing",

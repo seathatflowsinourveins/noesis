@@ -92,9 +92,9 @@ from evals.decimal_meter import (  # noqa: E402
     resolve_google_lowest_thinking_level,
     resolve_google_output_bound_tokens,
     resolve_model_pricing,
-    resolve_otel_genai_provider_name,
 )
 from evals.genai_meter_receipt import (  # noqa: E402
+    genai_otel_attributes,
     publish_genai_meter_observations,
     resolve_genai_meter_receipt_dir,
 )
@@ -755,7 +755,10 @@ def emit_promptfoo_telemetry(
     _, canonical_model = canonicalize_genai_model_label(
         model, provider=provider, allow_other_fallback=True
     )
-    otel_provider_name = resolve_otel_genai_provider_name(provider)
+    attributes = {
+        **genai_otel_attributes(provider, canonical_model),
+        "noesis.framework": FRAMEWORK_LABEL,
+    }
     resource = Resource.create({"service.name": "noesis-promptfoo-live"})
     tp = TracerProvider(resource=resource)
     exporter_to_use = span_exporter
@@ -770,9 +773,7 @@ def emit_promptfoo_telemetry(
 
     tracer = tp.get_tracer("noesis.promptfoo_live", "1.0.0")
     with tracer.start_as_current_span("gen_ai.promptfoo.live_regression") as span:
-        span.set_attribute("gen_ai.system", otel_provider_name)
-        span.set_attribute("gen_ai.request.model", canonical_model)
-        span.set_attribute("noesis.framework", FRAMEWORK_LABEL)
+        span.set_attributes(attributes)
         span.set_attribute("noesis.usage_status", usage_status)
         span.set_attribute("noesis.usage_measured", usage_measured)
         if in_tok is not None:
@@ -820,32 +821,17 @@ def emit_promptfoo_telemetry(
         if in_tok is not None:
             tok_counter.add(
                 in_tok,
-                {
-                    "gen_ai.system": otel_provider_name,
-                    "gen_ai.token.type": "input",
-                    "gen_ai.request.model": canonical_model,
-                    "noesis.framework": FRAMEWORK_LABEL,
-                },
+                {**attributes, "gen_ai.token.type": "input"},
             )
         if out_tok is not None:
             tok_counter.add(
                 out_tok,
-                {
-                    "gen_ai.system": otel_provider_name,
-                    "gen_ai.token.type": "output",
-                    "gen_ai.request.model": canonical_model,
-                    "noesis.framework": FRAMEWORK_LABEL,
-                },
+                {**attributes, "gen_ai.token.type": "output"},
             )
         if cost_usd is not None:
             cost_counter.add(
                 cost_usd,
-                {
-                    "gen_ai.system": otel_provider_name,
-                    "gen_ai.token.type": "total",
-                    "gen_ai.request.model": canonical_model,
-                    "noesis.framework": FRAMEWORK_LABEL,
-                },
+                {**attributes, "gen_ai.token.type": "total"},
             )
         metrics_flushed = bool(mp.force_flush(5000))
         mp.shutdown()
@@ -1439,7 +1425,8 @@ def _run_google_paid_suite(
     ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap_usd)
     state = ledger.read()
     started = now()
-    prior_today = state.job_day_total_usd(POOL_LEDGER_JOB, started)
+    totals = state.job_day_totals_usd(started)
+    prior_today = totals.get(POOL_LEDGER_JOB, Decimal("0"))
     if prior_today + suite_worst_case > resolved_budget:
         raise DailyBudgetExceededError(
             f"Today's Promptfoo spend of USD {prior_today} plus the whole-suite worst case of "
@@ -1452,6 +1439,7 @@ def _run_google_paid_suite(
             f"worst case of USD {suite_worst_case} would pass the monthly cap of USD "
             f"{monthly_cap_usd}; the run is refused"
         )
+    ledger.check_daily_cap(totals, suite_worst_case)
     env = build_promptfoo_subprocess_env(provider="google", api_key=api_key)
     promptfoo_version = assert_pinned_promptfoo_version(resolved_bin, env=env)
 

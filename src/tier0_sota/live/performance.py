@@ -4815,6 +4815,7 @@ _GENAI_ALLOWED_ABSENT_REASONS: frozenset[str] = frozenset(
 _GENAI_ALLOWED_ATTR_KEYS: frozenset[str] = frozenset(
     {
         "gen_ai.provider.name",
+        "gen_ai.system",
         "gen_ai.operation.name",
         "gen_ai.request.model",
         "gen_ai.token.type",
@@ -4905,6 +4906,7 @@ def _validate_genai_base_attributes(rec: Mapping[str, Any]) -> dict[str, str]:
         ("streaming_rate.provider", sr_map.get("provider")),
         ("provider", rec.get("provider")),
         ("attributes.gen_ai.provider.name", raw_attrs.get("gen_ai.provider.name")),
+        ("attributes.gen_ai.system", raw_attrs.get("gen_ai.system")),
     ):
         if val is not None:
             norm_p = str(val).strip().lower()
@@ -5033,6 +5035,7 @@ def _validate_genai_base_attributes(rec: Mapping[str, Any]) -> dict[str, str]:
 
     return {
         "gen_ai.provider.name": provider,
+        "gen_ai.system": provider,
         "gen_ai.operation.name": operation_name,
         "gen_ai.request.model": anchor_canon,
         "tier0.genai.execution_mode": execution_mode,

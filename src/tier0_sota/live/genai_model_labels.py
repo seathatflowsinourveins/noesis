@@ -72,6 +72,7 @@ CANONICAL_GENAI_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = MappingProxyT
                 "gpt-5.5",
                 "gpt-5.5-2026-04-23",
                 "gpt-5.6",
+                "gpt-6.3-astra",
                 "o3",
                 "o3-2025-04-16",
                 "o3-mini",

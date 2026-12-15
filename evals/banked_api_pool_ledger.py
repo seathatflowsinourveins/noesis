@@ -4,8 +4,7 @@ The two scheduled paid jobs (the EDGAR catalyst run and the Promptfoo regression
 provider key whose billing page nobody on the host can read. This ledger is their pool guard:
 
 - Every paid call is reserved here at its projected worst case before it is made, and the
-  reserve is refused when the spend of the current UTC calendar month would pass
-  `BANKED_API_POOL_MONTHLY_CAP_USD`.
+  reserve must fit both the monthly cap and the shared UTC-day cap across jobs.
 - After the call the reserve is settled, at the amount the provider's usage gives or, when the
   usage is unknown, at the reserved worst case. A reserve that is never settled counts in full.
 - The file is append-only JSONL with mode 0600, at
@@ -50,6 +49,8 @@ except ImportError:  # pragma: no cover - exercised through monkeypatching on PO
 
 POOL_LEDGER_SCHEMA: str = "tier0.banked-api-pool-ledger.v1"
 BANKED_API_POOL_MONTHLY_CAP_USD: Decimal = Decimal("25.00")
+BANKED_API_POOL_DAILY_CAP_USD: Decimal = Decimal("20.00")
+POOL_DAILY_CAP_ENV: str = "TIER0_BANKED_API_POOL_DAILY_CAP_USD"
 BANKED_API_POOL_FRONTIER_MONTHLY_CAP_USD: Decimal = Decimal("200.00")
 POOL_MONTHLY_CAP_ENV: str = "TIER0_BANKED_API_POOL_MONTHLY_CAP_USD"
 POOL_SOFT_ALERT_RATIO: Decimal = Decimal("0.80")
@@ -85,7 +86,7 @@ class PoolLedgerError(RuntimeError):
 
 
 class PoolLedgerCapExceededError(PoolLedgerError):
-    """The reserve would take the month, or the job's day, past its limit."""
+    """The reserve would exceed the pool's monthly or daily cap or a job's daily budget."""
 
 
 class PoolLedgerLockTimeoutError(PoolLedgerError):
@@ -165,6 +166,22 @@ def resolve_pool_monthly_cap_usd(
     if not value.is_finite() or value <= Decimal("0"):
         raise PoolLedgerError(f"monthly_cap_usd must be a finite positive Decimal, got {value!r}")
     return value
+
+
+def resolve_pool_daily_cap_usd(
+    env: Mapping[str, str] | None = None, override: Decimal | None = None
+) -> Decimal:
+    """Shared by every job in a pool. An explicitly invalid cap always refuses."""
+    source = os.environ if env is None else env
+    if override is not None:
+        cap = _require_amount(override, what="pool_daily_cap_usd")
+    elif POOL_DAILY_CAP_ENV in source:
+        cap = _parse_amount(source[POOL_DAILY_CAP_ENV], what=POOL_DAILY_CAP_ENV)
+    else:
+        cap = BANKED_API_POOL_DAILY_CAP_USD
+    if cap <= 0:
+        raise PoolLedgerError("pool_daily_cap_usd must be a finite positive Decimal")
+    return cap
 
 
 def compute_pool_rotation_telemetry(
@@ -299,14 +316,20 @@ class LedgerState:
                 total += self._reserve_amount(entry)
         return total
 
-    def job_day_total_usd(self, job: str, now: datetime) -> Decimal:
-        """Spend of `job` on the UTC day `now` falls in; an unsettled reserve counts in full."""
+    def job_day_totals_usd(self, now: datetime) -> dict[str, Decimal]:
+        """Attribute charges to the reserve's UTC day, counting outstanding holds in full."""
         day = _require_aware_utc(now).date()
-        total = Decimal("0")
+        totals: dict[str, Decimal] = {}
         for entry in self.entries:
-            if entry.kind == _KIND_RESERVE and entry.job == job and entry.ts_utc.date() == day:
-                total += self._reserve_amount(entry)
-        return total
+            if entry.kind == _KIND_RESERVE:
+                job = str(entry.job)
+                totals.setdefault(job, Decimal("0"))
+                if entry.ts_utc.date() == day:
+                    totals[job] += self._reserve_amount(entry)
+        return totals
+
+    def job_day_total_usd(self, job: str, now: datetime) -> Decimal:
+        return self.job_day_totals_usd(now).get(job, Decimal("0"))
 
     def unsettled_reserves(self) -> tuple[LedgerEntry, ...]:
         return tuple(
@@ -463,6 +486,7 @@ class PoolLedger:
     pool: str
     lock_timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS
     monthly_cap_usd: Decimal | None = None
+    pool_daily_cap_usd: Decimal | None = None
 
     @classmethod
     def from_env(
@@ -471,17 +495,38 @@ class PoolLedger:
         env: Mapping[str, str] | None = None,
         lock_timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
         monthly_cap_usd: Decimal | str | None = None,
+        pool_daily_cap_usd: Decimal | None = None,
     ) -> PoolLedger:
         label = resolve_pool_ledger_label(env=env)
         folder = resolve_pool_ledger_dir(env=env)
         resolved_cap = resolve_pool_monthly_cap_usd(env=env, override=monthly_cap_usd)
+        daily_cap = resolve_pool_daily_cap_usd(env=env, override=pool_daily_cap_usd)
         pinned_cap = resolved_cap if (monthly_cap_usd is not None or env is not None) else None
         return cls(
             path=folder / pool_ledger_filename(label),
             pool=label,
             lock_timeout_seconds=lock_timeout_seconds,
             monthly_cap_usd=pinned_cap,
+            pool_daily_cap_usd=daily_cap,
         )
+
+    def check_daily_cap(
+        self,
+        totals: Mapping[str, Decimal],
+        amount: Decimal,
+        *,
+        pool_daily_cap_usd: Decimal | None = None,
+    ) -> None:
+        """Preflight a suite or call. The locked reserve repeats this with fresh totals."""
+        cap = resolve_pool_daily_cap_usd(override=self.pool_daily_cap_usd)
+        if pool_daily_cap_usd is not None:
+            cap = min(cap, resolve_pool_daily_cap_usd(override=pool_daily_cap_usd))
+        projected = sum(totals.values(), Decimal("0")) + amount
+        if projected > cap:
+            raise PoolLedgerCapExceededError(
+                f"pool {self.pool}: jobs would reach USD {projected} today, "
+                f"past the daily cap of USD {cap}; the call is refused"
+            )
 
     @property
     def lock_path(self) -> Path:
@@ -608,14 +653,15 @@ class PoolLedger:
         now: datetime,
         monthly_cap_usd: Decimal | None = None,
         job_daily_budget_usd: Decimal | None = None,
+        pool_daily_cap_usd: Decimal | None = None,
     ) -> Reservation:
         """Gate before one paid call: reserve its worst case, or refuse.
 
         Under the exclusive lock the whole file is validated, the reserve is refused when the
         month total plus this worst case would pass `monthly_cap_usd` (resolved via
         `resolve_pool_monthly_cap_usd()` when omitted) or the job's day total plus it would pass
-        `job_daily_budget_usd`, and otherwise the reserve line is appended and synced before the
-        lock is released.
+        `job_daily_budget_usd`. All jobs combined must fit the pool's UTC daily cap. A call
+        may tighten that cap. The reserve is appended and synced before the lock is released.
         """
         moment = _require_aware_utc(now)
         job_name = _require_text(job, what="job")
@@ -640,12 +686,14 @@ class PoolLedger:
                     f"pool {self.pool}: month {_month_of(moment)} would reach USD {month_after}, "
                     f"past the monthly cap of USD {cap}; the call is refused"
                 )
-            day_after = state.job_day_total_usd(job_name, moment) + amount
+            totals = state.job_day_totals_usd(moment)
+            day_after = totals.get(job_name, Decimal("0")) + amount
             if day_budget is not None and day_after > day_budget:
                 raise PoolLedgerCapExceededError(
                     f"pool {self.pool}: job {job_name} would reach USD {day_after} today, past "
                     f"its daily budget of USD {day_budget}; the call is refused"
                 )
+            self.check_daily_cap(totals, amount, pool_daily_cap_usd=pool_daily_cap_usd)
             line = self._line(
                 _KIND_RESERVE,
                 amount=amount,
@@ -783,7 +831,7 @@ class PoolLedger:
         state = self._read_validated()
         month_total = state.month_total_usd(moment)
         unsettled = state.unsettled_reserves()
-        jobs = sorted({str(entry.job) for entry in state.entries if entry.kind == _KIND_RESERVE})
+        totals = state.job_day_totals_usd(moment)
         rotation = compute_pool_rotation_telemetry(month_total_usd=month_total, monthly_cap_usd=cap)
         return {
             "schema": POOL_LEDGER_SCHEMA,
@@ -795,7 +843,9 @@ class PoolLedger:
             "monthly_cap_usd": str(cap),
             "remaining_under_cap_usd": str(cap - month_total),
             **rotation,
-            "job_day_totals_usd": {job: str(state.job_day_total_usd(job, moment)) for job in jobs},
+            "job_day_totals_usd": {job: str(totals[job]) for job in sorted(totals)},
+            "pool_day_total_usd": str(sum(totals.values(), Decimal("0"))),
+            "pool_daily_cap_usd": str(resolve_pool_daily_cap_usd(override=self.pool_daily_cap_usd)),
             "line_count": len(state.entries),
             "unsettled_reserve_count": len(unsettled),
             "unsettled_reserve_usd": str(sum((e.amount_usd for e in unsettled), Decimal("0"))),

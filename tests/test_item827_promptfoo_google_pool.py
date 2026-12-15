@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -797,10 +798,17 @@ def test_subprocess_environment_is_an_allowlist(
         "DOTENV_CONFIG_PATH",
         "GEMINI_API_KEY",
     }
+    # Check the exact process environment before the interpreter can add platform keys.
+    assert (
+        set(pf.build_promptfoo_subprocess_env(provider="google", api_key=POOL_FIXTURE_GEMINI_KEY))
+        == allowed
+    )
+    startup_keys = {"LC_CTYPE"}
+    if sys.platform == "darwin":
+        startup_keys.add("__CF_USER_TEXT_ENCODING")
     for call in calls:
         env = call["env"]
-        # LC_CTYPE is set by the fake's own interpreter at start-up, not passed by the runner.
-        assert set(env) - {"LC_CTYPE"} == allowed
+        assert set(env) - startup_keys == allowed
         assert env["GEMINI_API_KEY"] == POOL_FIXTURE_GEMINI_KEY
         assert env["PATH"] == os.environ["PATH"]
         assert env["HOME"] == os.environ["HOME"]

@@ -107,6 +107,9 @@ def test_google_price_row_is_the_documented_standard_tier() -> None:
         MODEL,
         "gemini-3.8-flash",
         "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-embedding-2",
     }
 
 
@@ -1215,22 +1218,27 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
     exec(compile(code, _EDGAR_SERVICE, "exec"), {})  # noqa: S102
     printed = json.loads(capsys.readouterr().out)
     assert printed["status"] == "OK"
-    (digest, config, use_dbos), (digest_2, _, _) = captured[0], captured[0]
+    digest, config, use_dbos = captured[0]
     assert use_dbos is True
     assert (config.provider, config.model) == ("google", MODEL)
     assert config.daily_budget_usd == Decimal("0.50")
     assert config.max_output_tokens == 1024
     assert config.allow_postwall_live is False
-    # A filing id of its own per run: yesterday's receipt is never replayed as today's run.
-    assert re.fullmatch(r".+-run-[0-9a-f]{12}", digest.filing_id)
+    # A schedule invocation has its own id. DBOS sees the original accession on every run.
+    assert (
+        digest.filing_id == defs._load_prewall_edgar_digest(pool.data_root / "manifests").filing_id
+    )
     exec(compile(code, _EDGAR_SERVICE, "exec"), {})  # noqa: S102
-    assert captured[1][0].filing_id != digest_2.filing_id
+    assert captured[1][0].filing_id == digest.filing_id
+    assert config.run_id and captured[1][1].run_id != config.run_id
     receipt = json.loads(
         (
             pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
         ).read_text()
     )
     assert receipt["pool_ledger_at_start"]["pool"] == pool.label
+    assert receipt["run_id"] == captured[1][1].run_id
+    assert receipt["filing_id"] == digest.filing_id
     assert receipt["workflow_receipt"]["pool_ledger"] == {"settled_usd": "0.000645"}
 
 

@@ -33,7 +33,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from evals.decimal_meter import PromptCacheTelemetry, canonicalize_genai_model_label
+from evals.decimal_meter import (
+    GenAiProvider,
+    PromptCacheTelemetry,
+    canonicalize_genai_model_label,
+    resolve_otel_genai_provider_name,
+)
 
 try:  # POSIX advisory lock; absent on Windows, where the two writers never overlap.
     import fcntl as _fcntl
@@ -126,6 +131,16 @@ def compute_genai_receipt_content_sha256(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def genai_otel_attributes(provider: GenAiProvider, model: str) -> dict[str, str]:
+    """Keep the current provider name and the legacy system label identical on every signal."""
+    name = resolve_otel_genai_provider_name(provider)
+    return {
+        "gen_ai.provider.name": name,
+        "gen_ai.system": name,
+        "gen_ai.request.model": model,
+    }
+
+
 def build_genai_meter_observation(
     telemetry: PromptCacheTelemetry,
     *,
@@ -168,9 +183,8 @@ def build_genai_meter_observation(
         "execution_mode": execution_mode,
         "workload": workload,
         "attributes": {
-            "gen_ai.provider.name": telemetry.provider,
+            **genai_otel_attributes(telemetry.provider, model_label),
             "gen_ai.operation.name": operation_name,
-            "gen_ai.request.model": model_label,
             "tier0.genai.execution_mode": execution_mode,
             "tier0.genai.cache_ttl": telemetry.cache_ttl,
             "tier0.genai.workload": workload,

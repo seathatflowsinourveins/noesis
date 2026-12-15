@@ -31,6 +31,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import urllib.parse
@@ -65,10 +66,12 @@ from evals.banked_api_pool_ledger import (
     PoolLedgerCapExceededError,
     UsageSource,
     compute_pool_rotation_telemetry,
+    resolve_pool_ledger_dir,
     resolve_pool_monthly_cap_usd,
 )
 from evals.decimal_meter import (
     GOOGLE_IMPLICIT_CACHE,
+    OPENAI_ASTRA_MODEL,
     TELEMETRY_FAILED_STATUS,
     DailyBudgetExceededError,
     GenAiProvider,
@@ -89,9 +92,9 @@ from evals.decimal_meter import (
     resolve_google_api_key,
     resolve_google_lowest_thinking_level,
     resolve_google_output_bound_tokens,
-    resolve_otel_genai_provider_name,
 )
 from evals.genai_meter_receipt import (
+    genai_otel_attributes,
     publish_genai_meter_observation,
     resolve_genai_meter_receipt_dir,
 )
@@ -171,6 +174,14 @@ def resolve_live_mlflow_tracking_uri(uri: str | None = None) -> str:
     return candidate.rstrip("/")
 
 
+def _stable_filing_id(filing_id: str) -> str:
+    """Remove only the 12-hex nonce previously appended by the weekday service."""
+    stable = re.sub(r"-run-[0-9a-f]{12}$", "", filing_id.strip())
+    if not stable:
+        raise ValueError("A stable filing_id is required")
+    return stable
+
+
 def compute_filing_idempotency_digest(
     digest: SecFilingDigest,
     *,
@@ -178,8 +189,24 @@ def compute_filing_idempotency_digest(
     model: str,
     allow_postwall_live: bool = False,
 ) -> str:
-    """Compute deterministic SHA-256 idempotency key for a filing + model invocation."""
-    pit_date = assert_pit_holdout_seal(digest.filing_date, allow_postwall_live=allow_postwall_live)
+    """One DBOS workflow per accession, even across model changes or refreshed excerpts.
+
+    The provider and model arguments remain for callers of the original public interface.
+    """
+    assert_pit_holdout_seal(digest.filing_date, allow_postwall_live=allow_postwall_live)
+    return canonical_sha256(
+        {
+            "schema": "tier0.edgar-catalyst-idempotency.v2",
+            "filing_id": _stable_filing_id(digest.filing_id),
+        }
+    )
+
+
+def _legacy_invocation_digest(digest: SecFilingDigest, config: WorkflowRunConfig) -> str:
+    """Read through to existing v1 records on the first run after an upgrade."""
+    pit_date = assert_pit_holdout_seal(
+        digest.filing_date, allow_postwall_live=config.allow_postwall_live
+    )
     payload = {
         "schema": "tier0.edgar-catalyst-idempotency.v1",
         "filing_id": digest.filing_id,
@@ -188,8 +215,8 @@ def compute_filing_idempotency_digest(
         "pit_date": pit_date.isoformat(),
         "excerpt_sha256": hashlib.sha256(digest.excerpt_text.encode("utf-8")).hexdigest(),
         "items": list(digest.items),
-        "provider": provider,
-        "model": model,
+        "provider": config.provider,
+        "model": config.model,
     }
     return canonical_sha256(payload)
 
@@ -223,6 +250,28 @@ class IdempotencyRegister:
         if row is None:
             return None
         return {"status": str(row[0]), "receipt": json.loads(str(row[1]))}
+
+    def find_legacy(
+        self, digest: SecFilingDigest, config: WorkflowRunConfig
+    ) -> dict[str, Any] | None:
+        """Check prior reservations and completed receipts written before stable keys."""
+        previous = self.get(_legacy_invocation_digest(digest, config))
+        if previous is not None:
+            return previous
+        # Old scheduled keys included a random suffix. The register kept that id in
+        # reservation metadata and the accession in completed briefs.
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT status, receipt_json FROM edgar_catalyst_idempotency "
+                "WHERE json_extract(receipt_json, '$.run_id') IS NULL "
+                "ORDER BY updated_at_utc DESC"
+            )
+            for status, raw in rows:
+                receipt = json.loads(raw)
+                old_id = receipt.get("filing_id") or receipt.get("brief", {}).get("accession")
+                if old_id and _stable_filing_id(old_id) == digest.filing_id:
+                    return {"status": status, "receipt": receipt}
+        return None
 
     def reserve(self, digest_sha256: str, metadata: Mapping[str, Any]) -> bool:
         """Atomically reserve digest; return False if already reserved or completed."""
@@ -278,6 +327,7 @@ class WorkflowRunConfig:
     genai_meter_receipt_dir: Path | None = None
     transport: str | None = None
     omniroute_base_url: str | None = None
+    run_id: str | None = None
 
 
 def resolve_edgar_catalyst_model(
@@ -500,7 +550,8 @@ def _funded_run_gate(
     ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap_usd)
     state = ledger.read()
     worst_case = Decimal(str(preflight["projected_worst_case_usd"]))
-    prior_today = max(config.prior_daily_spend_usd, state.job_day_total_usd(POOL_LEDGER_JOB, now))
+    totals = state.job_day_totals_usd(now)
+    prior_today = max(config.prior_daily_spend_usd, totals.get(POOL_LEDGER_JOB, Decimal("0")))
     _assert_projected_spend_within_budget(
         provider="google",
         model=config.model,
@@ -517,6 +568,7 @@ def _funded_run_gate(
             f"USD {worst_case} would pass the monthly cap of USD "
             f"{monthly_cap_usd}; the run is refused"
         )
+    ledger.check_daily_cap(totals, worst_case)
     rotation = compute_pool_rotation_telemetry(
         month_total_usd=month_total,
         monthly_cap_usd=monthly_cap_usd,
@@ -738,6 +790,7 @@ def extract_usage_for_decimal_meter(
     usage_obj: Any,
     *,
     provider: GenAiProvider,
+    model: str | None = None,
 ) -> dict[str, Any] | None:
     """Convert Pydantic AI `RunUsage` into `decimal_meter` input with zero double-counting.
 
@@ -746,8 +799,8 @@ def extract_usage_for_decimal_meter(
     - Anthropic (`evals/decimal_meter.py`): expects `input_tokens` = uncached input only,
       and sums `uncached + cache_read + cache_write`. We subtract `cache_read + cache_write`
       (clamped >= 0) and preserve any 1h/5m cache-write breakdown.
-    - OpenAI (`evals/decimal_meter.py`): expects `input_tokens` = total input inclusive of
-      `input_tokens_details.cached_tokens`, and computes `uncached = total - cached`.
+    - OpenAI: input includes reads and writes. RunUsage retains the aggregate write count
+      without a retention breakdown, so the meter uses the higher rate for Astra.
     - Google (verified against the locked genai-prices 0.3.0 extractor): `input_tokens` is
       `promptTokenCount` (cached tokens included) plus `toolUsePromptTokenCount`, and
       `output_tokens` is `candidatesTokenCount`
@@ -806,10 +859,13 @@ def extract_usage_for_decimal_meter(
                 }
         return usage_dict
 
+    token_details = {"cached_tokens": cache_read}
+    if model is not None and _normalize_model_id(model) == OPENAI_ASTRA_MODEL:
+        token_details["cache_write_tokens"] = cache_write
     return {
         "input_tokens": in_tok,
         "output_tokens": out_tok,
-        "input_tokens_details": {"cached_tokens": cache_read},
+        "input_tokens_details": token_details,
     }
 
 
@@ -943,7 +999,10 @@ def _emit_otel_and_mlflow(
     _, canonical_model = canonicalize_genai_model_label(
         config.model, provider=config.provider, allow_other_fallback=True
     )
-    otel_provider_name = resolve_otel_genai_provider_name(config.provider)
+    attributes = {
+        **genai_otel_attributes(config.provider, canonical_model),
+        "noesis.framework": FRAMEWORK_LABEL,
+    }
     resource = Resource.create({"service.name": "noesis-edgar-catalyst-workflow"})
     tp = TracerProvider(resource=resource)
     exporter_to_use = span_exporter
@@ -958,9 +1017,7 @@ def _emit_otel_and_mlflow(
 
     tracer = tp.get_tracer("noesis.edgar_catalyst_workflow", "1.0.0")
     with tracer.start_as_current_span("gen_ai.pydantic_ai.dbos.edgar_catalyst") as span:
-        span.set_attribute("gen_ai.system", otel_provider_name)
-        span.set_attribute("gen_ai.request.model", canonical_model)
-        span.set_attribute("noesis.framework", FRAMEWORK_LABEL)
+        span.set_attributes(attributes)
         span.set_attribute("noesis.usage_status", telemetry.usage_status)
         span.set_attribute("noesis.usage_measured", telemetry.usage_measured)
         if telemetry.total_input_tokens is not None:
@@ -1012,32 +1069,17 @@ def _emit_otel_and_mlflow(
         if telemetry.total_input_tokens is not None:
             tok_counter.add(
                 int(telemetry.total_input_tokens),
-                {
-                    "gen_ai.system": otel_provider_name,
-                    "gen_ai.token.type": "input",
-                    "gen_ai.request.model": canonical_model,
-                    "noesis.framework": FRAMEWORK_LABEL,
-                },
+                {**attributes, "gen_ai.token.type": "input"},
             )
         if telemetry.output_tokens is not None:
             tok_counter.add(
                 int(telemetry.output_tokens),
-                {
-                    "gen_ai.system": otel_provider_name,
-                    "gen_ai.token.type": "output",
-                    "gen_ai.request.model": canonical_model,
-                    "noesis.framework": FRAMEWORK_LABEL,
-                },
+                {**attributes, "gen_ai.token.type": "output"},
             )
         if telemetry.cache_read_input_tokens is not None and telemetry.cache_read_input_tokens > 0:
             tok_counter.add(
                 int(telemetry.cache_read_input_tokens),
-                {
-                    "gen_ai.system": otel_provider_name,
-                    "gen_ai.token.type": "cache_read",
-                    "gen_ai.request.model": canonical_model,
-                    "noesis.framework": FRAMEWORK_LABEL,
-                },
+                {**attributes, "gen_ai.token.type": "cache_read"},
             )
         if (
             telemetry.cache_creation_input_tokens is not None
@@ -1045,22 +1087,12 @@ def _emit_otel_and_mlflow(
         ):
             tok_counter.add(
                 int(telemetry.cache_creation_input_tokens),
-                {
-                    "gen_ai.system": otel_provider_name,
-                    "gen_ai.token.type": "cache_creation",
-                    "gen_ai.request.model": canonical_model,
-                    "noesis.framework": FRAMEWORK_LABEL,
-                },
+                {**attributes, "gen_ai.token.type": "cache_creation"},
             )
         if telemetry.estimated_total_cost_usd is not None:
             cost_counter.add(
                 float(telemetry.estimated_total_cost_usd),
-                {
-                    "gen_ai.system": otel_provider_name,
-                    "gen_ai.token.type": "total",
-                    "gen_ai.request.model": canonical_model,
-                    "noesis.framework": FRAMEWORK_LABEL,
-                },
+                {**attributes, "gen_ai.token.type": "total"},
             )
         metrics_flushed = bool(mp.force_flush(5000))
         mp.shutdown()
@@ -1125,6 +1157,7 @@ def _run_preflight_step_impl(run_token: str) -> dict[str, Any]:
         ctx.idem_digest,
         {
             "filing_id": ctx.digest.filing_id,
+            "run_id": ctx.config.run_id,
             "provider": ctx.config.provider,
             "model": ctx.config.model,
         },
@@ -1259,7 +1292,9 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
         brief = result.output
         if not isinstance(brief, CatalystTriageBrief):
             brief = CatalystTriageBrief.model_validate(brief)
-        usage_dict = extract_usage_for_decimal_meter(result.usage, provider=ctx.config.provider)
+        usage_dict = extract_usage_for_decimal_meter(
+            result.usage, provider=ctx.config.provider, model=ctx.config.model
+        )
         return {
             "brief": brief.model_dump(mode="json"),
             "usage": usage_dict,
@@ -1438,6 +1473,8 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         ),
         "status": status,
         "deduplicated": False,
+        "filing_id": ctx.digest.filing_id,
+        "run_id": ctx.config.run_id,
         "idempotency_digest_sha256": ctx.idem_digest,
         "dbos_workflow_id": ctx.idem_digest if ctx.use_dbos else None,
         "advisory_only": brief.advisory.advisory_only,
@@ -1505,10 +1542,16 @@ def run_edgar_catalyst_workflow(
     """
     # Fail-closed validation BEFORE opening DBOS or touching any state.
     resolve_live_mlflow_tracking_uri(config.mlflow_tracking_uri)
+    digest = replace(digest, filing_id=_stable_filing_id(digest.filing_id))
+    if config.run_id is None:
+        config = replace(config, run_id=uuid.uuid4().hex)
     preflight = _preflight_validate(digest, config)
     idem_digest = str(preflight["idempotency_digest_sha256"])
     funded = model_override is None
 
+    if funded and config.state_dir is None:
+        # A paid invocation must never use a temporary register that disappears on exit.
+        config = replace(config, state_dir=resolve_pool_ledger_dir() / "edgar_catalyst_state")
     if config.state_dir is None:
         temp_dir_ctx: tempfile.TemporaryDirectory[str] | None = tempfile.TemporaryDirectory(
             prefix="noesis_dbos_"
@@ -1521,11 +1564,15 @@ def run_edgar_catalyst_workflow(
     register = IdempotencyRegister(state_root / "idempotency_register.sqlite")
 
     try:
-        existing = register.get(idem_digest)
+        existing = register.get(idem_digest) or register.find_legacy(digest, config)
         if existing is not None:
             if existing["status"] in {"COMPLETED", "METER_FAILED"}:
                 cached = dict(existing["receipt"])
                 cached["deduplicated"] = True
+                cached["original_run_id"] = cached.get("run_id")
+                cached["run_id"] = config.run_id
+                cached["filing_id"] = digest.filing_id
+                cached["request_count"] = 0
                 return cached
             raise RuntimeError(
                 f"Idempotency reservation already active for {idem_digest}; "
