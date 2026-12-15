@@ -1,6 +1,6 @@
 # T4 public synthetic controls
 
-CI runs Promptfoo 0.126.0 in its official image, with the suite mounted read-only and networking disabled. To reproduce its checks locally from this directory, use a fresh output directory and record the start before running either evaluation.
+CI runs Promptfoo 0.127.0 in its official image, with the suite mounted read-only and networking disabled. To reproduce its checks locally from this directory, use a fresh output directory and record the start before running either evaluation.
 
 ```sh
 export T4_RESULTS_DIR="$(mktemp -d)"
