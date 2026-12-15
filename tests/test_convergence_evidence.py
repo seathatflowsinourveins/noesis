@@ -26,7 +26,7 @@ def station(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     (repo / ".codex").mkdir(parents=True)
     (repo / "src").symlink_to(ROOT / "src", target_is_directory=True)
     (repo / ".codex/config.toml").write_text(
-        'model="gpt-6.2-astra"\nmodel_reasoning_effort="xhigh"\nservice_tier="default"\n'
+        'model="gpt-6.3-astra"\nmodel_reasoning_effort="xhigh"\nservice_tier="default"\n'
         "[features]\nfast_mode=false\nultrafast_mode=false\n"
     )
     monkeypatch.setenv("TIER0_STATE_ROOT", str(tmp_path))
