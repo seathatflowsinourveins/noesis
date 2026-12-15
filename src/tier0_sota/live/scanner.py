@@ -58,7 +58,11 @@ from alpaca.data.requests import (
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.enums import AssetBorrowStatus, AssetClass, AssetStatus
 from alpaca.trading.requests import GetAssetsRequest, GetOptionContractsRequest
-from nautilus_trader.indicators import AverageTrueRange
+from nautilus_trader.indicators import (
+    AverageTrueRange,
+    MovingAverageType,
+    VolumeWeightedAveragePrice,
+)
 from requests import Response
 from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException, Timeout
@@ -564,23 +568,65 @@ def _compute_hidden_volume_ratio(rvol: float, bars: Sequence[Any], atr_val: floa
     return round(rvol / max(0.25, last_range / max(atr_val, 1e-6)), 3)
 
 
+def _nautilus_session_vwap(
+    bars: Sequence[Any],
+    *,
+    fallback_close_hl: bool = False,
+) -> float | None:
+    """Compute session VWAP via upstream NautilusTrader v2 `VolumeWeightedAveragePrice`."""
+    indicator = VolumeWeightedAveragePrice()
+    for bar in bars:
+        bv = _f(_ga(bar, "volume"), 0.0)
+        if bv <= 0.0:
+            continue
+        hi = _f(_ga(bar, "high"), 0.0)
+        lo = _f(_ga(bar, "low"), 0.0)
+        cl = _f(_ga(bar, "close"), 0.0)
+        if fallback_close_hl:
+            if cl <= 0.0:
+                continue
+            tp = ((hi if hi > 0.0 else cl) + (lo if lo > 0.0 else cl) + cl) / 3.0
+        else:
+            tp = (hi + lo + cl) / 3.0
+        indicator.update_raw(tp, bv)
+    if not indicator.initialized:
+        return None
+    vwap = float(indicator.value)
+    return vwap if vwap > 0.0 else None
+
+
+def _nautilus_short_history_atr(bars: Sequence[Any]) -> float | None:
+    """Compute short-history simple ATR via upstream NautilusTrader v2 `AverageTrueRange`."""
+    valid_ohlc: list[tuple[float, float, float]] = []
+    prev_c: float | None = None
+    for bar in bars:
+        hi = _f(_ga(bar, "high"), 0.0)
+        lo = _f(_ga(bar, "low"), 0.0)
+        cl = _f(_ga(bar, "close"), 0.0)
+        if hi > 0.0 and lo > 0.0 and hi >= lo:
+            eff_cl = cl if cl > 0.0 else (prev_c if prev_c is not None else lo)
+            valid_ohlc.append((hi, lo, eff_cl))
+            if cl > 0.0:
+                prev_c = cl
+    if len(valid_ohlc) < 2:
+        return None
+    short_atr = AverageTrueRange(
+        len(valid_ohlc),
+        MovingAverageType.Simple,
+        use_previous=True,
+    )
+    for hi, lo, cl in valid_ohlc:
+        short_atr.update_raw(hi, lo, cl)
+    if short_atr.initialized and short_atr.value > 0.0:
+        return float(short_atr.value)
+    return None
+
+
 def _causal_prior_vwap(sess_bars: Sequence[Any]) -> float | None:
     """Compute causal session VWAP strictly over `sess_bars[:-1]` (zero look-ahead)."""
     if len(sess_bars) < 2:
         return None
-    pv = 0.0
-    v_sum = 0.0
-    for bar in sess_bars[:-1]:
-        bv = _f(_ga(bar, "volume"), 0.0)
-        if bv <= 0.0:
-            continue
-        tp = (_f(_ga(bar, "high")) + _f(_ga(bar, "low")) + _f(_ga(bar, "close"))) / 3.0
-        pv += tp * bv
-        v_sum += bv
-    if v_sum <= 0.0:
-        return None
-    vwap = pv / v_sum
-    return vwap if vwap > 0.0 else None
+    return _nautilus_session_vwap(sess_bars[:-1])
 
 
 def _detect_causal_peak_confirmed(
@@ -2062,19 +2108,8 @@ def _detect_technical_breakout_leader(
     sess_bars = [b for b in bars if _bar_session(b) == sess]
     if len(sess_bars) < 3:
         return False
-    pv = 0.0
-    v_sum = 0.0
-    for bar in sess_bars:
-        bv = _f(_ga(bar, "volume"), 0.0)
-        if bv <= 0.0:
-            continue
-        tp = (_f(_ga(bar, "high")) + _f(_ga(bar, "low")) + _f(_ga(bar, "close"))) / 3.0
-        pv += tp * bv
-        v_sum += bv
-    if v_sum <= 0.0:
-        return False
-    vwap = pv / v_sum
-    if vwap <= 0.0:
+    vwap = _nautilus_session_vwap(sess_bars)
+    if vwap is None:
         return False
     prior_bars = sess_bars[:-1]
     last = sess_bars[-1]
@@ -2191,24 +2226,10 @@ def _compute_symbol_technicals(
     """Compute causal session VWAP/AVWAP, high/low, ATR/NATR, and range-expansion technicals."""
     sess_bars = [b for b in bars if _bar_session(b) == sess] if sess != "CLOSED" else []
     target = sess_bars or list(bars)
-    pv = 0.0
-    v_sum = 0.0
-    highs: list[float] = []
-    lows: list[float] = []
-    for bar in target:
-        hi = _f(_ga(bar, "high"), 0.0)
-        lo = _f(_ga(bar, "low"), 0.0)
-        cl = _f(_ga(bar, "close"), 0.0)
-        bv = _f(_ga(bar, "volume"), 0.0)
-        if hi > 0.0:
-            highs.append(hi)
-        if lo > 0.0:
-            lows.append(lo)
-        if bv > 0.0 and cl > 0.0:
-            tp = ((hi if hi > 0.0 else cl) + (lo if lo > 0.0 else cl) + cl) / 3.0
-            pv += tp * bv
-            v_sum += bv
-    vwap = round(pv / v_sum, 4) if v_sum > 0.0 else None
+    highs = [hi for bar in target if (hi := _f(_ga(bar, "high"), 0.0)) > 0.0]
+    lows = [lo for bar in target if (lo := _f(_ga(bar, "low"), 0.0)) > 0.0]
+    raw_vwap = _nautilus_session_vwap(target, fallback_close_hl=True)
+    vwap = round(raw_vwap, 4) if raw_vwap is not None else None
     vwap_dist_pct = (
         round(((px / vwap) - 1.0) * 100.0, 3)
         if vwap is not None and vwap > 0.0 and px > 0.0
@@ -8359,26 +8380,7 @@ class ExtremeMoverScanner:
                 atr.update_raw(float(bar.high), float(bar.low), float(bar.close))
             atr_val = float(atr.value) if atr.initialized and atr.value > 0.0 else None
             if atr_val is None and len(sb) >= 2:
-                trs: list[float] = []
-                prev_c: float | None = None
-                for bar in sb:
-                    hi = _f(_ga(bar, "high"), 0.0)
-                    lo = _f(_ga(bar, "low"), 0.0)
-                    cl = _f(_ga(bar, "close"), 0.0)
-                    if hi > 0.0 and lo > 0.0 and hi >= lo:
-                        tr = (
-                            hi - lo
-                            if prev_c is None
-                            else max(hi - lo, abs(hi - prev_c), abs(lo - prev_c))
-                        )
-                        if tr >= 0.0:
-                            trs.append(tr)
-                        if cl > 0.0:
-                            prev_c = cl
-                if len(trs) >= 2:
-                    mean_tr = sum(trs) / len(trs)
-                    if mean_tr > 0.0:
-                        atr_val = mean_tr
+                atr_val = _nautilus_short_history_atr(sb)
             natr = Decimal(str(atr_val / px)) if atr_val is not None and px > 0 else None
             trf_rec = trf_stats.get(sym)
             trf_val = float(trf_rec["darkpool_trf_ratio"]) if trf_rec is not None else None
