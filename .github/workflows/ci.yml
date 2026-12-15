@@ -169,7 +169,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: read # checkout repository and read base commit tree for provenance check
+      actions: read # verify .test_durations anchor run, jobs, and JUnit artifacts
     steps:
       - name: Harden runner (egress audit)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -200,6 +201,43 @@ jobs:
 
       - name: AST rules
         run: uv run --no-sync ast-grep scan --config sgconfig.yml
+
+      - name: Verify .test_durations provenance against GitHub Actions API
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          uv run --no-sync python - <<'PYEOF'
+          import os
+          from pathlib import Path
+          from tests.test_github_landing_governance import (
+              _make_github_api_fetchers,
+              _verify_test_durations_with_github_evidence,
+          )
+
+          token = os.environ.get("GH_TOKEN", "").strip()
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+          base_sha = os.environ.get("BASE_SHA", "").strip()
+          if not token or not repo:
+              raise SystemExit("Missing GH_TOKEN or GITHUB_REPOSITORY for provenance verification")
+          if base_sha == "0" * 40:
+              base_sha = ""
+          fetch_json, fetch_bytes = _make_github_api_fetchers(token)
+          summary = _verify_test_durations_with_github_evidence(
+              repo_root=Path("."),
+              repo_slug=repo,
+              fetch_json=fetch_json,
+              fetch_bytes=fetch_bytes,
+              base_sha=base_sha or None,
+              event_name=event_name or None,
+          )
+          print("TEST_DURATIONS_GITHUB_PROVENANCE_OK", summary)
+          PYEOF
 
   types-and-dependencies:
     name: Types & Dependencies
