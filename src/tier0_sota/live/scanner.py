@@ -731,6 +731,7 @@ def resolve_session_market_feed(session: str, ts_utc_ns: int) -> DataFeed:
     return DataFeed.SIP
 
 
+FEED_BOUNDARY_FIRST_MINUTE_NO_BARS = "FEED_BOUNDARY_FIRST_MINUTE_NO_BARS"
 ObserverRequestException = RequestException
 
 
@@ -8863,9 +8864,9 @@ class ExtremeMoverScanner:
             | (set(overnight_seeds) if sess == "OVERNIGHT" else set())
         )
         cands = self._bound_enrichment_candidates(raw_cands, priority_enrichment)
-        if observer and sess != "CLOSED" and not sweep_snap_meta:
+        if observer and not sweep_snap_meta:
             observer.status["sweep"] = "unavailable"
-            raise RuntimeError("Required whole-market snapshots unavailable")
+            raise RuntimeError(f"Required whole-market snapshots unavailable ({feed.name})")
         bars_map, trf_stats = required(
             "sip",
             lambda: self._enrich_sip(
@@ -8876,9 +8877,28 @@ class ExtremeMoverScanner:
                 priority_symbols=sorted(pins),
             ),
         )
-        if observer and sess != "CLOSED" and not any(bars_map.values()):
+        if observer and not any(bars_map.values()):
+            # The request ends at the previous minute. At the overnight open or
+            # SIP handoff it cannot yet include a closed minute of the new feed.
+            # The selector keeps 21:00 on BOATS before the cutover.
+            local = now.astimezone(_NY_TZ)
+            if (
+                self.data_client is not None
+                and cands
+                and sess == "OVERNIGHT"
+                and local.minute == 0
+                and (local.hour, feed) in ((20, DataFeed.BOATS), (21, DataFeed.SIP))
+            ):
+                observer.status["sip"] = FEED_BOUNDARY_FIRST_MINUTE_NO_BARS
+                return {
+                    "status": "UNAVAILABLE",
+                    "reason": FEED_BOUNDARY_FIRST_MINUTE_NO_BARS,
+                    "session": sess,
+                    "feed": feed.name,
+                    "ranked_count": None,
+                }
             observer.status["sip"] = "unavailable"
-            raise RuntimeError("Required SIP bars unavailable")
+            raise RuntimeError(f"Required {feed.name} bars unavailable")
         # Item 785: upgrade the daily-VWAP proxy to a true causal swing-extreme AVWAP wherever
         # attested CLOSED 1m bars exist; otherwise keep the honest dvwap fallback (False).
         _apply_closed_bar_true_avwap_upgrades(
@@ -12558,7 +12578,7 @@ def scan_extreme_movers(**kw: Any) -> dict[str, Any]:
     acct = str(kw.pop("account", "ALPACA_PA1"))
     top_k, out = int(kw.pop("top_k", 15)), kw.pop("output_path", None)
     doc = ExtremeMoverScanner.from_env(account=acct, **kw).scan(top_k=top_k, output_path=out)
-    if out is not None:
+    if out is not None and doc.get("reason") != FEED_BOUNDARY_FIRST_MINUTE_NO_BARS:
         out_p = Path(out)
         build_live_lane_preset_bundle(
             doc, output_path=out_p.parent / "live_lane_order_preset_bundle.json"

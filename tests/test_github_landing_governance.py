@@ -4749,136 +4749,260 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49596030807,
+        "run_id": 49614504428,
         "run_attempt": 1,
-        "head_sha": "b456d7e5edf260efad8ccf47a1598821f0e714a8",
-        "checkout_sha": "b456d7e5edf260efad8ccf47a1598821f0e714a8",
-        "tree_sha": "10bbed0d1a9bb48f31af3d80e8d676250cd9003e",
-        "completed_at": "2026-12-15T17:09:25Z",
+        "head_sha": "f8008b048d957e32597540cc248adae9391e94a1",
+        "checkout_sha": "f8008b048d957e32597540cc248adae9391e94a1",
+        "tree_sha": "762810a51155aaa3afaebb3e04265480652a1980",
+        "completed_at": "2026-12-15T18:38:30Z",
         "expected_shard_count": 5,
-        "pair_count": 9682,
-        "pairs_sha256": "22d95d40c80ff1c3ebcf9d1aa10574411f7dd0bb9e867e8386cfe71e5b6c58e1",
+        "pair_count": 9705,
+        "pairs_sha256": "1e3f7f14acedcf4540d539598ffaf800aa4db17541dd683f67ac9f23d4064621",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49596030807,
+                "source_run_id": 49614504428,
                 "shard_index": 1,
-                "job_id": 152726425525,
+                "job_id": 152792812658,
                 "job_conclusion": "success",
-                "artifact_id": 16907033018,
-                "zip_sha256": "6e59aeb521db1bb37b6dc5ea7421a4c29ad041ebc0129047393874cf7ddab07f",
-                "xml_sha256": "6596093a9a41daa9f939a7a76f29fbe0f997fdf6b57e6ff49b31035d7f819a17",
-                "classed_node_count": 1935,
+                "artifact_id": 16914439838,
+                "zip_sha256": "d3b03500c35dfdeed6e8a5b05f1d8639f979c7c93b98736be747b03f10504c82",
+                "xml_sha256": "e5108fd0f98496ce0d7004b0d27508c2a5354452733cb19eea0c7a9263058577",
+                "classed_node_count": 1937,
                 "shard_pairs_sha256": (
-                    "959e8e15abd97fe01d8c4e7f2451c1aaee7ea4001e6a8abef3da1d9620decde7"
+                    "91c5fdc28a461e5f1f7c906992d44824965ae4e2a66ee39b3e4da0d2fb39e5cf"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49596030807,
+                "source_run_id": 49614504428,
                 "shard_index": 2,
-                "job_id": 152726425048,
+                "job_id": 152792812657,
                 "job_conclusion": "success",
-                "artifact_id": 16908042045,
-                "zip_sha256": "37282992c9340991f6cde8eff6cfaa0904775516c4dee711393eb172955ac3b2",
-                "xml_sha256": "771e78ffe2283b6ab1dc11488a757807ba021b0ec0c1bfda27ad75799205e7ae",
-                "classed_node_count": 1935,
+                "artifact_id": 16917016079,
+                "zip_sha256": "a3f0163fd4bb828d81a9fa3bc9984140b86b4cf2d0bd6bdd5bf158c1c2a3b613",
+                "xml_sha256": "7667fa373998386c1e9f55a280decc230467188566e8500ad7eb4e6de15e446d",
+                "classed_node_count": 1954,
                 "shard_pairs_sha256": (
-                    "3ef5636a32dd61da7d837b12075690fd60aa31bf3da8525ee4525eb122a9e5fb"
+                    "d52133cdc27415ee8ef2b12e96cf0fe0a22df01ad65c76622a02f1203687a303"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49596030807,
+                "source_run_id": 49614504428,
                 "shard_index": 3,
-                "job_id": 152726425201,
+                "job_id": 152792812583,
                 "job_conclusion": "success",
-                "artifact_id": 16907432920,
-                "zip_sha256": "ea5adcde7bd0deb7eda2ad3f4d24b145c039a932864d5e7d4d51f20a27b3a16f",
-                "xml_sha256": "be47c625a429c5e2c857cd2376dbb6f6e12abfbe63d71ed4b3439983eddc1a83",
-                "classed_node_count": 1935,
+                "artifact_id": 16915613971,
+                "zip_sha256": "1702318870851b565ca025f9599cd981b53b4d301fe4013ae5c394f0f84027fb",
+                "xml_sha256": "e0c4f625b4fbeabfe511243e7fb3db29bf3707aae14ad4d2f0cbc17f4b765a24",
+                "classed_node_count": 1938,
                 "shard_pairs_sha256": (
-                    "134c521d95fa0cf21c729557003b887b3a59eafdebe163857d341999b8f968ee"
+                    "bc17f1716d674aec8e82d953142b4cca3c1eef1f26741d70964e1d1ec3c20c7c"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49596030807,
+                "source_run_id": 49614504428,
                 "shard_index": 4,
-                "job_id": 152726425097,
+                "job_id": 152792813009,
                 "job_conclusion": "success",
-                "artifact_id": 16906324152,
-                "zip_sha256": "6993b1f4728d129e283a19b380724904d64743c6655c1beef89dc39403aa3a48",
-                "xml_sha256": "d74bb6a46f94896e7a0863d169c6ce17723a73e5ef8bfc6093dbcb9d088f2b25",
-                "classed_node_count": 1935,
+                "artifact_id": 16915373127,
+                "zip_sha256": "4ca026f702c377256ab76b46bc53b583eeeef0edf075d3ca832bec86afa2a654",
+                "xml_sha256": "202a3008a39a2d5880c12b080dc74b0e0978e69f74b82ddd833b1ab3878c4cb0",
+                "classed_node_count": 1938,
                 "shard_pairs_sha256": (
-                    "bb15d44a2b62b26911763d71e67326f080e0ad7486f36e05574454acba9c9d88"
+                    "4ae791458c712115a5985a5911918683edaaa9c22959c71952aea55619c81cfb"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49596030807,
+                "source_run_id": 49614504428,
                 "shard_index": 5,
-                "job_id": 152726425327,
+                "job_id": 152792813418,
                 "job_conclusion": "success",
-                "artifact_id": 16907443064,
-                "zip_sha256": "94541ab689d0055791c9d0fd0659efbaae58161e1765310af6177e57cfd01337",
-                "xml_sha256": "66f7a84dd289203874fb7b9bf272eb0e3402e16a01c97280334af953aac18760",
-                "classed_node_count": 1942,
+                "artifact_id": 16915778775,
+                "zip_sha256": "ec45cfdfe92d5b79a5b1e1ded1e1cba77559e599cd0a05a30aa9ef0f164ac26d",
+                "xml_sha256": "43b466f754b968f21b32314a5031acfa0f30ca21dc9be36e1470acd908f2b8a6",
+                "classed_node_count": 1938,
                 "shard_pairs_sha256": (
-                    "3425d7a33324833994d5008fef8cec3a545ff78159168e79d1c7d71c38355e61"
+                    "803270048a277e13f9f6dff9ec22bf8e3c5ef2b66b10b11ca823ae561494bf1c"
                 ),
             },
         },
-        "provenance_sha256": "7b08745e878887f0102da2cfee7f23d397a66dadc2ed0065baa2c4dd1a2131d2",
+        "provenance_sha256": "9cd950b71d99768d14fff72c7b7e76a1296a205379631fb834138a8e0587e26f",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            "export TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 "
-            "OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
-            "RAYON_NUM_THREADS=1; base=$TMPDIR/w21-b0ce008-delta; env -u INSPECT_LOG_DIR "
-            "-u TIER0_MARKET_DATA_ROOT TIER0_DATA_ROOT=$base/data "
-            "SOTA_DATA_ROOT=$base/data TIER0_STATE_ROOT=$base/state nice -n 19 "
-            "$HOME/noesis/.venv/bin/python -m pytest -p no:xdist --basetemp=$base -p "
-            "no:cacheprovider --junitxml=.github/test-durations-delta.xml "
-            "tests/test_item851_trim_close.py tests/test_all_market_sector_ranker.py "
-            "-q --tb=short && sed -i '' -E 's/ hostname=\"[^\"]*\"//' "
-            ".github/test-durations-delta.xml"
+            'env -u INSPECT_LOG_DIR TMPDIR="$HOME/.cache/pytest-tmp" OMP_NUM_THREADS=1 '
+            "MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
+            "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
+            '"$HOME"/noesis/.venv/bin/python -m pytest -p no:xdist -p no:cacheprovider '
+            '--basetemp="$TMPDIR/k1027b-f800-delta01" '
+            "--junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1027_observer_feed_boundary.py"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T18:08:46Z",
-        "base_pair_count": 9682,
-        "base_pairs_sha256": "22d95d40c80ff1c3ebcf9d1aa10574411f7dd0bb9e867e8386cfe71e5b6c58e1",
-        "unchanged_pair_count": 9682,
+        "measured_at": "2026-12-15T18:44:23.393494+00:00",
+        "base_pair_count": 9705,
+        "base_pairs_sha256": "1e3f7f14acedcf4540d539598ffaf800aa4db17541dd683f67ac9f23d4064621",
+        "unchanged_pair_count": 9705,
         "added_node_ids": [
-            "tests/test_all_market_sector_ranker.py::test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutable",
-            "tests/test_all_market_sector_ranker.py::test_finos_wave21_three_endpoints_filters_sorting_and_advisory_invariants",
-            "tests/test_all_market_sector_ranker.py::test_h128_anti_chase_invariant_never_boosts_composite",
-            "tests/test_all_market_sector_ranker.py::test_polars_duckdb_exact_parity_and_zero_truncation_2000_symbols",
-            "tests/test_all_market_sector_ranker.py::test_scanner_manifest_dir_resolution_and_atomic_parquet_hook",
-            "tests/test_all_market_sector_ranker.py::test_sector_rotation_board_always_emits_all_11_gics_and_optional_unmapped",
-            "tests/test_all_market_sector_ranker.py::test_sic_to_11_gics_subthemes_direct_etfs_and_unmapped_retained",
-            "tests/test_all_market_sector_ranker.py::test_unified_loader_path_a_fresh_parquet_path_b_union_and_cli",
-            "tests/test_item851_trim_close.py::test_full_trim_queues_no_reverse[restart-LONG]",
-            "tests/test_item851_trim_close.py::test_full_trim_queues_no_reverse[restart-SHORT]",
-            "tests/test_item851_trim_close.py::test_full_trim_queues_no_reverse[warm-LONG]",
-            "tests/test_item851_trim_close.py::test_full_trim_queues_no_reverse[warm-SHORT]",
-            "tests/test_item851_trim_close.py::test_funded_trim_live_execution_off",
-            "tests/test_item851_trim_close.py::test_paper_trim_records_cause_at_handoff",
-            "tests/test_item851_trim_close.py::test_real_reverse_still_queues[restart-funded]",
-            "tests/test_item851_trim_close.py::test_real_reverse_still_queues[restart-paper]",
-            "tests/test_item851_trim_close.py::test_real_reverse_still_queues[warm-funded]",
-            "tests/test_item851_trim_close.py::test_real_reverse_still_queues[warm-paper]",
-            "tests/test_item851_trim_close.py::test_restart_preserves_trim_exclusion_for_candidate_recorders",
-            "tests/test_item851_trim_close.py::test_short_real_reverse_queues_long[restart]",
-            "tests/test_item851_trim_close.py::test_short_real_reverse_queues_long[warm]",
-            "tests/test_item851_trim_close.py::test_stop_fills_during_trim_cancel[funded]",
-            "tests/test_item851_trim_close.py::test_stop_fills_during_trim_cancel[paper]",
+            "tests/test_item1027_observer_feed_boundary.py::test_boundary_preserves_preset_bundle",
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_boundary_requires_a_completed_bars_request"
+                "[client]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_boundary_requires_a_completed_bars_request"
+                "[request]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_boundary_requires_a_completed_bars_request"
+                "[symbols]"
+            ),
+            "tests/test_item1027_observer_feed_boundary.py::test_boundary_with_bars_continues",
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_boundary_writes_nothing_until_first_closed_bar"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_empty_boundary_records_reason_without_publication"
+                "[2026-07-06 20:00:30-BOATS]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_empty_boundary_records_reason_without_publication"
+                "[2026-12-03 20:00:00-BOATS]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_empty_boundary_records_reason_without_publication"
+                "[2026-12-06 20:00:00-BOATS]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_empty_boundary_records_reason_without_publication"
+                "[2026-12-06 21:00:00-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_empty_boundary_records_reason_without_publication"
+                "[2026-12-07 20:00:00-BOATS]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_empty_boundary_records_reason_without_publication"
+                "[2026-12-07 20:00:59.999999-BOATS]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_empty_boundary_records_reason_without_publication"
+                "[2026-12-07 21:00:00-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_empty_boundary_records_reason_without_publication"
+                "[2026-12-07 21:00:59.999999-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_missing_snapshots_still_raise"
+                "[2026-12-07 20:00-BOATS]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_missing_snapshots_still_raise"
+                "[2026-12-07 21:00-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_missing_snapshots_still_raise"
+                "[2026-12-11 20:00-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_no_observer_keeps_existing_enrichment_path"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_observer_boundary_is_missing_data_to_execution"
+                "[funded-off]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_observer_boundary_is_missing_data_to_execution"
+                "[paper]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_other_empty_bars_raise_for_selected_feed"
+                "[2026-12-03 21:00-OVERNIGHT-BOATS]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_other_empty_bars_raise_for_selected_feed"
+                "[2026-12-07 06:30-PRE_MARKET-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_other_empty_bars_raise_for_selected_feed"
+                "[2026-12-07 12:00-RTH-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_other_empty_bars_raise_for_selected_feed"
+                "[2026-12-07 19:59-AFTER_HOURS-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_other_empty_bars_raise_for_selected_feed"
+                "[2026-12-07 20:01-OVERNIGHT-BOATS]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_other_empty_bars_raise_for_selected_feed"
+                "[2026-12-07 20:59-OVERNIGHT-BOATS]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_other_empty_bars_raise_for_selected_feed"
+                "[2026-12-07 21:01-OVERNIGHT-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_other_empty_bars_raise_for_selected_feed"
+                "[2026-12-07 23:00-OVERNIGHT-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_other_empty_bars_raise_for_selected_feed"
+                "[2026-12-08 00:00-OVERNIGHT-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_other_empty_bars_raise_for_selected_feed"
+                "[2026-12-11 20:00-CLOSED-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_other_empty_bars_raise_for_selected_feed"
+                "[2026-12-24 17:00-CLOSED-SIP]"
+            ),
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_other_empty_bars_raise_for_selected_feed"
+                "[2026-12-24 21:00-CLOSED-SIP]"
+            ),
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "8b8bf9387303047b18eb5ab7752622223a95221bc61a9d05431a8039186bfffa",
-        "delta_pairs_sha256": "4984571a3954db60175b45b3b86269ec64073ca5fec97a8a078cde8437747e95",
+        "junit_xml_sha256": "c0c26726693d200aeeed7841a126f658dfebc8a96309b8e183566033c3655989",
+        "delta_pairs_sha256": "673d82fb2459bbd7282ff9ec86f84f66d5bc9151982a2f3aa72e9af25300c382",
     },
-    "pair_count": 9705,
-    "pairs_sha256": "fb9754ba0addc5928f48f9dfe78a46ce0af99eb022c687de237b70597c0e13d2",
-    "provenance_sha256": "69d81802317e0223031c871bd00d0b539fbe19189733823838d9fa4fd3ceef85",
+    "pair_count": 9737,
+    "pairs_sha256": "16afbce07e65e93d70fd867fe06bfa2cb1e8cfb7f8d55488a50b337826705a9f",
+    "provenance_sha256": "235d164601b7bfe1b18be7a7097d31afff5218db12eb00beb10347972c3ba67b",
 }
 
 

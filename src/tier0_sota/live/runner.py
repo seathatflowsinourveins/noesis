@@ -73,6 +73,7 @@ from tier0_sota.live.performance import (
 )
 from tier0_sota.live.scanner import (
     DEFAULT_PIN_SYMBOLS,
+    FEED_BOUNDARY_FIRST_MINUTE_NO_BARS,
     ExtremeMoverScanner,
     ObserverCycle,
     ObserverRequestException,
@@ -6111,6 +6112,20 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
                     log.write(json.dumps(failure) + "\n")
                 raise
             reachable = ibkr_future.result()
+        if scan.get("reason") == FEED_BOUNDARY_FIRST_MINUTE_NO_BARS:
+            # Record this interval in --observe output without regenerating
+            # presets or tickets from a previous scan still on disk.
+            return {
+                "session": scan["session"],
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "observer": observer.evidence(),
+                "status": "UNAVAILABLE",
+                "reason": scan["reason"],
+                "feed": scan["feed"],
+                "scan_rows": None,
+                "ibkr_tcp_reachable": reachable,
+            }
         from tier0_sota.live.execution import cost_calibration_allows_entry
 
         tca_ok = cost_calibration_allows_entry(manifest_dir)
