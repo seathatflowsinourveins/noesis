@@ -9033,6 +9033,7 @@ def get_finos_all_market_5pillar(
         not_stock_count=None,
         type_unknown_count=None,
         stale_count=snap.get("stale_count"),
+        unavailable_price_count=snap.get("unavailable_price_count"),
         halted_count=None,
         missing_prior_close_count=None,
         capped_count=None,
@@ -9040,6 +9041,15 @@ def get_finos_all_market_5pillar(
     if snap["total_symbols_ranked"] is None:
         return [status]
     df = snap["ranked_df"]
+    # Mask before filtering, ordering or limiting. No stale value may decide
+    # whether a symbol passes a price filter or appears above another symbol.
+    clocks = snap["price_status"]
+    current = pl.col("symbol").is_in([sym for sym, state in clocks.items() if state == "CURRENT"])
+    df = df.with_columns(
+        pl.when(current).then(pl.col(column)).otherwise(None).alias(column)
+        for column in _SYMBOL_MEASUREMENTS
+        if column not in {"symbol", "exchange"}
+    )
     floor = max(0.0, min_price) if math.isfinite(min_price) else 0.0
     # Counts cover the observed pool and can overlap. Absence of an ETF tag
     # does not establish stock type. Halt and prior-close gaps are not observed.
@@ -9050,12 +9060,26 @@ def get_finos_all_market_5pillar(
     )
     if exclude_etf:
         df = df.filter(~pl.col("is_etf"))
-    df = df.filter(pl.col("last_price") >= floor)
+    if floor:
+        df = df.filter(pl.col("last_price") >= floor)
     status["capped_count"] = max(0, df.height - limit) if limit > 0 else 0
-    df = df.select(_SYMBOL_MEASUREMENTS).sort(["daily_chg_pct", "symbol"], descending=[True, False])
+    df = df.select(_SYMBOL_MEASUREMENTS).sort(
+        ["daily_chg_pct", "symbol"], descending=[True, False], nulls_last=True
+    )
     if limit > 0:
         df = df.head(limit)
-    return [{**status, **row} for row in df.to_dicts()] or [status]
+    rows = []
+    for row in df.to_dicts():
+        sym = row["symbol"]
+        rows.append(
+            {
+                **status,
+                **row,
+                "source_path": status["source_path"] if clocks[sym] == "CURRENT" else clocks[sym],
+                "price_observed_at_utc": snap["price_observed_at_utc"][sym],
+            }
+        )
+    return rows or [status]
 
 
 # --- Item 631: Read-Only 5-TF Terminal Data Plane (/api/terminal/* & /ws/terminal) ---

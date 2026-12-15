@@ -21,6 +21,7 @@ from tests.test_stage400_ranking_contract_and_scanner_clock import _offline_scan
 from tier0_sota.live import all_market_sector_ranker as ranker
 from tier0_sota.live import scanner
 from tier0_sota.openbb_backend import main as backend
+from tier0_sota.terminal.manifest import MAX_ALLOWED_STALENESS_SEC
 
 MOVERS = "live_whole_market_movers_manifest.json"
 RANKED = ranker.LIVE_5PILLAR_PARQUET_FILENAME
@@ -270,13 +271,20 @@ def test_full_pre_slice_publication(directory, monkeypatch):
     monkeypatch.setattr(scanner.ExtremeMoverScanner, "_load_nms_universe", lambda *a: universe)
     assert scan.data_client is not None
     original = scan.data_client.get_stock_snapshot
+    # 977/e34124. A current quote must not freshen an old or undated trade.
+    stamps = {
+        "QUAL00": NOW - timedelta(minutes=20),
+        "QUAL01": None,
+        "QUAL02": NOW - timedelta(seconds=1),
+        "QUAL03": NOW + timedelta(minutes=1),
+    }
 
     def expanded(req):
         snaps = original(req)
         for sym in req.symbol_or_symbols:
             if sym in universe:
                 snaps[sym] = SimpleNamespace(
-                    latest_trade=SimpleNamespace(price=110.0, timestamp=NOW),
+                    latest_trade=SimpleNamespace(price=110.0, timestamp=stamps.get(sym, NOW)),
                     latest_quote=SimpleNamespace(bid_price=109.99, ask_price=110.01, timestamp=NOW),
                     daily_bar=SimpleNamespace(open=100, close=110, vwap=108, volume=2e6),
                     previous_daily_bar=SimpleNamespace(close=100, volume=3e5),
@@ -287,12 +295,43 @@ def test_full_pre_slice_publication(directory, monkeypatch):
     manifest = scan.scan(now_utc=NOW, output_path=directory / MOVERS)
     assert manifest["full_market_sweep_summary"]["qualifying_movers_count"] == 40
     assert len(manifest["full_market_top_movers"]) == 25
+    for filename in (MOVERS, scanner.DEFAULT_GRAND_MARKET_RANKING_FILENAME):
+        assert b"price_observed_at_utc" not in (directory / filename).read_bytes()
     frame = pl.read_parquet(directory / RANKED)
     assert set(universe) <= set(frame["symbol"])
     assert not frame["order_eligible"].any()
     rows = TestClient(backend.app).get(GET, params={"limit": 0}).json()
     assert {r["symbol"] for r in rows} == set(frame["symbol"])
     assert all(r["feed_source"] == "alpaca_boats" and not r["order_eligible"] for r in rows)
+    by_symbol = {r["symbol"]: r for r in rows}
+    live = by_symbol["QUAL02"]
+    assert live["source_path"] == "PARQUET_LIVE" and live["last_price"] == 110.0
+    assert live["daily_chg_pct"] == 10.0
+    assert by_symbol["QUAL00"]["source_path"] == "STALE"
+    assert by_symbol["QUAL01"]["source_path"] == "UNAVAILABLE"
+    assert by_symbol["QUAL03"]["source_path"] == "UNAVAILABLE"
+    for symbol, stamp in stamps.items():
+        row = by_symbol[symbol]
+        assert row["as_of_utc"] == NOW.isoformat()
+        assert row["price_observed_at_utc"] == (stamp.isoformat() if stamp else None)
+        if symbol != "QUAL02":
+            assert row["last_price"] is None and row["daily_chg_pct"] is None
+    assert live["stale_count"] == sum(r["source_path"] == "STALE" for r in rows) >= 1
+    assert (
+        live["unavailable_price_count"] == sum(r["source_path"] == "UNAVAILABLE" for r in rows) >= 2
+    )
+    load = ranker.load_live_all_market_5pillar_snapshot
+    assert load(directory.parent)["price_status"]["QUAL00"] == "STALE"
+    assert ranker.main(["--data-root", str(directory.parent), "--write-parquets"]) == 0
+    assert TestClient(backend.app).get(GET, params={"limit": 0}).json() == rows
+    cutoff = NOW + timedelta(seconds=MAX_ALLOWED_STALENESS_SEC - 1)
+    assert load(directory.parent, now_utc=cutoff)["price_status"]["QUAL02"] == "CURRENT"
+    expired = cutoff + timedelta(microseconds=1)
+    assert load(directory.parent, now_utc=expired)["price_status"]["QUAL02"] == "STALE"
+    assert (
+        load(directory.parent, now_utc=NOW + timedelta(minutes=1))["price_status"]["QUAL03"]
+        == "UNAVAILABLE"
+    )
 
 
 def test_observed_zero_then_expiry(directory, monkeypatch, capsys):

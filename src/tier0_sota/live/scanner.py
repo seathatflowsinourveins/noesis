@@ -7870,6 +7870,7 @@ class ExtremeMoverScanner:
                 db = _ga(snap, "daily_bar")
                 pdb = _ga(snap, "previous_daily_bar")
                 px = _f(_ga(lt, "price"), 0.0) if lt is not None else 0.0
+                price_from_trade = px > 0.0
                 if px <= 0.0 and db is not None:
                     px = _f(_ga(db, "close"), 0.0)
                 prev_close = _f(_ga(pdb, "close"), 0.0) if pdb is not None else 0.0
@@ -8009,6 +8010,7 @@ class ExtremeMoverScanner:
                     "is_qual": is_qual,
                     "is_large_cap_liquid": is_large_cap_liquid,
                     "latest_trade_timestamp_utc": lt_ts_utc,
+                    "price_observed_at_utc": lt_ts_utc if price_from_trade else db_ts_utc,
                     "latest_quote_timestamp_utc": lq_ts_utc,
                     "minute_bar_timestamp_utc": mb_ts_utc,
                     "daily_bar_timestamp_utc": db_ts_utc,
@@ -8110,6 +8112,7 @@ class ExtremeMoverScanner:
                     round(float(intra_open_pct), 2) if intra_open_pct is not None else None
                 ),
                 "latest_trade_timestamp_utc": rec.get("latest_trade_timestamp_utc"),
+                "price_observed_at_utc": rec["price_observed_at_utc"],
                 "latest_quote_timestamp_utc": rec.get("latest_quote_timestamp_utc"),
                 "minute_bar_timestamp_utc": rec.get("minute_bar_timestamp_utc"),
                 "daily_bar_timestamp_utc": rec.get("daily_bar_timestamp_utc"),

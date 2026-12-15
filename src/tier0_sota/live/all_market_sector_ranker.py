@@ -2032,6 +2032,7 @@ def _commit(
     ranked: pl.DataFrame,
     board: pl.DataFrame,
     *,
+    price_times: dict[str, str | None],
     now_utc: datetime | None = None,
     deadline: float | None = None,
     previous: bytes | None = None,
@@ -2061,7 +2062,10 @@ def _commit(
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         stage = Path(tmp)
         for name, frame in zip(_FILES, (ranked, board), strict=True):
-            frame.write_parquet(stage / name, metadata=metadata)
+            tags = dict(metadata)
+            if name == LIVE_5PILLAR_PARQUET_FILENAME:
+                tags["price_observed_at_utc"] = json.dumps(price_times, sort_keys=True)
+            frame.write_parquet(stage / name, metadata=tags)
             receipt[name] = hashlib.sha256((stage / name).read_bytes()).hexdigest()
         (stage / _RECEIPT).write_text(json.dumps(receipt, sort_keys=True), encoding="utf-8")
         with (directory / _MOVERS).open("rb") as lock:
@@ -2155,12 +2159,28 @@ def write_all_market_5pillar_parquets(
     )
     ranked = compute_all_market_5pillar_polars(rows)
     _validate_members(source, identity, ranked)
+    # 977/e34124. The ranker keeps the first positive price. Sweep rows come
+    # first, followed by entries (closed bars), then the other snapshot pools.
+    captured = {row["symbol"] for row in rows[:qualifying_count]}
+    entries = {row["symbol"]: row for row in source["entries"]}
+    price_times: dict[str, str | None] = {}
+    for symbol, price in ranked.select("symbol", "last_price").iter_rows():
+        entry = entries.get(symbol)
+        snapshot = snapshots.get(symbol, {})
+        stamp = None
+        if price > 0 and symbol not in captured and entry is not None:
+            if price == entry.get("last_price"):
+                stamp = entry.get("bar_close_utc")
+        elif price > 0 and price == round(snapshot.get("last_price", 0), 4):
+            stamp = snapshot.get("price_observed_at_utc")
+        price_times[symbol] = stamp
     return _commit(
         manifest_dir,
         raw,
         identity,
         ranked,
         build_sector_rotation_board(ranked),
+        price_times=price_times,
         now_utc=now_utc,
         deadline=deadline,
     )
@@ -2223,6 +2243,9 @@ def load_live_all_market_5pillar_snapshot(
         if not rc._json_strict_equal(record, expected):
             return result
         _validate_members(doc, identity, ranked)
+        price_times = json.loads(pl.read_parquet_metadata(content[0])["price_observed_at_utc"])
+        if not isinstance(price_times, dict) or set(price_times) != set(ranked["symbol"]):
+            return result
         expected_board = build_sector_rotation_board(ranked)
         if (
             board.schema != expected_board.schema
@@ -2251,8 +2274,32 @@ def load_live_all_market_5pillar_snapshot(
             independent = compute_all_market_5pillar_duckdb(ranked)
             if not compute_polars_duckdb_max_abs_diff(ranked, independent) < 1e-9:
                 return result
+        from tier0_sota.terminal.manifest import evaluate_feed_clock_freshness
+
+        # Re-evaluate on every read. A new scan or a fresh quote does not
+        # advance the price clock, including across a BOATS/SIP handoff.
+        read_at = now_utc or datetime.now(UTC)
+        price_status: dict[str, str] = {}
+        for symbol, raw_time in price_times.items():
+            stamp = rc._parse_utc_instant(raw_time)
+            if raw_time is not None and stamp is None:
+                return result
+            state, _ = evaluate_feed_clock_freshness(stamp, read_at)
+            if stamp is not None and stamp > instant:
+                state = "UNAVAILABLE"
+            if (
+                stamp is not None
+                and state == "CURRENT"
+                and _session_feed(stamp) != (identity["session"], doc["market_data_feed"])
+            ):
+                state = "STALE"
+            price_status[symbol] = state
         result.update(
             source_path="PARQUET_LIVE_EMPTY" if ranked.is_empty() else "PARQUET_LIVE",
+            price_observed_at_utc=price_times,
+            price_status=price_status,
+            stale_count=sum(state == "STALE" for state in price_status.values()),
+            unavailable_price_count=sum(state == "UNAVAILABLE" for state in price_status.values()),
             below_sweep_floor_count=below,
             sweep_floor_usd=identity["sweep_floor_usd"],
             missing_snapshot_count=identity["universe_scanned"] - observed,
@@ -2456,6 +2503,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 snap["_identity"],
                 ranked_df,
                 board_df,
+                price_times=snap["price_observed_at_utc"],
                 previous=snap["_receipt"],
             )
         except (OSError, ValueError, pl.exceptions.PolarsError):
