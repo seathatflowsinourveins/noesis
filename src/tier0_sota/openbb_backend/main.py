@@ -3873,7 +3873,7 @@ def _is_connect_unavailable_error(exc: BaseException) -> bool:
         exc, (TimeoutError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError)
     ):
         return False
-    if isinstance(exc, (ConnectionRefusedError, FileNotFoundError, socket.gaierror)):
+    if isinstance(exc, (ConnectionRefusedError, socket.gaierror)):
         return True
     if isinstance(exc, OSError):
         return exc.errno in {
@@ -3881,7 +3881,6 @@ def _is_connect_unavailable_error(exc: BaseException) -> bool:
             errno.ENETUNREACH,
             errno.EHOSTUNREACH,
             errno.EADDRNOTAVAIL,
-            errno.ENOENT,
         }
     return False
 

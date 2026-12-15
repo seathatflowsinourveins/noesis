@@ -7836,3 +7836,62 @@ def test_item1041_astra_r1_adversarial_fit_quickstart_pine_hardening(
         {**valid_fit, "prewall_benchmark": {"recall_at_k": 0.72, "top_k": 15.5}}
     )
     assert frac_hist_sum["recall_at_top15"] is None
+
+    # Astra R3 boundary fixes:
+    # 1. Quickstart rejects whitespace-padded/newline-suffixed SHA digests.
+    for padded_sha in (" " + "a" * 64, "a" * 64 + "\n", "a" * 64 + " "):
+        qs_pad = tickets_mod.render_tv_layout_quickstart_markdown(
+            {
+                "active_session": "RTH",
+                "early_mover_tuning_summary": {
+                    "present": True,
+                    "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                    "declared_fit_cutoff_iso": "2026-10-01",
+                    "source_doc_sha256": padded_sha,
+                    "recall_at_top15": 0.88,
+                },
+            }
+        )
+        assert "Held back" in qs_pad and "88.0%" not in qs_pad
+
+    # 2. Quickstart never mixes when tuning_run_id is None vs "None" or whitespace-only.
+    for a_rid, t_rid in (("None", None), ("   ", "   ")):
+        qs_bad_rid = tickets_mod.render_tv_layout_quickstart_markdown(
+            {
+                "active_session": "RTH",
+                "historical_early_mover_audit_summary": {
+                    "present": True,
+                    "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                    "declared_fit_cutoff_iso": "2026-10-01",
+                    "source_doc_sha256": "a" * 64,
+                    "tuning_run_id": a_rid,
+                    "cohort_id": "cohort-A",
+                    "best_weights": {"move_weight": 4.0},
+                    "recall_at_top15": 0.61,
+                    "median_time_to_first_detect_mins": None,
+                },
+                "early_mover_tuning_summary": {
+                    "present": True,
+                    "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                    "declared_fit_cutoff_iso": "2026-10-01",
+                    "source_doc_sha256": "b" * 64,
+                    "tuning_run_id": t_rid,
+                    "cohort_id": "cohort-A",
+                    "best_weights": {"move_weight": 4.0},
+                    "recall_at_top15": 0.95,
+                    "median_time_to_first_detect_mins": 4.2,
+                },
+            }
+        )
+        assert "61.0%" in qs_bad_rid and "4.2m" not in qs_bad_rid
+
+    # 3. _is_connect_unavailable_error rejects FileNotFoundError / ENOENT.
+    import errno as _errno
+
+    from tier0_sota.openbb_backend import main as openbb_main
+
+    assert openbb_main._is_connect_unavailable_error(FileNotFoundError("no such file")) is False
+    assert (
+        openbb_main._is_connect_unavailable_error(OSError(_errno.ENOENT, "no such file")) is False
+    )
+    assert openbb_main._is_connect_unavailable_error(ConnectionRefusedError("refused")) is True

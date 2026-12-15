@@ -6295,7 +6295,7 @@ _QUARANTINED_DEC4_SHA256_RE = re.compile(
     r"(?<![0-9a-f])(?:" + "|".join(sorted(_QUARANTINED_DEC4_SHA256_PREFIXES)) + r")[0-9a-f]*",
     re.IGNORECASE,
 )
-_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX64_RE = re.compile(r"\A[0-9a-fA-F]{64}\Z")
 _STRICT_INT_STR_RE = re.compile(r"^[+-]?\d+$")
 _TOP_LEVEL_TIMESTAMP_EXEMPT_KEYS: frozenset[str] = frozenset(
     {
@@ -9207,28 +9207,52 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
             return False
         cutoff = summary.get("declared_fit_cutoff_iso")
         digest = summary.get("source_doc_sha256")
-        dt = _parse_iso_date_strict_10(cutoff)
+        dt = (
+            _parse_iso_date_strict_10(cutoff)
+            if isinstance(cutoff, str) and cutoff == cutoff.strip()
+            else None
+        )
         return (
             summary.get("present") is True
             and summary.get("status") == "ACCEPTED_INSAMPLE_FIT_ONLY"
             and dt is not None
             and dt.date() <= _STRICT_PREWALL_FIT_CUTOFF_DATE
             and isinstance(digest, str)
-            and bool(_HEX64_RE.fullmatch(digest.strip()))
+            and bool(_HEX64_RE.fullmatch(digest))
         )
+
+    def _nonblank_run_id(val: Any) -> str | None:
+        if not isinstance(val, str):
+            return None
+        s = val.strip()
+        return s if s else None
+
+    def _nonblank_cohort(val: Any) -> Any:
+        if isinstance(val, str):
+            s = val.strip()
+            return s if s else None
+        if isinstance(val, Mapping) and val:
+            return dict(val)
+        return None
 
     tune_ok = _is_accepted_fit_summary(tune)
     audit_ok = _is_accepted_fit_summary(audit)
     audit_w = audit.get("best_weights") if isinstance(audit, Mapping) else None
     tune_w = tune.get("best_weights") if isinstance(tune, Mapping) else None
+    audit_run_id = _nonblank_run_id(audit.get("tuning_run_id")) if audit_ok else None
+    tune_run_id = _nonblank_run_id(tune.get("tuning_run_id")) if tune_ok else None
+    audit_cohort = _nonblank_cohort(audit.get("cohort_id")) if audit_ok else None
+    tune_cohort = _nonblank_cohort(tune.get("cohort_id")) if tune_ok else None
     same_fit_run = (
         audit_ok
         and tune_ok
         and audit.get("declared_fit_cutoff_iso") == tune.get("declared_fit_cutoff_iso")
-        and bool(audit.get("tuning_run_id"))
-        and str(audit.get("tuning_run_id")) == str(tune.get("tuning_run_id"))
-        and bool(audit.get("cohort_id"))
-        and audit.get("cohort_id") == tune.get("cohort_id")
+        and audit_run_id is not None
+        and tune_run_id is not None
+        and audit_run_id == tune_run_id
+        and audit_cohort is not None
+        and tune_cohort is not None
+        and audit_cohort == tune_cohort
         and isinstance(audit_w, Mapping)
         and bool(audit_w)
         and isinstance(tune_w, Mapping)
