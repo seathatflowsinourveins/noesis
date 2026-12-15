@@ -141,23 +141,29 @@ Both WSL audits reject coverage receipts more than 120 seconds old or more than 
 
 ### Hosted Pytest 5-Shard `.test_durations` Regeneration Procedure
 
-`.github/workflows/ci.yml` partitions the full hosted pytest suite across 5 independent runners (`pytest-shard-1` .. `pytest-shard-5`, calling `.github/workflows/_pytest-shard.yml` with `shard_total: 5`, `timeout-minutes: 15`, and `pytest-split==0.11.0 --splitting-algorithm least_duration`) using root `.test_durations`. Refresh `.test_durations` strictly from **one single complete verified green hosted CI run** (never mix JUnit XMLs across different runs or commit SHAs):
+`.github/workflows/ci.yml` partitions the full hosted pytest suite across 5 independent runners (`pytest-shard-1` .. `pytest-shard-5`, calling `.github/workflows/_pytest-shard.yml` with `shard_total: 5`, `timeout-minutes: 15`, and `pytest-split==0.11.0 --splitting-algorithm least_duration`) using root `.test_durations`. Ordinary CI enforces **strict 0-drift full `node_id` bijection** (`0` missing, `0` obsolete; zero warning-only thresholds) and cryptographically bound provenance (`TEST_DURATIONS_PROVENANCE`, `provenance_sha256`, `pairs_sha256`) via two non-circular modes that never weaken checks or omit tests:
 
-1. **Confirm a single green hosted run and identical checkout SHA across all 5 shards:**
-   - Query `gh api repos/seathatflowsinourveins/noesis/actions/runs/<RUN_ID>` and confirm `status == "completed"` and `conclusion == "success"`.
-   - Download each shard job log (`gh run view <RUN_ID> --job <JOB_ID> --log`) and verify every shard (`1..5`) checked out the exact same commit SHA (`git log -1 --format=%H`, explicitly distinguishing the tested merge commit SHA on PR runs from the PR head SHA) and printed `SYNC_MANIFEST_CHECK_OK=1`.
+#### Mode A (`main_push_green` — Baseline & Post-Merge Refresh from One Green `main` Push Run)
+Use Mode A whenever refreshing `.test_durations` from `main` (never mix JUnit reports across runs or SHAs, and never substitute PR/cancelled runs):
+
+1. **Confirm a single green `main` push run and identical checkout SHA across all shards:**
+   - Query `gh api repos/seathatflowsinourveins/noesis/actions/runs/<RUN_ID>` and confirm `event == "push"`, `head_branch == "main"`, `status == "completed"`, and `conclusion == "success"`.
+   - Download each shard job log (`gh run view <RUN_ID> --job <JOB_ID> --log`) and verify every shard checked out the exact same commit SHA (`git log -1 --format=%H`, matching `head_sha` and `tree_sha`) and printed `SYNC_MANIFEST_CHECK_OK=1`.
 2. **Download and SHA-256-verify every uploaded JUnit artifact ZIP & XML:**
-   - List all 5 artifacts (`junit-shard-1` .. `junit-shard-5`) via `gh api repos/seathatflowsinourveins/noesis/actions/runs/<RUN_ID>/artifacts` and capture each `id` and GitHub API `digest` (`sha256:...`).
-   - Download each ZIP (`gh api repos/seathatflowsinourveins/noesis/actions/artifacts/<ARTIFACT_ID>/zip > /tmp/junit-shard-<N>.zip`), confirm `sha256sum /tmp/junit-shard-<N>.zip` matches the API `digest` bit-for-bit, extract `junit-shard-<N>.xml`, and record both ZIP and XML SHA-256 digests.
-3. **Map strictly by full pytest `node_id` (never flat file paths):**
+   - List the full contiguous shard artifact set (`junit-shard-1` .. `junit-shard-<N>`) via `gh api repos/seathatflowsinourveins/noesis/actions/runs/<RUN_ID>/artifacts` and capture each `id` and GitHub API `digest` (`sha256:...`).
+   - Download each ZIP (`gh api repos/seathatflowsinourveins/noesis/actions/artifacts/<ARTIFACT_ID>/zip > /tmp/junit-shard-<N>.zip`), confirm `sha256sum /tmp/junit-shard-<N>.zip` matches the API `digest` bit-for-bit, extract `junit-shard-<N>.xml`, and record `source_run_id`, `shard_index`, `job_id`, `job_conclusion`, `artifact_id`, `zip_sha256`, `xml_sha256`, `classed_node_count`, and `shard_pairs_sha256`.
+3. **Map strictly by full pytest `node_id` (never flat file paths), seal provenance, and verify:**
    - Collect the exact repository `node_id` inventory under single-process resource caps:
      `env -u INSPECT_LOG_DIR TMPDIR=/tmp OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 uv run --no-sync pytest -p no:xdist -p no:cacheprovider --collect-only -q --no-header`
-   - Map each JUnit `<testcase classname=... name=... time=...>` to its exact full `node_id` (`tests/.../file.py::[Class::]test_name[param]`), ignoring module-level optional-group skips (`classname=""`), and report any newly collected (`missing`) and stale (`obsolete`) node IDs separately without keeping stale keys in `.test_durations`.
-   - **Live Drift Policy (Zero Deadlock):** Ordinary CI runs `tests/test_github_landing_governance.py::test_test_durations_schema_bijection_and_pair_integrity`, surfacing any non-zero `missing_node_ids` or `obsolete_keys` by name via `UserWarning` within the bounded PR window (`<= 25` missing, `<= 10` obsolete) so a PR can obtain a green hosted run before refreshing, and failing closed once either ceiling is exceeded.
-4. **Write `.test_durations`, bind per-pair provenance, and verify:**
-   - Write sorted JSON (`json.dumps(durations, sort_keys=True, indent=4) + "\n"`) to `.test_durations`.
-   - Compute the canonical ordered `(node_id, duration)` `pairs_sha256` over sorted `f"{node_id}\0{float(val):.6f}\n"` UTF-8 lines and update `TEST_DURATIONS_PROVENANCE` in `tests/test_github_landing_governance.py` (`run_id`, `commit_sha`, `shard_count`, `pair_count`, `pairs_sha256`, and per-shard `artifact_id` / `zip_sha256` / `xml_sha256`).
-   - Verify with `uv run --no-sync pytest -p no:xdist tests/test_github_landing_governance.py -k "test_durations or static_gates"` and `uv run --no-sync python scripts/sync_manifest.py --check`, then remove temporary `/tmp` JUnit downloads.
+   - Map each JUnit `<testcase classname=... name=... time=...>` to its exact full `node_id` (`tests/.../file.py::[Class::]test_name[param]`), ignoring module-level optional-group skips (`classname=""`), write sorted JSON (`json.dumps(durations, sort_keys=True, indent=4) + "\n"`), compute `pairs_sha256` (`f"{node_id}\0{float(val):.6f}\n"`) and canonical `provenance_sha256`, update `TEST_DURATIONS_PROVENANCE` in `tests/test_github_landing_governance.py`, verify with `uv run --no-sync pytest -p no:xdist tests/test_github_landing_governance.py -k test_ci_static_gates_are_parallel_and_fail_closed` and `uv run --no-sync python scripts/sync_manifest.py --check`, and remove `/tmp` downloads.
+
+#### Mode B (`main_push_green_plus_local_delta` — Non-Circular Feature PR Refresh When Adding/Removing Tests)
+Because ordinary CI enforces strict 0-drift bijection without warning-only ceilings, a feature PR that adds or removes tests (e.g. `+26` added / `-11` removed) does **not** wait for a prior green hosted run:
+
+1. **Measure newly added test files locally under single-process caps:**
+   `env -u INSPECT_LOG_DIR TMPDIR=/tmp OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 uv run --no-sync pytest -p no:xdist -p no:cacheprovider --junitxml=/tmp/delta.xml <added_test_files>`
+2. **Update `.test_durations` preserving unchanged `main` timings verbatim:** keep every unchanged `(node_id, duration)` entry from the verified Mode A `main_push_green` anchor untouched, add the newly measured `(node_id, duration)` entries from `/tmp/delta.xml`, and remove deleted/renamed-away keys so collection matches `.test_durations` with strict `0` missing and `0` obsolete.
+3. **Record an honestly attributed Mode B receipt (`main_push_green_plus_local_delta`):** keep the verified Mode A anchor intact under `base_anchor`, attach `local_delta` (`attribution: "local_single_process_pytest_junit"`, `command`, `conclusion: "success"`, `measured_at`, `base_pair_count`, `base_pairs_sha256`, `unchanged_pair_count`, `added_node_ids`, `removed_node_ids`, `junit_xml_sha256`, `delta_pairs_sha256`), recompute top-level `pair_count`, `pairs_sha256`, and `provenance_sha256` in `TEST_DURATIONS_PROVENANCE`, and run `pytest -p no:xdist` + `scripts/sync_manifest.py --check`. Never attribute local delta timings to `main`; after merge, re-anchor back to Mode A (`main_push_green`) from the next green `main` push run.
 
 ---
 

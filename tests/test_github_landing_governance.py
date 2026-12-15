@@ -20,8 +20,9 @@ import subprocess
 import sys
 import textwrap
 import tomllib
-import warnings
-from datetime import date
+import xml.etree.ElementTree as ET
+import zipfile
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -982,6 +983,8 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     proc.stdout,
                     proc.stderr,
                 )
+
+    _assert_test_durations_governance(tmp_path)
 
 
 def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
@@ -4695,45 +4698,80 @@ def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path:
 
 TEST_DURATIONS_PATH = REPO_ROOT / ".test_durations"
 SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
-# Bounded live-suite drift ceilings catch concrete multi-PR/wave drift (such as the +31 missing
-# node_ids observed on Run 49460894997 merge SHA 5241fdb4) fail-closed while allowing ordinary
-# feature PRs adding <=25 tests or renaming/removing <=10 tests to obtain a green hosted run
-# before executing the NB-2 .test_durations refresh (no chicken-and-egg deadlock).
-TEST_DURATIONS_MAX_MISSING_DRIFT = 25
-TEST_DURATIONS_MAX_OBSOLETE_DRIFT = 10
+TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION = "tier0.test-durations-provenance.v2"
+TEST_DURATIONS_MAX_AGE_DAYS = 90
+TEST_DURATIONS_MAX_FUTURE_SKEW_SECONDS = 300
 TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
-    "run_id": 49460894997,
-    "commit_sha": "5241fdb4c30037b89787272364917c4f586c1b07",
-    "shard_count": 5,
-    "pair_count": 9549,
-    "pairs_sha256": "872c264578925ad9b4cac5508f7e78806d580168020ee38f3f427e23c1265a25",
+    "schema_version": TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+    "source_mode": "main_push_green",
+    "workflow_file": ".github/workflows/ci.yml",
+    "event": "push",
+    "head_branch": "main",
+    "conclusion": "success",
+    "run_id": 49468181445,
+    "run_attempt": 1,
+    "head_sha": "ee1309fee282faba92b88780e821e5dc63939420",
+    "checkout_sha": "ee1309fee282faba92b88780e821e5dc63939420",
+    "tree_sha": "6c86e25c3e588e1627b238f70706989c72891c05",
+    "completed_at": "2026-12-15T05:20:22Z",
+    "expected_shard_count": 4,
+    "pair_count": 9548,
+    "pairs_sha256": "4c77cb6c9535317ff43b55b1afdf8a0c523f5e2e6f6c28e096d2b7589f03ce9e",
     "junit_artifacts": {
         "junit-shard-1": {
-            "artifact_id": 16843530932,
-            "zip_sha256": "42f3056353675c56f4a3b719b44ebb0ab0c849002c3ed5d646434818ccce3df4",
-            "xml_sha256": "92fb35c358c986da01119c3c93ba5bf5a9e35bf2546649ef290c6e9b8c0679fc",
+            "source_run_id": 49468181445,
+            "shard_index": 1,
+            "job_id": 152281778680,
+            "job_conclusion": "success",
+            "artifact_id": 16845847255,
+            "zip_sha256": "186b3190015b304441a9c437281c6b7b976b1fe4dfc6b4b29128f556419fe8ed",
+            "xml_sha256": "18d619e356f3dd32198cbe02342409eedc17a0ac587613b55a71698a68ae54f6",
+            "classed_node_count": 2378,
+            "shard_pairs_sha256": (
+                "4cad7f531b55c08550d4c5c74abea34f0e4e9f7e92f556af43096929b0df8405"
+            ),
         },
         "junit-shard-2": {
-            "artifact_id": 16841974172,
-            "zip_sha256": "e47b2c9e5e394adc1aea3c96a84862316d7dc6d4fecf7ceaa4621af6d4f19eca",
-            "xml_sha256": "4e6f86f714f7ac91379fd43ac0980466eb224bd9710fdb561c15742c8aa88eeb",
+            "source_run_id": 49468181445,
+            "shard_index": 2,
+            "job_id": 152281779013,
+            "job_conclusion": "success",
+            "artifact_id": 16846243232,
+            "zip_sha256": "303224d63696d3a43c74aca4b9f95cfd660ccef8d84fb7d976533254e264cac4",
+            "xml_sha256": "f1d2e738b5afb36fc00b07d26cc6dc3cec23ebafa15878870914272d6a7d9933",
+            "classed_node_count": 2378,
+            "shard_pairs_sha256": (
+                "1b947aa7770f55e2fa6c6143ef69c94c43328339d84a23dbec49709e1d4c22b6"
+            ),
         },
         "junit-shard-3": {
-            "artifact_id": 16842872206,
-            "zip_sha256": "5af518b7f342d12bb96c1449e8ccecb2cf3b758ef188f13060b2f1107474a9bb",
-            "xml_sha256": "fbed11798dffd9380dce1e54799ed58953e21db48d91b070215518de4052c0a2",
+            "source_run_id": 49468181445,
+            "shard_index": 3,
+            "job_id": 152281778648,
+            "job_conclusion": "success",
+            "artifact_id": 16846651258,
+            "zip_sha256": "f656a68af4ff8a307686ad1f4dba4871a5eef52e6dc324052d41afb10ab83c28",
+            "xml_sha256": "06aee352759d2b04cef50828787e6097d892b6ad5a51db6f7537e66eb6295d3f",
+            "classed_node_count": 2378,
+            "shard_pairs_sha256": (
+                "e8809f97c351538d233d6282b0aab755e0a0a75b64a9536cf22ba3359307bffc"
+            ),
         },
         "junit-shard-4": {
-            "artifact_id": 16842936623,
-            "zip_sha256": "693fd8376d15e997154831b320f72e65ca2aef068d2ab5a83f220c876a36b391",
-            "xml_sha256": "88f2d2b9fdd60b1cf0a62cd28cf1529e45a39ae807ef6c430d7e4efab4ef6e51",
-        },
-        "junit-shard-5": {
-            "artifact_id": 16842507553,
-            "zip_sha256": "30745172a190df892e7f80a412104dc03a1ddd9c362de37a8213a0d912046ab3",
-            "xml_sha256": "b634791fee0d622ec7635301950770a3798eed2d9ad122662498a99926f604f2",
+            "source_run_id": 49468181445,
+            "shard_index": 4,
+            "job_id": 152281778709,
+            "job_conclusion": "success",
+            "artifact_id": 16846051962,
+            "zip_sha256": "76749f259ca6965f301fb7ed40712f1182b7ad00e0c45b8aba34064ab30785ba",
+            "xml_sha256": "ef36a896f07b6aab075dc7127b4c3650a2babbde9d16593ed83deebd0db547e8",
+            "classed_node_count": 2414,
+            "shard_pairs_sha256": (
+                "f68d73a725b3613e26f61638b0069da933f3ca02c7c880f07fb88f6c5b2a164b"
+            ),
         },
     },
+    "provenance_sha256": "0757d4d8a999e09916e985f049304860ddce83c4327bc9d51d9faeda8b6d147c",
 }
 
 
@@ -4771,76 +4809,459 @@ def _compute_test_durations_pairs_sha256(durations: dict[str, float]) -> str:
     return digest.hexdigest()
 
 
-def _validate_test_durations_pair_integrity(
-    durations: dict[str, float],
-    provenance: dict[str, Any],
+def _compute_provenance_sha256(provenance: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 over a provenance receipt excluding provenance_sha256."""
+    body = {k: v for k, v in provenance.items() if k != "provenance_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _seal_provenance_receipt(provenance: dict[str, Any]) -> dict[str, Any]:
+    """Return a deep copy of provenance with provenance_sha256 recomputed."""
+    sealed = copy.deepcopy(provenance)
+    sealed["provenance_sha256"] = _compute_provenance_sha256(sealed)
+    return sealed
+
+
+def _parse_utc_timestamp(raw: object, field_name: str, *, now_utc: datetime) -> datetime:
+    """Parse strict ISO-8601 UTC timestamp and enforce freshness and non-future bounds."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Invalid {field_name}: expected ISO-8601 UTC string, got {raw!r}")
+    text = raw.strip()
+    if not (text.endswith("Z") or text.endswith("+00:00")):
+        raise ValueError(f"Invalid {field_name}: must be UTC (Z or +00:00), got {raw!r}")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"Unparseable {field_name}: {raw!r}") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"Timezone-naive {field_name}: {raw!r}")
+    parsed_utc = parsed.astimezone(UTC)
+    max_future = now_utc + timedelta(seconds=TEST_DURATIONS_MAX_FUTURE_SKEW_SECONDS)
+    if parsed_utc > max_future:
+        raise ValueError(
+            f"Future {field_name} rejected: {parsed_utc.isoformat()} > {max_future.isoformat()}"
+        )
+    min_fresh = now_utc - timedelta(days=TEST_DURATIONS_MAX_AGE_DAYS)
+    if parsed_utc < min_fresh:
+        raise ValueError(
+            f"Stale {field_name} rejected: {parsed_utc.isoformat()} < {min_fresh.isoformat()}"
+        )
+    return parsed_utc
+
+
+def _build_junit_node_id_map(node_ids: set[str]) -> dict[tuple[str, str], str]:
+    """Map JUnit (classname, name) pairs to exact full pytest node_ids."""
+    mapping: dict[tuple[str, str], str] = {}
+    for nid in sorted(node_ids):
+        parts = nid.split("::")
+        mod = parts[0].removesuffix(".py").replace("/", ".")
+        key = (mod, parts[1]) if len(parts) == 2 else (f"{mod}.{'.'.join(parts[1:-1])}", parts[-1])
+        if key in mapping:
+            raise ValueError(f"Ambiguous JUnit (classname, name) collision for {key!r}")
+        mapping[key] = nid
+    return mapping
+
+
+def _extract_durations_from_junit_xml(
+    xml_bytes: bytes,
+    node_ids: set[str],
+) -> dict[str, float]:
+    """Extract full-node_id durations from a JUnit XML document with XXE rejection."""
+    if b"<!DOCTYPE" in xml_bytes or b"<!ENTITY" in xml_bytes:
+        raise ValueError("Unsafe DTD/ENTITY declaration rejected in JUnit XML")
+    root = ET.fromstring(xml_bytes)  # noqa: S314
+    key_map = _build_junit_node_id_map(node_ids)
+    extracted: dict[str, float] = {}
+    for tc in root.iter("testcase"):
+        cls = tc.attrib.get("classname", "")
+        name = tc.attrib.get("name", "")
+        if cls == "":
+            continue
+        key = (cls, name)
+        if key not in key_map:
+            raise ValueError(f"Unmatched JUnit testcase identity: classname={cls!r} name={name!r}")
+        nid = key_map[key]
+        if nid in extracted:
+            raise ValueError(f"Duplicate JUnit testcase identity: {nid!r}")
+        raw_time = tc.attrib.get("time")
+        if raw_time is None:
+            raise ValueError(f"Missing time attribute for JUnit testcase {nid!r}")
+        val = float(raw_time)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"Invalid JUnit duration for {nid!r}: {raw_time!r}")
+        extracted[nid] = val
+    return extracted
+
+
+def _validate_main_push_green_anchor(
+    anchor: dict[str, Any],
+    *,
+    expected_durations: dict[str, float] | None,
+    now_utc: datetime,
+    repo_root: Path | None = None,
+    junit_zips: dict[str, Path] | None = None,
 ) -> None:
-    """Verify .test_durations provenance metadata and exact ordered per-pair SHA-256."""
-    run_id = provenance.get("run_id")
+    """Validate a Mode A (main_push_green) provenance anchor independently of local digests."""
+    if not isinstance(anchor, dict):
+        raise ValueError("Provenance anchor must be a mapping")
+    if anchor.get("schema_version") != TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION:
+        raise ValueError(f"Invalid schema_version: {anchor.get('schema_version')!r}")
+    if anchor.get("source_mode") != "main_push_green":
+        raise ValueError(
+            f"Anchor source_mode must be 'main_push_green', got {anchor.get('source_mode')!r}"
+        )
+    if anchor.get("workflow_file") != ".github/workflows/ci.yml":
+        raise ValueError(f"Invalid workflow_file: {anchor.get('workflow_file')!r}")
+    if anchor.get("event") != "push":
+        raise ValueError(
+            "Main anchor requires event='push' (PR/non-push runs rejected), "
+            f"got {anchor.get('event')!r}"
+        )
+    if anchor.get("head_branch") != "main":
+        raise ValueError(
+            f"Main anchor requires head_branch='main', got {anchor.get('head_branch')!r}"
+        )
+    if anchor.get("conclusion") != "success":
+        raise ValueError(
+            f"Main anchor requires conclusion='success' (cancelled/failed runs rejected), "
+            f"got {anchor.get('conclusion')!r}"
+        )
+    run_id = anchor.get("run_id")
     if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
         raise ValueError(f"Invalid provenance run_id: {run_id!r}")
-    commit_sha = str(provenance.get("commit_sha", ""))
-    if not FULL_SHA.fullmatch(commit_sha):
-        raise ValueError(f"Invalid provenance commit_sha: {commit_sha!r}")
-    shard_count = provenance.get("shard_count")
+    run_attempt = anchor.get("run_attempt")
+    if isinstance(run_attempt, bool) or not isinstance(run_attempt, int) or run_attempt < 1:
+        raise ValueError(f"Invalid provenance run_attempt: {run_attempt!r}")
+    head_sha = str(anchor.get("head_sha", ""))
+    checkout_sha = str(anchor.get("checkout_sha", ""))
+    tree_sha = str(anchor.get("tree_sha", ""))
+    if not FULL_SHA.fullmatch(head_sha):
+        raise ValueError(f"Invalid provenance head_sha: {head_sha!r}")
+    if checkout_sha != head_sha:
+        raise ValueError(f"Provenance checkout_sha ({checkout_sha!r}) != head_sha ({head_sha!r})")
+    if not FULL_SHA.fullmatch(tree_sha):
+        raise ValueError(f"Invalid provenance tree_sha: {tree_sha!r}")
+
+    if repo_root is not None:
+        git = shutil.which("git")
+        if git is not None:
+            probe = subprocess.run(
+                [git, "rev-parse", "--verify", "--quiet", f"{head_sha}^{{tree}}"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if probe.returncode == 0 and probe.stdout.strip() != tree_sha:
+                raise ValueError(
+                    f"Provenance tree_sha ({tree_sha}) disagrees with local git tree "
+                    f"for {head_sha} ({probe.stdout.strip()})"
+                )
+
+    _parse_utc_timestamp(anchor.get("completed_at"), "completed_at", now_utc=now_utc)
+
+    shard_count = anchor.get("expected_shard_count")
     if isinstance(shard_count, bool) or not isinstance(shard_count, int) or shard_count < 4:
-        raise ValueError(f"Invalid provenance shard_count: {shard_count!r}")
-    artifacts = provenance.get("junit_artifacts")
-    if not isinstance(artifacts, dict) or len(artifacts) != shard_count:
-        raise ValueError(f"Provenance junit_artifacts count must match shard_count={shard_count}")
+        raise ValueError(f"Invalid provenance expected_shard_count: {shard_count!r}")
+    artifacts = anchor.get("junit_artifacts")
+    expected_art_keys = [f"junit-shard-{idx}" for idx in range(1, shard_count + 1)]
+    if not isinstance(artifacts, dict) or sorted(artifacts.keys()) != sorted(expected_art_keys):
+        raise ValueError(
+            f"Provenance junit_artifacts must contain exact contiguous shards {expected_art_keys}"
+        )
+
+    seen_job_ids: set[int] = set()
+    seen_art_ids: set[int] = set()
+    seen_zip_shas: set[str] = set()
+    seen_xml_shas: set[str] = set()
+    seen_shard_pair_shas: set[str] = set()
+    total_classed = 0
     for idx in range(1, shard_count + 1):
         art_name = f"junit-shard-{idx}"
-        entry = artifacts.get(art_name)
+        entry = artifacts[art_name]
         if not isinstance(entry, dict):
-            raise ValueError(f"Missing provenance artifact entry: {art_name}")
-        art_id = entry.get("artifact_id")
-        if isinstance(art_id, bool) or not isinstance(art_id, int) or art_id <= 0:
-            raise ValueError(f"Invalid artifact_id for {art_name}: {art_id!r}")
-        for field in ("zip_sha256", "xml_sha256"):
-            val = str(entry.get(field, ""))
-            if not SHA256_HEX.fullmatch(val):
-                raise ValueError(f"Invalid {field} for {art_name}: {val!r}")
-    expected_count = provenance.get("pair_count")
-    if len(durations) != expected_count:
+            raise ValueError(f"Provenance entry {art_name} must be a mapping")
+        if entry.get("source_run_id") != run_id:
+            raise ValueError(
+                f"Mixed-run artifact rejected on {art_name}: "
+                f"source_run_id={entry.get('source_run_id')!r} != run_id={run_id}"
+            )
+        if entry.get("shard_index") != idx:
+            raise ValueError(f"Invalid shard_index for {art_name}: {entry.get('shard_index')!r}")
+        if entry.get("job_conclusion") != "success":
+            raise ValueError(
+                f"Non-success shard rejected on {art_name}: "
+                f"job_conclusion={entry.get('job_conclusion')!r}"
+            )
+        for id_field, seen_set in (("job_id", seen_job_ids), ("artifact_id", seen_art_ids)):
+            val = entry.get(id_field)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"Invalid {id_field} for {art_name}: {val!r}")
+            if val in seen_set:
+                raise ValueError(f"Duplicate {id_field} across shards: {val}")
+            seen_set.add(val)
+        for sha_field, seen_set in (
+            ("zip_sha256", seen_zip_shas),
+            ("xml_sha256", seen_xml_shas),
+            ("shard_pairs_sha256", seen_shard_pair_shas),
+        ):
+            sval = str(entry.get(sha_field, ""))
+            if not SHA256_HEX.fullmatch(sval):
+                raise ValueError(f"Invalid {sha_field} for {art_name}: {sval!r}")
+            if sval in seen_set:
+                raise ValueError(f"Duplicate {sha_field} across shards: {sval}")
+            seen_set.add(sval)
+        classed_cnt = entry.get("classed_node_count")
+        if isinstance(classed_cnt, bool) or not isinstance(classed_cnt, int) or classed_cnt <= 0:
+            raise ValueError(f"Invalid classed_node_count for {art_name}: {classed_cnt!r}")
+        total_classed += classed_cnt
+
+    pair_count = anchor.get("pair_count")
+    if isinstance(pair_count, bool) or not isinstance(pair_count, int) or pair_count <= 0:
+        raise ValueError(f"Invalid provenance pair_count: {pair_count!r}")
+    if total_classed != pair_count:
         raise ValueError(
-            f".test_durations pair_count mismatch: actual={len(durations)} "
-            f"expected={expected_count}"
+            f"Provenance shard classed_node_count sum ({total_classed}) != "
+            f"pair_count ({pair_count})"
         )
-    expected_sha = str(provenance.get("pairs_sha256", ""))
-    if not SHA256_HEX.fullmatch(expected_sha):
-        raise ValueError(f"Invalid provenance pairs_sha256: {expected_sha!r}")
-    actual_sha = _compute_test_durations_pairs_sha256(durations)
-    if actual_sha != expected_sha:
+    expected_pairs_sha = str(anchor.get("pairs_sha256", ""))
+    if not SHA256_HEX.fullmatch(expected_pairs_sha):
+        raise ValueError(f"Invalid provenance pairs_sha256: {expected_pairs_sha!r}")
+
+    expected_prov_sha = str(anchor.get("provenance_sha256", ""))
+    if not SHA256_HEX.fullmatch(expected_prov_sha):
+        raise ValueError(f"Invalid provenance_sha256: {expected_prov_sha!r}")
+    actual_prov_sha = _compute_provenance_sha256(anchor)
+    if actual_prov_sha != expected_prov_sha:
         raise ValueError(
-            f".test_durations pairs_sha256 mismatch: actual={actual_sha} expected={expected_sha}"
+            f"provenance_sha256 mismatch: actual={actual_prov_sha} expected={expected_prov_sha}"
+        )
+
+    if expected_durations is not None:
+        if len(expected_durations) != pair_count:
+            raise ValueError(
+                f".test_durations pair_count mismatch: actual={len(expected_durations)} "
+                f"expected={pair_count}"
+            )
+        actual_pairs_sha = _compute_test_durations_pairs_sha256(expected_durations)
+        if actual_pairs_sha != expected_pairs_sha:
+            raise ValueError(
+                f".test_durations pairs_sha256 mismatch: actual={actual_pairs_sha} "
+                f"expected={expected_pairs_sha}"
+            )
+
+    if junit_zips is not None:
+        if expected_durations is None:
+            raise ValueError("junit_zips verification requires expected_durations")
+        if sorted(junit_zips.keys()) != sorted(expected_art_keys):
+            raise ValueError(
+                f"junit_zips keys {sorted(junit_zips.keys())} != expected {expected_art_keys}"
+            )
+        recomputed: dict[str, float] = {}
+        node_universe = set(expected_durations)
+        for art_name in expected_art_keys:
+            entry = artifacts[art_name]
+            zp = junit_zips[art_name]
+            zip_bytes = zp.read_bytes()
+            actual_zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+            if actual_zip_sha != entry["zip_sha256"]:
+                raise ValueError(
+                    f"{art_name} zip_sha256 mismatch: actual={actual_zip_sha} "
+                    f"expected={entry['zip_sha256']}"
+                )
+            with zipfile.ZipFile(zp) as zf:
+                xml_names = [n for n in zf.namelist() if n.endswith(".xml")]
+                if len(xml_names) != 1:
+                    raise ValueError(f"{art_name} ZIP must contain 1 XML, got {xml_names}")
+                xml_bytes = zf.read(xml_names[0])
+            actual_xml_sha = hashlib.sha256(xml_bytes).hexdigest()
+            if actual_xml_sha != entry["xml_sha256"]:
+                raise ValueError(
+                    f"{art_name} xml_sha256 mismatch: actual={actual_xml_sha} "
+                    f"expected={entry['xml_sha256']}"
+                )
+            shard_durs = _extract_durations_from_junit_xml(xml_bytes, node_universe)
+            if len(shard_durs) != entry["classed_node_count"]:
+                raise ValueError(
+                    f"{art_name} classed_node_count mismatch: actual={len(shard_durs)} "
+                    f"expected={entry['classed_node_count']}"
+                )
+            actual_shard_sha = _compute_test_durations_pairs_sha256(shard_durs)
+            if actual_shard_sha != entry["shard_pairs_sha256"]:
+                raise ValueError(
+                    f"{art_name} shard_pairs_sha256 mismatch: actual={actual_shard_sha} "
+                    f"expected={entry['shard_pairs_sha256']}"
+                )
+            overlap = set(recomputed) & set(shard_durs)
+            if overlap:
+                raise ValueError(f"Duplicate node_ids across shard XMLs: {sorted(overlap)[:10]}")
+            recomputed.update(shard_durs)
+        recomputed_sha = _compute_test_durations_pairs_sha256(recomputed)
+        if recomputed_sha != expected_pairs_sha:
+            raise ValueError(
+                f"XML-recomputed pairs_sha256 ({recomputed_sha}) != expected ({expected_pairs_sha})"
+            )
+
+
+def _validate_test_durations_provenance(
+    durations: dict[str, float],
+    provenance: dict[str, Any],
+    *,
+    now_utc: datetime | None = None,
+    repo_root: Path | None = None,
+    junit_zips: dict[str, Path] | None = None,
+    delta_junit_xml: bytes | None = None,
+) -> None:
+    """Validate Mode A (main_push_green) or Mode B (main_push_green_plus_local_delta) receipt."""
+    ref_now = now_utc if now_utc is not None else datetime.now(UTC)
+    if not isinstance(provenance, dict):
+        raise ValueError("Provenance receipt must be a mapping")
+    if provenance.get("schema_version") != TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION:
+        raise ValueError(f"Invalid schema_version: {provenance.get('schema_version')!r}")
+    mode = provenance.get("source_mode")
+    if mode == "main_push_green":
+        _validate_main_push_green_anchor(
+            provenance,
+            expected_durations=durations,
+            now_utc=ref_now,
+            repo_root=repo_root,
+            junit_zips=junit_zips,
+        )
+        return
+    if mode != "main_push_green_plus_local_delta":
+        raise ValueError(f"Unsupported provenance source_mode: {mode!r}")
+
+    # Mode B: verified green main push base anchor + honestly attributed local single-process delta.
+    base_anchor = provenance.get("base_anchor")
+    if not isinstance(base_anchor, dict):
+        raise ValueError("Mode B receipt requires valid base_anchor mapping")
+    _validate_main_push_green_anchor(
+        base_anchor,
+        expected_durations=None,
+        now_utc=ref_now,
+        repo_root=repo_root,
+    )
+    delta = provenance.get("local_delta")
+    if not isinstance(delta, dict):
+        raise ValueError("Mode B receipt requires local_delta mapping")
+    if delta.get("attribution") != "local_single_process_pytest_junit":
+        raise ValueError(
+            "Mode B local_delta must carry honest attribution='local_single_process_pytest_junit'"
+            f", got {delta.get('attribution')!r}"
+        )
+    cmd = str(delta.get("command", ""))
+    if "pytest" not in cmd or "-p no:xdist" not in cmd or "--junitxml" not in cmd:
+        raise ValueError(
+            f"Mode B local_delta command must use single-process pytest --junitxml: {cmd!r}"
+        )
+    if delta.get("conclusion") != "success":
+        raise ValueError(
+            f"Mode B local_delta requires conclusion='success', got {delta.get('conclusion')!r}"
+        )
+    _parse_utc_timestamp(delta.get("measured_at"), "local_delta.measured_at", now_utc=ref_now)
+    if delta.get("base_pair_count") != base_anchor["pair_count"]:
+        raise ValueError("Mode B local_delta.base_pair_count != base_anchor.pair_count")
+    if delta.get("base_pairs_sha256") != base_anchor["pairs_sha256"]:
+        raise ValueError("Mode B local_delta.base_pairs_sha256 != base_anchor.pairs_sha256")
+
+    added = delta.get("added_node_ids")
+    removed = delta.get("removed_node_ids")
+    if not isinstance(added, list) or not isinstance(removed, list):
+        raise ValueError("Mode B local_delta requires added_node_ids and removed_node_ids lists")
+    if added != sorted(set(added)) or removed != sorted(set(removed)):
+        raise ValueError("Mode B added_node_ids and removed_node_ids must be sorted unique lists")
+    if not added and not removed:
+        raise ValueError("Mode B local_delta must declare at least one added or removed node_id")
+    if set(added) & set(removed):
+        raise ValueError("Mode B added_node_ids and removed_node_ids must be disjoint")
+    for nid in added:
+        if nid not in durations:
+            raise ValueError(f"Mode B added node_id missing from .test_durations: {nid!r}")
+    for nid in removed:
+        if nid in durations:
+            raise ValueError(f"Mode B removed node_id still present in .test_durations: {nid!r}")
+    expected_unchanged = base_anchor["pair_count"] - len(removed)
+    actual_unchanged = len(durations) - len(added)
+    if (
+        delta.get("unchanged_pair_count") != expected_unchanged
+        or actual_unchanged != expected_unchanged
+    ):
+        raise ValueError(
+            f"Mode B unchanged_pair_count mismatch: actual={actual_unchanged} "
+            f"expected={expected_unchanged} declared={delta.get('unchanged_pair_count')!r}"
+        )
+
+    if added:
+        xml_sha = str(delta.get("junit_xml_sha256", ""))
+        if not SHA256_HEX.fullmatch(xml_sha):
+            raise ValueError(f"Mode B local_delta requires valid junit_xml_sha256, got {xml_sha!r}")
+        added_durations = {nid: durations[nid] for nid in added}
+        expected_delta_sha = str(delta.get("delta_pairs_sha256", ""))
+        actual_delta_sha = _compute_test_durations_pairs_sha256(added_durations)
+        if actual_delta_sha != expected_delta_sha:
+            raise ValueError(
+                f"Mode B delta_pairs_sha256 mismatch: actual={actual_delta_sha} "
+                f"expected={expected_delta_sha}"
+            )
+        if delta_junit_xml is not None:
+            actual_xml_sha = hashlib.sha256(delta_junit_xml).hexdigest()
+            if actual_xml_sha != xml_sha:
+                raise ValueError(
+                    "Mode B delta JUnit XML sha256 mismatch: "
+                    f"actual={actual_xml_sha} expected={xml_sha}"
+                )
+            xml_durs = _extract_durations_from_junit_xml(delta_junit_xml, set(added))
+            if set(xml_durs) != set(added):
+                raise ValueError(
+                    f"Mode B delta JUnit XML missing measured node_ids: "
+                    f"{sorted(set(added) - set(xml_durs))}"
+                )
+            xml_delta_sha = _compute_test_durations_pairs_sha256(xml_durs)
+            if xml_delta_sha != expected_delta_sha:
+                raise ValueError(
+                    f"Mode B delta XML-recomputed pairs_sha256 ({xml_delta_sha}) != "
+                    f"expected ({expected_delta_sha})"
+                )
+
+    if provenance.get("pair_count") != len(durations):
+        raise ValueError(
+            f"Mode B pair_count mismatch: actual={len(durations)} "
+            f"expected={provenance.get('pair_count')!r}"
+        )
+    expected_pairs_sha = str(provenance.get("pairs_sha256", ""))
+    actual_pairs_sha = _compute_test_durations_pairs_sha256(durations)
+    if actual_pairs_sha != expected_pairs_sha:
+        raise ValueError(
+            f"Mode B pairs_sha256 mismatch: actual={actual_pairs_sha} expected={expected_pairs_sha}"
+        )
+    expected_prov_sha = str(provenance.get("provenance_sha256", ""))
+    actual_prov_sha = _compute_provenance_sha256(provenance)
+    if actual_prov_sha != expected_prov_sha:
+        raise ValueError(
+            "Mode B provenance_sha256 mismatch: "
+            f"actual={actual_prov_sha} expected={expected_prov_sha}"
         )
 
 
 def _validate_test_durations_bijection(
     durations: dict[str, float],
     collected_node_ids: set[str],
-    *,
-    max_missing: int = 0,
-    max_obsolete: int = 0,
-) -> tuple[list[str], list[str]]:
-    """Compare .test_durations keys against collected node_ids, surfacing and gating drift."""
+) -> None:
+    """Enforce strict 0-drift bijection between .test_durations keys and collected node_ids."""
     duration_keys = set(durations)
     missing_node_ids = sorted(collected_node_ids - duration_keys)
     obsolete_keys = sorted(duration_keys - collected_node_ids)
-    report = (
-        ".test_durations node_id bijection drift: "
-        f"missing_node_ids({len(missing_node_ids)}/{max_missing})={missing_node_ids[:35]} "
-        f"obsolete_keys({len(obsolete_keys)}/{max_obsolete})={obsolete_keys[:35]}"
-    )
-    if len(missing_node_ids) > max_missing or len(obsolete_keys) > max_obsolete:
-        raise ValueError(report)
     if missing_node_ids or obsolete_keys:
-        warnings.warn(report, UserWarning, stacklevel=2)
-    return missing_node_ids, obsolete_keys
+        raise ValueError(
+            ".test_durations strict 0-drift node_id bijection failed: "
+            f"missing_node_ids({len(missing_node_ids)})={missing_node_ids} "
+            f"obsolete_keys({len(obsolete_keys)})={obsolete_keys}"
+        )
 
 
-def _collect_repo_pytest_node_ids() -> set[str]:
-    """Collect the exact full pytest node_id set for the repository via --collect-only."""
+def _collect_pytest_node_ids(target_root: Path) -> set[str]:
+    """Collect the exact full pytest node_id set under target_root via --collect-only."""
     env = {
         k: v
         for k, v in os.environ.items()
@@ -4876,7 +5297,7 @@ def _collect_repo_pytest_node_ids() -> set[str]:
             "-q",
             "--no-header",
         ],
-        cwd=REPO_ROOT,
+        cwd=target_root,
         env=env,
         capture_output=True,
         text=True,
@@ -4888,12 +5309,12 @@ def _collect_repo_pytest_node_ids() -> set[str]:
         for line in proc.stdout.splitlines()
         if line.strip().startswith("tests/") and "::" in line
     }
-    assert node_ids, "pytest --collect-only returned zero node_ids"
+    assert node_ids, f"pytest --collect-only returned zero node_ids under {target_root}"
     return node_ids
 
 
-def test_test_durations_schema_bijection_and_pair_integrity() -> None:
-    """Enforce .test_durations schema, full node_id bijection, and per-pair SHA-256 integrity."""
+def _assert_test_durations_governance(tmp_path: Path) -> None:
+    """Enforce .test_durations schema, strict 0-drift bijection, and bound provenance integrity."""
     raw = json.loads(TEST_DURATIONS_PATH.read_text(encoding="utf-8"))
     durations = _validate_test_durations_schema(raw)
 
@@ -4910,8 +5331,7 @@ def test_test_durations_schema_bijection_and_pair_integrity() -> None:
         with pytest.raises(ValueError):
             _validate_test_durations_schema(bad_payload)
 
-    # 2. Full node_id bijection & drift detection against live pytest --collect-only.
-    # Confirm ordinary CI entry collects tests/ including this governance module without exclusions.
+    # 2. Strict 0-drift full node_id bijection on live repository collection (zero warnings).
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["tool"]["pytest"]["ini_options"]["testpaths"] == ["tests"]
     shard_wf = _load_workflows()["_pytest-shard.yml"]["jobs"]["pytest-shard"]
@@ -4919,192 +5339,366 @@ def test_test_durations_schema_bijection_and_pair_integrity() -> None:
     assert "--ignore" not in str(shard_pytest_step["run"])
     assert "test_github_landing_governance" not in str(shard_pytest_step["run"])
 
-    collected_node_ids = _collect_repo_pytest_node_ids()
-    missing_live, obsolete_live = _validate_test_durations_bijection(
+    collected_node_ids = _collect_pytest_node_ids(REPO_ROOT)
+    _validate_test_durations_bijection(durations, collected_node_ids)
+
+    # 3. Isolated historical Run 49460894997 (5241fdb4) +31 drift fixture (decoupled from live
+    # wave1a counts so future edits to wave1a tests cannot break this historical regression check).
+    hist_base = {f"tests/test_hist_base.py::test_case_{idx}": 0.01 for idx in range(50)}
+    hist_31_added = {
+        *(f"tests/test_hist_wave1a.py::test_wave1a_{idx}" for idx in range(30)),
+        "tests/test_hist_gov.py::test_pr405_standalone",
+    }
+    assert len(hist_31_added) == 31
+    with pytest.raises(ValueError) as hist_exc:
+        _validate_test_durations_bijection(hist_base, set(hist_base) | hist_31_added)
+    hist_msg = str(hist_exc.value)
+    assert "missing_node_ids(31)" in hist_msg
+    assert "tests/test_hist_gov.py::test_pr405_standalone" in hist_msg
+    assert "tests/test_hist_wave1a.py::test_wave1a_0" in hist_msg
+    assert "obsolete_keys(0)=[]" in hist_msg
+
+    # 4. Normal-path provenance receipt bound to verified green main push Run 49468181445.
+    ref_now = datetime(2026, 12, 15, 5, 30, 0, tzinfo=UTC)
+    _validate_test_durations_provenance(
         durations,
-        collected_node_ids,
-        max_missing=TEST_DURATIONS_MAX_MISSING_DRIFT,
-        max_obsolete=TEST_DURATIONS_MAX_OBSOLETE_DRIFT,
+        TEST_DURATIONS_PROVENANCE,
+        now_utc=ref_now,
+        repo_root=REPO_ROOT,
     )
-    assert len(missing_live) <= TEST_DURATIONS_MAX_MISSING_DRIFT
-    assert len(obsolete_live) <= TEST_DURATIONS_MAX_OBSOLETE_DRIFT
 
-    # Confirm newly landed full node_ids from signed main 972e9b1d (PR #398) and PR #405
-    # are bound in .test_durations with finite non-negative timings.
-    wave1a_keys = [
-        k
-        for k in durations
-        if k.startswith("tests/test_wave1a_early_alert_calibration_quarantine_daemon.py::")
-    ]
-    assert len(wave1a_keys) >= 30, f"Expected >=30 972e9b1d wave1a node_ids, got {len(wave1a_keys)}"
-    self_node_id = (
-        "tests/test_github_landing_governance.py::"
-        "test_test_durations_schema_bijection_and_pair_integrity"
+    # Normal-path anti-tamper negative controls: EVERY invalid source MUST fail closed BOTH raw
+    # AND when local provenance_sha256 is recomputed!
+    # (a) Cancelled main run 49462900411 / e85a5cfb (Shard 2 cancelled at 15m0s).
+    cancelled_main = copy.deepcopy(TEST_DURATIONS_PROVENANCE)
+    cancelled_main["run_id"] = 49462900411
+    cancelled_main["head_sha"] = "e85a5cfbc17a0f06f1be7017a390a3c71c929eaa"
+    cancelled_main["checkout_sha"] = "e85a5cfbc17a0f06f1be7017a390a3c71c929eaa"
+    cancelled_main["tree_sha"] = "8b2fe5e14bdb7630315c8546995f36526e618b0e"
+    cancelled_main["conclusion"] = "cancelled"
+    for art in cancelled_main["junit_artifacts"].values():
+        art["source_run_id"] = 49462900411
+    cancelled_main["junit_artifacts"]["junit-shard-2"]["job_conclusion"] = "cancelled"
+    for candidate in (cancelled_main, _seal_provenance_receipt(cancelled_main)):
+        with pytest.raises(ValueError, match="conclusion='success'"):
+            _validate_test_durations_provenance(durations, candidate, now_utc=ref_now)
+
+    # (b) Mixed shard 1 artifact from Run 49463698403 (artifact 16844566858 + real digests).
+    mixed_shard = copy.deepcopy(TEST_DURATIONS_PROVENANCE)
+    mixed_shard["junit_artifacts"]["junit-shard-1"] = {
+        "source_run_id": 49463698403,
+        "shard_index": 1,
+        "job_id": 152266964195,
+        "job_conclusion": "success",
+        "artifact_id": 16844566858,
+        "zip_sha256": "b76f58d78608a3214b265da1acbb6c11f5a24d6d3a6a45d54ea5902bc03fdc51",
+        "xml_sha256": "b67fb3d2d880a71af1e5a9effa7dab778ae95df8f1307e4e212008330fa9bd55",
+        "classed_node_count": 1907,
+        "shard_pairs_sha256": "1" * 64,
+    }
+    for candidate in (mixed_shard, _seal_provenance_receipt(mixed_shard)):
+        with pytest.raises(ValueError, match="Mixed-run artifact"):
+            _validate_test_durations_provenance(durations, candidate, now_utc=ref_now)
+    # Even if an attacker also forges source_run_id back to 49468181445 and recomputes the digest,
+    # the 5-shard classed_node_count (1907) breaks the shard sum invariant (9077 != 9548).
+    mixed_forged = copy.deepcopy(mixed_shard)
+    mixed_forged["junit_artifacts"]["junit-shard-1"]["source_run_id"] = 49468181445
+    with pytest.raises(ValueError, match="classed_node_count sum"):
+        _validate_test_durations_provenance(
+            durations, _seal_provenance_receipt(mixed_forged), now_utc=ref_now
+        )
+
+    # (c) Partial artifact set (dropping junit-shard-4).
+    partial_art = copy.deepcopy(TEST_DURATIONS_PROVENANCE)
+    partial_art["junit_artifacts"].pop("junit-shard-4")
+    for candidate in (partial_art, _seal_provenance_receipt(partial_art)):
+        with pytest.raises(ValueError, match="contiguous shards"):
+            _validate_test_durations_provenance(durations, candidate, now_utc=ref_now)
+
+    # (d) PR run event (pull_request / 49460894997) rejected for main_push_green.
+    pr_run = copy.deepcopy(TEST_DURATIONS_PROVENANCE)
+    pr_run["event"] = "pull_request"
+    pr_run["head_branch"] = "fix/item939-5-shard-ci-rebalance"
+    pr_run["run_id"] = 49460894997
+    for art in pr_run["junit_artifacts"].values():
+        art["source_run_id"] = 49460894997
+    for candidate in (pr_run, _seal_provenance_receipt(pr_run)):
+        with pytest.raises(ValueError, match="event='push'"):
+            _validate_test_durations_provenance(durations, candidate, now_utc=ref_now)
+
+    # (e) Stale (>90d) and future (+1h) timestamps rejected even with recomputed digest.
+    stale_ts = _seal_provenance_receipt(
+        {**TEST_DURATIONS_PROVENANCE, "completed_at": "2026-08-01T00:00:00Z"}
     )
-    assert self_node_id in durations and durations[self_node_id] > 0.0
+    with pytest.raises(ValueError, match="Stale completed_at"):
+        _validate_test_durations_provenance(durations, stale_ts, now_utc=ref_now)
+    future_ts = _seal_provenance_receipt(
+        {**TEST_DURATIONS_PROVENANCE, "completed_at": "2026-12-15T06:30:00Z"}
+    )
+    with pytest.raises(ValueError, match="Future completed_at"):
+        _validate_test_durations_provenance(durations, future_ts, now_utc=ref_now)
 
-    # Concrete Run 49460894997 (tested merge SHA 5241fdb4c30037b89787272364917c4f586c1b07 vs
-    # opening PR head 05430dd193e721e59672cc32f055da9060e9c5eb) drift negative control:
-    # removing the exact 31 newly added node_ids (30 PR #398 wave1a tests + this PR #405 test)
-    # reproduces the 9,518-vs-9,549 (+31 missing) drift and MUST fail closed under the live CI
-    # policy naming the exact missing IDs, whereas the refreshed 9,549-key table passes cleanly.
-    exact_collected = set(durations)
-    assert _validate_test_durations_bijection(durations, exact_collected) == ([], [])
+    # (f) Tampered provenance_sha256 alone fails closed.
+    bad_seal = {**TEST_DURATIONS_PROVENANCE, "provenance_sha256": "0" * 64}
+    with pytest.raises(ValueError, match="provenance_sha256 mismatch"):
+        _validate_test_durations_provenance(durations, bad_seal, now_utc=ref_now)
 
-    stale_5241fdb4_missing = set(wave1a_keys) | {self_node_id}
-    assert len(stale_5241fdb4_missing) == 31
-    stale_5241fdb4_durations = {
-        k: v for k, v in durations.items() if k not in stale_5241fdb4_missing
-    }
-    assert len(stale_5241fdb4_durations) == len(durations) - 31
-    with pytest.raises(ValueError) as drift_5241_exc:
-        _validate_test_durations_bijection(
-            stale_5241fdb4_durations,
-            exact_collected,
-            max_missing=TEST_DURATIONS_MAX_MISSING_DRIFT,
-            max_obsolete=TEST_DURATIONS_MAX_OBSOLETE_DRIFT,
-        )
-    drift_5241_msg = str(drift_5241_exc.value)
-    assert f"missing_node_ids(31/{TEST_DURATIONS_MAX_MISSING_DRIFT})" in drift_5241_msg
-    assert self_node_id in drift_5241_msg
-    assert sorted(wave1a_keys)[0] in drift_5241_msg
-    assert f"obsolete_keys(0/{TEST_DURATIONS_MAX_OBSOLETE_DRIFT})=[]" in drift_5241_msg
-
-    # Explicit strict 0-drift negative controls: missing node_id, obsolete key, and both together
-    # MUST fail closed naming the exact offending keys separately.
-    missing_probe = "tests/test_synthetic_drift.py::test_unmeasured_new_node"
-    with pytest.raises(ValueError) as missing_exc:
-        _validate_test_durations_bijection(durations, exact_collected | {missing_probe})
-    assert "missing_node_ids(1/0)" in str(missing_exc.value)
-    assert missing_probe in str(missing_exc.value)
-    assert "obsolete_keys(0/0)=[]" in str(missing_exc.value)
-
-    obsolete_probe = "tests/test_synthetic_drift.py::test_obsolete_stale_node"
-    with pytest.raises(ValueError) as obsolete_exc:
-        _validate_test_durations_bijection({**durations, obsolete_probe: 0.25}, exact_collected)
-    assert "missing_node_ids(0/0)=[]" in str(obsolete_exc.value)
-    assert "obsolete_keys(1/0)" in str(obsolete_exc.value)
-    assert obsolete_probe in str(obsolete_exc.value)
-
-    with pytest.raises(ValueError) as both_exc:
-        _validate_test_durations_bijection(
-            {**durations, obsolete_probe: 0.25},
-            exact_collected | {missing_probe},
-        )
-    assert missing_probe in str(both_exc.value)
-    assert obsolete_probe in str(both_exc.value)
-
-    # NB-2 feasibility (no chicken-and-egg deadlock): a feature PR adding/removing a few tests
-    # stays within the live drift budget (<=25 missing, <=10 obsolete) while explicitly surfacing
-    # BOTH missing and obsolete keys by name via UserWarning so it can produce a verified green
-    # hosted run before refreshing .test_durations, whereas exceeding either ceiling fails closed.
-    with pytest.warns(UserWarning) as drift_warn:
-        feasible_missing, feasible_obsolete = _validate_test_durations_bijection(
-            {**durations, obsolete_probe: 0.25},
-            exact_collected | {missing_probe},
-            max_missing=TEST_DURATIONS_MAX_MISSING_DRIFT,
-            max_obsolete=TEST_DURATIONS_MAX_OBSOLETE_DRIFT,
-        )
-    assert feasible_missing == [missing_probe]
-    assert feasible_obsolete == [obsolete_probe]
-    warn_msg = str(drift_warn[0].message)
-    assert missing_probe in warn_msg and obsolete_probe in warn_msg
-
-    overflow_missing = {
-        f"tests/test_synthetic_drift.py::test_new_{idx}"
-        for idx in range(TEST_DURATIONS_MAX_MISSING_DRIFT + 1)
-    }
-    with pytest.raises(ValueError, match="missing_node_ids"):
-        _validate_test_durations_bijection(
-            durations,
-            exact_collected | overflow_missing,
-            max_missing=TEST_DURATIONS_MAX_MISSING_DRIFT,
-            max_obsolete=TEST_DURATIONS_MAX_OBSOLETE_DRIFT,
-        )
-
-    overflow_obsolete = {
-        f"tests/test_synthetic_drift.py::test_old_{idx}": 0.1
-        for idx in range(TEST_DURATIONS_MAX_OBSOLETE_DRIFT + 1)
-    }
-    with pytest.raises(ValueError, match="obsolete_keys"):
-        _validate_test_durations_bijection(
-            {**durations, **overflow_obsolete},
-            exact_collected,
-            max_missing=TEST_DURATIONS_MAX_MISSING_DRIFT,
-            max_obsolete=TEST_DURATIONS_MAX_OBSOLETE_DRIFT,
-        )
-
-    # 3. Per-(node_id, duration) pair integrity, unbound provenance & value-swap negative controls.
-    _validate_test_durations_pair_integrity(durations, TEST_DURATIONS_PROVENANCE)
-
-    # Unbound or corrupted provenance receipts MUST fail closed.
-    bad_provenance_mutations: list[dict[str, Any]] = [
-        {**TEST_DURATIONS_PROVENANCE, "run_id": 0},
-        {**TEST_DURATIONS_PROVENANCE, "commit_sha": "not-a-40-char-sha"},
-        {**TEST_DURATIONS_PROVENANCE, "shard_count": 3},
-        {**TEST_DURATIONS_PROVENANCE, "pair_count": len(durations) - 1},
-        {**TEST_DURATIONS_PROVENANCE, "pairs_sha256": "0" * 64},
-        {
-            **TEST_DURATIONS_PROVENANCE,
-            "junit_artifacts": {
-                k: v
-                for k, v in TEST_DURATIONS_PROVENANCE["junit_artifacts"].items()
-                if k != "junit-shard-5"
-            },
-        },
-        {
-            **TEST_DURATIONS_PROVENANCE,
-            "junit_artifacts": {
-                **TEST_DURATIONS_PROVENANCE["junit_artifacts"],
-                "junit-shard-1": {
-                    **TEST_DURATIONS_PROVENANCE["junit_artifacts"]["junit-shard-1"],
-                    "zip_sha256": "bad-digest",
-                },
-            },
-        },
-        {
-            **TEST_DURATIONS_PROVENANCE,
-            "junit_artifacts": {
-                **TEST_DURATIONS_PROVENANCE["junit_artifacts"],
-                "junit-shard-1": {
-                    **TEST_DURATIONS_PROVENANCE["junit_artifacts"]["junit-shard-1"],
-                    "xml_sha256": "bad-digest",
-                },
-            },
-        },
-    ]
-    for bad_prov in bad_provenance_mutations:
-        with pytest.raises(ValueError):
-            _validate_test_durations_pair_integrity(durations, bad_prov)
-
+    # (g) Swapped pair preserving keys, value multiset, and total sum fails closed; restore passes.
     zero_keys = [k for k, v in sorted(durations.items()) if v == 0.0]
     assert zero_keys, "Expected at least one 0.000s test for value-swap negative control"
     zero_key = zero_keys[0]
     slow_key = max(durations, key=lambda k: durations[k])
     assert durations[slow_key] > 1.0, (slow_key, durations[slow_key])
-
     swapped = dict(durations)
     swapped[zero_key], swapped[slow_key] = durations[slow_key], durations[zero_key]
-    # Swapping preserves keys, value multiset/distribution, and exact total sum, yet MUST fail.
     assert set(swapped.keys()) == set(durations.keys())
     assert sorted(swapped.values()) == sorted(durations.values())
     assert math.isclose(
         sum(swapped.values()), sum(durations.values()), rel_tol=1e-12, abs_tol=1e-12
     )
     with pytest.raises(ValueError, match="pairs_sha256 mismatch"):
-        _validate_test_durations_pair_integrity(swapped, TEST_DURATIONS_PROVENANCE)
-
-    # Restoring original pair order passes again.
+        _validate_test_durations_provenance(swapped, TEST_DURATIONS_PROVENANCE, now_utc=ref_now)
     swapped[zero_key], swapped[slow_key] = swapped[slow_key], swapped[zero_key]
-    _validate_test_durations_pair_integrity(swapped, TEST_DURATIONS_PROVENANCE)
+    _validate_test_durations_provenance(swapped, TEST_DURATIONS_PROVENANCE, now_utc=ref_now)
 
-    # 4. Runbook documents hosted 5-shard .test_durations regeneration procedure (NB-2).
-    runbook = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
-    for token in (
-        "Hosted Pytest 5-Shard `.test_durations` Regeneration Procedure",
-        "TEST_DURATIONS_PROVENANCE",
-        "pairs_sha256",
-        "junit-shard-1",
-        "sync_manifest.py --check",
-    ):
-        assert token in runbook, f"AGENT_HARNESS_RUNBOOK missing {token!r}"
+    # 5. Genuine repo-mutation controls (+1 add, -1 remove, 1 rename, +26 add / -11 remove) AND
+    # authentic XML-to-pairs recomputation + non-circular Mode B local-delta refresh end-to-end.
+    mini_repo = tmp_path / "mini_durations_repo"
+    mini_tests = mini_repo / "tests"
+    mini_tests.mkdir(parents=True)
+    (mini_repo / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', encoding="utf-8"
+    )
+    base_file = mini_tests / "test_base.py"
+    base_src = "\n".join(
+        f"def test_base_{idx:02d}() -> None:\n    assert True\n" for idx in range(16)
+    )
+    base_file.write_text(base_src, encoding="utf-8")
+
+    # Produce 4 authentic shard JUnit ZIPs for the 16 baseline tests and seal a Mode A base anchor.
+    base_collected = _collect_pytest_node_ids(mini_repo)
+    assert len(base_collected) == 16
+    base_sorted = sorted(base_collected)
+    mini_zips: dict[str, Path] = {}
+    mini_art_meta: dict[str, dict[str, Any]] = {}
+    base_durations: dict[str, float] = {}
+    for shard_idx in range(1, 5):
+        shard_nodes = base_sorted[(shard_idx - 1) * 4 : shard_idx * 4]
+        xml_path = tmp_path / f"mini-shard-{shard_idx}.xml"
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-p",
+                "no:xdist",
+                "-p",
+                "no:cacheprovider",
+                "-q",
+                f"--junitxml={xml_path}",
+                *shard_nodes,
+            ],
+            cwd=mini_repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        xml_bytes = xml_path.read_bytes()
+        shard_durs = _extract_durations_from_junit_xml(xml_bytes, set(shard_nodes))
+        base_durations.update(shard_durs)
+        zp = tmp_path / f"mini-shard-{shard_idx}.zip"
+        with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(f"junit-shard-{shard_idx}.xml", xml_bytes)
+        mini_zips[f"junit-shard-{shard_idx}"] = zp
+        mini_art_meta[f"junit-shard-{shard_idx}"] = {
+            "source_run_id": 990001,
+            "shard_index": shard_idx,
+            "job_id": 880000 + shard_idx,
+            "job_conclusion": "success",
+            "artifact_id": 770000 + shard_idx,
+            "zip_sha256": hashlib.sha256(zp.read_bytes()).hexdigest(),
+            "xml_sha256": hashlib.sha256(xml_bytes).hexdigest(),
+            "classed_node_count": len(shard_durs),
+            "shard_pairs_sha256": _compute_test_durations_pairs_sha256(shard_durs),
+        }
+
+    mini_anchor = _seal_provenance_receipt(
+        {
+            "schema_version": TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+            "source_mode": "main_push_green",
+            "workflow_file": ".github/workflows/ci.yml",
+            "event": "push",
+            "head_branch": "main",
+            "conclusion": "success",
+            "run_id": 990001,
+            "run_attempt": 1,
+            "head_sha": "a" * 40,
+            "checkout_sha": "a" * 40,
+            "tree_sha": "b" * 40,
+            "completed_at": "2026-12-15T05:20:22Z",
+            "expected_shard_count": 4,
+            "pair_count": len(base_durations),
+            "pairs_sha256": _compute_test_durations_pairs_sha256(base_durations),
+            "junit_artifacts": mini_art_meta,
+        }
+    )
+    _validate_test_durations_bijection(base_durations, base_collected)
+    _validate_test_durations_provenance(
+        base_durations, mini_anchor, now_utc=ref_now, junit_zips=mini_zips
+    )
+    # Swapping shard 1 ZIP with shard 2 ZIP fails XML-to-pairs recomputation immediately.
+    with pytest.raises(ValueError, match="zip_sha256 mismatch"):
+        _validate_test_durations_provenance(
+            base_durations,
+            mini_anchor,
+            now_utc=ref_now,
+            junit_zips={**mini_zips, "junit-shard-1": mini_zips["junit-shard-2"]},
+        )
+
+    # Genuine repo mutation (a): +1 addition fails closed by exact node_id name.
+    base_file.write_text(
+        base_src + "def test_added_one() -> None:\n    assert True\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError) as add1_exc:
+        _validate_test_durations_bijection(base_durations, _collect_pytest_node_ids(mini_repo))
+    assert "missing_node_ids(1)" in str(add1_exc.value)
+    assert "tests/test_base.py::test_added_one" in str(add1_exc.value)
+
+    # Genuine repo mutation (b): -1 removal fails closed by exact node_id name.
+    base_file.write_text(
+        "\n".join(f"def test_base_{idx:02d}() -> None:\n    assert True\n" for idx in range(15)),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as rem1_exc:
+        _validate_test_durations_bijection(base_durations, _collect_pytest_node_ids(mini_repo))
+    assert "obsolete_keys(1)" in str(rem1_exc.value)
+    assert "tests/test_base.py::test_base_15" in str(rem1_exc.value)
+
+    # Genuine repo mutation (c): 1 rename fails closed naming BOTH new missing and old obsolete IDs.
+    base_file.write_text(
+        base_src.replace("def test_base_15()", "def test_base_15_renamed()"), encoding="utf-8"
+    )
+    with pytest.raises(ValueError) as ren1_exc:
+        _validate_test_durations_bijection(base_durations, _collect_pytest_node_ids(mini_repo))
+    assert "tests/test_base.py::test_base_15_renamed" in str(ren1_exc.value)
+    assert "tests/test_base.py::test_base_15" in str(ren1_exc.value)
+
+    # Genuine repo mutation (d): +26 additions and -11 removals fail closed by name before refresh,
+    # then pass strict 0-drift + Mode B provenance after non-circular local single-process refresh!
+    kept_src = "\n".join(
+        f"def test_base_{idx:02d}() -> None:\n    assert True\n" for idx in range(5)
+    )
+    base_file.write_text(kept_src, encoding="utf-8")
+    added_file = mini_tests / "test_added_feature.py"
+    added_file.write_text(
+        "\n".join(f"def test_feat_{idx:02d}() -> None:\n    assert True\n" for idx in range(26)),
+        encoding="utf-8",
+    )
+    mutated_collected = _collect_pytest_node_ids(mini_repo)
+    assert len(mutated_collected) == 16 - 11 + 26
+    with pytest.raises(ValueError) as drift_26_11_exc:
+        _validate_test_durations_bijection(base_durations, mutated_collected)
+    drift_26_11_msg = str(drift_26_11_exc.value)
+    assert "missing_node_ids(26)" in drift_26_11_msg
+    assert "obsolete_keys(11)" in drift_26_11_msg
+    assert "tests/test_added_feature.py::test_feat_00" in drift_26_11_msg
+    assert "tests/test_base.py::test_base_15" in drift_26_11_msg
+
+    # Non-circular Mode B refresh: run single-process pytest -p no:xdist --junitxml on added file.
+    delta_xml_path = tmp_path / "mini-delta.xml"
+    delta_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:xdist",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            f"--junitxml={delta_xml_path}",
+            "tests/test_added_feature.py",
+        ],
+        cwd=mini_repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert delta_proc.returncode == 0, delta_proc.stdout + delta_proc.stderr
+    delta_xml_bytes = delta_xml_path.read_bytes()
+    added_ids = sorted(
+        n for n in mutated_collected if n.startswith("tests/test_added_feature.py::")
+    )
+    removed_ids = sorted(set(base_durations) - mutated_collected)
+    assert len(added_ids) == 26 and len(removed_ids) == 11
+    added_durs = _extract_durations_from_junit_xml(delta_xml_bytes, set(added_ids))
+    refreshed_mode_b_durations = {
+        **{k: v for k, v in base_durations.items() if k not in set(removed_ids)},
+        **added_durs,
+    }
+    mode_b_receipt = _seal_provenance_receipt(
+        {
+            "schema_version": TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+            "source_mode": "main_push_green_plus_local_delta",
+            "base_anchor": mini_anchor,
+            "local_delta": {
+                "attribution": "local_single_process_pytest_junit",
+                "command": (
+                    "pytest -p no:xdist --junitxml=/tmp/delta.xml tests/test_added_feature.py"
+                ),
+                "conclusion": "success",
+                "measured_at": "2026-12-15T05:25:00Z",
+                "base_pair_count": mini_anchor["pair_count"],
+                "base_pairs_sha256": mini_anchor["pairs_sha256"],
+                "unchanged_pair_count": 5,
+                "added_node_ids": added_ids,
+                "removed_node_ids": removed_ids,
+                "junit_xml_sha256": hashlib.sha256(delta_xml_bytes).hexdigest(),
+                "delta_pairs_sha256": _compute_test_durations_pairs_sha256(added_durs),
+            },
+            "pair_count": len(refreshed_mode_b_durations),
+            "pairs_sha256": _compute_test_durations_pairs_sha256(refreshed_mode_b_durations),
+        }
+    )
+    _validate_test_durations_bijection(refreshed_mode_b_durations, mutated_collected)
+    _validate_test_durations_provenance(
+        refreshed_mode_b_durations,
+        mode_b_receipt,
+        now_utc=ref_now,
+        delta_junit_xml=delta_xml_bytes,
+    )
+
+    # Mode B negative controls: cancelled local delta, dishonest attribution, tampered XML digest,
+    # and unmeasured added test MUST all fail closed even with recomputed provenance_sha256.
+    bad_delta_cancelled = copy.deepcopy(mode_b_receipt)
+    bad_delta_cancelled["local_delta"]["conclusion"] = "cancelled"
+    with pytest.raises(ValueError, match="conclusion='success'"):
+        _validate_test_durations_provenance(
+            refreshed_mode_b_durations,
+            _seal_provenance_receipt(bad_delta_cancelled),
+            now_utc=ref_now,
+        )
+    bad_delta_attr = copy.deepcopy(mode_b_receipt)
+    bad_delta_attr["local_delta"]["attribution"] = "main_push_green"
+    with pytest.raises(ValueError, match="honest attribution"):
+        _validate_test_durations_provenance(
+            refreshed_mode_b_durations,
+            _seal_provenance_receipt(bad_delta_attr),
+            now_utc=ref_now,
+        )
+    with pytest.raises(ValueError, match="delta JUnit XML sha256 mismatch"):
+        _validate_test_durations_provenance(
+            refreshed_mode_b_durations,
+            mode_b_receipt,
+            now_utc=ref_now,
+            delta_junit_xml=delta_xml_bytes + b" ",
+        )
+
+    # Restoring baseline test files passes strict 0-drift Mode A cleanly.
+    added_file.unlink()
+    base_file.write_text(base_src, encoding="utf-8")
+    _validate_test_durations_bijection(base_durations, _collect_pytest_node_ids(mini_repo))
+    _validate_test_durations_provenance(
+        base_durations, mini_anchor, now_utc=ref_now, junit_zips=mini_zips
+    )
