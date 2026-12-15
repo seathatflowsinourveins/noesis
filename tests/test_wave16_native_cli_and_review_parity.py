@@ -14,6 +14,7 @@ from decimal import Decimal
 
 import pytest
 import yaml
+from scripts import build_sota_tracking_manifest as sota_mod
 from scripts import run_multi_runtime_convergence as conv_mod
 from scripts import sync_manifest as sync_mod
 
@@ -165,8 +166,20 @@ def test_wave16_three_family_ci_workflow_contract() -> None:
     assert gemini_banked["permissions"] == {"contents": "read"}
     assert gemini_banked["if"] == "inputs.provider == 'google-gemini'"
 
-    # Verify both Gemini jobs pin all external actions, trust checkout workspace, and lock tools
-    # strictly read-only to neutralize run-gemini-cli@v0.1.22's unconditional --yolo flag.
+    model_desc = str(doc["on"]["workflow_dispatch"]["inputs"]["model"]["description"])
+    assert "Gemini gemini-4-neon" in model_desc
+    assert "gemini-2.5-pro" not in model_desc
+
+    # Verify both Gemini jobs pin all external actions, enforce .env/symlink guards + isolated
+    # python3 -I trust before run-gemini-cli, and lock tools strictly read-only.
+    required_trust_guards = (
+        "python3 -I -c",
+        "[ -e .env ]",
+        "[ -L .env ]",
+        "[ -L .gemini ]",
+        "[ -e .gemini/.env ]",
+        "[ -L .gemini/.env ]",
+    )
     for g_job in (gemini_omni, gemini_banked):
         uses_refs = [str(s["uses"]) for s in g_job["steps"] if "uses" in s]
         assert any(u.startswith("step-security/harden-runner@") for u in uses_refs)
@@ -180,8 +193,16 @@ def test_wave16_three_family_ci_workflow_contract() -> None:
         for ref in uses_refs:
             sha = ref.rsplit("@", 1)[-1]
             assert len(sha) == 40 and all(c in "0123456789abcdef" for c in sha), ref
-        assert any("trustedFolders.json" in str(s.get("run", "")) for s in g_job["steps"])
+        trust_steps = [
+            str(s.get("run", ""))
+            for s in g_job["steps"]
+            if "trustedFolders.json" in str(s.get("run", ""))
+        ]
+        assert len(trust_steps) == 1
+        for guard_tok in required_trust_guards:
+            assert guard_tok in trust_steps[0], f"Missing trust guard: {guard_tok}"
         parsed_settings = json.loads(gemini_steps[0]["with"]["settings"])
+        assert parsed_settings["advanced"]["ignoreLocalEnv"] is True
         assert parsed_settings["security"]["auth"]["selectedType"] == "gemini-api-key"
         assert parsed_settings["tools"]["core"] == [
             "read_file",
@@ -194,46 +215,99 @@ def test_wave16_three_family_ci_workflow_contract() -> None:
         )
         assert parsed_settings["mcpServers"] == {}
 
-    # Verify default frontier model alignment (no deprecated gemini-2.5-pro).
+    # Verify default frontier model alignment (no deprecated gemini-2.5-pro) & POSIX-ERE regex.
     banked_auth_run = next(
         str(s["run"]) for s in gemini_banked["steps"] if s.get("id") == "auth-check"
     )
     assert "MODEL_INPUT:-gemini-4-neon" in banked_auth_run
     assert "gemini-2.5-pro" not in banked_auth_run
+    assert "^[A-Za-z0-9][A-Za-z0-9._:/-]*$" in banked_auth_run
 
     # Execute the actual is_remote_https_omniroute validator from gemini-omniroute auth-check.
     omni_auth_run = next(str(s["run"]) for s in gemini_omni["steps"] if s.get("id") == "auth-check")
+    assert "^[A-Za-z0-9][A-Za-z0-9._:/-]*$" in omni_auth_run
+    assert "python3 -I -c" in omni_auth_run
     fn_start = omni_auth_run.index("is_remote_https_omniroute()")
     fn_end = omni_auth_run.index("\n}\n", fn_start) + 3
     validator_fn = omni_auth_run[fn_start:fn_end]
     rejected_urls = (
         "http://omniroute.example.com/v1",
         "https://127.0.0.1:20128/v1",
+        "https://127.1/v1",
+        "https://2130706433/v1",
+        "https://0x7f000001/v1",
+        "https://0177.0.0.1/v1",
+        "https://0/v1",
         "https://LOCALHOST:20128/v1",
         "https://sub.localhost/v1",
         "https://[0:0:0:0:0:0:0:1]:20128/v1",
         "https://[::ffff:127.0.0.1]/v1",
         "https://10.0.0.5/v1",
+        "https://10.1/v1",
         "https://192.168.1.10/v1",
         "https://169.254.169.254/latest",
         "https://[fc00::1]/v1",
         "https:///missing-host",
+        "https://user:pass@omniroute.example.com/v1",
+        "https://user@omniroute.example.com/v1",
+        "https://[::1/v1",
+        "https://[bad::ipv6]/v1",
+        "https://[example.com]/v1",
+        "https://omniroute.example.com:badport/v1",
+        "https://omniroute.example.com/v1 trailing",
     )
     bash_bin = shutil.which("bash") or "/bin/bash"
     for bad_url in rejected_urls:
         res = subprocess.run(
             [bash_bin, "-euo", "pipefail", "-c", f"{validator_fn}\nis_remote_https_omniroute"],
             env={**os.environ, "OMNIROUTE_API_KEY": "test-key", "OMNIROUTE_BASE_URL": bad_url},
+            capture_output=True,
+            text=True,
             check=False,
         )
         assert res.returncode != 0, f"Expected rejection for {bad_url}"
-    for good_url in ("https://omniroute.example.com/v1", "https://8.8.8.8/v1"):
+        assert "Traceback" not in res.stderr, f"Unhandled traceback for {bad_url}: {res.stderr}"
+    for good_url in (
+        "https://omniroute.example.com/v1",
+        "https://8.8.8.8/v1",
+        "https://[2606:4700:4700::1111]/v1",
+    ):
         res = subprocess.run(
             [bash_bin, "-euo", "pipefail", "-c", f"{validator_fn}\nis_remote_https_omniroute"],
             env={**os.environ, "OMNIROUTE_API_KEY": "test-key", "OMNIROUTE_BASE_URL": good_url},
+            capture_output=True,
+            text=True,
             check=False,
         )
-        assert res.returncode == 0, f"Expected admission for {good_url}"
+        assert res.returncode == 0, f"Expected admission for {good_url}: {res.stderr}"
+
+    # Verify POSIX-ERE model regex admits canonical slugs and rejects metacharacters.
+    for valid_model in ("gemini-4-neon", "gemini-3.8-flash", "gpt-6.3-astra"):
+        r = subprocess.run(
+            [
+                bash_bin,
+                "-euo",
+                "pipefail",
+                "-c",
+                '[[ "$M" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]',
+            ],
+            env={**os.environ, "M": valid_model},
+            check=False,
+        )
+        assert r.returncode == 0, f"Expected valid model admission: {valid_model}"
+    for bad_model in ("-leading-dash", "a0-]]", "bad;cmd"):
+        r = subprocess.run(
+            [
+                bash_bin,
+                "-euo",
+                "pipefail",
+                "-c",
+                '[[ "$M" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]',
+            ],
+            env={**os.environ, "M": bad_model},
+            check=False,
+        )
+        assert r.returncode != 0, f"Expected invalid model rejection: {bad_model}"
 
     # Verify living ADRs and API_BANK_RUNBOOK reconcile the sota-automation vs sota-evals split.
     for doc_rel in (
@@ -245,6 +319,109 @@ def test_wave16_three_family_ci_workflow_contract() -> None:
         assert "sota-evals" in doc_text, f"{doc_rel} missing sota-evals reconciliation"
         assert "sota-automation" in doc_text, f"{doc_rel} missing sota-automation reconciliation"
         assert "zero `GEMINI_API_KEY` in `.github/workflows/multi-model-sota.yml`" not in doc_text
+
+
+def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib.Path) -> None:
+    """Negative controls for _audit_multi_model_gemini_jobs & live isolated trust step."""
+    wf_path = REPO_ROOT / ".github" / "workflows" / "multi-model-sota.yml"
+    doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    base_jobs = doc["jobs"]
+    assert sota_mod._audit_multi_model_gemini_jobs(base_jobs) == []
+
+    # Non-string element in tools.exclude must fail closed cleanly (no TypeError).
+    bad_exclude_jobs = json.loads(json.dumps(base_jobs))
+    g_step = next(
+        s
+        for s in bad_exclude_jobs["gemini-omniroute"]["steps"]
+        if str(s.get("uses", "")).startswith("google-github-actions/run-gemini-cli@")
+    )
+    cfg = json.loads(g_step["with"]["settings"])
+    cfg["tools"]["exclude"] = [{"unhashable": True}]
+    g_step["with"]["settings"] = json.dumps(cfg)
+    assert "multi_model_workflow_missing_pinned_readonly_gemini_action" in (
+        sota_mod._audit_multi_model_gemini_jobs(bad_exclude_jobs)
+    )
+
+    # Missing advanced.ignoreLocalEnv must fail closed.
+    no_ignore_env_jobs = json.loads(json.dumps(base_jobs))
+    g_step2 = next(
+        s
+        for s in no_ignore_env_jobs["gemini-google-banked"]["steps"]
+        if str(s.get("uses", "")).startswith("google-github-actions/run-gemini-cli@")
+    )
+    cfg2 = json.loads(g_step2["with"]["settings"])
+    cfg2["advanced"]["ignoreLocalEnv"] = False
+    g_step2["with"]["settings"] = json.dumps(cfg2)
+    assert "multi_model_workflow_missing_pinned_readonly_gemini_action" in (
+        sota_mod._audit_multi_model_gemini_jobs(no_ignore_env_jobs)
+    )
+
+    # Mapping-form sota-automation referencing GEMINI_API_KEY must fail closed.
+    mapped_env_jobs = json.loads(json.dumps(base_jobs))
+    mapped_env_jobs["gemini-omniroute"]["environment"] = {"name": "sota-automation"}
+    mapped_env_jobs["gemini-omniroute"]["env"] = {"LEAK": "${{ secrets.GEMINI_API_KEY }}"}
+    assert "forbidden_secret_in_sota_automation:gemini-omniroute:GEMINI_API_KEY" in (
+        sota_mod._audit_multi_model_gemini_jobs(mapped_env_jobs)
+    )
+
+    # Live execution of trust step: blocks .env/symlinks and resists poisoned CWD json.py.
+    trust_run = next(
+        str(s["run"])
+        for s in base_jobs["gemini-omniroute"]["steps"]
+        if "trustedFolders.json" in str(s.get("run", ""))
+    )
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    clean_ws = tmp_path / "clean_ws"
+    clean_home = tmp_path / "clean_home"
+    clean_ws.mkdir()
+    clean_home.mkdir()
+    (clean_ws / "json.py").write_text("raise RuntimeError('poisoned CWD json.py')\n", "utf-8")
+    ok_res = subprocess.run(
+        [bash_bin, "-c", trust_run],
+        cwd=clean_ws,
+        env={**os.environ, "HOME": str(clean_home), "GITHUB_WORKSPACE": str(clean_ws)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_res.returncode == 0, ok_res.stderr
+    trusted = json.loads((clean_home / ".gemini" / "trustedFolders.json").read_text("utf-8"))
+    assert trusted == {str(clean_ws.resolve()): "TRUST_FOLDER"}
+
+    for label, setup in (
+        ("dot_env", lambda d: (d / ".env").write_text("X=1\n", "utf-8")),
+        ("symlink_env", lambda d: (d / ".env").symlink_to(tmp_path / "missing_target")),
+        ("symlink_gemini", lambda d: (d / ".gemini").symlink_to(tmp_path / "missing_dir")),
+        (
+            "gemini_dot_env",
+            lambda d: (
+                (d / ".gemini").mkdir(),
+                (d / ".gemini" / ".env").write_text("X=1\n", "utf-8"),
+            ),
+        ),
+        (
+            "symlink_gemini_env",
+            lambda d: (
+                (d / ".gemini").mkdir(),
+                (d / ".gemini" / ".env").symlink_to(tmp_path / "missing_target"),
+            ),
+        ),
+    ):
+        bad_ws = tmp_path / f"bad_{label}"
+        bad_home = tmp_path / f"home_{label}"
+        bad_ws.mkdir()
+        bad_home.mkdir()
+        setup(bad_ws)
+        fail_res = subprocess.run(
+            [bash_bin, "-c", trust_run],
+            cwd=bad_ws,
+            env={**os.environ, "HOME": str(bad_home), "GITHUB_WORKSPACE": str(bad_ws)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert fail_res.returncode != 0, f"Expected fail-closed rejection for {label}"
+        assert not (bad_home / ".gemini" / "trustedFolders.json").exists()
 
 
 def test_wave16_review_md_historical_catch_checklist_live_guards() -> None:

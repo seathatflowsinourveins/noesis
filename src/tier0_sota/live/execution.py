@@ -1012,13 +1012,26 @@ def _parse_bounded_secs(raw: Any, default: float, *, allow_zero: bool = False) -
     return secs if valid else default
 
 
+def _rate_budget_used(budget: risk.ProtectiveExitRateBudget, now_s: float, *, live: bool) -> int:
+    """Predict the count after the kernel's next eviction, without consuming a slot."""
+    cutoff = now_s - 60.0
+    stamps = getattr(budget, "_timestamps", ())
+    if live:
+        return sum(1 for ts in stamps if ts > cutoff)  # Preserve funded accounting.
+    # A later wall-clock read can precede an earlier pass-clock stamp. try_consume
+    # only evicts an expired prefix, so every stamp behind the first survivor counts.
+    for index, stamp in enumerate(stamps):
+        if stamp > cutoff:
+            return len(stamps) - index
+    return 0
+
+
 def _lane_remaining_total_rpm(lane: AlpacaPaperLane, now_s: float | None = None) -> int:
     """Remaining 60s request budget on ``lane`` across entries, modifies, and exits."""
     now = time.time() if now_s is None else now_s
     rb = lane.rate_budget
-    cutoff = now - 60.0
     with lane._budget_lock:
-        used = sum(1 for ts in rb._timestamps if ts > cutoff)
+        used = _rate_budget_used(rb, now, live=lane.environment == "LIVE")
     return max(0, int(rb.max_rpm) - used)
 
 
@@ -1117,9 +1130,8 @@ def unused_entry_modify_rpm_headroom(lane: AlpacaPaperLane, now_s: float | None 
     now = time.time() if now_s is None else now_s
     rb = lane.rate_budget
     entry_budget = max(0, int(rb.max_rpm) - int(rb.exit_reserve_rpm))
-    cutoff = now - 60.0
     with lane._budget_lock:
-        used = sum(1 for ts in rb._timestamps if ts > cutoff)
+        used = _rate_budget_used(rb, now, live=lane.environment == "LIVE")
     return max(0, entry_budget - used)
 
 
@@ -3822,6 +3834,7 @@ class Guard:
             granted = _rate_budget_has_capacity(
                 lane.rate_budget,
                 now_s,
+                live=lane.environment == "LIVE",
                 is_exit=True,
                 slots=_scaled_exit_headroom_slots(
                     lane.rate_budget, _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=4
@@ -3835,7 +3848,9 @@ class Guard:
         if (
             EXIT_UNSLOTTED_READ_NEEDS_ORDER_SLOT
             and acting
-            and not _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=True, slots=1)
+            and not _rate_budget_has_capacity(
+                lane.rate_budget, now_s, live=lane.environment == "LIVE", is_exit=True, slots=1
+            )
         ):
             lane.counters["exit_read_unslotted_no_order_slot_total"] = (
                 lane.counters.get("exit_read_unslotted_no_order_slot_total", 0) + 1
@@ -6673,6 +6688,7 @@ class Guard:
         breach_headroom_ok = not breach_speculative or _rate_budget_has_capacity(
             self.lane.rate_budget,
             now_breach_s,
+            live=self.lane.environment == "LIVE",
             is_exit=True,
             slots=_scaled_exit_headroom_slots(
                 self.lane.rate_budget, _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=4
@@ -7878,6 +7894,7 @@ class Guard:
                 _rate_budget_has_capacity(
                     self.lane.rate_budget,
                     now_s,
+                    live=self.lane.environment == "LIVE",
                     is_exit=True,
                     slots=_scaled_exit_headroom_slots(
                         self.lane.rate_budget,
@@ -7895,6 +7912,7 @@ class Guard:
                     and _rate_budget_has_capacity(
                         self.lane.rate_budget,
                         now_s,
+                        live=self.lane.environment == "LIVE",
                         is_exit=True,
                         slots=_scaled_exit_headroom_slots(
                             self.lane.rate_budget,
@@ -8803,11 +8821,25 @@ class Guard:
         if not orders:
             return False
         released = False
+        preserve_pairs = preserve_stops and self.lane.environment == "PAPER"
         for order in _exit_side_orders(orders, self.symbol, target_side):
-            if preserve_stops and self.lane.environment == "PAPER" and _paired_exit(order):
+            reservation = order
+            paired = preserve_pairs and _paired_exit(order)
+            if paired:
+                # Only the OCO parent may release the pair. Classify its stop, never
+                # the take-profit limit (which alone says nothing about protection).
+                reservation = _foreign_oco_stop_limit(order, orders, self.child)
+                if reservation is None or self._exit_cancel_is_held(order):
+                    continue
+            elif (
+                preserve_pairs
+                and _order_group_key(order)
+                and _enum_text(getattr(order, "order_class", None)) in {"", "simple"}
+            ):
+                # A grouped leg with missing class metadata is not a standalone order.
                 continue
             if preserve_stops and not _is_releasable_exit_reservation(
-                order,
+                reservation,
                 side=self.side,
                 session=session,
                 market_prices=market_prices,
@@ -8827,6 +8859,8 @@ class Guard:
                 self.exit_release_unverified = True
             try:
                 self.lane.broker_cancel(order.id)
+                if paired:
+                    self._note_exit_cancel_accepted(order.id)
             except APIError as exc:
                 if exc.status_code not in (404, 422):
                     raise
@@ -10384,6 +10418,55 @@ def _paired_exit(order: Any) -> bool:
     )
 
 
+def _foreign_oco_stop_limit(parent: Any, orders: list[Any], tracked: Any) -> Any | None:
+    """Resolve one untracked OCO stop-limit from the complete, flattened PAPER book.
+
+    Alpaca reports the take-profit limit as the parent. A group UUID links flat
+    rows but is not itself an order ID. A nested response can also prove the link.
+    """
+    if (
+        isinstance(orders, _IncompleteOrderPage)
+        or _enum_text(getattr(parent, "order_class", None)) != "oco"
+        or _order_type_text(parent) != "limit"
+    ):
+        return None
+    group = _order_group_key(parent)
+    legs = getattr(parent, "legs", None) or ()
+    if group:
+        members = [o for o in orders if _order_group_key(o) == group and o is not parent]
+        if len(members) != 1 or _enum_text(getattr(parent, "group_role", None)) != "take_profit":
+            return None
+        child = members[0]
+        if _enum_text(getattr(child, "group_role", None)) != "stop_loss":
+            return None
+        if legs and (len(legs) != 1 or legs[0] != child):
+            return None
+    elif len(legs) == 1 and not _order_group_key(legs[0]):
+        child = legs[0]
+    else:
+        return None
+    if (
+        _order_type_text(child) != "stop_limit"
+        or _enum_text(getattr(child, "order_class", None)) != "oco"
+        or getattr(child, "symbol", None) != parent.symbol
+        or _enum_text(getattr(child, "side", None)) != _enum_text(parent.side)
+        or getattr(child, "id", None) == getattr(parent, "id", None)
+    ):
+        return None
+    for leg in (parent, child):
+        cid = str(getattr(leg, "client_order_id", "") or "")
+        if (
+            not cid
+            or cid.startswith((_HARNESS_EXIT_PREFIX, _HARNESS_STOP_PREFIX, "oco-"))
+            or not getattr(leg, "id", None)
+            or str(leg.id) == str(getattr(tracked, "id", ""))
+            or getattr(leg, "replaced_by", None)
+            or _order_status_text(leg) not in _CONFIRMED_WORKING_STOP_STATUSES
+        ):
+            return None
+    return child
+
+
 def _available_qty(
     position: Any, *, long: bool, counters: dict[str, int] | None = None
 ) -> Decimal | None:
@@ -10745,12 +10828,12 @@ def _rate_budget_has_capacity(
     *,
     is_exit: bool,
     slots: int = 1,
+    live: bool = False,
 ) -> bool:
     """Read-only check whether ``budget`` has ``slots`` capacity without consuming tokens."""
     if slots < 1:
         return True
-    cutoff = now_s - 60.0
-    used = sum(1 for ts in getattr(budget, "_timestamps", ()) if ts > cutoff)
+    used = _rate_budget_used(budget, now_s, live=live)
     limit = budget.max_rpm if is_exit else max(0, budget.max_rpm - budget.exit_reserve_rpm)
     return used + slots <= limit
 
@@ -11441,6 +11524,7 @@ def _verify_normalized_stop_child(
             _rate_budget_has_capacity(
                 lane.rate_budget,
                 now_s,
+                live=lane.environment == "LIVE",
                 is_exit=True,
                 slots=_scaled_exit_headroom_slots(
                     lane.rate_budget, _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=4
@@ -12789,6 +12873,7 @@ def _floored_reserve_has_room(lane: AlpacaPaperLane, now_s: float, reads: int) -
     return _rate_budget_has_capacity(
         lane.rate_budget,
         now_s,
+        live=lane.environment == "LIVE",
         is_exit=True,
         slots=_scaled_exit_headroom_slots(
             lane.rate_budget, _BREACH_SPECULATIVE_MIN_EXIT_HEADROOM_SLOTS, min_slots=4
@@ -13017,7 +13102,9 @@ def _read_lane_broker_snapshot_pair(
     """
     with lane._budget_lock:
         source = "entry_recovery" if entry_recovery else "coverage_pass"
-        if _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=False, slots=2):
+        if _rate_budget_has_capacity(
+            lane.rate_budget, now_s, live=lane.environment == "LIVE", is_exit=False, slots=2
+        ):
             if not (_consume_read_slot(lane, now_s) and _consume_read_slot(lane, now_s)):
                 return None, f"{acct}:*:READ_DEFERRED"
         elif (reserve_when_short or first_class) and _take_floored_reserve_reads(
@@ -14136,7 +14223,11 @@ def _consume_regt_stop_budget(
     effective_slots = max(1, needed_slots - reserved_followup)
     with lane._budget_lock:
         has_budget = _rate_budget_has_capacity(
-            lane.rate_budget, now_s, is_exit=True, slots=effective_slots
+            lane.rate_budget,
+            now_s,
+            live=lane.environment == "LIVE",
+            is_exit=True,
+            slots=effective_slots,
         )
         if has_budget:
             has_budget = lane.rate_budget.try_consume(now_s, is_exit=True)
@@ -15144,7 +15235,11 @@ def reconcile_eod_regt_trims(
                 needed_tokens = len(stops_to_cancel) + 1
                 with lane._budget_lock:
                     has_budget = _rate_budget_has_capacity(
-                        lane.rate_budget, now_utc.timestamp(), is_exit=True, slots=needed_tokens
+                        lane.rate_budget,
+                        now_utc.timestamp(),
+                        live=lane.environment == "LIVE",
+                        is_exit=True,
+                        slots=needed_tokens,
                     )
                 if not has_budget:
                     actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
@@ -15441,7 +15536,11 @@ def reconcile_eod_regt_trims(
                 ):
                     with lane._budget_lock:
                         has_attach_budget = _rate_budget_has_capacity(
-                            lane.rate_budget, now_s, is_exit=True, slots=attach_budget_slots
+                            lane.rate_budget,
+                            now_s,
+                            live=lane.environment == "LIVE",
+                            is_exit=True,
+                            slots=attach_budget_slots,
                         )
                         if has_attach_budget:
                             has_attach_budget = lane.rate_budget.try_consume(now_s, is_exit=True)
@@ -16139,7 +16238,9 @@ def _pyramid_in_memory_preflight_reason(
 
     if now_s is not None:
         with lane._budget_lock:
-            has_entry_slot = _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=False)
+            has_entry_slot = _rate_budget_has_capacity(
+                lane.rate_budget, now_s, live=lane.environment == "LIVE", is_exit=False
+            )
         if not has_entry_slot:
             return "PROTECTIVE_EXIT_RATE_RESERVE_ONLY", {}
 
@@ -17896,7 +17997,9 @@ def _reconcile_entry_handoff(
     now_s = now.timestamp()
     exit_reads_only = False
     with lane._budget_lock:
-        if _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=False, slots=3):
+        if _rate_budget_has_capacity(
+            lane.rate_budget, now_s, live=lane.environment == "LIVE", is_exit=False, slots=3
+        ):
             for _ in range(3):
                 if not _consume_read_slot(lane, now_s):
                     return
@@ -18150,6 +18253,7 @@ def restore_guards(
     *,
     existing_guards: dict[str, Guard] | None = None,
     cancel_rest: Callable[[AlpacaPaperLane, Any], None] | None = None,
+    now_utc: datetime | None = None,
 ) -> dict[str, Guard]:
     guards: dict[str, Guard] = {}
     prev_map = existing_guards or {}
@@ -18254,7 +18358,13 @@ def restore_guards(
                         ):
                             # Let adoption protect the unrelated inventory in this rebuild.
                             _reconcile_entry_handoff(
-                                guard, [pos], None, datetime.now(UTC), original=working
+                                guard,
+                                [pos],
+                                None,
+                                now_utc
+                                if lane.environment == "PAPER" and now_utc is not None
+                                else datetime.now(UTC),
+                                original=working,
                             )
                             if guard.lifecycle_closed:
                                 continue
@@ -22138,7 +22248,11 @@ def run_execution(
             # Review round 1: every request of the restore and the adoption is charged.
             with _charging_rebuild_requests(farm, room_for=REBUILD_READS_STOP_CHECK_PAIR):
                 guards = restore_guards(
-                    farm, positions, existing_guards=guards, cancel_rest=cancel_entry_rest
+                    farm,
+                    positions,
+                    existing_guards=guards,
+                    cancel_rest=cancel_entry_rest,
+                    now_utc=now_dt,
                 )
                 adoption_skips.clear()
                 adopt_unmanaged_broker_positions(
@@ -22572,7 +22686,11 @@ def run_execution(
                 # Review round 1: every request of the restore and the adoption is charged.
                 with _charging_rebuild_requests(farm, room_for=REBUILD_READS_STOP_CHECK_PAIR):
                     guards = restore_guards(
-                        farm, positions, existing_guards=guards, cancel_rest=cancel_entry_rest
+                        farm,
+                        positions,
+                        existing_guards=guards,
+                        cancel_rest=cancel_entry_rest,
+                        now_utc=now_dt,
                     )
                     adoption_skips.clear()
                     adopt_unmanaged_broker_positions(
@@ -25313,6 +25431,7 @@ def run_execution(
                         and _rate_budget_has_capacity(
                             guard.lane.rate_budget,
                             time.time(),
+                            live=guard.lane.environment == "LIVE",
                             is_exit=True,
                             slots=_scaled_exit_headroom_slots(
                                 guard.lane.rate_budget,
@@ -26091,7 +26210,7 @@ def run_execution(
                 raw_snapshots=init_raw_snapshots,
             )
             init_cal_trails = _get_calibration_trails()
-            guards = restore_guards(farm, positions)
+            guards = restore_guards(farm, positions, now_utc=init_now)
             adopt_unmanaged_broker_positions(
                 farm,
                 guards,
