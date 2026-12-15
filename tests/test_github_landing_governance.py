@@ -4835,10 +4835,17 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
             "$HOME/noesis/.venv/bin/python -m pytest -p no:xdist -p no:cacheprovider "
             "--basetemp=$TMPDIR/k851-delta-97a8b4d6 "
-            "--junitxml=.github/test-durations-delta.xml tests/test_item851_trim_close.py"
+            "--junitxml=.github/test-durations-delta.xml tests/test_item851_trim_close.py\n"
+            "env -u INSPECT_LOG_DIR TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 "
+            "MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
+            "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
+            "$HOME/noesis/.venv/bin/python -m pytest -p no:xdist -p no:cacheprovider "
+            "--basetemp=$TMPDIR/k851-r1-delta --junitxml=.github/test-durations-delta.xml "
+            "tests/test_item851_trim_close.py::test_stop_fills_during_trim_cancel "
+            "tests/test_item851_trim_close.py::test_short_real_reverse_queues_long"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T15:01:47.487523+00:00",
+        "measured_at": "2026-12-15T15:46:54.282991+00:00",
         "base_pair_count": 9654,
         "base_pairs_sha256": "10ebd380c800677d02a7e2942a37e69fa21e937d1a25f30af42954ed26a588aa",
         "unchanged_pair_count": 9654,
@@ -4854,15 +4861,19 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item851_trim_close.py::test_real_reverse_still_queues[warm-funded]",
             "tests/test_item851_trim_close.py::test_real_reverse_still_queues[warm-paper]",
             "tests/test_item851_trim_close.py::test_restart_preserves_trim_exclusion_for_candidate_recorders",
+            "tests/test_item851_trim_close.py::test_short_real_reverse_queues_long[restart]",
+            "tests/test_item851_trim_close.py::test_short_real_reverse_queues_long[warm]",
+            "tests/test_item851_trim_close.py::test_stop_fills_during_trim_cancel[funded]",
+            "tests/test_item851_trim_close.py::test_stop_fills_during_trim_cancel[paper]",
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "9876189dee999050c7851788805f3cf4a8973204af31943d8c651168b8eaf59e",
-        "delta_pairs_sha256": "cd4f09c801ea3f6a5a29a9fac59288a3ae3acc6a109486cccaaef6a952e610f0",
+        "junit_xml_sha256": "db96ae3bf2c890a3e7505aaa4ba9dc07e1ad3c70aa30e57145498e6117064d29",
+        "delta_pairs_sha256": "d7aa2366a9a2dc35651b3346c08b085ceb610e1d6453692c179f04ced9da3e42",
     },
-    "pair_count": 9665,
-    "pairs_sha256": "e1cfe3538c155d2d1844b0964420b63fd7d9197dcc6c78506e24f517d64f3fb7",
-    "provenance_sha256": "9a4c3fdb70bca5efe69c406e2e38a5599e3d37d8dc9f6444a680b1837faa5a9e",
+    "pair_count": 9669,
+    "pairs_sha256": "e5f75e83730b59738999ee8b150214e789610dd7a8d46732d31dda0413eb76f9",
+    "provenance_sha256": "12e5baade422adbf93eadfe9a9d26b3a3a7ba95cc962c5ee131194dcc80c7468",
 }
 
 
