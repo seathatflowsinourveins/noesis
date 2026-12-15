@@ -4588,10 +4588,33 @@ def _paper_scanner_rows(
     rank_path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Merge all scanner/ranking pools without 15-entry starvation and sort by priority."""
-    scan_time = datetime.fromisoformat(doc["generated_at_utc"])
-    if scan_time.tzinfo is None:
-        raise ValueError("Scanner generated_at_utc must be timezone-aware")
-    scan_time_ns = int(scan_time.timestamp() * 1_000_000_000)
+    from tier0_sota.live.after_alert_manifest import (
+        UNIFIED_GATE_COLLECTION_KEYS,
+        _normalize_disarm_reasons,
+        _parse_strict_utc_iso,
+        _validate_doc_temporal_bounds,
+        evaluate_shared_ranking_gate_unified,
+        parse_shared_ranking_gate_result,
+    )
+    from tier0_sota.live.ranking_contract import (
+        _parse_utc_instant as _rc_parse_utc_instant,
+    )
+    from tier0_sota.live.ranking_contract import (
+        capture_observer_clock_evidence,
+        is_valid_sha256_hex,
+        resolve_canonical_symbol_identity,
+    )
+
+    _epoch_utc = datetime(1970, 1, 1, tzinfo=UTC)
+    scan_time = _parse_strict_utc_iso(doc.get("generated_at_utc"))
+    scan_time_invalid = scan_time is None
+    if scan_time is not None:
+        _st_delta = scan_time - _epoch_utc
+        scan_time_ns = (
+            (_st_delta.days * 86_400 + _st_delta.seconds) * 1_000_000 + _st_delta.microseconds
+        ) * 1_000
+    else:
+        scan_time_ns = 0
 
     raw_doc_catalysts_val = doc.get("catalyst_factors")
     raw_doc_catalysts: Mapping[str, Any] = (
@@ -4665,6 +4688,10 @@ def _paper_scanner_rows(
 
     def _validate_and_attach_catalyst(row: dict[str, Any], sym: str) -> None:
         raw_cf = row.pop("catalyst_factor", None)
+        if scan_time_invalid:
+            # R14 #6: Never pass sentinel as_of_ns=0 to assert_catalyst_pit_safe; fail closed
+            # cleanly via UNAVAILABLE_INVALID governance rejection below.
+            return
         if raw_cf is None:
             raw_cf = raw_doc_catalysts.get(sym)
         if raw_cf is not None:
@@ -4698,9 +4725,10 @@ def _paper_scanner_rows(
             if existing is None:
                 row = deepcopy(dict(raw_entry))
                 row["symbol"] = sym
-                # Never accept unverified leverage signals directly from raw mover entries.
+                # Never accept unverified leverage signals or spoofed bypasses from raw entries.
                 row.pop("conviction_signal", None)
                 row.pop("conviction_leverage_ceiling", None)
+                row.pop("paper_disarm_bypass_reasons", None)
                 if not is_primary:
                     px_val = _opt_dec(
                         row.get("last_price")
@@ -4740,63 +4768,206 @@ def _paper_scanner_rows(
     _ingest_pool(doc.get("fast_snapshot_top_movers"), pool_name="fast_snapshot_top_movers")
     _ingest_pool(doc.get("mtf_50") or doc.get("mtf_50_candidates"), pool_name="mtf_50")
 
+    # R10 #4 + R11 #4 + R12 #4: Single canonical governance & clock validator enforcing strict
+    # zero-offset UTC on generated_at_utc (independently of clock evidence), digest hex syntax,
+    # scan binding, and exact integer wall_utc <-> wall_ns consistency.
+    def _scan_governance_stamp_invalid(m: Mapping[str, Any]) -> bool:
+        if "scan_code_digest" in m and not is_valid_sha256_hex(m.get("scan_code_digest")):
+            return True
+        if (
+            "generated_at_utc" in m
+            and m.get("generated_at_utc") is not None
+            and _parse_strict_utc_iso(m.get("generated_at_utc")) is None
+        ):
+            return True
+        if "scan_clock_evidence" in m:
+            ev = m.get("scan_clock_evidence")
+            if not isinstance(ev, Mapping) or not ev:
+                return True
+            gen_dt = _parse_strict_utc_iso(ev.get("generated_at_utc"))
+            ev_digest = ev.get("scan_code_digest")
+            host_read = ev.get("host_clock_read")
+            if (
+                gen_dt is None
+                or not is_valid_sha256_hex(ev_digest)
+                or not isinstance(host_read, bool)
+            ):
+                return True
+            if "scan_code_digest" in m and m.get("scan_code_digest") != ev_digest:
+                return True
+            if "generated_at_utc" in m and m.get("generated_at_utc") is not None:
+                doc_gen_dt = _parse_strict_utc_iso(m.get("generated_at_utc"))
+                if doc_gen_dt is None or doc_gen_dt != gen_dt:
+                    return True
+            wall_raw = ev.get("wall_utc")
+            wall_ns_raw = ev.get("wall_ns")
+            wall_dt: datetime | None = None
+            if wall_raw is not None:
+                wall_dt = _parse_strict_utc_iso(wall_raw)
+                if wall_dt is None:
+                    return True
+            elif host_read or wall_ns_raw is not None:
+                return True
+            if wall_ns_raw is not None:
+                if (
+                    isinstance(wall_ns_raw, bool)
+                    or not isinstance(wall_ns_raw, int)
+                    or wall_ns_raw < 0
+                    or wall_dt is None
+                ):
+                    return True
+                delta = wall_dt - _epoch_utc
+                wall_us = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+                if wall_ns_raw // 1000 != wall_us:
+                    return True
+            for ns_key in ("boottime_ns", "monotonic_ns", "clock_resolution_us"):
+                val = ev.get(ns_key)
+                if val is not None and (
+                    isinstance(val, bool) or not isinstance(val, int) or val < 0
+                ):
+                    return True
+        return False
+
+    def _collection_is_malformed(coll: Any) -> bool:
+        if coll is None:
+            return False
+        if not isinstance(coll, (list, tuple)):
+            return True
+        return any(not isinstance(item, Mapping) for item in coll)
+
+    # R17 #1: Single canonical collection union shared identically across validation,
+    # independent disarm tracking, unstamped enforcement, and unified gate evaluation!
+    _all_outer_pool_keys = UNIFIED_GATE_COLLECTION_KEYS
+    _all_embedded_pool_keys = UNIFIED_GATE_COLLECTION_KEYS
+
+    outer_tracks_raw = doc.get("tracks")
+    outer_tracks_malformed = outer_tracks_raw is not None and (
+        not isinstance(outer_tracks_raw, Mapping)
+        or any(_collection_is_malformed(v) for v in outer_tracks_raw.values())
+    )
+    outer_dis_syms_raw = doc.get("disarmed_symbols")
+    outer_dis_syms_malformed = outer_dis_syms_raw is not None and (
+        not isinstance(outer_dis_syms_raw, (list, tuple))
+        or any(not isinstance(s, str) or not s.strip() for s in outer_dis_syms_raw)
+    )
+    outer_extra_malformed = (
+        scan_time_invalid
+        or outer_tracks_malformed
+        or outer_dis_syms_malformed
+        or any(_collection_is_malformed(doc.get(k)) for k in _all_outer_pool_keys)
+    )
+    embedded_ranking_malformed = grand_rank_raw is not None and valid_grand_rank is None
+
     if valid_grand_rank is not None:
-        tracks_raw = valid_grand_rank.get("tracks")
-        tracks_m = tracks_raw if isinstance(tracks_raw, Mapping) else {}
-        grand_pools: tuple[tuple[str, Any], ...] = (
-            ("grand_top_candidates", valid_grand_rank.get("top_candidates")),
-            ("grand_mega_trend_mtf_unanimous", tracks_m.get("mega_trend_mtf_unanimous")),
-            ("grand_strong_4_of_5_mega_trend", tracks_m.get("strong_4_of_5_mega_trend")),
-            ("grand_early_ignition", tracks_m.get("early_ignition")),
-            ("grand_consec_concession_buyin", tracks_m.get("consec_concession_buyin")),
-            ("grand_landscape_extreme_movers", valid_grand_rank.get("landscape_extreme_movers")),
-            (
-                "grand_lossless_high_liq_mid_large_caps",
-                valid_grand_rank.get("lossless_high_liq_mid_large_caps"),
-            ),
-            (
-                "grand_mtf_50",
-                valid_grand_rank.get("mtf_50") or valid_grand_rank.get("mtf_50_candidates"),
-            ),
+        # R13 #3: Validate EVERY embedded collection, element type, tracks, and disarmed_symbols
+        # BEFORE ingesting or iterating (prevents TypeError on disarmed_candidates=123 and catches
+        # non-mapping items like [False]/[123] or non-list disarmed_symbols="NVDA").
+        embedded_struct_malformed = any(
+            _collection_is_malformed(valid_grand_rank.get(k)) for k in _all_embedded_pool_keys
         )
-        for pool_label, coll in grand_pools:
-            _ingest_pool(coll, pool_name=pool_label)
+        raw_dis_syms = valid_grand_rank.get("disarmed_symbols")
+        if raw_dis_syms is not None and (
+            not isinstance(raw_dis_syms, (list, tuple))
+            or any(not isinstance(s, str) or not s.strip() for s in raw_dis_syms)
+        ):
+            embedded_struct_malformed = True
+        tracks_raw = valid_grand_rank.get("tracks")
+        if tracks_raw is not None and (
+            not isinstance(tracks_raw, Mapping)
+            or any(_collection_is_malformed(v) for v in tracks_raw.values())
+        ):
+            embedded_struct_malformed = True
+
+        # R15 #3: Short-circuit embedded ingestion & enrichment immediately on structural failure
+        # so malformed embedded collections never enrich rows or raise ValidationError on catalysts.
+        if not embedded_struct_malformed:
+            tracks_m = tracks_raw if isinstance(tracks_raw, Mapping) else {}
+            grand_pools: tuple[tuple[str, Any], ...] = (
+                ("grand_top_candidates", valid_grand_rank.get("top_candidates")),
+                ("grand_mega_trend_mtf_unanimous", tracks_m.get("mega_trend_mtf_unanimous")),
+                ("grand_strong_4_of_5_mega_trend", tracks_m.get("strong_4_of_5_mega_trend")),
+                ("grand_early_ignition", tracks_m.get("early_ignition")),
+                ("grand_consec_concession_buyin", tracks_m.get("consec_concession_buyin")),
+                (
+                    "grand_landscape_extreme_movers",
+                    valid_grand_rank.get("landscape_extreme_movers"),
+                ),
+                (
+                    "grand_lossless_high_liq_mid_large_caps",
+                    valid_grand_rank.get("lossless_high_liq_mid_large_caps"),
+                ),
+                (
+                    "grand_mtf_50",
+                    valid_grand_rank.get("mtf_50") or valid_grand_rank.get("mtf_50_candidates"),
+                ),
+            )
+            for pool_label, coll in grand_pools:
+                _ingest_pool(coll, pool_name=pool_label)
 
         # PAPER_NEVER_GATED disarmed_candidates handling: preserve genuine structural disarms
         # (e.g. NEGATIVE_PREWALL_EDGE, DILUTION_RISK) while never starving PAPER on feedback-only
         # quarantine or strong live movers disarmed solely by sparse/score artifacts.
-        for dis_item in valid_grand_rank.get("disarmed_candidates") or ():
+        raw_dis_cands = (
+            () if embedded_struct_malformed else valid_grand_rank.get("disarmed_candidates")
+        )
+        embedded_dc_independent_disarms: set[str] = set()
+        for dis_item in raw_dis_cands if isinstance(raw_dis_cands, (list, tuple)) else ():
             if not isinstance(dis_item, Mapping):
                 continue
-            d_sym = str(dis_item.get("symbol") or "").strip().upper()
+            dis_ident = resolve_canonical_symbol_identity(dis_item)
+            if dis_ident.canonical_symbol is None:
+                for named_sym in dis_ident.named_symbols:
+                    if named_sym:
+                        embedded_dc_independent_disarms.add(named_sym)
+                        if named_sym in rows:
+                            rows[named_sym]["extreme_mover_eligible"] = False
+                continue
+            d_sym = dis_ident.canonical_symbol
+            if bool(dis_item.get("disarmed")) or dis_item.get("extreme_mover_eligible") is False:
+                # R20 #2: Explicit per-row disarmed/ineligible flag in disarmed_candidates is
+                # NEVER bypassable by feedback or strong-live-mover exemptions.
+                embedded_dc_independent_disarms.add(d_sym)
+                if d_sym in rows:
+                    rows[d_sym]["extreme_mover_eligible"] = False
+                continue
+            dis_reasons = {
+                r.upper() for r in _normalize_disarm_reasons(dis_item.get("disarm_reasons"))
+            }
+            if not dis_reasons:
+                # Reasonless embedded implicit quarantine (e.g. {"id":"NVDA"} or {"symbol":"NVDA"})
+                # is NEVER bypassable by feedback exemptions or strong-live-mover exemptions.
+                embedded_dc_independent_disarms.add(d_sym)
+                if d_sym in rows:
+                    rows[d_sym]["extreme_mover_eligible"] = False
+                continue
+            non_feedback_reasons = dis_reasons - set(_paper_feedback_reasons(list(dis_reasons)))
+            has_hard_structural = bool(non_feedback_reasons & _HARD_STRUCTURAL_DISARM_REASONS)
+            if has_hard_structural:
+                embedded_dc_independent_disarms.add(d_sym)
+                if d_sym in rows:
+                    rows[d_sym]["extreme_mover_eligible"] = False
+                continue
             if d_sym not in rows:
+                if non_feedback_reasons:
+                    embedded_dc_independent_disarms.add(d_sym)
                 continue
             target_row = rows[d_sym]
-            dis_reasons = {
-                str(r).strip().upper()
-                for r in (
-                    dis_item.get("disarm_reasons")
-                    if isinstance(dis_item.get("disarm_reasons"), (list, tuple))
-                    else ()
-                )
-                if str(r).strip()
-            }
             if dis_reasons & _PAPER_FEEDBACK_ONLY_DISARM_REASONS or (
                 str(dis_item.get("compounding_feedback_status") or "").strip().upper()
                 == "QUARANTINED"
             ):
                 target_row["compounding_feedback_observational_would_block"] = True
-            non_feedback_reasons = dis_reasons - set(_paper_feedback_reasons(list(dis_reasons)))
-            has_hard_structural = bool(non_feedback_reasons & _HARD_STRUCTURAL_DISARM_REASONS)
-            if has_hard_structural:
-                target_row["extreme_mover_eligible"] = False
-                continue
             if dis_reasons and not non_feedback_reasons:
                 # Feedback-only quarantine on PAPER: strictly observational, never disarm!
-                target_row["paper_disarm_bypass_reasons"] = sorted(dis_reasons)
+                existing_bp = {
+                    str(r).strip().upper()
+                    for r in (target_row.get("paper_disarm_bypass_reasons") or ())
+                    if str(r).strip()
+                }
+                target_row["paper_disarm_bypass_reasons"] = sorted(existing_bp | dis_reasons)
                 continue
             # Strong live mover (e.g., RVOL >= 2.0, dvol >= $5M, spread <= 18 bps, |chg| >= 1%)
-            # disarmed solely by transient score/MTF-sparse artifacts stays eligible on PAPER.
+            # disarmed solely by non-empty sparse/score artifacts stays eligible on PAPER.
             eff_dvol = _effective_liquidity_dollar_vol(target_row)
             eff_rvol = _opt_dec(
                 target_row.get("tod_rvol")
@@ -4815,16 +4986,383 @@ def _paper_scanner_rows(
                 and (eff_spread is None or eff_spread <= Decimal("18"))
                 and (eff_chg is not None and abs(eff_chg) >= Decimal("1.0"))
             )
-            if strong_live_mover and non_feedback_reasons <= {
-                "SCORE_BELOW_65",
-                "HOLD_SPARSE_EVIDENCE",
-                "MTF_CONFLUENCE_WEAK",
-                "UPSTREAM_SCANNER_DISARMED",
-                "LOW_VOLUME_CONVICTION",
-            }:
-                target_row["paper_disarm_bypass_reasons"] = sorted(dis_reasons)
-            elif non_feedback_reasons or not dis_reasons:
+            if (
+                strong_live_mover
+                and bool(non_feedback_reasons)
+                and non_feedback_reasons
+                <= {
+                    "SCORE_BELOW_65",
+                    "HOLD_SPARSE_EVIDENCE",
+                    "MTF_CONFLUENCE_WEAK",
+                    "UPSTREAM_SCANNER_DISARMED",
+                    "LOW_VOLUME_CONVICTION",
+                }
+            ):
+                existing_bp = {
+                    str(r).strip().upper()
+                    for r in (target_row.get("paper_disarm_bypass_reasons") or ())
+                    if str(r).strip()
+                }
+                target_row["paper_disarm_bypass_reasons"] = sorted(existing_bp | dis_reasons)
+            else:
+                embedded_dc_independent_disarms.add(d_sym)
                 target_row["extreme_mover_eligible"] = False
+
+        # R17 #2: Pass clean ranking & movers docs directly to centralized unified gate
+        # WITHOUT injecting embedded extras into movers["entries"] (never manufacturing
+        # affirmative canonical membership from non-canonical pools).
+        extra_pool_malformed = outer_extra_malformed or embedded_struct_malformed
+        _gov_keys = ("scan_clock_evidence", "scan_code_digest")
+        outer_has_gov_key = any(k in doc for k in _gov_keys)
+        embedded_has_gov_key = any(k in valid_grand_rank for k in _gov_keys)
+        outer_scan_digest_raw = doc.get("scan_code_digest")
+        outer_scan_digest: str | None = (
+            outer_scan_digest_raw
+            if isinstance(outer_scan_digest_raw, str) and outer_scan_digest_raw
+            else None
+        )
+        outer_scan_instant = _rc_parse_utc_instant(doc.get("generated_at_utc"))
+        emb_scan_digest_raw = valid_grand_rank.get("scan_code_digest")
+        emb_scan_digest: str | None = (
+            emb_scan_digest_raw
+            if isinstance(emb_scan_digest_raw, str) and emb_scan_digest_raw
+            else None
+        )
+        emb_scan_instant = _rc_parse_utc_instant(valid_grand_rank.get("generated_at_utc"))
+        # R20 #1: Reject conflicting outer vs embedded scan instants or digests unconditionally
+        # (even on unstamped scans without scan_clock_evidence / scan_code_digest).
+        outer_emb_scan_conflict = (
+            "generated_at_utc" in valid_grand_rank
+            and (
+                emb_scan_instant is None
+                or (outer_scan_instant is not None and emb_scan_instant != outer_scan_instant)
+            )
+        ) or (
+            "scan_code_digest" in doc
+            and "scan_code_digest" in valid_grand_rank
+            and doc["scan_code_digest"] != valid_grand_rank["scan_code_digest"]
+        )
+        raw_gov_malformed = (
+            extra_pool_malformed
+            or outer_emb_scan_conflict
+            or any(_scan_governance_stamp_invalid(m) for m in (doc, valid_grand_rank))
+        )
+        governed_scan = outer_has_gov_key or embedded_has_gov_key
+        has_stamped_clock = isinstance(valid_grand_rank.get("scan_clock_evidence"), Mapping)
+        pf_obs_clock = (
+            capture_observer_clock_evidence() if (has_stamped_clock or governed_scan) else None
+        )
+        pf_as_of = (
+            _parse_strict_utc_iso(pf_obs_clock.get("wall_utc"))
+            if isinstance(pf_obs_clock, Mapping)
+            else None
+        ) or datetime.now(UTC)
+        # R12 #2: Apply the shared recursive temporal validator to BOTH scanner & embedded ranking
+        # docs (and observer clock) before granting paper eligibility.
+        pf_temporal_ok = (
+            _validate_doc_temporal_bounds(doc, mode=None, as_of_utc=pf_as_of)
+            and _validate_doc_temporal_bounds(valid_grand_rank, mode=None, as_of_utc=pf_as_of)
+            and (
+                pf_obs_clock is None
+                or _validate_doc_temporal_bounds(
+                    pf_obs_clock, mode=None, as_of_utc=pf_as_of, allow_occurrence_context=False
+                )
+            )
+        )
+        raw_pf_cal = valid_grand_rank.get("calibration_pin")
+        pf_cal_pin: Mapping[str, Any] | None = (
+            raw_pf_cal if isinstance(raw_pf_cal, Mapping) else None
+        )
+        raw_shared_gate = evaluate_shared_ranking_gate_unified(
+            ranking_doc=valid_grand_rank,
+            movers_doc=doc,
+            observed_clock=pf_obs_clock,
+            calibration_pin=pf_cal_pin,
+        )
+        sg_view = parse_shared_ranking_gate_result(raw_shared_gate)
+        sg_source_available: bool = (
+            bool(sg_view["source_available"]) and not raw_gov_malformed and pf_temporal_ok
+        )
+        if raw_gov_malformed:
+            sg_source_reason = "UNAVAILABLE_INVALID"
+        elif not pf_temporal_ok:
+            sg_source_reason = "UNAVAILABLE_TEMPORAL_VIOLATION"
+        else:
+            sg_source_reason = sg_view["source_reason"]
+        sg_rows: Mapping[str, Mapping[str, Any]] = sg_view["rows_by_sym"]
+        sg_disarmed: set[str] = sg_view["disarmed_symbols"]
+
+        # R16 #2 + R18 #1/#2/#3: Preserve independent explicit disarms, malformed identities,
+        # outer tracks, outer disarmed_symbols, and outer disarmed_candidates per occurrence
+        # BEFORE aggregating feedback exemptions!
+        independent_explicit_disarms: set[str] = set(embedded_dc_independent_disarms)
+        if isinstance(outer_dis_syms_raw, (list, tuple)):
+            for ods in outer_dis_syms_raw:
+                if isinstance(ods, str) and ods.strip():
+                    independent_explicit_disarms.add(ods.strip().upper())
+
+        independent_forced_blocks: set[str] = set()
+        _occ_colls: list[tuple[str, str, Any]] = [
+            ("outer", k, doc.get(k)) for k in _all_outer_pool_keys
+        ]
+        if isinstance(outer_tracks_raw, Mapping):
+            _occ_colls.extend(("outer", "outer_track", v) for v in outer_tracks_raw.values())
+        for ek in _all_embedded_pool_keys:
+            if ek != "disarmed_candidates":
+                _occ_colls.append(("embedded", ek, valid_grand_rank.get(ek)))
+        if isinstance(tracks_raw, Mapping):
+            _occ_colls.extend(("embedded", "embedded_track", v) for v in tracks_raw.values())
+
+        for occ_src, occ_key, occ_coll in _occ_colls:
+            if not isinstance(occ_coll, (list, tuple)):
+                continue
+            is_outer_dis_cands = occ_src == "outer" and occ_key == "disarmed_candidates"
+            ref_digest = (
+                outer_scan_digest if occ_src == "outer" else (emb_scan_digest or outer_scan_digest)
+            )
+            ref_instant = (
+                outer_scan_instant
+                if occ_src == "outer"
+                else (emb_scan_instant or outer_scan_instant)
+            )
+            for occ_item in occ_coll:
+                if not isinstance(occ_item, Mapping):
+                    continue
+                ident = resolve_canonical_symbol_identity(occ_item)
+                occ_syms = (
+                    (ident.canonical_symbol,)
+                    if ident.canonical_symbol is not None
+                    else tuple(ident.named_symbols)
+                )
+                occ_reasons = {
+                    r.upper() for r in _normalize_disarm_reasons(occ_item.get("disarm_reasons"))
+                }
+                occ_non_fb = occ_reasons - _PAPER_FEEDBACK_ONLY_DISARM_REASONS
+                is_implicit_outer_dc = is_outer_dis_cands and not (occ_reasons and not occ_non_fb)
+                occ_stamped_other = (
+                    "scan_code_digest" in occ_item
+                    and (
+                        (ref_digest is None and not governed_scan)
+                        or (ref_digest is not None and occ_item["scan_code_digest"] != ref_digest)
+                        or (
+                            emb_scan_digest is not None
+                            and occ_item["scan_code_digest"] != emb_scan_digest
+                        )
+                    )
+                ) or (
+                    "generated_at_utc" in occ_item
+                    and (
+                        ref_instant is None
+                        or _rc_parse_utc_instant(occ_item["generated_at_utc"]) != ref_instant
+                    )
+                )
+                if occ_stamped_other:
+                    for osym in occ_syms:
+                        if osym:
+                            independent_forced_blocks.add(osym)
+                if (
+                    ident.canonical_symbol is None
+                    or bool(occ_item.get("disarmed"))
+                    or occ_item.get("extreme_mover_eligible") is False
+                    or bool(occ_non_fb)
+                    or is_implicit_outer_dc
+                ):
+                    for osym in occ_syms:
+                        if osym:
+                            independent_explicit_disarms.add(osym)
+
+        for sym, target_row in rows.items():
+            raw_g = sg_rows.get(sym)
+            g_row: Mapping[str, Any] = raw_g if isinstance(raw_g, Mapping) else {}
+            is_sg_disarmed = (sym in sg_disarmed) or bool(g_row.get("disarmed"))
+            row_eligible = (
+                sg_source_available and bool(g_row.get("eligible")) and not is_sg_disarmed
+            )
+            target_row["shared_ranking_gate_source_available"] = sg_source_available
+            target_row["shared_ranking_gate_source_reason"] = sg_source_reason
+            target_row["shared_gate_disarmed"] = is_sg_disarmed
+            target_row["shared_gate_eligible"] = row_eligible
+            raw_auth = g_row.get("entry_authorized_by_side")
+            if isinstance(raw_auth, Mapping):
+                target_row["shared_gate_entry_authorized_by_side"] = {
+                    "LONG": (
+                        sg_source_available
+                        and bool(raw_auth.get("LONG", False))
+                        and not is_sg_disarmed
+                    ),
+                    "SHORT": (
+                        sg_source_available
+                        and bool(raw_auth.get("SHORT", False))
+                        and not is_sg_disarmed
+                    ),
+                }
+            raw_bypass = target_row.get("paper_disarm_bypass_reasons")
+            bypass_set = (
+                {str(r).strip().upper() for r in raw_bypass if str(r).strip()}
+                if isinstance(raw_bypass, (list, tuple, set))
+                else set()
+            )
+            sg_reasons_set = {
+                str(r).strip().upper()
+                for r in (g_row.get("disarm_reasons") or ())
+                if str(r).strip()
+            }
+            is_forced_ineligible = bool(
+                (g_row and g_row.get("forced_ineligible") is True)
+                or sym in independent_forced_blocks
+            )
+
+            # 1. Source availability on governed scans, malformed pools/stamps, & independent
+            #    forced_ineligible ALWAYS revoke eligibility BEFORE any feedback exemption!
+            if (
+                (governed_scan and not sg_source_available)
+                or raw_gov_malformed
+                or not pf_temporal_ok
+                or is_forced_ineligible
+            ):
+                target_row["shared_ranking_gate_blocked"] = True
+                target_row["extreme_mover_eligible"] = False
+                continue
+
+            # 2. A PAPER_NEVER_GATED feedback bypass NEVER overrides independent structural disarms.
+            independent_structural = bool(
+                sym in independent_explicit_disarms
+                or (sg_reasons_set - bypass_set) & _HARD_STRUCTURAL_DISARM_REASONS
+                or (
+                    is_sg_disarmed
+                    and bypass_set
+                    and (
+                        bool(sg_reasons_set - bypass_set - _PAPER_FEEDBACK_ONLY_DISARM_REASONS)
+                        or (not sg_reasons_set and sym in sg_disarmed)
+                    )
+                )
+            )
+            has_valid_paper_bypass = bool(bypass_set) and not independent_structural
+            if is_sg_disarmed and not has_valid_paper_bypass:
+                target_row["shared_ranking_gate_blocked"] = True
+                target_row["extreme_mover_eligible"] = False
+                continue
+
+            # 3. Governed scans ALWAYS require affirmative canonical raw eligibility & gate
+            #    membership independently of feedback exemptions (feedback bypass only exempts
+            #    feedback-only disarms on rows that already passed raw canonical eligibility!).
+            has_canonical_raw_elig = bool(g_row) and g_row.get("extreme_mover_eligible") is True
+            if governed_scan and (
+                not has_canonical_raw_elig or (not has_valid_paper_bypass and not row_eligible)
+            ):
+                target_row["shared_ranking_gate_blocked"] = True
+                target_row["extreme_mover_eligible"] = False
+    elif ("scan_clock_evidence" in doc or "scan_code_digest" in doc) or (
+        isinstance(grand_rank_raw, Mapping)
+        and ("scan_clock_evidence" in grand_rank_raw or "scan_code_digest" in grand_rank_raw)
+    ):
+        # P1-3 + R8 #5 + R9 #3 + R10 #4: Validate digest hex, clock structure, wall_utc/wall_ns,
+        # scan binding, and outer extra pools using the single canonical validator before branching.
+        raw_stamps_malformed = outer_extra_malformed or any(
+            _scan_governance_stamp_invalid(m)
+            for m in ((doc, grand_rank_raw) if isinstance(grand_rank_raw, Mapping) else (doc,))
+        )
+        no_emb_temporal_ok = _validate_doc_temporal_bounds(
+            doc, mode=None, as_of_utc=datetime.now(UTC)
+        )
+        if grand_rank_raw is not None or raw_stamps_malformed:
+            fail_reason = "UNAVAILABLE_INVALID"
+        elif not no_emb_temporal_ok:
+            fail_reason = "UNAVAILABLE_TEMPORAL_VIOLATION"
+        else:
+            fail_reason = "UNAVAILABLE_MISSING"
+        for target_row in rows.values():
+            target_row["shared_ranking_gate_source_available"] = False
+            target_row["shared_ranking_gate_source_reason"] = fail_reason
+            target_row["shared_gate_eligible"] = False
+            target_row["shared_ranking_gate_blocked"] = True
+            target_row["extreme_mover_eligible"] = False
+    elif (
+        outer_extra_malformed
+        or embedded_ranking_malformed
+        or not _validate_doc_temporal_bounds(doc, mode=None, as_of_utc=datetime.now(UTC))
+    ):
+        # R11 #1 + R12 #2/#3 + R14 #3: Even without governance stamps, malformed scanner pools,
+        # invalid supplied embedded rankings, or future timestamps fail closed unconditionally.
+        fail_r = (
+            "UNAVAILABLE_INVALID"
+            if (outer_extra_malformed or embedded_ranking_malformed)
+            else "UNAVAILABLE_TEMPORAL_VIOLATION"
+        )
+        for target_row in rows.values():
+            target_row["shared_ranking_gate_source_available"] = False
+            target_row["shared_ranking_gate_source_reason"] = fail_r
+            target_row["shared_gate_eligible"] = False
+            target_row["shared_ranking_gate_blocked"] = True
+            target_row["extreme_mover_eligible"] = False
+    else:
+        # R15 #2 + R16 #1 + R18 #1/#3/#5: Apply explicit structural disarms, outer tracks,
+        # outer disarmed_symbols, outer disarmed_candidates implicit quarantine, and canonical
+        # symbol/id resolution across ALL outer pools independently of governance stamps.
+        if isinstance(outer_dis_syms_raw, (list, tuple)):
+            for ods in outer_dis_syms_raw:
+                if isinstance(ods, str) and ods.strip():
+                    o_sym = ods.strip().upper()
+                    if o_sym in rows:
+                        target_row = rows[o_sym]
+                        target_row["shared_gate_disarmed"] = True
+                        target_row["shared_gate_eligible"] = False
+                        target_row["shared_ranking_gate_blocked"] = True
+                        target_row["extreme_mover_eligible"] = False
+
+        outer_scan_digest_raw = doc.get("scan_code_digest")
+        outer_scan_digest: str | None = (
+            outer_scan_digest_raw
+            if isinstance(outer_scan_digest_raw, str) and outer_scan_digest_raw
+            else None
+        )
+        outer_scan_instant = _rc_parse_utc_instant(doc.get("generated_at_utc"))
+        _unstamped_colls: list[tuple[str, Any]] = [(k, doc.get(k)) for k in _all_outer_pool_keys]
+        if isinstance(outer_tracks_raw, Mapping):
+            _unstamped_colls.extend(("outer_track", v) for v in outer_tracks_raw.values())
+        for pool_key, coll in _unstamped_colls:
+            if not isinstance(coll, (list, tuple)):
+                continue
+            is_dc = pool_key == "disarmed_candidates"
+            for item in coll:
+                if not isinstance(item, Mapping):
+                    continue
+                ident = resolve_canonical_symbol_identity(item)
+                cand_syms = (
+                    (ident.canonical_symbol,)
+                    if ident.canonical_symbol is not None
+                    else tuple(ident.named_symbols)
+                )
+                dr_set = {r.upper() for r in _normalize_disarm_reasons(item.get("disarm_reasons"))}
+                non_fb = dr_set - _PAPER_FEEDBACK_ONLY_DISARM_REASONS
+                stamped_other_scan = (
+                    "scan_code_digest" in item
+                    and (outer_scan_digest is None or item["scan_code_digest"] != outer_scan_digest)
+                ) or (
+                    "generated_at_utc" in item
+                    and (
+                        outer_scan_instant is None
+                        or _rc_parse_utc_instant(item["generated_at_utc"]) != outer_scan_instant
+                    )
+                )
+                is_struct_dis = (
+                    ident.canonical_symbol is None
+                    or bool(item.get("disarmed"))
+                    or bool(non_fb)
+                    or (is_dc and not (dr_set and not non_fb))
+                )
+                is_forced_block = stamped_other_scan or item.get("extreme_mover_eligible") is False
+                if not (is_struct_dis or is_forced_block):
+                    continue
+                for i_sym in cand_syms:
+                    if not i_sym or i_sym not in rows:
+                        continue
+                    target_row = rows[i_sym]
+                    if is_struct_dis or item.get("extreme_mover_eligible") is False:
+                        target_row["shared_gate_disarmed"] = True
+                    target_row["shared_gate_eligible"] = False
+                    target_row["shared_ranking_gate_blocked"] = True
+                    target_row["extreme_mover_eligible"] = False
 
     macro = doc["macro_regime"]
     raw_vix_level = _parse_optional_decimal(macro.get("stress_vix_level"))
@@ -4852,7 +5390,7 @@ def _paper_scanner_rows(
     if rank_raw is None and rank_path is not None and rank_path.is_file():
         rank_raw = read_json_retry(rank_path)
         from_separate_file = True
-    if rank_raw is not None:
+    if rank_raw is not None and not scan_time_invalid:
         rank = conviction.ConvictionUniverseRankV1.model_validate(rank_raw)
         if (
             not rank.paper_only
@@ -9051,7 +9589,7 @@ def _ibkr_policy_tags(
 
 @dataclass
 class IbkrPaperAdapter:
-    """IBKR :4002 Paper adapter wired to pinned NautilusTrader 2.0.0rc9 native submitter."""
+    """IBKR :4002 Paper adapter wired to pinned NautilusTrader 2.0.0rc10 native submitter."""
 
     manifest_dir: Path
     port: int = 4002
@@ -9134,7 +9672,7 @@ class IbkrPaperAdapter:
         include_early_supported: bool = False,
         synthetic_exit_route_verified: bool = True,
     ) -> IbkrNativePaperSubmitter:
-        """Attach a verified DU* paper-only NautilusTrader 2.0.0rc9 native submitter."""
+        """Attach a verified DU* paper-only NautilusTrader 2.0.0rc10 native submitter."""
         self.submitter = IbkrNativePaperSubmitter(
             manifest_dir=self.manifest_dir,
             duckdb_path=self.duckdb_path,

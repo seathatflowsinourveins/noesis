@@ -1,15 +1,15 @@
-"""Native NautilusTrader 2.0.0rc9 IBKR :4002 Paper Submitter & Dec 6 EARLY Contract.
+"""Native NautilusTrader 2.0.0rc10 IBKR :4002 Paper Submitter & Dec 6 EARLY Contract.
 
 Strictly paper-only (`paper_only=True`, `live_execution_enabled=False`, loopback
 `127.0.0.1:4002` / `:7497`, `DU*` paper accounts only, `FORBIDDEN_LIVE_IBKR_PORTS`
 hard-refused, dedicated `client_id=101` distinct from probe `client_id=97`).
 
 Zero custom broker wire protocols or raw sockets: every order, execution client config,
-and risk engine throttle is constructed from pinned upstream `nautilus_trader` 2.0.0rc9
+and risk engine throttle is constructed from pinned upstream `nautilus_trader` 2.0.0rc10
 primitives (`InteractiveBrokersExecutionClientConfig`, `InteractiveBrokersExecutionClientFactory`,
 `LiveNode`, `LiveRiskEngineConfig`, `LimitOrder`, `StopLimitOrder`, `StopMarketOrder`).
 
-Empirical protocol verification (nautilus_trader==2.0.0rc9, Rust `ibapi-5.0.0`, IB Gateway
+Empirical protocol verification (nautilus_trader==2.0.0rc10, Rust `ibapi-5.0.0`, IB Gateway
 10.53.1c, IBKR Dec 6 02:00 ET / FAQ 377201135):
 - Rust `ibapi-5.0.0` exposes `outside_rth` and `include_overnight`, NOT `include_early`.
 - US EARLY session (Sunday 18:00-21:00 ET and Monday-Thursday 20:00-21:00 ET; NO Friday EARLY)
@@ -700,7 +700,7 @@ def build_nautilus_ibkr_exec_client_config(
     paper_only: bool = True,
     live_execution_enabled: bool = False,
 ) -> tuple[InteractiveBrokersExecutionClientConfig, LiveNodeConfig]:
-    """Construct pinned upstream NautilusTrader 2.0.0rc9 IBKR exec & LiveRiskEngine configs."""
+    """Construct pinned upstream NautilusTrader 2.0.0rc10 IBKR exec & LiveRiskEngine configs."""
     du_acct = validate_ibkr_paper_endpoint(
         host=host,
         port=port,
@@ -739,7 +739,7 @@ def build_nautilus_ibkr_live_node(
     request_timeout: int = 10,
     max_reconnect_attempts: int = 5,
 ) -> LiveNode:
-    """Build a real pinned NautilusTrader 2.0.0rc9 SANDBOX LiveNode wired to IBKR :4002."""
+    """Build a real pinned NautilusTrader 2.0.0rc10 SANDBOX LiveNode wired to IBKR :4002."""
     exec_cfg, node_cfg = build_nautilus_ibkr_exec_client_config(
         account_id=account_id,
         host=host,
@@ -760,9 +760,9 @@ def build_nautilus_ibkr_live_node(
         .with_logging(LoggerConfig(stdout_level=LogLevel.ERROR, bypass_logging=True))
         .with_risk_engine_config(node_cfg.risk_engine)
         .with_reconciliation(True)
-        .with_timeout_connection(connection_timeout)
-        .with_timeout_reconciliation(5)
-        .with_timeout_portfolio(5)
+        .with_timeout_connection_secs(connection_timeout)
+        .with_timeout_reconciliation_secs(5)
+        .with_timeout_portfolio_secs(5)
         .with_timeout_disconnection_secs(3)
         .add_exec_client(
             "INTERACTIVE_BROKERS",
@@ -1089,7 +1089,7 @@ def _serialize_nautilus_fill_event(event: Any) -> dict[str, Any] | None:
 
 
 class IbkrPaperBridgeStrategy(Strategy):
-    """Mounted NautilusTrader 2.0.0rc9 Strategy bridging IBKR paper orders & typed events.
+    """Mounted NautilusTrader 2.0.0rc10 Strategy bridging IBKR paper orders & typed events.
 
     Routes orders/cancels strictly via ``Strategy.submit_order`` / ``Strategy.cancel_order``
     and captures typed order & position callbacks so local routing (``SUBMITTED``), broker
@@ -1575,7 +1575,7 @@ _T = TypeVar("_T")
 
 
 class NautilusIbkrPaperTransport:
-    """Concrete upstream NautilusTrader 2.0.0rc9 SANDBOX LiveNode + Strategy IBKR transport.
+    """Concrete upstream NautilusTrader 2.0.0rc10 SANDBOX LiveNode + Strategy IBKR transport.
 
     Strictly paper-only: builds an upstream ``Environment.SANDBOX`` ``LiveNode`` wired to
     ``InteractiveBrokersExecutionClientFactory`` on loopback ``127.0.0.1:4002`` / ``:7497``
@@ -1586,7 +1586,7 @@ class NautilusIbkrPaperTransport:
     ``Strategy.cancel_order``.
 
     PyO3 thread-affinity invariant: ``PyLiveNode``, ``PyStrategy``, ``PyCache``, and
-    ``PyPortfolio`` are unsendable across OS threads in NautilusTrader 2.0.0rc9. This
+    ``PyPortfolio`` are unsendable across OS threads in NautilusTrader 2.0.0rc10. This
     transport therefore constructs, mounts, runs, queries, stops, and disposes the
     ``LiveNode`` and its mounted strategy/cache/portfolio strictly on the SAME owning thread
     (either the dedicated background asyncio thread created by ``start()`` or the caller
@@ -2746,7 +2746,7 @@ def _deterministic_ibkr_cid(
 
 
 class IbkrNativePaperSubmitter:
-    """Fail-closed native IBKR :4002 paper submitter backed by NautilusTrader 2.0.0rc9.
+    """Fail-closed native IBKR :4002 paper submitter backed by NautilusTrader 2.0.0rc10.
 
     Enforces:
     - Paper-only DU* account, loopback 127.0.0.1:4002/:7497, client_id=101 (!= 97).
@@ -4499,7 +4499,7 @@ class IbkrNativePaperSubmitter:
 
         # Never regress an already terminal order back to a non-terminal status,
         # EXCEPT when a late fill increases filled_qty on a terminal non-fill order
-        # (Nautilus 2.0.0rc9 LimitOrder FSM legitimately accepts fills after CANCELED/EXPIRED).
+        # (Nautilus 2.0.0rc10 LimitOrder FSM legitimately accepts fills after CANCELED/EXPIRED).
         if (
             not late_fill_after_terminal
             and prev_status in terminal_all
