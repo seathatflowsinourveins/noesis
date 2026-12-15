@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -83,7 +85,9 @@ def test_empty_boundary_records_reason_without_publication(tmp_path, bars, local
     assert request.end == naive.replace(second=0, microsecond=0) - timedelta(minutes=1)
     assert result["reason"] == REASON
     assert result["feed"] == feed
-    assert result["ranked_count"] == 0
+    assert result["status"] == "UNAVAILABLE"
+    assert result["ranked_count"] is None
+    assert 0 not in (result.get("ranked_count"), result.get("scan_rows"))
     assert "entries" not in result and "generated_at_utc" not in result
     assert scan.observer is not None
     assert scan.observer.status["sip"] == REASON
@@ -169,8 +173,27 @@ def test_no_observer_keeps_existing_enrichment_path(monkeypatch, bars):
     next_stage.assert_called_once()
 
 
+def test_boundary_preserves_preset_bundle(tmp_path, monkeypatch, bars):
+    now = _utc("2026-12-07 20:00")
+    scan = _scanner(now, bars)
+    boundary = scan.scan(now_utc=now)
+    factory = Mock(return_value=SimpleNamespace(scan=Mock(return_value=boundary)))
+    monkeypatch.setattr(scanner.ExtremeMoverScanner, "from_env", factory)
+    bundle = tmp_path / "live_lane_order_preset_bundle.json"
+    prior = b'{"presets":["synthetic"]}'
+    bundle.write_bytes(prior)
+
+    result = scanner.scan_extreme_movers(observer=scan.observer, output_path=tmp_path / MOVERS)
+
+    assert factory.call_args.kwargs["observer"] is scan.observer
+    assert bundle.read_bytes() == prior
+    assert result is boundary and result["ranked_count"] is None
+
+
 @pytest.mark.parametrize("funded", [False, True], ids=["paper", "funded-off"])
-def test_observer_boundary_is_missing_data_to_execution(tmp_path: Path, monkeypatch, bars, funded):
+def test_observer_boundary_is_missing_data_to_execution(
+    tmp_path: Path, monkeypatch, bars, funded, capsys
+):
     now = _utc("2026-12-07 21:00:35")
     shared = tmp_path / "manifests"
 
@@ -195,12 +218,19 @@ def test_observer_boundary_is_missing_data_to_execution(tmp_path: Path, monkeypa
                 data_client=SimpleNamespace(get_stock_bars=bars), **kw
             ),
         )
-        result = runner.run_cycle(shared, top_k=1, pins=())
-    assert result["reason"] == REASON and result["scan_rows"] == 0
+        mp.setattr(sys, "argv", ["runner", "--observe", "--manifest-dir", str(shared)])
+        runner.main()
+        result = json.loads(capsys.readouterr().out)
+    assert result["reason"] == REASON
+    assert result["status"] == "UNAVAILABLE"
+    assert result["scan_rows"] is None
+    assert 0 not in (result.get("ranked_count"), result.get("scan_rows"))
     assert result["observer"]["stage_status"]["sip"] == REASON
     assert not (shared / "observer_failed_intervals.jsonl").exists()
     assert not (shared / MOVERS).exists() and not (shared / RANKING).exists()
     assert not (shared / "live_lane_order_preset_bundle.json").exists()
+    assert not (shared / "paper_farm_live_auto_entry_status.json").exists()
+    assert not (shared / "paper_farm_live_performance_manifest.json").exists()
 
     monkeypatch.setenv("TIER0_VALKEY_ENABLED", "0")
     monkeypatch.setenv("TIER0_IBKR_NATIVE_SUBMITTER_ENABLED", "0")
