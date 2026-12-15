@@ -4740,10 +4740,10 @@ TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION = "tier0.test-durations-provenance.v2"
 TEST_DURATIONS_MAX_AGE_DAYS = 90
 TEST_DURATIONS_MAX_FUTURE_SKEW_SECONDS = 300
 TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
-    "schema_version": TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+    "schema_version": "tier0.test-durations-provenance.v2",
     "source_mode": "main_push_green_plus_local_delta",
     "base_anchor": {
-        "schema_version": TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+        "schema_version": "tier0.test-durations-provenance.v2",
         "source_mode": "main_push_green",
         "workflow_file": ".github/workflows/ci.yml",
         "event": "push",
@@ -4830,13 +4830,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            'nice -n 19 python -m pytest -p no:xdist -q --basetemp="$(mktemp -d "$TMPDIR/XXXXXX")" '
-            '-o cache_dir="$D/cache/pytest" '
-            "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_item1143_publication.py --tb=short"
+            "python -m pytest -p no:xdist -q --junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1143_publication.py "
+            "tests/test_wave24_net_pf_mlflow_mapie_aci.py"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T22:13:00.552698+00:00",
+        "measured_at": "2026-12-15T23:24:12.560963+00:00",
         "base_pair_count": 9801,
         "base_pairs_sha256": "a0a620fb9ade5ae7023736a4c37781376c105407085e834549e65485841ee314",
         "unchanged_pair_count": 9801,
@@ -4847,27 +4846,205 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1143_publication.py::test_guard_publication_targets",
             "tests/test_item1143_publication.py::test_handoff_does_not_republish_prior_feed[1]",
             "tests/test_item1143_publication.py::test_handoff_does_not_republish_prior_feed[2]",
-            "tests/test_item1143_publication.py::test_legacy_pair_rejection_and_same_scan_observations",
+            (
+                "tests/test_item1143_publication.py::"
+                "test_legacy_pair_rejection_and_same_scan_observations"
+            ),
             "tests/test_item1143_publication.py::test_observed_zero_then_expiry",
             "tests/test_item1143_publication.py::test_post_visibility_publication[1]",
             "tests/test_item1143_publication.py::test_post_visibility_publication[2]",
-            "tests/test_item1143_publication.py::test_replay_count_clock_and_schema_fail_closed",
-            "tests/test_item1143_publication.py::test_signed_change_at_display_limit[1040.01-1040.01-AAAA-False]",
-            "tests/test_item1143_publication.py::test_signed_change_at_display_limit[1040.01-1040.01-AAAA-True]",
-            "tests/test_item1143_publication.py::test_signed_change_at_display_limit[1040.01-1040.04-ZZZZ-False]",
-            "tests/test_item1143_publication.py::test_signed_change_at_display_limit[1040.01-1040.04-ZZZZ-True]",
-            "tests/test_item1143_publication.py::test_signed_change_at_display_limit[959.96-959.99-ZZZZ-False]",
-            "tests/test_item1143_publication.py::test_signed_change_at_display_limit[959.96-959.99-ZZZZ-True]",
+            ("tests/test_item1143_publication.py::test_replay_count_clock_and_schema_fail_closed"),
+            (
+                "tests/test_item1143_publication.py::"
+                "test_signed_change_at_display_limit[1040.01-1040.01-AAAA-False]"
+            ),
+            (
+                "tests/test_item1143_publication.py::"
+                "test_signed_change_at_display_limit[1040.01-1040.01-AAAA-True]"
+            ),
+            (
+                "tests/test_item1143_publication.py::"
+                "test_signed_change_at_display_limit[1040.01-1040.04-ZZZZ-False]"
+            ),
+            (
+                "tests/test_item1143_publication.py::"
+                "test_signed_change_at_display_limit[1040.01-1040.04-ZZZZ-True]"
+            ),
+            (
+                "tests/test_item1143_publication.py::"
+                "test_signed_change_at_display_limit[959.96-959.99-ZZZZ-False]"
+            ),
+            (
+                "tests/test_item1143_publication.py::"
+                "test_signed_change_at_display_limit[959.96-959.99-ZZZZ-True]"
+            ),
             "tests/test_item1143_publication.py::test_unavailable_and_cli_preservation",
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_account_costs_without_notionals_and_invalid_attribution"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_account_input_fingerprint_distinguishes_equal_summaries"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_aci_disarms_an_unbounded_forecast_and_recovers"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_all_long_interest_and_stock_borrow_attribution"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_bad_accounting_evidence_is_rejected"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_cost_bridge_matches_per_side_tca_and_weak_gate"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_four_arm_walk_forward_metrics_and_digest"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_local_mlflow_run_and_manifest_artifact_pointer"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_fails_run_on_artifact_corruption"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_permits_local_tracking[./mlruns]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_permits_local_tracking[http://127.0.0.1:5000]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_permits_local_tracking[https://localhost/mlflow]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_refuses_deleted_experiment"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_refuses_remote_artifact_store_on_local_tracker"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_refuses_remote_tracking_before_staging[//example.invalid/mlruns]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_refuses_remote_tracking_before_staging"
+                "[\\\\\\\\example.invalid\\\\mlruns]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_refuses_remote_tracking_before_staging[databricks]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_refuses_remote_tracking_before_staging"
+                "[file://example.invalid/mlruns]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_refuses_remote_tracking_before_staging"
+                "[http://127.0.0.1@example.invalid]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_refuses_remote_tracking_before_staging"
+                "[http://localhost.example.invalid]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_refuses_remote_tracking_before_staging"
+                "[https://example.invalid/mlflow]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_refuses_remote_tracking_before_staging"
+                "[https://example.invalid@localhost]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_mlflow_refuses_remote_tracking_before_staging[s3://bucket/mlruns]"
+            ),
+            ("tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_mlflow_undefined_pf_remains_null"),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_net_pf_etb_regulatory_fees_and_origin_reconciliation"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_pf_zero_denominators_and_costs_crossing_zero"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_report_binds_inputs_and_config_even_with_identical_metrics"
+            ),
+            "tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_risk_kernel_sha256",
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_sequential_aci_matches_upstream_before_and_after_miss"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_sequential_clocks_fail_closed_and_reject_refit_leakage"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_shadow_counts_unbounded_coverage_without_admitting_orders"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_shadow_fractional_size_normalizes_expectancy"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_shadow_interval_endpoints_are_misses[lower_bound_bps]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_shadow_interval_endpoints_are_misses[upper_bound_bps]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_shadow_rejects_future_labels_and_sector_data"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_shadow_rejects_invalid_size[-0.01]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_shadow_rejects_invalid_size[1.01]"
+            ),
+            ("tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_shadow_rejects_invalid_size[NaN]"),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_signed_charge_reversals_and_in_kind_cfee[amount]"
+            ),
+            (
+                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
+                "test_signed_charge_reversals_and_in_kind_cfee[amount_usd]"
+            ),
         ],
         "removed_node_ids": [],
-        "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "161f49781dc1eb1c542fccbe65a2e86acf556630cb35e79df6d88870619fd1b7",
-        "delta_pairs_sha256": "87c9b908873e686cca4dd88af10fef3ef370bbb750a26f963bd274fc136f7797",
+        "junit_xml_path": ".github/test-durations-delta.xml",
+        "junit_xml_sha256": "c868ace9aaeeb0efccfd5a6161501438af3dee8462956154e38ff9083b459833",
+        "delta_pairs_sha256": "abd92c9e8dff9336742dbc365e8b5e4f97cb1e3db47391a80745d6e768c5828c",
     },
-    "pair_count": 9819,
-    "pairs_sha256": "5621cb10a56c0d17d4658179455eda5fc3d8ecfffe6896106a0163649b004651",
-    "provenance_sha256": "33e253e2f1f5e9dee4ac143dfbd5bc35233a7cc7f458a0b58fcc0920182c6d4a",
+    "pair_count": 9859,
+    "pairs_sha256": "2afc82678049a53c2ebf4a97fd971f6a25692933355d3d5c8dc8e230edf7712d",
+    "provenance_sha256": "1bfccd2344a5ca5e08c56cff3311d4709278caf3d20879aafe51cf2b805f66d4",
 }
 
 
