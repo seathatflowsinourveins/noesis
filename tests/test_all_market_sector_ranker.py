@@ -9,12 +9,8 @@ Verifies:
   vocabulary (PROVEN_POSITIVE_EDGE / MIXED_POSITIVE_WINRATE / NEGATIVE_PREWALL_EDGE).
 - Locked H128 ANTI_CHASE_MEAN_REVERSION monotonicity (including 11.99% vs 12.00% boundary).
 - Full 11-GICS Sector Rotation Board emission (LIVE_COHORT / NO_ACTIVE_MOVERS) + UNMAPPED.
-- Zero-truncation unified snapshot loader (Path A fresh Parquet with schema/board consistency
-  validation, Path B 9-pool + embedded/track-only manifest union with real source timestamps).
-- Real ExtremeMoverScanner._sweep_full_market_movers placement, OSError isolation, output_path
-  priority, and empty-sweep stale-Parquet invalidation.
-- FINOS OpenBB 34-widget / 6-tab contract, composite tie-break preservation under limit, zero
-  `?`/`#` in all 34 widget endpoints, Grafana 3-part iframe fix, and immutable risk.py SHA-256.
+- Rejection of legacy manifest unions and preservation of full pre-slice capture.
+- FINOS symbol projection, kiosk URL, and immutable risk.py SHA-256.
 """
 
 from __future__ import annotations
@@ -26,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import polars as pl
 import pytest
@@ -625,13 +622,21 @@ def test_unified_loader_path_a_fresh_parquet_path_b_union_and_cli(
         encoding="utf-8",
     )
 
-    # Path B union retains all 10 unique symbols (incl. nested tracks) & preserves real timestamp
-    snap_b = ranker.load_live_all_market_5pillar_snapshot(tmp_path)
-    assert snap_b["source_path"] == "MANIFEST_UNION_FALLBACK"
-    assert snap_b["as_of_utc"] == "2020-05-01T14:30:00+00:00"
-    assert snap_b["total_symbols_ranked"] == 10
-    assert snap_b["order_eligible"] is False
-    by_sym = {r["symbol"]: r for r in snap_b["ranked_df"].to_dicts()}
+    # 977/e34124. A legacy 2020 union is never evidence of a current observation.
+    # The same pools and reference tables remain usable for offline research.
+    movers = json.loads((manifests / "live_whole_market_movers_manifest.json").read_bytes())
+    grand = json.loads((manifests / "grand_market_ranking_manifest.json").read_bytes())
+    offline = ranker.compute_all_market_5pillar_polars(
+        [
+            *(r for pool in movers.values() if isinstance(pool, list) for r in pool),
+            *ranker.collect_grand_ranking_pools(movers["grand_market_ranking"]),
+            *ranker.collect_grand_ranking_pools(grand),
+            {"symbol": "LOWV", "natr_pct": 0.004, "daily_change_pct": 2.0},
+        ],
+        sec_symbols_df=ranker.load_sec_symbols_table(tmp_path),
+        persymbol_df=ranker._load_persymbol_summary_table(tmp_path),
+    )
+    by_sym = {row["symbol"]: row for row in offline.to_dicts()}
     assert set(by_sym) == {
         "NVDA",
         "MSFT",
@@ -643,154 +648,34 @@ def test_unified_loader_path_a_fresh_parquet_path_b_union_and_cli(
         "NO_SIC_SYM",
         "TRACK1",
         "MU",
+        "LOWV",
     }
     assert by_sym["NVDA"]["sector_code"] == "XLK"
     assert by_sym["NVDA"]["subtheme_etf"] == "SOXX"
     assert by_sym["NVDA"]["mtf_aligned_intervals"] == 5
     assert by_sym["NVDA"]["natr_pct"] == pytest.approx(3.2)
-    assert by_sym["SOXX"]["is_etf"] is True
-    assert by_sym["SPY"]["is_etf"] is True
+    assert by_sym["SOXX"]["is_etf"] and by_sym["SPY"]["is_etf"]
     assert by_sym["NO_SIC_SYM"]["sector_code"] == ranker.UNMAPPED_SECTOR_CODE
     assert by_sym["NO_SIC_SYM"]["disarm_count"] == 2
     assert by_sym["NO_SIC_SYM"]["h128_anti_chase_band"] == "EXTENDED_FADE_RISK"
-
-    # CLI with --write-parquets and --verify-parity
-    rc = ranker.main(["--data-root", str(tmp_path), "--write-parquets", "--verify-parity"])
-    assert rc == 0
-    cli_out = json.loads(capsys.readouterr().out)
-    assert cli_out["order_eligible"] is False
-    assert cli_out["parity_ok"] is True
-    assert cli_out["parity_max_abs_diff"] < 1e-9
-    assert cli_out["total_symbols_ranked"] == 10
-    assert (manifests / ranker.LIVE_5PILLAR_PARQUET_FILENAME).is_file()
-    assert (manifests / ranker.LIVE_SECTOR_BOARD_PARQUET_FILENAME).is_file()
-    assert not list(manifests.glob(".tmp_*"))
-
-    # Path A fresh Parquet load
-    snap_a = ranker.load_live_all_market_5pillar_snapshot(tmp_path)
-    assert snap_a["source_path"] == "PARQUET_LIVE"
-    assert snap_a["total_symbols_ranked"] == 10
-    assert snap_a["order_eligible"] is False
-
-    # Corrupt sector_rotation_live.parquet still serves valid ranked_df & rebuilt board (P2-3)
-    board_pq = manifests / ranker.LIVE_SECTOR_BOARD_PARQUET_FILENAME
-    board_pq.write_bytes(b"corrupt_not_parquet")
-    snap_corrupt_board = ranker.load_live_all_market_5pillar_snapshot(tmp_path)
-    assert snap_corrupt_board["source_path"] == "PARQUET_LIVE"
-    assert snap_corrupt_board["total_symbols_ranked"] == 10
-    assert int(snap_corrupt_board["sector_board_df"]["active_movers_count"].sum()) == 10
-
-    # Same-count/same-sector stale board (AMD -7% vs old NVDA +9%) is rejected & rebuilt (P2-1)
-    amd_root = tmp_path / "amd_mismatch"
-    amd_mf = amd_root / "manifests"
-    amd_mf.mkdir(parents=True)
-    nvda_board = ranker.build_sector_rotation_board(
-        ranker.compute_all_market_5pillar_polars(
-            [{"symbol": "NVDA", "sic": "3674", "daily_change_pct": 9.0}]
+    assert by_sym["LOWV"]["natr_pct"] == pytest.approx(0.4)
+    assert by_sym["LOWV"]["sigma_breakout"] == pytest.approx(5.0)
+    assert (
+        ranker.compute_polars_duckdb_max_abs_diff(
+            offline, ranker.compute_all_market_5pillar_duckdb(offline)
         )
+        < 1e-9
     )
-    ranker.write_all_market_5pillar_parquets(
-        [{"symbol": "AMD", "sic": "3674", "daily_change_pct": -7.0}],
-        amd_mf,
-        data_root=amd_root,
-    )
-    nvda_board.write_parquet(amd_mf / ranker.LIVE_SECTOR_BOARD_PARQUET_FILENAME)
-    snap_amd = ranker.load_live_all_market_5pillar_snapshot(amd_root)
-    xlk_row = snap_amd["sector_board_df"].filter(pl.col("sector_code") == "XLK").row(0, named=True)
-    assert xlk_row["top_alpha_symbol"] == "AMD"
-    assert xlk_row["sector_median_chg_pct"] == pytest.approx(-7.0)
-
-    # Malformed float order_eligible=1e-10 in cached board is rejected & rebuilt as Boolean False
-    bad_bool_board = snap_amd["sector_board_df"].with_columns(
-        pl.lit(1e-10, dtype=pl.Float64).alias("order_eligible")
-    )
-    bad_bool_board.write_parquet(amd_mf / ranker.LIVE_SECTOR_BOARD_PARQUET_FILENAME)
-    snap_amd_clean = ranker.load_live_all_market_5pillar_snapshot(amd_root)
-    assert snap_amd_clean["sector_board_df"]["order_eligible"].dtype == pl.Boolean
-    assert all(v is False for v in snap_amd_clean["sector_board_df"]["order_eligible"].to_list())
-
-    # CLI round-trip NATR stability (0.4% stays 0.4%, not 40%) & authoritative Parquet (P1-3/P1-4)
-    rt_root = tmp_path / "roundtrip"
-    rt_mf = rt_root / "manifests"
-    rt_mf.mkdir(parents=True)
-    # Older 1-symbol JSON + newer whitespace-only grand manifest -> retains 2020 timestamp (P2-4)
-    (rt_mf / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps(
-            {
-                "generated_at_utc": "2020-05-01T14:30:00Z",
-                "entries": [{"symbol": "OLD1", "sic": "3674", "daily_change_pct": 3.0}],
-            }
-        ),
-        encoding="utf-8",
-    )
-    (rt_mf / "grand_market_ranking_manifest.json").write_text(
-        json.dumps(
-            {
-                "generated_at_utc": "2026-12-15T12:00:00Z",
-                "top_candidates": [{"symbol": "   "}],
-            }
-        ),
-        encoding="utf-8",
-    )
-    snap_ts = ranker.load_live_all_market_5pillar_snapshot(rt_root)
-    assert snap_ts["as_of_utc"] == "2020-05-01T14:30:00+00:00"
-
-    ranker.write_all_market_5pillar_parquets(
-        [
-            {"symbol": "LOWV", "sic": "3674", "daily_change_pct": 2.0, "natr_pct": 0.004},
-            {"symbol": "HIGHV", "sic": "3674", "daily_change_pct": 4.0, "natr_pct": 0.02},
-        ],
-        rt_mf,
-        data_root=rt_root,
-    )
-    rc_rt = ranker.main(["--data-root", str(rt_root), "--write-parquets", "--verify-parity"])
-    assert rc_rt == 0
-    rt_out = json.loads(capsys.readouterr().out)
-    assert rt_out["total_symbols_ranked"] == 2
-    assert rt_out["written"]["total_symbols_ranked"] == 2
-    reloaded_rt = {
-        r["symbol"]: r
-        for r in pl.read_parquet(rt_mf / ranker.LIVE_5PILLAR_PARQUET_FILENAME).to_dicts()
-    }
-    assert reloaded_rt["LOWV"]["natr_pct"] == pytest.approx(0.4)
-    assert reloaded_rt["LOWV"]["sigma_breakout"] == pytest.approx(5.0)
-
-    # Fresh empty Parquet + older 1-symbol JSON -> CLI stays at 0 symbols (no resurrection, P1-4)
-    ranker.write_all_market_5pillar_parquets([], rt_mf, data_root=rt_root)
-    rc_empty = ranker.main(["--data-root", str(rt_root), "--write-parquets", "--verify-parity"])
-    assert rc_empty == 0
-    empty_out = json.loads(capsys.readouterr().out)
-    assert empty_out["total_symbols_ranked"] == 0
-    assert empty_out["written"]["total_symbols_ranked"] == 0
-
-    # CLI must NOT overwrite fresh Parquet with 0 rows when JSON manifests are absent
-    (manifests / "live_whole_market_movers_manifest.json").unlink()
-    (manifests / "grand_market_ranking_manifest.json").unlink()
-    rc2 = ranker.main(["--data-root", str(tmp_path), "--write-parquets", "--verify-parity"])
-    assert rc2 == 0
-    cli_out2 = json.loads(capsys.readouterr().out)
-    assert cli_out2["total_symbols_ranked"] == 10
-    assert cli_out2["written"]["total_symbols_ranked"] == 10
-
-    # Incompatible schema_version in Parquet is rejected cleanly instead of overwritten (P2-5)
-    bad_pq = pl.read_parquet(manifests / ranker.LIVE_5PILLAR_PARQUET_FILENAME).with_columns(
-        pl.lit("tier0.incompatible.v99").alias("schema_version")
-    )
-    bad_pq.write_parquet(manifests / ranker.LIVE_5PILLAR_PARQUET_FILENAME)
-    snap_bad_schema = ranker.load_live_all_market_5pillar_snapshot(tmp_path)
-    assert snap_bad_schema["source_path"] == "EMPTY"
-
-    # Stale Parquet (> max_parquet_age_seconds) falls back seamlessly to Path B
-    ranker.write_all_market_5pillar_parquets(
-        [{"symbol": "NVDA", "sic": "3674", "daily_change_pct": 5.0}],
-        manifests,
-        data_root=tmp_path,
-    )
-    future_now = datetime.now(UTC) + timedelta(hours=2)
-    snap_stale = ranker.load_live_all_market_5pillar_snapshot(
-        tmp_path, max_parquet_age_seconds=60.0, now_utc=future_now
-    )
-    assert snap_stale["source_path"] == "EMPTY"
+    snap = ranker.load_live_all_market_5pillar_snapshot(tmp_path)
+    assert snap["as_of_utc"] == "2020-05-01T14:30:00+00:00"
+    assert snap["source_path"] in {"STALE", "UNAVAILABLE"}
+    assert snap["total_symbols_ranked"] is None
+    for extra in ([], ["--verify-parity"]):
+        assert ranker.main(["--data-root", str(tmp_path), "--write-parquets", *extra]) == 1
+        out = json.loads(capsys.readouterr().out)
+        assert out["parity_ok"] is None and out["written"] is None
+        assert not (manifests / ranker.LIVE_5PILLAR_PARQUET_FILENAME).exists()
+        assert not (manifests / ranker.LIVE_SECTOR_BOARD_PARQUET_FILENAME).exists()
 
 
 def test_scanner_manifest_dir_resolution_and_atomic_parquet_hook(
@@ -814,8 +699,7 @@ def test_scanner_manifest_dir_resolution_and_atomic_parquet_hook(
         == out_dir
     )
 
-    # Real _sweep_full_market_movers placement, 40->25 slice preservation, OSError isolation,
-    # and empty-sweep stale-Parquet overwrite (P1-6, P2-6)
+    # Standalone sweep captures the full pool but never replaces enriched files.
     manifests = tmp_path / "manifests"
     manifests.mkdir(parents=True)
     now_utc = datetime(2026, 10, 14, 15, 0, 0, tzinfo=UTC)
@@ -872,66 +756,25 @@ def test_scanner_manifest_dir_resolution_and_atomic_parquet_hook(
         lambda *_a, **_kw: dict.fromkeys(syms_40, 300_000.0),
     )
 
-    top_full, _top_early, summary, _snap_meta = scanner_40._sweep_full_market_movers(
-        now_utc, "RTH", DataFeed.SIP, max_workers=1
+    capture: list[dict[str, Any]] = []
+    top_full, _, summary, _ = scanner_40._sweep_full_market_movers(
+        now_utc, "RTH", DataFeed.SIP, max_workers=1, qualifying_out=capture
     )
     assert len(top_full) == 25
-    assert summary["qualifying_movers_count"] == 40
-    loaded = pl.read_parquet(manifests / ranker.LIVE_5PILLAR_PARQUET_FILENAME)
-    assert loaded.height == 40
-    assert all(v is False for v in loaded["order_eligible"].to_list())
-
-    # OSError during parquet write must stay fail-soft without altering sweep output
-    def _boom(*_a: Any, **_kw: Any) -> dict[str, Any]:
-        raise OSError("disk full")
-
-    with monkeypatch.context() as mp_err:
-        mp_err.setattr(ranker, "write_all_market_5pillar_parquets", _boom)
-        top_full_err, _, summary_err, _ = scanner_40._sweep_full_market_movers(
+    assert len(capture) == summary["qualifying_movers_count"] == 40
+    assert not list(manifests.glob("*.parquet"))
+    for filename in (
+        ranker.LIVE_5PILLAR_PARQUET_FILENAME,
+        ranker.LIVE_SECTOR_BOARD_PARQUET_FILENAME,
+    ):
+        (manifests / filename).write_bytes(b"enriched")
+    for universe in ({}, {"NOT_PRESENT": "NASDAQ"}):
+        monkeypatch.setattr(ExtremeMoverScanner, "_load_nms_universe", lambda *_, u=universe: u)
+        top_empty, _, summary, _ = scanner_40._sweep_full_market_movers(
             now_utc, "RTH", DataFeed.SIP, max_workers=1
         )
-    assert len(top_full_err) == 25
-    assert summary_err["qualifying_movers_count"] == 40
-
-    # Empty qualifying sweep overwrites stale 40-row Parquet with fresh empty Parquet (P1-6)
-    scanner_empty = ExtremeMoverScanner(
-        data_client=_FakeDataClient({}),
-        universe_cache_path=manifests / "universe_cache.json",
-    )
-    monkeypatch.setattr(
-        ExtremeMoverScanner,
-        "_load_nms_universe",
-        lambda _self, _now: {"FLAT1": "NASDAQ"},
-    )
-    monkeypatch.setattr(
-        ExtremeMoverScanner,
-        "_load_or_fetch_adv20",
-        lambda *_a, **_kw: {},
-    )
-    top_empty, _, sum_empty, _ = scanner_empty._sweep_full_market_movers(
-        now_utc, "RTH", DataFeed.SIP, max_workers=1
-    )
-    assert top_empty == []
-    assert sum_empty["qualifying_movers_count"] == 0
-    snap_empty = ranker.load_live_all_market_5pillar_snapshot(tmp_path)
-    assert snap_empty["source_path"] == "PARQUET_LIVE_EMPTY"
-    assert snap_empty["total_symbols_ranked"] == 0
-
-    # Direct empty-universe sweep also overwrites stale Parquet cleanly (P2-5)
-    ranker.write_all_market_5pillar_parquets(
-        [{"symbol": "STALE1", "sic": "3674", "daily_change_pct": 5.0}],
-        manifests,
-        data_root=tmp_path,
-    )
-    monkeypatch.setattr(ExtremeMoverScanner, "_load_nms_universe", lambda _self, _now: {})
-    top_nouni, _, sum_nouni, _ = scanner_empty._sweep_full_market_movers(
-        now_utc, "RTH", DataFeed.SIP, max_workers=1
-    )
-    assert top_nouni == []
-    assert sum_nouni["qualifying_movers_count"] == 0
-    snap_nouni = ranker.load_live_all_market_5pillar_snapshot(tmp_path)
-    assert snap_nouni["source_path"] == "PARQUET_LIVE_EMPTY"
-    assert snap_nouni["total_symbols_ranked"] == 0
+        assert top_empty == [] and summary["qualifying_movers_count"] == 0
+        assert [p.read_bytes() for p in manifests.glob("*.parquet")] == [b"enriched"] * 2
 
 
 def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutable() -> None:
@@ -939,9 +782,9 @@ def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutab
     widgets_resp = client.get("/widgets.json")
     assert widgets_resp.status_code == 200
     widgets = widgets_resp.json()
-    assert len(widgets) == 34
+    assert len(widgets) == 32
 
-    # Invariant: EVERY ONE of the 34 widgets has zero '?'/'#' in endpoint and gridData.w <= 40
+    # Invariant: EVERY ONE of the 32 widgets has zero '?'/'#' in endpoint and gridData.w <= 40
     for wid, spec in widgets.items():
         ep = str(spec.get("endpoint") or "")
         assert ep, f"{wid} missing endpoint"
@@ -958,7 +801,7 @@ def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutab
         == "http://127.0.0.1:13001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence"
     )
     assert graf.get("params") == [
-        {"paramName": "kiosk", "value": "tv", "type": "text", "show": False}
+        {"paramName": "kiosk", "value": "1", "type": "text", "show": False}
     ]
 
     perf_specs = perf.build_openbb_catalyst_widget_specs()
@@ -974,27 +817,27 @@ def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutab
     graf_env = compose_doc["services"]["grafana"]["environment"]
     assert "GF_SECURITY_ALLOW_EMBEDDING=true" in graf_env
 
-    # Verify Quadrant widget obeys Owner Rule no-handbuilt-plotly-chart via stock AG Grid scatter
-    quad = widgets["tier0_finos_sector_rotation_quadrant"]
-    assert quad["type"] == "aggrid-table"
-    assert quad["data"]["table"]["enableCharts"] is True
-    assert quad["data"]["table"]["chartView"] == {"enabled": True, "chartType": "scatter"}
+    assert "GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer" in graf_env
+    assert "127.0.0.1:13001:3000" in compose_doc["services"]["grafana"]["ports"]
+    # grafana/grafana v13.3.3 AppChromeService.tsx:260-272 accepts '1' or true.
+    for spec in (graf, perf_graf):
+        query = urlencode({p["paramName"]: p["value"] for p in spec["params"]})
+        url = urlsplit(f"{spec['endpoint']}?{query}")
+        assert url.netloc == "127.0.0.1:13001"
+        assert parse_qs(url.query)["kiosk"] == ["1"]
 
-    # Verify apps.json has 6 tabs & Sector Focus group linking all 3 Tab #6 widgets
+    # 977/e34120, e34121, e34126. Keep only the symbol widget on Tab 6.
     apps = client.get("/apps.json").json()
-    assert len(apps) == 1
-    assert len(apps[0]["tabs"]) == 6
-    tab6 = apps[0]["tabs"]["all-market-sector-rotation-movers"]
-    tab6_ids = {item["i"] for item in tab6["layout"]}
-    assert tab6_ids == {
-        "tier0_finos_sector_rotation_board",
-        "tier0_finos_sector_rotation_quadrant",
-        "tier0_finos_all_market_5pillar_movers",
-    }
-    groups_by_name = {g["name"]: g for g in apps[0]["groups"]}
-    assert "Sector Focus" in groups_by_name
-    assert groups_by_name["Sector Focus"]["paramName"] == "sector"
-    assert set(groups_by_name["Sector Focus"]["widgetIds"]) == tab6_ids
+    assert len(apps) == 1 and len(apps[0]["tabs"]) == 6
+    tab6 = apps[0]["tabs"]["all-market-movers"]
+    assert [item["i"] for item in tab6["layout"]] == ["tier0_finos_all_market_5pillar_movers"]
+    assert "Sector Focus" not in json.dumps(apps)
+    assert not any("sector_rotation" in key for key in widgets)
+    for spec in (apps, widgets["tier0_finos_all_market_5pillar_movers"]):
+        text = json.dumps(spec).lower()
+        assert all(
+            word not in text for word in ("sector", "subtheme", "peer", "composite", "pillar_sort")
+        )
 
     # Immutable risk.py SHA-256
     risk_sha = hashlib.sha256(
@@ -1069,107 +912,86 @@ def test_finos_wave21_three_endpoints_filters_sorting_and_advisory_invariants(
             "dollar_vol": 4e9,
         },
     ]
-    ranker.write_all_market_5pillar_parquets(sample_rows, manifests, data_root=tmp_path)
-
-    client = TestClient(openbb_main.app)
-
-    # 1) Sector Rotation Board
-    board_resp = client.get("/tier0/finos-sector-rotation", params={"sector": "XLK"})
-    assert board_resp.status_code == 200
-    board_rows = board_resp.json()
-    assert len(board_rows) == 12  # 11 GICS + UNMAPPED (SPY)
-    assert all(r["order_eligible"] is False for r in board_rows)
-    by_sec = {r["sector_code"]: r for r in board_rows}
-    assert by_sec["XLK"]["sector_focus_match"] is True
-    assert by_sec["XLF"]["sector_focus_match"] is False
-    assert by_sec["XLK"]["coverage_status"] == "LIVE_COHORT"
-    assert by_sec["XLU"]["coverage_status"] == "NO_ACTIVE_MOVERS"
-
-    # 2) Sector Rotation Quadrant
-    quad_resp = client.get("/tier0/finos-sector-rotation-quadrant")
-    assert quad_resp.status_code == 200
-    quad_rows = quad_resp.json()
-    assert len(quad_rows) == 12
-    assert all(r["order_eligible"] is False for r in quad_rows)
-    for qr in quad_rows:
-        assert {
-            "sector_code",
-            "sector_rs_vs_market",
-            "breadth_delta_from_50",
-            "sector_extreme_movers_count",
-            "sector_rotation_state",
-        } <= set(qr)
-
-    # 3) All-Market 5-Pillar Ranked Movers — filters & sorting permutations
-    all_resp = client.get("/tier0/finos-all-market-5pillar", params={"limit": 0})
-    assert all_resp.status_code == 200
-    all_rows = all_resp.json()
-    assert len(all_rows) == 6
-    assert all(r["order_eligible"] is False for r in all_rows)
-
-    # Filter: sector=XLK, exclude_etf=true, min_price=10 -> NVDA and AMD only (drops XLK & PENNY)
-    filt_resp = client.get(
-        "/tier0/finos-all-market-5pillar",
-        params={"sector": "XLK", "exclude_etf": "true", "min_price": 10},
-    )
-    assert filt_resp.status_code == 200
-    filt_rows = filt_resp.json()
-    assert {r["symbol"] for r in filt_rows} == {"NVDA", "AMD"}
-    assert all(r["is_etf"] is False for r in filt_rows)
-    assert all(r["order_eligible"] is False for r in filt_rows)
-
-    lim_resp = client.get("/tier0/finos-all-market-5pillar", params={"limit": 2})
-    assert lim_resp.status_code == 200
-    assert len(lim_resp.json()) == 2
-
-    for psort in (
-        "composite",
-        "p1",
-        "p2",
-        "p3",
-        "p4",
-        "p5",
-        "sigma",
-        "rel_alpha",
-        "unknown_fallback",
-    ):
-        s_resp = client.get("/tier0/finos-all-market-5pillar", params={"pillar_sort": psort})
-        assert s_resp.status_code == 200, psort
-        s_rows = s_resp.json()
-        assert len(s_rows) == 6
-        assert all(r["order_eligible"] is False for r in s_rows)
-
-    # Composite tie-break regression (P1-8): limit=1 returns market_rank == 1 (Z +70% over A +65%)
-    tie_manifests = tmp_path / "tie_manifests"
-    tie_manifests.mkdir(parents=True)
-    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", tie_manifests)
-    ranker.write_all_market_5pillar_parquets(
+    # 977/e34122-e34125. Deliberately reverse the hidden ranking on a tie.
+    sample_rows.extend(
         [
+            {"symbol": "ZZZ", "daily_change_pct": 80, "last_price": 30},
+            {"symbol": "AAA", "daily_change_pct": 80, "last_price": 30},
             {
-                "symbol": "Z",
-                "sic": "3674",
-                "last_price": 50.0,
-                "daily_change_pct": 70.0,
-                "tod_rvol": 5.0,
-                "dollar_vol": 5e7,
-                "catalyst_score": 80.0,
-                "confidence_score": 80.0,
+                "symbol": "NOCHANGE",
+                "daily_change_pct": 0,
+                "last_price": 30,
+                "is_true_anchored_vwap": True,
+                "avwap_dist_pct": 0.0,
             },
             {
-                "symbol": "A",
-                "sic": "3674",
-                "last_price": 50.0,
-                "daily_change_pct": 65.0,
-                "tod_rvol": 5.0,
-                "dollar_vol": 5e7,
-                "catalyst_score": 80.0,
-                "confidence_score": 80.0,
+                "symbol": "UNMEASURED",
+                "last_price": 30,
+                "is_true_anchored_vwap": False,
+                "avwap_dist_pct": 0.0,
             },
-        ],
-        tie_manifests,
-        data_root=tmp_path,
+        ]
     )
-    top1 = client.get("/tier0/finos-all-market-5pillar", params={"limit": 1}).json()
-    assert len(top1) == 1
-    assert top1[0]["market_rank"] == 1
-    assert top1[0]["symbol"] == "Z"
+    df = ranker.compute_all_market_5pillar_polars(sample_rows).sort("symbol", descending=True)
+    monkeypatch.setattr(
+        openbb_main,
+        "_load_finos_all_market_5pillar_snapshot",
+        lambda: {
+            "source_path": "PARQUET_LIVE",
+            "as_of_utc": "2026-12-08T01:01:00+00:00",
+            "parquet_age_seconds": 1.0,
+            "feed_source": "alpaca_boats",
+            "session": "OVERNIGHT",
+            "total_symbols_ranked": df.height,
+            "price_status": dict.fromkeys(df["symbol"], "CURRENT"),
+            "price_age_seconds": dict.fromkeys(df["symbol"], 1.0),
+            "measurements": ranker._observed_measurements(sample_rows, df),
+            "price_observed_at_utc": dict.fromkeys(df["symbol"], "2026-12-08T01:01:00+00:00"),
+            "ranked_df": df,
+        },
+    )
+    client = TestClient(openbb_main.app)
+    paths = client.get("/openapi.json").json()["paths"]
+    for route in ("/tier0/finos-sector-rotation", "/tier0/finos-sector-rotation-quadrant"):
+        assert route not in paths and client.get(route).status_code == 404
+    route = "/tier0/finos-all-market-5pillar"
+    assert {p["name"] for p in paths[route]["get"]["parameters"]} == {
+        "exclude_etf",
+        "min_price",
+        "limit",
+    }
+    rows = client.get(route, params={"limit": 0}).json()
+    assert len(rows) == df.height
+    assert [r["symbol"] for r in rows[:2]] == ["AAA", "ZZZ"]
+    assert [(r["symbol"], r["daily_chg_pct"]) for r in rows[-3:]] == [
+        ("NOCHANGE", 0.0),
+        ("JPM", -2.5),
+        ("UNMEASURED", None),
+    ]
+    assert rows[-3]["avwap_dist_pct"] == 0.0 and rows[-1]["avwap_dist_pct"] is None
+    assert all(r["order_eligible"] is False for r in rows)
+    for key in rows[0]:
+        assert not any(
+            w in key
+            for w in (
+                "sector",
+                "subtheme",
+                "peer",
+                "score",
+                "rank",
+                "tier",
+                "alpha",
+                "sic",
+                "stage",
+                "band",
+            )
+        )
+    first = client.get(
+        route, params={"limit": 1, "pillar_sort": "composite", "sector": "XLK"}
+    ).json()[0]
+    assert first["symbol"] == "AAA" and first["capped_count"] == len(rows) - 1
+    filtered = client.get(route, params={"exclude_etf": True, "min_price": 10}).json()
+    assert not {"XLK", "SPY", "PENNY"}.intersection(r["symbol"] for r in filtered)
+    assert filtered[0]["below_floor_count"] == 1
+    assert filtered[0]["not_stock_count"] == 2
+    assert filtered[0]["halted_count"] is filtered[0]["missing_prior_close_count"] is None

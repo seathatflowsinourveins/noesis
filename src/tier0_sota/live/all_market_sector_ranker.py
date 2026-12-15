@@ -21,13 +21,14 @@ Implements:
 from __future__ import annotations
 
 import argparse
-import contextlib
+import hashlib
 import json
 import logging
 import math
 import os
 import re
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,11 +39,14 @@ import duckdb
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
 
+from tier0_sota.live import ranking_contract as rc
+from tier0_sota.live.stage_manifest import extract_scan_code_digest, resolve_running_code_digest
+
 _NY_TZ = ZoneInfo("America/New_York")
 SCHEMA_VERSION: Final[str] = "tier0.all-market-sector-rank.v1"
 LIVE_5PILLAR_PARQUET_FILENAME: Final[str] = "all_market_5pillar_live.parquet"
 LIVE_SECTOR_BOARD_PARQUET_FILENAME: Final[str] = "sector_rotation_live.parquet"
-DEFAULT_MAX_PARQUET_AGE_SECONDS: Final[float] = 900.0
+DEFAULT_MAX_PARQUET_AGE_SECONDS: Final[float] = rc.SOURCE_FRESHNESS_CEILING_SECONDS
 H128_EXTENDED_THRESHOLD_PCT: Final[float] = 12.0
 H128_ELEVATED_THRESHOLD_PCT: Final[float] = 6.0
 H128_IGNITION_THRESHOLD_PCT: Final[float] = 2.0
@@ -786,6 +790,23 @@ def _empty_ranked_df() -> pl.DataFrame:
             "schema_version": pl.String,
         }
     )
+
+
+def _parse_manifest_timestamp(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _scenario_timestamp(raw: Mapping[str, Any]) -> datetime | None:
@@ -1968,84 +1989,6 @@ def build_sector_rotation_board(ranked_df: pl.DataFrame) -> pl.DataFrame:
     return pl.DataFrame(final_rows).select(list(SECTOR_BOARD_COLUMNS))
 
 
-def _atomic_write_parquet(df: pl.DataFrame, target_path: Path) -> Path:
-    """Atomically write a Polars DataFrame to Parquet via same-dir temp file + `os.replace`."""
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".tmp_{target_path.stem}_",
-        suffix=".parquet",
-        dir=str(target_path.parent),
-    )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        df.write_parquet(tmp_path, compression="zstd")
-        os.replace(tmp_path, target_path)
-    except Exception:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return target_path
-
-
-def _write_verified_parquets(
-    ranked_df: pl.DataFrame,
-    board_df: pl.DataFrame,
-    manifest_dir: Path,
-) -> dict[str, Any]:
-    """Atomically write already-computed, verified ranked and sector board DataFrames."""
-    ranked_path = _atomic_write_parquet(ranked_df, manifest_dir / LIVE_5PILLAR_PARQUET_FILENAME)
-    board_path = _atomic_write_parquet(board_df, manifest_dir / LIVE_SECTOR_BOARD_PARQUET_FILENAME)
-    unmapped_count = (
-        int(ranked_df.filter(pl.col("sector_code") == UNMAPPED_SECTOR_CODE).height)
-        if not ranked_df.is_empty()
-        else 0
-    )
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "ranked_parquet_path": str(ranked_path),
-        "sector_board_parquet_path": str(board_path),
-        "total_symbols_ranked": ranked_df.height,
-        "sectors_emitted": board_df.height,
-        "unmapped_symbols_count": unmapped_count,
-        "order_eligible": False,
-    }
-
-
-def write_all_market_5pillar_parquets(
-    rows: Sequence[Mapping[str, Any]] | pl.DataFrame,
-    manifest_dir: Path,
-    *,
-    data_root: Path | None = None,
-    engine: Literal["polars", "duckdb"] = "polars",
-) -> dict[str, Any]:
-    """Compute and atomically write full-market 5-pillar and sector rotation Parquet snapshots."""
-    eff_root = data_root if data_root is not None else manifest_dir.parent
-    sec_df = load_sec_symbols_table(eff_root)
-    ps_df = _load_persymbol_summary_table(eff_root)
-
-    if engine == "duckdb":
-        ranked_df = compute_all_market_5pillar_duckdb(
-            rows, sec_symbols_df=sec_df, persymbol_df=ps_df
-        )
-    else:
-        ranked_df = compute_all_market_5pillar_polars(
-            rows, sec_symbols_df=sec_df, persymbol_df=ps_df
-        )
-    board_df = build_sector_rotation_board(ranked_df)
-    return _write_verified_parquets(ranked_df, board_df, manifest_dir)
-
-
-def _read_json_mapping(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
 _GRAND_RANKING_POOL_KEYS: Final[tuple[str, ...]] = (
     "top_candidates",
     "landscape_extreme_movers",
@@ -2054,23 +1997,6 @@ _GRAND_RANKING_POOL_KEYS: Final[tuple[str, ...]] = (
     "track_only_candidates",
     "track_only_movers",
 )
-
-
-def _parse_manifest_timestamp(raw: Any) -> datetime | None:
-    if not isinstance(raw, str):
-        return None
-    text = raw.strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
 
 
 def _has_valid_symbol(item: Any) -> bool:
@@ -2097,95 +2023,17 @@ def collect_grand_ranking_pools(doc: Mapping[str, Any]) -> list[dict[str, Any]]:
     return collected
 
 
-def _extract_manifest_union_rows_with_as_of(
-    manifest_dir: Path,
-) -> tuple[list[dict[str, Any]], str | None]:
-    """Zero-truncation union across mover pools + standalone/embedded grand ranking pools."""
-    rows: list[dict[str, Any]] = []
-    contributing_timestamps: list[datetime] = []
-    fallback_timestamps: list[datetime] = []
-
-    movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
-    movers_doc = _read_json_mapping(movers_path)
-    if movers_doc:
-        movers_scan_id = str(
-            movers_doc.get("scan_id")
-            or movers_doc.get("generated_at_utc")
-            or movers_doc.get("as_of_utc")
-            or ""
-        ).strip()
-        movers_rows: list[dict[str, Any]] = []
-        for pool_key in (
-            "full_market_top_movers",
-            "early_stage_ignition_movers",
-            "first_hint_unusual_volume_movers",
-            "unusual_volume_anomalies",
-            "entries",
-        ):
-            pool = movers_doc.get(pool_key)
-            if isinstance(pool, list):
-                for item in pool:
-                    if _has_valid_symbol(item):
-                        row = dict(item)
-                        if movers_scan_id and not row.get("scan_id"):
-                            row["scan_id"] = movers_scan_id
-                        movers_rows.append(row)
-        embedded_grand = movers_doc.get("grand_market_ranking")
-        if isinstance(embedded_grand, Mapping):
-            for row in collect_grand_ranking_pools(embedded_grand):
-                if movers_scan_id and not row.get("scan_id"):
-                    row["scan_id"] = movers_scan_id
-                movers_rows.append(row)
-
-        ts = _parse_manifest_timestamp(
-            movers_doc.get("generated_at_utc") or movers_doc.get("as_of_utc")
-        )
-        if ts is None and movers_path.is_file():
-            with contextlib.suppress(OSError):
-                ts = datetime.fromtimestamp(movers_path.stat().st_mtime, tz=UTC)
-        if ts is not None:
-            fallback_timestamps.append(ts)
-            if movers_rows:
-                contributing_timestamps.append(ts)
-        rows.extend(movers_rows)
-
-    grand_path = manifest_dir / "grand_market_ranking_manifest.json"
-    grand_doc = _read_json_mapping(grand_path)
-    if grand_doc:
-        grand_scan_id = str(grand_doc.get("scan_id") or "").strip()
-        grand_rows = collect_grand_ranking_pools(grand_doc)
-        if grand_scan_id:
-            for row in grand_rows:
-                if not row.get("scan_id"):
-                    row["scan_id"] = grand_scan_id
-        ts = _parse_manifest_timestamp(
-            grand_doc.get("generated_at_utc") or grand_doc.get("as_of_utc")
-        )
-        if ts is None and grand_path.is_file():
-            with contextlib.suppress(OSError):
-                ts = datetime.fromtimestamp(grand_path.stat().st_mtime, tz=UTC)
-        if ts is not None:
-            fallback_timestamps.append(ts)
-            if grand_rows:
-                contributing_timestamps.append(ts)
-        rows.extend(grand_rows)
-
-    active_ts = contributing_timestamps or fallback_timestamps
-    as_of_utc = max(active_ts).isoformat() if active_ts else None
-    return rows, as_of_utc
-
-
-def _extract_manifest_union_rows(manifest_dir: Path) -> list[dict[str, Any]]:
-    """Zero-truncation union across ALL mover pools + standalone/embedded grand ranking pools."""
-    rows, _ = _extract_manifest_union_rows_with_as_of(manifest_dir)
-    return rows
-
-
 def _is_valid_ranked_parquet(df: pl.DataFrame) -> bool:
     if df.schema != _empty_ranked_df().schema:
         return False
     if df.is_empty():
         return True
+    if any(
+        not df[c].drop_nulls().is_finite().all()
+        for c, dtype in df.schema.items()
+        if dtype.is_float()
+    ):
+        return False
     schema_vals = set(df["schema_version"].drop_nulls().unique().to_list())
     if schema_vals != {SCHEMA_VERSION} or df["schema_version"].null_count() > 0:
         return False
@@ -2194,71 +2042,392 @@ def _is_valid_ranked_parquet(df: pl.DataFrame) -> bool:
     return all(v is False for v in df["order_eligible"].to_list())
 
 
-def _boards_match_consistent(disk_board: pl.DataFrame, expected_board: pl.DataFrame) -> bool:
-    if disk_board.height != expected_board.height:
-        return False
+_MOVERS = "live_whole_market_movers_manifest.json"
+_RECEIPT = "all_market_5pillar_receipt.json"
+_FILES = (LIVE_5PILLAR_PARQUET_FILENAME, LIVE_SECTOR_BOARD_PARQUET_FILENAME)
+_WRITER = "ExtremeMoverScanner.scan"
+
+
+def _guard_paths(root: Path, directory: Path) -> None:
+    from tier0_sota.live.scanner import (
+        DEFAULT_GRAND_MARKET_RANKING_FILENAME,
+        _is_native_operational_path,
+    )
+
+    paths = [
+        root,
+        directory,
+        *(
+            directory / f
+            for f in (_MOVERS, DEFAULT_GRAND_MARKET_RANKING_FILENAME, *_FILES, _RECEIPT)
+        ),
+    ]
+    if not all(_is_native_operational_path(p) for p in paths):
+        raise ValueError("Non-native publication path")
+
+
+def _session_feed(instant: datetime) -> tuple[str, str]:
+    from tier0_sota.live.scanner import eng, resolve_session_market_feed
+
+    ns = int(instant.timestamp() * 1_000_000_000)
+    session = eng.classify_us_equity_session_et(ns)
+    return session, resolve_session_market_feed(session, ns).value
+
+
+def _source_bytes(directory: Path) -> tuple[bytes, bytes]:
+    from tier0_sota.live.scanner import DEFAULT_GRAND_MARKET_RANKING_FILENAME
+
+    return (directory / _MOVERS).read_bytes(), (
+        directory / DEFAULT_GRAND_MARKET_RANKING_FILENAME
+    ).read_bytes()
+
+
+def _identity(raw: tuple[bytes, bytes], doc: dict[str, Any]) -> dict[str, Any]:
+    """Validate both scanner documents before accepting any projected rows."""
+    ranking = doc["grand_market_ranking"]
+    standalone = json.loads(raw[1])
+    instant = rc._parse_utc_instant(doc["generated_at_utc"])
+    digest = extract_scan_code_digest(doc)
     if (
-        disk_board["order_eligible"].dtype != pl.Boolean
-        or disk_board["order_eligible"].null_count() > 0
-        or not all(v is False for v in disk_board["order_eligible"].to_list())
+        doc["schema_version"] != rc.WHOLE_MARKET_MOVERS_SCHEMA
+        or instant is None
+        or digest is None
+        or digest != resolve_running_code_digest()
+        or not isinstance(standalone, dict)
+        or not rc._scan_pair(ranking, doc, standalone)["matches"]
+        or doc["scan_clock_evidence"]["generated_at_utc"] != doc["generated_at_utc"]
+        or doc["scan_clock_evidence"]["scan_code_digest"] != digest
+        or ranking["ranking_contract_version"] != rc.RANKING_CONTRACT_VERSION
     ):
-        return False
-    d_sorted = disk_board.sort("sector_code")
-    e_sorted = expected_board.sort("sector_code")
-    for col in SECTOR_BOARD_COLUMNS:
-        d_col = d_sorted[col]
-        e_col = e_sorted[col]
-        if d_col.dtype != e_col.dtype:
-            return False
-        if d_col.null_count() > 0 or e_col.null_count() > 0:
-            return False
-        if e_col.dtype.is_float():
-            d_f = d_col.cast(pl.Float64)
-            e_f = e_col.cast(pl.Float64)
-            if (
-                bool(d_f.is_nan().any())
-                or bool(e_f.is_nan().any())
-                or bool(d_f.is_infinite().any())
-                or bool(e_f.is_infinite().any())
-            ):
-                return False
-            raw_max = (d_f - e_f).abs().max()
-            if (
-                raw_max is None
-                or isinstance(raw_max, bool)
-                or not isinstance(raw_max, (int, float))
-                or float(raw_max) >= 1e-9
-            ):
-                return False
-        elif d_col.to_list() != e_col.to_list():
-            return False
-    return True
+        raise ValueError("Inconsistent scan")
+    session, feed = _session_feed(instant)
+    sweep = doc["full_market_sweep_summary"]
+    universe = rc._nonneg_int(sweep["universe_scanned"])
+    qualifying = rc._nonneg_int(sweep["qualifying_movers_count"])
+    candidates = rc._nonneg_int(ranking["summary"]["total_candidates"])
+    if (
+        session == "CLOSED"
+        or session != ranking["active_session"]
+        or feed != doc["market_data_feed"]
+        or doc["feed_sources"][0] != f"alpaca_{feed}"
+        or sweep["enabled"] is not True
+        or not universe
+        or qualifying is None
+        or not len(doc["full_market_top_movers"]) <= qualifying <= universe
+        or not candidates
+        or candidates > ranking["universe_scanned"]
+        or rc._nonneg_int(ranking["summary"]["disarmed_count"]) != len(ranking["disarmed_symbols"])
+        or rc._nonneg_int(doc["ranked_count"]) != len(doc["entries"])
+        or rc._nonneg_int(ranking["summary"]["top_ranked_count"]) != len(ranking["top_candidates"])
+        or rc._nonneg_int(ranking["summary"]["disarmed_candidates_returned"])
+        != len(ranking["disarmed_candidates"])
+    ):
+        raise ValueError("Invalid source feed or counts")
+    return {
+        "writer_id": _WRITER,
+        "scan_clock_evidence": doc["scan_clock_evidence"],
+        "scan_id": rc.build_scan_id(doc["generated_at_utc"], digest),
+        "scan_code_digest": digest,
+        "source_generated_at_utc": doc["generated_at_utc"],
+        "session": session,
+        "feed_source": f"alpaca_{feed}",
+        "universe_scanned": universe,
+        "sweep_floor_usd": sweep["min_price_usd"],
+        "qualifying_count": qualifying,
+        "candidate_count": candidates,
+        "movers_sha256": hashlib.sha256(raw[0]).hexdigest(),
+        "ranking_sha256": hashlib.sha256(raw[1]).hexdigest(),
+    }
 
 
-def _try_load_consistent_board_parquet(
-    board_pq: Path,
-    ranked_df: pl.DataFrame,
+def _current(
+    identity: Mapping[str, Any], now: datetime, ceiling: float = DEFAULT_MAX_PARQUET_AGE_SECONDS
+) -> bool:
+    instant = datetime.fromisoformat(identity["source_generated_at_utc"])
+    age = (now - instant).total_seconds()
+    session, feed = _session_feed(now)
+    return (
+        0 <= age < min(ceiling, DEFAULT_MAX_PARQUET_AGE_SECONDS)
+        and session == identity["session"]
+        and f"alpaca_{feed}" == identity["feed_source"]
+    )
+
+
+def _validate_members(doc: dict[str, Any], identity: dict[str, Any], ranked: pl.DataFrame) -> None:
+    symbols = set(ranked["symbol"].to_list())
+    pools = [
+        *doc["full_market_top_movers"],
+        *doc["early_stage_ignition_movers"],
+        *doc["first_hint_unusual_volume_movers"],
+        *doc["unusual_volume_anomalies"],
+        *doc["entries"],
+        *collect_grand_ranking_pools(doc["grand_market_ranking"]),
+    ]
+    if (
+        not _is_valid_ranked_parquet(ranked)
+        or len(symbols) != ranked.height
+        or ranked.height < identity["qualifying_count"]
+        or ranked.height > identity["candidate_count"] + identity["qualifying_count"]
+        or any(not sym for sym in symbols)
+        or any(r["symbol"] not in symbols for r in pools)
+        or (
+            not symbols
+            and len(set(doc["grand_market_ranking"]["disarmed_symbols"]))
+            != identity["candidate_count"]
+        )
+    ):
+        raise ValueError("Invalid publication membership")
+
+
+def _commit(
+    directory: Path,
+    raw: tuple[bytes, bytes],
+    identity: dict[str, Any],
+    ranked: pl.DataFrame,
+    board: pl.DataFrame,
     *,
-    ref_now: datetime,
-    max_parquet_age_seconds: float,
-) -> pl.DataFrame:
-    expected_board = build_sector_rotation_board(ranked_df)
-    if board_pq.is_file():
-        try:
-            b_stat = board_pq.stat()
-            b_age = max(0.0, ref_now.timestamp() - b_stat.st_mtime)
-            if b_age <= max_parquet_age_seconds:
-                board_df = pl.read_parquet(board_pq)
-                if board_df.schema == expected_board.schema and _boards_match_consistent(
-                    board_df, expected_board
+    price_times: dict[str, str | None],
+    measurements: dict[str, dict[str, float]],
+    now_utc: datetime | None = None,
+    deadline: float | None = None,
+    previous: bytes | None = None,
+) -> dict[str, Any]:
+    """Stage both outputs. Commit their byte digests last, rolling back failed replacements."""
+
+    def check_generation() -> None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Advisory budget expired")
+        # Injected scans can materialize offline fixtures (#419). A missing clock
+        # never authorizes replacement, a CLI rewrite, or a live read.
+        if (
+            now_utc is None
+            or (directory / _RECEIPT).exists()
+            or any((directory / name).exists() for name in _FILES)
+        ) and not rc.evaluate_clock_freshness(
+            identity["scan_clock_evidence"], rc.capture_observer_clock_evidence()
+        )["available"]:
+            raise ValueError("Unverified scan clock")
+        if not _current(identity, now_utc or datetime.now(UTC)) or raw != _source_bytes(directory):
+            raise ValueError("Scan changed during publication")
+
+    check_generation()
+    receipt = {**identity, "row_count": ranked.height, "board_count": board.height}
+    metadata = {"generation": json.dumps(receipt, sort_keys=True)}
+    target = directory / _RECEIPT
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        stage = Path(tmp)
+        for name, frame in zip(_FILES, (ranked, board), strict=True):
+            tags = dict(metadata)
+            if name == LIVE_5PILLAR_PARQUET_FILENAME:
+                tags["price_observed_at_utc"] = json.dumps(price_times, sort_keys=True)
+                tags["measurements"] = json.dumps(measurements, sort_keys=True, allow_nan=False)
+            frame.write_parquet(stage / name, metadata=tags)
+            receipt[name] = hashlib.sha256((stage / name).read_bytes()).hexdigest()
+        (stage / _RECEIPT).write_text(json.dumps(receipt, sort_keys=True), encoding="utf-8")
+        with (directory / _MOVERS).open("rb") as lock:
+            if os.name == "posix":
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if previous is not None and (
+                target.read_bytes() != previous
+                or any(
+                    hashlib.sha256((directory / name).read_bytes()).hexdigest()
+                    != json.loads(previous)[name]
+                    for name in _FILES
+                )
+            ):
+                raise ValueError("Publication changed during verification")
+            check_generation()
+            replaced = []
+            try:
+                for name in (*_FILES, _RECEIPT):
+                    path = directory / name
+                    if path.exists():
+                        os.link(path, stage / (name + ".old"))
+                    os.replace(stage / name, path)
+                    replaced.append(name)
+            except OSError:
+                for name in reversed(replaced):
+                    backup = stage / (name + ".old")
+                    if backup.exists():
+                        os.replace(backup, directory / name)
+                    else:
+                        (directory / name).unlink()
+                raise
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ranked_parquet_path": str(directory / _FILES[0]),
+        "sector_board_parquet_path": str(directory / _FILES[1]),
+        "total_symbols_ranked": ranked.height,
+        "sectors_emitted": board.height,
+        "unmapped_symbols_count": ranked.filter(
+            pl.col("sector_code") == UNMAPPED_SECTOR_CODE
+        ).height,
+        "order_eligible": False,
+    }
+
+
+def _observed_measurements(
+    rows: Sequence[Mapping[str, Any]], ranked: pl.DataFrame
+) -> dict[str, dict[str, float]]:
+    """977/e34124–26. Keep source observations separate from offline imputations."""
+    observed: dict[str, dict[str, float]] = {sym: {} for sym in ranked["symbol"]}
+    enriched = {r["symbol"] for r in rows if rc._parse_utc_instant(r.get("bar_close_utc"))}
+    for row in rows:
+        sym = row["symbol"]
+        fields = observed[sym]
+        # Grand-ranking volume and reversal summaries can contain fallback
+        # values. Only an actual bar enrichment can supply their measurements.
+        if sym in enriched:
+            for group, key, name in (
+                ("mtf_mega_trend", "aligned_intervals_count", "mtf_aligned_intervals"),
+                ("reversal_convergence", "wick_rejection_ratio", "wick_rejection_ratio"),
+            ):
+                nested = row.get(group)
+                if (
+                    isinstance(nested, Mapping)
+                    and (value := _safe_opt_float(nested.get(key))) is not None
                 ):
-                    return board_df
-        except Exception:
-            logging.getLogger(__name__).debug(
-                "sector_rotation_live.parquet corrupt or inconsistent; rebuilding from ranked_df",
-                exc_info=True,
-            )
-    return expected_board
+                    fields.setdefault(name, value)
+        if isinstance(row.get("disarm_reasons"), list):
+            fields.setdefault("disarm_count", len(row["disarm_reasons"]))
+        if _safe_opt_float(row.get("last_price")) is None:
+            continue
+        for key in (
+            "intraday_from_open_pct",
+            "tod_rvol",
+            "dollar_vol",
+            "spread_bps",
+            "vol_buildup_ratio",
+            "hidden_volume_ratio",
+            "darkpool_trf_ratio",
+            "vwap_dist_pct",
+            "mtf_aligned_intervals",
+            "wick_rejection_ratio",
+            "disarm_count",
+        ):
+            if (value := _safe_opt_float(row.get(key))) is not None:
+                fields.setdefault(key, value)
+        for key in ("daily_chg_pct", "daily_change_pct", "change_pct", "session_move_pct"):
+            if (value := _safe_opt_float(row.get(key))) is not None:
+                fields.setdefault("daily_chg_pct", value)
+                break
+        if (value := _safe_opt_float(row.get("rvol"))) is not None:
+            fields.setdefault("tod_rvol", value)
+        if (natr := _safe_opt_float(row.get("natr_pct"))) is not None and natr > 0:
+            fields.setdefault("natr_pct", natr)
+        if (
+            row.get("is_true_anchored_vwap") is True
+            and (value := _safe_opt_float(row.get("avwap_dist_pct"))) is not None
+        ):
+            fields.setdefault("avwap_dist_pct", value)
+
+    for record in ranked.iter_rows(named=True):
+        fields = observed[record["symbol"]]
+        if record["avwap_provenance"] != "OBSERVED_ANCHORED_VWAP":
+            fields.pop("avwap_dist_pct", None)
+        # Retain the ranker's units and measured values. Its duplicate merge
+        # can otherwise replace an observed zero with a fallback or a later move.
+        for key in fields:
+            if fields[key] != 0 and key != "vol_buildup_ratio":
+                fields[key] = record[key]
+        if "natr_pct" in fields and fields.get("daily_chg_pct") == record["daily_chg_pct"]:
+            fields["sigma_breakout"] = record["sigma_breakout"]
+    return observed
+
+
+def write_all_market_5pillar_parquets(
+    rows: Sequence[Mapping[str, Any]],
+    manifest_dir: Path,
+    *,
+    data_root: Path,
+    source_path: Path,
+    serialized: str,
+    snapshots: Mapping[str, Any],
+    previous_closes: Mapping[str, float],
+    bar_closes: Mapping[str, float],
+    qualifying_count: int,
+    now_utc: datetime | None,
+    deadline: float,
+) -> dict[str, Any]:
+    """Only a completed, observed scan can attest the full pre-slice capture."""
+    _guard_paths(data_root, manifest_dir)
+    raw = _source_bytes(manifest_dir)
+    if source_path != manifest_dir / _MOVERS or raw[0] != serialized.encode():
+        raise ValueError("Unmatched scanner source")
+    source = json.loads(raw[0])
+    identity = _identity(raw, source)
+    if (
+        not snapshots
+        or len(snapshots) > identity["universe_scanned"]
+        or len(set(snapshots).union(r["symbol"] for r in rows[qualifying_count:]))
+        != identity["candidate_count"]
+        or qualifying_count != identity["qualifying_count"]
+        or not _current(identity, now_utc or datetime.now(UTC))
+        or any(
+            s["session"] != identity["session"] or s["feed"] != source["market_data_feed"]
+            for s in snapshots.values()
+        )
+        or any(
+            not _has_valid_symbol(r)
+            or r.get("scan_id", identity["scan_id"]) != identity["scan_id"]
+            or r.get("scan_code_digest", identity["scan_code_digest"])
+            != identity["scan_code_digest"]
+            or r.get("generated_at_utc", source["generated_at_utc"]) != source["generated_at_utc"]
+            for r in rows
+        )
+    ):
+        raise ValueError("Incomplete or mixed scan")
+    # 977/e34125. The full sweep observes prices even for symbols outside all
+    # published pools. Missing snapshots do not identify a halt or a missing close.
+    identity["observed_snapshots"] = len(snapshots)
+    identity["below_sweep_floor"] = sum(
+        row["last_price"] < identity["sweep_floor_usd"] for row in snapshots.values()
+    )
+    # #423. Pair the sweep, entries and both ranking sources with one verified scan.
+    ranked = compute_all_market_5pillar_polars(
+        [{**r, "scan_id": identity["scan_id"]} for r in rows]
+    )
+    _validate_members(source, identity, ranked)
+    # 977/e34124. The ranker keeps the first positive price. Sweep rows come
+    # first, followed by entries (closed bars), then the other snapshot pools.
+    captured = {row["symbol"] for row in rows[:qualifying_count]}
+    entries = {row["symbol"]: row for row in source["entries"]}
+    price_times: dict[str, str | None] = {}
+    measurements = _observed_measurements(rows, ranked)
+    for symbol, price in ranked.select("symbol", "last_price").iter_rows():
+        entry = entries.get(symbol)
+        snapshot = snapshots.get(symbol, {})
+        stamp = None
+        selected = None
+        if price > 0 and symbol not in captured and entry is not None:
+            if price == entry.get("last_price"):
+                stamp = entry.get("bar_close_utc")
+                selected = bar_closes.get(symbol)
+        elif price > 0 and price == round(snapshot.get("last_price", 0), 4):
+            stamp = snapshot.get("price_observed_at_utc")
+            selected = snapshot["last_price"]
+        price_times[symbol] = stamp
+        # Mac 487/e22130. Match the scanner's signed move from the actual
+        # selected price and adjusted prior close, before presentation rounding.
+        prior = previous_closes.get(symbol)
+        if selected is not None and prior is not None and prior > 0:
+            measurements[symbol]["daily_chg_pct"] = ((selected / prior) - 1.0) * 100.0
+        else:
+            measurements[symbol].pop("daily_chg_pct", None)
+            measurements[symbol].pop("sigma_breakout", None)
+    return _commit(
+        manifest_dir,
+        raw,
+        identity,
+        ranked,
+        build_sector_rotation_board(ranked),
+        price_times=price_times,
+        measurements=measurements,
+        now_utc=now_utc,
+        deadline=deadline,
+    )
 
 
 def load_live_all_market_5pillar_snapshot(
@@ -2269,86 +2438,175 @@ def load_live_all_market_5pillar_snapshot(
     engine: Literal["polars", "duckdb"] = "polars",
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Load full-market 5-pillar snapshot with zero truncation (Path A Parquet, Path B Union).
-
-    Path A: Fresh `manifests/all_market_5pillar_live.parquet` (written before JSON slicing).
-    Path B: Deterministic union across mover pools + standalone/embedded grand ranking pools,
-    joined with `sec_symbols.parquet` and `persymbol_unified_summary.parquet`, preserving actual
-    manifest source timestamps.
-    """
-    eff_manifest_dir = manifest_dir if manifest_dir is not None else (data_root / "manifests")
-    ref_now = now_utc if now_utc is not None else datetime.now(UTC)
-
-    live_pq = eff_manifest_dir / LIVE_5PILLAR_PARQUET_FILENAME
-    board_pq = eff_manifest_dir / LIVE_SECTOR_BOARD_PARQUET_FILENAME
-
-    if live_pq.is_file():
-        try:
-            stat = live_pq.stat()
-            age_s = max(0.0, ref_now.timestamp() - stat.st_mtime)
-            if age_s <= max_parquet_age_seconds:
-                ranked_df = pl.read_parquet(live_pq)
-                if _is_valid_ranked_parquet(ranked_df):
-                    ranked_df = ranked_df.select(list(RANKED_OUTPUT_COLUMNS))
-                    board_df = _try_load_consistent_board_parquet(
-                        board_pq,
-                        ranked_df,
-                        ref_now=ref_now,
-                        max_parquet_age_seconds=max_parquet_age_seconds,
-                    )
-                    unmapped_cnt = (
-                        int(ranked_df.filter(pl.col("sector_code") == UNMAPPED_SECTOR_CODE).height)
-                        if not ranked_df.is_empty()
-                        else 0
-                    )
-                    return {
-                        "schema_version": SCHEMA_VERSION,
-                        "source_path": (
-                            "PARQUET_LIVE" if not ranked_df.is_empty() else "PARQUET_LIVE_EMPTY"
-                        ),
-                        "as_of_utc": datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat(),
-                        "parquet_age_seconds": round(age_s, 3),
-                        "total_symbols_ranked": ranked_df.height,
-                        "unmapped_symbols_count": unmapped_cnt,
-                        "ranked_df": ranked_df,
-                        "sector_board_df": board_df,
-                        "order_eligible": False,
-                    }
-        except Exception:
-            logging.getLogger(__name__).debug(
-                "all_market_5pillar live parquet read failed; using Path B union fallback",
-                exc_info=True,
-            )
-
-    # Path B: Zero-truncation union fallback across mover + grand ranking pools
-    union_rows, source_as_of_utc = _extract_manifest_union_rows_with_as_of(eff_manifest_dir)
-    sec_df = load_sec_symbols_table(data_root)
-    ps_df = _load_persymbol_summary_table(data_root)
-    if engine == "duckdb":
-        ranked_df = compute_all_market_5pillar_duckdb(
-            union_rows, sec_symbols_df=sec_df, persymbol_df=ps_df
-        )
-    else:
-        ranked_df = compute_all_market_5pillar_polars(
-            union_rows, sec_symbols_df=sec_df, persymbol_df=ps_df
-        )
-    board_df = build_sector_rotation_board(ranked_df)
-    unmapped_cnt = (
-        int(ranked_df.filter(pl.col("sector_code") == UNMAPPED_SECTOR_CODE).height)
-        if not ranked_df.is_empty()
-        else 0
-    )
-    return {
+    """Read one committed generation. Neither slice JSON nor mtime proves publication."""
+    directory = manifest_dir if manifest_dir is not None else data_root / "manifests"
+    result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "source_path": "MANIFEST_UNION_FALLBACK" if not ranked_df.is_empty() else "EMPTY",
-        "as_of_utc": source_as_of_utc or ref_now.isoformat(),
+        "source_path": "UNAVAILABLE",
+        "as_of_utc": None,
         "parquet_age_seconds": None,
-        "total_symbols_ranked": ranked_df.height,
-        "unmapped_symbols_count": unmapped_cnt,
-        "ranked_df": ranked_df,
-        "sector_board_df": board_df,
+        "feed_source": None,
+        "session": None,
+        "total_symbols_ranked": None,
+        "unmapped_symbols_count": None,
         "order_eligible": False,
+        "ranked_df": _empty_ranked_df(),
+        "sector_board_df": pl.DataFrame(),
     }
+    try:
+        _guard_paths(data_root, directory)
+        movers = (directory / _MOVERS).read_bytes()
+        doc = json.loads(movers)
+        instant = rc._parse_utc_instant(doc["generated_at_utc"])
+        now = now_utc or datetime.now(UTC)
+        if instant is None:
+            return result
+        result.update(
+            as_of_utc=instant.isoformat(), parquet_age_seconds=(now - instant).total_seconds()
+        )
+        raw = _source_bytes(directory)
+        if raw[0] != movers or instant > now:
+            return result
+        identity = _identity(raw, doc)
+        result.update(feed_source=identity["feed_source"], session=identity["session"])
+        receipt = (directory / _RECEIPT).read_bytes()
+        record = json.loads(receipt)
+        observed = rc._nonneg_int(record["observed_snapshots"])
+        below = rc._nonneg_int(record["below_sweep_floor"])
+        if not observed or below is None or not below <= observed <= identity["universe_scanned"]:
+            return result
+        identity.update(observed_snapshots=observed, below_sweep_floor=below)
+        content = [(directory / name).read_bytes() for name in _FILES]
+        ranked, board = (pl.read_parquet(data) for data in content)
+        expected = {**identity, "row_count": ranked.height, "board_count": board.height}
+        metadata = json.dumps(expected, sort_keys=True)
+        for name, data in zip(_FILES, content, strict=True):
+            if pl.read_parquet_metadata(data).get("generation") != metadata:
+                return result
+            expected[name] = hashlib.sha256(data).hexdigest()
+        if not rc._json_strict_equal(record, expected):
+            return result
+        _validate_members(doc, identity, ranked)
+        tags = pl.read_parquet_metadata(content[0])
+        price_times = json.loads(tags["price_observed_at_utc"])
+        measurements = json.loads(tags["measurements"])
+        if (
+            not isinstance(price_times, dict)
+            or set(price_times) != set(ranked["symbol"])
+            or not isinstance(measurements, dict)
+            or measurements.keys() != price_times.keys()
+            or any(
+                not isinstance(fields, dict)
+                or any(
+                    type(value) not in (int, float) or not math.isfinite(value)
+                    for value in fields.values()
+                )
+                for fields in measurements.values()
+            )
+        ):
+            return result
+        expected_board = build_sector_rotation_board(ranked)
+        if (
+            board.schema != expected_board.schema
+            or not board.equals(expected_board)
+            or (
+                receipt != (directory / _RECEIPT).read_bytes()
+                or raw != _source_bytes(directory)
+                or any(
+                    data != (directory / name).read_bytes()
+                    for name, data in zip(_FILES, content, strict=True)
+                )
+            )
+        ):
+            return result
+        freshness = rc.evaluate_clock_freshness(
+            identity["scan_clock_evidence"], rc.capture_observer_clock_evidence()
+        )
+        if not freshness["available"] and freshness["reason"] != rc.UNAVAILABLE_STALE:
+            return result
+        # 977/e34125. Distinct published symbols and sweep inputs describe
+        # different pools. Preserve their verified sizes even after expiry.
+        result.update(
+            observed_symbol_count=ranked.height,
+            universe_scanned=identity["universe_scanned"],
+            observed_snapshot_count=observed,
+        )
+        if not freshness["available"] or not _current(
+            identity, now_utc or datetime.now(UTC), max_parquet_age_seconds
+        ):
+            result.update(source_path="STALE", stale_count=ranked.height or None)
+            return result
+        if engine == "duckdb" and not ranked.is_empty():
+            independent = compute_all_market_5pillar_duckdb(ranked)
+            if not compute_polars_duckdb_max_abs_diff(ranked, independent) < 1e-9:
+                return result
+        from tier0_sota.terminal.manifest import evaluate_feed_clock_freshness
+
+        # Re-evaluate on every read. A new scan or a fresh quote does not
+        # advance the price clock, including across a BOATS/SIP handoff.
+        read_at = now_utc or datetime.now(UTC)
+        price_status: dict[str, str] = {}
+        price_ages: dict[str, float | None] = {}
+        for symbol, row_time in ranked.select("symbol", "as_of_utc").iter_rows():
+            raw_time = price_times[symbol]
+            stamp = rc._parse_utc_instant(raw_time)
+            if raw_time is not None and stamp is None:
+                return result
+            state, age = evaluate_feed_clock_freshness(stamp, read_at)
+            row_stamp = rc._parse_utc_instant(row_time)
+            if row_stamp is None or row_stamp > instant or (stamp is not None and stamp > instant):
+                state = "UNAVAILABLE"
+            elif state == "CURRENT" and (
+                (read_at - row_stamp).total_seconds()
+                >= min(max_parquet_age_seconds, DEFAULT_MAX_PARQUET_AGE_SECONDS)
+                or _session_feed(row_stamp) != (identity["session"], doc["market_data_feed"])
+            ):
+                state = "STALE"
+            if (
+                stamp is not None
+                and state == "CURRENT"
+                and _session_feed(stamp) != (identity["session"], doc["market_data_feed"])
+            ):
+                state = "STALE"
+            price_status[symbol] = state
+            price_ages[symbol] = None if state == "UNAVAILABLE" else age
+        exceptions = doc["full_market_sweep_summary"]["quote_exception_counts"]
+        result.update(
+            source_path="PARQUET_LIVE_EMPTY" if ranked.is_empty() else "PARQUET_LIVE",
+            price_observed_at_utc=price_times,
+            price_age_seconds=price_ages,
+            price_status=price_status,
+            measurements=measurements,
+            stale_trade_count=rc._nonneg_int(exceptions.get("STALE_TRADE")),
+            stale_quote_count=rc._nonneg_int(exceptions.get("STALE_QUOTE")),
+            halted_count=rc._nonneg_int(exceptions.get("LULD_HALTED")),
+            stale_count=sum(state == "STALE" for state in price_status.values()),
+            unavailable_price_count=sum(state == "UNAVAILABLE" for state in price_status.values()),
+            below_sweep_floor_count=below,
+            sweep_floor_usd=identity["sweep_floor_usd"],
+            missing_snapshot_count=identity["universe_scanned"] - observed,
+            total_symbols_ranked=ranked.height,
+            unmapped_symbols_count=ranked.filter(
+                pl.col("sector_code") == UNMAPPED_SECTOR_CODE
+            ).height,
+            ranked_df=ranked,
+            sector_board_df=board,
+            _identity=identity,
+            _source=raw,
+            _receipt=receipt,
+        )
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        IndexError,
+        OverflowError,
+        pl.exceptions.PolarsError,
+    ):
+        logging.getLogger(__name__).debug("Unavailable advisory generation", exc_info=True)
+    return result
 
 
 _ALL_NONNULL_FLOAT_PARITY_COLUMNS: Final[tuple[str, ...]] = (
@@ -2510,8 +2768,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Capture authoritative snapshot ONCE; verify & publish that exact DataFrame (zero re-reads).
     parity_diff: float | None = None
-    parity_ok = True
-    if args.verify_parity:
+    valid = snap["total_symbols_ranked"] is not None
+    parity_ok: bool | None = None
+    if args.verify_parity and valid and not ranked_df.is_empty():
         p_df = compute_all_market_5pillar_polars(ranked_df)
         d_df = compute_all_market_5pillar_duckdb(ranked_df)
         pd_diff = compute_polars_duckdb_max_abs_diff(p_df, d_df)
@@ -2520,28 +2779,45 @@ def main(argv: Sequence[str] | None = None) -> int:
         parity_ok = math.isfinite(parity_diff) and parity_diff < 1e-9
 
     written: dict[str, Any] | None = None
-    if args.write_parquets and parity_ok:
-        written = _write_verified_parquets(ranked_df, board_df, manifest_dir)
+    if args.write_parquets and valid and parity_ok is not False:
+        try:
+            _guard_paths(data_root, manifest_dir)
+            written = _commit(
+                manifest_dir,
+                snap["_source"],
+                snap["_identity"],
+                ranked_df,
+                board_df,
+                price_times=snap["price_observed_at_utc"],
+                measurements=snap["measurements"],
+                previous=snap["_receipt"],
+            )
+        except (OSError, ValueError, pl.exceptions.PolarsError):
+            valid = False
+            snap["source_path"] = "UNAVAILABLE"
 
-    live_sectors = int(board_df.filter(pl.col("coverage_status") == "LIVE_COHORT").height)
+    live_sectors = (
+        board_df.filter(pl.col("coverage_status") == "LIVE_COHORT").height if valid else None
+    )
     out = {
         "schema_version": SCHEMA_VERSION,
         "source_path": snap["source_path"],
         "as_of_utc": snap["as_of_utc"],
         "engine": args.engine,
-        "total_symbols_ranked": ranked_df.height,
-        "sectors_emitted": board_df.height,
+        "total_symbols_ranked": ranked_df.height if valid else None,
+        "sectors_emitted": board_df.height if valid else None,
         "sectors_live_count": live_sectors,
         "unmapped_symbols_count": snap["unmapped_symbols_count"],
         "parity_max_abs_diff": (
             parity_diff if (parity_diff is None or math.isfinite(parity_diff)) else "inf"
         ),
         "parity_ok": parity_ok,
+        "parity_checked": parity_ok is not None,
         "written": written,
         "order_eligible": False,
     }
     print(json.dumps(out, indent=2, sort_keys=True))
-    return 0 if parity_ok else 1
+    return 0 if valid and parity_ok is not False else 1
 
 
 if __name__ == "__main__":
