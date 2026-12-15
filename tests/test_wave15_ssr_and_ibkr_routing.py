@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -9,12 +10,19 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from alpaca.data.enums import DataFeed
 from nautilus_trader import model as nm
+from tests.test_ibkr_paper_native_submitter import _du_test_account, _StubIbkrTransport
 
+from tier0_sota.conviction import BrokerMarginSnapshot
 from tier0_sota.live import ibkr_submitter
 from tier0_sota.live.execution import (
+    Guard,
+    PendingEntryRepeg,
     PendingReverseCandidate,
     _lookup_mover_ssr_active,
+    execute_house_money_pyramid_tranche,
+    reconcile_pending_entry_repeg,
     resolve_reverse_candidate_for_session,
 )
 from tier0_sota.live.ibkr_submitter import (
@@ -34,6 +42,7 @@ from tier0_sota.live.paper_farm import (
 from tier0_sota.live.scanner import (
     DEFAULT_SSR_STATE_FILENAME,
     ExtremeMoverScanner,
+    SsrStateCorruptError,
     _compute_ssr_active,
     evaluate_ssr_rule201_state,
     load_persisted_ssr_active_map,
@@ -495,3 +504,380 @@ def test_ibkr_post_dec6_smart_overnight_entries_and_exits_and_1053_1c_docstring(
     )
     assert str(early_ord.instrument_id) == "NVDA.EARLY"
     assert not any("outsideRth" in t for t in (early_ord.tags or ()))
+
+
+def test_r2_p1_non_session_xnys_day_and_expired_ssr_date_precedence() -> None:
+    """Codex P1 #5: non-session XNYS dates advance once; explicit expired date overrides bool."""
+    # Sunday Dec 6, 2026 -> Monday Dec 7, 2026 (NOT Tuesday Dec 8!).
+    assert next_xnys_trading_day(date(2026, 12, 6)) == date(2026, 12, 7)
+    assert next_xnys_trading_day(date(2026, 12, 5)) == date(2026, 12, 7)
+    # Thanksgiving Day (Thu Nov 26, 2026, market holiday) -> Friday Nov 27, 2026.
+    assert next_xnys_trading_day(date(2026, 11, 26)) == date(2026, 11, 27)
+
+    # Explicit ssr_active_until_date takes precedence over stale ssr_active=True on T+2.
+    stale_row = {"ssr_active": True, "ssr_active_until_date": "2026-12-08"}
+    assert is_row_ssr_active(
+        stale_row, symbol="NVDA", now_utc=datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    )
+    assert not is_row_ssr_active(
+        stale_row, symbol="NVDA", now_utc=datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+    )
+    # Bool-only fallback still works when no explicit expiry date is provided.
+    assert is_row_ssr_active(
+        {"ssr_active": True}, symbol="NVDA", now_utc=datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+    )
+    # Malformed explicit date alongside ssr_active=True fails closed.
+    assert is_row_ssr_active(
+        {"ssr_active": True, "ssr_active_until_date": "invalid-date"},
+        symbol="NVDA",
+        now_utc=datetime(2026, 12, 9, 15, 0, tzinfo=UTC),
+    )
+
+
+def test_r2_p1_same_day_rth_preserved_in_after_hours_and_ext_hours_no_false_trigger() -> None:
+    """P1 #2: RTH -11% breach survives into AFTER_HOURS; AH/PM-only drops do not trigger SSR."""
+    # Monday Dec 7, 2026: RTH 11:00 ET = 16:00 UTC, AH 17:00 ET = 22:00 UTC.
+    rth_crash = _mk_bar(datetime(2026, 12, 7, 16, 0, tzinfo=UTC), 95.0, 96.0, 89.0, 91.0)
+    ah_rebound = _mk_bar(datetime(2026, 12, 7, 22, 0, tzinfo=UTC), 94.0, 95.5, 93.5, 95.0)
+    st_ah_after_rth_crash = evaluate_ssr_rule201_state(
+        [rth_crash, ah_rebound],
+        "AFTER_HOURS",
+        100.0,
+        -5.0,
+        now_utc=datetime(2026, 12, 7, 22, 5, tzinfo=UTC),
+    )
+    assert st_ah_after_rth_crash["ssr_active"] is True
+    assert st_ah_after_rth_crash["ssr_triggered_today"] is True
+    assert st_ah_after_rth_crash["ssr_active_until_date"] == "2026-12-08"
+
+    # AH-only -12% drop when RTH never dropped -10% must NOT trigger SEC Rule 201.
+    rth_normal = _mk_bar(datetime(2026, 12, 7, 16, 0, tzinfo=UTC), 99.0, 100.0, 96.0, 98.0)
+    ah_plunge = _mk_bar(datetime(2026, 12, 7, 22, 0, tzinfo=UTC), 92.0, 92.0, 88.0, 88.0)
+    st_ah_only = evaluate_ssr_rule201_state(
+        [rth_normal, ah_plunge],
+        "AFTER_HOURS",
+        100.0,
+        -12.0,
+        now_utc=datetime(2026, 12, 7, 22, 5, tzinfo=UTC),
+    )
+    assert st_ah_only["ssr_triggered_today"] is False
+    assert st_ah_only["ssr_active"] is False
+
+
+def test_r2_p1_rule612_dollar_boundary_off_grid_and_untrusted_exempt_ignored() -> None:
+    """P1 #6: $0.9999 -> $1.00 allowed; >=$1.00 sub-penny refused; row ssr_uptick_exempt ignored."""
+    # Best bid $0.9999 uses sub-dollar $0.0001 tick -> $0.9999 + $0.0001 = $1.00 is legal!
+    ok_boundary = evaluate_pretrade_ssr_short_entry(
+        symbol="SUB1",
+        side="SHORT",
+        ssr_active=True,
+        order_price=Decimal("1.00"),
+        best_bid=Decimal("0.9999"),
+    )
+    assert ok_boundary.allowed is True
+    assert ok_boundary.reason == "REG_SHO_201_PASSIVE_ABOVE_NBB"
+
+    # At NBB ($0.9999) is rejected with repriced minimum $1.00.
+    rej_boundary = evaluate_pretrade_ssr_short_entry(
+        symbol="SUB1",
+        side="SHORT",
+        ssr_active=True,
+        order_price=Decimal("0.9999"),
+        best_bid=Decimal("0.9999"),
+    )
+    assert rej_boundary.allowed is False
+    assert rej_boundary.repriced_price == Decimal("1.00")
+
+    # Off-grid sub-penny price >= $1.00 ($1.011 vs NBB $1.00) is refused fail-closed.
+    off_grid = evaluate_pretrade_ssr_short_entry(
+        symbol="SUB1",
+        side="SHORT",
+        ssr_active=True,
+        order_price=Decimal("1.011"),
+        best_bid=Decimal("1.00"),
+    )
+    assert off_grid.allowed is False
+    assert off_grid.reason == "REG_SHO_201_SSR_OFF_GRID_PRICE"
+    assert off_grid.repriced_price == Decimal("1.02")
+
+    # Invalid side fails closed.
+    bad_side = evaluate_pretrade_ssr_short_entry(
+        symbol="SUB1",
+        side=cast(Any, "UNKNOWN"),
+        ssr_active=True,
+        order_price=Decimal("10.05"),
+        best_bid=Decimal("10.00"),
+    )
+    assert bad_side.allowed is False
+    assert bad_side.reason == "REG_SHO_201_SSR_INVALID_SIDE"
+
+    # Untrusted row-dict ssr_uptick_exempt=True must NOT bypass Rule 201 rerouting.
+    etb_untrusted_exempt = {
+        "shortable": True,
+        "easy_to_borrow": True,
+        "borrow_source": "alpaca_paper_asset",
+        "ssr_active": True,
+        "ssr_uptick_exempt": True,
+    }
+    assert select_short_or_inverse_fallback(
+        "NVDA", market_regime=-1, borrow_meta=etb_untrusted_exempt, session="RTH"
+    ) == ("NVDS", "LONG", "INVERSE_HEDGE_NVDS")
+
+
+def test_r2_p1_corrupt_ssr_ledger_fails_closed_merge_preserves_and_manifest_name(
+    tmp_path: Path,
+) -> None:
+    """P1 #1 & #4: movers filename fixed, merge-write keeps peers, corrupt JSON fails closed."""
+    # 1. Exact movers manifest filename: live_whole_market_movers_manifest.json
+    movers_path = tmp_path / "live_whole_market_movers_manifest.json"
+    movers_path.write_text(
+        json.dumps({"ssr_active_symbols": {"CRSH": "2026-12-08"}, "entries": []}),
+        encoding="utf-8",
+    )
+    assert _lookup_mover_ssr_active(
+        tmp_path, "CRSH", now_utc=datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    )
+    assert not _lookup_mover_ssr_active(
+        tmp_path, "CRSH", now_utc=datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+    )
+
+    # 2. Locked read-merge-write preserves sibling T+1 entries across separate writers.
+    state_path = tmp_path / DEFAULT_SSR_STATE_FILENAME
+    t0 = date(2026, 12, 7)
+    t1 = date(2026, 12, 8)
+    save_persisted_ssr_active_map(state_path, {"AAA": t1}, as_of_date=t0)
+    save_persisted_ssr_active_map(state_path, {"BBB": t1}, as_of_date=t0)
+    merged = load_persisted_ssr_active_map(state_path, as_of_date=t1)
+    assert merged == {"AAA": t1, "BBB": t1}
+
+    # 3. Corrupt JSON raises SsrStateCorruptError and fails closed in lookup (True).
+    state_path.write_text("{corrupt-json", encoding="utf-8")
+    with pytest.raises(SsrStateCorruptError):
+        load_persisted_ssr_active_map(state_path, as_of_date=t1)
+    assert _lookup_mover_ssr_active(
+        tmp_path, "ANY_SHORT", now_utc=datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    )
+    with pytest.raises(SsrStateCorruptError):
+        save_persisted_ssr_active_map(state_path, {"CCC": t1}, as_of_date=t0)
+
+
+def test_r2_p1_passive_short_repeg_and_pyramid_addon_blocked_under_ssr(tmp_path: Path) -> None:
+    """P1 #3: Passive short repeg & house-money pyramid add-ons refuse aggressive SSR prices."""
+
+    class _RepegSpyClient:
+        def __init__(self) -> None:
+            self.replaced: list[Any] = []
+            self.submitted: list[Any] = []
+            self.supports_covered_ioc = True
+
+        def get_order_by_id(self, order_id: str) -> Any:
+            return SimpleNamespace(
+                id=order_id,
+                symbol="NVDA",
+                status="new",
+                replaced_by=None,
+                filled_qty="0",
+            )
+
+        def replace_order_by_id(self, order_id: str, req: Any) -> Any:
+            self.replaced.append((order_id, req))
+            return SimpleNamespace(id=f"{order_id}-rep", client_order_id="cid-rep")
+
+        def get_open_position(self, _sym: str) -> Any:
+            return SimpleNamespace(
+                symbol="NVDA",
+                qty="-10",
+                avg_entry_price="100.00",
+                current_price="96.00",
+            )
+
+        def get_orders(self, _req: Any = None) -> list[Any]:
+            return [
+                SimpleNamespace(
+                    id="stop-1",
+                    client_order_id="stop-cid-1",
+                    symbol="NVDA",
+                    side="buy",
+                    order_type="stop",
+                    type="stop",
+                    status="new",
+                    qty="10",
+                    filled_qty="0",
+                    stop_price="99.00",
+                    time_in_force="gtc",
+                )
+            ]
+
+        def get_asset(self, _sym: str) -> Any:
+            return SimpleNamespace(
+                symbol="NVDA",
+                marginable=True,
+                shortable=True,
+                easy_to_borrow=True,
+                maintenance_margin_requirement=30,
+                attributes=[],
+            )
+
+        def submit_order(self, req: Any) -> Any:
+            self.submitted.append(req)
+            return SimpleNamespace(id="pyr-ord-1", status="accepted")
+
+    class _QuoteData:
+        def get_stock_latest_quote(self, _req: Any) -> dict[str, Any]:
+            return {"NVDA": SimpleNamespace(bid_price=96.00, ask_price=96.02)}
+
+    spy = _RepegSpyClient()
+    lane = AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=spy,
+        symbol_lock=CrossLaneSymbolLock(),
+        manifest_dir=tmp_path,
+        start_equity=Decimal("100000"),
+    )
+    lane.margin_snapshot = BrokerMarginSnapshot(
+        equity_usd=Decimal("100000"),
+        buying_power_usd=Decimal("200000"),
+        effective_buying_power_usd=Decimal("200000"),
+        regt_buying_power_usd=Decimal("200000"),
+        initial_margin_usd=Decimal("1000"),
+        maintenance_margin_usd=Decimal("600"),
+        multiplier=Decimal("4"),
+    )
+
+    # 1. Passive short repeg tries to step down toward hard_limit=95.80 (< NBB=96.00) -> BLOCKED!
+    repeg = PendingEntryRepeg(
+        lane=lane,
+        symbol="NVDA",
+        side="SHORT",
+        client_order_id="cid-short-1",
+        broker_order_id="ord-short-1",
+        session="RTH",
+        initial_limit_price=Decimal("96.05"),
+        current_limit_price=Decimal("96.05"),
+        hard_limit_price=Decimal("95.80"),
+        max_repegs=1,
+        cadence_secs=0.0,
+        last_repeg_mono=0.0,
+        ssr_active=True,
+    )
+    outcome = reconcile_pending_entry_repeg(
+        repeg,
+        data=_QuoteData(),
+        feed=DataFeed.SIP,
+        now_mono=10.0,
+        now_s=datetime(2026, 12, 7, 15, 0, tzinfo=UTC).timestamp(),
+    )
+    assert outcome == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
+    assert len(spy.replaced) == 0
+    assert lane.counters.get("ssr_short_entry_blocks") == 1
+
+    # 2. House-money short pyramid add-on (collared IOC below NBB) -> BLOCKED under SSR!
+    guard = Guard(
+        lane=lane,
+        client_id="cid-short-guard",
+        symbol="NVDA",
+        side="SHORT",
+        initial=Decimal("100.00"),
+        stop=Decimal("99.00"),
+        natr=Decimal("0.015"),
+        entered_session="RTH",
+        triggered=False,
+        parent=SimpleNamespace(id="parent-1", status="filled", filled_qty="10"),
+        lock_tier=1,
+        peak_favorable_px=Decimal("96.00"),
+        macro_regime=-1,
+        conviction_score=Decimal("95"),
+        realized_vol_annual=Decimal("0.15"),
+    )
+    res = execute_house_money_pyramid_tranche(
+        lane,
+        guard,
+        session="RTH",
+        now_utc=datetime(2026, 12, 7, 15, 0, tzinfo=UTC),
+        quote_price=Decimal("96.00"),
+        spread_bps=Decimal("2"),
+        best_bid=Decimal("96.00"),
+        ssr_active=True,
+        evidence_dir=tmp_path,
+        manifest_dir=tmp_path,
+    )
+    assert res["allowed"] is False
+    assert res["reason"] == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
+    assert guard.pyramid_pending_cid is None
+    assert len(spy.submitted) == 0
+
+
+def test_r2_p1_ibkr_synthetic_stop_rolls_from_early_into_overnight_smart(tmp_path: Path) -> None:
+    """P1 #7: Synthetic stop armed in EARLY (20:30 ET) rolls cleanly into OVERNIGHT (21:05 ET)."""
+    mon_2030_et = datetime(2026, 12, 8, 1, 30, tzinfo=UTC)  # Mon 20:30 ET -> EARLY
+    mon_2105_et = datetime(2026, 12, 8, 2, 5, tzinfo=UTC)  # Mon 21:05 ET -> OVERNIGHT
+    tue_0355_et = datetime(2026, 12, 8, 8, 55, tzinfo=UTC)  # Tue 03:55 ET -> CLOSED pause
+
+    adapter = IbkrPaperAdapter(tmp_path, port=4002, client_id=202)
+    transport = _StubIbkrTransport()
+    adapter.attach_native_submitter(account_id=_du_test_account("9988776"), transport=transport)
+    assert adapter.submitter is not None
+    adapter.write_status(
+        gateway_ready=True, equity=200_000.0, tcp_reachable=True, now_utc=mon_2030_et
+    )
+    adapter.submitter.early_permission_verified = True
+    adapter.submitter.synthetic_supervisor_armed = True
+    assert adapter.submitter.heartbeat_synthetic_supervisor(now_utc=mon_2030_et) is not None
+
+    entry = adapter.submit_guarded_entry(
+        symbol="NVDA",
+        side="SHORT",
+        ref_price=Decimal("140.00"),
+        session="EARLY",
+        now_utc=mon_2030_et,
+        client_order_id="cid-early-entry-roll",
+    )
+    assert entry["admitted"] is True
+    assert entry["session"] == "EARLY"
+    assert entry["venue"] == "EARLY"
+
+    # Reconcile filled position so synthetic stop is actively covering the short.
+    transport.executions.append(
+        {
+            "exec_id": "EXEC-ROLL-1",
+            "client_order_id": "cid-early-entry-roll",
+            "venue_order_id": entry["broker_order_id"],
+            "symbol": "NVDA",
+            "side": "SHORT",
+            "filled_qty": entry["qty"],
+            "fill_price": 140.0,
+            "session": "EARLY",
+            "exec_time_utc": mon_2030_et.isoformat(),
+        }
+    )
+    transport.positions.append({"symbol": "NVDA", "qty": -entry["qty"]})
+    adapter.reconcile_broker_state(now_utc=mon_2030_et)
+
+    breach_px = Decimal(str(entry["stop_price"])) + Decimal("0.50")
+
+    # During 03:55 ET daily transition pause, session=None fails closed.
+    closed_exit = adapter.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=breach_px,
+        session=None,
+        now_utc=tue_0355_et,
+        client_order_id="cid-closed-pause-exit",
+    )
+    assert closed_exit["admitted"] is False
+    assert closed_exit["triggered"] is True
+
+    # At 21:05 ET (OVERNIGHT), session=None rolls seamlessly from EARLY into OVERNIGHT SMART!
+    rolled_exit = adapter.trigger_synthetic_protective_exit(
+        symbol="NVDA",
+        mark_price=breach_px,
+        session=None,
+        now_utc=mon_2105_et,
+        client_order_id="cid-early-to-ovn-exit",
+    )
+    assert rolled_exit["admitted"] is True
+    assert rolled_exit["triggered"] is True
+    assert rolled_exit["session"] == "OVERNIGHT"
+    assert rolled_exit["venue"] == "SMART"
+    assert rolled_exit["outside_rth"] is True
+    assert rolled_exit["omit_outside_rth"] is False
+    assert any('"outsideRth":true' in t for t in rolled_exit["tags"])

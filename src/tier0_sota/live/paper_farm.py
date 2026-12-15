@@ -3724,18 +3724,26 @@ def is_row_ssr_active(
     """Return True if SEC Reg SHO Rule 201 SSR is active today (direct flag or T+1 carry-over)."""
     cur_et_day = (now_utc or datetime.now(UTC)).astimezone(_NY_TZ).date()
     if isinstance(meta, Mapping):
-        if meta.get("ssr_active") is True:
-            return True
         raw_until = meta.get("ssr_active_until_date")
+        parsed_until: date | None = None
+        has_explicit_until = False
         if isinstance(raw_until, date) and not isinstance(raw_until, datetime):
-            if cur_et_day <= raw_until:
-                return True
+            parsed_until = raw_until
+            has_explicit_until = True
         elif isinstance(raw_until, str) and raw_until.strip():
+            has_explicit_until = True
             try:
-                if cur_et_day <= date.fromisoformat(raw_until.strip()[:10]):
-                    return True
+                parsed_until = date.fromisoformat(raw_until.strip()[:10])
             except ValueError:
-                pass
+                parsed_until = None
+        if has_explicit_until:
+            if parsed_until is not None:
+                if cur_et_day <= parsed_until:
+                    return True
+            elif meta.get("ssr_active") is True:
+                return True  # Malformed explicit expiry alongside ssr_active=True: fail closed.
+        elif meta.get("ssr_active") is True:
+            return True
         src_row = meta.get("_source_row")
         if (
             isinstance(src_row, Mapping)
@@ -3753,7 +3761,7 @@ def is_row_ssr_active(
                 if cur_et_day <= date.fromisoformat(raw_map_val.strip()[:10]):
                     return True
             except ValueError:
-                pass
+                return True  # Malformed active-until entry in SSR map -> fail closed.
     return False
 
 
@@ -3764,7 +3772,7 @@ def evaluate_pretrade_ssr_short_entry(
     ssr_active: bool,
     order_price: Decimal | None = None,
     best_bid: Decimal | None = None,
-    tick_size: Decimal = Decimal("0.01"),
+    tick_size: Decimal | None = None,
     is_market: bool = False,
     is_exit: bool = False,
     is_long_close: bool = False,
@@ -3774,18 +3782,26 @@ def evaluate_pretrade_ssr_short_entry(
 
     Reuses ``sim_modules`` Rule 612 tick quantization for exact ``Sim == Paper == Live`` parity:
     never blocks longs, protective exits, or long-closing orders; while SSR is active, refuses
-    market shorts, unverified-NBBO shorts, and limit shorts at or below NBB unless strictly
-    passive above NBB (``order_price >= best_bid + rule612_tick(best_bid)``) or uptick-exempt.
+    market shorts, unverified-NBBO shorts, off-grid Rule 612 prices, and limit shorts at or below
+    NBB unless strictly passive above NBB on the exact Rule 612 grid.
     """
     _ = symbol
-    if side != "SHORT" or is_exit or is_long_close or not ssr_active or uptick_exempt:
+    side_u = side.strip().upper() if isinstance(side, str) else ""
+    if side_u not in ("LONG", "SHORT"):
+        return SsrOrderEvaluation(
+            allowed=False,
+            repriced_price=None,
+            reason="REG_SHO_201_SSR_INVALID_SIDE",
+        )
+    if side_u != "SHORT" or is_exit or is_long_close or not ssr_active or uptick_exempt:
         return SsrOrderEvaluation(allowed=True, repriced_price=None, reason="OK")
     if (
         is_market
-        or order_price is None
-        or best_bid is None
+        or not isinstance(order_price, Decimal)
+        or not isinstance(best_bid, Decimal)
         or not order_price.is_finite()
         or not best_bid.is_finite()
+        or order_price <= _DEC_ZERO
         or best_bid <= _DEC_ZERO
     ):
         return SsrOrderEvaluation(
@@ -3793,8 +3809,28 @@ def evaluate_pretrade_ssr_short_entry(
             repriced_price=None,
             reason="REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB",
         )
-    tick = _effective_rule612_tick(best_bid, tick_size)
-    uptick_px = _quantize_price(best_bid + tick, tick, round_up=True)
+    if tick_size is not None and (
+        not isinstance(tick_size, Decimal) or not tick_size.is_finite() or tick_size <= _DEC_ZERO
+    ):
+        return SsrOrderEvaluation(
+            allowed=False,
+            repriced_price=None,
+            reason="REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB",
+        )
+    sub_dollar_tick = Decimal("0.0001")
+    base_tick = tick_size if tick_size is not None else sub_dollar_tick
+    bid_tick = _effective_rule612_tick(best_bid, base_tick)
+    min_above_bid = best_bid + bid_tick
+    uptick_grid = _effective_rule612_tick(min_above_bid, base_tick)
+    uptick_px = _quantize_price(min_above_bid, uptick_grid, round_up=True)
+    order_grid = _effective_rule612_tick(order_price, base_tick)
+    if (order_price % order_grid) != _DEC_ZERO:
+        regrid_px = max(uptick_px, _quantize_price(order_price, order_grid, round_up=True))
+        return SsrOrderEvaluation(
+            allowed=False,
+            repriced_price=regrid_px,
+            reason="REG_SHO_201_SSR_OFF_GRID_PRICE",
+        )
     if order_price >= uptick_px:
         return SsrOrderEvaluation(
             allowed=True,
@@ -3862,10 +3898,7 @@ def select_short_or_inverse_fallback(
     ):
         if neutral_short and sym_u in INVERSE_HEDGE_SYMBOLS:
             return None
-        ssr_blocks_direct_short = (
-            is_row_ssr_active(meta, symbol=sym_u, now_utc=now_utc)
-            and meta.get("ssr_uptick_exempt") is not True
-        )
+        ssr_blocks_direct_short = is_row_ssr_active(meta, symbol=sym_u, now_utc=now_utc)
         if not ssr_blocks_direct_short and (
             (is_etb_ibkr and session in ("OVERNIGHT", "EARLY"))
             or (is_etb_alpaca and session not in ("OVERNIGHT", "EARLY"))
@@ -10403,6 +10436,7 @@ class PaperFarmCoordinator:
             return None
         eff_ibkr_ready = ibkr_ready and (session != "EARLY" or self.ibkr.submitter is not None)
         sig_session = "OVERNIGHT" if session == "EARLY" else session
+        route_now_utc = datetime.fromtimestamp(now_s, tz=UTC) if now_s is not None else None
         route = select_short_or_inverse_fallback(
             source,
             market_regime=macro_regime,
@@ -10411,6 +10445,7 @@ class PaperFarmCoordinator:
             ibkr_ready=eff_ibkr_ready,
             mtf_sync=market_indicator_mtf_sync,
             market_rows=market_rows,
+            now_utc=route_now_utc,
         )
         if route is None:
             return None
@@ -10712,6 +10747,14 @@ class PaperFarmCoordinator:
             if not isinstance(plan, PaperLaneEntryPlan):
                 continue
             target = rows[plan.symbol]
+            target_ssr_active = is_row_ssr_active(
+                target, symbol=plan.symbol, now_utc=now_utc
+            ) or is_row_ssr_active(item, symbol=plan.symbol, now_utc=now_utc)
+            target_best_bid = _parse_optional_decimal(
+                target.get("best_bid")
+                if target.get("best_bid") is not None
+                else target.get("bid_price")
+            )
             if plan.account == IBKR_PAPER_ACCOUNT:
                 if self.ibkr.submitter is not None:
                     sub_res = self.ibkr.submit_guarded_entry(
@@ -10723,6 +10766,8 @@ class PaperFarmCoordinator:
                         natr_pct=plan.natr_pct,
                         entry_plan=plan,
                         now_utc=now_utc,
+                        ssr_active=target_ssr_active,
+                        best_bid=target_best_bid,
                     )
                     res = sub_res if sub_res.get("admitted") is True else None
                 else:
@@ -10753,6 +10798,8 @@ class PaperFarmCoordinator:
                     annual_borrow_rate=_parse_optional_decimal(target.get("annual_borrow_rate")),
                     trigger_iv=str(raw_trig_iv) if raw_trig_iv is not None else None,
                     mtf_bar_close_utc=str(raw_bar_close) if raw_bar_close is not None else None,
+                    ssr_active=target_ssr_active,
+                    best_bid=target_best_bid,
                 )
             if res is not None:
                 routed.append(
@@ -10793,8 +10840,14 @@ class PaperFarmCoordinator:
                 if not sym or px <= _DEC_ZERO or item.get("extreme_mover_eligible") is False:
                     rejected += 1
                     continue
+                ts_i = base_ts + idx * 1e-4
+                ts_i_utc = datetime.fromtimestamp(ts_i, tz=UTC)
                 choice = select_short_or_inverse_fallback(
-                    sym, market_regime=macro_regime, borrow_meta=item, session=session
+                    sym,
+                    market_regime=macro_regime,
+                    borrow_meta=item,
+                    session=session,
+                    now_utc=ts_i_utc,
                 )
                 if choice is None:
                     rejected += 1
@@ -10821,7 +10874,14 @@ class PaperFarmCoordinator:
                     natr_d = Decimal("0.015")
                 if natr_d < _DEC_ZERO:
                     natr_d = Decimal("0.015")
-                ts_i = base_ts + idx * 1e-4
+                target_ssr_ht = is_row_ssr_active(
+                    target, symbol=target_sym, now_utc=ts_i_utc
+                ) or is_row_ssr_active(item, symbol=target_sym, now_utc=ts_i_utc)
+                target_bid_ht = _parse_optional_decimal(
+                    target.get("best_bid")
+                    if target.get("best_bid") is not None
+                    else target.get("bid_price")
+                )
                 res: dict[str, Any] | None = None
                 if include_ibkr:
                     res = self.ibkr.plan_guarded_order(
@@ -10856,6 +10916,8 @@ class PaperFarmCoordinator:
                                 if target.get("annual_borrow_rate") is not None
                                 else None
                             ),
+                            ssr_active=target_ssr_ht,
+                            best_bid=target_bid_ht,
                         )
                         if alp_res is not None:
                             res = alp_res | {
@@ -11001,7 +11063,6 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
         now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Keep scanner entries on the existing live tier gate, never on a paper entry plan."""
-        del now_utc
         routed: list[dict[str, Any]] = []
         if not self.lanes:
             return routed
@@ -11011,7 +11072,11 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
             if not sym or px <= _DEC_ZERO or item.get("extreme_mover_eligible") is False:
                 continue
             choice = select_short_or_inverse_fallback(
-                sym, market_regime=macro_regime, borrow_meta=item, session=session
+                sym,
+                market_regime=macro_regime,
+                borrow_meta=item,
+                session=session,
+                now_utc=now_utc,
             )
             if choice is None:
                 continue
@@ -11037,6 +11102,14 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
             if lane is None:
                 continue
             natr_d = _parse_optional_decimal(target.get("natr_pct"))
+            target_ssr_live = is_row_ssr_active(
+                target, symbol=target_sym, now_utc=now_utc
+            ) or is_row_ssr_active(item, symbol=target_sym, now_utc=now_utc)
+            target_bid_live = _parse_optional_decimal(
+                target.get("best_bid")
+                if target.get("best_bid") is not None
+                else target.get("bid_price")
+            )
             res = lane.submit_guarded_entry(
                 symbol=target_sym,
                 side=side,
@@ -11053,6 +11126,8 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
                     if target.get("annual_borrow_rate") is not None
                     else None
                 ),
+                ssr_active=target_ssr_live,
+                best_bid=target_bid_live,
             )
             if res is not None:
                 routed.append(res | {"account": lane.account, "lane_id": lane.profile["lane_id"]})

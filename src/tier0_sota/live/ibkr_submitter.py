@@ -5710,9 +5710,6 @@ class IbkrNativePaperSubmitter:
                 collar_bps_raw = (
                     stop_src.get("limit_collar_bps") or armed.get("limit_collar_bps") or 50.0
                 )
-                eff_session_default = str(
-                    stop_src.get("session") or armed.get("session") or "OVERNIGHT"
-                )
             else:
                 exit_side_norm = self._normalize_armed_side(armed.get("side"))
                 if exit_side_norm != required_exit_side:
@@ -5729,7 +5726,6 @@ class IbkrNativePaperSubmitter:
                 requested_exit_qty = int(armed.get("synthetic_qty") or armed.get("qty") or 0)
                 stop_d = Decimal(str(armed["stop_price"]))
                 collar_bps_raw = armed.get("limit_collar_bps") or 50.0
-                eff_session_default = str(armed.get("session") or "OVERNIGHT")
 
             exit_qty = min(requested_exit_qty, current_pos_qty)
             if exit_qty < 1:
@@ -5765,7 +5761,9 @@ class IbkrNativePaperSubmitter:
                     ),
                 }
 
-            eff_session = session or eff_session_default
+            eff_session = (
+                session if session is not None else _classify_active_ibkr_session_at_et(ref_now)
+            )
             contract = resolve_ibkr_session_order_contract(
                 eff_session,
                 now_utc=ref_now,

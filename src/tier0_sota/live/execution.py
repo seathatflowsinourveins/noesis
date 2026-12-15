@@ -30,7 +30,7 @@ from collections.abc import Set as AbstractSet
 from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -147,6 +147,7 @@ from tier0_sota.live.scanner import (
     MTF_SYNC_INTERVALS,
     MTF_SYNC_SCHEMA,
     ExtremeMoverScanner,
+    SsrStateCorruptError,
     load_extreme_mover_calibration,
     load_persisted_ssr_active_map,
     lookup_alpaca_paper_borrow,
@@ -1181,6 +1182,7 @@ class PendingEntryRepeg:
     submitted_mono: float = 0.0
     ttl_secs: float | None = None
     is_priority_fast_fill: bool = False
+    ssr_active: bool = False
     entry_client_id: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -1208,6 +1210,9 @@ def reconcile_pending_entry_repeg(
     feed: DataFeed,
     now_mono: float | None = None,
     now_s: float | None = None,
+    now_utc: datetime | None = None,
+    ssr_active_symbols: Mapping[str, date | str] | None = None,
+    ssr_force_active: bool = False,
 ) -> str:
     """Advance one working passive entry order up to 3 bounded steps within hard collar."""
     if repeg.completed:
@@ -1306,8 +1311,29 @@ def reconcile_pending_entry_repeg(
     if not repeg.lane.rate_budget.try_consume(now_epoch, is_exit=False):
         return "RATE_LIMITED"
     next_step = repeg.repeg_count + 1
-    target_limit = repeg.hard_limit_price
-    if next_step < repeg.max_repegs:
+    repeg_now_utc = now_utc or (
+        datetime.fromtimestamp(now_epoch, tz=UTC) if now_s is not None else datetime.now(UTC)
+    )
+    ssr_active_now = False
+    if repeg.side == "SHORT":
+        repeg_mf_dir = getattr(repeg.lane, "manifest_dir", None)
+        ssr_active_now = (
+            repeg.ssr_active
+            or ssr_force_active
+            or is_row_ssr_active(
+                None,
+                symbol=repeg.symbol,
+                ssr_active_until_by_symbol=ssr_active_symbols,
+                now_utc=repeg_now_utc,
+            )
+            or (
+                isinstance(repeg_mf_dir, Path)
+                and _lookup_mover_ssr_active(repeg_mf_dir, repeg.symbol, now_utc=repeg_now_utc)
+            )
+        )
+    bid: Decimal | None = None
+    ask: Decimal | None = None
+    if next_step < repeg.max_repegs or ssr_active_now:
         try:
             quotes = data.get_stock_latest_quote(
                 StockLatestQuoteRequest(symbol_or_symbols=repeg.symbol, feed=feed)
@@ -1317,6 +1343,8 @@ def reconcile_pending_entry_repeg(
             ask = _parse_positive_decimal(getattr(quote, "ask_price", None))
         except Exception:
             bid = ask = None
+    target_limit = repeg.hard_limit_price
+    if next_step < repeg.max_repegs:
         frac = Decimal(next_step) / Decimal(repeg.max_repegs)
         anchor = (
             repeg.hard_limit_price
@@ -1335,6 +1363,22 @@ def reconcile_pending_entry_repeg(
         target_limit = max(repeg.hard_limit_price, min(repeg.current_limit_price, target_limit))
     if target_limit == repeg.current_limit_price and next_step == repeg.max_repegs:
         target_limit = repeg.hard_limit_price
+    if repeg.side == "SHORT" and ssr_active_now:
+        ssr_eval = evaluate_pretrade_ssr_short_entry(
+            symbol=repeg.symbol,
+            side="SHORT",
+            ssr_active=True,
+            order_price=target_limit,
+            best_bid=bid,
+            is_market=False,
+            is_exit=False,
+        )
+        if not ssr_eval.allowed:
+            repeg.lane.counters["ssr_short_entry_blocks"] = (
+                repeg.lane.counters.get("ssr_short_entry_blocks", 0) + 1
+            )
+            repeg.last_repeg_mono = now_m
+            return ssr_eval.reason
     if target_limit == repeg.current_limit_price:
         repeg.repeg_count = next_step
         repeg.last_repeg_mono = now_m
@@ -16111,6 +16155,9 @@ def execute_house_money_pyramid_tranche(
     unprotected_shares_count: int = 0,
     entry_hold_held: bool = False,
     coverage_snapshot: Mapping[str, Any] | None = None,
+    best_bid: Decimal | None = None,
+    ssr_active: bool | None = None,
+    ssr_active_symbols: Mapping[str, date | str] | None = None,
 ) -> dict[str, Any]:
     """Execute a wash-trade-safe RTH house-money pyramid tranche with pooled monotonic stops.
 
@@ -16437,6 +16484,40 @@ def execute_house_money_pyramid_tranche(
     limit_px = engine.compute_collared_entry_limit_price(
         quote_price, guard.side, RTH_ENTRY_COLLAR_PCT
     )
+    if guard.side == "SHORT":
+        mf_dir_ssr = evidence_dir or manifest_dir or getattr(lane, "manifest_dir", None)
+        pyr_ssr_active = (
+            ssr_active
+            if ssr_active is not None
+            else (
+                is_row_ssr_active(
+                    None,
+                    symbol=sym,
+                    ssr_active_until_by_symbol=ssr_active_symbols,
+                    now_utc=now_utc,
+                )
+                or (
+                    mf_dir_ssr is not None
+                    and _lookup_mover_ssr_active(mf_dir_ssr, sym, now_utc=now_utc)
+                )
+            )
+        )
+        if pyr_ssr_active:
+            eff_bid = best_bid if best_bid is not None else quote_price
+            ssr_eval = evaluate_pretrade_ssr_short_entry(
+                symbol=sym,
+                side="SHORT",
+                ssr_active=True,
+                order_price=limit_px,
+                best_bid=eff_bid,
+                is_market=False,
+                is_exit=False,
+            )
+            if not ssr_eval.allowed:
+                lane.counters["ssr_short_entry_blocks"] = (
+                    lane.counters.get("ssr_short_entry_blocks", 0) + 1
+                )
+                return _blocked(ssr_eval.reason, plan=plan)
     add_cid = f"noesis-pyr-{guard._order_id_stem()}-{uuid4().hex[:8]}"
     add_req = LimitOrderRequest(
         symbol=sym,
@@ -21398,6 +21479,7 @@ def run_execution(
     ibkr_candidates: dict[str, tuple[PaperLaneEntryPlan, dict[str, Any], risk.Side, str]] = {}
     paper_candidates: dict[str, PaperLaneEntryPlan] = {}
     ssr_active_symbols: dict[str, str] = {}
+    ssr_ledger_state = {"corrupt": False}
     tick_admission_skips: dict[str, int] = {}
     tca_calibration_block_reason: str | None = None
     pending_reverses: dict[str, PendingReverseCandidate] = {}
@@ -23237,6 +23319,51 @@ def run_execution(
             s for s, st in adverse_watch_map.items() if st.get("adverse_selection_watch")
         )
         mtf_sync_doc = _get_mtf_sync_doc(doc)
+        # Populate SEC Reg SHO Rule 201 SSR active map (persisted T -> T+1 ledger + manifest + rows)
+        # BEFORE routing candidates so select_short_or_inverse_fallback and farm.route_situations
+        # immediately reroute SSR short candidates fail-closed.
+        cur_et_day = now.astimezone(_NY_TZ).date()
+        ssr_active_symbols.clear()
+        ssr_ledger_corrupt = bool(doc.get("ssr_state_corrupt") is True)
+        try:
+            persisted_ssr_map = load_persisted_ssr_active_map(
+                evidence_dir / DEFAULT_SSR_STATE_FILENAME, as_of_date=cur_et_day
+            )
+        except SsrStateCorruptError:
+            LOG.error(
+                "Persisted SSR state %s is corrupt; failing closed for all short entries",
+                evidence_dir / DEFAULT_SSR_STATE_FILENAME,
+            )
+            ssr_ledger_corrupt = True
+            persisted_ssr_map = {}
+        ssr_ledger_state["corrupt"] = ssr_ledger_corrupt
+        for s_u, until_d in persisted_ssr_map.items():
+            ssr_active_symbols[s_u] = until_d.isoformat()
+        raw_doc_ssr = doc.get("ssr_active_symbols")
+        if isinstance(raw_doc_ssr, Mapping):
+            for s_k, s_v in raw_doc_ssr.items():
+                s_u = str(s_k or "").strip().upper()
+                if s_u and isinstance(s_v, str) and s_v.strip():
+                    until_iso = s_v.strip()[:10]
+                    prev_iso = ssr_active_symbols.get(s_u)
+                    if prev_iso is None or until_iso > prev_iso:
+                        ssr_active_symbols[s_u] = until_iso
+        for s_k, s_row in list(rows.items()):
+            if is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
+                u_iso = str(s_row.get("ssr_active_until_date") or "").strip()[:10]
+                ssr_active_symbols.setdefault(s_k, u_iso or cur_et_day.isoformat())
+            row_until = ssr_active_symbols.get(s_k)
+            if ssr_ledger_corrupt or (
+                row_until is not None
+                and is_row_ssr_active(
+                    None, symbol=s_k, ssr_active_until_by_symbol=ssr_active_symbols, now_utc=now
+                )
+            ):
+                updated_row = dict(s_row)
+                updated_row["ssr_active"] = True
+                if row_until is not None:
+                    updated_row["ssr_active_until_date"] = row_until
+                rows[s_k] = updated_row
 
         def _mtf_priority_rank(r: Mapping[str, Any]) -> int:
             ctx = resolve_mtf_sync_context(r, mtf_sync=mtf_sync_doc, market_rows=rows)
@@ -23409,6 +23536,7 @@ def run_execution(
                     session=session,
                     mtf_sync=mtf_sync_doc,
                     market_rows=rows,
+                    now_utc=now,
                 )
                 if route is None:
                     mtf_blk = resolve_mtf_sync_context(
@@ -23693,19 +23821,6 @@ def run_execution(
             candidates.setdefault(sym, (lane, target, side, origin))
         raw_macro_doc = doc.get("macro_regime")
         macro_doc: Mapping[str, Any] = raw_macro_doc if isinstance(raw_macro_doc, Mapping) else {}
-        ssr_active_symbols.clear()
-        raw_doc_ssr = doc.get("ssr_active_symbols")
-        if isinstance(raw_doc_ssr, Mapping):
-            for s_k, s_v in raw_doc_ssr.items():
-                s_u = str(s_k or "").strip().upper()
-                if s_u and isinstance(s_v, str) and s_v.strip():
-                    ssr_active_symbols[s_u] = s_v.strip()[:10]
-        for s_k, s_row in rows.items():
-            if is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
-                u_iso = str(s_row.get("ssr_active_until_date") or "").strip()[:10]
-                ssr_active_symbols.setdefault(
-                    s_k, u_iso or now.astimezone(_NY_TZ).date().isoformat()
-                )
         macro_vix = _macro_stress_vix(macro_doc)
         for g_sym, guard in guards.items():
             guard.active_guards_hint = max(1, len(guards))
@@ -23861,6 +23976,7 @@ def run_execution(
                     # usable quote there is no add: the trade price is not a stand-in for it.
                     pyr_price: Decimal | None = None
                     pyr_spread: Decimal | None = None
+                    pyr_bid: Decimal | None = None
                     get_quote = getattr(data, "get_stock_latest_quote", None)
                     if callable(get_quote):
                         try:
@@ -23872,6 +23988,7 @@ def run_execution(
                                 q_bid = Decimal(str(q_obj.bid_price))
                                 q_ask = Decimal(str(q_obj.ask_price))
                                 if Decimal("0") < q_bid <= q_ask and q_ask.is_finite():
+                                    pyr_bid = q_bid
                                     pyr_price = q_ask if guard.side == "LONG" else q_bid
                                     pyr_spread = (
                                         (q_ask - q_bid) * Decimal("20000") / (q_bid + q_ask)
@@ -23900,6 +24017,9 @@ def run_execution(
                             macro_regime=guard.macro_regime,
                             conviction_score=guard.conviction_score,
                             realized_vol_annual=guard.realized_vol_annual,
+                            best_bid=pyr_bid,
+                            ssr_active=(True if ssr_ledger_state["corrupt"] else None),
+                            ssr_active_symbols=ssr_active_symbols,
                         )
                         if tranche and tranche.get("protection_pending"):
                             reconcile_requested.set()
@@ -24022,7 +24142,7 @@ def run_execution(
                 "noesis-ibkr-"
                 + hashlib.sha256(f"{sym}:{ibkr_bar_close}:{ibkr_side}".encode()).hexdigest()[:24]
             )
-            ibkr_ssr_active = is_row_ssr_active(
+            ibkr_ssr_active = ssr_ledger_state["corrupt"] or is_row_ssr_active(
                 ibkr_row,
                 symbol=sym,
                 ssr_active_until_by_symbol=ssr_active_symbols,
@@ -24710,7 +24830,8 @@ def run_execution(
                 confidence_notional_pct=submit_conf_notional_pct,
                 symbol_quality_tier=submit_quality_tier,
                 now_s=now.timestamp(),
-                ssr_active=is_row_ssr_active(
+                ssr_active=ssr_ledger_state["corrupt"]
+                or is_row_ssr_active(
                     row,
                     symbol=sym,
                     ssr_active_until_by_symbol=ssr_active_symbols,
@@ -24792,6 +24913,13 @@ def run_execution(
                         if is_priority_fast_fill
                         else None,
                         is_priority_fast_fill=is_priority_fast_fill,
+                        ssr_active=ssr_ledger_state["corrupt"]
+                        or is_row_ssr_active(
+                            row,
+                            symbol=sym,
+                            ssr_active_until_by_symbol=ssr_active_symbols,
+                            now_utc=now,
+                        ),
                     )
             stop = Decimal(str(res["stop_price"]))
             cal_trails = _get_calibration_trails()
@@ -26205,7 +26333,11 @@ def run_execution(
                                     continue
                                 try:
                                     rp_outcome = reconcile_pending_entry_repeg(
-                                        repeg_item, data=data, feed=repeg_feed
+                                        repeg_item,
+                                        data=data,
+                                        feed=repeg_feed,
+                                        ssr_active_symbols=ssr_active_symbols,
+                                        ssr_force_active=ssr_ledger_state["corrupt"],
                                     )
                                 except Exception:
                                     supervision_faults["process"] += 1
@@ -26402,12 +26534,22 @@ def _lookup_mover_ssr_active(
     if not sym:
         return False
     cur_et_day = (now_utc or datetime.now(UTC)).astimezone(_NY_TZ).date()
-    persisted = load_persisted_ssr_active_map(
-        manifest_dir / DEFAULT_SSR_STATE_FILENAME, as_of_date=cur_et_day
-    )
+    try:
+        persisted = load_persisted_ssr_active_map(
+            manifest_dir / DEFAULT_SSR_STATE_FILENAME, as_of_date=cur_et_day
+        )
+    except SsrStateCorruptError:
+        LOG.error(
+            "Persisted SSR state %s is corrupt; failing closed for %s",
+            manifest_dir / DEFAULT_SSR_STATE_FILENAME,
+            sym,
+        )
+        return True
     if sym in persisted:
         return True
-    movers_doc = _read_json_mapping(manifest_dir / "whole_market_movers.json")
+    movers_doc = _read_json_mapping(manifest_dir / "live_whole_market_movers_manifest.json")
+    if isinstance(movers_doc, Mapping) and movers_doc.get("ssr_state_corrupt") is True:
+        return True
     raw_ssr_map = movers_doc.get("ssr_active_symbols") if isinstance(movers_doc, Mapping) else None
     if isinstance(raw_ssr_map, Mapping) and is_row_ssr_active(
         None, symbol=sym, ssr_active_until_by_symbol=raw_ssr_map, now_utc=now_utc
@@ -26764,7 +26906,6 @@ def submit_confirmed_tv_preset_paper(
                 best_bid=bid,
                 is_market=False,
                 is_exit=False,
-                uptick_exempt=raw_preset.get("ssr_uptick_exempt") is True,
             )
             if not ssr_eval.allowed:
                 raise PermissionError(
@@ -27263,7 +27404,6 @@ def submit_confirmed_tv_preset_live(
                 best_bid=bid,
                 is_market=False,
                 is_exit=False,
-                uptick_exempt=raw_preset.get("ssr_uptick_exempt") is True,
             )
             if not ssr_eval_live.allowed:
                 raise PermissionError(
