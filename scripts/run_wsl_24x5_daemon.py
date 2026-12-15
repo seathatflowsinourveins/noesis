@@ -979,13 +979,15 @@ def _fetch_pending_grading_sip_bars(
     client: Any,
     max_bars: int = ALPACA_MAX_BARS,
     chunk_size: int = 10,
+    max_window_hours: int = 24,
 ) -> list[SipBar]:
     """Fetch bounded historical SIP bars strictly for pending grading symbols.
 
-    Keeps multi-day pending backlog recovery isolated from the active 100-symbol universe
-    so wide historical spans never exhaust `ALPACA_MAX_BARS` on the main ranking fetch.
+    Bounds requests by both symbol chunks and time windows (with adaptive subdivision on cap)
+    and translates transport/SDK failures into `AlpacaSipBarsError` so fail-closed cleanup runs.
     """
     from alpaca.common.enums import Sort
+    from alpaca.common.exceptions import APIError
     from alpaca.data.enums import Adjustment, DataFeed
     from alpaca.data.requests import StockBarsRequest
     from alpaca.data.timeframe import TimeFrame
@@ -998,27 +1000,45 @@ def _fetch_pending_grading_sip_bars(
     now = _normalize_bar_ts_utc(now_utc)
     earliest_norm = _normalize_bar_ts_utc(earliest_bar_utc)
     start = min(now - timedelta(minutes=5), earliest_norm - timedelta(minutes=5))
-    out: list[SipBar] = []
-    step = max(1, int(chunk_size))
-    for i in range(0, len(universe), step):
-        batch = universe[i : i + step]
+    window_delta = timedelta(hours=max(1, int(max_window_hours)))
+    by_key: dict[tuple[str, datetime], SipBar] = {}
+
+    def _fetch_slice(batch: tuple[str, ...], win_start: datetime, win_end: datetime) -> None:
         request = StockBarsRequest(
             symbol_or_symbols=list(batch),
             timeframe=TimeFrame.Minute,
-            start=start,
-            end=now,
+            start=win_start,
+            end=win_end,
             limit=max_bars,
             feed=DataFeed.SIP,
             adjustment=Adjustment.RAW,
             sort=Sort.ASC,
         )
-        raw_bars = client.get_stock_bars(request)
+        try:
+            raw_bars = client.get_stock_bars(request)
+        except AlpacaSipBarsError:
+            raise
+        except Exception as exc:
+            status = exc.status_code if isinstance(exc, APIError) else None
+            state, reason = "DATA_ERROR", "pending_bars_request_failed"
+            if isinstance(exc, (TimeoutError, ObserverTimeout)) or status in (408, 504):
+                state, reason = "DEPENDENCY_TIMEOUT", "pending_bars_timeout"
+            elif status == 403:
+                state, reason = "ENTITLEMENT_UNKNOWN", "sip_access_denied"
+            elif status == 401:
+                state, reason = "AUTHENTICATION_FAILURE", "credentials_rejected"
+            raise AlpacaSipBarsError(
+                f"Alpaca pending SIP bars request failed: {type(exc).__name__}",
+                state=state,
+                reason=reason,
+            ) from exc
         if not isinstance(raw_bars, Mapping):
             raise AlpacaSipBarsError(
                 f"Alpaca pending SIP bars response is not a mapping: {type(raw_bars).__name__}"
             )
         batch_set = set(batch)
         batch_total = 0
+        parsed_slice: list[SipBar] = []
         for raw_sym, items in raw_bars.items():
             sym = str(raw_sym).strip().upper()
             if sym not in batch_set:
@@ -1035,14 +1055,38 @@ def _fetch_pending_grading_sip_bars(
                         f"Alpaca pending bar {sym} at {bar_ts} is after now={now}"
                     )
                 close_px = _positive_price(item, "c", sym)
-                out.append(SipBar(symbol=sym, bar_ts_utc=bar_ts, close=Decimal(str(close_px))))
+                parsed_slice.append(
+                    SipBar(symbol=sym, bar_ts_utc=bar_ts, close=Decimal(str(close_px)))
+                )
         if batch_total >= max_bars:
+            if len(batch) > 1:
+                mid_sym = len(batch) // 2
+                _fetch_slice(batch[:mid_sym], win_start, win_end)
+                _fetch_slice(batch[mid_sym:], win_start, win_end)
+                return
+            span = win_end - win_start
+            if span > timedelta(minutes=1):
+                mid_ts = win_start + (span / 2)
+                if win_start < mid_ts < win_end:
+                    _fetch_slice(batch, win_start, mid_ts)
+                    _fetch_slice(batch, mid_ts, win_end)
+                    return
             raise AlpacaSipBarsError(
                 f"Alpaca pending SIP bars batch reached the {max_bars}-bar cap; "
                 "result may be truncated"
             )
-    out.sort(key=lambda b: (b.symbol, b.bar_ts_utc))
-    return out
+        for pb in parsed_slice:
+            by_key[(pb.symbol, pb.bar_ts_utc)] = pb
+
+    step = max(1, int(chunk_size))
+    for i in range(0, len(universe), step):
+        batch = universe[i : i + step]
+        cursor = start
+        while cursor < now:
+            win_end = min(now, cursor + window_delta)
+            _fetch_slice(batch, cursor, win_end)
+            cursor = win_end
+    return sorted(by_key.values(), key=lambda b: (b.symbol, b.bar_ts_utc))
 
 
 def _compact_utc_stamp(ts_utc: datetime) -> str:

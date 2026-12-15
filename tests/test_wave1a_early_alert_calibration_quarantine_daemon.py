@@ -6015,3 +6015,71 @@ def test_pr398_codex_threads_reversal_disarmed_replay_spread_and_multiday_recove
     assert len(captured_decisive_rows) == 2
     assert captured_decisive_rows[0]["side"] == "SELL"
     assert captured_decisive_rows[1]["side"] == "LONG"
+
+    # Astra R2 P2-1: Embedded mismatched row['symbol'] must NOT suppress ordinary side-conflict
+    # when target == source, whereas true proxy substitution (target != source) reconciles.
+    spoofed_sym_row = dict(conflict_row) | {"symbol": "OTHER"}
+    plan_spoofed = resolve_lane_entry_plan(
+        farm.lanes,
+        symbol="IBM",
+        side="LONG",
+        session="RTH",
+        market_rows={"IBM": spoofed_sym_row},
+        signal=_pf_signal("IBM", side="LONG"),
+        symbol_lock=farm.symbol_lock,
+        manifest_dir=tmp_path,
+        environment="PAPER",
+    )
+    assert plan_spoofed is not None
+    assert plan_spoofed.compounding_feedback_status == "QUARANTINED"
+    assert plan_spoofed.compounding_feedback_observational_would_block is True
+
+    # Astra R2 P2-2: Transport ConnectionError in _fetch_pending_grading_sip_bars translates to
+    # AlpacaSipBarsError so fail-closed manifest cleanup catches it cleanly.
+    from scripts.run_wsl_24x5_daemon import AlpacaSipBarsError
+
+    class _BoomPendingClient:
+        def get_stock_bars(self, _req: Any) -> Any:
+            raise ConnectionError("simulated tcp drop")
+
+    with pytest.raises(AlpacaSipBarsError, match="ConnectionError"):
+        _fetch_pending_grading_sip_bars(
+            ("SMCI",),
+            now_utc=datetime(2026, 12, 8, 15, 30, tzinfo=UTC),
+            earliest_bar_utc=datetime(2026, 12, 7, 20, 50, tzinfo=UTC),
+            client=_BoomPendingClient(),
+        )
+
+    # Astra R2 P2-3: Multi-day pending backlog slices by bounded time windows and adaptively
+    # subdivides symbol/time slices whenever a batch hits max_bars.
+    sub_calls: list[tuple[list[str], datetime, datetime]] = []
+
+    class _AdaptiveSliceClient:
+        def get_stock_bars(self, req: Any) -> dict[str, list[dict[str, Any]]]:
+            syms = list(req.symbol_or_symbols)
+            sub_calls.append((syms, req.start, req.end))
+            # Return 2 bars per symbol per request; with max_bars=4, a 2-symbol batch hits cap (4)
+            # and must adaptively split down to 1-symbol requests (2 bars < 4).
+            t0 = req.start.replace(tzinfo=UTC) if req.start.tzinfo is None else req.start
+            t1 = t0.isoformat().replace("+00:00", "Z")
+            t2 = (t0 + timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+            return {
+                s: [
+                    {"t": t1, "o": 10.0, "h": 10.5, "l": 9.8, "c": 10.2, "v": 100},
+                    {"t": t2, "o": 10.2, "h": 10.6, "l": 10.0, "c": 10.4, "v": 100},
+                ]
+                for s in syms
+            }
+
+    sub_bars = _fetch_pending_grading_sip_bars(
+        ("SMCI", "NVDA"),
+        now_utc=datetime(2026, 12, 10, 15, 30, tzinfo=UTC),
+        earliest_bar_utc=datetime(2026, 12, 7, 15, 30, tzinfo=UTC),
+        client=_AdaptiveSliceClient(),
+        max_bars=4,
+        chunk_size=2,
+        max_window_hours=24,
+    )
+    assert any(len(c[0]) == 1 for c in sub_calls)
+    assert all((c[2] - c[1]) <= timedelta(hours=24) for c in sub_calls)
+    assert {b.symbol for b in sub_bars} == {"SMCI", "NVDA"}

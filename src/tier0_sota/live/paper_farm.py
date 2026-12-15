@@ -5883,7 +5883,6 @@ def resolve_lane_entry_plan(
     trail = min(rk.MAX_STOP_LOSS_PCT, spec["non_noise_min_trail_pct"])
     raw_fb_policy = row.get("compounding_feedback_policy")
     fb_policy_ovr = raw_fb_policy if isinstance(raw_fb_policy, Mapping) else None
-    row_sym_plan = str(row.get("symbol") or "").strip().upper()
     row_side_raw = row.get("side")
     row_side_valid = isinstance(row_side_raw, str) and row_side_raw.strip().upper() in {
         "BUY",
@@ -5895,7 +5894,7 @@ def resolve_lane_entry_plan(
     is_resolved_reversal = bool(row_side_valid and row.get("peak_confirmed") is True)
     plan_side_inputs = (
         (effective_side,)
-        if ((row_sym_plan and target != row_sym_plan) or is_resolved_reversal)
+        if (target != source or is_resolved_reversal)
         else (effective_side, row_side_raw)
     )
     fb_gate = evaluate_symbol_feedback_gate(
@@ -6170,7 +6169,7 @@ def resolve_lane_entry_plan(
     if explicit_quality_present:
         qual_row_for_side = (
             qual_row | {"side": effective_side}
-            if ((row_sym_plan and target != row_sym_plan) or is_resolved_reversal)
+            if (target != source or is_resolved_reversal)
             else qual_row
         )
         row_qual = classify_symbol_liquidity_quality(
