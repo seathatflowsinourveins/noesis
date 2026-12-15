@@ -20,6 +20,7 @@ import subprocess
 import sys
 import textwrap
 import tomllib
+import warnings
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -904,8 +905,13 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     assert job_id in proc.stdout
 
         # On the code path, ANY single missing/cancelled/failed/skipped shard across 1..5 MUST
-        # fail closed and name the exact offending shard (explicitly covering shard 5 and the
-        # historical pytest-shard-1=cancelled / pytest-shard-2=cancelled timeout modes).
+        # fail closed and name the exact offending shard. This explicitly covers the e30493
+        # post-step cancellation mode (PR #393 902s, main 49e9feeb 904s, PR #402 905s): even when
+        # every visible step (setup, pytest, sync_manifest, JUnit upload under !cancelled())
+        # succeeded before timeout-minutes: 15 triggered job cancellation, the aggregate gate MUST
+        # still fail closed on needs.pytest-shard-<N>.result == "cancelled".
+        assert pytest_job["timeout-minutes"] == 15
+        assert junit_upload["if"] == "${{ !cancelled() }}"
         for bad_idx in range(1, 6):
             for bad_state in ("cancelled", "failure", "skipped", ""):
                 shards_list = ["success", "success", "success", "success", "success"]
@@ -4689,36 +4695,43 @@ def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path:
 
 TEST_DURATIONS_PATH = REPO_ROOT / ".test_durations"
 SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
-# Bounded live-suite drift ceilings prevent silent staleness (e.g., 780 unmeasured tests)
-# without deadlocking ordinary feature PRs that add/rename tests before a hosted refresh.
-TEST_DURATIONS_MAX_MISSING_DRIFT = 150
-TEST_DURATIONS_MAX_OBSOLETE_DRIFT = 50
+# Bounded live-suite drift ceilings catch concrete multi-PR/wave drift (such as the +31 missing
+# node_ids observed on Run 49460894997 merge SHA 5241fdb4) fail-closed while allowing ordinary
+# feature PRs adding <=25 tests or renaming/removing <=10 tests to obtain a green hosted run
+# before executing the NB-2 .test_durations refresh (no chicken-and-egg deadlock).
+TEST_DURATIONS_MAX_MISSING_DRIFT = 25
+TEST_DURATIONS_MAX_OBSOLETE_DRIFT = 10
 TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
-    "run_id": 49457655465,
-    "commit_sha": "34d9d2821d30b0ae4a3ddf626de2a4d189e79081",
-    "shard_count": 4,
-    "pair_count": 9518,
-    "pairs_sha256": "109eb9e16d9a8ab4d100a6c73fde0a9961d4176c9d6d93426e68ebc939d6570c",
+    "run_id": 49460894997,
+    "commit_sha": "5241fdb4c30037b89787272364917c4f586c1b07",
+    "shard_count": 5,
+    "pair_count": 9549,
+    "pairs_sha256": "872c264578925ad9b4cac5508f7e78806d580168020ee38f3f427e23c1265a25",
     "junit_artifacts": {
         "junit-shard-1": {
-            "artifact_id": 16840923606,
-            "zip_sha256": "3af82c1960895e382beaf681899311a254c03fdf41b968648d12e3b119083485",
-            "xml_sha256": "1d03bf3536bac988bd1b5064547301e78d35e5fc351a14aba0607338af6477a5",
+            "artifact_id": 16843530932,
+            "zip_sha256": "42f3056353675c56f4a3b719b44ebb0ab0c849002c3ed5d646434818ccce3df4",
+            "xml_sha256": "92fb35c358c986da01119c3c93ba5bf5a9e35bf2546649ef290c6e9b8c0679fc",
         },
         "junit-shard-2": {
-            "artifact_id": 16840688999,
-            "zip_sha256": "09be92418809abf945e0bf28fde85b1ed614f3f5cf609e608651bae56a543fc8",
-            "xml_sha256": "566cf65bea18aa05b6f6c19bcdd9473d3a7a62f50420bc5d6211a2b6e340b293",
+            "artifact_id": 16841974172,
+            "zip_sha256": "e47b2c9e5e394adc1aea3c96a84862316d7dc6d4fecf7ceaa4621af6d4f19eca",
+            "xml_sha256": "4e6f86f714f7ac91379fd43ac0980466eb224bd9710fdb561c15742c8aa88eeb",
         },
         "junit-shard-3": {
-            "artifact_id": 16841393497,
-            "zip_sha256": "b4fd8a153af6ccc900c421c6bba0d872f9d2674bd60a51d122cbac0766aafd32",
-            "xml_sha256": "868358e9cfbb61382c96cb3d81e344ed12e5df52258c4375c22e555d2f30f434",
+            "artifact_id": 16842872206,
+            "zip_sha256": "5af518b7f342d12bb96c1449e8ccecb2cf3b758ef188f13060b2f1107474a9bb",
+            "xml_sha256": "fbed11798dffd9380dce1e54799ed58953e21db48d91b070215518de4052c0a2",
         },
         "junit-shard-4": {
-            "artifact_id": 16842087183,
-            "zip_sha256": "1fafefd1ba4c2b9c6de714832d49aeba9bd735f0c7e5812e419c866d458aed7e",
-            "xml_sha256": "6c514574223f700a72de251c0c7a1346867b22467c8df6715465a29207fc35b2",
+            "artifact_id": 16842936623,
+            "zip_sha256": "693fd8376d15e997154831b320f72e65ca2aef068d2ab5a83f220c876a36b391",
+            "xml_sha256": "88f2d2b9fdd60b1cf0a62cd28cf1529e45a39ae807ef6c430d7e4efab4ef6e51",
+        },
+        "junit-shard-5": {
+            "artifact_id": 16842507553,
+            "zip_sha256": "30745172a190df892e7f80a412104dc03a1ddd9c362de37a8213a0d912046ab3",
+            "xml_sha256": "b634791fee0d622ec7635301950770a3798eed2d9ad122662498a99926f604f2",
         },
     },
 }
@@ -4810,16 +4823,19 @@ def _validate_test_durations_bijection(
     max_missing: int = 0,
     max_obsolete: int = 0,
 ) -> tuple[list[str], list[str]]:
-    """Compare .test_durations keys against collected node_ids, reporting drift separately."""
+    """Compare .test_durations keys against collected node_ids, surfacing and gating drift."""
     duration_keys = set(durations)
     missing_node_ids = sorted(collected_node_ids - duration_keys)
     obsolete_keys = sorted(duration_keys - collected_node_ids)
+    report = (
+        ".test_durations node_id bijection drift: "
+        f"missing_node_ids({len(missing_node_ids)}/{max_missing})={missing_node_ids[:35]} "
+        f"obsolete_keys({len(obsolete_keys)}/{max_obsolete})={obsolete_keys[:35]}"
+    )
     if len(missing_node_ids) > max_missing or len(obsolete_keys) > max_obsolete:
-        raise ValueError(
-            ".test_durations node_id bijection drift: "
-            f"missing_node_ids({len(missing_node_ids)}/{max_missing})={missing_node_ids[:20]} "
-            f"obsolete_keys({len(obsolete_keys)}/{max_obsolete})={obsolete_keys[:20]}"
-        )
+        raise ValueError(report)
+    if missing_node_ids or obsolete_keys:
+        warnings.warn(report, UserWarning, stacklevel=2)
     return missing_node_ids, obsolete_keys
 
 
@@ -4895,6 +4911,14 @@ def test_test_durations_schema_bijection_and_pair_integrity() -> None:
             _validate_test_durations_schema(bad_payload)
 
     # 2. Full node_id bijection & drift detection against live pytest --collect-only.
+    # Confirm ordinary CI entry collects tests/ including this governance module without exclusions.
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["tool"]["pytest"]["ini_options"]["testpaths"] == ["tests"]
+    shard_wf = _load_workflows()["_pytest-shard.yml"]["jobs"]["pytest-shard"]
+    (shard_pytest_step,) = [s for s in shard_wf["steps"] if "pytest " in str(s.get("run", ""))]
+    assert "--ignore" not in str(shard_pytest_step["run"])
+    assert "test_github_landing_governance" not in str(shard_pytest_step["run"])
+
     collected_node_ids = _collect_repo_pytest_node_ids()
     missing_live, obsolete_live = _validate_test_durations_bijection(
         durations,
@@ -4905,11 +4929,49 @@ def test_test_durations_schema_bijection_and_pair_integrity() -> None:
     assert len(missing_live) <= TEST_DURATIONS_MAX_MISSING_DRIFT
     assert len(obsolete_live) <= TEST_DURATIONS_MAX_OBSOLETE_DRIFT
 
-    # Explicit negative controls: missing node_id, obsolete key, and both together MUST fail
-    # closed naming the exact offending keys separately.
+    # Confirm newly landed full node_ids from signed main 972e9b1d (PR #398) and PR #405
+    # are bound in .test_durations with finite non-negative timings.
+    wave1a_keys = [
+        k
+        for k in durations
+        if k.startswith("tests/test_wave1a_early_alert_calibration_quarantine_daemon.py::")
+    ]
+    assert len(wave1a_keys) >= 30, f"Expected >=30 972e9b1d wave1a node_ids, got {len(wave1a_keys)}"
+    self_node_id = (
+        "tests/test_github_landing_governance.py::"
+        "test_test_durations_schema_bijection_and_pair_integrity"
+    )
+    assert self_node_id in durations and durations[self_node_id] > 0.0
+
+    # Concrete Run 49460894997 (tested merge SHA 5241fdb4c30037b89787272364917c4f586c1b07 vs
+    # opening PR head 05430dd193e721e59672cc32f055da9060e9c5eb) drift negative control:
+    # removing the exact 31 newly added node_ids (30 PR #398 wave1a tests + this PR #405 test)
+    # reproduces the 9,518-vs-9,549 (+31 missing) drift and MUST fail closed under the live CI
+    # policy naming the exact missing IDs, whereas the refreshed 9,549-key table passes cleanly.
     exact_collected = set(durations)
     assert _validate_test_durations_bijection(durations, exact_collected) == ([], [])
 
+    stale_5241fdb4_missing = set(wave1a_keys) | {self_node_id}
+    assert len(stale_5241fdb4_missing) == 31
+    stale_5241fdb4_durations = {
+        k: v for k, v in durations.items() if k not in stale_5241fdb4_missing
+    }
+    assert len(stale_5241fdb4_durations) == len(durations) - 31
+    with pytest.raises(ValueError) as drift_5241_exc:
+        _validate_test_durations_bijection(
+            stale_5241fdb4_durations,
+            exact_collected,
+            max_missing=TEST_DURATIONS_MAX_MISSING_DRIFT,
+            max_obsolete=TEST_DURATIONS_MAX_OBSOLETE_DRIFT,
+        )
+    drift_5241_msg = str(drift_5241_exc.value)
+    assert f"missing_node_ids(31/{TEST_DURATIONS_MAX_MISSING_DRIFT})" in drift_5241_msg
+    assert self_node_id in drift_5241_msg
+    assert sorted(wave1a_keys)[0] in drift_5241_msg
+    assert f"obsolete_keys(0/{TEST_DURATIONS_MAX_OBSOLETE_DRIFT})=[]" in drift_5241_msg
+
+    # Explicit strict 0-drift negative controls: missing node_id, obsolete key, and both together
+    # MUST fail closed naming the exact offending keys separately.
     missing_probe = "tests/test_synthetic_drift.py::test_unmeasured_new_node"
     with pytest.raises(ValueError) as missing_exc:
         _validate_test_durations_bijection(durations, exact_collected | {missing_probe})
@@ -4932,8 +4994,88 @@ def test_test_durations_schema_bijection_and_pair_integrity() -> None:
     assert missing_probe in str(both_exc.value)
     assert obsolete_probe in str(both_exc.value)
 
-    # 3. Per-(node_id, duration) pair integrity & value-swap negative control.
+    # NB-2 feasibility (no chicken-and-egg deadlock): a feature PR adding/removing a few tests
+    # stays within the live drift budget (<=25 missing, <=10 obsolete) while explicitly surfacing
+    # BOTH missing and obsolete keys by name via UserWarning so it can produce a verified green
+    # hosted run before refreshing .test_durations, whereas exceeding either ceiling fails closed.
+    with pytest.warns(UserWarning) as drift_warn:
+        feasible_missing, feasible_obsolete = _validate_test_durations_bijection(
+            {**durations, obsolete_probe: 0.25},
+            exact_collected | {missing_probe},
+            max_missing=TEST_DURATIONS_MAX_MISSING_DRIFT,
+            max_obsolete=TEST_DURATIONS_MAX_OBSOLETE_DRIFT,
+        )
+    assert feasible_missing == [missing_probe]
+    assert feasible_obsolete == [obsolete_probe]
+    warn_msg = str(drift_warn[0].message)
+    assert missing_probe in warn_msg and obsolete_probe in warn_msg
+
+    overflow_missing = {
+        f"tests/test_synthetic_drift.py::test_new_{idx}"
+        for idx in range(TEST_DURATIONS_MAX_MISSING_DRIFT + 1)
+    }
+    with pytest.raises(ValueError, match="missing_node_ids"):
+        _validate_test_durations_bijection(
+            durations,
+            exact_collected | overflow_missing,
+            max_missing=TEST_DURATIONS_MAX_MISSING_DRIFT,
+            max_obsolete=TEST_DURATIONS_MAX_OBSOLETE_DRIFT,
+        )
+
+    overflow_obsolete = {
+        f"tests/test_synthetic_drift.py::test_old_{idx}": 0.1
+        for idx in range(TEST_DURATIONS_MAX_OBSOLETE_DRIFT + 1)
+    }
+    with pytest.raises(ValueError, match="obsolete_keys"):
+        _validate_test_durations_bijection(
+            {**durations, **overflow_obsolete},
+            exact_collected,
+            max_missing=TEST_DURATIONS_MAX_MISSING_DRIFT,
+            max_obsolete=TEST_DURATIONS_MAX_OBSOLETE_DRIFT,
+        )
+
+    # 3. Per-(node_id, duration) pair integrity, unbound provenance & value-swap negative controls.
     _validate_test_durations_pair_integrity(durations, TEST_DURATIONS_PROVENANCE)
+
+    # Unbound or corrupted provenance receipts MUST fail closed.
+    bad_provenance_mutations: list[dict[str, Any]] = [
+        {**TEST_DURATIONS_PROVENANCE, "run_id": 0},
+        {**TEST_DURATIONS_PROVENANCE, "commit_sha": "not-a-40-char-sha"},
+        {**TEST_DURATIONS_PROVENANCE, "shard_count": 3},
+        {**TEST_DURATIONS_PROVENANCE, "pair_count": len(durations) - 1},
+        {**TEST_DURATIONS_PROVENANCE, "pairs_sha256": "0" * 64},
+        {
+            **TEST_DURATIONS_PROVENANCE,
+            "junit_artifacts": {
+                k: v
+                for k, v in TEST_DURATIONS_PROVENANCE["junit_artifacts"].items()
+                if k != "junit-shard-5"
+            },
+        },
+        {
+            **TEST_DURATIONS_PROVENANCE,
+            "junit_artifacts": {
+                **TEST_DURATIONS_PROVENANCE["junit_artifacts"],
+                "junit-shard-1": {
+                    **TEST_DURATIONS_PROVENANCE["junit_artifacts"]["junit-shard-1"],
+                    "zip_sha256": "bad-digest",
+                },
+            },
+        },
+        {
+            **TEST_DURATIONS_PROVENANCE,
+            "junit_artifacts": {
+                **TEST_DURATIONS_PROVENANCE["junit_artifacts"],
+                "junit-shard-1": {
+                    **TEST_DURATIONS_PROVENANCE["junit_artifacts"]["junit-shard-1"],
+                    "xml_sha256": "bad-digest",
+                },
+            },
+        },
+    ]
+    for bad_prov in bad_provenance_mutations:
+        with pytest.raises(ValueError):
+            _validate_test_durations_pair_integrity(durations, bad_prov)
 
     zero_keys = [k for k, v in sorted(durations.items()) if v == 0.0]
     assert zero_keys, "Expected at least one 0.000s test for value-swap negative control"

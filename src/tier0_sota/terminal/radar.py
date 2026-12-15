@@ -15,6 +15,15 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from pydantic import ValidationError
+
+from tier0_sota.live.alert_pregate import (
+    H128_DETPREGATE_PROJECTION_SCHEMA,
+    H128DetPreGateRowProjectionV1,
+    H128DetPreGateSummaryV1,
+    evaluate_nms_cross_section_h128_pregate,
+)
+from tier0_sota.live.xs_ranker import H128_ORIENTATION
 from tier0_sota.terminal.manifest import (
     TerminalManifestV1,
     extract_canonical_ranking_rows,
@@ -277,10 +286,12 @@ def build_linked_radar_rows(
             and not _instants_equal(doc_scan_utc, manifest.decision_scan_utc)
         )
 
+    loaded_ranking_doc: Mapping[str, Any] | None = None
     if ranking_rows:
         rows_by_sym, ranking_meta = extract_canonical_ranking_rows({"rows": list(ranking_rows)})
     elif isinstance(ranking_manifest, Mapping):
         if _doc_matches_manifest(ranking_manifest):
+            loaded_ranking_doc = ranking_manifest
             rows_by_sym, ranking_meta = extract_canonical_ranking_rows(ranking_manifest)
             _, _, expected_gen_utc, expected_digest = _extract_doc_identity(ranking_manifest)
     else:
@@ -295,6 +306,7 @@ def build_linked_radar_rows(
                     continue
                 extracted, meta = extract_canonical_ranking_rows(doc)
                 if extracted or meta.get("disarmed_symbols_count", 0) > 0:
+                    loaded_ranking_doc = doc
                     rows_by_sym = extracted
                     ranking_meta = meta
                     _, _, expected_gen_utc, expected_digest = _extract_doc_identity(doc)
@@ -315,6 +327,197 @@ def build_linked_radar_rows(
     quarantined_syms = set(ranking_meta.get("disarmed_symbols_set") or ())
     ranking_is_current = manifest.ranking_status == "CURRENT"
     ordered_syms = sorted(set(manifest.symbol_focus_bus.available_symbols) | set(rows_by_sym))
+
+    def _blocked_projection(
+        symbol_name: str,
+        reason: str,
+        mode_val: Any = "prospective_paper",
+    ) -> dict[str, Any]:
+        eff_mode = (
+            mode_val if mode_val in ("prewall_pit", "prospective_paper") else "prospective_paper"
+        )
+        return H128DetPreGateRowProjectionV1(
+            symbol=symbol_name,
+            cohort_size=0,
+            cohort_valid=False,
+            pregate_mode=eff_mode,
+            pregate_passed=False,
+            pregate_verdict="BLOCK_GOVERNANCE_OR_PIT_VIOLATION",
+            pregate_reason_codes=(reason,),
+        ).model_dump(mode="json")
+
+    def _summary_from_rows(
+        rows_map: Mapping[str, Mapping[str, Any]],
+        *,
+        force_invalid: bool = False,
+    ) -> dict[str, Any]:
+        band_counts = {
+            "CLIMAX_CHASE_EXHAUSTION": 0,
+            "ANTICHASE_CAUTION": 0,
+            "CROWDED_DAY_DEFER": 0,
+            "DAEMON_5S_DEFER": 0,
+            "CALM_NON_CHASED_ADMIT": 0,
+        }
+        for item in rows_map.values():
+            b = item.get("h128_advisory_band")
+            if isinstance(b, str) and b in band_counts:
+                band_counts[b] += 1
+        first_item = next(iter(rows_map.values()), None)
+        eff_mode = (
+            first_item["pregate_mode"]
+            if isinstance(first_item, Mapping)
+            and first_item.get("pregate_mode") in ("prewall_pit", "prospective_paper")
+            else "prospective_paper"
+        )
+        passed_cnt = (
+            0
+            if force_invalid
+            else sum(1 for item in rows_map.values() if item.get("pregate_passed") is True)
+        )
+        blocked_cnt = len(rows_map) - passed_cnt
+        any_cohort_valid = any(item.get("cohort_valid") is True for item in rows_map.values())
+        return H128DetPreGateSummaryV1(
+            pregate_mode=eff_mode,
+            cohort_size=0
+            if force_invalid or not isinstance(first_item, Mapping)
+            else int(first_item["cohort_size"]),
+            cohort_valid=False
+            if force_invalid or not isinstance(first_item, Mapping)
+            else any_cohort_valid,
+            evaluated_count=len(rows_map),
+            pregate_passed_count=passed_cnt,
+            pregate_blocked_count=blocked_cnt,
+            climax_exhaustion_count=band_counts["CLIMAX_CHASE_EXHAUSTION"],
+            antichase_caution_count=band_counts["ANTICHASE_CAUTION"],
+            crowded_day_defer_count=band_counts["CROWDED_DAY_DEFER"],
+            daemon_5s_defer_count=band_counts["DAEMON_5S_DEFER"],
+            calm_admit_count=band_counts["CALM_NON_CHASED_ADMIT"],
+        ).model_dump(mode="json")
+
+    precomputed_h128: dict[str, dict[str, Any]] = {}
+    has_any_precomputed_field = False
+    malformed_precomputed = False
+    for sym, r in rows_by_sym.items():
+        if "h128_detpregate" in r and r.get("h128_detpregate") is not None:
+            has_any_precomputed_field = True
+            raw_h128 = r.get("h128_detpregate")
+            if not isinstance(raw_h128, Mapping):
+                malformed_precomputed = True
+                precomputed_h128[sym] = _blocked_projection(
+                    sym, "MALFORMED_H128_PREGATE_PROJECTION"
+                )
+                continue
+            try:
+                validated = H128DetPreGateRowProjectionV1.model_validate(raw_h128).model_dump(
+                    mode="json"
+                )
+            except (ValidationError, TypeError, ValueError):
+                malformed_precomputed = True
+                precomputed_h128[sym] = _blocked_projection(
+                    sym, "MALFORMED_H128_PREGATE_PROJECTION"
+                )
+                continue
+            if validated["symbol"] != sym:
+                malformed_precomputed = True
+                precomputed_h128[sym] = _blocked_projection(
+                    sym, "H128_PREGATE_SYMBOL_MISMATCH", validated["pregate_mode"]
+                )
+                continue
+            precomputed_h128[sym] = validated
+
+    raw_doc_summary = (
+        loaded_ranking_doc.get("h128_detpregate_summary")
+        if isinstance(loaded_ranking_doc, Mapping)
+        else None
+    )
+    if raw_doc_summary is not None:
+        has_any_precomputed_field = True
+
+    computed_h128_by_sym: dict[str, dict[str, Any]]
+    radar_h128_summary: dict[str, Any]
+    if has_any_precomputed_field:
+        for sym in rows_by_sym:
+            if sym not in precomputed_h128:
+                malformed_precomputed = True
+                precomputed_h128[sym] = _blocked_projection(sym, "MISSING_H128_PREGATE_PROJECTION")
+        modes_seen = {item["pregate_mode"] for item in precomputed_h128.values()}
+        cohort_sizes_seen = {int(item["cohort_size"]) for item in precomputed_h128.values()}
+        valid_cohort_rows = sum(
+            1 for item in precomputed_h128.values() if item["cohort_valid"] is True
+        )
+        if len(modes_seen) > 1 or len(cohort_sizes_seen) > 1:
+            malformed_precomputed = True
+        elif valid_cohort_rows > 0:
+            cohort_size_val = next(iter(cohort_sizes_seen))
+            if (
+                cohort_size_val < 5
+                or valid_cohort_rows != cohort_size_val
+                or cohort_size_val > len(precomputed_h128)
+            ):
+                malformed_precomputed = True
+        elif cohort_sizes_seen:
+            cohort_size_val = next(iter(cohort_sizes_seen))
+            if cohort_size_val > len(precomputed_h128):
+                malformed_precomputed = True
+        derived_summary = _summary_from_rows(precomputed_h128, force_invalid=malformed_precomputed)
+        validated_summary: dict[str, Any] | None = None
+        if isinstance(raw_doc_summary, Mapping):
+            try:
+                validated_summary = H128DetPreGateSummaryV1.model_validate(
+                    raw_doc_summary
+                ).model_dump(mode="json")
+            except (ValidationError, TypeError, ValueError):
+                malformed_precomputed = True
+                validated_summary = None
+            if validated_summary is not None and not malformed_precomputed:
+                summary_fields = (
+                    "pregate_mode",
+                    "cohort_size",
+                    "cohort_valid",
+                    "evaluated_count",
+                    "pregate_passed_count",
+                    "pregate_blocked_count",
+                    "climax_exhaustion_count",
+                    "antichase_caution_count",
+                    "crowded_day_defer_count",
+                    "daemon_5s_defer_count",
+                    "calm_admit_count",
+                )
+                summary_matches = all(
+                    validated_summary[k] == derived_summary[k] for k in summary_fields
+                )
+                if not summary_matches:
+                    malformed_precomputed = True
+        elif raw_doc_summary is not None:
+            malformed_precomputed = True
+
+        if malformed_precomputed:
+            computed_h128_by_sym = {
+                sym: (
+                    item
+                    if item["pregate_passed"] is False
+                    else _blocked_projection(
+                        sym, "INCONSISTENT_H128_PREGATE_SUMMARY", item["pregate_mode"]
+                    )
+                )
+                for sym, item in precomputed_h128.items()
+            }
+            radar_h128_summary = _summary_from_rows(computed_h128_by_sym, force_invalid=True)
+        else:
+            computed_h128_by_sym = precomputed_h128
+            radar_h128_summary = (
+                validated_summary
+                if isinstance(raw_doc_summary, Mapping) and validated_summary is not None
+                else derived_summary
+            )
+    else:
+        computed_h128_by_sym, radar_h128_summary = evaluate_nms_cross_section_h128_pregate(
+            candidates=list(rows_by_sym.values()),
+            snap_meta=movers_telemetry,
+            as_of_utc=manifest.asof_utc,
+            session_bucket=session_name,
+            scan_code_digest=expected_digest,
+        )
 
     out_rows: list[dict[str, Any]] = []
     for sym in ordered_syms:
@@ -445,6 +648,53 @@ def build_linked_radar_rows(
                 "staleness_sec": clock.staleness_sec
                 if (clock and clock.staleness_sec is not None)
                 else -1.0,
+                "h128_orientation": (
+                    str(computed_h128_by_sym[sym]["h128_orientation"])
+                    if sym in computed_h128_by_sym
+                    else H128_ORIENTATION
+                ),
+                "h128_advisory_band": (
+                    str(computed_h128_by_sym[sym]["h128_advisory_band"] or "UNAVAILABLE")
+                    if sym in computed_h128_by_sym
+                    else "UNAVAILABLE"
+                ),
+                "xs_pct_rank_1m": (
+                    computed_h128_by_sym[sym]["xs_pct_rank_1m"]
+                    if sym in computed_h128_by_sym
+                    else None
+                ),
+                "xs_rank_jump_3m": (
+                    computed_h128_by_sym[sym]["xs_rank_jump_3m"]
+                    if sym in computed_h128_by_sym
+                    else None
+                ),
+                "pregate_passed": (
+                    bool(computed_h128_by_sym[sym]["pregate_passed"])
+                    if sym in computed_h128_by_sym
+                    else False
+                ),
+                "pregate_verdict": (
+                    "PASS"
+                    if (
+                        sym in computed_h128_by_sym
+                        and computed_h128_by_sym[sym].get("pregate_passed") is True
+                        and computed_h128_by_sym[sym].get("pregate_verdict") is None
+                    )
+                    else str(
+                        (
+                            computed_h128_by_sym[sym].get("pregate_verdict")
+                            if sym in computed_h128_by_sym
+                            else None
+                        )
+                        or "BLOCK_GOVERNANCE_OR_PIT_VIOLATION"
+                    )
+                ),
+                "pregate_reason_codes_text": (
+                    "; ".join(computed_h128_by_sym[sym]["pregate_reason_codes"])
+                    if sym in computed_h128_by_sym
+                    else "COHORT_SIZE_BELOW_MINIMUM"
+                ),
+                "h128_order_eligible": False,
                 "deterministic_disarmer_triage_only": True,
                 "generation_hash": manifest.generation_hash,
                 "asof_utc": manifest.asof_utc,
@@ -473,6 +723,8 @@ def build_linked_radar_rows(
         "disarmed_candidates_count": int(ranking_meta.get("disarmed_candidates_count", 0)),
         "disarmed_symbols_count": int(ranking_meta.get("disarmed_symbols_count", 0)),
         "ranked_disarmed_overlap": int(ranking_meta.get("ranked_disarmed_overlap", 0)),
+        "h128_detpregate_schema_version": H128_DETPREGATE_PROJECTION_SCHEMA,
+        "h128_detpregate_summary": radar_h128_summary,
         "read_only": True,
         "rows": out_rows,
     }

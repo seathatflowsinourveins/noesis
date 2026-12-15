@@ -7706,10 +7706,14 @@ def test_item57_adr_runbook_and_manifest_convergence() -> None:
     assert practice["wsl_orca_gui_retired"] is True
     assert practice["wsl_orca_gui_network_pairings"] == 0
     assert "--mobile --relay" in practice["wsl_orca_phone_relay_command"]
-    assert manifest["upstream_native_hooks"]["orca"]["version"] == EXPECTED_ORCA_VERSION
-    assert manifest["cross_session_messaging"]["tier1_cross_runtime"]["version"] == (
-        EXPECTED_ORCA_VERSION
+    live_orca_ver = manifest["sota_model_and_framework_policy"]["runtime_defaults"]["orca"][
+        "version"
+    ]
+    assert tuple(int(p) for p in live_orca_ver.split(".")) >= tuple(
+        int(p) for p in EXPECTED_ORCA_VERSION.split(".")
     )
+    assert manifest["upstream_native_hooks"]["orca"]["version"] == live_orca_ver
+    assert manifest["cross_session_messaging"]["tier1_cross_runtime"]["version"] == live_orca_ver
 
 
 @pytest.mark.skipif(

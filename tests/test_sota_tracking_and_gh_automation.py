@@ -81,9 +81,9 @@ def test_sota_tracking_manifest_offline_strict_passes(
     )
     assert payload["sota_model_policy"]["codex"]["service_tier"] == "default"
     assert payload["sota_model_policy"]["claude_code"]["framework"] == "claude-code"
-    assert payload["sota_model_policy"]["claude_code"]["framework_version"] == "2.1.333"
+    assert payload["sota_model_policy"]["claude_code"]["framework_version"] == "2.1.347"
     assert payload["sota_model_policy"]["codex"]["framework"] == "codex"
-    assert payload["sota_model_policy"]["codex"]["framework_version"] == "0.172.0"
+    assert payload["sota_model_policy"]["codex"]["framework_version"] == "0.177.3"
     assert set(payload["sota_model_policy"]) == {
         "claude_code",
         "codex",
@@ -118,13 +118,13 @@ def test_sota_tracking_manifest_offline_strict_passes(
     assert cli_json.is_file()
     md_text = summary_md.read_text(encoding="utf-8")
     assert "Tier-0 SOTA Multi-Runtime & GitHub Automation Scorecard" in md_text
-    assert "`gpt-6.2-astra`" in md_text
-    assert "`claude-fable-5-2`" in md_text
+    assert "`gpt-6.3-astra`" in md_text
+    assert "`claude-opus-5-5`" in md_text
 
 
 def test_sota_tracking_manifest_secret_redaction_firewall() -> None:
     """Secret-redaction firewall blocks private keys, tokens, Orca pair URIs, and emails."""
-    track_mod.assert_no_secret_leaks('{"ok": true, "model": "gpt-6.2-astra"}')
+    track_mod.assert_no_secret_leaks('{"ok": true, "model": "gpt-6.3-astra"}')
     samples = (
         "AGE-" + "SECRET-KEY-1" + "ABCDEFGHJKLMNPQRSTUVWXYZ",
         "sk-" + "ant-api03-" + "a" * 24,
@@ -172,7 +172,7 @@ def test_sota_tracking_manifest_fails_closed_on_policy_violation(
     codex_cfg = tmp_path / ".codex" / "config.toml"
     codex_cfg.write_text(
         codex_cfg.read_text(encoding="utf-8").replace(
-            'model = "gpt-6.2-astra"', 'model = "legacy"'
+            'model = "gpt-6.3-astra"', 'model = "legacy"'
         ),
         encoding="utf-8",
     )
@@ -219,7 +219,7 @@ def test_sota_tracking_manifest_fails_closed_on_policy_violation(
 
 
 def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
-    """multi-model-sota.yml uses SHA-pinned v1.0.296/v1.14, gpt-6.2-astra, effort, and safe env."""
+    """multi-model-sota.yml uses SHA-pinned v1.0.296/v1.14, gpt-6.3-astra, effort, and safe env."""
     wf_path = REPO_ROOT / ".github" / "workflows" / "multi-model-sota.yml"
     raw_text = wf_path.read_text(encoding="utf-8")
     assert "GEMINI_API_KEY" not in raw_text
@@ -270,7 +270,7 @@ def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
         assert "codex-sota-review.md" in step["with"]["output-file"]
     omni_codex_step = next(s for s in codex_action_steps if "OmniRoute" in s["name"])
     assert omni_codex_step["with"]["responses-api-endpoint"] == "${{ secrets.OMNIROUTE_BASE_URL }}"
-    assert "gpt-6.2-astra" in raw_text
+    assert "gpt-6.3-astra" in raw_text
     assert r"^[A-Za-z0-9._:/\[\]-]+$" in raw_text
     assert any(str(s.get("uses", "")).startswith("actions/upload-artifact@") for s in codex_steps)
 
@@ -1605,7 +1605,7 @@ def test_live_strict_tab_manifest_receipt_validation(
             "worktree": str(worktree_dir),
             "pr": 280,
             "framework": "codex",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "sandbox": "workspace-write",
             "effort": "xhigh",
             "bound_skills": ["verification-before-completion"],
@@ -2286,7 +2286,7 @@ def test_live_strict_tab_manifest_complete_producer_identity_and_git_worktree_bi
             "worktree": str(worktree),
             "pr": 280,
             "framework": "codex",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "sandbox": "workspace-write",
             "effort": "xhigh",
             "bound_skills": ["verification-before-completion"],

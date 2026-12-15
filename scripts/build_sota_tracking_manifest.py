@@ -534,72 +534,84 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
         "claude_code": SotaModelPolicyEntryV1(
             runtime="claude_code",
             family="anthropic",
-            canonical_model="claude-fable-5-2",
-            allowed_models=["claude-fable-5-2", "opus", "opusplan"],
+            canonical_model="claude-opus-5-5",
+            allowed_models=["claude-opus-5-5", "opus", "opusplan"],
             reasoning_effort="xhigh",
             service_tier="oauth-or-banked-sota",
             framework="claude-code",
-            framework_version="2.1.333",
+            framework_version="2.1.347",
         ),
         "codex": SotaModelPolicyEntryV1(
             runtime="codex",
             family="openai",
-            canonical_model="gpt-6.2-astra",
-            allowed_models=["gpt-6.2-astra"],
+            canonical_model="gpt-6.3-astra",
+            allowed_models=["gpt-6.3-astra"],
             reasoning_effort="xhigh",
             service_tier="default",
             framework="codex",
-            framework_version="0.172.0",
+            framework_version="0.177.3",
         ),
         "antigravity": SotaModelPolicyEntryV1(
             runtime="antigravity",
             family="google",
             canonical_model="gemini-sota",
-            allowed_models=["gemini-sota", "gemini-4-neon"],
+            allowed_models=["gemini-sota", "gemini-4-neon", "gemini-4-hydrogen"],
             reasoning_effort="xhigh",
             service_tier="native-swarm",
             framework="antigravity",
-            framework_version="1.5.20",
+            framework_version="1.5.30",
         ),
         "gemini_cli": SotaModelPolicyEntryV1(
             runtime="gemini_cli",
             family="google",
             canonical_model="gemini-sota",
-            allowed_models=["gemini-sota"],
+            allowed_models=["gemini-sota", "gemini-4-neon"],
             reasoning_effort="high",
             service_tier="native-oauth",
             framework="gemini-cli",
-            framework_version="0.71.1",
+            framework_version="0.72.0",
         ),
         "opencode": SotaModelPolicyEntryV1(
             runtime="opencode",
-            family="multi-family-omniroute",
-            canonical_model="omniroute/auto/best-coding",
-            allowed_models=["omniroute/auto/best-coding", "omniroute/auto/best-reasoning"],
+            family="google",
+            canonical_model="google-ai-plan/gemini-4-neon",
+            allowed_models=[
+                "google-ai-plan/gemini-4-neon",
+                "openai/gpt-6.3-astra",
+                "anthropic/claude-opus-5-5",
+            ],
             reasoning_effort="high",
-            service_tier="loopback-omniroute",
+            service_tier="native-oauth",
             framework="opencode-v2",
-            framework_version="2.4.2",
+            framework_version="2.5.1",
         ),
         "omp": SotaModelPolicyEntryV1(
             runtime="omp",
-            family="multi-family-omniroute",
-            canonical_model="omniroute/auto/best-coding",
-            allowed_models=["omniroute/auto/best-coding", "omniroute/auto/best-reasoning"],
+            family="multi-family-native-oauth",
+            canonical_model="openai/gpt-6.3-astra",
+            allowed_models=[
+                "openai/gpt-6.3-astra",
+                "anthropic/claude-opus-5-5",
+                "google/gemini-4-neon",
+            ],
             reasoning_effort="xhigh",
-            service_tier="loopback-omniroute",
+            service_tier="native-oauth",
             framework="oh-my-pi",
-            framework_version="19.3.0",
+            framework_version="19.6.0",
         ),
         "pi": SotaModelPolicyEntryV1(
             runtime="pi",
-            family="multi-family-omniroute",
-            canonical_model="omniroute/auto/best-coding",
-            allowed_models=["omniroute/auto/best-coding", "omniroute/auto/best-reasoning"],
+            family="multi-family-native-oauth",
+            canonical_model="openai/gpt-6.3-astra",
+            allowed_models=[
+                "openai/gpt-6.3-astra",
+                "anthropic/claude-opus-5-5",
+                "google/gemini-4-neon",
+            ],
             reasoning_effort="high",
-            service_tier="loopback-omniroute",
+            service_tier="native-oauth",
             framework="pi",
-            framework_version="1.7.0",
+            framework_version="1.9.0",
         ),
         "orca": SotaModelPolicyEntryV1(
             runtime="orca",
@@ -609,7 +621,7 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             reasoning_effort="xhigh",
             service_tier="wsl-serve-6768-plus-windows-desktop",
             framework="orca",
-            framework_version="1.4.288",
+            framework_version="1.4.308",
         ),
     }
 
@@ -976,11 +988,11 @@ def _audit_github_automation(
                     direct_model_expr = str(with_map.get("model") or "")
                 if uses_val.startswith("openai/codex-action@") and "OmniRoute" in step_name:
                     omni_endpoint_expr = str(with_map.get("responses-api-endpoint") or "")
-        if "MODEL_INPUT:-gpt-6.2-astra" not in auth_run or (
-            "gpt-6.2-astra" not in direct_model_expr
+        if "MODEL_INPUT:-gpt-6.3-astra" not in auth_run or (
+            "gpt-6.3-astra" not in direct_model_expr
             and "steps.auth-check.outputs.codex_direct_model" not in direct_model_expr
         ):
-            violations.append("multi_model_workflow_missing_sota_codex_default:gpt-6.2-astra")
+            violations.append("multi_model_workflow_missing_sota_codex_default:gpt-6.3-astra")
         if "secrets.OMNIROUTE_BASE_URL" not in omni_endpoint_expr:
             violations.append("multi_model_workflow_missing_codex_responses_api_endpoint")
 
@@ -1858,7 +1870,7 @@ def build_sota_tracking_manifest(
         except tomllib.TOMLDecodeError as exc:
             codex_cfg = {}
             violations.append(f"invalid_codex_config:{exc}")
-        if codex_cfg.get("model") != "gpt-6.2-astra":
+        if codex_cfg.get("model") != "gpt-6.3-astra":
             violations.append(f"codex_model_not_sota:{codex_cfg.get('model')!r}")
         if codex_cfg.get("model_reasoning_effort") != "xhigh":
             violations.append(f"codex_effort_not_xhigh:{codex_cfg.get('model_reasoning_effort')!r}")

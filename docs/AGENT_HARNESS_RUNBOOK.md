@@ -145,7 +145,7 @@ Both WSL audits reject coverage receipts more than 120 seconds old or more than 
 
 1. **Confirm a single green hosted run and identical checkout SHA across all 5 shards:**
    - Query `gh api repos/seathatflowsinourveins/noesis/actions/runs/<RUN_ID>` and confirm `status == "completed"` and `conclusion == "success"`.
-   - Download each shard job log (`gh run view <RUN_ID> --job <JOB_ID> --log`) and verify every shard (`1..5`) checked out the exact same commit SHA (`git log -1 --format=%H`) and printed `SYNC_MANIFEST_CHECK_OK=1`.
+   - Download each shard job log (`gh run view <RUN_ID> --job <JOB_ID> --log`) and verify every shard (`1..5`) checked out the exact same commit SHA (`git log -1 --format=%H`, explicitly distinguishing the tested merge commit SHA on PR runs from the PR head SHA) and printed `SYNC_MANIFEST_CHECK_OK=1`.
 2. **Download and SHA-256-verify every uploaded JUnit artifact ZIP & XML:**
    - List all 5 artifacts (`junit-shard-1` .. `junit-shard-5`) via `gh api repos/seathatflowsinourveins/noesis/actions/runs/<RUN_ID>/artifacts` and capture each `id` and GitHub API `digest` (`sha256:...`).
    - Download each ZIP (`gh api repos/seathatflowsinourveins/noesis/actions/artifacts/<ARTIFACT_ID>/zip > /tmp/junit-shard-<N>.zip`), confirm `sha256sum /tmp/junit-shard-<N>.zip` matches the API `digest` bit-for-bit, extract `junit-shard-<N>.xml`, and record both ZIP and XML SHA-256 digests.
@@ -153,6 +153,7 @@ Both WSL audits reject coverage receipts more than 120 seconds old or more than 
    - Collect the exact repository `node_id` inventory under single-process resource caps:
      `env -u INSPECT_LOG_DIR TMPDIR=/tmp OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 uv run --no-sync pytest -p no:xdist -p no:cacheprovider --collect-only -q --no-header`
    - Map each JUnit `<testcase classname=... name=... time=...>` to its exact full `node_id` (`tests/.../file.py::[Class::]test_name[param]`), ignoring module-level optional-group skips (`classname=""`), and report any newly collected (`missing`) and stale (`obsolete`) node IDs separately without keeping stale keys in `.test_durations`.
+   - **Live Drift Policy (Zero Deadlock):** Ordinary CI runs `tests/test_github_landing_governance.py::test_test_durations_schema_bijection_and_pair_integrity`, surfacing any non-zero `missing_node_ids` or `obsolete_keys` by name via `UserWarning` within the bounded PR window (`<= 25` missing, `<= 10` obsolete) so a PR can obtain a green hosted run before refreshing, and failing closed once either ceiling is exceeded.
 4. **Write `.test_durations`, bind per-pair provenance, and verify:**
    - Write sorted JSON (`json.dumps(durations, sort_keys=True, indent=4) + "\n"`) to `.test_durations`.
    - Compute the canonical ordered `(node_id, duration)` `pairs_sha256` over sorted `f"{node_id}\0{float(val):.6f}\n"` UTF-8 lines and update `TEST_DURATIONS_PROVENANCE` in `tests/test_github_landing_governance.py` (`run_id`, `commit_sha`, `shard_count`, `pair_count`, `pairs_sha256`, and per-shard `artifact_id` / `zip_sha256` / `xml_sha256`).
