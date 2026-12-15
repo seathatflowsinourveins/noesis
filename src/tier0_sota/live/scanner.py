@@ -8,6 +8,11 @@ import logging
 import math
 import os
 import re
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover
+    _fcntl = None
 import stat
 import statistics
 import subprocess
@@ -18,7 +23,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -2082,20 +2087,354 @@ def _parse_trade_conditions(raw_conditions: Any) -> set[str]:
     return out
 
 
+DEFAULT_SSR_STATE_FILENAME: Final[str] = "ssr_rule201_state.json"
+_SSR_TRIGGER_MULT = Decimal("0.90")
+LOG = logging.getLogger(__name__)
+
+
+class SsrStateCorruptError(ValueError):
+    """Raised when a persisted Reg SHO Rule 201 SSR state file is corrupt or unreadable."""
+
+
+def next_xnys_trading_day(session_day: date) -> date:
+    """Resolve the next XNYS equity trading session date after ``session_day``."""
+    from tier0_sota.discovery import get_xnys_calendar
+
+    try:
+        cal = get_xnys_calendar()
+        iso = session_day.isoformat()
+        if cal.is_session(iso):
+            nxt = cal.next_session(iso)
+        else:
+            nxt = cal.date_to_session(iso, direction="next")
+        return date(nxt.year, nxt.month, nxt.day)
+    except Exception:  # noqa: BLE001
+        nxt_d = session_day + timedelta(days=1)
+        while nxt_d.weekday() >= 5:
+            nxt_d += timedelta(days=1)
+        return nxt_d
+
+
+def previous_xnys_trading_day(session_day: date) -> date:
+    """Resolve the prior XNYS equity trading session date before ``session_day``."""
+    from tier0_sota.discovery import get_xnys_calendar
+
+    try:
+        cal = get_xnys_calendar()
+        iso = session_day.isoformat()
+        if cal.is_session(iso):
+            prev = cal.previous_session(iso)
+        else:
+            prev = cal.date_to_session(iso, direction="previous")
+        return date(prev.year, prev.month, prev.day)
+    except Exception:  # noqa: BLE001
+        prev_d = session_day - timedelta(days=1)
+        while prev_d.weekday() >= 5:
+            prev_d -= timedelta(days=1)
+        return prev_d
+
+
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_ssr_strict_iso_date(raw: Any) -> date | None:
+    """Parse exact YYYY-MM-DD date string or date object (rejects trailing garbage)."""
+    if isinstance(raw, (datetime, bool)):
+        return None
+    if isinstance(raw, date):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if _STRICT_ISO_DATE_RE.match(text):
+            try:
+                return date.fromisoformat(text)
+            except ValueError:
+                return None
+    return None
+
+
+def _parse_iso_date_opt(raw: date | str | None) -> date | None:
+    if isinstance(raw, datetime):
+        return raw.astimezone(_NY_TZ).date() if raw.tzinfo else raw.date()
+    return _parse_ssr_strict_iso_date(raw)
+
+
+def _bar_et_date(bar: Any) -> date | None:
+    ts = _ga(bar, "timestamp")
+    if isinstance(ts, datetime):
+        dt = (
+            ts.astimezone(_NY_TZ)
+            if ts.tzinfo is not None
+            else ts.replace(tzinfo=UTC).astimezone(_NY_TZ)
+        )
+        return dt.date()
+    t_ns = _ga(bar, "t_ns")
+    if isinstance(t_ns, (int, float)) and not isinstance(t_ns, bool) and t_ns > 0:
+        return datetime.fromtimestamp(float(t_ns) / 1e9, tz=UTC).astimezone(_NY_TZ).date()
+    return None
+
+
+def _ssr_drop_breached(low_px: float, ref_close: float) -> bool:
+    """Exact Decimal Rule 201 threshold check (low <= ref_close * 0.90), avoiding float drift."""
+    if (
+        not (math.isfinite(low_px) and math.isfinite(ref_close))
+        or low_px <= 0.0
+        or ref_close <= 0.0
+    ):
+        return False
+    return Decimal(str(low_px)) <= Decimal(str(ref_close)) * _SSR_TRIGGER_MULT
+
+
+def load_persisted_ssr_active_map(
+    path: Path | None, *, as_of_date: date | None = None
+) -> dict[str, date]:
+    """Load persisted Reg SHO Rule 201 active-until dates, failing closed on corrupt JSON."""
+    if path is None or not path.is_file():
+        return {}
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise SsrStateCorruptError(f"Duplicate JSON key {k!r} in SSR state file {path}")
+            obj[k] = v
+        return obj
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys)
+    except SsrStateCorruptError:
+        LOG.error("Persisted SSR state file %s contains duplicate JSON keys", path)
+        raise
+    except (OSError, ValueError, TypeError) as exc:
+        LOG.error("Persisted SSR state file %s is corrupt/unreadable: %s", path, exc)
+        raise SsrStateCorruptError(f"Corrupt or unreadable SSR state file {path}: {exc}") from exc
+    if not isinstance(raw, Mapping):
+        LOG.error("Persisted SSR state file %s root payload is not a JSON object", path)
+        raise SsrStateCorruptError(f"Corrupt SSR state root in {path}: expected JSON object")
+    if "symbols" in raw:
+        entries = raw.get("symbols")
+        if not isinstance(entries, Mapping):
+            LOG.error("Persisted SSR state file %s has non-mapping 'symbols' field", path)
+            raise SsrStateCorruptError(f"Corrupt SSR state 'symbols' in {path}: expected mapping")
+    else:
+        entries = raw
+    out: dict[str, date] = {}
+    seen_syms: set[str] = set()
+    for sym_raw, val in entries.items():
+        if not isinstance(sym_raw, str) or not sym_raw.strip():
+            LOG.error("Persisted SSR state file %s has empty/invalid symbol key %r", path, sym_raw)
+            raise SsrStateCorruptError(f"Corrupt SSR empty symbol key {sym_raw!r} in {path}")
+        sym = sym_raw.strip().upper()
+        if sym in seen_syms:
+            LOG.error("Persisted SSR state file %s has duplicate normalized symbol %s", path, sym)
+            raise SsrStateCorruptError(f"Duplicate normalized symbol {sym!r} in {path}")
+        seen_syms.add(sym)
+        until_raw = val.get("active_until_date") if isinstance(val, Mapping) else val
+        until_d = _parse_ssr_strict_iso_date(until_raw)
+        if until_d is None:
+            LOG.error("Persisted SSR state file %s has invalid date for %s: %r", path, sym, val)
+            raise SsrStateCorruptError(f"Corrupt SSR active_until_date for {sym} in {path}")
+        if as_of_date is not None and as_of_date > until_d:
+            continue
+        out[sym] = until_d
+    return out
+
+
+def save_persisted_ssr_active_map(
+    path: Path | None,
+    active_until_by_symbol: Mapping[str, date],
+    *,
+    as_of_date: date | None = None,
+    generated_at_utc: str | None = None,
+) -> None:
+    """Persist active Reg SHO Rule 201 carry-over dates with locked read-merge-write."""
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        if _fcntl is not None:
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+        else:  # pragma: no cover
+            LOG.warning("fcntl unavailable on this platform; SSR ledger merge is unlocked")
+        try:
+            merged: dict[str, date] = {}
+            if path.is_file():
+                for sym_e, until_e in load_persisted_ssr_active_map(
+                    path, as_of_date=as_of_date
+                ).items():
+                    merged[sym_e] = until_e
+            for sym_raw, until_d in active_until_by_symbol.items():
+                sym = sym_raw.strip().upper()
+                if not sym:
+                    continue
+                if as_of_date is not None and as_of_date > until_d:
+                    continue
+                prev = merged.get(sym)
+                if prev is None or until_d > prev:
+                    merged[sym] = until_d
+            pruned = {sym: until_d.isoformat() for sym, until_d in sorted(merged.items())}
+            payload = {
+                "schema_version": "tier0.ssr-rule201-state.v1",
+                "generated_at_utc": generated_at_utc or datetime.now(UTC).isoformat(),
+                "as_of_et_date": as_of_date.isoformat() if as_of_date is not None else None,
+                "symbols": pruned,
+            }
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(path)
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+
+
+def evaluate_ssr_rule201_state(
+    bars: Sequence[Any],
+    sess: str,
+    prior_close: float | None,
+    current_move_pct: float,
+    *,
+    now_utc: datetime | None = None,
+    active_until_date: date | str | None = None,
+    prior_session_low: float | None = None,
+    prior_session_ref_close: float | None = None,
+    current_price: float | None = None,
+) -> dict[str, Any]:
+    """Compute SEC Reg SHO Rule 201 SSR state with exact T -> T+1 XNYS carry-over parity.
+
+    Mirrors ``sim_modules.RegShoRule201SsrModule``: once triggered by a >= 10% drop below prior
+    close on session date ``D``, SSR remains active for the remainder of ``D`` plus the entire
+    next XNYS trading day ``D_next``.
+    """
+    bars_by_day: dict[date, list[Any]] = {}
+    for b in bars or ():
+        bd = _bar_et_date(b)
+        if bd is not None:
+            bars_by_day.setdefault(bd, []).append(b)
+    sorted_days = sorted(bars_by_day)
+    cur_day: date | None = (
+        now_utc.astimezone(_NY_TZ).date()
+        if now_utc is not None
+        else (sorted_days[-1] if sorted_days else None)
+    )
+
+    carried_over_t1 = False
+    triggered_today = False
+    trigger_date: date | None = None
+    until_day: date | None = None
+
+    persisted_until = _parse_iso_date_opt(active_until_date)
+    if persisted_until is not None and (cur_day is None or cur_day <= persisted_until):
+        carried_over_t1 = True
+        until_day = persisted_until
+
+    if (
+        prior_session_low is not None
+        and prior_session_ref_close is not None
+        and _ssr_drop_breached(float(prior_session_low), float(prior_session_ref_close))
+    ):
+        prev_day = previous_xnys_trading_day(cur_day) if cur_day is not None else None
+        prev_until = next_xnys_trading_day(prev_day) if prev_day is not None else None
+        if cur_day is None or prev_until is None or cur_day <= prev_until:
+            carried_over_t1 = True
+            if trigger_date is None and prev_day is not None:
+                trigger_date = prev_day
+            if prev_until is not None and (until_day is None or prev_until > until_day):
+                until_day = prev_until
+
+    if len(sorted_days) >= 2:
+        for idx in range(1, len(sorted_days)):
+            day = sorted_days[idx]
+            if cur_day is not None and day >= cur_day:
+                continue
+            prev_day_bars = bars_by_day[sorted_days[idx - 1]]
+            prev_rth_bars = [b for b in prev_day_bars if _bar_session(b) == "RTH"]
+            prev_closes_in_bars = [
+                c for b in (prev_rth_bars or prev_day_bars) if (c := _f(_ga(b, "close"), 0.0)) > 0.0
+            ]
+            # SEC Reg SHO Rule 201 triggers strictly on regular-trading-hours (RTH) trades.
+            day_rth_bars = [b for b in bars_by_day[day] if _bar_session(b) == "RTH"]
+            day_lows = [
+                lo
+                for b in day_rth_bars
+                if (lo := _f(_ga(b, "low"), _f(_ga(b, "close"), 0.0))) > 0.0
+            ]
+            if (
+                prev_closes_in_bars
+                and day_lows
+                and _ssr_drop_breached(min(day_lows), prev_closes_in_bars[-1])
+            ):
+                d_until = next_xnys_trading_day(day)
+                if cur_day is None or cur_day <= d_until:
+                    carried_over_t1 = True
+                    trigger_date = day
+                    if until_day is None or d_until > until_day:
+                        until_day = d_until
+
+    # SEC Reg SHO Rule 201(b)(1)(i) triggers only on an RTH trade <= prior_close * 0.90.
+    # Always inspect all earlier-today RTH bars even when now is AFTER_HOURS / OVERNIGHT so a
+    # same-day RTH breach is never dropped after 16:00 ET, while AH-only / PM-only drops do not
+    # falsely trigger Rule 201.
+    if sess == "RTH" and (
+        (
+            current_price is not None
+            and prior_close is not None
+            and _ssr_drop_breached(float(current_price), float(prior_close))
+        )
+        or (math.isfinite(current_move_pct) and Decimal(str(current_move_pct)) <= Decimal("-10.0"))
+    ):
+        triggered_today = True
+    elif prior_close is not None and prior_close > 0.0 and bars:
+        if cur_day is not None and bars_by_day:
+            cur_bars = bars_by_day.get(cur_day, [])
+            target = [b for b in cur_bars if _bar_session(b) == "RTH"]
+        else:
+            target = [b for b in bars if _bar_session(b) == "RTH"]
+            if not target and sess == "RTH" and all(_bar_et_date(b) is None for b in bars):
+                target = list(bars)
+        lows = [lo for b in target if (lo := _f(_ga(b, "low"), _f(_ga(b, "close"), 0.0))) > 0.0]
+        if lows and _ssr_drop_breached(min(lows), float(prior_close)):
+            triggered_today = True
+
+    if triggered_today and cur_day is not None:
+        trigger_date = cur_day
+        today_until = next_xnys_trading_day(cur_day)
+        if until_day is None or today_until > until_day:
+            until_day = today_until
+
+    return {
+        "ssr_active": bool(triggered_today or carried_over_t1),
+        "ssr_triggered_today": triggered_today,
+        "ssr_carried_over_t1": carried_over_t1,
+        "ssr_trigger_date": trigger_date.isoformat() if trigger_date is not None else None,
+        "ssr_active_until_date": until_day.isoformat() if until_day is not None else None,
+    }
+
+
 def _compute_ssr_active(
-    bars: Sequence[Any], sess: str, prior_close: float | None, current_move_pct: float
+    bars: Sequence[Any],
+    sess: str,
+    prior_close: float | None,
+    current_move_pct: float,
+    *,
+    now_utc: datetime | None = None,
+    active_until_date: date | str | None = None,
+    prior_session_low: float | None = None,
+    prior_session_ref_close: float | None = None,
 ) -> bool:
-    """Compute live Reg SHO Rule 201 SSR flag (<= -10.0% drop vs prior_close)."""
-    if current_move_pct <= -10.0:
-        return True
-    if prior_close is None or prior_close <= 0.0 or not bars:
-        return False
-    sess_bars = [b for b in bars if _bar_session(b) == sess] if sess != "CLOSED" else []
-    target = sess_bars or list(bars)
-    lows = [lo for b in target if (lo := _f(_ga(b, "low"), _f(_ga(b, "close"), 0.0))) > 0.0]
-    if not lows:
-        return False
-    return (((min(lows) / prior_close) - 1.0) * 100.0) <= -10.0
+    """Compute live Reg SHO Rule 201 SSR flag (current-day trigger + T -> T+1 carry-over)."""
+    return bool(
+        evaluate_ssr_rule201_state(
+            bars,
+            sess,
+            prior_close,
+            current_move_pct,
+            now_utc=now_utc,
+            active_until_date=active_until_date,
+            prior_session_low=prior_session_low,
+            prior_session_ref_close=prior_session_ref_close,
+        )["ssr_active"]
+    )
 
 
 def _detect_technical_breakout_leader(
@@ -6793,6 +7132,10 @@ class ExtremeMoverScanner:
     catalyst_schedule: Any | None = None
     market_data_budgeter: AlgoTraderPlusBudgeter | None = None
     df10_baselines_path: Path | None = None
+    ssr_state_path: Path | None = None
+    _ssr_active_until_date: dict[str, date] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     observer: ObserverCycle | None = None
     observer_account: str | None = None
@@ -8669,6 +9012,32 @@ class ExtremeMoverScanner:
         playback_by_sym = _load_persymbol_mtf_playback_lookup(playback_dir, as_of_utc=now)
 
         now_ny = now.astimezone(_NY_TZ)
+        cur_et_day = now_ny.date()
+        eff_ssr_state_path = self.ssr_state_path
+        if eff_ssr_state_path is None:
+            if output_path is not None:
+                eff_ssr_state_path = output_path.parent / DEFAULT_SSR_STATE_FILENAME
+            elif self.grand_market_ranking_path is not None:
+                eff_ssr_state_path = (
+                    self.grand_market_ranking_path.parent / DEFAULT_SSR_STATE_FILENAME
+                )
+        active_ssr_until: dict[str, date] = {
+            k: v for k, v in self._ssr_active_until_date.items() if cur_et_day <= v
+        }
+        ssr_state_corrupt = False
+        try:
+            persisted_ssr = load_persisted_ssr_active_map(eff_ssr_state_path, as_of_date=cur_et_day)
+        except SsrStateCorruptError:
+            LOG.error(
+                "Persisted SSR state %s is corrupt; failing closed for all symbols until repaired",
+                eff_ssr_state_path,
+            )
+            ssr_state_corrupt = True
+            persisted_ssr = {}
+        for sym_k, until_d in persisted_ssr.items():
+            prev_u = active_ssr_until.get(sym_k)
+            if prev_u is None or until_d > prev_u:
+                active_ssr_until[sym_k] = until_d
         elapsed_rth_mins = (now_ny.hour * 60 + now_ny.minute + now_ny.second / 60.0) - 570.0
         scored: list[dict[str, Any]] = []
         for sym, meta in cands.items():
@@ -8716,8 +9085,6 @@ class ExtremeMoverScanner:
                 if snap_prev_close is not None
                 else _resolve_prior_close(sb, sess, px)
             )
-            ssr_active = _compute_ssr_active(sb, sess, prior_close, mv)
-            annual_borrow_rate = INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(sym, 0.0)
             bar_sess_match = (
                 bar_close is not None
                 and eng.classify_us_equity_session_et(
@@ -8725,6 +9092,42 @@ class ExtremeMoverScanner:
                 )
                 == sess
             )
+            rth_confirmed_px = px if (sess == "RTH" and bar_sess_match) else None
+            rth_prior_close_move_pct = (
+                float(
+                    ((Decimal(str(px)) / Decimal(str(prior_close))) - Decimal("1")) * Decimal("100")
+                )
+                if (
+                    rth_confirmed_px is not None
+                    and prior_close is not None
+                    and math.isfinite(px)
+                    and math.isfinite(prior_close)
+                    and prior_close > 0.0
+                    and px > 0.0
+                )
+                else 0.0
+            )
+            ssr_state = evaluate_ssr_rule201_state(
+                sb,
+                sess,
+                prior_close,
+                rth_prior_close_move_pct,
+                now_utc=now,
+                active_until_date=active_ssr_until.get(sym),
+                current_price=rth_confirmed_px,
+            )
+            ssr_active = bool(ssr_state["ssr_active"] or ssr_state_corrupt)
+            ssr_carried_over_t1 = bool(ssr_state["ssr_carried_over_t1"])
+            ssr_active_until_iso = ssr_state["ssr_active_until_date"] or (
+                cur_et_day.isoformat() if ssr_state_corrupt else None
+            )
+            if ssr_active_until_iso is not None:
+                parsed_u = _parse_iso_date_opt(ssr_active_until_iso)
+                if parsed_u is not None:
+                    prev_u = active_ssr_until.get(sym)
+                    if prev_u is None or parsed_u > prev_u:
+                        active_ssr_until[sym] = parsed_u
+            annual_borrow_rate = INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(sym, 0.0)
             is_ext = (
                 sess != "CLOSED"
                 and bar_close is not None
@@ -9137,6 +9540,8 @@ class ExtremeMoverScanner:
                     "last_price": round(px, 4),
                     "prior_close": prior_close,
                     "ssr_active": ssr_active,
+                    "ssr_carried_over_t1": ssr_carried_over_t1,
+                    "ssr_active_until_date": ssr_active_until_iso,
                     "annual_borrow_rate": annual_borrow_rate,
                     "session_move_pct": round(mv, 2),
                     "daily_change_pct": round(daily_mv, 2)
@@ -9791,12 +10196,28 @@ class ExtremeMoverScanner:
         )
         if observer:
             observer.timings["ranking_and_write"] = time.monotonic() - ranking_started
+        self._ssr_active_until_date.clear()
+        self._ssr_active_until_date.update(
+            {k: v for k, v in active_ssr_until.items() if cur_et_day <= v}
+        )
+        if eff_ssr_state_path is not None and not ssr_state_corrupt:
+            save_persisted_ssr_active_map(
+                eff_ssr_state_path,
+                self._ssr_active_until_date,
+                as_of_date=cur_et_day,
+                generated_at_utc=now.isoformat(),
+            )
+        ssr_active_symbols_map = {
+            k: v.isoformat() for k, v in sorted(self._ssr_active_until_date.items())
+        }
         manifest = {
             **({"observer": observer.evidence()} if observer else {}),
             "schema_version": "tier0.whole-market-movers.v2",
             **scan_observation,
             "generated_at_utc": now.isoformat(),
             SCAN_CODE_DIGEST_FIELD: scan_code_digest,
+            "ssr_active_symbols": ssr_active_symbols_map,
+            "ssr_state_corrupt": ssr_state_corrupt,
             "scan_clock_evidence": scan_clock_evidence,
             "market_data_feed": feed.value,
             "market_data_budgeter": self._market_data_budgeter().snapshot(),
@@ -11857,6 +12278,8 @@ def build_live_lane_preset_bundle(
                 "stop_price": row.get("initial_stop_px"),
                 "prior_close": row.get("prior_close"),
                 "ssr_active": bool(row.get("ssr_active")),
+                "ssr_carried_over_t1": bool(row.get("ssr_carried_over_t1")),
+                "ssr_active_until_date": row.get("ssr_active_until_date"),
                 "annual_borrow_rate": row.get("annual_borrow_rate"),
                 "darkpool_trf_ratio": row.get("darkpool_trf_ratio"),
                 "trf_block_ratio": row.get("trf_block_ratio"),
