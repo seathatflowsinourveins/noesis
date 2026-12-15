@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -323,7 +326,7 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "gridData": {"w": 20, "h": 11},
     },
     "tier0_live_momentum_alerts": {
-        "name": "Live Alerts (Alertmanager :9093 + Prometheus :9090)",
+        "name": "Live Alerts (Alertmanager :19093/:9093 + Prometheus :19090/:9090)",
         "description": "Live Prometheus rules and Alertmanager firing/active alerts rendered in FINOS AgGrid.",  # noqa: E501
         "category": "Tier-0 Live Execution",
         "type": "aggrid-table",
@@ -3841,12 +3844,16 @@ def _sanitize_loopback_alert_url(raw: Any, fallback: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, safe_query, ""))
 
 
-def _resolve_loopback_service_urls(env_var: str, defaults: tuple[str, ...]) -> tuple[str, ...]:
+def _resolve_loopback_service_urls(
+    env_var: str, defaults: tuple[str, ...]
+) -> tuple[tuple[str, ...], str | None]:
     raw = os.environ.get(env_var, "").strip()
     if raw:
         norm = _normalize_loopback_service_url(raw)
-        return (norm,) if norm is not None else ()
-    return defaults
+        if norm is None:
+            return (), f"disallowed_url:{env_var}"
+        return (norm,), None
+    return defaults, None
 
 
 def _service_source_label(service: str, base_url: str | None, fallback_port: int) -> str:
@@ -3860,47 +3867,159 @@ def _service_source_label(service: str, base_url: str | None, fallback_port: int
     return f"{service}:{fallback_port}"
 
 
-def _fetch_loopback_json(url: str, default: Any, timeout: float = 1.5) -> Any:
+def _is_connect_unavailable_error(exc: BaseException) -> bool:
+    """Return True strictly for pre-connection transport refusal/unreachable errors."""
+    if isinstance(
+        exc, (TimeoutError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError)
+    ):
+        return False
+    if isinstance(exc, (ConnectionRefusedError, socket.gaierror)):
+        return True
+    if isinstance(exc, OSError):
+        return exc.errno in {
+            errno.ECONNREFUSED,
+            errno.ENETUNREACH,
+            errno.EHOSTUNREACH,
+            errno.EADDRNOTAVAIL,
+        }
+    return False
+
+
+def _fetch_loopback_json_checked(
+    url: str,
+    *,
+    expected_type: type[Any] | None = None,
+    timeout: float = 1.5,
+) -> tuple[str, Any, str | None]:
+    """Fetch loopback JSON distinguishing connect refusal from header/body/HTTP/JSON faults."""
     if _normalize_loopback_service_url(url) is None:
-        return default
+        return "disallowed_url", None, "non_loopback_or_malformed_url"
     try:
-        with _NO_REDIRECT_OPENER.open(url, timeout=timeout) as resp:  # noqa: S310
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
-        return default
+        resp = _NO_REDIRECT_OPENER.open(url, timeout=timeout)  # noqa: S310
+    except urllib.error.HTTPError as exc:
+        return "http_error", None, f"http_{exc.code}"
+    except http.client.HTTPException as exc:
+        return "response_read_error", None, type(exc).__name__
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, BaseException) and _is_connect_unavailable_error(reason):
+            return "transport_error", None, type(reason).__name__
+        return "response_read_error", None, type(reason).__name__
+    except (OSError, TimeoutError) as exc:
+        if _is_connect_unavailable_error(exc):
+            return "transport_error", None, type(exc).__name__
+        return "response_read_error", None, type(exc).__name__
+    try:
+        with resp:
+            raw_body = resp.read().decode("utf-8", errors="replace")
+    except (http.client.HTTPException, OSError, TimeoutError) as exc:
+        return "response_read_error", None, type(exc).__name__
+    try:
+        parsed = json.loads(raw_body)
+    except (json.JSONDecodeError, ValueError):
+        return "invalid_json", None, "json_decode_error"
+    if expected_type is not None and not isinstance(parsed, expected_type):
+        return "invalid_json", None, f"unexpected_json_type:{type(parsed).__name__}"
+    return "ok", parsed, None
+
+
+def _fetch_loopback_json(url: str, default: Any, timeout: float = 1.5) -> Any:
+    status, parsed, _ = _fetch_loopback_json_checked(url, timeout=timeout)
+    return parsed if status == "ok" else default
 
 
 def _fetch_loopback_json_first(
     base_urls: tuple[str, ...],
     path: str,
     default: Any,
+    *,
+    expected_type: type[Any] | None = None,
     timeout: float = 1.5,
-) -> tuple[str | None, Any]:
-    sentinel = object()
+) -> tuple[str | None, Any, str, str | None]:
+    """Try candidate loopback URLs, falling back ONLY on transport unavailability."""
+    last_status = "unavailable"
+    last_detail: str | None = "no_candidates"
     for base in base_urls:
-        data = _fetch_loopback_json(f"{base}{path}", sentinel, timeout=timeout)
-        if data is not sentinel:
-            return base, data
-    return None, default
+        status, data, detail = _fetch_loopback_json_checked(
+            f"{base}{path}", expected_type=expected_type, timeout=timeout
+        )
+        if status == "ok":
+            return base, data, "ok", None
+        last_status, last_detail = status, detail
+        # Never mask a responding primary's HTTP/redirect/JSON fault with a stale legacy source.
+        if status != "transport_error":
+            return base, default, status, detail
+    return None, default, last_status, last_detail
 
 
 @app.get("/tier0/live-momentum-alerts")
 def live_momentum_alerts() -> list[dict[str, Any]]:
     """Live Alertmanager (:19093/:9093) + Prometheus (:19090/:9090) SOTA momentum & trailing alerts."""  # noqa: E501
     rows: list[dict[str, Any]] = []
-    am_candidates = _resolve_loopback_service_urls(
+    am_candidates, am_cfg_err = _resolve_loopback_service_urls(
         "TIER0_ALERTMANAGER_URL", _DEFAULT_ALERTMANAGER_URLS
     )
-    prom_candidates = _resolve_loopback_service_urls(
+    prom_candidates, prom_cfg_err = _resolve_loopback_service_urls(
         "TIER0_PROMETHEUS_URL", _DEFAULT_PROMETHEUS_URLS
     )
-    am_base, am_alerts = _fetch_loopback_json_first(am_candidates, "/api/v2/alerts", [])
-    prom_base, prom_rules = _fetch_loopback_json_first(prom_candidates, "/api/v1/rules", {})
+    if am_cfg_err:
+        am_base, am_alerts, am_status, am_detail = None, [], "disallowed_url", am_cfg_err
+    else:
+        am_base, am_alerts, am_status, am_detail = _fetch_loopback_json_first(
+            am_candidates, "/api/v2/alerts", [], expected_type=list
+        )
+    if prom_cfg_err:
+        prom_base, prom_rules, prom_status, prom_detail = None, {}, "disallowed_url", prom_cfg_err
+    else:
+        prom_base, prom_rules, prom_status, prom_detail = _fetch_loopback_json_first(
+            prom_candidates, "/api/v1/rules", {}, expected_type=dict
+        )
+        if prom_status == "ok":
+            raw_p_status = prom_rules.get("status") if isinstance(prom_rules, dict) else None
+            raw_p_data = prom_rules.get("data") if isinstance(prom_rules, dict) else None
+            if raw_p_status != "success":
+                err_msg = (
+                    prom_rules.get("error") or raw_p_status or "missing_status"
+                    if isinstance(prom_rules, dict)
+                    else "invalid_payload"
+                )
+                prom_status, prom_detail, prom_rules = "api_error", str(err_msg), {}
+            elif not isinstance(raw_p_data, dict) or not isinstance(raw_p_data.get("groups"), list):
+                prom_status, prom_detail, prom_rules = (
+                    "invalid_json",
+                    "missing_or_invalid_data_groups",
+                    {},
+                )
     am_source = _service_source_label("alertmanager", am_base, 19093)
     prom_source = _service_source_label("prometheus", prom_base, 19090)
     prom_ui_base = prom_base or (
         prom_candidates[0] if prom_candidates else _DEFAULT_PROMETHEUS_URLS[0]
     )
+    for svc_name, svc_source, svc_status, svc_detail in (
+        ("ALERTMANAGER", am_source, am_status, am_detail),
+        ("PROMETHEUS", prom_source, prom_status, prom_detail),
+    ):
+        if svc_status != "ok":
+            rows.append(
+                {
+                    "source": svc_source,
+                    "alertname": f"{svc_name}_SOURCE_{svc_status.upper()}",
+                    "state": f"SOURCE_{svc_status.upper()}",
+                    "category": "source_health",
+                    "severity": "warning",
+                    "symbol_or_scope": "FARM",
+                    "session": "",
+                    "summary": (
+                        f"{svc_source} probe failed ({svc_status}: {svc_detail or 'unknown'})"
+                    ),
+                    "description": (
+                        "Fail-closed source health row: primary HTTP/JSON errors never fall back "
+                        "to legacy ports; unavailable sources never masquerade as healthy empty."
+                    ),
+                    "starts_at_utc": "",
+                    "source_url": f"{prom_ui_base}/alerts",
+                }
+            )
 
     seen_active: set[tuple[str, str]] = set()
     if isinstance(am_alerts, list):
