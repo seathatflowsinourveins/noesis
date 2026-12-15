@@ -1215,6 +1215,15 @@ class PendingEntryRepeg:
             and guard.pending_entry_qty is None
         )
 
+    @property
+    def supervises_ttl(self) -> bool:
+        # Exhausting the price ladder does not retire the resting PAPER order.
+        return (
+            self.lane.environment == "PAPER"
+            and self.ttl_secs is not None
+            and self.submitted_mono > 0.0
+        )
+
 
 def reconcile_pending_entry_repeg(
     repeg: PendingEntryRepeg,
@@ -1305,7 +1314,7 @@ def reconcile_pending_entry_repeg(
         repeg.completed = True
         return "TTL_CANCELED_PARTIAL" if filled_qty > Decimal("0") else "TTL_CANCELED_UNFILLED"
     if repeg.repeg_count >= repeg.max_repegs:
-        repeg.completed = True
+        repeg.completed = not repeg.supervises_ttl
         return "MAX_REPEGS_REACHED"
     if now_m - repeg.last_repeg_mono < repeg.cadence_secs:
         return "CADENCE_WAIT"
@@ -1418,7 +1427,7 @@ def reconcile_pending_entry_repeg(
     if target_limit == repeg.current_limit_price:
         repeg.repeg_count = next_step
         repeg.last_repeg_mono = now_m
-        if repeg.repeg_count >= repeg.max_repegs:
+        if repeg.repeg_count >= repeg.max_repegs and not repeg.supervises_ttl:
             repeg.completed = True
         return "NOOP_UNCHANGED"
     try:
@@ -1447,7 +1456,7 @@ def reconcile_pending_entry_repeg(
     repeg.last_repeg_mono = now_m
     repeg.lane.counters["entry_repegs"] = repeg.lane.counters.get("entry_repegs", 0) + 1
     repeg.lane.record_rpm_activity("entry_repegs", now_epoch)
-    if repeg.repeg_count >= repeg.max_repegs:
+    if repeg.repeg_count >= repeg.max_repegs and not repeg.supervises_ttl:
         repeg.completed = True
     return "REPEGGED"
 
@@ -24542,10 +24551,11 @@ def run_execution(
         prior_same_closed = False
         latest_closed_dt: datetime | None = None
         latest_closed_cause: str | None = None
-        prior_opp_closed = False
+        latest_opp_closed_dt: datetime | None = None
         same_session_prior_fires = 0
+        now_cd = datetime.now(UTC)
         et_day_start_utc = (
-            datetime.now(ZoneInfo("America/New_York"))
+            now_cd.astimezone(ZoneInfo("America/New_York"))
             .replace(hour=0, minute=0, second=0, microsecond=0)
             .astimezone(UTC)
         )
@@ -24570,7 +24580,6 @@ def run_execution(
                     same_session_prior_fires += int(fire_row[0] or 0)
                 # An entry the broker refused never was a position: it makes the next
                 # candidate neither a re-entry nor a reverse.
-                now_cd = datetime.now(UTC)
                 cd_qty = MICRO_LIVE_MAX_QTY if is_live and is_live_micro_1share_enabled() else None
                 loser_secs = _lane_reentry_cooldown_secs(lane, exit_in_profit=False)
                 winner_secs = _lane_reentry_cooldown_secs(
@@ -24635,13 +24644,25 @@ def run_execution(
                     if latest_closed_dt is None or l_dt >= latest_closed_dt:
                         latest_closed_dt = l_dt
                         latest_closed_cause = l_cause
-                if db.execute(
-                    "SELECT 1 FROM paper_entry_decisions WHERE symbol=? AND side<>? "
-                    "AND closed_at IS NOT NULL "
-                    "AND (close_cause IS NULL OR NOT starts_with(close_cause, ?)) LIMIT 1",
-                    [sym, side, _ENTRY_REJECT_CAUSE_PREFIX],
-                ).fetchone():
-                    prior_opp_closed = True
+                # Preserve historical LIVE owner lineage. Only a close in today's
+                # New York session can confer a PAPER reversal exemption.
+                opposite = db.execute(
+                    "SELECT closed_at FROM paper_entry_decisions WHERE symbol=? AND side<>? "
+                    "AND closed_at IS NOT NULL AND (? OR closed_at BETWEEN ? AND ?) "
+                    "AND (close_cause IS NULL OR NOT starts_with(close_cause, ?)) "
+                    "ORDER BY closed_at DESC LIMIT 1",
+                    [sym, side, is_live, et_day_start_utc, now_cd, _ENTRY_REJECT_CAUSE_PREFIX],
+                ).fetchone()
+                if opposite is not None:
+                    opp_dt = opposite[0]
+                    if opp_dt.tzinfo is None:
+                        opp_dt = opp_dt.replace(tzinfo=UTC)
+                    if latest_opp_closed_dt is None or opp_dt > latest_opp_closed_dt:
+                        latest_opp_closed_dt = opp_dt
+        # A later same-side close on any lane supersedes the earlier reversal.
+        prior_opp_closed = latest_opp_closed_dt is not None and (
+            is_live or latest_closed_dt is None or latest_opp_closed_dt > latest_closed_dt
+        )
         prior_fast_sell_closed = latest_closed_cause == "FAST_SELL_GAIN_PROTECT"
         if prior_opp_closed and "REVERSE" not in effective_origin:
             effective_origin = f"{effective_origin}_AUTO_REVERSE"
@@ -26534,7 +26555,7 @@ def run_execution(
                                 except Exception:
                                     supervision_faults["process"] += 1
                                     LOG.exception("Entry limit re-peg failed for %s", rp_sym)
-                                    repeg_item.completed = True
+                                    repeg_item.completed = not repeg_item.supervises_ttl
                                     rp_outcome = "ERROR"
                                 if repeg_item.completed:
                                     pending_entry_repegs.pop(rp_sym, None)
