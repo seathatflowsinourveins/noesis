@@ -22,6 +22,12 @@ from pydantic import ValidationError
 
 from tier0_sota import engine as _eng
 from tier0_sota import risk as _risk
+from tier0_sota.live.paper_farm import (
+    DECISIVE_MAX_SPREAD_BPS,
+    _decision_lineage,
+    evaluate_mtf_decisive_entry,
+    is_early_stage_explosive_runner,
+)
 from tier0_sota.tv.bridge import (
     DEFAULT_MANIFEST_DIR,
     MAX_INPUT_AGE_MS,
@@ -1521,7 +1527,10 @@ def _resolve_row_decisive_metrics(
     regime_int: int,
 ) -> dict[str, Any]:
     """Resolve or lazily compute Wave 12 decisive metrics & scaled qty preserving qty=1 baseline."""
-    from tier0_sota.live.scanner import evaluate_decisive_moment_and_quality
+    from tier0_sota.live.scanner import (
+        _decisive_cash_alloc_pct,
+        evaluate_decisive_moment_and_quality,
+    )
 
     fb = fallback if isinstance(fallback, Mapping) else {}
     merged: dict[str, Any] = dict(fb)
@@ -1530,6 +1539,8 @@ def _resolve_row_decisive_metrics(
             merged[k] = v
     if merged.get("last_price") is None and entry_px > 0:
         merged["last_price"] = float(entry_px)
+    if merged.get("spread_bps") is None:
+        merged["spread_bps"] = _row_spread_bps(merged)
     mtf_sync_arg: Mapping[str, Any] | None = None
     raw_mtf = merged.get("mtf_summary")
     if isinstance(raw_mtf, Mapping) and raw_mtf.get("mtf_sync_state"):
@@ -1539,23 +1550,38 @@ def _resolve_row_decisive_metrics(
     elif regime_int == -1:
         mtf_sync_arg = {"mtf_sync_state": "STRONG_SHORT"}
 
-    computed = evaluate_decisive_moment_and_quality(merged, mtf_sync=mtf_sync_arg, side=side)
+    # Preserve an observed scanner score. Re-scoring a partial ticket can contradict Paper.
+    paper = evaluate_mtf_decisive_entry(
+        merged,
+        mtf_sync=mtf_sync_arg,
+        side="SHORT" if side in {"SHORT", "SELL", "SELL_SHORT"} else "LONG",
+        environment="PAPER",
+    )
     score = _opt_float(merged.get("decisive_confidence_score"), min_val=0.0)
+    if score is None and paper["admitted"]:
+        # Use a lazy scanner score for ranking only when it agrees with admission.
+        display = evaluate_decisive_moment_and_quality(merged, mtf_sync=mtf_sync_arg, side=side)
+        if not display["disarm_reasons"]:
+            score = float(display["decisive_confidence_score"])
     if score is None:
-        score = float(computed["decisive_confidence_score"])
-    conf_tier = str(merged.get("confidence_tier") or computed["confidence_tier"])
-    setup_mode = str(merged.get("decisive_setup_mode") or computed["decisive_setup_mode"])
-    qual_tier = str(merged.get("symbol_quality_tier") or computed["symbol_quality_tier"])
+        score = float(paper["decisive_confidence_score"])
+    conf_tier = str(merged.get("confidence_tier") or paper["confidence_tier"])
+    setup_mode = str(merged.get("decisive_setup_mode") or paper["decisive_setup_mode"])
+    qual_tier = str(merged.get("symbol_quality_tier") or paper["symbol_quality_tier"])
     alloc_pct = _opt_float(merged.get("recommended_cash_alloc_pct"), min_val=0.0)
     if alloc_pct is None:
-        alloc_pct = float(computed["recommended_cash_alloc_pct"])
-    raw_reasons = merged.get("disarm_reasons")
-    reasons = (
-        [str(x) for x in raw_reasons]
-        if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes))
-        else list(computed["disarm_reasons"])
+        alloc_pct = _decisive_cash_alloc_pct(conf_tier, qual_tier)
+    reasons = list(paper["disarm_reasons"])
+    disarmed = (
+        not paper["admitted"]
+        or bool(reasons)
+        or setup_mode == "DISARMED_FALSE_ALARM"
+        or merged.get("hold") is True
+        or str(merged.get("action_gate") or "").startswith("HOLD")
     )
-    disarmed = setup_mode == "DISARMED_FALSE_ALARM" or score < 65.0
+    if disarmed:
+        conf_tier = setup_mode = "DISARMED_FALSE_ALARM"
+        alloc_pct = 0.0
     rec_25k = _compute_scaled_recommended_qty(
         account_usd=Decimal("25000"),
         alloc_pct=alloc_pct,
@@ -1579,6 +1605,9 @@ def _resolve_row_decisive_metrics(
         "symbol_quality_tier": qual_tier,
         "recommended_cash_alloc_pct": round(alloc_pct, 2),
         "disarm_reasons": reasons,
+        "hold": disarmed,
+        "suggested_qty": 0 if disarmed else 1,
+        "order_eligible": False,
         "baseline_qty": 1,
         "recommended_qty_25k": rec_25k,
         "recommended_qty_100k": rec_100k,
@@ -1889,10 +1918,9 @@ def _build_order_level_row(
     )
     venue_handle = resolve_venue_order_handle(vp, session=active_sess, trailing_schedule=sched_name)
 
-    raw_spread_bps = _opt_float(
-        e.get("spread_bps") if e.get("spread_bps") is not None else b_row.get("spread_bps"),
-        min_val=0.0,
-    )
+    raw_spread_bps = _row_spread_bps(e)
+    if raw_spread_bps is None:
+        raw_spread_bps = _row_spread_bps(b_row)
     spread_bps_dec = (
         Decimal(str(round(raw_spread_bps, 2))) if raw_spread_bps is not None else Decimal("5")
     )
@@ -2201,12 +2229,14 @@ def _build_order_level_row(
         dict(raw_hist_ctx) if isinstance(raw_hist_ctx, Mapping) else {}
     )
     dec_metrics = _resolve_row_decisive_metrics(
-        e,
+        {**e, "action_gate": gate},
         fallback=b_row,
         entry_px=px,
         side=r_side,
         regime_int=regime_int,
     )
+    if "WIDE_SPREAD" in dec_metrics["disarm_reasons"]:
+        row["action_gate"] = "HOLD (WIDE_SPREAD)"
     m4_fields = _extract_m4_early_mover_fields(
         e,
         fallback=b_row,
@@ -2254,15 +2284,8 @@ def _build_order_level_row(
         "multifeed_signals_summary": multifeed_signals_summary,
         "mtf_summary": mtf_summary,
         "historical_context": historical_context,
-        "decisive_confidence_score": dec_metrics["decisive_confidence_score"],
-        "confidence_tier": dec_metrics["confidence_tier"],
-        "decisive_setup_mode": dec_metrics["decisive_setup_mode"],
-        "symbol_quality_tier": dec_metrics["symbol_quality_tier"],
-        "recommended_cash_alloc_pct": dec_metrics["recommended_cash_alloc_pct"],
-        "disarm_reasons": dec_metrics["disarm_reasons"],
-        "baseline_qty": 1,
-        "recommended_qty_25k": dec_metrics["recommended_qty_25k"],
-        "recommended_qty_100k": dec_metrics["recommended_qty_100k"],
+        **dec_metrics,
+        "spread_bps": raw_spread_bps,
         "technicals": technicals_dict,
         "early_detection": (
             dict(raw_ed)
@@ -2273,6 +2296,7 @@ def _build_order_level_row(
         ),
         "session_order_presets": card_session_presets,
         "momentum_trigger_reason": {
+            **_decision_lineage(e),
             "calibrated_category": cal_cat,
             "setup_signal": setup_signal,
             "liquidity_tier": liquidity_tier,
@@ -2619,7 +2643,7 @@ def build_half_auto_tickets(
         b_row = b_map.get(sym, {})
         live_eligible = live_scan and e.get("extreme_mover_eligible") is True
         row, ctx = _build_order_level_row(
-            e,
+            {**e, **_decision_lineage(e, movers)},
             rank=len(tickets) + 1,
             scanner_rank=_opt_int(e.get("rank")) or idx,
             active_sess=active_sess,
@@ -2689,7 +2713,7 @@ def build_half_auto_tickets(
                 if not cand_ok:
                     continue
                 row, ctx = _build_order_level_row(
-                    e,
+                    {**e, **_decision_lineage(e, movers)},
                     rank=len(tickets) + 1,
                     scanner_rank=_opt_int(e.get("rank")) or e_idx,
                     active_sess=active_sess,
@@ -3190,7 +3214,7 @@ def _row_is_disarmed_or_wide_spread(
     row: Mapping[str, Any],
     *,
     disarmed_syms: set[str] | None = None,
-    max_spread_bps: float = 35.0,
+    max_spread_bps: float | None = None,
     include_lazy_disarm: bool = True,
 ) -> bool:
     sym = str(row.get("symbol") or "").strip().upper()
@@ -3214,8 +3238,11 @@ def _row_is_disarmed_or_wide_spread(
         ):
             return True
     spr = _row_spread_bps(row)
-    if spr is not None and spr > max_spread_bps:
-        return True
+    if spr is not None:
+        if max_spread_bps is not None and spr > max_spread_bps:
+            return True
+        if spr > DECISIVE_MAX_SPREAD_BPS and not is_early_stage_explosive_runner(row):
+            return True
     return _row_has_negative_edge(row)
 
 
@@ -4393,6 +4420,15 @@ def _build_symbol_order_card(
         side=r_side,
         regime_int=eff_regime,
     )
+    # Legacy one-share Tier 3 presets show the fixed size illustration even on hold.
+    # The advisory quantity remains zero and a held ticket keeps its zero scaled sizes.
+    if (
+        "hold" not in row
+        and row.get("qty") == 1
+        and card_dec_metrics["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+        and card_dec_metrics["disarm_reasons"] == ["WIDE_SPREAD"]
+    ):
+        card_dec_metrics["recommended_qty_25k"] = card_dec_metrics["recommended_qty_100k"] = 1
     raw_row_tv = str(row.get("tv_symbol") or "").strip().upper()
     raw_ctx_tv = str(sym_ctx.get("tv_symbol") or "").strip().upper()
     resolved_tv_sym = (
@@ -4607,7 +4643,11 @@ def _build_symbol_order_card(
         "target_paper_lane": resolved_lane_acct,
         "target_lane_id": resolved_lane_id,
         "setup_playbook": playbook,
-        "action_gate": row.get("action_gate") or "STAGED_PINE_ALERT",
+        "action_gate": (
+            "HOLD (WIDE_SPREAD)"
+            if "WIDE_SPREAD" in card_dec_metrics["disarm_reasons"]
+            else row.get("action_gate") or "STAGED_PINE_ALERT"
+        ),
         "entry_ref_price": entry_px_f,
         "entry_limit_price": entry_limit_f,
         "stop_trigger_price": stop_trigger_f,
@@ -4657,15 +4697,7 @@ def _build_symbol_order_card(
         or BIDIRECTIONAL_PAIRS.get(sym),
         "shares_25k_defensive": sh_25k,
         "shares_100k_defensive": sh_100k,
-        "baseline_qty": 1,
-        "decisive_confidence_score": card_dec_metrics["decisive_confidence_score"],
-        "confidence_tier": card_dec_metrics["confidence_tier"],
-        "decisive_setup_mode": card_dec_metrics["decisive_setup_mode"],
-        "symbol_quality_tier": card_dec_metrics["symbol_quality_tier"],
-        "recommended_cash_alloc_pct": card_dec_metrics["recommended_cash_alloc_pct"],
-        "disarm_reasons": card_dec_metrics["disarm_reasons"],
-        "recommended_qty_25k": card_dec_metrics["recommended_qty_25k"],
-        "recommended_qty_100k": card_dec_metrics["recommended_qty_100k"],
+        **card_dec_metrics,
         "rvol": rvol_val,
         "darkpool_trf_ratio": dp_trf,
         "darkpool_trf_source": dp_src,
@@ -10334,12 +10366,7 @@ def build_tv_alert_and_screener_blueprints(
             side="SELL" if cside == "SELL" else "BUY",
             regime_int=macro_int,
         )
-        cspr = _row_spread_bps(cand)
         reasons = list(cdec["disarm_reasons"])
-        if cspr is not None and cspr > 35.0:
-            tok = f"WIDE_SPREAD_NOISE({cspr:.1f}bps)"
-            if tok not in reasons:
-                reasons.append(tok)
         if _row_has_negative_edge(cand) and "NEGATIVE_EDGE_DISARMED" not in reasons:
             reasons.append("NEGATIVE_EDGE_DISARMED")
         if csym in disarmed_syms and not reasons:
@@ -10412,7 +10439,7 @@ def build_tv_alert_and_screener_blueprints(
                 "change_pct_abs_min": 0.8,
                 "change_pct_abs_max": 8.0,
                 "relative_volume_at_time_min": 2.5,
-                "spread_bps_max": 35.0,
+                "spread_bps_max": float(DECISIVE_MAX_SPREAD_BPS),
                 "vwap_distance_pct_band": [-1.5, 4.5],
             },
         },
@@ -10541,7 +10568,7 @@ def render_tv_alerts_and_screener_playbook_markdown(bp: Mapping[str, Any]) -> st
         f"**Change %:** `{flt.get('change_pct_abs_min', 0.8)}% .. "
         f"{flt.get('change_pct_abs_max', 8.0)}%` | "
         f"**ToD RVOL >=** `{flt.get('relative_volume_at_time_min', 2.5)}x` | "
-        f"**Spread <=** `{flt.get('spread_bps_max', 35.0)} bps`\n\n"
+        f"**Spread <=** `{flt.get('spread_bps_max', DECISIVE_MAX_SPREAD_BPS)} bps`\n\n"
         "## 2. Native Pine Screener Plot Series (`display.data_window`)\n\n"
         "| Plot Series | Condition | Pine v6 Script(s) | Signal |\n"
         "|---|---|---|---|\n"
@@ -10974,9 +11001,9 @@ def run_preset_setup_automation(
                 continue
             if active_sess == "OVERNIGHT" and e.get("overnight_tradable") is False:
                 continue
-            max_spread_bps = 12.0 if active_sess == "RTH" else 35.0
-            sp_f = _opt_float(e.get("spread_bps"), min_val=0.0)
-            if sp_f is not None and sp_f > max_spread_bps:
+            if _row_is_disarmed_or_wide_spread(
+                e, max_spread_bps=12.0 if active_sess == "RTH" else None
+            ):
                 continue
             px_f = _opt_float(e.get("last_price"), min_val=10.0)
             if px_f is None:
@@ -11084,6 +11111,7 @@ def run_preset_setup_automation(
             if min_tr_f is not None and min_tr_f <= 0.20:
                 payload["min_trailing_pct"] = round(min_tr_f, 6)
             trig_reason = {
+                **_decision_lineage(e, movers),
                 "calibrated_category": cal_c or arch,
                 "setup_signal": str(e.get("setup_signal") or cal_c or arch),
                 "liquidity_tier": e.get("liquidity_tier"),

@@ -4981,13 +4981,16 @@ def _snapshot_quote_state(
         ("quote", quote, quote_time, 10),
         ("trade", trade, trade_time, 60),
     ):
+        age_s = (now_utc - stamp).total_seconds() if stamp is not None else None
+        if age_s is not None and age_s < 0.0:
+            return f"FUTURE_{kind.upper()}_TIMESTAMP"
         if (
             _ga(snap, f"{kind}_stale")
             or _ga(snap, f"stale_{kind}")
             or _ga(tick, "stale")
             or _ga(tick, "is_stale")
             or (stamp is None and _ga(tick, "timestamp") is not None)
-            or (stamp is not None and (now_utc - stamp).total_seconds() > max_age)
+            or (age_s is not None and age_s > max_age)
         ):
             return f"STALE_{kind.upper()}"
     return "LOCKED" if bid == ask else "TWO_SIDED_VALID"
