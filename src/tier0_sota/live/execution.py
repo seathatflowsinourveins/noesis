@@ -60,6 +60,7 @@ from alpaca.trading.requests import (
     ReplaceOrderRequest,
     StopLossRequest,
     StopOrderRequest,
+    TakeProfitRequest,
 )
 from pydantic import TypeAdapter, ValidationError
 
@@ -106,6 +107,7 @@ from tier0_sota.live.paper_farm import (
     _entry_refusal_http,
     _feedback_notional,
     _lane_exit_reserve_intact,
+    _order_group_key,
     _paper_scanner_rows,
     build_live_venue_coordinator,
     build_symbol_24x5_session_presets,
@@ -1174,12 +1176,24 @@ class PendingEntryRepeg:
     submitted_mono: float = 0.0
     ttl_secs: float | None = None
     is_priority_fast_fill: bool = False
+    entry_client_id: str = field(init=False)
 
     def __post_init__(self) -> None:
+        # A replacement changes both wire IDs, never the journaled entry generation.
+        self.entry_client_id = self.client_order_id
         if self.lane.environment == "LIVE":
             self.cadence_secs = LIVE_ENTRY_REPEG_SECS
         if self.submitted_mono <= 0.0 and self.ttl_secs is not None:
             self.submitted_mono = self.last_repeg_mono or time.monotonic()
+
+    def matches_guard(self, guard: Guard | None) -> bool:
+        return (
+            guard is not None
+            and guard.lane is self.lane
+            and guard.client_id == self.entry_client_id
+            and not guard.lifecycle_closed
+            and guard.pending_entry_qty is None
+        )
 
 
 def reconcile_pending_entry_repeg(
@@ -1223,6 +1237,9 @@ def reconcile_pending_entry_repeg(
                 repeg.completed = True
                 return "LIVE_QTY_CAP_REFUSED"
     broker = repeg.lane.trading_client
+    now_epoch = time.time() if now_s is None else now_s
+    if repeg.lane.environment == "PAPER" and not _consume_read_slot(repeg.lane, now_epoch):
+        return "RATE_LIMITED"
     try:
         order = broker.get_order_by_id(repeg.broker_order_id)
     except APIError as exc:
@@ -1268,11 +1285,19 @@ def reconcile_pending_entry_repeg(
         return "MAX_REPEGS_REACHED"
     if now_m - repeg.last_repeg_mono < repeg.cadence_secs:
         return "CADENCE_WAIT"
-    now_epoch = time.time() if now_s is None else now_s
     if unused_entry_modify_rpm_headroom(repeg.lane, now_s=now_epoch) < (
         effective_passive_entry_repeg_min_headroom_rpm(repeg.lane)
     ):
         return "LOW_HEADROOM"
+    if repeg.lane.environment == "PAPER":
+        if (
+            str(getattr(order, "id", "")) != str(repeg.broker_order_id)
+            or getattr(order, "symbol", None) != repeg.symbol
+            or getattr(order, "replaced_by", None)
+        ):
+            return "ORDER_UNCONFIRMED"
+        if status not in {"new", "partially_filled"}:
+            return "ORDER_NOT_ROUTED"
     if not repeg.lane.rate_budget.try_consume(now_epoch, is_exit=False):
         return "RATE_LIMITED"
     next_step = repeg.repeg_count + 1
@@ -1316,6 +1341,16 @@ def reconcile_pending_entry_repeg(
             repeg.broker_order_id, ReplaceOrderRequest(limit_price=float(target_limit))
         )
     except APIError as exc:
+        if repeg.lane.environment == "PAPER" and exc.status_code == 422:
+            # A refused PATCH does not retire a resting entry or advance the price ladder.
+            repeg.last_repeg_mono = now_m
+            if _consume_read_slot(repeg.lane, now_epoch):
+                try:
+                    current = broker.get_order_by_id(repeg.broker_order_id)
+                except (APIError, OSError):
+                    return "ORDER_UNCONFIRMED"
+                repeg.completed = _order_status_text(current) in TERMINAL | {"replaced"}
+            return "REPLACE_RACE"
         if exc.status_code in (404, 422):
             repeg.completed = True
             return "REPLACE_RACE"
@@ -2708,18 +2743,59 @@ _LADDER_READ_METHODS = frozenset(
 class _LadderReads:
     """The lane's trading client as one run of the exit ladder sees it (Item 835).
 
-    Every read takes a slot of the lane's budget before it is sent
-    (``Guard._take_ladder_read_slot``); with no slot it is not sent and the run ends there.
+    PAPER stop reads require a charged slot. Acting exit-ladder reads keep the
+    separate allowance in ``Guard._take_ladder_read_slot``.
     Anything that is not a read is the client's own. Order calls do not pass through here: they
     go through the lane's choke points.
     """
 
-    __slots__ = ("_client", "_guard", "_protective")
+    __slots__ = (
+        "_client",
+        "_guard",
+        "_modify",
+        "_now_s",
+        "_prepaid",
+        "_prepaid_until",
+        "_protective",
+    )
 
-    def __init__(self, guard: Guard, *, protective: bool = False) -> None:
+    def __init__(
+        self,
+        guard: Guard,
+        *,
+        protective: bool = False,
+        modify: bool = False,
+        now_s: float | None = None,
+    ) -> None:
         self._protective = protective
+        self._modify = modify
+        self._now_s = now_s
         self._guard = guard
         self._client = guard.lane.trading_client
+        self._prepaid = 0
+        self._prepaid_until = 0.0
+
+    def reserve_exit_slots(self, count: int) -> bool:
+        """Charge the complete cancel/confirm/protect sequence before releasing a limit.
+
+        The budget has no refund operation. Unused slots expire with the minute, and
+        never authorize a call on a subsequent run or after a restart.
+        """
+        now = time.time() if self._now_s is None else self._now_s
+        if not _reserve_exit_slots(self._guard.lane, now, count):
+            return False
+        self._prepaid_until = now + 60
+        self._prepaid += count
+        return True
+
+    def take_exit_slot(self) -> bool:
+        now = time.time() if self._now_s is None else self._now_s
+        if self._prepaid and now < self._prepaid_until:
+            self._prepaid -= 1
+            return True
+        lane = self._guard.lane
+        with lane._budget_lock:
+            return lane.rate_budget.try_consume(now, is_exit=True)
 
     def __getattr__(self, name: str) -> Any:
         target = getattr(self._client, name)
@@ -2728,8 +2804,21 @@ class _LadderReads:
         guard = self._guard
 
         def read(*args: Any, **kwargs: Any) -> Any:
+            if self._modify:
+                now = time.time() if self._now_s is None else self._now_s
+                if not _consume_read_slot(guard.lane, now):
+                    raise _ExitLadderDeferred(name)
+                return target(*args, **kwargs)
+            if self._protective and guard.lane.environment == "PAPER":
+                # Stop reconciliation never borrows the acting exit ladder's
+                # unslotted exception, even during a PATCH or an HTTP 403 race.
+                if not self.take_exit_slot():
+                    counters = guard.lane.counters
+                    counters["reads_deferred_total"] = counters.get("reads_deferred_total", 0) + 1
+                    raise _ExitLadderDeferred(name)
+                return target(*args, **kwargs)
             unslotted = (
-                guard._take_ladder_read_slot(name, protective=True)
+                guard._take_ladder_read_slot(name, protective=True, now_s=self._now_s)
                 if self._protective
                 else guard._take_ladder_read_slot(name)
             )
@@ -3046,6 +3135,7 @@ class Guard:
     exit_repeg_count: int = 0
     last_exit_repeg_reason: str | None = None
     _synthetic_parent: bool = False
+    pending_entry_qty: Decimal | None = None
     # One lifecycle = one position from first fill to flat. Its id is part of every client
     # order id this guard sends, so an id is never reused by a later position in the symbol.
     lifecycle_id: str = ""
@@ -3062,6 +3152,11 @@ class Guard:
     next_exit_attempt_mono: float = 0.0
     stop_attach_fault_count: int = 0
     next_stop_attach_mono: float = 0.0
+    # A pending cancel can outlive the supervisor. The broker ID retrieves
+    # the original limit, its final fills and the deterministic OCO identity.
+    paper_oco_legacy_id: str | None = None
+    paper_oco_confirmed_at: datetime | None = None
+    paper_oco_fault: str | None = None
     native_stop_waiting_for_price: bool = False
     native_stop_crossed_price_backoff: bool = False
     last_stop_replace_mono: float = 0.0
@@ -3613,7 +3708,9 @@ class Guard:
         keeps_working_stops = bool(self.deferred_residual_exit and not self.adverse_below_entry_cut)
         return fetch_reads + 1 + 2 * int(keeps_working_stops)
 
-    def _take_ladder_read_slot(self, what: str, *, protective: bool = False) -> bool:
+    def _take_ladder_read_slot(
+        self, what: str, *, protective: bool = False, now_s: float | None = None
+    ) -> bool:
         """Take the slot for one read of the exit ladder, or end the run (Item 835).
 
         Returns whether the read goes out without a slot.
@@ -3631,7 +3728,7 @@ class Guard:
         (``exit_read_unslotted_cap_refused_total``).
         """
         lane = self.lane
-        now_s = time.time()
+        now_s = time.time() if now_s is None else now_s
         # The class and the acting state of the run, set when it started (and raised since if
         # the run sent an order call or read an order as newly ended): a read of a working
         # order in the middle of an acting run does not turn its later reads into the last
@@ -4083,13 +4180,15 @@ class Guard:
 
     def _reconcile_state_payload(self) -> str | None:
         if (
-            self.reconcile_reverse_decision is None
+            self.pending_entry_qty is None
+            and self.reconcile_reverse_decision is None
             and self.reverse_candidate is None
             and self.reconcile_context is None
             and not self.reverse_flatten
             and not self.peak_reverse_armed
             and not self.deferred_residual_exit
             and self.pyramid_pending_cid is None
+            and self.paper_oco_legacy_id is None
         ):
             return None
         payload: dict[str, Any] = {
@@ -4101,6 +4200,11 @@ class Guard:
             "peak_reverse_armed": bool(self.peak_reverse_armed),
             "reconcile_context": self.reconcile_context,
         }
+        if self.paper_oco_legacy_id is not None:
+            payload["paper_oco_legacy_id"] = self.paper_oco_legacy_id
+            payload["paper_oco_confirmed_at"] = self.paper_oco_confirmed_at
+        if self.pending_entry_qty is not None:
+            payload["pending_entry_cid"] = self.client_id
         if self.pyramid_pending_cid is not None:
             payload["pyramid_pending_cid"] = self.pyramid_pending_cid
             payload["pyramid_start_qty"] = self.pyramid_start_qty
@@ -4130,6 +4234,9 @@ class Guard:
             return
         if not isinstance(parsed, Mapping):
             return
+        if self.lane.environment == "PAPER" and parsed.get("paper_oco_legacy_id"):
+            self.paper_oco_legacy_id = str(parsed["paper_oco_legacy_id"])
+            self.paper_oco_confirmed_at = _parse_iso_utc_safe(parsed.get("paper_oco_confirmed_at"))
         self.pyramid_pending_cid = parsed.get("pyramid_pending_cid")
         self.pyramid_start_qty = runner._positive_decimal(parsed.get("pyramid_start_qty"))
         self.pyramid_terminal_fill_qty = runner._positive_decimal(
@@ -5279,7 +5386,7 @@ class Guard:
             if existing is not None:
                 self.corroborated_working_stops[target_id] = replace(
                     existing,
-                    filled_qty=existing.qty,
+                    filled_qty=existing.filled_qty if ev == "replaced" else existing.qty,
                     remaining_qty=Decimal("0"),
                     replaced_by=replaced_by_id or existing.replaced_by,
                     terminal=True,
@@ -5298,7 +5405,7 @@ class Guard:
                     terminal=True,
                 )
 
-        if ev in (TERMINAL | {"fill"}):
+        if ev in (TERMINAL | {"fill"}) or (ev == "replaced" and self.lane.environment == "PAPER"):
             # A rejected replacement successor does NOT cancel/supersede its predecessor.
             _mark_terminal(oid, replaced_by_id=rep_by)
             if ev == "replaced" and rep_by:
@@ -7136,7 +7243,9 @@ class Guard:
             )
             if self.child or unlisted_child_page is not None:
                 child_status = _enum_text(getattr(self.child, "status", ""))
-                if child_status in {"new", "accepted", "partially_filled", "filled"}:
+                if child_status in {"new", "partially_filled", "filled"} or (
+                    child_status == "accepted" and self.lane.environment != "PAPER"
+                ):
                     child_px = runner._positive_decimal(getattr(self.child, "stop_price", None))
                     # Judged against the position just read: an owner's stop that filled, or
                     # holds part of the shares, leaves the rest at the guard's own stop.
@@ -7273,12 +7382,10 @@ class Guard:
             ):
                 raise PermissionError("Protective child disagrees with its owned parent")
             self._observe_order_provenance(self.child)
-            if _enum_text(getattr(self.child, "status", "")) in {
-                "new",
-                "accepted",
-                "partially_filled",
-                "filled",
-            }:
+            child_status = _order_status_text(self.child)
+            if child_status in {"new", "partially_filled", "filled"} or (
+                child_status == "accepted" and self.lane.environment != "PAPER"
+            ):
                 child_px = runner._positive_decimal(getattr(self.child, "stop_price", None))
                 if child_px is not None:
                     better = max if self.side == "LONG" else min
@@ -7658,6 +7765,11 @@ class Guard:
                 and (
                     self.child.status.value in {"held", "pending_replace", "pending_new"}
                     or (
+                        self.lane.environment == "PAPER"
+                        and self.child.status.value == "accepted"
+                        and session == "RTH"
+                    )
+                    or (
                         self.child.status.value in {"new", "accepted"}
                         and runner._positive_decimal(getattr(self.child, "stop_price", None))
                         is None
@@ -7667,10 +7779,18 @@ class Guard:
         ) and (
             time.monotonic() - self.checked >= 1
             # A status read never takes a slot of the exit reserve (R14).
-            and _consume_read_slot(self.lane, time.time())
+            and (self.lane.environment == "PAPER" or _consume_read_slot(self.lane, time.time()))
         ):
-            fetched_now = True
-            self.fetch()
+            if self.lane.environment == "PAPER":
+                try:
+                    self._fetch_from(_LadderReads(self, modify=True))
+                except _ExitLadderDeferred:
+                    pass  # Counted by _consume_read_slot. Continue local breach supervision.
+                else:
+                    fetched_now = True
+            else:
+                fetched_now = True
+                self.fetch()
         elif (
             not self.triggered
             and self._fill_event_needs_reconcile()
@@ -7986,6 +8106,7 @@ class Guard:
             )
         )
         force_exit = self.reverse_flatten
+        native_statuses = {"new"} if is_paper_lane else {"new", "accepted"}
         child_stop_px = (
             runner._positive_decimal(getattr(self.child, "stop_price", None))
             if self.child is not None
@@ -7995,7 +8116,7 @@ class Guard:
             session == "RTH"
             and self.child is not None
             and child_stop_px is not None
-            and self.child.status.value in {"new", "accepted"}
+            and self.child.status.value in native_statuses
             and not self._child_unverified()
         )
         whole_recorded = filled.to_integral_value(rounding=ROUND_FLOOR)
@@ -8050,7 +8171,7 @@ class Guard:
                         session == "RTH"
                         and self.child is not None
                         and child_stop_px is not None
-                        and self.child.status.value in {"new", "accepted"}
+                        and self.child.status.value in native_statuses
                         and not self._child_unverified()
                     )
                     partial_stop_limit = bool(
@@ -8206,6 +8327,26 @@ class Guard:
                         return  # Per-lane stop-replace cadence; the next print retries.
                     # PAPER stop ratchets consume from the entry/modify pool (is_exit=False),
                     # preserving the 20 RPM exit reserve strictly for real protective exits.
+                    if is_paper_lane:
+                        # Both calls must fit, but an unrouted child costs only the read.
+                        now_s = time.time()
+                        with self.lane._budget_lock:
+                            can_read = _rate_budget_has_capacity(
+                                self.lane.rate_budget, now_s, is_exit=False, slots=2
+                            ) and self.lane.rate_budget.try_consume(now_s, is_exit=False)
+                        if not can_read:
+                            self._note_stop_ratchet_deferred()
+                            return
+                    if not _stop_patch_current(self, self.child, ratchet=True, read_prepaid=True):
+                        self.last_stop_replace_mono = time.monotonic()
+                        counters = self.lane.counters
+                        counters["stop_ratchet_unconfirmed_total"] = (
+                            counters.get("stop_ratchet_unconfirmed_total", 0) + 1
+                        )
+                        LOG.warning(
+                            "PAPER stop ratchet deferred on %s: unconfirmed child", self.symbol
+                        )
+                        return
                     if not self.lane.rate_budget.try_consume(
                         time.time(), is_exit=not is_paper_lane
                     ):
@@ -8229,9 +8370,15 @@ class Guard:
                             "reconciling broker state",
                             self.symbol,
                             self.child.id,
-                            exc,
+                            exc.status_code if is_paper_lane else exc,
                         )
-                        self.fetch()
+                        if is_paper_lane:
+                            try:
+                                self._fetch_from(_LadderReads(self, modify=True))
+                            except _ExitLadderDeferred:
+                                self._note_stop_ratchet_deferred()
+                        else:
+                            self.fetch()
                         return
                     self.own_replace_id = str(self.child.id)
                     if self.child.status.value == "rejected":
@@ -8242,7 +8389,7 @@ class Guard:
                     )
                     self.lane.record_rpm_activity("stop_ratchets")
                     self._note_stop_ratchet_wait_over(sent=True)
-                    if self.child.status.value not in {"new", "accepted"}:
+                    if self.child.status.value not in native_statuses:
                         return
                     replaced_px = runner._positive_decimal(getattr(self.child, "stop_price", None))
                     if replaced_px is not None:
@@ -8296,7 +8443,7 @@ class Guard:
                 session == "RTH"
                 and self.child is not None
                 and child_stop_px is not None
-                and self.child.status.value in {"new", "accepted"}
+                and self.child.status.value in native_statuses
             )
         now_utc = datetime.now(UTC)
         fast_sell_gain_protect = bool(
@@ -8381,7 +8528,7 @@ class Guard:
                     session == "RTH"
                     and self.child is not None
                     and child_stop_px is not None
-                    and self.child.status.value in {"new", "accepted"}
+                    and self.child.status.value in native_statuses
                     and not self._child_unverified()
                 )
                 partial_stop_limit = bool(
@@ -8534,6 +8681,8 @@ class Guard:
         ``restore_guards`` applies (entry order done, stop leg done, fill settled), because the
         position list can lag a fresh fill.
         """
+        if self.pending_entry_qty is not None:
+            return
         self._clear_protection_fault()
         if not self._synthetic_parent:
             if self.parent.status.value not in TERMINAL:
@@ -8582,6 +8731,8 @@ class Guard:
             return False
         released = False
         for order in _exit_side_orders(orders, self.symbol, target_side):
+            if preserve_stops and self.lane.environment == "PAPER" and _paired_exit(order):
+                continue
             if preserve_stops and not _is_releasable_exit_reservation(
                 order,
                 side=self.side,
@@ -8778,7 +8929,11 @@ class Guard:
         self, held: Decimal, orders: list[Any], exit_side: str
     ) -> Decimal | None:
         """Bound the exit by the free part of the whole holding on a complete page."""
-        reserved = _reserving_exit_side_qty(orders, self.symbol, exit_side)
+        reserved = (
+            _reserving_exit_side_qty(orders, self.symbol, exit_side, paired=True)
+            if self.lane.environment == "PAPER" and any(_paired_exit(o) for o in orders)
+            else _reserving_exit_side_qty(orders, self.symbol, exit_side)
+        )
         if reserved is None:
             counters = self.lane.counters
             counters["exit_reservation_unknown_total"] = (
@@ -10148,6 +10303,14 @@ def _is_harness_stop(order: Any) -> bool:
     )
 
 
+def _paired_exit(order: Any) -> bool:
+    """Alpaca cancels the sibling too. Never manage either leg as a standalone order."""
+    return _enum_text(getattr(order, "order_class", None)) in {"oco", "bracket"} or (
+        bool(getattr(order, "group_id", None))
+        and _enum_text(getattr(order, "group_role", None)) == "take_profit"
+    )
+
+
 def _available_qty(
     position: Any, *, long: bool, counters: dict[str, int] | None = None
 ) -> Decimal | None:
@@ -10195,7 +10358,7 @@ _RESERVATION_ENDED_STATUSES = frozenset(TERMINAL | {"replaced"})
 
 
 def _reserving_exit_side_qty(
-    open_orders: Iterable[Any], symbol: str, exit_side: str
+    open_orders: Iterable[Any], symbol: str, exit_side: str, *, paired: bool = False
 ) -> Decimal | None:
     """Shares the open exit-side orders of ``symbol`` still hold (Item 835, review round 1).
 
@@ -10208,6 +10371,10 @@ def _reserving_exit_side_qty(
     quantity): the reservation is then unknown, never taken as zero.
     """
     held_qty = Decimal("0")
+    # Alpaca exposes both exits on the flat page. Only the broker's group
+    # identity and complementary roles prove a shared reservation. During a
+    # partial fill use the larger leaves until the sibling adjustment arrives.
+    grouped: dict[str, dict[str, Decimal]] = {}
     for order in open_orders:
         if str(getattr(order, "symbol", "") or "").strip().upper() != symbol:
             continue
@@ -10229,8 +10396,14 @@ def _reserving_exit_side_qty(
         remaining = _reservation_remaining_qty(order)
         if remaining is None:
             return None
+        group = _order_group_key(order) if paired else ""
+        role = _enum_text(getattr(order, "group_role", None))
+        if group and role in {"take_profit", "stop_loss"}:
+            legs = grouped.setdefault(group, {})
+            legs[role] = legs.get(role, Decimal(0)) + remaining
+            continue
         held_qty += remaining
-    return held_qty
+    return held_qty + sum(max(legs.values()) for legs in grouped.values())
 
 
 def _reservation_remaining_qty(order: Any) -> Decimal | None:
@@ -10326,6 +10499,8 @@ def _retain_linked_stop(guard: Guard) -> None:
     # A partly filled stop has already triggered: taking its price would exit the remainder.
     if child is None or _enum_text(child.status) not in {"new", "accepted"}:
         return
+    if guard.lane.environment == "PAPER" and _order_status_text(child) == "accepted":
+        return
     child_px = runner._positive_decimal(getattr(child, "stop_price", None))
     if child_px is None:
         return
@@ -10346,31 +10521,49 @@ def _stop_covers_position(child: Any, whole: Decimal) -> bool:
     return remaining is None or remaining >= whole
 
 
+class _IncompleteOrderPage(list[Any]):
+    """Preserve raw-page saturation across flattening and broker-ID deduplication."""
+
+
 def _flatten_open_orders(orders: Iterable[Any]) -> list[Any]:
     pending = list(orders)
-    flat: list[Any] = []
+    flat: list[Any] = _IncompleteOrderPage() if len(pending) >= runner.OPEN_ORDER_READ_LIMIT else []
     seen: set[str] = set()
+    expanded: set[int] = set()
     pending.reverse()
     while pending:
         order = pending.pop()
         key = str(getattr(order, "id", "") or id(order))
-        if key in seen:
-            continue
-        seen.add(key)
-        flat.append(order)
-        pending.extend(getattr(order, "legs", None) or ())
+        if key not in seen:
+            seen.add(key)
+            flat.append(order)
+        # The first occurrence can be flat and a second copy can contain the stop.
+        if getattr(order, "legs", None) and id(order) not in expanded:
+            expanded.add(id(order))
+            pending.extend(order.legs)
     return flat
 
 
-def _read_open_order_book(broker: Any) -> tuple[list[Any] | None, bool]:
+def _read_open_order_book(
+    broker: Any, *, symbol: str | None = None
+) -> tuple[list[Any] | None, bool]:
     """Return flattened orders and whether the raw response attests a complete page."""
     try:
-        orders = broker.get_orders(GetOrdersRequest(limit=runner.OPEN_ORDER_READ_LIMIT))
+        orders = broker.get_orders(
+            GetOrdersRequest(
+                limit=runner.OPEN_ORDER_READ_LIMIT, symbols=[symbol] if symbol else None
+            )
+        )
         pending = list(orders or ())
     except Exception:  # noqa: BLE001
         return None, False
     complete = isinstance(orders, list) and len(pending) < runner.OPEN_ORDER_READ_LIMIT
-    return _flatten_open_orders(pending), complete
+    flat = _flatten_open_orders(pending)
+    if symbol and any(getattr(o, "symbol", None) != symbol for o in flat):
+        return None, False
+    if not complete and not isinstance(flat, _IncompleteOrderPage):
+        flat = _IncompleteOrderPage(flat)
+    return flat, complete
 
 
 def _read_open_orders(broker: Any) -> list[Any] | None:
@@ -10442,6 +10635,20 @@ def _symbol_exit_stop_orders(
     return matched, page_superseded
 
 
+def _paper_conflicting_stop_ids(orders: Iterable[Any], symbol: str, exit_side: str) -> set[str]:
+    """Two routed successors cannot both prove the same stop's replacement."""
+    successors: dict[str, set[str]] = {}
+    for order in _exit_side_orders(orders, symbol, exit_side):
+        pred = getattr(order, "replaces", None)
+        if (
+            pred
+            and _order_type_text(order) in _STOP_ORDER_TYPES
+            and _order_status_text(order) in _CONFIRMED_WORKING_STOP_STATUSES
+        ):
+            successors.setdefault(str(pred), set()).add(str(order.id))
+    return {oid for ids in successors.values() if len(ids) > 1 for oid in ids}
+
+
 def _pending_cancel_cover_stops(
     open_orders: Iterable[Any], symbol: str, exit_side: str
 ) -> list[Any]:
@@ -10473,6 +10680,14 @@ def _rate_budget_has_capacity(
     used = sum(1 for ts in getattr(budget, "_timestamps", ()) if ts > cutoff)
     limit = budget.max_rpm if is_exit else max(0, budget.max_rpm - budget.exit_reserve_rpm)
     return used + slots <= limit
+
+
+def _reserve_exit_slots(lane: AlpacaPaperLane, now_s: float, count: int) -> bool:
+    """Charge a complete PAPER operation or leave the shared exit reserve untouched."""
+    with lane._budget_lock:
+        if not _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=True, slots=count):
+            return False
+        return all(lane.rate_budget.try_consume(now_s, is_exit=True) for _ in range(count))
 
 
 type StopProtectionState = Literal[
@@ -11137,6 +11352,7 @@ def _verify_normalized_stop_child(
     *,
     symbol: str,
     exit_side: str,
+    now_s: float,
 ) -> Any:
     """Normalize a broker stop ack without fabricating missing prices; verify by ID when blank."""
     child = _normalize_broker_stop_child(order, symbol=symbol, exit_side=exit_side, stop_price=None)
@@ -11146,7 +11362,8 @@ def _verify_normalized_stop_child(
         and _enum_text(getattr(child, "status", "")) not in TERMINAL
         and hasattr(lane.trading_client, "get_order_by_id")
     ):
-        now_s = time.time()
+        if lane.environment != "PAPER":
+            now_s = time.time()
         can_verify = _consume_read_slot(lane, now_s) or (
             _rate_budget_has_capacity(
                 lane.rate_budget,
@@ -11231,6 +11448,52 @@ def _find_open_broker_stop(
     return found
 
 
+def _stop_patch_current(
+    guard: Guard,
+    prior: Any,
+    *,
+    ratchet: bool = False,
+    read_prepaid: bool = False,
+    now_s: float | None = None,
+) -> bool:
+    """Recheck a PAPER stop by ID around PATCH. Only an unchanged routed stop can move."""
+    lane = guard.lane
+    if lane.environment != "PAPER":
+        return True
+    broker = (
+        lane.trading_client if read_prepaid else _LadderReads(guard, protective=True, now_s=now_s)
+    )
+    try:
+        current = broker.get_order_by_id(prior.id)
+    except (_ExitLadderDeferred, APIError, OSError) as exc:
+        LOG.warning("PAPER stop read deferred for %s: %s", guard.symbol, type(exc).__name__)
+        return False
+    if (
+        str(getattr(current, "id", "")) != str(prior.id)
+        or getattr(current, "symbol", None) != guard.symbol
+        or _enum_text(getattr(current, "side", None)) != ("sell" if guard.side == "LONG" else "buy")
+        or _order_type_text(current) not in _STOP_ORDER_TYPES | {_TRAILING_STOP_ORDER_TYPE}
+    ):
+        return False
+    guard._observe_order_provenance(current)
+    unchanged = (
+        _order_status_text(prior) == _order_status_text(current) == "new"
+        and not getattr(current, "replaced_by", None)
+        and _reservation_remaining_qty(current) is not None
+        and _reservation_remaining_qty(current) == _reservation_remaining_qty(prior)
+        and _parse_finite_decimal(getattr(current, "stop_price", None))
+        == _parse_finite_decimal(getattr(prior, "stop_price", None))
+    )
+    if ratchet and not unchanged and _order_status_text(current) in _WORKING_ORDER_STATUSES:
+        # The by-ID read is authoritative for this child. Do not promote its
+        # price or spend another read on every print while it awaits routing.
+        guard.child = _normalize_broker_stop_child(
+            current, symbol=guard.symbol, exit_side=_enum_text(current.side), stop_price=None
+        )
+        guard.checked = time.monotonic()
+    return unchanged
+
+
 def _note_stop_fault(
     lane: AlpacaPaperLane,
     guard: Guard,
@@ -11293,25 +11556,261 @@ def _note_stop_fault(
         guard.symbol,
         lane.account,
         exc.status_code,
-        exc,
+        type(exc).__name__ if lane.environment == "PAPER" else exc,
         delay,
     )
     return "BLOCKED_BY_OPPOSITE_SIDE_ORDER" if opposite_side else f"FAULT_HTTP_{exc.status_code}"
 
 
-def _stop_mutation_gate(lane: AlpacaPaperLane, guard: Guard, now_utc: datetime) -> str | None:
+def _stop_mutation_gate(
+    lane: AlpacaPaperLane, guard: Guard, now_utc: datetime, *, patch: bool = False
+) -> str | None:
     """``None`` when a stop order may be sent for this guard now, else why not (an action tag).
 
     A rate-budget refusal is counted (``stop_attach_deferred_total``) and retried next tick.
     """
     if time.monotonic() < guard.next_stop_attach_mono:
         return "BACKOFF"
-    if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
+    # PAPER PATCH requires a by-ID read and the mutation. A 422 readback
+    # takes a separate slot only if the venue actually refuses the PATCH.
+    now_s = now_utc.timestamp()
+    granted = (
+        _reserve_exit_slots(lane, now_s, 2)
+        if patch and lane.environment == "PAPER"
+        else lane.rate_budget.try_consume(now_s, is_exit=True)
+    )
+    if not granted:
         lane.counters["stop_attach_deferred_total"] = (
             lane.counters.get("stop_attach_deferred_total", 0) + 1
         )
         return "DEFERRED_RATE_BUDGET"
     return None
+
+
+def _simple_exit_limit(order: Any, symbol: str, exit_side: str) -> bool:
+    return (
+        str(getattr(order, "symbol", "")).upper() == symbol
+        and _enum_text(getattr(order, "side", None)) == exit_side
+        and _order_type_text(order) == "limit"
+        and _enum_text(getattr(order, "order_class", None)) in {"simple", ""}
+        and _enum_text(getattr(order, "time_in_force", None)) in {"day", "gtc"}
+        and not _order_group_key(order)
+        and not getattr(order, "legs", None)
+        and not getattr(order, "replaced_by", None)
+        and runner._positive_decimal(getattr(order, "limit_price", None)) is not None
+    )
+
+
+def _paper_pair_legacy_limit(guard: Guard, legacy_id: str, *, now_s: float) -> str:
+    """Convert a fully reserved PAPER position to one GTC exit group.
+
+    PATCH cannot change order class. Journal the original ID before cancel so a
+    restart still has to confirm that exact order, including any racing fills.
+    """
+    lane, sym = guard.lane, guard.symbol
+    if lane.environment != "PAPER" or guard.side not in {"LONG", "SHORT"}:
+        raise PermissionError("Legacy limit migration requires a PAPER position")
+    long = guard.side == "LONG"
+    side = OrderSide.SELL if long else OrderSide.BUY
+    stop = guard.stop
+    reads = _LadderReads(guard, protective=True, now_s=now_s)
+    counters = lane.counters
+    cid = f"oco-{legacy_id}"
+
+    def finish(result: str) -> str:
+        if guard.paper_oco_confirmed_at is not None:
+            elapsed = (datetime.now(UTC) - guard.paper_oco_confirmed_at).total_seconds()
+            LOG.info(
+                "PAPER exit %s %s %s result=%s cancel_to_accept_ms=%.3f",
+                lane.account,
+                sym,
+                legacy_id,
+                result,
+                elapsed * 1000,
+            )
+            counters["paper_oco_gap_events"] = counters.get("paper_oco_gap_events", 0) + 1
+        guard.paper_oco_legacy_id = None
+        guard.paper_oco_confirmed_at = None
+        guard.paper_oco_fault = None
+        guard._reset_stop_attach_backoff()
+        guard.save()
+        return result
+
+    def gap(reason: str) -> str:
+        guard.paper_oco_fault = reason
+        guard._note_protection_fault(reason, legacy_id, record_only=True)
+        if guard.paper_oco_confirmed_at is not None:
+            LOG.error(
+                "PAPER exit %s %s %s gap open since %s",
+                lane.account,
+                sym,
+                legacy_id,
+                guard.paper_oco_confirmed_at,
+            )
+        return reason
+
+    def inventory() -> _PyramidBook | None:
+        # Reuse tranche verification, including reservations, stale generations,
+        # eligible GTC leaves and price. Never authorize a write on a partial page.
+        book = _pyramid_book(guard, reads, scope_to_symbol=True)
+        if book is None or not book.settled:
+            return None
+        guard.fractional_remainder = book.qty - int(book.qty)
+        return book
+
+    def verify(result: str) -> str:
+        # An acknowledgement can describe just the parent. Only an independent
+        # read of the current stop leaves and position closes the migration.
+        fresh = inventory()
+        if fresh is None or not fresh.verified:
+            return gap("PAPER_OCO_STOP_UNCONFIRMED")
+        return finish(result)
+
+    try:
+        old = reads.get_order_by_id(legacy_id)
+        if str(old.id) != legacy_id or not _simple_exit_limit(old, sym, side.value):
+            return gap("PAPER_OCO_IDENTITY_UNCONFIRMED")
+        if guard.paper_oco_legacy_id is None and _order_status_text(old) in TERMINAL:
+            # A stale page alone does not authorize reinstating an externally withdrawn target.
+            return finish("PAPER_LIMIT_ENDED")
+        if _order_status_text(
+            old
+        ) in _CONFIRMED_WORKING_STOP_STATUSES and not guard._exit_cancel_is_held(old):
+            page, complete = _read_open_order_book(reads, symbol=sym)
+            if page is None or not complete:
+                return gap("PAPER_OCO_BOOK_UNCONFIRMED")
+            pos = reads.get_open_position(sym)
+            identity = _position_identity(pos)
+            mark = runner._positive_decimal(getattr(pos, "current_price", None))
+            if (
+                mark is None
+                or guard.native_stop_waiting_for_price
+                or runner._at_or_through(mark, stop, long=long)
+            ):
+                return gap("PAPER_OCO_PRICE_UNCONFIRMED")
+            leaves = _reservation_remaining_qty(old)
+            working = _exit_side_orders(page, sym, side.value)
+            if (
+                leaves is None
+                or leaves < 1
+                or leaves != int(leaves)
+                or identity != (sym, guard.side, leaves)
+                or _available_qty(pos, long=long) != 0
+                or _reserving_exit_side_qty(page, sym, side.value) != leaves
+                or len(working) != 1
+                or str(working[0].id) != legacy_id
+                or _order_status_text(working[0]) not in {"new", "partially_filled"}
+                or not _simple_exit_limit(working[0], sym, side.value)
+                or _reservation_remaining_qty(working[0]) != leaves
+            ):
+                return gap("PAPER_OCO_RESERVATION_UNCONFIRMED")
+            # Cancel + confirmation, book/position + OCO, book/position + fallback,
+            # and the final book/position readback. Keep the limit if any slot is missing.
+            if not reads.reserve_exit_slots(10):
+                return gap("PAPER_OCO_RATE_DEFERRED")
+            guard.paper_oco_legacy_id = legacy_id
+            guard.save()
+            try:
+                if not reads.take_exit_slot():
+                    return gap("PAPER_OCO_RATE_DEFERRED")
+                lane.broker_cancel(legacy_id)
+                guard._note_exit_cancel_accepted(legacy_id)
+            except APIError as exc:
+                old = reads.get_order_by_id(legacy_id)
+                if _order_status_text(old) not in TERMINAL:
+                    if exc.status_code == 422:
+                        guard._note_exit_cancel_refused_for_status(old, "exit")
+                    if _entry_refusal_http(exc):
+                        guard.paper_oco_legacy_id = None
+                        guard.save()
+                    return gap("PAPER_OCO_CANCEL_REFUSED")
+            else:
+                old = reads.get_order_by_id(legacy_id)
+        if str(old.id) != legacy_id or not _simple_exit_limit(old, sym, side.value):
+            return gap("PAPER_OCO_IDENTITY_UNCONFIRMED")
+        status = _order_status_text(old)
+        if status not in {"canceled", "expired", "rejected", "filled"}:
+            return gap("PAPER_OCO_CANCEL_PENDING")
+        if guard.paper_oco_confirmed_at is None:
+            guard.paper_oco_confirmed_at = datetime.now(UTC)
+            guard.save()
+        try:
+            pair = inventory()
+        except APIError as exc:
+            if status == "filled" and exc.status_code == 404:
+                return finish("PAPER_LIMIT_FILLED")
+            raise
+        if pair is None:
+            return gap("PAPER_OCO_POSITION_UNCONFIRMED")
+        whole, qty, mark = int(pair.qty), pair.free, pair.current
+        if pair.verified:
+            return finish("PAPER_OCO_FOUND")
+        if qty < 1:
+            return gap("PAPER_OCO_STOP_UNCONFIRMED")
+        target = Decimal(str(old.limit_price))
+        if guard.native_stop_waiting_for_price or runner._at_or_through(mark, stop, long=long):
+            guard.crossed_stop_cover_shortfall = True
+            return gap("PAPER_OCO_CROSSED")
+        distance = min(mark, target) - stop if long else stop - max(mark, target)
+        # The old target authorizes only its own leaves. A changed position
+        # still gets a plain stop for every independently free whole share.
+        if (
+            status == "canceled"
+            and qty == whole == _reservation_remaining_qty(old)
+            and distance >= Decimal("0.01")
+        ):
+            if not reads.take_exit_slot():
+                return gap("PAPER_OCO_RATE_DEFERRED")
+            req = LimitOrderRequest(
+                symbol=sym,
+                qty=int(qty),
+                side=side,
+                time_in_force=TimeInForce.GTC,
+                order_class=OrderClass.OCO,
+                client_order_id=cid,
+                take_profit=TakeProfitRequest(limit_price=float(target)),
+                stop_loss=StopLossRequest(stop_price=float(stop)),
+            )
+            try:
+                ack = lane.broker_submit(req, intent="PROTECTIVE")
+            except APIError as exc:
+                if not _entry_refusal_http(exc):
+                    return gap("PAPER_OCO_SUBMIT_UNCONFIRMED")
+            else:
+                if _order_status_text(ack) in _WORKING_ORDER_STATUSES | {"filled"}:
+                    return verify("PAPER_OCO_ACCEPTED")
+                if _order_status_text(ack) != "rejected":
+                    return gap("PAPER_OCO_SUBMIT_UNCONFIRMED")
+            counters["paper_oco_refused"] = counters.get("paper_oco_refused", 0) + 1
+            LOG.warning(
+                "PAPER OCO refused on %s %s, verifying free quantity for stop", lane.account, sym
+            )
+            fresh = inventory()
+            if (
+                fresh is None
+                or fresh.free < 1
+                or runner._at_or_through(fresh.current, stop, long=long)
+            ):
+                return gap("PAPER_OCO_FALLBACK_UNCONFIRMED")
+            whole, qty = int(fresh.qty), fresh.free
+        if not reads.take_exit_slot():
+            return gap("PAPER_OCO_RATE_DEFERRED")
+        plain = lane.broker_submit(
+            StopOrderRequest(
+                symbol=sym,
+                qty=int(qty),
+                side=side,
+                time_in_force=TimeInForce.GTC,
+                stop_price=float(stop),
+                client_order_id=f"stop-{cid}" if qty == whole else guard._next_stop_client_id(),
+            ),
+            intent="PROTECTIVE",
+        )
+        if _order_status_text(plain) not in _WORKING_ORDER_STATUSES | {"filled"}:
+            return gap("PAPER_OCO_STOP_UNCONFIRMED")
+        return verify("PAPER_OCO_STOP_ACCEPTED")
+    except (_ExitLadderDeferred, APIError, OSError, duckdb.Error):
+        return gap("PAPER_OCO_UNCONFIRMED")
 
 
 def _ensure_guard_stop_coverage(
@@ -11325,6 +11824,7 @@ def _ensure_guard_stop_coverage(
     session: str,
     now_utc: datetime,
     fault_counter: str = "stop_attach_faults",
+    refresh_on_collision: bool = True,
 ) -> list[str]:
     """Bring one guard's resting exit-side stop quantity to its whole-share position.
 
@@ -11340,21 +11840,77 @@ def _ensure_guard_stop_coverage(
         return []  # The exit state machine owns these shares.
     exit_side = "sell" if guard.side == "LONG" else "buy"
     entry_side = "buy" if guard.side == "LONG" else "sell"
+    paper = lane.environment == "PAPER"
+    if paper and (
+        isinstance(open_orders, _IncompleteOrderPage)
+        or len(open_orders) >= runner.OPEN_ORDER_READ_LIMIT
+    ):
+        # alpaca-py returns one page. Exclusive timestamp cursors can skip ties.
+        # Resolve this position independently, never releasing shares on omission.
+        reads = _LadderReads(guard, protective=True, now_s=now_utc.timestamp())
+        try:
+            page, complete = _read_open_order_book(reads, symbol=guard.symbol)
+            pos = reads.get_open_position(guard.symbol) if complete else None
+        except (_ExitLadderDeferred, APIError, OSError):
+            page, pos = None, None
+        if page is None or _position_identity(pos) != (guard.symbol, guard.side, position_qty):
+            guard._note_protection_fault("STOP_BOOK_UNCONFIRMED", record_only=True)
+            return [tag + "STOP_BOOK_UNCONFIRMED"]
+        open_orders = page
+        qty_available = _available_qty(pos, long=guard.side == "LONG")
+        current_price = runner._positive_decimal(getattr(pos, "current_price", None))
+    if paper and _paper_conflicting_stop_ids(open_orders, guard.symbol, exit_side):
+        guard._note_protection_fault("STOP_CHAIN_UNCONFIRMED", record_only=True)
+        return [tag + "STOP_CHAIN_UNCONFIRMED"]
     guard._observe_open_orders_provenance(open_orders, exit_side=exit_side)
     opposite_side_resting = bool(_exit_side_orders(open_orders, guard.symbol, entry_side))
     working = _exit_side_orders(open_orders, guard.symbol, exit_side)
+    reserved = (
+        _reserving_exit_side_qty(open_orders, guard.symbol, exit_side, paired=True)
+        if paper
+        else None
+    )
+    if (
+        paper
+        and session == "RTH"
+        and guard.pyramid_pending_cid is None
+        and guard.regt_trim_target_qty is None
+    ):
+        legacy_id = guard.paper_oco_legacy_id
+        if (
+            not legacy_id
+            and len(working) == 1
+            and reserved == position_qty == whole
+            and whole >= 1
+            and _simple_exit_limit(working[0], guard.symbol, exit_side)
+            and _order_status_text(working[0]) in {"new", "partially_filled"}
+        ):
+            legacy_id = str(getattr(working[0], "id", "") or "")
+        if legacy_id:
+            return [tag + _paper_pair_legacy_limit(guard, legacy_id, now_s=now_utc.timestamp())]
+        guard.paper_oco_fault = None
     for order in working:
         cid = str(getattr(order, "client_order_id", "") or "")
         if not cid.startswith(_HARNESS_EXIT_PREFIX):
             continue
+        if paper and _order_type_text(order) == "limit" and session == "RTH":
+            continue  # Its leaves are reserved, but any independently free shares need a stop.
         if cid != guard.pyramid_protective_cid or not cid.startswith("exit-pyr-"):
             return []  # An exit of this guard is in flight.
         # A tranche exit reserves only the residual. The original stop may have
         # disappeared in the meantime. Repair the independently free shares.
-        reserved = _reserving_exit_side_qty(open_orders, guard.symbol, exit_side)
+        if not paper:
+            reserved = _reserving_exit_side_qty(open_orders, guard.symbol, exit_side)
         if reserved is None or qty_available is None:
             return [tag + "PYRAMID_RESERVATION_UNCONFIRMED"]
         qty_available = min(qty_available, max(Decimal(0), position_qty - reserved))
+    if paper:
+        if reserved is None:
+            return [tag + "STOP_RESERVATION_UNCONFIRMED"]
+        # Positions and open orders are different reads. A positive or missing
+        # qty_available cannot release a newer limit, cancel or replacement.
+        capacity = max(Decimal(0), position_qty - reserved)
+        qty_available = min(qty_available, capacity) if qty_available is not None else capacity
     if whole < 1:
         return [tag + "FRACTIONAL_ONLY"]
     target_whole = whole
@@ -11421,10 +11977,9 @@ def _ensure_guard_stop_coverage(
             session != "RTH" and order_status == "accepted"
         ):
             confirmed_other_qty += cls.remaining_qty
-    if any(
-        _enum_text(getattr(order, "status", "")) in ("pending_replace", "pending_new")
-        for order in own
-    ):
+    if paper and any(_order_status_text(order) == "accepted" for order in own):
+        return [tag + "STOP_ACCEPTED_NOT_ROUTED"]
+    if any(_order_status_text(order) in {"pending_replace", "pending_new"} for order in own):
         return []  # A harness stop replacement is in transit; wait for broker settlement.
     if guard.regt_trim_target_qty is not None and any(
         _enum_text(getattr(order, "status", "")) in ("pending_replace", "pending_new")
@@ -11442,7 +11997,9 @@ def _ensure_guard_stop_coverage(
         # The list does not show the stop this guard already knows. Ask for it by id before
         # sending another: a just-accepted order can be missing from the list.
         try:
-            guard._fetch_from(_LadderReads(guard, protective=True))
+            guard._fetch_from(
+                _LadderReads(guard, protective=True, now_s=now_utc.timestamp() if paper else None)
+            )
         except _ExitLadderDeferred as exc:
             LOG.warning(
                 "Stop verification deferred for %s on %s: %s", guard.symbol, lane.account, exc
@@ -11487,6 +12044,64 @@ def _ensure_guard_stop_coverage(
     )
     broker = lane.trading_client
     stop_side = OrderSide.SELL if guard.side == "LONG" else OrderSide.BUY
+
+    def refused(exc: APIError, action: str) -> list[str]:
+        fault = _note_stop_fault(
+            lane,
+            guard,
+            exc,
+            fault_counter=fault_counter,
+            action=action,
+            opposite_side_resting=opposite_side_resting and action == "attach",
+        )
+        result = [tag + fault]
+        if paper and session == "RTH" and fault == "STOP_AT_OR_THROUGH_BROKER_PRICE":
+            guard.crossed_stop_cover_shortfall = True
+        # A reservation can arrive after both reads. Reconcile one fresh
+        # pair without replaying the same rejected size.
+        if (
+            not paper
+            or not refresh_on_collision
+            or session != "RTH"
+            or exc.status_code != 403
+            or "held_for_orders" not in str(exc).lower()
+            or guard.pyramid_pending_cid is not None
+            or guard.regt_trim_target_qty is not None
+        ):
+            return result
+        reads = _LadderReads(guard, protective=True, now_s=now_utc.timestamp())
+        try:
+            page, complete = _read_open_order_book(reads, symbol=guard.symbol)
+            if page is None or not complete:
+                return [*result, tag + "VERIFY_FAULT"]
+            pos = reads.get_open_position(guard.symbol)
+            held = _position_identity(pos)
+        except (_ExitLadderDeferred, APIError, OSError) as read_error:
+            LOG.warning("Stop reservation read failed for %s: %s", tag, type(read_error).__name__)
+            return [*result, tag + "VERIFY_FAULT"]
+        free = _available_qty(pos, long=guard.side == "LONG")
+        if held is None or held[:2] != (guard.symbol, guard.side) or free is None:
+            return [*result, tag + "VERIFY_FAULT"]
+        # Do not replay the rejected size on another stale pair. A smaller
+        # free balance supersedes the generic backoff, even if now zero.
+        if free >= available:
+            return result
+        guard.next_stop_attach_mono = 0
+        return [
+            *result,
+            *_ensure_guard_stop_coverage(
+                lane,
+                guard,
+                position_qty=held[2],
+                qty_available=free,
+                current_price=runner._positive_decimal(getattr(pos, "current_price", None)),
+                open_orders=page,
+                session=session,
+                now_utc=now_utc,
+                fault_counter=fault_counter,
+                refresh_on_collision=False,
+            ),
+        ]
 
     def link_child() -> None:
         # An adopted guard tracks the resting fixed stop it finds, so that it ratchets it.
@@ -11537,10 +12152,14 @@ def _ensure_guard_stop_coverage(
                 and runner._at_or_through(current_price, replace_px, long=guard.side == "LONG")
             )
             if not crossed_dup and replace_due_dup:
-                if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
+                if (gate := _stop_mutation_gate(lane, guard, now_utc, patch=True)) is not None:
                     return [tag + gate]
                 desired_keep_qty = min(target_own, keep_qty + available)
                 keep_filled = Decimal(str(getattr(keep, "filled_qty", None) or "0"))
+                if not _stop_patch_current(
+                    guard, keep, read_prepaid=True, now_s=now_utc.timestamp()
+                ):
+                    return [tag + "STOP_REPLACE_UNCONFIRMED"]
                 try:
                     replaced_dup = lane.broker_replace(
                         keep.id,
@@ -11551,12 +12170,9 @@ def _ensure_guard_stop_coverage(
                         ),
                     )
                 except APIError as exc:
-                    return [
-                        tag
-                        + _note_stop_fault(
-                            lane, guard, exc, fault_counter=fault_counter, action="resize"
-                        )
-                    ]
+                    if exc.status_code == 422:
+                        _stop_patch_current(guard, keep, now_s=now_utc.timestamp())
+                    return refused(exc, "resize")
                 guard.last_stop_replace_mono = time.monotonic()
                 if _enum_text(getattr(replaced_dup, "status", "")) == "rejected":
                     lane.counters[fault_counter] = lane.counters.get(fault_counter, 0) + 1
@@ -11568,7 +12184,11 @@ def _ensure_guard_stop_coverage(
                 lane.record_rpm_activity("stop_ratchets")
                 if guard._synthetic_parent:
                     guard.child = _verify_normalized_stop_child(
-                        lane, replaced_dup, symbol=guard.symbol, exit_side=exit_side
+                        lane,
+                        replaced_dup,
+                        symbol=guard.symbol,
+                        exit_side=exit_side,
+                        now_s=now_utc.timestamp(),
                     )
                     guard._observe_order_provenance(guard.child, exit_side=exit_side)
                 else:
@@ -11645,17 +12265,7 @@ def _ensure_guard_stop_coverage(
         except APIError as exc:
             # A refused native stop must not leave this position, or the ones after it, without
             # a Guard: record the fault and supervise on ticks instead.
-            return [
-                tag
-                + _note_stop_fault(
-                    lane,
-                    guard,
-                    exc,
-                    fault_counter=fault_counter,
-                    action="attach",
-                    opposite_side_resting=opposite_side_resting,
-                )
-            ]
+            return refused(exc, "attach")
         if _enum_text(getattr(submitted_stop, "status", "")) == "rejected":
             lane.counters[fault_counter] = lane.counters.get(fault_counter, 0) + 1
             guard.stop_attach_fault_count += 1
@@ -11667,7 +12277,11 @@ def _ensure_guard_stop_coverage(
         lane.counters["stop_attaches"] = lane.counters.get("stop_attaches", 0) + 1
         if guard._synthetic_parent:
             guard.child = _verify_normalized_stop_child(
-                lane, submitted_stop, symbol=guard.symbol, exit_side=exit_side
+                lane,
+                submitted_stop,
+                symbol=guard.symbol,
+                exit_side=exit_side,
+                now_s=now_utc.timestamp(),
             )
             guard._observe_order_provenance(guard.child, exit_side=exit_side)
         else:
@@ -11738,9 +12352,11 @@ def _ensure_guard_stop_coverage(
         if new_qty > current_qty:
             guard.crossed_stop_cover_shortfall = True
         return [tag + "STOP_AT_OR_THROUGH_BROKER_PRICE"]
-    if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
+    if (gate := _stop_mutation_gate(lane, guard, now_utc, patch=True)) is not None:
         return [tag + gate]
     filled = Decimal(str(getattr(stop_order, "filled_qty", None) or "0"))
+    if not _stop_patch_current(guard, stop_order, read_prepaid=True, now_s=now_utc.timestamp()):
+        return [tag + "STOP_REPLACE_UNCONFIRMED"]
     try:
         replaced = lane.broker_replace(
             stop_order.id,
@@ -11752,9 +12368,9 @@ def _ensure_guard_stop_coverage(
             ),
         )
     except APIError as exc:
-        return [
-            tag + _note_stop_fault(lane, guard, exc, fault_counter=fault_counter, action="resize")
-        ]
+        if exc.status_code == 422:
+            _stop_patch_current(guard, stop_order, now_s=now_utc.timestamp())
+        return refused(exc, "resize")
     guard.last_stop_replace_mono = time.monotonic()
     if _enum_text(getattr(replaced, "status", "")) == "rejected":
         lane.counters[fault_counter] = lane.counters.get(fault_counter, 0) + 1
@@ -11772,7 +12388,7 @@ def _ensure_guard_stop_coverage(
         # to synthetic protection immediately (preserving the partial-owner rule) so direct
         # transition into after-hours triggers on the first breach without another clear RTH print.
         guard.child = _verify_normalized_stop_child(
-            lane, replaced, symbol=guard.symbol, exit_side=exit_side
+            lane, replaced, symbol=guard.symbol, exit_side=exit_side, now_s=now_utc.timestamp()
         )
         guard._observe_order_provenance(guard.child, exit_side=exit_side)
         verified_px = (
@@ -11834,20 +12450,31 @@ def ensure_native_protective_stops(
                 continue
             positions, open_orders = snapshots[acct]
         else:
-            try:
-                positions = list(broker.get_all_positions() or ())
-            except (APIError, OSError) as exc:
-                LOG.warning("Stop coverage: positions of %s unreadable: %s", acct, exc)
-                actions.append(f"{acct}:*:READ_FAULT")
-                continue
-            open_orders = _read_open_orders(broker)
-            if open_orders is None:
-                LOG.warning("Stop coverage: open orders of %s unreadable", acct)
-                actions.append(f"{acct}:*:READ_FAULT")
-                continue
+            if lane.environment == "PAPER":
+                pair, fault = _read_lane_broker_snapshot_pair(acct, lane, now_utc.timestamp())
+                if pair is None:
+                    actions.append(fault or f"{acct}:*:READ_FAULT")
+                    continue
+                positions, open_orders = pair
+            else:
+                try:
+                    positions = list(broker.get_all_positions() or ())
+                except (APIError, OSError) as exc:
+                    LOG.warning("Stop coverage: positions of %s unreadable: %s", acct, exc)
+                    actions.append(f"{acct}:*:READ_FAULT")
+                    continue
+                open_orders = _read_open_orders(broker)
+                if open_orders is None:
+                    LOG.warning("Stop coverage: open orders of %s unreadable", acct)
+                    actions.append(f"{acct}:*:READ_FAULT")
+                    continue
         for guard in guards.values():
             if guard.lane is lane:
                 guard.last_heartbeat_mono = heartbeat_mono  # the supervisor looked at it
+                if guard.pending_entry_qty is not None and not guard.lifecycle_closed:
+                    _reconcile_entry_handoff(guard, positions, open_orders, now_utc)
+                    if guard.pending_entry_qty is not None:
+                        actions.append(f"{acct}:{guard.symbol}:ENTRY_HANDOFF_PENDING")
         held_symbols: set[str] = set()
         listed_symbols: set[str] = set()
         for pos in positions:
@@ -11961,9 +12588,10 @@ def ensure_native_protective_stops(
                 continue
             if guard.lifecycle_closed:
                 actions.append(f"{acct}:{sym}:LIFECYCLE_ENDED")
-            elif guard._synthetic_parent or Decimal(
-                str(getattr(guard.parent, "filled_qty", None) or "0")
-            ) > Decimal("0"):
+            elif guard.pending_entry_qty is None and (
+                guard._synthetic_parent
+                or Decimal(str(getattr(guard.parent, "filled_qty", None) or "0")) > Decimal("0")
+            ):
                 actions.append(f"{acct}:{sym}:FLAT")
         # A standalone stop of this harness whose symbol is no longer held covers nothing: left
         # resting it would open a position when it triggers. Release it, but only once its
@@ -12066,7 +12694,7 @@ def _lanes_owed_a_stop_check(
             or guard.deferred_residual_exit
         ):
             continue
-        entry_open = (
+        entry_open = guard.pending_entry_qty is not None or (
             not guard._synthetic_parent and _order_status_text(guard.parent) not in TERMINAL
         )
         no_stop = guard.child is None or _order_status_text(guard.child) in TERMINAL
@@ -12297,6 +12925,7 @@ def _read_lane_broker_snapshot_pair(
     *,
     reserve_when_short: bool = False,
     first_class: bool = False,
+    entry_recovery: bool = False,
 ) -> tuple[tuple[list[Any], list[Any]] | None, str | None]:
     """Read one lane's ``(positions, open_orders)`` using two budgeted read slots (R14).
 
@@ -12313,28 +12942,26 @@ def _read_lane_broker_snapshot_pair(
     takes one of the slots kept for order calls, so it stays below the order call of a guard
     that has neither stop nor exit order.
     """
-    read_room = unused_entry_modify_rpm_headroom(lane, now_s=now_s) >= 2
-    if read_room:
-        if not (_consume_read_slot(lane, now_s) and _consume_read_slot(lane, now_s)):
-            return None, f"{acct}:*:READ_DEFERRED"
-    elif (reserve_when_short or first_class) and _take_floored_reserve_reads(
-        lane,
-        now_s,
-        2,
-        counter=(
-            "rebuild_reserve_reads_total"
+    with lane._budget_lock:
+        source = "entry_recovery" if entry_recovery else "coverage_pass"
+        if _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=False, slots=2):
+            if not (_consume_read_slot(lane, now_s) and _consume_read_slot(lane, now_s)):
+                return None, f"{acct}:*:READ_DEFERRED"
+        elif (reserve_when_short or first_class) and _take_floored_reserve_reads(
+            lane,
+            now_s,
+            2,
+            counter="rebuild_reserve_reads_total"
             if reserve_when_short
-            else "coverage_pass_reserve_reads_total"
-        ),
-    ):
-        pass  # on the reserve, counted
-    elif first_class and _take_unslotted_reads(lane, now_s, 2):
-        lane.counters["coverage_pass_unslotted_reads_total"] = (
-            lane.counters.get("coverage_pass_unslotted_reads_total", 0) + 2
-        )
-    else:
-        lane.counters["reads_deferred_total"] = lane.counters.get("reads_deferred_total", 0) + 1
-        return None, f"{acct}:*:READ_DEFERRED"
+            else f"{source}_reserve_reads_total",
+        ):
+            pass
+        elif first_class and _take_unslotted_reads(lane, now_s, 2):
+            counter = f"{source}_unslotted_reads_total"
+            lane.counters[counter] = lane.counters.get(counter, 0) + 2
+        else:
+            lane.counters["reads_deferred_total"] = lane.counters.get("reads_deferred_total", 0) + 1
+            return None, f"{acct}:*:READ_DEFERRED"
     try:
         raw_positions = lane.trading_client.get_all_positions()
         positions = list(raw_positions or ())
@@ -12539,6 +13166,10 @@ def _coverage_rows(
             corroborated_stops = guard.corroborated_working_stops if guard is not None else None
             terminal_ids = guard.terminal_stop_order_ids if guard is not None else frozenset()
             superseded_ids = guard.superseded_stop_order_ids if guard is not None else frozenset()
+            if lane.environment == "PAPER":
+                superseded_ids = superseded_ids | _paper_conflicting_stop_ids(
+                    lane_orders or (), sym, exit_side
+                )
             working = _exit_side_orders(lane_orders or (), sym, exit_side)
             resting = Decimal("0")
             limit_blocked_stop_qty = Decimal("0")
@@ -12649,7 +13280,9 @@ def _coverage_rows(
                     else "ORDERS_UNREADABLE"
                 )
                 if not reason and session == "RTH":
-                    if limit_blocked_stop_qty > Decimal("0"):
+                    if guard is not None and guard.paper_oco_fault:
+                        reason = guard.paper_oco_fault
+                    elif limit_blocked_stop_qty > Decimal("0"):
                         reason = "STOP_LIMIT_ELECTED_LIMIT_BLOCKED"
                     elif non_marketable_stop_limit_qty > Decimal("0"):
                         reason = "STOP_LIMIT_NOT_MARKETABLE_AT_STOP"
@@ -12735,6 +13368,17 @@ def _coverage_rows(
                     ),
                 }
             )
+            if lane.environment == "PAPER":
+                reserved = (
+                    _reserving_exit_side_qty(lane_orders, sym, exit_side, paired=True)
+                    if lane_orders is not None
+                    else None
+                )
+                rows[-1]["reserved_exit_shares"] = str(reserved) if reserved is not None else None
+                if guard is not None and guard.paper_oco_fault:
+                    rows[-1]["paper_oco_fault"] = guard.paper_oco_fault
+                if synthetic_shares > market_covered:
+                    rows[-1]["stop_supervision"] = "PROCESS_ONLY"
             key = f"{acct}:{sym}"
             offhours_crossed_price_supervised = (
                 session in {"PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"}
@@ -13442,6 +14086,7 @@ def _replace_fixed_stop_for_regt(
     target_stop: Any,
     *,
     desired_stop_qty: int,
+    now_s: float,
     side: risk.Side,
     sym: str,
     exit_side: str,
@@ -13486,11 +14131,15 @@ def _replace_fixed_stop_for_regt(
     }
     if assign_harness_id:
         replace_kwargs["client_order_id"] = guard._next_stop_client_id()
+    if not _stop_patch_current(guard, target_stop, now_s=now_s):
+        _clear_regt_trim_target(guard)
+        return "REGT_TRIM_REPLACE_UNCONFIRMED", False
     try:
         replaced = lane.broker_replace(target_stop.id, ReplaceOrderRequest(**replace_kwargs))
     except APIError as exc:
         _clear_regt_trim_target(guard)
         if exc.status_code == 422:
+            _stop_patch_current(guard, target_stop, now_s=now_s)
             return "REGT_TRIM_REPLACE_DEFERRED_422", False
         return (
             _note_stop_fault(
@@ -13517,8 +14166,12 @@ def _replace_fixed_stop_for_regt(
     guard.last_stop_replace_mono = time.monotonic()
     lane.counters["stop_resizes"] = lane.counters.get("stop_resizes", 0) + 1
     if guard._synthetic_parent and assign_harness_id:
-        guard.child = _verify_normalized_stop_child(lane, replaced, symbol=sym, exit_side=exit_side)
-    if rep_status in ("pending_new", "pending_replace"):
+        guard.child = _verify_normalized_stop_child(
+            lane, replaced, symbol=sym, exit_side=exit_side, now_s=now_s
+        )
+    if rep_status in ("pending_new", "pending_replace") or (
+        lane.environment == "PAPER" and rep_status == "accepted"
+    ):
         return "REGT_TRIM_STOP_RESIZE_PENDING", True
     return None, False
 
@@ -13531,6 +14184,7 @@ def _attach_fixed_stop_for_regt(
     side: risk.Side,
     sym: str,
     exit_side: str,
+    now_s: float,
     client_order_id: str | None = None,
 ) -> str | None:
     """Attach a fixed GTC protective stop for ``qty`` shares during EOD Reg-T reconciliation."""
@@ -13565,9 +14219,9 @@ def _attach_fixed_stop_for_regt(
     lane.counters["stop_attaches"] = lane.counters.get("stop_attaches", 0) + 1
     if guard._synthetic_parent and client_order_id is None:
         guard.child = _verify_normalized_stop_child(
-            lane, submitted, symbol=sym, exit_side=exit_side
+            lane, submitted, symbol=sym, exit_side=exit_side, now_s=now_s
         )
-    if sub_status == "pending_new":
+    if sub_status == "pending_new" or (lane.environment == "PAPER" and sub_status == "accepted"):
         return "REGT_TRIM_STOP_RESIZE_PENDING"
     return None
 
@@ -13621,6 +14275,9 @@ def _reconcile_regt_split_cover(
     stop was canceled/released during reconciliation (so the caller can recheck ``qty_available``
     and immediately submit a partial trim for any freed shares).
     """
+    if lane.environment == "PAPER" and any(_paired_exit(order) for order in cover):
+        # Bracket/OCO PATCH supports prices, not splitting a single leg's quantity.
+        return "REGT_TRIM_PAIRED_EXIT_RESERVED", False
     effective_cover = [
         order for order in cover if _enum_text(getattr(order, "status", "")) != "pending_new"
     ]
@@ -13658,7 +14315,11 @@ def _reconcile_regt_split_cover(
         own, other_fixed, cover_qty=cover_qty, remaining_qty=trim_plan.remaining_qty
     )
     if single_target is not None:
-        if (gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=2)) is not None:
+        # Never let the PAPER by-ID check spend the follow-up trim's slot.
+        slots = 3 if lane.environment == "PAPER" and single_desired > 0 else 2
+        if (
+            gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=slots)
+        ) is not None:
             _clear_regt_trim_target(guard)
             return gate, False
         tag, is_pending = _replace_fixed_stop_for_regt(
@@ -13666,6 +14327,7 @@ def _reconcile_regt_split_cover(
             guard,
             single_target,
             desired_stop_qty=single_desired,
+            now_s=now_utc.timestamp(),
             side=side,
             sym=sym,
             exit_side=exit_side,
@@ -13696,6 +14358,10 @@ def _reconcile_regt_split_cover(
         elif need_fixed_topup or need_fixed_shrink:
             fixed_op_slots = 1
         needed_slots = (1 if try_replace_trail else 0) + 1 + fixed_op_slots + 1
+        if lane.environment == "PAPER":
+            needed_slots += int(try_replace_trail) + int(
+                need_fixed_shrink or (need_fixed_topup and bool(own))
+            )
         if (
             gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=needed_slots)
         ) is not None:
@@ -13704,6 +14370,9 @@ def _reconcile_regt_split_cover(
 
         trail_gone = False
         if try_replace_trail:
+            if not _stop_patch_current(guard, trail_stop, now_s=now_s):
+                _clear_regt_trim_target(guard)
+                return "REGT_TRIM_REPLACE_UNCONFIRMED", False
             try:
                 replaced_trail = lane.broker_replace(
                     trail_stop.id,
@@ -13715,15 +14384,25 @@ def _reconcile_regt_split_cover(
             except NotImplementedError:
                 pass
             except APIError as exc:
+                if lane.environment == "PAPER" and exc.status_code != 404:
+                    _stop_patch_current(guard, trail_stop, now_s=now_s)
+                    _clear_regt_trim_target(guard)
+                    return f"REGT_TRIM_REPLACE_DEFERRED_{exc.status_code}", False
                 if exc.status_code == 404:
                     trail_gone = True
             else:
                 rep_st = _enum_text(getattr(replaced_trail, "status", ""))
+                if lane.environment == "PAPER" and rep_st == "rejected":
+                    _stop_patch_current(guard, trail_stop, now_s=now_s)
+                    _clear_regt_trim_target(guard)
+                    return "REGT_TRIM_REPLACE_REJECTED", False
                 if rep_st != "rejected":
                     guard._reset_stop_attach_backoff()
                     guard.last_stop_replace_mono = time.monotonic()
                     lane.counters["stop_resizes"] = lane.counters.get("stop_resizes", 0) + 1
-                    if rep_st in ("pending_new", "pending_replace"):
+                    if rep_st in ("pending_new", "pending_replace") or (
+                        lane.environment == "PAPER" and rep_st == "accepted"
+                    ):
                         _reserve_regt_followup_exit(lane, guard, now_s)
                         return "REGT_TRIM_STOP_RESIZE_PENDING", False
                     return None, False
@@ -13789,7 +14468,13 @@ def _reconcile_regt_split_cover(
                         _clear_regt_trim_target(guard)
                         return "REGT_TRIM_DEFERRED_RATE_BUDGET", True
                     attach_tag = _attach_fixed_stop_for_regt(
-                        lane, guard, qty=new_own_qty, side=side, sym=sym, exit_side=exit_side
+                        lane,
+                        guard,
+                        qty=new_own_qty,
+                        side=side,
+                        sym=sym,
+                        exit_side=exit_side,
+                        now_s=now_s,
                     )
                     if attach_tag is not None:
                         return attach_tag, True
@@ -13821,6 +14506,7 @@ def _reconcile_regt_split_cover(
                     guard,
                     own_0,
                     desired_stop_qty=new_own_qty,
+                    now_s=now_s,
                     side=side,
                     sym=sym,
                     exit_side=exit_side,
@@ -13834,7 +14520,7 @@ def _reconcile_regt_split_cover(
                 return "REGT_TRIM_DEFERRED_RATE_BUDGET", True
             return (
                 _attach_fixed_stop_for_regt(
-                    lane, guard, qty=shortfall, side=side, sym=sym, exit_side=exit_side
+                    lane, guard, qty=shortfall, side=side, sym=sym, exit_side=exit_side, now_s=now_s
                 ),
                 True,
             )
@@ -13853,6 +14539,7 @@ def _reconcile_regt_split_cover(
                     guard,
                     rem_target,
                     desired_stop_qty=rem_desired,
+                    now_s=now_s,
                     side=side,
                     sym=sym,
                     exit_side=exit_side,
@@ -13880,6 +14567,8 @@ def _reconcile_regt_split_cover(
     anchor_desired = max(0, trim_plan.remaining_qty - (rem_cover - anchor_qty))
     grow_slots = 1 if anchor_desired > anchor_qty and cancels else 0
     needed_slots = max(1, len(cancels)) + 1 + grow_slots + 1
+    if lane.environment == "PAPER" and anchor_desired not in {0, anchor_qty}:
+        needed_slots += 1  # by-ID PATCH check
     if (
         gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=needed_slots)
     ) is not None:
@@ -13929,7 +14618,13 @@ def _reconcile_regt_split_cover(
         )
         if Decimal(anchor_desired) <= avail_split:
             attach_tag = _attach_fixed_stop_for_regt(
-                lane, guard, qty=anchor_desired, side=side, sym=sym, exit_side=exit_side
+                lane,
+                guard,
+                qty=anchor_desired,
+                side=side,
+                sym=sym,
+                exit_side=exit_side,
+                now_s=now_s,
             )
             if attach_tag is not None:
                 return attach_tag, True
@@ -13956,6 +14651,7 @@ def _reconcile_regt_split_cover(
         guard,
         anchor,
         desired_stop_qty=anchor_desired,
+        now_s=now_s,
         side=side,
         sym=sym,
         exit_side=exit_side,
@@ -14692,6 +15388,7 @@ def reconcile_eod_regt_trims(
                             side=side,
                             sym=sym,
                             exit_side=exit_side,
+                            now_s=now_s,
                             client_order_id=sup_cid,
                         )
                         if attach_err_tag is None:
@@ -14796,12 +15493,16 @@ class _PyramidBook:
     settled: bool
 
 
-def _pyramid_book(guard: Guard, broker: Any) -> _PyramidBook | None:
+def _pyramid_book(
+    guard: Guard, broker: Any, *, scope_to_symbol: bool = False
+) -> _PyramidBook | None:
     """Read actual inventory and reservations together after each tranche mutation."""
     sym, long = guard.symbol.strip().upper(), guard.side == "LONG"
     exit_side = "sell" if long else "buy"
-    orders, complete = _read_open_order_book(broker)
+    orders, complete = _read_open_order_book(broker, symbol=sym if scope_to_symbol else None)
     if orders is None or not complete:
+        return None
+    if guard.lane.environment == "PAPER" and _paper_conflicting_stop_ids(orders, sym, exit_side):
         return None
     try:
         pos = broker.get_open_position(sym)
@@ -14818,7 +15519,9 @@ def _pyramid_book(guard: Guard, broker: Any) -> _PyramidBook | None:
         return None
     _, _, qty, avg, current = held
     available = _available_qty(pos, long=long)
-    reserved = _reserving_exit_side_qty(orders, sym, exit_side)
+    reserved = _reserving_exit_side_qty(
+        orders, sym, exit_side, paired=guard.lane.environment == "PAPER"
+    )
     if reserved is None or available is None:
         return None
     # Pending cancels and replacements still reserve shares. Neither proves protection.
@@ -14895,6 +15598,8 @@ def _pyramid_order(broker: Any, cid: str, symbol: str) -> tuple[Any | None, bool
     """Return a matching broker order and whether the lookup explicitly returned 404."""
     try:
         order = broker.get_order_by_client_id(cid)
+    except _ExitLadderDeferred:
+        return None, False
     except Exception as exc:  # noqa: BLE001
         LOG.warning("Unresolved tranche order %s for %s: %s", cid, symbol, exc)
         return None, isinstance(exc, APIError) and exc.status_code == 404
@@ -14939,7 +15644,9 @@ def _pyramid_reconcile(
     settles it. A confirmed refusal permits one recovery stop, then a protective exit.
     """
     lane, sym = guard.lane, guard.symbol
-    broker = _LadderReads(guard, protective=True)
+    broker = _LadderReads(
+        guard, protective=True, now_s=now.timestamp() if lane.environment == "PAPER" else None
+    )
     long = guard.side == "LONG"
     side = OrderSide.SELL if long else OrderSide.BUY
     better = max if long else min
@@ -14959,6 +15666,8 @@ def _pyramid_reconcile(
     def read_book() -> tuple[_PyramidBook | None, str | None]:
         try:
             return _pyramid_book(guard, broker), None
+        except _ExitLadderDeferred:
+            return None, "PYRAMID_READ_DEFERRED"
         except APIError as exc:
             # A 404 is evidence of possible flatness, never a zero position.
             reason = (
@@ -15128,29 +15837,35 @@ def _pyramid_reconcile(
                     guard._clear_pyramid_exit()
             return after, "PYRAMID_PROTECTIVE_EXIT"
 
-        if (gate := _stop_mutation_gate(lane, guard, now)) is not None:
+        prior = book.stops[0] if len(book.stops) == 1 else None
+        use_patch = (
+            attempt == 0
+            and prior is not None
+            and not (lane.environment == "PAPER" and _paired_exit(prior))
+            and _order_status_text(prior) == "new"
+            and (
+                _is_harness_stop(prior)
+                or (
+                    not guard.adopted_external
+                    and str(prior.id) == str(getattr(guard.child, "id", ""))
+                )
+            )
+            and runner._positive_decimal(getattr(prior, "stop_price", None)) is not None
+        )
+        if (gate := _stop_mutation_gate(lane, guard, now, patch=use_patch)) is not None:
             return book, f"PYRAMID_STOP_{gate}"
         # Retain the original id on a corroborated missing acknowledgement so even
         # a late arrival cannot create a second working stop under a different id.
         cid = retry_cid or guard._next_stop_client_id()
         guard.pyramid_protective_cid = cid
         guard._save_pyramid_protective_intent()
-        prior = book.stops[0] if len(book.stops) == 1 else None
         try:
-            if (
-                attempt == 0
-                and prior is not None
-                and _order_status_text(prior) == "new"
-                and (
-                    _is_harness_stop(prior)
-                    or (
-                        not guard.adopted_external
-                        and str(prior.id) == str(getattr(guard.child, "id", ""))
-                    )
-                )
-                and runner._positive_decimal(getattr(prior, "stop_price", None)) is not None
-            ):
+            if use_patch:
                 # PATCH leaves the predecessor at the venue until its successor takes over.
+                if not _stop_patch_current(guard, prior, read_prepaid=True, now_s=now.timestamp()):
+                    guard.pyramid_protective_cid = None
+                    guard._save_pyramid_protective_intent()
+                    return book, "PYRAMID_STOP_PATCH_UNCONFIRMED"
                 stop_px = better(stop_px, Decimal(str(prior.stop_price)))
                 response = lane.broker_replace(
                     prior.id,
@@ -15175,9 +15890,16 @@ def _pyramid_reconcile(
         except Exception as exc:  # noqa: BLE001
             fault = "PYRAMID_STOP_ATTACH_UNCONFIRMED"
             if isinstance(exc, APIError) and _entry_refusal_http(exc):
+                if exc.status_code == 422 and prior is not None:
+                    _stop_patch_current(guard, prior, now_s=now.timestamp())
                 guard.pyramid_protective_cid = None
                 fault = f"PYRAMID_STOP_ATTACH_HTTP_{exc.status_code}"
-            LOG.warning("Tranche stop %s for %s: %s", cid, sym, exc)
+            LOG.warning(
+                "Tranche stop %s for %s: %s",
+                cid,
+                sym,
+                type(exc).__name__ if lane.environment == "PAPER" else exc,
+            )
         else:
             if _order_status_text(response) == "rejected":
                 guard.pyramid_protective_cid = None
@@ -15215,6 +15937,8 @@ def _pyramid_in_memory_preflight_reason(
 ) -> tuple[str | None, dict[str, Any]]:
     """Cheap in-memory pyramid eligibility check run BEFORE any DuckDB or broker REST reads."""
     sym = guard.symbol.strip().upper()
+    if guard.pending_entry_qty is not None:
+        return "ENTRY_HANDOFF_PENDING", {}
     if lane.environment == "LIVE":
         if guard.entry_origin == _UNRESOLVED_ADOPTION_ORIGIN:
             return "HOLD_LIVE_LINEAGE_UNRESOLVED", {}
@@ -15720,9 +16444,12 @@ def execute_house_money_pyramid_tranche(
     # PAPER can reach a later tranche before the next supervisor pass.
     # Retire a prior terminal exit independently of the new IOC. An ambiguous
     # order keeps its identity and reservation until reconciliation.
+    order_reads = _LadderReads(
+        guard, protective=True, now_s=now_utc.timestamp() if lane.environment == "PAPER" else None
+    )
     prior_exit = guard.pyramid_protective_cid
     if prior_exit and prior_exit.startswith("exit-pyr-"):
-        prior_order, _ = _pyramid_order(_LadderReads(guard, protective=True), prior_exit, sym)
+        prior_order, _ = _pyramid_order(order_reads, prior_exit, sym)
         if guard.pyramid_exit_fill_qty is not None or (
             _order_type_text(prior_order) == "market"
             and _pyramid_terminal_fill(prior_order, exit_side) is not None
@@ -15773,7 +16500,7 @@ def execute_house_money_pyramid_tranche(
 
     ioc_missing = False
     if guard.pyramid_pending_cid:
-        add_order, ioc_missing = _pyramid_order(_LadderReads(guard, protective=True), add_cid, sym)
+        add_order, ioc_missing = _pyramid_order(order_reads, add_cid, sym)
     guard.last_pyramid_mono = time.monotonic()
     guard.last_heartbeat_mono = guard.last_pyramid_mono
     book, fault = _pyramid_reconcile(
@@ -16345,7 +17072,12 @@ def adopt_unmanaged_broker_positions(
                 # Native stop now: an existing resting stop is tracked and topped up, a missing
                 # one attached. A refusal is counted and leaves the guard tick-supervised.
                 if lane_open_orders is None:
-                    lane_open_orders = _read_open_orders(broker) or []
+                    lane_open_orders = _read_open_orders(broker)
+                    if lane_open_orders is None:
+                        if lane.environment == "PAPER":
+                            guard._note_protection_fault("STOP_BOOK_UNCONFIRMED", record_only=True)
+                            continue
+                        lane_open_orders = []
                 guard._observe_open_orders_provenance(lane_open_orders)
                 _ensure_guard_stop_coverage(
                     lane,
@@ -16379,6 +17111,13 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         or prev.side != guard.side
     ):
         return guard
+    if guard.pending_entry_qty is not None:
+        guard.archetype = prev.archetype
+        guard.lossless_trailing_profile = prev.lossless_trailing_profile
+        guard.early_second_stage = prev.early_second_stage
+        guard.mtf_sync_score = prev.mtf_sync_score
+        guard.auto_leverage_decision = prev.auto_leverage_decision or guard.auto_leverage_decision
+        guard.strategy_assignment = prev.strategy_assignment or guard.strategy_assignment
     better = max if guard.side == "LONG" else min
     guard.stop = better(guard.stop, prev.stop)
     guard.lock_tier = max(int(guard.lock_tier), int(prev.lock_tier))
@@ -16457,7 +17196,8 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.early_stage_opportunity or prev.early_stage_opportunity
     )
     if (
-        guard.entry_origin != _UNRESOLVED_ADOPTION_ORIGIN
+        guard.pending_entry_qty is None
+        and guard.entry_origin != _UNRESOLVED_ADOPTION_ORIGIN
         and guard.entry_authority == "AUTONOMOUS"
         and prev.entry_authority != "AUTONOMOUS"
     ):
@@ -16929,6 +17669,366 @@ def _recover_guard_corrective_exit_state(
         guard.save()
 
 
+def _pending_entry_guard(
+    lane: AlpacaPaperLane,
+    cid: str,
+    symbol: str,
+    side: risk.Side,
+    initial: Decimal,
+    stop: Decimal,
+    natr: Decimal,
+    session: str,
+    triggered: bool,
+    origin: str,
+    authority: Any,
+    qty: Decimal,
+    pos: Any,
+    *,
+    entry_plan: PaperLaneEntryPlan | None = None,
+    macro_regime: int | None = None,
+) -> Guard:
+    """Use net inventory for exits while the original parent is unresolved."""
+    lane.symbol_lock.retain_entry(symbol, lane.account, cid)
+    identity = _position_identity(pos)
+    held = identity[2] if identity and identity[:2] == (symbol, side) else Decimal(0)
+    parent = SimpleNamespace(
+        id=cid,
+        client_order_id=cid,
+        symbol=symbol,
+        status=SimpleNamespace(value="pending_new"),
+        filled_qty=str(held),
+        filled_avg_price=getattr(pos, "avg_entry_price", None),
+        legs=[],
+        submitted_at=None,
+    )
+    return Guard(
+        lane,
+        cid,
+        symbol,
+        side,
+        initial,
+        stop,
+        natr,
+        session,
+        triggered,
+        parent,
+        _synthetic_parent=True,
+        pending_entry_qty=qty,
+        strategy_assignment=entry_plan,
+        macro_regime=macro_regime,
+        entry_origin=origin,
+        entry_authority=_normalize_guard_entry_authority(authority),
+    )
+
+
+def _finish_entry_handoff(guard: Guard) -> None:
+    lane = guard.lane
+    with open_bounded_duckdb(lane.duckdb_path) as db:
+        matched = db.execute(
+            "UPDATE paper_entry_decisions SET reconcile_reverse_state="
+            "json_merge_patch(reconcile_reverse_state, ?) "
+            "WHERE client_order_id=? AND symbol=? AND side=? AND closed_at IS NULL "
+            "AND json_extract_string(reconcile_reverse_state,'$.pending_entry_cid')"
+            "=client_order_id "
+            "RETURNING client_order_id",
+            [json.dumps({"pending_entry_cid": None}), guard.client_id, guard.symbol, guard.side],
+        ).fetchone()
+    if matched:
+        guard.pending_entry_qty = None
+        lane.symbol_lock.settle_entry(guard.symbol, lane.account, guard.client_id)
+
+
+def _pending_fill_settled(parent: Any, now: datetime) -> bool:
+    """An empty position read can lag a fill, or omit its still-working OTO leg."""
+    legs = getattr(parent, "legs", None) or ()
+    if any(_order_status_text(leg) not in TERMINAL for leg in legs):
+        return False
+    exit_side = "sell" if _enum_text(parent.side) == "buy" else "buy"
+    if any(
+        _order_status_text(leg) == "filled"
+        and getattr(leg, "symbol", None) == parent.symbol
+        and _enum_text(getattr(leg, "side", None)) == exit_side
+        for leg in legs
+    ):
+        return True
+    filled_at = _as_utc(getattr(parent, "filled_at", None))
+    status = _order_status_text(parent)
+    if filled_at is None and status in {"canceled", "expired"}:
+        filled_at = _as_utc(getattr(parent, f"{status}_at", None))
+    return filled_at is not None and (now - filled_at).total_seconds() >= _FRESH_FILL_SETTLE_SECS
+
+
+def _reconcile_entry_handoff(
+    guard: Guard,
+    positions: list[Any],
+    orders: list[Any] | None,
+    now: datetime,
+    *,
+    original: Any = None,
+) -> None:
+    """Join cumulative parent fills with the current net position, never sum update events."""
+    lane, symbol, cid = guard.lane, guard.symbol, guard.client_id
+    broker = lane.trading_client
+    pos = next((p for p in positions if getattr(p, "symbol", None) == symbol), None)
+    identity = _position_identity(pos)
+    if identity and identity[:2] == (symbol, guard.side):
+        guard.parent.filled_qty = str(identity[2])
+        guard.parent.filled_avg_price = getattr(pos, "avg_entry_price", None)
+    entry_side = "buy" if guard.side == "LONG" else "sell"
+    # Restore already has the client-id read and needs the open book instead.
+    # Reserve the sequence before I/O. A triggered exit can use two floored
+    # reads to confirm its terminal parent, never to modify a working entry.
+    now_s = now.timestamp()
+    exit_reads_only = False
+    with lane._budget_lock:
+        if _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=False, slots=3):
+            for _ in range(3):
+                if not _consume_read_slot(lane, now_s):
+                    return
+        elif (
+            guard.triggered
+            and identity
+            and identity[:2] == (symbol, guard.side)
+            and _take_floored_reserve_reads(
+                lane, now_s, 2, counter="entry_handoff_exit_reserve_reads_total"
+            )
+        ):
+            exit_reads_only = True
+        else:
+            lane.counters["reads_deferred_total"] = lane.counters.get("reads_deferred_total", 0) + 1
+            return
+    try:
+        if orders is None:
+            if original is None:
+                return
+            orders, complete = _read_open_order_book(broker)
+            if orders is None or not complete:
+                return
+        else:
+            try:
+                original = broker.get_order_by_client_id(cid)
+            except APIError as exc:
+                if exc.status_code != 404:
+                    raise
+                original = None
+        # A matching working remainder can be canceled even while the client-id
+        # endpoint lags. Its presence alone never establishes terminality.
+        listed = [o for o in orders if getattr(o, "client_order_id", None) == cid]
+        if original is None and len(listed) == 1:
+            original = listed[0]
+        if original is None:
+            return
+        try:
+            parent = broker.get_order_by_id(original.id, GetOrderByIdRequest(nested=True))
+        except (APIError, OSError):
+            # Confirmed working inventory can still be reduced on a repeated
+            # nested read failure. Never settle on the flat lookup alone.
+            if _enum_text(original.status) not in _WORKING_ORDER_STATUSES:
+                raise
+            parent = original
+        if (
+            not parent
+            or parent.id != original.id
+            or any(
+                o.client_order_id != cid
+                or o.symbol != symbol
+                or _enum_text(o.side) != entry_side
+                or _parse_finite_decimal(getattr(o, "qty", None)) != guard.pending_entry_qty
+                for o in (original, parent)
+            )
+        ):
+            return
+        guard.parent.id = parent.id
+        status = _enum_text(parent.status)
+        filled = _parse_finite_decimal(getattr(parent, "filled_qty", None) or "0")
+        if status not in TERMINAL:
+            if exit_reads_only:
+                return
+            created = _order_created_utc(parent)
+            due = created and (now - created).total_seconds() >= ENTRY_UNFILLED_REST_CANCEL_SECS
+            if status in _WORKING_ORDER_STATUSES and (
+                identity or (filled is not None and filled > 0) or due
+            ):
+                lane.broker_cancel(parent.id)
+            return
+        if (
+            listed
+            or status != _enum_text(original.status)
+            or filled is None
+            or filled < 0
+            or guard.pending_entry_qty is None
+            or filled > guard.pending_entry_qty
+            or filled != _parse_finite_decimal(getattr(original, "filled_qty", None) or "0")
+            or (status == "filled" and filled == 0)
+        ):
+            return
+        # Preserve the net inventory used to size exits. Only the terminal
+        # status belongs to the parent, whose cumulative fill may predate trims.
+        guard.parent.status = SimpleNamespace(value=status)
+        if filled > 0 and identity and identity[:2] == (symbol, guard.side):
+            if any(o.symbol == symbol and _enum_text(o.side) == entry_side for o in orders):
+                return
+            # An opposing entry that previously prevented attachment is now
+            # terminal and absent from the book. Retry under the normal budget.
+            if not guard.native_stop_waiting_for_price:
+                guard._reset_stop_attach_backoff()
+            _finish_entry_handoff(guard)
+            return
+
+        if identity and identity[0] == symbol and identity[1] != guard.side and filled > 0:
+            legs = getattr(parent, "legs", None) or ()
+            _close_flipped_lifecycle(
+                lane,
+                cid,
+                symbol,
+                guard.side,
+                child=legs[0] if legs else guard.child,
+                open_orders=orders,
+                parent=parent,
+            )
+            guard.side_flip_detected = True
+        else:
+            if pos is None:
+                if any(o.symbol == symbol for o in orders):
+                    return
+                if filled > 0 and not _pending_fill_settled(parent, now):
+                    return
+                try:
+                    broker.get_open_position(symbol)
+                except APIError as exc:
+                    if exc.status_code != 404:
+                        raise
+                else:
+                    return
+            elif not identity or filled != 0:
+                return
+            # A terminal zero-fill decision owns none of an unrelated holding.
+            _close_flat_entry_decision(lane, sym=symbol, cid=cid, prev_map={symbol: guard})
+        guard.lifecycle_closed = True
+        guard.pending_entry_qty = None
+        guard.parent.filled_qty = "0"
+        lane.symbol_lock.settle_entry(symbol, lane.account, cid)
+        lane.symbol_lock.release(symbol, lane.account)
+    except (APIError, OSError, AttributeError, ArithmeticError, ValueError):
+        LOG.warning("Entry handoff unresolved for %s/%s", lane.account, cid, exc_info=True)
+
+
+def _recover_entry_handoff(
+    lane: AlpacaPaperLane,
+    guards: dict[str, Guard],
+    cid: str,
+    now: datetime,
+    *,
+    entry_plan: PaperLaneEntryPlan | None = None,
+    macro_regime: int | None = None,
+) -> None:
+    """Install the journaled guard before any further network read, including a 404."""
+    with open_bounded_duckdb(lane.duckdb_path) as db:
+        row = db.execute(
+            "SELECT symbol,side,initial_stop,coalesce(active_stop,initial_stop),natr_pct,"
+            "session,exit_triggered,origin,entry_authority,entry_qty,reconcile_reverse_state "
+            "FROM paper_entry_decisions WHERE client_order_id=? AND closed_at IS NULL "
+            "AND json_extract_string(reconcile_reverse_state,'$.pending_entry_cid')"
+            "=client_order_id",
+            [cid],
+        ).fetchone()
+    if not row:
+        return
+    guard = _pending_entry_guard(
+        lane, cid, *row[:-1], None, entry_plan=entry_plan, macro_regime=macro_regime
+    )
+    guard._apply_reconcile_state_payload(row[-1])
+    previous = guards.get(guard.symbol)
+    if (
+        previous is not None
+        and previous.lane is lane
+        and previous.client_id == cid
+        and previous.side == guard.side
+    ):
+        # The second read failed after the caller populated its calibrated
+        # strategy, trailing state and exit metadata. Keep the running guard.
+        previous.parent = guard.parent
+        previous._synthetic_parent = True
+        previous.pending_entry_qty = guard.pending_entry_qty
+        guard = previous
+    guards[guard.symbol] = guard
+    lane.counters["entry_handoff_pending"] = lane.counters.get("entry_handoff_pending", 0) + 1
+    pair, fault = _read_lane_broker_snapshot_pair(
+        lane.account, lane, now.timestamp(), first_class=True, entry_recovery=True
+    )
+    if pair is None or fault:
+        LOG.warning("Entry inventory unresolved for %s/%s: %s", lane.account, cid, fault)
+        return
+    positions, orders = pair
+    _reconcile_entry_handoff(guard, positions, orders, now)
+    if guard.lifecycle_closed:
+        return
+    for pos in positions:
+        held = _parse_position_for_adoption(pos)
+        if held and held[:2] == (guard.symbol, guard.side):
+            _ensure_guard_stop_coverage(
+                lane,
+                guard,
+                position_qty=held[2],
+                qty_available=_available_qty(pos, long=guard.side == "LONG"),
+                current_price=runner._positive_decimal(getattr(pos, "current_price", None)),
+                open_orders=orders,
+                session=guard.entered_session,
+                now_utc=now,
+            )
+
+
+def _submit_supervised_entry(
+    lane: AlpacaPaperLane,
+    guards: dict[str, Guard],
+    now: datetime,
+    **params: Any,
+) -> tuple[dict[str, Any] | None, Any]:
+    """Exactly one application submit. SDK wire retries retain the request's client id."""
+    before = lane.broker_mutation_attempts
+    try:
+        result = lane.submit_guarded_entry(handoff_pending=True, **params)
+        if not result:
+            return None, None
+        parent = lane.trading_client.get_order_by_id(
+            result["broker_order_id"], GetOrderByIdRequest(nested=True)
+        )
+        if (
+            not parent
+            or parent.client_order_id != params["client_order_id"]
+            or str(parent.id) != str(result["broker_order_id"])
+        ):
+            raise RuntimeError("Unconfirmed entry generation")
+        return result, parent
+    except BaseException:
+        if lane.broker_mutation_attempts != before:
+            _recover_entry_handoff(
+                lane,
+                guards,
+                params["client_order_id"],
+                now,
+                entry_plan=params.get("entry_plan"),
+                macro_regime=params.get("macro_regime"),
+            )
+        raise
+
+
+def _fetch_submitted_guard(guards: dict[str, Guard], symbol: str, now: datetime) -> None:
+    guard = guards[symbol]
+    try:
+        guard.fetch()
+        if (
+            guard.parent.client_order_id != guard.client_id
+            or guard.parent.symbol != symbol
+            or _enum_text(guard.parent.side) != ("buy" if guard.side == "LONG" else "sell")
+        ):
+            raise RuntimeError("Mismatched entry readback")
+    except BaseException:
+        _recover_entry_handoff(guard.lane, guards, guard.client_id, now)
+        raise
+    _finish_entry_handoff(guard)
+
+
 def restore_guards(
     farm: PaperFarmCoordinator,
     positions: dict[str, dict[str, Any]],
@@ -16950,7 +18050,9 @@ def restore_guards(
                 "coalesce(active_stop,initial_stop),"
                 "natr_pct,session,exit_triggered,origin,adoption_anchor_price,"
                 "strategy_assignment,reconcile_reverse_state,entry_authority,macro_regime,"
-                "entry_qty,count(*) OVER (PARTITION BY upper(trim(symbol))) "
+                "entry_qty,json_extract_string(try_cast(reconcile_reverse_state AS JSON),"
+                "'$.pending_entry_cid')=client_order_id,"
+                "count(*) OVER (PARTITION BY upper(trim(symbol))) "
                 "FROM paper_entry_decisions WHERE closed_at IS NULL "
                 "ORDER BY decided_at,client_order_id"
             ).fetchall()
@@ -16971,9 +18073,78 @@ def restore_guards(
             entry_auth,
             row_macro_regime,
             entry_qty,
+            handoff_pending,
             open_count,
         ) in rows:
             pos = positions.get(acct, {}).get(sym)
+            entry_plan = None
+            if assignment and lane.environment == "PAPER":
+                try:
+                    entry_plan = PaperLaneEntryPlan.model_validate_json(assignment)
+                    if (entry_plan.account, entry_plan.symbol, entry_plan.side) != (
+                        acct,
+                        sym,
+                        side,
+                    ):
+                        raise ValueError("assignment does not match broker leg")
+                except ValueError:
+                    # Corrupt optional research metadata must never disable stop supervision.
+                    LOG.exception("Ignoring invalid paper assignment for %s/%s", acct, sym)
+                    entry_plan = None
+            if handoff_pending and open_count == 1:
+                if sym in guards:
+                    raise PermissionError("Overlapping pending entries")
+                guard = _pending_entry_guard(
+                    lane,
+                    cid,
+                    sym,
+                    side,
+                    initial,
+                    stop,
+                    natr,
+                    session,
+                    triggered,
+                    origin,
+                    entry_auth,
+                    entry_qty,
+                    pos,
+                    entry_plan=entry_plan,
+                    macro_regime=int(row_macro_regime) if row_macro_regime is not None else None,
+                )
+                guard._apply_reconcile_state_payload(reconcile_state)
+                try:
+                    working = lane.trading_client.get_order_by_client_id(cid)
+                except (APIError, OSError):
+                    LOG.warning("Entry parent still unresolved for %s/%s", acct, cid)
+                else:
+                    if (
+                        getattr(working, "client_order_id", None) == cid
+                        and working.symbol == sym
+                        and _enum_text(working.side) == ("buy" if side == "LONG" else "sell")
+                        and _parse_finite_decimal(working.qty) == entry_qty
+                    ):
+                        guard.parent.id = working.id
+                        held = _position_identity(pos)
+                        if (
+                            held
+                            and held[0] == sym
+                            and _order_status_text(working) in TERMINAL
+                            and (
+                                held[1] != side
+                                or _parse_finite_decimal(
+                                    getattr(working, "filled_qty", None) or "0"
+                                )
+                                == 0
+                            )
+                        ):
+                            # Let adoption protect the unrelated inventory in this rebuild.
+                            _reconcile_entry_handoff(
+                                guard, [pos], None, datetime.now(UTC), original=working
+                            )
+                            if guard.lifecycle_closed:
+                                continue
+                guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
+                continue
             is_synthetic_adopted = origin in (
                 _ADOPTED_EXTERNAL_ORIGIN,
                 _UNRESOLVED_ADOPTION_ORIGIN,
@@ -17137,20 +18308,6 @@ def restore_guards(
                 guards[sym] = guard
                 continue
             is_tv_adopted = origin == "TV_HALF_AUTO_CONFIRMED" or str(cid).startswith("noesis-tv-")
-            entry_plan = None
-            if assignment and lane.environment == "PAPER":
-                try:
-                    entry_plan = PaperLaneEntryPlan.model_validate_json(assignment)
-                    if (entry_plan.account, entry_plan.symbol, entry_plan.side) != (
-                        acct,
-                        sym,
-                        side,
-                    ):
-                        raise ValueError("assignment does not match broker leg")
-                except ValueError:
-                    # Corrupt optional research metadata must never disable stop supervision.
-                    LOG.exception("Ignoring invalid paper assignment for %s/%s", acct, sym)
-                    entry_plan = None
             guard = Guard(
                 lane,
                 cid,
@@ -18592,40 +19749,49 @@ def admit_pending_reverse_on_tick(
             if coverage_hold:
                 return False, coverage_hold
 
-    res = lane.submit_guarded_entry(
-        symbol=eff_sym,
-        side=eff_side,
-        ref_price=ask if eff_side == "LONG" else bid,
-        arrival_price=(bid + ask) / Decimal("2"),
-        decision_price=Decimal(str(trade.price)),
-        natr_pct=target_natr,
-        session=session,
-        origin=effective_origin,
-        client_order_id=cid,
-        lineage_parent_id=pending_rev.source_client_id if pending_rev.journal_account else None,
-        reverse_decision=pending_rev.reconcile_reverse_decision,
-        overnight_tradable=overnight,
-        annual_borrow_rate=annual_borrow_rate,
-        prior_close=prior_close,
-        now_s=now.timestamp(),
-        entry_authority=pending_rev.entry_authority,
-        max_qty=rev_max_qty,
-        entry_plan=plan,
-        asset_margin_policy=conviction.extract_asset_margin_policy(
-            asset, side=eff_side, symbol=eff_sym
-        ),
-        confidence_risk_pct=rev_conf_risk_pct,
-        confidence_notional_pct=rev_conf_notional_pct,
-        symbol_quality_tier=rev_quality_tier,
-    )
+    attempts_before = lane.broker_mutation_attempts
+    try:
+        res, parent = _submit_supervised_entry(
+            lane,
+            guards,
+            now,
+            symbol=eff_sym,
+            side=eff_side,
+            ref_price=ask if eff_side == "LONG" else bid,
+            arrival_price=(bid + ask) / Decimal("2"),
+            decision_price=Decimal(str(trade.price)),
+            natr_pct=target_natr,
+            session=session,
+            origin=effective_origin,
+            client_order_id=cid,
+            lineage_parent_id=pending_rev.source_client_id if pending_rev.journal_account else None,
+            reverse_decision=pending_rev.reconcile_reverse_decision,
+            overnight_tradable=overnight,
+            annual_borrow_rate=annual_borrow_rate,
+            prior_close=prior_close,
+            now_s=now.timestamp(),
+            entry_authority=pending_rev.entry_authority,
+            max_qty=rev_max_qty,
+            entry_plan=plan,
+            asset_margin_policy=conviction.extract_asset_margin_policy(
+                asset, side=eff_side, symbol=eff_sym
+            ),
+            confidence_risk_pct=rev_conf_risk_pct,
+            confidence_notional_pct=rev_conf_notional_pct,
+            symbol_quality_tier=rev_quality_tier,
+        )
+    finally:
+        # From the first send, the durable entry decision owns reconciliation,
+        # including lost acknowledgements, interruptions and definite refusals.
+        if lane.broker_mutation_attempts != attempts_before or eff_sym in guards:
+            pending_reverses.pop(sym, None)
+            if pending_rev.journal_account:
+                _write_reverse_queue(
+                    farm.lanes[pending_rev.journal_account], pending_rev, clear=True
+                )
     if not res:
         return False, "SUBMIT_REJECTED"
 
-    if pending_rev.journal_account:
-        _write_reverse_queue(farm.lanes[pending_rev.journal_account], pending_rev, clear=True)
-    pending_reverses.pop(sym, None)
-    lane.counters["auto_reverses_dispatched"] = lane.counters.get("auto_reverses_dispatched", 0) + 1
-    parent = broker.get_order_by_id(res["broker_order_id"], GetOrderByIdRequest(nested=True))
     stop = Decimal(str(res["stop_price"]))
     if is_live_farm and rev_cal_trail is None:
         rev_cal_trail = _parse_calibrated_min_trailing_pct(
@@ -18690,7 +19856,8 @@ def admit_pending_reverse_on_tick(
                 | ({"_mtf_sync_doc": rev_mtf_sync} if rev_mtf_sync is not None else {})
             ),
         )
-    guards[eff_sym].fetch()
+    _fetch_submitted_guard(guards, eff_sym, now)
+    lane.counters["auto_reverses_dispatched"] = lane.counters.get("auto_reverses_dispatched", 0) + 1
     if reconcile_rev_meta is not None:
         guards[eff_sym].save()
     init_px = (
@@ -23434,7 +24601,10 @@ def run_execution(
         # Mark symbol attempted strictly after all pre-submit gates and immediately before submit.
         attempts.add(sym)
         try:
-            res = lane.submit_guarded_entry(
+            res, parent = _submit_supervised_entry(
+                lane,
+                guards,
+                now,
                 symbol=sym,
                 side=side,
                 ref_price=ask if side == "LONG" else bid,
@@ -23475,7 +24645,8 @@ def run_execution(
             )
         except APIError as exc:
             reject_code = _entry_refusal_http(exc)
-            if reject_code is None:
+            if reject_code is None or sym in guards:
+                # An HTTP error reading the parent is not a submit refusal.
                 raise
             # The lane already closed this decision and released the symbol.
             entry_rejections[str(reject_code)] = entry_rejections.get(str(reject_code), 0) + 1
@@ -23497,9 +24668,7 @@ def run_execution(
                         lane.counters.get("fast_sell_reentries", 0) + 1
                     )
                 reentry_cooldowns.pop(sym, None)
-            parent = broker.get_order_by_id(
-                res["broker_order_id"], GetOrderByIdRequest(nested=True)
-            )
+            repeg = None
             if passive_limit_d is not None and hard_limit_d is not None:
                 p_status = _enum_text(getattr(parent, "status", ""))
                 submitted_lim = Decimal(str(res["limit_price"]))
@@ -23521,7 +24690,7 @@ def run_execution(
                     )
                 ):
                     now_submit_mono = time.monotonic()
-                    pending_entry_repegs[sym] = PendingEntryRepeg(
+                    repeg = PendingEntryRepeg(
                         lane=lane,
                         symbol=sym,
                         side=side,
@@ -23642,7 +24811,9 @@ def run_execution(
                 ),
                 row_meta=row,
             )
-            guards[sym].fetch()
+            _fetch_submitted_guard(guards, sym, now)
+            if repeg is not None and _order_status_text(guards[sym].parent) not in TERMINAL:
+                pending_entry_repegs[sym] = repeg
             if session == "RTH":
                 guard = guards[sym]
                 if not guard.child or (
@@ -24954,6 +26125,9 @@ def run_execution(
                                 tick_sess, time.time_ns() + clock_offset_ns
                             )
                             for rp_sym, repeg_item in list(pending_entry_repegs.items()):
+                                if not repeg_item.matches_guard(guards.get(rp_sym)):
+                                    pending_entry_repegs.pop(rp_sym, None)
+                                    continue
                                 try:
                                     rp_outcome = reconcile_pending_entry_repeg(
                                         repeg_item, data=data, feed=repeg_feed

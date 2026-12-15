@@ -49,6 +49,7 @@ from alpaca.trading.requests import (
     GetOrdersRequest,
     LimitOrderRequest,
     StopLossRequest,
+    TakeProfitRequest,
     TrailingStopOrderRequest,
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -269,6 +270,7 @@ _IBKR_SUBMITTER_TELEMETRY_KEYS: tuple[str, ...] = (
     "native_covered_shares",
     "enforceable_managed_covered_shares",
     "unprotected_shares_count",
+    "unprotected_shares_count_at_utc",
     "synthetic_supervisor_armed",
     "synthetic_exit_route_verified",
     "synthetic_exit_demonstrated",
@@ -711,7 +713,9 @@ _BORROW_DAY_COUNT = Decimal("360")
 _ROUND_LOT = 100
 
 BorrowTier = Literal["NONE", "ETB", "HTB", "INVERSE_ETF"]
-ProtectiveStopMode = Literal["NATIVE_OTO_STOP", "COLLARED_STOP_LIMIT_SUPERVISED"]
+ProtectiveStopMode = Literal[
+    "NATIVE_OTO_STOP", "NATIVE_BRACKET_STOP", "COLLARED_STOP_LIMIT_SUPERVISED"
+]
 TcaSide = Literal["BUY", "SELL"]
 
 ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
@@ -1822,6 +1826,25 @@ class CrossLaneSymbolLock:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._owners: dict[str, str] = {}
+        self._pending: dict[str, tuple[str, str]] = {}
+
+    def retain_entry(self, symbol: str, account: str, cid: str) -> None:
+        """A temporarily empty broker snapshot cannot release an uncertain submission."""
+        symbol, account = symbol.strip().upper(), account.strip().upper()
+        with self._lock:
+            if self._owners.get(symbol, account) != account:
+                raise PermissionError("Conflicting symbol owner")
+            if self._pending.setdefault(symbol, (account, cid)) != (account, cid):
+                raise PermissionError("Conflicting entry generations")
+            self._owners.setdefault(symbol, account)
+
+    def settle_entry(self, symbol: str, account: str, cid: str) -> None:
+        symbol, account = symbol.strip().upper(), account.strip().upper()
+        with self._lock:
+            if self._owners.get(symbol, account) != account:
+                raise PermissionError("Conflicting symbol owner")
+            if self._pending.get(symbol) == (account, cid):
+                del self._pending[symbol]
 
     def try_claim(self, symbol: str, account: str) -> bool:
         sym, acct = symbol.strip().upper(), account.strip().upper()
@@ -1834,7 +1857,7 @@ class CrossLaneSymbolLock:
     def release(self, symbol: str, account: str) -> None:
         sym, acct = symbol.strip().upper(), account.strip().upper()
         with self._lock:
-            if self._owners.get(sym) == acct:
+            if self._owners.get(sym) == acct and sym not in self._pending:
                 self._owners.pop(sym, None)
 
     def snapshot(self) -> dict[str, str]:
@@ -1843,7 +1866,13 @@ class CrossLaneSymbolLock:
 
     def reconcile(self, verified_owners: dict[str, str]) -> None:
         with self._lock:
-            self._owners = dict(verified_owners)
+            owners = {
+                sym.strip().upper(): acct.strip().upper() for sym, acct in verified_owners.items()
+            }
+            for symbol, (account, _) in self._pending.items():
+                if owners.setdefault(symbol, account) != account:
+                    raise PermissionError("Conflicting pending symbol owner")
+            self._owners = owners
 
 
 _ALLOWED_SHORT_BORROW_STATUSES: frozenset[str] = frozenset({"ETB", "EASY_TO_BORROW"})
@@ -6832,7 +6861,7 @@ class AlpacaPaperLane:
             self.broker_mutation_attempts += 1
             order = self.trading_client.submit_order(request)
         except APIError as exc:
-            self._count_order_call_rate_refusal("submit", exc)
+            self._count_order_call_refusal("submit", exc)
             if journaled_entry and intent in _ENTRY_INTENTS and (code := _entry_refusal_http(exc)):
                 # All entry paths (scanner, reverse, TV and batch) journal before sending.
                 # Commit the outcome before releasing the symbol. Never infer it from a 404.
@@ -6929,7 +6958,7 @@ class AlpacaPaperLane:
         try:
             return self.trading_client.replace_order_by_id(order_id, request)
         except APIError as exc:
-            self._count_order_call_rate_refusal("replace", exc)
+            self._count_order_call_refusal("replace", exc)
             raise
 
     def broker_cancel(self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE") -> Any:
@@ -6939,15 +6968,32 @@ class AlpacaPaperLane:
         try:
             return self.trading_client.cancel_order_by_id(order_id)
         except APIError as exc:
-            self._count_order_call_rate_refusal("cancel", exc)
+            self._count_order_call_refusal("cancel", exc)
             raise
 
-    def _count_order_call_rate_refusal(self, call: str, exc: APIError) -> None:
-        """Count a submit, cancel or replace the broker refused for rate (HTTP 429).
-
-        Apart from every other refusal of an order call, in total and by call
-        (``order_call_rate_refused_total``, ``order_call_rate_refused_<call>``).
-        """
+    def _count_order_call_refusal(self, call: str, exc: APIError) -> None:
+        """Keep bounded PAPER reason labels separate from the existing rate counters."""
+        if self.environment == "PAPER" and exc.status_code in (403, 422):
+            try:
+                raw = str(exc.code)
+            except (ValueError, KeyError, TypeError):
+                raw = ""
+            code = raw if raw.isascii() and raw.isdigit() and len(raw) == 8 else "unknown"
+            message = str(exc).lower()
+            if "held_for_orders" in message:
+                kind = "held_for_orders"
+            elif "current price" in message or "base_price" in message:
+                kind = "crossed_price"
+            elif "increment" in message or "sub-penny" in message:
+                kind = "price_increment"
+            elif "client_order_id" in message and "unique" in message:
+                kind = "duplicate_id"
+            elif "replace" in message or "cancel" in message:
+                kind = "order_state"
+            else:
+                kind = "other"
+            key = f"broker_reason_{call}_{exc.status_code}_{kind}_{code}"
+            self.counters[key] = self.counters.get(key, 0) + 1
         if exc.status_code != 429:
             return
         for key in ("order_call_rate_refused_total", f"order_call_rate_refused_{call}"):
@@ -7139,8 +7185,10 @@ class AlpacaPaperLane:
         lineage_depth: int = 0,
         macro_regime: int | None = None,
         reverse_decision: Mapping[str, Any] | None = None,
+        handoff_pending: bool = False,
         entry_plan: PaperLaneEntryPlan | None = None,
         entry_limit_override: Decimal | None = None,
+        take_profit: TakeProfitRequest | None = None,
         asset_margin_policy: conviction.AssetMarginPolicy | None = None,
         confidence_risk_pct: Decimal | None = None,
         confidence_notional_pct: Decimal | None = None,
@@ -7467,10 +7515,28 @@ class AlpacaPaperLane:
         req_kw["client_order_id"] = client_order_id
         protective_stop_mode: ProtectiveStopMode
         stop_limit_d: Decimal | None = None
+        if take_profit is not None:
+            target = Decimal(str(take_profit.limit_price))
+            if (
+                self.environment != "PAPER"
+                or is_ext
+                or not target.is_finite()
+                or target <= 0
+                or target != rk.quantize_rule_612(target, side=side, is_stop=False)
+                or (target - stop_d if side == "LONG" else stop_d - target) < Decimal("0.01")
+            ):
+                raise ValueError(
+                    "Bracket requires PAPER regular hours and a valid take-profit/stop gap"
+                )
+            req_kw["take_profit"] = take_profit
         if not is_ext:
-            req_kw["order_class"] = OrderClass.OTO
+            req_kw["order_class"] = (
+                OrderClass.BRACKET if take_profit is not None else OrderClass.OTO
+            )
             req_kw["stop_loss"] = StopLossRequest(stop_price=float(stop_d))
-            protective_stop_mode = "NATIVE_OTO_STOP"
+            protective_stop_mode = (
+                "NATIVE_BRACKET_STOP" if take_profit is not None else "NATIVE_OTO_STOP"
+            )
         else:
             stop_limit_d = eng.compute_collared_limit_price(stop_d, side, prof.limit_collar_pct)
             protective_stop_mode = "COLLARED_STOP_LIMIT_SUPERVISED"
@@ -7572,8 +7638,13 @@ class AlpacaPaperLane:
             qty,
             macro_regime,
             entry_plan.model_dump_json() if entry_plan else None,
-            json.dumps({"reconcile_reverse_decision": reverse_decision})
-            if reverse_decision is not None
+            json.dumps(
+                {
+                    "reconcile_reverse_decision": reverse_decision,
+                    **({"pending_entry_cid": client_order_id} if handoff_pending else {}),
+                }
+            )
+            if reverse_decision is not None or handoff_pending
             else None,
             taken_under_override,
             eff_auto_buy_mode,
@@ -9401,6 +9472,7 @@ class IbkrPaperAdapter:
             equity=None,
             observation=True,
             now_utc=now_utc,
+            count_read_available=True,
         )
         return {"reconciled": True, "read_available": True, **summary}
 
@@ -9576,6 +9648,7 @@ class IbkrPaperAdapter:
         tcp_reachable: bool | None = None,
         observation: bool = False,
         now_utc: datetime | None = None,
+        count_read_available: bool = False,
     ) -> dict[str, Any]:
         with _status_file_lock(self.status_path):
             return self._write_status_locked(
@@ -9584,6 +9657,7 @@ class IbkrPaperAdapter:
                 tcp_reachable=tcp_reachable,
                 observation=observation,
                 now_utc=now_utc,
+                count_read_available=count_read_available,
             )
 
     def _write_status_locked(
@@ -9594,12 +9668,19 @@ class IbkrPaperAdapter:
         tcp_reachable: bool | None,
         observation: bool,
         now_utc: datetime | None,
+        count_read_available: bool = False,
     ) -> dict[str, Any]:
         prior: dict[str, Any] = {}
         if self.status_path.is_file():
             try:
                 raw_prior = json.loads(self.status_path.read_text("utf-8"))
-                if isinstance(raw_prior, dict):
+                if (
+                    isinstance(raw_prior, dict)
+                    and raw_prior.get("paper_only") is True
+                    and raw_prior.get("environment", "PAPER") == "PAPER"
+                    and raw_prior.get("live_execution_enabled", False) is False
+                    and raw_prior.get("account_alias") == IBKR_PAPER_ACCOUNT
+                ):
                     prior = raw_prior
             except (OSError, json.JSONDecodeError):
                 prior = {}
@@ -9688,6 +9769,8 @@ class IbkrPaperAdapter:
             "unprotected_shares_count": (
                 int(sub_snap["unprotected_shares_count"]) if sub_snap is not None else 0
             ),
+            "unprotected_shares_count_at_utc": None,
+            "submitter_telemetry_copied": False,
             "synthetic_supervisor_armed": (
                 bool(sub_snap["synthetic_supervisor_armed"]) if sub_snap is not None else False
             ),
@@ -9710,14 +9793,60 @@ class IbkrPaperAdapter:
             ),
             **merged_counters,
         }
-        if sub_snap is not None and sub_snap.get("account_id"):
-            payload["account_id"] = sub_snap["account_id"]
-        if observation and sub_snap is None:
+        if sub_snap is not None:
+            if sub_snap.get("account_id"):
+                payload["account_id"] = sub_snap["account_id"]
+            else:
+                payload.pop("account_id", None)
+
+        def _prior_authoritative_count_ts() -> str | None:
+            if prior.get("native_submitter_wired") is not True:
+                return None
+            prior_count_ts = prior.get("unprotected_shares_count_at_utc")
+            if isinstance(prior_count_ts, str) and prior_count_ts.strip():
+                return prior_count_ts
+            if (
+                "unprotected_shares_count_at_utc" not in prior
+                and "unprotected_shares_count" in prior
+            ):
+                prior_gen = prior.get("generated_at_utc")
+                prior_obs = prior.get("last_observer_utc")
+                if (
+                    prior.get("submitter_telemetry_copied") is not True
+                    and isinstance(prior_gen, str)
+                    and prior_gen.strip()
+                    and prior_gen != prior_obs
+                ):
+                    return prior_gen
+            return None
+
+        if sub_snap is not None:
+            if count_read_available and not sub_snap.get("last_read_fault"):
+                payload["unprotected_shares_count_at_utc"] = status_ts
+                payload["submitter_telemetry_copied"] = False
+            else:
+                payload["submitter_telemetry_copied"] = True
+                prior_ts = _prior_authoritative_count_ts()
+                if (
+                    prior_ts is not None
+                    and prior.get("account_id") == payload.get("account_id")
+                    and prior.get("unprotected_shares_count") == payload["unprotected_shares_count"]
+                ):
+                    payload["unprotected_shares_count_at_utc"] = prior_ts
+                else:
+                    payload["unprotected_shares_count_at_utc"] = None
+        elif observation:
             # A submitter-less observer tick must never disarm telemetry persisted by the
             # daemon that owns the native submitter (e.g. native_submitter_wired=True).
             for key in _IBKR_SUBMITTER_TELEMETRY_KEYS:
                 if key in prior:
                     payload[key] = prior[key]
+            if "unprotected_shares_count" in prior:
+                payload["submitter_telemetry_copied"] = True
+                payload["unprotected_shares_count_at_utc"] = _prior_authoritative_count_ts()
+            else:
+                payload["submitter_telemetry_copied"] = False
+                payload["unprotected_shares_count_at_utc"] = None
         _atomic_write_json(self.status_path, payload)
         return payload
 
