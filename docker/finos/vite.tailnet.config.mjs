@@ -78,24 +78,44 @@ export function parseBackendProxyTarget(rawTarget) {
   return `${parsed.protocol}//${parsed.host}`;
 }
 
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function buildBackendProxyKey(proxyPrefix) {
+  return `^${escapeRegExp(proxyPrefix)}(?:/|\\?|$)`;
+}
+
 export function buildFinosTailnetViteConfig(env = process.env) {
   const allowedHosts = parseAllowedTailnetHosts(env.TIER0_TAILSCALE_HOST);
   const proxyPrefix = parseBackendProxyPrefix(env.VITE_BACKEND_URL);
+  if (!proxyPrefix) {
+    throw new Error(`Refused invalid VITE_BACKEND_URL proxy prefix: ${String(env.VITE_BACKEND_URL ?? "")}`);
+  }
   const proxyTarget = parseBackendProxyTarget(env.TIER0_FINOS_BACKEND_PROXY_TARGET);
-  const proxy =
-    proxyPrefix && proxyTarget
-      ? {
-          [proxyPrefix]: {
-            target: proxyTarget,
-            changeOrigin: true,
-            ws: true,
-            rewrite: (path) => {
-              const stripped = path.slice(proxyPrefix.length);
-              return stripped.startsWith("/") ? stripped : `/${stripped}`;
-            },
-          },
+  if (!proxyTarget) {
+    throw new Error(
+      `Refused invalid TIER0_FINOS_BACKEND_PROXY_TARGET: ${String(env.TIER0_FINOS_BACKEND_PROXY_TARGET ?? "")}`,
+    );
+  }
+  const proxyKey = buildBackendProxyKey(proxyPrefix);
+  const proxy = {
+    [proxyKey]: {
+      target: proxyTarget,
+      changeOrigin: true,
+      ws: true,
+      rewrite: (path) => {
+        const stripped = path.slice(proxyPrefix.length);
+        if (!stripped) {
+          return "/";
         }
-      : {};
+        if (stripped.startsWith("?")) {
+          return `/${stripped}`;
+        }
+        return stripped.startsWith("/") ? stripped : `/${stripped}`;
+      },
+    },
+  };
   return {
     root: process.cwd(),
     server: {
