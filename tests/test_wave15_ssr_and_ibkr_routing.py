@@ -20,6 +20,7 @@ from tier0_sota.live.execution import (
     Guard,
     PendingEntryRepeg,
     PendingReverseCandidate,
+    _collect_manifest_ssr_active_symbols,
     _lookup_mover_ssr_active,
     _merge_ssr_until_value,
     execute_house_money_pyramid_tranche,
@@ -1076,3 +1077,35 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
     )
     assert _merge_ssr_until_value(None, 12345, treat_empty_as_corrupt=True) == "CORRUPT"
     assert _merge_ssr_until_value(None, "", treat_empty_as_corrupt=True) == "CORRUPT"
+
+    # 7. R5 P1: Explicit "ssr_active_symbols": null / non-mapping fails closed in BOTH
+    #    run_execution manifest collection AND _lookup_mover_ssr_active, while absent key stays ok.
+    assert _collect_manifest_ssr_active_symbols({"entries": []}, persisted_ssr_map={}) == (
+        {},
+        False,
+    )
+    assert _collect_manifest_ssr_active_symbols(
+        {"ssr_active_symbols": None}, persisted_ssr_map={}
+    ) == ({}, True)
+    assert _collect_manifest_ssr_active_symbols(
+        {"ssr_active_symbols": ["NVDA"]}, persisted_ssr_map={}
+    ) == ({}, True)
+    assert _collect_manifest_ssr_active_symbols(
+        {"ssr_active_symbols": {"NVDA": "2026-12-01bad"}}, persisted_ssr_map={}
+    ) == ({"NVDA": "2026-12-01bad"}, False)
+
+    movers_dir = tmp_path / "r5_movers_check"
+    movers_dir.mkdir()
+    m_path = movers_dir / "live_whole_market_movers_manifest.json"
+    # Absent ssr_active_symbols key -> backward-compatible False.
+    m_path.write_text(json.dumps({"entries": []}), encoding="utf-8")
+    assert not _lookup_mover_ssr_active(movers_dir, "NVDA", now_utc=now_rth)
+    # Explicit null / non-mapping / per-symbol null -> fail closed True.
+    for bad_manifest in (
+        {"ssr_active_symbols": None, "entries": []},
+        {"ssr_active_symbols": ["NVDA"], "entries": []},
+        {"ssr_active_symbols": {"NVDA": None}, "entries": []},
+        {"ssr_active_symbols": {"": "2026-12-08"}, "entries": []},
+    ):
+        m_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
+        assert _lookup_mover_ssr_active(movers_dir, "NVDA", now_utc=now_rth) is True

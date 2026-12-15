@@ -23348,7 +23348,7 @@ def run_execution(
         # immediately reroute SSR short candidates fail-closed.
         cur_et_day = now.astimezone(_NY_TZ).date()
         ssr_active_symbols.clear()
-        ssr_ledger_corrupt = bool(doc.get("ssr_state_corrupt") is True)
+        ssr_ledger_corrupt = False
         try:
             persisted_ssr_map = load_persisted_ssr_active_map(
                 evidence_dir / DEFAULT_SSR_STATE_FILENAME, as_of_date=cur_et_day
@@ -23360,25 +23360,12 @@ def run_execution(
             )
             ssr_ledger_corrupt = True
             persisted_ssr_map = {}
+        merged_doc_ssr, doc_ssr_corrupt = _collect_manifest_ssr_active_symbols(
+            doc, persisted_ssr_map=persisted_ssr_map
+        )
+        ssr_ledger_corrupt = ssr_ledger_corrupt or doc_ssr_corrupt
         ssr_ledger_state["corrupt"] = ssr_ledger_corrupt
-        for s_u, until_d in persisted_ssr_map.items():
-            ssr_active_symbols[s_u] = until_d.isoformat()
-        raw_doc_ssr = doc.get("ssr_active_symbols")
-        if raw_doc_ssr is not None and not isinstance(raw_doc_ssr, Mapping):
-            ssr_ledger_corrupt = True
-            ssr_ledger_state["corrupt"] = True
-        elif isinstance(raw_doc_ssr, Mapping):
-            for s_k, s_v in raw_doc_ssr.items():
-                s_u = str(s_k or "").strip().upper()
-                if not s_u:
-                    ssr_ledger_corrupt = True
-                    ssr_ledger_state["corrupt"] = True
-                    continue
-                merged_val = _merge_ssr_until_value(
-                    ssr_active_symbols.get(s_u), s_v, treat_empty_as_corrupt=True
-                )
-                if merged_val is not None:
-                    ssr_active_symbols[s_u] = merged_val
+        ssr_active_symbols.update(merged_doc_ssr)
         for s_k, s_row in list(rows.items()):
             if is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
                 raw_row_until = s_row.get("ssr_active_until_date")
@@ -26616,6 +26603,30 @@ def _merge_ssr_until_value(
     return cand if ca_d > ex_d else existing
 
 
+def _collect_manifest_ssr_active_symbols(
+    doc: Mapping[str, Any],
+    *,
+    persisted_ssr_map: Mapping[str, date],
+) -> tuple[dict[str, str], bool]:
+    """Collect active SSR map from persisted ledger + movers manifest, fail-closed on null/bad."""
+    out: dict[str, str] = {s_u: until_d.isoformat() for s_u, until_d in persisted_ssr_map.items()}
+    corrupt = bool(doc.get("ssr_state_corrupt") is True)
+    if "ssr_active_symbols" in doc:
+        raw_doc_ssr = doc["ssr_active_symbols"]
+        if not isinstance(raw_doc_ssr, Mapping):
+            corrupt = True
+        else:
+            for s_k, s_v in raw_doc_ssr.items():
+                s_u = str(s_k or "").strip().upper()
+                if not s_u:
+                    corrupt = True
+                    continue
+                merged_val = _merge_ssr_until_value(out.get(s_u), s_v, treat_empty_as_corrupt=True)
+                if merged_val is not None:
+                    out[s_u] = merged_val
+    return out, corrupt
+
+
 def _lookup_mover_ssr_active(
     manifest_dir: Path, symbol: str, *, now_utc: datetime | None = None
 ) -> bool:
@@ -26637,14 +26648,33 @@ def _lookup_mover_ssr_active(
         return True
     if sym in persisted:
         return True
-    movers_doc = _read_json_mapping(manifest_dir / "live_whole_market_movers_manifest.json")
-    if isinstance(movers_doc, Mapping) and movers_doc.get("ssr_state_corrupt") is True:
+    movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
+    movers_doc = _read_json_mapping(movers_path)
+    if movers_path.is_file() and movers_doc is None:
+        LOG.error(
+            "Movers manifest %s is corrupt/unreadable; failing closed for %s",
+            movers_path,
+            sym,
+        )
         return True
-    raw_ssr_map = movers_doc.get("ssr_active_symbols") if isinstance(movers_doc, Mapping) else None
-    if isinstance(raw_ssr_map, Mapping) and is_row_ssr_active(
-        None, symbol=sym, ssr_active_until_by_symbol=raw_ssr_map, now_utc=now_utc
-    ):
-        return True
+    if isinstance(movers_doc, Mapping):
+        if movers_doc.get("ssr_state_corrupt") is True:
+            return True
+        if "ssr_active_symbols" in movers_doc:
+            raw_ssr_map = movers_doc["ssr_active_symbols"]
+            if not isinstance(raw_ssr_map, Mapping):
+                return True
+            if any(not str(k or "").strip() for k in raw_ssr_map):
+                return True
+            if is_row_ssr_active(
+                None, symbol=sym, ssr_active_until_by_symbol=raw_ssr_map, now_utc=now_utc
+            ):
+                return True
+            for raw_k, raw_v in raw_ssr_map.items():
+                if str(raw_k).strip().upper() == sym and (
+                    raw_v is None or (isinstance(raw_v, str) and not raw_v.strip())
+                ):
+                    return True
     row = _lookup_mover_entry(manifest_dir, sym)
     return is_row_ssr_active(row, symbol=sym, now_utc=now_utc)
 
