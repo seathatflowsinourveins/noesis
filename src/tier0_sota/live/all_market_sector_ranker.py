@@ -1027,6 +1027,8 @@ def prepare_canonical_input_frame(
             "hidden_volume_ratio": hidden_vol_val,
             "darkpool_trf_ratio": darkpool_val,
             "_timestamp": _scenario_timestamp(raw),
+            "_scan_id": str(raw.get("scan_id") or "").strip(),
+            "_has_bar_close": _parse_manifest_timestamp(raw.get("bar_close_utc")) is not None,
             "_measured_natr": measured_natr,
             "_ps_natr": ps_natr,
             "_measured_vwap": measured_vwap,
@@ -1118,6 +1120,8 @@ def prepare_canonical_input_frame(
             else "ABSENT"
         )
         stamp = rec.pop("_timestamp")
+        rec.pop("_scan_id", None)
+        rec.pop("_has_bar_close", None)
         rec["as_of_utc"] = stamp.isoformat() if stamp else ""
         et = stamp.astimezone(_NY_TZ) if stamp else None
         rec["_minute_et"] = et.hour * 60 + et.minute if et else -1
@@ -1127,14 +1131,21 @@ def prepare_canonical_input_frame(
 
 def _merge_canonical_rows(base: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     """Deterministically merge duplicate symbol records from multiple manifest pools."""
-    # A newer snapshot replaces the old one. Merging their features could pair a
-    # morning alignment with an anchor first observed hours later.
+    # A newer snapshot replaces the old one across distinct scans, while records
+    # from the same scan (matching scan_id) merge enrichment cleanly despite
+    # second-level skew between sweep now_utc and enriched bar_close_utc.
+    base_scan = str(base.get("_scan_id") or "").strip()
+    inc_scan = str(incoming.get("_scan_id") or "").strip()
+    same_scan = bool(base_scan and inc_scan and base_scan == inc_scan)
     previous, current = base["_timestamp"], incoming["_timestamp"]
-    if previous is not None and current is not None and previous != current:
+    if not same_scan and previous is not None and current is not None and previous != current:
         return incoming if current > previous else base
     merged = dict(base)
-    if merged["_timestamp"] is None:
+    if merged["_timestamp"] is None or (
+        same_scan and incoming.get("_has_bar_close") and not merged.get("_has_bar_close")
+    ):
         merged["_timestamp"] = incoming["_timestamp"]
+        merged["_has_bar_close"] = bool(incoming.get("_has_bar_close"))
     for str_key in (
         "exchange",
         "company_name",
@@ -2097,6 +2108,12 @@ def _extract_manifest_union_rows_with_as_of(
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     movers_doc = _read_json_mapping(movers_path)
     if movers_doc:
+        movers_scan_id = str(
+            movers_doc.get("scan_id")
+            or movers_doc.get("generated_at_utc")
+            or movers_doc.get("as_of_utc")
+            or ""
+        ).strip()
         movers_rows: list[dict[str, Any]] = []
         for pool_key in (
             "full_market_top_movers",
@@ -2109,10 +2126,16 @@ def _extract_manifest_union_rows_with_as_of(
             if isinstance(pool, list):
                 for item in pool:
                     if _has_valid_symbol(item):
-                        movers_rows.append(dict(item))
+                        row = dict(item)
+                        if movers_scan_id and not row.get("scan_id"):
+                            row["scan_id"] = movers_scan_id
+                        movers_rows.append(row)
         embedded_grand = movers_doc.get("grand_market_ranking")
         if isinstance(embedded_grand, Mapping):
-            movers_rows.extend(collect_grand_ranking_pools(embedded_grand))
+            for row in collect_grand_ranking_pools(embedded_grand):
+                if movers_scan_id and not row.get("scan_id"):
+                    row["scan_id"] = movers_scan_id
+                movers_rows.append(row)
 
         ts = _parse_manifest_timestamp(
             movers_doc.get("generated_at_utc") or movers_doc.get("as_of_utc")
@@ -2129,7 +2152,12 @@ def _extract_manifest_union_rows_with_as_of(
     grand_path = manifest_dir / "grand_market_ranking_manifest.json"
     grand_doc = _read_json_mapping(grand_path)
     if grand_doc:
+        grand_scan_id = str(grand_doc.get("scan_id") or "").strip()
         grand_rows = collect_grand_ranking_pools(grand_doc)
+        if grand_scan_id:
+            for row in grand_rows:
+                if not row.get("scan_id"):
+                    row["scan_id"] = grand_scan_id
         ts = _parse_manifest_timestamp(
             grand_doc.get("generated_at_utc") or grand_doc.get("as_of_utc")
         )

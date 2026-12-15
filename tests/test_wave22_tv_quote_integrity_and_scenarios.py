@@ -326,3 +326,123 @@ def test_wave22_accepted_adrs_pins_and_risk_digest() -> None:
         hashlib.sha256((ROOT / "src/tier0_sota/risk.py").read_bytes()).hexdigest()
         == "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
     )
+
+
+def test_enriched_session_vwap_fallback_preserves_proxy_provenance() -> None:
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from tier0_sota.live import all_market_sector_ranker as ranker
+    from tier0_sota.live.scanner import _compute_symbol_technicals
+
+    bars = [
+        SimpleNamespace(
+            timestamp=datetime(2026, 10, 14, 14, 29, tzinfo=UTC),
+            open=100.0,
+            high=102.0,
+            low=99.5,
+            close=101.0,
+            volume=50_000,
+            vwap=100.5,
+        ),
+        SimpleNamespace(
+            timestamp=datetime(2026, 10, 14, 14, 30, tzinfo=UTC),
+            open=101.0,
+            high=104.0,
+            low=100.5,
+            close=103.0,
+            volume=80_000,
+            vwap=102.0,
+        ),
+    ]
+    tech_proxy = _compute_symbol_technicals(
+        bars, "RTH", 103.0, 1.5, Decimal("1.5"), avwap=None, avwap_dist_pct=None
+    )
+    assert tech_proxy["vwap"] is not None
+    assert tech_proxy["avwap"] == tech_proxy["vwap"]
+    assert tech_proxy["is_true_anchored_vwap"] is False
+
+    tech_true = _compute_symbol_technicals(
+        bars, "RTH", 103.0, 1.5, Decimal("1.5"), avwap=100.0, avwap_dist_pct=3.0
+    )
+    assert tech_true["is_true_anchored_vwap"] is True
+
+    proxy_row = {
+        "symbol": "PRXY",
+        "session": "RTH",
+        "last_price": 103.0,
+        "daily_change_pct": 6.0,
+        "natr_pct": 1.5,
+        "mtf_aligned_intervals": 5,
+        "vwap_dist_pct": tech_proxy["vwap_dist_pct"],
+        "avwap_dist_pct": tech_proxy["avwap_dist_pct"],
+        "is_true_anchored_vwap": tech_proxy["is_true_anchored_vwap"],
+        "vwap_anchor_kind": "SESSION_VWAP_DAILY_BAR",
+        "as_of_utc": "2026-10-14T14:30:00+00:00",
+    }
+    for compute in (
+        ranker.compute_all_market_5pillar_polars,
+        ranker.compute_all_market_5pillar_duckdb,
+    ):
+        res = compute([proxy_row]).row(0, named=True)
+        assert res["avwap_provenance"] == "SESSION_VWAP_PROXY"
+        assert res["scenario_cohort"] != "HIGH_TECH_META_TREND"
+
+
+def test_same_scan_clock_skew_merges_enrichment_while_cross_scan_replaces() -> None:
+    from tier0_sota.live import all_market_sector_ranker as ranker
+
+    sweep_row = {
+        "symbol": "NVDA",
+        "scan_id": "scan-20261014-1430",
+        "session": "RTH",
+        "last_price": 150.0,
+        "daily_change_pct": 7.5,
+        "vwap_dist_pct": 2.0,
+        "is_true_anchored_vwap": False,
+        "vwap_anchor_kind": "SESSION_VWAP_DAILY_BAR",
+        "as_of_utc": "2026-10-14T14:30:08+00:00",
+    }
+    enriched_same_scan = {
+        "symbol": "NVDA",
+        "scan_id": "scan-20261014-1430",
+        "session": "RTH",
+        "last_price": 150.0,
+        "daily_change_pct": 7.5,
+        "natr_pct": 2.5,
+        "mtf_aligned_intervals": 5,
+        "avwap_dist_pct": 4.2,
+        "is_true_anchored_vwap": True,
+        "vwap_anchor_kind": "ANCHORED_VWAP_1M_BARS",
+        "bar_close_utc": "2026-10-14T14:30:00+00:00",
+    }
+    for compute in (
+        ranker.compute_all_market_5pillar_polars,
+        ranker.compute_all_market_5pillar_duckdb,
+    ):
+        for rows in ([sweep_row, enriched_same_scan], [enriched_same_scan, sweep_row]):
+            merged = compute(rows).row(0, named=True)
+            assert merged["avwap_provenance"] == "OBSERVED_ANCHORED_VWAP"
+            assert merged["avwap_dist_pct"] == pytest.approx(4.2)
+            assert merged["natr_pct"] == pytest.approx(2.5)
+            assert merged["as_of_utc"] == "2026-10-14T14:30:00+00:00"
+            assert merged["scenario_cohort"] == "HIGH_TECH_META_TREND"
+
+        # Different scan_id must NOT merge older morning alignment into afternoon snapshot.
+        later_other_scan = {
+            "symbol": "NVDA",
+            "scan_id": "scan-20261014-1800",
+            "session": "RTH",
+            "last_price": 151.0,
+            "daily_change_pct": 1.0,
+            "natr_pct": 2.5,
+            "mtf_aligned_intervals": 1,
+            "vwap_dist_pct": 0.5,
+            "is_true_anchored_vwap": False,
+            "as_of_utc": "2026-10-14T18:00:00+00:00",
+        }
+        replaced = compute([enriched_same_scan, later_other_scan]).row(0, named=True)
+        assert replaced["as_of_utc"] == "2026-10-14T18:00:00+00:00"
+        assert replaced["avwap_provenance"] == "SESSION_VWAP_PROXY"
+        assert replaced["mtf_aligned_intervals"] == 1
+        assert replaced["scenario_cohort"] == "STANDARD_RTH"

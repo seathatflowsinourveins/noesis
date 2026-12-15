@@ -4832,7 +4832,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "command": (
             "export TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 "
             "OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
-            "RAYON_NUM_THREADS=1; base=$TMPDIR/w22-589141d-delta; env -u INSPECT_LOG_DIR "
+            "RAYON_NUM_THREADS=1; base=$TMPDIR/w22-p2fix-delta; env -u INSPECT_LOG_DIR "
             "-u TIER0_MARKET_DATA_ROOT TIER0_DATA_ROOT=$base/data "
             "SOTA_DATA_ROOT=$base/data TIER0_STATE_ROOT=$base/state nice -n 19 "
             "$HOME/noesis/.venv/bin/python -m pytest -p no:xdist --basetemp=$base -p "
@@ -4843,7 +4843,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ".github/test-durations-delta.xml"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T19:29:06Z",
+        "measured_at": "2026-12-15T20:23:01Z",
         "base_pair_count": 9705,
         "base_pairs_sha256": "1e3f7f14acedcf4540d539598ffaf800aa4db17541dd683f67ac9f23d4064621",
         "unchanged_pair_count": 9705,
@@ -5004,6 +5004,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             (
                 "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_enriched_session_vwap_fallback_preserves_proxy_provenance"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
                 "test_overnight_display_matches_bridge"
                 "[boats]"
             ),
@@ -5036,6 +5040,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             (
                 "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_same_scan_clock_skew_merges_enrichment_while_cross_scan_replaces"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
                 "test_scenario_evidence_cannot_cross_observation_times"
             ),
             (
@@ -5045,12 +5053,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "4a1403aee1ee9d54719256b298e3b11af57593f6df1f7c932015b98281e04eb6",
-        "delta_pairs_sha256": "6539b2feaac958805a824ec6e45cba38388bc4e61277835f6c92da3655566e7c",
+        "junit_xml_sha256": "2fa476a1effceeea153a37a345fce6cfe5fa449b3b8628ac3b2ac8e70c35b5b7",
+        "delta_pairs_sha256": "197721e4d5ab5f812e5da00c88550b68c86eab5dc49dc32b551c9c7d2304a6a0",
     },
-    "pair_count": 9747,
-    "pairs_sha256": "810e2e994dc9a218d895aac9c9f6d66b781d98e49de720c5aae63238076e1b05",
-    "provenance_sha256": "ae29eb3c7ec9d5b53d39f48f8cc6f088456f863b5fb1ce517a06e269e5805700",
+    "pair_count": 9749,
+    "pairs_sha256": "b6cbac3d1dcd221a9f3b5f7b38a4d512ceecdd1f9b0341b01fb0099f1b2e62d1",
+    "provenance_sha256": "40bc244ab1a6b9a1ab985905134aec26a418aac6899d6900dc9db807f0eec0b4",
 }
 
 

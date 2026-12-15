@@ -2589,7 +2589,8 @@ def _compute_symbol_technicals(
         if vwap is not None and vwap > 0.0 and px > 0.0
         else None
     )
-    eff_avwap = round(avwap, 4) if avwap is not None and avwap > 0.0 else vwap
+    has_true_avwap = avwap is not None and avwap > 0.0
+    eff_avwap = round(avwap, 4) if has_true_avwap else vwap
     eff_avwap_dist = (
         round(avwap_dist_pct, 3)
         if avwap_dist_pct is not None
@@ -2613,6 +2614,7 @@ def _compute_symbol_technicals(
         "avwap": eff_avwap,
         "avwap_dist_pct": eff_avwap_dist,
         "above_avwap": bool(eff_avwap is not None and px > eff_avwap),
+        "is_true_anchored_vwap": has_true_avwap,
         "atr_14": round(atr_val, 6) if atr_val is not None else None,
         "natr_pct": float(natr) if natr is not None else None,
         "session_high": round(max(highs), 4) if highs else None,
@@ -9749,14 +9751,14 @@ class ExtremeMoverScanner:
                     ),
                     "vwap_anchor_kind": (
                         "ANCHORED_VWAP_1M_BARS"
-                        if technicals.get("avwap") is not None
+                        if bool(technicals.get("is_true_anchored_vwap"))
                         else (
                             "SESSION_VWAP_DAILY_BAR"
                             if (technicals.get("vwap") is not None or sm.get("vwap") is not None)
                             else None
                         )
                     ),
-                    "is_true_anchored_vwap": bool(technicals.get("avwap") is not None),
+                    "is_true_anchored_vwap": bool(technicals.get("is_true_anchored_vwap")),
                     "entry_trigger_price": trigger_points["entry_trigger_price"],
                     "avwap_trigger_price": trigger_points["avwap_trigger_price"],
                     "reversal_trigger_price": trigger_points["reversal_trigger_price"],
@@ -10365,13 +10367,19 @@ class ExtremeMoverScanner:
                     write_all_market_5pillar_parquets,
                 )
 
+                same_scan_id = (
+                    str(grand_market_ranking.get("scan_id") or "").strip()
+                    if isinstance(grand_market_ranking, Mapping)
+                    else ""
+                ) or f"scan:{now.isoformat()}"
                 enriched_all_market_rows: list[dict[str, Any]] = [
-                    *full_qualifying_capture,
-                    *combined_ranking_candidates,
+                    {**r, "scan_id": same_scan_id}
+                    for r in (*full_qualifying_capture, *combined_ranking_candidates)
                 ]
                 if isinstance(grand_market_ranking, Mapping):
                     enriched_all_market_rows.extend(
-                        collect_grand_ranking_pools(grand_market_ranking)
+                        {**r, "scan_id": same_scan_id}
+                        for r in collect_grand_ranking_pools(grand_market_ranking)
                     )
                 write_all_market_5pillar_parquets(
                     enriched_all_market_rows,
