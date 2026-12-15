@@ -71,6 +71,9 @@
       "Bash(*git*push*--force*)",
       "Bash(*git*push* -f*)",
       "Bash(*--no-verify*)",
+      "Bash(*python*/.claude/skills/*)",
+      "Bash(*skills/*/scripts/*)",
+      "Bash(*uv run*.claude/skills/*)",
       "PowerShell(*:4001*)",
       "PowerShell(*:7496*)",
       "PowerShell(*:8798*)",
@@ -80,15 +83,18 @@
       "PowerShell(*wsl*--terminate*)",
       "PowerShell(*git*push*--force*)",
       "PowerShell(*git*push* -f*)",
-      "PowerShell(*--no-verify*)"
-    ],
-    "ask": [
+      "PowerShell(*--no-verify*)",
+      "PowerShell(*python*/.claude/skills/*)",
+      "PowerShell(*skills/*/scripts/*)",
+      "PowerShell(*uv run*.claude/skills/*)",
       "Edit(src/tier0_sota/risk.py)",
+      "Write(src/tier0_sota/risk.py)",
       "mcp__alpaca-live__place_*",
       "mcp__alpaca-live__replace_*",
       "mcp__alpaca-live__cancel_*",
       "mcp__alpaca-live__close_*",
       "mcp__alpaca-live__exercise_*"
-    ]
+    ],
+    "ask": []
   }
 }

@@ -230,7 +230,7 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
     assert info.get("plugins") == []
     assert "instructions" not in info
     assert "provider" not in info
-    assert info.get("model") == {"providerID": "omniroute", "model": "auto/best-coding"}
+    assert info.get("model") == {"providerID": "google-ai-plan", "model": "gemini-4-neon"}
     providers = info.get("providers")
     assert isinstance(providers, dict) and "omniroute" in providers
     omni = providers["omniroute"]
@@ -239,7 +239,10 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
     assert isinstance(omni.get("settings"), dict)
     assert omni["settings"].get("baseURL") == "http://127.0.0.1:20128/v1"
     assert isinstance(omni.get("models"), dict)
-    assert "auto/best-coding" in omni["models"]
+    assert "openai/gpt-6.3-astra" in omni["models"]
+    assert not any(
+        str(k).startswith("auto/") or str(k).startswith("combo/") for k in omni["models"]
+    )
     agents = info.get("agents")
     assert isinstance(agents, dict), f"Missing compiled agents map in opencode debug config: {raw}"
     assert len(agents) == 9

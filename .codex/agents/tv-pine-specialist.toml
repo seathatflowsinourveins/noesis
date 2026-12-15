@@ -1,7 +1,7 @@
 # Generated from .claude/agents/tv-pine-specialist.md by scripts/sync_manifest.py --write. Do not edit by hand.
 name = "tv-pine-specialist"
 description = "TradingView Pine v6 non-repainting cockpit, Pydantic v2 TvAlertV1 bridge & half-auto staged ticket specialist."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 developer_instructions = """
 Follow canonical AGENTS.md.

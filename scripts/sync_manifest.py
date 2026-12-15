@@ -1856,29 +1856,29 @@ _CODEX_REQUIRED_DISABLED_TOOLS: dict[str, tuple[str, ...]] = {
 }
 _ALLOWED_CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 _OPENCODE_DEFAULT_MODEL: dict[str, str] = {
-    "providerID": "omniroute",
-    "model": "auto/best-coding",
+    "providerID": "google-ai-plan",
+    "model": "gemini-4-neon",
 }
 _OPENCODE_DEFAULT_PROVIDERS: dict[str, Any] = {
     "omniroute": {
-        "name": "OmniRoute Local Router",
+        "name": "OmniRoute Local Router (API-Key-Only Direct Models)",
         "package": "@opencode/ai/providers/openai-compatible",
         "settings": {
             "encoding": "none",
             "baseURL": "http://127.0.0.1:20128/v1",
         },
         "models": {
-            "auto/best-coding": {
-                "name": "OmniRoute Best Coding",
+            "openai/gpt-6.3-astra": {
+                "name": "OmniRoute Direct GPT-6.3 Astra (API Key)",
                 "limit": {"context": 200000, "output": 64000},
             },
-            "auto/best-reasoning": {
-                "name": "OmniRoute Best Reasoning",
+            "anthropic/claude-opus-5-5": {
+                "name": "OmniRoute Direct Claude Opus 5.5 (API Key)",
                 "limit": {"context": 200000, "output": 64000},
             },
-            "auto/best-fast": {
-                "name": "OmniRoute Best Fast",
-                "limit": {"context": 200000, "output": 32000},
+            "google/gemini-4-neon": {
+                "name": "OmniRoute Direct Gemini 4 Neon (API Key)",
+                "limit": {"context": 200000, "output": 64000},
             },
         },
     }
@@ -2160,7 +2160,7 @@ def render_generated_runtime_agent_files(repo_root: Path) -> dict[Path, str]:
         if codex_cfg_path.is_file()
         else {}
     )
-    codex_model = str(codex_cfg.get("model") or "gpt-6.2-astra")
+    codex_model = str(codex_cfg.get("model") or "gpt-6.3-astra")
 
     rendered: dict[Path, str] = {}
     for role, fm, body, is_orchestrator, is_read_only in specs:
@@ -2424,7 +2424,7 @@ def _verify_runtime_worker_parity(
         )
     if opencode_cfg.get("model") != _OPENCODE_DEFAULT_MODEL:
         raise ValueError(
-            f"opencode.json model drifted from OmniRoute default: "
+            f"opencode.json model drifted from canonical default: "
             f"{opencode_cfg.get('model')!r} != {_OPENCODE_DEFAULT_MODEL!r}"
         )
     if opencode_cfg.get("providers") != _OPENCODE_DEFAULT_PROVIDERS:
@@ -2968,7 +2968,7 @@ def build_llm_harness_manifest(
             "superpowers_disabled": True,
             "clean_legacy_hooks_script": "scripts/grand_reset/clean_legacy_hooks.sh",
             "orca": {
-                "version": "1.4.288",
+                "version": "1.4.308",
                 "hook_root": "~/.orca/agent-hooks",
                 "claude_hooks_count": 16,
                 "codex_hooks_count": 9,
@@ -2978,21 +2978,27 @@ def build_llm_harness_manifest(
                 "pi_extension_path": "~/.pi/agent/extensions/orca-agent-status.ts",
             },
             "omp": {
-                "version": "19.3.0",
+                "version": "19.6.0",
+                "upstream_package": "can1357/oh-my-pi",
+                "distinct_from_banned_overlays": [
+                    "oh-my-claudecode",
+                    "oh-my-codex",
+                    "oh-my-opencode",
+                ],
                 "repo_hooks_banned": [".omp/hooks*"],
             },
             "opencode": {
-                "version": "2.4.2",
+                "version": "2.5.1",
                 "schema": "v2",
                 "repo_plugins": [],
                 "standalone_cli_inspected": "oh-my-opencode@5.1.86 / omo-ai@5.1.86",
             },
             "pi": {
-                "version": "1.7.0",
+                "version": "1.9.0",
                 "extension": "~/.pi/agent/extensions/orca-agent-status.ts",
             },
             "antigravity": {
-                "cli_version": "1.5.20",
+                "cli_version": "1.5.30",
                 "hooks_config": "~/.gemini/config/hooks.json",
                 "cli_settings_path": "~/.gemini/antigravity-cli/settings.json",
                 "default_model": "gemini-pro-orchestrator-neon",
@@ -3006,7 +3012,7 @@ def build_llm_harness_manifest(
         "cross_session_messaging": {
             "tier1_cross_runtime": {
                 "runtime": "orca",
-                "version": "1.4.288",
+                "version": "1.4.308",
                 "endpoint": "127.0.0.1:16768",
                 "cli": "orca orchestration",
                 "primitives": [
@@ -3031,14 +3037,14 @@ def build_llm_harness_manifest(
             },
             "tier2_intra_family": {
                 "claude_code": {
-                    "version": "2.1.333",
+                    "version": "2.1.347",
                     "agent_teams_env": "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
                     "subagent_model": claude_cfg["env"]["CLAUDE_CODE_SUBAGENT_MODEL"],
                     "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
                     "teams_dir": "~/.claude/teams",
                 },
                 "codex": {
-                    "version": "0.172.0",
+                    "version": "0.177.3",
                     "feature": "multi_agent_v2",
                 },
                 "antigravity": {
@@ -3049,11 +3055,11 @@ def build_llm_harness_manifest(
                     "workflow_tool": "run_workflow",
                 },
                 "oh_my_pi": {
-                    "version": "19.3.0",
+                    "version": "19.6.0",
                     "primitives": ["task", "wait", "--from-claude", "--from-codex"],
                 },
                 "opencode": {
-                    "version": "2.4.2",
+                    "version": "2.5.1",
                     "cli": "opencode run --agent",
                 },
             },
@@ -3153,7 +3159,7 @@ def build_llm_harness_manifest(
             "claude_code_interactive_auth": {
                 "mode": "native-oauth-only",
                 "available_models_restricted": False,
-                "supported_models": ["claude-fable-5-2", "opus", "sonnet", "haiku", "opusplan"],
+                "supported_models": ["claude-opus-5-5", "opus", "sonnet", "haiku", "opusplan"],
                 "zero_global_api_key_override": True,
             },
             "orca_multi_account_failover": {
@@ -3255,42 +3261,47 @@ def build_llm_harness_manifest(
             ],
             "runtime_defaults": {
                 "claude_code": {
-                    "model": "claude-fable-5-2",
+                    "model": "claude-opus-5-5",
                     "ci_banked_fallback": "opus",
                     "effort": "xhigh",
-                    "framework": "claude-code@2.1.333",
+                    "framework": "claude-code@2.1.347",
                 },
                 "codex": {
-                    "model": "gpt-6.2-astra",
+                    "model": str(codex_cfg.get("model") or "gpt-6.3-astra"),
                     "effort": "xhigh",
                     "service_tier": codex_cfg["service_tier"],
                     "speed_opt_in": "per invocation",
-                    "framework": "codex@0.172.0",
+                    "framework": "codex@0.177.3",
                 },
                 "opencode": {
-                    "model": "omniroute/auto/best-coding",
+                    "model": "google-ai-plan/gemini-4-neon",
                     "schema": "v2",
-                    "version": "2.4.2",
+                    "version": "2.5.1",
                 },
                 "omp": {
-                    "version": "19.3.0",
+                    "version": "19.6.0",
                     "effort": "xhigh",
+                    "upstream_package": "can1357/oh-my-pi",
+                    "overlay_distinction": (
+                        "Standalone MIT coding CLI (can1357/oh-my-pi); distinct from banned "
+                        "third-party hook overlays oh-my-claudecode, oh-my-codex, oh-my-opencode."
+                    ),
                 },
                 "pi": {
-                    "version": "1.7.0",
+                    "version": "1.9.0",
                 },
                 "gemini_cli": {
-                    "version": "0.71.1",
+                    "version": "0.72.0",
                 },
                 "antigravity": {
-                    "cli_version": "1.5.20",
-                    "desktop_version": "2.35.2",
+                    "cli_version": "1.5.30",
+                    "desktop_version": "2.40.1",
                     "default_model": "gemini-pro-orchestrator-neon",
                     "orchestrator_planner": "gemini-4-neon (xhigh)",
                     "orchestrator_executor": "gemini-4-hydrogen (high)",
                 },
                 "orca": {
-                    "version": "1.4.288",
+                    "version": "1.4.308",
                     "wsl_serve_profile": "~/.config/orca",
                     "wsl_gui_retired": True,
                 },

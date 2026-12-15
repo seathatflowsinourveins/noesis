@@ -250,7 +250,7 @@
     "superpowers_disabled": true,
     "clean_legacy_hooks_script": "scripts/grand_reset/clean_legacy_hooks.sh",
     "orca": {
-      "version": "1.4.288",
+      "version": "1.4.308",
       "hook_root": "~/.orca/agent-hooks",
       "claude_hooks_count": 16,
       "codex_hooks_count": 9,
@@ -260,23 +260,29 @@
       "pi_extension_path": "~/.pi/agent/extensions/orca-agent-status.ts"
     },
     "omp": {
-      "version": "19.3.0",
+      "version": "19.6.0",
+      "upstream_package": "can1357/oh-my-pi",
+      "distinct_from_banned_overlays": [
+        "oh-my-claudecode",
+        "oh-my-codex",
+        "oh-my-opencode"
+      ],
       "repo_hooks_banned": [
         ".omp/hooks*"
       ]
     },
     "opencode": {
-      "version": "2.4.2",
+      "version": "2.5.1",
       "schema": "v2",
       "repo_plugins": [],
       "standalone_cli_inspected": "oh-my-opencode@5.1.86 / omo-ai@5.1.86"
     },
     "pi": {
-      "version": "1.7.0",
+      "version": "1.9.0",
       "extension": "~/.pi/agent/extensions/orca-agent-status.ts"
     },
     "antigravity": {
-      "cli_version": "1.5.20",
+      "cli_version": "1.5.30",
       "hooks_config": "~/.gemini/config/hooks.json",
       "cli_settings_path": "~/.gemini/antigravity-cli/settings.json",
       "default_model": "gemini-pro-orchestrator-neon",
@@ -290,7 +296,7 @@
   "cross_session_messaging": {
     "tier1_cross_runtime": {
       "runtime": "orca",
-      "version": "1.4.288",
+      "version": "1.4.308",
       "endpoint": "127.0.0.1:16768",
       "cli": "orca orchestration",
       "primitives": [
@@ -315,14 +321,14 @@
     },
     "tier2_intra_family": {
       "claude_code": {
-        "version": "2.1.333",
+        "version": "2.1.347",
         "agent_teams_env": "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
         "subagent_model": "opus",
         "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
         "teams_dir": "~/.claude/teams"
       },
       "codex": {
-        "version": "0.172.0",
+        "version": "0.177.3",
         "feature": "multi_agent_v2"
       },
       "antigravity": {
@@ -333,7 +339,7 @@
         "workflow_tool": "run_workflow"
       },
       "oh_my_pi": {
-        "version": "19.3.0",
+        "version": "19.6.0",
         "primitives": [
           "task",
           "wait",
@@ -342,7 +348,7 @@
         ]
       },
       "opencode": {
-        "version": "2.4.2",
+        "version": "2.5.1",
         "cli": "opencode run --agent"
       }
     },
@@ -808,7 +814,7 @@
       "mode": "native-oauth-only",
       "available_models_restricted": false,
       "supported_models": [
-        "claude-fable-5-2",
+        "claude-opus-5-5",
         "opus",
         "sonnet",
         "haiku",
@@ -909,42 +915,44 @@
     ],
     "runtime_defaults": {
       "claude_code": {
-        "model": "claude-fable-5-2",
+        "model": "claude-opus-5-5",
         "ci_banked_fallback": "opus",
         "effort": "xhigh",
-        "framework": "claude-code@2.1.333"
+        "framework": "claude-code@2.1.347"
       },
       "codex": {
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.3-astra",
         "effort": "xhigh",
         "service_tier": "default",
         "speed_opt_in": "per invocation",
-        "framework": "codex@0.172.0"
+        "framework": "codex@0.177.3"
       },
       "opencode": {
-        "model": "omniroute/auto/best-coding",
+        "model": "google-ai-plan/gemini-4-neon",
         "schema": "v2",
-        "version": "2.4.2"
+        "version": "2.5.1"
       },
       "omp": {
-        "version": "19.3.0",
-        "effort": "xhigh"
+        "version": "19.6.0",
+        "effort": "xhigh",
+        "upstream_package": "can1357/oh-my-pi",
+        "overlay_distinction": "Standalone MIT coding CLI (can1357/oh-my-pi); distinct from banned third-party hook overlays oh-my-claudecode, oh-my-codex, oh-my-opencode."
       },
       "pi": {
-        "version": "1.7.0"
+        "version": "1.9.0"
       },
       "gemini_cli": {
-        "version": "0.71.1"
+        "version": "0.72.0"
       },
       "antigravity": {
-        "cli_version": "1.5.20",
-        "desktop_version": "2.35.2",
+        "cli_version": "1.5.30",
+        "desktop_version": "2.40.1",
         "default_model": "gemini-pro-orchestrator-neon",
         "orchestrator_planner": "gemini-4-neon (xhigh)",
         "orchestrator_executor": "gemini-4-hydrogen (high)"
       },
       "orca": {
-        "version": "1.4.288",
+        "version": "1.4.308",
         "wsl_serve_profile": "~/.config/orca",
         "wsl_gui_retired": true
       }

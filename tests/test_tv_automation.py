@@ -7195,35 +7195,73 @@ def test_operational_fs_check_darwin_native_apfs_vs_linux_mountinfo_9p_refusal(
 def test_detect_local_mcp_parity_no_unmeasured_verified_pass_d2a02(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """D2A-02 (ADR-0048 D3 #1): _detect_local_mcp_parity never emits unmeasured VERIFIED_PASS."""
+    """D2A-02 (ADR-0048 D3 #1): empirical producer-consumer parity; zero unmeasured passes."""
+    from scripts import nautilus_mcp_server
+
     from tier0_sota.tv import tickets as tv_tickets
 
-    # 1. Empty receipts never fabricate VERIFIED_PASS or default 48/12 verified counts.
+    # 1. Empty receipts never fabricate VERIFIED_PASS, counts, package, SANDBOX, or pit_safe.
     unmeasured = tv_tickets._detect_local_mcp_parity({})
     assert unmeasured["pinescript_mcp"]["status"] == "UNVERIFIED"
+    assert unmeasured["pinescript_mcp"]["package"] is None
     assert unmeasured["pinescript_mcp"]["valid_functions"] == 0
     assert unmeasured["pinescript_mcp"]["total_functions"] == 0
     assert unmeasured["nautilus_engine"]["tools_count"] == 12
     assert unmeasured["nautilus_engine"]["tools_verified"] == 0
+    assert unmeasured["nautilus_engine"]["environment"] == "UNVERIFIED"
+    assert unmeasured["nautilus_engine"]["live_execution_enabled"] is None
     assert unmeasured["nautilus_engine"]["status"] == "UNVERIFIED"
+    assert unmeasured["edgartools"]["pit_safe"] is None
     assert unmeasured["edgartools"]["status"] in {"UNVERIFIED", "UNAVAILABLE"}
     for key in ("pinescript_mcp", "nautilus_engine", "edgartools"):
         assert unmeasured[key]["status"] != "VERIFIED_PASS"
 
-    # 2. Empirical passing receipts promote each component strictly on measured evidence.
+    # 2. Unchecked / contradictory caller status strings CANNOT forge VERIFIED_PASS.
+    forged = tv_tickets._detect_local_mcp_parity(
+        {"status": "VERIFIED_PASS"},
+        nautilus_smoke={"status": "VERIFIED_PASS"},
+        edgartools_receipt={"status": "VERIFIED_PASS"},
+    )
+    for key in ("pinescript_mcp", "nautilus_engine", "edgartools"):
+        assert forged[key]["status"] != "VERIFIED_PASS"
+
+    contradictory = tv_tickets._detect_local_mcp_parity(
+        {"ok": False, "status": "VERIFIED_PASS", "valid_count": 48, "invalid_count": 0},
+        nautilus_smoke={"ok": False, "status": "VERIFIED_PASS", "tools_count": 12},
+        edgartools_receipt={"ok": False, "status": "VERIFIED_PASS"},
+    )
+    assert contradictory["pinescript_mcp"]["status"] == "FAILED"
+    assert contradictory["nautilus_engine"]["status"] == "FAILED"
+    assert contradictory["nautilus_engine"]["tools_verified"] == 0
+    if contradictory["edgartools"]["version"] != "not_installed":
+        assert contradictory["edgartools"]["status"] == "FAILED"
+
+    # 3. Real unmodified scripts/nautilus_mcp_server.py::run_smoke_check() payload promotes cleanly.
+    live_smoke = nautilus_mcp_server.run_smoke_check()
+    assert live_smoke["ok"] is True
+    assert live_smoke["tools_count"] == 12
     verified = tv_tickets._detect_local_mcp_parity(
-        {"ok": True, "valid_count": 48, "invalid_count": 0},
-        nautilus_smoke={"ok": True, "tools_verified": 12},
-        edgartools_receipt={"ok": True},
+        {
+            "package": "pinescript-mcp==0.7.7",
+            "ok": True,
+            "valid_count": 48,
+            "invalid_count": 0,
+        },
+        nautilus_smoke=live_smoke,
+        edgartools_receipt={"ok": True, "pit_safe": True},
     )
     assert verified["pinescript_mcp"]["status"] == "VERIFIED_PASS"
+    assert verified["pinescript_mcp"]["package"] == "pinescript-mcp==0.7.7"
     assert verified["pinescript_mcp"]["valid_functions"] == 48
     assert verified["nautilus_engine"]["status"] == "VERIFIED_PASS"
     assert verified["nautilus_engine"]["tools_verified"] == 12
+    assert verified["nautilus_engine"]["environment"] == "SANDBOX"
+    assert verified["nautilus_engine"]["live_execution_enabled"] is False
     if verified["edgartools"]["version"] != "not_installed":
         assert verified["edgartools"]["status"] == "VERIFIED_PASS"
+        assert verified["edgartools"]["pit_safe"] is True
 
-    # 3. Missing nautilus script reports 0 tools and UNAVAILABLE (no fabricated 12).
+    # 4. Missing nautilus script reports 0 tools and UNAVAILABLE (no fabricated 12).
     fake_pine_dir = tmp_path / "pine"
     fake_pine_dir.mkdir()
     monkeypatch.setattr(tv_tickets, "_resolve_repo_pine_dir", lambda: fake_pine_dir)
