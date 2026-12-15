@@ -59,12 +59,13 @@ from evals.advisory_contract import (
     canonical_sha256,
 )
 from evals.banked_api_pool_ledger import (
-    BANKED_API_POOL_MONTHLY_CAP_USD,
     USAGE_SOURCE_PROVIDER,
     USAGE_SOURCE_WORST_CASE,
     PoolLedger,
     PoolLedgerCapExceededError,
     UsageSource,
+    compute_pool_rotation_telemetry,
+    resolve_pool_monthly_cap_usd,
 )
 from evals.decimal_meter import (
     GOOGLE_IMPLICIT_CACHE,
@@ -84,6 +85,7 @@ from evals.decimal_meter import (
     is_single_shot_cache_exempt,
     project_google_worst_case_usd,
     resolve_banked_api_pool_balance,
+    resolve_banked_api_transport,
     resolve_google_api_key,
     resolve_google_lowest_thinking_level,
     resolve_google_output_bound_tokens,
@@ -111,9 +113,11 @@ from evals.prompt_cache_bank import (
 )
 
 DEFAULT_MODEL_ID: str = "claude-opus-5-5"
-# What the scheduled job runs on. The library default above is unchanged, so a caller that names
-# no provider still gets the Anthropic path it had; the Dagster op and the host unit name Google.
+# Legacy backwards-compatible Google default when TIER0_EDGAR_CATALYST_MODEL is unset;
+# systemd timers set TIER0_EDGAR_CATALYST_MODEL=gemini-4-neon for quality-first $200/mo pools.
 DEFAULT_GOOGLE_MODEL_ID: str = "gemini-3.5-flash-lite"
+FRONTIER_GOOGLE_MODEL_ID: str = "gemini-4-neon"
+EDGAR_CATALYST_MODEL_ENV: str = "TIER0_EDGAR_CATALYST_MODEL"
 DEFAULT_MLFLOW_URI: str = "http://127.0.0.1:15000"
 DEFAULT_OTEL_TRACES_URL: str = "http://127.0.0.1:4318/v1/traces"
 DEFAULT_OTEL_METRICS_URL: str = "http://127.0.0.1:4318/v1/metrics"
@@ -272,6 +276,22 @@ class WorkflowRunConfig:
     cache_instructions_ttl: Literal["none", "5m", "1h"] = "none"
     is_single_shot_cold_cache: bool = True
     genai_meter_receipt_dir: Path | None = None
+    transport: str | None = None
+    omniroute_base_url: str | None = None
+
+
+def resolve_edgar_catalyst_model(
+    explicit: str = "",
+    *,
+    provider: GenAiProvider = "google",
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve explicit/env-configured EDGAR model; falls back to legacy provider default."""
+    source = os.environ if env is None else env
+    candidate = explicit.strip() or source.get(EDGAR_CATALYST_MODEL_ENV, "").strip()
+    if candidate:
+        return candidate
+    return DEFAULT_GOOGLE_MODEL_ID if provider == "google" else DEFAULT_MODEL_ID
 
 
 def build_catalyst_system_prompt() -> str:
@@ -339,6 +359,11 @@ def _preflight_validate(
     from the register. What only a funded run needs is checked by `_funded_run_gate`.
     """
     resolved_budget = _validate_required_daily_budget_usd(config.daily_budget_usd)
+    transport = resolve_banked_api_transport(
+        mode=config.transport,
+        model=config.model,
+        base_url=config.omniroute_base_url,
+    )
     pit_date = assert_pit_holdout_seal(
         digest.filing_date, allow_postwall_live=config.allow_postwall_live
     )
@@ -433,6 +458,7 @@ def _preflight_validate(
         "daily_budget_usd": str(resolved_budget),
         "idempotency_digest_sha256": idem_digest,
         "pool_balance": pool_balance.to_dict(),
+        "transport": transport.to_dict(),
         "prefix_digest_sha256": compute_workflow_prefix_digest(config),
         **google_facts,
     }
@@ -453,6 +479,11 @@ def _funded_run_gate(
     in the submit step. Anthropic and OpenAI: pool headroom must be configured, as the Promptfoo
     run already requires. Returns the config with `prior_daily_spend_usd` taken from the ledger.
     """
+    resolve_banked_api_transport(
+        mode=config.transport,
+        model=config.model,
+        base_url=config.omniroute_base_url,
+    )
     pool_balance = preflight.get("pool_balance") or {}
     if config.provider != "google":
         if pool_balance.get("remaining_above_floor_usd") is None:
@@ -465,7 +496,8 @@ def _funded_run_gate(
             )
         return config
     resolve_google_api_key(explicit_key=api_key)
-    ledger = PoolLedger.from_env()
+    monthly_cap_usd = resolve_pool_monthly_cap_usd()
+    ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap_usd)
     state = ledger.read()
     worst_case = Decimal(str(preflight["projected_worst_case_usd"]))
     prior_today = max(config.prior_daily_spend_usd, state.job_day_total_usd(POOL_LEDGER_JOB, now))
@@ -479,19 +511,24 @@ def _funded_run_gate(
         prior_daily_spend_usd=prior_today,
     )
     month_total = state.month_total_usd(now)
-    if month_total + worst_case > BANKED_API_POOL_MONTHLY_CAP_USD:
+    if month_total + worst_case > monthly_cap_usd:
         raise PoolLedgerCapExceededError(
             f"Pool {ledger.pool}: this month's spend of USD {month_total} plus the worst case of "
             f"USD {worst_case} would pass the monthly cap of USD "
-            f"{BANKED_API_POOL_MONTHLY_CAP_USD}; the run is refused"
+            f"{monthly_cap_usd}; the run is refused"
         )
+    rotation = compute_pool_rotation_telemetry(
+        month_total_usd=month_total,
+        monthly_cap_usd=monthly_cap_usd,
+    )
     preflight["pool_ledger_preflight"] = {
         "pool": ledger.pool,
         "ledger_file": ledger.path.name,
-        "monthly_cap_usd": str(BANKED_API_POOL_MONTHLY_CAP_USD),
+        "monthly_cap_usd": str(monthly_cap_usd),
         "month_total_usd": str(month_total),
         "job_day_total_usd": str(prior_today),
         "projected_worst_case_usd": str(worst_case),
+        **rotation,
     }
     return replace(config, prior_daily_spend_usd=prior_today)
 
@@ -606,6 +643,16 @@ def _build_live_google_model(
     `GOOGLE_GEMINI_BASE_URL`. `HttpRetryOptions(attempts=1)` is one attempt by the SDK.
     """
     key = resolve_google_api_key(explicit_key=api_key)
+    transport = resolve_banked_api_transport(
+        mode=config.transport,
+        model=config.model,
+        base_url=config.omniroute_base_url,
+    )
+    resolved_base_url = (
+        transport.base_url
+        if transport.mode == "omniroute-direct" and transport.base_url is not None
+        else DEFAULT_GOOGLE_API_BASE
+    )
     guard = SingleRequestGuard(max_request_bytes=max_request_bytes)
     http_client = _build_strict_async_sdk_http_client(config.timeout_seconds)
     http_client.event_hooks = {"request": [guard], "response": [guard.validate_response]}
@@ -613,7 +660,7 @@ def _build_live_google_model(
     provider = importlib.import_module("pydantic_ai.providers.google").GoogleProvider(
         api_key=key,
         http_client=http_client,
-        base_url=DEFAULT_GOOGLE_API_BASE,
+        base_url=resolved_base_url,
         retry_options=retry_options,
     )
     model = importlib.import_module("pydantic_ai.models.google").GoogleModel(
@@ -626,6 +673,11 @@ def _build_live_pydantic_ai_model(config: WorkflowRunConfig, api_key: str | None
     """Build strict Pydantic AI 2.79.0 model over httpx2 + official SDK with max_retries=0."""
     if config.provider == "google":
         raise ValueError("The Google model is built by _build_live_google_model with its guard")
+    transport = resolve_banked_api_transport(
+        mode=config.transport,
+        model=config.model,
+        base_url=config.omniroute_base_url,
+    )
     http_client = _build_strict_async_sdk_http_client(config.timeout_seconds)
     if config.provider == "anthropic":
         anthropic_model_cls = importlib.import_module("pydantic_ai.models.anthropic").AnthropicModel
@@ -634,13 +686,23 @@ def _build_live_pydantic_ai_model(config: WorkflowRunConfig, api_key: str | None
         ).AnthropicProvider
 
         key = _resolve_provider_api_key(explicit_key=api_key, env_var="ANTHROPIC_API_KEY")
-        sdk_client = _build_async_provider_sdk_client(
-            "anthropic",
-            base_url=DEFAULT_ANTHROPIC_API_BASE,
-            api_key=key,
-            timeout=config.timeout_seconds,
-            http_client=http_client,
-        )
+        if transport.mode == "omniroute-direct" and transport.base_url is not None:
+            anthropic_mod = importlib.import_module("anthropic")
+            sdk_client = anthropic_mod.AsyncAnthropic(
+                api_key=key,
+                base_url=transport.base_url,
+                max_retries=0,
+                timeout=float(config.timeout_seconds),
+                http_client=http_client,
+            )
+        else:
+            sdk_client = _build_async_provider_sdk_client(
+                "anthropic",
+                base_url=DEFAULT_ANTHROPIC_API_BASE,
+                api_key=key,
+                timeout=config.timeout_seconds,
+                http_client=http_client,
+            )
         return anthropic_model_cls(
             config.model, provider=anthropic_provider_cls(anthropic_client=sdk_client)
         )
@@ -649,13 +711,26 @@ def _build_live_pydantic_ai_model(config: WorkflowRunConfig, api_key: str | None
     openai_provider_cls = importlib.import_module("pydantic_ai.providers.openai").OpenAIProvider
 
     key = _resolve_provider_api_key(explicit_key=api_key, env_var="OPENAI_API_KEY")
-    sdk_client = _build_async_provider_sdk_client(
-        "openai",
-        base_url=DEFAULT_OPENAI_API_BASE,
-        api_key=key,
-        timeout=config.timeout_seconds,
-        http_client=http_client,
-    )
+    if transport.mode == "omniroute-direct" and transport.base_url is not None:
+        openai_mod = importlib.import_module("openai")
+        openai_base_url = (
+            transport.base_url if transport.base_url.endswith("/v1") else f"{transport.base_url}/v1"
+        )
+        sdk_client = openai_mod.AsyncOpenAI(
+            api_key=key,
+            base_url=openai_base_url,
+            max_retries=0,
+            timeout=float(config.timeout_seconds),
+            http_client=http_client,
+        )
+    else:
+        sdk_client = _build_async_provider_sdk_client(
+            "openai",
+            base_url=DEFAULT_OPENAI_API_BASE,
+            api_key=key,
+            timeout=config.timeout_seconds,
+            http_client=http_client,
+        )
     return openai_model_cls(config.model, provider=openai_provider_cls(openai_client=sdk_client))
 
 
@@ -1214,13 +1289,15 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
     # never replays a reserve without its call, and the settle is written before anything after
     # the call (the daily budget check, telemetry, the receipt) can raise.
     clock = ctx.clock or _utc_now
-    ledger = PoolLedger.from_env()
+    monthly_cap_usd = resolve_pool_monthly_cap_usd()
+    ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap_usd)
     reservation = ledger.reserve(
         job=POOL_LEDGER_JOB,
         provider="google",
         model=ctx.config.model,
         worst_case_usd=Decimal(str(pf["projected_worst_case_usd"])),
         now=clock(),
+        monthly_cap_usd=monthly_cap_usd,
         job_daily_budget_usd=ctx.config.daily_budget_usd,
     )
     settle_usd: Decimal = reservation.amount_usd
@@ -1370,6 +1447,7 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         "observability": obs,
         **run_context,
         "pool_balance": pool_balance,
+        "transport": ctx.preflight.get("transport"),
         "genai_meter_receipt": meter_receipt,
     }
     if ctx.config.provider == "google":
@@ -1514,7 +1592,9 @@ __all__ = [
     "DEFAULT_OTEL_METRICS_URL",
     "DEFAULT_OTEL_TRACES_URL",
     "DailyBudgetExceededError",
+    "EDGAR_CATALYST_MODEL_ENV",
     "FRAMEWORK_LABEL",
+    "FRONTIER_GOOGLE_MODEL_ID",
     "IdempotencyRegister",
     "POOL_FLOOR_USD",
     "POOL_LEDGER_JOB",
@@ -1533,6 +1613,8 @@ __all__ = [
     "extract_google_response_facts",
     "extract_provider_run_facts",
     "extract_usage_for_decimal_meter",
+    "resolve_banked_api_transport",
+    "resolve_edgar_catalyst_model",
     "resolve_live_mlflow_tracking_uri",
     "run_edgar_catalyst_workflow",
 ]

@@ -1268,6 +1268,8 @@
     "evals/promptfoo_live/grade_live_harness.cjs",
     "evals/promptfoo_live/offline_provider.cjs",
     "evals/promptfoo_live/promptfooconfig.live.anthropic.yaml",
+    "evals/promptfoo_live/promptfooconfig.live.flash38.yaml",
+    "evals/promptfoo_live/promptfooconfig.live.neon.yaml",
     "evals/promptfoo_live/promptfooconfig.live.yaml",
     "evals/promptfoo_live/promptfooconfig.offline.yaml",
     "evals/symbolic_risk_crosshair.py",
