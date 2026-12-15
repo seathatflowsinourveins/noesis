@@ -22,6 +22,7 @@ Describe 'Windows preflight decisions' {
         }
 
         . (Get-PreflightBlock 'function Record-Gate {')
+        . (Get-PreflightBlock 'function Test-OmniHealthReply {')
         . (Get-PreflightBlock 'function Resolve-PreflightVerdict {')
         $lanes = Get-PreflightBlock '$CandidateLanes = '
         $verdictBlock = Get-PreflightBlock @(
