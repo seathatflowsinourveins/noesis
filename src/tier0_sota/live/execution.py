@@ -17044,6 +17044,9 @@ def _pending_fill_settled(parent: Any, now: datetime) -> bool:
     ):
         return True
     filled_at = _as_utc(getattr(parent, "filled_at", None))
+    status = _order_status_text(parent)
+    if filled_at is None and status in {"canceled", "expired"}:
+        filled_at = _as_utc(getattr(parent, f"{status}_at", None))
     return filled_at is not None and (now - filled_at).total_seconds() >= _FRESH_FILL_SETTLE_SECS
 
 

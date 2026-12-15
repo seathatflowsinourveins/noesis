@@ -433,6 +433,30 @@ def test_pending_flat_404_requires_settled_chain(tmp_path: Path, case: str) -> N
         assert guard.lifecycle_closed and not farm.symbol_lock.snapshot()
 
 
+@pytest.mark.parametrize("status", ["canceled", "expired"])
+def test_pending_partial_flat_404_uses_terminal_time(tmp_path: Path, status: str) -> None:
+    sim, farm, guard, order = _missing(tmp_path)
+    sim.fill_partial(order.id, 1)
+    sim.external_cancel(order.id)
+    sim.open_position("NVDA", 1, "100")
+    parent = sim.get_order_by_id(order.id, ex.GetOrderByIdRequest(nested=True))
+    assert parent.filled_at is None and parent.canceled_at is not None
+    if status == "expired":
+        parent = parent.model_copy(
+            update={"status": status, "expired_at": parent.canceled_at, "canceled_at": None}
+        )
+    with (
+        mock.patch.object(sim, "get_order_by_client_id", return_value=parent),
+        mock.patch.object(sim, "get_order_by_id", return_value=parent),
+    ):
+        ex._reconcile_entry_handoff(guard, [], [], sim.now)
+        assert guard.pending_entry_qty and farm.symbol_lock.snapshot()
+        sim.advance(ex._FRESH_FILL_SETTLE_SECS)
+        ex._reconcile_entry_handoff(guard, [], [], sim.now)
+    assert guard.lifecycle_closed and guard.pending_entry_qty is None
+    assert not farm.symbol_lock.snapshot() and not tiers._open_ledger_rows(guard.lane)
+
+
 def test_pending_guard_save_preserves_siblings_on_finish(tmp_path: Path) -> None:
     _sim, _farm, guard, _order = _missing(tmp_path)
     guard.reconcile_context = {"observation": "keep", "nested": {"generation": 7}}
