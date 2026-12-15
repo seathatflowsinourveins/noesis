@@ -1126,12 +1126,16 @@ def test_paper_fb_policy_does_not_skip_lossless_stop_and_qty_resize_not_throttle
     )
     child = SimpleNamespace(
         id="c-fb",
+        symbol="NVDA",
+        type="stop",
+        side="sell",
         status=OrderStatus.NEW,
         stop_price="98.50",
         client_order_id="stop-fb-1",
         qty="10",
         filled_qty="0",
     )
+    lane.trading_client.get_order_by_id = lambda _oid: child
     guard = execution.Guard(
         lane=lane,
         client_id="noesis-fb-1",
@@ -1171,6 +1175,7 @@ def test_paper_fb_policy_does_not_skip_lossless_stop_and_qty_resize_not_throttle
         filled_qty="0",
         time_in_force="gtc",
     )
+    lane.trading_client.get_order_by_id = lambda _oid: open_stop
     actions = execution._ensure_guard_stop_coverage(
         lane,
         guard,

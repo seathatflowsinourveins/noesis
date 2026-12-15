@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -1359,6 +1360,14 @@ def compute_skills_lock_sha256(skills: list[dict[str, Any]]) -> str:
 
 
 SKILL_DESCRIPTION_MAX_CHARS = 1024
+QUARANTINED_NON_EXEC_SKILL_REPOS = frozenset(
+    {
+        "https://github.com/tradermonty/claude-trading-skills",
+    }
+)
+_QUARANTINED_SCRIPT_SUFFIXES = frozenset(
+    {".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".rb", ".pl", ".ps1"}
+)
 _ALLOWED_SKILL_ORIGINS = frozenset(
     {
         "UPSTREAM_VERBATIM",
@@ -1487,6 +1496,11 @@ def verify_skills_lock(repo_root: Path, skills_lock: dict[str, Any]) -> None:
     if not isinstance(skills, list) or len(skills) != int(skills_lock.get("skills_count", -1)):
         raise ValueError("UPSTREAM_SKILLS_LOCK.json skills list length mismatch")
     skills_dir = repo_root / ".claude" / "skills"
+    if (skills_dir / "__init__.py").exists():
+        raise ValueError(
+            "Quarantine violation (D2A-03 / Issue #778): "
+            ".claude/skills must never contain __init__.py"
+        )
 
     def _verify_one(entry: dict[str, Any]) -> None:
         name = str(entry["skill"])
@@ -1496,6 +1510,17 @@ def verify_skills_lock(repo_root: Path, skills_lock: dict[str, Any]) -> None:
         skill_dir = skills_dir / name
         if not skill_dir.is_dir():
             raise ValueError(f"Missing SKILL.md for locked skill: {name}")
+        if entry.get("upstream_repo") in QUARANTINED_NON_EXEC_SKILL_REPOS:
+            for item in skill_dir.rglob("*"):
+                if item.is_file() and item.suffix.lower() in _QUARANTINED_SCRIPT_SUFFIXES:
+                    mode = stat.S_IMODE(item.stat().st_mode)
+                    if mode & 0o111:
+                        rel_item = item.relative_to(repo_root).as_posix()
+                        raise ValueError(
+                            "Quarantine violation (D2A-03 / Issue #778): "
+                            f"vendored skill script {rel_item} has execute bits set "
+                            f"({oct(mode)})"
+                        )
         actual_dir_sha, actual_skill_sha = _compute_skill_digests(skill_dir)
         if actual_skill_sha is None:
             raise ValueError(f"Missing SKILL.md for locked skill: {name}")
@@ -3099,12 +3124,28 @@ def build_llm_harness_manifest(
             "by_upstream_source": dict(sorted(skills_by_source.items())),
         },
         "auth_and_routing_policy": {
-            "api_key_providers_allowed": ["anthropic", "openai"],
+            "api_key_providers_allowed": ["anthropic", "openai", "google"],
             "local_automation_router": {
                 "name": "omniroute",
                 "base_url": "http://127.0.0.1:20128",
                 "health_endpoint": "http://127.0.0.1:20128/api/health",
-                "oauth_auto_fallback": True,
+                "oauth_auto_fallback": False,
+                "banked_api_keys_admitted": True,
+                "interactive_oauth_admitted": False,
+                "native_login_preserved": True,
+                "oauth_off_gateway_required": True,
+                "api_key_only": True,
+                "combo_routing_permitted": False,
+                "emergency_fallback_env": "OMNIROUTE_EMERGENCY_FALLBACK=false",
+                "transport_switch_modes": ["direct", "omniroute-direct"],
+                "sota_routing_verdict": (
+                    "Admitted for Lane-2 banked_api workloads over loopback "
+                    "http://127.0.0.1:20128 (binding=omniroute-direct, API-key-only, "
+                    "OMNIROUTE_EMERGENCY_FALLBACK=false, zero combo routing) with seamless "
+                    "direct <-> omniroute-direct switching. Lane-1 interactive consumer OAuth "
+                    "remains 100% native login (interactive_oauth_admitted=false, fail-closed "
+                    "exit=3)."
+                ),
                 "windows_autostart": (
                     "omniroute autostart enable --no-tray (Startup OmniRoute.vbs) + Keep-Up"
                 ),
@@ -3126,6 +3167,78 @@ def build_llm_harness_manifest(
                 "vault_schema": "sota-anthropic-keybank.v1",
                 "ci_dispatch_provider": "anthropic-banked-sota",
                 "never_override_interactive_cli": True,
+            },
+            "three_lane_auth_split": {
+                "lane_1_interactive_first_party_oauth": {
+                    "scope": (
+                        "Interactive human & agent CLI sessions (Antigravity, Claude Code, "
+                        "Codex, Gemini CLI, OpenCode, Pi)"
+                    ),
+                    "auth_mode": "native-first-party-oauth",
+                    "native_login_preserved": True,
+                    "zero_global_api_key_override": True,
+                    "never_override_interactive_cli": True,
+                    "oauth_off_gateway": True,
+                },
+                "lane_2_programmatic_off_hot_path_sota_frameworks": {
+                    "scope": (
+                        "Programmatic off-hot-path SOTA frameworks (Promptfoo, Inspect AI, "
+                        "DSPy/GEPA, Pydantic AI, DBOS, evals/edgar_catalyst_workflow.py)"
+                    ),
+                    "secret_injection": "fnox exec --profile banked_api --no-defaults -- <cmd>",
+                    "fnox_profile": "banked_api",
+                    "allowed_providers": ["anthropic", "openai", "google"],
+                    "direct_official_sdks_only": ["anthropic", "openai", "google-genai"],
+                    "transport_modes": ["direct", "omniroute-direct"],
+                    "seamless_switch_contract": (
+                        "Explicit per-invocation switch between direct official SDK endpoints "
+                        "and loopback OmniRoute (http://127.0.0.1:20128, binding=omniroute-direct, "
+                        "API-key-only, OMNIROUTE_EMERGENCY_FALLBACK=false, zero combo routing)"
+                    ),
+                    "omniroute_loopback_base_url": "http://127.0.0.1:20128",
+                    "omniroute_api_key_only": True,
+                    "omniroute_combo_routing_permitted": False,
+                    "google_key_env": "GEMINI_API_KEY",
+                    "forbidden_google_key_envs": [
+                        "GOOGLE_API_KEY",
+                        "PALM_API_KEY",
+                        "VERTEX_API_KEY",
+                        "GOOGLE_GENAI_USE_VERTEXAI",
+                    ],
+                    "funded_sqlite_ledger": (
+                        "single WSL2 funding.sqlite3 via "
+                        "dispatch_route.py funded init|reserve|reconcile"
+                    ),
+                    "monthly_pool_ledger": (
+                        "evals.banked_api_pool_ledger (configurable UTC monthly cap via "
+                        "TIER0_BANKED_API_POOL_MONTHLY_CAP_USD; legacy default $25.00, "
+                        "frontier multi-pool $200.00, 80% non-blocking soft rotation alert)"
+                    ),
+                    "pool_monthly_cap_env": "TIER0_BANKED_API_POOL_MONTHLY_CAP_USD",
+                    "legacy_pool_monthly_cap_usd": "25.00",
+                    "frontier_pool_monthly_cap_usd": "200.00",
+                    "pool_soft_rotation_alert_ratio": "0.80",
+                    "runaway_daily_breaker_usd": "20.00",
+                    "frontier_google_models": [
+                        "gemini-4-neon",
+                        "gemini-3.8-flash",
+                        "gemini-3.5-flash-lite",
+                    ],
+                    "default_systemd_google_model": "gemini-4-neon",
+                    "transport_env": "BANKED_API_TRANSPORT",
+                    "default_transport_mode": "direct",
+                    "github_actions_environment": "sota-evals",
+                    "runbook": "docs/API_BANK_RUNBOOK.md",
+                },
+                "lane_3_zero_llm_trading_hot_path": {
+                    "scope": (
+                        "Deterministic market-data scanner, NautilusTrader engine, "
+                        "Paper Farm, and immutable risk kernel"
+                    ),
+                    "llm_calls_permitted": False,
+                    "immutable_risk_kernel": "src/tier0_sota/risk.py",
+                    "live_execution_enabled_default": False,
+                },
             },
             "github_actions_workflow": ".github/workflows/multi-model-sota.yml",
         },

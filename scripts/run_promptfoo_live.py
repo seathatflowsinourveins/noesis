@@ -58,13 +58,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from evals.banked_api_pool_ledger import (  # noqa: E402
-    BANKED_API_POOL_MONTHLY_CAP_USD,
     USAGE_SOURCE_PROVIDER,
     USAGE_SOURCE_WORST_CASE,
     PoolLedger,
     PoolLedgerCapExceededError,
     PoolLedgerError,
     UsageSource,
+    compute_pool_rotation_telemetry,
+    resolve_pool_monthly_cap_usd,
 )
 from evals.decimal_meter import (  # noqa: E402
     GOOGLE_API_KEY_ENV,
@@ -86,6 +87,7 @@ from evals.decimal_meter import (  # noqa: E402
     is_single_shot_cache_exempt,
     project_google_worst_case_usd,
     resolve_banked_api_pool_balance,
+    resolve_banked_api_transport,
     resolve_google_api_key,
     resolve_google_lowest_thinking_level,
     resolve_google_output_bound_tokens,
@@ -97,8 +99,19 @@ from evals.genai_meter_receipt import (  # noqa: E402
     resolve_genai_meter_receipt_dir,
 )
 
-# The funded suite the scheduled job runs: Google, on the Gemini Developer API.
+# The funded suites on Google's Gemini Developer API (legacy default + quality-first frontier).
 DEFAULT_LIVE_CONFIG: Path = REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.yaml"
+FRONTIER_NEON_LIVE_CONFIG: Path = (
+    REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.neon.yaml"
+)
+FRONTIER_FLASH38_LIVE_CONFIG: Path = (
+    REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.flash38.yaml"
+)
+DEFAULT_GOOGLE_LIVE_CONFIGS_BY_MODEL: Mapping[str, Path] = {
+    "gemini-3.5-flash-lite": DEFAULT_LIVE_CONFIG,
+    "gemini-4-neon": FRONTIER_NEON_LIVE_CONFIG,
+    "gemini-3.8-flash": FRONTIER_FLASH38_LIVE_CONFIG,
+}
 # The same suite for Anthropic, used when the provider is anthropic and no config is named.
 DEFAULT_ANTHROPIC_LIVE_CONFIG: Path = (
     REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.anthropic.yaml"
@@ -114,6 +127,8 @@ FRAMEWORK_LABEL: str = "promptfoo"
 DEFAULT_MODEL_ID: str = "claude-opus-5-5"
 ANTHROPIC_CACHE_TTL: Literal["5m"] = "5m"
 DEFAULT_GOOGLE_MODEL_ID: str = "gemini-3.5-flash-lite"
+FRONTIER_GOOGLE_MODEL_ID: str = "gemini-4-neon"
+PROMPTFOO_MODEL_ENV: str = "TIER0_PROMPTFOO_MODEL"
 # The installed version whose bundle was read for this runner: `--filter-range` is zero-based
 # with an exclusive end, `maxRetries: 0` reaches the fetch layer as one attempt,
 # PROMPTFOO_DISABLE_ADAPTIVE_SCHEDULER turns the adaptive scheduler off, and `google:<model>`
@@ -1420,7 +1435,8 @@ def _run_google_paid_suite(
 
     now = clock or _utc_now
     api_key = resolve_google_api_key()
-    ledger = PoolLedger.from_env()
+    monthly_cap_usd = resolve_pool_monthly_cap_usd()
+    ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap_usd)
     state = ledger.read()
     started = now()
     prior_today = state.job_day_total_usd(POOL_LEDGER_JOB, started)
@@ -1430,11 +1446,11 @@ def _run_google_paid_suite(
             f"USD {suite_worst_case} exceeds daily_budget_usd={resolved_budget}; the run is refused"
         )
     month_total = state.month_total_usd(started)
-    if month_total + suite_worst_case > BANKED_API_POOL_MONTHLY_CAP_USD:
+    if month_total + suite_worst_case > monthly_cap_usd:
         raise PoolLedgerCapExceededError(
             f"Pool {ledger.pool}: this month's spend of USD {month_total} plus the whole-suite "
             f"worst case of USD {suite_worst_case} would pass the monthly cap of USD "
-            f"{BANKED_API_POOL_MONTHLY_CAP_USD}; the run is refused"
+            f"{monthly_cap_usd}; the run is refused"
         )
     env = build_promptfoo_subprocess_env(provider="google", api_key=api_key)
     promptfoo_version = assert_pinned_promptfoo_version(resolved_bin, env=env)
@@ -1457,6 +1473,7 @@ def _run_google_paid_suite(
                 model=model,
                 worst_case_usd=worst_case,
                 now=now(),
+                monthly_cap_usd=monthly_cap_usd,
                 job_daily_budget_usd=resolved_budget,
             )
         except PoolLedgerError as exc:
@@ -1599,12 +1616,16 @@ def _run_google_paid_suite(
             "pool": ledger.pool,
             "ledger_file": ledger.path.name,
             "job": POOL_LEDGER_JOB,
-            "monthly_cap_usd": str(BANKED_API_POOL_MONTHLY_CAP_USD),
+            "monthly_cap_usd": str(monthly_cap_usd),
             "month_total_before_usd": str(month_total),
             "job_day_total_before_usd": str(prior_today),
             "reserved_usd": str(reserved_total),
             "settled_usd": str(settled_total),
             "unknown_usage_cases": sum(1 for record in case_records if not record["usage_known"]),
+            **compute_pool_rotation_telemetry(
+                month_total_usd=month_total + settled_total,
+                monthly_cap_usd=monthly_cap_usd,
+            ),
         },
         "cases": case_records,
         # Not published: the consumer of genai_otel_meter_receipt.v1.json rejects a receipt that
@@ -1649,12 +1670,25 @@ def run_promptfoo_suite(
     """
     resolved_budget = _validate_required_daily_budget_usd(daily_budget_usd)
     resolved_mlflow = resolve_live_mlflow_uri(mlflow_uri)
+    if not offline:
+        transport = resolve_banked_api_transport(model=model)
+        if not dry_run and transport.mode == "omniroute-direct":
+            raise PermissionError(
+                "Promptfoo live runner strips custom API host env vars from its subprocess "
+                "allowlist (no silent direct fallback when BANKED_API_TRANSPORT=omniroute-direct); "
+                "use BANKED_API_TRANSPORT=direct for Promptfoo or evals/edgar_catalyst_workflow.py "
+                "for loopback omniroute-direct"
+            )
     if config_path is not None:
         cfg = config_path
     elif offline:
         cfg = DEFAULT_OFFLINE_CONFIG
+    elif provider == "anthropic":
+        cfg = DEFAULT_ANTHROPIC_LIVE_CONFIG
     else:
-        cfg = DEFAULT_ANTHROPIC_LIVE_CONFIG if provider == "anthropic" else DEFAULT_LIVE_CONFIG
+        cfg = DEFAULT_GOOGLE_LIVE_CONFIGS_BY_MODEL.get(
+            _normalize_model_id(model), DEFAULT_LIVE_CONFIG
+        )
     if not cfg.is_file():
         raise FileNotFoundError(f"Promptfoo config not found: {cfg}")
     if provider == "google" and not offline:
@@ -1948,8 +1982,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-concurrency", type=int, default=1)
     args = parser.parse_args(argv)
     args.provider = args.provider or ("google" if args.live else "anthropic")
-    model = args.model or (
-        DEFAULT_GOOGLE_MODEL_ID if args.provider == "google" else DEFAULT_MODEL_ID
+    model = (
+        args.model
+        or os.environ.get(PROMPTFOO_MODEL_ENV, "").strip()
+        or (DEFAULT_GOOGLE_MODEL_ID if args.provider == "google" else DEFAULT_MODEL_ID)
     )
 
     try:

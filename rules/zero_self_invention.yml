@@ -336,14 +336,12 @@ rule: { kind: identifier, regex: '^build_alpaca_live_clients$' }
 files: [src/**/*.py, scripts/**/*.py]
 ignores: [src/tier0_sota/live/paper_farm.py]
 ---
-# G-R2 (Wave 3 D2A-1..8 migration tracker): flag hand-rolled Python VWAP and True Range loops
-# under src/tier0_sota/live/** in favor of NautilusTrader v2 / ml4t-engineer indicators.
-# Kept at severity: warning until Wave 3 D2A-1..8 migrates existing legacy loops in
-# src/tier0_sota/live/scanner.py so CI stays green while regressions are surfaced.
+# G-R2 (D2A-01 enforced): block hand-rolled Python VWAP and True Range loops under
+# src/tier0_sota/live/** in favor of upstream NautilusTrader v2 / ml4t-engineer indicators.
 id: no-handrolled-vwap-or-true-range-loop
 language: python
-severity: warning
-message: Hand-rolled VWAP or True Range loop in src/tier0_sota/live/ (Wave 3 D2A-1..8); prefer upstream NautilusTrader v2 or ml4t-engineer indicators.
+severity: error
+message: Hand-rolled VWAP or True Range loop in src/tier0_sota/live/ is forbidden (D2A-01); use upstream NautilusTrader v2 indicators (VolumeWeightedAveragePrice / AverageTrueRange).
 files: [src/tier0_sota/live/**/*.py]
 rule:
   kind: for_statement
@@ -361,3 +359,14 @@ rule:
         kind: call
         regex: '^max\s*\([^)]*-\s*[^,]+,\s*abs\s*\([^)]*-\s*[^)]+\)\s*,\s*abs\s*\([^)]*-\s*[^)]+\)\s*\)'
         stopBy: { kind: for_statement }
+---
+# D2A-03 (Issue #778 quarantine): vendored .claude/skills/** markdown packs are documentation-only;
+# never reference or execute vendored skill scripts from runtime, scripts, or evals.
+id: no-vendored-skill-script-execution
+language: python
+severity: error
+message: Referencing or executing scripts under .claude/skills/ is forbidden (D2A-03 / Issue #778 markdown-only quarantine).
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
+rule:
+  kind: string
+  regex: '\.claude/skills/.*\.(?:py|sh|bash|zsh|js|mjs|cjs|rb|pl|ps1)\b'
