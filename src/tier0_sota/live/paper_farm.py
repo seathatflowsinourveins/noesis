@@ -1826,6 +1826,25 @@ class CrossLaneSymbolLock:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._owners: dict[str, str] = {}
+        self._pending: dict[str, tuple[str, str]] = {}
+
+    def retain_entry(self, symbol: str, account: str, cid: str) -> None:
+        """A temporarily empty broker snapshot cannot release an uncertain submission."""
+        symbol, account = symbol.strip().upper(), account.strip().upper()
+        with self._lock:
+            if self._owners.get(symbol, account) != account:
+                raise PermissionError("Conflicting symbol owner")
+            if self._pending.setdefault(symbol, (account, cid)) != (account, cid):
+                raise PermissionError("Conflicting entry generations")
+            self._owners.setdefault(symbol, account)
+
+    def settle_entry(self, symbol: str, account: str, cid: str) -> None:
+        symbol, account = symbol.strip().upper(), account.strip().upper()
+        with self._lock:
+            if self._owners.get(symbol, account) != account:
+                raise PermissionError("Conflicting symbol owner")
+            if self._pending.get(symbol) == (account, cid):
+                del self._pending[symbol]
 
     def try_claim(self, symbol: str, account: str) -> bool:
         sym, acct = symbol.strip().upper(), account.strip().upper()
@@ -1838,7 +1857,7 @@ class CrossLaneSymbolLock:
     def release(self, symbol: str, account: str) -> None:
         sym, acct = symbol.strip().upper(), account.strip().upper()
         with self._lock:
-            if self._owners.get(sym) == acct:
+            if self._owners.get(sym) == acct and sym not in self._pending:
                 self._owners.pop(sym, None)
 
     def snapshot(self) -> dict[str, str]:
@@ -1847,7 +1866,13 @@ class CrossLaneSymbolLock:
 
     def reconcile(self, verified_owners: dict[str, str]) -> None:
         with self._lock:
-            self._owners = dict(verified_owners)
+            owners = {
+                sym.strip().upper(): acct.strip().upper() for sym, acct in verified_owners.items()
+            }
+            for symbol, (account, _) in self._pending.items():
+                if owners.setdefault(symbol, account) != account:
+                    raise PermissionError("Conflicting pending symbol owner")
+            self._owners = owners
 
 
 _ALLOWED_SHORT_BORROW_STATUSES: frozenset[str] = frozenset({"ETB", "EASY_TO_BORROW"})
@@ -7160,6 +7185,7 @@ class AlpacaPaperLane:
         lineage_depth: int = 0,
         macro_regime: int | None = None,
         reverse_decision: Mapping[str, Any] | None = None,
+        handoff_pending: bool = False,
         entry_plan: PaperLaneEntryPlan | None = None,
         entry_limit_override: Decimal | None = None,
         take_profit: TakeProfitRequest | None = None,
@@ -7612,8 +7638,13 @@ class AlpacaPaperLane:
             qty,
             macro_regime,
             entry_plan.model_dump_json() if entry_plan else None,
-            json.dumps({"reconcile_reverse_decision": reverse_decision})
-            if reverse_decision is not None
+            json.dumps(
+                {
+                    "reconcile_reverse_decision": reverse_decision,
+                    **({"pending_entry_cid": client_order_id} if handoff_pending else {}),
+                }
+            )
+            if reverse_decision is not None or handoff_pending
             else None,
             taken_under_override,
             eff_auto_buy_mode,
