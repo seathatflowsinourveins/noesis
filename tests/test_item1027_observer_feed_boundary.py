@@ -77,7 +77,7 @@ def test_empty_boundary_records_reason_without_publication(tmp_path, bars, local
     bars.assert_called_once()
     request = bars.call_args.args[0]
     assert request.feed.name == feed
-    assert request.timeframe == TimeFrame.Minute
+    assert request.timeframe.value == TimeFrame.Minute.value
     naive = now.replace(tzinfo=None)
     assert request.start == naive - timedelta(hours=6)
     assert request.end == naive.replace(second=0, microsecond=0) - timedelta(minutes=1)
@@ -206,13 +206,17 @@ def test_observer_boundary_is_missing_data_to_execution(tmp_path: Path, monkeypa
     monkeypatch.setenv("TIER0_IBKR_NATIVE_SUBMITTER_ENABLED", "0")
     merge = Mock(wraps=execution._merge_scanner_candidate_rows)
     monkeypatch.setattr(execution, "_merge_scanner_candidate_rows", merge)
-    sims = {
-        acct: FaultInjectingAlpacaSim(session="OVERNIGHT", start=now)
-        for acct in paper_farm.ALPACA_LANE_PROFILES
-    }
+    brokers = (
+        tiers._live_sim(session="OVERNIGHT", start=now)
+        if funded
+        else {
+            acct: FaultInjectingAlpacaSim(session="OVERNIGHT", start=now)
+            for acct in paper_farm.ALPACA_LANE_PROFILES
+        }
+    )
     run = tiers._run_p3_supervisor(
         tmp_path,
-        next(iter(sims.values())) if funded else sims,
+        brokers,
         session="OVERNIGHT",
         ticks=3,
         now_utc=now,
@@ -226,4 +230,5 @@ def test_observer_boundary_is_missing_data_to_execution(tmp_path: Path, monkeypa
     assert run.status["managed_symbols"] == []
     assert run.status["pending_reverse_queue"] == []
     assert run.status["auto_reverses_dispatched_total"] == 0
-    assert all(not sim.calls("submit_order") for sim in sims.values())
+    sims = brokers.values() if isinstance(brokers, dict) else [brokers]
+    assert all(not sim.calls("submit_order") for sim in sims)
