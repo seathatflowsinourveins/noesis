@@ -2171,3 +2171,17 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
         assert "just agy-plugin-validate <plugin_dir>" in doc_txt, doc_rel
         assert 'just agy-parallel "<spec_dir>" 4 plan' not in doc_txt, doc_rel
         assert "just agy-plugin-validate ." not in doc_txt, doc_rel
+
+    # Docs-only fast path (docs-governance-pytest) enforces NB-2 .test_durations runbook tokens.
+    runbook_txt = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
+    for token in (
+        "Hosted Pytest 5-Shard `.test_durations` Regeneration Procedure",
+        "main_push_green",
+        "main_push_green_plus_local_delta",
+        "TEST_DURATIONS_PROVENANCE",
+        "provenance_sha256",
+        "pairs_sha256",
+        "junit-shard-1",
+        "sync_manifest.py --check",
+    ):
+        assert token in runbook_txt, f"AGENT_HARNESS_RUNBOOK missing {token!r}"

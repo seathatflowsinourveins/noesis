@@ -781,6 +781,7 @@
         "hypothesis",
         "pytest",
         "pytest-xdist",
+        "pytest-split",
         "reviewdog",
         "prek",
         "z3-solver",
