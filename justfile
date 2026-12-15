@@ -1878,31 +1878,31 @@ cockpit:
       pane_cnt="$(tmux list-panes -t "${target}:${win}" -F '#{pane_id}' | wc -l | tr -d ' ')"
       case "$win" in
         live-ops)
-          if [[ "$pane_cnt" -lt 3 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "4-Lane Compounding Loop"; then
+          if [[ "$pane_cnt" -lt 3 ]] && ! grep -Fq -- "4-Lane Compounding Loop" <<< "$existing_titles"; then
             p_new="$(tmux split-window -h -P -F '#{pane_id}' -t "$anchor_pane" -c "$shell_dir" -- watch -n 15 -x bash -c "$cmd_loop" _ "$cockpit_path" "$shell_dir")"
             tmux select-pane -t "$p_new" -T "4-Lane Compounding Loop"
             anchor_pane="$p_new"
             pane_cnt=$((pane_cnt + 1))
           fi
-          if [[ "$pane_cnt" -lt 3 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "Tier-1 Read-Only Telemetry"; then
+          if [[ "$pane_cnt" -lt 3 ]] && ! grep -Fq -- "Tier-1 Read-Only Telemetry" <<< "$existing_titles"; then
             p_new="$(tmux split-window -h -P -F '#{pane_id}' -t "$anchor_pane" -c "$shell_dir" -- watch -n 15 -x bash -c "$cmd_tier1" _ "$manifests" "$jq_tier1")"
             tmux select-pane -t "$p_new" -T "Tier-1 Read-Only Telemetry"
             anchor_pane="$p_new"
             pane_cnt=$((pane_cnt + 1))
           fi
-          if [[ "$pane_cnt" -lt 3 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "Docker Compose & Systemd Health"; then
+          if [[ "$pane_cnt" -lt 3 ]] && ! grep -Fq -- "Docker Compose & Systemd Health" <<< "$existing_titles"; then
             p_new="$(tmux split-window -v -P -F '#{pane_id}' -t "$anchor_pane" -c "$shell_dir" -- watch -n 15 -x bash -c "$cmd_infra" _ "$cockpit_path" "$shell_dir")"
             tmux select-pane -t "$p_new" -T "Docker Compose & Systemd Health"
           fi
           ;;
         paper-and-tv)
-          if [[ "$pane_cnt" -lt 2 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "Paper Farm Status"; then
+          if [[ "$pane_cnt" -lt 2 ]] && ! grep -Fq -- "Paper Farm Status" <<< "$existing_titles"; then
             p_new="$(tmux split-window -h -P -F '#{pane_id}' -t "$anchor_pane" -c "$reg_dir" -- watch -n 5 -x bash -c "$cmd_paper" _ "$manifests" "$jq_paper")"
             tmux select-pane -t "$p_new" -T "Paper Farm Status"
             anchor_pane="$p_new"
             pane_cnt=$((pane_cnt + 1))
           fi
-          if [[ "$pane_cnt" -lt 2 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "TradingView Half-Auto Bridge"; then
+          if [[ "$pane_cnt" -lt 2 ]] && ! grep -Fq -- "TradingView Half-Auto Bridge" <<< "$existing_titles"; then
             p_new="$(tmux split-window -h -P -F '#{pane_id}' -t "$anchor_pane" -c "$tv_dir" -- watch -n 10 -x bash -c "$cmd_tv" _ "$manifests" "$jq_tv")"
             tmux select-pane -t "$p_new" -T "TradingView Half-Auto Bridge"
           fi
@@ -1914,7 +1914,7 @@ cockpit:
       existing_wins="$(tmux list-windows -t "$target" -F '#{window_name}')"
       repaired=0
       for win in live-ops operator-shell paper-and-tv backtest-and-regime; do
-        if ! printf '%s\n' "$existing_wins" | grep -Fxq "$win"; then
+        if ! grep -Fxq -- "$win" <<< "$existing_wins"; then
           create_window "$win"
           repaired=1
         fi
@@ -1923,7 +1923,7 @@ cockpit:
       for spec in live-ops:3 operator-shell:1 paper-and-tv:2 backtest-and-regime:1; do
         exp_win="${spec%%:*}"
         exp_panes="${spec##*:}"
-        actual_panes="$(printf '%s\n' "$cur_summary" | awk -F: -v w="$exp_win" '$1 == w { print $2; exit }')"
+        actual_panes="$(awk -F: -v w="$exp_win" '$1 == w { print $2; exit }' <<< "$cur_summary")"
         if [[ -z "$actual_panes" || "$actual_panes" -lt "$exp_panes" ]]; then
           repair_window_panes "$exp_win"
           repaired=1
@@ -1951,7 +1951,12 @@ cockpit:
     for spec in live-ops:3 operator-shell:1 paper-and-tv:2 backtest-and-regime:1; do
       exp_win="${spec%%:*}"
       exp_panes="${spec##*:}"
-      actual_panes="$(printf '%s\n' "$win_summary" | awk -F: -v w="$exp_win" '$1 == w { print $2; exit }')"
+      win_count="$(awk -F: -v w="$exp_win" '$1 == w { c++ } END { print c + 0 }' <<< "$win_summary")"
+      if [[ "$win_count" -ne 1 ]]; then
+        echo "cockpit FAIL: window '${exp_win}' expected exactly 1 instance, found ${win_count}" >&2
+        exit 1
+      fi
+      actual_panes="$(awk -F: -v w="$exp_win" '$1 == w { print $2; exit }' <<< "$win_summary")"
       if [[ -z "$actual_panes" || "$actual_panes" -lt "$exp_panes" ]]; then
         echo "cockpit FAIL: window '${exp_win}' expected >=${exp_panes} pane(s), found '${actual_panes:-missing}'" >&2
         exit 1
