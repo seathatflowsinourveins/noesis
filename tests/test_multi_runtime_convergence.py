@@ -836,6 +836,7 @@ def test_probe_agy_cli_parity(tmp_path: pathlib.Path) -> None:
     assert mac_direct_res["parity_ok"] is True
     assert mac_direct_res["drift"] is None
     assert mac_direct_res["direct_neon_mode"] is True
+    assert mac_direct_res["dual_model_distinct"] is None
     assert mac_direct_res["neon_model_ok"] is True
     assert mac_direct_res["sandbox_enabled"] is True
     assert mac_direct_res["allow_non_workspace_ok"] is True

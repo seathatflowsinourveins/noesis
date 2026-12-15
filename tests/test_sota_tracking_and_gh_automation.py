@@ -244,13 +244,19 @@ def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
         "steps"
     ]
     codex_steps: list[dict[str, Any]] = doc["jobs"]["codex-omniroute-or-openai"]["steps"]
-    gemini_job: dict[str, Any] = doc["jobs"]["gemini-omniroute-or-google"]
-    gemini_steps: list[dict[str, Any]] = gemini_job["steps"]
-    assert gemini_job["permissions"] == {"contents": "read"}
+    gemini_omni_job: dict[str, Any] = doc["jobs"]["gemini-omniroute"]
+    gemini_banked_job: dict[str, Any] = doc["jobs"]["gemini-google-banked"]
+    assert gemini_omni_job["permissions"] == {"contents": "read"}
+    assert gemini_omni_job["environment"] == "sota-automation"
+    assert "GEMINI_API_KEY" not in json.dumps(gemini_omni_job)
+    assert gemini_banked_job["permissions"] == {"contents": "read"}
+    assert gemini_banked_job["environment"] == "sota-evals"
+    assert gemini_banked_job["if"] == "inputs.provider == 'google-gemini'"
     for job in (
         doc["jobs"]["claude-omniroute-or-anthropic-banked"],
         doc["jobs"]["codex-omniroute-or-openai"],
-        gemini_job,
+        gemini_omni_job,
+        gemini_banked_job,
     ):
         for step in job["steps"]:
             if "run" in step:
@@ -285,7 +291,8 @@ def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
 
     gemini_action_steps = [
         s
-        for s in gemini_steps
+        for g_job in (gemini_omni_job, gemini_banked_job)
+        for s in g_job["steps"]
         if str(s.get("uses", "")).startswith("google-github-actions/run-gemini-cli@")
     ]
     assert len(gemini_action_steps) == 2
@@ -298,6 +305,8 @@ def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
         assert step["with"]["use_vertex_ai"] == "false"
         assert step["with"]["use_gemini_code_assist"] == "false"
         assert step["with"]["upload_artifacts"] == "false"
+        parsed_g_cfg = json.loads(step["with"]["settings"])
+        assert "run_shell_command" in parsed_g_cfg["tools"]["exclude"]
     omni_gemini_step = next(s for s in gemini_action_steps if "OmniRoute" in s["name"])
     assert omni_gemini_step["env"]["GOOGLE_GEMINI_BASE_URL"] == "${{ secrets.OMNIROUTE_BASE_URL }}"
     assert "gpt-6.3-astra" in raw_text

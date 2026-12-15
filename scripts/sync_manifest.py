@@ -2311,7 +2311,12 @@ def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
         raise ValueError(".codex/config.toml missing [mcp_servers] tables")
     for server_name, required_tools in _CODEX_REQUIRED_DISABLED_TOOLS.items():
         srv = mcp_servers.get(server_name)
-        disabled = set(srv.get("disabled_tools", [])) if isinstance(srv, dict) else set()
+        raw_disabled = srv.get("disabled_tools") if isinstance(srv, dict) else None
+        if not isinstance(raw_disabled, list) or not all(isinstance(t, str) for t in raw_disabled):
+            raise ValueError(
+                f".codex/config.toml [mcp_servers.{server_name}].disabled_tools must be a list[str]"
+            )
+        disabled = set(raw_disabled)
         missing = sorted(set(required_tools) - disabled)
         if missing:
             raise ValueError(
@@ -2341,7 +2346,12 @@ def _verify_gemini_project_config(gemini_cfg: dict[str, Any]) -> None:
         raise ValueError(".gemini/settings.json missing mcpServers mapping")
     for server_name, required_tools in _CODEX_REQUIRED_DISABLED_TOOLS.items():
         srv = mcp_servers.get(server_name)
-        excluded = set(srv.get("excludeTools", [])) if isinstance(srv, dict) else set()
+        raw_excluded = srv.get("excludeTools") if isinstance(srv, dict) else None
+        if not isinstance(raw_excluded, list) or not all(isinstance(t, str) for t in raw_excluded):
+            raise ValueError(
+                f".gemini/settings.json mcpServers.{server_name}.excludeTools must be a list[str]"
+            )
+        excluded = set(raw_excluded)
         missing = sorted(set(required_tools) - excluded)
         if missing:
             raise ValueError(

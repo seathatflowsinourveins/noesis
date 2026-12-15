@@ -605,16 +605,15 @@ def probe_agy_cli_parity(
             raw_sandbox = raw_doc.get("enableTerminalSandbox")
             enable_terminal_sandbox = raw_sandbox if isinstance(raw_sandbox, bool) else None
             raw_allow_non_ws = raw_doc.get("allowNonWorkspaceAccess")
-            if raw_allow_non_ws is None:
+            if "allowNonWorkspaceAccess" not in raw_doc:
                 allow_non_workspace_access = False
             elif isinstance(raw_allow_non_ws, bool):
                 allow_non_workspace_access = raw_allow_non_ws
             else:
+                # Explicit null or non-boolean value fails closed.
                 allow_non_workspace_access = None
             allow_non_workspace_ok = allow_non_workspace_access is False
-            has_orchestrator_block = (
-                "orchestrator" in raw_doc and raw_doc.get("orchestrator") is not None
-            )
+            has_orchestrator_block = "orchestrator" in raw_doc
             orch = _as_mapping(raw_doc.get("orchestrator"))
             planner_model = _extract_orchestrator_role_model(orch.get("planner"))
             executor_model = _extract_orchestrator_role_model(orch.get("executor"))
@@ -665,8 +664,8 @@ def probe_agy_cli_parity(
     neon_model_ok = model in _NEON_ORCHESTRATOR_MODEL_ALIASES or model in _NEON_DIRECT_MODEL_ALIASES
     planner_model_ok = True if direct_neon_mode else (planner_model in _NEON_PLANNER_MODELS)
     executor_model_ok = True if direct_neon_mode else (executor_model in _NEON_EXECUTOR_MODELS)
-    dual_model_distinct = (
-        True
+    dual_model_distinct: bool | None = (
+        None
         if direct_neon_mode
         else bool(
             planner_model and executor_model and planner_model.lower() != executor_model.lower()

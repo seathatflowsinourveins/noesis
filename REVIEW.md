@@ -25,19 +25,19 @@ Canonical fail-closed review standard for automated and opposite-family PR revie
 - `EARLY` (`Sun 18:00–21:00 ET`, `Mon–Thu 20:00–21:00 ET`) routes to `venue="EARLY"` with `omit_outside_rth=True`.
 - `trigger_synthetic_protective_exit` resolves `_classify_active_ibkr_session_at_et(ref_now)` when `session is None` so stops armed in `EARLY` roll seamlessly into `OVERNIGHT` (`SMART` + `outsideRth=True`), while `_is_synthetic_exit_route_verified_locked` fails closed during the `03:50–04:00 ET` transition pause.
 
-### 4. Causality, Pre-Wall PIT & `ADR-0041` Scarcity
-- Preserve **`Sim == Paper == Live`** parity and strict pre-wall PIT cutoff **`<= 2026-10-15`** (`STRICT_FIT_CUTOFF_ISO`); reject any look-ahead bias or post-wall leakage into FIT calibration.
-- Respect `ADR-0041` (`1,000 RPM` Alpaca rate-budget scarcity, protective exit-reserve priority, and zero uncovered shares across stop replacements and pyramids).
+### 4. Causality, Pre-Wall PIT & `ADR-0041` / `ADR-0046` Scarcity
+- Preserve **`Sim == Paper == Live`** parity, strict FIT calibration cutoff **`<= 2026-10-01`** (`FIT_END_ISO = "2026-10-01"`, `STRICT_FIT_CUTOFF_ISO = "2026-10-01"`), sealed holdout **`2026-10-02..2026-10-15`**, and causal wall **`2026-10-15`** (`WALL_TRADE_DATE`); reject any look-ahead bias or holdout/post-wall leakage into FIT calibration.
+- Respect `ADR-0041` (`1,000 RPM` configured Alpaca rate-budget capacity, protective exit-reserve priority, and zero uncovered shares across stop replacements and pyramids) alongside `ADR-0046` / `ADR-0048` (`LIVE_ORDER_LIMIT_OF_RECORD = 200` `CONSERVATIVE_200` live clamp).
 
 ### 5. Zero Self-Invention, `0` Custom Repo Hooks & Declarative Cross-CLI Parity
 - Pass all **`30/30` `ast-grep`** structural rules (`sgconfig.yml`, `rules/zero_self_invention.yml`, `AST_GREP_RC=0`).
 - Maintain **`0` custom repository runtime hooks** (`zero_self_invented_hooks=true`): no `"hooks"` key in `.claude/settings.json` or `.gemini/settings.json`, no `.codex/hooks.json`, no `.omp/hooks*`, and `[features].hooks` omitted in `.codex/config.toml` so upstream default preserves user-scope Orca status hooks.
 - Maintain **`6/6` stdio MCP `(command, args, env)` parity** across `.mcp.json`, `.claude/settings.json`, `.codex/config.toml`, `.gemini/settings.json`, `opencode.json`, and `.pi/mcp.json`, AND mirror all **`16/16` blocked write/off-node MCP tools** (`4` on `codebase-memory`, `11` on `xerj`, `stage_semi_auto_order_preset` on `nautilus-engine`) declaratively across `.codex/config.toml` (`disabled_tools` + `[features] guardian_approval = true`) and `.gemini/settings.json` (`excludeTools`).
-- Keep `.claude/skills/` verbatim SHA-locked in `UPSTREAM_SKILLS_LOCK.json` (`0` execute bits, `0` `__init__.py`, defense-in-depth quarantine in `.claude/settings.json` + `ast-grep` + `scripts/sync_manifest.py`).
+- Keep `.claude/skills/` verbatim SHA-locked in `UPSTREAM_SKILLS_LOCK.json` (`0` execute bits, no root `.claude/skills/__init__.py`, defense-in-depth quarantine in `.claude/settings.json` + `ast-grep` + `scripts/sync_manifest.py`).
 
 ### 6. Supply-Chain, 3-Family GitHub Actions CI & Zero-Secret Hygiene
 - **`0` unpinned GitHub Actions:** Every external workflow `uses:` MUST be pinned to a full 40-char commit SHA with version comment, `step-security/harden-runner`, and least-privilege `permissions: {}` at workflow root.
-- `.github/workflows/multi-model-sota.yml` maintains all **3 frontier CI families** (`claude-omniroute-or-anthropic-banked`, `codex-omniroute-or-openai`, and `gemini-omniroute-or-google` via SHA-pinned `google-github-actions/run-gemini-cli`), rejecting loopback `OMNIROUTE_BASE_URL` on GitHub-hosted runners and never interpolating `${{ inputs.* }}` directly into shell `run:` scripts.
+- `.github/workflows/multi-model-sota.yml` maintains all **3 frontier CI families** (`claude-omniroute-or-anthropic-banked`, `codex-omniroute-or-openai`, `gemini-omniroute` under `sota-automation` with `https://`-only remote OmniRoute and zero `GEMINI_API_KEY`, plus explicit-only `gemini-google-banked` under the protected budget-capped `sota-evals` environment using SHA-pinned `google-github-actions/run-gemini-cli` with read-only `tools.core`/`tools.exclude` lockdown and workspace trust), rejecting loopback/plaintext `OMNIROUTE_BASE_URL` on GitHub-hosted runners and never interpolating `${{ inputs.* }}` directly into shell `run:` scripts.
 - Must pass `actionlint` (`RC=0`), `zizmor --strict-collection --offline --persona=pedantic .` (`0` findings), `gitleaks` (`0` leaks), and never read, print, or commit raw secrets (`.env*`, `age.txt`, tokens, `config.json`).
 
 ### 7. Owner Rule #4 Dual-Workhorse Routing, `<= 50%` Claude Cap & Lane-2 `claude --bare`

@@ -44,15 +44,22 @@ def test_wave16_canonical_review_md_contract() -> None:
         "SMART",
         "outsideRth=True",
         "Sim == Paper == Live",
-        "<= 2026-10-15",
+        "<= 2026-10-01",
+        'STRICT_FIT_CUTOFF_ISO = "2026-10-01"',
+        "2026-10-02..2026-10-15",
+        "WALL_TRADE_DATE",
         "ADR-0041",
         "1,000 RPM",
+        "LIVE_ORDER_LIMIT_OF_RECORD = 200",
+        "CONSERVATIVE_200",
         "30/30",
         "ast-grep",
         "0` custom repository runtime hooks",
+        ".claude/skills/__init__.py",
         "excludeTools",
         "guardian_approval = true",
         "google-github-actions/run-gemini-cli",
+        "sota-evals",
         "zizmor --strict-collection --offline --persona=pedantic",
         "gitleaks",
         "Gemini 4 Neon",
@@ -120,6 +127,13 @@ def test_wave16_cross_cli_declarative_parity_zero_hooks_and_fail_closed() -> Non
     with pytest.raises(ValueError, match="stage_semi_auto_order_preset"):
         sync_mod._verify_gemini_project_config(broken_gemini)
 
+    bad_type_gemini = json.loads(json.dumps(gemini_cfg))
+    bad_type_gemini["mcpServers"]["nautilus-engine"]["excludeTools"] = {
+        "stage_semi_auto_order_preset": True
+    }
+    with pytest.raises(ValueError, match=r"list\[str\]"):
+        sync_mod._verify_gemini_project_config(bad_type_gemini)
+
     broken_codex = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text(encoding="utf-8"))
     broken_codex["features"]["guardian_approval"] = False
     with pytest.raises(ValueError, match="guardian_approval"):
@@ -127,7 +141,7 @@ def test_wave16_cross_cli_declarative_parity_zero_hooks_and_fail_closed() -> Non
 
 
 def test_wave16_three_family_ci_workflow_contract() -> None:
-    """multi-model-sota.yml exposes Claude, Codex, and SHA-pinned Google Gemini CLI safely."""
+    """multi-model-sota.yml isolates GEMINI_API_KEY in sota-evals and locks Gemini CLI read-only."""
     wf_path = REPO_ROOT / ".github" / "workflows" / "multi-model-sota.yml"
     raw = wf_path.read_text(encoding="utf-8")
     doc = yaml.safe_load(raw)
@@ -136,21 +150,45 @@ def test_wave16_three_family_ci_workflow_contract() -> None:
     assert set(doc["jobs"]) == {
         "claude-omniroute-or-anthropic-banked",
         "codex-omniroute-or-openai",
-        "gemini-omniroute-or-google",
+        "gemini-omniroute",
+        "gemini-google-banked",
     }
-    gemini_job = doc["jobs"]["gemini-omniroute-or-google"]
-    assert gemini_job["permissions"] == {"contents": "read"}
-    assert gemini_job["environment"] == "sota-automation"
+    gemini_omni = doc["jobs"]["gemini-omniroute"]
+    gemini_banked = doc["jobs"]["gemini-google-banked"]
+    assert gemini_omni["environment"] == "sota-automation"
+    assert gemini_omni["permissions"] == {"contents": "read"}
+    assert "GEMINI_API_KEY" not in json.dumps(gemini_omni)
+    assert gemini_banked["environment"] == "sota-evals"
+    assert gemini_banked["permissions"] == {"contents": "read"}
+    assert gemini_banked["if"] == "inputs.provider == 'google-gemini'"
 
-    # Harden-runner + checkout + run-gemini-cli must all be 40-char SHA pinned.
-    uses_refs = [str(s["uses"]) for s in gemini_job["steps"] if "uses" in s]
-    assert any(u.startswith("step-security/harden-runner@") for u in uses_refs)
-    assert any(u.startswith("actions/checkout@") for u in uses_refs)
-    gemini_refs = [u for u in uses_refs if u.startswith("google-github-actions/run-gemini-cli@")]
-    assert len(gemini_refs) == 2
-    for ref in uses_refs:
-        sha = ref.rsplit("@", 1)[-1]
-        assert len(sha) == 40 and all(c in "0123456789abcdef" for c in sha), ref
+    # Verify both Gemini jobs pin all external actions, trust checkout workspace, and lock tools
+    # strictly read-only to neutralize run-gemini-cli@v0.1.22's unconditional --yolo flag.
+    for g_job in (gemini_omni, gemini_banked):
+        uses_refs = [str(s["uses"]) for s in g_job["steps"] if "uses" in s]
+        assert any(u.startswith("step-security/harden-runner@") for u in uses_refs)
+        assert any(u.startswith("actions/checkout@") for u in uses_refs)
+        gemini_steps = [
+            s
+            for s in g_job["steps"]
+            if str(s.get("uses", "")).startswith("google-github-actions/run-gemini-cli@")
+        ]
+        assert len(gemini_steps) == 1
+        for ref in uses_refs:
+            sha = ref.rsplit("@", 1)[-1]
+            assert len(sha) == 40 and all(c in "0123456789abcdef" for c in sha), ref
+        assert any("trustedFolders.json" in str(s.get("run", "")) for s in g_job["steps"])
+        parsed_settings = json.loads(gemini_steps[0]["with"]["settings"])
+        assert parsed_settings["tools"]["core"] == [
+            "read_file",
+            "list_directory",
+            "glob",
+            "grep_search",
+        ]
+        assert {"run_shell_command", "write_file", "replace", "web_fetch"} <= set(
+            parsed_settings["tools"]["exclude"]
+        )
+        assert parsed_settings["mcpServers"] == {}
 
 
 def test_wave16_review_md_historical_catch_checklist_live_guards() -> None:
@@ -224,7 +262,30 @@ def test_wave16_probe_agy_cli_parity_direct_neon_and_negative_controls(
     good = conv_mod.probe_agy_cli_parity(home_dir=home_good, repo_root=repo_dir, agy_probe=fake_agy)
     assert good["parity_ok"] is True
     assert good["direct_neon_mode"] is True
+    assert good["dual_model_distinct"] is None
     assert good["drift"] is None
+
+    # Explicit null on orchestrator or allowNonWorkspaceAccess must fail closed.
+    home_nulls = tmp_path / "mac_nulls"
+    (home_nulls / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home_nulls / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": "Gemini 4 Neon (XHigh)",
+                "enableTerminalSandbox": True,
+                "allowNonWorkspaceAccess": None,
+                "orchestrator": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_nulls = conv_mod.probe_agy_cli_parity(
+        home_dir=home_nulls, repo_root=repo_dir, agy_probe=fake_agy
+    )
+    assert bad_nulls["parity_ok"] is False
+    assert bad_nulls["direct_neon_mode"] is False
+    assert bad_nulls["allow_non_workspace_ok"] is False
+    assert "agy_cli_allow_non_workspace_access_enabled" in str(bad_nulls["drift"])
 
     home_unsandboxed = tmp_path / "mac_unsandboxed"
     (home_unsandboxed / ".gemini" / "antigravity-cli").mkdir(parents=True)
