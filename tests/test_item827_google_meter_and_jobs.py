@@ -103,7 +103,11 @@ def test_google_price_row_is_the_documented_standard_tier() -> None:
     # 0.03 per million cached tokens is a tenth of the input price.
     assert pricing.input_usd_per_1m * pricing.cache_read_multiplier == Decimal("0.030")
     assert pricing.max_input_tokens == 1_048_576
-    assert set(dm.DEFAULT_GOOGLE_PRICING_BY_MODEL) == {MODEL}
+    assert set(dm.DEFAULT_GOOGLE_PRICING_BY_MODEL) == {
+        MODEL,
+        "gemini-3.8-flash",
+        "gemini-4-neon",
+    }
 
 
 def test_google_price_row_carries_its_source_and_date() -> None:
@@ -115,7 +119,7 @@ def test_google_price_row_carries_its_source_and_date() -> None:
     assert "0.30" in comment and "2.50" in comment and "0.03" in comment
 
 
-@pytest.mark.parametrize("model", ["gemini-3.8-flash", "gemini-3.5-flash", "claude-opus-5-5", ""])
+@pytest.mark.parametrize("model", ["gemini-9.9-unknown", "gemini-3.5-flash", "claude-opus-5-5", ""])
 def test_an_unpriced_google_model_raises_before_any_call(model: str) -> None:
     with pytest.raises(ValueError):
         dm.resolve_model_pricing("google", model, total_input_tokens=1000)
@@ -129,7 +133,7 @@ def test_edgar_refuses_an_unpriced_model_before_any_call(
     built = _refuse_any_model_build(monkeypatch)
     with pytest.raises(ValueError):
         wf.run_edgar_catalyst_workflow(
-            _digest(), _google_config(tmp_path, model="gemini-3.8-flash"), use_dbos=False
+            _digest(), _google_config(tmp_path, model="gemini-9.9-unknown"), use_dbos=False
         )
     assert built == []
     assert funded_google_pool.kinds() == ["opening"]
@@ -563,6 +567,9 @@ def test_edgar_gate_passes_on_the_fixture_and_takes_the_day_total_from_the_ledge
         "month_total_usd": "4.94",
         "job_day_total_usd": "0.10",
         "projected_worst_case_usd": str(worst),
+        "utilization_pct": "19.76",
+        "soft_alert_threshold_usd": "20.00",
+        "soft_alert_triggered": False,
     }
     # The gate reads; the reserve is taken in the submit step.
     assert pool.kinds() == ["opening", "reserve"]
@@ -700,8 +707,13 @@ def test_google_label_canonicaliser_accepts_only_ids_with_a_price_row() -> None:
         MODEL,
     )
     assert dm.validate_genai_low_cardinality_model(MODEL, provider="google") == MODEL
+    for frontier in ("gemini-4-neon", "gemini-3.8-flash"):
+        assert dm.canonicalize_genai_model_label(frontier, provider="google") == (
+            frontier,
+            frontier,
+        )
     for unknown in (
-        "gemini-3.8-flash",
+        "gemini-9.9-unknown",
         "gemini-3.5-flash-lite-preview-12",
         "other",
         "claude-opus-5-5",
@@ -737,13 +749,34 @@ def _job_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
 
 
-def test_both_schedule_configs_default_to_google_and_schedules_stay_stopped() -> None:
+def test_both_schedule_configs_default_to_google_and_schedules_stay_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from dagster import DefaultScheduleStatus
 
-    for config_cls in (defs.EdgarCatalystScheduleConfig, defs.PromptfooRegressionScheduleConfig):
+    monkeypatch.delenv("TIER0_EDGAR_CATALYST_MODEL", raising=False)
+    monkeypatch.delenv("TIER0_PROMPTFOO_MODEL", raising=False)
+    for config_cls, env_var in (
+        (defs.EdgarCatalystScheduleConfig, "TIER0_EDGAR_CATALYST_MODEL"),
+        (defs.PromptfooRegressionScheduleConfig, "TIER0_PROMPTFOO_MODEL"),
+    ):
         config = config_cls()
         assert config.provider == "google"
-        assert config.model == MODEL
+        assert config.model == ""
+        assert (
+            defs._resolve_off_hot_path_model(
+                explicit=config.model, env_var=env_var, provider=config.provider
+            )
+            == MODEL
+        )
+        monkeypatch.setenv(env_var, "gemini-4-neon")
+        assert (
+            defs._resolve_off_hot_path_model(
+                explicit=config.model, env_var=env_var, provider=config.provider
+            )
+            == "gemini-4-neon"
+        )
+        monkeypatch.delenv(env_var, raising=False)
     for schedule in (
         defs.weekday_pydantic_dbos_edgar_catalyst_schedule,
         defs.weekday_promptfoo_regression_schedule,
@@ -1069,20 +1102,31 @@ def test_promptfoo_start_timeout_covers_forty_cases_at_the_case_timeout() -> Non
 
 
 @pytest.mark.parametrize(
-    ("name", "budget_line"),
+    ("name", "budget_line", "model_line"),
     [
-        (_EDGAR_SERVICE, "Environment=TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD=0.50"),
-        (_PROMPTFOO_SERVICE, "Environment=TIER0_PROMPTFOO_DAILY_BUDGET_USD=1.00"),
+        (
+            _EDGAR_SERVICE,
+            "Environment=TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD=20.00",
+            "Environment=TIER0_EDGAR_CATALYST_MODEL=gemini-4-neon",
+        ),
+        (
+            _PROMPTFOO_SERVICE,
+            "Environment=TIER0_PROMPTFOO_DAILY_BUDGET_USD=20.00",
+            "Environment=TIER0_PROMPTFOO_MODEL=gemini-4-neon",
+        ),
     ],
 )
 def test_services_carry_the_budget_the_pool_label_and_the_hardening(
-    name: str, budget_line: str
+    name: str, budget_line: str, model_line: str
 ) -> None:
     text = _unit(name)
     lines = text.splitlines()
     for line in (
         budget_line,
+        model_line,
         "Environment=TIER0_BANKED_API_POOL_LABEL=WSL-G01",
+        "Environment=TIER0_BANKED_API_POOL_MONTHLY_CAP_USD=200.00",
+        "Environment=BANKED_API_TRANSPORT=direct",
         "Environment=LIVE_EXECUTION_ENABLED=false",
         "Environment=TIER0_DATA_ROOT=%h/sota-data",
         "Environment=MLFLOW_TRACKING_URI=http://127.0.0.1:15000",
@@ -1148,7 +1192,7 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
     # systemd expands % and $ inside ExecStart, so the inline code must use neither.
     assert "%" not in code and "$" not in code
     assert "_assert_off_hot_path_pool_ledger()" in code
-    assert "provider='google'" in code and f"model='{MODEL}'" in code
+    assert "provider='google'" in code and "_resolve_off_hot_path_model" in code
     captured: list[tuple[Any, Any, bool]] = []
 
     def fake_workflow(digest: Any, config: Any, *, use_dbos: bool = True) -> dict[str, Any]:
@@ -1241,3 +1285,252 @@ def test_now_is_injectable_for_the_dagster_ledger_check() -> None:
     assert "clock" in inspect.signature(wf.run_edgar_catalyst_workflow).parameters
     assert "clock" in inspect.signature(pf.run_promptfoo_suite).parameters
     assert datetime.now(UTC).tzinfo is UTC
+
+
+# --- Wave 10: Frontier Gemini models ($200/mo pools), $20/day breaker, transport guards ----------
+
+
+def test_frontier_google_models_pricing_thinking_bounds_and_metering(tmp_path: Path) -> None:
+    neon = dm.resolve_model_pricing("google", "gemini-4-neon", total_input_tokens=1000)
+    assert neon.input_usd_per_1m == Decimal("3.00")
+    assert neon.output_usd_per_1m == Decimal("15.00")
+    assert neon.cache_read_multiplier == Decimal("0.05")
+    assert neon.input_usd_per_1m * neon.cache_read_multiplier == Decimal("0.1500")
+    assert neon.batch_discount_multiplier == Decimal("0.50")
+    assert neon.batch_cache_read_usd_per_1m == Decimal("0.075")
+    assert neon.max_input_tokens == 1_048_576
+    assert dm.resolve_google_lowest_thinking_level("gemini-4-neon") == "LOW"
+    assert dm.resolve_google_output_bound_tokens("gemini-4-neon", 65_536) == 65_536
+    with pytest.raises(ValueError, match="above the output limit"):
+        dm.resolve_google_output_bound_tokens("gemini-4-neon", 65_537)
+
+    flash38 = dm.resolve_model_pricing("google", "gemini-3.8-flash", total_input_tokens=1000)
+    assert flash38.input_usd_per_1m == Decimal("1.50")
+    assert flash38.output_usd_per_1m == Decimal("7.50")
+    assert flash38.cache_read_multiplier == Decimal("0.10")
+    assert flash38.input_usd_per_1m * flash38.cache_read_multiplier == Decimal("0.1500")
+    assert flash38.batch_discount_multiplier == Decimal("0.50")
+    assert flash38.batch_cache_read_usd_per_1m == Decimal("0.075")
+    assert flash38.max_input_tokens == 1_048_576
+    assert dm.resolve_google_lowest_thinking_level("gemini-3.8-flash") == "LOW"
+    assert dm.resolve_google_output_bound_tokens("gemini-3.8-flash", 65_536) == 65_536
+
+    usage = {
+        "input_tokens": 2000,
+        "output_tokens": 500,
+        "input_tokens_details": {"cached_tokens": 1000},
+    }
+    neon_tel = dm.compute_prompt_cache_telemetry(
+        usage, provider="google", model="gemini-4-neon", is_batch=False, cache_ttl="implicit"
+    )
+    assert (
+        neon_tel.estimated_total_cost_usd
+        == (
+            Decimal(1000) * Decimal("3.00")
+            + Decimal(1000) * Decimal("0.15")
+            + Decimal(500) * Decimal("15.00")
+        )
+        / MILLION
+    )
+    neon_batch = dm.compute_prompt_cache_telemetry(
+        usage, provider="google", model="gemini-4-neon", is_batch=True, cache_ttl="implicit"
+    )
+    assert (
+        neon_batch.estimated_total_cost_usd
+        == (
+            Decimal(1000) * Decimal("1.50")
+            + Decimal(1000) * Decimal("0.075")
+            + Decimal(500) * Decimal("7.50")
+        )
+        / MILLION
+    )
+
+    flash38_tel = dm.compute_prompt_cache_telemetry(
+        usage, provider="google", model="gemini-3.8-flash", is_batch=False, cache_ttl="implicit"
+    )
+    assert (
+        flash38_tel.estimated_total_cost_usd
+        == (
+            Decimal(1000) * Decimal("1.50")
+            + Decimal(1000) * Decimal("0.15")
+            + Decimal(500) * Decimal("7.50")
+        )
+        / MILLION
+    )
+
+    for frontier_model in ("gemini-4-neon", "gemini-3.8-flash"):
+        settings = wf.build_submit_model_settings(
+            _google_config(tmp_path, model=frontier_model, max_output_tokens=1024)
+        )
+        assert settings["google_thinking_config"] == {
+            "thinking_level": "LOW",
+            "include_thoughts": False,
+        }
+
+
+def test_edgar_unit_and_gate_honor_frontier_200_pool_and_env_model(
+    funded_google_pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = funded_google_pool
+    monkeypatch.setenv("TIER0_EDGAR_CATALYST_MODEL", "gemini-4-neon")
+    monkeypatch.setenv("TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD", "20.00")
+    monkeypatch.setenv("TIER0_BANKED_API_POOL_MONTHLY_CAP_USD", "200.00")
+    monkeypatch.setenv("BANKED_API_TRANSPORT", "direct")
+
+    # Bring month spend above 80% ($160.00) on a $200.00 pool: non-blocking soft alert fires!
+    pool.ledger.adjust(amount_usd=Decimal("160.16"), reason="test: 82.5% util", now=pool.now)
+    seen = defs._assert_off_hot_path_pool_ledger()
+    assert seen["monthly_cap_usd"] == "200.00"
+    assert seen["soft_alert_threshold_usd"] == "160.00"
+    assert seen["soft_alert_triggered"] is True
+
+    config = _google_config(tmp_path, model="gemini-4-neon", daily_budget_usd=Decimal("20.00"))
+    preflight = wf._preflight_validate(_digest(), config)
+    wf._funded_run_gate(config, preflight, api_key=None, now=pool.now)
+    assert preflight["pool_ledger_preflight"]["monthly_cap_usd"] == "200.00"
+    assert preflight["pool_ledger_preflight"]["soft_alert_triggered"] is True
+
+    # Pushing past $200.00 refuses cleanly with the resolved $200.00 cap.
+    worst = Decimal(preflight["projected_worst_case_usd"])
+    pool.ledger.adjust(
+        amount_usd=Decimal("200.00") - Decimal("165.00") - worst + Decimal("0.01"),
+        reason="test: past 200 cap",
+        now=pool.now,
+    )
+    with pytest.raises(PoolLedgerCapExceededError, match="monthly cap of USD 200.00"):
+        wf._funded_run_gate(config, preflight, api_key=None, now=pool.now)
+
+
+def test_banked_api_transport_fail_closed_guards(
+    funded_google_pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BANKED_API_TRANSPORT", raising=False)
+    monkeypatch.delenv("OMNIROUTE_EMERGENCY_FALLBACK", raising=False)
+    monkeypatch.delenv("OMNIROUTE_BASE_URL", raising=False)
+
+    direct = dm.resolve_banked_api_transport(model="gemini-4-neon")
+    assert direct.mode == "direct" and direct.base_url is None
+
+    # Valid loopback omniroute-direct with OMNIROUTE_EMERGENCY_FALLBACK=false.
+    omni = dm.resolve_banked_api_transport(
+        model="gemini-4-neon",
+        env={
+            "BANKED_API_TRANSPORT": "omniroute-direct",
+            "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+        },
+    )
+    assert omni.mode == "omniroute-direct"
+    assert omni.base_url == "http://127.0.0.1:20128"
+    assert omni.emergency_fallback_disabled is True
+    assert omni.api_key_only is True
+    assert omni.combo_routing_permitted is False
+    assert omni.interactive_oauth_admitted is False
+
+    # Missing or non-false OMNIROUTE_EMERGENCY_FALLBACK fails closed.
+    for bad_fallback in (None, "", "true", "1", "yes"):
+        env = {"BANKED_API_TRANSPORT": "omniroute-direct"}
+        if bad_fallback is not None:
+            env["OMNIROUTE_EMERGENCY_FALLBACK"] = bad_fallback
+        with pytest.raises(PermissionError, match="OMNIROUTE_EMERGENCY_FALLBACK=false"):
+            dm.resolve_banked_api_transport(model="gemini-4-neon", env=env)
+
+    # Non-loopback host or live broker port fails closed.
+    for bad_host_url in (
+        "http://0.0.0.0:20128",
+        "http://localhost:20128",
+        "http://example.com:20128",
+        "http://192.168.1.50:20128",
+    ):
+        with pytest.raises(PermissionError, match="127.0.0.1"):
+            dm.resolve_banked_api_transport(
+                model="gemini-4-neon",
+                env={
+                    "BANKED_API_TRANSPORT": "omniroute-direct",
+                    "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+                    "OMNIROUTE_BASE_URL": bad_host_url,
+                },
+            )
+    for live_port in (4001, 7496, 8796, 8798):
+        with pytest.raises(PermissionError, match="forbidden live broker port"):
+            dm.resolve_banked_api_transport(
+                model="gemini-4-neon",
+                env={
+                    "BANKED_API_TRANSPORT": "omniroute-direct",
+                    "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+                    "OMNIROUTE_BASE_URL": f"http://127.0.0.1:{live_port}",
+                },
+            )
+
+    # combo/* model or path routing is strictly forbidden.
+    for combo_model in ("combo/best", "omniroute/combo/auto", "google:combo/x", "combo"):
+        with pytest.raises(PermissionError, match="Combo routing"):
+            dm.resolve_banked_api_transport(
+                model=combo_model,
+                env={
+                    "BANKED_API_TRANSPORT": "omniroute-direct",
+                    "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+                },
+            )
+    with pytest.raises(PermissionError, match="Combo routing path"):
+        dm.resolve_banked_api_transport(
+            model="gemini-4-neon",
+            env={
+                "BANKED_API_TRANSPORT": "omniroute-direct",
+                "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+                "OMNIROUTE_BASE_URL": "http://127.0.0.1:20128/combo/v1",
+            },
+        )
+
+    # Consumer OAuth overrides are strictly forbidden on omniroute-direct.
+    with pytest.raises(PermissionError, match="consumer OAuth"):
+        dm.resolve_banked_api_transport(
+            model="gemini-4-neon",
+            env={
+                "BANKED_API_TRANSPORT": "omniroute-direct",
+                "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+                "OMNIROUTE_USE_OAUTH": "true",
+            },
+        )
+
+    # Unknown transport mode fails closed.
+    with pytest.raises(ValueError, match="Unsupported BANKED_API_TRANSPORT"):
+        dm.resolve_banked_api_transport(env={"BANKED_API_TRANSPORT": "proxy"})
+
+    # Workflow preflight and Dagster op guards both enforce transport fail-closed.
+    monkeypatch.setenv("BANKED_API_TRANSPORT", "omniroute-direct")
+    with pytest.raises(PermissionError, match="OMNIROUTE_EMERGENCY_FALLBACK=false"):
+        wf._preflight_validate(_digest(), _google_config(tmp_path, model="gemini-4-neon"))
+    with pytest.raises(PermissionError, match="OMNIROUTE_EMERGENCY_FALLBACK=false"):
+        defs._assert_off_hot_path_banked_api_guards(
+            provider="google",
+            budget_raw="20.00",
+            budget_env_var="TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD",
+            model="gemini-4-neon",
+        )
+
+
+def test_promptfoo_frontier_configs_pass_paid_contract_and_auto_select() -> None:
+    neon_suite = pf.load_paid_google_suite(pf.FRONTIER_NEON_LIVE_CONFIG, model="gemini-4-neon")
+    assert len(neon_suite.cases) == 40
+    assert neon_suite.provider_id == "google:gemini-4-neon"
+    assert neon_suite.max_output_tokens == 512
+    assert neon_suite.suite_worst_case_usd == Decimal("1.162653")
+    assert neon_suite.suite_worst_case_usd < Decimal("20.00")
+
+    flash38_suite = pf.load_paid_google_suite(
+        pf.FRONTIER_FLASH38_LIVE_CONFIG, model="gemini-3.8-flash"
+    )
+    assert len(flash38_suite.cases) == 40
+    assert flash38_suite.provider_id == "google:gemini-3.8-flash"
+    assert flash38_suite.suite_worst_case_usd == Decimal("0.5813265")
+
+    dry = pf.run_promptfoo_suite(
+        daily_budget_usd=Decimal("20.00"),
+        offline=False,
+        dry_run=True,
+        provider="google",
+        model="gemini-4-neon",
+    )
+    assert dry["status"] == "DRY_RUN_OK"
+    assert dry["provider_id"] == "google:gemini-4-neon"
+    assert Path(dry["config_path"]) == pf.FRONTIER_NEON_LIVE_CONFIG

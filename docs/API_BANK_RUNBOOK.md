@@ -9,22 +9,30 @@
 | Lane | Workload | Auth & Transport | Non-Negotiable Guardrails |
 | :--- | :--- | :--- | :--- |
 | **Lane 1 — Interactive First-Party OAuth** | Interactive `Antigravity`, `Claude Code`, `Codex`, `Gemini CLI`, `OpenCode`, `Pi` | **Native first-party OAuth login preserved** | `native_login_preserved: true`, `zero_global_api_key_override: true`, `never_override_interactive_cli: true`, **OAuth strictly off any gateway (`interactive_oauth_admitted: false`, fail-closed `exit=3`)** |
-| **Lane 2 — Programmatic Off-Hot-Path SOTA Frameworks** | `Promptfoo`, `Inspect AI`, `DSPy/GEPA`, `Pydantic AI`, `DBOS`, `evals/edgar_catalyst_workflow.py` | `fnox exec --profile banked_api --no-defaults -- <cmd>` + **seamless `direct` ↔ `omniroute-direct` switch** (official SDKs `anthropic`, `openai`, `google-genai` OR loopback `http://127.0.0.1:20128`) | Allowed providers: `["anthropic", "openai", "google"]`; API-key-only on OmniRoute (`OMNIROUTE_EMERGENCY_FALLBACK=false`, zero combo routing); single WSL2 funded SQLite ledger (`funding.sqlite3`) + `$25.00` monthly JSONL pool cap (`evals.banked_api_pool_ledger`) |
+| **Lane 2 — Programmatic Off-Hot-Path SOTA Frameworks** | `Promptfoo`, `Inspect AI`, `DSPy/GEPA`, `Pydantic AI`, `DBOS`, `evals/edgar_catalyst_workflow.py` | `fnox exec --profile banked_api --no-defaults -- <cmd>` + **seamless `direct` ↔ `omniroute-direct` switch** (`BANKED_API_TRANSPORT`, official SDKs `anthropic`, `openai`, `google-genai` OR loopback `http://127.0.0.1:20128`) | Allowed providers: `["anthropic", "openai", "google"]`; quality-first frontier defaults (`gemini-4-neon` / `gemini-3.8-flash` via `TIER0_EDGAR_CATALYST_MODEL` / `TIER0_PROMPTFOO_MODEL`, legacy `gemini-3.5-flash-lite` fallback); API-key-only on OmniRoute (`OMNIROUTE_EMERGENCY_FALLBACK=false`, loopback `127.0.0.1`, zero `combo/*`); single WSL2 funded SQLite ledger (`funding.sqlite3`) + configurable UTC monthly pool cap (`TIER0_BANKED_API_POOL_MONTHLY_CAP_USD=200.00` frontier / `$25.00` legacy default, `80%` non-blocking soft rotation alert, `$20.00/day` runaway-loop breaker) |
 | **Lane 3 — Zero-LLM Trading Hot Path** | Scanner, `NautilusTrader v2` engine, Paper Farm, `risk.py` | **Deterministic code only (`0` LLM API calls)** | `src/tier0_sota/risk.py` SHA-256 `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847` immutable; `LIVE_EXECUTION_ENABLED=false` |
 
 ### OmniRoute Seamless Banked-API Switch (`127.0.0.1:20128`)
 
 - **Admitted for Banked API Keys Only (Owner Policy):** Loopback OmniRoute (`http://127.0.0.1:20128`, `binding=omniroute-direct`) is **admitted for Lane-2 `banked_api` workloads** (`local_automation_router.banked_api_keys_admitted: true`, `api_key_only: true`, `combo_routing_permitted: false`, `OMNIROUTE_EMERGENCY_FALLBACK=false`).
 - **Native Interactive OAuth Preserved (`interactive_oauth_admitted: false`):** Consumer OAuth logins for `Antigravity`, `Claude Code`, `Codex`, `Gemini CLI`, `OpenCode`, and `Pi` remain **100% native first-party login** (`native_login_preserved: true`, `oauth_off_gateway_required: true`). `dispatch_route.py gateway --binding omniroute-direct --candidate interactive-oauth` stays fail-closed (`exit=3` `{"decision": "hold"}`).
-- **Seamless `direct` ↔ `omniroute-direct` Switch:** Banked workloads use official SDKs (`anthropic`, `openai`, `google-genai`) with explicit model IDs and per-call spend metering (`evals/decimal_meter.py`), and can switch seamlessly per invocation between `direct` provider endpoints and loopback `omniroute-direct` (`http://127.0.0.1:20128`) via explicit env/flag with `OMNIROUTE_EMERGENCY_FALLBACK=false`:
+- **Seamless `direct` ↔ `omniroute-direct` Switch (`BANKED_API_TRANSPORT`):** Banked workloads default to `BANKED_API_TRANSPORT=direct` (official SDKs `anthropic`, `openai`, `google-genai`) with explicit frontier model IDs (`TIER0_EDGAR_CATALYST_MODEL=gemini-4-neon`, `TIER0_PROMPTFOO_MODEL=gemini-4-neon`, or `gemini-3.8-flash` / `gemini-3.5-flash-lite`) and per-call Decimal spend metering (`evals/decimal_meter.py`). Switching to `BANKED_API_TRANSPORT=omniroute-direct` fails closed unless `OMNIROUTE_EMERGENCY_FALLBACK=false`, the target origin is strictly loopback `127.0.0.1`, zero `combo/*` model/path routing is requested, and zero consumer OAuth overrides are present:
 
 ```bash
 # Seamless Lane-2 transport selection (never affects Lane-1 native interactive OAuth)
-# Direct official SDKs (default):
-fnox exec --profile banked_api --no-defaults -- env BANKED_API_TRANSPORT=direct uv run --no-sync python evals/edgar_catalyst_workflow.py --help
+# Direct official SDKs (default, quality-first frontier model + $200/mo pool cap + $20/day breaker):
+fnox exec --profile banked_api --no-defaults -- env \
+  BANKED_API_TRANSPORT=direct \
+  TIER0_EDGAR_CATALYST_MODEL=gemini-4-neon \
+  TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD=20.00 \
+  TIER0_BANKED_API_POOL_MONTHLY_CAP_USD=200.00 \
+  uv run --no-sync python evals/edgar_catalyst_workflow.py --help
 
 # Loopback OmniRoute API-key-only binding (explicit opt-in switch; emergency fallback disabled):
-fnox exec --profile banked_api --no-defaults -- env BANKED_API_TRANSPORT=omniroute-direct OMNIROUTE_EMERGENCY_FALLBACK=false uv run --no-sync python evals/dspy_self_reflect.py --help
+fnox exec --profile banked_api --no-defaults -- env \
+  BANKED_API_TRANSPORT=omniroute-direct \
+  OMNIROUTE_EMERGENCY_FALLBACK=false \
+  uv run --no-sync python evals/dspy_self_reflect.py --help
 
 # Verify fail-closed gateway admission contract via dispatch_route.py
 python3 "$HOME/.gemini/config/plugins/agy-sota-practice/skills/cross-session-handoff/scripts/dispatch_route.py" gateway --binding omniroute-direct --candidate api-key --workload "eval-smoke" --model "anthropic/claude-fable-5-2"
@@ -105,26 +113,29 @@ python3 "$DISPATCH_ROUTE" funded reconcile \
   --model "<exact-model-id>" < receipt_grant.json
 ```
 
-### B. Noesis Monthly Pool Cap Ledger (`evals.banked_api_pool_ledger`, `$25.00` UTC Cap)
+### B. Noesis Monthly Pool Cap Ledger (`evals.banked_api_pool_ledger`, Configurable `$200.00` Frontier / `$25.00` Legacy Default)
 
-Enforces the `$25.00` monthly pool ceiling (`BANKED_API_POOL_MONTHLY_CAP_USD`) with `fcntl` serialization in `$TIER0_DATA_ROOT/manifests/banked_api_pool_ledger.<label>.jsonl`:
+Enforces the configurable UTC monthly pool ceiling (`TIER0_BANKED_API_POOL_MONTHLY_CAP_USD`, defaulting to `$25.00` via `BANKED_API_POOL_MONTHLY_CAP_USD` for legacy pools and `$200.00` via `BANKED_API_POOL_FRONTIER_MONTHLY_CAP_USD` in systemd frontier units), emits non-blocking **`80%` soft rotation alert telemetry** (`utilization_pct`, `soft_alert_threshold_usd`, `soft_alert_triggered`, e.g. `$160.00` on a `$200.00` pool so operators rotate `Pool 1 -> Pool 2` before hitting the cap), pairs with the `$20.00/day` runaway-loop daily breaker, and serializes writes with `fcntl` in `$TIER0_DATA_ROOT/manifests/banked_api_pool_ledger.<label>.jsonl`:
 
 ```bash
 export TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}"
 export TIER0_BANKED_API_POOL_LABEL="WSL-G01"
+export TIER0_BANKED_API_POOL_MONTHLY_CAP_USD="200.00"
 
-# Open monthly pool ledger with verified month-to-date spend
+# Open monthly pool ledger with verified month-to-date spend (and $200.00 frontier cap)
 uv run --no-sync python -m evals.banked_api_pool_ledger open \
   --pool "$TIER0_BANKED_API_POOL_LABEL" \
   --month-to-date-spend-usd 0.00 \
-  --reason "initial WSL-G01 pool opening"
+  --monthly-cap-usd 200.00 \
+  --reason "initial WSL-G01 frontier pool opening"
 
-# Inspect current monthly spend and remaining headroom
-uv run --no-sync python -m evals.banked_api_pool_ledger show
+# Inspect current monthly spend, remaining headroom, and 80% rotation alert telemetry
+uv run --no-sync python -m evals.banked_api_pool_ledger show --monthly-cap-usd 200.00
 
 # Record an out-of-band adjustment if the same key was billed elsewhere
 uv run --no-sync python -m evals.banked_api_pool_ledger adjust \
   --amount-usd 0.00 \
+  --monthly-cap-usd 200.00 \
   --reason "manual billing reconciliation"
 ```
 

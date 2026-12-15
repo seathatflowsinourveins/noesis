@@ -873,7 +873,20 @@
           "GOOGLE_GENAI_USE_VERTEXAI"
         ],
         "funded_sqlite_ledger": "single WSL2 funding.sqlite3 via dispatch_route.py funded init|reserve|reconcile",
-        "monthly_pool_ledger": "evals.banked_api_pool_ledger ($25.00 UTC monthly cap)",
+        "monthly_pool_ledger": "evals.banked_api_pool_ledger (configurable UTC monthly cap via TIER0_BANKED_API_POOL_MONTHLY_CAP_USD; legacy default $25.00, frontier multi-pool $200.00, 80% non-blocking soft rotation alert)",
+        "pool_monthly_cap_env": "TIER0_BANKED_API_POOL_MONTHLY_CAP_USD",
+        "legacy_pool_monthly_cap_usd": "25.00",
+        "frontier_pool_monthly_cap_usd": "200.00",
+        "pool_soft_rotation_alert_ratio": "0.80",
+        "runaway_daily_breaker_usd": "20.00",
+        "frontier_google_models": [
+          "gemini-4-neon",
+          "gemini-3.8-flash",
+          "gemini-3.5-flash-lite"
+        ],
+        "default_systemd_google_model": "gemini-4-neon",
+        "transport_env": "BANKED_API_TRANSPORT",
+        "default_transport_mode": "direct",
         "github_actions_environment": "sota-evals",
         "runbook": "docs/API_BANK_RUNBOOK.md"
       },

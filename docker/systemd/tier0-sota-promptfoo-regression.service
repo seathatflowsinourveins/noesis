@@ -2,15 +2,19 @@
 # Install path: ~/.config/systemd/user/tier0-sota-promptfoo-regression.service
 # Enable:       systemctl --user daemon-reload && systemctl --user enable --now tier0-sota-promptfoo-regression.timer
 #
-# Provider: Google's Gemini Developer API (gemini-3.5-flash-lite), through promptfoo's native
-# google provider. The monthly pool ledger is the pool guard and this unit refuses to run without
-# it: $TIER0_DATA_ROOT/manifests/banked_api_pool_ledger.<label>.jsonl has to exist and validate,
+# Provider: Google's Gemini Developer API (default quality-first frontier model gemini-4-neon via
+# TIER0_PROMPTFOO_MODEL), through promptfoo's native google provider. The monthly pool ledger is
+# the pool guard and this unit refuses to run without it:
+# $TIER0_DATA_ROOT/manifests/banked_api_pool_ledger.<label>.jsonl has to exist and validate,
 # every case is reserved in it before its one request, and a reserve that would take the UTC
-# month past USD 25.00 is refused. An operator creates the ledger once with
-# `python -m evals.banked_api_pool_ledger open`. The label below names the funded pool; another
-# pool needs a drop-in that overrides it.
+# month past TIER0_BANKED_API_POOL_MONTHLY_CAP_USD (USD 200.00 here, with a non-blocking 80% soft
+# rotation alert at USD 160.00; legacy unset default USD 25.00) is refused. An operator creates the
+# ledger once with `python -m evals.banked_api_pool_ledger open`. The label below names the funded
+# pool; another pool needs a drop-in that overrides it.
 # The cap bounds only this job and the EDGAR catalyst job. Any other use of the same key goes
 # past the ledger and has to be entered with `python -m evals.banked_api_pool_ledger adjust`.
+# Transport: BANKED_API_TRANSPORT=direct by default (seamless switch to loopback omniroute-direct
+# requires OMNIROUTE_EMERGENCY_FALLBACK=false, 127.0.0.1, zero combo/*, zero consumer OAuth).
 #
 # The floor variables (TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD, or
 # TIER0_BANKED_API_POOL_METERED_BALANCE_USD with its _AS_OF_UTC) are not required for Google and
@@ -46,8 +50,11 @@ Environment=PYTHONPATH=%h/noesis:%h/noesis/src
 Environment=LIVE_EXECUTION_ENABLED=false
 Environment=PROMPTFOO_DISABLE_TELEMETRY=1
 Environment=PROMPTFOO_DISABLE_UPDATE=1
-Environment=TIER0_PROMPTFOO_DAILY_BUDGET_USD=1.00
+Environment=TIER0_PROMPTFOO_MODEL=gemini-4-neon
+Environment=TIER0_PROMPTFOO_DAILY_BUDGET_USD=20.00
 Environment=TIER0_BANKED_API_POOL_LABEL=WSL-G01
+Environment=TIER0_BANKED_API_POOL_MONTHLY_CAP_USD=200.00
+Environment=BANKED_API_TRANSPORT=direct
 Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 Environment=MLFLOW_TRACKING_URI=http://127.0.0.1:15000
 Environment=PYTHONDONTWRITEBYTECODE=1

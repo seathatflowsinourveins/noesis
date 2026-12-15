@@ -13,6 +13,7 @@ import os
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -465,6 +466,11 @@ _FORBIDDEN_OPERATIONAL_FSTYPES: frozenset[str] = frozenset(
 _ALLOWED_OPERATIONAL_FSTYPES: frozenset[str] = frozenset(
     {"ext4", "xfs", "btrfs", "tmpfs", "overlay"}
 )
+_DARWIN_FORBIDDEN_OPERATIONAL_FSTYPES: frozenset[str] = _FORBIDDEN_OPERATIONAL_FSTYPES | frozenset(
+    {"smbfs", "nfs", "afpfs", "webdav", "autofs"}
+)
+_DARWIN_ALLOWED_OPERATIONAL_FSTYPES: frozenset[str] = frozenset({"apfs", "hfs", "tmpfs"})
+_DEFAULT_LINUX_MOUNTINFO_PATH: Path = Path("/proc/self/mountinfo")
 DEFAULT_EXT4_TO_9P_ALLOWED_DST_ROOTS: tuple[Path, ...] = (
     Path("/mnt/z/sota-data"),
     Path("/mnt/z/noesis-backups"),
@@ -518,13 +524,153 @@ def _lookup_mount_fstype(
     return (best_mp, best_fs, None)
 
 
+def _read_darwin_mount_output() -> tuple[str | None, str | None]:
+    """Read raw mount table output from macOS ``/sbin/mount`` without invoking a shell."""
+    try:
+        proc = subprocess.run(  # noqa: S603
+            ["/sbin/mount"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (None, f"darwin_mount_unreadable:{exc}")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"returncode={proc.returncode}").strip()
+        return (None, f"darwin_mount_unreadable:{detail}")
+    return (proc.stdout, None)
+
+
+def _canonicalize_darwin_path(resolved_path: str) -> str:
+    """Resolve canonical component capitalization on Darwin via F_GETPATH when available."""
+    norm = _normalize_posix_path(resolved_path)
+    try:
+        import fcntl
+    except ImportError:
+        return norm
+    f_getpath = getattr(fcntl, "F_GETPATH", None)
+    if not isinstance(f_getpath, int):
+        return norm
+    cur = Path(norm)
+    suffix_parts: list[str] = []
+    while not cur.exists() and cur != cur.parent:
+        suffix_parts.append(cur.name)
+        cur = cur.parent
+    if not cur.exists():
+        return norm
+    fd: int | None = None
+    try:
+        fd = os.open(str(cur), os.O_RDONLY)
+        raw_buf = fcntl.fcntl(fd, f_getpath, b"\x00" * 1024)
+        canon_base = os.fsdecode(raw_buf.split(b"\x00", 1)[0])
+        if not canon_base:
+            return norm
+        out = Path(canon_base)
+        for part in reversed(suffix_parts):
+            out = out / part
+        return _normalize_posix_path(str(out))
+    except (OSError, ValueError):
+        return norm
+    finally:
+        if fd is not None:
+            from contextlib import suppress
+
+            with suppress(OSError):
+                os.close(fd)
+
+
+def _parse_darwin_mount_output(
+    resolved_path: str,
+    mount_output: str,
+) -> tuple[str | None, str | None, str | None]:
+    """Return (mount_point, fstype, error) for resolved_path from BSD/macOS ``mount`` output.
+
+    Canonicalizes existing path components on Darwin (``F_GETPATH``) and performs
+    Unicode-NFC case-insensitive mount matching with ``st_dev`` disambiguation so
+    mixed-case paths on case-insensitive macOS volumes cannot bypass forbidden mounts
+    while distinct mounts on case-sensitive volumes remain accurately separated.
+    """
+    import unicodedata
+
+    canon_target = _canonicalize_darwin_path(resolved_path)
+    norm_target = canon_target.rstrip("/") or "/"
+    norm_target_cf = unicodedata.normalize("NFC", norm_target).casefold()
+
+    ancestor = Path(norm_target)
+    while not ancestor.exists() and ancestor != ancestor.parent:
+        ancestor = ancestor.parent
+    ancestor_str = str(ancestor).rstrip("/") or "/"
+    ancestor_cf = unicodedata.normalize("NFC", ancestor_str).casefold()
+    target_dev: int | None = None
+    try:
+        target_dev = os.stat(ancestor_str).st_dev
+    except OSError:
+        target_dev = None
+
+    best_mp: str | None = None
+    best_fs: str | None = None
+    best_rank: tuple[int, int] = (-1, -1)
+    for line in mount_output.splitlines():
+        if " on /" not in line or " (" not in line or not line.rstrip().endswith(")"):
+            continue
+        left, opts_part = line.rstrip().rsplit(" (", 1)
+        if " on /" not in left:
+            continue
+        _, raw_mp_tail = left.split(" on /", 1)
+        mp = ("/" + raw_mp_tail).rstrip("/") or "/"
+        fstype = opts_part[:-1].split(",", 1)[0].strip().lower()
+        if not fstype:
+            continue
+        mp_cf = unicodedata.normalize("NFC", mp).casefold()
+        exact_match = (mp == "/") or (norm_target == mp) or norm_target.startswith(f"{mp}/")
+        ci_match = (
+            (mp_cf == "/") or (norm_target_cf == mp_cf) or norm_target_cf.startswith(f"{mp_cf}/")
+        )
+        if not exact_match and not ci_match:
+            continue
+        if (
+            ci_match
+            and not exact_match
+            and target_dev is not None
+            and len(ancestor_cf) >= len(mp_cf)
+        ):
+            try:
+                if os.stat(mp).st_dev != target_dev:
+                    continue
+            except OSError:
+                pass
+        rank = (len(mp_cf), 1 if exact_match else 0)
+        if rank >= best_rank:
+            best_rank = rank
+            best_mp = mp
+            best_fs = fstype
+    if best_mp is None or best_fs is None:
+        return (None, None, "mount_entry_not_found")
+    return (best_mp, best_fs, None)
+
+
+def _lookup_darwin_mount_fstype(resolved_path: str) -> tuple[str | None, str | None, str | None]:
+    """Return (mount_point, fstype, error) for resolved_path using macOS ``/sbin/mount``."""
+    raw_output, err = _read_darwin_mount_output()
+    if err is not None or raw_output is None:
+        return (None, None, err or "darwin_mount_unreadable:empty_output")
+    return _parse_darwin_mount_output(resolved_path, raw_output)
+
+
 def validate_operational_data_root_filesystem(
     target: Path | str,
     *,
     mountinfo_path: Path | None = None,
     allowed_fstypes: frozenset[str] = _ALLOWED_OPERATIONAL_FSTYPES,
 ) -> dict[str, Any]:
-    """Fail-closed check ensuring an active operational data root is on native ext4, never 9p."""
+    """Fail-closed check ensuring an active operational data root is on a native local FS.
+
+    On Linux/WSL2 (and whenever ``mountinfo_path`` or ``TIER0_MOUNTINFO_PATH`` is explicitly
+    provided), strictly validates against ``/proc/self/mountinfo`` (ext4-only family, refusing
+    9p/drvfs/cifs/smb3). On macOS/Darwin without an explicit mountinfo override, validates via
+    native ``/sbin/mount`` (apfs/hfs/tmpfs only, refusing smbfs/nfs/afpfs/9p/autofs).
+    """
     raw = str(target).strip()
     if not raw or "\x00" in raw:
         return {
@@ -535,13 +681,29 @@ def validate_operational_data_root_filesystem(
             "mount_point": None,
             "fstype": None,
         }
-    if mountinfo_path is None:
-        env_mi = os.environ.get("TIER0_MOUNTINFO_PATH", "").strip()
-        eff_mountinfo = Path(env_mi) if env_mi else Path("/proc/self/mountinfo")
-    else:
-        eff_mountinfo = mountinfo_path
     resolved = _resolve_with_deepest_ancestor(raw)
-    mp, fstype, err = _lookup_mount_fstype(resolved, mountinfo_path=eff_mountinfo)
+    env_mi = os.environ.get("TIER0_MOUNTINFO_PATH", "").strip()
+    explicit_mountinfo = mountinfo_path is not None or bool(env_mi)
+
+    if sys.platform == "darwin" and not explicit_mountinfo:
+        mp, fstype, err = _lookup_darwin_mount_fstype(resolved)
+        eff_forbidden = _DARWIN_FORBIDDEN_OPERATIONAL_FSTYPES
+        eff_allowed = (
+            _DARWIN_ALLOWED_OPERATIONAL_FSTYPES
+            if allowed_fstypes is _ALLOWED_OPERATIONAL_FSTYPES
+            else allowed_fstypes
+        )
+    else:
+        if mountinfo_path is not None:
+            eff_mountinfo = mountinfo_path
+        elif env_mi:
+            eff_mountinfo = Path(env_mi)
+        else:
+            eff_mountinfo = _DEFAULT_LINUX_MOUNTINFO_PATH
+        mp, fstype, err = _lookup_mount_fstype(resolved, mountinfo_path=eff_mountinfo)
+        eff_forbidden = _FORBIDDEN_OPERATIONAL_FSTYPES
+        eff_allowed = allowed_fstypes
+
     if err is not None or fstype is None:
         return {
             "ok": False,
@@ -551,7 +713,7 @@ def validate_operational_data_root_filesystem(
             "mount_point": mp,
             "fstype": fstype,
         }
-    if fstype in _FORBIDDEN_OPERATIONAL_FSTYPES or fstype not in allowed_fstypes:
+    if fstype in eff_forbidden or fstype not in eff_allowed:
         return {
             "ok": False,
             "reason": f"non_native_operational_filesystem:{fstype}",
