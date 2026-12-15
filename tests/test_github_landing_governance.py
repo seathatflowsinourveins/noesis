@@ -4749,134 +4749,119 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49561210767,
+        "run_id": 49586116848,
         "run_attempt": 1,
-        "head_sha": "97a8b4d6f24379f6282f38324df8509b68f2ac7f",
-        "checkout_sha": "97a8b4d6f24379f6282f38324df8509b68f2ac7f",
-        "tree_sha": "7c1f46ce6764a8a8f31d3d2cf1ed61b23b078ad3",
-        "completed_at": "2026-12-15T14:31:28Z",
+        "head_sha": "248b4a303131637176c5a69bf9d66d3e8a290ad6",
+        "checkout_sha": "248b4a303131637176c5a69bf9d66d3e8a290ad6",
+        "tree_sha": "8a15cd7aa0308a11aab7ff4d26d94f2613ed15eb",
+        "completed_at": "2026-12-15T16:26:03Z",
         "expected_shard_count": 5,
-        "pair_count": 9654,
-        "pairs_sha256": "10ebd380c800677d02a7e2942a37e69fa21e937d1a25f30af42954ed26a588aa",
+        "pair_count": 9675,
+        "pairs_sha256": "e3f7fb82f1fe84127175d9111d65bec1b57cd39f745a7b4e30d3f2dbd173a913",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49561210767,
+                "source_run_id": 49586116848,
                 "shard_index": 1,
-                "job_id": 152601331719,
+                "job_id": 152690785920,
                 "job_conclusion": "success",
-                "artifact_id": 16892411149,
-                "zip_sha256": "1847fc9f467c5e3ee3b2bb9db676e3b871efc52e001ef6044ba12c81a9a95806",
-                "xml_sha256": "a6428b8269665560858adfca58aaead37aa230f769f5b35050aca134f48cfd6e",
-                "classed_node_count": 1927,
+                "artifact_id": 16902548910,
+                "zip_sha256": "22250a2176d799d0984834f3b84c3cd24a563c0399208a5ec25d49570481192c",
+                "xml_sha256": "1d66d950e2c7f37d9741c9e22db88c3a7d0263bc8748b008a51cd8bf10df8806",
+                "classed_node_count": 1931,
                 "shard_pairs_sha256": (
-                    "9321f06f410aa061b670d71c09b25f172080c32e53fe236b0210152f8b2527ea"
+                    "23189deb95b3bd8111ac439c7d1131ebc7e09078d00b1541e8d83ef09a1078b6"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49561210767,
+                "source_run_id": 49586116848,
                 "shard_index": 2,
-                "job_id": 152601331696,
+                "job_id": 152690785879,
                 "job_conclusion": "success",
-                "artifact_id": 16892057067,
-                "zip_sha256": "0fbb168e32b898d7b9a5b0a1c702e134d22263e2f1dc661442adde319e6a62d9",
-                "xml_sha256": "fe8698e9e0ec9d5dca00d45074a627464f294b0c6538a65d91b11a14d58dccbc",
-                "classed_node_count": 1927,
+                "artifact_id": 16905110525,
+                "zip_sha256": "31dbec3eb24e95f185d7abea8cf29c253f0811a94a85fc4468168a6e0f586f01",
+                "xml_sha256": "53938f27e8ce2c1ec936a72d2c715813e060421e80cb445a604f7a8e93bb8739",
+                "classed_node_count": 1950,
                 "shard_pairs_sha256": (
-                    "3985cc3e42ece14cc79c591b6385a43e86e5dd36ba4833d63bb569276846d2d9"
+                    "f1e85e8e70a0286e2991daff6678e4f71980ee39472e7f118b0daf4947601bb1"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49561210767,
+                "source_run_id": 49586116848,
                 "shard_index": 3,
-                "job_id": 152601331824,
+                "job_id": 152690786003,
                 "job_conclusion": "success",
-                "artifact_id": 16892201400,
-                "zip_sha256": "0d2413fedf9ede89a972895cba627054f8824894271bd37bed0236d057acfb79",
-                "xml_sha256": "0ecca3693b486841b2d42f8202cb8dba1684f0c285d8823ef4421ca0a2a2afe4",
-                "classed_node_count": 1928,
+                "artifact_id": 16902628197,
+                "zip_sha256": "7462e06aa48301bde508a77b5841540dfe6e3980e9e7ffbc9f27ddd089629655",
+                "xml_sha256": "2cbbd1ebde473ef0feb1b70af76c58606137ae26bbd7162a118184eab7a3d97d",
+                "classed_node_count": 1931,
                 "shard_pairs_sha256": (
-                    "bc778a76a102837ddf20b23917db8cad1dbfc788dea105efffc2b94fbee964d7"
+                    "25d54cb81efea29c25a59cc1c9fed97e78a227ff338ddb87c63e085d5ef0b303"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49561210767,
+                "source_run_id": 49586116848,
                 "shard_index": 4,
-                "job_id": 152601331923,
+                "job_id": 152690785902,
                 "job_conclusion": "success",
-                "artifact_id": 16892126755,
-                "zip_sha256": "96de75f805c83f1bd95e26cb6c060d4c079a15e63e65d060bb733bdedabae70d",
-                "xml_sha256": "951c4c97bdf675a350d6d10079422e8f28a0fa641f8c8337571a5d807d44fd88",
-                "classed_node_count": 1945,
+                "artifact_id": 16904620908,
+                "zip_sha256": "bc15afa8c6bc1ac5df09d9e28c4cc3b2ba77344c9ed4277eb2880eb51f564126",
+                "xml_sha256": "a371a00586fa19b523c05a0fb9acfb9704f74e90c3071d11935555c02dbc3be9",
+                "classed_node_count": 1932,
                 "shard_pairs_sha256": (
-                    "656b613a82b092d840faafd385ed4c95ec7eb1665fac3824768648afe6594cf6"
+                    "ba2e1eb1459b07862f7b227938857c44a531793403a4ed5171f72b1c55a63afc"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49561210767,
+                "source_run_id": 49586116848,
                 "shard_index": 5,
-                "job_id": 152601331830,
+                "job_id": 152690785846,
                 "job_conclusion": "success",
-                "artifact_id": 16893206451,
-                "zip_sha256": "9389de94f8a963bb8987b69e35c5da5c53cbd8dc7381b914b7b08f1654d6f62d",
-                "xml_sha256": "5e8fc4db5af4d8559e469e9a8ea46e0c797af4c39a8cec14a23a3b9d06ce4f2a",
-                "classed_node_count": 1927,
+                "artifact_id": 16902796989,
+                "zip_sha256": "131e5b7b6c932afa5c4d7ab48b7c2d77b4acf2fa5041e7b709e68d393d21dbc1",
+                "xml_sha256": "2dcd5038e34e0a4a94facb309e5b0437b48285481d70af457ccb11bff037699b",
+                "classed_node_count": 1931,
                 "shard_pairs_sha256": (
-                    "919f5ed172910383bcd1ddfbfa36b4a1247468c22b35ac242b4fdf90eade5fe7"
+                    "cfd3adf55331f2847558c3d66e19b3ffb81e20cb4477e6eec1fda83bf0dcbfaf"
                 ),
             },
         },
-        "provenance_sha256": "cbe6017bd0dbfa9e54d1ebe5efa21f2fc51e0b18a3caf43f214d169b69a463d1",
+        "provenance_sha256": "40951c9d6f2b5ad8f6ee524a92513b957df5fb4b868202541ba6fdb3bcbc6e78",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            "MISE_AUTO_INSTALL=0 MISE_EXEC_AUTO_INSTALL=0 mise x powershell@7.7.0 -- env -u "
-            "INSPECT_LOG_DIR TMPDIR=/tmp OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "
-            "MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
-            "RAYON_NUM_THREADS=1 nice -n 19 uv run --no-sync pytest -p no:xdist -p "
-            'no:cacheprovider --junitxml="/tmp/noesis-515-raw.mUoN5M/raw.xml" '
-            "tests/test_item736_final_residuals_and_24x5_sip.py::"
-            "test_ps1_gate13_rejects_unhealthy_reply "
-            "tests/test_item736_final_residuals_and_24x5_sip.py::"
-            'test_ps1_gate13_accepts_healthy_object && sed -E \'s/ hostname="[^"]*"//\' '
-            '"/tmp/noesis-515-raw.mUoN5M/raw.xml" > .github/test-durations-delta.xml'
+            "export TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 "
+            "OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
+            "RAYON_NUM_THREADS=1; base=$TMPDIR/k1131-417timings; env -u INSPECT_LOG_DIR "
+            "-u TIER0_MARKET_DATA_ROOT TIER0_DATA_ROOT=$base/data "
+            "SOTA_DATA_ROOT=$base/data TIER0_STATE_ROOT=$base/state nice -n 19 "
+            "$HOME/noesis/.venv/bin/python -m pytest -p no:xdist --basetemp=$base -p "
+            "no:cacheprovider --junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1131_external_adoption.py -q --tb=short && sed -i -E 's/ "
+            'hostname="[^"]*"//\' .github/test-durations-delta.xml'
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T14:56:49Z",
-        "base_pair_count": 9654,
-        "base_pairs_sha256": "10ebd380c800677d02a7e2942a37e69fa21e937d1a25f30af42954ed26a588aa",
-        "unchanged_pair_count": 9654,
+        "measured_at": "2026-12-15T16:29:53Z",
+        "base_pair_count": 9675,
+        "base_pairs_sha256": "e3f7fb82f1fe84127175d9111d65bec1b57cd39f745a7b4e30d3f2dbd173a913",
+        "unchanged_pair_count": 9675,
         "added_node_ids": [
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_accepts_healthy_object[case-variant]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_accepts_healthy_object[extra-property]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_accepts_healthy_object[healthy-retry]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[invalid-json-normal]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[invalid-json-retry]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape1-normal]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape1-retry]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape2-normal]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape2-retry]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape3-normal]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape3-retry]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape4-normal]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape4-retry]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape5-normal]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape5-retry]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape6-normal]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape6-retry]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape7-normal]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[shape7-retry]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[unhealthy-normal]",
-            "tests/test_item736_final_residuals_and_24x5_sip.py::test_ps1_gate13_rejects_unhealthy_reply[unhealthy-retry]",
+            "tests/test_item1131_external_adoption.py::test_adoption_across_close_distinguishes_native_and_process_stops",
+            "tests/test_item1131_external_adoption.py::test_paper_adoption_preserves_entry_permission",
+            "tests/test_item1131_external_adoption.py::test_process_arming_alone_never_grants_coverage",
+            "tests/test_item1131_external_adoption.py::test_stop_in_adoption_cycle[AFTER_HOURS]",
+            "tests/test_item1131_external_adoption.py::test_stop_in_adoption_cycle[RTH]",
+            "tests/test_item1131_external_adoption.py::test_uncovered_adoption_keeps_entries_held",
+            "tests/test_item1131_external_adoption.py::test_working_owner_stop_survives_adoption",
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "bda3fd1e07c3b048f60bd5aa038e921e60b0b8411c76cbb32ed08c062bfbb631",
-        "delta_pairs_sha256": "452e8aca17edc174c8250b2609c1b5341aa8f15671007b8903e589aef1696385",
+        "junit_xml_sha256": "f0528cb6142137ff74e54e016c7a1c1b4fd27ad594e14e2f645fa55933d415c7",
+        "delta_pairs_sha256": "50322bea2ca98ff9e94145418113ec8cbfb9126988da2e6e3f07efc05d7f3283",
     },
-    "pair_count": 9675,
-    "pairs_sha256": "3dc2a33ee3c7a24c696a34a21ce73ce33b810d58b86d6b9980d2521c08cf32bc",
-    "provenance_sha256": "135ce3e82e2b9e043e1866f432c77c017eff0f330ada14e1562f791f8b0e6b52",
+    "pair_count": 9682,
+    "pairs_sha256": "41d9c98225bc9bfc3c9618714073a098257ba8f23f645b2b44b378367efa5d7d",
+    "provenance_sha256": "d95dd857df40a5527e653d129d1197f29feceb8eba4e1a6c9117a01201809a02",
 }
 
 
