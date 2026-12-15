@@ -55,6 +55,56 @@ def _plan(lane: pf.AlpacaPaperLane, at: datetime) -> pf.PaperLaneEntryPlan:
     return plan
 
 
+def test_submit_uses_new_observation_without_mutating_plan_or_journal(
+    farm: pf.PaperFarmCoordinator,
+) -> None:
+    lane = farm.lanes["ALPACA_PA1"]
+    snapshot = lane.trading_client.snapshot
+    snapshot.equity = "115000"
+    lane.sync_broker_fills_and_status(publish_status=False)
+    plan = _plan(lane, datetime.now(UTC))
+    original = plan.model_dump_json().encode()
+    evidence = plan.sizing
+    assert evidence["equity_freshness_status"] == "FRESH_BROKER_OBSERVED"
+    assert D(evidence["sizing_equity_usd"]) == 115000
+    returned = plan.sizing
+    returned["equity_basis_source"] = "changed"
+    returned["cost_unavailable_reasons"].clear()
+    assert plan.sizing == evidence and plan.sizing["cost_unavailable_reasons"]
+
+    snapshot.equity = "85000"
+    lane.sync_broker_fills_and_status(publish_status=False)
+    observed = lane.broker_equity_synced_at_utc
+    assert observed and observed != evidence["broker_equity_observed_at_utc"]
+    receipt = lane.submit_guarded_entry(
+        symbol=plan.symbol,
+        side=plan.side,
+        ref_price=plan.ref_price,
+        natr_pct=plan.natr_pct,
+        session=plan.session,
+        origin=plan.origin,
+        entry_plan=plan,
+    )
+    assert receipt is not None
+    assert receipt["equity_freshness_status"] == "FRESH_BROKER_OBSERVED"
+    assert receipt["broker_equity_observed_at_utc"] == observed
+    assert receipt["equity_basis_source"] == "ALPACA_GET_ACCOUNT"
+    assert D(receipt["sizing_equity_usd"]) == D(receipt["broker_observed_equity_usd"]) == 85000
+    expected = pf.rk.size_position_by_risk(
+        equity=D(85000),
+        entry_price=D(receipt["entry_price"]),
+        stop_price=D(str(receipt["stop_price"])),
+        risk_per_trade_pct=D(receipt["risk_per_trade_pct"]),
+        max_notional_pct=D(receipt["max_notional_pct"]),
+    )
+    assert receipt["qty"] == receipt["post_cap_final_qty"] == expected < plan.qty
+    assert plan.sizing == evidence
+    assert plan.model_dump_json().encode() == original
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        persisted = db.execute("SELECT strategy_assignment FROM paper_entry_decisions").fetchall()
+    assert len(persisted) == 1 and persisted[0][0].encode() == original
+
+
 def test_deferred_refresh_retains_original_observation(farm: pf.PaperFarmCoordinator) -> None:
     before = datetime.now(UTC)
     runner.refresh_accounts(
