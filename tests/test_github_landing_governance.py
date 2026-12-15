@@ -4749,109 +4749,100 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49561210767,
+        "run_id": 49605714627,
         "run_attempt": 1,
-        "head_sha": "97a8b4d6f24379f6282f38324df8509b68f2ac7f",
-        "checkout_sha": "97a8b4d6f24379f6282f38324df8509b68f2ac7f",
-        "tree_sha": "7c1f46ce6764a8a8f31d3d2cf1ed61b23b078ad3",
-        "completed_at": "2026-12-15T14:31:28Z",
+        "head_sha": "b0ce0083541d11345fd699a9061bdd989d02fa6f",
+        "checkout_sha": "b0ce0083541d11345fd699a9061bdd989d02fa6f",
+        "tree_sha": "95704093b5f1be866ab63116a308a3b20cf9062b",
+        "completed_at": "2026-12-15T17:56:20Z",
         "expected_shard_count": 5,
-        "pair_count": 9654,
-        "pairs_sha256": "10ebd380c800677d02a7e2942a37e69fa21e937d1a25f30af42954ed26a588aa",
+        "pair_count": 9697,
+        "pairs_sha256": "ed8c45413d26f80b5e119cc3fae4782e72179eb600a872bc7d542b49031aa174",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49561210767,
+                "source_run_id": 49605714627,
                 "shard_index": 1,
-                "job_id": 152601331719,
+                "job_id": 152761183829,
                 "job_conclusion": "success",
-                "artifact_id": 16892411149,
-                "zip_sha256": "1847fc9f467c5e3ee3b2bb9db676e3b871efc52e001ef6044ba12c81a9a95806",
-                "xml_sha256": "a6428b8269665560858adfca58aaead37aa230f769f5b35050aca134f48cfd6e",
-                "classed_node_count": 1927,
+                "artifact_id": 16912536810,
+                "zip_sha256": "c17208b090485c9c1c675895dd3d56c085bf14ae66dc0951787d0847d90160bb",
+                "xml_sha256": "cb71e4469b2e2eb19b48a1bc4e3bcd66241c003a00e492736f5478ac2bb7a03e",
+                "classed_node_count": 1953,
                 "shard_pairs_sha256": (
-                    "9321f06f410aa061b670d71c09b25f172080c32e53fe236b0210152f8b2527ea"
+                    "14379c4b88b96620554fa38030e579cfcf04d3e5fb699a96ba0d1c54dcca212d"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49561210767,
+                "source_run_id": 49605714627,
                 "shard_index": 2,
-                "job_id": 152601331696,
+                "job_id": 152761183212,
                 "job_conclusion": "success",
-                "artifact_id": 16892057067,
-                "zip_sha256": "0fbb168e32b898d7b9a5b0a1c702e134d22263e2f1dc661442adde319e6a62d9",
-                "xml_sha256": "fe8698e9e0ec9d5dca00d45074a627464f294b0c6538a65d91b11a14d58dccbc",
-                "classed_node_count": 1927,
+                "artifact_id": 16911438583,
+                "zip_sha256": "c824bce808a456547d3c3163902dbe5fb26561ae8ced8e2298420697e3068e35",
+                "xml_sha256": "87fd234f5f9bcaaf7c082d7ca55cbda4689d632777b5ec51f2ca55099a33151e",
+                "classed_node_count": 1935,
                 "shard_pairs_sha256": (
-                    "3985cc3e42ece14cc79c591b6385a43e86e5dd36ba4833d63bb569276846d2d9"
+                    "ebacfd98d23545f2040a9ef34e21e1f9012d58772c0a2fff6d12ddae3c2f04a1"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49561210767,
+                "source_run_id": 49605714627,
                 "shard_index": 3,
-                "job_id": 152601331824,
+                "job_id": 152761183279,
                 "job_conclusion": "success",
-                "artifact_id": 16892201400,
-                "zip_sha256": "0d2413fedf9ede89a972895cba627054f8824894271bd37bed0236d057acfb79",
-                "xml_sha256": "0ecca3693b486841b2d42f8202cb8dba1684f0c285d8823ef4421ca0a2a2afe4",
-                "classed_node_count": 1928,
+                "artifact_id": 16913400686,
+                "zip_sha256": "a5601e27cd678caf2d008362499e09bfa7913212c0940c2c73bf4b45a4f9f34a",
+                "xml_sha256": "50b15ad089061495cffc964678cb61edae95d5c146b3175fc7a9d03888718237",
+                "classed_node_count": 1936,
                 "shard_pairs_sha256": (
-                    "bc778a76a102837ddf20b23917db8cad1dbfc788dea105efffc2b94fbee964d7"
+                    "9ecf3bf7ee059bbe860c2c0382c1d85eea48bc7c2f99381b99249dc86419ea9d"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49561210767,
+                "source_run_id": 49605714627,
                 "shard_index": 4,
-                "job_id": 152601331923,
+                "job_id": 152761184669,
                 "job_conclusion": "success",
-                "artifact_id": 16892126755,
-                "zip_sha256": "96de75f805c83f1bd95e26cb6c060d4c079a15e63e65d060bb733bdedabae70d",
-                "xml_sha256": "951c4c97bdf675a350d6d10079422e8f28a0fa641f8c8337571a5d807d44fd88",
-                "classed_node_count": 1945,
+                "artifact_id": 16911299187,
+                "zip_sha256": "412769dc042b06f1805e9ff1c5cd6114eac95e47e9894ba1cbd4a4bb6383e906",
+                "xml_sha256": "ca04322fabd261414d62b4ae31d66d78d07af0fa7fbc7c480bc22ffcc82bfcf9",
+                "classed_node_count": 1936,
                 "shard_pairs_sha256": (
-                    "656b613a82b092d840faafd385ed4c95ec7eb1665fac3824768648afe6594cf6"
+                    "eefa08b91279b6441b5d56da46a0ac1ee61ac5774897bfdd948c6c9ef8caa9f8"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49561210767,
+                "source_run_id": 49605714627,
                 "shard_index": 5,
-                "job_id": 152601331830,
+                "job_id": 152761183578,
                 "job_conclusion": "success",
-                "artifact_id": 16893206451,
-                "zip_sha256": "9389de94f8a963bb8987b69e35c5da5c53cbd8dc7381b914b7b08f1654d6f62d",
-                "xml_sha256": "5e8fc4db5af4d8559e469e9a8ea46e0c797af4c39a8cec14a23a3b9d06ce4f2a",
-                "classed_node_count": 1927,
+                "artifact_id": 16913090618,
+                "zip_sha256": "c105699453d3c0eadaec0bf9aa36d59d562cecd740c025bfc7cbc1b4962f3731",
+                "xml_sha256": "2c5e85ab323568d63ef4805b2030212f018c5add9eb0f7bbe2c32ad43b06cf69",
+                "classed_node_count": 1937,
                 "shard_pairs_sha256": (
-                    "919f5ed172910383bcd1ddfbfa36b4a1247468c22b35ac242b4fdf90eade5fe7"
+                    "c254aa7cde6f192238585d07d53b4fa8b10fc69c8dbe63847b6b81046bd576ed"
                 ),
             },
         },
-        "provenance_sha256": "cbe6017bd0dbfa9e54d1ebe5efa21f2fc51e0b18a3caf43f214d169b69a463d1",
+        "provenance_sha256": "d7add429ddf81b87104d74d197c45f6776b9a1f1f6e81fef839e130cd32b84fb",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            "# Original suite at 31af068f\n"
             'env -u INSPECT_LOG_DIR TMPDIR="$HOME/.cache/pytest-tmp" OMP_NUM_THREADS=1 '
             "MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
             "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
             '"$HOME"/noesis/.venv/bin/python -m pytest -p no:xdist -p no:cacheprovider '
-            '--basetemp="$TMPDIR/k1027b-delta97a8" '
+            '--basetemp="$TMPDIR/k1027b-merge-b0ce0083" '
             "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_item1027_observer_feed_boundary.py\n"
-            "# Additional suite at 7c7c2c17, retained alongside the original in the XML\n"
-            'env -u INSPECT_LOG_DIR TMPDIR="$HOME/.cache/pytest-tmp" OMP_NUM_THREADS=1 '
-            "MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
-            "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
-            '"$HOME"/noesis/.venv/bin/python -m pytest -p no:xdist -p no:cacheprovider '
-            '--basetemp="$TMPDIR/k1027b-r1-delta" '
-            "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_item1027_observer_feed_boundary.py::test_boundary_preserves_preset_bundle"
+            "tests/test_item1027_observer_feed_boundary.py"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T16:06:40.836949+00:00",
-        "base_pair_count": 9654,
-        "base_pairs_sha256": "10ebd380c800677d02a7e2942a37e69fa21e937d1a25f30af42954ed26a588aa",
-        "unchanged_pair_count": 9654,
+        "measured_at": "2026-12-15T17:58:34.597795+00:00",
+        "base_pair_count": 9697,
+        "base_pairs_sha256": "ed8c45413d26f80b5e119cc3fae4782e72179eb600a872bc7d542b49031aa174",
+        "unchanged_pair_count": 9697,
         "added_node_ids": [
             "tests/test_item1027_observer_feed_boundary.py::test_boundary_preserves_preset_bundle",
             (
@@ -5002,12 +4993,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "68301e779f076eb2bec8a2bab294b839b1d430edb047d0f660a4db1c98c5c3a3",
-        "delta_pairs_sha256": "76d56a47bf7829f961b99b653c653c452c5aef1b299162a396dc02f946160cb8",
+        "junit_xml_sha256": "a1ba00bf2bb598656fa8f4fcddb8d3488d9054a2629c223baae45658469fe62e",
+        "delta_pairs_sha256": "199f7f48871ab4817a41cda08f0978aa598f605bfac907ff0d4b8efcc552b464",
     },
-    "pair_count": 9685,
-    "pairs_sha256": "319fc65af40a3c437ebb2c2851d93f2352a34dce7be52066e81cd7786c58e2f8",
-    "provenance_sha256": "8aa5b19a5def005d3a484ce9400be441c3a2f3c72f123ce5279f8a4da535bda9",
+    "pair_count": 9728,
+    "pairs_sha256": "84d41d047a3e101f300b563b3bd028682f74a9b02c45cead1f89927df2993e3e",
+    "provenance_sha256": "802716f5e5444778fdbbde750b0780dd3caf0a822b7f723ca69004d8816adf13",
 }
 
 
