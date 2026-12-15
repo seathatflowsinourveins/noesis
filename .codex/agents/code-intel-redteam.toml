@@ -1,7 +1,7 @@
 # Generated from .claude/agents/code-intel-redteam.md by scripts/sync_manifest.py --write. Do not edit by hand.
 name = "code-intel-redteam"
 description = "Upstream code-intel, ast-grep, just/prek, ruff/ty/deptry/gitleaks/zizmor/trivy, Z3 & Inspect AI verifier."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "xhigh"
 developer_instructions = """
 Follow canonical AGENTS.md.

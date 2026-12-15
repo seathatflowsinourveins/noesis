@@ -13,7 +13,7 @@ on:
         options: [all-available, omniroute, anthropic-banked-sota, openai-codex]
         default: all-available
       model:
-        description: "Optional explicit model override (leave blank for canonical SOTA model: Claude opus / claude-fable-5-2, Codex gpt-6.2-astra, or OmniRoute combo)"
+        description: "Optional explicit model override (leave blank for canonical SOTA model: Claude opus / claude-opus-5-5, Codex gpt-6.3-astra, or explicit API-key model)"
         type: string
         default: ""
       effort:
@@ -213,7 +213,7 @@ jobs:
                 ;;
             esac
           }
-          codex_direct_model="${MODEL_INPUT:-gpt-6.2-astra}"
+          codex_direct_model="${MODEL_INPUT:-gpt-6.3-astra}"
           codex_omniroute_model="${MODEL_INPUT}"
           {
             echo "codex_effort=${EFFORT_INPUT}"

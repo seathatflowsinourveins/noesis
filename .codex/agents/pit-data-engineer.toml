@@ -1,7 +1,7 @@
 # Generated from .claude/agents/pit-data-engineer.md by scripts/sync_manifest.py --write. Do not edit by hand.
 name = "pit-data-engineer"
 description = "Causal PIT (<= 2026-10-15) Polars, DuckDB, Pandera, XNYS & EDGAR specialist for sim-backtest & paper lanes."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 developer_instructions = """
 Follow canonical AGENTS.md.
