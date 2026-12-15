@@ -7165,13 +7165,20 @@ class ExtremeMoverScanner:
             self.calibration_manifest_path,
         ):
             if candidate_path is not None:
-                return candidate_path.parent
+                return (
+                    candidate_path.parent
+                    if _is_native_operational_path(candidate_path)
+                    and _is_native_operational_path(candidate_path.parent)
+                    else None
+                )
         env_manifest = os.environ.get("TIER0_MANIFEST_DIR", "").strip()
         if env_manifest:
-            return Path(env_manifest)
+            return Path(env_manifest) if _is_native_operational_path(Path(env_manifest)) else None
         env_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
         if env_root:
-            return Path(env_root) / "manifests"
+            target = Path(env_root) / "manifests"
+            if _is_native_operational_path(Path(env_root)) and _is_native_operational_path(target):
+                return target
         return None
 
     @classmethod
@@ -7782,7 +7789,7 @@ class ExtremeMoverScanner:
         *,
         max_workers: int = 4,
         qualifying_out: list[dict[str, Any]] | None = None,
-        persist_all_market_parquets: bool = True,
+        persist_all_market_parquets: bool = False,
     ) -> tuple[
         list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]]
     ]:
@@ -7814,24 +7821,6 @@ class ExtremeMoverScanner:
             return [], [], empty_summary, {}
         universe = self._load_nms_universe(now_utc)
         if not universe:
-            if persist_all_market_parquets:
-                empty_manifest_dir = self._resolve_all_market_manifest_dir()
-                if empty_manifest_dir is not None:
-                    try:
-                        from tier0_sota.live.all_market_sector_ranker import (
-                            write_all_market_5pillar_parquets,
-                        )
-
-                        write_all_market_5pillar_parquets(
-                            [],
-                            empty_manifest_dir,
-                            data_root=empty_manifest_dir.parent,
-                        )
-                    except Exception:
-                        LOG.debug(
-                            "all_market_5pillar empty-universe parquet persistence skipped",
-                            exc_info=True,
-                        )
             return [], [], empty_summary, {}
 
         syms = list(universe)
@@ -8273,21 +8262,6 @@ class ExtremeMoverScanner:
         # Wave 21: Capture full un-truncated qualifying pool BEFORE [:25]/[:15] slicing.
         if qualifying_out is not None:
             qualifying_out.extend(qualifying)
-        if persist_all_market_parquets:
-            all_market_manifest_dir = self._resolve_all_market_manifest_dir()
-            if all_market_manifest_dir is not None:
-                try:
-                    from tier0_sota.live.all_market_sector_ranker import (
-                        write_all_market_5pillar_parquets,
-                    )
-
-                    write_all_market_5pillar_parquets(
-                        qualifying,
-                        all_market_manifest_dir,
-                        data_root=all_market_manifest_dir.parent,
-                    )
-                except Exception:
-                    LOG.debug("all_market_5pillar live parquet persistence skipped", exc_info=True)
 
         top_full_pool = [
             r for r in qualifying if r["spread_bps"] is None or float(r["spread_bps"]) <= 500.0
@@ -10283,30 +10257,6 @@ class ExtremeMoverScanner:
         )
         if observer:
             observer.timings["ranking_and_write"] = time.monotonic() - ranking_started
-        # Wave 21: Persist full un-truncated qualifying + enriched pools atomically (fail-soft).
-        all_market_out_dir = self._resolve_all_market_manifest_dir(output_path=output_path)
-        if all_market_out_dir is not None:
-            try:
-                from tier0_sota.live.all_market_sector_ranker import (
-                    collect_grand_ranking_pools,
-                    write_all_market_5pillar_parquets,
-                )
-
-                enriched_all_market_rows: list[dict[str, Any]] = [
-                    *full_qualifying_capture,
-                    *combined_ranking_candidates,
-                ]
-                if isinstance(grand_market_ranking, Mapping):
-                    enriched_all_market_rows.extend(
-                        collect_grand_ranking_pools(grand_market_ranking)
-                    )
-                write_all_market_5pillar_parquets(
-                    enriched_all_market_rows,
-                    all_market_out_dir,
-                    data_root=all_market_out_dir.parent,
-                )
-            except Exception:
-                LOG.debug("all_market_5pillar enriched parquet persistence skipped", exc_info=True)
         self._ssr_active_until_date.clear()
         self._ssr_active_until_date.update(
             {k: v for k, v in active_ssr_until.items() if cur_et_day <= v}
@@ -10405,10 +10355,41 @@ class ExtremeMoverScanner:
             tmp = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
             if self.environment == "PAPER":
                 manifest = _shared_scan_copy(manifest)
-            tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            serialized = json.dumps(manifest, indent=2) + "\n"
+            tmp.write_text(serialized, encoding="utf-8")
             tmp.replace(output_path)
             if observer:
                 observer.visible["movers"] = datetime.now(UTC).isoformat()
+            # Only the enriched scan can commit a generation, after shared movers visibility.
+            # One synchronous attempt, no retries, queue, or work carried into another scan.
+            started = time.monotonic()
+            try:
+                directory = self._resolve_all_market_manifest_dir(output_path=output_path)
+                if directory is not None and sweep_snap_meta and sess != "CLOSED":
+                    from tier0_sota.live.all_market_sector_ranker import (
+                        collect_grand_ranking_pools,
+                        write_all_market_5pillar_parquets,
+                    )
+
+                    write_all_market_5pillar_parquets(
+                        [
+                            *full_qualifying_capture,
+                            *combined_ranking_candidates,
+                            *collect_grand_ranking_pools(grand_market_ranking),
+                        ],
+                        directory,
+                        data_root=directory.parent,
+                        source_path=output_path,
+                        serialized=serialized,
+                        snapshots=sweep_snap_meta,
+                        qualifying_count=len(full_qualifying_capture),
+                        now_utc=now_utc,
+                        deadline=started + 2.0,
+                    )
+            except Exception:
+                LOG.warning("Advisory publication skipped", exc_info=True)
+            if observer:
+                observer.timings["all_market_parquets"] = time.monotonic() - started
                 logging.getLogger(__name__).info(
                     "observer generated_at_utc=%s %s", now.isoformat(), observer.evidence()
                 )

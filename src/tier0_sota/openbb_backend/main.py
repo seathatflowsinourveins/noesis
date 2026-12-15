@@ -791,179 +791,27 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "params": [
             {
                 "paramName": "kiosk",
-                "value": "tv",
+                "value": "1",
                 "type": "text",
                 "show": False,
             }
         ],
     },
-    # --- Tab 6: All-Market 5-Pillar & 11-GICS Sector Rotation (Wave 21, Advisory Only) ---
-    "tier0_finos_sector_rotation_board": {
-        "name": "11-GICS Sector Rotation Board (All-Market 5-Pillar · Advisory Only)",
-        "description": (
-            "Live 11-GICS sector rotation board (XLK..XLC + UNMAPPED) ranked by composite "
-            "strength, RS vs market, breadth % up, sigma breakout median, and top alpha/laggard. "
-            "Advisory-only (order_eligible=false)."
-        ),
-        "category": "Tier-0 Sector Rotation & All-Market",
-        "type": "aggrid-table",
-        "endpoint": "tier0/finos-sector-rotation",
-        "refetchInterval": 15000,
-        "gridData": {"w": 24, "h": 14},
-        "params": [
-            {
-                "paramName": "sector",
-                "value": "ALL",
-                "label": "Sector Focus",
-                "type": "text",
-                "options": [
-                    {"label": "All Sectors (11 GICS)", "value": "ALL"},
-                    {"label": "XLK · Information Technology", "value": "XLK"},
-                    {"label": "XLF · Financials", "value": "XLF"},
-                    {"label": "XLE · Energy", "value": "XLE"},
-                    {"label": "XLV · Health Care", "value": "XLV"},
-                    {"label": "XLI · Industrials", "value": "XLI"},
-                    {"label": "XLY · Consumer Discretionary", "value": "XLY"},
-                    {"label": "XLP · Consumer Staples", "value": "XLP"},
-                    {"label": "XLU · Utilities", "value": "XLU"},
-                    {"label": "XLB · Materials", "value": "XLB"},
-                    {"label": "XLRE · Real Estate", "value": "XLRE"},
-                    {"label": "XLC · Communication Services", "value": "XLC"},
-                    {"label": "UNMAPPED · Broad / Unmapped", "value": "UNMAPPED"},
-                ],
-            }
-        ],
-    },
-    "tier0_finos_sector_rotation_quadrant": {
-        "name": "11-GICS Sector Rotation Quadrant (RS vs Breadth Delta · AG Grid Scatter)",
-        "description": (
-            "Native AG Grid integrated scatter quadrant plotting sector_rs_vs_market (X) vs "
-            "breadth_delta_from_50 (Y) across all 11 GICS sectors (zero custom Plotly JSON, "
-            "advisory-only order_eligible=false)."
-        ),
-        "category": "Tier-0 Sector Rotation & All-Market",
-        "type": "aggrid-table",
-        "endpoint": "tier0/finos-sector-rotation-quadrant",
-        "refetchInterval": 15000,
-        "gridData": {"w": 16, "h": 14},
-        "params": [
-            {
-                "paramName": "sector",
-                "value": "ALL",
-                "label": "Sector Focus",
-                "type": "text",
-                "options": [
-                    {"label": "All Sectors (11 GICS)", "value": "ALL"},
-                    {"label": "XLK · Information Technology", "value": "XLK"},
-                    {"label": "XLF · Financials", "value": "XLF"},
-                    {"label": "XLE · Energy", "value": "XLE"},
-                    {"label": "XLV · Health Care", "value": "XLV"},
-                    {"label": "XLI · Industrials", "value": "XLI"},
-                    {"label": "XLY · Consumer Discretionary", "value": "XLY"},
-                    {"label": "XLP · Consumer Staples", "value": "XLP"},
-                    {"label": "XLU · Utilities", "value": "XLU"},
-                    {"label": "XLB · Materials", "value": "XLB"},
-                    {"label": "XLRE · Real Estate", "value": "XLRE"},
-                    {"label": "XLC · Communication Services", "value": "XLC"},
-                    {"label": "UNMAPPED · Broad / Unmapped", "value": "UNMAPPED"},
-                ],
-            }
-        ],
-        "data": {
-            "table": {
-                "enableCharts": True,
-                "chartView": {
-                    "enabled": True,
-                    "chartType": "scatter",
-                },
-                "columnsDefs": [
-                    {
-                        "field": "sector_code",
-                        "headerName": "Sector",
-                        "chartDataType": "category",
-                        "pinned": "left",
-                    },
-                    {
-                        "field": "sector_rs_vs_market",
-                        "headerName": "RS vs Market (%)",
-                        "chartDataType": "series",
-                    },
-                    {
-                        "field": "breadth_delta_from_50",
-                        "headerName": "Breadth Delta vs 50%",
-                        "chartDataType": "series",
-                    },
-                    {
-                        "field": "sector_extreme_movers_count",
-                        "headerName": "Extreme Movers",
-                        "chartDataType": "series",
-                    },
-                    {
-                        "field": "sector_rotation_state",
-                        "headerName": "Quadrant State",
-                        "chartDataType": "category",
-                    },
-                    {
-                        "field": "sector_composite_score",
-                        "headerName": "Sector Score",
-                        "chartDataType": "series",
-                    },
-                ],
-            }
-        },
-    },
+    # Desk 977/e34120-e34121 remove rotation widgets, routes and linked filters.
+    # 977/e34126 retains the read-only symbol table on Tab 6.
     "tier0_finos_all_market_5pillar_movers": {
-        "name": (
-            "All-Market 5-Pillar Ranked Movers (Zero-Truncation · H128 Anti-Chase · Advisory Only)"
-        ),
+        "name": "All-Market Movers by Daily Change (%)",
         "description": (
-            "Full-market 5-pillar quantitative screener (Velocity+H128, Microstructure, "
-            "Technical/MTF, Cross-Sector Alpha, Catalyst/Quality) with sector/ETF/price filters. "
-            "Advisory-only (order_eligible=false)."
+            "Observed symbols by daily change (%), highest first. Display only. "
+            "Sweep gaps use observed snapshots. Table gaps use the observed symbol pool "
+            "and can overlap. Blank means unobserved."
         ),
-        "category": "Tier-0 Sector Rotation & All-Market",
+        "category": "Tier-0 All-Market",
         "type": "aggrid-table",
         "endpoint": "tier0/finos-all-market-5pillar",
         "refetchInterval": 15000,
         "gridData": {"w": 40, "h": 18},
         "params": [
-            {
-                "paramName": "pillar_sort",
-                "value": "composite",
-                "label": "Sort Pillar",
-                "type": "text",
-                "options": [
-                    {"label": "Composite 5-Pillar", "value": "composite"},
-                    {"label": "P1 Pure Velocity (H128)", "value": "p1"},
-                    {"label": "P2 Microstructure", "value": "p2"},
-                    {"label": "P3 Technical & MTF", "value": "p3"},
-                    {"label": "P4 Sector Rotation Alpha", "value": "p4"},
-                    {"label": "P5 Catalyst & Quality", "value": "p5"},
-                    {"label": "Sigma Breakout", "value": "sigma"},
-                    {"label": "Relative Alpha vs Sector", "value": "rel_alpha"},
-                ],
-            },
-            {
-                "paramName": "sector",
-                "value": "ALL",
-                "label": "Sector Focus",
-                "type": "text",
-                "options": [
-                    {"label": "All Sectors", "value": "ALL"},
-                    {"label": "XLK · Information Technology", "value": "XLK"},
-                    {"label": "XLF · Financials", "value": "XLF"},
-                    {"label": "XLE · Energy", "value": "XLE"},
-                    {"label": "XLV · Health Care", "value": "XLV"},
-                    {"label": "XLI · Industrials", "value": "XLI"},
-                    {"label": "XLY · Consumer Discretionary", "value": "XLY"},
-                    {"label": "XLP · Consumer Staples", "value": "XLP"},
-                    {"label": "XLU · Utilities", "value": "XLU"},
-                    {"label": "XLB · Materials", "value": "XLB"},
-                    {"label": "XLRE · Real Estate", "value": "XLRE"},
-                    {"label": "XLC · Communication Services", "value": "XLC"},
-                    {"label": "UNMAPPED · Broad / Unmapped", "value": "UNMAPPED"},
-                ],
-            },
             {
                 "paramName": "exclude_etf",
                 "value": "false",
@@ -971,7 +819,7 @@ WIDGETS: dict[str, dict[str, Any]] = {
                 "type": "text",
                 "options": [
                     {"label": "Include ETFs", "value": "false"},
-                    {"label": "Exclude ETFs (Equities Only)", "value": "true"},
+                    {"label": "Exclude ETFs", "value": "true"},
                 ],
             },
             {
@@ -9126,28 +8974,27 @@ def get_catalyst_schedule_full() -> dict[str, Any]:
     return _sanitize_tier1_obj(_load_finos_catalyst_schedule())
 
 
-# --- Wave 21: All-Market 5-Pillar & 11-GICS Sector Rotation Endpoints (Read-Only, Advisory) ---
-_PILLAR_SORT_COL_MAP: dict[str, str] = {
-    "composite": "composite_5pillar_score",
-    "p1": "p1_velocity_score",
-    "p2": "p2_microstructure_score",
-    "p3": "p3_technical_mtf_score",
-    "p4": "p4_sector_alpha_score",
-    "p5": "p5_catalyst_quality_score",
-    "sigma": "sigma_breakout",
-    "rel_alpha": "rel_alpha_vs_sector",
-}
-
-
-def _round_advisory_row(row: dict[str, Any]) -> dict[str, Any]:
-    cleaned: dict[str, Any] = {}
-    for k, v in row.items():
-        if isinstance(v, float):
-            cleaned[k] = round(v, 4) if math.isfinite(v) else 0.0
-        else:
-            cleaned[k] = v
-    cleaned["order_eligible"] = False
-    return _sanitize_tier1_obj(cleaned)
+# Desk 977/e34122 and e34123. Project measurements explicitly, before ordering or slicing.
+_SYMBOL_MEASUREMENTS = (
+    "symbol",
+    "exchange",
+    "last_price",
+    "daily_chg_pct",
+    "intraday_from_open_pct",
+    "tod_rvol",
+    "dollar_vol",
+    "spread_bps",
+    "vol_buildup_ratio",
+    "hidden_volume_ratio",
+    "darkpool_trf_ratio",
+    "natr_pct",
+    "vwap_dist_pct",
+    "avwap_dist_pct",
+    "mtf_aligned_intervals",
+    "wick_rejection_ratio",
+    "disarm_count",
+    "sigma_breakout",
+)
 
 
 def _load_finos_all_market_5pillar_snapshot() -> dict[str, Any]:
@@ -9161,135 +9008,54 @@ def _load_finos_all_market_5pillar_snapshot() -> dict[str, Any]:
     )
 
 
-@app.get("/tier0/finos-sector-rotation")
-def get_finos_sector_rotation(sector: str = "ALL") -> list[dict[str, Any]]:
-    """Read-only 11-GICS Sector Rotation Board (always emits all 11 GICS sectors; advisory-only)."""
-    snap = _load_finos_all_market_5pillar_snapshot()
-    board_df = snap["sector_board_df"]
-    sec_focus = (sector or "ALL").strip().upper()
-    source_path = str(snap["source_path"])
-    as_of_utc = str(snap["as_of_utc"])
-    total_syms = int(snap["total_symbols_ranked"])
-    rows: list[dict[str, Any]] = []
-    for item in board_df.to_dicts():
-        sec_code = str(item.get("sector_code") or "")
-        rows.append(
-            _round_advisory_row(
-                {
-                    **item,
-                    "sector_focus_match": sec_focus == "ALL" or sec_code == sec_focus,
-                    "source_path": source_path,
-                    "as_of_utc": as_of_utc,
-                    "total_symbols_ranked": total_syms,
-                    "order_eligible": False,
-                }
-            )
-        )
-    return rows
-
-
-@app.get("/tier0/finos-sector-rotation-quadrant")
-def get_finos_sector_rotation_quadrant(sector: str = "ALL") -> list[dict[str, Any]]:
-    """Read-only 11-GICS Sector Rotation Quadrant tabular feed for AG Grid native scatter."""
-    snap = _load_finos_all_market_5pillar_snapshot()
-    board_df = snap["sector_board_df"]
-    sec_focus = (sector or "ALL").strip().upper()
-    source_path = str(snap["source_path"])
-    as_of_utc = str(snap["as_of_utc"])
-    rows: list[dict[str, Any]] = []
-    for item in board_df.to_dicts():
-        sec_code = str(item.get("sector_code") or "")
-        rows.append(
-            _round_advisory_row(
-                {
-                    "sector_composite_rank": item.get("sector_composite_rank"),
-                    "sector_code": sec_code,
-                    "sector_name": item.get("sector_name", ""),
-                    "sector_etf": item.get("sector_etf", ""),
-                    "coverage_status": item.get("coverage_status", "NO_ACTIVE_MOVERS"),
-                    "sector_rotation_state": item.get("sector_rotation_state", "NO_ACTIVE_MOVERS"),
-                    "sector_rs_vs_market": item.get("sector_rs_vs_market", 0.0),
-                    "breadth_delta_from_50": item.get("breadth_delta_from_50", 0.0),
-                    "sector_breadth_pct_up": item.get("sector_breadth_pct_up", 0.0),
-                    "sector_extreme_movers_count": item.get("sector_extreme_movers_count", 0),
-                    "active_movers_count": item.get("active_movers_count", 0),
-                    "sector_composite_score": item.get("sector_composite_score", 0.0),
-                    "top_alpha_symbol": item.get("top_alpha_symbol", ""),
-                    "top_laggard_symbol": item.get("top_laggard_symbol", ""),
-                    "sector_focus_match": sec_focus == "ALL" or sec_code == sec_focus,
-                    "source_path": source_path,
-                    "as_of_utc": as_of_utc,
-                    "order_eligible": False,
-                    "schema_version": item.get("schema_version", "tier0.all-market-sector-rank.v1"),
-                }
-            )
-        )
-    return rows
-
-
 @app.get("/tier0/finos-all-market-5pillar")
 def get_finos_all_market_5pillar(
-    pillar_sort: str = "composite",
-    sector: str = "ALL",
     exclude_etf: bool = False,
     min_price: float = 0.0,
     limit: int = 250,
 ) -> list[dict[str, Any]]:
-    """Read-only All-Market 5-Pillar Ranked Movers with sector/ETF/price filters (advisory-only)."""
+    """Observed symbols by daily change (%), descending. Display only."""
     import polars as pl
 
     snap = _load_finos_all_market_5pillar_snapshot()
+    # 977/e34124-e34126. Null means unobserved. A status row keeps missing data
+    # distinguishable from an observed empty sweep, even on the table widget.
+    status = {
+        key: snap[key]
+        for key in ("source_path", "as_of_utc", "parquet_age_seconds", "feed_source", "session")
+    }
+    status.update(
+        order_eligible=False,
+        below_sweep_floor_count=snap.get("below_sweep_floor_count"),
+        sweep_floor_usd=snap.get("sweep_floor_usd"),
+        missing_snapshot_count=snap.get("missing_snapshot_count"),
+        below_floor_count=None,
+        not_stock_count=None,
+        type_unknown_count=None,
+        stale_count=snap.get("stale_count"),
+        halted_count=None,
+        missing_prior_close_count=None,
+        capped_count=None,
+    )
+    if snap["total_symbols_ranked"] is None:
+        return [status]
     df = snap["ranked_df"]
-    if df.is_empty():
-        return []
-
-    sec_filter = (sector or "ALL").strip().upper()
-    if sec_filter != "ALL":
-        df = df.filter(pl.col("sector_code") == sec_filter)
+    floor = max(0.0, min_price) if math.isfinite(min_price) else 0.0
+    # Counts cover the observed pool and can overlap. Absence of an ETF tag
+    # does not establish stock type. Halt and prior-close gaps are not observed.
+    status.update(
+        below_floor_count=df.filter(pl.col("last_price") < floor).height,
+        not_stock_count=df.filter(pl.col("is_etf")).height,
+        type_unknown_count=df.filter(~pl.col("is_etf")).height,
+    )
     if exclude_etf:
         df = df.filter(~pl.col("is_etf"))
-    eff_min_price = max(0.0, float(min_price)) if math.isfinite(float(min_price)) else 0.0
-    if eff_min_price > 0.0:
-        df = df.filter(pl.col("last_price") >= eff_min_price)
-    if df.is_empty():
-        return []
-
-    sort_key = (pillar_sort or "composite").strip().lower()
-    sort_col = _PILLAR_SORT_COL_MAP.get(sort_key, "composite_5pillar_score")
-    if sort_col == "composite_5pillar_score":
-        df = df.sort(["market_rank", "symbol"], descending=[False, False])
-    elif sort_col in {"sigma_breakout", "rel_alpha_vs_sector"}:
-        df = (
-            df.with_columns(pl.col(sort_col).abs().alias("_sort_mag"))
-            .sort(
-                ["_sort_mag", "market_rank", "symbol"],
-                descending=[True, False, False],
-            )
-            .drop("_sort_mag")
-        )
-    else:
-        df = df.sort(
-            [sort_col, "market_rank", "symbol"],
-            descending=[True, False, False],
-        )
-
-    eff_limit = int(limit)
-    if eff_limit > 0:
-        df = df.head(eff_limit)
-
-    source_path = str(snap["source_path"])
-    as_of_utc = str(snap["as_of_utc"])
-    return [
-        _round_advisory_row(
-            {
-                **item,
-                "source_path": source_path,
-                "as_of_utc": as_of_utc,
-                "order_eligible": False,
-            }
-        )
-        for item in df.to_dicts()
-    ]
+    df = df.filter(pl.col("last_price") >= floor)
+    status["capped_count"] = max(0, df.height - limit) if limit > 0 else 0
+    df = df.select(_SYMBOL_MEASUREMENTS).sort(["daily_chg_pct", "symbol"], descending=[True, False])
+    if limit > 0:
+        df = df.head(limit)
+    return [{**status, **row} for row in df.to_dicts()] or [status]
 
 
 # --- Item 631: Read-Only 5-TF Terminal Data Plane (/api/terminal/* & /ws/terminal) ---
