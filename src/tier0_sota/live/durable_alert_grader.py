@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tier0_sota.live.alert_pregate import (
     AlertTelemetryPacketV3,
@@ -173,6 +174,45 @@ def classify_r5_deterministic_offline(packet: AlertTelemetryPacketV3) -> PostAle
     )
 
 
+_VERDICT_RESTRICTIVENESS: Final[dict[str, int]] = {
+    "ADMIT_HIGH_PF_FOLLOWTHROUGH": 0,
+    "DEFER_LOW_PF_NOISE_FILTER": 1,
+    "SUPPRESS_EXHAUSTION_OR_MICROSTRUCTURE_TRAP": 2,
+    "BLOCK_GOVERNANCE_OR_PIT_VIOLATION": 3,
+}
+
+
+def _compute_packet_evidence_sha256(packet: AlertTelemetryPacketV3) -> str:
+    """Hash classification-relevant packet fields (excluding observer-latency age/skew)."""
+    payload = packet.model_dump(mode="json")
+    payload.pop("alert_age_sec", None)
+    payload.pop("clock_skew_sec", None)
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _try_packet_evidence_sha256(
+    payload: Mapping[str, Any] | str | bytes | AlertTelemetryPacketV3,
+    decision_packet: AlertTelemetryPacketV3 | None,
+) -> str | None:
+    """Extract classification evidence digest for schema-valid packets, even when pregate blocks."""
+    if decision_packet is not None:
+        return _compute_packet_evidence_sha256(decision_packet)
+    try:
+        if isinstance(payload, AlertTelemetryPacketV3):
+            return _compute_packet_evidence_sha256(payload)
+        if isinstance(payload, (str, bytes)):
+            parsed = json.loads(payload)
+        elif isinstance(payload, Mapping):
+            parsed = payload
+        else:
+            return None
+        validated = AlertTelemetryPacketV3.model_validate(parsed)
+        return _compute_packet_evidence_sha256(validated)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _derive_fallback_case_id(payload: Any, idx: int) -> str:
     if isinstance(payload, AlertTelemetryPacketV3):
         return payload.case_id
@@ -231,10 +271,17 @@ class DurableAlertBatchGrader:
                     pregate_bypass INTEGER NOT NULL,
                     completed_classifier_calls INTEGER NOT NULL DEFAULT 0,
                     created_at_utc TEXT NOT NULL,
+                    evidence_sha256 TEXT,
                     PRIMARY KEY (workflow_id, case_id, r5_sha256)
                 )
                 """
             )
+            cols = {
+                str(r[1])
+                for r in con.execute("PRAGMA table_info(alert_grade_checkpoints)").fetchall()
+            }
+            if "evidence_sha256" not in cols:
+                con.execute("ALTER TABLE alert_grade_checkpoints ADD COLUMN evidence_sha256 TEXT")
 
     def _load_checkpoint(
         self,
@@ -242,10 +289,10 @@ class DurableAlertBatchGrader:
         *,
         workflow_id: str,
         case_id: str,
-    ) -> tuple[PostAlertGradedVerdict, bool] | None:
+    ) -> tuple[PostAlertGradedVerdict, bool, str | None] | None:
         row = con.execute(
             """
-            SELECT verdict_json, pregate_bypass
+            SELECT verdict_json, pregate_bypass, evidence_sha256
             FROM alert_grade_checkpoints
             WHERE workflow_id = ? AND case_id = ? AND r5_sha256 = ?
             """,
@@ -253,8 +300,28 @@ class DurableAlertBatchGrader:
         ).fetchone()
         if row is None:
             return None
-        verdict = PostAlertGradedVerdict.model_validate(json.loads(str(row[0])))
-        return verdict.model_copy(update={"from_checkpoint": True}), bool(row[1])
+
+        def _strict_float(token: str) -> float:
+            val = float(token)
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite JSON float: {token!r}")
+            return val
+
+        def _strict_const(token: str) -> Any:
+            raise ValueError(f"Non-finite JSON constant: {token!r}")
+
+        try:
+            parsed = json.loads(
+                str(row[0]), parse_float=_strict_float, parse_constant=_strict_const
+            )
+            verdict = PostAlertGradedVerdict.model_validate(parsed)
+        except (json.JSONDecodeError, ValidationError, TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError(
+                f"Corrupt checkpoint verdict_json for workflow_id={workflow_id!r}, "
+                f"case_id={case_id!r}: {exc}"
+            ) from exc
+        ev_sha = str(row[2]) if row[2] is not None else None
+        return verdict.model_copy(update={"from_checkpoint": True}), bool(row[1]), ev_sha
 
     def _store_checkpoint(
         self,
@@ -263,43 +330,87 @@ class DurableAlertBatchGrader:
         workflow_id: str,
         verdict: PostAlertGradedVerdict,
         completed_classifier_calls: int,
-    ) -> None:
+        evidence_sha256: str | None = None,
+    ) -> PostAlertGradedVerdict:
         if completed_classifier_calls < 0:
             raise ValueError(
                 "completed_classifier_calls must be non-negative, "
                 f"got {completed_classifier_calls!r}"
             )
-        stored_payload = verdict.model_copy(update={"from_checkpoint": False}).model_dump_json()
-        now_iso = datetime.now(tz=UTC).isoformat()
-        con.execute(
-            """
-            INSERT INTO alert_grade_checkpoints (
-                workflow_id,
-                case_id,
-                r5_sha256,
-                verdict_json,
-                pregate_bypass,
-                completed_classifier_calls,
-                created_at_utc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(workflow_id, case_id, r5_sha256) DO UPDATE SET
-                verdict_json = excluded.verdict_json,
-                pregate_bypass = excluded.pregate_bypass,
-                completed_classifier_calls =
-                    alert_grade_checkpoints.completed_classifier_calls
-                    + excluded.completed_classifier_calls
-            """,
-            (
-                workflow_id,
-                verdict.case_id,
-                self._r5_sha256,
-                stored_payload,
-                1 if verdict.pregate_bypass else 0,
-                completed_classifier_calls,
-                now_iso,
-            ),
-        )
-        con.commit()
+        prev_iso = con.isolation_level
+        own_tx = not con.in_transaction
+        if own_tx:
+            con.isolation_level = None
+            con.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self._load_checkpoint(con, workflow_id=workflow_id, case_id=verdict.case_id)
+            eff_verdict = verdict.model_copy(update={"from_checkpoint": False})
+            eff_ev_sha = evidence_sha256
+            kept_existing = False
+            if existing is not None:
+                ex_verdict, _ex_bypass, ex_ev_sha = existing
+                is_legacy_forming = (
+                    ex_verdict.pregate_bypass and "UNCONFIRMED_BAR" in ex_verdict.reason_codes
+                )
+                if not is_legacy_forming:
+                    ex_rank = _VERDICT_RESTRICTIVENESS.get(ex_verdict.verdict, 0)
+                    new_rank = _VERDICT_RESTRICTIVENESS.get(eff_verdict.verdict, 0)
+                    if new_rank < ex_rank:
+                        # Atomically preserve strictly more restrictive verdict under write lock
+                        # while still recording completed_classifier_calls duplicate accounting.
+                        eff_verdict = ex_verdict.model_copy(update={"from_checkpoint": False})
+                        eff_ev_sha = ex_ev_sha
+                        kept_existing = True
+                    elif eff_ev_sha is None:
+                        eff_ev_sha = ex_ev_sha
+
+            stored_payload = eff_verdict.model_dump_json()
+            now_iso = datetime.now(tz=UTC).isoformat()
+            con.execute(
+                """
+                INSERT INTO alert_grade_checkpoints (
+                    workflow_id,
+                    case_id,
+                    r5_sha256,
+                    verdict_json,
+                    pregate_bypass,
+                    completed_classifier_calls,
+                    created_at_utc,
+                    evidence_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(workflow_id, case_id, r5_sha256) DO UPDATE SET
+                    verdict_json = excluded.verdict_json,
+                    pregate_bypass = excluded.pregate_bypass,
+                    completed_classifier_calls =
+                        alert_grade_checkpoints.completed_classifier_calls
+                        + excluded.completed_classifier_calls,
+                    evidence_sha256 = COALESCE(
+                        excluded.evidence_sha256, alert_grade_checkpoints.evidence_sha256
+                    )
+                """,
+                (
+                    workflow_id,
+                    eff_verdict.case_id,
+                    self._r5_sha256,
+                    stored_payload,
+                    1 if eff_verdict.pregate_bypass else 0,
+                    completed_classifier_calls,
+                    now_iso,
+                    eff_ev_sha,
+                ),
+            )
+            if own_tx:
+                con.execute("COMMIT")
+            else:
+                con.commit()
+        except BaseException:
+            if own_tx and con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
+        finally:
+            if own_tx:
+                con.isolation_level = prev_iso
+        return eff_verdict.model_copy(update={"from_checkpoint": kept_existing})
 
     def _query_workflow_call_totals(
         self,
@@ -394,13 +505,6 @@ class DurableAlertBatchGrader:
 
                 if decision.blocked or decision.packet is None:
                     pregate_bypasses += 1
-                    existing_block = self._load_checkpoint(
-                        con, workflow_id=workflow_id, case_id=case_id
-                    )
-                    if existing_block is not None:
-                        verdicts.append(existing_block[0])
-                        continue
-
                     block_verdict = PostAlertGradedVerdict(
                         verdict="BLOCK_GOVERNANCE_OR_PIT_VIOLATION",
                         order_eligible=False,
@@ -414,23 +518,68 @@ class DurableAlertBatchGrader:
                         reason_codes=decision.reason_codes,
                         from_checkpoint=False,
                     )
-                    self._store_checkpoint(
+                    # Provisional forming-bar blocks must never poison confirmed checkpoints.
+                    if "UNCONFIRMED_BAR" in decision.reason_codes:
+                        verdicts.append(block_verdict)
+                        continue
+
+                    block_ev_sha = _try_packet_evidence_sha256(payload, decision.packet)
+                    existing_block = self._load_checkpoint(
+                        con, workflow_id=workflow_id, case_id=case_id
+                    )
+                    if (
+                        existing_block is not None
+                        and existing_block[0].verdict == "BLOCK_GOVERNANCE_OR_PIT_VIOLATION"
+                        and "UNCONFIRMED_BAR" not in existing_block[0].reason_codes
+                        and (existing_block[2] is not None or block_ev_sha is None)
+                    ):
+                        verdicts.append(existing_block[0])
+                        continue
+
+                    persisted_block = self._store_checkpoint(
                         con,
                         workflow_id=workflow_id,
                         verdict=block_verdict,
                         completed_classifier_calls=0,
+                        evidence_sha256=block_ev_sha,
                     )
-                    verdicts.append(block_verdict)
+                    verdicts.append(persisted_block)
                     continue
 
                 # Step 2: Check SQLite checkpoint BEFORE invoking semantic classifier.
                 packet = decision.packet
+                curr_evidence_sha = _compute_packet_evidence_sha256(packet)
                 existing = self._load_checkpoint(
                     con, workflow_id=workflow_id, case_id=packet.case_id
                 )
-                if existing is not None:
+                if existing is not None and not (
+                    existing[0].pregate_bypass and "UNCONFIRMED_BAR" in existing[0].reason_codes
+                ):
+                    cached_verdict, _cached_bypass, cached_ev_sha = existing
+                    if cached_ev_sha is not None and cached_ev_sha == curr_evidence_sha:
+                        checkpoint_hits += 1
+                        verdicts.append(cached_verdict)
+                        continue
+                    # Evidence changed on replay (e.g. newly asserted halt_proximity_flag=True):
+                    # enforce monotone restrictive upgrade without duplicate classifier calls.
+                    fresh_det = classify_r5_deterministic_offline(packet)
+                    cached_rank = _VERDICT_RESTRICTIVENESS.get(cached_verdict.verdict, 0)
+                    fresh_rank = _VERDICT_RESTRICTIVENESS.get(fresh_det.verdict, 0)
+                    if fresh_rank > cached_rank:
+                        restricted = fresh_det.model_copy(
+                            update={"r5_sha256": self._r5_sha256, "from_checkpoint": False}
+                        )
+                        persisted_restricted = self._store_checkpoint(
+                            con,
+                            workflow_id=workflow_id,
+                            verdict=restricted,
+                            completed_classifier_calls=0,
+                            evidence_sha256=curr_evidence_sha,
+                        )
+                        verdicts.append(persisted_restricted)
+                        continue
                     checkpoint_hits += 1
-                    verdicts.append(existing[0])
+                    verdicts.append(cached_verdict)
                     continue
 
                 # Step 3: Invoke injected off-hot-path semantic classifier.
@@ -460,13 +609,14 @@ class DurableAlertBatchGrader:
                 final_verdict = validated.model_copy(
                     update={"r5_sha256": self._r5_sha256, "from_checkpoint": False}
                 )
-                self._store_checkpoint(
+                persisted_verdict = self._store_checkpoint(
                     con,
                     workflow_id=workflow_id,
                     verdict=final_verdict,
                     completed_classifier_calls=1,
+                    evidence_sha256=curr_evidence_sha,
                 )
-                verdicts.append(final_verdict)
+                verdicts.append(persisted_verdict)
 
             total_completed, duplicate_calls = self._query_workflow_call_totals(
                 con, workflow_id=workflow_id

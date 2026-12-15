@@ -79,6 +79,7 @@ from tier0_sota.live.compounding_feedback import (
     paper_side_kwargs,
     read_json_retry,
     resolve_be_activation_r_multiple,
+    resolve_feedback_side_strict,
     resolve_session_be_plus_fee_bps,
 )
 from tier0_sota.live.paper_farm import (
@@ -16186,7 +16187,12 @@ def execute_house_money_pyramid_tranche(
             mf_dir_fb, sym, lane_account=lane.account, side=guard.side, environment="PAPER"
         )
         if lane.paper_breaker_record_only
-        else evaluate_symbol_feedback_gate(mf_dir_fb, sym, lane_account=lane.account)
+        else evaluate_symbol_feedback_gate(
+            mf_dir_fb,
+            sym,
+            lane_account=lane.account,
+            **paper_side_kwargs(resolve_feedback_side_strict(guard.side)),
+        )
     )
     if fb_gate.get("allowed") is not True:
         return _blocked("COMPOUNDING_BLEED_QUARANTINE")
@@ -19605,7 +19611,9 @@ def admit_pending_reverse_on_tick(
         eff_sym,
         lane_account=lane.account,
         environment=rev_fb_env,
-        **paper_side_kwargs(eff_side if not is_live_farm else None),
+        **paper_side_kwargs(
+            eff_side if not is_live_farm else resolve_feedback_side_strict(eff_side)
+        ),
     )
     if rev_fb_gate.get("allowed") is not True:
         lane.counters["disarmed_false_alarms"] = lane.counters.get("disarmed_false_alarms", 0) + 1
@@ -19708,6 +19716,7 @@ def admit_pending_reverse_on_tick(
                 manifest_dir=manifest_dir,
                 symbol=eff_sym,
                 lane_account=lane.account,
+                side=eff_side,
             )
             if not rev_dyn["admitted"]:
                 lane.counters["disarmed_false_alarms"] = (
@@ -23532,7 +23541,9 @@ def run_execution(
                     sym,
                     lane_account=lane.account,
                     environment=rot_fb_env,
-                    **paper_side_kwargs(side if not is_live else None),
+                    **paper_side_kwargs(
+                        side if not is_live else resolve_feedback_side_strict(side)
+                    ),
                 )
                 if rot_fb_gate.get("allowed") is not True:
                     disarmed_false_alarms_total += 1
@@ -23589,6 +23600,9 @@ def run_execution(
                     sym,
                     lane_account=lane.account,
                     environment="LIVE" if is_live else "PAPER",
+                    **paper_side_kwargs(
+                        side if not is_live else resolve_feedback_side_strict(side)
+                    ),
                 )
                 if rot_live_gate.get("allowed") is not True:
                     disarmed_false_alarms_total += 1
@@ -24314,7 +24328,7 @@ def run_execution(
             sym,
             lane_account=lane.account,
             environment=fb_env,
-            **paper_side_kwargs(side if not is_live else None),
+            **paper_side_kwargs(side if not is_live else resolve_feedback_side_strict(side)),
         )
         if fb_gate.get("allowed") is not True:
             disarmed_false_alarms_total += 1
@@ -24347,6 +24361,7 @@ def run_execution(
                 manifest_dir=evidence_dir,
                 symbol=sym,
                 lane_account=lane.account,
+                side=side,
             )
             if not dyn_res["admitted"]:
                 disarmed_false_alarms_total += 1
@@ -27074,7 +27089,10 @@ def submit_confirmed_tv_preset_live(
                 f"Live lane {lane.account} daily drawdown breaker tripped; entry refused"
             )
         tv_live_fb_gate = evaluate_symbol_feedback_gate(
-            evidence_dir, sym, lane_account=lane.account
+            evidence_dir,
+            sym,
+            lane_account=lane.account,
+            **paper_side_kwargs(resolve_feedback_side_strict(route_side)),
         )
         if tv_live_fb_gate.get("allowed") is not True:
             raise PermissionError(f"COMPOUNDING_BLEED_QUARANTINE: {sym} refused on {lane.account}")

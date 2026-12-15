@@ -68,6 +68,7 @@ from tier0_sota.live.compounding_feedback import (
     paper_side,
     paper_side_kwargs,
     read_json_retry,
+    resolve_feedback_side_strict,
 )
 from tier0_sota.live.ibkr_submitter import (
     IBKR_NATIVE_CLIENT_ID,
@@ -2250,8 +2251,22 @@ def is_large_cap_opening_spike(
     )
     if chg is None or abs(chg) < Decimal("0.8") or rvol is None or rvol < Decimal("2.0"):
         return False
-    raw_side = str(side or row.get("side") or "").strip().upper()
-    eff_side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
+    explicit_side_inputs: list[Any] = []
+    if side is not None:
+        explicit_side_inputs.append(side)
+    if "side" in row:
+        explicit_side_inputs.append(row.get("side"))
+    has_explicit_side = bool(explicit_side_inputs)
+    if has_explicit_side and any(
+        (not isinstance(v, str))
+        or (v.strip().upper() not in {"BUY", "LONG", "SELL", "SHORT", "SELL_SHORT"})
+        for v in explicit_side_inputs
+    ):
+        return False
+    side_scope = resolve_feedback_side_strict(*explicit_side_inputs) if has_explicit_side else None
+    if has_explicit_side and side_scope not in {"LONG", "SHORT"}:
+        return False
+    eff_side = "SHORT" if side_scope == "SHORT" else "LONG"
     raw_mtf = row.get("mtf_summary")
     mtf_map: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
     aligned_key = "intervals_aligned_long" if eff_side == "LONG" else "intervals_aligned_short"
@@ -2435,7 +2450,26 @@ def classify_symbol_liquidity_quality(
     policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
     eff_lane = lane_account or (str(row.get("lane_account") or "").strip() or None)
     eff_env = _resolve_feedback_env(environment=environment, lane_account=eff_lane, meta=row)
-    scoped_side = paper_side(side, row.get("side")) if eff_env == "PAPER" else None
+    explicit_side_inputs_q: list[Any] = []
+    if side is not None:
+        explicit_side_inputs_q.append(side)
+    if "side" in row:
+        explicit_side_inputs_q.append(row.get("side"))
+    explicit_q_malformed = bool(explicit_side_inputs_q) and any(
+        (not isinstance(v, str))
+        or (v.strip().upper() not in {"BUY", "LONG", "SELL", "SHORT", "SELL_SHORT"})
+        for v in explicit_side_inputs_q
+    )
+    raw_scoped_q = (
+        paper_side(*explicit_side_inputs_q)
+        if eff_env == "PAPER"
+        else resolve_feedback_side_strict(*explicit_side_inputs_q)
+    )
+    scoped_side = (
+        ("UNKNOWN" if eff_env == "PAPER" else "CONFLICT")
+        if (explicit_q_malformed and raw_scoped_q != "CONFLICT")
+        else raw_scoped_q
+    )
     quarantined = False
     fb_status_qual = "NEUTRAL"
     fb_would_block_qual = False
@@ -2596,8 +2630,30 @@ def _resolve_wave3_mega_trend_context(
         )
         or "MEGA_TREND_MTF_UNANIMOUS" in memberships
     )
-    raw_side = str(row.get("side") or "LONG").strip().upper()
-    eff_side: rk.Side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
+    has_explicit_side = "side" in row
+    raw_side_val = row.get("side") if has_explicit_side else None
+    explicit_side_malformed = has_explicit_side and (
+        not isinstance(raw_side_val, str)
+        or raw_side_val.strip().upper() not in {"BUY", "LONG", "SELL", "SHORT", "SELL_SHORT"}
+    )
+    side_scope = (
+        ("UNKNOWN" if environment == "PAPER" else None)
+        if explicit_side_malformed
+        else (
+            paper_side(raw_side_val)
+            if environment == "PAPER"
+            else resolve_feedback_side_strict(raw_side_val)
+        )
+    )
+    eff_side_opt: rk.Side | None = (
+        None
+        if explicit_side_malformed
+        else (
+            "SHORT"
+            if side_scope == "SHORT"
+            else ("LONG" if (side_scope == "LONG" or not has_explicit_side) else None)
+        )
+    )
     raw_iv = row.get("intervals")
     raw_votes = mtf_map.get("per_interval_votes")
     iv_map: Mapping[str, Any] = (
@@ -2611,7 +2667,11 @@ def _resolve_wave3_mega_trend_context(
     daily_aligned = bool(
         mega_map.get("daily_aligned") is True
         or row.get("daily_aligned") is True
-        or (daily_vote is not None and _interval_direction_matches(daily_vote, eff_side))
+        or (
+            eff_side_opt is not None
+            and daily_vote is not None
+            and _interval_direction_matches(daily_vote, eff_side_opt)
+        )
     )
     subst_ok_4 = subst_cnt is None or subst_cnt >= Decimal("4")
     mtf_strong_4_of_5 = bool(
@@ -2634,7 +2694,14 @@ def _resolve_wave3_mega_trend_context(
         or "LANDSCAPE_EXTREME_MOVERS" in memberships
         or arch_u in {"EARLY_MOMENTUM_ROCKET", "RETO_ROCKET"}
     )
-    qual = classify_symbol_liquidity_quality(row, environment=environment)
+    qual_side = (
+        eff_side_opt
+        if eff_side_opt is not None
+        else (side_scope if environment == "PAPER" else "CONFLICT")
+    )
+    qual = classify_symbol_liquidity_quality(
+        row, environment=environment, **paper_side_kwargs(qual_side)
+    )
     dec_qual = (
         str(decisive_decision.get("symbol_quality_tier") or "").strip().upper()
         if isinstance(decisive_decision, Mapping)
@@ -2890,7 +2957,27 @@ def evaluate_mtf_decisive_entry(
     policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
     eff_lane = lane_account or (str(row.get("lane_account") or "").strip() or None)
     eff_env = _resolve_feedback_env(environment=environment, lane_account=eff_lane, meta=row)
-    scoped_side = paper_side(side, row.get("side")) if eff_env == "PAPER" else None
+    explicit_side_inputs: list[Any] = []
+    if side is not None:
+        explicit_side_inputs.append(side)
+    if "side" in row:
+        explicit_side_inputs.append(row.get("side"))
+    has_explicit_side = bool(explicit_side_inputs)
+    explicit_side_malformed = has_explicit_side and any(
+        (not isinstance(v, str))
+        or (v.strip().upper() not in {"BUY", "LONG", "SELL", "SHORT", "SELL_SHORT"})
+        for v in explicit_side_inputs
+    )
+    raw_scoped_side = (
+        paper_side(*explicit_side_inputs)
+        if eff_env == "PAPER"
+        else resolve_feedback_side_strict(*explicit_side_inputs)
+    )
+    scoped_side = (
+        ("UNKNOWN" if eff_env == "PAPER" else "CONFLICT")
+        if (explicit_side_malformed and raw_scoped_side != "CONFLICT")
+        else raw_scoped_side
+    )
     fb_gate = evaluate_symbol_feedback_gate(
         manifest_dir,
         sym,
@@ -2909,9 +2996,20 @@ def evaluate_mtf_decisive_entry(
         "compounding_auto_leverage_allowed": bool(fb_gate["auto_leverage_allowed"]),
         "compounding_feedback_reasons": list(fb_gate.get("reasons") or ()),
     }
-    raw_side = str(side or row.get("side") or "BUY").strip().upper()
+    side_invalid = has_explicit_side and (
+        explicit_side_malformed or scoped_side not in {"LONG", "SHORT"}
+    )
     report_env = eff_env if environment is not None or paper_feedback_reporting else None
-    eff_side: rk.Side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
+    eff_side_opt: rk.Side | None = (
+        "SHORT"
+        if scoped_side == "SHORT"
+        else ("LONG" if (scoped_side == "LONG" or not has_explicit_side) else None)
+    )
+    eff_side_out: str = (
+        eff_side_opt
+        if eff_side_opt is not None
+        else ("CONFLICT" if raw_scoped_side == "CONFLICT" else "UNKNOWN")
+    )
     qual = classify_symbol_liquidity_quality(
         row,
         manifest_dir=manifest_dir,
@@ -2946,6 +3044,14 @@ def evaluate_mtf_decisive_entry(
         had_only_feedback_upstream_disarm = False
     if fb_blocked and "COMPOUNDING_BLEED_QUARANTINE" not in upstream_disarm:
         upstream_disarm.append("COMPOUNDING_BLEED_QUARANTINE")
+    if side_invalid:
+        side_err = (
+            "CONFLICTING_EXPLICIT_SIDE"
+            if raw_scoped_side == "CONFLICT"
+            else "INVALID_EXPLICIT_SIDE"
+        )
+        if side_err not in upstream_disarm:
+            upstream_disarm.append(side_err)
     upstream_mode = str(row.get("decisive_setup_mode") or "").strip().upper()
     upstream_conf_tier = str(row.get("confidence_tier") or "").strip().upper()
     upstream_score = _opt_dec(row.get("decisive_confidence_score"))
@@ -2991,7 +3097,7 @@ def evaluate_mtf_decisive_entry(
             "confidence_tier": "DISARMED_FALSE_ALARM",
             "symbol_quality_tier": quality_tier,
             "disarm_reasons": fail_reasons,
-            "side": eff_side,
+            "side": eff_side_out,
             **fb_meta,
             **paper_feedback_policy_tags(
                 fb_gate,
@@ -3025,13 +3131,17 @@ def evaluate_mtf_decisive_entry(
             candidate = row.get(key_alt)
         if candidate is not None:
             explicit_iv_seen = True
-            if _interval_direction_matches(candidate, eff_side):
+            if eff_side_opt is not None and _interval_direction_matches(candidate, eff_side_opt):
                 aligned_count += 1
-    if not explicit_iv_seen:
-        aligned_key = "intervals_aligned_long" if eff_side == "LONG" else "intervals_aligned_short"
+    if not explicit_iv_seen and eff_side_opt is not None:
+        aligned_key = (
+            "intervals_aligned_long" if eff_side_opt == "LONG" else "intervals_aligned_short"
+        )
         mega_raw = row.get("mtf_mega_trend")
         mega_m = mega_raw if isinstance(mega_raw, Mapping) else {}
-        mega_dir_ok = _interval_direction_matches(mega_m.get("direction", eff_side), eff_side)
+        mega_dir_ok = _interval_direction_matches(
+            mega_m.get("direction", eff_side_opt), eff_side_opt
+        )
         cnt_dec = _opt_dec(
             mtf_summary.get(aligned_key)
             or row.get("mtf_aligned_count")
@@ -3121,7 +3231,11 @@ def evaluate_mtf_decisive_entry(
     )
     spread_bps = qual["spread_bps"]
     explosive_runner = is_early_stage_explosive_runner(row)
-    opening_spike = is_large_cap_opening_spike(row, mtf_sync=mtf_sync, side=eff_side)
+    opening_spike = (
+        False
+        if eff_side_opt is None
+        else is_large_cap_opening_spike(row, mtf_sync=mtf_sync, side=eff_side_opt)
+    )
     if spread_bps is not None:
         if spread_bps <= Decimal("8"):
             tech_pts += Decimal("8")
@@ -3164,14 +3278,14 @@ def evaluate_mtf_decisive_entry(
     sym_u = str(row.get("symbol") or "").strip().upper()
     countertrend_blocked = bool(
         sync_ctx["block_countertrend_inverse"]
-        and (eff_side == "SHORT" or sym_u in INVERSE_HEDGE_SYMBOLS)
+        and (eff_side_opt == "SHORT" or sym_u in INVERSE_HEDGE_SYMBOLS)
         and row.get("peak_confirmed") is not True
     )
     if countertrend_blocked:
         macro_pts = _DEC_ZERO
         disarm_reasons.append("MTF_GREEN_TAPE_COUNTERTREND")
-    elif (eff_side == "LONG" and sync_ctx["prioritize_longs"]) or (
-        eff_side == "SHORT" and sync_ctx["prioritize_shorts"]
+    elif (eff_side_opt == "LONG" and sync_ctx["prioritize_longs"]) or (
+        eff_side_opt == "SHORT" and sync_ctx["prioritize_shorts"]
     ):
         macro_pts = Decimal("9")
     else:
@@ -3212,7 +3326,7 @@ def evaluate_mtf_decisive_entry(
     ):
         total_score = max(total_score, Decimal("66"))
         conf_tier = "MICRO_WATCH"
-        setup_mode = f"EARLY_RUNNER_SCOUT_{eff_side}"
+        setup_mode = f"EARLY_RUNNER_SCOUT_{eff_side_out}"
         admitted = True
         quality_tier = _QUALITY_TIER_3
     elif upstream_disarmed or countertrend_blocked or total_score < Decimal("65"):
@@ -3234,11 +3348,15 @@ def evaluate_mtf_decisive_entry(
             conf_tier = "MICRO_WATCH"
         if is_reverse:
             setup_mode = (
-                "MTF_DECISIVE_REVERSE_LONG" if eff_side == "LONG" else "MTF_DECISIVE_REVERSE_SHORT"
+                "MTF_DECISIVE_REVERSE_LONG"
+                if eff_side_opt == "LONG"
+                else "MTF_DECISIVE_REVERSE_SHORT"
             )
         else:
             setup_mode = (
-                "MTF_CONFIDENT_MOVER_LONG" if eff_side == "LONG" else "MTF_CONFIDENT_MOVER_SHORT"
+                "MTF_CONFIDENT_MOVER_LONG"
+                if eff_side_opt == "LONG"
+                else "MTF_CONFIDENT_MOVER_SHORT"
             )
 
     return {
@@ -3257,7 +3375,7 @@ def evaluate_mtf_decisive_entry(
         "dilution_risk_flag": qual["dilution_risk_flag"],
         "max_leverage_cap": qual["max_leverage_cap"],
         "disarm_reasons": disarm_reasons,
-        "side": eff_side,
+        "side": eff_side_out,
         **fb_meta,
         **paper_feedback_policy_tags(
             fb_gate,
@@ -3324,7 +3442,10 @@ def resolve_dynamic_confidence_sizing(
         and _resolve_feedback_env(environment="PAPER", lane_account=eff_lane, meta=decision)
         == "PAPER"
     )
-    scoped_side = paper_side(side, decision.get("side")) if paper else None
+    decision_sym = str(decision.get("symbol") or "").strip().upper()
+    routed_to_other_instrument = bool(symbol and decision_sym and eff_sym != decision_sym and side)
+    side_inputs = (side,) if routed_to_other_instrument else (side, decision.get("side"))
+    scoped_side = paper_side(*side_inputs) if paper else resolve_feedback_side_strict(*side_inputs)
     fb_gate = None
     if (manifest_dir is not None or eff_policy is not None) and eff_sym:
         fb_gate = evaluate_symbol_feedback_gate(
@@ -5787,12 +5908,28 @@ def resolve_lane_entry_plan(
     trail = min(rk.MAX_STOP_LOSS_PCT, spec["non_noise_min_trail_pct"])
     raw_fb_policy = row.get("compounding_feedback_policy")
     fb_policy_ovr = raw_fb_policy if isinstance(raw_fb_policy, Mapping) else None
+    row_side_raw = row.get("side")
+    row_side_valid = isinstance(row_side_raw, str) and row_side_raw.strip().upper() in {
+        "BUY",
+        "LONG",
+        "SELL",
+        "SHORT",
+        "SELL_SHORT",
+    }
+    is_resolved_reversal = bool(row_side_valid and row.get("peak_confirmed") is True)
+    plan_side_inputs = (
+        (effective_side,)
+        if (target != source or is_resolved_reversal)
+        else (effective_side, row_side_raw)
+    )
     fb_gate = evaluate_symbol_feedback_gate(
         manifest_dir,
         target,
         lane_account=account,
         **paper_side_kwargs(
-            paper_side(effective_side, row.get("side")) if eff_env == "PAPER" else None
+            paper_side(*plan_side_inputs)
+            if eff_env == "PAPER"
+            else resolve_feedback_side_strict(*plan_side_inputs)
         ),
         policy_override=fb_policy_ovr,
         environment=eff_env,
@@ -6055,7 +6192,14 @@ def resolve_lane_entry_plan(
         )
     )
     if explicit_quality_present:
-        row_qual = classify_symbol_liquidity_quality(qual_row, environment=eff_env)
+        qual_row_for_side = (
+            qual_row | {"side": effective_side}
+            if (target != source or is_resolved_reversal)
+            else qual_row
+        )
+        row_qual = classify_symbol_liquidity_quality(
+            qual_row_for_side, environment=eff_env, side=effective_side
+        )
         if dec_qual_tier is None:
             dec_qual_tier = str(row_qual["symbol_quality_tier"])
         if row_qual["live_qty_cap_one"] and (
@@ -6165,7 +6309,7 @@ def resolve_lane_entry_plan(
             stage="plan",
             inline=fb_policy_ovr is not None,
             admitted=True,
-            side=paper_side(effective_side, row.get("side")),
+            side=paper_side(*plan_side_inputs),
             applied=None if dyn_applied else fb_mult,
             breaker=breaker_evidence,
             at=plan_time,
@@ -7306,7 +7450,9 @@ class AlpacaPaperLane:
             self.manifest_dir,
             sym,
             lane_account=self.account,
-            **paper_side_kwargs(side if self.environment == "PAPER" else None),
+            **paper_side_kwargs(
+                side if self.environment == "PAPER" else resolve_feedback_side_strict(side)
+            ),
             environment=("PAPER" if self.environment == "PAPER" else "LIVE"),
         )
         fb_status_str = str(fb_gate.get("status") or "NEUTRAL")
@@ -10259,8 +10405,26 @@ class PaperFarmCoordinator:
             playback_dvol = _opt_dec(hist.get("dollar_vol_20d_usd"))
             if playback_dvol is not None and playback_dvol >= _DEC_ZERO:
                 quality_row = merged_row | {"dollar_vol_20d_usd": playback_dvol}
+        raw_q_side = quality_row.get("side")
+        q_side_valid = isinstance(raw_q_side, str) and raw_q_side.strip().upper() in {
+            "BUY",
+            "LONG",
+            "SELL",
+            "SHORT",
+            "SELL_SHORT",
+        }
+        decisive_row_input = (
+            quality_row | {"side": side}
+            if (
+                "side" not in quality_row
+                or (
+                    q_side_valid and (target != source or quality_row.get("peak_confirmed") is True)
+                )
+            )
+            else quality_row
+        )
         decisive = evaluate_mtf_decisive_entry(
-            quality_row,
+            decisive_row_input,
             mtf_sync=market_indicator_mtf_sync,
             market_rows=market_rows,
             side=side,
