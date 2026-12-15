@@ -1075,6 +1075,7 @@
     ".github/dependabot.yml",
     ".github/pull_request_template.md",
     ".github/rulesets/protect-main.json",
+    ".github/test-durations-delta.xml",
     ".github/trivy-license-fs.yaml",
     ".github/trivy-license-rootfs.yaml",
     ".github/workflows/_pytest-shard.yml",
