@@ -43,7 +43,12 @@ def bars(monkeypatch):
     monkeypatch.setattr(
         scanner.ExtremeMoverScanner,
         "_sweep_full_market_movers",
-        lambda *a: ([], [], {}, {"ZZTEST": {"last_price": 20}}),
+        lambda *a, qualifying_out, persist_all_market_parquets: (
+            [],
+            [],
+            {},
+            {"ZZTEST": {"last_price": 20}},
+        ),
     )
     return Mock(return_value={"ZZTEST": []})
 
@@ -130,7 +135,9 @@ def test_other_empty_bars_raise_for_selected_feed(tmp_path, bars, local, session
 def test_missing_snapshots_still_raise(monkeypatch, bars, local, feed):
     now = _utc(local)
     monkeypatch.setattr(
-        scanner.ExtremeMoverScanner, "_sweep_full_market_movers", lambda *a: ([], [], {}, {})
+        scanner.ExtremeMoverScanner,
+        "_sweep_full_market_movers",
+        lambda *a, qualifying_out, persist_all_market_parquets: ([], [], {}, {}),
     )
     with pytest.raises(RuntimeError, match=f"Required whole-market snapshots unavailable.*{feed}"):
         _scanner(now, bars).scan(now_utc=now)
@@ -262,3 +269,53 @@ def test_observer_boundary_is_missing_data_to_execution(
     assert run.status["auto_reverses_dispatched_total"] == 0
     sims = brokers.values() if isinstance(brokers, dict) else [brokers]
     assert all(not sim.calls("submit_order") for sim in sims)
+
+
+def test_boundary_writes_nothing_until_first_closed_bar(tmp_path: Path, monkeypatch):
+    from tier0_sota.live import all_market_sector_ranker as ranker
+
+    now = _utc("2026-12-07 20:00")
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("TIER0_MANIFEST_DIR", str(manifests))
+    monkeypatch.setattr(
+        scanner.ExtremeMoverScanner, "_load_nms_universe", lambda *_: {"ZZTEST": "NASDAQ"}
+    )
+    snapshot = SimpleNamespace(
+        latest_trade=SimpleNamespace(price=21.0, timestamp=now),
+        daily_bar=SimpleNamespace(close=21.0, open=20.0, volume=1_500_000, timestamp=now),
+        previous_daily_bar=SimpleNamespace(close=20.0, volume=300_000),
+    )
+    bars = []
+    client = SimpleNamespace(
+        get_stock_snapshot=lambda _: {"ZZTEST": snapshot},
+        get_stock_bars=lambda req: (
+            {"ZZTEST": bars} if req.timeframe.value == TimeFrame.Minute.value else {}
+        ),
+    )
+
+    def scan_at(instant):
+        return scanner.ExtremeMoverScanner(
+            observer=scanner.ObserverCycle(instant, time.monotonic(), []),
+            data_client=client,
+            pin_symbols=("ZZTEST",),
+            enable_sec_pit_catalysts=False,
+        ).scan(now_utc=instant, output_path=manifests / MOVERS)
+
+    result = scan_at(now)
+    assert result["status"] == "UNAVAILABLE" and result["reason"] == REASON
+    assert result["ranked_count"] is None
+    assert list(tmp_path.rglob("*")) == [manifests]
+
+    # The same real sweep and writable output directory must publish on the next minute.
+    bars.append(
+        SimpleNamespace(timestamp=now, open=20.0, high=21.0, low=20.0, close=21.0, volume=50000)
+    )
+    scan_at(now + timedelta(minutes=1))
+    for name in (
+        MOVERS,
+        ranker.LIVE_5PILLAR_PARQUET_FILENAME,
+        ranker.LIVE_SECTOR_BOARD_PARQUET_FILENAME,
+    ):
+        assert (manifests / name).stat().st_size > 0
