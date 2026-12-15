@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 import threading
 import time
@@ -3714,16 +3715,22 @@ def resolve_dynamic_confidence_sizing(
     }
 
 
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
 def is_row_ssr_active(
     meta: Mapping[str, Any] | None,
     *,
     symbol: str | None = None,
     ssr_active_until_by_symbol: Mapping[str, date | str] | None = None,
     now_utc: datetime | None = None,
+    _visited: set[int] | None = None,
 ) -> bool:
     """Return True if SEC Reg SHO Rule 201 SSR is active today (direct flag or T+1 carry-over)."""
     cur_et_day = (now_utc or datetime.now(UTC)).astimezone(_NY_TZ).date()
-    if isinstance(meta, Mapping):
+    visited = _visited if _visited is not None else set()
+    if isinstance(meta, Mapping) and id(meta) not in visited:
+        visited.add(id(meta))
         raw_until = meta.get("ssr_active_until_date")
         parsed_until: date | None = None
         has_explicit_until = False
@@ -3732,36 +3739,49 @@ def is_row_ssr_active(
             has_explicit_until = True
         elif isinstance(raw_until, str) and raw_until.strip():
             has_explicit_until = True
-            try:
-                parsed_until = date.fromisoformat(raw_until.strip()[:10])
-            except ValueError:
-                parsed_until = None
+            clean_until = raw_until.strip()
+            if _STRICT_ISO_DATE_RE.match(clean_until):
+                try:
+                    parsed_until = date.fromisoformat(clean_until)
+                except ValueError:
+                    parsed_until = None
+        elif raw_until is not None and raw_until != "":
+            has_explicit_until = True
+            parsed_until = None
+
         if has_explicit_until:
-            if parsed_until is not None:
-                if cur_et_day <= parsed_until:
-                    return True
-            elif meta.get("ssr_active") is True:
-                return True  # Malformed explicit expiry alongside ssr_active=True: fail closed.
-        elif meta.get("ssr_active") is True:
-            return True
-        src_row = meta.get("_source_row")
-        if (
-            isinstance(src_row, Mapping)
-            and src_row is not meta
-            and is_row_ssr_active(src_row, symbol=symbol, now_utc=now_utc)
-        ):
-            return True
+            if parsed_until is None:
+                return True  # Malformed explicit expiry -> fail closed unconditionally.
+            if cur_et_day <= parsed_until:
+                return True
+            # Outer row carries a valid expired date: skip stale _source_row recursion,
+            # while still checking external ssr_active_until_by_symbol for newer re-triggers.
+        else:
+            if meta.get("ssr_active") is True:
+                return True
+            src_row = meta.get("_source_row")
+            if (
+                isinstance(src_row, Mapping)
+                and id(src_row) not in visited
+                and is_row_ssr_active(src_row, symbol=symbol, now_utc=now_utc, _visited=visited)
+            ):
+                return True
     if ssr_active_until_by_symbol and symbol:
         raw_map_val = ssr_active_until_by_symbol.get(symbol.strip().upper())
         if isinstance(raw_map_val, date) and not isinstance(raw_map_val, datetime):
             if cur_et_day <= raw_map_val:
                 return True
         elif isinstance(raw_map_val, str) and raw_map_val.strip():
+            clean_map = raw_map_val.strip()
+            if not _STRICT_ISO_DATE_RE.match(clean_map):
+                return True  # Malformed active-until entry in SSR map -> fail closed.
             try:
-                if cur_et_day <= date.fromisoformat(raw_map_val.strip()[:10]):
+                if cur_et_day <= date.fromisoformat(clean_map):
                     return True
             except ValueError:
-                return True  # Malformed active-until entry in SSR map -> fail closed.
+                return True
+        elif raw_map_val is not None and raw_map_val != "":
+            return True
     return False
 
 

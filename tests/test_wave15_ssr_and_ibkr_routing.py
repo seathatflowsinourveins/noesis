@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -855,7 +855,7 @@ def test_r2_p1_ibkr_synthetic_stop_rolls_from_early_into_overnight_smart(tmp_pat
 
     breach_px = Decimal(str(entry["stop_price"])) + Decimal("0.50")
 
-    # During 03:55 ET daily transition pause, session=None fails closed.
+    # During 03:55 ET daily transition pause, session=None fails closed AND route_ok is False.
     closed_exit = adapter.trigger_synthetic_protective_exit(
         symbol="NVDA",
         mark_price=breach_px,
@@ -865,6 +865,7 @@ def test_r2_p1_ibkr_synthetic_stop_rolls_from_early_into_overnight_smart(tmp_pat
     )
     assert closed_exit["admitted"] is False
     assert closed_exit["triggered"] is True
+    assert adapter.submitter.unprotected_shares_count == entry["qty"]
 
     # At 21:05 ET (OVERNIGHT), session=None rolls seamlessly from EARLY into OVERNIGHT SMART!
     rolled_exit = adapter.trigger_synthetic_protective_exit(
@@ -881,3 +882,132 @@ def test_r2_p1_ibkr_synthetic_stop_rolls_from_early_into_overnight_smart(tmp_pat
     assert rolled_exit["outside_rth"] is True
     assert rolled_exit["omit_outside_rth"] is False
     assert any('"outsideRth":true' in t for t in rolled_exit["tags"])
+    assert rolled_exit["synthetic_exit_route_verified"] is True
+    assert rolled_exit["unprotected_shares_count"] == 0
+
+
+def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
+    tmp_path: Path,
+) -> None:
+    """R3 P1 #1–#4: evidence_dir + fresh NBBO, exact Decimal -10%, malformed expiry, strict JSON."""
+    now_rth = datetime(2026, 12, 7, 15, 0, tzinfo=UTC)  # Mon 10:00 ET RTH
+    t1 = date(2026, 12, 8)
+
+    # 1. Exact Decimal -10.0% check (90.0 / 100.0) without IEEE-754 drift when bars are empty.
+    st_exact = evaluate_ssr_rule201_state(
+        [], "RTH", 100.0, -9.999999999999998, now_utc=now_rth, current_price=90.0
+    )
+    assert st_exact["ssr_active"] is True
+    assert st_exact["ssr_triggered_today"] is True
+
+    # 2. Malformed expiry fails closed unconditionally even without ssr_active bool;
+    #    2-hop _source_row cycle terminates; valid expired outer row skips stale _source_row.
+    assert is_row_ssr_active({"ssr_active_until_date": "bad-date"}, symbol="AAPL", now_utc=now_rth)
+    assert is_row_ssr_active(
+        {"ssr_active_until_date": "2026-12-16GARBAGE"}, symbol="AAPL", now_utc=now_rth
+    )
+    row_a: dict[str, Any] = {"symbol": "AAPL"}
+    row_b: dict[str, Any] = {"symbol": "AAPL", "_source_row": row_a}
+    row_a["_source_row"] = row_b
+    assert not is_row_ssr_active(row_a, symbol="AAPL", now_utc=now_rth)
+
+    dec9 = datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+    outer_expired = {
+        "ssr_active_until_date": "2026-12-08",
+        "_source_row": {"ssr_active": True},
+    }
+    assert not is_row_ssr_active(outer_expired, symbol="AAPL", now_utc=dec9)
+    assert is_row_ssr_active(
+        outer_expired,
+        symbol="AAPL",
+        ssr_active_until_by_symbol={"AAPL": "2026-12-10"},
+        now_utc=dec9,
+    )
+
+    # 3. Strict corrupt-ledger parsing rejects duplicate keys, case duplicates, empty keys, garbage.
+    bad_payloads = [
+        '{"symbols": {"AAPL": "2026-12-16", "AAPL": "2026-12-01"}}',
+        '{"symbols": {"aapl": "2026-12-16", "AAPL": "2026-12-16"}}',
+        '{"symbols": {"": "2026-12-16"}}',
+        '{"symbols": {"MSFT": "2026-12-16GARBAGE"}}',
+        (
+            '{"symbols": {"AAPL": "2026-12-16", "AAPL": "2026-12-01", '
+            '"": "2026-12-16", "MSFT": "2026-12-16GARBAGE"}}'
+        ),
+    ]
+    for idx, raw_json in enumerate(bad_payloads):
+        bad_file = tmp_path / f"bad_ssr_{idx}.json"
+        bad_file.write_text(raw_json, encoding="utf-8")
+        with pytest.raises(SsrStateCorruptError):
+            load_persisted_ssr_active_map(bad_file, as_of_date=t1)
+
+    # 4. reconcile_pending_entry_repeg reads shared evidence_dir (distinct from lane.manifest_dir)
+    #    AND fails closed when quote.timestamp is stale (> 5s old).
+    live_dir = tmp_path / "live_lane_dir"
+    shared_ev_dir = tmp_path / "shared_evidence_dir"
+    live_dir.mkdir()
+    shared_ev_dir.mkdir()
+    save_persisted_ssr_active_map(
+        shared_ev_dir / DEFAULT_SSR_STATE_FILENAME, {"NVDA": t1}, as_of_date=date(2026, 12, 7)
+    )
+
+    class _MiniBroker:
+        def __init__(self) -> None:
+            self.replaced: list[Any] = []
+
+        def get_order_by_id(self, order_id: str) -> Any:
+            return SimpleNamespace(
+                id=order_id, symbol="NVDA", status="new", replaced_by=None, filled_qty="0"
+            )
+
+        def replace_order_by_id(self, order_id: str, req: Any) -> Any:
+            self.replaced.append((order_id, req))
+            return SimpleNamespace(id=f"{order_id}-rep", client_order_id="cid-rep")
+
+    class _StaleQuoteData:
+        def get_stock_latest_quote(self, _req: Any) -> dict[str, Any]:
+            # Quote price is 95.00 (which would allow target 95.80 > 95.01 if trusted!),
+            # but timestamp is 30 seconds stale -> must fail closed!
+            return {
+                "NVDA": SimpleNamespace(
+                    bid_price=95.00,
+                    ask_price=95.02,
+                    timestamp=now_rth - timedelta(seconds=30),
+                )
+            }
+
+    broker = _MiniBroker()
+    lane = AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=broker,
+        symbol_lock=CrossLaneSymbolLock(),
+        manifest_dir=live_dir,
+        start_equity=Decimal("100000"),
+    )
+    repeg = PendingEntryRepeg(
+        lane=lane,
+        symbol="NVDA",
+        side="SHORT",
+        client_order_id="cid-live-ev-1",
+        broker_order_id="ord-live-ev-1",
+        session="RTH",
+        initial_limit_price=Decimal("96.05"),
+        current_limit_price=Decimal("96.05"),
+        hard_limit_price=Decimal("95.80"),
+        max_repegs=1,
+        cadence_secs=0.0,
+        last_repeg_mono=0.0,
+        ssr_active=False,  # Deliberately False; must be discovered via shared evidence_dir!
+    )
+    outcome = reconcile_pending_entry_repeg(
+        repeg,
+        data=_StaleQuoteData(),
+        feed=DataFeed.SIP,
+        now_mono=10.0,
+        now_s=now_rth.timestamp(),
+        now_utc=now_rth,
+        evidence_dir=shared_ev_dir,
+    )
+    assert outcome == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
+    assert len(broker.replaced) == 0
+    assert lane.counters.get("ssr_short_entry_blocks") == 1

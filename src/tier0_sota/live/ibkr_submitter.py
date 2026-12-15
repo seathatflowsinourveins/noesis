@@ -4807,8 +4807,15 @@ class IbkrNativePaperSubmitter:
         return -5.0 <= age_s <= self.synthetic_heartbeat_max_age_secs
 
     def _is_synthetic_exit_route_verified_locked(self, ref_now: datetime) -> bool:
+        active_sess = _classify_active_ibkr_session_at_et(ref_now)
+        session_contract = resolve_ibkr_session_order_contract(
+            active_sess,
+            now_utc=ref_now,
+            include_early_supported=self.include_early_supported,
+        )
         return (
-            self._synthetic_supervisor_armed
+            session_contract.admitted
+            and self._synthetic_supervisor_armed
             and self._synthetic_exit_route_enabled
             and callable(getattr(self.transport, "submit_order", None))
             and self.transport.is_connected()

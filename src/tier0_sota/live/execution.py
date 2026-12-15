@@ -1211,6 +1211,7 @@ def reconcile_pending_entry_repeg(
     now_mono: float | None = None,
     now_s: float | None = None,
     now_utc: datetime | None = None,
+    evidence_dir: Path | None = None,
     ssr_active_symbols: Mapping[str, date | str] | None = None,
     ssr_force_active: bool = False,
 ) -> str:
@@ -1317,6 +1318,11 @@ def reconcile_pending_entry_repeg(
     ssr_active_now = False
     if repeg.side == "SHORT":
         repeg_mf_dir = getattr(repeg.lane, "manifest_dir", None)
+        ssr_dirs: list[Path] = []
+        if isinstance(evidence_dir, Path):
+            ssr_dirs.append(evidence_dir)
+        if isinstance(repeg_mf_dir, Path) and repeg_mf_dir not in ssr_dirs:
+            ssr_dirs.append(repeg_mf_dir)
         ssr_active_now = (
             repeg.ssr_active
             or ssr_force_active
@@ -1326,9 +1332,8 @@ def reconcile_pending_entry_repeg(
                 ssr_active_until_by_symbol=ssr_active_symbols,
                 now_utc=repeg_now_utc,
             )
-            or (
-                isinstance(repeg_mf_dir, Path)
-                and _lookup_mover_ssr_active(repeg_mf_dir, repeg.symbol, now_utc=repeg_now_utc)
+            or any(
+                _lookup_mover_ssr_active(d, repeg.symbol, now_utc=repeg_now_utc) for d in ssr_dirs
             )
         )
     bid: Decimal | None = None
@@ -1339,8 +1344,19 @@ def reconcile_pending_entry_repeg(
                 StockLatestQuoteRequest(symbol_or_symbols=repeg.symbol, feed=feed)
             )
             quote = quotes.get(repeg.symbol) if isinstance(quotes, Mapping) else None
-            bid = _parse_positive_decimal(getattr(quote, "bid_price", None))
-            ask = _parse_positive_decimal(getattr(quote, "ask_price", None))
+            q_ts = getattr(quote, "timestamp", None)
+            quote_fresh = True
+            if isinstance(q_ts, datetime):
+                q_ts_utc = (
+                    q_ts.astimezone(UTC) if q_ts.tzinfo is not None else q_ts.replace(tzinfo=UTC)
+                )
+                age_s = (repeg_now_utc - q_ts_utc).total_seconds()
+                quote_fresh = 0.0 <= age_s <= 5.0
+            if quote_fresh:
+                bid = _parse_positive_decimal(getattr(quote, "bid_price", None))
+                ask = _parse_positive_decimal(getattr(quote, "ask_price", None))
+            else:
+                bid = ask = None
         except Exception:
             bid = ask = None
     target_limit = repeg.hard_limit_price
@@ -23361,7 +23377,12 @@ def run_execution(
             ):
                 updated_row = dict(s_row)
                 updated_row["ssr_active"] = True
-                if row_until is not None:
+                if ssr_ledger_corrupt:
+                    cur_iso = cur_et_day.isoformat()
+                    updated_row["ssr_active_until_date"] = (
+                        max(row_until, cur_iso) if row_until is not None else cur_iso
+                    )
+                elif row_until is not None:
                     updated_row["ssr_active_until_date"] = row_until
                 rows[s_k] = updated_row
 
@@ -26336,6 +26357,7 @@ def run_execution(
                                         repeg_item,
                                         data=data,
                                         feed=repeg_feed,
+                                        evidence_dir=evidence_dir,
                                         ssr_active_symbols=ssr_active_symbols,
                                         ssr_force_active=ssr_ledger_state["corrupt"],
                                     )

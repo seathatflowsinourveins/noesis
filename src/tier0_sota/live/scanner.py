@@ -2134,19 +2134,29 @@ def previous_xnys_trading_day(session_day: date) -> date:
         return prev_d
 
 
-def _parse_iso_date_opt(raw: date | str | None) -> date | None:
-    if isinstance(raw, datetime):
-        return raw.astimezone(_NY_TZ).date() if raw.tzinfo else raw.date()
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_ssr_strict_iso_date(raw: Any) -> date | None:
+    """Parse exact YYYY-MM-DD date string or date object (rejects trailing garbage)."""
+    if isinstance(raw, (datetime, bool)):
+        return None
     if isinstance(raw, date):
         return raw
     if isinstance(raw, str):
-        text = raw.strip()[:10]
-        if text:
+        text = raw.strip()
+        if _STRICT_ISO_DATE_RE.match(text):
             try:
                 return date.fromisoformat(text)
             except ValueError:
                 return None
     return None
+
+
+def _parse_iso_date_opt(raw: date | str | None) -> date | None:
+    if isinstance(raw, datetime):
+        return raw.astimezone(_NY_TZ).date() if raw.tzinfo else raw.date()
+    return _parse_ssr_strict_iso_date(raw)
 
 
 def _bar_et_date(bar: Any) -> date | None:
@@ -2181,8 +2191,20 @@ def load_persisted_ssr_active_map(
     """Load persisted Reg SHO Rule 201 active-until dates, failing closed on corrupt JSON."""
     if path is None or not path.is_file():
         return {}
+
+    def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise SsrStateCorruptError(f"Duplicate JSON key {k!r} in SSR state file {path}")
+            obj[k] = v
+        return obj
+
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_reject_duplicate_keys)
+    except SsrStateCorruptError:
+        LOG.error("Persisted SSR state file %s contains duplicate JSON keys", path)
+        raise
     except (OSError, ValueError, TypeError) as exc:
         LOG.error("Persisted SSR state file %s is corrupt/unreadable: %s", path, exc)
         raise SsrStateCorruptError(f"Corrupt or unreadable SSR state file {path}: {exc}") from exc
@@ -2197,12 +2219,18 @@ def load_persisted_ssr_active_map(
     else:
         entries = raw
     out: dict[str, date] = {}
+    seen_syms: set[str] = set()
     for sym_raw, val in entries.items():
-        sym = str(sym_raw or "").strip().upper()
-        if not sym:
-            continue
+        if not isinstance(sym_raw, str) or not sym_raw.strip():
+            LOG.error("Persisted SSR state file %s has empty/invalid symbol key %r", path, sym_raw)
+            raise SsrStateCorruptError(f"Corrupt SSR empty symbol key {sym_raw!r} in {path}")
+        sym = sym_raw.strip().upper()
+        if sym in seen_syms:
+            LOG.error("Persisted SSR state file %s has duplicate normalized symbol %s", path, sym)
+            raise SsrStateCorruptError(f"Duplicate normalized symbol {sym!r} in {path}")
+        seen_syms.add(sym)
         until_raw = val.get("active_until_date") if isinstance(val, Mapping) else val
-        until_d = _parse_iso_date_opt(until_raw)
+        until_d = _parse_ssr_strict_iso_date(until_raw)
         if until_d is None:
             LOG.error("Persisted SSR state file %s has invalid date for %s: %r", path, sym, val)
             raise SsrStateCorruptError(f"Corrupt SSR active_until_date for {sym} in {path}")
@@ -2227,6 +2255,8 @@ def save_persisted_ssr_active_map(
     with lock_path.open("a+", encoding="utf-8") as lock_fh:
         if _fcntl is not None:
             _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+        else:  # pragma: no cover
+            LOG.warning("fcntl unavailable on this platform; SSR ledger merge is unlocked")
         try:
             merged: dict[str, date] = {}
             if path.is_file():
@@ -2268,6 +2298,7 @@ def evaluate_ssr_rule201_state(
     active_until_date: date | str | None = None,
     prior_session_low: float | None = None,
     prior_session_ref_close: float | None = None,
+    current_price: float | None = None,
 ) -> dict[str, Any]:
     """Compute SEC Reg SHO Rule 201 SSR state with exact T -> T+1 XNYS carry-over parity.
 
@@ -2344,10 +2375,13 @@ def evaluate_ssr_rule201_state(
     # Always inspect all earlier-today RTH bars even when now is AFTER_HOURS / OVERNIGHT so a
     # same-day RTH breach is never dropped after 16:00 ET, while AH-only / PM-only drops do not
     # falsely trigger Rule 201.
-    if (
-        sess == "RTH"
-        and math.isfinite(current_move_pct)
-        and Decimal(str(current_move_pct)) <= Decimal("-10.0")
+    if sess == "RTH" and (
+        (
+            current_price is not None
+            and prior_close is not None
+            and _ssr_drop_breached(float(current_price), float(prior_close))
+        )
+        or (math.isfinite(current_move_pct) and Decimal(str(current_move_pct)) <= Decimal("-10.0"))
     ):
         triggered_today = True
     elif prior_close is not None and prior_close > 0.0 and bars:
@@ -9051,16 +9085,27 @@ class ExtremeMoverScanner:
                 if snap_prev_close is not None
                 else _resolve_prior_close(sb, sess, px)
             )
-            rth_prior_close_move_pct = (
-                daily_mv
-                if (sess == "RTH" and daily_mv is not None)
-                else (
-                    ((px / prior_close) - 1.0) * 100.0
-                    if (
-                        sess == "RTH" and prior_close is not None and prior_close > 0.0 and px > 0.0
-                    )
-                    else 0.0
+            bar_sess_match = (
+                bar_close is not None
+                and eng.classify_us_equity_session_et(
+                    int(bar_close.timestamp() * 1e9) - 60_000_000_000
                 )
+                == sess
+            )
+            rth_confirmed_px = px if (sess == "RTH" and bar_sess_match) else None
+            rth_prior_close_move_pct = (
+                float(
+                    ((Decimal(str(px)) / Decimal(str(prior_close))) - Decimal("1")) * Decimal("100")
+                )
+                if (
+                    rth_confirmed_px is not None
+                    and prior_close is not None
+                    and math.isfinite(px)
+                    and math.isfinite(prior_close)
+                    and prior_close > 0.0
+                    and px > 0.0
+                )
+                else 0.0
             )
             ssr_state = evaluate_ssr_rule201_state(
                 sb,
@@ -9069,6 +9114,7 @@ class ExtremeMoverScanner:
                 rth_prior_close_move_pct,
                 now_utc=now,
                 active_until_date=active_ssr_until.get(sym),
+                current_price=rth_confirmed_px,
             )
             ssr_active = bool(ssr_state["ssr_active"] or ssr_state_corrupt)
             ssr_carried_over_t1 = bool(ssr_state["ssr_carried_over_t1"])
@@ -9082,13 +9128,6 @@ class ExtremeMoverScanner:
                     if prev_u is None or parsed_u > prev_u:
                         active_ssr_until[sym] = parsed_u
             annual_borrow_rate = INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(sym, 0.0)
-            bar_sess_match = (
-                bar_close is not None
-                and eng.classify_us_equity_session_et(
-                    int(bar_close.timestamp() * 1e9) - 60_000_000_000
-                )
-                == sess
-            )
             is_ext = (
                 sess != "CLOSED"
                 and bar_close is not None
