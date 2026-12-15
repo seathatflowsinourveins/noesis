@@ -169,11 +169,12 @@ EXPECTED_RULE_IDS = {
     "no-broker-mutation-outside-lane-choke-point",
     "single-live-broker-client-site",
     "no-handrolled-vwap-or-true-range-loop",
+    "no-vendored-skill-script-execution",
 }
 
 
 def _matches_rule_inventory(ids: list[str]) -> bool:
-    return len(ids) == 29 and set(ids) == EXPECTED_RULE_IDS
+    return len(ids) == 30 and set(ids) == EXPECTED_RULE_IDS
 
 
 def test_rule_inventory_rejects_missing_duplicate_and_substitute() -> None:
@@ -1785,3 +1786,103 @@ def test_verify_skills_lock_local_adaptation_fail_closed(tmp_path: pathlib.Path)
     # Unsupported origin fails closed.
     with pytest.raises(ValueError, match="Unsupported origin"):
         verify_skills_lock(tmp_path, _build_case(origin="FORGED_ORIGIN", omit_adaptation=True))
+
+
+def test_tradermonty_skills_markdown_only_quarantine_issue_778(tmp_path: pathlib.Path) -> None:
+    """D2A-03: tradermonty skills stay verbatim markdown-only, non-executable, and unreferenced."""
+    import re
+    import stat
+
+    from scripts.sync_manifest import (
+        QUARANTINED_NON_EXEC_SKILL_REPOS,
+        _compute_skill_digests,
+        compute_skills_lock_sha256,
+        verify_skills_lock,
+    )
+
+    skills_lock = json.loads((REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json").read_text(encoding="utf-8"))
+    skills_dir = REPO_ROOT / ".claude" / "skills"
+    assert not (skills_dir / "__init__.py").exists()
+
+    tm_entries = [
+        entry
+        for entry in skills_lock["skills"]
+        if entry.get("upstream_repo") in QUARANTINED_NON_EXEC_SKILL_REPOS
+    ]
+    assert len(tm_entries) == 20
+    py_count = 0
+    for entry in tm_entries:
+        assert entry["origin"] == "UPSTREAM_VERBATIM"
+        skill_dir = skills_dir / entry["skill"]
+        assert skill_dir.is_dir()
+        for script_path in skill_dir.rglob("*.py"):
+            py_count += 1
+            assert stat.S_IMODE(script_path.stat().st_mode) & 0o111 == 0, (
+                f"Executable bit set on quarantined skill script: {script_path}"
+            )
+    assert py_count == 274
+
+    # Zero runtime/script/workflow/config execution references to vendored skill scripts.
+    bad_ref_re = re.compile(
+        r"\.claude/skills/[^\s\"'`]+\.(?:py|sh|bash|zsh|js|mjs|cjs|rb|pl|ps1)\b"
+    )
+    scan_targets = [
+        *(REPO_ROOT / "src").rglob("*.py"),
+        *(REPO_ROOT / "scripts").rglob("*"),
+        *(REPO_ROOT / "evals").rglob("*.py"),
+        *(REPO_ROOT / ".github" / "workflows").rglob("*.yml"),
+        REPO_ROOT / "justfile",
+        REPO_ROOT / "pyproject.toml",
+    ]
+    for path in scan_targets:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        assert bad_ref_re.search(text) is None, f"Quarantined skill script reference in {path}"
+
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert ".claude/skills" in pyproject_text
+
+    # Fail-closed synthetic check 1: executable script under quarantined repo raises ValueError.
+    q_dir = tmp_path / ".claude" / "skills" / "demo-tm-skill"
+    (q_dir / "scripts").mkdir(parents=True)
+    (q_dir / "SKILL.md").write_text(
+        "---\nname: demo-tm-skill\ndescription: 'Quarantined doc-only skill.'\n---\n\n# Demo\n",
+        encoding="utf-8",
+    )
+    bad_script = q_dir / "scripts" / "leak.py"
+    bad_script.write_text("print('never run')\n", encoding="utf-8")
+    bad_script.chmod(0o644)
+    dir_sha, skill_sha = _compute_skill_digests(q_dir)
+    assert skill_sha is not None
+    skills = [
+        {
+            "skill": "demo-tm-skill",
+            "origin": "UPSTREAM_VERBATIM",
+            "upstream_repo": "https://github.com/tradermonty/claude-trading-skills",
+            "commit_sha": "a" * 40,
+            "license": "MIT",
+            "source_rel_path": "skills/demo-tm-skill/SKILL.md",
+            "keywords": ["demo"],
+            "skill_sha256": skill_sha,
+            "dir_sha256": dir_sha,
+        }
+    ]
+    lock_doc = {
+        "schema": "tier0.upstream-skills-lock.v1",
+        "skills_count": 1,
+        "skills": skills,
+        "lock_sha256": compute_skills_lock_sha256(skills),
+    }
+    verify_skills_lock(tmp_path, lock_doc)
+
+    bad_script.chmod(0o755)
+    with pytest.raises(ValueError, match="Quarantine violation.*Issue #778.*execute bits"):
+        verify_skills_lock(tmp_path, lock_doc)
+    bad_script.chmod(0o644)
+
+    # Fail-closed synthetic check 2: .claude/skills/__init__.py is refused.
+    init_py = tmp_path / ".claude" / "skills" / "__init__.py"
+    init_py.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="Quarantine violation.*__init__.py"):
+        verify_skills_lock(tmp_path, lock_doc)

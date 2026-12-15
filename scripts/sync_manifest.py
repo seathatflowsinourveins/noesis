@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -1359,6 +1360,14 @@ def compute_skills_lock_sha256(skills: list[dict[str, Any]]) -> str:
 
 
 SKILL_DESCRIPTION_MAX_CHARS = 1024
+QUARANTINED_NON_EXEC_SKILL_REPOS = frozenset(
+    {
+        "https://github.com/tradermonty/claude-trading-skills",
+    }
+)
+_QUARANTINED_SCRIPT_SUFFIXES = frozenset(
+    {".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".rb", ".pl", ".ps1"}
+)
 _ALLOWED_SKILL_ORIGINS = frozenset(
     {
         "UPSTREAM_VERBATIM",
@@ -1487,6 +1496,11 @@ def verify_skills_lock(repo_root: Path, skills_lock: dict[str, Any]) -> None:
     if not isinstance(skills, list) or len(skills) != int(skills_lock.get("skills_count", -1)):
         raise ValueError("UPSTREAM_SKILLS_LOCK.json skills list length mismatch")
     skills_dir = repo_root / ".claude" / "skills"
+    if (skills_dir / "__init__.py").exists():
+        raise ValueError(
+            "Quarantine violation (D2A-03 / Issue #778): "
+            ".claude/skills must never contain __init__.py"
+        )
 
     def _verify_one(entry: dict[str, Any]) -> None:
         name = str(entry["skill"])
@@ -1496,6 +1510,17 @@ def verify_skills_lock(repo_root: Path, skills_lock: dict[str, Any]) -> None:
         skill_dir = skills_dir / name
         if not skill_dir.is_dir():
             raise ValueError(f"Missing SKILL.md for locked skill: {name}")
+        if entry.get("upstream_repo") in QUARANTINED_NON_EXEC_SKILL_REPOS:
+            for item in skill_dir.rglob("*"):
+                if item.is_file() and item.suffix.lower() in _QUARANTINED_SCRIPT_SUFFIXES:
+                    mode = stat.S_IMODE(item.stat().st_mode)
+                    if mode & 0o111:
+                        rel_item = item.relative_to(repo_root).as_posix()
+                        raise ValueError(
+                            "Quarantine violation (D2A-03 / Issue #778): "
+                            f"vendored skill script {rel_item} has execute bits set "
+                            f"({oct(mode)})"
+                        )
         actual_dir_sha, actual_skill_sha = _compute_skill_digests(skill_dir)
         if actual_skill_sha is None:
             raise ValueError(f"Missing SKILL.md for locked skill: {name}")

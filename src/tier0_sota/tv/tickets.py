@@ -7565,20 +7565,27 @@ def build_tv_watchlist_sync_payload(
     }
 
 
-def _detect_local_mcp_parity(pine_ref: Mapping[str, Any]) -> dict[str, Any]:
-    """Collect honest local MCP parity versions/counts (zero fabricated cloud state)."""
+def _detect_local_mcp_parity(
+    pine_ref: Mapping[str, Any],
+    *,
+    nautilus_smoke: Mapping[str, Any] | None = None,
+    edgartools_receipt: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Collect empirical local MCP parity versions/counts (zero unmeasured VERIFIED_PASS)."""
     try:
         edgar_ver = importlib_metadata.version("edgartools")
     except importlib_metadata.PackageNotFoundError:
         edgar_ver = "not_installed"
     nautilus_script = _resolve_repo_pine_dir().parent / "scripts" / "nautilus_mcp_server.py"
-    nautilus_tools_n = 12
-    if nautilus_script.is_file():
+    nautilus_script_exists = nautilus_script.is_file()
+    nautilus_tools_n = 0
+    if nautilus_script_exists:
         with contextlib.suppress(OSError):
             src = nautilus_script.read_text(encoding="utf-8")
             found = src.count("@mcp.tool")
             if found > 0:
                 nautilus_tools_n = found
+
     pine_valid = _opt_int(
         pine_ref.get("valid_count")
         if pine_ref.get("valid_count") is not None
@@ -7587,27 +7594,71 @@ def _detect_local_mcp_parity(pine_ref: Mapping[str, Any]) -> dict[str, Any]:
     )
     if pine_valid is None:
         raw_fns = pine_ref.get("validated_functions")
-        pine_valid = len(raw_fns) if isinstance(raw_fns, Sequence) else 48
+        pine_valid = (
+            len(raw_fns)
+            if isinstance(raw_fns, Sequence) and not isinstance(raw_fns, (str, bytes))
+            else 0
+        )
     pine_invalid = _opt_int(pine_ref.get("invalid_count"), min_val=0) or 0
+    pine_status_raw = str(pine_ref.get("status") or "").strip()
+    if pine_status_raw:
+        pine_status = pine_status_raw
+    elif pine_ref.get("ok") is True and pine_valid > 0 and pine_invalid == 0:
+        pine_status = "VERIFIED_PASS"
+    else:
+        pine_status = "UNVERIFIED"
+
+    smoke_map: Mapping[str, Any] = nautilus_smoke if isinstance(nautilus_smoke, Mapping) else {}
+    nautilus_verified = _opt_int(
+        smoke_map.get("tools_verified")
+        if smoke_map.get("tools_verified") is not None
+        else smoke_map.get("passed_tools"),
+        min_val=0,
+    )
+    smoke_status_raw = str(smoke_map.get("status") or "").strip()
+    if smoke_status_raw:
+        nautilus_status = smoke_status_raw
+    elif smoke_map.get("ok") is True and (nautilus_verified or 0) > 0:
+        nautilus_status = "VERIFIED_PASS"
+    elif not nautilus_script_exists:
+        nautilus_status = "UNAVAILABLE"
+    else:
+        nautilus_status = "UNVERIFIED"
+    if nautilus_verified is None:
+        nautilus_verified = 0
+
+    edgar_map: Mapping[str, Any] = (
+        edgartools_receipt if isinstance(edgartools_receipt, Mapping) else {}
+    )
+    edgar_status_raw = str(edgar_map.get("status") or "").strip()
+    if edgar_ver == "not_installed":
+        edgar_status = "UNAVAILABLE"
+    elif edgar_status_raw:
+        edgar_status = edgar_status_raw
+    elif edgar_map.get("ok") is True:
+        edgar_status = "VERIFIED_PASS"
+    else:
+        edgar_status = "UNVERIFIED"
+
     return {
         "pinescript_mcp": {
             "package": str(pine_ref.get("package") or "pinescript-mcp==0.7.7"),
             "valid_functions": pine_valid,
             "total_functions": pine_valid + pine_invalid,
             "invalid_functions": pine_invalid,
-            "status": str(pine_ref.get("status") or "VERIFIED_PASS"),
+            "status": pine_status,
         },
         "nautilus_engine": {
             "tools_count": nautilus_tools_n,
-            "tools_verified": nautilus_tools_n,
+            "tools_verified": nautilus_verified,
             "environment": "SANDBOX",
             "live_execution_enabled": False,
-            "status": "VERIFIED_PASS",
+            "status": nautilus_status,
         },
         "edgartools": {
             "version": edgar_ver,
             "pit_safe": True,
-            "status": "VERIFIED_PASS" if edgar_ver != "not_installed" else "UNAVAILABLE",
+            "status": edgar_status,
         },
     }
 
@@ -7844,7 +7895,17 @@ def refresh_tv_mcp_sync_receipt(
         "tv_role": "secondary_overlay_and_screener_alerts",
     }
 
-    refreshed["local_mcp_parity"] = _detect_local_mcp_parity(merged_pine)
+    raw_naut_smoke = existing_receipt.get("nautilus_mcp_smoke_receipt") or cloud_manifest.get(
+        "nautilus_mcp_smoke_receipt"
+    )
+    raw_edgar_rec = existing_receipt.get("edgartools_smoke_receipt") or cloud_manifest.get(
+        "edgartools_smoke_receipt"
+    )
+    refreshed["local_mcp_parity"] = _detect_local_mcp_parity(
+        merged_pine,
+        nautilus_smoke=raw_naut_smoke if isinstance(raw_naut_smoke, Mapping) else None,
+        edgartools_receipt=raw_edgar_rec if isinstance(raw_edgar_rec, Mapping) else None,
+    )
     wl_section = watchlist_payload.get("watchlists")
     wl_map: Mapping[str, Any] = wl_section if isinstance(wl_section, Mapping) else {}
     raw_active_wl = wl_map.get("active")
@@ -8403,7 +8464,7 @@ def build_tv_layout_blueprints(
         grand_ranking=grand_ranking,
     )
     local_mcp = _detect_local_mcp_parity({})
-    naut_tools_n = int((local_mcp.get("nautilus_engine") or {}).get("tools_count") or 12)
+    naut_tools_n = int((local_mcp.get("nautilus_engine") or {}).get("tools_count") or 0)
     recommended_layout = (
         "LAYOUT_B_CRASH_DEFENSIVE_6PANE"
         if regime_int == -1
@@ -9870,7 +9931,13 @@ def build_tv_upstream_sota_convergence_manifest(
     cloud_doc = dict(tv_cloud_sync or {})
     raw_pine_ref = cloud_doc.get("pinescript_reference_mcp") or cloud_doc.get("pinescript_mcp_ref")
     pine_ref_src: dict[str, Any] = dict(raw_pine_ref) if isinstance(raw_pine_ref, Mapping) else {}
-    local_mcp = _detect_local_mcp_parity(pine_ref_src)
+    raw_naut_smoke = cloud_doc.get("nautilus_mcp_smoke_receipt")
+    raw_edgar_rec = cloud_doc.get("edgartools_smoke_receipt")
+    local_mcp = _detect_local_mcp_parity(
+        pine_ref_src,
+        nautilus_smoke=raw_naut_smoke if isinstance(raw_naut_smoke, Mapping) else None,
+        edgartools_receipt=raw_edgar_rec if isinstance(raw_edgar_rec, Mapping) else None,
+    )
     raw_official = cloud_doc.get("official_tv_mcp")
     official_mcp: Mapping[str, Any] = raw_official if isinstance(raw_official, Mapping) else {}
     raw_compiles = (

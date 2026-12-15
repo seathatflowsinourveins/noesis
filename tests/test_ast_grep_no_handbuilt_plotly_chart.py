@@ -295,8 +295,65 @@ def test_no_handrolled_vwap_or_true_range_loop_rule(tmp_path: Path) -> None:
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, proc.stderr
+    assert proc.returncode == 1, proc.stderr
     matches = list(json.loads(proc.stdout or "[]"))
     flagged = {Path(m["file"]).name for m in matches if m.get("ruleId") == rule_id}
     assert flagged == {"bad_vwap.py", "bad_tr.py"}
-    assert all(m.get("severity") == "warning" for m in matches)
+    assert all(m.get("severity") == "error" for m in matches)
+
+    # Real repository src/tier0_sota/live/** has zero hand-rolled VWAP/TR loops (D2A-01).
+    repo_matches = _scan(REPO_ROOT, "src/tier0_sota/live", rule_filter=f"^{rule_id}$")
+    assert repo_matches == []
+
+
+def test_no_vendored_skill_script_execution_rule(tmp_path: Path) -> None:
+    """D2A-03: blocks referencing or executing scripts under .claude/skills/** (Issue #778)."""
+    rule_id = "no-vendored-skill-script-execution"
+    documents = RULES_PATH.read_text(encoding="utf-8").split("\n---\n")
+    matching = [doc for doc in documents if re.search(rf"(?m)^id:\s*{rule_id}\s*$", doc)]
+    assert len(matching) == 1
+
+    (tmp_path / "sgconfig.yml").write_text("ruleDirs:\n  - rules\n", encoding="utf-8")
+    (tmp_path / "rules").mkdir()
+    (tmp_path / "rules" / f"{rule_id}.yml").write_text(matching[0], encoding="utf-8")
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+
+    (scripts_dir / "bad_py_exec.py").write_text(
+        'cmd = ["python", ".claude/skills/us-stock-analysis/scripts/fetch.py"]\n',
+        encoding="utf-8",
+    )
+    (scripts_dir / "bad_sh_exec.py").write_text(
+        'path = ".claude/skills/demo/run.sh"\n',
+        encoding="utf-8",
+    )
+    (scripts_dir / "clean_doc_only.py").write_text(
+        'skills_root = ".claude/skills"\ndoc_path = ".claude/skills/us-stock-analysis/SKILL.md"\n',
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [
+            _ast_grep(),
+            "scan",
+            "--config",
+            str(tmp_path / "sgconfig.yml"),
+            "--filter",
+            f"^{rule_id}$",
+            "--json=compact",
+            "scripts",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, proc.stderr
+    matches = list(json.loads(proc.stdout or "[]"))
+    flagged = {Path(m["file"]).name for m in matches if m.get("ruleId") == rule_id}
+    assert flagged == {"bad_py_exec.py", "bad_sh_exec.py"}
+    assert all(m.get("severity") == "error" for m in matches)
+
+    # Real repository src/, scripts/, and evals/ have zero matches.
+    repo_matches = _scan(REPO_ROOT, "src", "scripts", "evals", rule_filter=f"^{rule_id}$")
+    assert repo_matches == []
