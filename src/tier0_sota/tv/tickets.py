@@ -6291,6 +6291,12 @@ _FIT_CALIBRATION_DISPLAY_CAPTION = (
 _QUARANTINED_DEC4_SHA256_PREFIXES: frozenset[str] = frozenset(
     {"9769c83d", "b0ba8d1c", "fa588dca", "ad715b57", "5b766c50"}
 )
+_QUARANTINED_DEC4_SHA256_RE = re.compile(
+    r"(?<![0-9a-f])(?:" + "|".join(sorted(_QUARANTINED_DEC4_SHA256_PREFIXES)) + r")[0-9a-f]*",
+    re.IGNORECASE,
+)
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_STRICT_INT_STR_RE = re.compile(r"^[+-]?\d+$")
 _TOP_LEVEL_TIMESTAMP_EXEMPT_KEYS: frozenset[str] = frozenset(
     {
         "generated_at_utc",
@@ -6332,6 +6338,27 @@ def _parse_iso_date_strict_10(raw: Any) -> datetime | None:
         return None
 
 
+def _strict_exact_int(raw: Any) -> int | None:
+    """Parse an exact integer without truncating fractional floats/strings like 15.5."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, Decimal):
+        if not raw.is_finite() or raw != int(raw):
+            return None
+        return int(raw)
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return None
+        return int(raw)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if _STRICT_INT_STR_RE.fullmatch(text):
+            return int(text)
+    return None
+
+
 def _all_embedded_dates_within_fit_ceiling(
     obj: Any, *, allow_top_level_timestamps: bool = False
 ) -> tuple[bool, str | None]:
@@ -6339,7 +6366,11 @@ def _all_embedded_dates_within_fit_ceiling(
     if isinstance(obj, Mapping):
         for k, v in obj.items():
             key_s = str(k)
-            if allow_top_level_timestamps and key_s in _TOP_LEVEL_TIMESTAMP_EXEMPT_KEYS:
+            if (
+                allow_top_level_timestamps
+                and key_s in _TOP_LEVEL_TIMESTAMP_EXEMPT_KEYS
+                and isinstance(v, str)
+            ):
                 continue
             ok_k, reason_k = _all_embedded_dates_within_fit_ceiling(
                 key_s, allow_top_level_timestamps=False
@@ -6367,16 +6398,14 @@ def _all_embedded_dates_within_fit_ceiling(
 
 
 def _scan_fit_document_provenance_hazards(obj: Any) -> tuple[bool, str | None]:
-    """Recursively reject quarantine flags, Dec-4 hashes, and post-wall/leak flags anywhere."""
+    """Recursively reject quarantine flags/statuses, Dec-4 hashes, and post-wall/leak flags."""
     if isinstance(obj, Mapping):
         for k, v in obj.items():
             kl = str(k).strip().lower()
             if kl == "quarantined" and v is not None and v is not False:
                 return False, "quarantined_source"
-            if any(tok in kl for tok in ("sha256", "hash", "digest")) and isinstance(v, str):
-                h_low = v.strip().lower().removeprefix("sha256:")
-                if any(h_low.startswith(pref) for pref in _QUARANTINED_DEC4_SHA256_PREFIXES):
-                    return False, "quarantined_dec4_source"
+            if kl == "status" and isinstance(v, str) and "quarantined" in v.strip().lower():
+                return False, "quarantined_status"
             if any(tok in kl for tok in ("touched", "postwall", "post_wall", "holdout_leak")) and (
                 type(v) is not bool or v is not False
             ):
@@ -6384,6 +6413,9 @@ def _scan_fit_document_provenance_hazards(obj: Any) -> tuple[bool, str | None]:
             ok, reason = _scan_fit_document_provenance_hazards(v)
             if not ok:
                 return False, reason
+    elif isinstance(obj, str):
+        if _QUARANTINED_DEC4_SHA256_RE.search(obj):
+            return False, "quarantined_dec4_source"
     elif isinstance(obj, Sequence) and not isinstance(obj, (str, bytes)):
         for item in obj:
             ok, reason = _scan_fit_document_provenance_hazards(item)
@@ -6620,32 +6652,34 @@ def _summarize_early_mover_tuning(
         if optuna_blk.get("n_trials") is not None
         else optuna_blk.get("complete_trials")
     )
+    raw_primary_top_k = (
+        metrics_map.get("top_k") if metrics_map.get("top_k") is not None else doc.get("top_k")
+    )
+    primary_top_k_int = _strict_exact_int(raw_primary_top_k)
+    primary_top_k_ok = raw_primary_top_k is None or primary_top_k_int == 15
+
     cal_top_k = (
         cal_fallback.get("top_k")
         if cal_fallback.get("top_k") is not None
         else cal_source.get("top_k")
     )
-    declared_top_k = _opt_int(
-        metrics_map.get("top_k")
-        if metrics_map.get("top_k") is not None
-        else doc.get("top_k")
-        if doc.get("top_k") is not None
-        else cal_top_k
-    )
-    if declared_top_k is not None and declared_top_k != 15:
+    cal_top_k_int = _strict_exact_int(cal_top_k)
+    cal_top_k_ok = cal_top_k is None or cal_top_k_int == 15
+
+    if not primary_top_k_ok:
         raw_recall = None
+    elif metrics_map.get("recall_at_top15") is not None:
+        raw_recall = metrics_map.get("recall_at_top15")
+    elif doc.get("recall_at_top15") is not None:
+        raw_recall = doc.get("recall_at_top15")
+    elif not cal_top_k_ok:
+        raw_recall = None
+    elif cal_fallback.get("recall_at_top15") is not None:
+        raw_recall = cal_fallback.get("recall_at_top15")
+    elif cal_top_k_int == 15:
+        raw_recall = cal_fallback.get("recall_at_k")
     else:
-        raw_recall = (
-            metrics_map.get("recall_at_top15")
-            if metrics_map.get("recall_at_top15") is not None
-            else doc.get("recall_at_top15")
-            if doc.get("recall_at_top15") is not None
-            else cal_fallback.get("recall_at_top15")
-            if cal_fallback.get("recall_at_top15") is not None
-            else cal_fallback.get("recall_at_k")
-            if declared_top_k == 15
-            else None
-        )
+        raw_recall = None
     raw_ttfd = (
         metrics_map.get("median_time_to_first_detect_mins")
         if metrics_map.get("median_time_to_first_detect_mins") is not None
@@ -6660,6 +6694,7 @@ def _summarize_early_mover_tuning(
         if doc.get("mean_post_detect_mfe_capture_pct") is not None
         else cal_fallback.get("mean_post_detect_mfe_capture_pct")
     )
+    cohort_val = doc.get("cohort_id") or doc.get("cohort") or doc.get("sessions")
     return {
         "present": True,
         "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
@@ -6670,6 +6705,7 @@ def _summarize_early_mover_tuning(
         "schema_version": doc.get("schema_version"),
         "generated_at_utc": doc.get("generated_at_utc"),
         "tuning_run_id": doc.get("tuning_run_id") or doc.get("mlflow_run_id"),
+        "cohort_id": cohort_val,
         "study_name": doc.get("study_name") or optuna_blk.get("study_name"),
         "trials_count": _opt_int(raw_trials),
         "prewall_cutoff": declared_cutoff,
@@ -6677,7 +6713,7 @@ def _summarize_early_mover_tuning(
         "median_time_to_first_detect_mins": _opt_float(raw_ttfd),
         "mean_post_detect_mfe_capture_pct": _opt_float(raw_mfe),
         "calibrated_recall_at_k": _opt_float(cal_fallback.get("recall_at_k")),
-        "calibrated_top_k": _opt_int(cal_top_k),
+        "calibrated_top_k": cal_top_k_int,
         "calibrated_median_lead_minutes_to_peak": _opt_float(
             cal_fallback.get("median_lead_minutes_to_peak")
         ),
@@ -6728,8 +6764,8 @@ def _summarize_historical_audit(doc: Mapping[str, Any] | None) -> dict[str, Any]
     hist_top_k = (
         prewall_map.get("top_k") if prewall_map.get("top_k") is not None else doc.get("top_k")
     )
-    hist_top_k_int = _opt_int(hist_top_k)
-    if hist_top_k_int is not None and hist_top_k_int != 15:
+    hist_top_k_int = _strict_exact_int(hist_top_k)
+    if hist_top_k is not None and hist_top_k_int != 15:
         raw_recall = None
     else:
         raw_recall = (
@@ -6763,6 +6799,15 @@ def _summarize_historical_audit(doc: Mapping[str, Any] | None) -> dict[str, Any]
         if nvda_map.get("session_high_px") is not None
         else nvda_map.get("session_high")
     )
+    hist_weights = (
+        doc.get("best_weights")
+        or doc.get("weights")
+        or doc.get("tuned_weights")
+        or doc.get("calibrated_weights")
+        or doc.get("calibrated_scanner_weights")
+        or {}
+    )
+    hist_cohort = doc.get("cohort_id") or doc.get("cohort") or doc.get("sessions")
     return {
         "present": True,
         "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
@@ -6773,12 +6818,14 @@ def _summarize_historical_audit(doc: Mapping[str, Any] | None) -> dict[str, Any]
         "schema_version": doc.get("schema_version"),
         "generated_at_utc": doc.get("generated_at_utc"),
         "tuning_run_id": doc.get("tuning_run_id") or doc.get("mlflow_run_id"),
+        "cohort_id": hist_cohort,
+        "best_weights": dict(hist_weights) if isinstance(hist_weights, Mapping) else {},
         "prewall_cutoff": declared_cutoff,
         "recall_at_top15": _opt_float(raw_recall),
         "median_time_to_first_detect_mins": _opt_float(raw_ttfd),
         "mean_post_detect_mfe_capture_pct": _opt_float(raw_mfe),
         "calibrated_recall_at_k": _opt_float(prewall_map.get("recall_at_k")),
-        "calibrated_top_k": _opt_int(hist_top_k),
+        "calibrated_top_k": hist_top_k_int,
         "calibrated_median_lead_minutes_to_peak": _opt_float(
             prewall_map.get("median_lead_minutes_to_peak")
         ),
@@ -8326,6 +8373,10 @@ def refresh_tickets_from_paths(
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Load local mover/bundle manifests and atomically emit full TV SOTA Pack artifacts."""
+    if not _is_native_pine_target_dir(out_dir):
+        raise ValueError(
+            f"Refusing to write TV SOTA pack to non-native filesystem destination: {out_dir}"
+        )
     movers = json.loads(movers_path.read_text(encoding="utf-8"))
     bundle = (
         json.loads(bundle_path.read_text(encoding="utf-8"))
@@ -8436,6 +8487,10 @@ def refresh_tickets_from_paths(
     # Sync canonical Pine scripts to destination BEFORE building receipt/layout/convergence,
     # keeping `synced_pine_shas` immutable so receipt write verifies on-disk parity against sync.
     synced_pine_shas = sync_pine_scripts_to_pack(out_dir, write=True)
+    if not _is_native_pine_source_dir(out_dir):
+        raise ValueError(
+            f"Refusing to write TV SOTA pack after non-native destination check: {out_dir}"
+        )
     pine_shas = dict(synced_pine_shas)
     ex_map = _build_exchange_map_from_movers(movers, manifest_dir=manifest_dir)
     grand_ranking = _resolve_grand_market_ranking(movers, manifest_dir=manifest_dir)
@@ -9152,23 +9207,33 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
             return False
         cutoff = summary.get("declared_fit_cutoff_iso")
         digest = summary.get("source_doc_sha256")
+        dt = _parse_iso_date_strict_10(cutoff)
         return (
             summary.get("present") is True
             and summary.get("status") == "ACCEPTED_INSAMPLE_FIT_ONLY"
-            and isinstance(cutoff, str)
-            and bool(_parse_iso_date_strict_10(cutoff))
+            and dt is not None
+            and dt.date() <= _STRICT_PREWALL_FIT_CUTOFF_DATE
             and isinstance(digest, str)
-            and len(digest.strip()) == 64
+            and bool(_HEX64_RE.fullmatch(digest.strip()))
         )
 
     tune_ok = _is_accepted_fit_summary(tune)
     audit_ok = _is_accepted_fit_summary(audit)
+    audit_w = audit.get("best_weights") if isinstance(audit, Mapping) else None
+    tune_w = tune.get("best_weights") if isinstance(tune, Mapping) else None
     same_fit_run = (
         audit_ok
         and tune_ok
         and audit.get("declared_fit_cutoff_iso") == tune.get("declared_fit_cutoff_iso")
         and bool(audit.get("tuning_run_id"))
         and str(audit.get("tuning_run_id")) == str(tune.get("tuning_run_id"))
+        and bool(audit.get("cohort_id"))
+        and audit.get("cohort_id") == tune.get("cohort_id")
+        and isinstance(audit_w, Mapping)
+        and bool(audit_w)
+        and isinstance(tune_w, Mapping)
+        and bool(tune_w)
+        and dict(audit_w) == dict(tune_w)
     )
     primary_fit = audit if audit_ok else (tune if tune_ok else {})
     secondary_fit = tune if same_fit_run else {}

@@ -2691,6 +2691,19 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
     trunc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TruncHandler)
     trunc_port = trunc_srv.server_address[1]
     threading.Thread(target=trunc_srv.serve_forever, daemon=True).start()
+
+    stall_release = threading.Event()
+
+    class _StallBeforeHeadersHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            stall_release.wait(timeout=3.0)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    stall_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StallBeforeHeadersHandler)
+    stall_port = stall_srv.server_address[1]
+    threading.Thread(target=stall_srv.serve_forever, daemon=True).start()
     dead_port = _closed_port()
 
     try:
@@ -2784,6 +2797,30 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
         assert leg_am_hits == [] and leg_prom_hits == []
         assert {r["state"] for r in trunc_rows} == {"SOURCE_RESPONSE_READ_ERROR"}
 
+        # 5b2. Primary that accepts TCP but stalls before HTTP headers NEVER falls back to legacy.
+        orig_fetch_checked = openbb_main._fetch_loopback_json_checked
+        monkeypatch.setattr(
+            openbb_main,
+            "_fetch_loopback_json_checked",
+            lambda u, *, expected_type=None, timeout=1.5: orig_fetch_checked(
+                u, expected_type=expected_type, timeout=0.15
+            ),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{stall_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{stall_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        stall_rows = openbb_main.live_momentum_alerts()
+        assert leg_am_hits == [] and leg_prom_hits == []
+        assert {r["state"] for r in stall_rows} == {"SOURCE_RESPONSE_READ_ERROR"}
+        monkeypatch.setattr(openbb_main, "_fetch_loopback_json_checked", orig_fetch_checked)
+
         # 5c. Prometheus error/empty/malformed-data envelopes never masquerade as healthy empty [].
         monkeypatch.setattr(
             openbb_main, "_DEFAULT_ALERTMANAGER_URLS", (f"http://127.0.0.1:{empty_port}",)
@@ -2831,6 +2868,7 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
             assert len(dis_rows) == 2
             assert {r["state"] for r in dis_rows} == {"SOURCE_DISALLOWED_URL"}
     finally:
+        stall_release.set()
         for srv in (
             am_srv,
             prom_srv,
@@ -2843,6 +2881,7 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
             prom_empty_obj_srv,
             prom_bad_data_srv,
             trunc_srv,
+            stall_srv,
         ):
             srv.shutdown()
             srv.server_close()

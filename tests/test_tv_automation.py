@@ -7708,3 +7708,131 @@ def test_item1041_astra_r1_adversarial_fit_quickstart_pine_hardening(
     assert tickets_mod.sync_pine_scripts_to_pack(non_native_dest, write=True) == {}
     assert not non_native_dest.exists()
     assert tickets_mod._resolve_repo_pine_dir() == Path("/nonexistent")
+
+    # Astra R2 P2-2: refresh_tickets_from_paths refuses non-native destination BEFORE any writes.
+    movers_nn = tmp_path / "movers_nn.json"
+    movers_nn.write_text(
+        json.dumps(
+            {"generated_at_utc": "2026-12-14T15:00:00Z", "active_session": "RTH", "entries": []}
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="non-native filesystem destination"):
+        tickets_mod.refresh_tickets_from_paths(
+            movers_path=movers_nn,
+            out_dir=non_native_dest,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+        )
+    assert not non_native_dest.exists()
+
+    # Astra R2 P1-1: source_hashes list, filename-keyed digest map, nested status=QUARANTINED,
+    # and post-cutoff date inside non-string timestamp-exempt object are all rejected.
+    assert (
+        tickets_mod._summarize_early_mover_tuning(
+            {**valid_fit, "source_hashes": ["9769c83ddeadbeef"]}
+        )["present"]
+        is False
+    )
+    assert (
+        tickets_mod._summarize_early_mover_tuning(
+            {**valid_fit, "digests": {"cal.json": "b0ba8d1c12345678"}}
+        )["present"]
+        is False
+    )
+    assert (
+        tickets_mod._summarize_early_mover_tuning(
+            {**valid_fit, "metadata": {"status": "QUARANTINED"}}
+        )["present"]
+        is False
+    )
+    assert (
+        tickets_mod._summarize_early_mover_tuning(
+            {**valid_fit, "generated_at_utc": {"holdout": "2026-10-08"}}
+        )["present"]
+        is False
+    )
+
+    # Astra R2 P1-2: Quickstart rejects non-hex SHA ("z"*64) and declared cutoff > 2026-10-01.
+    qs_bad_sha = tickets_mod.render_tv_layout_quickstart_markdown(
+        {
+            "active_session": "RTH",
+            "early_mover_tuning_summary": {
+                "present": True,
+                "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                "declared_fit_cutoff_iso": "2026-10-01",
+                "source_doc_sha256": "z" * 64,
+                "recall_at_top15": 0.91,
+            },
+        }
+    )
+    assert "Held back" in qs_bad_sha and "91.0%" not in qs_bad_sha
+    qs_post_cutoff = tickets_mod.render_tv_layout_quickstart_markdown(
+        {
+            "active_session": "RTH",
+            "early_mover_tuning_summary": {
+                "present": True,
+                "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                "declared_fit_cutoff_iso": "2026-10-08",
+                "source_doc_sha256": "a" * 64,
+                "recall_at_top15": 0.91,
+            },
+        }
+    )
+    assert "Held back" in qs_post_cutoff and "2026-10-08" not in qs_post_cutoff
+
+    # Astra R2 P1-3: Quickstart never mixes metrics across different cohorts/weights even when
+    # tuning_run_id and declared_fit_cutoff_iso match.
+    qs_diff_cohort = tickets_mod.render_tv_layout_quickstart_markdown(
+        {
+            "active_session": "RTH",
+            "historical_early_mover_audit_summary": {
+                "present": True,
+                "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                "declared_fit_cutoff_iso": "2026-10-01",
+                "source_doc_sha256": "a" * 64,
+                "tuning_run_id": "run-same",
+                "cohort_id": "cohort-A",
+                "best_weights": {"move_weight": 4.0},
+                "recall_at_top15": 0.61,
+                "median_time_to_first_detect_mins": None,
+            },
+            "early_mover_tuning_summary": {
+                "present": True,
+                "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                "declared_fit_cutoff_iso": "2026-10-01",
+                "source_doc_sha256": "b" * 64,
+                "tuning_run_id": "run-same",
+                "cohort_id": "cohort-B",
+                "best_weights": {"move_weight": 4.0},
+                "recall_at_top15": 0.95,
+                "median_time_to_first_detect_mins": 4.2,
+            },
+        }
+    )
+    assert "61.0%" in qs_diff_cohort and "4.2m" not in qs_diff_cohort
+
+    # Astra R2 P2-1: Primary top_k=15 never promotes calibrated top_k=10 recall_at_k,
+    # and fractional top_k=15.5 never truncates to 15.
+    primary_k15_no_rec = {
+        **{k: v for k, v in valid_fit.items() if k != "validation_metrics"},
+        "top_k": 15,
+    }
+    hist_cal_k10 = {
+        **{k: v for k, v in valid_fit.items() if k != "validation_metrics"},
+        "holdout_metrics": {"calibrated": {"recall_at_k": 0.61, "top_k": 10}},
+    }
+    cross_k_sum = tickets_mod._summarize_early_mover_tuning(
+        primary_k15_no_rec, historical_audit=hist_cal_k10
+    )
+    assert cross_k_sum["recall_at_top15"] is None
+    assert cross_k_sum["calibrated_recall_at_k"] == pytest.approx(0.61)
+
+    frac_k_sum = tickets_mod._summarize_early_mover_tuning(
+        {**valid_fit, "validation_metrics": {"recall_at_top15": 0.72, "top_k": 15.5}}
+    )
+    assert frac_k_sum["recall_at_top15"] is None
+    frac_hist_sum = tickets_mod._summarize_historical_audit(
+        {**valid_fit, "prewall_benchmark": {"recall_at_k": 0.72, "top_k": 15.5}}
+    )
+    assert frac_hist_sum["recall_at_top15"] is None

@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import http.client
 import json
 import math
 import os
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -3865,13 +3867,32 @@ def _service_source_label(service: str, base_url: str | None, fallback_port: int
     return f"{service}:{fallback_port}"
 
 
+def _is_connect_unavailable_error(exc: BaseException) -> bool:
+    """Return True strictly for pre-connection transport refusal/unreachable errors."""
+    if isinstance(
+        exc, (TimeoutError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError)
+    ):
+        return False
+    if isinstance(exc, (ConnectionRefusedError, FileNotFoundError, socket.gaierror)):
+        return True
+    if isinstance(exc, OSError):
+        return exc.errno in {
+            errno.ECONNREFUSED,
+            errno.ENETUNREACH,
+            errno.EHOSTUNREACH,
+            errno.EADDRNOTAVAIL,
+            errno.ENOENT,
+        }
+    return False
+
+
 def _fetch_loopback_json_checked(
     url: str,
     *,
     expected_type: type[Any] | None = None,
     timeout: float = 1.5,
 ) -> tuple[str, Any, str | None]:
-    """Fetch loopback JSON distinguishing connect refusal from HTTP/read/JSON/URL failures."""
+    """Fetch loopback JSON distinguishing connect refusal from header/body/HTTP/JSON faults."""
     if _normalize_loopback_service_url(url) is None:
         return "disallowed_url", None, "non_loopback_or_malformed_url"
     try:
@@ -3882,11 +3903,13 @@ def _fetch_loopback_json_checked(
         return "response_read_error", None, type(exc).__name__
     except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", exc)
-        if isinstance(reason, http.client.HTTPException):
-            return "response_read_error", None, type(reason).__name__
-        return "transport_error", None, type(reason).__name__
+        if isinstance(reason, BaseException) and _is_connect_unavailable_error(reason):
+            return "transport_error", None, type(reason).__name__
+        return "response_read_error", None, type(reason).__name__
     except (OSError, TimeoutError) as exc:
-        return "transport_error", None, type(exc).__name__
+        if _is_connect_unavailable_error(exc):
+            return "transport_error", None, type(exc).__name__
+        return "response_read_error", None, type(exc).__name__
     try:
         with resp:
             raw_body = resp.read().decode("utf-8", errors="replace")
