@@ -8160,9 +8160,14 @@ def test_prewall_ushape_tod_rvol_curve_early_close_and_flat_vs_shock_open(
         )
         return sc.scan(top_k=10, now_utc=scan_utc)
 
-    def _mk_snap(px: float, prev_c: float, dvol: float, pvol: float) -> SimpleNamespace:
+    def _mk_snap(
+        at: datetime, px: float, prev_c: float, dvol: float, pvol: float
+    ) -> SimpleNamespace:
         return SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
+            latest_trade=SimpleNamespace(price=px, size=100, timestamp=at),
+            latest_quote=SimpleNamespace(
+                bid_price=px - 0.01, ask_price=px + 0.01, bid_size=100, ask_size=100, timestamp=at
+            ),
             daily_bar=SimpleNamespace(open=prev_c, close=px, volume=dvol, vwap=(prev_c + px) / 2.0),
             previous_daily_bar=SimpleNamespace(close=prev_c, volume=pvol),
         )
@@ -8190,8 +8195,8 @@ def test_prewall_ushape_tod_rvol_curve_early_close_and_flat_vs_shock_open(
         ],
     }
     reg_snaps = {
-        "FLAT": _mk_snap(51.8, 50.0, flat_daily_vol, 10_000_000.0),
-        "SOXS": _mk_snap(31.8, 30.0, shock_daily_vol, 10_000_000.0),
+        "FLAT": _mk_snap(reg_945_utc, 51.8, 50.0, flat_daily_vol, 10_000_000.0),
+        "SOXS": _mk_snap(reg_945_utc, 31.8, 30.0, shock_daily_vol, 10_000_000.0),
     }
     reg_doc = _run_open15_scan(reg_945_utc, reg_snaps, reg_bars)
     reg_by_sym = {e["symbol"]: e for e in reg_doc["entries"]}
@@ -8214,7 +8219,7 @@ def test_prewall_ushape_tod_rvol_curve_early_close_and_flat_vs_shock_open(
             for i in range(15)
         ]
     }
-    bf_snaps = {"SOXS": _mk_snap(31.6, 30.0, 1_600_000.0, 10_000_000.0)}
+    bf_snaps = {"SOXS": _mk_snap(bf_945_utc, 31.6, 30.0, 1_600_000.0, 10_000_000.0)}
     bf_doc = _run_open15_scan(bf_945_utc, bf_snaps, bf_bars)
     bf_by_sym = {e["symbol"]: e for e in bf_doc["entries"]}
     assert bf_doc["full_market_sweep_summary"]["tod_rvol_early_close"] is True
