@@ -4819,13 +4819,13 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "command": (
             "env -u INSPECT_LOG_DIR NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
             "RAYON_NUM_THREADS=1 nice -n 19 $HOME/noesis/.venv/bin/python -m pytest -p"
-            " no:xdist --basetemp=$TMPDIR/k1030-measure4 -p no:cacheprovider "
+            " no:xdist --basetemp=$TMPDIR/k1030-measure6 -p no:cacheprovider "
             "--junitxml=.github/test-durations-delta.xml "
             "tests/test_item1030_paper_sizing.py # (additional suite appended to preserved "
-            "Mode B suites from 452be902b53e70b996000048f9bc64036da632d3)"
+            "Mode B suites from 340204ff218bb8a5fdcd4458bf147e01b8f6ba19)"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T12:45:25+00:00",
+        "measured_at": "2026-12-15T12:52:28+00:00",
         "base_pair_count": 9624,
         "base_pairs_sha256": "e6efb54ce9b34ff656f226cec8eaceab83cf9028b217229ef2751499c7c61e97",
         "unchanged_pair_count": 9624,
@@ -4853,17 +4853,18 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1030_paper_sizing.py::test_missing_equity_and_unobserved_attribution",
             "tests/test_item1030_paper_sizing.py::test_offline_plan_uses_available_probe",
             "tests/test_item1030_paper_sizing.py::test_stale_or_failed_followup_keeps_last_observation",
+            "tests/test_item1030_paper_sizing.py::test_submit_uses_new_observation_without_mutating_plan_or_journal",
             "tests/test_item1030_paper_sizing.py::test_supervisor_replay_preserves_read_clock_and_lane",
             "tests/test_item1030_paper_sizing.py::test_unverified_submission_is_tagged_and_still_permitted",
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "c1da755ed23da1bed670e2446d0b1adee2bb4bc3656921cf20497ddcb5aaf681",
-        "delta_pairs_sha256": "0908519700b1fcfe3b8a933ec477e6f7afcbc3dd66496742a69ed3c418ec9fdb",
+        "junit_xml_sha256": "04ccbd1ba01a65de0a086530899fb5fbf6df74a4eaa7e74b5124c59dda8666e5",
+        "delta_pairs_sha256": "eb9ffc509cfe1d863a34b3ae259a9e736301edcf9bc79679ae04f0789127256a",
     },
-    "pair_count": 9649,
-    "pairs_sha256": "a84df2963fea0738611d4ad5fb194ccc486814744fcb406c9b55670067394aa6",
-    "provenance_sha256": "44a84c6dc58104c8dba819963ebab10e0b433e651a91659c81a096a4e2a59cb9",
+    "pair_count": 9650,
+    "pairs_sha256": "9688baa1305377ea1cd640d0279cb0cc93045334f93524182a8063c9528711bc",
+    "provenance_sha256": "d5c8d16c3f1f65b00c0987b906cfa860cd6857a711a218b61d73afd9742ae864",
 }
 
 
