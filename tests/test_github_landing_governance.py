@@ -4830,20 +4830,30 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
+            "# Original suite at 31af068f\n"
             'env -u INSPECT_LOG_DIR TMPDIR="$HOME/.cache/pytest-tmp" OMP_NUM_THREADS=1 '
             "MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
             "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
             '"$HOME"/noesis/.venv/bin/python -m pytest -p no:xdist -p no:cacheprovider '
             '--basetemp="$TMPDIR/k1027b-delta97a8" '
             "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_item1027_observer_feed_boundary.py"
+            "tests/test_item1027_observer_feed_boundary.py\n"
+            "# Additional suite at 7c7c2c17, retained alongside the original in the XML\n"
+            'env -u INSPECT_LOG_DIR TMPDIR="$HOME/.cache/pytest-tmp" OMP_NUM_THREADS=1 '
+            "MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
+            "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
+            '"$HOME"/noesis/.venv/bin/python -m pytest -p no:xdist -p no:cacheprovider '
+            '--basetemp="$TMPDIR/k1027b-r1-delta" '
+            "--junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1027_observer_feed_boundary.py::test_boundary_preserves_preset_bundle"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T15:03:31.830921+00:00",
+        "measured_at": "2026-12-15T16:06:40.836949+00:00",
         "base_pair_count": 9654,
         "base_pairs_sha256": "10ebd380c800677d02a7e2942a37e69fa21e937d1a25f30af42954ed26a588aa",
         "unchanged_pair_count": 9654,
         "added_node_ids": [
+            "tests/test_item1027_observer_feed_boundary.py::test_boundary_preserves_preset_bundle",
             (
                 "tests/test_item1027_observer_feed_boundary.py::"
                 "test_boundary_requires_a_completed_bars_request"
@@ -4992,12 +5002,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "e683155dd9fcb56ab268651c5ec399421a19e2bdac2bbfc0b331a783abd4850e",
-        "delta_pairs_sha256": "dffdc69e6257757ebf7993a9fdf7fce2399f35a79d4bbe483ba0758325df2038",
+        "junit_xml_sha256": "68301e779f076eb2bec8a2bab294b839b1d430edb047d0f660a4db1c98c5c3a3",
+        "delta_pairs_sha256": "76d56a47bf7829f961b99b653c653c452c5aef1b299162a396dc02f946160cb8",
     },
-    "pair_count": 9684,
-    "pairs_sha256": "371b4b25b02fd84d154d4990c4a84d3a3e6388e046c8d28c764285ba22e31d6e",
-    "provenance_sha256": "bddf7b7e8a2671c7b6807f70d541cf4231403e1f7a65cf83a8c413a271793f0c",
+    "pair_count": 9685,
+    "pairs_sha256": "319fc65af40a3c437ebb2c2851d93f2352a34dce7be52066e81cd7786c58e2f8",
+    "provenance_sha256": "8aa5b19a5def005d3a484ce9400be441c3a2f3c72f123ce5279f8a4da535bda9",
 }
 
 

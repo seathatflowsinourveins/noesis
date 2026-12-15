@@ -2913,6 +2913,7 @@
     "tests/test_ibkr_paper_native_submitter.py::test_real_nautilus_200rc9_strategy_livenode_lifecycle_and_fail_closed_reads": 2.997,
     "tests/test_ibkr_paper_native_submitter.py::test_single_writer_flock_exclusivity_and_fail_closed_owner_checks": 0.005,
     "tests/test_ibkr_paper_native_submitter.py::test_trigger_synthetic_protective_exit_distinct_coverage_and_fail_closed_faults": 0.618,
+    "tests/test_item1027_observer_feed_boundary.py::test_boundary_preserves_preset_bundle": 0.396,
     "tests/test_item1027_observer_feed_boundary.py::test_boundary_requires_a_completed_bars_request[client]": 0.011,
     "tests/test_item1027_observer_feed_boundary.py::test_boundary_requires_a_completed_bars_request[request]": 0.011,
     "tests/test_item1027_observer_feed_boundary.py::test_boundary_requires_a_completed_bars_request[symbols]": 0.011,
