@@ -6345,12 +6345,20 @@ def build_openbb_catalyst_widget_specs() -> dict[str, dict[str, Any]]:
         },
         "tier0_catalyst_grafana_iframe": {
             "widgetId": "tier0_catalyst_grafana_iframe",
-            "name": "Grafana Catalyst Intelligence Observability (:3001)",
+            "name": "Grafana Catalyst Intelligence Observability (:13001)",
             "description": "Native Grafana 13 dashboard tracking catalyst feeds and leverage caps.",
             "category": "Tier-0 Catalyst Intelligence",
             "type": "iframe",
-            "endpoint": "http://127.0.0.1:13001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence?kiosk",
+            "endpoint": "http://127.0.0.1:13001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence",
             "gridData": {"w": 40, "h": 16},
+            "params": [
+                {
+                    "paramName": "kiosk",
+                    "value": "tv",
+                    "type": "text",
+                    "show": False,
+                }
+            ],
         },
     }
 

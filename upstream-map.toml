@@ -463,6 +463,13 @@ secondary_upstreams = ["duckdb", "pydantic"]
 feature = "Vectorized Polars and DuckDB cross-sectional ranker (Item 717 / locked H128 anti-chase orientation) emitting all 6 owner-required alert fields (daily_change_pct, ret_from_open_pct, upper_wick_frac, xs_pct_rank_1m, xs_pct_rank_sec, xs_rank_jump) with numerical parity (<1e-9), average-rank tie handling, min-cohort fail-closed gating, and order_eligible=False"
 why = "Delegates cross-sectional window ranking and strict schema validation to pinned Polars, DuckDB, and Pydantic v2 upstreams strictly off the execution order path"
 
+[files."src/tier0_sota/live/all_market_sector_ranker.py"]
+how = "integrate"
+upstream = "polars"
+secondary_upstreams = ["duckdb", "pyarrow", "pydantic"]
+feature = "All-Market 5-Pillar Quant & 11-GICS Sector Rotation Ranker (tier0.all-market-sector-rank.v1) with deterministic SEC 4-digit SIC -> 11 GICS sector mapping, direct ETF recognition, Polars/DuckDB SQL exact parity (<1e-9), locked H128 anti-chase ceiling, zero-truncation unified live snapshot loader, atomic Parquet persistence, and advisory-only order_eligible=False"
+why = "Delegates vectorized cross-sector window ranking, SQL parity verification, atomic Parquet persistence, and Pydantic v2 schema validation to pinned OSI upstreams strictly off the execution order path"
+
 [files."src/tier0_sota/live/alert_pregate.py"]
 how = "integrate"
 upstream = "pydantic"
