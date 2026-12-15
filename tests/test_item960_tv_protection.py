@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +24,8 @@ def _confirmed(
 ) -> tuple[Any, Any, Any]:
     session = "PRE_MARKET" if case == "offhours" else "RTH"
     sim = (tiers._live_sim if live else Sim)(
-        session=session, auto_fill=case not in {"unfilled", "unknown"}
+        session=session,
+        auto_fill=case not in {"unfilled", "unknown", "pending_replace", "partially_filled"},
     )
     sim.set_price("NVDA", "100")
     farm: Any
@@ -62,6 +64,13 @@ def _confirmed(
 
     def accept(req: Any) -> Any:
         order = submit(req)
+        if case in {"budget_0", "budget_1"}:
+            lane = next(iter(farm.lanes.values()))
+            now = sim.now.timestamp()
+            left = int(case[-1])
+            for _ in range(ex.unused_entry_modify_rpm_headroom(lane, now) - left):
+                assert lane.rate_budget.try_consume(now, is_exit=False)
+            return sim.inspect_order(order.id)
         if case == "unreadable":
             # The acknowledgement itself establishes exposure before the failed read.
             return sim.inspect_order(order.id)
@@ -73,6 +82,8 @@ def _confirmed(
         order = get(oid, *a, **kw)
         if case in {"unreadable", "unknown"}:
             raise TimeoutError("nested")
+        if case in {"pending_replace", "partially_filled"}:
+            return order.model_copy(update={"status": case})
         if not order.legs:
             return order
         child = order.legs[0]
@@ -80,6 +91,11 @@ def _confirmed(
             order.legs = []
         elif case == "stale":
             order.legs = [child.model_copy(update={"id": "older-child"})]
+        elif case == "older_created":
+            earlier = order.created_at - timedelta(seconds=1)
+            order.legs = [child.model_copy(update={"created_at": earlier})]
+        elif case == "fill_skew":
+            order.legs = [child.model_copy(update={"filled_qty": "1"})]
         elif case == "earlier_parent":
             order.legs = [child.model_copy(update={"parent_order_id": "other-generation"})]
         elif case == "replaced":
@@ -127,7 +143,10 @@ def _confirmed(
     if not preview:
         methods = [call.name for call in sim.calls()]
         after = methods[methods.index("submit_order") + 1 :]
-        assert after in (["get_order_by_id"], ["get_order_by_id", "get_order_by_id"])
+        if case.startswith("budget_"):
+            assert after == ["get_order_by_id"] * int(case[-1])
+        else:
+            assert after in (["get_order_by_id"], ["get_order_by_id", "get_order_by_id"])
     return result, sim, farm
 
 
@@ -154,6 +173,8 @@ def test_confirmed_fill_missing_child(tmp_path: Path, live: bool) -> None:
     [
         "other_list",
         "stale",
+        "older_created",
+        "fill_skew",
         "earlier_parent",
         "replaced",
         "ambiguous",
@@ -242,7 +263,28 @@ def test_offhours_needs_a_running_guard_and_a_fresh_print(tmp_path: Path) -> Non
     assert row["unprotected_shares_count"] == 0
 
 
-@pytest.mark.parametrize("case", ["unfilled", "unreadable", "preview", "unknown"])
+@pytest.mark.parametrize("case", ["budget_0", "budget_1"])
+def test_read_saturation_preserves_acknowledged_fill(tmp_path: Path, case: str) -> None:
+    consume = ex._consume_read_slot
+    locked = []
+
+    def take(lane: pf.AlpacaPaperLane, now: float) -> bool:
+        locked.append(lane._budget_lock.locked())
+        return consume(lane, now)
+
+    with mock.patch.object(ex, "_consume_read_slot", take):
+        receipt, sim, farm = _confirmed(tmp_path, case)
+    assert locked == [True] * (1 + int(case[-1]))
+    assert receipt["protection_status"] == "PROTECTION_PENDING"
+    assert receipt["eligible_qty"] == 0 and receipt["unresolved_qty"] == 3
+    lane = next(iter(farm.lanes.values()))
+    assert ex.unused_entry_modify_rpm_headroom(lane, sim.now.timestamp()) == 0
+    assert lane.rate_budget.try_consume(sim.now.timestamp(), is_exit=True)
+
+
+@pytest.mark.parametrize(
+    "case", ["unfilled", "unreadable", "preview", "unknown", "pending_replace", "partially_filled"]
+)
 def test_no_invented_protection_or_exit(tmp_path: Path, case: str) -> None:
     receipt, sim, _ = _confirmed(tmp_path, case, preview=case == "preview")
     if case == "preview":
@@ -256,6 +298,8 @@ def test_no_invented_protection_or_exit(tmp_path: Path, case: str) -> None:
                     "unfilled": "AWAITING_FILL",
                     "unreadable": "PROTECTION_PENDING",
                     "unknown": "SUBMITTED",
+                    "pending_replace": "SUBMITTED",
+                    "partially_filled": "SUBMITTED",
                 }[case]
             )
         )

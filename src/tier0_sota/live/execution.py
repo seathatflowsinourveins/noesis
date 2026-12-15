@@ -25243,8 +25243,9 @@ def _tv_protection_receipt(
     known = _parse_finite_decimal(acknowledged_fill)
     if known is not None and 0 < known <= qty:
         receipt.update(protection_status="PROTECTION_PENDING", unresolved_qty=float(known))
-    if not broker_id or not _consume_read_slot(lane, now.timestamp()):
-        return receipt
+    with lane._budget_lock:
+        if not broker_id or not _consume_read_slot(lane, now.timestamp()):
+            return receipt
     try:
         parent = lane.trading_client.get_order_by_id(broker_id, GetOrderByIdRequest(nested=True))
     except (APIError, OSError, AttributeError, TypeError, ValueError):
@@ -25263,7 +25264,7 @@ def _tv_protection_receipt(
     if filled is None or not 0 <= filled <= qty or (known is not None and filled < known):
         return receipt
     if not filled:
-        if _enum_text(getattr(parent, "status", None)) in _WORKING_ORDER_STATUSES | {"pending_new"}:
+        if _enum_text(getattr(parent, "status", None)) in {"new", "accepted", "pending_new"}:
             receipt.update(protection_status="AWAITING_FILL", unresolved_qty=0)
         return receipt
     receipt.update(protection_status="PROTECTION_PENDING", unresolved_qty=float(filled))
@@ -25272,8 +25273,9 @@ def _tv_protection_receipt(
         return receipt
     leg = legs[0]
     oid = str(getattr(leg, "id", None) or "")
-    if not oid or oid == broker_id or not _consume_read_slot(lane, now.timestamp()):
-        return receipt
+    with lane._budget_lock:
+        if not oid or oid == broker_id or not _consume_read_slot(lane, now.timestamp()):
+            return receipt
     try:
         child = lane.trading_client.get_order_by_id(oid)
     except (APIError, OSError, AttributeError, TypeError, ValueError):
