@@ -3555,6 +3555,11 @@ def test_eod_regt_trim_price_dip_after_partial_cancel_never_leaves_uncovered_sha
     for o in sim_zero.inspect_orders("open", "NVDA"):
         sim_zero.external_cancel(o.id)
     now_ts = sim_zero.now.timestamp()
+    # Confirm the synthetic cancellation before measuring the one-slot attach.
+    # A missing row alone still requires a separate, budgeted by-ID check.
+    zero_guard = zero_guards["NVDA"]
+    zero_guard._fetch_from(execution._LadderReads(zero_guard, protective=True, now_s=now_ts))
+    assert zero_guard.child is None
     _leave_exit_tokens_for_the_trim(zero_lane, now_ts, 1)
     pairs: execution._BrokerPairs = {}
     res_z1 = execution.reconcile_eod_regt_trims(
@@ -3564,9 +3569,12 @@ def test_eod_regt_trim_price_dip_after_partial_cancel_never_leaves_uncovered_sha
     assert int(Decimal(str(sim_zero.get_open_position("NVDA").qty))) == 3000
     # Reuse the non-mutating trim's synthetic reads, leaving one slot for the stop.
     assert "ALPACA_PA1" in pairs
+    sim_zero.reset_call_log()
     execution.ensure_native_protective_stops(
         zero_farm, zero_guards, session="RTH", now_utc=sim_zero.now, snapshots=pairs
     )
+    assert [call.name for call in sim_zero.calls()] == ["submit_order"]
+    assert not zero_lane.rate_budget.try_consume(now_ts, is_exit=True)
     assert sum(int(Decimal(str(o.qty))) for o in sim_zero.inspect_orders("open", "NVDA")) == 3000
 
     # Now clear stops & refill budget (>= 2 slots): attaches 1052 first and trims 1948 cleanly.

@@ -1361,6 +1361,33 @@ def test_reconciliation_clock_applies_to_refresh_and_patch_readback(
     assert not budget.try_consume(now, is_exit=True)
 
 
+def test_reconciliation_clock_cannot_skip_verification_of_an_unlisted_child(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _repair(farm, guard)
+    (old,) = _resting_stops(sim, _SYM)
+    sim.external_cancel(old.id)
+    snapshot = sim.get_all_positions(), sim.get_orders()
+    now = _NOW.timestamp()
+    budget = ex.risk.ProtectiveExitRateBudget(200)
+    guard.lane.rate_budget = budget
+    for _ in range(budget.max_rpm - 1):
+        assert budget.try_consume(now, is_exit=True)
+    sim.reset_call_log()
+    with patch.object(ex.time, "time", return_value=now + 120):
+        assert _repair(farm, guard, snapshot=snapshot) == [
+            f"{guard.lane.account}:{_SYM}:VERIFY_FAULT"
+        ]
+    assert [call.name for call in sim.calls()] == ["get_open_position"]
+    assert not budget.try_consume(now, is_exit=True)
+    # Only a new reconciliation window has room to confirm the child and replace cover.
+    sim.advance(61)
+    ex.ensure_native_protective_stops(farm, {_SYM: guard}, session="RTH", now_utc=sim.now)
+    (read,) = sim.calls("get_order_by_id")
+    (attach,) = sim.calls("submit_order")
+    assert str(old.id) in read.path and read.seq < attach.seq
+    assert _stop_cover_qty(sim, _SYM) == 10
+
+
 def test_reconciliation_clock_limits_blank_patch_ack_readback(tmp_path: Path) -> None:
     farm, guard, sim = _position(tmp_path)
     _repair(farm, guard)
