@@ -52,7 +52,7 @@ Every future session, worktree, and peer runtime operates on **five consolidated
 | **L0–L2** | `uv`, `mise` (16 CLIs incl. `node`, `duckdb`, `git-spice` & `reviewdog`), `just`, `fnox`, `age`, `Polars`, `DuckDB`, `Pandera`, `Pydantic` v2, `XNYS`, `pandas_market_calendars`, `EdgarTools`, `sqlglot`, `FRED`, `ml4t-engineer`, `River`, `Ruptures`, `skchange`, `stumpy`, `LightGBM`, `CatBoost`, `SHAP`, `shapiq` | `pyproject.toml`, `uv.lock`, `mise.toml`, `justfile`, `fnox.toml`, `src/tier0_sota/discovery.py` |
 | **L3–L5** | `NautilusTrader v2`, Rust `hftbacktest`, `alpaca-py`, `skfolio`, `ml4t-diagnostic`, `arch`, `statsmodels`, `Clarabel.rs`, `MAPIE`, `DoubleML` | `src/tier0_sota/{engine,risk,research}.py`, `src/tier0_sota/{live,tv}/` |
 | **L6 & L10** | `MLflow` (`:5000`), `Dagster` (`:3000`), `Optuna` (`:8080`), `Inspect` (`:7575`), `Zensical` (`:8010`), `Prometheus` (`:9090`, 18 rules), `Alertmanager` (`:9093`, profile-gated -> `ntfy` `:8090`), `Loki` (`:3100`), `Grafana` (`:3001`), `OTel` + `otel-collector-contrib` (`:9464`/`:13133`), `Caddy` (`:8793` incl. `Allure 3` + `:4213->:4214` DuckDB CSRF proxy), `FINOS` (`:1420`/`:8000`), `OpenBB` (`:6900`), `DuckDB UI` (`:4213`) | `docker/compose.sota.yml`, `docker/Caddyfile`, `docker/{prometheus_rules,alertmanager,otel-collector-config}.y*ml`, `zensical.toml`, `docs/adr/CATALOG.md` |
-| **L7–L9** | `ruff`, `ty`, `deptry`, `ast-grep`, `prek`, `gitleaks`, `zizmor`, `trivy` (+ `license-audit`), `syft`, `CodeQL`, `Dependabot`, `shellcheck`, `z3-solver`, `Hypothesis`, `pytest` + `pytest-xdist`, `CrossHair` (`uvx crosshair-tool==0.0.114`), `mutmut`, `snyk/agent-scan`, `Inspect AI`, `DSPy`, `GEPA`, `Orca`, `OmniRoute` (`:20128`), `oh-my-pi` (`omp`), `pi`, `codebase-memory`, `XERJ` (`:9200`), `FastMCP` | `.github/workflows/*.yml`, `rules/zero_self_invention.yml`, `.pre-commit-config.yaml`, `orca.yaml`, `.mcp.json`, `.pi/mcp.json`, `.claude/agents/*.md`, `.codex/agents/*.toml`, `opencode.json`, `.omp/agents/*.md`, `scripts/run_multi_runtime_convergence.py` |
+| **L7–L9** | `ruff`, `ty`, `deptry`, `ast-grep`, `prek`, `gitleaks`, `zizmor`, `trivy` (+ `license-audit`), `syft`, `CodeQL`, `Dependabot`, `shellcheck`, `z3-solver`, `Hypothesis`, `pytest` + `pytest-xdist` + `pytest-split`, `CrossHair` (`uvx crosshair-tool==0.0.114`), `mutmut`, `snyk/agent-scan`, `Inspect AI`, `DSPy`, `GEPA`, `Orca`, `OmniRoute` (`:20128`), `oh-my-pi` (`omp`), `pi`, `codebase-memory`, `XERJ` (`:9200`), `FastMCP` | `.github/workflows/*.yml`, `rules/zero_self_invention.yml`, `.pre-commit-config.yaml`, `orca.yaml`, `.mcp.json`, `.pi/mcp.json`, `.claude/agents/*.md`, `.codex/agents/*.toml`, `opencode.json`, `.omp/agents/*.md`, `scripts/run_multi_runtime_convergence.py` |
 | **L11–L15** | Earned-trigger frontier watches (incl. `DuckLake` MIT) + 4 mechanized Dagster `upstream_watch_triggers` + optional `allure-pytest` group (full catalog in `SOTA_STARRED_AND_BEYOND_MANIFEST.json`) | `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `src/tier0_sota/definitions.py` (`frontier_trigger_telemetry`) |
 
 ---
@@ -138,6 +138,25 @@ pwsh -NoProfile -File scripts/grand_reset/verify_grand_reset.ps1
 ```
 
 Both WSL audits reject coverage receipts more than 120 seconds old or more than 60 seconds ahead of the audit clock. Set `TIER0_RECEIPT_MAX_AGE_SECS` in whole seconds to override the age limit.
+
+### Hosted Pytest 5-Shard `.test_durations` Regeneration Procedure
+
+`.github/workflows/ci.yml` partitions the full hosted pytest suite across 5 independent runners (`pytest-shard-1` .. `pytest-shard-5`, calling `.github/workflows/_pytest-shard.yml` with `shard_total: 5`, `timeout-minutes: 15`, and `pytest-split==0.11.0 --splitting-algorithm least_duration`) using root `.test_durations`. Refresh `.test_durations` strictly from **one single complete verified green hosted CI run** (never mix JUnit XMLs across different runs or commit SHAs):
+
+1. **Confirm a single green hosted run and identical checkout SHA across all 5 shards:**
+   - Query `gh api repos/seathatflowsinourveins/noesis/actions/runs/<RUN_ID>` and confirm `status == "completed"` and `conclusion == "success"`.
+   - Download each shard job log (`gh run view <RUN_ID> --job <JOB_ID> --log`) and verify every shard (`1..5`) checked out the exact same commit SHA (`git log -1 --format=%H`) and printed `SYNC_MANIFEST_CHECK_OK=1`.
+2. **Download and SHA-256-verify every uploaded JUnit artifact ZIP & XML:**
+   - List all 5 artifacts (`junit-shard-1` .. `junit-shard-5`) via `gh api repos/seathatflowsinourveins/noesis/actions/runs/<RUN_ID>/artifacts` and capture each `id` and GitHub API `digest` (`sha256:...`).
+   - Download each ZIP (`gh api repos/seathatflowsinourveins/noesis/actions/artifacts/<ARTIFACT_ID>/zip > /tmp/junit-shard-<N>.zip`), confirm `sha256sum /tmp/junit-shard-<N>.zip` matches the API `digest` bit-for-bit, extract `junit-shard-<N>.xml`, and record both ZIP and XML SHA-256 digests.
+3. **Map strictly by full pytest `node_id` (never flat file paths):**
+   - Collect the exact repository `node_id` inventory under single-process resource caps:
+     `env -u INSPECT_LOG_DIR TMPDIR=/tmp OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 uv run --no-sync pytest -p no:xdist -p no:cacheprovider --collect-only -q --no-header`
+   - Map each JUnit `<testcase classname=... name=... time=...>` to its exact full `node_id` (`tests/.../file.py::[Class::]test_name[param]`), ignoring module-level optional-group skips (`classname=""`), and report any newly collected (`missing`) and stale (`obsolete`) node IDs separately without keeping stale keys in `.test_durations`.
+4. **Write `.test_durations`, bind per-pair provenance, and verify:**
+   - Write sorted JSON (`json.dumps(durations, sort_keys=True, indent=4) + "\n"`) to `.test_durations`.
+   - Compute the canonical ordered `(node_id, duration)` `pairs_sha256` over sorted `f"{node_id}\0{float(val):.6f}\n"` UTF-8 lines and update `TEST_DURATIONS_PROVENANCE` in `tests/test_github_landing_governance.py` (`run_id`, `commit_sha`, `shard_count`, `pair_count`, `pairs_sha256`, and per-shard `artifact_id` / `zip_sha256` / `xml_sha256`).
+   - Verify with `uv run --no-sync pytest -p no:xdist tests/test_github_landing_governance.py -k "test_durations or static_gates"` and `uv run --no-sync python scripts/sync_manifest.py --check`, then remove temporary `/tmp` JUnit downloads.
 
 ---
 

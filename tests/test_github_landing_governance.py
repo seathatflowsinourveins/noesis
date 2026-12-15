@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -160,6 +161,7 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
                 "pytest-shard-2",
                 "pytest-shard-3",
                 "pytest-shard-4",
+                "pytest-shard-5",
                 "safety-evals-and-containers",
                 "docs-governance-pytest",
             }
@@ -430,6 +432,12 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
     ]
     assert "pytest-xdist>=3.8.0" in groups["dev"]
     assert "pytest-split==0.11.0" in groups["dev"]
+    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    assert "pytest-split" in upstream_map["layers"]["L7"]["winners"]
+    assert upstream_map["files"][".github/workflows/_pytest-shard.yml"]["upstream"] == (
+        "jerry-git/pytest-split"
+    )
+    assert upstream_map["files"][".test_durations"]["upstream"] == "jerry-git/pytest-split"
     thread_vars = {
         "OPENBLAS_NUM_THREADS",
         "OMP_NUM_THREADS",
@@ -546,14 +554,15 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     workflows = _load_workflows()
     ci_jobs = workflows["ci.yml"]["jobs"]
     assert "pytest-shards" not in ci_jobs
-    for shard_idx in range(1, 5):
+    assert "pytest-shard-6" not in ci_jobs
+    for shard_idx in range(1, 6):
         shard_job = ci_jobs[f"pytest-shard-{shard_idx}"]
-        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/4)"
+        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/5)"
         assert shard_job["needs"] == ["change-scope"]
         assert shard_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
         assert shard_job["permissions"] == {"contents": "read"}
         assert shard_job["uses"] == "./.github/workflows/_pytest-shard.yml"
-        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": 4}
+        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": 5}
         assert "strategy" not in shard_job
 
     shard_wf = workflows["_pytest-shard.yml"]
@@ -565,6 +574,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     assert "default" not in wf_inputs["shard_total"]
 
     pytest_job = shard_wf["jobs"]["pytest-shard"]
+    assert pytest_job["timeout-minutes"] == 15
     pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
     for cmd in (
         "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
@@ -786,48 +796,58 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             )
             assert out_lines["docs_only"] == expected, (label, proc.stdout, out_lines)
 
-        # Exercise the final non-cancelled aggregator gate fail-closed across all 4 shards.
+        # Exercise the final non-cancelled aggregator gate fail-closed across all 5 shards.
         (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
         agg_script = str(agg_step["run"])
         summary_file = tmp_path / "ci_gate_summary.md"
+        for idx in range(1, 6):
+            assert (
+                agg_step["env"][f"PYTEST_SHARD_{idx}_RESULT"]
+                == f"${{{{ needs.pytest-shard-{idx}.result }}}}"
+            )
 
         def _run_agg(
             *,
             scope_r: str,
             docs_only: str,
             fast_r: str,
-            shards: tuple[str, str, str, str],
+            shards: tuple[str, str, str, str, str],
             evals_r: str,
             docs_pytest_r: str,
             static_results: dict[str, str] | None = None,
+            omit_env_keys: tuple[str, ...] = (),
         ) -> subprocess.CompletedProcess[str]:
             summary_file.write_text("", encoding="utf-8")
+            env_map = {
+                "PATH": os.environ["PATH"],
+                "SCOPE_RESULT": scope_r,
+                "DOCS_ONLY": docs_only,
+                "CHANGED_COUNT": "2",
+                "FAST_RESULT": fast_r,
+                "TYPES_RESULT": "success",
+                "FORMAL_RESULT": "success",
+                "SHELL_RESULT": "success",
+                **(static_results or {}),
+                "PYTEST_SHARD_1_RESULT": shards[0],
+                "PYTEST_SHARD_2_RESULT": shards[1],
+                "PYTEST_SHARD_3_RESULT": shards[2],
+                "PYTEST_SHARD_4_RESULT": shards[3],
+                "PYTEST_SHARD_5_RESULT": shards[4],
+                "SAFETY_EVALS_RESULT": evals_r,
+                "DOCS_PYTEST_RESULT": docs_pytest_r,
+                "GITHUB_STEP_SUMMARY": str(summary_file),
+            }
+            for omit_key in omit_env_keys:
+                env_map.pop(omit_key, None)
             return subprocess.run(
                 [bash, "-c", agg_script],
-                env={
-                    "PATH": os.environ["PATH"],
-                    "SCOPE_RESULT": scope_r,
-                    "DOCS_ONLY": docs_only,
-                    "CHANGED_COUNT": "2",
-                    "FAST_RESULT": fast_r,
-                    "TYPES_RESULT": "success",
-                    "FORMAL_RESULT": "success",
-                    "SHELL_RESULT": "success",
-                    **(static_results or {}),
-                    "PYTEST_SHARD_1_RESULT": shards[0],
-                    "PYTEST_SHARD_2_RESULT": shards[1],
-                    "PYTEST_SHARD_3_RESULT": shards[2],
-                    "PYTEST_SHARD_4_RESULT": shards[3],
-                    "SAFETY_EVALS_RESULT": evals_r,
-                    "DOCS_PYTEST_RESULT": docs_pytest_r,
-                    "GITHUB_STEP_SUMMARY": str(summary_file),
-                },
+                env=env_map,
                 capture_output=True,
                 text=True,
             )
 
-        all_ok = ("success", "success", "success", "success")
-        all_skip = ("skipped", "skipped", "skipped", "skipped")
+        all_ok = ("success", "success", "success", "success", "success")
+        all_skip = ("skipped", "skipped", "skipped", "skipped", "skipped")
         for scope_r, docs_only, fast_r, shards, evals_r, docs_pytest_r, expected_rc in (
             ("success", "false", "success", all_ok, "success", "skipped", 0),
             ("success", "true", "success", all_skip, "skipped", "success", 0),
@@ -883,17 +903,19 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     assert proc.returncode == 1, (job_id, result, proc.stdout, proc.stderr)
                     assert job_id in proc.stdout
 
-        # On the code path, ANY single missing/cancelled/failed/skipped shard MUST fail closed
-        # and name the exact offending shard index in the gate error summary.
-        for bad_idx in range(1, 5):
+        # On the code path, ANY single missing/cancelled/failed/skipped shard across 1..5 MUST
+        # fail closed and name the exact offending shard (explicitly covering shard 5 and the
+        # historical pytest-shard-1=cancelled / pytest-shard-2=cancelled timeout modes).
+        for bad_idx in range(1, 6):
             for bad_state in ("cancelled", "failure", "skipped", ""):
-                shards_list = ["success", "success", "success", "success"]
+                shards_list = ["success", "success", "success", "success", "success"]
                 shards_list[bad_idx - 1] = bad_state
                 shards_tuple = (
                     shards_list[0],
                     shards_list[1],
                     shards_list[2],
                     shards_list[3],
+                    shards_list[4],
                 )
                 proc = _run_agg(
                     scope_r="success",
@@ -911,16 +933,33 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     proc.stderr,
                 )
 
-        # On the docs-only path, ANY single cancelled/failed shard MUST also fail closed.
-        for bad_idx in range(1, 5):
+        # Completely omitting PYTEST_SHARD_5_RESULT from env MUST fail closed as empty.
+        missing_shard5_proc = _run_agg(
+            scope_r="success",
+            docs_only="false",
+            fast_r="success",
+            shards=all_ok,
+            evals_r="success",
+            docs_pytest_r="skipped",
+            omit_env_keys=("PYTEST_SHARD_5_RESULT",),
+        )
+        assert missing_shard5_proc.returncode == 1, (
+            missing_shard5_proc.stdout,
+            missing_shard5_proc.stderr,
+        )
+        assert "pytest-shard-5=empty" in (missing_shard5_proc.stdout + missing_shard5_proc.stderr)
+
+        # On the docs-only path, ANY single cancelled/failed shard across 1..5 MUST fail closed.
+        for bad_idx in range(1, 6):
             for bad_state in ("cancelled", "failure"):
-                shards_list = ["skipped", "skipped", "skipped", "skipped"]
+                shards_list = ["skipped", "skipped", "skipped", "skipped", "skipped"]
                 shards_list[bad_idx - 1] = bad_state
                 shards_tuple = (
                     shards_list[0],
                     shards_list[1],
                     shards_list[2],
                     shards_list[3],
+                    shards_list[4],
                 )
                 proc = _run_agg(
                     scope_r="success",
@@ -4646,3 +4685,284 @@ def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path:
     bad_tsv = _run_update(prs_payload=bad_tsv_prs)
     assert bad_tsv.returncode != 0
     assert calls_log.read_text(encoding="utf-8") == ""
+
+
+TEST_DURATIONS_PATH = REPO_ROOT / ".test_durations"
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+# Bounded live-suite drift ceilings prevent silent staleness (e.g., 780 unmeasured tests)
+# without deadlocking ordinary feature PRs that add/rename tests before a hosted refresh.
+TEST_DURATIONS_MAX_MISSING_DRIFT = 150
+TEST_DURATIONS_MAX_OBSOLETE_DRIFT = 50
+TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
+    "run_id": 49457655465,
+    "commit_sha": "34d9d2821d30b0ae4a3ddf626de2a4d189e79081",
+    "shard_count": 4,
+    "pair_count": 9518,
+    "pairs_sha256": "109eb9e16d9a8ab4d100a6c73fde0a9961d4176c9d6d93426e68ebc939d6570c",
+    "junit_artifacts": {
+        "junit-shard-1": {
+            "artifact_id": 16840923606,
+            "zip_sha256": "3af82c1960895e382beaf681899311a254c03fdf41b968648d12e3b119083485",
+            "xml_sha256": "1d03bf3536bac988bd1b5064547301e78d35e5fc351a14aba0607338af6477a5",
+        },
+        "junit-shard-2": {
+            "artifact_id": 16840688999,
+            "zip_sha256": "09be92418809abf945e0bf28fde85b1ed614f3f5cf609e608651bae56a543fc8",
+            "xml_sha256": "566cf65bea18aa05b6f6c19bcdd9473d3a7a62f50420bc5d6211a2b6e340b293",
+        },
+        "junit-shard-3": {
+            "artifact_id": 16841393497,
+            "zip_sha256": "b4fd8a153af6ccc900c421c6bba0d872f9d2674bd60a51d122cbac0766aafd32",
+            "xml_sha256": "868358e9cfbb61382c96cb3d81e344ed12e5df52258c4375c22e555d2f30f434",
+        },
+        "junit-shard-4": {
+            "artifact_id": 16842087183,
+            "zip_sha256": "1fafefd1ba4c2b9c6de714832d49aeba9bd735f0c7e5812e419c866d458aed7e",
+            "xml_sha256": "6c514574223f700a72de251c0c7a1346867b22467c8df6715465a29207fc35b2",
+        },
+    },
+}
+
+
+def _validate_test_durations_schema(raw: object) -> dict[str, float]:
+    """Validate .test_durations is a non-empty dict[full_node_id, finite_non_negative_float]."""
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(".test_durations must be a non-empty JSON object")
+    validated: dict[str, float] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key or key != key.strip():
+            raise ValueError(f"Invalid .test_durations key (must be non-empty str): {key!r}")
+        file_part, sep, test_part = key.partition("::")
+        if not sep or not file_part.startswith("tests/") or not file_part.endswith(".py"):
+            raise ValueError(f"Invalid .test_durations full node_id key: {key!r}")
+        if not test_part.strip():
+            raise ValueError(f"Invalid .test_durations node_id missing test target: {key!r}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"Invalid duration type for {key!r}: expected float, got {type(value).__name__}"
+            )
+        fval = float(value)
+        if not math.isfinite(fval) or fval < 0.0:
+            raise ValueError(
+                f"Invalid duration value for {key!r}: expected finite non-negative, got {value!r}"
+            )
+        validated[key] = fval
+    return validated
+
+
+def _compute_test_durations_pairs_sha256(durations: dict[str, float]) -> str:
+    """Compute canonical SHA-256 over sorted (node_id, duration) pairs."""
+    digest = hashlib.sha256()
+    for node_id in sorted(durations):
+        digest.update(f"{node_id}\0{float(durations[node_id]):.6f}\n".encode())
+    return digest.hexdigest()
+
+
+def _validate_test_durations_pair_integrity(
+    durations: dict[str, float],
+    provenance: dict[str, Any],
+) -> None:
+    """Verify .test_durations provenance metadata and exact ordered per-pair SHA-256."""
+    run_id = provenance.get("run_id")
+    if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+        raise ValueError(f"Invalid provenance run_id: {run_id!r}")
+    commit_sha = str(provenance.get("commit_sha", ""))
+    if not FULL_SHA.fullmatch(commit_sha):
+        raise ValueError(f"Invalid provenance commit_sha: {commit_sha!r}")
+    shard_count = provenance.get("shard_count")
+    if isinstance(shard_count, bool) or not isinstance(shard_count, int) or shard_count < 4:
+        raise ValueError(f"Invalid provenance shard_count: {shard_count!r}")
+    artifacts = provenance.get("junit_artifacts")
+    if not isinstance(artifacts, dict) or len(artifacts) != shard_count:
+        raise ValueError(f"Provenance junit_artifacts count must match shard_count={shard_count}")
+    for idx in range(1, shard_count + 1):
+        art_name = f"junit-shard-{idx}"
+        entry = artifacts.get(art_name)
+        if not isinstance(entry, dict):
+            raise ValueError(f"Missing provenance artifact entry: {art_name}")
+        art_id = entry.get("artifact_id")
+        if isinstance(art_id, bool) or not isinstance(art_id, int) or art_id <= 0:
+            raise ValueError(f"Invalid artifact_id for {art_name}: {art_id!r}")
+        for field in ("zip_sha256", "xml_sha256"):
+            val = str(entry.get(field, ""))
+            if not SHA256_HEX.fullmatch(val):
+                raise ValueError(f"Invalid {field} for {art_name}: {val!r}")
+    expected_count = provenance.get("pair_count")
+    if len(durations) != expected_count:
+        raise ValueError(
+            f".test_durations pair_count mismatch: actual={len(durations)} "
+            f"expected={expected_count}"
+        )
+    expected_sha = str(provenance.get("pairs_sha256", ""))
+    if not SHA256_HEX.fullmatch(expected_sha):
+        raise ValueError(f"Invalid provenance pairs_sha256: {expected_sha!r}")
+    actual_sha = _compute_test_durations_pairs_sha256(durations)
+    if actual_sha != expected_sha:
+        raise ValueError(
+            f".test_durations pairs_sha256 mismatch: actual={actual_sha} expected={expected_sha}"
+        )
+
+
+def _validate_test_durations_bijection(
+    durations: dict[str, float],
+    collected_node_ids: set[str],
+    *,
+    max_missing: int = 0,
+    max_obsolete: int = 0,
+) -> tuple[list[str], list[str]]:
+    """Compare .test_durations keys against collected node_ids, reporting drift separately."""
+    duration_keys = set(durations)
+    missing_node_ids = sorted(collected_node_ids - duration_keys)
+    obsolete_keys = sorted(duration_keys - collected_node_ids)
+    if len(missing_node_ids) > max_missing or len(obsolete_keys) > max_obsolete:
+        raise ValueError(
+            ".test_durations node_id bijection drift: "
+            f"missing_node_ids({len(missing_node_ids)}/{max_missing})={missing_node_ids[:20]} "
+            f"obsolete_keys({len(obsolete_keys)}/{max_obsolete})={obsolete_keys[:20]}"
+        )
+    return missing_node_ids, obsolete_keys
+
+
+def _collect_repo_pytest_node_ids() -> set[str]:
+    """Collect the exact full pytest node_id set for the repository via --collect-only."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "INSPECT_LOG_DIR",
+            "PYTEST_CURRENT_TEST",
+            "PYTEST_XDIST_WORKER",
+            "PYTEST_XDIST_TESTRUNUID",
+            "PYTEST_XDIST_WORKER_COUNT",
+        }
+    }
+    env.update(
+        {
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
+            "POLARS_MAX_THREADS": "1",
+            "RAYON_NUM_THREADS": "1",
+        }
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:xdist",
+            "-p",
+            "no:cacheprovider",
+            "--collect-only",
+            "-q",
+            "--no-header",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    node_ids = {
+        line.strip()
+        for line in proc.stdout.splitlines()
+        if line.strip().startswith("tests/") and "::" in line
+    }
+    assert node_ids, "pytest --collect-only returned zero node_ids"
+    return node_ids
+
+
+def test_test_durations_schema_bijection_and_pair_integrity() -> None:
+    """Enforce .test_durations schema, full node_id bijection, and per-pair SHA-256 integrity."""
+    raw = json.loads(TEST_DURATIONS_PATH.read_text(encoding="utf-8"))
+    durations = _validate_test_durations_schema(raw)
+
+    # 1. Schema negative controls MUST fail closed.
+    for bad_payload in (
+        {},
+        {"tests/test_sample.py::test_neg": -0.001},
+        {"tests/test_sample.py::test_nan": float("nan")},
+        {"tests/test_sample.py::test_inf": float("inf")},
+        {"tests/test_sample.py::test_str": "0.100"},
+        {"tests/test_sample.py::test_bool": True},
+        {"tests/test_sample.py": 0.100},
+    ):
+        with pytest.raises(ValueError):
+            _validate_test_durations_schema(bad_payload)
+
+    # 2. Full node_id bijection & drift detection against live pytest --collect-only.
+    collected_node_ids = _collect_repo_pytest_node_ids()
+    missing_live, obsolete_live = _validate_test_durations_bijection(
+        durations,
+        collected_node_ids,
+        max_missing=TEST_DURATIONS_MAX_MISSING_DRIFT,
+        max_obsolete=TEST_DURATIONS_MAX_OBSOLETE_DRIFT,
+    )
+    assert len(missing_live) <= TEST_DURATIONS_MAX_MISSING_DRIFT
+    assert len(obsolete_live) <= TEST_DURATIONS_MAX_OBSOLETE_DRIFT
+
+    # Explicit negative controls: missing node_id, obsolete key, and both together MUST fail
+    # closed naming the exact offending keys separately.
+    exact_collected = set(durations)
+    assert _validate_test_durations_bijection(durations, exact_collected) == ([], [])
+
+    missing_probe = "tests/test_synthetic_drift.py::test_unmeasured_new_node"
+    with pytest.raises(ValueError) as missing_exc:
+        _validate_test_durations_bijection(durations, exact_collected | {missing_probe})
+    assert "missing_node_ids(1/0)" in str(missing_exc.value)
+    assert missing_probe in str(missing_exc.value)
+    assert "obsolete_keys(0/0)=[]" in str(missing_exc.value)
+
+    obsolete_probe = "tests/test_synthetic_drift.py::test_obsolete_stale_node"
+    with pytest.raises(ValueError) as obsolete_exc:
+        _validate_test_durations_bijection({**durations, obsolete_probe: 0.25}, exact_collected)
+    assert "missing_node_ids(0/0)=[]" in str(obsolete_exc.value)
+    assert "obsolete_keys(1/0)" in str(obsolete_exc.value)
+    assert obsolete_probe in str(obsolete_exc.value)
+
+    with pytest.raises(ValueError) as both_exc:
+        _validate_test_durations_bijection(
+            {**durations, obsolete_probe: 0.25},
+            exact_collected | {missing_probe},
+        )
+    assert missing_probe in str(both_exc.value)
+    assert obsolete_probe in str(both_exc.value)
+
+    # 3. Per-(node_id, duration) pair integrity & value-swap negative control.
+    _validate_test_durations_pair_integrity(durations, TEST_DURATIONS_PROVENANCE)
+
+    zero_keys = [k for k, v in sorted(durations.items()) if v == 0.0]
+    assert zero_keys, "Expected at least one 0.000s test for value-swap negative control"
+    zero_key = zero_keys[0]
+    slow_key = max(durations, key=lambda k: durations[k])
+    assert durations[slow_key] > 1.0, (slow_key, durations[slow_key])
+
+    swapped = dict(durations)
+    swapped[zero_key], swapped[slow_key] = durations[slow_key], durations[zero_key]
+    # Swapping preserves keys, value multiset/distribution, and exact total sum, yet MUST fail.
+    assert set(swapped.keys()) == set(durations.keys())
+    assert sorted(swapped.values()) == sorted(durations.values())
+    assert math.isclose(
+        sum(swapped.values()), sum(durations.values()), rel_tol=1e-12, abs_tol=1e-12
+    )
+    with pytest.raises(ValueError, match="pairs_sha256 mismatch"):
+        _validate_test_durations_pair_integrity(swapped, TEST_DURATIONS_PROVENANCE)
+
+    # Restoring original pair order passes again.
+    swapped[zero_key], swapped[slow_key] = swapped[slow_key], swapped[zero_key]
+    _validate_test_durations_pair_integrity(swapped, TEST_DURATIONS_PROVENANCE)
+
+    # 4. Runbook documents hosted 5-shard .test_durations regeneration procedure (NB-2).
+    runbook = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
+    for token in (
+        "Hosted Pytest 5-Shard `.test_durations` Regeneration Procedure",
+        "TEST_DURATIONS_PROVENANCE",
+        "pairs_sha256",
+        "junit-shard-1",
+        "sync_manifest.py --check",
+    ):
+        assert token in runbook, f"AGENT_HARNESS_RUNBOOK missing {token!r}"
