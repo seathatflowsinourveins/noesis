@@ -1549,8 +1549,14 @@ def test_the_accounts_are_refreshed_no_less_often_during_an_exit_than_outside_on
 
             return step
 
+        # Give both runs the same ledger change before measuring scanner refreshes.
+        # Otherwise the first detectable DuckDB write can occur during tick 6's
+        # refresh, adding a legitimate ledger rebuild only to the plain run at 7.
         run = _supervise(
-            root, sims, {3: breach} | {tick: note(tick) for tick in (5, 6, 7, 8)}, ticks=9
+            root,
+            sims,
+            {2: _record_a_fill, 3: breach} | {tick: note(tick) for tick in (5, 6, 7, 8)},
+            ticks=9,
         )
         assert run.ctx.guards["AMD"].triggered is in_exit
         return account_reads, verified
@@ -1558,8 +1564,8 @@ def test_the_accounts_are_refreshed_no_less_often_during_an_exit_than_outside_on
     plain, plain_verified = supervise(tmp_path / "plain", False)
     exiting, exit_verified = supervise(tmp_path / "exit", True)
     # Outside an exit: start-up and the first generation read the account, and where that
-    # generation's rebuild wrote the adopted position's rows to the ledger, one rebuild more
-    # reads what it wrote. Tick 5 reads nothing; the generation written at tick 6 does, once.
+    # generation did not already cover the ledger change, one rebuild more reads it.
+    # Tick 5 reads nothing. The generation written at tick 6 does, once.
     assert plain[5] == plain[6] and plain[6] in (2, 3)
     assert plain[7] == plain[8] == plain[6] + 1
     for tick in (5, 6, 7, 8):
@@ -2005,8 +2011,7 @@ def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
     any read slot; none of them touches the exit reserve. The coverage pass reads its pair on
     every pass, from the cold start on. Every guard is served in turn, and at the end, with the
     read room used up altogether, an exit submit, a stop cancel, a re-peg cancel and a stop
-    replace still go out, each decided by its own caller (the stop replace by the coverage
-    pass, on the pair it read while it still had a read slot).
+    replace still go out. The stop must be routed before the coverage pass can replace it.
     """
     symbols = ("AAA", "BBB", "CCC", "DDD", "EEE")
     farm, sim, guards = _adopted(tmp_path, symbols)
@@ -2092,10 +2097,7 @@ def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
     clock.offset += 1.0
     assert execution.advance_guard_exit(first, "AFTER_HOURS") is True
     assert len(sim.calls("cancel_order_by_id")) == cancels + 1 and first.exit_repeg_count == 1
-    # A stop replace of the coverage pass: the pass decides, on the pair it read, that the
-    # fifth guard's stop has to grow with the position, and its replace goes out on the
-    # reserve. (Before the open the broker holds the stop as accepted and answers the replace
-    # with 422, which is its own rule and not ours: the request was sent.)
+    # An accepted pre-open stop cannot be patched. Preserve it and spend no order slot.
     replaces, used_before = len(sim.calls("replace_order_by_id")), used_now()
     actions = execution.ensure_native_protective_stops(
         farm,
@@ -2104,9 +2106,23 @@ def test_order_calls_go_out_through_a_full_minute_of_three_guards_in_exit(
         now_utc=datetime.fromtimestamp(clock.time(), UTC),
         snapshots=pairs,
     )
-    assert actions == [f"{_ACCOUNT}:EEE:FAULT_HTTP_422"]
+    assert actions == [f"{_ACCOUNT}:EEE:STOP_ACCEPTED_NOT_ROUTED"]
+    assert len(sim.calls("replace_order_by_id")) == replaces
+    assert used_now() == used_before
+    assert tiers._stop_cover_qty(sim, "EEE") == 10
+    # As soon as the stop routes, the fresh check and PATCH can use the reserve.
+    sim.set_session("RTH")
+    actions = execution.ensure_native_protective_stops(
+        farm,
+        {"EEE": guards["EEE"]},
+        session="RTH",
+        now_utc=datetime.fromtimestamp(clock.time(), UTC),
+        snapshots={_ACCOUNT: ([sim.get_open_position("EEE")], sim.get_orders())},
+    )
+    assert actions == [f"{_ACCOUNT}:EEE:STOP_RESIZED"]
     assert len(sim.calls("replace_order_by_id")) == replaces + 1
-    assert used_now() == used_before + 1
+    assert sim.calls("replace_order_by_id")[-1].outcome == "ok"
+    assert used_now() == used_before + 2
     # All of it came out of the reserve.
     assert room < used_now() <= budget.max_rpm
 
@@ -6170,9 +6186,11 @@ def test_a_ratchet_replace_that_gets_no_slot_is_counted_and_its_wait_is_logged(
         assert lane.counters["stop_ratchet_deferred_total"] == 2
         assert 4000 <= lane.counters["stop_ratchet_deferred_longest_ms"] < 4100
         assert guard.stop_ratchet_deferrals == 2 and guard.stop_ratchet_deferred_since_mono > 0.0
-        # A slot is free again: the replace goes out, and the wait of seven seconds is kept.
-        _set_used(lane, _used(lane) - 1)
+        # The by-ID check and PATCH each take a slot from the modify pool.
+        _set_used(lane, _used(lane) - 2)
+        before = _used(lane)
         print_at("103")
+    assert _used(lane) == before + 2
     assert len(sim.calls("replace_order_by_id")) == 1
     assert lane.counters["stop_ratchet_deferred_total"] == 2
     assert 7000 <= lane.counters["stop_ratchet_deferred_longest_ms"] < 7100
@@ -7858,8 +7876,9 @@ def test_a_trim_does_not_start_on_a_lane_with_no_read_slot(tmp_path: Path) -> No
     acts = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
     assert acts == [f"{_ACCOUNT}:NVDA:REGT_TRIM_STOP_RESIZE_PENDING"]
     assert guard.regt_trim_target_qty == 1500
-    # The pair on the two read slots, the stop's resize, and the slot taken ahead for the trim.
-    assert _used(lane, now_s) == 164 and lane.counters["regt_eod_trim_unread_total"] == 1
+    # The pair, a fresh by-ID check, the resize and the slot taken ahead for the trim.
+    assert [c.name for c in sim.call_log[calls:]][-2:] == ["get_order_by_id", "replace_order_by_id"]
+    assert _used(lane, now_s) == 165 and lane.counters["regt_eod_trim_unread_total"] == 1
 
 
 def test_a_trim_under_way_reads_its_pair_whatever_the_lanes_read_room(tmp_path: Path) -> None:
@@ -7891,7 +7910,8 @@ def test_a_trim_under_way_reads_its_pair_whatever_the_lanes_read_room(tmp_path: 
     assert guard.regt_trim_target_qty == 1500
     pending = [f"{_ACCOUNT}:NVDA:REGT_TRIM_PENDING_REPLACE"]  # the resize is not done yet
     assert guard.regt_trim_reserved_exit_ts is not None  # a slot taken ahead for the trim
-    assert sent[:2] == lists and counted == 4  # the pair, the resize, the slot ahead
+    assert sent[:2] == lists and counted == 5
+    assert sent[-2:] == ["get_order_by_id", "replace_order_by_id"]
 
     # No read slot, the reserve free: the pair on the reserve in its floored form.
     _use_at(lane, now_s, 162)
