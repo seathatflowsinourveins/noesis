@@ -4817,18 +4817,30 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            "env -u INSPECT_LOG_DIR nice -n 19 uv run --no-sync pytest -p no:xdist "
-            "-p no:cacheprovider --junitxml=.github/test-durations-delta.xml "
+            "env -u INSPECT_LOG_DIR nice -n 19 /home/sota/noesis/.venv/bin/python -m pytest "
+            "-p no:xdist -p no:cacheprovider --junitxml=.github/test-durations-delta.xml "
             "tests/test_dual_machine_remote.py::"
             "test_item57_llm_manifest_orca_pin_drift_fails_closed "
-            "tests/test_convergence_evidence.py::test_scheduled_codex_model_sota_gate"
+            "tests/test_convergence_evidence.py::test_scheduled_codex_model_sota_gate "
+            "tests/test_architecture_manifest.py::"
+            "test_adr_pinned_upstream_tables_negative_controls_and_preservations "
+            "tests/test_architecture_manifest.py::"
+            "test_adr_pin_tables_do_not_truncate_on_leading_indentation "
+            "tests/test_architecture_manifest.py::"
+            "test_adr_pin_tables_keep_pyproject_version_check_without_uv_lock_citation "
+            "tests/test_architecture_manifest.py::"
+            "test_adr_pin_tables_reject_unknown_or_misspelled_packages_and_allow_mixed_sources"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T11:20:23Z",
+        "measured_at": "2026-12-15T12:55:53Z",
         "base_pair_count": 9624,
         "base_pairs_sha256": "e6efb54ce9b34ff656f226cec8eaceab83cf9028b217229ef2751499c7c61e97",
         "unchanged_pair_count": 9624,
         "added_node_ids": [
+            "tests/test_architecture_manifest.py::test_adr_pin_tables_do_not_truncate_on_leading_indentation",
+            "tests/test_architecture_manifest.py::test_adr_pin_tables_keep_pyproject_version_check_without_uv_lock_citation",
+            "tests/test_architecture_manifest.py::test_adr_pin_tables_reject_unknown_or_misspelled_packages_and_allow_mixed_sources",
+            "tests/test_architecture_manifest.py::test_adr_pinned_upstream_tables_negative_controls_and_preservations",
             "tests/test_convergence_evidence.py::test_scheduled_codex_model_sota_gate[gpt-6.2-astra-1-FAIL]",
             "tests/test_convergence_evidence.py::test_scheduled_codex_model_sota_gate[gpt-6.3-astra-0-PASS]",
             "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[1.4.288-1.4.288-1.4.308-True]",
@@ -4840,12 +4852,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "c6bd3e9e28b25b5d9db47a1267925935ab3c21ab0ce25d0e21c27fa2eb71c0d3",
-        "delta_pairs_sha256": "b3c644dd0fd065321de178b83c177a7d110f29b4e38d837af49c9c57a162ab62",
+        "junit_xml_sha256": "411aa8174865b6afc5113e6147155b04b696e2f4c510b242cf4e0c7f04985382",
+        "delta_pairs_sha256": "c67f77fcbab2fe9d986df7ad34c97b2c2bb73050a2c35531833a0726eceee6e9",
     },
-    "pair_count": 9632,
-    "pairs_sha256": "37916fa81b241cbf6e29ef7c230d83ff43a9863442e1270f03a79285f5b78fec",
-    "provenance_sha256": "fb12a620dfbca04b18dcdd89bf8f2db9762681323f71cbaead0ab056f85b98b2",
+    "pair_count": 9636,
+    "pairs_sha256": "f8a9d54ca6625babdd9043e399e496a3bee8b45f63d817dffa18dac828fb8969",
+    "provenance_sha256": "6c9eaec9f4d6a702e46aaf43c8df770127394d3e5e08d49d296e6e8fa9f9f363",
 }
 
 
