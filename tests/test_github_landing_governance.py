@@ -4830,19 +4830,31 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            "env -u INSPECT_LOG_DIR TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 "
-            "MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
-            "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
-            "$HOME/noesis/.venv/bin/python -m pytest -p no:xdist -p no:cacheprovider "
-            "--basetemp=$TMPDIR/k851-b456d7e5-delta "
-            "--junitxml=.github/test-durations-delta.xml tests/test_item851_trim_close.py"
+            "export TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 "
+            "OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
+            "RAYON_NUM_THREADS=1; base=$TMPDIR/w21-b0ce008-delta; env -u INSPECT_LOG_DIR "
+            "-u TIER0_MARKET_DATA_ROOT TIER0_DATA_ROOT=$base/data "
+            "SOTA_DATA_ROOT=$base/data TIER0_STATE_ROOT=$base/state nice -n 19 "
+            "$HOME/noesis/.venv/bin/python -m pytest -p no:xdist --basetemp=$base -p "
+            "no:cacheprovider --junitxml=.github/test-durations-delta.xml "
+            "tests/test_item851_trim_close.py tests/test_all_market_sector_ranker.py "
+            "-q --tb=short && sed -i '' -E 's/ hostname=\"[^\"]*\"//' "
+            ".github/test-durations-delta.xml"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T17:11:46.234366+00:00",
+        "measured_at": "2026-12-15T18:08:46Z",
         "base_pair_count": 9682,
         "base_pairs_sha256": "22d95d40c80ff1c3ebcf9d1aa10574411f7dd0bb9e867e8386cfe71e5b6c58e1",
         "unchanged_pair_count": 9682,
         "added_node_ids": [
+            "tests/test_all_market_sector_ranker.py::test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutable",
+            "tests/test_all_market_sector_ranker.py::test_finos_wave21_three_endpoints_filters_sorting_and_advisory_invariants",
+            "tests/test_all_market_sector_ranker.py::test_h128_anti_chase_invariant_never_boosts_composite",
+            "tests/test_all_market_sector_ranker.py::test_polars_duckdb_exact_parity_and_zero_truncation_2000_symbols",
+            "tests/test_all_market_sector_ranker.py::test_scanner_manifest_dir_resolution_and_atomic_parquet_hook",
+            "tests/test_all_market_sector_ranker.py::test_sector_rotation_board_always_emits_all_11_gics_and_optional_unmapped",
+            "tests/test_all_market_sector_ranker.py::test_sic_to_11_gics_subthemes_direct_etfs_and_unmapped_retained",
+            "tests/test_all_market_sector_ranker.py::test_unified_loader_path_a_fresh_parquet_path_b_union_and_cli",
             "tests/test_item851_trim_close.py::test_full_trim_queues_no_reverse[restart-LONG]",
             "tests/test_item851_trim_close.py::test_full_trim_queues_no_reverse[restart-SHORT]",
             "tests/test_item851_trim_close.py::test_full_trim_queues_no_reverse[warm-LONG]",
@@ -4861,12 +4873,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "010d4ccc513d4306c72afa821b9d7bd3fabd2cbee0dd9d7897f84217d9d2ffd3",
-        "delta_pairs_sha256": "3da25a5d66cf724e3c654944ede93565ffd33b80e9dd085452e1aee4feae6843",
+        "junit_xml_sha256": "8b8bf9387303047b18eb5ab7752622223a95221bc61a9d05431a8039186bfffa",
+        "delta_pairs_sha256": "4984571a3954db60175b45b3b86269ec64073ca5fec97a8a078cde8437747e95",
     },
-    "pair_count": 9697,
-    "pairs_sha256": "d3651e4fd03f2c5608cf20833fdce2edfcb37aa1fef3a7d7a4c29ec6f854b773",
-    "provenance_sha256": "efcd97a1879eccaec679205d60d017c4222a7ac8a16595ce1aace5465282350d",
+    "pair_count": 9705,
+    "pairs_sha256": "fb9754ba0addc5928f48f9dfe78a46ce0af99eb022c687de237b70597c0e13d2",
+    "provenance_sha256": "69d81802317e0223031c871bd00d0b539fbe19189733823838d9fa4fd3ceef85",
 }
 
 
