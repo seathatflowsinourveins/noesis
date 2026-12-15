@@ -15294,7 +15294,7 @@ def reconcile_eod_regt_trims(
                         pos_after = broker.get_open_position(sym)
                     except APIError as exc:
                         if exc.status_code == 404:
-                            _clear_regt_trim_target(guard)
+                            # Already flat. Keep the trim mark through the close step.
                             actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
                             continue
                         avail_whole = Decimal("0")
