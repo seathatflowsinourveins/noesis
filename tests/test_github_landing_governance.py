@@ -4830,9 +4830,17 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "test_adr_pin_tables_keep_pyproject_version_check_without_uv_lock_citation "
             "tests/test_architecture_manifest.py::"
             "test_adr_pin_tables_reject_unknown_or_misspelled_packages_and_allow_mixed_sources"
+            " [retained from main] + base=$TMPDIR/k1131-delta1; "
+            "env -u INSPECT_LOG_DIR -u TIER0_MARKET_DATA_ROOT "
+            "TIER0_DATA_ROOT=$base/data SOTA_DATA_ROOT=$base/data "
+            "TIER0_STATE_ROOT=$base/state NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
+            "RAYON_NUM_THREADS=1 nice -n 19 $HOME/noesis/.venv/bin/python -m pytest -p"
+            " no:xdist --basetemp=$base -p no:cacheprovider "
+            "--junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1131_external_adoption.py -q --tb=short"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T13:02:16Z",
+        "measured_at": "2026-12-15T13:59:24Z",
         "base_pair_count": 9624,
         "base_pairs_sha256": "e6efb54ce9b34ff656f226cec8eaceab83cf9028b217229ef2751499c7c61e97",
         "unchanged_pair_count": 9624,
@@ -4849,15 +4857,22 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[1.4.308-1.4.288-1.4.308-False]",
             "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[1.4.308-1.4.308-1.4.308-False]",
             "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[99.0.0-99.0.0-99.0.0-False]",
+            "tests/test_item1131_external_adoption.py::test_adoption_across_close_distinguishes_native_and_process_stops",
+            "tests/test_item1131_external_adoption.py::test_paper_adoption_preserves_entry_permission",
+            "tests/test_item1131_external_adoption.py::test_process_arming_alone_never_grants_coverage",
+            "tests/test_item1131_external_adoption.py::test_stop_in_adoption_cycle[AFTER_HOURS]",
+            "tests/test_item1131_external_adoption.py::test_stop_in_adoption_cycle[RTH]",
+            "tests/test_item1131_external_adoption.py::test_uncovered_adoption_keeps_entries_held",
+            "tests/test_item1131_external_adoption.py::test_working_owner_stop_survives_adoption",
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "6af60a33febf9483a19933217165bf6f59e1211ab5ad39f707a981b961836680",
-        "delta_pairs_sha256": "1aad04603daa7ff8b7002af4de954a61f3d077bc2af5bf925611d3a2b48d1f6d",
+        "junit_xml_sha256": "1fbdc976d9684d183ca5ad825f2e07cef486b01da553ba796b14cae3b428856a",
+        "delta_pairs_sha256": "97c2c6efa53b3534b20d4a0d6b0fe48a57b31bbd9dc28e70197a4141d6441f50",
     },
-    "pair_count": 9636,
-    "pairs_sha256": "dcaf5e3b7ffe9f94021aeec8c2fd4e3429939c3d2a5b535bbdf092df366e1b36",
-    "provenance_sha256": "156952571fda365c745d05180d36b32fadddcd9c639a5984d7ec6f2b3fa75f43",
+    "pair_count": 9643,
+    "pairs_sha256": "ec87789e029b240004eda04698b6b8552c110dfd07c1e2f1690b8cbcfdb9e9ce",
+    "provenance_sha256": "76618169466058bb73218089d71e2f42dd073f6f96b63544833ebff09955e3e6",
 }
 
 
