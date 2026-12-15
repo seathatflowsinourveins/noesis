@@ -365,6 +365,13 @@ secondary_upstreams = ["duckdb"]
 feature = "Native NautilusTrader 2.0.0rc10 IBKR :4002 paper-only order submitter (client_id=101, DU* accounts, FORBIDDEN_LIVE_IBKR_PORTS refused), December 6 02:00 ET / FAQ 377201135 EARLY venue contract (LIMIT+DAY only, outsideRth omitted, armed synthetic collared exit or fail-closed refusal), session-independent routing (EARLY/OVERNIGHT/PRE_MARKET/AFTER_HOURS/RTH), LiveRiskEngineConfig(bypass=False, 50/s), ProtectiveExitRateBudget(3000/300), client_order_id idempotency, reconnect & unique execId fill reconciliation, and error 100/162/201/354/10311 telemetry"
 why = "Wires IBKR paper submission strictly through pinned NautilusTrader 2.0.0rc10 InteractiveBrokersExecutionClientConfig/Factory, LiveNode, and LiveRiskEngineConfig with zero custom broker wire protocols"
 
+[files."src/tier0_sota/live/paper_equity.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+secondary_upstreams = ["alpaca-py"]
+feature = "Lane-scoped paper equity observation time, source, cost coverage and risk sizing evidence"
+why = "Carries the NautilusTrader IBKR USD balance or alpaca-py account equity to a paper sizing receipt while the immutable risk kernel determines shares"
+
 [files."src/tier0_sota/live/paper_farm.py"]
 how = "integrate"
 upstream = "nautilus_trader"

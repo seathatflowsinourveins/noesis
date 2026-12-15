@@ -84,6 +84,7 @@ from tier0_sota.live.ibkr_submitter import (
     validate_ibkr_paper_account_id,
     validate_ibkr_paper_endpoint,
 )
+from tier0_sota.live.paper_equity import PaperEquity
 from tier0_sota.sim_modules import (
     SsrOrderEvaluation,
     _effective_rule612_tick,
@@ -4533,6 +4534,15 @@ class PaperLaneEntryPlan(BaseModel):
     live_execution_enabled: Literal[False] = False
 
     @cached_property
+    def _sizing(self) -> dict[str, Any]:
+        """Keep observation metadata out of the admission journal and model equality."""
+        return {}
+
+    @property
+    def sizing(self) -> dict[str, Any]:
+        return deepcopy(self._sizing)
+
+    @cached_property
     def _feedback_policy_tags(self) -> dict[str, Any]:
         """Non-field metadata stays out of plan equality, schema and journal JSON."""
         return {}
@@ -6560,11 +6570,13 @@ def resolve_lane_entry_plan(
         ):
             use_ibkr = True
     if use_ibkr and ibkr is not None:
-        ibkr_equity = ibkr.verified_equity(now_utc=ibkr_now)
-        if ibkr_equity is None or ibkr_equity <= 0:
+        # Preserve the original routing check. Probe age only qualifies the evidence.
+        status = ibkr._read_verified_status_doc(now_utc=ibkr_now)
+        if status is None or (_parse_optional_decimal(status.get("equity")) or _DEC_ZERO) <= 0:
             return None
         account, lane_id, venue = IBKR_PAPER_ACCOUNT, "IBKR_SMART_24X5", "IBKR_PAPER_4002"
-        equity, risk_pct, notional = ibkr_equity, Decimal("0.005"), Decimal("0.20")
+        basis = ibkr.paper_equity(status)
+        equity, risk_pct, notional = basis.amount, Decimal("0.005"), Decimal("0.20")
     else:
         if selected_lane is None:
             return None
@@ -6573,8 +6585,9 @@ def resolve_lane_entry_plan(
             selected_lane.profile["lane_id"],
             selected_lane.venue_profile,
         )
+        basis = selected_lane.paper_equity()
         equity, risk_pct, notional = (
-            selected_lane.start_equity,
+            basis.amount,
             selected_lane.profile["risk_per_trade_pct"],
             selected_lane.profile["max_notional_pct"],
         )
@@ -6813,6 +6826,8 @@ def resolve_lane_entry_plan(
             desired_stop=desired_opp_stop,
             max_loss_pct=min(prof.initial_max_loss_pct, opp_leverage.session_stop_cap_pct),
         )
+        risk_pct = opp_leverage.risk_per_trade_pct
+        notional = min(_DEC_ONE, opp_leverage.single_tranche_notional_pct)
         qty = min(
             opp_leverage.sized_shares,
             rk.size_position_by_risk(
@@ -6854,6 +6869,7 @@ def resolve_lane_entry_plan(
                 max_notional_pct=notional,
             )
         )
+    before_quality = qty
     qual_row = dict(row)
     if early_second_signal is not None:
         if (
@@ -6952,6 +6968,18 @@ def resolve_lane_entry_plan(
     )
     prio_score_dec = Decimal(str(compute_potential_priority_score(combined_row)))
     lane_aggr_profile = LANE_AGGRESSIVENESS_PROFILES.get(account)
+    sizing_stop = stop
+    if leverage and not opp_leverage:
+        sizing_stop = leverage.rule_612_stop_price
+        if leverage.leverage_stage == "STAGE2_VOL_MARGIN":
+            notional = min(_DEC_ONE, notional * leverage.leverage_factor)
+        elif leverage.leverage_stage == "STAGE1_ETF_PROXY" and eff_signal is not None:
+            catalyst = eff_signal.catalyst_factor
+            if catalyst is not None and leverage.leverage_factor > 0:
+                scale = min(
+                    _DEC_ONE, catalyst.auto_leverage_multiplier_cap / leverage.leverage_factor
+                )
+                notional *= min(scale, Decimal("0.50")) if catalyst.event_blackout_active else scale
     plan = PaperLaneEntryPlan(
         account=account,
         lane_id=lane_id,
@@ -6998,6 +7026,21 @@ def resolve_lane_entry_plan(
         observational_postwall_paper=True,
         excluded_from_fit=True,
     )
+    if eff_env == "PAPER":
+        plan._sizing.update(
+            basis.sizing(
+                plan_time,
+                limit,
+                sizing_stop,
+                risk_pct,
+                notional,
+                qty,
+                feedback_mult=fb_mult,
+                cap="quality"
+                if qty < before_quality
+                else ("opportunity" if opp_leverage else "leverage"),
+            )
+        )
     plan._feedback_policy_tags.update(
         paper_feedback_policy_tags(
             fb_gate,
@@ -7192,6 +7235,8 @@ class AlpacaPaperLane:
     )
     broker_last_equity: Decimal | None = None
     broker_equity_synced_at_utc: str | None = None
+    _paper_balance: PaperEquity | None = field(default=None, init=False, repr=False)
+    _paper_broker_id: str | None = field(default=None, init=False, repr=False)
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
     # When the account refresh last set the margin snapshot (the snapshot carries no time of
     # its own). The end-of-day trim records the snapshot's age with each trim (Item 835).
@@ -8283,6 +8328,7 @@ class AlpacaPaperLane:
                 if confidence_risk_pct is not None
                 else live_risk_bound,
             )
+        fb_mult = _DEC_ONE
         if fb_gate.get("policy_present") and entry_plan is None and confidence_notional_pct is None:
             fb_mult = _to_finite_decimal(
                 fb_gate.get("notional_multiplier", _DEC_ONE), "notional_multiplier"
@@ -8291,8 +8337,9 @@ class AlpacaPaperLane:
                 notional = _feedback_notional(notional, fb_mult)
                 if notional <= _DEC_ZERO:
                     return None
+        basis = self.paper_equity() if self.environment == "PAPER" else None
         qty = rk.size_position_by_risk(
-            equity=self.start_equity,
+            equity=basis.amount if basis else self.start_equity,
             entry_price=lim_d,
             stop_price=stop_d,
             risk_per_trade_pct=risk_per_trade_pct,
@@ -8300,11 +8347,16 @@ class AlpacaPaperLane:
         )
         if entry_plan is not None:
             qty = min(qty, entry_plan.qty)
+        cap = "entry_plan"
         if fraction_d is not None:
+            if fraction_d < _DEC_ONE:
+                cap = "fraction"
             qty = int((Decimal(qty) * fraction_d).to_integral_value(rounding=ROUND_FLOOR))
             if qty < 1:
                 return None
         if max_qty is not None:
+            if max_qty < qty:
+                cap = "max_qty"
             qty = min(qty, max_qty)
         if self.environment == "LIVE" and (
             str(eff_quality_tier or "").strip().upper() == _QUALITY_TIER_3
@@ -8336,6 +8388,7 @@ class AlpacaPaperLane:
                     self.counters.get("margin_affordability_caps", 0) + 1
                 )
                 qty = aff.capped_qty
+                cap = "margin"
             if qty < 1:
                 return None
 
@@ -8351,6 +8404,20 @@ class AlpacaPaperLane:
             else None
         )
         entry_breaker = paper_breaker_observation(self, entry_time) if entry_time else None
+        sizing = (
+            basis.sizing(
+                entry_time or datetime.now(UTC),
+                lim_d,
+                stop_d,
+                risk_per_trade_pct,
+                notional,
+                qty,
+                feedback_mult=fb_mult,
+                cap=cap,
+            )
+            if basis
+            else {}
+        )
         req_kw: dict[str, Any] = {
             "symbol": sym,
             "qty": qty,
@@ -8649,6 +8716,7 @@ class AlpacaPaperLane:
         else:
             self._record_order(order_row)
         return {
+            **sizing,
             "broker_order_id": broker_order_id,
             "client_order_id": client_order_id,
             "status": order_status,
@@ -9064,6 +9132,31 @@ class AlpacaPaperLane:
                     return
         self._evaluate_daily_fuse(now_et, equity, last_equity, None)
 
+    def paper_equity(self) -> PaperEquity:
+        balance = self._paper_balance
+        if balance and balance.lane == self.account and balance.venue == self.venue_profile:
+            return balance
+        return PaperEquity(self.account, self.venue_profile, self.start_equity)
+
+    def observe_paper_equity(
+        self, equity: Decimal, observed_at: datetime, *, broker_id: str | None = None
+    ) -> None:
+        """Bind an account read (or its supervisor replay) before updating the sizing mirror."""
+        if self.environment != "PAPER" or not equity.is_finite() or equity <= 0:
+            return
+        if broker_id is not None:
+            if not broker_id or self._paper_broker_id not in (None, broker_id):
+                return
+            self._paper_broker_id = broker_id
+        previous = self._paper_balance
+        if previous and previous.observed_at and observed_at < previous.observed_at:
+            return
+        self._paper_balance = PaperEquity(
+            self.account, self.venue_profile, equity, observed_at, "ALPACA_GET_ACCOUNT"
+        )
+        self.start_equity = equity
+        self.broker_equity_synced_at_utc = observed_at.isoformat()
+
     def sync_broker_fills_and_status(
         self,
         *,
@@ -9076,12 +9169,24 @@ class AlpacaPaperLane:
         self.assert_integrity()
 
         acct_obj = self.trading_client.get_account()
-        equity = Decimal(str(getattr(acct_obj, "equity", self.start_equity) or self.start_equity))
+        if self.environment == "PAPER":
+            observed_at = datetime.now(UTC)
+            stated = _parse_optional_decimal(getattr(acct_obj, "equity", None))
+            if stated is not None:
+                self.observe_paper_equity(
+                    stated, observed_at, broker_id=str(getattr(acct_obj, "id", "") or "")
+                )
+            equity = stated if stated is not None else self.start_equity
+        else:
+            equity = Decimal(
+                str(getattr(acct_obj, "equity", self.start_equity) or self.start_equity)
+            )
         last_equity = Decimal(str(getattr(acct_obj, "last_equity", equity) or equity))
         live_equity = float(equity)
         if last_equity > 0:
             self.broker_last_equity = last_equity
-            self.broker_equity_synced_at_utc = datetime.now(UTC).isoformat()
+            if self.environment != "PAPER":
+                self.broker_equity_synced_at_utc = datetime.now(UTC).isoformat()
             now_et = datetime.now(_NY_TZ)
             held = self.breaker.tripped and self._breaker_day_et in (None, now_et.date())
             self._refresh_readonly_daily_fuse(now_et, equity, last_equity)
@@ -9888,6 +9993,33 @@ class IbkrPaperAdapter:
             return "IBKR_GATEWAY_NOT_READY"
         return None
 
+    def _size_entry(
+        self,
+        at: datetime,
+        entry: Decimal,
+        stop: Decimal,
+        risk_pct: Decimal,
+        notional: Decimal,
+        plan: PaperLaneEntryPlan | None,
+        *,
+        is_exit: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        basis = self.paper_equity(
+            None if is_exit else self._read_verified_status_doc(now_utc=at, max_age_secs=math.inf)
+        )
+        if plan:
+            notional = plan.capped_notional_pct(notional)
+        qty = rk.size_position_by_risk(
+            equity=basis.amount,
+            entry_price=entry,
+            stop_price=stop,
+            risk_per_trade_pct=risk_pct,
+            max_notional_pct=notional,
+        )
+        if plan:
+            qty = min(qty, plan.qty)
+        return qty, {} if is_exit else basis.sizing(at, entry, stop, risk_pct, notional, qty)
+
     def plan_guarded_order(
         self,
         *,
@@ -10001,23 +10133,22 @@ class IbkrPaperAdapter:
             if is_ext
             else None
         )
-        qty = rk.size_position_by_risk(
-            equity=self.start_equity,
-            entry_price=lim_d,
-            stop_price=stop_d,
-            risk_per_trade_pct=risk_d,
-            max_notional_pct=entry_plan.capped_notional_pct(max_not_d * prof.max_notional_scale)
-            if entry_plan
-            else max_not_d * prof.max_notional_scale,
+        qty, sizing = self._size_entry(
+            now_utc or datetime.fromtimestamp(ts_s, UTC),
+            lim_d,
+            stop_d,
+            risk_d,
+            max_not_d * prof.max_notional_scale,
+            entry_plan,
+            is_exit=is_exit,
         )
-        if entry_plan is not None:
-            qty = min(qty, entry_plan.qty)
         if qty < 1:
             if not is_exit and entry_plan is None:
                 self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
             return None
         tags = contract.format_nautilus_tags(is_exit=is_exit)
         return {
+            **sizing,
             "account": IBKR_PAPER_ACCOUNT,
             "lane_id": "IBKR_SMART_24X5",
             "endpoint": f"ibkr://127.0.0.1:{self.port}",
@@ -10083,6 +10214,11 @@ class IbkrPaperAdapter:
                 "side": side,
             }
         ref_now = now_utc or datetime.now(UTC)
+        if entry_plan is not None and (
+            entry_plan.account != IBKR_PAPER_ACCOUNT or entry_plan.lane_id != "IBKR_SMART_24X5"
+        ):
+            # A foreign preview must not supply this adapter's quantity cap or stop.
+            entry_plan = None
         sym = symbol.strip().upper()
         ref_d = _to_finite_decimal(ref_price, "ref_price")
         natr_d = _to_finite_decimal(natr_pct, "natr_pct")
@@ -10143,22 +10279,19 @@ class IbkrPaperAdapter:
             if is_ext
             else None
         )
-        eq_basis = self.verified_equity(now_utc=ref_now) or self.start_equity
-        qty = rk.size_position_by_risk(
-            equity=eq_basis,
-            entry_price=lim_d,
-            stop_price=stop_d,
-            risk_per_trade_pct=risk_d,
-            max_notional_pct=entry_plan.capped_notional_pct(max_not_d * prof.max_notional_scale)
-            if entry_plan
-            else max_not_d * prof.max_notional_scale,
+        qty, sizing = self._size_entry(
+            ref_now,
+            lim_d,
+            stop_d,
+            risk_d,
+            max_not_d * prof.max_notional_scale,
+            entry_plan,
         )
-        if entry_plan is not None:
-            qty = min(qty, entry_plan.qty)
         if qty < 1:
             return {
                 "admitted": False,
                 "status": "REFUSED",
+                **sizing,
                 "reason": "RISK_QTY_ZERO",
                 **_ibkr_policy_tags(entry_plan, "RISK_QTY_ZERO"),
                 "account": IBKR_PAPER_ACCOUNT,
@@ -10198,15 +10331,19 @@ class IbkrPaperAdapter:
                 self.counters["reverses"] += 1
             self.write_status(
                 gateway_ready=self.is_gateway_ready(now_utc=ref_now),
-                equity=float(eq_basis),
+                equity=None,
                 tcp_reachable=True,
                 observation=True,
                 now_utc=ref_now,
             )
-        return res | _ibkr_policy_tags(
-            entry_plan,
-            res.get("reason") if res.get("admitted") is False else None,
-            admitted=res.get("admitted"),
+        return (
+            sizing
+            | res
+            | _ibkr_policy_tags(
+                entry_plan,
+                res.get("reason") if res.get("admitted") is False else None,
+                admitted=res.get("admitted"),
+            )
         )
 
     def submit_guarded_exit(
@@ -10476,6 +10613,45 @@ class IbkrPaperAdapter:
             return None
         return doc
 
+    def paper_equity(self, doc: Mapping[str, Any] | None) -> PaperEquity:
+        """A heartbeat can retain a probe, but cannot attest to a new balance."""
+        fallback = PaperEquity(IBKR_PAPER_ACCOUNT, "IBKR_PAPER_4002", self.start_equity)
+        if (
+            not doc
+            or doc.get("account_alias") != IBKR_PAPER_ACCOUNT
+            or doc.get("lane_id") != "IBKR_SMART_24X5"
+            or doc.get("venue_profile") != "IBKR_PAPER_4002"
+            or doc.get("endpoint") != f"ibkr://127.0.0.1:{self.port}"
+        ):
+            return fallback
+        amount = _parse_optional_decimal(doc.get("equity"))
+        if amount is None or amount <= 0:
+            return fallback
+        raw = doc.get("probe_checked_at_utc")
+        if not isinstance(raw, str):
+            # Legacy offline previews can supply an explicit amount without a broker clock.
+            if doc.get("account_id") or self.submitter is not None:
+                return fallback
+            return PaperEquity(IBKR_PAPER_ACCOUNT, "IBKR_PAPER_4002", amount)
+        if doc.get("equity_is_usd") is not True:
+            return fallback
+        try:
+            observed = datetime.fromisoformat(raw)
+            account = validate_ibkr_paper_account_id(doc.get("account_id"))
+        except (ValueError, PermissionError):
+            return fallback
+        if observed.tzinfo is None or (
+            self.submitter is not None and self.submitter.account_id != account
+        ):
+            return fallback
+        return PaperEquity(
+            IBKR_PAPER_ACCOUNT,
+            "IBKR_PAPER_4002",
+            amount,
+            observed.astimezone(UTC),
+            "IBKR_USD_NET_LIQUIDATION",
+        )
+
     def verified_equity(
         self,
         *,
@@ -10483,13 +10659,12 @@ class IbkrPaperAdapter:
         now_utc: datetime | None = None,
     ) -> Decimal | None:
         """Return positive broker-verified IBKR DU equity from health status, else None."""
-        doc = self._read_verified_status_doc(max_age_secs=max_age_secs, now_utc=now_utc)
-        if doc is None:
-            return None
-        eq_d = _parse_optional_decimal(doc.get("equity"))
-        if eq_d is None or eq_d <= _DEC_ZERO:
-            return None
-        return eq_d
+        now = now_utc or datetime.now(UTC)
+        basis = self.paper_equity(
+            self._read_verified_status_doc(max_age_secs=math.inf, now_utc=now)
+        )
+        age = basis.age(now)
+        return basis.amount if age is not None and 0 <= age <= max_age_secs else None
 
     def is_gateway_ready(
         self,
@@ -10532,6 +10707,7 @@ class IbkrPaperAdapter:
         *,
         gateway_ready: bool = False,
         equity: float | None = 100000.0,
+        probe: dict[str, Any] | None = None,
         tcp_reachable: bool | None = None,
         observation: bool = False,
         now_utc: datetime | None = None,
@@ -10541,6 +10717,7 @@ class IbkrPaperAdapter:
             return self._write_status_locked(
                 gateway_ready=gateway_ready,
                 equity=equity,
+                probe=probe,
                 tcp_reachable=tcp_reachable,
                 observation=observation,
                 now_utc=now_utc,
@@ -10552,6 +10729,7 @@ class IbkrPaperAdapter:
         *,
         gateway_ready: bool,
         equity: float | None,
+        probe: dict[str, Any] | None,
         tcp_reachable: bool | None,
         observation: bool,
         now_utc: datetime | None,
@@ -10567,6 +10745,7 @@ class IbkrPaperAdapter:
                     and raw_prior.get("environment", "PAPER") == "PAPER"
                     and raw_prior.get("live_execution_enabled", False) is False
                     and raw_prior.get("account_alias") == IBKR_PAPER_ACCOUNT
+                    and raw_prior.get("endpoint") == f"ibkr://127.0.0.1:{self.port}"
                 ):
                     prior = raw_prior
             except (OSError, json.JSONDecodeError):
@@ -10578,6 +10757,9 @@ class IbkrPaperAdapter:
             else None
         )
         eff_equity = prior.get("equity") if (observation and equity is None) else equity
+        if observation and gateway_ready and eff_equity is None and not prior:
+            # Preserve the legacy offline default without manufacturing a probe.
+            eff_equity = float(self.start_equity)
         eff_tcp = (
             prior.get("tcp_reachable") if (observation and tcp_reachable is None) else tcp_reachable
         )
@@ -10734,6 +10916,22 @@ class IbkrPaperAdapter:
             else:
                 payload["submitter_telemetry_copied"] = False
                 payload["unprotected_shares_count_at_utc"] = None
+        if probe:
+            for key in (
+                "account_id",
+                "probe_client_id",
+                "probe_error",
+                "probe_checked_at_utc",
+                "heartbeat_utc",
+                "equity_is_usd",
+            ):
+                payload[key] = probe.get(key)
+        elif observation and (
+            equity is not None or payload.get("account_id") != prior.get("account_id")
+        ):
+            payload.pop("probe_checked_at_utc", None)
+            if payload.get("account_id") != prior.get("account_id"):
+                payload["equity"] = float(self.start_equity) if gateway_ready else None
         _atomic_write_json(self.status_path, payload)
         return payload
 
@@ -10935,7 +11133,9 @@ class PaperFarmCoordinator:
                     data_client=self.data_client, limit=limit
                 )
         if account in ("ALL", IBKR_PAPER_ACCOUNT):
-            synced[IBKR_PAPER_ACCOUNT] = self.ibkr.write_status(gateway_ready=ibkr_gateway_ready)
+            synced[IBKR_PAPER_ACCOUNT] = self.ibkr.write_status(
+                gateway_ready=ibkr_gateway_ready, equity=None, observation=True
+            )
         return synced
 
     def route_situations(
@@ -11366,6 +11566,7 @@ class PaperFarmCoordinator:
                         "account": plan.account,
                         "lane_id": plan.lane_id,
                         "strategy_assignment": plan.model_dump(mode="json")
+                        | {"sizing": plan.sizing}
                         | plan.feedback_policy_tags(),
                     }
                 )
