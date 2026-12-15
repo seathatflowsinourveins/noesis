@@ -362,7 +362,9 @@ def test_master_clock_bugs_native_precision_future_bar_close_and_idle_eval(tmp_p
     assert m_idle.feed_status == "STALE"
 
 
-def test_quant400_ext4_canonical_dedup_disarm_and_empty_focus_fail_closed(tmp_path: Path) -> None:
+def test_quant400_ext4_canonical_dedup_disarm_and_empty_focus_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify canonical precedence, 0 overlap, count-only disarmed_symbols, no NVDA fabrication."""
     # Empty manifest dir fails closed with no fabricated NVDA
     m_empty = build_terminal_generation_manifest(manifest_dir=tmp_path)
@@ -370,11 +372,74 @@ def test_quant400_ext4_canonical_dedup_disarm_and_empty_focus_fail_closed(tmp_pa
     assert m_empty.symbol_focus_bus.focus_state == "UNAVAILABLE"
     assert m_empty.symbol_focus_bus.available_symbols == []
 
+    from datetime import UTC, datetime, timedelta
+
+    from tier0_sota.live import ranking_contract as rc_mod
+    from tier0_sota.live.ranking_contract import (
+        RISK_KERNEL_SHA256,
+        WHOLE_MARKET_MOVERS_SCHEMA,
+        verify_release_code_digest,
+    )
+    from tier0_sota.terminal import radar as radar_mod
+
+    real_digest, digest_err = verify_release_code_digest()
+    assert digest_err is None and real_digest is not None
+    gen_dt = datetime.now(UTC) - timedelta(seconds=10)
+    obs_dt = gen_dt + timedelta(seconds=2)
+    gen_iso = gen_dt.isoformat()
+    eval_iso = obs_dt.isoformat()
+    boot_id = "00000000-0000-4000-8000-000000000001"
+    timebase = f"linux-boottime:{boot_id}"
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    gd, od = gen_dt - epoch, obs_dt - epoch
+    gen_wall_ns = ((gd.days * 86_400 + gd.seconds) * 1_000_000 + gd.microseconds) * 1_000
+    obs_wall_ns = ((od.days * 86_400 + od.seconds) * 1_000_000 + od.microseconds) * 1_000
+    scan_clock = {
+        "generated_at_utc": gen_iso,
+        "scan_code_digest": real_digest,
+        "wall_utc": gen_iso,
+        "wall_ns": gen_wall_ns,
+        "boot_id": boot_id,
+        "boottime_ns": 10_000_000_000,
+        "monotonic_ns": 10_000_000_000,
+        "clock_resolution_us": 1,
+        "timebase_id": timebase,
+        "relative_error_bound_us": None,
+        "bound_provenance": None,
+        "bound_measured_at_utc": None,
+        "bound_valid_for_seconds": None,
+        "bound_expires_at_utc": None,
+        "host_clock_read": True,
+    }
+    obs_clock = {
+        "observer_id": "test_quant400_observer",
+        "wall_utc": eval_iso,
+        "wall_ns": obs_wall_ns,
+        "boot_id": boot_id,
+        "boottime_ns": 12_000_000_000,
+        "monotonic_ns": 12_000_000_000,
+        "clock_resolution_us": 1,
+        "timebase_id": timebase,
+        "relative_error_bound_us": None,
+        "bound_provenance": None,
+        "bound_measured_at_utc": None,
+        "bound_valid_for_seconds": None,
+        "bound_expires_at_utc": None,
+        "host_clock_read": True,
+    }
+    monkeypatch.setattr(rc_mod, "capture_observer_clock_evidence", lambda **_k: obs_clock)
+    monkeypatch.setattr(radar_mod, "capture_observer_clock_evidence", lambda **_k: obs_clock)
+
     # Grand market ranking with duplicates across collections + disarmed_candidates + 11971 strings
     ranking_doc = {
         "schema_version": "tier0.grand-market-ranking.v1",
-        "generated_at_utc": "2026-12-07T05:29:57.029837+00:00",
-        "scan_code_digest": "ae353f17a44bd78b2648f7af124b85ecd1147f88f1407ed92f8afe97acbbacbe",
+        "generated_at_utc": gen_iso,
+        "scan_code_digest": real_digest,
+        "scan_clock_evidence": scan_clock,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "risk_kernel_sha256": RISK_KERNEL_SHA256,
+        "universe_scanned": 11974,
         "summary": {"primary_focus_symbol": "NVDA", "disarmed_quarantine_count": 11971},
         "top_candidates": [
             {
@@ -405,7 +470,13 @@ def test_quant400_ext4_canonical_dedup_disarm_and_empty_focus_fail_closed(tmp_pa
             }
         ],
         "lossless_high_liq_mid_large_caps": [
-            {"grand_rank": 2, "symbol": "AMD", "disarm_reasons": [], "eligible": True}
+            {
+                "grand_rank": 2,
+                "symbol": "AMD",
+                "disarm_reasons": [],
+                "eligible": True,
+                "extreme_mover_eligible": True,
+            }
         ],
         "tracks": {
             "early_momentum_ignition": [
@@ -427,10 +498,9 @@ def test_quant400_ext4_canonical_dedup_disarm_and_empty_focus_fail_closed(tmp_pa
     (tmp_path / "live_whole_market_movers_manifest.json").write_text(
         json.dumps(
             {
-                "generated_at_utc": "2026-12-07T05:29:57.029837+00:00",
-                "scan_code_digest": (
-                    "ae353f17a44bd78b2648f7af124b85ecd1147f88f1407ed92f8afe97acbbacbe"
-                ),
+                "schema_version": WHOLE_MARKET_MOVERS_SCHEMA,
+                "generated_at_utc": gen_iso,
+                "scan_code_digest": real_digest,
                 "entries": [
                     {
                         "symbol": "NVDA",
@@ -438,7 +508,15 @@ def test_quant400_ext4_canonical_dedup_disarm_and_empty_focus_fail_closed(tmp_pa
                         "change_pct": 3.25,
                         "daily_volume": 42_000_000,
                         "rvol": 2.4,
-                    }
+                    },
+                    {
+                        "symbol": "AMD",
+                        "last_price": 145.0,
+                        "change_pct": 2.1,
+                        "daily_volume": 35_000_000,
+                        "rvol": 2.1,
+                        "extreme_mover_eligible": True,
+                    },
                 ],
             }
         ),
@@ -470,9 +548,9 @@ def test_quant400_ext4_canonical_dedup_disarm_and_empty_focus_fail_closed(tmp_pa
 
     m = build_terminal_generation_manifest(
         manifest_dir=tmp_path,
-        evaluated_at_utc="2026-12-07T05:30:05+00:00",
+        evaluated_at_utc=eval_iso,
     )
-    assert m.scan_id == "2026-12-07T05:29:57.029837+00:00@ae353f17a44bd78b"
+    assert m.scan_id == f"{gen_iso}@{real_digest[:16]}"
     assert m.ranking_status == "CURRENT"
     assert m.focused_symbol == "NVDA"
     assert m.disarmed_symbols_count == 11971
@@ -600,9 +678,9 @@ def test_quant400_nine_p1_reader_fixes_r1_to_r10(tmp_path: Path) -> None:
     radar = build_linked_radar_rows(manifest=m_fresh, manifest_dir=tmp_path)
     by_sym = {r["symbol"]: r for r in radar["rows"]}
     assert radar["ranked_disarmed_overlap"] == 0
-    # R1: mismatched movers digest refused (AMD price stays 0.0, not 999.0)
+    # R1 + Wave 2 shared gate: mismatched movers digest refuses BOTH price join AND eligibility!
     assert by_sym["AMD"]["last_price"] == 0.0
-    assert by_sym["AMD"]["eligible"] is True
+    assert by_sym["AMD"]["eligible"] is False
     # R5/R6: NVDA (disarmed_candidates) and META (disarmed_symbols) forced DISARMED
     assert by_sym["NVDA"]["disarmed"] is True
     assert by_sym["NVDA"]["eligible"] is False

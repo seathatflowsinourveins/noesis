@@ -26985,6 +26985,7 @@ def submit_confirmed_tv_preset_paper(
     dry_run: bool = False,
     now_utc: datetime | None = None,
     target_account: str | None = None,
+    expected_preset_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Fail-closed, operator-confirmed paper-only handoff of a staged TradingView preset."""
     verify_paper_environment()
@@ -27005,6 +27006,14 @@ def submit_confirmed_tv_preset_paper(
     from tier0_sota.tv.bridge import refuse_live_endpoints, validate_tv_alert_payload
 
     raw_preset, staged_source = _load_staged_tv_preset(manifest_dir, alert_id)
+    if expected_preset_sha256 is not None:
+        actual_preset_sha = hashlib.sha256(
+            json.dumps(dict(raw_preset), sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        if actual_preset_sha != expected_preset_sha256:
+            raise PermissionError(
+                "Staged TV preset changed after preview confirmation (preset_sha256 mismatch)"
+            )
     if raw_preset.get("semi_auto_confirmed") is not False:
         raise PermissionError("Staged TV preset must retain semi_auto_confirmed=False")
     refuse_live_endpoints(raw_preset)

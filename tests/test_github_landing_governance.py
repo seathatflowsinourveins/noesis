@@ -4746,70 +4746,70 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "event": "push",
     "head_branch": "main",
     "conclusion": "success",
-    "run_id": 49506992374,
+    "run_id": 49515255029,
     "run_attempt": 1,
-    "head_sha": "8dc75c71c9f33abbff2d95322b843e9fb3ad24d1",
-    "checkout_sha": "8dc75c71c9f33abbff2d95322b843e9fb3ad24d1",
-    "tree_sha": "f13cc531308c0ed4525e54ee6b638f0b59b2ef03",
-    "completed_at": "2026-12-15T09:37:08Z",
+    "head_sha": "111ad29051fdb1d1d6c0d9f8c2d94a84566821b3",
+    "checkout_sha": "111ad29051fdb1d1d6c0d9f8c2d94a84566821b3",
+    "tree_sha": "3dec159914566bbf40ba0bec3a3358f197fcf468",
+    "completed_at": "2026-12-15T10:23:55Z",
     "expected_shard_count": 4,
-    "pair_count": 9594,
-    "pairs_sha256": "bb600ca83fc39adf884dbaeb8009d4f2b844125556bfbf82872a7ffc118913ec",
+    "pair_count": 9624,
+    "pairs_sha256": "e6efb54ce9b34ff656f226cec8eaceab83cf9028b217229ef2751499c7c61e97",
     "junit_artifacts": {
         "junit-shard-1": {
-            "source_run_id": 49506992374,
+            "source_run_id": 49515255029,
             "shard_index": 1,
-            "job_id": 152411747241,
+            "job_id": 152440329473,
             "job_conclusion": "success",
-            "artifact_id": 16864620362,
-            "zip_sha256": "6b82a5507e741f6f6f5e5fcce1e9aea9f7f5493f138f61d29037294ae3018137",
-            "xml_sha256": "b92a7fffbee961668aea555abad56f43ef163a684bc181939cd511aeb237b4b0",
-            "classed_node_count": 2389,
+            "artifact_id": 16866609718,
+            "zip_sha256": "a95012c3bc1dd1ad02005a1434012035ed48ca3ddd1704e4f84031d9e44904a9",
+            "xml_sha256": "4bb0eccd1d991a35538320e3b94e814adecfe99896118e91cf87733434478741",
+            "classed_node_count": 2397,
             "shard_pairs_sha256": (
-                "6a1e665fb4a39accf7d3d14db74ed6b3d3d6461e151889cd0e8d1e0b9ef3caa3"
+                "9be6b4068cd1ce17908d8b5a0324cbe23f21f63bc5f788103d31fb36f48b63d9"
             ),
         },
         "junit-shard-2": {
-            "source_run_id": 49506992374,
+            "source_run_id": 49515255029,
             "shard_index": 2,
-            "job_id": 152411746787,
+            "job_id": 152440329249,
             "job_conclusion": "success",
-            "artifact_id": 16863831623,
-            "zip_sha256": "3fa91adbfe09ddcc615702d780168313ff2a6abd5d1b6b3ba85755f6173367cf",
-            "xml_sha256": "cba66d771e9b2fc1c4ee3c2029c56a3f7cc2eb2fb06fab8433e5eb120c3db995",
-            "classed_node_count": 2390,
+            "artifact_id": 16866428687,
+            "zip_sha256": "f03a7cb31dc46b8014b24b8964a9b824a83b52accf49f525770fe96b9d13d78f",
+            "xml_sha256": "ba3d3c7ae037c56bc76438040547f8056abfdb7e756d4d26a0b844cfe8e5f453",
+            "classed_node_count": 2397,
             "shard_pairs_sha256": (
-                "a22eb9a69153f470cef85c4339c1e4acfc4f0d2681994243786f05b36fdb8e64"
+                "38494c8358909cb947d8e6a0fa037b01389e3f922c5db70cf5b5eb2409e25219"
             ),
         },
         "junit-shard-3": {
-            "source_run_id": 49506992374,
+            "source_run_id": 49515255029,
             "shard_index": 3,
-            "job_id": 152411746947,
+            "job_id": 152440329354,
             "job_conclusion": "success",
-            "artifact_id": 16863212801,
-            "zip_sha256": "e732f9aecedfe9f74498842e677690f9a294e4c49f3b2231bd482e0b723e970e",
-            "xml_sha256": "d92508cff784bf458debf9abcfa16fcdd0622609c47375bfe9cfaaa476497e74",
-            "classed_node_count": 2424,
+            "artifact_id": 16866244406,
+            "zip_sha256": "c60c1d977163c18835ef7e1ceb7fc822ffdb3438a405fdea08ae1c70efec32cd",
+            "xml_sha256": "2b26ec3b1ee34a0a30294eaf3e2e1cd72ffe95e84983501a75f30370423b4b3a",
+            "classed_node_count": 2397,
             "shard_pairs_sha256": (
-                "f6b3675a57c9d7a3bf68a9b52ee6b241cdb3fa4d7ed2c3be4c66c359af389495"
+                "3db71510c2611f948b99d16257e31c5d283c16d521b062fee3560ab3eb881787"
             ),
         },
         "junit-shard-4": {
-            "source_run_id": 49506992374,
+            "source_run_id": 49515255029,
             "shard_index": 4,
-            "job_id": 152411746812,
+            "job_id": 152440329865,
             "job_conclusion": "success",
-            "artifact_id": 16863461802,
-            "zip_sha256": "fcd39359a2a9c68f4a497e6dbc5c88582cb3755a7ca29b0b24a2a4c804b42b99",
-            "xml_sha256": "e1f7823fe63cac3a3f5723c4afc00e8222f51786d32a69209e7ab4ca0d08795f",
-            "classed_node_count": 2391,
+            "artifact_id": 16868325258,
+            "zip_sha256": "63f84133200880687c3ef4bb0ac31e908ce96fe87690063c2e0536a5bdc98204",
+            "xml_sha256": "cd4545acb6e90d0a4c9b523b85043c5cf2610d3bc807a057da5f5d8335f57f2e",
+            "classed_node_count": 2433,
             "shard_pairs_sha256": (
-                "04b36fffb0982836908a09d5585190524172b5d2a68882f4bbc1c696d0b1034b"
+                "057165c69c574fbe48ee269f9c44208c60efb40d20ffb9b2b6ddc84c8b67b237"
             ),
         },
     },
-    "provenance_sha256": "8cf38b9a5e80b194c553e47ee584dcb8029242f773a6cb1cf1d4c73641823d10",
+    "provenance_sha256": "903978956f6690abe42574eb5edda5c18d660b6f55be370d64ed277d6b7353b9",
 }
 
 

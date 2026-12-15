@@ -17,11 +17,20 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
+from tier0_sota.live.after_alert_manifest import (
+    _parse_strict_utc_iso,
+    _validate_doc_temporal_bounds,
+    evaluate_shared_ranking_gate_unified,
+    parse_shared_ranking_gate_result,
+)
 from tier0_sota.live.alert_pregate import (
     H128_DETPREGATE_PROJECTION_SCHEMA,
     H128DetPreGateRowProjectionV1,
     H128DetPreGateSummaryV1,
     evaluate_nms_cross_section_h128_pregate,
+)
+from tier0_sota.live.ranking_contract import (
+    capture_observer_clock_evidence,
 )
 from tier0_sota.live.xs_ranker import H128_ORIENTATION
 from tier0_sota.terminal.manifest import (
@@ -59,7 +68,7 @@ def _load_json(path: Path) -> Any:
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return None
 
 
@@ -253,6 +262,21 @@ def _load_movers_telemetry_index(
     return by_sym
 
 
+def _strict_json_equal(left: Any, right: Any) -> bool:
+    """Type-sensitive JSON equality: bool != int, while Python tuples equal JSON lists."""
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        if len(left) != len(right):
+            return False
+        return all(_strict_json_equal(a, b) for a, b in zip(left, right, strict=True))
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        if left.keys() != right.keys():
+            return False
+        return all(_strict_json_equal(left[k], right[k]) for k in left)
+    if type(left) is not type(right):
+        return False
+    return bool(left == right)
+
+
 def build_linked_radar_rows(
     *,
     manifest: TerminalManifestV1,
@@ -286,15 +310,53 @@ def build_linked_radar_rows(
             and not _instants_equal(doc_scan_utc, manifest.decision_scan_utc)
         )
 
+    def _embedded_ranking_is_malformed(wrapper: Mapping[str, Any] | None) -> bool:
+        if not isinstance(wrapper, Mapping) or "grand_market_ranking" not in wrapper:
+            return False
+        raw_emb = wrapper.get("grand_market_ranking")
+        if raw_emb is None:
+            return False
+        return (
+            not isinstance(raw_emb, Mapping)
+            or raw_emb.get("schema_version") != "tier0.grand-market-ranking.v1"
+        )
+
     loaded_ranking_doc: Mapping[str, Any] | None = None
+    caller_movers_wrapper: Mapping[str, Any] | None = None
+    caller_wrapper_malformed = False
+    # R19 #4 + R20 #3 + R21 #2/#3: Validate and unwrap caller-supplied ranking/movers wrapper
+    # INDEPENDENTLY of `ranking_rows`, rejecting mismatched identities and malformed embedded docs!
+    if ranking_manifest is not None and not isinstance(ranking_manifest, Mapping):
+        caller_wrapper_malformed = True
+    elif isinstance(ranking_manifest, Mapping) and _doc_matches_manifest(ranking_manifest):
+        has_caller_emb = "grand_market_ranking" in ranking_manifest
+        raw_caller_emb = ranking_manifest.get("grand_market_ranking")
+        is_movers_wrapper = (
+            ranking_manifest.get("schema_version") == "tier0.whole-market-movers.v2"
+            or has_caller_emb
+        )
+        if _embedded_ranking_is_malformed(ranking_manifest):
+            caller_wrapper_malformed = True
+            caller_movers_wrapper = ranking_manifest
+        elif isinstance(raw_caller_emb, Mapping):
+            caller_movers_wrapper = ranking_manifest
+            loaded_ranking_doc = raw_caller_emb
+            _, _, expected_gen_utc, expected_digest = _extract_doc_identity(raw_caller_emb)
+        else:
+            if is_movers_wrapper:
+                caller_movers_wrapper = ranking_manifest
+            if not (ranking_rows and is_movers_wrapper):
+                loaded_ranking_doc = ranking_manifest
+                _, _, expected_gen_utc, expected_digest = _extract_doc_identity(ranking_manifest)
+    elif isinstance(ranking_manifest, Mapping):
+        # R21 #2: Reject identity-mismatched caller wrappers unconditionally.
+        caller_wrapper_malformed = True
+
     if ranking_rows:
         rows_by_sym, ranking_meta = extract_canonical_ranking_rows({"rows": list(ranking_rows)})
-    elif isinstance(ranking_manifest, Mapping):
-        if _doc_matches_manifest(ranking_manifest):
-            loaded_ranking_doc = ranking_manifest
-            rows_by_sym, ranking_meta = extract_canonical_ranking_rows(ranking_manifest)
-            _, _, expected_gen_utc, expected_digest = _extract_doc_identity(ranking_manifest)
-    else:
+    elif isinstance(loaded_ranking_doc, Mapping):
+        rows_by_sym, ranking_meta = extract_canonical_ranking_rows(loaded_ranking_doc)
+    elif ranking_manifest is None:
         for fname in (
             "grand_market_ranking_manifest.json",
             "live_whole_market_movers_manifest.json",
@@ -304,12 +366,16 @@ def build_linked_radar_rows(
             if isinstance(doc, Mapping):
                 if not _doc_matches_manifest(doc):
                     continue
-                extracted, meta = extract_canonical_ranking_rows(doc)
+                # R8 #9: Unwrap movers wrapper to its embedded ranking BEFORE extracting rows
+                # and equality/pairing checks so embedded-only scans match explicit ranking loads.
+                emb_inner = doc.get("grand_market_ranking")
+                target_doc = emb_inner if isinstance(emb_inner, Mapping) else doc
+                extracted, meta = extract_canonical_ranking_rows(target_doc)
                 if extracted or meta.get("disarmed_symbols_count", 0) > 0:
-                    loaded_ranking_doc = doc
+                    loaded_ranking_doc = target_doc
                     rows_by_sym = extracted
                     ranking_meta = meta
-                    _, _, expected_gen_utc, expected_digest = _extract_doc_identity(doc)
+                    _, _, expected_gen_utc, expected_digest = _extract_doc_identity(target_doc)
                     break
 
     movers_telemetry = _load_movers_telemetry_index(
@@ -324,7 +390,179 @@ def build_linked_radar_rows(
         asof_utc=manifest.asof_utc,
     )
 
-    quarantined_syms = set(ranking_meta.get("disarmed_symbols_set") or ())
+    movers_path = mdir / "live_whole_market_movers_manifest.json"
+    movers_file_exists = movers_path.exists() or movers_path.is_symlink()
+    raw_movers_doc = _load_json(movers_path)
+    # R20 #4 + R21 #1/#3: Distinguish missing movers files from malformed JSON / non-Mapping,
+    # malformed embedded rankings, or identity-mismatched disk wrappers unconditionally!
+    movers_on_disk: Mapping[str, Any] | None = (
+        raw_movers_doc if isinstance(raw_movers_doc, Mapping) else None
+    )
+    movers_mismatched_on_disk = movers_on_disk is not None and not _doc_matches_manifest(
+        movers_on_disk
+    )
+    movers_malformed_on_disk = (
+        (movers_file_exists and not isinstance(raw_movers_doc, Mapping))
+        or (raw_movers_doc is not None and not isinstance(raw_movers_doc, Mapping))
+        or _embedded_ranking_is_malformed(movers_on_disk)
+    )
+    disk_movers_doc: Mapping[str, Any] | None = (
+        movers_on_disk if movers_on_disk is not None and not movers_mismatched_on_disk else None
+    )
+    movers_wrapper_diverges = (
+        caller_movers_wrapper is not None
+        and movers_on_disk is not None
+        and caller_movers_wrapper is not movers_on_disk
+        and not _strict_json_equal(caller_movers_wrapper, movers_on_disk)
+    )
+    movers_for_gate: Mapping[str, Any] | None = (
+        disk_movers_doc if disk_movers_doc is not None else caller_movers_wrapper
+    )
+    standalone_path = mdir / "grand_market_ranking_manifest.json"
+    standalone_file_exists = standalone_path.exists() or standalone_path.is_symlink()
+    raw_standalone_doc = _load_json(standalone_path)
+    standalone_malformed_on_disk = (
+        standalone_file_exists and not isinstance(raw_standalone_doc, Mapping)
+    ) or (raw_standalone_doc is not None and not isinstance(raw_standalone_doc, Mapping))
+    # Preserve any existing standalone file on disk (even if its scan identity disagrees!) so
+    # a mismatched or malformed standalone file is ALWAYS caught as a pairing failure.
+    standalone_on_disk: Mapping[str, Any] | None = (
+        raw_standalone_doc if isinstance(raw_standalone_doc, Mapping) else None
+    )
+    embedded_from_movers = (
+        movers_for_gate.get("grand_market_ranking")
+        if isinstance(movers_for_gate, Mapping)
+        and isinstance(movers_for_gate.get("grand_market_ranking"), Mapping)
+        else None
+    )
+    is_synthetic_ranking_rows = False
+    if isinstance(embedded_from_movers, Mapping):
+        gate_ranking_doc: Mapping[str, Any] = embedded_from_movers
+        if standalone_on_disk is not None:
+            standalone_arg: Mapping[str, Any] | None = standalone_on_disk
+        elif (
+            isinstance(loaded_ranking_doc, Mapping)
+            and loaded_ranking_doc is not embedded_from_movers
+            and (
+                caller_movers_wrapper is None
+                or not _strict_json_equal(loaded_ranking_doc, embedded_from_movers)
+            )
+        ):
+            standalone_arg = loaded_ranking_doc
+        else:
+            standalone_arg = None
+    elif isinstance(loaded_ranking_doc, Mapping):
+        gate_ranking_doc = loaded_ranking_doc
+        standalone_arg = (
+            standalone_on_disk
+            if (standalone_on_disk is not None and standalone_on_disk is not loaded_ranking_doc)
+            else None
+        )
+    elif ranking_rows:
+        is_synthetic_ranking_rows = True
+        # R21 #4: Preserve validated plain wrapper's scan instant & digest so restrictive
+        # occurrence comparisons (including native UTC formats) bind to the wrapper's scan!
+        synth_gate_doc: dict[str, Any] = {"rows": list(ranking_rows)}
+        if isinstance(movers_for_gate, Mapping):
+            if isinstance(movers_for_gate.get("generated_at_utc"), str):
+                synth_gate_doc["generated_at_utc"] = movers_for_gate["generated_at_utc"]
+            if isinstance(movers_for_gate.get("scan_code_digest"), str):
+                synth_gate_doc["scan_code_digest"] = movers_for_gate["scan_code_digest"]
+        gate_ranking_doc = synth_gate_doc
+        standalone_arg = standalone_on_disk
+    else:
+        gate_ranking_doc = {}
+        standalone_arg = None
+
+    # Type-sensitive divergence check (bool != int) between caller snapshot and disk files.
+    caller_diverges_from_disk = (
+        movers_wrapper_diverges
+        or (
+            isinstance(loaded_ranking_doc, Mapping)
+            and standalone_on_disk is not None
+            and loaded_ranking_doc is not standalone_on_disk
+            and not _strict_json_equal(loaded_ranking_doc, standalone_on_disk)
+        )
+        or (
+            isinstance(loaded_ranking_doc, Mapping)
+            and isinstance(embedded_from_movers, Mapping)
+            and loaded_ranking_doc is not embedded_from_movers
+            and not _strict_json_equal(loaded_ranking_doc, embedded_from_movers)
+        )
+    )
+    radar_has_stamped_clock = isinstance(gate_ranking_doc.get("scan_clock_evidence"), Mapping)
+    obs_clock = capture_observer_clock_evidence() if radar_has_stamped_clock else None
+    radar_as_of = (
+        _parse_strict_utc_iso(obs_clock.get("wall_utc")) if isinstance(obs_clock, Mapping) else None
+    ) or datetime.now(UTC)
+    radar_temporal_ok = (
+        _validate_doc_temporal_bounds(gate_ranking_doc, mode=None, as_of_utc=radar_as_of)
+        and _validate_doc_temporal_bounds(movers_for_gate, mode=None, as_of_utc=radar_as_of)
+        and _validate_doc_temporal_bounds(caller_movers_wrapper, mode=None, as_of_utc=radar_as_of)
+        and _validate_doc_temporal_bounds(standalone_arg, mode=None, as_of_utc=radar_as_of)
+        and _validate_doc_temporal_bounds(
+            loaded_ranking_doc if isinstance(loaded_ranking_doc, Mapping) else None,
+            mode=None,
+            as_of_utc=radar_as_of,
+        )
+        and (
+            not ranking_rows
+            or _validate_doc_temporal_bounds(
+                {"rows": list(ranking_rows)}, mode=None, as_of_utc=radar_as_of
+            )
+        )
+        and (
+            obs_clock is None
+            or _validate_doc_temporal_bounds(
+                obs_clock, mode=None, as_of_utc=radar_as_of, allow_occurrence_context=False
+            )
+        )
+    )
+    raw_cal_pin = gate_ranking_doc.get("calibration_pin")
+    cal_pin_arg: Mapping[str, Any] | None = (
+        raw_cal_pin if isinstance(raw_cal_pin, Mapping) else None
+    )
+    raw_shared_gate = evaluate_shared_ranking_gate_unified(
+        ranking_doc=gate_ranking_doc,
+        movers_doc=movers_for_gate,
+        standalone_ranking_doc=standalone_arg,
+        extra_restrictive_rows=ranking_rows,
+        observed_clock=obs_clock,
+        calibration_pin=cal_pin_arg,
+    )
+    sg_view = parse_shared_ranking_gate_result(raw_shared_gate)
+    shared_gate_rows: Mapping[str, Mapping[str, Any]] = sg_view["rows_by_sym"]
+    shared_gate_disarmed: set[str] = sg_view["disarmed_symbols"]
+    radar_gate_invalid = (
+        caller_diverges_from_disk
+        or standalone_malformed_on_disk
+        or movers_malformed_on_disk
+        or movers_mismatched_on_disk
+        or caller_wrapper_malformed
+        or _embedded_ranking_is_malformed(movers_for_gate)
+        or bool(sg_view["structural_invalid"])
+        or (
+            not is_synthetic_ranking_rows
+            and (
+                sg_view["source_reason"] == "UNAVAILABLE_INVALID"
+                or sg_view["ranking_status"] == "UNAVAILABLE_INVALID"
+            )
+        )
+    )
+    shared_gate_source_available: bool = (
+        bool(sg_view["source_available"]) and not radar_gate_invalid and radar_temporal_ok
+    )
+    if radar_gate_invalid:
+        shared_gate_effective_reason: str | None = "UNAVAILABLE_INVALID"
+        shared_gate_effective_status = "UNAVAILABLE_INVALID"
+    elif not radar_temporal_ok:
+        shared_gate_effective_reason = "UNAVAILABLE_TEMPORAL_VIOLATION"
+        shared_gate_effective_status = "UNAVAILABLE_TEMPORAL_VIOLATION"
+    else:
+        shared_gate_effective_reason = sg_view["source_reason"]
+        shared_gate_effective_status = sg_view["ranking_status"]
+
+    quarantined_syms = set(ranking_meta.get("disarmed_symbols_set") or ()) | shared_gate_disarmed
     ranking_is_current = manifest.ranking_status == "CURRENT"
     ordered_syms = sorted(set(manifest.symbol_focus_bus.available_symbols) | set(rows_by_sym))
 
@@ -577,8 +815,42 @@ def build_linked_radar_rows(
                     str(manifest.ranking_status) if manifest.ranking_status else "UNAVAILABLE_STALE"
                 )
             else:
-                is_eligible = bool(row.get("eligible", False))
-                disarmer_state = str(row.get("disarmer_state") or "ARMED_DETERMINISTIC")
+                sg_row_for_sym = shared_gate_rows.get(sym)
+                has_governed_ranking = (
+                    gate_ranking_doc.get("schema_version") == "tier0.grand-market-ranking.v1"
+                    or standalone_arg is not None
+                    or radar_has_stamped_clock
+                    or radar_gate_invalid
+                )
+                if radar_gate_invalid:
+                    is_eligible = False
+                    disarmer_state = "UNAVAILABLE_INVALID"
+                elif not radar_temporal_ok:
+                    is_eligible = False
+                    disarmer_state = "UNAVAILABLE_TEMPORAL_VIOLATION"
+                elif has_governed_ranking:
+                    # Governed scan requires affirmative shared-gate source + row eligibility.
+                    if not shared_gate_source_available:
+                        is_eligible = False
+                        disarmer_state = str(sg_view["source_reason"] or "UNAVAILABLE_INVALID")
+                    elif not (
+                        isinstance(sg_row_for_sym, Mapping)
+                        and sg_row_for_sym.get("eligible") is True
+                    ):
+                        is_eligible = False
+                        disarmer_state = "DISARMED"
+                    else:
+                        is_eligible = bool(row.get("eligible", False))
+                        disarmer_state = str(row.get("disarmer_state") or "ARMED_DETERMINISTIC")
+                elif isinstance(sg_row_for_sym, Mapping) and (
+                    sg_row_for_sym.get("forced_ineligible") is True
+                    or sg_row_for_sym.get("extreme_mover_eligible") is False
+                ):
+                    is_eligible = False
+                    disarmer_state = "DISARMED"
+                else:
+                    is_eligible = bool(row.get("eligible", False))
+                    disarmer_state = str(row.get("disarmer_state") or "ARMED_DETERMINISTIC")
         raw_rank = row.get("displayable_rank")
         if raw_rank is None:
             raw_rank = row.get("grand_rank")
@@ -694,6 +966,34 @@ def build_linked_radar_rows(
                     if sym in computed_h128_by_sym
                     else "COHORT_SIZE_BELOW_MINIMUM"
                 ),
+                "shared_gate_source_available": shared_gate_source_available,
+                "shared_gate_disarmed": (
+                    sym in shared_gate_disarmed
+                    or (
+                        isinstance(shared_gate_rows.get(sym), Mapping)
+                        and bool(shared_gate_rows[sym].get("disarmed"))
+                    )
+                ),
+                "shared_gate_eligible": (
+                    shared_gate_source_available
+                    and isinstance(shared_gate_rows.get(sym), Mapping)
+                    and bool(shared_gate_rows[sym].get("eligible"))
+                    and sym not in quarantined_syms
+                ),
+                "shared_gate_entry_authorized_long": (
+                    shared_gate_source_available
+                    and isinstance(shared_gate_rows.get(sym), Mapping)
+                    and isinstance(shared_gate_rows[sym].get("entry_authorized_by_side"), Mapping)
+                    and bool(shared_gate_rows[sym]["entry_authorized_by_side"].get("LONG", False))
+                    and sym not in quarantined_syms
+                ),
+                "shared_gate_entry_authorized_short": (
+                    shared_gate_source_available
+                    and isinstance(shared_gate_rows.get(sym), Mapping)
+                    and isinstance(shared_gate_rows[sym].get("entry_authorized_by_side"), Mapping)
+                    and bool(shared_gate_rows[sym]["entry_authorized_by_side"].get("SHORT", False))
+                    and sym not in quarantined_syms
+                ),
                 "h128_order_eligible": False,
                 "deterministic_disarmer_triage_only": True,
                 "generation_hash": manifest.generation_hash,
@@ -723,6 +1023,13 @@ def build_linked_radar_rows(
         "disarmed_candidates_count": int(ranking_meta.get("disarmed_candidates_count", 0)),
         "disarmed_symbols_count": int(ranking_meta.get("disarmed_symbols_count", 0)),
         "ranked_disarmed_overlap": int(ranking_meta.get("ranked_disarmed_overlap", 0)),
+        "shared_ranking_gate": {
+            "source_available": shared_gate_source_available,
+            "source_reason": shared_gate_effective_reason,
+            "ranking_status": shared_gate_effective_status,
+            "disarmed_symbols_count": len(shared_gate_disarmed),
+            "scan_id": sg_view["scan_id"],
+        },
         "h128_detpregate_schema_version": H128_DETPREGATE_PROJECTION_SCHEMA,
         "h128_detpregate_summary": radar_h128_summary,
         "read_only": True,
