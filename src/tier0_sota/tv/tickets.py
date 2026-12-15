@@ -22,12 +22,6 @@ from pydantic import ValidationError
 
 from tier0_sota import engine as _eng
 from tier0_sota import risk as _risk
-from tier0_sota.live.paper_farm import (
-    DECISIVE_MAX_SPREAD_BPS,
-    _decision_lineage,
-    evaluate_mtf_decisive_entry,
-    is_early_stage_explosive_runner,
-)
 from tier0_sota.tv.bridge import (
     DEFAULT_MANIFEST_DIR,
     MAX_INPUT_AGE_MS,
@@ -1518,6 +1512,14 @@ def _compute_scaled_recommended_qty(
     return max(1, int(notional // entry_px))
 
 
+def _row_is_held(row: Mapping[str, Any]) -> bool:
+    return (
+        row.get("hold") is True
+        or row.get("disarmed") is True
+        or str(row.get("action_gate") or "").startswith("HOLD")
+    )
+
+
 def _resolve_row_decisive_metrics(
     row: Mapping[str, Any],
     *,
@@ -1525,8 +1527,10 @@ def _resolve_row_decisive_metrics(
     entry_px: Decimal,
     side: str,
     regime_int: int,
+    routing_gate: str | None = None,
 ) -> dict[str, Any]:
     """Resolve or lazily compute Wave 12 decisive metrics & scaled qty preserving qty=1 baseline."""
+    from tier0_sota.live.paper_farm import evaluate_mtf_decisive_entry
     from tier0_sota.live.scanner import (
         _decisive_cash_alloc_pct,
         evaluate_decisive_moment_and_quality,
@@ -1572,12 +1576,13 @@ def _resolve_row_decisive_metrics(
     if alloc_pct is None:
         alloc_pct = _decisive_cash_alloc_pct(conf_tier, qual_tier)
     reasons = list(paper["disarm_reasons"])
+    gate = str(routing_gate or merged.get("action_gate") or "STAGED_PINE_ALERT")
     disarmed = (
         not paper["admitted"]
         or bool(reasons)
         or setup_mode == "DISARMED_FALSE_ALARM"
-        or merged.get("hold") is True
-        or str(merged.get("action_gate") or "").startswith("HOLD")
+        or _row_is_held(merged)
+        or gate.startswith("HOLD")
     )
     if disarmed:
         conf_tier = setup_mode = "DISARMED_FALSE_ALARM"
@@ -1606,6 +1611,7 @@ def _resolve_row_decisive_metrics(
         "recommended_cash_alloc_pct": round(alloc_pct, 2),
         "disarm_reasons": reasons,
         "hold": disarmed,
+        "action_gate": "HOLD" if disarmed else gate,
         "suggested_qty": 0 if disarmed else 1,
         "order_eligible": False,
         "baseline_qty": 1,
@@ -1816,6 +1822,8 @@ def _build_order_level_row(
     order_preset_id_override: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Compute Rule-612 stops, collared limits, 4-tier R-locks, playbook & handle metadata."""
+    from tier0_sota.live.paper_farm import _decision_lineage, _extract_dollar_vol_decimal
+
     sym = str(e["symbol"]).strip().upper()
     vp, _ = resolve_venue_profile(vu, venue_profile=venue_profile)
     raw_exch = e.get("exchange") or e.get("tv_exchange") or b_row.get("exchange")
@@ -1873,14 +1881,19 @@ def _build_order_level_row(
         min_val=0.0,
     )
     trf_block_ratio = min(1.0, round(raw_tbr, 4)) if raw_tbr is not None else None
-    raw_hvr = _opt_float(e.get("hidden_volume_ratio"), min_val=0.0)
+    raw_hvr = _opt_float(
+        e.get("hidden_volume_ratio")
+        if e.get("hidden_volume_ratio") is not None
+        else e.get("hidden_vol_ratio"),
+        min_val=0.0,
+    )
     hidden_volume_ratio = round(raw_hvr, 3) if raw_hvr is not None else None
     raw_vbr = _opt_float(e.get("vol_buildup_ratio"), min_val=0.0)
     vol_buildup_ratio = round(raw_vbr, 3) if raw_vbr is not None else None
     unusual_volume_buildup = bool(
         e.get("unusual_volume_buildup") is True or b_row.get("unusual_volume_buildup") is True
     )
-    raw_dvol = _opt_float(e.get("dollar_vol"), min_val=0.0)
+    raw_dvol = _opt_float(_extract_dollar_vol_decimal(e), min_val=0.0)
     dollar_vol = round(raw_dvol, 2) if raw_dvol is not None else None
     raw_score = _opt_float(e.get("score"))
     score = round(raw_score, 2) if raw_score is not None else None
@@ -2084,8 +2097,16 @@ def _build_order_level_row(
         "venue_order_handle": venue_handle,
         "order_preset_id": order_preset_id,
         "watch_tier": watch_tier,
-        "action_gate": gate,
+        # Keep the venue/borrow assessment for diagnostics. Only action_gate
+        # from the advisory decision may authorize staging.
+        "routing_gate": gate,
         "score": score,
+        # Cards re-evaluate Paper's runner exemption from the ticket. Keep the
+        # scanner inputs distinct from rounded, session-specific display values.
+        "stage": e.get("stage"),
+        "daily_change_pct": _opt_float(e.get("daily_change_pct")),
+        "tod_rvol": _opt_float(e.get("tod_rvol")),
+        "rvol_normalized": _opt_float(e.get("rvol_normalized")),
         "dollar_vol": dollar_vol,
         "live_price": float(px),
         "entry_limit_now": float(entry_limit_now),
@@ -2229,14 +2250,13 @@ def _build_order_level_row(
         dict(raw_hist_ctx) if isinstance(raw_hist_ctx, Mapping) else {}
     )
     dec_metrics = _resolve_row_decisive_metrics(
-        {**e, "action_gate": gate},
+        e,
         fallback=b_row,
         entry_px=px,
         side=r_side,
         regime_int=regime_int,
+        routing_gate=gate,
     )
-    if "WIDE_SPREAD" in dec_metrics["disarm_reasons"]:
-        row["action_gate"] = "HOLD (WIDE_SPREAD)"
     m4_fields = _extract_m4_early_mover_fields(
         e,
         fallback=b_row,
@@ -2596,6 +2616,8 @@ def build_half_auto_tickets(
     tv_cloud_sync: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build schema-validated Half-Auto extreme-mover & session early-ignition tickets."""
+    from tier0_sota.live.paper_farm import _decision_lineage
+
     vp, vu = resolve_venue_profile(venue, venue_profile=venue_profile)
     ts_utc = now_utc or datetime.now(UTC)
     now_et = ts_utc.astimezone(NY_TZ)
@@ -2919,8 +2941,12 @@ def _render_ticket_row(t: Mapping[str, Any]) -> str:
         cat_bits.append(f"TV `{tv_rat}`")
     adopt_lbl = str(t.get("engine_adoption_status") or "AUTO_ADOPT_ON_FILL")
     rpm_val = int(t.get("rapid_reentry_rpm") or 1000)
+    gate = t["action_gate"]
+    route = str(t.get("routing_gate") or "")
+    if gate == "HOLD" and route.startswith(("HOLD (", "MONITOR_ONLY")):
+        gate = route if route.startswith("HOLD (") else f"HOLD · {route}"
     return (
-        f"| {t['rank']} | `{t['symbol']}`{pair_tag} | `{t['side']}` | **{t['action_gate']}** "
+        f"| {t['rank']} | `{t['symbol']}`{pair_tag} | `{t['side']}` | **{gate}** "
         f"| `{t['live_price']:.2f}` ({t['session_move_pct']:+.2f}%{prior_tag}) "
         f"| `{t['rvol']:.1f}x` | {trf_uv_cell} "
         f"| `{t['stop_now']:.2f}` ({t['stop_now_pct']:.2f}%{stop_lim_tag}) "
@@ -3217,10 +3243,14 @@ def _row_is_disarmed_or_wide_spread(
     max_spread_bps: float | None = None,
     include_lazy_disarm: bool = True,
 ) -> bool:
+    from tier0_sota.live.paper_farm import DECISIVE_MAX_SPREAD_BPS, is_early_stage_explosive_runner
+
     sym = str(row.get("symbol") or "").strip().upper()
     if disarmed_syms and sym and sym in disarmed_syms:
         return True
-    if row.get("disarmed") is True:
+    # A ticket hold applies to that recommendation. Only an explicit scanner
+    # disarm can exclude the symbol across independent watchlist pools.
+    if row.get("disarmed") is True or (include_lazy_disarm and _row_is_held(row)):
         return True
     if str(row.get("opportunity_track") or "").strip().upper() == "DISARMED":
         return True
@@ -3241,7 +3271,7 @@ def _row_is_disarmed_or_wide_spread(
     if spr is not None:
         if max_spread_bps is not None and spr > max_spread_bps:
             return True
-        if spr > DECISIVE_MAX_SPREAD_BPS and not is_early_stage_explosive_runner(row):
+        if spr > float(DECISIVE_MAX_SPREAD_BPS) and not is_early_stage_explosive_runner(row):
             return True
     return _row_has_negative_edge(row)
 
@@ -4420,11 +4450,14 @@ def _build_symbol_order_card(
         side=r_side,
         regime_int=eff_regime,
     )
-    # Legacy one-share Tier 3 presets show the fixed size illustration even on hold.
-    # The advisory quantity remains zero and a held ticket keeps its zero scaled sizes.
+    # Pre-advisory Tier 3 cards illustrate the fixed baseline only. Never restore
+    # a size on a generated ticket or a preset that already carries a decision.
     if (
-        "hold" not in row
+        card_kind == "ACTIVE_TICKET"
+        and row.get("status") == "READY"
+        and row.get("semi_auto_confirmed") is False
         and row.get("qty") == 1
+        and not {"hold", "suggested_qty", "action_gate", "disarm_reasons"}.intersection(row)
         and card_dec_metrics["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
         and card_dec_metrics["disarm_reasons"] == ["WIDE_SPREAD"]
     ):
@@ -4643,11 +4676,6 @@ def _build_symbol_order_card(
         "target_paper_lane": resolved_lane_acct,
         "target_lane_id": resolved_lane_id,
         "setup_playbook": playbook,
-        "action_gate": (
-            "HOLD (WIDE_SPREAD)"
-            if "WIDE_SPREAD" in card_dec_metrics["disarm_reasons"]
-            else row.get("action_gate") or "STAGED_PINE_ALERT"
-        ),
         "entry_ref_price": entry_px_f,
         "entry_limit_price": entry_limit_f,
         "stop_trigger_price": stop_trigger_f,
@@ -5454,10 +5482,12 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
             alloc_f = _opt_float(c.get("recommended_cash_alloc_pct"), min_val=0.0) or 0.0
             rec_25 = int(c.get("recommended_qty_25k") or 0)
             rec_100 = int(c.get("recommended_qty_100k") or 0)
-            dec_cell = (
-                f"`qty=1` -> `{rec_25}`/`{rec_100}` sh "
-                f"(`{alloc_f:.0f}%` · `T{q_tier_short}` · `{dec_sc:.0f}`)"
+            size = (
+                "`suggested_qty=0`"
+                if c.get("hold") is True
+                else f"`qty=1` -> `{rec_25}`/`{rec_100}` sh"
             )
+            dec_cell = f"{size} (`{alloc_f:.0f}%` · `T{q_tier_short}` · `{dec_sc:.0f}`)"
             lines.append(
                 f"| `{c['card_kind']}` | `{c['tv_symbol']}` | `{c['side']}` "
                 f"| **{c['action_gate']}** | {entry_cell} | {stop_cell} | {be_cell} "
@@ -8641,7 +8671,7 @@ def refresh_tickets_from_paths(
         # Replace only the scanner-owned snapshot; manual/Pine intake has its own history.
         macro_regime_int = int((doc.get("macro_regime") or {}).get("regime", 0))
         for t in doc["tickets"]:
-            if str(t.get("action_gate") or "").startswith("HOLD"):
+            if _row_is_held(t):
                 continue
             if (
                 t["side"] == "SELL"
@@ -10108,6 +10138,8 @@ def build_tv_alert_and_screener_blueprints(
     grand_ranking: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build schema-validated TvAlertV1 templates, Native Screener 2.0 & Pine Screener pack."""
+    from tier0_sota.live.paper_farm import DECISIVE_MAX_SPREAD_BPS
+
     ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
     active_sess = str(doc.get("active_session") or current_et_session(ts_utc.astimezone(NY_TZ)))
     if active_sess not in {"PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"}:
@@ -10537,6 +10569,8 @@ def build_tv_alert_and_screener_blueprints(
 
 def render_tv_alerts_and_screener_playbook_markdown(bp: Mapping[str, Any]) -> str:
     """Render concise operator playbook for TvAlertV1 alerts, Stock Screener 2.0 & Pine Screener."""
+    from tier0_sota.live.paper_farm import DECISIVE_MAX_SPREAD_BPS
+
     tpl_rows = "\n".join(
         f"| `{t['template_id']}` | `{t['payload']['symbol']}` | `{t['payload']['side']}` "
         f"| `{t['payload']['session']}` | `{t['payload']['order_type']}` "
@@ -10847,6 +10881,8 @@ def run_preset_setup_automation(
     live_intake: bool | None = None,
 ) -> dict[str, Any]:
     """Prune stale/executed alerts, stage fresh unlocked 24/5 presets, and refresh TV SOTA pack."""
+    from tier0_sota.live.paper_farm import _decision_lineage
+
     eff_out_dir = out_dir if out_dir is not None else manifest_dir / "tv_sota_pack"
     eff_out_dir.mkdir(parents=True, exist_ok=True)
     vp, vu = resolve_venue_profile(venue, venue_profile=venue_profile)

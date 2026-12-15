@@ -1672,33 +1672,26 @@ def _lineage_id(value: Any) -> str | None:
 def _decision_lineage(
     candidate: Mapping[str, Any], manifest: Mapping[str, Any] | None = None
 ) -> _DecisionLineage:
-    """Keep explicit bindings only. Never borrow a dossier from a different scan."""
-    lineage: _DecisionLineage = {}
+    """Only the candidate can identify its scan. Other evidence must match it."""
+    scan = _lineage_id(candidate.get("scan_id"))
+    if scan is None:
+        return {}
+    lineage: _DecisionLineage = {"scan_id": scan}
     for source in (candidate, manifest):
-        if not source:
+        if source is None or _lineage_id(source.get("scan_id")) != scan:
             continue
-        scan = _lineage_id(source.get("scan_id"))
-        ranking = source.get("grand_market_ranking")
-        if not scan and isinstance(ranking, Mapping):
-            scan = _lineage_id(ranking.get("scan_id"))
-        if scan:
-            if "scan_id" in lineage and lineage["scan_id"] != scan:
-                continue
-            lineage["scan_id"] = scan
         hypothesis = _lineage_id(source.get("dossier_hypothesis_id"))
         for key in ("dossier_binding", "dossier"):
             binding = source.get(key)
             if isinstance(binding, Mapping) and not hypothesis:
-                bound_scan = _lineage_id(binding.get("scan_id"))
-                if bound_scan and lineage.get("scan_id", bound_scan) != bound_scan:
+                if _lineage_id(binding.get("scan_id")) != scan:
                     continue
-                if bound_scan:
-                    lineage["scan_id"] = bound_scan
                 hypothesis = _lineage_id(binding.get("hypothesis_id")) or _lineage_id(
                     binding.get("dossier_hypothesis_id")
                 )
         if hypothesis:
-            lineage.setdefault("dossier_hypothesis_id", hypothesis)
+            lineage["dossier_hypothesis_id"] = hypothesis
+            break
     return lineage
 
 

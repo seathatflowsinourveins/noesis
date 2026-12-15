@@ -1795,7 +1795,7 @@ def test_tier1_f5_tickets_preset_setup_microstructure_bva_passes(tmp_path: Path)
                 {
                     "symbol": "SOXL",
                     "last_price": 10.00,  # BVA exact min_val=10.0
-                    "spread_bps": 35.0,  # BVA exact max off-hours spread=35.0
+                    "spread_bps": 25.0,  # Exact Paper admission limit without a runner exemption.
                     "natr_pct": 0.015,
                     "session_move_pct": 5.5,
                     "bar_close_utc": (now_ovn - timedelta(minutes=1)).isoformat(),
@@ -2354,7 +2354,7 @@ def test_tier2_f3_bridge_live_intake_rejects_rth_bar_labeled_overnight(
 def test_tier2_f3_tickets_preset_setup_skips_spread_above_session_cap(tmp_path: Path) -> None:
     rth_now = datetime(2026, 11, 30, 15, 5, 0, tzinfo=UTC)
     ovn_now = datetime(2026, 11, 30, 3, 5, 0, tzinfo=UTC)
-    for idx, (ts, spread) in enumerate(((rth_now, 12.1), (ovn_now, 35.1))):
+    for idx, (ts, spread) in enumerate(((rth_now, 12.1), (ovn_now, 25.1), (ovn_now, 35.1))):
         sub = tmp_path / f"case_{idx}"
         manifests = sub / "manifests"
         manifests.mkdir(parents=True, exist_ok=True)

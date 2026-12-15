@@ -1162,16 +1162,22 @@ def _merge_canonical_rows(base: dict[str, Any], incoming: dict[str, Any]) -> dic
     inc_scan = incoming["scan_id"]
     same_scan = bool(base_scan and inc_scan and base_scan == inc_scan)
     previous, current = base["_timestamp"], incoming["_timestamp"]
-    if not same_scan and previous is not None and current is not None and previous != current:
-        return incoming if current > previous else base
+    if not same_scan and previous != current:
+        if previous is not None and current is not None:
+            return incoming if current > previous else base
+        if base_scan != inc_scan:
+            # Only the timestamped observation can own the selected snapshot.
+            return incoming if current is not None else base
     merged = dict(base)
+    if base_scan != inc_scan:
+        # Equal or absent timestamps cannot establish a common scan.
+        merged["scan_id"] = ""
     if merged["_timestamp"] is None or (
         same_scan and incoming.get("_has_bar_close") and not merged.get("_has_bar_close")
     ):
         merged["_timestamp"] = incoming["_timestamp"]
         merged["_has_bar_close"] = bool(incoming.get("_has_bar_close"))
     for str_key in (
-        "scan_id",
         "exchange",
         "company_name",
         "sic",

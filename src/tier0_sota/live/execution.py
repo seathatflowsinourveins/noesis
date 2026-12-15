@@ -17235,7 +17235,7 @@ def adopt_unmanaged_broker_positions(
                     is None
                 )
                 origin = _ADOPTED_EXTERNAL_ORIGIN if independent else _UNRESOLVED_ADOPTION_ORIGIN
-                lineage = _decision_lineage(mover)
+                # Today's mover can inform protection, but did not originate this position.
                 db.execute(
                     "INSERT INTO paper_entry_decisions "
                     "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
@@ -17261,8 +17261,8 @@ def adopt_unmanaged_broker_positions(
                         _OWNER_ADOPTED_AUTHORITY if independent else "AUTONOMOUS",
                         whole_qty,
                         anchor_px,
-                        lineage.get("dossier_hypothesis_id"),
-                        lineage.get("scan_id"),
+                        None,
+                        None,
                     ),
                 )
             if active_session != "RTH":
