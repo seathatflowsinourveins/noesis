@@ -9,6 +9,9 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
@@ -687,6 +690,7 @@ def _execution_mechanism_details(
     execution_mechanism: str | None = None,
     *,
     ts_utc: datetime | None = None,
+    venue_profile: str = "ALPACA",
 ) -> tuple[str, str, str]:
     sess_u = str(session or "OVERNIGHT").strip().upper()
     default_mech, default_exit, default_label = SESSION_EXECUTION_MECHANISMS.get(
@@ -701,19 +705,34 @@ def _execution_mechanism_details(
     if mech == "NATIVE_BROKER_STOP_MARKET_RATCHET":
         return mech, "STOP_MARKET", "RTH: STOP_MARKET 0bp Native Ratchet"
     if sess_u == "OVERNIGHT":
-        # A preset is a scheduled display. Only an observed feed can attest actual data.
-        if ts_utc is not None and current_et_session(ts_utc) == "OVERNIGHT":
+        # A document time describes a schedule. It cannot attest a row's actual feed.
+        ibkr = venue_profile.startswith("IBKR")
+        known = ts_utc is not None and ts_utc.tzinfo is not None
+        session_at_clock = current_et_session(ts_utc) if known and ts_utc else None
+        if session_at_clock == "CLOSED":
+            return "SESSION_CLOSED_HOLD_GTC_STOP", "GTC_STOP_HOLD", "CLOSED · schedule only"
+        if ibkr:
+            window = "20:00-04:00 ibkr_overnight"
+            mech = "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT"
+        elif ts_utc is None or not known:
+            window = "unknown (missing clock)"
+            mech = "UNKNOWN"
+        elif ts_utc.astimezone(NY_TZ).date() < _eng.SIP_23X5_CUTOVER_DATE:
+            window = "20:00-04:00 BOATS"
+        elif session_at_clock != "OVERNIGHT":
+            window = "20:00-21:00 BOATS-ONLY / 21:00-04:00 SIP 23x5"
+            mech = "UNKNOWN"
+        else:
             metadata = build_session_broker_metadata(
                 sess_u, ts_utc_ms=int(ts_utc.timestamp() * 1000)
             )
             mech = metadata["execution_mechanism"]
-        if mech == "SYNTHETIC_SIP_23X5_COLLARED_LIMIT":
-            window = "21:00-04:00 SIP 23x5"
-        elif ts_utc is not None and ts_utc.astimezone(NY_TZ).date() < _eng.SIP_23X5_CUTOVER_DATE:
-            window = "20:00-04:00 BOATS"
-        else:
-            window = "20:00-21:00 BOATS-ONLY"
-        return mech, default_exit, f"OVERNIGHT {window} ET · STOP_LIMIT / LIMIT 50bp"
+            window = (
+                "21:00-04:00 SIP 23x5"
+                if mech == "SYNTHETIC_SIP_23X5_COLLARED_LIMIT"
+                else "20:00-21:00 BOATS-ONLY"
+            )
+        return mech, default_exit, f"OVERNIGHT schedule {window} ET · STOP_LIMIT / LIMIT 50bp"
     if mech == "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT":
         return (
             mech,
@@ -725,16 +744,36 @@ def _execution_mechanism_details(
     return mech, default_exit, default_label
 
 
-def _session_mechanisms(ts_utc: datetime | None) -> dict[str, dict[str, str]]:
+def _session_mechanisms(ts_utc: datetime | None, venue_profile: str) -> dict[str, dict[str, str]]:
     result = {}
     for session in SESSION_EXECUTION_MECHANISMS:
-        mech, broker_exit, label = _execution_mechanism_details(session, ts_utc=ts_utc)
+        mech, broker_exit, label = _execution_mechanism_details(
+            session, ts_utc=ts_utc, venue_profile=venue_profile
+        )
         result[session] = {
             "execution_mechanism": mech,
             "broker_exit_order": broker_exit,
             "label": label,
         }
     return result
+
+
+def _overnight_row_display(
+    row: Mapping[str, Any], vp: str, ts_utc: datetime | None
+) -> tuple[str, str]:
+    """Keep supplied row evidence separate from a projection of the venue schedule."""
+    nested = row.get("non_noise_trail_spec")
+    spec = nested if isinstance(nested, Mapping) else {}
+    observed = row.get("execution_mechanism") or spec.get("execution_mechanism")
+    if observed:
+        label = row.get("execution_mechanism_label") or (
+            spec.get("execution_mechanism_label")
+            if spec.get("execution_mechanism") == observed
+            else None
+        )
+        return str(observed), str(label or observed)
+    mech, _, label = _execution_mechanism_details("OVERNIGHT", ts_utc=ts_utc, venue_profile=vp)
+    return mech, label
 
 
 def resolve_non_noise_min_trail_spec(
@@ -780,7 +819,11 @@ def resolve_non_noise_min_trail_spec(
         eff_sess,
         str(raw_spec.get("execution_mechanism") or "") or None,
         ts_utc=ts_utc,
+        venue_profile=vp,
     )
+    if eff_sess == "OVERNIGHT" and ts_utc is None:
+        # Preserve the standalone engine's untimed mechanism, without asserting a feed.
+        mech = str(raw_spec.get("execution_mechanism") or mech)
     non_noise_f = _opt_float(raw_spec.get("non_noise_min_trail_pct"), min_val=0.0)
     if non_noise_f is None or non_noise_f <= 0.0:
         non_noise_f = float(prof.min_trail_pct)
@@ -871,7 +914,9 @@ def _ensure_symbol_session_order_presets(
         alpaca_max_rpm=alp_rpm,
         inverse_hedge_symbol=pair_symbol,
     )
-    mech, _, label = _execution_mechanism_details("OVERNIGHT", ts_utc=ts_utc)
+    mech, _, label = _execution_mechanism_details(
+        "OVERNIGHT", ts_utc=ts_utc, venue_profile=venue_profile
+    )
     canonical["OVERNIGHT"].update(execution_mechanism=mech, execution_mechanism_label=label)
     if not isinstance(existing, Mapping):
         return canonical
@@ -879,6 +924,13 @@ def _ensure_symbol_session_order_presets(
     for sess_k, canon_v in canonical.items():
         raw_s = existing.get(sess_k)
         merged[sess_k] = {**dict(raw_s), **canon_v} if isinstance(raw_s, Mapping) else canon_v
+        if (
+            sess_k == "OVERNIGHT"
+            and isinstance(raw_s, Mapping)
+            and raw_s.get("execution_mechanism")
+        ):
+            mech, label = _overnight_row_display(raw_s, venue_profile, ts_utc)
+            merged[sess_k].update(execution_mechanism=mech, execution_mechanism_label=label)
     return merged
 
 
@@ -1907,6 +1959,14 @@ def _build_order_level_row(
         archetype=arch,
         venue_profile=vp,
     )
+    if active_sess == "OVERNIGHT":
+        row_mech, row_label = _overnight_row_display(
+            e if e.get("execution_mechanism") or e.get("non_noise_trail_spec") else b_row,
+            vp,
+            now_utc,
+        )
+        trail_spec.update(execution_mechanism=row_mech, execution_mechanism_label=row_label)
+
     rev_pct_dec = max(
         Decimal("0.0010"),
         Decimal(str(trail_spec["fast_sell_non_noise_reversal_pct"])),
@@ -2912,6 +2972,12 @@ def _render_ticket_row(t: Mapping[str, Any]) -> str:
 
 def render_tickets_markdown(doc: Mapping[str, Any]) -> str:
     """Render concise operator Markdown order ticket table + Pine alerts + standby + engine sync."""
+    _, _, overnight_label = _execution_mechanism_details(
+        "OVERNIGHT",
+        ts_utc=_ticket_timestamp(doc),
+        venue_profile=str(doc.get("venue_profile") or doc.get("venue") or "IBKR"),
+    )
+
     macro, sess = doc.get("macro_regime") or {}, doc.get("active_session", "RTH")
     vp = str(doc.get("venue_profile") or resolve_venue_profile(str(doc.get("venue") or "IBKR"))[0])
     raw_vh = doc.get("venue_order_handle")
@@ -3085,9 +3151,7 @@ def render_tickets_markdown(doc: Mapping[str, Any]) -> str:
         "`PRE/AH: STOP_LIMIT / LIMIT 35bp Synthetic Tick-Supervised` "
         "(`SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT`, `35 bps` collar) · SL `<= 1.25%` (`tight`) / "
         "`<= 1.50%` (`baseline`/`wide`) · Extended Hours `ON`\n"
-        "- **OVERNIGHT (20:00–04:00 ET):** `20:00-21:00 BOATS-ONLY / "
-        "21:00-04:00 SIP 23x5 ET · STOP_LIMIT / LIMIT 50bp` "
-        "(`SYNTHETIC_BOATS_COLLARED_LIMIT` / `SYNTHETIC_SIP_23X5_COLLARED_LIMIT`, "
+        f"- **OVERNIGHT:** `{overnight_label}` ("
         "`50 bps` collar) · SL `<= 1.00%` · "
         "Extended Hours `ON` · `qty=1` (`semi_auto_confirmed=false`) · "
         "Alpaca SHORT blocked → `INVERSE_HEDGE_SOXS_SQQQ` or `IBKR`\n"
@@ -4021,43 +4085,47 @@ def read_destination_pine_shas(out_dir: Path) -> dict[str, str]:
 
 
 def sync_pine_scripts_to_pack(
-    out_dir: Path, *, repo_pine_dir: Path | None = None, write: bool = True
+    out_dir: Path,
+    *,
+    repo_pine_dir: Path | None = None,
+    write: bool = True,
+    expected_shas: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Sync canonical Pine v6 scripts into out_dir and return verified filename -> SHA-256 map."""
     src_dir = _resolve_repo_pine_dir(repo_pine_dir)
-    if write:
-        if not _is_native_pine_target_dir(out_dir):
+    if not _is_native_pine_source_dir(src_dir) or not _has_complete_canonical_pine_suite(src_dir):
+        return {}
+    for path in (src_dir, out_dir) if write else (src_dir,):
+        if any(parent.is_symlink() for parent in (path, *path.parents)):
             return {}
+        if any(
+            f.is_symlink()
+            or not f.is_file()
+            or f.stat().st_nlink != 1
+            or f.name not in CANONICAL_PINE_SCRIPTS
+            for f in path.glob("*.pine")
+        ):
+            return {}
+    if write and not _is_native_pine_target_dir(out_dir):
+        return {}
+    contents = {name: (src_dir / name).read_bytes() for name in CANONICAL_PINE_SCRIPTS}
+    source_shas = {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}
+    if expected_shas is not None:
+        if source_shas != expected_shas:
+            return {}
+        present = {f.name for f in out_dir.glob("*.pine")}
+        if present and present != set(expected_shas):
+            return {}
+    if write:
         out_dir.mkdir(parents=True, exist_ok=True)
         if not _is_native_pine_source_dir(out_dir):
             return {}
-    if not src_dir.is_dir() or not _is_native_pine_source_dir(src_dir):
-        return {}
-    if not _has_complete_canonical_pine_suite(src_dir):
-        return {}
-    ordered: list[Path] = []
-    seen: set[str] = set()
-    for name in CANONICAL_PINE_SCRIPTS:
-        cand = src_dir / name
-        if cand.is_file() and not cand.is_symlink():
-            ordered.append(cand)
-            seen.add(name)
-    for cand in sorted(src_dir.glob("*.pine")):
-        if cand.name not in seen and cand.is_file() and not cand.is_symlink():
-            ordered.append(cand)
-            seen.add(cand.name)
-    source_shas: dict[str, str] = {}
-    for src_file in ordered:
-        raw_bytes = src_file.read_bytes()
-        digest = hashlib.sha256(raw_bytes).hexdigest()
-        source_shas[src_file.name] = digest
-        if write:
-            dest = out_dir / src_file.name
-            existing_dest_sha = _read_regular_file_sha256(dest)
-            if existing_dest_sha != digest:
-                tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
-                tmp.write_bytes(raw_bytes)
-                os.replace(tmp, dest)
+        for name, data in contents.items():
+            dest = out_dir / name
+            if _read_regular_file_sha256(dest) != source_shas[name]:
+                with tempfile.NamedTemporaryFile(dir=out_dir, delete=False) as tmp:
+                    tmp.write(data)
+                os.replace(tmp.name, dest)
     if not write:
         return source_shas
     # Independently read back every destination file from disk after write to verify parity.
@@ -4135,9 +4203,7 @@ def _build_symbol_order_card(
             venue_profile=vp,
         )
     if sess == "OVERNIGHT":
-        mech, _, label = _execution_mechanism_details(
-            sess, row.get("execution_mechanism"), ts_utc=ts_utc
-        )
+        mech, label = _overnight_row_display(row, vp, ts_utc)
         trail_spec.update(execution_mechanism=mech, execution_mechanism_label=label)
     else:
         mech = str(row.get("execution_mechanism") or trail_spec["execution_mechanism"])
@@ -4882,7 +4948,9 @@ def build_tv_order_presets(
     for sched_name, sess_map in _eng.POOLED_TRAILING_SCHEDULES.items():
         session_matrix[sched_name] = {}
         for sess_name, prof in sess_map.items():
-            mech, broker_exit, mech_label = _execution_mechanism_details(sess_name, ts_utc=ts_utc)
+            mech, broker_exit, mech_label = _execution_mechanism_details(
+                sess_name, ts_utc=ts_utc, venue_profile=vp
+            )
             session_matrix[sched_name][sess_name] = {
                 "order_mode": prof.order_mode,
                 "broker_exit_order": broker_exit,
@@ -5033,7 +5101,7 @@ def build_tv_order_presets(
         "prior_session_cards_count": prior_cards_n,
         "extreme_mover_confirmed_count": int(doc.get("extreme_mover_confirmed_count") or 0),
         "session_early_ignition_count": int(doc.get("session_early_ignition_count") or 0),
-        "lossless_24x5_mechanisms": _session_mechanisms(ts_utc),
+        "lossless_24x5_mechanisms": _session_mechanisms(ts_utc, vp),
         "venue_order_handles": build_venue_order_handles(
             alpaca_venue_profile=alp_vp, session=active_sess
         ),
@@ -5193,6 +5261,9 @@ def _render_card_webhook_snippet(card: Mapping[str, Any], *, regime_int: int) ->
 
 def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
     """Render copy-ready TradingView Order Panel preset cards Markdown."""
+    overnight_label = (
+        (presets_doc.get("lossless_24x5_mechanisms") or {}).get("OVERNIGHT") or {}
+    ).get("label", "schedule unknown")
     sess = presets_doc.get("active_session", "CLOSED")
     macro = presets_doc.get("macro_regime") or {}
     regime_int = int(macro.get("regime", 0))
@@ -5463,7 +5534,7 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
             (
                 "| `OVERNIGHT` | `20:00–04:00 ET` | `STOP_LIMIT` | `50 bps` | `ON` | `1` "
                 "| `1.00% / 1.00% / 1.00%` | `BE+10bp -> +1R:+0.45R -> +2R:+1.35R -> +3R:+2.35R` "
-                "| `20:00-21:00 BOATS-ONLY` / `21:00-04:00 SIP 23x5` "
+                f"| `{overnight_label}` "
                 "| `IBKR_PAPER_4002 or SOXS/SQQQ (Alpaca SHORT blocked)` |"
             ),
             "",
@@ -7230,7 +7301,7 @@ def build_tv_compounding_manifest(
     frontier_sum = _summarize_starred_frontier_landscape(starred_frontier)
     l15_sum = _summarize_l15_formal_audit(l15_formal_audit)
     mech, broker_exit, mech_label = _execution_mechanism_details(
-        active_sess, ts_utc=_ticket_timestamp(doc)
+        active_sess, ts_utc=_ticket_timestamp(doc), venue_profile=vp
     )
     return {
         "schema_version": "tier0.tv-compounding-manifest.v1",
@@ -9076,7 +9147,7 @@ def build_tv_layout_blueprints(
         grand_ranking=grand_ranking,
     )
     overnight_mech, _, overnight_label = _execution_mechanism_details(
-        "OVERNIGHT", ts_utc=_ticket_timestamp(doc)
+        "OVERNIGHT", ts_utc=_ticket_timestamp(doc), venue_profile=vp
     )
     local_mcp = _detect_local_mcp_parity({})
     naut_tools_n = int((local_mcp.get("nautilus_engine") or {}).get("tools_count") or 0)
@@ -9203,7 +9274,7 @@ def build_tv_layout_blueprints(
             },
             {
                 "layout_id": "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE",
-                "name": "2-Pane Overnight (20:00-21:00 BOATS-ONLY / 21:00-04:00 SIP 23x5 ET)",
+                "name": "2-Pane IBKR Overnight (ibkr_overnight schedule, 20:00-04:00 ET)",
                 "panes": [
                     {
                         "slot": "Left (65%)",
@@ -9321,7 +9392,7 @@ def build_tv_layout_blueprints(
                 "combined_paper_farm_exit_reserve_rpm"
             ),
         },
-        "lossless_24x5_mechanisms": _session_mechanisms(_ticket_timestamp(doc)),
+        "lossless_24x5_mechanisms": _session_mechanisms(_ticket_timestamp(doc), vp),
         "early_mover_tuning_summary": _summarize_early_mover_tuning(
             early_mover_tuning, historical_audit=historical_audit
         ),
@@ -11174,6 +11245,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Tier-0 TV Half-Auto ticket generator")
     p.add_argument("--manifest-dir", type=Path, default=DEFAULT_MANIFEST_DIR)
     p.add_argument("--out-dir", type=Path, help="Defaults to <manifest-dir>/tv_sota_pack")
+    p.add_argument("--sync-pine", type=Path, help="Sync only the committed four-script pack")
     p.add_argument("--venue", default="IBKR")
     p.add_argument(
         "--venue-profile",
@@ -11199,6 +11271,35 @@ def main() -> None:
     )
     a = p.parse_args()
     out_dir = a.out_dir if a.out_dir is not None else a.manifest_dir / "tv_sota_pack"
+    if a.sync_pine is not None:
+        source = a.sync_pine
+        if source.name != "pine" or not _is_native_pine_source_dir(source):
+            p.error("Missing or redirected Pine source")
+        # Pin all four source digests to one local Git tree. Neither file times nor
+        # a previous pack's cloud receipt establish this checkout's identity.
+        git = shutil.which("git")
+        if git is None:
+            p.error("Git is required to verify the local Pine tree")
+        tree = subprocess.check_output(  # noqa: S603 - fixed local Git plumbing, no shell
+            [git, "-C", str(source.parent), "rev-parse", "HEAD^{tree}"], text=True
+        ).strip()
+        expected = {
+            name: hashlib.sha256(
+                subprocess.check_output(  # noqa: S603 - fixed tree and canonical names
+                    [git, "-C", str(source.parent), "show", f"{tree}:pine/{name}"]
+                )
+            ).hexdigest()
+            for name in CANONICAL_PINE_SCRIPTS
+        }
+        if source.absolute() != _REPO_PINE_DIR.absolute():
+            p.error("Pine source belongs to a different checkout")
+        if (
+            sync_pine_scripts_to_pack(out_dir, repo_pine_dir=source, expected_shas=expected)
+            != expected
+        ):
+            p.error("Incomplete, redirected or stale Pine source or destination")
+        print(json.dumps({"tree": tree, "pine_shas": expected}, sort_keys=True))
+        return
     if a.show_handles:
         sess = current_et_session(datetime.now(UTC).astimezone(NY_TZ))
         alp_vp = (

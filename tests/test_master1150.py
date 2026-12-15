@@ -1,0 +1,284 @@
+"""Offline admission, evidence and launcher regressions for MASTER 1150."""
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from alpaca.data.enums import DataFeed
+from alpaca.data.models import Snapshot, TradingStatus
+
+from test_stage_manifest import _make_stub_scanner
+from tier0_sota.live import all_market_sector_ranker as ranker
+from tier0_sota.live.paper_farm import _paper_scanner_rows
+from tier0_sota.live.scanner import ExtremeMoverScanner
+
+NOW = datetime(2026, 9, 30, 14, 30, tzinfo=UTC)
+
+
+def snapshot(at: datetime, condition: str = "R", symbol: str = "NVDA") -> Snapshot:
+    daily = {"n": 20, "o": 135, "h": 145, "l": 130, "c": 144, "v": 5000000, "vw": 140, "t": at}
+    return Snapshot(
+        symbol,
+        {
+            "latestQuote": {
+                "ap": 144,
+                "bp": 144,
+                "as": 1,
+                "bs": 1,
+                "ax": "Q",
+                "bx": "Q",
+                "t": at,
+                "c": [condition],
+                "z": "C",
+            },
+            "latestTrade": {"t": at, "p": 144, "s": 10, "i": 1, "x": "Q", "c": ["@"], "z": "C"},
+            "dailyBar": daily,
+            "prevDailyBar": daily | {"c": 131, "v": 1000000},
+        },
+    )
+
+
+def test_scanner_to_paper(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    sc, now = _make_stub_scanner()
+    assert sc.data_client
+    invalid = snapshot(now, "N")
+    original = sc.data_client.get_stock_snapshot
+
+    def response(req: Any) -> dict[str, Any]:
+        rows = original(req)
+        return {sym: invalid if sym == "NVDA" else row for sym, row in rows.items()}
+
+    monkeypatch.setattr(sc.data_client, "get_stock_snapshot", response)
+    out = tmp_path / "movers.json"
+    doc = sc.scan(now_utc=now, output_path=out)
+    assert doc["full_market_sweep_summary"]["quote_exception_counts"] == {"NON_FIRM": 1}
+    for key in (
+        "entries",
+        "full_market_top_movers",
+        "early_stage_ignition_movers",
+        "first_hint_unusual_volume_movers",
+        "unusual_volume_anomalies",
+    ):
+        assert all(r["symbol"] != "NVDA" for r in doc[key])
+    assert all(
+        r["symbol"] != "NVDA"
+        for r in ranker.collect_grand_ranking_pools(doc["grand_market_ranking"])
+    )
+    rows = _paper_scanner_rows(doc, {})
+    assert "NVDA" not in rows and "TQQQ" in rows
+    # A subsequent missing sweep cannot readmit the rejected pin through discovery.
+    with monkeypatch.context() as patch:
+        patch.setattr(ExtremeMoverScanner, "_load_nms_universe", lambda *_: {})
+        missing = sc.scan(now_utc=now, output_path=out)
+    assert "NVDA" not in _paper_scanner_rows(missing, {})
+    invalid = snapshot(now + timedelta(seconds=1))
+    recovered = sc.scan(now_utc=now + timedelta(seconds=1), output_path=out)
+    assert "NVDA" in _paper_scanner_rows(recovered, {})
+    raw = doc["full_market_sweep_summary"]["pure_signed_pct_movers"]
+    assert any(r["symbol"] == "NVDA" and r["order_eligible"] is False for r in raw["top_gainers"])
+
+
+def test_no_false_cohort() -> None:
+    base = {
+        "symbol": "NVDA",
+        "session": "RTH",
+        "last_price": 144,
+        "daily_change_pct": 7,
+        "natr_pct": 2,
+        "scan_id": "a",
+        "as_of_utc": NOW.isoformat(),
+    }
+    anchor = base | {"is_true_anchored_vwap": True, "avwap_dist_pct": 0.0}
+    aligned = base | {"mtf_aligned_intervals": 5}
+    for compute in (
+        ranker.compute_all_market_5pillar_polars,
+        ranker.compute_all_market_5pillar_duckdb,
+    ):
+        for invalid in (
+            {"scan_id": "b"},
+            {"as_of_utc": None},
+            {"as_of_utc": "2026-09-30T14:30:00"},
+        ):
+            for pair in ([aligned, anchor | invalid], [anchor | invalid, aligned]):
+                assert compute(pair)["scenario_cohort"].item() != "HIGH_TECH_META_TREND"
+        for truth, expected in ((True, "OBSERVED_ANCHORED_VWAP"), (False, "SESSION_VWAP_PROXY")):
+            row = compute([anchor | aligned | {"is_true_anchored_vwap": truth}])
+            for frame in (row, compute(row)):
+                assert frame["avwap_provenance"].item() == expected
+                assert frame["avwap_dist_pct"].item() == 0.0
+
+
+def sweep(sc: ExtremeMoverScanner) -> tuple[dict[str, Any], dict[str, Any]]:
+    qualified: list[dict[str, Any]] = []
+    full, early, summary, meta = sc._sweep_full_market_movers(
+        NOW, "RTH", DataFeed.SIP, qualifying_out=qualified, persist_all_market_parquets=False
+    )
+    rec = meta["NVDA"]
+    assert not rec["order_eligible"]
+    for pool in (qualified, full, early):
+        assert bool(pool) == (rec["quote_reject_reason"] is None)
+    return rec, summary
+
+
+@pytest.fixture
+def snapshots(monkeypatch: pytest.MonkeyPatch) -> dict[str, Snapshot]:
+    monkeypatch.setattr(ExtremeMoverScanner, "_load_nms_universe", lambda *_: {"NVDA": "NASDAQ"})
+    monkeypatch.setattr(ExtremeMoverScanner, "_load_recent_split_factors", lambda *_: {})
+    monkeypatch.setattr(ExtremeMoverScanner, "_load_or_fetch_adv20", lambda *_: {})
+    return {"NVDA": snapshot(NOW)}
+
+
+def scanner(snapshots: dict[str, Snapshot], at: datetime = NOW) -> ExtremeMoverScanner:
+    from types import SimpleNamespace
+
+    client = SimpleNamespace(get_stock_snapshot=lambda _: snapshots)
+    return ExtremeMoverScanner(data_client=client, environment="PAPER", snapshot_clock=lambda: at)
+
+
+def test_source_clocks_and_duplicate_rejection(snapshots: dict[str, Snapshot]) -> None:
+    for offset in (-1, 0, 1):
+        for reverse in (True, False):
+            valid = snapshot(NOW + timedelta(seconds=offset))
+            items = [("nvda", snapshot(NOW, "L")), ("NVDA", valid)]
+            data = dict(reversed(items) if reverse else items)
+            sc = scanner(data, NOW + timedelta(seconds=2))
+            rec, summary = sweep(sc)
+            assert summary["quote_exception_counts"]["CLOSED_QUOTE"] == 1
+            assert (rec["quote_reject_reason"] is None) == (offset > 0)
+            assert rec["status_observed"] is False and rec["status_reason"] == "status not observed"
+            assert rec["received_at_utc"] == (NOW + timedelta(seconds=2)).isoformat()
+            assert not rec["halt_latched"]
+            assert valid.latest_trade
+            valid.latest_trade.timestamp = NOW
+            data.pop("nvda")
+            assert sweep(sc)[0]["quote_reject_reason"] == "NOT_NEWER_THAN_REJECTION"
+    for field in ("latest_quote", "latest_trade"):
+        for stamp, reason in (
+            (NOW + timedelta(microseconds=1), "FUTURE"),
+            (None, "UNDATED"),
+            (NOW.replace(tzinfo=None), "UNDATED"),
+            (NOW - timedelta(seconds=61), "STALE"),
+        ):
+            snap = snapshot(NOW)
+            snap = snap.model_copy(
+                update={field: getattr(snap, field).model_copy(update={"timestamp": stamp})}
+            )
+            snapshots["NVDA"] = snap
+            assert sweep(scanner(snapshots))[0]["quote_reject_reason"].startswith(reason)
+    snap = snapshot(NOW)
+    snap.latest_trade = None
+    snapshots["NVDA"] = snap
+    assert sweep(scanner(snapshots))[0]["quote_reject_reason"] == "ABSENT_TRADE"
+
+
+def test_sdk_status_latch(snapshots: dict[str, Snapshot]) -> None:
+    for tape, stop, resume in (("A", "2", "3"), ("B", "2", "3"), ("C", "H", "T"), ("O", "P", "T")):
+        sc = scanner(snapshots, NOW + timedelta(seconds=3))
+        snapshots["NVDA"] = snapshot(NOW)
+
+        def status(
+            code: str, seconds: int, sym: str = "NVDA", stop: str = stop, tape: str = tape
+        ) -> TradingStatus:
+            return TradingStatus(
+                sym,
+                {
+                    "sc": code,
+                    "sm": "event",
+                    "rc": "T1" if code == stop else "",
+                    "rm": "",
+                    "z": tape,
+                    "t": NOW + timedelta(seconds=seconds),
+                },
+            )
+
+        with pytest.raises(ValueError, match="source clock"):
+            sc.observe_trading_status(status(resume, 1), received=NOW)
+        sc.observe_trading_status(status(stop, -10), received=NOW)
+        rec, summary = sweep(sc)
+        assert rec["status_code"] == stop and rec["status_reason"] == "T1"
+        assert summary["halt_state_conflicts"] == 1 and rec["quote_reject_reason"] == "LULD_HALTED"
+        sc.mark_status_gap(NOW - timedelta(seconds=5))
+        assert sweep(sc)[0]["status_reason"] == "status unknown since gap"
+        for ev in (
+            status(resume, -10),
+            status(resume, -6),
+            status("3" if tape in ("C", "O") else "T", -4),
+            status("Q", -4),
+            status("?", -3),
+            status(resume, -1, "META"),
+        ):
+            sc.observe_trading_status(ev, received=NOW)
+            assert sweep(sc)[0]["halt_latched"]
+        sc.observe_trading_status(status(resume, 1), received=NOW + timedelta(seconds=2))
+        sc.observe_trading_status(status(stop, -10), received=NOW + timedelta(seconds=2))
+        snapshots["NVDA"] = snapshot(NOW + timedelta(seconds=2))
+        rec, _ = sweep(sc)
+        assert not rec["halt_latched"] and rec["quote_reject_reason"] is None
+        assert rec["status_observed"] and rec["status_action"] == "resume"
+        assert sweep(sc)[1]["quote_exception_counts"]["LULD_HALTED"] == 0
+
+
+def test_delayed_chunks_and_measured_zeros(
+    monkeypatch: pytest.MonkeyPatch, snapshots: dict[str, Snapshot]
+) -> None:
+    from types import SimpleNamespace
+
+    symbols = ["NVDA", *(f"S{i}" for i in range(999)), "TQQQ"]
+    later = NOW + timedelta(seconds=30)
+    clocks = iter([NOW, later])
+    monkeypatch.setattr(
+        ExtremeMoverScanner, "_load_nms_universe", lambda *_: dict.fromkeys(symbols, "NASDAQ")
+    )
+
+    def response(req: Any) -> dict[str, Snapshot]:
+        key = req.symbol_or_symbols[0]
+        return {key: snapshot(NOW if key == "NVDA" else later, symbol=key)}
+
+    sc = ExtremeMoverScanner(
+        data_client=SimpleNamespace(get_stock_snapshot=response),
+        snapshot_clock=lambda: next(clocks),
+    )
+    full, _, _, meta = sc._sweep_full_market_movers(
+        NOW, "RTH", DataFeed.SIP, max_workers=1, persist_all_market_parquets=False
+    )
+    assert {r["symbol"] for r in full} == {"NVDA", "TQQQ"}
+    assert meta["NVDA"]["received_at_utc"] == NOW.isoformat()
+    assert meta["TQQQ"]["received_at_utc"] == later.isoformat()
+    monkeypatch.setattr(ExtremeMoverScanner, "_load_nms_universe", lambda *_: {"NVDA": "NASDAQ"})
+    sc = scanner(snapshots)
+    rec, summary = sweep(sc)
+    assert summary["quote_exception_counts"] == {"STALE_QUOTE": 0, "STALE_TRADE": 0}
+    assert rec["status_action"] == "unknown" and rec["status_gap_age_seconds"] is None
+
+
+def test_all_rejected_keeps_observations(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from tier0_sota.tv.tickets import build_half_auto_tickets, build_tv_order_presets
+
+    sc, now = _make_stub_scanner()
+    assert sc.data_client
+    original = sc.data_client.get_stock_snapshot
+
+    def response(req: Any) -> dict[str, Any]:
+        return {sym: snapshot(now, "L", sym) for sym in original(req)}
+
+    monkeypatch.setattr(sc.data_client, "get_stock_snapshot", response)
+    doc = sc.scan(now_utc=now, output_path=tmp_path / "live_whole_market_movers_manifest.json")
+    summary = doc["full_market_sweep_summary"]
+    assert summary["quote_exception_counts"] == {"CLOSED_QUOTE": 6}
+    assert (
+        summary["universe_scanned"]
+        == summary["pure_signed_pct_movers"]["universe_with_price_count"]
+        == 6
+    )
+    assert (
+        summary["qualifying_movers_count"]
+        == doc["grand_market_ranking"]["summary"]["total_candidates"]
+        == 0
+    )
+    assert not _paper_scanner_rows(doc, {})
+    tickets = build_half_auto_tickets(doc, now_utc=now, venue="ALPACA")
+    assert not tickets["tickets"]
+    pack = build_tv_order_presets(tickets, full_market_sweep_summary=summary)
+    assert pack["full_market_sweep_summary"] == summary
+    assert not pack["symbol_order_cards"]

@@ -1962,8 +1962,10 @@ def test_real_scan_writes_one_scan_identity_into_both_manifests(
 
     def _snap(px: float, prev: float, dvol: float) -> SimpleNamespace:
         return SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
-            latest_quote=SimpleNamespace(bid_price=px - 0.02, ask_price=px + 0.02),
+            latest_trade=SimpleNamespace(timestamp=now_utc, price=px),
+            latest_quote=SimpleNamespace(
+                timestamp=now_utc, bid_price=px - 0.02, ask_price=px + 0.02
+            ),
             daily_bar=SimpleNamespace(
                 open=prev * 1.01, high=px + 0.2, low=prev, close=px, volume=dvol, vwap=px * 0.99
             ),

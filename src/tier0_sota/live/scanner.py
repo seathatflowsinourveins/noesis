@@ -49,7 +49,7 @@ from alpaca.data.historical.news import NewsClient
 from alpaca.data.historical.option import OptionHistoricalDataClient
 from alpaca.data.models.bars import Bar
 from alpaca.data.models.corporate_actions import CorporateActionsSet
-from alpaca.data.models.trades import Trade
+from alpaca.data.models.trades import Trade, TradingStatus
 from alpaca.data.requests import (
     CorporateActionsRequest,
     MarketMoversRequest,
@@ -4948,6 +4948,66 @@ def _snapshot_time(raw: Any) -> datetime | None:
     return _parse_utc_iso_opt(raw)
 
 
+@dataclass
+class _TradingState:
+    """Per-scanner evidence only. REST never supplies a status or a connect time."""
+
+    latest: TradingStatus | None = None
+    halt: TradingStatus | None = None
+    resume: TradingStatus | None = None
+    gap: datetime | None = None
+    rejected_at: datetime | None = None
+
+    @staticmethod
+    def action(event: TradingStatus) -> str:
+        if event.tape in ("A", "B"):
+            return {"2": "halt", "3": "resume"}.get(event.status_code, "unknown")
+        if event.tape in ("C", "O"):
+            return {"H": "halt", "P": "pause", "Q": "quotation", "T": "resume"}.get(
+                event.status_code, "unknown"
+            )
+        return "unknown"
+
+    def observe(self, event: TradingStatus, received: datetime) -> None:
+        stamp = _parse_utc_iso_opt(event.timestamp)
+        if stamp is None or stamp > received:
+            raise ValueError("Invalid status source clock")
+        action = self.action(event)
+        if self.latest is None or stamp > self.latest.timestamp:
+            self.latest = event
+        if action in ("halt", "pause"):
+            if self.resume and self.resume.tape == event.tape and stamp < self.resume.timestamp:
+                return
+            if self.halt is None or stamp >= self.halt.timestamp:
+                self.halt = event
+        elif action == "resume":
+            if self.gap and stamp <= self.gap:
+                return
+            if self.halt and (stamp <= self.halt.timestamp or self.halt.tape != event.tape):
+                return
+            if self.resume is None or stamp > self.resume.timestamp:
+                self.resume = event
+                self.halt = None
+
+    def evidence(self, received: datetime) -> dict[str, Any]:
+        event = self.latest
+        observed = event is not None and (self.gap is None or event.timestamp > self.gap)
+        reason = "status unknown since gap" if self.gap else "status not observed"
+        return {
+            "status_observed": observed,
+            "status_action": self.action(event) if observed and event else "unknown",
+            "status_origin": "TradingStatus" if observed else "REST snapshot",
+            "status_reason": event.reason_code if observed and event else reason,
+            "status_code": event.status_code if observed and event else None,
+            "status_tape": event.tape if observed and event else None,
+            "status_timestamp_utc": event.timestamp.isoformat() if observed and event else None,
+            "status_gap_age_seconds": (received - self.gap).total_seconds()
+            if self.gap and self.gap <= received
+            else None,
+            "halt_latched": self.halt is not None,
+        }
+
+
 def _snapshot_quote_state(
     snap: Any,
     bid: float,
@@ -4955,6 +5015,8 @@ def _snapshot_quote_state(
     quote_time: datetime | None,
     trade_time: datetime | None,
     now_utc: datetime,
+    *,
+    strict: bool = True,
 ) -> str:
     """Check the book against the sweep clock, independently of momentum and spread."""
     quote, trade = _ga(snap, "latest_quote"), _ga(snap, "latest_trade")
@@ -4965,7 +5027,12 @@ def _snapshot_quote_state(
             or _ga(record, "luld_halted")
             or (
                 status is not None
-                and str(getattr(status, "value", status)).strip().lower() != "active"
+                and (
+                    str(getattr(status, "value", status)).strip().upper()
+                    in {"LULD", "HALTED", "PAUSED"}
+                    if strict
+                    else str(getattr(status, "value", status)).strip().lower() != "active"
+                )
             )
         ):
             return "LULD_HALTED"
@@ -4977,10 +5044,30 @@ def _snapshot_quote_state(
         return "BID_ONLY"
     if ask < bid:
         return "CROSSED"
+    if strict:
+        conditions = set(_ga(quote, "conditions") or ())
+        if "L" in conditions:
+            return "CLOSED_QUOTE"
+        tape = _ga(quote, "tape")
+        if "N" in conditions or ("U" in conditions and tape in ("C", "O")):
+            return "NON_FIRM"
+        allowed = {"A", "B", "H", "O", "R", " "}
+        if tape in ("A", "B"):
+            allowed.add("W")
+        if conditions - allowed:
+            return "INELIGIBLE_QUOTE"
+        if any(_f(_ga(quote, key, 1)) <= 0 for key in ("bid_size", "ask_size")):
+            return "EMPTY_QUOTE_SIZE"
+        if _f(_ga(trade, "price")) <= 0 or _f(_ga(trade, "size", 1)) <= 0:
+            return "ABSENT_TRADE"
     for kind, tick, stamp, max_age in (
         ("quote", quote, quote_time, 10),
         ("trade", trade, trade_time, 60),
     ):
+        if strict and stamp is None:
+            return f"UNDATED_{kind.upper()}"
+        if strict and stamp is not None and stamp > now_utc:
+            return f"FUTURE_{kind.upper()}"
         if (
             _ga(snap, f"{kind}_stale")
             or _ga(snap, f"stale_{kind}")
@@ -5007,6 +5094,11 @@ def _signed_mover_diagnostics(parsed: Mapping[str, dict[str, Any]]) -> dict[str,
                 "rank": rank,
                 "symbol": sym,
                 "daily_change_pct": round(parsed[sym]["daily_pct"], 2),
+                **{
+                    key: value
+                    for key, value in parsed[sym].items()
+                    if key.startswith("status_") or key in ("halt_latched", "received_at_utc")
+                },
                 "quote_book_state": parsed[sym]["quote_book_state"],
                 "quote_reject_reason": parsed[sym]["quote_reject_reason"],
                 "order_eligible": False,
@@ -5782,6 +5874,7 @@ def compute_first_hint_unusual_volume_movers(
             "hidden_volume_ratio": round(hidden_vol, 2) if hidden_vol is not None else None,
             "darkpool_trf_ratio": round(trf_ratio, 4) if trf_ratio is not None else None,
             "vwap_dist_pct": round(vwap_dist, 2) if vwap_dist is not None else None,
+            "is_true_anchored_vwap": row.get("is_true_anchored_vwap") is True,
             "avwap_price": round(avwap_px, 4) if avwap_px is not None else None,
             "avwap_dist_pct": round(avwap_dist, 2) if avwap_dist is not None else None,
             "ignition_triggers": triggers,
@@ -7225,6 +7318,30 @@ class ExtremeMoverScanner:
     paper_feedback_reporting: bool = False
     paper_feedback_status: dict[str, Any] | None = None
 
+    _trading_states: dict[str, _TradingState] = field(
+        default_factory=dict, init=False, compare=False, repr=False
+    )
+    snapshot_clock: Callable[[], datetime] | None = None
+    _status_channel: _TradingState = field(
+        default_factory=_TradingState, init=False, compare=False, repr=False
+    )
+
+    def observe_trading_status(self, event: TradingStatus, *, received: datetime) -> None:
+        """Accept a supplied SDK event. No status subscription exists on the REST path."""
+        sym = event.symbol.strip().upper()
+        if not sym or _parse_utc_iso_opt(received) is None:
+            raise ValueError("Missing status identity or receipt clock")
+        self._trading_states.setdefault(sym, _TradingState(gap=self._status_channel.gap)).observe(
+            event, received
+        )
+
+    def mark_status_gap(self, at: datetime) -> None:
+        if _parse_utc_iso_opt(at) is None:
+            raise ValueError("Invalid gap clock")
+        for state in (self._status_channel, *self._trading_states.values()):
+            if state.gap is None or at > state.gap:
+                state.gap = at
+
     def _market_data_budgeter(self) -> AlgoTraderPlusBudgeter:
         budgeter = self.market_data_budgeter or _DEFAULT_MARKET_DATA_BUDGETER
         budgeter.attach_to_client(self.data_client)
@@ -7856,6 +7973,7 @@ class ExtremeMoverScanner:
         now_utc: datetime,
         sess: str,
         feed: DataFeed,
+        realtime: bool = False,
         *,
         max_workers: int = 4,
         qualifying_out: list[dict[str, Any]] | None = None,
@@ -7924,17 +8042,22 @@ class ExtremeMoverScanner:
         budgeter = self._market_data_budgeter()
         budgeter.attach_to_client(dc)
 
-        def _fetch_chunk(batch: list[str]) -> Mapping[str, Any]:
+        def _fetch_chunk(batch: list[str]) -> tuple[Mapping[str, Any], datetime]:
             try:
                 budgeter.acquire()
                 res = dc.get_stock_snapshot(
                     StockSnapshotRequest(symbol_or_symbols=batch, feed=feed)
                 )
-                return res if isinstance(res, Mapping) else {}
+                received = (
+                    self.snapshot_clock()
+                    if self.snapshot_clock
+                    else (datetime.now(UTC) if realtime else now_utc)
+                )
+                return (res if isinstance(res, Mapping) else {}), received
             except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
                 if self.observer:
                     raise
-                return {}
+                return {}, now_utc
 
         if len(chunks) == 1:
             parts = [_fetch_chunk(chunks[0])]
@@ -7951,7 +8074,10 @@ class ExtremeMoverScanner:
         )
         adv_targets.add(VIX_PROXY_SYMBOL)
 
-        for part in parts:
+        strict = self.environment != "LIVE"
+        conflicts = 0
+        selected: dict[str, tuple[datetime, datetime]] = {}
+        for part, received in parts:
             for raw_sym, snap in part.items():
                 sym = str(raw_sym or "").strip().upper()
                 if not sym or sym not in universe:
@@ -7965,8 +8091,6 @@ class ExtremeMoverScanner:
                 if px <= 0.0 and db is not None:
                     px = _f(_ga(db, "close"), 0.0)
                 prev_close = _f(_ga(pdb, "close"), 0.0) if pdb is not None else 0.0
-                if px <= 0.0 or prev_close <= 0.0:
-                    continue
                 dvol = _f(_ga(db, "volume"), 0.0) if db is not None else 0.0
                 pvol = _f(_ga(pdb, "volume"), 0.0) if pdb is not None else 0.0
                 dopen = _f(_ga(db, "open"), 0.0) if db is not None else 0.0
@@ -7980,12 +8104,46 @@ class ExtremeMoverScanner:
                     if mid > 0.0:
                         spread_bps = round(((ask - bid) / mid) * 10_000.0, 1)
 
-                lt_time = _snapshot_time(_ga(lt, "timestamp"))
-                lq_time = _snapshot_time(_ga(lq, "timestamp"))
-                book_state = _snapshot_quote_state(snap, bid, ask, lq_time, lt_time, now_utc)
+                parse_clock = _parse_utc_iso_opt if strict else _snapshot_time
+                lt_time = parse_clock(_ga(lt, "timestamp"))
+                lq_time = parse_clock(_ga(lq, "timestamp"))
+                book_state = _snapshot_quote_state(
+                    snap, bid, ask, lq_time, lt_time, received if strict else now_utc, strict=strict
+                )
+                state = self._trading_states.setdefault(
+                    sym, _TradingState(gap=self._status_channel.gap)
+                )
+                if strict and any(
+                    str(_ga(row, "symbol", sym)).strip().upper() != sym for row in (snap, lt, lq)
+                ):
+                    book_state = "SYMBOL_MISMATCH"
                 reject = None if book_state in {"TWO_SIDED_VALID", "LOCKED"} else book_state
+                if strict and state.halt:
+                    conflicts += int(not reject)
+                    reject = "LULD_HALTED"
                 if reject:
                     quote_exceptions[reject] += 1
+                    if strict:
+                        watermark = (
+                            max(lt_time, lq_time)
+                            if lt_time and lq_time and max(lt_time, lq_time) <= received
+                            else received
+                        )
+                        state.rejected_at = max(state.rejected_at or watermark, watermark)
+                if px <= 0.0 or prev_close <= 0.0:
+                    continue
+                # Keep the strongest complete pair independently of response order. A
+                # rejection in any chunk is reconciled below, even if it arrived last.
+                if strict:
+                    if sym in selected and (
+                        reject
+                        or not lt_time
+                        or not lq_time
+                        or (min(lt_time, lq_time), max(lt_time, lq_time)) <= selected[sym]
+                    ):
+                        continue
+                    if not reject and lt_time and lq_time:
+                        selected[sym] = (min(lt_time, lq_time), max(lt_time, lq_time))
                 mb_time = _snapshot_time(_ga(mb, "timestamp"))
                 db_time = _snapshot_time(_ga(db, "timestamp"))
                 pdb_ts = _ga(pdb, "timestamp")
@@ -8066,6 +8224,8 @@ class ExtremeMoverScanner:
                 if not reject and (is_qual or is_first_hint_probe or is_extreme_rvol_probe):
                     adv_targets.add(sym)
                 parsed_all[sym] = {
+                    "received_at_utc": received.isoformat(),
+                    **state.evidence(received),
                     "px": px,
                     "prev_close": prev_close,
                     "dvol": dvol,
@@ -8090,6 +8250,12 @@ class ExtremeMoverScanner:
                     "pdb_timestamp_utc": pdb_time.isoformat() if pdb_time else None,
                     "pdb_session_date": pdb_day,
                 }
+
+        for sym, (oldest, _) in selected.items():
+            cutoff = self._trading_states[sym].rejected_at
+            if cutoff and oldest <= cutoff:
+                parsed_all[sym]["quote_reject_reason"] = "NOT_NEWER_THAN_REJECTION"
+                quote_exceptions["NOT_NEWER_THAN_REJECTION"] += 1
 
         adv20_map = self._load_or_fetch_adv20(sorted(adv_targets), now_utc, feed)
 
@@ -8142,6 +8308,11 @@ class ExtremeMoverScanner:
             )
 
             admission = {
+                **{
+                    k: v
+                    for k, v in rec.items()
+                    if k.startswith("status_") or k in ("halt_latched", "received_at_utc")
+                },
                 "quote_book_state": rec["quote_book_state"],
                 "quote_reject_reason": rec["quote_reject_reason"],
                 "order_eligible": False,
@@ -8410,6 +8581,19 @@ class ExtremeMoverScanner:
                     )
                 )
                 top_early_pool = merged_early
+        # Only report measured zeros. A quiet REST response has no halt coverage.
+        if strict and len(parsed_all) == len(universe):
+            if all(
+                r["quote_book_state"] in {"LOCKED", "TWO_SIDED_VALID", "STALE_TRADE"}
+                for r in parsed_all.values()
+            ):
+                quote_exceptions.setdefault("STALE_QUOTE", 0)
+            if all(
+                r["quote_book_state"] in {"LOCKED", "TWO_SIDED_VALID"} for r in parsed_all.values()
+            ):
+                quote_exceptions.setdefault("STALE_TRADE", 0)
+            if all(r["status_action"] in {"halt", "pause", "resume"} for r in parsed_all.values()):
+                quote_exceptions.setdefault("LULD_HALTED", 0)
         top_full = [row | {"rank": idx} for idx, row in enumerate(top_full_pool[:25], 1)]
         top_early = [row | {"rank": idx} for idx, row in enumerate(top_early_pool, 1)]
         summary = {
@@ -8425,6 +8609,7 @@ class ExtremeMoverScanner:
             ),
             "split_adjusted_count": split_adjusted_count,
             "spread_filtered_count": spread_filtered_count,
+            "halt_state_conflicts": conflicts,
             "quote_exception_counts": dict(quote_exceptions),
             "quote_rejected_count": quote_exceptions.total(),
             "pure_signed_pct_movers": _signed_mover_diagnostics(parsed_all),
@@ -8460,7 +8645,7 @@ class ExtremeMoverScanner:
         """
         eff_workers = max(1, min(2, int(max_workers)))
         top_full, top_early, _, snap_meta = self._sweep_full_market_movers(
-            now_utc, sess, feed, max_workers=eff_workers
+            now_utc, sess, feed, max_workers=eff_workers, realtime=True
         )
         movers: dict[str, dict[str, Any]] = {}
         for row in (*top_early, *top_full):
@@ -8837,10 +9022,26 @@ class ExtremeMoverScanner:
                 now,
                 sess,
                 feed,
+                now_utc is None,
                 qualifying_out=full_qualifying_capture,
                 persist_all_market_parquets=False,
             ),
         )
+        raw_count = len(raw_cands)
+        admitted_snapshots = sweep_snap_meta
+        if self.environment != "LIVE":
+            admitted_snapshots = {
+                k: v for k, v in sweep_snap_meta.items() if not v.get("quote_reject_reason")
+            }
+            # Keep pins available for bars/maintenance. They are not an admission override.
+            if sweep_summary.get("universe_scanned"):
+                raw_cands = {k: v for k, v in raw_cands.items() if k in admitted_snapshots}
+            else:
+                # Loss of a source is neither a new price pair nor a trading resumption.
+                for sym in tuple(raw_cands):
+                    prior = self._trading_states.get(sym)
+                    if prior and (prior.halt or prior.rejected_at):
+                        del raw_cands[sym]
         # Inject liquid (>= min_price) whole-market movers (SHORT, flagship & large-cap)
         # into raw_cands so warrant/micro-cap sweeps never hide flagship leaders like TQQQ.
         flagship_sweep = [
@@ -8897,9 +9098,9 @@ class ExtremeMoverScanner:
 
         # Item 785 Mode 2: lossless high-liquidity mid/large-cap leaders unioned with MTF-50
         # always reach `_fetch_bars_batched` enrichment (decoupled from OPRA/SEC budgets).
-        mode2_mtf50_union = select_mode2_leader_mtf50_union(sweep_snap_meta)
+        mode2_mtf50_union = select_mode2_leader_mtf50_union(admitted_snapshots)
         for u_sym in mode2_mtf50_union:
-            u_meta = sweep_snap_meta.get(u_sym) or {}
+            u_meta = admitted_snapshots.get(u_sym) or {}
             u_rec = raw_cands.setdefault(
                 u_sym,
                 {
@@ -8923,8 +9124,9 @@ class ExtremeMoverScanner:
         flagship_movers = {
             f_sym
             for f_sym in FLAGSHIP_LIQUID_SYMBOLS
-            if abs(_f((sweep_snap_meta.get(f_sym) or {}).get("daily_change_pct"), 0.0)) >= 3.0
-            and _f((sweep_snap_meta.get(f_sym) or {}).get("dollar_vol"), 0.0) >= self.min_dollar_vol
+            if abs(_f((admitted_snapshots.get(f_sym) or {}).get("daily_change_pct"), 0.0)) >= 3.0
+            and _f((admitted_snapshots.get(f_sym) or {}).get("dollar_vol"), 0.0)
+            >= self.min_dollar_vol
         }
         landscape_rockets = {
             str(r["symbol"]).strip().upper()
@@ -8945,7 +9147,7 @@ class ExtremeMoverScanner:
         bars_map, trf_stats = required(
             "sip",
             lambda: self._enrich_sip(
-                sorted(cands),
+                sorted(set(cands) | pins) if self.environment != "LIVE" else sorted(cands),
                 now,
                 feed,
                 fetch_trades=(sess != "CLOSED"),
@@ -8959,7 +9161,7 @@ class ExtremeMoverScanner:
             local = now.astimezone(_NY_TZ)
             if (
                 self.data_client is not None
-                and cands
+                and (cands or (self.environment != "LIVE" and pins))
                 and sess == "OVERNIGHT"
                 and local.minute == 0
                 and (local.hour, feed) in ((20, DataFeed.BOATS), (21, DataFeed.SIP))
@@ -8977,7 +9179,7 @@ class ExtremeMoverScanner:
         # Item 785: upgrade the daily-VWAP proxy to a true causal swing-extreme AVWAP wherever
         # attested CLOSED 1m bars exist; otherwise keep the honest dvwap fallback (False).
         _apply_closed_bar_true_avwap_upgrades(
-            sweep_snap_meta, bars_map, (full_market_top, early_stage_top)
+            admitted_snapshots, bars_map, (full_market_top, early_stage_top)
         )
 
         prev_closes: dict[str, float] = {
@@ -9207,7 +9409,7 @@ class ExtremeMoverScanner:
             observed = _ga(sb[-1], "timestamp") if sb else None
             bar_close = observed + timedelta(minutes=1) if observed is not None else None
             px = float(sb[-1].close) if sb else float(meta["price"])
-            sm = sweep_snap_meta.get(sym) or {}
+            sm = admitted_snapshots.get(sym) or {}
             if (
                 px < self.min_price
                 and sym not in pins
@@ -10151,7 +10353,7 @@ class ExtremeMoverScanner:
         first_hint_movers, unusual_vol_anomalies, first_hint_summary = (
             compute_first_hint_unusual_volume_movers(
                 [*entries, *early_stage_top, *full_market_top],
-                snap_meta=sweep_snap_meta,
+                snap_meta=admitted_snapshots,
                 historical_edge_by_symbol=hist_edge_by_sym,
                 market_indicator_mtf_sync=market_indicator_mtf_sync,
                 playback_by_symbol=playback_by_sym,
@@ -10271,14 +10473,16 @@ class ExtremeMoverScanner:
         )
         terminal_feed_store.attach_attributable_mtf_bar_slots(
             combined_ranking_candidates,
-            snap_meta=sweep_snap_meta,
+            snap_meta=admitted_snapshots,
             bars_map=bars_map,
             scan_id=build_scan_id(now.isoformat(), scan_code_digest),
             as_of_utc=now.isoformat(),
             manifest_dir=slot_manifest_dir,
             feed_snapshot={} if slot_manifest_dir is None else None,
         )
-        scan_merged_for_h128 = _merge_first_hint_rows(combined_ranking_candidates, sweep_snap_meta)
+        scan_merged_for_h128 = _merge_first_hint_rows(
+            combined_ranking_candidates, admitted_snapshots
+        )
         scan_explicit_syms = {
             str(r.get("symbol") or "").strip().upper()
             for r in combined_ranking_candidates
@@ -10312,10 +10516,10 @@ class ExtremeMoverScanner:
         scan_filtered_snap = (
             {
                 k: v
-                for k, v in sweep_snap_meta.items()
+                for k, v in admitted_snapshots.items()
                 if str(k).strip().upper() not in scan_skipped_syms
             }
-            if isinstance(sweep_snap_meta, Mapping)
+            if isinstance(admitted_snapshots, Mapping)
             else None
         )
         h128_pregate_by_sym, h128_pregate_summary = evaluate_nms_cross_section_h128_pregate(
@@ -10330,7 +10534,7 @@ class ExtremeMoverScanner:
         )
         grand_market_ranking = build_grand_market_ranking(
             combined_ranking_candidates,
-            snap_meta=sweep_snap_meta,
+            snap_meta=admitted_snapshots,
             bars_map=bars_map,
             historical_edge_by_symbol=hist_edge_by_sym,
             playback_by_symbol=playback_by_sym,
@@ -10371,7 +10575,7 @@ class ExtremeMoverScanner:
                     str(grand_market_ranking.get("scan_id") or "").strip()
                     if isinstance(grand_market_ranking, Mapping)
                     else ""
-                ) or f"scan:{now.isoformat()}"
+                ) or build_scan_id(now.isoformat(), scan_code_digest)
                 enriched_all_market_rows: list[dict[str, Any]] = [
                     {**r, "scan_id": same_scan_id}
                     for r in (*full_qualifying_capture, *combined_ranking_candidates)
@@ -10417,7 +10621,7 @@ class ExtremeMoverScanner:
             "early_weights_calibration": weight_meta,
             "sec_pit_catalysts": sec_meta,
             "discovery_summary": {
-                "raw_candidates_count": len(raw_cands),
+                "raw_candidates_count": raw_count,
                 "enriched_candidates_count": len(cands),
                 "max_enrichment_candidates": int(self.max_enrichment_candidates),
             },

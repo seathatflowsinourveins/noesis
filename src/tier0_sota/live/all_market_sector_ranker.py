@@ -790,12 +790,12 @@ def _empty_ranked_df() -> pl.DataFrame:
 
 def _scenario_timestamp(raw: Mapping[str, Any]) -> datetime | None:
     """Use only the source observation clock, never wall time or file modification time."""
-    for key in ("as_of_utc", "bar_close_utc", "timestamp_utc", "timestamp", "generated_at_utc"):
+    for key in ("as_of_utc", "bar_close_utc", "timestamp_utc", "timestamp"):
         value = raw.get(key)
         if isinstance(value, datetime):
-            return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
-        if (stamp := _parse_manifest_timestamp(value)) is not None:
-            return stamp
+            return value.astimezone(UTC) if value.tzinfo else None
+        if value is not None:
+            return _parse_manifest_timestamp(value)
     return None
 
 
@@ -925,7 +925,7 @@ def prepare_canonical_input_frame(
             raw.get("is_true_anchored_vwap") is False
             or anchor_kind.startswith("SESSION_VWAP")
             or (prior is not None and prior != "OBSERVED_ANCHORED_VWAP")
-            or (is_canonical_row and prior is None)
+            or (prior is None and raw.get("is_true_anchored_vwap") is not True)
         ):
             if measured_vwap is None and measured_vwap_natr is None:
                 measured_vwap = measured_avwap
@@ -1138,8 +1138,15 @@ def _merge_canonical_rows(base: dict[str, Any], incoming: dict[str, Any]) -> dic
     inc_scan = str(incoming.get("_scan_id") or "").strip()
     same_scan = bool(base_scan and inc_scan and base_scan == inc_scan)
     previous, current = base["_timestamp"], incoming["_timestamp"]
-    if not same_scan and previous is not None and current is not None and previous != current:
-        return incoming if current > previous else base
+    if previous is None or current is None:
+        # Undated records can carry static classification, never combine them with
+        # a dated observation or splice technical evidence across unknown clocks.
+        if previous is not None or current is not None:
+            return incoming if current is not None else base
+        if base_scan or inc_scan:
+            return base
+    elif not same_scan and (base_scan or inc_scan or previous != current):
+        return incoming if (current, inc_scan) > (previous, base_scan) else base
     merged = dict(base)
     if merged["_timestamp"] is None or (
         same_scan and incoming.get("_has_bar_close") and not merged.get("_has_bar_close")
@@ -1462,7 +1469,8 @@ def compute_all_market_5pillar_polars(
         (minute >= 0) & ~minute.is_between(570, 960, closed="left")
     )
     meta_trend = (
-        (pl.col("mtf_aligned_intervals") == 5)
+        (minute >= 0)
+        & (pl.col("mtf_aligned_intervals") == 5)
         & (pl.col("sigma_breakout").abs() >= 2.0)
         & (pl.col("avwap_provenance") == "OBSERVED_ANCHORED_VWAP")
     )
@@ -1731,7 +1739,7 @@ SELECT
         WHEN UPPER(session) <> 'RTH' OR _minute_et BETWEEN 0 AND 569 OR _minute_et >= 960
             THEN 'EXTENDED_24X5'
         WHEN _minute_et >= 950 THEN 'COMPULSORY_TRIM_1550_GUARD'
-        WHEN mtf_aligned_intervals = 5 AND ABS(sigma_breakout) >= 2.0
+        WHEN _minute_et >= 0 AND mtf_aligned_intervals = 5 AND ABS(sigma_breakout) >= 2.0
             AND avwap_provenance = 'OBSERVED_ANCHORED_VWAP' THEN 'HIGH_TECH_META_TREND'
         WHEN _minute_et BETWEEN 570 AND 629 THEN 'MORNING_SURGE_0930_1030'
         WHEN _minute_et >= 900 THEN 'EOD_SURGE_1500_1600'
@@ -2069,7 +2077,7 @@ def _parse_manifest_timestamp(raw: Any) -> datetime | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
+        return None
     return dt.astimezone(UTC)
 
 
@@ -2108,12 +2116,7 @@ def _extract_manifest_union_rows_with_as_of(
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     movers_doc = _read_json_mapping(movers_path)
     if movers_doc:
-        movers_scan_id = str(
-            movers_doc.get("scan_id")
-            or movers_doc.get("generated_at_utc")
-            or movers_doc.get("as_of_utc")
-            or ""
-        ).strip()
+        movers_scan_id = str(movers_doc.get("scan_id") or "").strip()
         movers_rows: list[dict[str, Any]] = []
         for pool_key in (
             "full_market_top_movers",
@@ -2132,9 +2135,10 @@ def _extract_manifest_union_rows_with_as_of(
                         movers_rows.append(row)
         embedded_grand = movers_doc.get("grand_market_ranking")
         if isinstance(embedded_grand, Mapping):
+            embedded_id = str(embedded_grand.get("scan_id") or "").strip()
             for row in collect_grand_ranking_pools(embedded_grand):
-                if movers_scan_id and not row.get("scan_id"):
-                    row["scan_id"] = movers_scan_id
+                if embedded_id and not row.get("scan_id"):
+                    row["scan_id"] = embedded_id
                 movers_rows.append(row)
 
         ts = _parse_manifest_timestamp(

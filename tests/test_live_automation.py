@@ -7369,8 +7369,10 @@ def test_scanner_full_market_sweep_captures_early_stage_and_smallcap_movers_with
         px: float, prev_c: float, dvol: float, pvol: float, dopen: float, dvwap: float
     ) -> SimpleNamespace:
         return SimpleNamespace(
-            latest_quote=SimpleNamespace(bid_price=px - 0.01, ask_price=px + 0.01),
-            latest_trade=SimpleNamespace(price=px),
+            latest_quote=SimpleNamespace(
+                timestamp=now_utc, bid_price=px - 0.01, ask_price=px + 0.01
+            ),
+            latest_trade=SimpleNamespace(timestamp=now_utc, price=px),
             daily_bar=SimpleNamespace(open=dopen, close=px, volume=dvol, vwap=dvwap),
             previous_daily_bar=SimpleNamespace(close=prev_c, volume=pvol),
         )
@@ -8258,8 +8260,8 @@ def test_scanner_reverse_split_spread_gate_adv20_pm_tod_rvol_vwap_cap_and_vixy_p
         ask: float,
     ) -> SimpleNamespace:
         return SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
-            latest_quote=SimpleNamespace(bid_price=bid, ask_price=ask),
+            latest_trade=SimpleNamespace(timestamp=now_rth, price=px),
+            latest_quote=SimpleNamespace(timestamp=now_rth, bid_price=bid, ask_price=ask),
             daily_bar=SimpleNamespace(open=dvwap, close=px, volume=dvol, vwap=dvwap),
             previous_daily_bar=SimpleNamespace(close=prev_c, volume=pvol, timestamp=prior_day),
         )
@@ -9739,8 +9741,9 @@ def test_scanner_early_long_short_avwap_oversold_and_parabolic_reversals_with_tr
     }
     snaps_map = {
         sym: SimpleNamespace(
-            latest_trade=SimpleNamespace(price=float(b_list[-1].close)),
+            latest_trade=SimpleNamespace(timestamp=now_utc, price=float(b_list[-1].close)),
             latest_quote=SimpleNamespace(
+                timestamp=now_utc,
                 bid_price=float(b_list[-1].close) * 0.9995,
                 ask_price=float(b_list[-1].close) * 1.0005,
             ),

@@ -248,6 +248,7 @@ def test_polars_duckdb_exact_parity_and_zero_truncation_2000_symbols() -> None:
                 "daily_change_pct": 6.0,
                 "natr_pct": 0.02,
                 "avwap_dist_pct": 5.963,
+                "is_true_anchored_vwap": True,
             },
             {
                 "symbol": "NATRVW",
