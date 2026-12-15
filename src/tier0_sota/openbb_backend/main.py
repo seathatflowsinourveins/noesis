@@ -8078,6 +8078,14 @@ def _resolve_watched_sqlite_path() -> Path:
     return MANIFEST_DIR / display_store.DATABASE
 
 
+def _resolve_alert_ledger_sqlite_path() -> Path:
+    """Resolve the daemon's SQLite alert/outcome ledger path (env override or MANIFEST_DIR)."""
+    env_p = os.environ.get("TIER0_WSL_ALERT_LEDGER_DB", "").strip()
+    if env_p:
+        return Path(env_p)
+    return MANIFEST_DIR / "wsl_24x5_alert_ledger.sqlite3"
+
+
 def _build_live_after_alert_rank_rows(
     *, source: str = "rest_snapshot", channel: str = "tier0:live:after_alert_rank"
 ) -> list[dict[str, Any]]:
@@ -8090,6 +8098,7 @@ def _build_live_after_alert_rank_rows(
         _validate_doc_temporal_bounds,
         build_after_alert_performance_live_rank_manifest,
         evaluate_shared_ranking_gate_unified,
+        load_mature_outcomes_from_alert_ledger,
         load_watched_sqlite_alerts,
         parse_canonical_scan_id,
         parse_shared_ranking_gate_result,
@@ -8390,13 +8399,19 @@ def _build_live_after_alert_rank_rows(
         return out
 
     watched_alerts = load_watched_sqlite_alerts(_resolve_watched_sqlite_path())
-    if not has_ranking and not watched_alerts:
+    mature_outcomes = load_mature_outcomes_from_alert_ledger(
+        _resolve_alert_ledger_sqlite_path(),
+        mode="prospective_paper",
+        as_of_utc=now_live,
+    )
+    if not has_ranking and not watched_alerts and not mature_outcomes:
         return []
 
     built = build_after_alert_performance_live_rank_manifest(
         ranking_doc=ranking_doc if has_ranking else {},
         movers_doc=movers_doc if has_movers else None,
         standalone_ranking_doc=standalone_arg,
+        mature_outcomes=mature_outcomes,
         watched_alerts=watched_alerts,
         observed_clock=obs_clock,
         now_utc=now_live,
@@ -8443,6 +8458,7 @@ async def ws_finos_live_after_alert_rank(websocket: WebSocket) -> None:
         MANIFEST_DIR / "grand_market_ranking_manifest.json",
         MANIFEST_DIR / "live_whole_market_movers_manifest.json",
         _resolve_watched_sqlite_path(),
+        _resolve_alert_ledger_sqlite_path(),
     )
     await _stream_finos_aggrid_ws(
         websocket,

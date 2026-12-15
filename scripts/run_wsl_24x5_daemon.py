@@ -2753,6 +2753,7 @@ class AppendOnlyAlertLedger:
                     merged_doc["entry_price"] = str(out.entry_price)
                     merged_doc["horizons"] = horizon_map
                     merged_doc["horizon_shortfall"] = list(remaining_shortfalls)
+                    merged_doc["sip_forward_outcome"] = out.model_dump(mode="json")
                     con.execute(
                         """
                         UPDATE alert_grading_queue
@@ -4117,6 +4118,55 @@ def run_once(
 
     manifest_path = manifest_dir / MANIFEST_FILENAME
     _atomic_write_json(manifest_path, manifest_payload)
+    if not is_synthetic:
+        from tier0_sota.live.after_alert_manifest import (
+            build_after_alert_performance_live_rank_manifest,
+            load_mature_outcomes_from_alert_ledger,
+            load_watched_sqlite_alerts,
+            write_after_alert_performance_live_rank_manifest,
+        )
+
+        def _read_optional_manifest(p: Path) -> dict[str, Any] | None:
+            if not p.is_file():
+                return None
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            return loaded if isinstance(loaded, dict) else None
+
+        live_rank_doc = _read_optional_manifest(manifest_dir / "grand_market_ranking_manifest.json")
+        live_movers_doc = _read_optional_manifest(
+            manifest_dir / "live_whole_market_movers_manifest.json"
+        )
+        raw_emb = (
+            live_movers_doc.get("grand_market_ranking")
+            if isinstance(live_movers_doc, dict)
+            else None
+        )
+        eff_rank_doc: dict[str, Any] = (
+            live_rank_doc
+            if live_rank_doc is not None
+            else (raw_emb if isinstance(raw_emb, dict) else {})
+        )
+        ledger_mature = load_mature_outcomes_from_alert_ledger(
+            ledger.db_path, mode=mode, as_of_utc=generated_at_utc
+        )
+        ledger_watched = load_watched_sqlite_alerts(ledger.db_path)
+        if eff_rank_doc or ledger_mature or ledger_watched:
+            aa_manifest = build_after_alert_performance_live_rank_manifest(
+                ranking_doc=eff_rank_doc,
+                movers_doc=live_movers_doc,
+                standalone_ranking_doc=live_rank_doc if live_movers_doc is not None else None,
+                mature_outcomes=ledger_mature,
+                watched_alerts=ledger_watched,
+                mode=mode,
+                now_utc=generated_at_utc,
+            )
+            write_after_alert_performance_live_rank_manifest(
+                aa_manifest,
+                manifest_dir=manifest_dir,
+            )
     if publication is not None:
         publication.manifest_published = True
     return manifest_path

@@ -775,6 +775,21 @@ def simulate_counterfactual_rule612_exit(
         current_stop = new_stop
         if tier > max_tier:
             max_tier = tier
+        # PR #411 review: Check the closing leg against the newly ratcheted stop.
+        # Even under adverse-first ordering, moving from the bar's favorable extreme to
+        # bar.close necessarily crosses current_stop when close finishes beyond it.
+        closing_hit = (bar.close <= current_stop) if is_long else (bar.close >= current_stop)
+        if closing_hit:
+            stopped = True
+            exit_price = current_stop
+            exit_ts = bar.bar_ts_utc
+            exit_bar = bar
+            if max_tier == 0:
+                stopped_on_initial = True
+                exit_reason = "RULE_612_STOP"
+            else:
+                exit_reason = "R_LOCK_TRAIL_STOP"
+            break
 
     if not stopped:
         last_bar = clamped_bars[-1]

@@ -1023,6 +1023,152 @@ def _is_tz_aware(dt: Any) -> bool:
     return isinstance(dt, datetime) and dt.tzinfo is not None and dt.utcoffset() is not None
 
 
+def _decode_sqlite_text(raw: Any) -> str:
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8")
+    if isinstance(raw, str):
+        return raw
+    raise ValueError(f"Expected SQLite text/bytes, got {type(raw).__name__}")
+
+
+def load_mature_outcomes_from_alert_ledger(
+    db_path: Path | str | None,
+    *,
+    mode: PreGateMode = "prospective_paper",
+    as_of_utc: datetime | None = None,
+    limit: int = 5000,
+) -> list[SipForwardOutcome]:
+    """Load mature causal SipForwardOutcome rows from the daemon's SQLite alert ledger.
+
+    Fail-closed per row on corrupt UTF-8, JSON, or schema errors; excludes `offline_synthetic`
+    rows in prospective_paper mode and filters every row via `_outcome_is_mature_and_causal`.
+    """
+    if db_path is None:
+        return []
+    path = Path(db_path)
+    if not path.is_file():
+        return []
+    now = (as_of_utc or datetime.now(UTC)).astimezone(UTC)
+    max_rows = max(1, int(limit))
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        con.text_factory = bytes
+        tables = {
+            _decode_sqlite_text(r[0])
+            for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "alert_grading_queue" not in tables:
+            return []
+        raw_rows = con.execute(
+            """
+            SELECT case_id, mode, feed, symbol, alert_ts_utc, entry_price, side,
+                   right_censored, outcome_json
+            FROM alert_grading_queue
+            WHERE mode = ? AND outcome_json IS NOT NULL
+            ORDER BY alert_ts_utc DESC
+            LIMIT ?
+            """,
+            (mode, max_rows),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        if con is not None:
+            con.close()
+
+    outcomes: list[SipForwardOutcome] = []
+    for row in raw_rows:
+        try:
+            case_id = _decode_sqlite_text(row[0]).strip()
+            row_feed = _decode_sqlite_text(row[2]).strip()
+            symbol = _decode_sqlite_text(row[3]).strip().upper()
+            alert_ts_raw = _decode_sqlite_text(row[4]).strip()
+            entry_px_raw = _decode_sqlite_text(row[5]).strip()
+            side_raw = _decode_sqlite_text(row[6]).strip().upper()
+            right_censored_flag = bool(row[7])
+            outcome_json_text = _decode_sqlite_text(row[8])
+        except (UnicodeDecodeError, ValueError, IndexError):
+            continue
+        if mode == "prospective_paper" and row_feed == "offline_synthetic":
+            continue
+        if not case_id or not symbol:
+            continue
+        try:
+            doc = json.loads(outcome_json_text)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+
+        parsed_outcome: SipForwardOutcome | None = None
+        embedded = doc.get("sip_forward_outcome")
+        if isinstance(embedded, Mapping):
+            try:
+                parsed_outcome = SipForwardOutcome.model_validate(embedded)
+            except (ValidationError, ValueError, TypeError):
+                parsed_outcome = None
+
+        if parsed_outcome is None:
+            # Backwards-compatible reconstruction from legacy horizon_map rows.
+            alert_dt = _parse_strict_utc_iso(alert_ts_raw)
+            entry_dec = _opt_decimal(entry_px_raw)
+            if alert_dt is None or entry_dec is None or entry_dec <= ZERO_DECIMAL:
+                continue
+            if side_raw not in ("LONG", "SHORT"):
+                continue
+            horizons_raw = doc.get("horizons")
+            horizons: Mapping[str, Any] = horizons_raw if isinstance(horizons_raw, Mapping) else {}
+
+            def _h_val(
+                h_map: Mapping[str, Any], hk: str
+            ) -> tuple[Decimal | None, datetime | None, bool]:
+                rec = h_map.get(hk)
+                if not isinstance(rec, Mapping):
+                    return None, None, False
+                bps = _opt_decimal(rec.get("fwd_bps"))
+                bar_dt = _parse_strict_utc_iso(rec.get("bar_ts_utc"))
+                return bps, bar_dt, bool(rec.get("rth_clamped", False))
+
+            f5, t5, c5 = _h_val(horizons, "5m")
+            f15, t15, c15 = _h_val(horizons, "15m")
+            f60, t60, c60 = _h_val(horizons, "60m")
+            shortfall_raw = doc.get("horizon_shortfall")
+            shortfall = (
+                tuple(str(x) for x in shortfall_raw if isinstance(x, str))
+                if isinstance(shortfall_raw, list)
+                else ()
+            )
+            try:
+                parsed_outcome = SipForwardOutcome(
+                    case_id=case_id,
+                    symbol=symbol,
+                    alert_ts_utc=alert_dt,
+                    rth_close_utc=compute_et_rth_close_utc(alert_dt),
+                    side=side_raw,  # type: ignore[arg-type]
+                    entry_price=entry_dec,
+                    right_censored=right_censored_flag,
+                    fwd_5m_bps=f5,
+                    fwd_15m_bps=f15,
+                    fwd_60m_bps=f60,
+                    fwd_5m_bar_ts_utc=t5,
+                    fwd_15m_bar_ts_utc=t15,
+                    fwd_60m_bar_ts_utc=t60,
+                    rth_clamped_5m=c5,
+                    rth_clamped_15m=c15,
+                    rth_clamped_60m=c60,
+                    horizon_shortfall=shortfall,
+                )
+            except (ValidationError, ValueError, TypeError):
+                continue
+
+        if parsed_outcome.case_id != case_id or parsed_outcome.symbol.strip().upper() != symbol:
+            continue
+        if _outcome_is_mature_and_causal(parsed_outcome, mode=mode, as_of_utc=now):
+            outcomes.append(parsed_outcome)
+    return outcomes
+
+
 def _extract_ranking_rows_map(ranking_doc: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
     rows_map: dict[str, Mapping[str, Any]] = {}
     for key in _RANKING_ROW_COLLECTION_KEYS:

@@ -6708,3 +6708,250 @@ def test_codex_r24_auto_captured_observer_clock_validation(
             source="r24_bad", channel="tier0:test"
         )
         assert bad_rows == [], bad_obs_payload
+
+
+def test_pr411_codex_review_closing_leg_ratchet_stop_and_mature_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close both PR #411 chatgpt-codex-connector P2 findings with affirmative controls."""
+    from scripts.run_wsl_24x5_daemon import AppendOnlyAlertLedger
+
+    from tier0_sota.live.after_alert_manifest import (
+        AFTER_ALERT_MANIFEST_FILENAME,
+        load_mature_outcomes_from_alert_ledger,
+        write_after_alert_performance_live_rank_manifest,
+    )
+    from tier0_sota.live.ranking_contract import (
+        WHOLE_MARKET_MOVERS_SCHEMA,
+        verify_release_code_digest,
+    )
+    from tier0_sota.live.sip_outcome_grader import (
+        SipAlertEvent,
+        SipBar,
+        grade_sip_forward_outcomes,
+    )
+    from tier0_sota.openbb_backend import main as openbb_main
+
+    # --- Finding #1: Closing leg crossing newly ratcheted stop triggers R_LOCK_TRAIL_STOP ---
+    alert_ts = datetime(2026, 9, 15, 19, 55, 0, tzinfo=UTC)  # 15:55 ET (5m before 16:00 ET close)
+    rth_close_bar_ts = datetime(2026, 9, 15, 20, 0, 0, tzinfo=UTC)  # 16:00 ET
+    long_alert = SipAlertEvent(
+        case_id="pr411-closing-leg-long",
+        symbol="NVDA",
+        alert_ts_utc=alert_ts,
+        side="LONG",
+        entry_price=Decimal("100.00"),
+        natr_pct=Decimal("0.015"),
+    )
+    # Bar O=100, H=110, L=99, C=101: survives initial stop ~98, ratchets stop >107,
+    # then closing leg H=110 -> C=101 MUST exit at R_LOCK_TRAIL_STOP (>107), NOT EOD_CLOSE at 101!
+    reversal_bars = [
+        SipBar(
+            symbol="NVDA",
+            bar_ts_utc=rth_close_bar_ts,
+            open=Decimal("100.00"),
+            high=Decimal("110.00"),
+            low=Decimal("99.00"),
+            close=Decimal("101.00"),
+            volume=50000,
+            spread_bps=Decimal("4.0"),
+        )
+    ]
+    outs_rev, _ = grade_sip_forward_outcomes([long_alert], reversal_bars, mode="prewall_pit")
+    o_rev = outs_rev[0]
+    assert o_rev.counterfactual_exit_reason == "R_LOCK_TRAIL_STOP"
+    assert o_rev.counterfactual_exit_price is not None
+    assert o_rev.counterfactual_exit_price > Decimal("107.00")
+    assert o_rev.rule612_stopped_out is False
+    assert o_rev.rule612_survival is True
+
+    # Positive control: bar closing ABOVE the ratcheted stop stays EOD_CLOSE at close price!
+    hold_bars = [
+        SipBar(
+            symbol="NVDA",
+            bar_ts_utc=rth_close_bar_ts,
+            open=Decimal("100.00"),
+            high=Decimal("110.00"),
+            low=Decimal("99.00"),
+            close=Decimal("109.50"),
+            volume=50000,
+            spread_bps=Decimal("4.0"),
+        )
+    ]
+    outs_hold, _ = grade_sip_forward_outcomes([long_alert], hold_bars, mode="prewall_pit")
+    o_hold = outs_hold[0]
+    assert o_hold.counterfactual_exit_reason == "EOD_CLOSE"
+    assert o_hold.counterfactual_exit_price == Decimal("109.50")
+
+    # Symmetric SHORT mirror: entry=100, O=100, H=101, L=90, C=99 -> R_LOCK_TRAIL_STOP (<93)!
+    short_alert = SipAlertEvent(
+        case_id="pr411-closing-leg-short",
+        symbol="AMD",
+        alert_ts_utc=alert_ts,
+        side="SHORT",
+        entry_price=Decimal("100.00"),
+        natr_pct=Decimal("0.015"),
+    )
+    short_rev_bars = [
+        SipBar(
+            symbol="AMD",
+            bar_ts_utc=rth_close_bar_ts,
+            open=Decimal("100.00"),
+            high=Decimal("101.00"),
+            low=Decimal("90.00"),
+            close=Decimal("99.00"),
+            volume=50000,
+            spread_bps=Decimal("4.0"),
+        )
+    ]
+    outs_s, _ = grade_sip_forward_outcomes([short_alert], short_rev_bars, mode="prewall_pit")
+    o_s = outs_s[0]
+    assert o_s.counterfactual_exit_reason == "R_LOCK_TRAIL_STOP"
+    assert o_s.counterfactual_exit_price is not None
+    assert o_s.counterfactual_exit_price < Decimal("93.00")
+
+    # --- Finding #2: Daemon SQLite ledger mature outcomes flow into live OpenBB leaderboard ---
+    mdir = tmp_path / "openbb_mature_wiring"
+    mdir.mkdir()
+    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", mdir)
+    monkeypatch.setattr(
+        openbb_main, "_resolve_watched_sqlite_path", lambda: mdir / "nonexistent_watched.sqlite3"
+    )
+    ledger_path = mdir / "wsl_24x5_alert_ledger.sqlite3"
+    monkeypatch.setattr(openbb_main, "_resolve_alert_ledger_sqlite_path", lambda: ledger_path)
+
+    code_digest_opt, digest_err = verify_release_code_digest()
+    assert digest_err is None and code_digest_opt is not None
+    code_digest = code_digest_opt
+
+    now_live = datetime.now(UTC).replace(microsecond=0)
+    # Create a strictly mature prospective_paper alert (emitted & RTH closed on a prior Dec session)
+    prior_alert_ts = datetime(2026, 12, 8, 19, 55, 0, tzinfo=UTC)
+    prior_close_ts = datetime(2026, 12, 8, 20, 0, 0, tzinfo=UTC)
+    prosp_alert = SipAlertEvent(
+        case_id="pr411-prosp-mature-nvda",
+        symbol="NVDA",
+        alert_ts_utc=prior_alert_ts,
+        side="LONG",
+        entry_price=Decimal("100.00"),
+        natr_pct=Decimal("0.015"),
+    )
+    prosp_bars = [
+        SipBar(
+            symbol="NVDA",
+            bar_ts_utc=prior_close_ts,
+            open=Decimal("100.00"),
+            high=Decimal("105.00"),
+            low=Decimal("99.50"),
+            close=Decimal("104.00"),
+            volume=80000,
+            spread_bps=Decimal("4.0"),
+        )
+    ]
+    prosp_outs, _ = grade_sip_forward_outcomes([prosp_alert], prosp_bars, mode="prospective_paper")
+    assert len(prosp_outs) == 1
+
+    ledger = AppendOnlyAlertLedger(ledger_path)
+    ledger.append_alerts(
+        records=[
+            (
+                prosp_alert,
+                {
+                    "case_id": prosp_alert.case_id,
+                    "symbol": "NVDA",
+                    "side": "LONG",
+                    "entry_price": "100.00",
+                    "effective_verdict": "ADMIT_HIGH_PF_FOLLOWTHROUGH",
+                },
+            )
+        ],
+        mode="prospective_paper",
+        feed="sip",
+        scan_code_digest=code_digest,
+        emitted_at_utc=prior_alert_ts,
+    )
+    newly_graded, _ = ledger.record_graded_outcomes_detailed(
+        prosp_outs, graded_at_utc=prior_close_ts, feed="sip"
+    )
+    assert newly_graded == 1
+
+    # Verify load_mature_outcomes_from_alert_ledger recovers the full Wave 2 SipForwardOutcome
+    loaded_outs = load_mature_outcomes_from_alert_ledger(
+        ledger_path, mode="prospective_paper", as_of_utc=now_live
+    )
+    assert len(loaded_outs) == 1
+    assert loaded_outs[0].case_id == prosp_alert.case_id
+    assert loaded_outs[0].mfe_bps == Decimal("500.0000")
+    assert loaded_outs[0].counterfactual_exit_reason in ("R_LOCK_TRAIL_STOP", "EOD_CLOSE")
+
+    # Verify OpenBB live leaderboard rebuild (no cached JSON yet) picks up mature_outcomes!
+    scan_ts = now_live - timedelta(seconds=5)
+    scan_clk, obs_clk = _make_deterministic_clock_pair(scan_ts, code_digest, observer_offset_sec=2)
+    rk = {
+        "schema_version": "tier0.grand-market-ranking.v1",
+        "generated_at_utc": scan_ts.isoformat(),
+        "scan_code_digest": code_digest,
+        "scan_clock_evidence": scan_clk,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "risk_kernel_sha256": RISK_KERNEL_SHA256,
+        "universe_scanned": 50,
+        "top_candidates": [
+            {
+                "symbol": "NVDA",
+                "grand_rank": 1,
+                "grand_rank_score": 92.0,
+                "side": "LONG",
+                "eligible": True,
+                "extreme_mover_eligible": True,
+            }
+        ],
+        "disarmed_symbols": [],
+        "disarmed_candidates": [],
+    }
+    mv = {
+        "schema_version": WHOLE_MARKET_MOVERS_SCHEMA,
+        "generated_at_utc": scan_ts.isoformat(),
+        "active_session": "RTH",
+        "scan_code_digest": code_digest,
+        "scan_clock_evidence": scan_clk,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "macro_regime": {"vix_available": True, "stress_vix_level": "15.0"},
+        "entries": [{"symbol": "NVDA", "last_price": 150.0, "extreme_mover_eligible": True}],
+    }
+    (mdir / "grand_market_ranking_manifest.json").write_text(json.dumps(rk), encoding="utf-8")
+    (mdir / "live_whole_market_movers_manifest.json").write_text(json.dumps(mv), encoding="utf-8")
+    from tier0_sota.live import ranking_contract as rc
+
+    monkeypatch.setattr(rc, "capture_observer_clock_evidence", lambda **kw: obs_clk)
+    rows_live = openbb_main._build_live_after_alert_rank_rows(
+        source="pr411_live_test", channel="tier0:test"
+    )
+    assert len(rows_live) == 1
+    assert rows_live[0]["symbol"] == "NVDA"
+    assert rows_live[0]["mature_alert_count"] == 1
+    assert rows_live[0]["mfe_bps"] is not None
+    assert rows_live[0]["net_expectancy_bps"] is not None
+    assert float(rows_live[0]["rule612_survival"]) == 1.0
+
+    # Verify daemon writer path produces DuckLake snapshot + cached manifest reused by OpenBB!
+    aa_built = build_after_alert_performance_live_rank_manifest(
+        ranking_doc=rk,
+        movers_doc=mv,
+        mature_outcomes=loaded_outs,
+        observed_clock=obs_clk,
+        mode="prospective_paper",
+        now_utc=now_live,
+    )
+    written_m, json_p, _pq_p, _meta = write_after_alert_performance_live_rank_manifest(
+        aa_built, manifest_dir=mdir
+    )
+    assert json_p.name == AFTER_ALERT_MANIFEST_FILENAME
+    assert written_m.ducklake_snapshot_version is not None
+    rows_cached = openbb_main._build_live_after_alert_rank_rows(
+        source="pr411_cached_test", channel="tier0:test"
+    )
+    assert len(rows_cached) == 1
+    assert rows_cached[0]["mature_alert_count"] == 1
+    assert rows_cached[0]["ducklake_snapshot_version"] == written_m.ducklake_snapshot_version
