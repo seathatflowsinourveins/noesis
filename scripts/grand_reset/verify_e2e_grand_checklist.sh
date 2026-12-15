@@ -3644,9 +3644,17 @@ agy --version >/dev/null
 agy acp --help >/dev/null
 
 # Verify 0 retired/banned global binaries on PATH.
-# The remote doctor requires omp (can1357/oh-my-pi), the standalone CLI in LLM_HARNESS_MANIFEST.json.
-for b in rtk muse dsh omc omx qmd oh-my-codex oh-my-claude-sisyphus ruflo claude-flow hcom bmad-method; do
+# On WSL, allow only the active LLM_HARNESS_MANIFEST.json oh-my-pi executable
+# or its native mise shim. Inspect the provider without running an unknown omp.
+for b in omp rtk muse dsh omc omx qmd oh-my-codex oh-my-claude-sisyphus ruflo claude-flow hcom bmad-method; do
   if hit="$(command -v "$b" 2>/dev/null)"; then
+    if [[ "$b" == omp ]] && mise_bin="$(command -v mise)" &&
+       provider="$(mise which omp --plugin)" && [[ "$provider" == oh-my-pi ]] &&
+       backend="$(mise tool oh-my-pi --backend)" && [[ "$backend" == github:can1357/oh-my-pi ]] &&
+       active_omp="$(mise which omp)" && [[ -f "$active_omp" && -x "$active_omp" ]] &&
+       [[ "$hit" -ef "$active_omp" || "$hit" -ef "$mise_bin" ]]; then
+      continue
+    fi
     echo "FAIL: banned/retired binary present on WSL PATH: $b -> $hit" >&2
     exit 1
   fi

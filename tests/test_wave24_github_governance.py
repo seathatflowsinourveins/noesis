@@ -71,14 +71,21 @@ def test_required_checks_have_producers_on_the_right_events() -> None:
     assert any(s.get("run") == "uv lock --check" for s in ci["pr-lock-and-compose-proof"]["steps"])
 
 
-@POSIX
-def test_queue_reuses_pr_proofs_and_refuses_a_missing_base(tmp_path: Path) -> None:
+def test_change_scope_and_required_proof_are_independent() -> None:
     ci = _jobs("ci")
-    queue = ci["merge-group-lock-and-compose-proof"]
-    assert queue["if"] == "github.event_name == 'merge_group'"
-    assert queue["steps"] == ci["pr-lock-and-compose-proof"]["steps"]
-    assert queue["permissions"] == {"contents": "read"}
-    runs = [s["run"] for s in queue["steps"] if "run" in s]
+    assert not {"needs", "if"} & ci["change-scope"].keys()
+    assert "merge-group-lock-and-compose-proof" not in ci
+    job = ci["pr-lock-and-compose-proof"]
+    assert job["name"] == "Lockfile No-Downgrade & Compose Config Proof"
+    assert (
+        job["if"] == """contains(fromJSON('["pull_request","merge_group"]'), github.event_name)"""
+    )
+    assert "needs" not in job
+    assert job["permissions"] == {"contents": "read"}
+    (checkout,) = [s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+    assert checkout["with"]["fetch-depth"] == 0
+    assert "ref" not in checkout["with"]  # Keep the proposed merge as HEAD.
+    runs = [s["run"] for s in job["steps"] if "run" in s]
     assert "uv lock --check" in runs
     assert any("docker compose" in r and "docker buildx build --check" in r for r in runs)
     gate = ci["sota-quality-and-safety-gate"]
@@ -86,17 +93,33 @@ def test_queue_reuses_pr_proofs_and_refuses_a_missing_base(tmp_path: Path) -> No
     assert any(
         "sync_manifest.py --check" in s.get("run", "") for s in ci["formal-and-docs"]["steps"]
     )
-    scope = ci["change-scope"]
-    assert scope["needs"] == ["merge-group-lock-and-compose-proof"]
-    assert "needs.merge-group-lock-and-compose-proof.result == 'success'" in scope["if"]
-    (proof,) = [s for s in queue["steps"] if "LOCK_PROOF_OK" in s.get("run", "")]
-    assert "github.event.merge_group.base_sha" in proof["env"]["MERGE_GROUP_BASE_SHA"]
+
+
+@POSIX
+@pytest.mark.parametrize("event", ["pull_request", "merge_group"])
+def test_lock_proof_requires_the_event_base_in_checkout(tmp_path: Path, event: str) -> None:
+    job = _jobs("ci")["pr-lock-and-compose-proof"]
+    (proof,) = [s for s in job["steps"] if "LOCK_PROOF_OK" in s.get("run", "")]
+    assert proof["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
+    assert proof["env"]["MERGE_GROUP_BASE_SHA"] == "${{ github.event.merge_group.base_sha }}"
+    repo = _run(
+        "git init -q && git -c user.name=Test -c user.email=test@example.com "
+        "commit -qm base --allow-empty && git rev-parse HEAD",
+        tmp_path,
+    )
+    assert repo.returncode == 0, repo.stderr
+    present = repo.stdout.strip()
     script = 'uv() { echo "called $*"; }\n' + proof["run"]
-    for base in ("", "main", "0" * 40, "a" * 40):
+    for base in ("", "main", "0" * 40, "a" * 40, present):
         result = _run(
-            script, tmp_path, BASE_SHA="", MERGE_GROUP_BASE_SHA=base, GITHUB_STEP_SUMMARY=os.devnull
+            script,
+            tmp_path,
+            GITHUB_EVENT_NAME=event,
+            BASE_SHA=base if event == "pull_request" else "",
+            MERGE_GROUP_BASE_SHA=base if event == "merge_group" else "",
+            GITHUB_STEP_SUMMARY=os.devnull,
         )
-        if base == "a" * 40:
+        if base == present:
             assert result.returncode == 0 and f"python - {base}" in result.stdout
         else:
             assert result.returncode != 0 and "called" not in result.stdout
@@ -124,6 +147,7 @@ def test_offline_contracts_install_both_sdks_and_reject_skips(tmp_path: Path) ->
     assert "--no-group research" in mcp
     assert "tests/test_mcp_server.py" in mcp and "tests/test_github_review_mcp_controls.py" in mcp
     assert "GITHUB_MCP_SERVER_BIN" in mcp and "releases/download/v2.3.0/" in mcp
+    assert "--proto '=https' --proto-redir '=https'" in mcp
     assert "c420926e6a59bf29b18eb80c36f0f48fafb733c3c008bb1d487c294f4d3c6fd7" in mcp
     assert mcp.index("sha256sum -c") < mcp.index("tar -x") < mcp.index("uv run")
     (gate,) = [r for r in runs if "ElementTree" in r]
@@ -248,6 +272,23 @@ def test_direct_model_override_and_no_fallback_to_plaintext(
 
 
 @POSIX
+def test_invalid_gemini_override_reports_error_before_routing(tmp_path: Path) -> None:
+    job = _jobs("multi-model-sota")["gemini-omniroute"]
+    (auth,) = [s for s in job["steps"] if s.get("id") == "auth-check"]
+    output = tmp_path / "output"
+    result = _run(
+        auth["run"],
+        tmp_path,
+        FAMILY=auth["env"]["FAMILY"],
+        MODEL_INPUT="--invalid",
+        EFFORT_INPUT="high",
+        GITHUB_OUTPUT=str(output),
+    )
+    assert result.returncode == 2 and "Invalid model override" in result.stderr
+    assert not output.exists()
+
+
+@POSIX
 @pytest.mark.parametrize("status", [202, 422, 503])
 def test_oldest_eligible_pr_consumes_one_update_attempt(tmp_path: Path, status: int) -> None:
     job = _jobs("pr-auto-update")["update-behind-prs"]
@@ -267,7 +308,11 @@ def test_oldest_eligible_pr_consumes_one_update_attempt(tmp_path: Path, status: 
 gh() {
   if [[ $1 == pr ]]; then echo "$ROWS"; return; fi
   echo "$*" >> calls
-  printf 'HTTP/2.0 %s\r\n\r\n{"message":"No merge needed"}\n' "$STATUS"
+  if [[ $STATUS == 202 ]]; then
+    printf 'HTTP/2 202\n\nHTTP/2 503 in body\n'
+  else
+    printf 'HTTP/2.0 %s\r\n\r\n{"message":"No merge needed"}\n' "$STATUS"
+  fi
   [[ $STATUS == 202 ]]
 }
 """ + job["steps"][-1]["run"]
@@ -342,27 +387,78 @@ def test_windows_scanner_verifies_locked_archive_before_extraction() -> None:
     assert f"gitleaks:v{pin['version']}@sha256:" in (WORKFLOWS / "security.yml").read_text()
 
 
-@POSIX
-@pytest.mark.parametrize("tool", ["omp", "omc", "omx", "oh-my-codex", "ruflo", "claude-flow"])
-def test_grand_checklist_allows_active_omp_and_blocks_legacy(tmp_path: Path, tool: str) -> None:
+def _wsl_path_check() -> str:
     checklist = (ROOT / "scripts/grand_reset/verify_e2e_grand_checklist.sh").read_text()
-    loop = checklist.split("# Verify 0 retired/banned global binaries on PATH.", 1)[1].split(
+    return checklist.split("# Verify 0 retired/banned global binaries on PATH.", 1)[1].split(
         "# Zero-secret check:", 1
     )[0]
+
+
+@POSIX
+@pytest.mark.parametrize("tool", ["omp", "omc", "omx", "oh-my-codex", "ruflo", "claude-flow"])
+def test_grand_checklist_blocks_legacy_binaries(tmp_path: Path, tool: str) -> None:
     (tmp_path / tool).touch(mode=0o755)
-    result = _run(loop, tmp_path, PATH=str(tmp_path))
-    assert (result.returncode == 0) == (tool == "omp"), result.stderr
+    result = _run(_wsl_path_check(), tmp_path, PATH=str(tmp_path))
+    assert result.returncode != 0 and f"WSL PATH: {tool} ->" in result.stderr
+
+
+@POSIX
+def test_grand_checklist_binds_omp_to_active_upstream_without_running_it(tmp_path: Path) -> None:
+    manifest = json.loads((ROOT / "LLM_HARNESS_MANIFEST.json").read_text())
+    upstream = manifest["upstream_native_hooks"]["omp"]["upstream_package"]
+    mise = tmp_path / "mise"
+    mise.write_text(
+        """#!/bin/sh
+case "$*" in
+  "which omp --plugin") echo oh-my-pi ;;
+  "tool oh-my-pi --backend") echo "$BACKEND" ;;
+  "which omp") echo "$PWD/installed/omp" ;;
+  *) exit 1 ;;
+esac
+"""
+    )
+    mise.chmod(0o755)
+    active = tmp_path / "installed/omp"
+    active.parent.mkdir()
+    active.write_text("#!/bin/sh\necho ran > invoked\n")
+    active.chmod(0o755)
+    hit = tmp_path / "omp"
+    for target in (active, mise):
+        hit.symlink_to(target)
+        for backend in (f"github:{upstream}", "github:legacy/oh-my-pi"):
+            result = _run(_wsl_path_check(), tmp_path, PATH=str(tmp_path), BACKEND=backend)
+            assert (result.returncode == 0) == (backend == f"github:{upstream}"), result.stderr
+        hit.unlink()
+    # A different executable shadowing a valid install must still fail.
+    hit.write_text(active.read_text())
+    hit.chmod(0o755)
+    result = _run(_wsl_path_check(), tmp_path, PATH=str(tmp_path), BACKEND=f"github:{upstream}")
+    assert result.returncode != 0 and not (tmp_path / "invoked").exists()
 
 
 def test_review_checklist_covers_each_regression() -> None:
     review = (ROOT / "REVIEW.md").read_text().split("## Historical Catch Checklist", 1)[1]
     checklist = review.split("\n## ", 1)[0]
+    assert (
+        "Reviewers MUST explicitly probe these empirically caught regression classes" in checklist
+    )
+    assert "/code-review" in checklist and "/eval-builder" in checklist
     items = dict(re.findall(r"^(\d+)\. (.+)$", checklist, re.MULTILINE))
     assert list(items) == [str(i) for i in range(1, 11)]
+    assert all(":** " in item for item in items.values())
     for number, terms in {
         "6": ("#421", "5-pillar", "11-GICS", "Tab 6", "order_eligible"),
         "7": ("#423", "9-state", "BOATS", "SIP 23x5", "AVWAP", "provenance"),
-        "8": ("#425", "structural disarm", "H130", "NY", "4s", "TTL", "re-peg"),
+        "8": (
+            "#425",
+            "structural disarm",
+            "H130",
+            "reverse-entry exemption",
+            "NY",
+            "4s",
+            "TTL",
+            "re-peg",
+        ),
         "9": ("#427", "MAPIE", "skfolio", "arch", "[0,1]", "Decimal", "ROUND_DOWN"),
         "10": (
             "Wave 24",

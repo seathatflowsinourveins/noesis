@@ -71,7 +71,10 @@ jobs:
           esac
           if [[ -n "$MODEL_INPUT" ]]; then
             if [[ "$FAMILY" == gemini ]]; then
-              [[ "$MODEL_INPUT" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]] || exit 2
+              if [[ ! "$MODEL_INPUT" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; then
+                echo "Invalid model override for Gemini" >&2
+                exit 2
+              fi
             else
               # Claude supports bracketed suffixes. Reject option-like or multiline arguments.
               python3 -I -c '

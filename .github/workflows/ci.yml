@@ -28,11 +28,6 @@ env:
 jobs:
   change-scope:
     name: Detect PR Change Scope
-    # The queue proof must succeed before the required quality gate can accept this scope.
-    needs: [merge-group-lock-and-compose-proof]
-    if: >-
-      ${{ !cancelled() && (github.event_name != 'merge_group' ||
-          needs.merge-group-lock-and-compose-proof.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -477,7 +472,7 @@ jobs:
         run: |
           set -euo pipefail
           # The native GitHub MCP fixture serves a synthetic GitHub API on loopback.
-          curl --fail --silent --show-error --location --proto '=https' \
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
             https://github.com/github/github-mcp-server/releases/download/v2.3.0/github-mcp-server_Linux_x86_64.tar.gz \
             -o "$RUNNER_TEMP/github-mcp-server.tar.gz"
           echo "c420926e6a59bf29b18eb80c36f0f48fafb733c3c008bb1d487c294f4d3c6fd7  $RUNNER_TEMP/github-mcp-server.tar.gz" | sha256sum -c -
@@ -714,23 +709,23 @@ jobs:
           fi
           echo "CI_GATE_OK=1 mode=full_suite changed=${CHANGED_COUNT}"
 
-  # protect-main requires this PR check and the aggregate quality gate. uv lock --check
+  # protect-main requires this check and the aggregate quality gate on PRs and merge groups. uv lock --check
   # is a step here. Dependency Review (pull_request) and Live Surface Policy (base-anchored)
   # (pull_request_target) remain separate advisory workflows without merge-group contexts.
   pr-lock-and-compose-proof:
     name: Lockfile No-Downgrade & Compose Config Proof
-    if: github.event_name == 'pull_request'
+    if: contains(fromJSON('["pull_request","merge_group"]'), github.event_name)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
-    steps: &lock-and-compose-steps
+    steps:
       - name: Harden runner (egress audit)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
 
-      - name: Checkout repository
+      - name: Checkout proposed merge with full history for the event base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -765,9 +760,15 @@ jobs:
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
-          BASE_SHA="${BASE_SHA:-$MERGE_GROUP_BASE_SHA}"
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            BASE_SHA="$MERGE_GROUP_BASE_SHA"
+          fi
           if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
             echo "::error::Missing or invalid lockfile base commit"
+            exit 1
+          fi
+          if ! git cat-file -e "${BASE_SHA}^{commit}"; then
+            echo "::error::Lockfile base commit $BASE_SHA missing from checkout"
             exit 1
           fi
           rc=0
@@ -849,15 +850,6 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$out"
           exit "$rc"
-
-  merge-group-lock-and-compose-proof:
-    name: Merge Group Lockfile & Compose Config Proof
-    if: github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps: *lock-and-compose-steps
 
   upstream-drift-and-compose-audit:
     name: Upstream Drift, Watch Triggers & Compose Config Audit

@@ -53,6 +53,7 @@ REQUIRED_CHECKS = frozenset(
     }
 )
 GITHUB_ACTIONS_APP_ID = 15368
+LOCK_PROOF_EVENTS = """contains(fromJSON('["pull_request","merge_group"]'), github.event_name)"""
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>[^\s#]+)(?:\s+#\s*(?P<comment>.*?))?\s*$")
 USES_KEY = re.compile(r"\buses\s*:")
@@ -176,7 +177,7 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
             }
             assert not {"strategy", "continue-on-error"} & set(job), (context, sorted(job))
         elif (file_name, job_id) == ("ci.yml", "pr-lock-and-compose-proof"):
-            assert job.get("if") == "github.event_name == 'pull_request'"
+            assert job.get("if") == LOCK_PROOF_EVENTS
             assert not {"needs", "strategy", "continue-on-error"} & set(job), (
                 context,
                 sorted(job),
@@ -2578,7 +2579,7 @@ def test_lock_proof_catches_downgrades_and_matches_ci(tmp_path: Path) -> None:
     ci_jobs = _load_workflows()["ci.yml"]["jobs"]
     pr_job = ci_jobs["pr-lock-and-compose-proof"]
     assert pr_job["name"] in REQUIRED_CHECKS
-    assert pr_job["if"] == "github.event_name == 'pull_request'"
+    assert pr_job["if"] == LOCK_PROOF_EVENTS
     assert pr_job["permissions"] == {"contents": "read"}
     (checkout_step,) = [
         step
