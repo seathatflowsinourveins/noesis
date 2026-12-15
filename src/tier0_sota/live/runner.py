@@ -6120,9 +6120,10 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
                 "paper_only": True,
                 "live_execution_enabled": False,
                 "observer": observer.evidence(),
+                "status": "UNAVAILABLE",
                 "reason": scan["reason"],
                 "feed": scan["feed"],
-                "scan_rows": 0,
+                "scan_rows": None,
                 "ibkr_tcp_reachable": reachable,
             }
         from tier0_sota.live.execution import cost_calibration_allows_entry
