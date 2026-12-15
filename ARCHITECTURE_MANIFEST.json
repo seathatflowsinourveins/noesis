@@ -461,7 +461,7 @@
     },
     "fitness_bound_accepted_ratio": "43/43",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "2bc6e74ba38058dd1bb1a8adc53e758e47fde7124baee98da35487fee3d8e3ef"
+    "corpus_sha256": "1434e7164e2a98bbd679f48d229106f1e7af55324aec8ea4a600d8e180c7dbbd"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -903,6 +903,7 @@
         "src/tier0_sota/catalyst_research.py",
         "AGENTS.md",
         "CLAUDE.md",
+        "REVIEW.md",
         "LLM_HARNESS_MANIFEST.json",
         "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
         "orca.yaml",
@@ -1115,6 +1116,7 @@
     "LLM_HARNESS_MANIFEST.json",
     "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
     "README.md",
+    "REVIEW.md",
     "SECURITY.md",
     "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
     "UPSTREAM_SKILLS_LOCK.json",
@@ -1731,6 +1733,7 @@
     "tests/test_tv_publisher_tick.py",
     "tests/test_watched_movers.py",
     "tests/test_wave15_ssr_and_ibkr_routing.py",
+    "tests/test_wave16_native_cli_and_review_parity.py",
     "tests/test_wave1a_early_alert_calibration_quarantine_daemon.py",
     "tests/test_workstation_guard.py",
     "tests/test_xerj_ollama_config.py",

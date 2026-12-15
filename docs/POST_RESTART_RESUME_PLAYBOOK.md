@@ -50,13 +50,13 @@ bash scripts/grand_reset/clean_legacy_hooks.sh --dry-run  # Cross-OS macOS/WSL2 
 
 ---
 
-## 2. Three-Tier Auth, OmniRoute & Multi-Model Policy (Anthropic & OpenAI Only)
+## 2. Three-Tier Auth, OmniRoute & Multi-Model Policy (`sota-automation` + Protected `sota-evals`)
 
 | Tier / Surface | Auth & Router Mechanism | Models Allowed | Policy |
 |---|---|---|---|
 | **Interactive Claude Code CLI (Win & WSL2)** | **Native Orca OAuth logins only** (`0` global `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` overrides) | **Unrestricted** (`claude-fable-5-2`, `opus`, `sonnet`, `haiku`, `opusplan`, etc.) | Remove `availableModels` cap so tasks switch models dynamically; Orca switches accounts cleanly via `orca account select` on rate-limit. |
 | **Local Automations & Multi-Provider Routing** | **OmniRoute (`http://127.0.0.1:20128`)** with connected OAuth accounts (`agy`, `codex`) & autostart | OmniRoute OAuth pools & auto-fallback combos | Primary engine for local headless automations and routine GitHub Actions (`provider=omniroute` via `OMNIROUTE_API_KEY` + `OMNIROUTE_BASE_URL`). |
-| **High-Quality SOTA & Banked Tasks Only** | **Banked `ANTHROPIC_API_KEY` (DPAPI vault / GitHub Secret) + `OPENAI_API_KEY`** | `opus` / `gpt-6.2-*` / SOTA deep audits | Reserved strictly for high-quality SOTA CI dispatches (`provider=anthropic-banked-sota` or `openai-codex`) and SDK/Batch SOTA runs — never overrides interactive CLI OAuth and zero `GEMINI_API_KEY`. |
+| **High-Quality SOTA & Banked Tasks Only** | **Banked `ANTHROPIC_API_KEY` + `OPENAI_API_KEY` (`sota-automation`) and `GEMINI_API_KEY` (protected `sota-evals` only)** | `opus` / `gpt-6.3-astra` / `gemini-4-neon` SOTA deep audits | Reserved strictly for explicit SOTA CI dispatches (`provider=anthropic-banked-sota`, `openai-codex`, or protected `sota-evals` `google-gemini`) and SDK/Batch SOTA runs — never overrides interactive CLI OAuth and zero `GEMINI_API_KEY` in `sota-automation`. |
 
 ### Step 3 (Optional, One-Time Post-Restart): Clean Unlocked Legacy Disk-Z Directories & GitHub Repos
 

@@ -311,7 +311,11 @@ def test_multi_model_ci_workflow_defaults_away_from_loopback_omniroute() -> None
     assert "http://localhost*" in wf_text
     assert "ANTHROPIC_API_KEY" in wf_text
     assert "OPENAI_API_KEY" in wf_text
-    assert "GEMINI_API_KEY" not in wf_text
+    assert "GEMINI_API_KEY" in wf_text
+    assert "GOOGLE_API_KEY" not in wf_text
+    assert (
+        "google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489" in wf_text
+    )
 
 
 def test_probe_xerj_version_parity_and_pi_project_trust(
@@ -811,6 +815,64 @@ def test_probe_agy_cli_parity(tmp_path: pathlib.Path) -> None:
     assert ok_res["allow_non_workspace_ok"] is True
     assert ok_res["user_skills_json_present"] is True
     assert ok_res["repo_agents_skills_ok"] is True
+
+    # 10. Canonical Mac direct Neon model ("Gemini 4 Neon (XHigh)", no orchestrator block)
+    #     passes cleanly while still enforcing sandbox, non-workspace deny, and valid sub-tiers.
+    home_mac_direct = tmp_path / "home_mac_direct"
+    (home_mac_direct / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home_mac_direct / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": "Gemini 4 Neon (XHigh)",
+                "enableTerminalSandbox": True,
+                "toolPermission": "proceed-in-sandbox",
+            }
+        ),
+        encoding="utf-8",
+    )
+    mac_direct_res = conv_mod.probe_agy_cli_parity(
+        home_dir=home_mac_direct, repo_root=repo_dir, agy_probe=fake_agy
+    )
+    assert mac_direct_res["parity_ok"] is True
+    assert mac_direct_res["drift"] is None
+    assert mac_direct_res["direct_neon_mode"] is True
+    assert mac_direct_res["dual_model_distinct"] is None
+    assert mac_direct_res["neon_model_ok"] is True
+    assert mac_direct_res["sandbox_enabled"] is True
+    assert mac_direct_res["allow_non_workspace_ok"] is True
+
+    # Direct low-tier Neon ("Gemini 4 Neon (Low)") and direct Neon with rogue orchestrator block
+    # or disabled sandbox MUST still fail closed.
+    home_mac_low = tmp_path / "home_mac_low"
+    (home_mac_low / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home_mac_low / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+        json.dumps({"model": "Gemini 4 Neon (Low)", "enableTerminalSandbox": True}),
+        encoding="utf-8",
+    )
+    mac_low_res = conv_mod.probe_agy_cli_parity(
+        home_dir=home_mac_low, repo_root=repo_dir, agy_probe=fake_agy
+    )
+    assert mac_low_res["parity_ok"] is False
+    assert "agy_cli_model_drift:Gemini 4 Neon (Low)" in str(mac_low_res["drift"])
+
+    home_mac_rogue_orch = tmp_path / "home_mac_rogue_orch"
+    (home_mac_rogue_orch / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home_mac_rogue_orch / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": "Gemini 4 Neon (XHigh)",
+                "enableTerminalSandbox": True,
+                "orchestrator": {"planner": "rogue", "executor": "rogue"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    mac_rogue_res = conv_mod.probe_agy_cli_parity(
+        home_dir=home_mac_rogue_orch, repo_root=repo_dir, agy_probe=fake_agy
+    )
+    assert mac_rogue_res["parity_ok"] is False
+    assert mac_rogue_res["direct_neon_mode"] is False
+    assert "agy_orchestrator_planner_drift:rogue" in str(mac_rogue_res["drift"])
 
 
 def test_convergence_runner_distinguishes_offline_and_fails_on_live_host_drift(
