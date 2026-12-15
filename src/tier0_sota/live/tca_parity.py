@@ -20,7 +20,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Final, Literal
+from urllib.parse import unquote, urlsplit
 
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
@@ -168,6 +170,7 @@ class ProfitFactorBreakdown(BaseModel):
 
 class NetProfitFactorSummary(ProfitFactorBreakdown):
     by_origin: dict[str, ProfitFactorBreakdown]
+    input_digest_sha256: str
     live_execution_enabled: Literal[False] = False
 
 
@@ -198,24 +201,35 @@ def _origin(row: Mapping[str, object]) -> str:
 
 
 def _allocate_cost(trades: Sequence[_Roundtrip], row: Mapping[str, object], kind: str) -> None:
-    # Alpaca net_amount is a signed cash flow. Explicit charge amounts are magnitudes.
-    cost = (
-        -_money(row["net_amount"])
-        if "net_amount" in row
-        else abs(_money(row.get("amount_usd", row.get("amount"))))
+    # Cash flows are positive for credits. Explicit costs are negative for reversals.
+    if row.get("net_amount") is not None:
+        cost = -_money(row["net_amount"])
+    else:
+        amount = row.get("amount_usd")
+        if amount is None:
+            amount = row.get("amount")
+        if kind == "CFEE" and amount is None and "net_amount" in row:
+            return  # In-kind fee with no USD cash flow or supplied USD valuation.
+        cost = _money(amount)
+    if kind == "CFEE" and not cost:
+        return
+    # Alpaca can also post a stock borrow fee as a USD FEE.
+    borrow = kind == "BORROW" or (
+        kind == "FEE" and "STOCK BORROW" in str(row.get("description") or "").upper()
     )
-    description = str(row.get("description") or "").upper()
-    borrow = kind in {"BORROW", "INT"} or (kind == "FEE" and "BORROW" in description)
     identifier = str(row.get("roundtrip_id") or "")
     origin = _origin(row)
     symbol = str(row.get("symbol") or "").upper()
     matches = [
         t
         for t in trades
-        if (not identifier or t.identifier == identifier)
-        and (not origin or t.origin == origin)
-        and (not symbol or t.symbol == symbol)
-        and (not borrow or t.side not in {"BUY", "LONG"})
+        if kind == "INT"
+        or (
+            (not identifier or t.identifier == identifier)
+            and (not origin or t.origin == origin)
+            and (not symbol or t.symbol == symbol)
+            and (not borrow or t.side in {"SELL", "SHORT", "SELL_SHORT", "S"})
+        )
     ]
     if not matches:
         raise ValueError("activity cannot be attributed to a realized round trip")
@@ -269,10 +283,11 @@ def compute_gross_and_net_profit_factor(
 ) -> NetProfitFactorSummary:
     """Reconcile one account/window of pre-charge realized P&L against its activities.
 
-    Use realized_pnl_usd and positive entry notional_usd. Match charges by supplied
-    roundtrip_id, origin and symbol, excluding known longs from borrow. Split pooled
-    charges by notional (equally if incomplete). With incomplete notional, nonzero
-    drag in bps is unknown. Credits reverse costs. Reclassify wins after allocation.
+    Use realized_pnl_usd and positive entry notional_usd. Pool account INT across
+    all trades as financing in total_fees_usd. Match other charges by roundtrip_id,
+    origin and symbol, limiting stock borrow to shorts. Split pooled costs by notional
+    (equally if incomplete). With incomplete notional, nonzero drag in bps is unknown.
+    Credits reverse costs. Exclude in-kind CFEE without a USD amount from cash P&L.
     """
     trades: list[_Roundtrip] = []
     groups: dict[str, list[_Roundtrip]] = defaultdict(list)
@@ -287,7 +302,7 @@ def compute_gross_and_net_profit_factor(
             identifier=identifier,
             origin=_origin(row) or "UNKNOWN",
             symbol=str(row.get("symbol") or "").upper(),
-            side=str(row.get("side") or row.get("leg") or "").upper(),
+            side=str(row.get("side") or row.get("leg") or "").strip().upper(),
             gross=_money(row.get("realized_pnl_usd", row.get("gross_pnl_usd"))),
             notional=_money(notional) if notional is not None else None,
         )
@@ -297,8 +312,11 @@ def compute_gross_and_net_profit_factor(
         groups[trade.origin].append(trade)
 
     activity_ids: set[str] = set()
-    for activity in activities:
-        record = activity if isinstance(activity, Mapping) else activity.model_dump(mode="json")
+    records = [
+        dict(activity) if isinstance(activity, Mapping) else activity.model_dump(mode="json")
+        for activity in activities
+    ]
+    for record in records:
         raw_kind = record.get("activity_type", record.get("type"))
         if not isinstance(raw_kind, str) or not raw_kind.strip():
             raise ValueError("missing activity type")
@@ -310,9 +328,18 @@ def compute_gross_and_net_profit_factor(
             raise ValueError("duplicate account activity")
         activity_ids.add(activity_id)
         _allocate_cost(trades, record, kind)
+    # Bind the submitted ledger, including IDs, without persisting the raw rows in MLflow.
+    inputs = json.dumps(
+        {"roundtrips": [dict(row) for row in roundtrips], "activities": records},
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+        default=str,
+    )
     return NetProfitFactorSummary(
         **_pf_breakdown(trades).model_dump(),
         by_origin={origin: _pf_breakdown(group) for origin, group in groups.items()},
+        input_digest_sha256=hashlib.sha256(inputs.encode()).hexdigest(),
     )
 
 
@@ -325,10 +352,54 @@ class Adr0045EvidenceReceipt(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
     mlflow_run_id: str
+    experiment_id: str
+    tracking_uri: str
+    input_digest_sha256: str
     artifact_path: str
     artifact_sha256: str
     schema_version: Literal["tier0.adr0045-evidence.v1"] = _EVIDENCE_SCHEMA
     order_eligible: Literal[False] = False
+
+
+def _require_local_mlflow_uri(uri: str | None, *, artifact: bool = False) -> None:
+    """Allow local paths and exact loopback authorities, including MLflow's local proxy."""
+    kind = "artifact" if artifact else "tracking"
+    error = f"MLflow {kind} URI must be a local path, file URI or loopback HTTP(S) URL"
+    if not uri or uri != uri.strip() or any(ord(c) < 32 for c in uri):
+        raise ValueError(error)
+    if len(Path(uri).drive) == 2 and Path(uri).is_absolute():
+        return  # Native Windows drive path, excluding network shares.
+    parts = urlsplit(uri)
+    path = unquote(parts.path)
+    if "\\" in unquote(uri) or path.startswith("//") or parts.query or parts.fragment:
+        raise ValueError(error)
+    # MLflow treats these bare names as remote stores, even without a scheme.
+    if (
+        not parts.scheme
+        and not parts.netloc
+        and not uri.startswith("//")
+        and "://" not in uri
+        and uri not in {"databricks", "databricks-uc", "uc"}
+    ):
+        return
+    if (
+        parts.scheme == "file"
+        and parts.netloc.lower() in {"", "localhost", "127.0.0.1"}
+        and path.startswith("/")
+    ):
+        return
+    if (
+        parts.scheme in {"http", "https"}
+        and parts.hostname in {"localhost", "127.0.0.1"}
+        and parts.username is None
+        and parts.port != 0
+        and not parts.netloc.endswith(":")
+    ):
+        return
+    # With no authority, the artifact proxy inherits the validated tracking host.
+    if artifact and parts.scheme == "mlflow-artifacts" and not parts.netloc:
+        return
+    raise ValueError(error)
 
 
 def log_adr0045_mlflow_evidence(
@@ -344,38 +415,47 @@ def log_adr0045_mlflow_evidence(
     MLflow 3.18 requires MLFLOW_ALLOW_FILE_STORE=true for file tracking. Undefined
     metrics remain JSON null and are omitted from the numeric time series.
     """
-    from mlflow import MlflowClient
-
     if not tracking_uri.strip() or not experiment_name.strip() or not run_name.strip():
         raise ValueError("explicit tracking URI, experiment and run names required")
+    _require_local_mlflow_uri(tracking_uri)
+    from mlflow import MlflowClient
+
+    client = MlflowClient(tracking_uri=tracking_uri)
+    experiment = client.get_experiment_by_name(experiment_name)
+    if experiment is not None and experiment.lifecycle_stage == "deleted":
+        raise ValueError("cannot log evidence to a deleted MLflow experiment")
+    experiment_id = (
+        experiment.experiment_id if experiment else client.create_experiment(experiment_name)
+    )
     payload = {
         "schema_version": _EVIDENCE_SCHEMA,
+        "experiment_id": experiment_id,
+        "tracking_uri": tracking_uri,
+        "input_digest_sha256": summary.input_digest_sha256,
         "summary": summary.model_dump(),
         "live_execution_enabled": False,
         "order_eligible": False,
     }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    digest = hashlib.sha256(raw).hexdigest()
     artifact_dir.mkdir(parents=True, exist_ok=True)
-    path = artifact_dir / f"adr0045-{digest}.json"
-    path.write_bytes(raw)
+    with TemporaryDirectory(dir=artifact_dir) as staging:
+        staged = Path(staging) / "evidence.json"
+        atomic_write_json(staged, payload, sort_keys=True, allow_nan=False)
+        digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+        path = staged.replace(artifact_dir / f"adr0045-{digest}.json")
 
-    client = MlflowClient(tracking_uri=tracking_uri)
-    experiment = client.get_experiment_by_name(experiment_name)
-    experiment_id = (
-        experiment.experiment_id if experiment else client.create_experiment(experiment_name)
-    )
     run = client.create_run(
         experiment_id,
         run_name=run_name,
         tags={
             "schema_version": _EVIDENCE_SCHEMA,
             "artifact_sha256": digest,
+            "input_digest_sha256": summary.input_digest_sha256,
             "order_eligible": "false",
         },
     )
     run_id = run.info.run_id
     try:
+        _require_local_mlflow_uri(run.info.artifact_uri, artifact=True)
         metrics = {
             "gross_pf": summary.gross_pf,
             "net_pf": summary.net_pf,
@@ -386,12 +466,21 @@ def log_adr0045_mlflow_evidence(
             if value is not None:
                 client.log_metric(run_id, key, float(value), synchronous=True)
         client.log_artifact(run_id, str(path))
+        with TemporaryDirectory() as destination:
+            downloaded = client.download_artifacts(run_id, path.name, dst_path=destination)
+            if hashlib.sha256(Path(downloaded).read_bytes()).hexdigest() != digest:
+                raise ValueError("MLflow artifact digest mismatch")
     except Exception:
         client.set_terminated(run_id, status="FAILED")
         raise
     client.set_terminated(run_id)
     return Adr0045EvidenceReceipt(
-        mlflow_run_id=run_id, artifact_path=path.name, artifact_sha256=digest
+        mlflow_run_id=run_id,
+        experiment_id=experiment_id,
+        tracking_uri=tracking_uri,
+        input_digest_sha256=summary.input_digest_sha256,
+        artifact_path=path.name,
+        artifact_sha256=digest,
     )
 
 

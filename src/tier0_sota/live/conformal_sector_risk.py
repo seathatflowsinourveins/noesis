@@ -32,6 +32,8 @@ FIT_CUTOFF_UTC: Final = datetime(2026, 10, 1, 23, 59, 59, tzinfo=UTC)
 _SECTORS: Final = tuple(code for code, _, _ in GICS_SECTORS)
 _ZERO: Final = Decimal("0")
 _ONE: Final = Decimal("1")
+_ACI_RESAMPLINGS: Final = 60
+_ACI_RANDOM_STATE: Final = 24
 
 
 def _utc(ts: datetime) -> datetime:
@@ -287,6 +289,18 @@ class TimeSeriesConformalDisarmer(_ConformalDisarmer):
         self._model: TimeSeriesRegressor | None = None
         self._last_label: datetime | None = None
 
+    @property
+    def config(self) -> dict[str, float | str]:
+        """Return the effective ACI configuration used for replay."""
+        return {
+            "gamma": self._gamma,
+            "confidence_level": self._confidence,
+            "n_resamplings": _ACI_RESAMPLINGS,
+            "random_state": _ACI_RANDOM_STATE,
+            "fit_cutoff_utc": self._cutoff.isoformat(),
+            "mapie_version": version("mapie"),
+        }
+
     def fit(self, history: Sequence[BreakoutObservation]) -> Self:
         from mapie.regression import TimeSeriesRegressor
         from mapie.subsample import BlockBootstrap
@@ -295,7 +309,10 @@ class TimeSeriesConformalDisarmer(_ConformalDisarmer):
         self._calibration_samples = 0
         x, y, clocks = self._arrays(history, strict_clocks=True)
         cv = BlockBootstrap(
-            n_resamplings=60, length=math.isqrt(len(history)), overlapping=True, random_state=24
+            n_resamplings=_ACI_RESAMPLINGS,
+            length=math.isqrt(len(history)),
+            overlapping=True,
+            random_state=_ACI_RANDOM_STATE,
         )
         model = TimeSeriesRegressor(method="aci", cv=cv)
         # As with HRP, Accelerate may raise spurious matmul flags. Check actual outputs.
@@ -558,6 +575,7 @@ class ShadowObservation:
 class ShadowArmMetrics:
     accepted_count: int
     net_expectancy_bps: float
+    size_weighted_expectancy_bps: float
     empirical_coverage: float
     false_rejection_cost_bps: float
     max_drawdown_bps: float
@@ -568,10 +586,51 @@ class ShadowArmMetrics:
 @dataclass(frozen=True, slots=True)
 class FourArmAblationReport:
     observation_count: int
+    unconditional_interval_coverage: float
     arms: dict[str, ShadowArmMetrics]
-    report_sha256: str
+    input_digest_sha256: str
+    config: dict[str, float | str]
+    report_sha256: str = field(default="", init=False)
     live_execution_enabled: Literal[False] = field(default=False, init=False)
     order_eligible: Literal[False] = field(default=False, init=False)
+
+    def __post_init__(self) -> None:
+        payload = asdict(self)
+        del payload["report_sha256"]
+        object.__setattr__(self, "report_sha256", hashlib.sha256(_canonical(payload)).hexdigest())
+
+
+def _replay_input_digest(
+    history: Sequence[BreakoutObservation],
+    observations: Sequence[ShadowObservation],
+    sector_returns: pl.DataFrame,
+    proposed_gross_pct: Decimal,
+) -> str:
+    def record(row: BreakoutObservation) -> dict[str, Any]:
+        return {
+            "ts_utc": _utc(row.ts_utc).isoformat(),
+            "features": [float(x) for x in row.features],
+            "target_bps": float(row.target_bps),
+        }
+
+    # Preserve row order and Polars timestamp precision, independent of column order.
+    panel = sector_returns.select(sorted(sector_returns.columns)).write_json()
+    inputs = {
+        "history": [record(row) for row in history],
+        "observations": [
+            {
+                "as_of_utc": _utc(row.as_of_utc).isoformat(),
+                "outcome": record(row.outcome),
+                "sector": row.sector,
+                "per_side_bps": float(row.per_side_bps),
+                "live_sector_gross_pct": str(row.live_sector_gross_pct),
+            }
+            for row in observations
+        ],
+        "sector_returns_sha256": hashlib.sha256(panel.encode()).hexdigest(),
+        "proposed_gross_pct": str(proposed_gross_pct),
+    }
+    return hashlib.sha256(_canonical(inputs)).hexdigest()
 
 
 @dataclass(slots=True)
@@ -585,6 +644,8 @@ class _ShadowTotals:
     size_by_sector: dict[str, Decimal] = field(default_factory=dict)
 
     def observe(self, sector: str, size: Decimal, net: Decimal, covered: bool) -> None:
+        if not size.is_finite() or not _ZERO <= size <= _ONE:
+            raise ValueError("expected a finite size in [0, 1]")
         self.missed += max(_ZERO, net) * (_ONE - size)
         if not size:
             return
@@ -597,13 +658,15 @@ class _ShadowTotals:
 
     def metrics(self) -> ShadowArmMetrics:
         sizes = self.size_by_sector.values()
+        sum_size = sum(sizes, _ZERO)
         return ShadowArmMetrics(
             accepted_count=self.accepted,
             net_expectancy_bps=float(self.pnl / self.accepted) if self.accepted else 0.0,
+            size_weighted_expectancy_bps=float(self.pnl / sum_size) if sum_size else 0.0,
             empirical_coverage=self.covered / self.accepted if self.accepted else 0.0,
             false_rejection_cost_bps=float(self.missed),
             max_drawdown_bps=float(self.drawdown),
-            sector_concentration=float(max(sizes) / sum(sizes)) if self.accepted else 0.0,
+            sector_concentration=float(max(sizes) / sum_size) if sum_size else 0.0,
         )
 
 
@@ -614,25 +677,36 @@ def run_four_arm_shadow_ablation(
     sector_returns: pl.DataFrame,
     proposed_gross_pct: Decimal = _ONE,
     fit_cutoff_utc: datetime = FIT_CUTOFF_UTC,
+    gamma: float = 0.02,
+    confidence_level: float = 0.80,
 ) -> FourArmAblationReport:
     """Walk forward once, freezing HRP/GARCH at the first decision and sharing forecasts.
 
-    Expectancy and inclusive interval coverage are per accepted proposal (zero if none).
+    FIT_CUTOFF_UTC bounds the configured cutoff for history, sector data and every
+    ACI update, including the final outcome. Each label must arrive strictly after
+    its decision and before the next. The exogenous live_sector_gross_pct overlay
+    is shared by all arms. Simulated acceptances do not change subsequent exposure.
+
+    MAPIE's strict interval coverage is unconditional over all proposals and also
+    reported per arm over accepted rows. Net expectancy divides P&L by accepted
+    count, size-weighted expectancy by total accepted size (both zero if none).
     P&L and additive peak-to-trough drawdown are bps of a full proposal, after one
     round-trip cost and fractional sizing. Missed gains include partial reductions.
     Concentration is the largest sector's share of total accepted gross.
     """
     if not observations or not proposed_gross_pct.is_finite() or proposed_gross_pct <= 0:
         raise ValueError("expected observations and a positive finite proposal")
-    model = TimeSeriesConformalDisarmer(fit_cutoff_utc=fit_cutoff_utc).fit(history)
+    model = TimeSeriesConformalDisarmer(
+        fit_cutoff_utc=fit_cutoff_utc, gamma=gamma, confidence_level=confidence_level
+    ).fit(history)
     caps = SectorRiskCapEngine(fit_cutoff_utc=fit_cutoff_utc).fit(
         sector_returns, as_of_utc=observations[0].as_of_utc
     )
     totals = {k: _ShadowTotals() for k in ("baseline", "mapie_only", "sector_cap_only", "combined")}
     for row in observations:
         outcome = row.outcome
-        if _utc(outcome.ts_utc) < _utc(row.as_of_utc):
-            raise ValueError("label precedes decision")
+        if _utc(outcome.ts_utc) <= _utc(row.as_of_utc):
+            raise ValueError("label must strictly follow decision")
         cost = roundtrip_cost_from_per_side_bps(row.per_side_bps)
         verdict = model.evaluate_candidate(
             outcome.features, as_of_utc=row.as_of_utc, roundtrip_cost_bps=cost
@@ -649,20 +723,20 @@ def run_four_arm_shadow_ablation(
         covered = verdict.disarm_reason == "CONFORMAL_UNBOUNDED_INTERVAL" or (
             verdict.lower_bound_bps is not None
             and verdict.upper_bound_bps is not None
-            and verdict.lower_bound_bps <= outcome.target_bps <= verdict.upper_bound_bps
+            and verdict.lower_bound_bps < outcome.target_bps < verdict.upper_bound_bps
         )
         totals["baseline"].observe(row.sector, _ONE, net, covered)
         totals["mapie_only"].observe(row.sector, gate, net, covered)
         totals["sector_cap_only"].observe(row.sector, cap, net, covered)
         totals["combined"].observe(row.sector, gate * cap, net, covered)
 
-    arms = {name: arm.metrics() for name, arm in totals.items()}
-    payload = {
-        "observation_count": len(observations),
-        "arms": {name: asdict(arm) for name, arm in arms.items()},
-        "live_execution_enabled": False,
-        "order_eligible": False,
-    }
+    # The baseline observes every proposal at full size, including every ACI rejection.
     return FourArmAblationReport(
-        len(observations), arms, hashlib.sha256(_canonical(payload)).hexdigest()
+        observation_count=len(observations),
+        unconditional_interval_coverage=totals["baseline"].covered / len(observations),
+        arms={name: arm.metrics() for name, arm in totals.items()},
+        input_digest_sha256=_replay_input_digest(
+            history, observations, sector_returns, proposed_gross_pct
+        ),
+        config=model.config,
     )
