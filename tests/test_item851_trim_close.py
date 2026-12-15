@@ -119,6 +119,7 @@ def test_restart_preserves_trim_exclusion_for_candidate_recorders(tmp_path: Path
     restored = _restart(farm, guard)
     # Both on_price checks, the generation flip and the trade handler read this target.
     assert restored.regt_trim_target_qty == guard.regt_trim_target_qty == 0
+    assert restored.is_regt_trim_flatten and guard.is_regt_trim_flatten
     assert restored.trigger_cause == guard.trigger_cause == "REVERSE_FLATTEN"
     assert restored.triggered and restored.reverse_flatten
     restored.on_price(_PRICE, "RTH")

@@ -4266,6 +4266,11 @@ class Guard:
         self.pyramid_exit_from_qty = None
         self.pyramid_exit_fill_qty = None
 
+    @property
+    def is_regt_trim_flatten(self) -> bool:
+        """A full margin trim borrows the flatten machinery without requesting a reverse."""
+        return self.regt_trim_target_qty == 0
+
     def _reconcile_state_payload(self) -> str | None:
         if (
             self.pending_entry_qty is None
@@ -4288,6 +4293,10 @@ class Guard:
             "peak_reverse_armed": bool(self.peak_reverse_armed),
             "reconcile_context": self.reconcile_context,
         }
+        if self.is_regt_trim_flatten:
+            payload["regt_trim_flatten"] = True
+            if self.lane.environment == "PAPER":
+                payload["paper_close_cause"] = "REGT_EOD_TRIM"
         if self.paper_oco_legacy_id is not None:
             payload["paper_oco_legacy_id"] = self.paper_oco_legacy_id
             payload["paper_oco_confirmed_at"] = self.paper_oco_confirmed_at
@@ -4343,6 +4352,9 @@ class Guard:
         if self.reconcile_context is None and isinstance(rev_ctx, Mapping):
             self.reconcile_context = dict(rev_ctx)
         self.reverse_flatten = bool(self.reverse_flatten or parsed.get("reverse_flatten"))
+        if self.reverse_flatten and self.triggered and parsed.get("regt_trim_flatten") is True:
+            self.regt_trim_target_qty = 0
+            self.trigger_cause = "REVERSE_FLATTEN"
         if self.reverse_flatten and parsed.get("regime_flip_flatten"):
             self.regime_flip_flatten = True
             if self.triggered and parsed.get("regime_trigger"):
@@ -8162,7 +8174,7 @@ class Guard:
             and not self.triggered
             and not self.reverse_flatten
             and self.reverse_candidate is None
-            and self.regt_trim_target_qty != 0
+            and not self.is_regt_trim_flatten
         ):
             eff_req = reconcile_input or self._build_extreme_volume_reconcile_input(
                 price,
@@ -8543,7 +8555,7 @@ class Guard:
         if (
             (self.peak_reverse_armed or force_exit)
             and self.reverse_candidate is None
-            and self.regt_trim_target_qty != 0
+            and not self.is_regt_trim_flatten
         ):
             self._record_reverse_candidate(price, session, trail_spec, now_utc=now_utc)
         if self.reentry_eligible_after_utc is None:
@@ -19162,6 +19174,8 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         )
         recorded_cooldowns.append(sym)
 
+        if prev_guard.is_regt_trim_flatten:
+            continue
         if not (prev_guard.reverse_flatten or prev_guard.reverse_candidate is not None):
             continue
         if prev_guard.regime_flip_flatten and prev_guard.last_exit_submit_mono <= 0.0:
@@ -22179,7 +22193,7 @@ def run_execution(
             if (
                 guard.reverse_flatten
                 and guard.reverse_candidate is None
-                and guard.regt_trim_target_qty != 0
+                and not guard.is_regt_trim_flatten
             ):
                 entry_ref = guard._reference_entry_price() or guard.initial
                 row_px = rows.get(guard.symbol, {}).get("last_price")
@@ -24054,7 +24068,7 @@ def run_execution(
                 and guard.reverse_candidate is None
                 and not guard.lifecycle_closed
                 and not guard.protection_fault_code
-                and guard.regt_trim_target_qty != 0
+                and not guard.is_regt_trim_flatten
             ):
                 reconcile_req = guard._build_extreme_volume_reconcile_input(
                     Decimal(str(trade.price)),
